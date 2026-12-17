@@ -219,7 +219,8 @@ pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> 
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> {
-    let id = crate::posix::types::id_t::try_from(pid).map_err(|_| Errno::Inval)?;
+    if pid < 0 { return Err(Errno::Inval); }
+    let id = pid.unsigned_abs();
     // Zeroed, so that a child still running, of which the call writes nothing, reads as pid 0.
     let mut info = crate::posix::signal::siginfo_t::ZERO;
     // SAFETY: the exclusive output has Darwin siginfo_t size and alignment. waitid

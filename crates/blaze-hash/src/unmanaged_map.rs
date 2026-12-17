@@ -102,7 +102,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     #[inline]
     pub const fn len(&self) -> usize {
         // Both counts are bounded by the slab limit validated in usize and u32.
-        self.items as usize
+        crate::cap::u32_usize(self.items)
     }
 
     #[inline]
@@ -113,7 +113,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     #[inline]
     pub const fn capacity(&self) -> usize {
         // Live and available slots partition the limit with tombstones.
-        (self.items + self.growth_left) as usize
+        crate::cap::u32_usize(self.items + self.growth_left)
     }
 
     #[inline]

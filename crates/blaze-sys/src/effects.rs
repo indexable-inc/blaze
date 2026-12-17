@@ -748,23 +748,8 @@ const fn insn_at(mut insns: &[BpfInsn], mut index: usize) -> Option<BpfInsn> {
 #[inline]
 #[blaze::noalloc]
 #[blaze::nopanic]
-const fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    #[cfg(target_pointer_width = "64")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3])
-    }
-}
-
-#[inline]
-#[blaze::noalloc]
-#[blaze::nopanic]
 const fn u8_to_usize(v: u8) -> usize {
-    u32_to_usize(u32::from_le_bytes([v, 0, 0, 0]))
+    crate::u32_to_usize(u32::from_le_bytes([v, 0, 0, 0]))
 }
 
 /// Pure `#![no_std]` Classic-BPF VM evaluator for compiled seccomp programs.
@@ -806,7 +791,7 @@ pub const fn eval_seccomp_bpf(prog: &BpfProgram, arch_word: u32, nr: u32) -> Bpf
                 let Some(base) = pc.checked_add(1) else {
                     return BpfVerdict::InvalidProgram;
                 };
-                let Some(next) = base.checked_add(u32_to_usize(insn.k)) else {
+                let Some(next) = base.checked_add(crate::u32_to_usize(insn.k)) else {
                     return BpfVerdict::InvalidProgram;
                 };
                 pc = next;
@@ -881,7 +866,7 @@ mod tests {
     /// `allowed` on both architectures. Returns `Err(reason)` on any policy leak or omission.
     fn check_sandbox_oracle(allowed: DomainMask, plant: PolicyPlant) -> Result<(), &'static str> {
         let mut sbpl = StackBuf::<2048>::new();
-        synthesize_seatbelt_sbpl_with(allowed, plant, &mut sbpl).map_err(|_| "sbpl write overflow")?;
+        synthesize_seatbelt_sbpl_with(allowed, plant, &mut sbpl).map_err(|fmt::Error| "sbpl write overflow")?;
         let text = sbpl.as_str();
 
         if !text.starts_with("(version 1)\n(deny default)\n") {
@@ -1278,7 +1263,7 @@ mod tests {
             ("clock_nanosleep", nr::CLOCK_NANOSLEEP),
         ];
         for &(name, nr_val) in expected {
-            assert_eq!(linux_syscall_nr(name, arch), Some(nr_val as u32), "mismatch for {name}");
+            assert_eq!(linux_syscall_nr(name, arch), Some(u32::try_from(nr_val).unwrap()), "mismatch for {name}");
         }
     }
 }

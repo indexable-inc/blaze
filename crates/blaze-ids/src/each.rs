@@ -88,6 +88,7 @@ pub(super) fn fill_slots(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentI
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
+    use blaze_int::Int;
     use blaze_sim::{Config, Tape};
 
     use super::*;
@@ -160,7 +161,7 @@ mod tests {
     fn of_each_across_chunk_edges_is_official_and_streamed() {
         let lens = chunk_edges();
         let most = *lens.iter().max().expect("lengths");
-        let bytes: Vec<u8> = (0..most as u32).map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let bytes: Vec<u8> = (0..most.narrow_or_stop::<u32>()).map(|at| (at.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
         let inputs: Vec<&[u8]> = lens.iter().map(|&len| &bytes[..len]).collect();
         for domain in DOMAINS {
             let key = blaze_blake3::context_key(domain);
@@ -185,8 +186,8 @@ mod tests {
             let mut at = 0;
             while at < input.len() {
                 let take = match tape.below(4, "piece kind") {
-                    0 => tape.range(0..9, "a few bytes") as usize,
-                    1 => tape.range(1..200, "a block or so") as usize,
+                    0 => tape.range(0..9, "a few bytes").narrow_or_stop::<usize>(),
+                    1 => tape.range(1..200, "a block or so").narrow_or_stop::<usize>(),
                     2 => (1usize << tape.below(5, "chunks")) * 1024,
                     _ => input.len() - at,
                 }

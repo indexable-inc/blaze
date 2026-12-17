@@ -135,7 +135,7 @@ impl Region {
     pub fn reserve_sparse(bytes: usize, tag: Tag) -> Result<Region, MemError> {
         let granule = os::page_size().max(64 << 10);
         let reserved = crate::align::checked_align_up(bytes.max(1), granule)
-            .filter(|&size| size <= isize::MAX as usize)
+            .filter(|&size| size <= (usize::MAX >> 1))
             .ok_or(MemError::TooLarge { tag, what: "a reservation", wanted: bytes })?;
         let res = os::reserve_sparse(reserved).map_err(|os| MemError::Reserve {
             tag,
@@ -171,7 +171,7 @@ impl Region {
         let granule = os::page_size().max(64 << 10);
         let whole = if pages.is_huge() { huge_unit() } else { granule };
         let reserved = crate::align::checked_align_up(bytes.max(1), whole)
-            .filter(|&size| size <= isize::MAX as usize)
+            .filter(|&size| size <= (usize::MAX >> 1))
             .ok_or(MemError::TooLarge { tag, what: "a reservation", wanted: bytes })?;
         let transparent = pages == Pages::Transparent;
         let res = match node {

@@ -56,6 +56,8 @@ const _: () = {
 ///
 /// replaces libc::RTLD_DEFAULT
 #[cfg(target_os = "macos")]
+// Stage-0 emits integer casts in pointer constants, but only lowers
+// without_provenance_mut at runtime. This lookup sentinel is never dereferenced.
 pub const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
 /// `RTLD_DEFAULT` (dlfcn.h, glibc): the handle that searches every image in load order. Null (0)

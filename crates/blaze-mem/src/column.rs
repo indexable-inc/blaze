@@ -83,7 +83,7 @@ impl<T> Column<T> {
     /// A column of at most `max` values for `tag` (at most `u32::MAX`), on huge pages where
     /// the kernel offers them.
     pub fn new(max: usize, tag: Tag) -> Result<Column<T>, MemError> {
-        let max = max.min(u32::MAX as usize);
+        let max = max.min(crate::index(u32::MAX));
         let bytes = max.checked_mul(Self::SIZE).ok_or(MemError::TooLarge {
             tag,
             what: "a column's length",
@@ -96,10 +96,10 @@ impl<T> Column<T> {
             max,
             id: NEXT_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .map_err(|_| MemError::TooLarge {
+                .map_err(|last| MemError::TooLarge {
                     tag,
                     what: "the number of column IDs",
-                    wanted: usize::MAX,
+                    wanted: usize::try_from(last).unwrap_or(usize::MAX),
                 })?,
             _owns: PhantomData,
         })
@@ -139,7 +139,7 @@ impl<T> Column<T> {
     /// a time with [`Column::fill`]: writers that take indices in blocks share the counter once a
     /// block, not once a value. An index of a block never filled stays unreadable.
     pub fn claim(&self, count: u32) -> Result<Block, MemError> {
-        self.claim_with(count as usize, |_| Ok(()))
+        self.claim_with(crate::index(count), |_| Ok(()))
     }
 
     fn claim_with(
@@ -174,7 +174,7 @@ impl<T> Column<T> {
     pub fn fill(&self, block: &mut Block, value: T) -> Result<u32, MemError> {
         assert!(block.column == self.id, "a block fills only the column that claimed it");
         assert!(!block.is_spent(), "a spent block fills nothing");
-        let index = block.next as usize;
+        let index = crate::index(block.next);
         self.prepare(index + 1)?;
         let id = self.publish(block.next, value)?;
         block.next += 1;
@@ -196,7 +196,7 @@ impl<T> Column<T> {
 
     /// Writes `value` at the prepared `index` owned by this claim, and sets its ready byte.
     fn publish(&self, id: u32, value: T) -> Result<u32, MemError> {
-        let index = id as usize;
+        let index = crate::index(id);
         let ready = self.ready(index).ok_or_else(|| self.exhausted(index + 1))?;
         let slot = self.values.at(index * Self::SIZE).cast::<T>();
         // SAFETY: the slot is committed, aligned and owned by one successful atomic claim.
@@ -211,7 +211,7 @@ impl<T> Column<T> {
     /// The value at `index` once it is published.
     #[inline]
     pub fn get(&self, index: u32) -> Option<&T> {
-        let index = index as usize;
+        let index = crate::index(index);
         if self.ready(index)?.load(Ordering::Acquire) != READY {
             return None;
         }
@@ -224,7 +224,7 @@ impl<T> Column<T> {
     /// The value at `index` once it is published, for the column's only user.
     #[inline]
     pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
-        let index = index as usize;
+        let index = crate::index(index);
         if self.ready(index)?.load(Ordering::Relaxed) != READY {
             return None;
         }

@@ -159,6 +159,9 @@ pub use proc_telemetry::{
     ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, sample_proc_telemetry,
 };
 pub use types::{Fd, Path, Timespec, WindowSize};
+#[cfg(unix)]
+pub(crate) use types::overflow;
+pub(crate) use types::{u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod linux;
@@ -304,7 +307,9 @@ pub fn set_process_name(name: &'static core::ffi::CStr) {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = linux::prctl(linux::Prctl::Name(name));
+        // Naming is advisory and the portable API has no error channel.
+        // Callers requiring success use linux::prctl directly.
+        let _ = linux::retry_intr(|| linux::prctl(linux::Prctl::Name(name)));
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

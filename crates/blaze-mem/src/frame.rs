@@ -232,12 +232,6 @@ fn data(block: *mut Block) -> *mut u8 {
     block.cast::<u8>().wrapping_add(HEADER)
 }
 
-/// Keep the block's provenance when moving the byte cursor in either direction.
-#[inline]
-fn cursor_at(cursor: *mut u8, address: usize) -> *mut u8 {
-    cursor.wrapping_add(address.wrapping_sub(cursor as usize))
-}
-
 /// A bump allocator over a chain of blocks. Not `Sync`: a frame is its task's.
 ///
 /// `#[repr(C)]` with its [`Header`] first, so a handle to it is its address ([`Headed`]):
@@ -510,7 +504,7 @@ impl Frame {
     fn empty(limit: usize, tag: Tag, id: u64, task: bool) -> Frame {
         Frame {
             header: Header::of::<Frame>(),
-            cursor: Cell::new(EMPTY as *mut u8),
+            cursor: Cell::new(ptr::without_provenance_mut(EMPTY)),
             end: Cell::new(EMPTY),
             floor: Cell::new(usize::MAX),
             bias: Cell::new(0usize.wrapping_sub(EMPTY)),
@@ -558,16 +552,16 @@ impl Frame {
             return (frame, None);
         }
         let cursor = outer.cursor.get();
-        let Some(start) = checked_align_up(cursor as usize, 64) else {
+        let Some(start) = checked_align_up(cursor.addr(), 64) else {
             return (frame, None);
         };
         let end = outer.end.get();
         if end.saturating_sub(start) < LEND_AT {
             return (frame, None);
         }
-        outer.end.set(cursor as usize);
+        outer.end.set(cursor.addr());
         outer.lent.set(true);
-        frame.cursor.set(cursor_at(cursor, start));
+        frame.cursor.set(cursor.with_addr(start));
         frame.end.set(end);
         frame.floor.set(start);
         frame.bias.set(0usize.wrapping_sub(start));
@@ -591,7 +585,7 @@ impl Frame {
     /// Bytes in use since the last reset (alignment padding included).
     #[inline]
     pub fn used(&self) -> usize {
-        (self.cursor.get() as usize).wrapping_add(self.bias.get())
+        self.cursor.get().addr().wrapping_add(self.bias.get())
     }
 
     /// The most bytes in use at once since the last reset.
@@ -630,14 +624,14 @@ impl Frame {
 
     /// Whether `ptr` points into one of this frame's blocks.
     pub fn contains(&self, ptr: *const u8) -> bool {
-        let at = ptr as usize;
+        let at = ptr.addr();
         if (self.window.0..self.window.1).contains(&at) {
             return true;
         }
         let mut block = self.first.get();
         while !block.is_null() {
             let head = header(block);
-            if (data(block) as usize..head.end).contains(&at) {
+            if (data(block).addr()..head.end).contains(&at) {
                 return true;
             }
             block = head.next;
@@ -651,18 +645,18 @@ impl Frame {
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if layout.size() == 0 {
             // No storage or alignment padding is needed, even in a frame with no budget.
-            return NonNull::new(layout.align() as *mut u8).ok_or(MemError::TooLarge {
+            return NonNull::new(ptr::without_provenance_mut(layout.align())).ok_or(MemError::TooLarge {
                 tag: self.tag(),
                 what: "a frame allocation's alignment",
                 wanted: layout.align(),
             });
         }
         let cursor = self.cursor.get();
-        if let Some(at) = checked_align_up(cursor as usize, layout.align()) {
+        if let Some(at) = checked_align_up(cursor.addr(), layout.align()) {
             if let Some(end) = at.checked_add(layout.size()).filter(|&end| end <= self.end.get()) {
-                self.cursor.set(cursor_at(cursor, end));
+                self.cursor.set(cursor.with_addr(end));
                 // SAFETY: `at` is in `[cursor, end)`, within the current block's committed bytes.
-                return Ok(unsafe { NonNull::new_unchecked(cursor_at(cursor, at)) });
+                return Ok(unsafe { NonNull::new_unchecked(cursor.with_addr(at)) });
             }
         }
         self.alloc_cold(layout)
@@ -673,19 +667,19 @@ impl Frame {
     fn alloc_cold(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         self.make_room(layout)?;
         let cursor = self.cursor.get();
-        let Some(at) = checked_align_up(cursor as usize, layout.align()) else {
+        let Some(at) = checked_align_up(cursor.addr(), layout.align()) else {
             return Err(self.exhausted(layout.size()));
         };
         let Some(end) = at.checked_add(layout.size()) else {
             return Err(self.exhausted(layout.size()));
         };
         if end > self.end.get() {
-            return Err(self.exhausted(end.saturating_sub(cursor as usize)));
+            return Err(self.exhausted(end.saturating_sub(cursor.addr())));
         }
-        self.cursor.set(cursor_at(cursor, end));
+        self.cursor.set(cursor.with_addr(end));
         self.peak.set(self.peak.get().max(end.wrapping_add(self.bias.get())));
         // SAFETY: as in `try_alloc_layout`: `at` is within the block `make_room` made current.
-        Ok(unsafe { NonNull::new_unchecked(cursor_at(cursor, at)) })
+        Ok(unsafe { NonNull::new_unchecked(cursor.with_addr(at)) })
     }
 
     fn exhausted(&self, more: usize) -> MemError {
@@ -727,10 +721,10 @@ impl Frame {
         let current = self.current.get();
         if !current.is_null() {
             if header(current).span.is_some() {
-                let end = checked_align_up(self.cursor.get() as usize, align)
+                let end = checked_align_up(self.cursor.get().addr(), align)
                     .and_then(|at| at.checked_add(size));
                 if let Some(end) = end.filter(|&end| end <= header(current).end) {
-                    let more = end - self.cursor.get() as usize;
+                    let more = end - self.cursor.get().addr();
                     if more > remaining {
                         return Err(self.exhausted(more));
                     }
@@ -778,7 +772,7 @@ impl Frame {
     /// Keep the candidate detached until commitment succeeds. A syscall callback can
     /// allocate from this frame, so check the remaining budget again before linking.
     fn reach(&self, block: *mut Block, layout: Layout) -> Result<(), MemError> {
-        let start = data(block) as usize;
+        let start = data(block).addr();
         let end = checked_align_up(start, layout.align())
             .and_then(|at| at.checked_add(layout.size()))
             .filter(|&end| end <= header(block).end)
@@ -792,7 +786,7 @@ impl Frame {
             let account = crate::sync::DropGuard::new((), |()| {
                 self.held.set(self.held.get() - before + region.committed());
             });
-            region.ensure(end - block as usize)?;
+            region.ensure(end - block.addr())?;
             drop(account);
             if more > self.bound().saturating_sub(self.used()) {
                 return Err(self.exhausted(more));
@@ -829,24 +823,24 @@ impl Frame {
         let mut guard = Restore { frame: self, block, span, before };
         // A missing owner means this span is already lent or its header is corrupt.
         let Some(region) = guard.span.as_deref_mut() else { crate::sync::abort() };
-        self.end.set(self.cursor.get() as usize);
+        self.end.set(self.cursor.get().addr());
         self.lent.set(true);
         change(region)
     }
 
     /// Commits the current span `block` up to address `end` and moves the bump's end there.
     fn commit_span(&self, block: *mut Block, end: usize) -> Result<(), MemError> {
-        self.change_span(block, |region| region.ensure(end - region.base().as_ptr() as usize))
+        self.change_span(block, |region| region.ensure(end - region.base().as_ptr().addr()))
     }
 
     /// Where the bump of `block` must stop: its end (a span's committed end), or the limit's.
     fn usable_end(&self, block: *mut Block, before: usize) -> usize {
         let head = header(block);
         let end = match head.span.as_deref() {
-            Some(region) => region.base().as_ptr() as usize + region.committed(),
+            Some(region) => region.base().as_ptr().addr() + region.committed(),
             None => head.end,
         };
-        end.min((data(block) as usize).saturating_add(self.bound().saturating_sub(before)))
+        end.min(data(block).addr().saturating_add(self.bound().saturating_sub(before)))
     }
 
     /// Makes `block` current at its start, after what the frame used so far.
@@ -857,7 +851,7 @@ impl Frame {
     /// Makes `block` current with its cursor at `at`, `before` bytes used before it.
     fn place(&self, block: *mut Block, before: usize, at: *mut u8) {
         header_mut(block).before = before;
-        let start = data(block) as usize;
+        let start = data(block).addr();
         self.current.set(block);
         self.cursor.set(at);
         self.floor.set(start);
@@ -933,7 +927,7 @@ impl Frame {
                 prev: ptr::null_mut(),
                 next: ptr::null_mut(),
                 before: 0,
-                end: base.as_ptr() as usize + CHUNK,
+                end: base.as_ptr().addr() + CHUNK,
                 chunk: chunk.index(),
                 span: None,
             })
@@ -972,7 +966,7 @@ impl Frame {
         };
         region.ensure(need)?;
         let base = region.base();
-        let end = base.as_ptr() as usize + region.reserved();
+        let end = base.as_ptr().addr() + region.reserved();
         let committed = region.committed();
         let block = base.cast::<Block>().as_ptr();
         // SAFETY: the region is fresh, committed for `need >= HEADER` bytes and aligned to a
@@ -1132,7 +1126,7 @@ impl Frame {
         let used = self.used();
         // At offset zero the frame may have no backing yet, or lose it to trim.
         if used == 0 && self.origin.get() == 0 {
-            self.origin.set(self as *const Self as usize);
+            self.origin.set(ptr::from_ref(self).addr());
         }
         Marker { frame: self.id, base: self.mark_base(used), used, reset_epoch: self.reset_epoch, seq }
     }
@@ -1143,7 +1137,7 @@ impl Frame {
         } else if self.window.1 != 0 {
             self.window.0
         } else {
-            self.first.get() as usize
+            self.first.get().addr()
         }
     }
 
@@ -1217,8 +1211,8 @@ impl Frame {
         }
         let at = used.wrapping_sub(self.bias.get());
         let cursor = self.cursor.get();
-        if self.floor.get() < at && at <= cursor as usize {
-            self.cursor.set(cursor_at(cursor, at));
+        if self.floor.get() < at && at <= cursor.addr() {
+            self.cursor.set(cursor.with_addr(at));
             return true;
         }
         let mut rolled_spans = 0;
@@ -1240,7 +1234,7 @@ impl Frame {
     fn rewind(&self) {
         let first = self.first.get();
         if first.is_null() {
-            self.cursor.set(EMPTY as *mut u8);
+            self.cursor.set(ptr::without_provenance_mut(EMPTY));
             self.end.set(EMPTY);
             self.floor.set(usize::MAX);
             self.bias.set(0usize.wrapping_sub(EMPTY));
@@ -1344,7 +1338,7 @@ impl Frame {
             self.current.set(ptr::null_mut());
             self.tail.set(ptr::null_mut());
             self.spans_ahead.set(0);
-            self.cursor.set(EMPTY as *mut u8);
+            self.cursor.set(ptr::without_provenance_mut(EMPTY));
             self.end.set(EMPTY);
             self.floor.set(usize::MAX);
             self.bias.set(0usize.wrapping_sub(EMPTY));
@@ -1362,7 +1356,9 @@ impl Frame {
             return;
         }
         if header(current).span.is_some() {
-            let in_use = self.cursor.get() as usize - current as usize;
+            let in_use = self.cursor.get().addr() - current.addr();
+            // This span still holds live allocations. On refusal keep it and let
+            // change_span account for the actual committed prefix, even on partial discard.
             _ = self.change_span(current, |region| region.discard_after(in_use.max(HEADER)));
         }
     }
@@ -1371,8 +1367,8 @@ impl Frame {
     /// allocation.
     #[inline]
     fn is_top(&self, ptr: NonNull<u8>, size: usize) -> bool {
-        let addr = ptr.as_ptr() as usize;
-        (self.cursor.get() as usize).checked_sub(size) == Some(addr) && addr >= self.floor.get()
+        let addr = ptr.as_ptr().addr();
+        self.cursor.get().addr().checked_sub(size) == Some(addr) && addr >= self.floor.get()
     }
 
     /// Grows the top allocation, ending at the cursor, to end at `end`, in place: within the
@@ -1386,7 +1382,7 @@ impl Frame {
             if current.is_null() || header(current).span.is_none() || end > header(current).end {
                 return Ok(false);
             }
-            if self.used().saturating_add(end - self.cursor.get() as usize) > self.bound() {
+            if self.used().saturating_add(end - self.cursor.get().addr()) > self.bound() {
                 return Ok(false);
             }
             let cursor = self.cursor.get();
@@ -1395,7 +1391,7 @@ impl Frame {
                 return Ok(false);
             }
         }
-        self.cursor.set(cursor_at(self.cursor.get(), end));
+        self.cursor.set(self.cursor.get().with_addr(end));
         self.peak.set(self.peak.get().max(end.wrapping_add(self.bias.get())));
         Ok(true)
     }
@@ -1411,7 +1407,7 @@ fn chunk_fits(layout: Layout) -> bool {
 
 /// Whether the block `block` holds `layout` at its start.
 fn fits(block: *mut Block, layout: Layout) -> bool {
-    checked_align_up(data(block) as usize, layout.align())
+    checked_align_up(data(block).addr(), layout.align())
         .and_then(|at| at.checked_add(layout.size()))
         .is_some_and(|end| end <= header(block).end)
 }
@@ -1492,7 +1488,7 @@ impl<'a> blaze_own::Provide<'a, Arena<'a>> for Frame {
 unsafe impl Allocator for Frame {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let ptr = self.try_alloc_layout(layout).map_err(|_| AllocError)?;
+        let ptr = self.try_alloc_layout(layout).map_err(crate::error::alloc_error)?;
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
@@ -1501,7 +1497,7 @@ unsafe impl Allocator for Frame {
         if self.is_top(ptr, layout.size()) {
             self.record_cut(self.used() - layout.size());
             self.fold_peak();
-            self.cursor.set(cursor_at(self.cursor.get(), ptr.as_ptr() as usize));
+            self.cursor.set(self.cursor.get().with_addr(ptr.as_ptr().addr()));
         }
     }
 
@@ -1513,23 +1509,23 @@ unsafe impl Allocator for Frame {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         if old.size() != 0 && self.is_top(ptr, old.size()) && ptr.as_ptr().align_offset(new.align()) == 0 {
-            let address = ptr.as_ptr() as usize;
+            let address = ptr.as_ptr().addr();
             if let Some(end) = address.checked_add(new.size()) {
-                if self.grow_top(end).map_err(|_| AllocError)? {
+                if self.grow_top(end).map_err(crate::error::alloc_error)? {
                     // Use the block's provenance, as in `extend_top`: the caller's pointer
                     // may only cover the old allocation.
-                    let at = NonNull::new(cursor_at(self.cursor.get(), address)).ok_or(AllocError)?;
+                    let at = NonNull::new(self.cursor.get().with_addr(address)).ok_or(AllocError)?;
                     return Ok(NonNull::slice_from_raw_parts(at, new.size()));
                 }
             }
         }
-        let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
+        let to = self.try_alloc_layout(new).map_err(crate::error::alloc_error)?;
         if old.size() != 0 {
             // SAFETY: the caller says `ptr` is a live block of `old.size()` bytes; `to` is a fresh
             // block of at least as many, so the two do not overlap.
             unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), old.size()) };
             self.copies.set(self.copies.get().saturating_add(1));
-            self.copied.set(self.copied.get().saturating_add(old.size() as u64));
+            self.copied.set(self.copied.get().saturating_add(tag::as_u64(old.size())));
             // The old block stays taken until a reset: counted, so a profile shows it.
             self.left_behind(old.size());
         }
@@ -1560,7 +1556,7 @@ unsafe impl Allocator for Frame {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         if ptr.as_ptr().align_offset(new.align()) != 0 {
-            let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
+            let to = self.try_alloc_layout(new).map_err(crate::error::alloc_error)?;
             // SAFETY: `ptr` is a live block of at least `new.size()` bytes and `to` a fresh one.
             unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), new.size()) };
             self.left_behind(old.size());
@@ -1569,7 +1565,7 @@ unsafe impl Allocator for Frame {
         if self.is_top(ptr, old.size()) {
             self.record_cut(self.used() - (old.size() - new.size()));
             self.fold_peak();
-            self.cursor.set(cursor_at(self.cursor.get(), ptr.as_ptr() as usize + new.size()));
+            self.cursor.set(self.cursor.get().with_addr(ptr.as_ptr().addr() + new.size()));
         }
         Ok(NonNull::slice_from_raw_parts(ptr, new.size()))
     }
@@ -1624,17 +1620,17 @@ impl ExtendTop for Frame {
         if old.size() == 0 || !self.is_top(ptr, old.size()) || ptr.as_ptr().align_offset(new.align()) != 0 {
             return Ok(None);
         }
-        let address = ptr.as_ptr() as usize;
+        let address = ptr.as_ptr().addr();
         let Some(end) = address.checked_add(new.size()) else {
             return Ok(None);
         };
         // A span the kernel would not commit further is a refusal, not a cue to move.
-        if !self.grow_top(end).map_err(|_| AllocError)? {
+        if !self.grow_top(end).map_err(crate::error::alloc_error)? {
             return Ok(None);
         }
         // The cursor's pointer, so the block's provenance is the current block's, covering the
         // new bytes; `ptr`'s may be narrower (an arena nested in this frame's newest block).
-        let at = NonNull::new(cursor_at(self.cursor.get(), address)).ok_or(AllocError)?;
+        let at = NonNull::new(self.cursor.get().with_addr(address)).ok_or(AllocError)?;
         Ok(Some(NonNull::slice_from_raw_parts(at, new.size())))
     }
 }
@@ -1684,9 +1680,9 @@ const SPAN_POOL_SHARD_BUDGET: usize =
 const SPAN_POOL_MASK_WORDS: usize = SPAN_POOL_SHARDS / 64;
 
 const _: () = assert!(SPAN_POOL_SHARDS == 128 && SPAN_POOL_SHARDS.is_power_of_two());
-const _: () = assert!(SPAN_POOL_WARM_CAP as usize * SPAN_WARM <= SPAN_POOL_BUDGET);
+const _: () = assert!(crate::index(SPAN_POOL_WARM_CAP) * SPAN_WARM <= SPAN_POOL_BUDGET);
 const _: () = assert!(
-    SPAN_POOL_WARM_CAP as usize * SPAN_WARM
+    crate::index(SPAN_POOL_WARM_CAP) * SPAN_WARM
         + SPAN_POOL_SHARDS * SPAN_POOL_COLD_PER_SHARD * (64 << 10)
         <= SPAN_POOL_BUDGET
 );
@@ -1760,7 +1756,7 @@ impl SpanPool {
     fn best_fit(slots: &[*mut Block], len: usize, need: usize) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, &span) in slots.iter().take(len).enumerate() {
-            let cap = header(span).end - span as usize;
+            let cap = header(span).end - span.addr();
             if cap >= need && !best.is_some_and(|(_, best_cap)| cap >= best_cap) {
                 best = Some((i, cap));
             }
@@ -1879,7 +1875,7 @@ pub(crate) fn thread_span_shard() -> usize {
             #[cfg(not(target_pointer_width = "64"))]
             const MUL: usize = 0x9e37_79b9;
             let anchor = 0u8;
-            let mixed = (&anchor as *const u8 as usize).wrapping_mul(MUL);
+            let mixed = ptr::from_ref(&anchor).addr().wrapping_mul(MUL);
             (mixed >> 16) & (SPAN_POOL_SHARDS - 1)
         })
 }
@@ -1900,9 +1896,11 @@ fn pool_or_drop_span(span: *mut Block) {
         // Discard past `SPAN_WARM` outside the pool lock without `MAP_FIXED` so threads never
         // serialize on syscalls or `mmap_lock`.
         if let Some(region) = header_mut(span).span.as_deref_mut() {
-            if region.committed() > SPAN_WARM {
-                // A refused discard leaves the pages committed: memory held, nothing broken.
-                _ = region.discard_after(SPAN_WARM);
+            if region.committed() > SPAN_WARM && region.discard_after(SPAN_WARM).is_err() {
+                // A refused discard must not leave an oversized span in the cache.
+                release_warm_spans(1);
+                drop_span(span);
+                return;
             }
         }
         let committed = header(span).span.as_deref().map_or(0, Region::committed);
@@ -1934,7 +1932,10 @@ fn pool_cold_or_drop_span(span: *mut Block) {
 
 fn pool_cold_or_drop_span_in(shard: usize, span: *mut Block) {
     if let Some(region) = header_mut(span).span.as_deref_mut() {
-        _ = region.discard_after(HEADER);
+        if region.discard_after(HEADER).is_err() {
+            drop_span(span);
+            return;
+        }
     }
     let committed = header(span).span.as_deref().map_or(0, Region::committed);
     let mut pool = span_pool_shard(shard);
@@ -2155,7 +2156,7 @@ impl Shelf {
         let mut span = self.spans.get();
         while !span.is_null() {
             let head = header(span);
-            if head.end - span as usize >= need {
+            if head.end - span.addr() >= need {
                 match prev.is_null() {
                     true => self.spans.set(head.next),
                     false => header_mut(prev).next = head.next,
@@ -2179,8 +2180,10 @@ impl Shelf {
         }
         let head = header_mut(span);
         if let Some(region) = head.span.as_deref_mut() {
-            // A refused discard leaves the pages committed: memory held, nothing broken.
-            _ = region.discard_after(SPAN_WARM);
+            if region.discard_after(SPAN_WARM).is_err() {
+                drop_span(span);
+                return;
+            }
         }
         self.store_span(span);
     }
@@ -2257,7 +2260,10 @@ impl Shelf {
         self.span_count.set(kept);
         if left >= HEADER {
             if let Some(region) = header_mut(span).span.as_deref_mut() {
-                _ = region.discard_after(left);
+                if region.discard_after(left).is_err() {
+                    // Detached still owns this span and will unmap the whole suffix.
+                    return;
+                }
             }
             detached.0 = header(span).next;
             self.store_span(span);
@@ -2411,7 +2417,7 @@ fn refuse_unmapped(outer: *const Frame, starting: u64) -> ! {
          stack names as the enclosing task's, and no frame can be there: it is {}; a task frame \
          was carried wrong across a job's switch, or a number was stored as a frame. Task \
          {starting} starts at:\n{}",
-        if (outer as usize) < LOWEST {
+        if outer.addr() < LOWEST {
             "below the lowest address mapped"
         } else {
             "not aligned as a frame is"
@@ -2434,7 +2440,7 @@ fn refuse_outer(outer: &Frame, starting: u64) -> ! {
     let owned = if seal == UNSEALED {
         let opened_at = outer.opened_at;
         let ended_on = outer.ended_on.get();
-        let here = STACK.try_with(|stack| stack as *const Stack as usize).unwrap_or(0);
+        let here = STACK.try_with(|stack| ptr::from_ref(stack).addr()).unwrap_or(0);
         let ended = match ended_on {
             0 => "ended by no task's end",
             on if on == here => "ended on this thread",
@@ -2489,10 +2495,10 @@ impl core::fmt::Display for Whereabouts {
 #[inline(never)]
 fn whereabouts(at: *const Frame) -> Whereabouts {
     let here = 0u8;
-    let sp = &here as *const u8 as usize;
-    let (by, side) = match (at as usize).checked_sub(sp) {
+    let sp = ptr::from_ref(&here).addr();
+    let (by, side) = match at.addr().checked_sub(sp) {
         Some(above) => (above, "above"),
-        None => (sp - at as usize, "below"),
+        None => (sp - at.addr(), "below"),
     };
     Whereabouts { by, side, sp }
 }
@@ -2517,7 +2523,7 @@ fn check_carried(frame: &Frame, switch: &'static str) {
 /// Reject implausible addresses before the first dereference.
 #[inline]
 fn check_outer_address(outer: *const Frame, starting: u64) {
-    let address = outer as usize;
+    let address = outer.addr();
     if !outer.is_null() && (address < LOWEST || address % mem::align_of::<Frame>() != 0) {
         refuse_unmapped(outer, starting);
     }
@@ -2558,7 +2564,7 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
             let grew = outer_now.saturating_sub(self.outer_used);
             // Telemetry must never unwind before end_task restores the live TLS pointer.
             let held = self.below.saturating_add(self.frame.peak()).saturating_add(grew);
-            end_task(self.frame, outer.map_or(ptr::null(), |frame| frame as *const Frame), self.outer_below, held);
+            end_task(self.frame, outer.map_or(ptr::null(), |frame| ptr::from_ref(frame)), self.outer_below, held);
             let tag = self.frame.tag();
             tag::task_ended(tag, self.frame.peak(), self.frame.copied());
             grow::report(tag, self.frame.abandoned());
@@ -2612,7 +2618,7 @@ fn enter_task(frame: &Frame, below: usize) {
 fn end_task(frame: &Frame, outer: *const Frame, outer_below: usize, held: usize) {
     // A thread being torn down has no stack left to put back.
     _ = STACK.try_with(|stack| {
-        frame.ended_on.set(stack as *const Stack as usize);
+        frame.ended_on.set(ptr::from_ref(stack).addr());
         stack.current.set(outer);
         stack.below.set(outer_below);
         if held > stack.peak.get() {
@@ -2643,7 +2649,7 @@ pub fn take_current() -> Option<NonZeroUsize> {
     // SAFETY: as in innermost, the current task owns the unmoved frame for this call.
     let frame = unsafe { taken.as_ref() }?;
     check_carried(frame, "switched out");
-    NonZeroUsize::new(taken as usize)
+    NonZeroUsize::new(taken.expose_provenance())
 }
 
 /// Puts back what [`take_current`] took, on a thread in no task.
@@ -2660,7 +2666,7 @@ pub fn take_current() -> Option<NonZeroUsize> {
 /// Where the thread is in a task: another job's frame would be lost.
 #[inline(never)]
 pub unsafe fn put_current(taken: NonZeroUsize) {
-    let frame = taken.get() as *const Frame;
+    let frame = ptr::with_exposed_provenance::<Frame>(taken.get());
     // SAFETY: the caller returns the exact exposed pointer from take_current, keeping
     // its task's stack alive and exclusively scheduled throughout this installation.
     check_carried(unsafe { &*frame }, "switched in");
@@ -2728,6 +2734,7 @@ pub fn heap_of<R>(tag: Tag, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Tag>);
     impl Drop for Restore {
         fn drop(&mut self) {
+            // During TLS destruction the stack is already gone and needs no restoration.
             let _ = STACK.try_with(|stack| stack.heap.set(self.0));
         }
     }
@@ -2860,6 +2867,7 @@ pub fn ask_spare_trim() {
 /// unmapping span reservations ([`cool_spare`] + [`cool_span_pool_shard`]).
 pub fn ask_spare_cool() {
     // Wrapping increment of the low 32-bit cool counter without carrying into the high 32 bits.
+    // The closure always returns Some, so fetch_update retries contention until it succeeds.
     let _ = SPARE_TRIMS.0.fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
         let hi = cur & !0xFFFF_FFFFu64;
         let lo = (cur & 0xFFFF_FFFFu64).wrapping_add(1) & 0xFFFF_FFFFu64;
@@ -2989,13 +2997,13 @@ mod tests {
     fn a_task_inside_a_small_number_taken_for_a_frame_panics_before_reading_it() {
         // Never put invalid pointers in TLS, even briefly. Panic hooks can call running_tag.
         let rejected = |at: *const Frame| {
-            let addr = at as usize;
-            let payload = panic::catch_unwind(|| check_outer_address(addr as *const Frame, 7))
+            let addr = at.addr();
+            let payload = panic::catch_unwind(|| check_outer_address(ptr::without_provenance(addr), 7))
                 .expect_err("invalid frame address");
             payload.downcast_ref::<String>().cloned().expect("formatted diagnostic")
         };
         for at in [0x8usize, 0x40, LOWEST - 1] {
-            let text = rejected(at as *const Frame);
+            let text = rejected(ptr::without_provenance(at));
             assert!(text.contains("is below the lowest address mapped"), "{text}");
         }
         let junk = [0u64; 64];
@@ -3246,8 +3254,8 @@ mod tests {
         let head = frame.alloc_slice_copy(&[1u64, 2, 3, 4]);
         assert_eq!(head, &[1, 2, 3, 4]);
         let after_head = frame.mark();
-        let big = frame.alloc_slice_fill_with(3 << 20, |i| (i & 0xff) as u8);
-        assert_eq!(big[(3 << 20) - 1], (((3usize << 20) - 1) & 0xff) as u8);
+        let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
+        assert_eq!(big[(3 << 20) - 1], u8::MAX);
         assert_eq!(frame.total_spans.get(), 1, "reused existing span without allocating another");
         assert_eq!(frame.spans_ahead.get(), 0);
 
@@ -3269,15 +3277,17 @@ mod tests {
     fn abandoned_telemetry_flows_to_tag_counters_and_flags_high_waste() {
         let before = tag::snapshot().get(Tag::Fuzz);
         let mut frame = Frame::with_reserve(64 << 20, Tag::Fuzz).expect("a frame");
-        let (mut a, mut b) = (
-            blaze_own::Vec::<u64, &Frame>::new_in(&frame),
-            blaze_own::Vec::<u64, &Frame>::new_in(&frame),
-        );
-        for i in 0..40_000u64 {
-            a.push(i);
-            b.push(!i);
-        }
-        drop((a, b));
+        use blaze_own::{DropWith, LinearGuard, cap};
+
+        let arena = frame.arena();
+        with alloc = arena.alloc() {
+            let mut a = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(arena));
+            let mut b = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(arena));
+            for i in 0..40_000u64 {
+                a.push(i);
+                b.push(!i);
+            }
+        };
         let abandoned = frame.abandoned();
         assert!(abandoned.bytes >= Abandoned::HIGH_WASTE_MIN_BYTES, "{abandoned}");
         assert!(frame.waste_bps() >= Abandoned::HIGH_WASTE_BPS, "bps={}", frame.waste_bps());

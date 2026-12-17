@@ -147,8 +147,9 @@ impl MacFacts {
         }
         // The string's bytes, without the NUL the kernel counts.
         let written = text.get(..len).ok_or(FactsError::Version)?;
-        let version = core::ffi::CStr::from_bytes_with_nul(written).map_err(|_| FactsError::Version)?;
-        let os = OsVersion::parse(version.to_bytes()).ok_or(FactsError::Version)?;
+        let version = written.strip_suffix(&[0]).ok_or(FactsError::Version)?;
+        // The decimal parser rejects any interior NUL.
+        let os = OsVersion::parse(version).ok_or(FactsError::Version)?;
 
         let crate::macos_proc::MachTimebase { numer, denom } =
             crate::macos_proc::mach_timebase().map_err(|_| FactsError::Timebase)?;
@@ -169,7 +170,7 @@ impl MacFacts {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn has(&self, entry: Entry) -> bool {
-        self.present.get(entry as usize).copied().unwrap_or(false)
+        entry.select(self.present)
     }
 
     /// How many of [`KERNEL_ENTRIES`] are exported.
@@ -240,9 +241,8 @@ mod tests {
     fn an_absent_entry_refuses_the_kernel_strategy() {
         let mut facts = MacFacts::probe().unwrap();
         assert!(crate::macos_kernel::Kernel::new(&facts).is_ok());
-        if let Some(slot) = facts.present.get_mut(Entry::UlockWait2 as usize) {
-            *slot = false;
-        }
+        let index = Entry::ALL.iter().position(|entry| *entry == Entry::UlockWait2).unwrap();
+        facts.present[index] = false;
         let refusal = crate::macos_kernel::Kernel::new(&facts).unwrap_err();
         assert_eq!(refusal, crate::macos_kernel::KernelRefusal::Missing { name: c"__ulock_wait2", os: facts.os });
         assert!(refusal.to_string().contains("__ulock_wait2"));

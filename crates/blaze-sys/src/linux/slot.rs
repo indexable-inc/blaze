@@ -204,20 +204,20 @@ impl WaitMany {
                 while let (Some(each), Some(to)) = (words.get(at_index), waiters.get_mut(at_index)) {
                     *to = FutexWaitv {
                         val: u64::from(each.expected),
-                        uaddr: each.word.as_ptr() as u64,
+                        uaddr: raw::wide(each.word.as_ptr().expose_provenance()),
                         flags: FUTEX2_U32_PRIVATE,
                         reserved: 0,
                     };
                     at_index = at_index.wrapping_add(1);
                 }
-                let timeout = at.as_ref().map_or(0, |it| it as *const _ as usize);
+                let timeout = at.as_ref().map_or(0, |it| core::ptr::from_ref(it).expose_provenance());
                 // SAFETY: `waiters` is live, its first `words.len()` entries each name a live
                 // `u32` of this process the kernel only reads; the timespec (null for none) is
                 // a live local; the kernel keeps no pointer after the call.
                 raw::check(unsafe {
                     raw::syscall5(
                         nr::FUTEX_WAITV,
-                        waiters.as_ptr() as usize,
+                        waiters.as_ptr().expose_provenance(),
                         words.len(),
                         0,
                         timeout,
@@ -289,7 +289,7 @@ impl CloseRange {
             CloseRange::Call => {
                 // SAFETY: both bounds and the flags are scalars. The kernel accesses no
                 // user memory. This operation invalidates all handles in the range.
-                raw::check(unsafe { raw::syscall3(nr::CLOSE_RANGE, first as usize, u32::MAX as usize, 0) })
+                raw::check(unsafe { raw::syscall3(nr::CLOSE_RANGE, raw::unsigned(first), raw::unsigned(u32::MAX), 0) })
                     .map(|_| ())
             }
             CloseRange::ProcWalk => {
@@ -305,7 +305,7 @@ impl CloseRange {
                         if number >= i64::from(first) && number != i64::from(own) {
                             // SAFETY: close takes only an int, checked by descriptor_number.
                             // Skip our owned directory and never retry a possibly reused fd.
-                            _ = unsafe { raw::syscall1(nr::CLOSE, number as usize) };
+                            _ = unsafe { raw::syscall1(nr::CLOSE, usize::from_ne_bytes(number.to_ne_bytes())) };
                         }
                     }
                     if !any {
@@ -407,7 +407,7 @@ impl StartProcess {
             StartProcess::Clone3 => {
                 let args = CloneArgs {
                     flags: CloneFlags::PIDFD.bits(),
-                    pidfd: core::ptr::addr_of_mut!(pidfd) as u64,
+                    pidfd: raw::wide(core::ptr::addr_of_mut!(pidfd).expose_provenance()),
                     exit_signal: SIGCHLD,
                     ..CloneArgs::default()
                 };
@@ -426,16 +426,16 @@ impl StartProcess {
                 let result = unsafe {
                     raw::syscall5(
                         nr::CLONE,
-                        CLONE_PIDFD | SIGCHLD as usize,
+                        CLONE_PIDFD | raw::word(SIGCHLD),
                         0,
-                        core::ptr::addr_of_mut!(pidfd) as usize,
+                        core::ptr::addr_of_mut!(pidfd).expose_provenance(),
                         0,
                         0,
                     )
                 };
                 match raw::check(result)? {
                     0 => return Ok(Started::Child),
-                    pid => i32::try_from(pid).map_err(|_| Errno::Overflow)?,
+                    pid => i32::try_from(pid).map_err(raw::overflow)?,
                 }
             }
         };
@@ -503,7 +503,10 @@ pub struct FileStat {
 const fn decode_dev(dev: u64) -> (u32, u32) {
     let major = ((dev & 0xfff00) >> 8) | ((dev >> 32) & 0xffff_f000);
     let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
-    (major as u32, minor as u32)
+    // Both masks above bound each component to its low 32 bits.
+    let [a, b, c, d, ..] = major.to_le_bytes();
+    let [e, f, g, h, ..] = minor.to_le_bytes();
+    (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
 }
 
 /// The status of a file under a directory.
@@ -543,17 +546,17 @@ impl FileFacts {
             FileFacts::Fstatat => {
                 let it = fstatat(dir, path, flags)?;
                 Ok(FileStat {
-                    mode: u16::try_from(it.st_mode).map_err(|_| Errno::Overflow)?,
+                    mode: u16::try_from(it.st_mode).map_err(raw::overflow)?,
                     ino: it.st_ino,
                     dev: decode_dev(it.st_dev),
                     rdev: decode_dev(it.st_rdev),
                     nlink: u64::from(it.st_nlink),
                     uid: it.st_uid,
                     gid: it.st_gid,
-                    size: u64::try_from(it.st_size).map_err(|_| Errno::Overflow)?,
-                    blocks: u64::try_from(it.st_blocks).map_err(|_| Errno::Overflow)?,
-                    mtime: (it.st_mtime, u32::try_from(it.st_mtime_nsec).map_err(|_| Errno::Overflow)?),
-                    ctime: (it.st_ctime, u32::try_from(it.st_ctime_nsec).map_err(|_| Errno::Overflow)?),
+                    size: u64::try_from(it.st_size).map_err(raw::overflow)?,
+                    blocks: u64::try_from(it.st_blocks).map_err(raw::overflow)?,
+                    mtime: (it.st_mtime, u32::try_from(it.st_mtime_nsec).map_err(raw::overflow)?),
+                    ctime: (it.st_ctime, u32::try_from(it.st_ctime_nsec).map_err(raw::overflow)?),
                 })
             }
         }
@@ -760,7 +763,7 @@ impl CopyRange {
                 let bytes = room.get(..read).ok_or(Errno::Overflow)?;
                 let mut done = 0usize;
                 while let Some(left) = bytes.get(done..).filter(|left| !left.is_empty()) {
-                    let offset = to_at.checked_add(done as u64).ok_or(Errno::Overflow)?;
+                    let offset = to_at.checked_add(raw::wide(done)).ok_or(Errno::Overflow)?;
                     let wrote = pwrite(to, left, offset)?;
                     if wrote == 0 {
                         return Err(Errno::NoSpc);
@@ -870,12 +873,12 @@ impl ResidentPages {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn count(self, file: Fd, at: u64, len: NonZeroUsize, page: NonZeroUsize, held: &mut [u8]) -> Result<u64, Errno> {
-        if at.checked_rem(page.get() as u64) != Some(0) {
+        if at.checked_rem(raw::wide(page.get())) != Some(0) {
             return Err(Errno::Inval);
         }
         match self {
             ResidentPages::Cachestat => {
-                let range = CachestatRange { off: at, len: len.get() as u64 };
+                let range = CachestatRange { off: at, len: raw::wide(len.get()) };
                 let mut answer = Cachestat::default();
                 // SAFETY: `range` is live and read; `answer` is live and written whole; the
                 // kernel keeps neither.
@@ -883,8 +886,8 @@ impl ResidentPages {
                     raw::syscall4(
                         nr::CACHESTAT,
                         arg(file),
-                        core::ptr::addr_of!(range) as usize,
-                        core::ptr::addr_of_mut!(answer) as usize,
+                        core::ptr::addr_of!(range).expose_provenance(),
+                        core::ptr::addr_of_mut!(answer).expose_provenance(),
                         0,
                     )
                 })?;
@@ -895,7 +898,7 @@ impl ResidentPages {
                 // Linux x86-64 uses 4 KiB base pages. AArch64 also supports 16 and 64 KiB.
                 // This safe API cannot trust even a plausible caller-supplied page size.
                 const MIN_PAGE: usize = 4096;
-                if len.get() > isize::MAX as usize
+                if len.get() > usize::from_ne_bytes(isize::MAX.to_ne_bytes())
                     || (p != MIN_PAGE && !(cfg!(target_arch = "aarch64") && (p == 16384 || p == 65536)))
                 {
                     return Err(Errno::Inval);
@@ -991,7 +994,7 @@ impl Seal {
     #[blaze::nopanic]
     pub unsafe fn seal(self, at: NonNull<u8>, len: usize) -> Result<(), Errno> {
         // SAFETY: the kernel changes only the mappings' flags; the caller answers for them.
-        raw::check(unsafe { raw::syscall3(nr::MSEAL, at.as_ptr() as usize, len, 0) }).map(|_| ())
+        raw::check(unsafe { raw::syscall3(nr::MSEAL, at.as_ptr().expose_provenance(), len, 0) }).map(|_| ())
     }
 }
 
@@ -1040,9 +1043,9 @@ impl AtomicWrite {
     pub fn write(&self, fd: Fd, bytes: &[u8], at: u64) -> Result<usize, Errno> {
         let len = bytes.len();
         if !len.is_power_of_two()
-            || len < self.min as usize
-            || len > self.max as usize
-            || at & (len.wrapping_sub(1) as u64) != 0
+            || len < raw::unsigned(self.min)
+            || len > raw::unsigned(self.max)
+            || at & raw::wide(len.wrapping_sub(1)) != 0
         {
             return Err(Errno::Inval);
         }

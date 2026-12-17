@@ -245,7 +245,7 @@ fn order_device_stores() {
 // SAFETY: the caller provides an exclusive MMIO aperture and owns the WQE's DMA lifetime.
 pub unsafe fn write_blueflame_doorbell(bf_reg: *mut u8, wqe_bytes: &[u8]) -> Result<(), Errno> {
     if bf_reg.is_null()
-        || (bf_reg as usize) & (MLX5_BF_ALIGNMENT - 1) != 0
+        || bf_reg.addr() & (MLX5_BF_ALIGNMENT - 1) != 0
         || wqe_bytes.is_empty()
         || wqe_bytes.len() > MLX5_BF_MAX_INLINE_BYTES
         || (wqe_bytes.len() & 7) != 0

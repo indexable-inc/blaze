@@ -89,12 +89,15 @@ const _: () = {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn timer_create_thread_cpu(signal: u32, tid: i32, value: usize) -> Result<TimerId, Errno> {
-    let signo = i32::try_from(signal).map_err(|_| Errno::Inval)?;
+    let signo = i32::from_ne_bytes(signal.to_ne_bytes());
+    if signo < 0 {
+        return Err(Errno::Inval);
+    }
     let event = SigEvent { value, signo, notify: SIGEV_THREAD_ID, tid, pad: [0; 11] };
     let mut id: i32 = 0;
     // SAFETY: `event` is a live `sigevent` the kernel reads; `id` a live `timer_t` it writes.
     raw::check(unsafe {
-        raw::syscall3(numbers::TIMER_CREATE, CLOCK_THREAD_CPUTIME_ID, core::ptr::addr_of!(event) as usize, core::ptr::addr_of_mut!(id) as usize)
+        raw::syscall3(numbers::TIMER_CREATE, CLOCK_THREAD_CPUTIME_ID, core::ptr::addr_of!(event).expose_provenance(), core::ptr::addr_of_mut!(id).expose_provenance())
     })?;
     Ok(TimerId(id))
 }
@@ -114,7 +117,7 @@ struct ItimerSpec {
 pub fn timer_settime(id: TimerId, every: Timespec) -> Result<(), Errno> {
     let spec = ItimerSpec { interval: every, value: every };
     // SAFETY: `spec` is a live `itimerspec` the kernel reads; no old value is asked for.
-    raw::check(unsafe { raw::syscall4(numbers::TIMER_SETTIME, id.0 as usize, 0, core::ptr::addr_of!(spec) as usize, 0) }).map(|_| ())
+    raw::check(unsafe { raw::syscall4(numbers::TIMER_SETTIME, raw::signed(id.0), 0, core::ptr::addr_of!(spec).expose_provenance(), 0) }).map(|_| ())
 }
 
 /// `timer_delete(id)`.
@@ -122,7 +125,7 @@ pub fn timer_settime(id: TimerId, every: Timespec) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn timer_delete(id: TimerId) -> Result<(), Errno> {
     // SAFETY: `timer_delete` reads nothing of this process's memory.
-    raw::check(unsafe { raw::syscall1(numbers::TIMER_DELETE, id.0 as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall1(numbers::TIMER_DELETE, raw::signed(id.0)) }).map(|_| ())
 }
 
 /// The `si_value` of a timer's `siginfo_t` (offset 24: `si_signo`, `si_errno`, `si_code`, a
@@ -212,6 +215,7 @@ const SI_TIMER: i32 = -2;
 
 /// Null → RESERVED → a static slot → null. RESERVED is deliberately misaligned for Slot.
 /// Only a committed pointer is readable by the signal handler.
+// Stage-0 can emit this integer cast in a constant, but only lowers without_provenance_mut at runtime.
 const RESERVED: *mut Slot = 1usize as *mut Slot;
 static REGISTERED: [AtomicPtr<Slot>; SLOTS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; SLOTS];
 
@@ -247,7 +251,7 @@ pub fn install() -> Result<(), SampleError> {
     }
     let handler: Handler = on_tick;
     let action = super::signal::SigAction {
-        sa_sigaction: handler as *const () as usize,
+        sa_sigaction: (handler as *const ()).expose_provenance(),
         sa_flags: SA_SIGINFO | SA_RESTART,
         ..super::signal::SigAction::DEFAULT
     };
@@ -272,7 +276,7 @@ pub fn enter(slot: &'static Slot, every: Timespec) -> Result<(), SampleError> {
         return Err(SampleError::NotInstalled);
     }
     let here = core::hint::black_box(0u8);
-    let local = core::ptr::addr_of!(here) as usize as u64;
+    let local = raw::wide(core::ptr::addr_of!(here).addr());
     let Some((low, high)) = mapping_of(local)? else {
         return Err(SampleError::NoStack);
     };
@@ -294,7 +298,8 @@ fn register<
     arm: A,
     delete: D,
 ) -> Result<(), SampleError> {
-    let thread = u32::try_from(tid).map_err(|_| SampleError::Call { call: "gettid", errno: Errno::Overflow })?;
+    let thread = u32::try_from(tid).map_err(raw::overflow)
+        .map_err(|errno| SampleError::Call { call: "gettid", errno })?;
     if slot.timer.compare_exchange(IDLE, BUSY, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return Err(SampleError::Entered);
     }
@@ -334,8 +339,8 @@ fn register<
             Err(errno) => SampleError::Call { call: "timer_settime", errno },
             Ok(()) => {
                 if slot.record_stack(thread, low, high) {
-                    slot.timer_token.store(token as u64, Ordering::Relaxed);
-                    cell.store(slot as *const Slot as *mut Slot, Ordering::Release);
+                    slot.timer_token.store(raw::wide(token), Ordering::Relaxed);
+                    cell.store(core::ptr::from_ref(slot).cast_mut(), Ordering::Release);
                     slot.timer.store(timer.0, Ordering::Release);
                     return Ok(());
                 }
@@ -385,7 +390,7 @@ fn unregister<#[blaze::noalloc] #[blaze::nopanic] D: FnOnce(TimerId) -> Result<(
         slot.timer.store(timer, Ordering::Release);
         return Err(SampleError::Call { call: "timer_delete", errno });
     }
-    let me = slot as *const Slot as *mut Slot;
+    let me = core::ptr::from_ref(slot).cast_mut();
     for cell in registry {
         if cell.load(Ordering::Acquire) == me {
             // Only this owner can remove the slot while its timer is BUSY.
@@ -454,10 +459,10 @@ fn mapping_of(address: u64) -> Result<Option<(u64, u64)>, SampleError> {
     }
 }
 
-const fn hex(byte: u8) -> Option<u64> {
+fn hex(byte: u8) -> Option<u64> {
     match byte {
-        b'0'..=b'9' => Some((byte - b'0') as u64),
-        b'a'..=b'f' => Some((byte - b'a' + 10) as u64),
+        b'0'..=b'9' => Some(u64::from(byte - b'0')),
+        b'a'..=b'f' => Some(u64::from(byte - b'a' + 10)),
         _ => None,
     }
 }
@@ -488,7 +493,7 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
     let slot: &'static Slot = unsafe { &*registered };
     // SAFETY: SI_TIMER's _tid (kernel timer ID) is at offset 16 on both targets.
     let timer = unsafe { info.cast::<u8>().add(16).cast::<i32>().read() };
-    if timer < 0 || slot.timer.load(Ordering::Acquire) != timer || slot.timer_token.load(Ordering::Relaxed) != token as u64 {
+    if timer < 0 || slot.timer.load(Ordering::Acquire) != timer || slot.timer_token.load(Ordering::Relaxed) != raw::wide(token) {
         return;
     }
     let Ok(me) = u32::try_from(gettid()) else { return };
@@ -558,7 +563,7 @@ mod tests {
         assert_eq!(register(&registry, &SLOT, 3, (32, 64), PERIOD, create, arm, delete), Ok(()));
         assert_eq!(SLOT.marks().thread, 3);
         assert_eq!(SLOT.stack(), (32, 64));
-        assert_eq!(registry[0].load(Ordering::Acquire), core::ptr::from_ref(&SLOT) as *mut Slot);
+        assert_eq!(registry[0].load(Ordering::Acquire), core::ptr::from_ref(&SLOT).cast_mut());
         assert_eq!(unregister(&registry, &SLOT, |_| Err(Errno::Perm)), Err(SampleError::Call { call: "timer_delete", errno: Errno::Perm }));
         assert_eq!(SLOT.timer.load(Ordering::Acquire), 7);
         assert_eq!(unregister(&registry, &SLOT, delete), Ok(()));

@@ -49,8 +49,15 @@ pub const RWF_ATOMIC: u32 = 0x0000_0040;
 pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
     let mut size: i32 = 0;
     // SAFETY: BLKSSZGET writes one `int` through the pointer given, a live `i32` here.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKSSZGET, core::ptr::addr_of_mut!(size) as usize) })?;
-    u32::try_from(size).map_err(|_| Errno::Overflow)
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            BLKSSZGET,
+            core::ptr::addr_of_mut!(size).expose_provenance(),
+        )
+    })?;
+    u32::try_from(size).map_err(raw::overflow)
 }
 
 /// The physical block of the block device `fd`, in bytes.
@@ -59,7 +66,14 @@ pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
 pub fn block_physical(fd: Fd) -> Result<u32, Errno> {
     let mut size: u32 = 0;
     // SAFETY: BLKPBSZGET writes one `unsigned int` through the pointer given, a live `u32`.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKPBSZGET, core::ptr::addr_of_mut!(size) as usize) })?;
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            BLKPBSZGET,
+            core::ptr::addr_of_mut!(size).expose_provenance(),
+        )
+    })?;
     Ok(size)
 }
 
@@ -70,7 +84,14 @@ pub fn block_size(fd: Fd) -> Result<u64, Errno> {
     let mut size: u64 = 0;
     // SAFETY: BLKGETSIZE64 writes one `u64` (a `size_t` on the 64-bit targets blaze-sys
     // builds for) through the pointer given, a live `u64`.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKGETSIZE64, core::ptr::addr_of_mut!(size) as usize) })?;
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            BLKGETSIZE64,
+            core::ptr::addr_of_mut!(size).expose_provenance(),
+        )
+    })?;
     Ok(size)
 }
 
@@ -82,7 +103,14 @@ pub fn block_size(fd: Fd) -> Result<u64, Errno> {
 pub fn block_discard(fd: Fd, at: u64, len: u64) -> Result<(), Errno> {
     let range: [u64; 2] = [at, len];
     // SAFETY: BLKDISCARD reads two `u64`s through the pointer given, a live array of two.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKDISCARD, range.as_ptr() as usize) }).map(|_| ())
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            BLKDISCARD,
+            range.as_ptr().expose_provenance(),
+        )
+    }).map(|_| ())
 }
 
 /// The atomic write bounds `statx` reports of the file `fd` (`STATX_WRITE_ATOMIC`, 6.11):
@@ -119,7 +147,7 @@ pub fn pwrite_flagged(fd: Fd, bytes: &[u8], at: u64, flags: u32) -> Result<usize
     if i64::try_from(at).is_err() {
         return Err(Errno::Inval);
     }
-    let one = Iovec { base: bytes.as_ptr() as usize, len: bytes.len() };
+    let one = Iovec { base: bytes.as_ptr().expose_provenance(), len: bytes.len() };
     // SAFETY: one live `iovec` naming `bytes`, which the kernel only reads; it keeps neither.
     // The offset is passed as the low and high halves the 64-bit ABI reads as one register
     // (`pos_l`, `pos_h`: the high half is ignored on a 64-bit kernel).
@@ -127,11 +155,11 @@ pub fn pwrite_flagged(fd: Fd, bytes: &[u8], at: u64, flags: u32) -> Result<usize
         raw::syscall6(
             nr::PWRITEV2,
             arg(fd),
-            core::ptr::addr_of!(one) as usize,
+            core::ptr::addr_of!(one).expose_provenance(),
             1,
-            at as usize,
+            raw::word(at),
             0,
-            flags as usize,
+            raw::unsigned(flags),
         )
     })
 }

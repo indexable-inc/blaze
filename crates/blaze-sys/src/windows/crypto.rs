@@ -213,7 +213,7 @@ impl<'store> CertCursor<'store> {
         // The cursor owns it and cannot advance or drop during this borrow.
         let ctx = unsafe { &*next };
         let len = u32_to_usize(ctx.cbCertEncoded);
-        if len > isize::MAX as usize || (len != 0 && ctx.pbCertEncoded.is_null()) {
+        if len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) || (len != 0 && ctx.pbCertEncoded.is_null()) {
             self.done = true;
             // Keep current for Drop, just as for early termination.
             return Err(WinError(ERROR_INVALID_DATA));

@@ -19,7 +19,7 @@ impl AnonymousPrivateGuestRam {
     #[blaze::nopanic]
     fn map_pages(bytes: usize) -> Result<Self, Errno> {
         // Both slice accessors require the entire mapping to fit in an isize.
-        if bytes > isize::MAX as usize {
+        if bytes > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
             return Err(Errno::Overflow);
         }
         // SAFETY: `hint = None`, `file = None`, `MAP_PRIVATE | MAP_ANONYMOUS`, `PROT_READ | PROT_WRITE`

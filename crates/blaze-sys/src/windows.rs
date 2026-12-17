@@ -88,6 +88,7 @@ impl Handle {
     pub const NULL: Handle = Handle(core::ptr::null_mut());
     /// `INVALID_HANDLE_VALUE` (-1): what `CreateFileW`, `FindFirstFileW` and
     /// `CreateNamedPipeW` return on failure. Also `GetCurrentProcess()`'s pseudo-handle.
+    // Stage-0 can emit integer-to-pointer casts in constants, but not without_provenance_mut.
     pub const INVALID: Handle = Handle(usize::MAX as *mut c_void);
 
     /// The handle with this raw value: one a call or a child's inherited table gave.
@@ -445,15 +446,7 @@ pub use diagnostics::{flush_current_instruction_cache, flush_instruction_cache};
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    #[cfg(target_pointer_width = "64")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3])
-    }
+    crate::u32_to_usize(v)
 }
 
 #[blaze::noalloc]
@@ -608,7 +601,7 @@ pub fn list(dir: Handle, buf: &mut [u8], restart: bool) -> Result<usize, WinErro
     if cap == 0 {
         return Err(WinError(foundation::ERROR_INSUFFICIENT_BUFFER));
     }
-    if buf.as_ptr() as usize & (align_of::<fs::FILE_ID_BOTH_DIR_INFO>() - 1) != 0 {
+    if buf.as_ptr().addr() & (align_of::<fs::FILE_ID_BOTH_DIR_INFO>() - 1) != 0 {
         return Err(WinError(foundation::ERROR_INVALID_PARAMETER));
     }
     let class = if restart {

@@ -124,7 +124,7 @@ mod zones {
         // SAFETY: a null zone asks for every zone's sum (malloc.h); `stats` is a live, writable
         // `malloc_statistics_t` of the C layout (`repr(C)`, the header's four fields in order).
         unsafe { malloc_zone_statistics(core::ptr::null_mut(), &mut stats) };
-        stats.size_allocated as u64
+        crate::tag::as_u64(stats.size_allocated)
     }
 }
 

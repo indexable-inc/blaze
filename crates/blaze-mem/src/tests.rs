@@ -21,8 +21,19 @@ use crate::{
     huge::{self, Pages},
     pool,
     revision::PublishError,
-    scratch, tag, text,
+    format_in, scratch, tag, text,
 };
+
+/// Preserve the low bytes of seeded patterns at each target width.
+pub(crate) fn low_word(value: u64) -> usize {
+    let mask = u64::try_from(usize::MAX).expect("word fits u64");
+    usize::try_from(value & mask).expect("masked to a word")
+}
+
+pub(crate) fn low_u32(value: u64) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
 
 /// Counts its drops, to check each value is dropped exactly once.
 struct Counted {
@@ -145,7 +156,7 @@ fn a_region_counts_what_it_commits_before_another_thread_sees_it() {
                     let len = (step * 8 + t + 1) * (64 << 10);
                     region.ensure(len).expect("commit");
                     let live = tag::snapshot().get(Tag::Fuzz).live;
-                    assert!(live >= len as u64, "{len} bytes committed, {live} counted");
+                    assert!(live >= u64::try_from(len).expect("fits u64"), "{len} bytes committed, {live} counted");
                 }
             })
         })
@@ -161,20 +172,20 @@ fn a_region_counts_what_it_commits_before_another_thread_sees_it() {
 fn fill(region: &Region, from: usize, to: usize) {
     for i in from..to {
         // SAFETY: the callers commit `[0, to)` first, and this test owns the region.
-        unsafe { region.at(i).as_ptr().write((i % 251) as u8) };
+        unsafe { region.at(i).as_ptr().write(u8::try_from(i % 251).expect("remainder")) };
     }
 }
 
 /// Whether every byte of `[from, to)` is what [`fill`] wrote.
 fn filled(region: &Region, from: usize, to: usize) -> bool {
     // SAFETY: as for `fill`, and each byte was written there.
-    (from..to).all(|i| unsafe { region.at(i).as_ptr().read() } == (i % 251) as u8)
+    (from..to).all(|i| unsafe { region.at(i).as_ptr().read() } == u8::try_from(i % 251).expect("remainder"))
 }
 
 #[test]
 fn a_small_huge_region_commits_base_pages() {
     let region = Region::reserve_pages(64 << 20, Pages::Transparent, Tag::Other).expect("reserve");
-    assert_eq!(region.base().as_ptr() as usize % HUGE_PAGE, 0, "a huge region starts on a huge page");
+    assert_eq!(region.base().as_ptr().addr() % HUGE_PAGE, 0, "a huge region starts on a huge page");
     assert_eq!(region.reserved() % HUGE_PAGE, 0, "and ends on one");
     region.ensure(100).expect("commit");
     assert!(
@@ -313,7 +324,7 @@ fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
     let mut region = Region::reserve_pages(64 << 20, Pages::Base, Tag::Other).expect("reserve");
     region.ensure(64 << 20).expect("commit");
     touch_sparsely(region.base().as_ptr(), 64 << 20);
-    let kib = anon_huge_kib(region.base().as_ptr() as usize);
+    let kib = anon_huge_kib(region.base().as_ptr().addr());
     assert_eq!(
         kib,
         0,
@@ -325,7 +336,7 @@ fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
     region.decommit_after(4 << 20).expect("decommit");
     region.ensure(64 << 20).expect("commit again");
     touch_sparsely(region.base().as_ptr(), 64 << 20);
-    let kib = anon_huge_kib(region.at(32 << 20).as_ptr() as usize);
+    let kib = anon_huge_kib(region.at(32 << 20).as_ptr().addr());
     assert_eq!(kib, 0, "a decommitted and recommitted base-page tail has {kib} KiB on huge pages");
     let snapshot = crate::tag::snapshot();
     assert!(
@@ -341,7 +352,7 @@ fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
 fn a_sparse_region_touched_sparsely_has_no_huge_pages_on_linux() {
     let region = Region::reserve_sparse(64 << 20, Tag::Other).expect("reserve");
     touch_sparsely(region.base().as_ptr(), 64 << 20);
-    let kib = anon_huge_kib(region.base().as_ptr() as usize);
+    let kib = anon_huge_kib(region.base().as_ptr().addr());
     assert_eq!(kib, 0, "a sparse region touched once per 2 MiB has {kib} KiB on huge pages");
 }
 
@@ -373,7 +384,7 @@ fn unadvised_memory_follows_the_process_opt_out_on_linux() {
     }
     .expect("mmap");
     touch_sparsely(base.as_ptr(), bytes);
-    let kib = anon_huge_kib(base.as_ptr() as usize);
+    let kib = anon_huge_kib(base.as_ptr().addr());
     // SAFETY: the mapping made above, no longer used.
     unsafe { blaze_sys::posix::io::munmap(base, bytes) }.expect("munmap");
     assert_eq!(
@@ -393,7 +404,7 @@ fn a_transparent_region_is_made_of_huge_pages_on_linux() {
     region.ensure(16 << 20).expect("commit");
     // SAFETY: `[0, 16 MiB)` is committed and this test owns it.
     unsafe { region.base().as_ptr().write_bytes(1, 16 << 20) };
-    let kib = anon_huge_kib(region.base().as_ptr() as usize);
+    let kib = anon_huge_kib(region.base().as_ptr().addr());
     assert!(
         kib >= 2 << 10,
         "16 MiB of a transparent region touched, {kib} KiB on huge pages: the kernel made none \
@@ -517,7 +528,7 @@ fn region_vec_matches_vec_on_random_operations() {
             }
             6 => assert_eq!(column.pop(), model.pop()),
             7 => {
-                let len = rng.below(model.len() as u64 + 1) as usize;
+                let len = rng.index(model.len() + 1);
                 column.truncate(len);
                 model.truncate(len);
             }
@@ -528,7 +539,7 @@ fn region_vec_matches_vec_on_random_operations() {
             }
             _ => {
                 if !model.is_empty() {
-                    let i = rng.below(model.len() as u64) as usize;
+                    let i = rng.index(model.len());
                     let value = rng.next_u64();
                     column[i] = value;
                     model[i] = value;
@@ -546,7 +557,7 @@ fn region_vec_addresses_are_stable_across_growth() {
     column.push([1; 24]);
     let first = column.as_ptr_at(0).expect("pushed");
     for i in 0..1_000_000u32 {
-        column.push([i as u8; 24]);
+        column.push([i.to_le_bytes()[0]; 24]);
     }
     assert_eq!(column.as_ptr_at(0), Some(first), "growth never moves an element");
     assert_eq!(column[0], [1; 24]);
@@ -574,7 +585,7 @@ fn region_vec_full_is_an_error() {
     let mut column = RegionVec::<u64>::new(8, Tag::Other).expect("reserve");
     let max = column.max_len();
     for i in 0..max {
-        column.try_push(i as u64).expect("room");
+        column.try_push(u64::try_from(i).expect("fits u64")).expect("room");
     }
     assert!(matches!(column.try_push(0), Err(MemError::Exhausted { .. })));
 }
@@ -612,7 +623,7 @@ fn column_takes_pushes_from_many_threads_and_reads_them_in_place() {
     let mut seen = vec![false; 80_000];
     for thread in threads {
         for id in thread.join().expect("pusher") {
-            assert!(!std::mem::replace(&mut seen[id as usize], true), "each index once");
+            assert!(!std::mem::replace(&mut seen[crate::index(id)], true), "each index once");
         }
     }
     assert!(seen.iter().all(|&s| s));
@@ -647,7 +658,7 @@ fn column_block_fills_only_its_column() {
     let one = Column::<u64>::new(64, Tag::Other).expect("reserve");
     let two = Column::<u64>::new(64, Tag::Other).expect("reserve");
     let mut block = one.claim(4).expect("room");
-    let _ = two.fill(&mut block, 1);
+    two.fill(&mut block, 1).expect("the invariant must panic before returning");
 }
 
 #[test]
@@ -698,11 +709,11 @@ fn column_matches_a_model_of_options() {
             match rng.below(3) {
                 0 => {
                     let index = column.push(value).expect("room");
-                    assert_eq!(index as usize, model.len());
+                    assert_eq!(crate::index(index), model.len());
                     model.push(Some(value));
                 }
                 1 if blocks.len() < blocks.capacity() => {
-                    let count = 1 + rng.below(9) as u32;
+                    let count = 1 + u32::try_from(rng.below(9)).expect("bounded index");
                     let block = column.claim(count).expect("room");
                     model.extend((0..count).map(|_| None));
                     blocks.push(block);
@@ -710,7 +721,7 @@ fn column_matches_a_model_of_options() {
                 _ => {
                     if let Some(block) = blocks.iter_mut().find(|block| !block.is_spent()) {
                         let index = column.fill(block, value).expect("room");
-                        model[index as usize] = Some(value);
+                        model[crate::index(index)] = Some(value);
                     }
                 }
             }
@@ -719,14 +730,14 @@ fn column_matches_a_model_of_options() {
     assert_eq!(used.allocations, 0, "pushes, claims and fills allocate nothing");
     assert_eq!(column.len(), model.len());
     for (index, want) in model.iter().enumerate() {
-        assert_eq!(column.get(index as u32), want.as_ref(), "index {index}");
+        assert_eq!(column.get(u32::try_from(index).expect("bounded index")), want.as_ref(), "index {index}");
     }
-    assert_eq!(column.get(model.len() as u32), None);
+    assert_eq!(column.get(u32::try_from(model.len()).expect("bounded index")), None);
     let published: Vec<(u32, u64)> = column.iter().map(|(index, &value)| (index, value)).collect();
     let expected: Vec<(u32, u64)> = model
         .iter()
         .enumerate()
-        .filter_map(|(index, value)| Some((index as u32, (*value)?)))
+        .filter_map(|(index, value)| Some((u32::try_from(index).expect("bounded index"), (*value)?)))
         .collect();
     assert_eq!(published, expected, "iteration is index order over the published values");
 }
@@ -751,7 +762,7 @@ fn append_vec_matches_vec_and_never_moves() {
     let mut model = Vec::new();
     for _ in 0..200_000 {
         let value = rng.next_u64();
-        assert_eq!(column.append(value) as usize, model.len());
+        assert_eq!(crate::index(column.append(value)), model.len());
         model.push(value);
     }
     let first = column.as_slice().as_ptr();
@@ -761,7 +772,7 @@ fn append_vec_matches_vec_and_never_moves() {
     }
     assert_eq!(column.as_slice().as_ptr(), first, "growth never moves an element");
     assert_eq!(column.as_slice(), model.as_slice());
-    assert_eq!(column.get(model.len() as u32), None);
+    assert_eq!(column.get(u32::try_from(model.len()).expect("bounded index")), None);
 }
 
 #[test]
@@ -779,7 +790,7 @@ fn append_vec_readers_see_a_written_prefix_while_one_writer_appends() {
                         for (i, pair) in published.iter().enumerate().skip(seen) {
                             assert_eq!(
                                 *pair,
-                                [i as u64, !(i as u64)],
+                                [u64::try_from(i).expect("fits u64"), !(u64::try_from(i).expect("fits u64"))],
                                 "a published value is whole"
                             );
                         }
@@ -839,27 +850,27 @@ fn append_vec_writer_and_bulk_appends_match_vec() {
         for _ in 0..rng.below(8) {
             match rng.below(3) {
                 0 => {
-                    let value = rng.next_u64() as u32;
-                    assert_eq!(writer.append(value) as usize, model.len());
+                    let value = low_u32(rng.next_u64());
+                    assert_eq!(crate::index(writer.append(value)), model.len());
                     model.push(value);
                 }
                 1 => {
                     scratch.clear();
-                    scratch.extend((0..rng.below(100)).map(|_| rng.next_u64() as u32));
-                    assert_eq!(writer.extend_from_slice(&scratch) as usize, model.len());
+                    scratch.extend((0..rng.below(100)).map(|_| low_u32(rng.next_u64())));
+                    assert_eq!(crate::index(writer.extend_from_slice(&scratch)), model.len());
                     model.extend_from_slice(&scratch);
                 }
                 _ => {
-                    let count = rng.below(100) as usize;
-                    let base = rng.next_u64() as u32;
-                    let at = writer.extend_with(count, |i| base ^ i as u32);
-                    assert_eq!(at as usize, model.len());
-                    model.extend((0..count).map(|i| base ^ i as u32));
+                    let count = rng.index(100);
+                    let base = low_u32(rng.next_u64());
+                    let at = writer.extend_with(count, |i| base ^ u32::try_from(i).expect("bounded index"));
+                    assert_eq!(crate::index(at), model.len());
+                    model.extend((0..count).map(|i| base ^ u32::try_from(i).expect("bounded index")));
                 }
             }
         }
         drop(writer);
-        assert_eq!(column.extend_from_slice(&[7, 8]) as usize, model.len());
+        assert_eq!(crate::index(column.extend_from_slice(&[7, 8])), model.len());
         model.extend_from_slice(&[7, 8]);
         first.get_or_insert(column.as_slice().as_ptr());
     }
@@ -867,11 +878,11 @@ fn append_vec_writer_and_bulk_appends_match_vec() {
     assert_eq!(Some(column.as_slice().as_ptr()), first, "growth never moves an element");
     let left = column.max_len() - model.len();
     let mut writer = column.writer();
-    let refused = writer.try_extend_with(left + 1, |i| i as u32);
+    let refused = writer.try_extend_with(left + 1, |i| u32::try_from(i).expect("bounded index"));
     assert!(matches!(refused, Err(MemError::Exhausted { tag: Tag::Vfs, .. })));
     assert!(writer.try_extend_from_slice(&vec![0; left + 1]).is_err());
     drop(writer);
-    assert_eq!(column.len() as usize, model.len(), "a refused append publishes nothing");
+    assert_eq!(crate::index(column.len()), model.len(), "a refused append publishes nothing");
 }
 
 #[test]
@@ -894,7 +905,7 @@ fn append_vec_writer_appends_allocate_nothing() {
         for _ in 0..1000 {
             writer.extend_from_slice(&bytes);
         }
-        writer.extend_with(1000, |i| i as u64);
+        writer.extend_with(1000, |i| u64::try_from(i).expect("fits u64"));
     });
     assert_eq!(used.allocations, 0);
     assert_eq!(column.len(), 2_001_000);
@@ -914,7 +925,7 @@ fn frame_vec_matches_vec_and_grows_in_place() {
     for _ in 0..100_000 {
         match rng.below(8) {
             0..=5 => {
-                let value = rng.next_u64() as u32;
+                let value = low_u32(rng.next_u64());
                 vec.push(value);
                 model.push(value);
             }
@@ -1001,10 +1012,10 @@ fn frame_interleaved_vecs_keep_their_contents() {
     let mut b: Vec<u8, &Frame> = Vec::new_in(&frame);
     for i in 0..50_000u64 {
         a.push(i * 3);
-        b.push(i as u8);
+        b.push(i.to_le_bytes()[0]);
     }
-    assert!(a.iter().enumerate().all(|(i, &v)| v == i as u64 * 3));
-    assert!(b.iter().enumerate().all(|(i, &v)| v == i as u8));
+    assert!(a.iter().enumerate().all(|(i, &v)| v == u64::try_from(i).expect("fits u64") * 3));
+    assert!(b.iter().enumerate().all(|(i, &v)| v == i.to_le_bytes()[0]));
     let boxed = Box::new_in([7u64; 32], &frame);
     assert_eq!(*boxed, [7; 32]);
 }
@@ -1041,7 +1052,7 @@ fn two_frame_vecs_growing_interleaved_in_one_task_report_copies_and_one_alone_no
             a.push(i);
             b.push(i);
         }
-        assert!(a.iter().zip(&b).enumerate().all(|(i, (&a, &b))| a == i as u64 && b == i as u64));
+        assert!(a.iter().zip(&b).enumerate().all(|(i, (&a, &b))| a == u64::try_from(i).expect("fits u64") && b == u64::try_from(i).expect("fits u64")));
         last_capacity = a.capacity().min(b.capacity());
     });
     assert!(
@@ -1049,7 +1060,7 @@ fn two_frame_vecs_growing_interleaved_in_one_task_report_copies_and_one_alone_no
         "each vector moved when it grew under the other: {interleaved:?}"
     );
     // The last move of the vector below copied at least half its final capacity.
-    assert!(interleaved.bytes >= (last_capacity / 2 * size_of::<u64>()) as u64, "{interleaved:?}");
+    assert!(interleaved.bytes >= crate::tag::as_u64(last_capacity / 2 * size_of::<u64>()), "{interleaved:?}");
     let line_after = tag::snapshot().get(Tag::Infer);
     assert!(
         line_after.grow_copies - line_before.grow_copies >= interleaved.copies,
@@ -1061,9 +1072,9 @@ fn two_frame_vecs_growing_interleaved_in_one_task_report_copies_and_one_alone_no
     {
         let mut a: Vec<u8, &Frame> = Vec::new_in(&frame);
         let mut b: Vec<u8, &Frame> = Vec::new_in(&frame);
-        for i in 0..1000 {
-            a.push(i as u8);
-            b.push(i as u8);
+        for i in 0..1000usize {
+            a.push(i.to_le_bytes()[0]);
+            b.push(i.to_le_bytes()[0]);
         }
     }
     let copied = frame.copied();
@@ -1084,11 +1095,11 @@ fn frame_values_are_aligned_and_disjoint() {
     let mut rng = SplitMix64::new(3);
     let mut blocks: Vec<(usize, usize)> = Vec::new();
     for _ in 0..10_000 {
-        let size = rng.below(300) as usize;
+        let size = rng.index(300);
         let align = 1 << rng.below(13);
         let ptr = frame.alloc_layout(Layout::from_size_align(size, align).expect("layout"));
-        assert_eq!(ptr.as_ptr() as usize % align, 0);
-        blocks.push((ptr.as_ptr() as usize, size));
+        assert_eq!(ptr.as_ptr().addr() % align, 0);
+        blocks.push((ptr.as_ptr().addr(), size));
     }
     blocks.sort_unstable();
     for pair in blocks.windows(2) {
@@ -1108,8 +1119,8 @@ fn frame_marker_rolls_back_and_reset_frees_all() {
     assert!(frame.used() > used);
     frame.reset_to(marker);
     assert_eq!(frame.used(), used);
-    let again = frame.alloc(5u64) as *mut u64 as usize;
-    assert!(again >= kept as usize + 100, "a rollback keeps what came before the marker");
+    let again = core::ptr::from_mut(frame.alloc(5u64)).addr();
+    assert!(again >= kept.addr() + 100, "a rollback keeps what came before the marker");
     frame.reset();
     assert_eq!(frame.used(), 0);
     let text = frame.alloc_str("frame");
@@ -1234,7 +1245,7 @@ fn frame_scope_frees_what_it_allocated() {
     frame.alloc(1u64);
     let before = frame.used();
     let sum = frame.scope(|frame| {
-        let values = frame.alloc_slice_fill_with(1000, |i| i as u64);
+        let values = frame.alloc_slice_fill_with(1000, |i| u64::try_from(i).expect("fits u64"));
         values.iter().sum::<u64>()
     });
     assert_eq!(sum, (0..1000).sum());
@@ -1261,7 +1272,7 @@ fn frame_tasks_nest_with_frames_of_their_own() {
 fn frame_current_is_the_innermost_task_and_comes_back_to_the_outer() {
     assert!(!frame::in_task());
     frame::task(Tag::Infer, |outer| {
-        let outer_at = outer as *const Frame;
+        let outer_at = core::ptr::from_ref(outer);
         frame::current(|frame| assert!(std::ptr::eq(frame, outer_at), "the running task's"));
         frame::task(Tag::Mir, |inner| {
             frame::current(|frame| {
@@ -1325,7 +1336,7 @@ fn frame_task_allocates_nothing_once_warm() {
 /// after the task inside it returns.
 fn nest(depth: usize) {
     frame::task(Tag::Infer, |_| {
-        let pattern = |i: usize| (depth ^ i) as u8;
+        let pattern = |i: usize| (depth ^ i).to_le_bytes()[0];
         frame::current(|frame| {
             let kept = frame.alloc_slice_fill_with(1024, pattern);
             if depth > 1 {
@@ -1367,7 +1378,7 @@ fn frame_inner_task_starts_in_the_rest_of_the_outer_chunk() {
         frame::task(Tag::Mir, |inner| {
             let value = inner.alloc(2u64);
             assert_eq!(inner.committed(), 0, "a small inner task takes no block of its own");
-            assert!(inner.contains((value as *const u64).cast()));
+            assert!(inner.contains(core::ptr::from_ref(value).cast()));
             let pushed = outer.alloc(3u64);
             assert!(
                 outer.committed() > held,
@@ -1384,23 +1395,23 @@ fn frame_outer_task_grows_while_an_inner_task_allocates() {
         let mut types: Vec<u64, &Frame> = Vec::with_capacity_in(16, outer);
         types.extend(0..16);
         frame::task(Tag::Mir, |inner| {
-            let mine = inner.alloc_slice_fill_with(4096, |i| i as u32);
+            let mine = inner.alloc_slice_fill_with(4096, |i| u32::try_from(i).expect("bounded index"));
             for i in 16..100_000 {
                 types.push(i);
             }
             frame::current(|frame| {
-                let more = frame.alloc_slice_fill_with(4096, |i| !(i as u32));
+                let more = frame.alloc_slice_fill_with(4096, |i| !(u32::try_from(i).expect("bounded index")));
                 assert!(
-                    mine.iter().enumerate().all(|(i, &v)| v == i as u32),
+                    mine.iter().enumerate().all(|(i, &v)| v == u32::try_from(i).expect("bounded index")),
                     "the outer frame's growth leaves the inner task's bytes alone"
                 );
-                assert!(more.iter().enumerate().all(|(i, &v)| v == !(i as u32)));
+                assert!(more.iter().enumerate().all(|(i, &v)| v == !(u32::try_from(i).expect("bounded index"))));
             });
         });
         assert!(types.iter().copied().eq(0..100_000));
-        let after = outer.alloc_slice_fill_with(4096, |i| i as u16);
+        let after = outer.alloc_slice_fill_with(4096, |i| u16::try_from(i).expect("bounded index"));
         assert!(types.iter().copied().eq(0..100_000), "what the outer frame takes back is free");
-        assert!(after.iter().enumerate().all(|(i, &v)| v == i as u16));
+        assert!(after.iter().enumerate().all(|(i, &v)| v == u16::try_from(i).expect("bounded index")));
     });
 }
 
@@ -1447,11 +1458,11 @@ fn frame_task_leaves_at_most_the_warm_shelf_however_much_it_held() {
                 // Small allocations first, in chunks, as a task's other scratch is; then one
                 // past a chunk, in a span.
                 for _ in 0..64 {
-                    frame.alloc_slice_fill_with(100 << 10, |i| i as u8);
+                    frame.alloc_slice_fill_with(100 << 10, |i| i.to_le_bytes()[0]);
                 }
-                let big = frame.alloc_slice_fill_with(HELD, |i| i as u8);
+                let big = frame.alloc_slice_fill_with(HELD, |i| i.to_le_bytes()[0]);
                 assert!(frame.committed() >= HELD);
-                assert_eq!(big[HELD - 1], (HELD - 1) as u8);
+                assert_eq!(big[HELD - 1], (HELD - 1).to_le_bytes()[0]);
             });
             let spare = frame::spare_bytes();
             assert!(
@@ -1477,7 +1488,7 @@ fn a_thread_gives_its_warm_frames_back_once_an_idle_daemon_asked() {
     fn warm() -> usize {
         frame::task(Tag::Codegen, |frame| {
             for _ in 0..64 {
-                frame.alloc_slice_fill_with(100 << 10, |i| i as u8);
+                frame.alloc_slice_fill_with(100 << 10, |i| i.to_le_bytes()[0]);
             }
         });
         frame::spare_bytes()
@@ -1507,18 +1518,18 @@ fn a_thread_gives_its_warm_frames_back_once_an_idle_daemon_asked() {
 /// Returns the most one task of it asked for.
 fn build_task(rng: &mut SplitMix64, depth: u32) -> usize {
     let bytes = match rng.below(8) {
-        0 => (16 << 20) + rng.below(16 << 20) as usize,
-        1..=3 => (1 << 20) + rng.below(6 << 20) as usize,
-        _ => 1 + rng.below(64 << 10) as usize,
+        0 => (16 << 20) + rng.index(16 << 20),
+        1..=3 => (1 << 20) + rng.index(6 << 20),
+        _ => 1 + rng.index(64 << 10),
     };
     let tag = if rng.below(2) == 0 { Tag::Mir } else { Tag::Codegen };
     frame::task(tag, |frame| {
-        let scratch = frame.alloc_slice_fill_with(bytes, |i| i as u8);
+        let scratch = frame.alloc_slice_fill_with(bytes, |i| i.to_le_bytes()[0]);
         let mut most = bytes;
         for _ in 0..(if depth == 0 { 0 } else { rng.below(3) }) {
             most = most.max(build_task(rng, depth - 1));
         }
-        assert_eq!(scratch[bytes - 1], (bytes - 1) as u8, "kept past the tasks inside it");
+        assert_eq!(scratch[bytes - 1], (bytes - 1).to_le_bytes()[0], "kept past the tasks inside it");
         most
     })
 }
@@ -1540,7 +1551,7 @@ fn frames_after_a_build_hold_at_most_the_warm_shelf_a_worker() {
     const WORKERS: u64 = 4;
     const TASKS: usize = 24;
     let mut cache = Frame::new(Tag::Query).expect("the cache's frame");
-    cache.alloc_slice_fill_with(3 << 20, |i| i as u8);
+    cache.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
     let cached = cache.committed();
     let workers: Vec<_> = (0..WORKERS)
         .map(|worker| {
@@ -1551,18 +1562,18 @@ fn frames_after_a_build_hold_at_most_the_warm_shelf_a_worker() {
                         (0..TASKS).map(|_| build_task(&mut rng, 2)).max().expect("some tasks");
                     // One task past the bound whatever was drawn, so the control is of it.
                     frame::task(Tag::Mir, |frame| {
-                        frame.alloc_slice_fill_with(2 * frame::WARM, |i| i as u8);
+                        frame.alloc_slice_fill_with(2 * frame::WARM, |i| i.to_le_bytes()[0]);
                     });
                     drawn.max(2 * frame::WARM)
                 });
                 // The directed case.
                 fn nested(depth: usize) {
                     frame::task(Tag::Codegen, |frame| {
-                        let span = frame.alloc_slice_fill_with(8 << 20, |i| i as u8);
+                        let span = frame.alloc_slice_fill_with(8 << 20, |i| i.to_le_bytes()[0]);
                         if depth > 1 {
                             nested(depth - 1);
                         }
-                        assert_eq!(span[4096], 4096usize as u8);
+                        assert_eq!(span[4096], 4096usize.to_le_bytes()[0]);
                     });
                 }
                 let ((), nested_peak) = frame::measure(|| nested(12));
@@ -1598,8 +1609,8 @@ fn the_oracle_catches_a_shelf_that_keeps_what_its_task_held() {
     thread::spawn(|| {
         let ((), peak) = frame::measure(|| {
             frame::task(Tag::Mir, |frame| {
-                frame.alloc_slice_fill_with(1024, |i| i as u8);
-                frame.alloc_slice_fill_with(2 * frame::WARM, |i| i as u8);
+                frame.alloc_slice_fill_with(1024, |i| i.to_le_bytes()[0]);
+                frame.alloc_slice_fill_with(2 * frame::WARM, |i| i.to_le_bytes()[0]);
             });
         });
         assert!(peak > frame::WARM, "kept whole, the task's {peak} bytes are past the bound");
@@ -1628,7 +1639,7 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
     /// Writes bytes `from..` of `live`, in the frame and the model alike.
     fn write(live: &mut Live, from: usize, seed: u64) {
         for i in from..live.layout.size() {
-            let byte = (seed as u8) ^ (i as u8).wrapping_mul(7);
+            let byte = (seed.to_le_bytes()[0]) ^ (i.to_le_bytes()[0]).wrapping_mul(7);
             // SAFETY: `ptr` is a live allocation of the frame of `layout.size()` bytes.
             unsafe { live.ptr.as_ptr().wrapping_add(i).write(byte) };
             live.model.push(byte);
@@ -1636,7 +1647,7 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
     }
 
     fn check(frame: &Frame, live: &Live) {
-        assert_eq!(live.ptr.as_ptr() as usize % live.layout.align(), 0, "aligned");
+        assert_eq!(live.ptr.as_ptr().addr() % live.layout.align(), 0, "aligned");
         // SAFETY: the frame supplies a non-null layout-sized block even at size zero.
         // Each resize preserves the prefix and write initializes the remainder before check.
         let bytes = unsafe { slice::from_raw_parts(live.ptr.as_ptr(), live.layout.size()) };
@@ -1656,8 +1667,8 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
         match op {
             0..=13 => {
                 let size = match rng.below(512) {
-                    0 => (600 << 10) + rng.below(3 << 20) as usize,
-                    _ => rng.below(2048) as usize,
+                    0 => (600 << 10) + rng.index(3 << 20),
+                    _ => rng.index(2048),
                 };
                 let layout = Layout::from_size_align(size, 1 << rng.below(8)).expect("layout");
                 let ptr = frame.allocate(layout).expect("within the reserve").cast::<u8>();
@@ -1673,8 +1684,8 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
                 let last = live.last_mut().expect("not empty");
                 let old = last.layout;
                 let size = match op {
-                    14..=18 => old.size() + rng.below(4096) as usize,
-                    _ => rng.below(old.size() as u64 + 1) as usize,
+                    14..=18 => old.size() + rng.index(4096),
+                    _ => rng.index(old.size() + 1),
                 };
                 let new = Layout::from_size_align(size, old.align()).expect("layout");
                 let moved = match size >= old.size() {
@@ -1699,7 +1710,7 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
             }
             24..=26 => marks.push((frame.mark(), live.len())),
             27..=29 if !marks.is_empty() => {
-                let at = rng.below(marks.len() as u64) as usize;
+                let at = rng.index(marks.len());
                 let (marker, count) = marks[at];
                 marks.truncate(at + 1);
                 frame.reset_to(marker);
@@ -1744,8 +1755,8 @@ fn frame_peak_folded_lazily_is_the_most_used_after_every_operation() {
         match rng.below(16) {
             0..=6 => {
                 let size = match rng.below(256) {
-                    0 => (600 << 10) + rng.below(2 << 20) as usize,
-                    _ => rng.below(3000) as usize,
+                    0 => (600 << 10) + rng.index(2 << 20),
+                    _ => rng.index(3000),
                 };
                 let layout = Layout::from_size_align(size, 1 << rng.below(7)).expect("layout");
                 live.push((frame.allocate(layout).expect("within the reserve").cast(), layout));
@@ -1755,8 +1766,8 @@ fn frame_peak_folded_lazily_is_the_most_used_after_every_operation() {
                 marks.retain(|&(_, count)| count < n);
                 let (ptr, old) = live.pop().expect("not empty");
                 let size = match rng.below(2) {
-                    0 => old.size() + rng.below(5000) as usize,
-                    _ => rng.below(old.size() as u64 + 1) as usize,
+                    0 => old.size() + rng.index(5000),
+                    _ => rng.index(old.size() + 1),
                 };
                 let new = Layout::from_size_align(size, old.align()).expect("layout");
                 let moved = match size >= old.size() {
@@ -1776,7 +1787,7 @@ fn frame_peak_folded_lazily_is_the_most_used_after_every_operation() {
             }
             12 => marks.push((frame.mark(), live.len())),
             13 if !marks.is_empty() => {
-                let at = rng.below(marks.len() as u64) as usize;
+                let at = rng.index(marks.len());
                 let (marker, count) = marks[at];
                 marks.truncate(at + 1);
                 frame.reset_to(marker);
@@ -1785,7 +1796,7 @@ fn frame_peak_folded_lazily_is_the_most_used_after_every_operation() {
             14 => {
                 let mut inner = 0;
                 frame.scope(|frame| {
-                    frame.alloc_slice_fill_with(rng.below(4000) as usize, |i| i as u8);
+                    frame.alloc_slice_fill_with(rng.index(4000), |i| i.to_le_bytes()[0]);
                     inner = frame.used();
                 });
                 model = model.max(inner);
@@ -1881,8 +1892,8 @@ fn arena_values_from_many_threads_live_until_reset() {
                     for i in 0..20_000u64 {
                         kept.push(local.alloc(t * 1_000_000 + i));
                     }
-                    let big = local.alloc_slice_copy(&vec![t as u8; 100_000]);
-                    let huge = local.alloc_slice_copy(&vec![t as u16; 3 << 20]);
+                    let big = local.alloc_slice_copy(&vec![u8::try_from(t).expect("small index"); 100_000]);
+                    let huge = local.alloc_slice_copy(&vec![u16::try_from(t).expect("small index"); 3 << 20]);
                     (kept, big, huge)
                 })
             })
@@ -1890,10 +1901,10 @@ fn arena_values_from_many_threads_live_until_reset() {
         for (t, handle) in handles.into_iter().enumerate() {
             let (kept, big, huge) = handle.join().expect("allocator");
             for (i, value) in kept.into_iter().enumerate() {
-                assert_eq!(*value, t as u64 * 1_000_000 + i as u64);
+                assert_eq!(*value, crate::tag::as_u64(t) * 1_000_000 + u64::try_from(i).expect("fits u64"));
             }
-            assert!(big.iter().all(|&b| b == t as u8));
-            assert!(huge.iter().all(|&h| h == t as u16));
+            assert!(big.iter().all(|&b| b == u8::try_from(t).expect("small index")));
+            assert!(huge.iter().all(|&h| h == u16::try_from(t).expect("small index")));
         }
     });
     assert!(arena.held() > 0);
@@ -1912,7 +1923,7 @@ fn arena_vec_matches_vec_and_keep_freezes_it() {
         if rng.below(5) == 0 {
             assert_eq!(vec.pop(), model.pop());
         } else {
-            let value = rng.next_u64() as u32;
+            let value = low_u32(rng.next_u64());
             vec.push(value);
             model.push(value);
         }
@@ -1945,7 +1956,7 @@ fn arena_gives_chunks_back_and_takes_them_again_warm() {
             value
         })
         .collect();
-    assert!(values.iter().enumerate().all(|(i, &&v)| v == i as u64));
+    assert!(values.iter().enumerate().all(|(i, &&v)| v == u64::try_from(i).expect("fits u64")));
     assert_eq!(second.held(), held, "the same work holds the same chunks");
     assert!(chunks::carved_bytes() >= held);
 }
@@ -1974,7 +1985,7 @@ fn heap_of_names_the_heap_outside_any_task_and_opens_no_task() {
 /// (`allocated`, `freed`, the high water), so other tests running beside this one can only add.
 #[test]
 fn counted_heap_counts_a_block_at_its_allocation_and_its_free() {
-    let size = (counted::BATCH as usize) * 4;
+    let size = (usize::try_from(counted::BATCH).expect("bounded index")) * 4;
     let layout = Layout::from_size_align(size, 16).expect("layout");
     std::thread::spawn(move || {
         let before = tag::snapshot();
@@ -1982,15 +1993,15 @@ fn counted_heap_counts_a_block_at_its_allocation_and_its_free() {
         let block = unsafe { std::alloc::GlobalAlloc::alloc(&counted::Counted, layout) };
         assert!(!block.is_null());
         let held = tag::snapshot();
-        assert!(held.heap_outside_allocated >= before.heap_outside_allocated + size as u64, "the allocation is counted at once: a whole batch folds");
-        assert!(tag::heap_outside_high_water() >= size as u64);
+        assert!(held.heap_outside_allocated >= before.heap_outside_allocated + crate::tag::as_u64(size), "the allocation is counted at once: a whole batch folds");
+        assert!(tag::heap_outside_high_water() >= crate::tag::as_u64(size));
         #[cfg(target_os = "macos")]
-        assert!(held.heap_committed.is_some_and(|zones| zones >= size as u64), "on macOS the malloc zones say what they committed");
+        assert!(held.heap_committed.is_some_and(|zones| zones >= crate::tag::as_u64(size)), "on macOS the malloc zones say what they committed");
         // SAFETY: `block` came from `Counted` with `layout` just above.
         unsafe {
             std::alloc::GlobalAlloc::dealloc(&counted::Counted, block, layout)
         };
-        assert!(tag::snapshot().heap_outside_freed >= before.heap_outside_freed + size as u64, "the free is counted at once");
+        assert!(tag::snapshot().heap_outside_freed >= before.heap_outside_freed + crate::tag::as_u64(size), "the free is counted at once");
     })
     .join()
     .expect("the counting thread");
@@ -2007,7 +2018,7 @@ fn arena_reset_gives_back_every_chunk_in_runs() {
         let local = arena.local();
         let mut starts = [0usize; HELD];
         for start in &mut starts {
-            *start = local.alloc_layout(whole).as_ptr() as usize;
+            *start = local.alloc_layout(whole).as_ptr().addr();
         }
         starts
     };
@@ -2015,7 +2026,7 @@ fn arena_reset_gives_back_every_chunk_in_runs() {
     let mut arena = Arena::new(Tag::Diagnostics);
     let mut first = request(&arena);
     assert_eq!(arena.held(), HELD * chunks::CHUNK, "each whole-chunk allocation holds a chunk");
-    assert_eq!(tag::snapshot().get(Tag::Diagnostics).live, before + (HELD * chunks::CHUNK) as u64);
+    assert_eq!(tag::snapshot().get(Tag::Diagnostics).live, before + crate::tag::as_u64(HELD * chunks::CHUNK));
     arena.reset();
     assert_eq!(arena.held(), 0);
     assert_eq!(tag::snapshot().get(Tag::Diagnostics).live, before, "every chunk left the tag");
@@ -2043,7 +2054,7 @@ fn arena_allocates_nothing_from_the_global_allocator() {
         }
         let mut list: Vec<u64, _> = Vec::new_in(&local);
         list.extend(0..10_000);
-        total + list.len() as u64
+        total + crate::tag::as_u64(list.len())
     };
     request();
     let (_, used) = measure(request);
@@ -2345,18 +2356,18 @@ fn pool_matches_box_on_random_operations() {
                 peak = peak.max(live.len());
             }
             3 if !live.is_empty() => {
-                let i = rng.below(live.len() as u64) as usize;
+                let i = rng.index(live.len());
                 let pooled = live.swap_remove(i);
                 let expected = model.swap_remove(i);
                 assert_eq!(cache.free(pooled), *expected);
             }
             4 if !live.is_empty() => {
-                let i = rng.below(live.len() as u64) as usize;
+                let i = rng.index(live.len());
                 drop(live.swap_remove(i));
                 model.swap_remove(i);
             }
             _ if !live.is_empty() => {
-                let i = rng.below(live.len() as u64) as usize;
+                let i = rng.index(live.len());
                 live[i][0] = rng.next_u64();
                 model[i][0] = live[i][0];
             }
@@ -2370,7 +2381,7 @@ fn pool_matches_box_on_random_operations() {
     for (pooled, boxed) in live.iter().zip(&model) {
         assert_eq!(**pooled, **boxed);
     }
-    assert!(pool.carved() as usize <= peak + 2 * 128 + 64, "freed slots are reused");
+    assert!(crate::index(pool.carved()) <= peak + 2 * 128 + 64, "freed slots are reused");
 }
 
 #[test]
@@ -2406,7 +2417,7 @@ fn pool_caches_on_many_threads_share_slots_in_batches() {
                         held.push(cache.alloc(t << 40 | round << 20 | i));
                     }
                     for (i, pooled) in held.drain(..).enumerate() {
-                        assert_eq!(*pooled, t << 40 | round << 20 | i as u64);
+                        assert_eq!(*pooled, t << 40 | round << 20 | u64::try_from(i).expect("fits u64"));
                         if i % 2 == 0 {
                             cache.recycle(pooled);
                         } else {
@@ -2453,9 +2464,9 @@ fn pool_a_producer_and_a_consumer_move_batches_and_reuse_descriptors() {
     });
     // Every free slot in a full batch at once (at most the slots carved over 64), plus two
     // stashes and the descriptors in a cache's hand.
-    let in_flight = (7 * EACH as u32 + 4 * 128) / pool::BATCH as u32 + 2 * 8 + 4;
+    let in_flight = (7 * u32::try_from(EACH).expect("small batch") + 4 * 128) / u32::try_from(pool::BATCH).expect("small batch") + 2 * 8 + 4;
     assert!(pool.descriptors_made() <= in_flight, "{} descriptors made", pool.descriptors_made());
-    assert!(pool.carved() as u64 <= 7 * EACH + 4 * 128, "slots are reused across threads");
+    assert!(u64::from(pool.carved()) <= 7 * EACH + 4 * 128, "slots are reused across threads");
 }
 
 /// The chain push and the pop of some against a `Vec` as the stack, on seeded operations.
@@ -2469,7 +2480,7 @@ fn stack_chain_pushes_and_pops_of_some_match_a_vec() {
     struct Table(Vec<AtomicU32>);
     impl Links for Table {
         fn link(&self, index: u32) -> &AtomicU32 {
-            &self.0[index as usize]
+            &self.0[crate::index(index)]
         }
     }
 
@@ -2482,12 +2493,12 @@ fn stack_chain_pushes_and_pops_of_some_match_a_vec() {
     for _ in 0..50_000 {
         match rng.below(4) {
             0 if !held.is_empty() => {
-                let item = held.swap_remove(rng.below(held.len() as u64) as usize);
+                let item = held.swap_remove(rng.index(held.len()));
                 stack.push(item, &links);
                 model.push(item);
             }
             1 if !held.is_empty() => {
-                let n = 1 + rng.below(held.len().min(9) as u64) as usize;
+                let n = 1 + rng.index(held.len().min(9));
                 let chain: Vec<u32> = held.drain(held.len() - n..).collect();
                 stack.push_all(&chain, &links);
                 model.extend(chain.iter().rev());
@@ -2499,7 +2510,7 @@ fn stack_chain_pushes_and_pops_of_some_match_a_vec() {
             }
             _ => {
                 let mut out = [NONE; 9];
-                let want = rng.below(10) as usize;
+                let want = rng.index(10);
                 let n = stack.pop_some(&links, &mut out[..want]);
                 let expect: Vec<u32> = model.iter().rev().take(want).copied().collect();
                 assert_eq!(&out[..n], expect.as_slice());
@@ -2508,7 +2519,7 @@ fn stack_chain_pushes_and_pops_of_some_match_a_vec() {
             }
         }
     }
-    let mut rest = [NONE; ITEMS as usize];
+    let mut rest = [NONE; crate::index(ITEMS)];
     let n = stack.pop_some(&links, &mut rest);
     assert_eq!(n, model.len());
     assert!(stack.pop(&links).is_none());
@@ -2581,24 +2592,24 @@ fn shared_matches_arc_on_random_operations() {
                 model.push(Arc::new(value));
             }
             1 if !live.is_empty() => {
-                let i = rng.below(live.len() as u64) as usize;
+                let i = rng.index(live.len());
                 live.push(live[i].clone());
                 model.push(Arc::clone(&model[i]));
             }
             2 if !live.is_empty() => {
-                let i = rng.below(live.len() as u64) as usize;
+                let i = rng.index(live.len());
                 drop(live.swap_remove(i));
                 model.swap_remove(i);
             }
             3 if !live.is_empty() => {
-                let i = rng.below(live.len() as u64) as usize;
+                let i = rng.index(live.len());
                 let value = rng.next_u64();
                 pool::Shared::make_mut(&mut live[i], &mut cache)[1] = value;
                 Arc::make_mut(&mut model[i])[1] = value;
             }
             _ if !live.is_empty() => {
-                let i = rng.below(live.len() as u64) as usize;
-                assert_eq!(pool::Shared::owners(&live[i]) as usize, Arc::strong_count(&model[i]));
+                let i = rng.index(live.len());
+                assert_eq!(usize::try_from(pool::Shared::owners(&live[i])).expect("bounded index"), Arc::strong_count(&model[i]));
             }
             _ => {}
         }
@@ -2654,7 +2665,7 @@ fn shared_owners_on_many_threads_drop_it_once() {
             let owned: Vec<_> = values.iter().cloned().collect();
             scope.spawn(move || {
                 for (i, shared) in owned.into_iter().enumerate() {
-                    assert_eq!(*shared, [i as u64, !(i as u64)]);
+                    assert_eq!(*shared, [u64::try_from(i).expect("fits u64"), !(u64::try_from(i).expect("fits u64"))]);
                     let more = shared.clone();
                     drop(shared);
                     drop(more);
@@ -2678,7 +2689,7 @@ fn shared_from_matches_share_for_every_head_length() {
     let pool = Pool::<pool::Counted<[u32; 8]>>::new(64, Tag::Link).expect("reserve");
     let mut cache = pool.cache();
     for len in [0, 3, 8] {
-        let head: Vec<u32> = (1..=len as u32).collect();
+        let head: Vec<u32> = (1..=u32::try_from(len).expect("bounded index")).collect();
         let mut whole = [9u32; 8];
         whole[..len].copy_from_slice(&head);
         assert_eq!(*cache.share_from(&head, &9), *cache.share(whole), "head of {len}");
@@ -2804,20 +2815,20 @@ fn slab_matches_a_model_and_detects_stale_handles() {
                 model.push((handle, value));
             }
             2 if !model.is_empty() => {
-                let i = rng.below(model.len() as u64) as usize;
+                let i = rng.index(model.len());
                 let (handle, value) = model.swap_remove(i);
                 assert_eq!(slab.remove(handle), Some(value));
                 assert_eq!(slab.remove(handle), None, "a handle is stale once removed");
                 stale.push(handle);
             }
             3 if !model.is_empty() => {
-                let i = rng.below(model.len() as u64) as usize;
+                let i = rng.index(model.len());
                 let value = rng.next_u64();
                 *slab.get_mut(model[i].0).expect("live") = value;
                 model[i].1 = value;
             }
             _ if !stale.is_empty() => {
-                let handle = stale[rng.below(stale.len() as u64) as usize];
+                let handle = stale[rng.index(stale.len())];
                 assert_eq!(slab.get(handle), None, "a stale handle never reads a new value");
             }
             _ => {}
@@ -3040,7 +3051,7 @@ fn scratch_allocates_nothing_once_warm() {
             ids.extend(0..10_000);
             scratch::with_string(|text| {
                 use std::fmt::Write as _;
-                let _ = write!(text, "{} ids", ids.len());
+                write!(text, "{} ids", ids.len()).expect("write scratch text");
                 text.len()
             })
         })

@@ -8,6 +8,32 @@ use blaze_sim::Config;
 
 use crate::{BuildKeyHasher, ByHash, ByHashSet, FixedHasher, FixedState, HashMap, KeyHasher};
 
+/// Test ranges and generated tape bounds must fit the modeled key width.
+#[track_caller]
+pub(super) fn bounded<T>(value: impl TryInto<T>) -> T {
+    match value.try_into() {
+        Ok(n) => n,
+        Err(_) => panic!("test value exceeds the modeled width"),
+    }
+}
+
+/// Keep the fractional-second part exact even when a timed run spans seconds.
+pub(super) fn measured_nanos(ns: u128) -> f64 {
+    let seconds = bounded::<u32>(ns / 1_000_000_000);
+    let fraction = bounded::<u32>(ns % 1_000_000_000);
+    f64::from(seconds) * 1_000_000_000.0 + f64::from(fraction)
+}
+
+fn low_word(value: u64) -> usize {
+    #[cfg(target_pointer_width = "64")]
+    { usize::from_ne_bytes(value.to_ne_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d, ..] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d])
+    }
+}
+
 /// The groups each insertion probes in a model of hashbrown's table: as many buckets as keep it
 /// at most 7/8 full (a power of two), each key put in the first free slot of the 16 from its
 /// hash's low bits, else of the 16 that many slots further on, then 32 further, and so on.
@@ -21,7 +47,7 @@ fn probes(hashes: &[u64]) -> (u32, f64) {
     let mut full = vec![false; buckets]; // alloc: the model table, once per test
     let (mut longest, mut total) = (0, 0);
     for &hash in hashes {
-        let (mut at, mut stride, mut groups) = (hash as usize & mask, 0, 1);
+        let (mut at, mut stride, mut groups) = (low_word(hash) & mask, 0, 1);
         loop {
             if let Some(free) = (0..16).map(|it| (at + it) & mask).find(|&it| !full[it]) {
                 full[free] = true;
@@ -34,7 +60,7 @@ fn probes(hashes: &[u64]) -> (u32, f64) {
         longest = longest.max(groups);
         total += groups;
     }
-    (longest, total as f64 / hashes.len() as f64)
+    (longest, f64::from(total) / f64::from(bounded::<u32>(hashes.len())))
 }
 
 fn hashes<T: Hash>(keys: impl Iterator<Item = T>) -> Vec<u64> {
@@ -213,7 +239,7 @@ fn fold_is_foldhash() {
                     theirs.write_u128(it);
                 }
                 _ => {
-                    let it = tape.int::<u64>("usize") as usize;
+                    let it = low_word(tape.int::<u64>("usize"));
                     ours.write_usize(it);
                     theirs.write_usize(it);
                 }
@@ -309,26 +335,31 @@ fn the_streaming_hasher_is_siphash_of_the_bytes_written() {
             let word = next();
             match next() % 7 {
                 0 => {
-                    let len = (next() % 20) as usize;
-                    let chunk: Vec<u8> = (0..len).map(|_| next() as u8).collect(); // alloc: a test's bytes
+                    let len = bounded::<usize>(next() % 20);
+                    let chunk: Vec<u8> = (0..len).map(|_| next().to_le_bytes()[0]).collect(); // alloc: a test's bytes
                     ours.write(&chunk);
                     std13.write(&chunk);
                     bytes.extend_from_slice(&chunk);
                 }
                 1 => {
-                    ours.write_u8(word as u8);
-                    std13.write_u8(word as u8);
-                    bytes.push(word as u8);
+                    let word = word.to_le_bytes()[0];
+                    ours.write_u8(word);
+                    std13.write_u8(word);
+                    bytes.push(word);
                 }
                 2 => {
-                    ours.write_u16(word as u16);
-                    std13.write_u16(word as u16);
-                    bytes.extend_from_slice(&(word as u16).to_le_bytes());
+                    let [a, b, ..] = word.to_le_bytes();
+                    let word = u16::from_le_bytes([a, b]);
+                    ours.write_u16(word);
+                    std13.write_u16(word);
+                    bytes.extend_from_slice(&word.to_le_bytes());
                 }
                 3 => {
-                    ours.write_u32(word as u32);
-                    std13.write_u32(word as u32);
-                    bytes.extend_from_slice(&(word as u32).to_le_bytes());
+                    let [a, b, c, d, ..] = word.to_le_bytes();
+                    let word = u32::from_le_bytes([a, b, c, d]);
+                    ours.write_u32(word);
+                    std13.write_u32(word);
+                    bytes.extend_from_slice(&word.to_le_bytes());
                 }
                 4 => {
                     ours.write_u64(word);
@@ -336,9 +367,12 @@ fn the_streaming_hasher_is_siphash_of_the_bytes_written() {
                     bytes.extend_from_slice(&word.to_le_bytes());
                 }
                 5 => {
-                    ours.write_usize(word as usize);
-                    std13.write_usize(word as usize);
-                    bytes.extend_from_slice(&word.to_le_bytes());
+                    let value = low_word(word);
+                    ours.write_usize(value);
+                    // Blaze always hashes a usize as eight bytes, even on 32-bit hosts.
+                    let encoded = crate::word64(value).to_le_bytes();
+                    std13.write(&encoded);
+                    bytes.extend_from_slice(&encoded);
                 }
                 _ => {
                     let wide = (u128::from(next()) << 64) | u128::from(word);
@@ -413,7 +447,7 @@ fn hash_cost() {
                 acc = acc.wrapping_add(hash(black_box(kind)));
             }
             black_box(acc);
-            best = best.min(start.elapsed().as_nanos() as f64 / kinds.len() as f64);
+            best = best.min(measured_nanos(start.elapsed().as_nanos()) / f64::from(bounded::<u32>(kinds.len())));
         }
         best
     }
@@ -445,8 +479,8 @@ fn honest_keys_never_walk_the_refused_run() {
             let mask = len - 1;
             let mut full = vec![false; len]; // alloc: the model table, once per size
             let mut longest = 0;
-            for key in base..base + (len / 2) as u64 {
-                let (mut at, mut walked) = (FixedState.hash_one(key) as usize & mask, 0);
+            for key in base..base + crate::word64(len / 2) {
+                let (mut at, mut walked) = (low_word(FixedState.hash_one(key)) & mask, 0);
                 while full[at] {
                     at = (at + 1) & mask;
                     walked += 1;
@@ -502,7 +536,7 @@ fn get_many_is_get_of_each() {
     blaze_sim::check(Config::cases(if cfg!(miri) { 16 } else { 256 }), |tape| {
         let range = 1 + tape.below(400, "range");
 
-        let narrow = map_of(tape, range, |key| key as u32);
+        let narrow = map_of(tape, range, |key| bounded::<u32>(key));
         let keys = asked(tape, range, 8);
         let many = narrow.get_many(core::array::from_fn::<_, 8, _>(|at| &keys[at]));
         for (at, key) in keys.iter().enumerate() {
@@ -633,7 +667,7 @@ fn new_with_options_is_the_old_constructors() {
         };
         assert_eq!(set.capacity(), old_set.capacity(), "set capacity {room:?}");
         for (step, &key) in keys.iter().enumerate() {
-            assert_eq!(new.insert(key, step as u64), old.insert(key, step as u64));
+            assert_eq!(new.insert(key, crate::word64(step)), old.insert(key, crate::word64(step)));
             assert_eq!(set.insert(key), old_set.insert(key));
         }
         assert_eq!(new.capacity(), old.capacity());
@@ -675,7 +709,7 @@ fn a_keyed_table_takes_its_key_as_the_hasher() {
         let mut set: Set<u64, SipKey, Global> =
             Set::new(SetOpts { hasher: second, alloc: Global, capacity: None });
         for (step, &key) in keys.iter().enumerate() {
-            assert_eq!(a.insert(key, step as u64), b.insert(key, step as u64));
+            assert_eq!(a.insert(key, crate::word64(step)), b.insert(key, crate::word64(step)));
             set.insert(key);
         }
         assert_eq!(a.len(), b.len());

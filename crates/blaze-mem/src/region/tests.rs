@@ -75,11 +75,11 @@ fn the_pools_four_tib_reservation_is_granted_and_gives_pages_back() {
     for (n, &at) in pages.iter().enumerate() {
         assert_eq!(ends_of(&region, at), [0; 16], "untouched reads zero");
         region.reuse(at, PAGE).expect("reuse a page of the reservation");
-        write_page(&region, at, n as u8 + 1);
+        write_page(&region, at, u8::try_from(n).expect("small index") + 1);
     }
     assert_eq!(region.held(), 3 * PAGE);
     for (n, &at) in pages.iter().enumerate() {
-        assert_eq!(ends_of(&region, at), [n as u8 + 1; 16], "page at {at} keeps its bytes");
+        assert_eq!(ends_of(&region, at), [u8::try_from(n).expect("small index") + 1; 16], "page at {at} keeps its bytes");
     }
     #[cfg(target_os = "linux")]
     for &at in &pages {
@@ -158,7 +158,7 @@ fn the_tag_follows_reuses_and_evictions() {
 fn the_tag_follows(tape: &Tape) {
     let before = tag::snapshot().get(Tag::Pool).live;
     let region = Region::reserve_sparse(PAGES * PAGE, Tag::Pool).expect("reserve");
-    let initial = if cfg!(windows) { region.reserved() as u64 } else { 0 };
+    let initial = if cfg!(windows) { crate::tag::as_u64(region.reserved()) } else { 0 };
     let mut held: [Option<u8>; PAGES] = [None; PAGES];
     let steps = tape.vec(0..=40, "steps", step);
     for (n, step) in steps.into_iter().enumerate() {
@@ -169,7 +169,7 @@ fn the_tag_follows(tape: &Tape) {
                     continue;
                 }
                 region.reuse(page * PAGE, run * PAGE).expect("reuse");
-                let byte = (n % 250) as u8 + 1;
+                let byte = u8::try_from(n % 250).expect("remainder") + 1;
                 for it in page..page + run {
                     write_page(&region, it * PAGE, byte);
                     held[it] = Some(byte);
@@ -198,7 +198,7 @@ fn the_tag_follows(tape: &Tape) {
         assert_eq!(region.held(), holds, "the region's held bytes after {n} steps");
         assert_eq!(
             tag::snapshot().get(Tag::Pool).live,
-            before + initial + holds as u64,
+            before + initial + u64::try_from(holds).expect("fits u64"),
             "Tag::Pool after {n} steps"
         );
         for (it, byte) in held.iter().enumerate() {
@@ -230,7 +230,7 @@ fn sparse_prefix_cannot_be_purged_behind_ensure() {
 fn a_sparse_region_counted_by_its_prefix_refuses_a_range() {
     let region = Region::reserve_sparse(16 * PAGE, Tag::Other).expect("reserve");
     region.ensure(100).expect("commit a prefix");
-    let _ = region.reuse(4 * PAGE, PAGE);
+    region.reuse(4 * PAGE, PAGE).expect("the invariant must panic before returning");
 }
 
 #[test]
@@ -238,14 +238,14 @@ fn a_sparse_region_counted_by_its_prefix_refuses_a_range() {
 fn a_sparse_region_counted_by_ranges_refuses_a_prefix() {
     let region = Region::reserve_sparse(16 * PAGE, Tag::Other).expect("reserve");
     region.reuse(4 * PAGE, PAGE).expect("reuse");
-    let _ = region.ensure(100);
+    region.ensure(100).expect("the invariant must panic before returning");
 }
 
 #[test]
 #[should_panic(expected = "must be whole pages")]
 fn a_range_not_of_whole_pages_is_refused() {
     let region = Region::reserve_sparse(16 * PAGE, Tag::Other).expect("reserve");
-    let _ = region.reuse(100, PAGE);
+    region.reuse(100, PAGE).expect("the invariant must panic before returning");
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn evicting_more_than_is_held_is_refused() {
     let region = Region::reserve_sparse(16 * PAGE, Tag::Other).expect("reserve");
     region.reuse(0, PAGE).expect("reuse");
     // SAFETY: nothing references the region; the call panics before the kernel sees it.
-    let _ = unsafe { region.evict(&[0..2 * PAGE]) };
+    unsafe { region.evict(&[0..2 * PAGE]) }.expect("the invariant must panic before returning");
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn evicting_from_a_region_that_is_not_sparse_is_refused() {
     let region = Region::reserve(16 * PAGE, Tag::Other).expect("reserve");
     region.ensure(PAGE).expect("commit");
     // SAFETY: nothing references the region; the call panics before the kernel sees it.
-    let _ = unsafe { region.evict(&[0..PAGE]) };
+    unsafe { region.evict(&[0..PAGE]) }.expect("the invariant must panic before returning");
 }
 
 #[cfg(target_os = "macos")]

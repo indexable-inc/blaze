@@ -31,18 +31,18 @@ pub fn futex_wait_bitset(
     at: Option<Timespec>,
     bitset: u32,
 ) -> Result<(), Errno> {
-    let at = at.as_ref().map_or(0, |it| it as *const _ as usize);
+    let at = at.as_ref().map_or(0, |it| core::ptr::from_ref(it).expose_provenance());
     // SAFETY: `word` is a live `u32` of this process the kernel only reads; the timespec
     // (null for no limit) is a live local it reads; it keeps no pointer after the call.
     raw::check(unsafe {
         raw::syscall6(
             nr::FUTEX,
-            word.as_ptr() as usize,
+            word.as_ptr().expose_provenance(),
             FUTEX_WAIT_BITSET_PRIVATE,
-            expected as usize,
+            raw::unsigned(expected),
             at,
             0,
-            bitset as usize,
+            raw::unsigned(bitset),
         )
     })
     .map(|_| ())
@@ -60,12 +60,12 @@ pub fn futex_wake(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
     if most == 0 {
         return Ok(0);
     }
-    let most = most.min(i32::MAX as u32);
+    let most = most.min(u32::from_ne_bytes(i32::MAX.to_ne_bytes()));
     // SAFETY: a wake names a word of this process by its address; the kernel reads no memory.
     raw::check(unsafe {
-        raw::syscall3(nr::FUTEX, word.as_ptr() as usize, FUTEX_WAKE_PRIVATE, most as usize)
+        raw::syscall3(nr::FUTEX, word.as_ptr().expose_provenance(), FUTEX_WAKE_PRIVATE, raw::unsigned(most))
     })
-    .and_then(|woken| u32::try_from(woken).map_err(|_| Errno::Overflow))
+    .and_then(|woken| u32::try_from(woken).map_err(raw::overflow))
 }
 
 /// `FUTEX_WAIT` without `FUTEX_PRIVATE_FLAG`: a shared wait.
@@ -85,11 +85,11 @@ const FUTEX_WAKE_SHARED: usize = 1;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn futex_wait_shared(word: &AtomicU32, expected: u32, left: Option<Timespec>) -> Result<(), Errno> {
-    let left = left.as_ref().map_or(0, |it| it as *const _ as usize);
+    let left = left.as_ref().map_or(0, |it| core::ptr::from_ref(it).expose_provenance());
     // SAFETY: `word` is a live, aligned `u32` the kernel only reads; the timespec (null for no
     // limit) is a live local it reads; it keeps no pointer after the call.
     raw::check(unsafe {
-        raw::syscall4(nr::FUTEX, word.as_ptr() as usize, FUTEX_WAIT_SHARED, expected as usize, left)
+        raw::syscall4(nr::FUTEX, word.as_ptr().expose_provenance(), FUTEX_WAIT_SHARED, raw::unsigned(expected), left)
     })
     .map(|_| ())
 }
@@ -112,11 +112,11 @@ pub fn futex_wait_bitset_shared(
     at: Option<Timespec>,
     bitset: u32,
 ) -> Result<(), Errno> {
-    let at = at.as_ref().map_or(0, |it| it as *const _ as usize);
+    let at = at.as_ref().map_or(0, |it| core::ptr::from_ref(it).expose_provenance());
     // SAFETY: `word` is a live, aligned `u32` the kernel only reads; the timespec (null for no
     // limit) is a live local it reads; it keeps no pointer after the call.
     raw::check(unsafe {
-        raw::syscall6(nr::FUTEX, word.as_ptr() as usize, FUTEX_WAIT_BITSET_SHARED, expected as usize, at, 0, bitset as usize)
+        raw::syscall6(nr::FUTEX, word.as_ptr().expose_provenance(), FUTEX_WAIT_BITSET_SHARED, raw::unsigned(expected), at, 0, raw::unsigned(bitset))
     })
     .map(|_| ())
 }
@@ -133,13 +133,13 @@ pub fn futex_wake_shared(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
     if most == 0 {
         return Ok(0);
     }
-    let most = most.min(i32::MAX as u32);
+    let most = most.min(u32::from_ne_bytes(i32::MAX.to_ne_bytes()));
     // SAFETY: a wake names a word by its address (resolved to its page); the kernel reads no
     // memory of it.
     raw::check(unsafe {
-        raw::syscall3(nr::FUTEX, word.as_ptr() as usize, FUTEX_WAKE_SHARED, most as usize)
+        raw::syscall3(nr::FUTEX, word.as_ptr().expose_provenance(), FUTEX_WAKE_SHARED, raw::unsigned(most))
     })
-    .and_then(|woken| u32::try_from(woken).map_err(|_| Errno::Overflow))
+    .and_then(|woken| u32::try_from(woken).map_err(raw::overflow))
 }
 
 flag_set! {
@@ -221,18 +221,21 @@ impl SigSet {
 #[blaze::nopanic]
 pub fn ppoll(fds: &mut [PollFd], left: Option<Timespec>, mask: Option<SigSet>) -> Result<usize, Errno> {
     // Linux takes an unsigned int, even though the syscall register is wider.
-    let count = u32::try_from(fds.len()).map_err(|_| Errno::Inval)?;
+    let count = fds.len();
+    if count > raw::unsigned(u32::MAX) {
+        return Err(Errno::Inval);
+    }
     // The kernel writes what was left into the timespec: a copy, so the caller's is its own.
     let mut left = left;
-    let ts = left.as_mut().map_or(0, |it| it as *mut _ as usize);
+    let ts = left.as_mut().map_or(0, |it| core::ptr::from_mut(it).expose_provenance());
     let (set, size) = match mask.as_ref() {
-        Some(mask) => (mask as *const _ as usize, size_of::<SigSet>()),
+        Some(mask) => (core::ptr::from_ref(mask).expose_provenance(), size_of::<SigSet>()),
         None => (0, 0),
     };
     // SAFETY: the kernel can write revents in all count pollfds and update the exclusive
     // timeout copy. It reads the kernel-sized mask. Absent options are null, none retained.
     raw::check(unsafe {
-        raw::syscall5(nr::PPOLL, fds.as_mut_ptr() as usize, count as usize, ts, set, size)
+        raw::syscall5(nr::PPOLL, fds.as_mut_ptr().expose_provenance(), count, ts, set, size)
     })
 }
 
@@ -267,7 +270,7 @@ pub enum ClockId {
 
 impl ClockId {
     const fn syscall_arg(self) -> usize {
-        self.raw() as isize as usize
+        raw::signed(self.raw())
     }
 
     /// The clock's raw `clockid_t` (`i32` on Linux).
@@ -313,7 +316,7 @@ pub fn clock_gettime(clock: ClockId) -> Result<Timespec, Errno> {
     // SAFETY: `now` is a live `__kernel_timespec` (two 64-bit integers, any bytes valid) the
     // kernel writes and keeps no pointer to.
     raw::check(unsafe {
-        raw::syscall2(nr::CLOCK_GETTIME, clock.syscall_arg(), core::ptr::addr_of_mut!(now) as usize)
+        raw::syscall2(nr::CLOCK_GETTIME, clock.syscall_arg(), core::ptr::addr_of_mut!(now).expose_provenance())
     })?;
     Ok(now)
 }
@@ -339,7 +342,7 @@ pub fn clock_gettime_vdso(vdso: &super::vdso::Vdso, clock: ClockId) -> Result<Ti
     // pointer to. The ABI accepts any clockid_t, returning an error for unsupported IDs.
     let said = unsafe { read(clock.raw(), core::ptr::addr_of_mut!(now)) };
     // 0, or `-errno`: sign-extended, the raw call's result form `raw::check` reads.
-    raw::check(said as isize as usize)?;
+    raw::check(raw::signed(said))?;
     Ok(now)
 }
 
@@ -354,7 +357,7 @@ pub fn clock_nanosleep_until(clock: ClockId, at: Timespec) -> Result<(), Errno> 
     // SAFETY: `at` is a live timespec the kernel reads; no remainder is asked for, as the
     // time is absolute.
     raw::check(unsafe {
-        raw::syscall4(nr::CLOCK_NANOSLEEP, clock.syscall_arg(), ABSOLUTE, core::ptr::addr_of!(at) as usize, 0)
+        raw::syscall4(nr::CLOCK_NANOSLEEP, clock.syscall_arg(), ABSOLUTE, core::ptr::addr_of!(at).expose_provenance(), 0)
     })
     .map(|_| ())
 }
@@ -370,13 +373,13 @@ mod shared_futex {
     /// changed is `EAGAIN`, one that holds ends at its time, and a wake with no waiter wakes 0.
     #[test]
     fn a_shared_futex_waits_and_wakes() {
-        assert_eq!(FUTEX_WAIT_SHARED, libc::FUTEX_WAIT as usize);
-        assert_eq!(FUTEX_WAKE_SHARED, libc::FUTEX_WAKE as usize);
+        assert_eq!(FUTEX_WAIT_SHARED, usize::try_from(libc::FUTEX_WAIT).unwrap());
+        assert_eq!(FUTEX_WAKE_SHARED, usize::try_from(libc::FUTEX_WAKE).unwrap());
         let word = AtomicU32::new(5);
         assert_eq!(futex_wait_shared(&word, 4, None), Err(Errno::Again));
         let left = Timespec::from_duration(std::time::Duration::from_millis(2));
         assert_eq!(futex_wait_shared(&word, 5, Some(left)), Err(Errno::TimedOut));
-        assert_eq!(futex_wake_shared(&word, i32::MAX as u32), Ok(0));
+        assert_eq!(futex_wake_shared(&word, u32::from_ne_bytes(i32::MAX.to_ne_bytes())), Ok(0));
     }
 
     /// The shared bitset wait is libc's `FUTEX_WAIT_BITSET` without the private flag, and a
@@ -384,7 +387,7 @@ mod shared_futex {
     #[test]
     fn a_shared_bitset_wait_ends_at_its_absolute_time() {
         use super::{ClockId, FUTEX_ANY, FUTEX_WAIT_BITSET_SHARED, clock_gettime, futex_wait_bitset_shared};
-        assert_eq!(FUTEX_WAIT_BITSET_SHARED, libc::FUTEX_WAIT_BITSET as usize);
+        assert_eq!(FUTEX_WAIT_BITSET_SHARED, usize::try_from(libc::FUTEX_WAIT_BITSET).unwrap());
         let word = AtomicU32::new(5);
         assert_eq!(futex_wait_bitset_shared(&word, 4, None, FUTEX_ANY), Err(Errno::Again));
         let past = clock_gettime(ClockId::Monotonic).unwrap();
@@ -409,7 +412,7 @@ mod clock_ids {
             (ClockId::MonotonicCoarse, libc::CLOCK_MONOTONIC_COARSE),
             (ClockId::Boottime, libc::CLOCK_BOOTTIME),
         ] {
-            assert_eq!(ours.syscall_arg(), theirs as isize as usize, "{ours:?}");
+            assert_eq!(ours.syscall_arg(), usize::from_ne_bytes(i64::from(theirs).to_ne_bytes()), "{ours:?}");
             assert_eq!(ours.raw(), theirs, "{ours:?}");
             assert_eq!(ours.id(), theirs, "{ours:?}");
         }
@@ -417,7 +420,7 @@ mod clock_ids {
         let mut theirs: libc::clockid_t = 0;
         // SAFETY: `theirs` is a live clockid_t libc writes.
         assert_eq!(unsafe { libc::clock_getcpuclockid(pid, &mut theirs) }, 0);
-        assert_eq!(ClockId::ProcessCpuOf(pid).syscall_arg(), theirs as isize as usize);
+        assert_eq!(ClockId::ProcessCpuOf(pid).syscall_arg(), usize::from_ne_bytes(i64::from(theirs).to_ne_bytes()));
         assert_eq!(ClockId::ProcessCpuOf(pid).raw(), theirs);
         assert!(super::clock_gettime(ClockId::ProcessCpuOf(pid)).is_ok());
     }

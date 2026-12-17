@@ -410,8 +410,12 @@ pub fn fork_atomic_swap(
     // Pre-warm the normal child path before `fork()` (lazy slot JIT) using a
     // local atomic so `target` is never written in the parent.
     let send = |bytes: &[u8]| crate::posix::retry_intr(|| sys_io::write(wr_fd, bytes));
-    let _ = send(&[]);
-    let _ = sys_sig::raise_signal(0);
+    send(&[])?;
+    // Signal zero is a probe. An implementation may reject it as a non-signal.
+    match sys_sig::raise_signal(0) {
+        Ok(()) | Err(crate::Errno::Inval) => {}
+        Err(error) => return Err(error),
+    }
     let warm = AtomicUsize::new(0);
     let _ = warm.load(Ordering::SeqCst);
     let _ = warm.swap(0, Ordering::SeqCst);
@@ -462,9 +466,15 @@ pub fn fork_atomic_swap(
                 Err(_) => break,
             }
         }
-        let _ = sys_sig::raise_signal(sys_sig::SIGKILL);
         // A denied signal must not strand the parent waiting for the pipe or child.
-        sys_sig::exit_now(1);
+        match sys_sig::raise_signal(sys_sig::SIGKILL) {
+            Err(error) => {
+                // wait reports only the low byte. Reserve zero for an unknown failure.
+                let code = error.raw();
+                sys_sig::exit_now(if code <= 255 { i32::from(code) } else { 0 });
+            }
+            Ok(()) => sys_sig::exit_now(0),
+        }
     }
 
     drop(wr);
@@ -475,7 +485,14 @@ pub fn fork_atomic_swap(
     loop {
         match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
             Ok(Some((_, status))) => {
-                if status.exit_code().is_some() || status.signal().is_some() {
+                if let Some(code) = status.exit_code() {
+                    // Only a failed SIGKILL returns from the child via exit_now.
+                    return Err(match u16::try_from(code) {
+                        Ok(0) | Err(_) => crate::Errno::Io,
+                        Ok(raw) => crate::Errno::from_raw(raw),
+                    });
+                }
+                if status.signal().is_some() {
                     break;
                 }
                 // A traced child can report a stop even without WUNTRACED. It still needs reaping.

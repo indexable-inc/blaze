@@ -3,6 +3,7 @@
 //! rehashes them away), lookups, entries, `retain`, `reserve`, `shrink_to`, `clear`, clones and
 //! drains, compared after every step.
 
+use crate::tests::bounded;
 use std::{
     alloc::Global,
     collections::BTreeMap,
@@ -77,12 +78,12 @@ fn agrees_on<S: BuildHasher + Clone>(tape: &Tape, hasher: S) -> Result<(), Strin
     let mut map: Map<u16, u32, S, Global> = Map::with_hasher_in(hasher, Global);
     let mut model: BTreeMap<u16, u32> = BTreeMap::new();
     // Enough keys to fill several groups, few enough that most operations meet a held one.
-    let keys = tape.range(8..80, "keys") as u16;
+    let keys = bounded::<u16>(tape.range(8..80, "keys"));
     // Under Miri, enough steps to fill, empty and regrow a few groups (with `keys` up to 80,
     // a resize, a rehash of DEAD slots and a reuse of one are all met within 60).
     for step in 0..tape.below(if cfg!(miri) { 60 } else { 400 }, "steps") {
-        let key = tape.below(u64::from(keys), "key") as u16;
-        let value = step as u32;
+        let key = bounded::<u16>(tape.below(u64::from(keys), "key"));
+        let value = bounded::<u32>(step);
         match tape.below(16, "op") {
             0..=4 => {
                 if map.insert(key, value) != model.insert(key, value) {
@@ -112,8 +113,8 @@ fn agrees_on<S: BuildHasher + Clone>(tape: &Tape, hasher: S) -> Result<(), Strin
                 map.retain(|_, value| *value % modulus != 0);
                 model.retain(|_, value| *value % modulus != 0);
             }
-            12 => map.reserve(tape.below(64, "reserve") as usize),
-            13 => map.shrink_to(tape.below(64, "shrink") as usize),
+            12 => map.reserve(bounded::<usize>(tape.below(64, "reserve"))),
+            13 => map.shrink_to(bounded::<usize>(tape.below(64, "shrink"))),
             14 => {
                 if tape.one_in(8, "clear") {
                     map.clear();
@@ -409,10 +410,20 @@ fn every_value_is_dropped_once() {
         let mut drain = map.drain();
         drain.next();
         drop(drain);
-        assert_eq!(dropped.get(), made as usize, "a drain cut short drops the rest");
+        assert_eq!(dropped.get(), bounded::<usize>(made), "a drain cut short drops the rest");
         for key in 0..made {
             map.insert(key, Counted(dropped.clone()));
         }
     }
-    assert_eq!(dropped.get(), 2 * made as usize, "the map's drop drops what it held");
+    assert_eq!(dropped.get(), 2 * bounded::<usize>(made), "the map's drop drops what it held");
+
+    let mut ordered = crate::IndexMap::<u32, Counted, Global>::new_in(Global);
+    for key in 0..made {
+        ordered.insert(key, Counted(dropped.clone()));
+    }
+    let mut owned = ordered.into_iter();
+    assert_eq!(owned.next().map(|(key, _)| key), Some(0));
+    assert_eq!(owned.next_back().map(|(key, _)| key), Some(made - 1));
+    drop(owned);
+    assert_eq!(dropped.get(), 3 * bounded::<usize>(made), "the entries iterator drops the middle");
 }

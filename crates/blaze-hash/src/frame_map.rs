@@ -398,7 +398,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         // probe for it skipped), so it is put in a second slot.
         #[cfg(test)]
         if plant::on(plant::FrameMapPlant::EntryMissesHeld) && self.growth_left > 0 {
-            let at = vacant(hash, self.groups as usize, |group| self.word(group));
+            let at = vacant(hash, self.groups_usize(), |group| self.word(group));
             return Ok(FrameEntry::Vacant(VacantFrameEntry { map: self, at, hash, key }));
         }
         match self.slot_for(arena, hash, &key) {
@@ -920,6 +920,7 @@ pub(crate) mod plant {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::bounded;
     use std::{collections::BTreeMap, string::String, vec::Vec};
 
     use blaze_own::{Erased, Inline, testing::CountingBump};
@@ -950,10 +951,10 @@ mod tests {
         {
             let mut map: FrameMap<'_, u16, u32, S> = FrameMap::default();
             let mut model: BTreeMap<u16, u32> = BTreeMap::new();
-            let keys = 1 + tape.below(200, "keys") as u16;
+            let keys = 1 + bounded::<u16>(tape.below(200, "keys"));
             for _ in 0..tape.index(200, "steps") {
-                let key = tape.below(u64::from(keys), "key") as u16;
-                let value = tape.below(1000, "value") as u32;
+                let key = bounded::<u16>(tape.below(u64::from(keys), "key"));
+                let value = bounded::<u32>(tape.below(1000, "value"));
                 match tape.below(12, "op") {
                     0..=2 => {
                         if map.insert(&arena, key, value) != model.insert(key, value) {
@@ -963,7 +964,7 @@ mod tests {
                     9 => {
                         // Keys from `key` on, wrapping: some held, some repeated in the batch
                         // (the later value wins, as `insert`'s).
-                        let pairs: Vec<(u16, u32)> = (0..tape.index(12, "n") as u16)
+                        let pairs: Vec<(u16, u32)> = (0..bounded::<u16>(tape.index(12, "n")))
                             .map(|i| ((key + i % 5) % keys, value + u32::from(i)))
                             .collect();
                         map.extend(&arena, pairs.iter().copied());
@@ -971,7 +972,7 @@ mod tests {
                     }
                     10 => {
                         // A filter promises nothing: the table grows part way through.
-                        let n = tape.index(12, "n") as u16;
+                        let n = bounded::<u16>(tape.index(12, "n"));
                         let pairs = move || (0..n).filter(|i| i % 3 != 1).map(move |i| ((key + i) % keys, value + u32::from(i)));
                         map.try_extend(&arena, pairs())
                             .map_err(|failure| Broke::Oracle(format!("try_extend of {n} refused: {failure:?}")))?;
@@ -1007,7 +1008,7 @@ mod tests {
                         }
                     }
                     7 => {
-                        let m = 2 + tape.below(3, "m") as u16;
+                        let m = 2 + bounded::<u16>(tape.below(3, "m"));
                         map.retain(|k, _| k % m != 0);
                         model.retain(|k, _| k % m != 0);
                     }
@@ -1081,10 +1082,10 @@ mod tests {
         let arena = counted.arena();
         let mut map: FrameMap<'_, u16, u32, Clustered> = FrameMap::default();
         let mut model: BTreeMap<u16, u32> = BTreeMap::new();
-        let keys = 1 + tape.below(120, "keys") as u16;
+        let keys = 1 + bounded::<u16>(tape.below(120, "keys"));
         for _ in 0..tape.index(150, "steps") {
-            let key = tape.below(u64::from(keys), "key") as u16;
-            let value = tape.below(1000, "value") as u32;
+            let key = bounded::<u16>(tape.below(u64::from(keys), "key"));
+            let value = bounded::<u32>(tape.below(1000, "value"));
             let (got, want) = match tape.below(8, "op") {
                 0 => (*map.entry(&arena, key).or_insert(value), *model.entry(key).or_insert(value)),
                 1 => (*map.entry(&arena, key).or_insert_with(|| value + 1), *model.entry(key).or_insert_with(|| value + 1)),

@@ -159,7 +159,7 @@ fn linux_power_source() -> PowerSource {
         let fd = openat(CWD, Path::new(path), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
             .ok()?;
         let result = read(fd.fd(), buf);
-        let _ = close(fd);
+        close(fd).ok()?;
         let mut bytes = buf.get(..result.ok()?)?;
         while let [first, tail @ ..] = bytes {
             if !first.is_ascii_whitespace() {

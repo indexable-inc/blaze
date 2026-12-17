@@ -70,7 +70,7 @@ impl FixedSlabPool {
             op: BulkOp::SlabAlloc,
             what: "aligned slab pool length overflows usize",
         })?;
-        if total_len > isize::MAX as usize {
+        if total_len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
             return Err(BulkError::InvalidArg {
                 op: BulkOp::SlabAlloc,
                 what: "slab pool exceeds isize::MAX",
@@ -79,12 +79,13 @@ impl FixedSlabPool {
 
         // Only uniqueness is needed. Reusing an ID could select stale registered pages
         // if the OS also recycles this pool's virtual address.
-        let id = NEXT_SLAB_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| BulkError::InvalidArg {
+        let Ok(id) = NEXT_SLAB_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) else {
+            // Only u64::MAX can cause checked_add(1) to refuse the update.
+            return Err(BulkError::InvalidArg {
                 op: BulkOp::SlabAlloc,
                 what: "slab identity space exhausted",
-            })?;
+            });
+        };
 
         #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
@@ -185,7 +186,7 @@ impl FixedSlabPool {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn is_2mib_aligned(&self) -> bool {
-        (self.base.as_ptr() as usize & (SLAB_ALIGN - 1)) == 0
+        (self.base.as_ptr().addr() & (SLAB_ALIGN - 1)) == 0
     }
 
     /// Borrows slot `slot_index` as an immutable byte slice.
@@ -248,7 +249,7 @@ impl FixedSlabPool {
     #[blaze::nopanic]
     pub fn as_iovecs(&self, out: &mut [[usize; 2]]) -> usize {
         let count = self.slot_count.min(out.len());
-        let base_addr = self.base.as_ptr() as usize;
+        let base_addr = self.base.as_ptr().expose_provenance();
         let mut idx = 0usize;
         while idx < count {
             if let Some(entry) = out.get_mut(idx) {
@@ -318,7 +319,7 @@ fn alloc_aligned_unix(total_len: usize) -> Result<NonNull<u8>, BulkError> {
     .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
 
     // Distance to the next boundary modulo SLAB_ALIGN. Both trims are page multiples.
-    let leading = (raw.as_ptr() as usize).wrapping_neg() & (SLAB_ALIGN - 1);
+    let leading = raw.as_ptr().addr().wrapping_neg() & (SLAB_ALIGN - 1);
     let trailing = SLAB_ALIGN - leading;
     // SAFETY: leading < SLAB_ALIGN, so both starts are inside the live over-allocation.
     // Derive them before unmapping any part of it.
@@ -330,14 +331,16 @@ fn alloc_aligned_unix(total_len: usize) -> Result<NonNull<u8>, BulkError> {
         // SAFETY: the prefix precedes the slab and has never been exposed.
         if let Err(errno) = unsafe { munmap(raw, leading) } {
             // SAFETY: the failed trim left the whole private mapping owned by us.
-            let _ = unsafe { munmap(raw, over_len) };
+            unsafe { munmap(raw, over_len) }
+                .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
             return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
         }
     }
     // SAFETY: the nonempty suffix starts immediately after the slab and is still ours.
     if let Err(errno) = unsafe { munmap(tail, trailing) } {
         // SAFETY: release only the remaining mapping, excluding any freed prefix.
-        let _ = unsafe { munmap(aligned, over_len - leading) };
+        unsafe { munmap(aligned, over_len - leading) }
+            .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
         return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
     }
     Ok(aligned)
@@ -386,7 +389,7 @@ fn alloc_windows(
         let errno = crate::windows::WinError::last().to_errno();
         return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
     };
-    let leading = (reserve_base.as_ptr() as usize).wrapping_neg() & (SLAB_ALIGN - 1);
+    let leading = reserve_base.as_ptr().addr().wrapping_neg() & (SLAB_ALIGN - 1);
     let aligned_ptr = reserve_base.as_ptr().cast::<u8>().wrapping_add(leading);
     // SAFETY: leading < SLAB_ALIGN leaves total_len bytes inside our exclusive reservation.
     let committed = unsafe {
@@ -395,7 +398,8 @@ fn alloc_windows(
     let Some(committed_base) = NonNull::new(committed) else {
         let errno = crate::windows::WinError::last().to_errno();
         // SAFETY: release our entire reservation on commit failure.
-        let _ = unsafe { VirtualFree(reserve_base.as_ptr(), 0, MEM_RELEASE) };
+        unsafe { VirtualFree(reserve_base.as_ptr(), 0, MEM_RELEASE) }
+            .ok().map_err(|error| BulkError::Os { op: BulkOp::SlabAlloc, errno: error.to_errno() })?;
         return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
     };
     Ok((reserve_base, committed_base.cast::<u8>()))

@@ -216,7 +216,9 @@ impl CpuFeatures {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn from_cpuid(words: Cpuid) -> CpuFeatures {
-        let (ecx1, ebx7, ecx7) = (words.leaf1_ecx as u64, words.leaf7_ebx as u64, words.leaf7_ecx as u64);
+        let ecx1 = crate::u32_to_u64(words.leaf1_ecx);
+        let ebx7 = crate::u32_to_u64(words.leaf7_ebx);
+        let ecx7 = crate::u32_to_u64(words.leaf7_ecx);
         let mut found = pick(ecx1, &LEAF1_ECX).with(pick(ebx7, &LEAF7_EBX));
         let xcr0 = match words.xcr0 {
             Some(xcr0) if words.leaf1_ecx & OSXSAVE != 0 => xcr0,

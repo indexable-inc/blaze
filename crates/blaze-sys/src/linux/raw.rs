@@ -14,6 +14,35 @@ use core::arch::asm;
 
 use crate::Errno;
 
+// linux/mod.rs requires LP64. Keep register conversions const for syscall
+// numbers and flags as well as arguments assembled at run time.
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(super) const fn word(value: u64) -> usize {
+    usize::from_ne_bytes(value.to_ne_bytes())
+}
+
+pub(super) use crate::{overflow, u32_to_usize as unsigned, usize_to_u64 as wide};
+
+/// Sign-extend a kernel int, including negative completion errors.
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(super) const fn signed(value: i32) -> usize {
+    let [a, b, c, d] = value.to_le_bytes();
+    let sign = if value < 0 { 0xff } else { 0 };
+    usize::from_le_bytes([a, b, c, d, sign, sign, sign, sign])
+}
+
+/// An out-of-range socket or file argument is EINVAL.
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(super) fn invalid(_: core::num::TryFromIntError) -> Errno {
+    Errno::Inval
+}
+
 /// The largest result that is a value: the 4095 above it are errors on every architecture
 /// (`IS_ERR_VALUE`). A constant, so the subtraction is done as the crate compiles and
 /// [`check`] has no overflow check in it.

@@ -8,54 +8,55 @@ use std::vec::Vec;
 
 use super::*;
 use crate::Fd;
+use crate::posix::abi_number;
 
 /// The flag sets' members and constants are libc's numbers.
 #[test]
 fn the_constants_are_libcs() {
     let pairs: &[(&str, i64, i64)] = &[
-        ("PROT_READ", Prot::READ.bits() as i64, libc::PROT_READ as i64),
-        ("PROT_WRITE", Prot::WRITE.bits() as i64, libc::PROT_WRITE as i64),
-        ("PROT_EXEC", Prot::EXEC.bits() as i64, libc::PROT_EXEC as i64),
-        ("PROT_NONE", Prot::NONE.bits() as i64, libc::PROT_NONE as i64),
-        ("MAP_SHARED", MapFlags::SHARED.bits() as i64, libc::MAP_SHARED as i64),
-        ("MAP_PRIVATE", MapFlags::PRIVATE.bits() as i64, libc::MAP_PRIVATE as i64),
-        ("MAP_FIXED", MapFlags::FIXED.bits() as i64, libc::MAP_FIXED as i64),
-        ("MAP_ANON", MapFlags::ANONYMOUS.bits() as i64, libc::MAP_ANON as i64),
-        ("MAP_ANONYMOUS", MapFlags::ANONYMOUS.bits() as i64, libc::MAP_ANONYMOUS as i64),
-        ("MAP_NORESERVE", MapFlags::NO_RESERVE.bits() as i64, libc::MAP_NORESERVE as i64),
-        ("MS_ASYNC", MsyncFlags::ASYNC.bits() as i64, libc::MS_ASYNC as i64),
-        ("MS_INVALIDATE", MsyncFlags::INVALIDATE.bits() as i64, libc::MS_INVALIDATE as i64),
-        ("MS_SYNC", MsyncFlags::SYNC.bits() as i64, libc::MS_SYNC as i64),
-        ("POLLIN", PollEvents::IN.bits() as i64, libc::POLLIN as i64),
-        ("POLLPRI", PollEvents::PRI.bits() as i64, libc::POLLPRI as i64),
-        ("POLLOUT", PollEvents::OUT.bits() as i64, libc::POLLOUT as i64),
-        ("POLLERR", PollEvents::ERR.bits() as i64, libc::POLLERR as i64),
-        ("POLLHUP", PollEvents::HUP.bits() as i64, libc::POLLHUP as i64),
-        ("POLLNVAL", PollEvents::NVAL.bits() as i64, libc::POLLNVAL as i64),
-        ("O_RDONLY", OpenFlags::READ.bits() as i64, libc::O_RDONLY as i64),
-        ("O_WRONLY", OpenFlags::WRITE.bits() as i64, libc::O_WRONLY as i64),
-        ("O_RDWR", OpenFlags::READ_WRITE.bits() as i64, libc::O_RDWR as i64),
-        ("O_CREAT", OpenFlags::CREATE.bits() as i64, libc::O_CREAT as i64),
-        ("O_EXCL", OpenFlags::EXCLUSIVE.bits() as i64, libc::O_EXCL as i64),
-        ("O_NOCTTY", OpenFlags::NO_CONTROLLING_TTY.bits() as i64, libc::O_NOCTTY as i64),
-        ("O_APPEND", OpenFlags::APPEND.bits() as i64, libc::O_APPEND as i64),
-        ("O_NONBLOCK", OpenFlags::NONBLOCK.bits() as i64, libc::O_NONBLOCK as i64),
-        ("O_DIRECTORY", OpenFlags::DIRECTORY.bits() as i64, libc::O_DIRECTORY as i64),
-        ("O_NOFOLLOW", OpenFlags::NO_FOLLOW.bits() as i64, libc::O_NOFOLLOW as i64),
-        ("O_CLOEXEC", OpenFlags::CLOSE_ON_EXEC.bits() as i64, libc::O_CLOEXEC as i64),
-        ("O_ACCMODE", O_ACCMODE as i64, libc::O_ACCMODE as i64),
-        ("AT_FDCWD", CWD.raw() as i64, libc::AT_FDCWD as i64),
-        ("F_DUPFD", fd::F_DUPFD as i64, libc::F_DUPFD as i64),
-        ("F_GETFD", fd::F_GETFD as i64, libc::F_GETFD as i64),
-        ("F_SETFD", fd::F_SETFD as i64, libc::F_SETFD as i64),
-        ("F_GETFL", fd::F_GETFL as i64, libc::F_GETFL as i64),
-        ("F_SETFL", fd::F_SETFL as i64, libc::F_SETFL as i64),
-        ("F_DUPFD_CLOEXEC", fd::F_DUPFD_CLOEXEC as i64, libc::F_DUPFD_CLOEXEC as i64),
-        ("FD_CLOEXEC", fd::FD_CLOEXEC as i64, libc::FD_CLOEXEC as i64),
-        ("FIONBIO", FIONBIO as i64, libc::FIONBIO as i64),
-        ("SEEK_DATA", Whence::Data as i64, libc::SEEK_DATA as i64),
-        ("SEEK_HOLE", Whence::Hole as i64, libc::SEEK_HOLE as i64),
-        ("GETENTROPY_MAX", GETENTROPY_MAX as i64, 256),
+        ("PROT_READ", abi_number(Prot::READ.bits()), abi_number(libc::PROT_READ)),
+        ("PROT_WRITE", abi_number(Prot::WRITE.bits()), abi_number(libc::PROT_WRITE)),
+        ("PROT_EXEC", abi_number(Prot::EXEC.bits()), abi_number(libc::PROT_EXEC)),
+        ("PROT_NONE", abi_number(Prot::NONE.bits()), abi_number(libc::PROT_NONE)),
+        ("MAP_SHARED", abi_number(MapFlags::SHARED.bits()), abi_number(libc::MAP_SHARED)),
+        ("MAP_PRIVATE", abi_number(MapFlags::PRIVATE.bits()), abi_number(libc::MAP_PRIVATE)),
+        ("MAP_FIXED", abi_number(MapFlags::FIXED.bits()), abi_number(libc::MAP_FIXED)),
+        ("MAP_ANON", abi_number(MapFlags::ANONYMOUS.bits()), abi_number(libc::MAP_ANON)),
+        ("MAP_ANONYMOUS", abi_number(MapFlags::ANONYMOUS.bits()), abi_number(libc::MAP_ANONYMOUS)),
+        ("MAP_NORESERVE", abi_number(MapFlags::NO_RESERVE.bits()), abi_number(libc::MAP_NORESERVE)),
+        ("MS_ASYNC", abi_number(MsyncFlags::ASYNC.bits()), abi_number(libc::MS_ASYNC)),
+        ("MS_INVALIDATE", abi_number(MsyncFlags::INVALIDATE.bits()), abi_number(libc::MS_INVALIDATE)),
+        ("MS_SYNC", abi_number(MsyncFlags::SYNC.bits()), abi_number(libc::MS_SYNC)),
+        ("POLLIN", abi_number(PollEvents::IN.bits()), abi_number(libc::POLLIN)),
+        ("POLLPRI", abi_number(PollEvents::PRI.bits()), abi_number(libc::POLLPRI)),
+        ("POLLOUT", abi_number(PollEvents::OUT.bits()), abi_number(libc::POLLOUT)),
+        ("POLLERR", abi_number(PollEvents::ERR.bits()), abi_number(libc::POLLERR)),
+        ("POLLHUP", abi_number(PollEvents::HUP.bits()), abi_number(libc::POLLHUP)),
+        ("POLLNVAL", abi_number(PollEvents::NVAL.bits()), abi_number(libc::POLLNVAL)),
+        ("O_RDONLY", abi_number(OpenFlags::READ.bits()), abi_number(libc::O_RDONLY)),
+        ("O_WRONLY", abi_number(OpenFlags::WRITE.bits()), abi_number(libc::O_WRONLY)),
+        ("O_RDWR", abi_number(OpenFlags::READ_WRITE.bits()), abi_number(libc::O_RDWR)),
+        ("O_CREAT", abi_number(OpenFlags::CREATE.bits()), abi_number(libc::O_CREAT)),
+        ("O_EXCL", abi_number(OpenFlags::EXCLUSIVE.bits()), abi_number(libc::O_EXCL)),
+        ("O_NOCTTY", abi_number(OpenFlags::NO_CONTROLLING_TTY.bits()), abi_number(libc::O_NOCTTY)),
+        ("O_APPEND", abi_number(OpenFlags::APPEND.bits()), abi_number(libc::O_APPEND)),
+        ("O_NONBLOCK", abi_number(OpenFlags::NONBLOCK.bits()), abi_number(libc::O_NONBLOCK)),
+        ("O_DIRECTORY", abi_number(OpenFlags::DIRECTORY.bits()), abi_number(libc::O_DIRECTORY)),
+        ("O_NOFOLLOW", abi_number(OpenFlags::NO_FOLLOW.bits()), abi_number(libc::O_NOFOLLOW)),
+        ("O_CLOEXEC", abi_number(OpenFlags::CLOSE_ON_EXEC.bits()), abi_number(libc::O_CLOEXEC)),
+        ("O_ACCMODE", abi_number(O_ACCMODE), abi_number(libc::O_ACCMODE)),
+        ("AT_FDCWD", abi_number(CWD.raw()), abi_number(libc::AT_FDCWD)),
+        ("F_DUPFD", abi_number(fd::F_DUPFD), abi_number(libc::F_DUPFD)),
+        ("F_GETFD", abi_number(fd::F_GETFD), abi_number(libc::F_GETFD)),
+        ("F_SETFD", abi_number(fd::F_SETFD), abi_number(libc::F_SETFD)),
+        ("F_GETFL", abi_number(fd::F_GETFL), abi_number(libc::F_GETFL)),
+        ("F_SETFL", abi_number(fd::F_SETFL), abi_number(libc::F_SETFL)),
+        ("F_DUPFD_CLOEXEC", abi_number(fd::F_DUPFD_CLOEXEC), abi_number(libc::F_DUPFD_CLOEXEC)),
+        ("FD_CLOEXEC", abi_number(fd::FD_CLOEXEC), abi_number(libc::FD_CLOEXEC)),
+        ("FIONBIO", abi_number(FIONBIO), abi_number(libc::FIONBIO)),
+        ("SEEK_DATA", Whence::Data as i64, abi_number(libc::SEEK_DATA)),
+        ("SEEK_HOLE", Whence::Hole as i64, abi_number(libc::SEEK_HOLE)),
+        ("GETENTROPY_MAX", abi_number(GETENTROPY_MAX), 256),
     ];
     for &(name, ours, libcs) in pairs {
         assert_eq!(ours, libcs, "{name}");
@@ -69,112 +70,112 @@ fn the_constants_are_libcs() {
 #[cfg(target_os = "linux")]
 fn os_constants() -> Vec<(&'static str, i64, i64)> {
     vec![
-        ("MAP_POPULATE", MapFlags::POPULATE.bits() as i64, libc::MAP_POPULATE as i64),
-        ("O_DIRECT", OpenFlags::DIRECT.bits() as i64, libc::O_DIRECT as i64),
-        ("O_PATH", OpenFlags::PATH.bits() as i64, libc::O_PATH as i64),
-        ("EFD_CLOEXEC", EventFlags::CLOSE_ON_EXEC.bits() as i64, libc::EFD_CLOEXEC as i64),
-        ("EFD_NONBLOCK", EventFlags::NONBLOCK.bits() as i64, libc::EFD_NONBLOCK as i64),
-        ("MFD_CLOEXEC", MemfdFlags::CLOSE_ON_EXEC.bits() as i64, libc::MFD_CLOEXEC as i64),
-        ("MFD_ALLOW_SEALING", MemfdFlags::ALLOW_SEALING.bits() as i64, libc::MFD_ALLOW_SEALING as i64),
-        ("F_ADD_SEALS", fd::F_ADD_SEALS as i64, libc::F_ADD_SEALS as i64),
-        ("F_SEAL_SHRINK", Seals::SHRINK.bits() as i64, libc::F_SEAL_SHRINK as i64),
-        ("F_SEAL_GROW", Seals::GROW.bits() as i64, libc::F_SEAL_GROW as i64),
-        ("F_SEAL_SEAL", Seals::SEAL.bits() as i64, libc::F_SEAL_SEAL as i64),
-        ("F_SEAL_WRITE", Seals::WRITE.bits() as i64, libc::F_SEAL_WRITE as i64),
-        ("FALLOC_FL_KEEP_SIZE", FallocateFlags::KEEP_SIZE.bits() as i64, libc::FALLOC_FL_KEEP_SIZE as i64),
-        ("FALLOC_FL_PUNCH_HOLE", FallocateFlags::PUNCH_HOLE.bits() as i64, libc::FALLOC_FL_PUNCH_HOLE as i64),
-        ("IN_CLOEXEC", InotifyFlags::CLOSE_ON_EXEC.bits() as i64, libc::IN_CLOEXEC as i64),
-        ("IN_NONBLOCK", InotifyFlags::NONBLOCK.bits() as i64, libc::IN_NONBLOCK as i64),
-        ("IN_CREATE", InotifyMask::CREATE.bits() as i64, libc::IN_CREATE as i64),
-        ("IN_MOVED_TO", InotifyMask::MOVED_TO.bits() as i64, libc::IN_MOVED_TO as i64),
-        ("IN_MOVED_FROM", InotifyMask::MOVED_FROM.bits() as i64, libc::IN_MOVED_FROM as i64),
-        ("IN_DELETE", InotifyMask::DELETE.bits() as i64, libc::IN_DELETE as i64),
-        ("IN_DELETE_SELF", InotifyMask::DELETE_SELF.bits() as i64, libc::IN_DELETE_SELF as i64),
-        ("IN_MOVE_SELF", InotifyMask::MOVE_SELF.bits() as i64, libc::IN_MOVE_SELF as i64),
-        ("IN_MODIFY", InotifyMask::MODIFY.bits() as i64, libc::IN_MODIFY as i64),
-        ("IN_CLOSE_WRITE", InotifyMask::CLOSE_WRITE.bits() as i64, libc::IN_CLOSE_WRITE as i64),
-        ("IN_ATTRIB", InotifyMask::ATTRIB.bits() as i64, libc::IN_ATTRIB as i64),
-        ("IN_EXCL_UNLINK", InotifyMask::EXCLUDE_UNLINKED.bits() as i64, libc::IN_EXCL_UNLINK as i64),
-        ("IN_Q_OVERFLOW", InotifyMask::OVERFLOW.bits() as i64, libc::IN_Q_OVERFLOW as i64),
-        ("IN_IGNORED", InotifyMask::IGNORED.bits() as i64, libc::IN_IGNORED as i64),
-        ("IN_ISDIR", InotifyMask::IS_DIR.bits() as i64, libc::IN_ISDIR as i64),
-        ("CLOCK_REALTIME", CLOCK_REALTIME as i64, libc::CLOCK_REALTIME as i64),
-        ("CLOCK_MONOTONIC", CLOCK_MONOTONIC as i64, libc::CLOCK_MONOTONIC as i64),
-        ("CLOCK_PROCESS_CPUTIME_ID", CLOCK_PROCESS_CPUTIME_ID as i64, libc::CLOCK_PROCESS_CPUTIME_ID as i64),
-        ("CLOCK_THREAD_CPUTIME_ID", CLOCK_THREAD_CPUTIME_ID as i64, libc::CLOCK_THREAD_CPUTIME_ID as i64),
-        ("CLOCK_MONOTONIC_RAW", CLOCK_MONOTONIC_RAW as i64, libc::CLOCK_MONOTONIC_RAW as i64),
-        ("CLOCK_MONOTONIC_COARSE", CLOCK_MONOTONIC_COARSE as i64, libc::CLOCK_MONOTONIC_COARSE as i64),
-        ("CLOCK_BOOTTIME", CLOCK_BOOTTIME as i64, libc::CLOCK_BOOTTIME as i64),
+        ("MAP_POPULATE", abi_number(MapFlags::POPULATE.bits()), abi_number(libc::MAP_POPULATE)),
+        ("O_DIRECT", abi_number(OpenFlags::DIRECT.bits()), abi_number(libc::O_DIRECT)),
+        ("O_PATH", abi_number(OpenFlags::PATH.bits()), abi_number(libc::O_PATH)),
+        ("EFD_CLOEXEC", abi_number(EventFlags::CLOSE_ON_EXEC.bits()), abi_number(libc::EFD_CLOEXEC)),
+        ("EFD_NONBLOCK", abi_number(EventFlags::NONBLOCK.bits()), abi_number(libc::EFD_NONBLOCK)),
+        ("MFD_CLOEXEC", abi_number(MemfdFlags::CLOSE_ON_EXEC.bits()), abi_number(libc::MFD_CLOEXEC)),
+        ("MFD_ALLOW_SEALING", abi_number(MemfdFlags::ALLOW_SEALING.bits()), abi_number(libc::MFD_ALLOW_SEALING)),
+        ("F_ADD_SEALS", abi_number(fd::F_ADD_SEALS), abi_number(libc::F_ADD_SEALS)),
+        ("F_SEAL_SHRINK", abi_number(Seals::SHRINK.bits()), abi_number(libc::F_SEAL_SHRINK)),
+        ("F_SEAL_GROW", abi_number(Seals::GROW.bits()), abi_number(libc::F_SEAL_GROW)),
+        ("F_SEAL_SEAL", abi_number(Seals::SEAL.bits()), abi_number(libc::F_SEAL_SEAL)),
+        ("F_SEAL_WRITE", abi_number(Seals::WRITE.bits()), abi_number(libc::F_SEAL_WRITE)),
+        ("FALLOC_FL_KEEP_SIZE", abi_number(FallocateFlags::KEEP_SIZE.bits()), abi_number(libc::FALLOC_FL_KEEP_SIZE)),
+        ("FALLOC_FL_PUNCH_HOLE", abi_number(FallocateFlags::PUNCH_HOLE.bits()), abi_number(libc::FALLOC_FL_PUNCH_HOLE)),
+        ("IN_CLOEXEC", abi_number(InotifyFlags::CLOSE_ON_EXEC.bits()), abi_number(libc::IN_CLOEXEC)),
+        ("IN_NONBLOCK", abi_number(InotifyFlags::NONBLOCK.bits()), abi_number(libc::IN_NONBLOCK)),
+        ("IN_CREATE", abi_number(InotifyMask::CREATE.bits()), abi_number(libc::IN_CREATE)),
+        ("IN_MOVED_TO", abi_number(InotifyMask::MOVED_TO.bits()), abi_number(libc::IN_MOVED_TO)),
+        ("IN_MOVED_FROM", abi_number(InotifyMask::MOVED_FROM.bits()), abi_number(libc::IN_MOVED_FROM)),
+        ("IN_DELETE", abi_number(InotifyMask::DELETE.bits()), abi_number(libc::IN_DELETE)),
+        ("IN_DELETE_SELF", abi_number(InotifyMask::DELETE_SELF.bits()), abi_number(libc::IN_DELETE_SELF)),
+        ("IN_MOVE_SELF", abi_number(InotifyMask::MOVE_SELF.bits()), abi_number(libc::IN_MOVE_SELF)),
+        ("IN_MODIFY", abi_number(InotifyMask::MODIFY.bits()), abi_number(libc::IN_MODIFY)),
+        ("IN_CLOSE_WRITE", abi_number(InotifyMask::CLOSE_WRITE.bits()), abi_number(libc::IN_CLOSE_WRITE)),
+        ("IN_ATTRIB", abi_number(InotifyMask::ATTRIB.bits()), abi_number(libc::IN_ATTRIB)),
+        ("IN_EXCL_UNLINK", abi_number(InotifyMask::EXCLUDE_UNLINKED.bits()), abi_number(libc::IN_EXCL_UNLINK)),
+        ("IN_Q_OVERFLOW", abi_number(InotifyMask::OVERFLOW.bits()), abi_number(libc::IN_Q_OVERFLOW)),
+        ("IN_IGNORED", abi_number(InotifyMask::IGNORED.bits()), abi_number(libc::IN_IGNORED)),
+        ("IN_ISDIR", abi_number(InotifyMask::IS_DIR.bits()), abi_number(libc::IN_ISDIR)),
+        ("CLOCK_REALTIME", abi_number(CLOCK_REALTIME), abi_number(libc::CLOCK_REALTIME)),
+        ("CLOCK_MONOTONIC", abi_number(CLOCK_MONOTONIC), abi_number(libc::CLOCK_MONOTONIC)),
+        ("CLOCK_PROCESS_CPUTIME_ID", abi_number(CLOCK_PROCESS_CPUTIME_ID), abi_number(libc::CLOCK_PROCESS_CPUTIME_ID)),
+        ("CLOCK_THREAD_CPUTIME_ID", abi_number(CLOCK_THREAD_CPUTIME_ID), abi_number(libc::CLOCK_THREAD_CPUTIME_ID)),
+        ("CLOCK_MONOTONIC_RAW", abi_number(CLOCK_MONOTONIC_RAW), abi_number(libc::CLOCK_MONOTONIC_RAW)),
+        ("CLOCK_MONOTONIC_COARSE", abi_number(CLOCK_MONOTONIC_COARSE), abi_number(libc::CLOCK_MONOTONIC_COARSE)),
+        ("CLOCK_BOOTTIME", abi_number(CLOCK_BOOTTIME), abi_number(libc::CLOCK_BOOTTIME)),
     ]
 }
 
 #[cfg(target_os = "macos")]
 fn os_constants() -> Vec<(&'static str, i64, i64)> {
     vec![
-        ("MAP_NOCACHE", MapFlags::NO_CACHE.bits() as i64, libc::MAP_NOCACHE as i64),
-        ("MAP_JIT", MapFlags::JIT.bits() as i64, libc::MAP_JIT as i64),
-        ("MADV_RANDOM", Advice::Random.raw() as i64, libc::MADV_RANDOM as i64),
-        ("MADV_SEQUENTIAL", Advice::Sequential.raw() as i64, libc::MADV_SEQUENTIAL as i64),
-        ("MADV_WILLNEED", Advice::WillNeed.raw() as i64, libc::MADV_WILLNEED as i64),
-        ("MADV_DONTNEED", Advice::DontNeed.raw() as i64, libc::MADV_DONTNEED as i64),
-        ("MADV_FREE", Advice::Free.raw() as i64, libc::MADV_FREE as i64),
-        ("MADV_FREE_REUSABLE", Advice::FreeReusable.raw() as i64, libc::MADV_FREE_REUSABLE as i64),
-        ("MADV_FREE_REUSE", Advice::FreeReuse.raw() as i64, libc::MADV_FREE_REUSE as i64),
-        ("MADV_PAGEOUT", Advice::PageOut.raw() as i64, 10),
-        ("O_SHLOCK", OpenFlags::SHLOCK.bits() as i64, libc::O_SHLOCK as i64),
-        ("O_EXLOCK", OpenFlags::EXLOCK.bits() as i64, libc::O_EXLOCK as i64),
-        ("O_RESOLVE_BENEATH", OpenFlags::RESOLVE_BENEATH.bits() as i64, 0x0000_1000),
-        ("O_SYMLINK", OpenFlags::SYMLINK.bits() as i64, libc::O_SYMLINK as i64),
-        ("O_DSYNC", OpenFlags::DATA_SYNC.bits() as i64, libc::O_DSYNC as i64),
-        ("O_EVTONLY", OpenFlags::EVTONLY.bits() as i64, libc::O_EVTONLY as i64),
-        ("EVFILT_READ", Filter::READ.0 as i64, libc::EVFILT_READ as i64),
-        ("EVFILT_WRITE", Filter::WRITE.0 as i64, libc::EVFILT_WRITE as i64),
-        ("EVFILT_VNODE", Filter::VNODE.0 as i64, libc::EVFILT_VNODE as i64),
-        ("EVFILT_PROC", Filter::PROC.0 as i64, libc::EVFILT_PROC as i64),
-        ("EVFILT_TIMER", Filter::TIMER.0 as i64, libc::EVFILT_TIMER as i64),
-        ("EVFILT_USER", Filter::USER.0 as i64, libc::EVFILT_USER as i64),
-        ("EV_ADD", KeventFlags::ADD.bits() as i64, libc::EV_ADD as i64),
-        ("EV_DELETE", KeventFlags::DELETE.bits() as i64, libc::EV_DELETE as i64),
-        ("EV_ENABLE", KeventFlags::ENABLE.bits() as i64, libc::EV_ENABLE as i64),
-        ("EV_DISABLE", KeventFlags::DISABLE.bits() as i64, libc::EV_DISABLE as i64),
-        ("EV_ONESHOT", KeventFlags::ONESHOT.bits() as i64, libc::EV_ONESHOT as i64),
-        ("EV_CLEAR", KeventFlags::CLEAR.bits() as i64, libc::EV_CLEAR as i64),
-        ("EV_RECEIPT", KeventFlags::RECEIPT.bits() as i64, libc::EV_RECEIPT as i64),
-        ("EV_DISPATCH", KeventFlags::DISPATCH.bits() as i64, libc::EV_DISPATCH as i64),
-        ("EV_ERROR", KeventFlags::ERROR.bits() as i64, libc::EV_ERROR as i64),
-        ("EV_EOF", KeventFlags::EOF.bits() as i64, libc::EV_EOF as i64),
-        ("NOTE_DELETE", NoteFlags::DELETE.bits() as i64, libc::NOTE_DELETE as i64),
-        ("NOTE_WRITE", NoteFlags::WRITE.bits() as i64, libc::NOTE_WRITE as i64),
-        ("NOTE_EXTEND", NoteFlags::EXTEND.bits() as i64, libc::NOTE_EXTEND as i64),
-        ("NOTE_ATTRIB", NoteFlags::ATTRIB.bits() as i64, libc::NOTE_ATTRIB as i64),
-        ("NOTE_LINK", NoteFlags::LINK.bits() as i64, libc::NOTE_LINK as i64),
-        ("NOTE_RENAME", NoteFlags::RENAME.bits() as i64, libc::NOTE_RENAME as i64),
-        ("NOTE_REVOKE", NoteFlags::REVOKE.bits() as i64, libc::NOTE_REVOKE as i64),
-        ("NOTE_TRIGGER", NoteFlags::TRIGGER.bits() as i64, libc::NOTE_TRIGGER as i64),
-        ("NOTE_EXITSTATUS", NoteFlags::EXIT_STATUS.bits() as i64, libc::NOTE_EXITSTATUS as i64),
-        ("NOTE_EXIT", NoteFlags::EXIT.bits() as i64, libc::NOTE_EXIT as i64),
-        ("F_PREALLOCATE", fd::F_PREALLOCATE as i64, libc::F_PREALLOCATE as i64),
-        ("F_RDADVISE", fd::F_RDADVISE as i64, libc::F_RDADVISE as i64),
-        ("F_RDAHEAD", fd::F_RDAHEAD as i64, libc::F_RDAHEAD as i64),
-        ("F_NOCACHE", fd::F_NOCACHE as i64, libc::F_NOCACHE as i64),
-        ("F_GETPATH", F_GETPATH as i64, libc::F_GETPATH as i64),
-        ("F_FULLFSYNC", fd::F_FULLFSYNC as i64, libc::F_FULLFSYNC as i64),
-        ("F_GLOBAL_NOCACHE", fd::F_GLOBAL_NOCACHE as i64, libc::F_GLOBAL_NOCACHE as i64),
-        ("F_BARRIERFSYNC", fd::F_BARRIERFSYNC as i64, libc::F_BARRIERFSYNC as i64),
-        ("F_PUNCHHOLE", fd::F_PUNCHHOLE as i64, libc::F_PUNCHHOLE as i64),
-        ("F_ALLOCATECONTIG", AllocateFlags::CONTIGUOUS.bits() as i64, libc::F_ALLOCATECONTIG as i64),
-        ("F_ALLOCATEALL", AllocateFlags::ALL.bits() as i64, libc::F_ALLOCATEALL as i64),
-        ("F_ALLOCATEPERSIST", AllocateFlags::PERSIST.bits() as i64, libc::F_ALLOCATEPERSIST as i64),
-        ("F_PEOFPOSMODE", PosMode::PHYSICAL_END.0 as i64, libc::F_PEOFPOSMODE as i64),
-        ("F_VOLPOSMODE", PosMode::VOLUME.0 as i64, libc::F_VOLPOSMODE as i64),
-        ("CLOCK_REALTIME", CLOCK_REALTIME as i64, libc::CLOCK_REALTIME as i64),
-        ("CLOCK_MONOTONIC", CLOCK_MONOTONIC as i64, libc::CLOCK_MONOTONIC as i64),
-        ("CLOCK_MONOTONIC_RAW", CLOCK_MONOTONIC_RAW as i64, libc::CLOCK_MONOTONIC_RAW as i64),
-        ("CLOCK_MONOTONIC_RAW_APPROX", CLOCK_MONOTONIC_RAW_APPROX as i64, libc::CLOCK_MONOTONIC_RAW_APPROX as i64),
-        ("CLOCK_UPTIME_RAW", CLOCK_UPTIME_RAW as i64, libc::CLOCK_UPTIME_RAW as i64),
-        ("CLOCK_UPTIME_RAW_APPROX", CLOCK_UPTIME_RAW_APPROX as i64, libc::CLOCK_UPTIME_RAW_APPROX as i64),
-        ("CLOCK_PROCESS_CPUTIME_ID", CLOCK_PROCESS_CPUTIME_ID as i64, libc::CLOCK_PROCESS_CPUTIME_ID as i64),
-        ("CLOCK_THREAD_CPUTIME_ID", CLOCK_THREAD_CPUTIME_ID as i64, libc::CLOCK_THREAD_CPUTIME_ID as i64),
+        ("MAP_NOCACHE", abi_number(MapFlags::NO_CACHE.bits()), abi_number(libc::MAP_NOCACHE)),
+        ("MAP_JIT", abi_number(MapFlags::JIT.bits()), abi_number(libc::MAP_JIT)),
+        ("MADV_RANDOM", abi_number(Advice::Random.raw()), abi_number(libc::MADV_RANDOM)),
+        ("MADV_SEQUENTIAL", abi_number(Advice::Sequential.raw()), abi_number(libc::MADV_SEQUENTIAL)),
+        ("MADV_WILLNEED", abi_number(Advice::WillNeed.raw()), abi_number(libc::MADV_WILLNEED)),
+        ("MADV_DONTNEED", abi_number(Advice::DontNeed.raw()), abi_number(libc::MADV_DONTNEED)),
+        ("MADV_FREE", abi_number(Advice::Free.raw()), abi_number(libc::MADV_FREE)),
+        ("MADV_FREE_REUSABLE", abi_number(Advice::FreeReusable.raw()), abi_number(libc::MADV_FREE_REUSABLE)),
+        ("MADV_FREE_REUSE", abi_number(Advice::FreeReuse.raw()), abi_number(libc::MADV_FREE_REUSE)),
+        ("MADV_PAGEOUT", abi_number(Advice::PageOut.raw()), 10),
+        ("O_SHLOCK", abi_number(OpenFlags::SHLOCK.bits()), abi_number(libc::O_SHLOCK)),
+        ("O_EXLOCK", abi_number(OpenFlags::EXLOCK.bits()), abi_number(libc::O_EXLOCK)),
+        ("O_RESOLVE_BENEATH", abi_number(OpenFlags::RESOLVE_BENEATH.bits()), 0x0000_1000),
+        ("O_SYMLINK", abi_number(OpenFlags::SYMLINK.bits()), abi_number(libc::O_SYMLINK)),
+        ("O_DSYNC", abi_number(OpenFlags::DATA_SYNC.bits()), abi_number(libc::O_DSYNC)),
+        ("O_EVTONLY", abi_number(OpenFlags::EVTONLY.bits()), abi_number(libc::O_EVTONLY)),
+        ("EVFILT_READ", abi_number(Filter::READ.0), abi_number(libc::EVFILT_READ)),
+        ("EVFILT_WRITE", abi_number(Filter::WRITE.0), abi_number(libc::EVFILT_WRITE)),
+        ("EVFILT_VNODE", abi_number(Filter::VNODE.0), abi_number(libc::EVFILT_VNODE)),
+        ("EVFILT_PROC", abi_number(Filter::PROC.0), abi_number(libc::EVFILT_PROC)),
+        ("EVFILT_TIMER", abi_number(Filter::TIMER.0), abi_number(libc::EVFILT_TIMER)),
+        ("EVFILT_USER", abi_number(Filter::USER.0), abi_number(libc::EVFILT_USER)),
+        ("EV_ADD", abi_number(KeventFlags::ADD.bits()), abi_number(libc::EV_ADD)),
+        ("EV_DELETE", abi_number(KeventFlags::DELETE.bits()), abi_number(libc::EV_DELETE)),
+        ("EV_ENABLE", abi_number(KeventFlags::ENABLE.bits()), abi_number(libc::EV_ENABLE)),
+        ("EV_DISABLE", abi_number(KeventFlags::DISABLE.bits()), abi_number(libc::EV_DISABLE)),
+        ("EV_ONESHOT", abi_number(KeventFlags::ONESHOT.bits()), abi_number(libc::EV_ONESHOT)),
+        ("EV_CLEAR", abi_number(KeventFlags::CLEAR.bits()), abi_number(libc::EV_CLEAR)),
+        ("EV_RECEIPT", abi_number(KeventFlags::RECEIPT.bits()), abi_number(libc::EV_RECEIPT)),
+        ("EV_DISPATCH", abi_number(KeventFlags::DISPATCH.bits()), abi_number(libc::EV_DISPATCH)),
+        ("EV_ERROR", abi_number(KeventFlags::ERROR.bits()), abi_number(libc::EV_ERROR)),
+        ("EV_EOF", abi_number(KeventFlags::EOF.bits()), abi_number(libc::EV_EOF)),
+        ("NOTE_DELETE", abi_number(NoteFlags::DELETE.bits()), abi_number(libc::NOTE_DELETE)),
+        ("NOTE_WRITE", abi_number(NoteFlags::WRITE.bits()), abi_number(libc::NOTE_WRITE)),
+        ("NOTE_EXTEND", abi_number(NoteFlags::EXTEND.bits()), abi_number(libc::NOTE_EXTEND)),
+        ("NOTE_ATTRIB", abi_number(NoteFlags::ATTRIB.bits()), abi_number(libc::NOTE_ATTRIB)),
+        ("NOTE_LINK", abi_number(NoteFlags::LINK.bits()), abi_number(libc::NOTE_LINK)),
+        ("NOTE_RENAME", abi_number(NoteFlags::RENAME.bits()), abi_number(libc::NOTE_RENAME)),
+        ("NOTE_REVOKE", abi_number(NoteFlags::REVOKE.bits()), abi_number(libc::NOTE_REVOKE)),
+        ("NOTE_TRIGGER", abi_number(NoteFlags::TRIGGER.bits()), abi_number(libc::NOTE_TRIGGER)),
+        ("NOTE_EXITSTATUS", abi_number(NoteFlags::EXIT_STATUS.bits()), abi_number(libc::NOTE_EXITSTATUS)),
+        ("NOTE_EXIT", abi_number(NoteFlags::EXIT.bits()), abi_number(libc::NOTE_EXIT)),
+        ("F_PREALLOCATE", abi_number(fd::F_PREALLOCATE), abi_number(libc::F_PREALLOCATE)),
+        ("F_RDADVISE", abi_number(fd::F_RDADVISE), abi_number(libc::F_RDADVISE)),
+        ("F_RDAHEAD", abi_number(fd::F_RDAHEAD), abi_number(libc::F_RDAHEAD)),
+        ("F_NOCACHE", abi_number(fd::F_NOCACHE), abi_number(libc::F_NOCACHE)),
+        ("F_GETPATH", abi_number(F_GETPATH), abi_number(libc::F_GETPATH)),
+        ("F_FULLFSYNC", abi_number(fd::F_FULLFSYNC), abi_number(libc::F_FULLFSYNC)),
+        ("F_GLOBAL_NOCACHE", abi_number(fd::F_GLOBAL_NOCACHE), abi_number(libc::F_GLOBAL_NOCACHE)),
+        ("F_BARRIERFSYNC", abi_number(fd::F_BARRIERFSYNC), abi_number(libc::F_BARRIERFSYNC)),
+        ("F_PUNCHHOLE", abi_number(fd::F_PUNCHHOLE), abi_number(libc::F_PUNCHHOLE)),
+        ("F_ALLOCATECONTIG", abi_number(AllocateFlags::CONTIGUOUS.bits()), abi_number(libc::F_ALLOCATECONTIG)),
+        ("F_ALLOCATEALL", abi_number(AllocateFlags::ALL.bits()), abi_number(libc::F_ALLOCATEALL)),
+        ("F_ALLOCATEPERSIST", abi_number(AllocateFlags::PERSIST.bits()), abi_number(libc::F_ALLOCATEPERSIST)),
+        ("F_PEOFPOSMODE", abi_number(PosMode::PHYSICAL_END.0), abi_number(libc::F_PEOFPOSMODE)),
+        ("F_VOLPOSMODE", abi_number(PosMode::VOLUME.0), abi_number(libc::F_VOLPOSMODE)),
+        ("CLOCK_REALTIME", abi_number(CLOCK_REALTIME), abi_number(libc::CLOCK_REALTIME)),
+        ("CLOCK_MONOTONIC", abi_number(CLOCK_MONOTONIC), abi_number(libc::CLOCK_MONOTONIC)),
+        ("CLOCK_MONOTONIC_RAW", abi_number(CLOCK_MONOTONIC_RAW), abi_number(libc::CLOCK_MONOTONIC_RAW)),
+        ("CLOCK_MONOTONIC_RAW_APPROX", abi_number(CLOCK_MONOTONIC_RAW_APPROX), abi_number(libc::CLOCK_MONOTONIC_RAW_APPROX)),
+        ("CLOCK_UPTIME_RAW", abi_number(CLOCK_UPTIME_RAW), abi_number(libc::CLOCK_UPTIME_RAW)),
+        ("CLOCK_UPTIME_RAW_APPROX", abi_number(CLOCK_UPTIME_RAW_APPROX), abi_number(libc::CLOCK_UPTIME_RAW_APPROX)),
+        ("CLOCK_PROCESS_CPUTIME_ID", abi_number(CLOCK_PROCESS_CPUTIME_ID), abi_number(libc::CLOCK_PROCESS_CPUTIME_ID)),
+        ("CLOCK_THREAD_CPUTIME_ID", abi_number(CLOCK_THREAD_CPUTIME_ID), abi_number(libc::CLOCK_THREAD_CPUTIME_ID)),
     ]
 }
 
@@ -340,7 +341,7 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
     ];
     // SAFETY: the two iovecs cover distinct writable arrays kept live through preadv.
     let libcs = unsafe { libc::preadv(raw, iov.as_ptr(), 2, 2) };
-    assert_eq!(read as isize, libcs);
+    assert_eq!(isize::try_from(read).expect("read count"), libcs);
     assert_eq!((&a, &b), (&la, &lb));
     assert_eq!((&a, &b), (b"llo", b" worl"));
     assert_eq!(preadv(fd, &mut [IoSliceMut::new(&mut a)], u64::MAX), Err(crate::Errno::Inval));
@@ -402,7 +403,7 @@ fn evtonly_vnode_watch_reports_mutations() {
         .with(NoteFlags::RENAME)
         .with(NoteFlags::REVOKE);
     let add = Kevent {
-        ident: vnode.fd().raw() as usize,
+        ident: usize::try_from(vnode.fd().raw()).expect("fd"),
         filter: Filter::VNODE,
         flags: KeventFlags::ADD.with(KeventFlags::CLEAR),
         fflags: all_notes,
@@ -427,7 +428,7 @@ fn evtonly_vnode_watch_reports_mutations() {
     let fflags = out[0].fflags;
     assert!(fflags.contains(NoteFlags::DELETE), "expected NOTE_DELETE, got {fflags:?}");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("clean test directory");
 }
 
 /// `poll`'s milliseconds round up and cap.
@@ -456,7 +457,7 @@ fn a_memfd_takes_seals() {
 #[test]
 fn fcntl_getpath_reads_open_file_path() {
     let file = openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
-    let mut buf = [0u8; crate::posix::proc::PATH_MAX as usize];
+    let mut buf = [0u8; crate::u32_to_usize(crate::posix::proc::PATH_MAX.unsigned_abs())];
     let len = fcntl_getpath(file.fd(), &mut buf).unwrap();
     assert!(len > 0 && buf[len] == 0);
     assert!(buf[..len].ends_with(b"/bin/sh"), "unexpected path: {:?}", core::str::from_utf8(&buf[..len]));
@@ -478,12 +479,18 @@ fn pread_uninit_reads_into_uninit_buffer() {
     }
 }
 
+fn reset_test_dir(dir: &std::path::Path) {
+    if let Err(error) = std::fs::remove_dir_all(dir) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+    }
+    std::fs::create_dir_all(dir).expect("create test directory");
+}
+
 /// `pwritev` and `preadv` round-trip scattered buffers at explicit offsets on both macOS and Linux.
 #[test]
 fn pwritev_and_preadv_round_trip() {
     let dir = std::env::temp_dir().join(format!("blaze-sys-pwritev-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    reset_test_dir(&dir);
     let path = dir.join("vec.bin");
     let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
 
@@ -502,7 +509,7 @@ fn pwritev_and_preadv_round_trip() {
     assert_eq!((&a, &b), (b"hello ", b"blaze!"));
 
     drop(file);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("clean test directory");
 }
 
 /// `rename_at_ex` enforces `EXCL` (refusing an existing target) and atomically swaps with `SWAP`.
@@ -511,8 +518,7 @@ fn rename_at_ex_excl_and_swap() {
     use crate::posix::proc::{RenameFlags, rename_at_ex};
 
     let dir = std::env::temp_dir().join(format!("blaze-sys-rename-ex-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    reset_test_dir(&dir);
     let a = dir.join("a");
     let b = dir.join("b");
     let c = dir.join("c");
@@ -547,7 +553,7 @@ fn rename_at_ex_excl_and_swap() {
     assert_eq!(std::fs::read(&c).unwrap(), b"beta");
 
     drop(dir_fd);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("clean test directory");
 }
 
 /// macOS `set_read_ahead`, `set_global_no_cache`, `read_advise`, `get_io_policy`/`set_io_policy`,
@@ -558,8 +564,7 @@ fn macos_fcntl_cache_read_ahead_and_io_policy() {
     use crate::posix::proc::{CloneFlags, fclonefile_at};
 
     let dir = std::env::temp_dir().join(format!("blaze-sys-macos-io-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    reset_test_dir(&dir);
     let src = dir.join("src.bin");
     let csrc = std::ffi::CString::new(src.to_str().unwrap()).unwrap();
     let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
@@ -576,7 +581,7 @@ fn macos_fcntl_cache_read_ahead_and_io_policy() {
     set_read_ahead(file.fd(), true).unwrap();
     set_global_no_cache(file.fd(), true).unwrap();
     set_global_no_cache(file.fd(), false).unwrap();
-    read_advise(file.fd(), 0, payload.len() as u32).unwrap();
+    read_advise(file.fd(), 0, u32::try_from(payload.len()).expect("payload size")).unwrap();
 
     let prev = get_io_policy(IoScope::Thread).unwrap();
     set_io_policy(IoScope::Thread, IoPolicy::Throttle).unwrap();
@@ -599,5 +604,5 @@ fn macos_fcntl_cache_read_ahead_and_io_policy() {
 
     drop(dir_fd);
     drop(file);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("clean test directory");
 }

@@ -30,7 +30,7 @@
 use core::{cell::Cell, fmt};
 // The global allocator's and the daemon's hooks (`heap_committed_by`, `heap_pages_by`,
 // `resident_by`) are set once for the process: blaze-own's spinning once-cell, as `sync::Once`.
-use crate::sync::{Once, once};
+use crate::sync::{Once, once, set_once};
 
 // `core`'s even under `cfg(blaze_check)`: the counters are process-wide statics every test
 // shares, and a model execution restarts a checker atomic from its initial value and writes
@@ -157,7 +157,7 @@ const _: () = {
     let mut i = 0;
     let mut tags: &[Tag] = &Tag::ALL;
     while let [tag, rest @ ..] = tags {
-        assert!(*tag as usize == i, "Tag::ALL is in discriminant order");
+        assert!(tag.index() == i, "Tag::ALL is in discriminant order");
         i += 1;
         tags = rest;
     }
@@ -339,13 +339,6 @@ pub fn resident_by(read: fn() -> Option<u64>) {
     set_once(&RESIDENT, read);
 }
 
-/// Sets `cell` to `value` unless a first call set it already (the first call wins, as each hook's
-/// doc says). Allocates nothing and takes no lock: a second caller racing the first spins for
-/// the store of one pointer.
-fn set_once<T>(cell: &Once<T>, value: T) {
-    _ = crate::sync::once_value(cell.get_or_try_init(|| Ok::<T, core::convert::Infallible>(value)));
-}
-
 /// The process's footprint now, as the system counts it ([`resident_by`]); `None` where nothing
 /// says how, or the system did not answer. One system call; not for an allocator's path.
 pub fn resident() -> Option<u64> {
@@ -394,8 +387,15 @@ fn line(tag: Tag) -> &'static Line {
     LINES.get(tag.index()).unwrap_or_else(|| crate::sync::abort())
 }
 
-fn as_u64(bytes: usize) -> u64 {
-    bytes as u64
+#[inline]
+pub(crate) const fn as_u64(bytes: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_le_bytes(bytes.to_le_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = bytes.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
 }
 
 /// `tag` holds `bytes` more.
@@ -814,7 +814,7 @@ impl Snapshot {
 /// explicitly tracked purged extents (clamped at 0).
 fn total_purged(chunks_cold: u64, blocks_cold: usize, explicit_purged: i64) -> u64 {
     chunks_cold
-        .saturating_add(blocks_cold as u64)
+        .saturating_add(as_u64(blocks_cold))
         .saturating_add(u64::try_from(explicit_purged).unwrap_or(0))
 }
 
@@ -959,9 +959,9 @@ mod footprint_tests {
     #[test]
     fn total_purged_sums_chunks_blocks_and_explicit_extents_and_clamps_negative() {
         assert_eq!(total_purged(0, 0, 0), 0);
-        assert_eq!(total_purged(10 * MIB as u64, 4 * MIB, (8 * MIB) as i64), 22 * MIB as u64);
-        assert_eq!(total_purged(10 * MIB as u64, 4 * MIB, -4096), 14 * MIB as u64);
-        assert_eq!(total_purged(u64::MAX, 4 * MIB, (8 * MIB) as i64), u64::MAX);
+        assert_eq!(total_purged(10 * super::as_u64(MIB), 4 * MIB, i64::try_from(8 * MIB).expect("8 MiB")), 22 * super::as_u64(MIB));
+        assert_eq!(total_purged(10 * super::as_u64(MIB), 4 * MIB, -4096), 14 * super::as_u64(MIB));
+        assert_eq!(total_purged(u64::MAX, 4 * MIB, i64::try_from(8 * MIB).expect("8 MiB")), u64::MAX);
     }
 
     /// `purged_add` / `purged_sub` and `blocks::cold_bytes` flow into live `Snapshot::purged` and
@@ -976,7 +976,7 @@ mod footprint_tests {
         purged_sub(0);
 
         purged_add(DELTA);
-        assert!(held(&PURGED.now) >= DELTA as u64);
+        assert!(held(&PURGED.now) >= super::as_u64(DELTA));
 
         let block = crate::blocks::take(
             crate::blocks::AT_ONCE,
@@ -995,7 +995,7 @@ mod footprint_tests {
         );
         let snap = live_snapshot();
         assert!(
-            snap.purged >= (DELTA + block_len) as u64,
+            snap.purged >= super::as_u64(DELTA + block_len),
             "Snapshot::purged {} should include explicit {DELTA} + blocks {block_len}",
             snap.purged
         );

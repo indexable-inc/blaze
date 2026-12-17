@@ -23,6 +23,7 @@
 
 use core::{alloc::Allocator, fmt, hash, iter::FusedIterator, marker::PhantomData, ops::Range};
 
+use blaze_int::Int;
 use blaze_swiss::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
@@ -31,7 +32,7 @@ mod tests;
 /// The words a set of `bits` bits takes.
 #[inline]
 pub const fn words_for(bits: usize) -> usize {
-    bits / 64 + (bits % 64 != 0) as usize
+    bits / 64 + if bits % 64 == 0 { 0 } else { 1 }
 }
 
 #[inline]
@@ -102,7 +103,7 @@ macro_rules! narrow_index {
         impl BitIndex for $int {
             #[inline]
             fn to_bit(self) -> usize {
-                self as usize
+                self.widen_to::<usize>()
             }
 
             #[inline]
@@ -275,7 +276,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
         let bit = at.to_bit();
         let words = self.words();
         let word = bit / 64;
-        let partial = words.get(word).map_or(0, |it| (it & below(bit)).count_ones() as usize);
+        let partial = words.get(word).map_or(0, |it| (it & below(bit)).count_ones().widen_to::<usize>());
         count_words(words.split_at(word.min(words.len())).0) + partial
     }
 
@@ -309,7 +310,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
                 word &= !0u64 >> (63 - (end - 1) % 64);
             }
             if word != 0 {
-                return Some(I::from_bit(at * 64 + word.trailing_zeros() as usize));
+                return Some(I::from_bit(at * 64 + word.trailing_zeros().widen_to::<usize>()));
             }
             if at == last {
                 return None;
@@ -335,7 +336,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
                 word &= !0u64 << (start % 64);
             }
             if word != 0 {
-                return Some(I::from_bit(at * 64 + 63 - word.leading_zeros() as usize));
+                return Some(I::from_bit(at * 64 + 63 - word.leading_zeros().widen_to::<usize>()));
             }
             if at == first {
                 return None;
@@ -348,7 +349,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
     /// The smallest bit below the capacity that is not a member: a free slot of a table.
     pub fn first_absent(&self) -> Option<I> {
         let (at, word) = self.words().iter().enumerate().find(|&(_, &word)| word != !0)?;
-        Some(I::from_bit(at.checked_mul(64)? + word.trailing_ones() as usize))
+        Some(I::from_bit(at.checked_mul(64)? + word.trailing_ones().widen_to::<usize>()))
     }
 
     /// Whether every member is one of `other`'s.
@@ -753,7 +754,7 @@ impl<I: BitIndex> Iterator for Ones<'_, I> {
     fn next(&mut self) -> Option<I> {
         loop {
             if self.front != 0 {
-                let bit = self.front.trailing_zeros() as usize;
+                let bit = self.front.trailing_zeros().widen_to::<usize>();
                 self.front &= self.front - 1;
                 return Some(I::from_bit(self.front_at + bit));
             }
@@ -766,7 +767,7 @@ impl<I: BitIndex> Iterator for Ones<'_, I> {
                     if self.back == 0 {
                         return None;
                     }
-                    let bit = self.back.trailing_zeros() as usize;
+                    let bit = self.back.trailing_zeros().widen_to::<usize>();
                     self.back &= self.back - 1;
                     return Some(I::from_bit(self.back_at + bit));
                 }
@@ -775,12 +776,12 @@ impl<I: BitIndex> Iterator for Ones<'_, I> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let ends = (self.front.count_ones() + self.back.count_ones()) as usize;
+        let ends = (self.front.count_ones() + self.back.count_ones()).widen_to::<usize>();
         (ends, ends.checked_add(self.middle.len() * 64))
     }
 
     fn count(self) -> usize {
-        let ends = (self.front.count_ones() + self.back.count_ones()) as usize;
+        let ends = (self.front.count_ones() + self.back.count_ones()).widen_to::<usize>();
         ends.checked_add(count_words(self.middle.as_slice())).expect("bit count overflow")
     }
 }
@@ -790,7 +791,7 @@ impl<I: BitIndex> DoubleEndedIterator for Ones<'_, I> {
     fn next_back(&mut self) -> Option<I> {
         loop {
             if self.back != 0 {
-                let bit = 63 - self.back.leading_zeros() as usize;
+                let bit = 63 - self.back.leading_zeros().widen_to::<usize>();
                 self.back &= !(1 << bit);
                 return Some(I::from_bit(self.back_at + bit));
             }
@@ -803,7 +804,7 @@ impl<I: BitIndex> DoubleEndedIterator for Ones<'_, I> {
                     if self.front == 0 {
                         return None;
                     }
-                    let bit = 63 - self.front.leading_zeros() as usize;
+                    let bit = 63 - self.front.leading_zeros().widen_to::<usize>();
                     self.front &= !(1 << bit);
                     return Some(I::from_bit(self.front_at + bit));
                 }
@@ -823,10 +824,10 @@ fn is_zero(words: &[u64]) -> bool {
 fn count_words(words: &[u64]) -> usize {
     // The rounded capacity can overflow even when the population fits.
     if words.len() > usize::MAX / 64 {
-        return words.iter().try_fold(0usize, |sum, word| sum.checked_add(word.count_ones() as usize))
+        return words.iter().try_fold(0usize, |sum, word| sum.checked_add(word.count_ones().widen_to::<usize>()))
             .expect("bit count overflow");
     }
-    words.iter().map(|word| word.count_ones() as usize).sum()
+    words.iter().map(|word| word.count_ones().widen_to::<usize>()).sum()
 }
 
 /// `into |= from`; whether that set any bit.
@@ -1088,7 +1089,7 @@ pub fn ranks_of(words: &[u64]) -> Option<Box<[u32]>> {
 pub fn rank_in(words: &[u64], ranks: &[u32], at: usize) -> usize {
     let word = at / 64;
     if let Some((&rank, &bits)) = ranks.get(word).zip(words.get(word)) {
-        let partial = (bits & below(at)).count_ones() as usize;
+        let partial = (bits & below(at)).count_ones().widen_to::<usize>();
         if let Ok(Some(count)) = usize::try_from(rank).map(|n| n.checked_add(partial)) {
             return count;
         }
@@ -1193,7 +1194,7 @@ impl Ranked {
     pub fn count(&self) -> usize {
         // Construction checks the total population and stores one rank per word.
         self.ranks.last().zip(self.words.last()).map_or(0, |(&rank, word)| {
-            rank as usize + word.count_ones() as usize
+            rank.widen_to::<usize>() + word.count_ones().widen_to::<usize>()
         })
     }
 

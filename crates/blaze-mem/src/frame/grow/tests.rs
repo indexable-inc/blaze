@@ -52,7 +52,7 @@ struct Live {
 }
 
 fn byte(seed: u64, i: usize) -> u8 {
-    (seed as u8) ^ (i as u8).wrapping_mul(7)
+    (seed.to_le_bytes()[0]) ^ (i.to_le_bytes()[0]).wrapping_mul(7)
 }
 
 fn oracle(text: String) -> Broke {
@@ -63,8 +63,8 @@ fn oracle(text: String) -> Broke {
 /// ones are spans.
 fn size(tape: &Tape) -> usize {
     match tape.one_in(3, "large") {
-        true => (100 << 10) + tape.below(1400 << 10, "large size") as usize,
-        false => 1 + tape.below(4096, "size") as usize,
+        true => (100 << 10) + usize::try_from(tape.below(1400 << 10, "large size")).expect("bounded size"),
+        false => 1 + usize::try_from(tape.below(4096, "size")).expect("bounded size"),
     }
 }
 
@@ -75,7 +75,7 @@ fn align(tape: &Tape) -> usize {
 /// The block is aligned and lies whole in one block of the frame: asked BEFORE its bytes are
 /// read or written, so a block handed out past a chunk's end is a finding, never a wild write.
 fn placed(frame: &Frame, ptr: NonNull<u8>, layout: Layout) -> Result<(), Broke> {
-    if ptr.as_ptr() as usize % layout.align() != 0 {
+    if ptr.as_ptr().addr() % layout.align() != 0 {
         return Err(oracle(format!("a block of {layout:?} is misaligned at {ptr:?}")));
     }
     if !frame.holds(ptr, layout.size()) {
@@ -108,7 +108,7 @@ fn fill(it: &mut Live, seed: u64) {
 
 fn disjoint(live: &[Live]) -> Result<(), Broke> {
     let mut ranges: Vec<(usize, usize)> =
-        live.iter().map(|it| (it.ptr.as_ptr() as usize, it.layout.size())).collect();
+        live.iter().map(|it| (it.ptr.as_ptr().addr(), it.layout.size())).collect();
     ranges.sort_unstable();
     for pair in ranges.windows(2) {
         if pair[0].0 + pair[0].1 > pair[1].0 {
@@ -133,10 +133,10 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         match tape.below(8, "op") {
             0..=2 => {
                 let layout = Layout::from_size_align(size(tape), align(tape))
-                    .map_err(|_| Broke::Harness("a layout".into()))?;
+                    .map_err(|error| Broke::Harness(format!("layout: {error:?}")))?;
                 let ptr = frame
                     .allocate(layout)
-                    .map_err(|_| Broke::Harness(format!("{layout:?} refused within the reserve")))?
+                    .map_err(|error| Broke::Harness(format!("{layout:?} refused within the reserve: {error:?}")))?
                     .cast::<u8>();
                 placed(&frame, ptr, layout)?;
                 let mut it = Live { ptr, layout, model: Vec::new() };
@@ -153,18 +153,18 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 let zeroed = op == 4 && matches!(plant, Plant::Clean);
                 let new_size = match grows {
                     true => old.size() + size(tape),
-                    false => 1 + tape.below(old.size() as u64, "shrunk size") as usize,
+                    false => 1 + usize::try_from(tape.below(crate::tag::as_u64(old.size()), "shrunk size")).expect("bounded size"),
                 };
                 let new_align = match tape.one_in(4, "another alignment") {
                     true => align(tape),
                     false => old.align(),
                 };
                 let new = Layout::from_size_align(new_size, new_align)
-                    .map_err(|_| Broke::Harness("a layout".into()))?;
+                    .map_err(|error| Broke::Harness(format!("layout: {error:?}")))?;
                 // Whether the frame must grow it where it is: the last block, aligned already,
                 // with room up to the bump's end.
-                let address = ptr.as_ptr() as usize;
-                let top = address + old.size() == frame.cursor.get() as usize;
+                let address = ptr.as_ptr().addr();
+                let top = address + old.size() == frame.cursor.get().addr();
                 let aligned = address % new.align() == 0;
                 let room = address + new.size() <= frame.end.get();
                 let used = frame.used();
@@ -179,11 +179,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     // the shrink draw gives a size in `1..=old.size()`.
                     (false, _) => unsafe { frame.shrink(ptr, old, new) },
                 }
-                .map_err(|_| Broke::Harness(format!("{old:?} to {new:?} refused")))?
+                .map_err(|error| Broke::Harness(format!("{old:?} to {new:?} refused: {error:?}")))?
                 .cast::<u8>();
                 placed(&frame, moved, new)?;
                 if moved != ptr {
-                    left = left.plus(Abandoned { growths: 1, bytes: old.size() as u64 });
+                    left = left.plus(Abandoned { growths: 1, bytes: crate::tag::as_u64(old.size()) });
                     if top && aligned && room {
                         return Err(oracle(format!(
                             "the last block moved though it had room: {old:?} to {new:?}"
@@ -297,12 +297,12 @@ fn a_vector_alone_grows_a_million_elements_within_its_size_and_a_chunk() {
         }
         at = values.as_ptr();
     }
-    assert!(values.iter().enumerate().all(|(i, &it)| it == i as u64));
+    assert!(values.iter().enumerate().all(|(i, &it)| it == u64::try_from(i).expect("fits u64")));
     let bytes = values.capacity() * size_of::<u64>();
     let abandoned = frame.abandoned();
     println!("alone: {abandoned}; used {} of capacity {bytes}", frame.used());
     assert!(moves <= 1, "the vector moved {moves} times");
-    assert!(abandoned.growths <= 1 && abandoned.bytes <= CHUNK as u64, "{abandoned}");
+    assert!(abandoned.growths <= 1 && abandoned.bytes <= crate::tag::as_u64(CHUNK), "{abandoned}");
     assert!(frame.used() <= bytes + CHUNK, "used {} for {bytes}", frame.used());
     assert!(frame.peak() <= bytes + CHUNK, "peak {} for {bytes}", frame.peak());
 }
@@ -324,13 +324,13 @@ fn two_vectors_interleaved_fall_back_and_the_counter_says_so() {
             a.push(i);
             b.push(!i);
         }
-        assert!(a.iter().zip(&b).enumerate().all(|(i, (&a, &b))| a == i as u64 && b == !(i as u64)));
+        assert!(a.iter().zip(&b).enumerate().all(|(i, (&a, &b))| a == u64::try_from(i).expect("fits u64") && b == !(u64::try_from(i).expect("fits u64"))));
         a.capacity().min(b.capacity()) * size_of::<u64>()
     };
     let abandoned = frame.abandoned();
     println!("interleaved: {abandoned}");
     assert!(abandoned.growths >= 2, "{abandoned}");
-    assert!(abandoned.bytes >= (smaller / 2) as u64, "{abandoned}");
+    assert!(abandoned.bytes >= crate::tag::as_u64(smaller / 2), "{abandoned}");
     assert_eq!(abandoned.bytes, frame.copied().bytes, "every moved block was copied whole");
     let before = abandoned_on_thread();
     frame.reset();
@@ -352,13 +352,13 @@ fn a_frame_table_under_interleaved_allocations_copies_and_abandons_nothing() {
     {
         let mut table: FrameTable<'_, u64> = frame.table(ROWS).expect("reserve");
         let first = table.as_slice().as_ptr();
-        for i in 0..ROWS as u64 {
+        for i in 0..crate::tag::as_u64(ROWS) {
             let index = table.try_push(i).expect("within its rows");
             assert_eq!(u64::from(index), i);
-            frame.alloc(i as u8);
+            frame.alloc(i.to_le_bytes()[0]);
         }
         assert_eq!(table.as_slice().as_ptr(), first, "no row moved");
-        assert!(table.iter().enumerate().all(|(i, &it)| it == i as u64));
+        assert!(table.iter().enumerate().all(|(i, &it)| it == u64::try_from(i).expect("fits u64")));
         let rows = ROWS * size_of::<u64>();
         println!("table: {}; committed {} for {rows}", frame.abandoned(), table.committed());
         assert_eq!(frame.abandoned(), Abandoned::default());
@@ -369,12 +369,12 @@ fn a_frame_table_under_interleaved_allocations_copies_and_abandons_nothing() {
     }
     let frame = Frame::with_reserve(1 << 30, Tag::Mir).expect("reserve");
     let mut vector: Vec<u64, &Frame> = Vec::new_in(&frame);
-    for i in 0..ROWS as u64 {
+    for i in 0..crate::tag::as_u64(ROWS) {
         vector.push(i);
-        frame.alloc(i as u8);
+        frame.alloc(i.to_le_bytes()[0]);
     }
     println!("vector: {}", frame.abandoned());
-    assert!(frame.abandoned().bytes >= (ROWS * size_of::<u64>()) as u64, "{}", frame.abandoned());
+    assert!(frame.abandoned().bytes >= crate::tag::as_u64(ROWS * size_of::<u64>()), "{}", frame.abandoned());
 }
 
 /// A full table refuses by type, naming the frame's tag, the bytes asked, its peak and its

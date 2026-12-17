@@ -45,11 +45,11 @@ pub const fn fnv1a_32(bytes: &[u8]) -> u32 {
 
 // Each step wraps at the width of its hash, including during const evaluation.
 macro_rules! fnv_bytes {
-    ($hash:ident, $word:ident, $prime:ident) => {
+    ($hash:ident, $word:ident, $prime:ident, $($pad:literal),+) => {
         /// After one byte.
         #[must_use]
         pub const fn byte(self, byte: u8) -> $hash {
-            $hash { state: (self.state ^ byte as $word).wrapping_mul($prime) }
+            $hash { state: (self.state ^ $word::from_le_bytes([byte, $($pad),+])).wrapping_mul($prime) }
         }
 
         /// After `bytes`.
@@ -87,7 +87,7 @@ impl Fnv1a32 {
         Fnv1a32 { state: FNV32_OFFSET }
     }
 
-    fnv_bytes!(Fnv1a32, u32, FNV32_PRIME);
+    fnv_bytes!(Fnv1a32, u32, FNV32_PRIME, 0, 0, 0);
 }
 
 /// A 64-bit FNV-1a of bytes given in parts: the same as [`fnv1a_64`] of them joined. A value,
@@ -111,7 +111,7 @@ impl Fnv1a64 {
         Fnv1a64 { state }
     }
 
-    fnv_bytes!(Fnv1a64, u64, FNV64_PRIME);
+    fnv_bytes!(Fnv1a64, u64, FNV64_PRIME, 0, 0, 0, 0, 0, 0, 0);
 
     /// After the UTF-8 bytes of `text` (no length, no terminator: `"ab"` then `"c"` hashes as
     /// `"abc"`; a caller joining fields writes a separator byte).

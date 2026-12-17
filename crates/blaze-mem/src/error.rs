@@ -21,6 +21,13 @@ pub enum MemError {
     Evict { tag: Tag, os: OsError },
 }
 
+/// Only the core Allocator trait erases the cause. Callers needing it use
+/// the allocator's inherent fallible methods, which return MemError directly.
+#[inline]
+pub(crate) fn alloc_error(_cause: MemError) -> core::alloc::AllocError {
+    core::alloc::AllocError
+}
+
 impl MemError {
     pub fn tag(&self) -> Tag {
         match *self {
@@ -118,19 +125,11 @@ impl SettingText {
 /// Visit valid text and its following invalid sequence without allocating.
 /// A truncated final sequence is one invalid chunk, as in lossy UTF-8 decoding.
 pub(crate) fn write_utf8_chunks(
-    mut bytes: &[u8],
+    bytes: &[u8],
     mut write_chunk: impl FnMut(&str, &[u8]) -> fmt::Result,
 ) -> fmt::Result {
-    while !bytes.is_empty() {
-        match core::str::from_utf8(bytes) {
-            Ok(text) => return write_chunk(text, &[]),
-            Err(error) => {
-                let (valid, rest) = bytes.split_at(error.valid_up_to());
-                let (invalid, tail) = rest.split_at(error.error_len().unwrap_or(rest.len()));
-                write_chunk(core::str::from_utf8(valid).map_err(|_| fmt::Error)?, invalid)?;
-                bytes = tail;
-            }
-        }
+    for chunk in bytes.utf8_chunks() {
+        write_chunk(chunk.valid(), chunk.invalid())?;
     }
     Ok(())
 }

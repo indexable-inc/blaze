@@ -41,7 +41,7 @@ pub fn getrusage(who: Who) -> Result<Rusage, Errno> {
     let mut usage = Rusage { user: [0; 2], system: [0; 2], max_rss_kb: 0, rest: [0; 13] };
     // SAFETY: the kernel writes one `struct rusage` (144 bytes of integers, any bytes valid)
     // into the live local given and keeps nothing.
-    raw::check(unsafe { raw::syscall2(nr::GETRUSAGE, who, core::ptr::addr_of_mut!(usage) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::GETRUSAGE, who, core::ptr::addr_of_mut!(usage).expose_provenance()) })?;
     Ok(usage)
 }
 
@@ -63,7 +63,7 @@ struct PerfAttr {
 }
 
 const PERF_ATTR_SIZE_VER0: u32 = 64;
-const _: () = assert!(size_of::<PerfAttr>() == PERF_ATTR_SIZE_VER0 as usize);
+const _: () = assert!(size_of::<PerfAttr>() == raw::unsigned(PERF_ATTR_SIZE_VER0));
 
 /// `PERF_TYPE_HARDWARE`, and its `PERF_COUNT_HW_CPU_CYCLES` and `PERF_COUNT_HW_INSTRUCTIONS`.
 const HARDWARE: u32 = 0;
@@ -101,7 +101,7 @@ fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
     // SAFETY: the kernel can read all 64 bytes and write its expected size on
     // E2BIG. It retains no pointer and returns a fresh descriptor on success.
     owned(unsafe {
-        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::addr_of_mut!(attr) as usize, 0, usize::MAX, group, FD_CLOEXEC)
+        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::addr_of_mut!(attr).expose_provenance(), 0, usize::MAX, group, FD_CLOEXEC)
     })
 }
 
@@ -194,7 +194,7 @@ impl PerfEventAttr {
 
 // linux/perf_event.h, PERF_ATTR_SIZE_VER5; the same on x86-64 and aarch64.
 const _: () = {
-    assert!(size_of::<PerfEventAttr>() == PERF_ATTR_SIZE_VER5 as usize);
+    assert!(size_of::<PerfEventAttr>() == raw::unsigned(PERF_ATTR_SIZE_VER5));
     assert!(align_of::<PerfEventAttr>() == 8);
     assert!(abi_offset!(PerfEventAttr, kind) == 0);
     assert!(abi_offset!(PerfEventAttr, size) == 4);
@@ -300,9 +300,9 @@ pub fn perf_event_open(
     owned(unsafe {
         raw::syscall5(
             nr::PERF_EVENT_OPEN,
-            core::ptr::addr_of_mut!(attr) as usize,
-            pid as isize as usize,
-            cpu as isize as usize,
+            core::ptr::addr_of_mut!(attr).expose_provenance(),
+            raw::signed(pid),
+            raw::signed(cpu),
             group,
             flags.bits(),
         )
@@ -316,7 +316,7 @@ pub fn perf_counters_read(leader: Fd) -> Result<(u64, u64), Errno> {
     // `PERF_FORMAT_GROUP` without other bits: `nr`, then each counter's value.
     let mut read = [0u64; 3];
     // SAFETY: the kernel writes at most 24 bytes into the live local of 24 bytes.
-    let got = raw::check(unsafe { raw::syscall3(nr::READ, arg(leader), read.as_mut_ptr() as usize, size_of_val(&read)) })?;
+    let got = raw::check(unsafe { raw::syscall3(nr::READ, arg(leader), read.as_mut_ptr().expose_provenance(), size_of_val(&read)) })?;
     let [count, insns, cycles] = read;
     if got != size_of_val(&read) || count != 2 {
         return Err(Errno::Inval);

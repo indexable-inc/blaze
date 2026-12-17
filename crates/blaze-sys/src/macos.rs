@@ -971,8 +971,7 @@ mod tests {
     use super::*;
     use std::string::ToString;
 
-    /// `RTLD_DEFAULT` on macOS: every image loaded into the process.
-    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    use crate::posix::thread::RTLD_DEFAULT;
 
     /// Every symbol this layer declares is one libSystem exports on this macOS, the private
     /// ones too.
@@ -1008,7 +1007,7 @@ mod tests {
     /// through `libc::`, which links to it) answers as libSystem's own does.
     #[test]
     fn the_programs_calls_reach_the_table() {
-        let ours = cold::geteuid as unsafe extern "C" fn() -> u32 as *mut c_void;
+        let ours = cold::geteuid as *mut c_void;
         // SAFETY: RTLD_DEFAULT is a Darwin lookup scope and the literal is NUL-terminated.
         let first = unsafe { ffi::dlsym(RTLD_DEFAULT, c"geteuid".as_ptr()) };
         let system = cold::lookup(c"geteuid");
@@ -1045,7 +1044,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = std::ffi::CString::new(dir.join("made").into_os_string().into_encoded_bytes()).unwrap();
         // SAFETY: live NUL-terminated path and promoted int mode for O_CREAT.
-        let fd = unsafe { cold::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL, 0o640 as c_int) };
+        let fd = unsafe { cold::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL, 0o640i32) };
         assert!(fd >= 0, "openat created the file");
         // SAFETY: openat returned a fresh nonnegative descriptor, transferred exactly once.
         let owner = unsafe { crate::posix::io::OwnedFd::from_raw(fd) };
@@ -1204,7 +1203,7 @@ mod tests {
         // access to this 64-byte output and its size fits u32.
         let (len, prog) = unsafe {
             let pid = libc::getpid();
-            let len = cold::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32);
+            let len = cold::proc_name(pid, buf.as_mut_ptr().cast(), u32::try_from(buf.len()).unwrap());
             let prog = cold::getprogname();
             (len, prog)
         };
@@ -1214,7 +1213,7 @@ mod tests {
         let prog = unsafe { CStr::from_ptr(prog) };
         assert_eq!(prog.to_bytes(), b"blaze-0.20261128.0");
         assert!(len > 0, "proc_name returned {len}");
-        let observed = &buf[..len as usize];
+        let observed = &buf[..usize::try_from(len).unwrap()];
         // Unsandboxed processes update XNU `pbi_name` (`proc_name`) directly via `setprogname`;
         // under `blaze test`'s Seatbelt sandbox (`blaze-launcher`), `sysctl-write` is confined.
         assert!(
@@ -1232,7 +1231,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = std::env::temp_dir().join(format!("blaze-sys-acl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        }
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();

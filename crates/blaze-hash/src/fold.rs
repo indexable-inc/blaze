@@ -127,7 +127,11 @@ pub(crate) const fn halves(word: u128) -> (u64, u64) {
 /// most with its inputs, and they are the top of the low half and the bottom of the high.
 #[inline(always)]
 pub(crate) const fn folded_multiply(x: u64, y: u64) -> u64 {
-    let full = (x as u128).wrapping_mul(y as u128);
+    const fn widen(value: u64) -> u128 {
+        let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+        u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+    let full = widen(x).wrapping_mul(widen(y));
     let (lo, hi) = halves(full);
     lo ^ hi
 }

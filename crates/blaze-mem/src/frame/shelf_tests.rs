@@ -33,7 +33,7 @@ fn busy_then_spare() -> usize {
     for _ in 0..2 {
         task(Tag::Codegen, |frame| {
             for _ in 0..100 {
-                frame.alloc_slice_fill_with(100 << 10, |i| i as u8);
+                frame.alloc_slice_fill_with(100 << 10, |i| i.to_le_bytes()[0]);
             }
         });
     }
@@ -85,8 +85,8 @@ fn spans_past_a_shelf_go_to_the_bounded_pool() {
             return;
         }
         task(Tag::Codegen, |frame| {
-            let big = frame.alloc_slice_fill_with(3 << 20, |i| i as u8);
-            assert_eq!(big[(3 << 20) - 1], ((3 << 20) - 1) as u8);
+            let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
+            assert_eq!(big[(3 << 20) - 1], u8::MAX);
             nested(depth - 1);
         });
     }
@@ -112,8 +112,8 @@ fn non_task_frames_reuse_pooled_spans_and_cool_without_munmap() {
     // Warm one 3 MiB span via a non-task frame and release it into the pool.
     {
         let frame = Frame::new(Tag::Other).expect("non-task frame");
-        let big = frame.alloc_slice_fill_with(3 << 20, |i| i as u8);
-        assert_eq!(big[(3 << 20) - 1], ((3 << 20) - 1) as u8);
+        let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
+        assert_eq!(big[(3 << 20) - 1], u8::MAX);
     }
     assert!(pooled_span_bytes() > 0, "non-task frame returned its span to the pool");
     assert!(pooled_span_bytes() <= SPAN_POOL * SPAN_WARM);
@@ -127,8 +127,8 @@ fn non_task_frames_reuse_pooled_spans_and_cool_without_munmap() {
     // A second non-task frame reuses the cooled span cleanly.
     {
         let frame = Frame::new(Tag::Other).expect("second non-task frame");
-        let big = frame.alloc_slice_fill_with(3 << 20, |i| (i.wrapping_mul(3)) as u8);
-        assert_eq!(big[(3 << 20) - 1], (((3usize << 20) - 1).wrapping_mul(3)) as u8);
+        let big = frame.alloc_slice_fill_with(3 << 20, |i| (i.wrapping_mul(3)).to_le_bytes()[0]);
+        assert_eq!(big[(3 << 20) - 1], (((3usize << 20) - 1).wrapping_mul(3)).to_le_bytes()[0]);
     }
     trim_span_pool();
 }
@@ -147,8 +147,8 @@ fn warm_frame_trim_reuses_chunks_with_zero_purges_under_cap() {
         // Warm 4 chunks (<= MAG_CAP = 8) on this thread's magazine.
         frame.with_reset(CHUNK, |f| {
             for round in 0..4usize {
-                let s = f.alloc_slice_fill_with(1 << 20, |i| (i.wrapping_add(round)) as u8);
-                assert_eq!(s[(1 << 20) - 1], (((1usize << 20) - 1).wrapping_add(round)) as u8);
+                let s = f.alloc_slice_fill_with(1 << 20, |i| (i.wrapping_add(round)).to_le_bytes()[0]);
+                assert_eq!(s[(1 << 20) - 1], (((1usize << 20) - 1).wrapping_add(round)).to_le_bytes()[0]);
             }
         });
 
@@ -157,36 +157,30 @@ fn warm_frame_trim_reuses_chunks_with_zero_purges_under_cap() {
             for cycle in 0..32usize {
                 // Cycle A: allocate 4 chunks, then reset + `Frame::trim(CHUNK)`.
                 for blk in 0..4usize {
-                    let pat = ((cycle.wrapping_mul(7)).wrapping_add(blk)) as u8;
+                    let pat = ((cycle.wrapping_mul(7)).wrapping_add(blk)).to_le_bytes()[0];
                     let slice = frame.alloc_slice_fill_with(1 << 20, |_| pat);
                     assert_eq!(slice[0], pat);
                     assert_eq!(slice[(1 << 20) - 1], pat);
                 }
                 assert!(frame.committed() >= 4 * CHUNK);
-                let before =
-                    blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
+                let before = blaze_meter::Meter::now();
                 frame.reset();
                 frame.trim(CHUNK);
-                let after =
-                    blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
-                trim_other_calls += after - before;
+                trim_other_calls += before.used().expect("same thread").calls(blaze_meter::Call::Other).0;
                 assert_eq!(frame.committed(), CHUNK);
 
                 // Cycle B: allocate 4 chunks, then reset + `Frame::trim(0)` (releases `current` warm too).
                 for blk in 0..4usize {
-                    let pat = ((cycle.wrapping_mul(13)).wrapping_add(blk)) as u8;
+                    let pat = ((cycle.wrapping_mul(13)).wrapping_add(blk)).to_le_bytes()[0];
                     let slice = frame.alloc_slice_fill_with(1 << 20, |_| pat);
                     assert_eq!(slice[0], pat);
                     assert_eq!(slice[(1 << 20) - 1], pat);
                 }
                 assert!(frame.committed() >= 4 * CHUNK);
-                let before =
-                    blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
+                let before = blaze_meter::Meter::now();
                 frame.reset();
                 frame.trim(0);
-                let after =
-                    blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
-                trim_other_calls += after - before;
+                trim_other_calls += before.used().expect("same thread").calls(blaze_meter::Call::Other).0;
                 assert_eq!(frame.committed(), 0);
             }
         });
@@ -258,17 +252,17 @@ fn deterministic_chunk_magazine_conservation_under_concurrent_load() {
     let handles: Vec<_> = (0..16usize)
         .map(|tid| {
             thread::spawn(move || {
-                let mut rng = blaze_rng::SplitMix64::new(0xfeed_face_0000_0000 ^ (tid as u64));
+                let mut rng = blaze_rng::SplitMix64::new(0xfeed_face_0000_0000 ^ (u64::try_from(tid).expect("fits u64")));
                 let mut frame = Frame::with_reserve(32 << 20, Tag::Other).expect("non-task frame");
                 for round in 0..24usize {
-                    let blocks = 1 + (rng.next_u64() as usize) % 10;
+                    let blocks = 1 + usize::try_from(rng.next_u64() % 10).expect("small remainder");
                     let keep = if round % 3 == 0 { 0 } else { CHUNK };
                     // Non-task frame (`task == false`) hitting per-worker magazine & batch-4 spill.
                     frame.with_reset(keep, |f| {
                         let mut slices = Vec::with_capacity(blocks);
                         for blk in 0..blocks {
                             let tag_byte =
-                                ((tid.wrapping_mul(31)) ^ (round.wrapping_mul(17)) ^ blk) as u8;
+                                ((tid.wrapping_mul(31)) ^ (round.wrapping_mul(17)) ^ blk).to_le_bytes()[0];
                             let s = f.alloc_slice_fill_with(1 << 20, |_| tag_byte);
                             slices.push((s, tag_byte));
                         }
@@ -283,9 +277,9 @@ fn deterministic_chunk_magazine_conservation_under_concurrent_load() {
                     });
                     // Task frame (`task == true`) hitting Shelf + per-worker magazine.
                     task(Tag::Codegen, |f| {
-                        let task_blocks = 1 + (rng.next_u64() as usize) % 6;
+                        let task_blocks = 1 + usize::try_from(rng.next_u64() % 6).expect("small remainder");
                         for blk in 0..task_blocks {
-                            let pat = ((tid.wrapping_mul(19)).wrapping_add(round + blk)) as u8;
+                            let pat = ((tid.wrapping_mul(19)).wrapping_add(round + blk)).to_le_bytes()[0];
                             let s = f.alloc_slice_fill_with(1 << 20, |_| pat);
                             assert_eq!(s[0], pat);
                             assert_eq!(s[(1 << 20) - 1], pat);
@@ -347,8 +341,8 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             shard_a.store(my_shard, Ordering::Release);
             {
                 let frame = Frame::new(Tag::Other).expect("frame a");
-                let big = frame.alloc_slice_fill_with(3 << 20, |i| i as u8);
-                assert_eq!(big[(3 << 20) - 1], ((3 << 20) - 1) as u8);
+                let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
+                assert_eq!(big[(3 << 20) - 1], u8::MAX);
             }
             assert!(
                 pooled_span_bytes_shard(my_shard) >= SPAN_WARM,
@@ -363,13 +357,10 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
 
             // Single-shard cool uses `discard_after` (0 MAP_FIXED/mmap calls) and never touches
             // thread B's shard.
-            let before_mmap =
-                blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Mmap as usize];
+            let before = blaze_meter::Meter::now();
             cool_span_pool_shard(my_shard);
-            let after_mmap =
-                blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Mmap as usize];
             assert_eq!(
-                after_mmap, before_mmap,
+                before.used().expect("same thread").calls(blaze_meter::Call::Mmap).0, 0,
                 "discard_after cooling must issue 0 MAP_FIXED/mmap syscalls"
             );
             let a_after = pooled_span_bytes_shard(my_shard);
@@ -387,8 +378,8 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             // alone (leaving shard B warm).
             {
                 let frame = Frame::new(Tag::Other).expect("frame a2");
-                let big = frame.alloc_slice_fill_with(3 << 20, |i| i as u8);
-                assert_eq!(big[(3 << 20) - 1], ((3 << 20) - 1) as u8);
+                let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
+                assert_eq!(big[(3 << 20) - 1], u8::MAX);
             }
             ask_spare_cool();
             assert!(settle_spare(), "thread A answers ask_spare_cool");
@@ -420,8 +411,8 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             shard_b.store(my_shard, Ordering::Release);
             {
                 let frame = Frame::new(Tag::Other).expect("frame b");
-                let big = frame.alloc_slice_fill_with(3 << 20, |i| (i ^ 0x5a) as u8);
-                assert_eq!(big[(3 << 20) - 1], (((3 << 20) - 1) ^ 0x5a) as u8);
+                let big = frame.alloc_slice_fill_with(3 << 20, |i| (i ^ 0x5a).to_le_bytes()[0]);
+                assert_eq!(big[(3 << 20) - 1], u8::MAX ^ 0x5a);
             }
             assert!(
                 pooled_span_bytes_shard(my_shard) >= SPAN_WARM,

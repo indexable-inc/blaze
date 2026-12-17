@@ -151,12 +151,13 @@ impl Vdso {
         if base == 0 || base % PAGE_MIN != 0 || base.checked_add(PAGE_MIN).is_none() {
             return Err(VdsoError::Malformed { what: "the image's address" });
         }
+        let start = core::ptr::with_exposed_provenance::<u8>(base);
         // SAFETY: `base` is this process's own `AT_SYSINFO_EHDR`: an `Aux` carries a vDSO
         // address only when made from this process's own vector (`from_entry`, `from_prctl`,
         // `from_proc`; its fields are private), where the kernel mapped the vDSO page-aligned,
         // readable, at least one page, for the process's life; nothing here unmaps it. The
         // bytes are not written while read: the image is read-only.
-        let head = unsafe { core::slice::from_raw_parts(base as *const u8, PAGE_MIN) };
+        let head = unsafe { core::slice::from_raw_parts(start, PAGE_MIN) };
         let load = layout(head)?;
         let Ok(size) = usize::try_from(load.size) else { return Err(VdsoError::Malformed { what: "PT_LOAD's p_filesz" }) };
         if base.checked_add(size).is_none() {
@@ -164,7 +165,7 @@ impl Vdso {
         }
         // SAFETY: the kernel maps its single PT_LOAD read-only from file offset zero.
         // layout bounds p_filesz by IMAGE_CAP (< isize::MAX), and the end cannot wrap.
-        let image = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
+        let image = unsafe { core::slice::from_raw_parts(start, size) };
         Ok(Some((image, load)))
     }
 
@@ -185,7 +186,7 @@ impl Vdso {
                 // the defined `STT_FUNC` the kernel exports as its `clock_gettime`, whose ABI is
                 // the C one with `clockid_t` and `struct timespec *` (vdso(7)); the code stays
                 // mapped for the process's life.
-                Some(unsafe { core::mem::transmute::<*const (), ClockGettime>(at as *const ()) })
+                Some(unsafe { core::mem::transmute::<*const (), ClockGettime>(at.cast::<()>()) })
             }
         };
         Ok(Vdso { clock_gettime })
@@ -514,7 +515,7 @@ mod tests {
         let load = layout(&image).unwrap();
         let (name, version) = CLOCK_GETTIME;
         let offset = symbol(&image, &load, name, version).unwrap().unwrap();
-        assert_eq!(vdso.clock_gettime_fn().map(|it| it as usize), Some(base + offset as usize));
+        assert_eq!(vdso.clock_gettime_fn().map(|it| (it as *const ()).addr()), Some(base + usize::try_from(offset).unwrap()));
         // A version the image does not define is not found.
         assert_eq!(symbol(&image, &load, name, b"LINUX_9.9").unwrap(), None);
         assert_eq!(symbol(&image, &load, b"__vdso_no_such_call", version).unwrap(), None);
@@ -524,7 +525,7 @@ mod tests {
     fn the_vdsos_clock_is_the_system_calls() {
         let vdso = Vdso::find(&own()).unwrap();
         for clock in [ClockId::Monotonic, ClockId::Boottime, ClockId::Realtime] {
-            let nanos = |at: Timespec| at.sec as i128 * 1_000_000_000 + at.nsec as i128;
+            let nanos = |at: Timespec| i128::from(at.sec) * 1_000_000_000 + i128::from(at.nsec);
             let before = nanos(clock_gettime(clock).unwrap());
             let read = nanos(clock_gettime_vdso(&vdso, clock).unwrap());
             let after = nanos(clock_gettime(clock).unwrap());
@@ -555,14 +556,19 @@ mod tests {
         let (_, image) = image();
         let (name, version) = CLOCK_GETTIME;
         let whole = layout(&image).unwrap();
+        let expected = symbol(&image, &whole, name, version).unwrap();
         for cut in 0..image.len() {
             let part = image.get(..cut).unwrap();
             // A cut image either still parses (the tables lie before the cut) or is refused.
             if let Ok(load) = layout(part) {
-                let load = Load { size: (cut as u64).min(load.size), ..load };
-                let _ = symbol(part, &load, name, version);
+                let load = Load { size: super::super::raw::wide(cut).min(load.size), ..load };
+                if let Ok(found) = symbol(part, &load, name, version) {
+                    assert_eq!(found, expected);
+                }
             }
-            let _ = symbol(part, &whole, name, version);
+            if let Ok(found) = symbol(part, &whole, name, version) {
+                assert_eq!(found, expected);
+            }
         }
         // A wrong magic, class or machine is refused.
         for (at, byte) in [(0, 0u8), (4, 1), (18, 0)] {

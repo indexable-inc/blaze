@@ -67,7 +67,9 @@ impl Yield for OsYield {
         // A refused yield (a seccomp filter) leaves the thread running: the wait spins on, and
         // its bound still ends it.
         #[cfg(all(not(blaze_check), any(target_os = "linux", target_os = "macos")))]
-        let _ = blaze_sys::posix::proc::sched_yield();
+        if blaze_sys::posix::proc::sched_yield().is_err() {
+            core::hint::spin_loop();
+        }
         // Elsewhere nothing to ask: the wait's own spins are the whole back-off.
     }
 }
@@ -80,6 +82,14 @@ pub(crate) type Once<T> = OnceCell<T, OsYield>;
 /// a constant.
 pub(crate) const fn once<T>(name: &'static str) -> Once<T> {
     OnceCell::new(OnceCellOpts { name, yielder: OsYield, rounds: SPIN_ROUNDS })
+}
+
+/// Install the first value and return the winner. Only a stuck waiter can fail.
+pub(crate) fn set_once<T>(cell: &Once<T>, value: T) -> &T {
+    match once_value(cell.get_or_try_init(|| Ok::<T, core::convert::Infallible>(value))) {
+        Ok(stored) => stored,
+        Err(never) => match never {},
+    }
 }
 
 /// The value or the maker's own error, from what [`OnceCell::get_or_try_init`] gave (named

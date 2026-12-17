@@ -96,6 +96,31 @@
         "crates/blaze-hash/src/plain.rs",
         "crates/blaze-hash/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H369",
+      "severity": "P2",
+      "summary": "Move OrderMap entries and shared slot and shard builders to capability-backed vectors.",
+      "mechanism": "The owning iterator takes the entries with the original allocator. The SipHash test oracle zero-extends 32-bit usize values to the canonical eight-byte stream. Map allocation errors to the requested layout or capacity. All 17 macros generate methods or implementations. Remove the conditional test allowance. Source counts including tests cover eligible internal legacy containers 3→0, numeric and pointer as casts 104→0, macro_rules! definitions 17→17, allow attributes including conditional ones 1→0, map_err(|_| ...) sites 7→0, ignored Result sites using let _ = 0→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": [
+        "crates/blaze-hash/src/adaptive.rs",
+        "crates/blaze-hash/src/blake3.rs",
+        "crates/blaze-hash/src/cap.rs",
+        "crates/blaze-hash/src/digest.rs",
+        "crates/blaze-hash/src/fnv.rs",
+        "crates/blaze-hash/src/fold.rs",
+        "crates/blaze-hash/src/frame_map.rs",
+        "crates/blaze-hash/src/lib.rs",
+        "crates/blaze-hash/src/order.rs",
+        "crates/blaze-hash/src/order_tests.rs",
+        "crates/blaze-hash/src/plain.rs",
+        "crates/blaze-hash/src/raw.rs",
+        "crates/blaze-hash/src/raw_tests.rs",
+        "crates/blaze-hash/src/shared.rs",
+        "crates/blaze-hash/src/sip.rs",
+        "crates/blaze-hash/src/tests.rs",
+        "crates/blaze-hash/src/unmanaged_map.rs"
+      ]
     }
   ],
   "open": [

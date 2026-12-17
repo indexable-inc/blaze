@@ -213,7 +213,7 @@ impl Hasher for SipHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        finish::<1, 3>(self.v, ((self.length as u64) << 56) | self.tail)
+        finish::<1, 3>(self.v, (crate::word64(self.length) << 56) | self.tail)
     }
 
     #[inline]
@@ -245,7 +245,7 @@ impl Hasher for SipHasher {
 
     #[inline]
     fn write_usize(&mut self, it: usize) {
-        self.short_write(it as u64, 8);
+        self.short_write(crate::word64(it), 8);
     }
 
     #[inline]
@@ -275,7 +275,10 @@ impl Hasher for SipHasher {
 
     #[inline]
     fn write_isize(&mut self, it: isize) {
-        self.write_i64(it as i64);
+        #[cfg(target_pointer_width = "64")]
+        self.write_i64(i64::from_ne_bytes(it.to_ne_bytes()));
+        #[cfg(target_pointer_width = "32")]
+        self.write_i64(i64::from(i32::from_ne_bytes(it.to_ne_bytes())));
     }
 }
 
@@ -347,5 +350,5 @@ pub(crate) fn sip<const C: usize, const D: usize>(key: SipKey, bytes: &[u8]) -> 
         compress::<C>(&mut v, u64::from_le_bytes(chunk));
         rest = tail;
     }
-    finish::<C, D>(v, ((bytes.len() as u64) << 56) | load(rest))
+    finish::<C, D>(v, (crate::word64(bytes.len()) << 56) | load(rest))
 }

@@ -2,13 +2,11 @@
 //! AVX-512 when the CPU has it; the last blocks are the same IDs at every width and on every
 //! x86 path; the register transposes (`blaze_blake3::lanes`') are the scalar one.
 
-use blaze_own::testing::TestHeap;
-
 use super::*;
 
 fn noise(len: usize, seed: u64) -> Vec<u8> {
     let mut rng = crate::rng::SplitMix64::new(seed);
-    (0..len).map(|_| rng.next_u64() as u8).collect()
+    (0..len).map(|_| rng.next_u64().truncate_to::<u8>()).collect()
 }
 
 /// Block counts of a chunk to test: under Miri the first two and the last, else every one.
@@ -30,11 +28,11 @@ fn leading_blocks_are_alike_at_every_width() {
     let key = words_of(&b3::context_key("blaze v2 many lanes 1"));
     for blocks in block_counts(1) {
         let inputs: Vec<Vec<u8>> =
-            (0..INPUTS).map(|n| noise(blocks * BLOCK_LEN + 1 + n % 60, n as u64)).collect();
+            (0..INPUTS).map(|n| noise(blocks * BLOCK_LEN + 1 + n % 60, n.widen_to::<u64>())).collect();
         let inputs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
         for &count in COUNTS {
-            let members: Vec<u32> = (0..count as u32).rev().collect();
-            let cvs = || blaze_own::Vec::new_in(TestHeap);
+            let members: Vec<u32> = (0..count.narrow_or_stop::<u32>()).rev().collect();
+            let cvs = || vec![[0u32; 8]; count];
             let (mut eight, mut sixteen, mut dispatched) = (cvs(), cvs(), cvs());
             leading_lanes_of::<8>(&key, &inputs, &members, blocks, &mut eight);
             leading_lanes_of::<16>(&key, &inputs, &members, blocks, &mut sixteen);
@@ -67,7 +65,7 @@ fn register_transposes_are_the_scalar_one() {
     let mut rng = crate::rng::SplitMix64::new(7);
     for _ in 0..if cfg!(miri) { 4 } else { 64 } {
         let rows: [[u32; 16]; 16] =
-            std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u64() as u32));
+            std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u64().truncate_to::<u32>()));
         assert_eq!(columns(&rows), scalar_columns(&rows));
         let eight: [[u32; 16]; 8] = std::array::from_fn(|lane| rows[lane]);
         assert_eq!(columns(&eight), scalar_columns(&eight));
@@ -86,7 +84,7 @@ fn back_transposes_are_the_scalar_one() {
     let mut rng = crate::rng::SplitMix64::new(11);
     for _ in 0..if cfg!(miri) { 4 } else { 64 } {
         let sixteen: [[u32; 16]; 8] =
-            std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u64() as u32));
+            std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u64().truncate_to::<u32>()));
         assert_eq!(rows_of(&sixteen), scalar(&sixteen));
         let eight: [[u32; 8]; 8] =
             std::array::from_fn(|word| std::array::from_fn(|lane| sixteen[word][lane]));
@@ -125,14 +123,14 @@ fn last_blocks_are_alike_at_every_width_and_on_every_path() {
     let key = words_of(&b3::context_key("blaze v2 many lanes 1"));
     for group in block_counts(0) {
         let inputs: Vec<Vec<u8>> = (0..INPUTS)
-            .map(|n| noise(group * BLOCK_LEN + 1 + (n * 7) % BLOCK_LEN, n as u64 + 100))
+            .map(|n| noise(group * BLOCK_LEN + 1 + (n * 7) % BLOCK_LEN, n.widen_to::<u64>() + 100))
             .collect();
         let inputs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
-        let mut rng = crate::rng::SplitMix64::new(group as u64);
+        let mut rng = crate::rng::SplitMix64::new(group.widen_to::<u64>());
         let after: Vec<[u32; 8]> =
-            (0..INPUTS).map(|_| std::array::from_fn(|_| rng.next_u64() as u32)).collect();
+            (0..INPUTS).map(|_| std::array::from_fn(|_| rng.next_u64().truncate_to::<u32>())).collect();
         for &count in COUNTS {
-            let members: Vec<u32> = (0..count as u32).rev().collect();
+            let members: Vec<u32> = (0..count.narrow_or_stop::<u32>()).rev().collect();
             let starts: [(Start<'_>, &str); 2] = [
                 (Start::Key(&key), "from the key"),
                 (Start::After(&after[..count]), "after leading blocks"),
@@ -144,7 +142,7 @@ fn last_blocks_are_alike_at_every_width_and_on_every_path() {
                 };
                 let mut expected = vec![ContentId::default(); inputs.len()];
                 for (n, &at) in members.iter().enumerate() {
-                    expected[at as usize] = last_block_alone(inputs[at as usize], &cv_of(n), group);
+                    expected[idx(at)] = last_block_alone(inputs[idx(at)], &cv_of(n), group);
                 }
                 let run = |f: &dyn Fn(&mut [ContentId])| {
                     let mut out = vec![ContentId::default(); inputs.len()];
@@ -191,7 +189,7 @@ fn last_blocks_are_alike_at_every_width_and_on_every_path() {
 fn one_lane_from_the_key_is_blake3() {
     let key = words_of(&b3::context_key("blaze v2 many lanes 1"));
     for len in (0..=BLOCK_LEN).step_by(if cfg!(miri) { 8 } else { 1 }) {
-        let input = noise(len, len as u64);
+        let input = noise(len, len.widen_to::<u64>());
         let mut expected = blaze_blake3::Hasher::new_derive_key("blaze v2 many lanes 1");
         expected.update(&input);
         assert_eq!(

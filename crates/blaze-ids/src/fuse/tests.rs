@@ -1,3 +1,4 @@
+use blaze_int::Int;
 use blaze_own::testing::TestHeap;
 use blaze_sim::Config;
 
@@ -33,7 +34,7 @@ fn a_filter_never_hides_a_key_it_was_built_of() {
 #[test]
 fn every_size_up_to_a_thousand_holds_its_keys() {
     for n in 0..if cfg!(miri) { 40 } else { 1000 } {
-        let keys = random(n as u64, n);
+        let keys = random(n.widen_to::<u64>(), n);
         let filter = Fuse8::of_in(&keys, TestHeap);
         assert!(keys.iter().all(|&key| filter.contains(key)), "a filter of {n} keys");
     }
@@ -46,10 +47,11 @@ fn a_large_filter_is_about_nine_bits_a_key_and_rarely_wrong() {
     let keys = random(1, N);
     let filter = Fuse8::of_in(&keys, TestHeap);
     assert!(keys.iter().all(|&key| filter.contains(key)));
-    let bits = 8.0 * filter.encoded_len() as f64 / N as f64;
+    let count = |n: usize| f64::from(u32::try_from(n).unwrap());
+    let bits = 8.0 * count(filter.encoded_len()) / count(N);
     assert!(bits < 9.5, "{bits} bits a key");
     let wrong = random(2, N).into_iter().filter(|&key| filter.contains(key)).count();
-    let rate = wrong as f64 / N as f64;
+    let rate = count(wrong) / count(N);
     assert!(rate < 0.006, "{rate} of keys not in it are said to be");
 }
 

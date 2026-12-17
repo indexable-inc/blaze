@@ -292,7 +292,7 @@ pub unsafe fn start_on_stack<T>(
     let base = stack.as_mut_ptr().cast::<u8>();
     // It grows down from its end, which both ABIs want on 16 bytes; `FRAME` bytes below that
     // end are the trampoline's words, and the child's `sp` is their start.
-    let end = (base as usize).checked_add(len).ok_or(StartFailed::StackTooSmall { len })?;
+    let end = base.addr().checked_add(len).ok_or(StartFailed::StackTooSmall { len })?;
     let stack_size = len.checked_sub(end & 15)
         .and_then(|aligned| aligned.checked_sub(FRAME))
         .ok_or(StartFailed::StackTooSmall { len })?;
@@ -303,22 +303,22 @@ pub unsafe fn start_on_stack<T>(
     // `Launch<T>` at `sp + 16` (align 8) are aligned. Plain writes of initialized values into
     // uninitialized bytes.
     unsafe {
-        sp.cast::<usize>().write(launch_fn as *const () as usize);
-        sp.add(16).cast::<Launch<T>>().write(Launch { entry, arg: arg as *mut _ });
+        sp.cast::<unsafe extern "C" fn(*const u8) -> i32>().write(launch_fn);
+        sp.add(16).cast::<Launch<T>>().write(Launch { entry, arg: core::ptr::from_mut(arg) });
     }
-    let sp_addr = sp as usize;
     let before = rt_sigprocmask(MaskHow::Set, SigSet(u64::MAX)).map_err(StartFailed::Mask)?;
     let mut pidfd: i32 = -1;
+    // Each clone ABI passes an integer which the child uses as its live stack.
     let result = match form {
         StartProcess::Clone3 => {
             let args = CloneArgs {
                 flags: CLONE_VM | CLONE_VFORK | CLONE_PIDFD,
-                pidfd: core::ptr::addr_of_mut!(pidfd) as usize as u64,
+                pidfd: raw::wide(core::ptr::addr_of_mut!(pidfd).expose_provenance()),
                 exit_signal: SIGCHLD,
-                stack: base as usize as u64,
+                stack: raw::wide(base.expose_provenance()),
                 // `sp >= base` (above): the kernel starts the child at `stack + stack_size`,
                 // which is `sp`.
-                stack_size: stack_size as u64,
+                stack_size: raw::wide(stack_size),
                 ..CloneArgs::default()
             };
             // SAFETY: `args` is a live `clone_args` of the size passed (88 bytes, its fields
@@ -328,7 +328,7 @@ pub unsafe fn start_on_stack<T>(
             // `args`. The caller keeps `entry`'s contract.
             unsafe {
                 vfork_call(
-                    core::ptr::addr_of!(args) as usize,
+                    core::ptr::addr_of!(args).expose_provenance(),
                     size_of::<CloneArgs>(),
                     0,
                     0,
@@ -343,9 +343,9 @@ pub unsafe fn start_on_stack<T>(
             // (child tid, tls) are 0, unused without their flags.
             unsafe {
                 vfork_call(
-                    (CLONE_VM | CLONE_VFORK | CLONE_PIDFD | SIGCHLD) as usize,
-                    sp_addr,
-                    core::ptr::addr_of_mut!(pidfd) as usize,
+                    raw::word(CLONE_VM | CLONE_VFORK | CLONE_PIDFD | SIGCHLD),
+                    sp.expose_provenance(),
+                    core::ptr::addr_of_mut!(pidfd).expose_provenance(),
                     0,
                     0,
                     nr::CLONE,
@@ -354,7 +354,7 @@ pub unsafe fn start_on_stack<T>(
         }
     };
     let restored = rt_sigprocmask(MaskHow::Set, before);
-    let pid = match raw::check(result).and_then(|pid| i32::try_from(pid).map_err(|_| Errno::Overflow)) {
+    let pid = match raw::check(result).and_then(|pid| i32::try_from(pid).map_err(raw::overflow)) {
         Ok(pid) => pid,
         // No child: the mask's restore matters alone, and its failure is the error to name.
         Err(errno) => return Err(restored.err().map_or(StartFailed::Clone(errno), StartFailed::Mask)),

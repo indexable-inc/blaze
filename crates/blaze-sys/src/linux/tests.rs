@@ -21,7 +21,9 @@ impl Scratch {
     )]
     fn new(name: &str) -> Scratch {
         let path = std::env::temp_dir().join(format!("blaze-sys-{name}-{}", getpid()));
-        _ = std::fs::remove_dir_all(&path);
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{path:?}: {error}");
+        }
         std::fs::create_dir_all(&path).unwrap();
         let c = CString::new(path.to_str().unwrap()).unwrap();
         let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
@@ -36,7 +38,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        _ = std::fs::remove_dir_all(&self.path);
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            eprintln!("failed to remove {:?}: {error}", self.path);
+        }
     }
 }
 
@@ -211,7 +215,7 @@ fn the_number_table_is_libcs() {
     assert_eq!(nr::TABLE.len(), libcs.len(), "a call is in one table and not the other");
     for (&(name, number), &(libc_name, libcs)) in nr::TABLE.iter().zip(libcs) {
         assert_eq!(name, libc_name, "the tables are in different orders");
-        assert_eq!(number as libc::c_long, libcs, "SYS_{name}");
+        assert_eq!(libc::c_long::try_from(number).unwrap(), libcs, "SYS_{name}");
     }
 }
 
@@ -236,7 +240,7 @@ fn the_constants_are_libcs() {
         (OpenFlags::PATH, libc::O_PATH, "O_PATH"),
     ];
     for &(ours, libcs, name) in open {
-        assert_eq!(ours.bits() as libc::c_int, libcs, "{name}");
+        assert_eq!(i32::from_ne_bytes(ours.bits().to_ne_bytes()), libcs, "{name}");
     }
     assert_eq!(CWD.raw(), libc::AT_FDCWD);
     assert_eq!(Resolve::BENEATH.bits(), libc::RESOLVE_BENEATH);
@@ -246,8 +250,8 @@ fn the_constants_are_libcs() {
     assert_eq!(Resolve::IN_ROOT.bits(), libc::RESOLVE_IN_ROOT);
     assert_eq!(RenameFlags::NO_REPLACE.bits(), libc::RENAME_NOREPLACE);
     assert_eq!(RenameFlags::EXCHANGE.bits(), libc::RENAME_EXCHANGE);
-    assert_eq!(AtFlags::NO_FOLLOW.bits() as libc::c_int, libc::AT_SYMLINK_NOFOLLOW);
-    assert_eq!(AtFlags::EMPTY_PATH.bits() as libc::c_int, libc::AT_EMPTY_PATH);
+    assert_eq!(i32::from_ne_bytes(AtFlags::NO_FOLLOW.bits().to_ne_bytes()), libc::AT_SYMLINK_NOFOLLOW);
+    assert_eq!(i32::from_ne_bytes(AtFlags::EMPTY_PATH.bits().to_ne_bytes()), libc::AT_EMPTY_PATH);
     assert_eq!(StatxMask::BASIC.bits(), libc::STATX_BASIC_STATS);
     assert_eq!(StatxMask::SIZE.bits(), libc::STATX_SIZE);
     assert_eq!(StatxMask::INO.bits(), libc::STATX_INO);
@@ -257,42 +261,42 @@ fn the_constants_are_libcs() {
     assert_eq!(SyncRange::WRITE.bits(), libc::SYNC_FILE_RANGE_WRITE);
     assert_eq!(SyncRange::WAIT_BEFORE.bits(), libc::SYNC_FILE_RANGE_WAIT_BEFORE);
     assert_eq!(SyncRange::WAIT_AFTER.bits(), libc::SYNC_FILE_RANGE_WAIT_AFTER);
-    assert_eq!(Prot::READ.bits() as libc::c_int, libc::PROT_READ);
-    assert_eq!(Prot::WRITE.bits() as libc::c_int, libc::PROT_WRITE);
-    assert_eq!(Prot::EXEC.bits() as libc::c_int, libc::PROT_EXEC);
-    assert_eq!(MapFlags::SHARED.bits() as libc::c_int, libc::MAP_SHARED);
-    assert_eq!(MapFlags::PRIVATE.bits() as libc::c_int, libc::MAP_PRIVATE);
-    assert_eq!(MapFlags::FIXED.bits() as libc::c_int, libc::MAP_FIXED);
-    assert_eq!(MapFlags::ANONYMOUS.bits() as libc::c_int, libc::MAP_ANONYMOUS);
-    assert_eq!(MapFlags::NO_RESERVE.bits() as libc::c_int, libc::MAP_NORESERVE);
-    assert_eq!(MapFlags::POPULATE.bits() as libc::c_int, libc::MAP_POPULATE);
-    assert_eq!(MapFlags::STACK.bits() as libc::c_int, libc::MAP_STACK);
-    assert_eq!(MapFlags::FIXED_NO_REPLACE.bits() as libc::c_int, libc::MAP_FIXED_NOREPLACE);
+    assert_eq!(i32::from_ne_bytes(Prot::READ.bits().to_ne_bytes()), libc::PROT_READ);
+    assert_eq!(i32::from_ne_bytes(Prot::WRITE.bits().to_ne_bytes()), libc::PROT_WRITE);
+    assert_eq!(i32::from_ne_bytes(Prot::EXEC.bits().to_ne_bytes()), libc::PROT_EXEC);
+    assert_eq!(i32::from_ne_bytes(MapFlags::SHARED.bits().to_ne_bytes()), libc::MAP_SHARED);
+    assert_eq!(i32::from_ne_bytes(MapFlags::PRIVATE.bits().to_ne_bytes()), libc::MAP_PRIVATE);
+    assert_eq!(i32::from_ne_bytes(MapFlags::FIXED.bits().to_ne_bytes()), libc::MAP_FIXED);
+    assert_eq!(i32::from_ne_bytes(MapFlags::ANONYMOUS.bits().to_ne_bytes()), libc::MAP_ANONYMOUS);
+    assert_eq!(i32::from_ne_bytes(MapFlags::NO_RESERVE.bits().to_ne_bytes()), libc::MAP_NORESERVE);
+    assert_eq!(i32::from_ne_bytes(MapFlags::POPULATE.bits().to_ne_bytes()), libc::MAP_POPULATE);
+    assert_eq!(i32::from_ne_bytes(MapFlags::STACK.bits().to_ne_bytes()), libc::MAP_STACK);
+    assert_eq!(i32::from_ne_bytes(MapFlags::FIXED_NO_REPLACE.bits().to_ne_bytes()), libc::MAP_FIXED_NOREPLACE);
     assert_eq!(PollEvents::IN.bits(), libc::POLLIN);
     assert_eq!(PollEvents::OUT.bits(), libc::POLLOUT);
     assert_eq!(PollEvents::ERR.bits(), libc::POLLERR);
     assert_eq!(PollEvents::HUP.bits(), libc::POLLHUP);
     assert_eq!(PollEvents::NVAL.bits(), libc::POLLNVAL);
-    assert_eq!(WaitOptions::NO_HANG.bits() as libc::c_int, libc::WNOHANG);
-    assert_eq!(WaitOptions::EXITED.bits() as libc::c_int, libc::WEXITED);
-    assert_eq!(WaitOptions::NO_WAIT.bits() as libc::c_int, libc::WNOWAIT);
-    assert_eq!(CloneFlags::PIDFD.bits(), libc::CLONE_PIDFD as u64);
+    assert_eq!(i32::from_ne_bytes(WaitOptions::NO_HANG.bits().to_ne_bytes()), libc::WNOHANG);
+    assert_eq!(i32::from_ne_bytes(WaitOptions::EXITED.bits().to_ne_bytes()), libc::WEXITED);
+    assert_eq!(i32::from_ne_bytes(WaitOptions::NO_WAIT.bits().to_ne_bytes()), libc::WNOWAIT);
+    assert_eq!(CloneFlags::PIDFD.bits(), u64::from(u32::from_ne_bytes(libc::CLONE_PIDFD.to_ne_bytes())));
     // `libc::CLONE_CLEAR_SIGHAND` and `libc::CLONE_INTO_CGROUP` are typed as `c_int` in `libc`,
     // truncating `0x1_0000_0000` and `0x2_0000_0000` to 0.
     assert_eq!(CloneFlags::CLEAR_SIGHAND.bits(), 0x1_0000_0000u64);
     assert_eq!(CloneFlags::INTO_CGROUP.bits(), 0x2_0000_0000u64);
-    assert_eq!(SockFlags::NONBLOCK.bits() as libc::c_int, libc::SOCK_NONBLOCK);
-    assert_eq!(SockFlags::CLOSE_ON_EXEC.bits() as libc::c_int, libc::SOCK_CLOEXEC);
-    assert_eq!(MsgFlags::DONT_WAIT.bits() as libc::c_int, libc::MSG_DONTWAIT);
-    assert_eq!(MsgFlags::NO_SIGNAL.bits() as libc::c_int, libc::MSG_NOSIGNAL);
-    assert_eq!(MsgFlags::PEEK.bits() as libc::c_int, libc::MSG_PEEK);
-    assert_eq!(MsgFlags::WAIT_ALL.bits() as libc::c_int, libc::MSG_WAITALL);
-    assert_eq!(PipeFlags::CLOSE_ON_EXEC.bits() as libc::c_int, libc::O_CLOEXEC);
-    assert_eq!(EventFlags::NONBLOCK.bits() as libc::c_int, libc::EFD_NONBLOCK);
-    assert_eq!(EventFlags::CLOSE_ON_EXEC.bits() as libc::c_int, libc::EFD_CLOEXEC);
-    assert_eq!(EventFlags::SEMAPHORE.bits() as libc::c_int, libc::EFD_SEMAPHORE);
+    assert_eq!(i32::from_ne_bytes(SockFlags::NONBLOCK.bits().to_ne_bytes()), libc::SOCK_NONBLOCK);
+    assert_eq!(i32::from_ne_bytes(SockFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::SOCK_CLOEXEC);
+    assert_eq!(i32::from_ne_bytes(MsgFlags::DONT_WAIT.bits().to_ne_bytes()), libc::MSG_DONTWAIT);
+    assert_eq!(i32::from_ne_bytes(MsgFlags::NO_SIGNAL.bits().to_ne_bytes()), libc::MSG_NOSIGNAL);
+    assert_eq!(i32::from_ne_bytes(MsgFlags::PEEK.bits().to_ne_bytes()), libc::MSG_PEEK);
+    assert_eq!(i32::from_ne_bytes(MsgFlags::WAIT_ALL.bits().to_ne_bytes()), libc::MSG_WAITALL);
+    assert_eq!(i32::from_ne_bytes(PipeFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::O_CLOEXEC);
+    assert_eq!(i32::from_ne_bytes(EventFlags::NONBLOCK.bits().to_ne_bytes()), libc::EFD_NONBLOCK);
+    assert_eq!(i32::from_ne_bytes(EventFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::EFD_CLOEXEC);
+    assert_eq!(i32::from_ne_bytes(EventFlags::SEMAPHORE.bits().to_ne_bytes()), libc::EFD_SEMAPHORE);
     assert_eq!(RandomFlags::NONBLOCK.bits(), libc::GRND_NONBLOCK);
-    assert_eq!(ETIME.raw() as libc::c_int, libc::ETIME);
+    assert_eq!(i32::from(ETIME.raw()), libc::ETIME);
 }
 
 #[test]
@@ -445,11 +449,11 @@ fn a_file_is_written_read_renamed_and_removed() {
         stat
     };
     assert_eq!(ours.size, 5);
-    assert_eq!(ours.size, theirs.st_size as u64);
-    assert_eq!(ours.ino, theirs.st_ino as u64);
-    assert_eq!(u32::from(ours.mode), theirs.st_mode as u32);
-    assert_eq!(ours.mtime.sec, theirs.st_mtime as i64);
-    assert_eq!(i64::from(ours.mtime.nsec), theirs.st_mtime_nsec as i64);
+    assert_eq!(ours.size, u64::try_from(theirs.st_size).unwrap());
+    assert_eq!(ours.ino, u64::from(theirs.st_ino));
+    assert_eq!(u32::from(ours.mode), theirs.st_mode);
+    assert_eq!(ours.mtime.sec, i64::from(theirs.st_mtime));
+    assert_eq!(i64::from(ours.mtime.nsec), i64::from(theirs.st_mtime_nsec));
     assert!(!ours.is_dir());
     assert_eq!(close(file), Ok(()));
 
@@ -461,7 +465,7 @@ fn a_file_is_written_read_renamed_and_removed() {
     // SAFETY: a live NUL-terminated path and the mode_t required by O_CREAT. Any successful
     // open returns an unowned descriptor, transferred immediately to OwnedFd.
     let result = unsafe {
-        let fd = libc::openat(scratch.fd().raw(), c"a".as_ptr(), libc::O_CREAT | libc::O_EXCL, 0o644 as libc::mode_t);
+        let fd = libc::openat(scratch.fd().raw(), c"a".as_ptr(), libc::O_CREAT | libc::O_EXCL, 0o644u32);
         if fd < 0 { Err(libc_errno()) } else { Ok(OwnedFd::from_raw(fd)) }
     };
     assert_eq!(result.unwrap_err(), Errno::Exist);
@@ -544,13 +548,13 @@ fn a_files_data_is_found_and_copied_in_the_kernel() {
     assert_eq!(pwrite(from.fd(), &[7u8; 4096], AT), Ok(4096));
     // SAFETY: both calls take numbers and no memory.
     let (data, hole) = unsafe {
-        (libc::lseek(from.fd().raw(), 0, libc::SEEK_DATA), libc::lseek(from.fd().raw(), AT as i64, libc::SEEK_HOLE))
+        (libc::lseek(from.fd().raw(), 0, libc::SEEK_DATA), libc::lseek(from.fd().raw(), i64::from_ne_bytes(AT.to_ne_bytes()), libc::SEEK_HOLE))
     };
     let first = lseek(from.fd(), 0, Whence::Data).unwrap();
-    assert_eq!(first as i64, data, "the first data is where libc finds it");
+    assert_eq!(i64::from_ne_bytes(first.to_ne_bytes()), data, "the first data is where libc finds it");
     assert!(first <= AT, "the data written at {AT} is found at or before it: {first}");
     let end = lseek(from.fd(), AT, Whence::Hole).unwrap();
-    assert_eq!(end as i64, hole, "the data's end is where libc finds it");
+    assert_eq!(i64::from_ne_bytes(end.to_ne_bytes()), hole, "the data's end is where libc finds it");
     assert!((AT + 4096..=LEN).contains(&end), "{end}");
     assert_eq!(lseek(from.fd(), LEN, Whence::Data), Err(Errno::Nxio), "no data at the end");
 
@@ -560,7 +564,7 @@ fn a_files_data_is_found_and_copied_in_the_kernel() {
     while at < end {
         let copied = copy_file_range(from.fd(), at, to.fd(), at, end - at).unwrap();
         assert!(copied > 0, "a copy inside the source's length moves bytes");
-        at += copied as u64;
+        at += crate::usize_to_u64(copied);
     }
     assert_eq!(copy_file_range(from.fd(), LEN, to.fd(), LEN, 4096), Ok(0), "nothing past the end");
     let mut back = [1u8; 8192];
@@ -609,7 +613,7 @@ fn memory_is_mapped_protected_advised_and_unmapped() {
     unsafe {
         let at = mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
             .unwrap();
-        assert_eq!(at.as_ptr() as usize % page, 0);
+        assert_eq!(at.as_ptr().addr() % page, 0);
         at.as_ptr().write_bytes(0xab, len);
         assert_eq!(madvise(at, page, Advice::DontNeed), Ok(()));
         assert_eq!(at.as_ptr().read(), 0, "a page given back reads as zero");
@@ -634,13 +638,13 @@ fn the_clock_is_libcs_and_does_not_go_back() {
     let mut libcs = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a timespec for the call to write.
     assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut libcs) }, 0);
-    let libcs = Duration::new(libcs.tv_sec as u64, libcs.tv_nsec as u32);
+    let libcs = Duration::new(u64::try_from(libcs.tv_sec).unwrap(), u32::try_from(libcs.tv_nsec).unwrap());
     let after = monotonic();
     assert!(before <= libcs && libcs <= after, "{before:?} <= {libcs:?} <= {after:?}");
     let wall = clock_gettime(ClockId::Realtime).unwrap();
     // SAFETY: a null pointer asks only for the return value.
     let libcs = unsafe { libc::time(core::ptr::null_mut()) };
-    assert!((wall.sec - libcs as i64).abs() <= 2);
+    assert!((wall.sec - i64::from(libcs)).abs() <= 2);
 }
 
 #[test]
@@ -735,8 +739,8 @@ fn a_child_by_clone3_is_waited_for_and_reaped() {
     let mut pidfd: i32 = -1;
     let args = CloneArgs {
         flags: CloneFlags::PIDFD.bits(),
-        pidfd: core::ptr::from_mut(&mut pidfd) as u64,
-        exit_signal: libc::SIGCHLD as u64,
+        pidfd: crate::usize_to_u64(core::ptr::from_mut(&mut pidfd).expose_provenance()),
+        exit_signal: u64::from(u32::from_ne_bytes(libc::SIGCHLD.to_ne_bytes())),
         ..CloneArgs::default()
     };
     // SAFETY: the child calls only `exit_group`, which is async-signal-safe; `pidfd` is a
@@ -769,6 +773,15 @@ fn a_child_by_clone3_is_waited_for_and_reaped() {
     assert_eq!(unsafe { clone3_process(&thread) }, Err(Errno::Inval));
 }
 
+// Any return is a failed test. Preserve the errno in the child's exit status.
+fn sleep_until_killed() -> ! {
+    let deadline = Timespec { sec: i64::MAX / 2, nsec: 0 };
+    match clock_nanosleep_until(ClockId::Monotonic, deadline) {
+        Ok(()) => exit_group(1),
+        Err(errno) => exit_group(i32::from(errno.raw())),
+    }
+}
+
 /// A child that is killed is reaped by `wait4` with the signal in its status, as libc
 /// decodes it.
 #[test]
@@ -776,17 +789,11 @@ fn a_killed_child_is_reaped_with_its_signal() {
     use super::slot::{StartProcess, Started};
     // SAFETY: the child only sleeps by a raw call and exits.
     let pid = match unsafe { StartProcess::Clone.fork() }.unwrap() {
-        Started::Child => {
-            _ = clock_nanosleep_until(
-                ClockId::Monotonic,
-                Timespec { sec: i64::MAX / 2, nsec: 0 },
-            );
-            exit_group(1)
-        }
+        Started::Child => sleep_until_killed(),
         Started::Parent { pid, .. } => pid,
     };
     assert_eq!(wait4_now(pid).map(|it| it.map(|_| ())), Ok(None), "a running child is not reaped");
-    assert_eq!(kill(pid, libc::SIGKILL as u32), Ok(()));
+    assert_eq!(kill(pid, u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes())), Ok(()));
     let pidfd = pidfd_open(pid).unwrap();
     let mut fds = [PollFd::new(pidfd.fd(), PollEvents::IN)];
     assert_eq!(ppoll(&mut fds, Some(Timespec::from_duration(Duration::from_secs(60))), None), Ok(1));
@@ -837,7 +844,7 @@ fn a_stream_is_sent_and_received_over_a_unix_socket() {
 
 #[test]
 fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
-    let usr1 = libc::SIGUSR1 as u32;
+    let usr1 = u32::from_ne_bytes(libc::SIGUSR1.to_ne_bytes());
     let before = rt_sigprocmask(MaskHow::Block, SigSet::EMPTY.with(usr1)).unwrap();
     let blocked = rt_sigprocmask(MaskHow::Set, before).unwrap();
     assert_eq!(blocked, before.with(usr1));
@@ -874,7 +881,7 @@ fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
         0
     });
     assert_eq!(status, 0, "SIGUSR1 disposition check {status} failed");
-    assert_eq!(rt_sigaction(libc::SIGKILL as u32, Disposition::Ignore), Err(Errno::Inval));
+    assert_eq!(rt_sigaction(u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes()), Disposition::Ignore), Err(Errno::Inval));
 }
 
 #[test]
@@ -883,7 +890,7 @@ fn a_thread_is_named() {
         assert_eq!(prctl(Prctl::Name(c"blaze-sys-test")), Ok(()));
         let mut name = [0u8; 16];
         // SAFETY: PR_GET_NAME writes at most 16 bytes. Supply all four unsigned long slots.
-        let result = unsafe { libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr() as usize, 0usize, 0usize, 0usize) };
+        let result = unsafe { libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr().expose_provenance(), 0usize, 0usize, 0usize) };
         assert_eq!(result, 0);
         assert_eq!(&name[..15], b"blaze-sys-test\0");
         assert_eq!(super::thread_name().map(|ours| ours == name), Ok(true));
@@ -902,7 +909,7 @@ fn refuse_io_uring() -> [SockFilter; 4] {
     const ERRNO: u32 = 0x0005_0000; // SECCOMP_RET_ERRNO
     [
         SockFilter { code: LOAD_NR, jt: 0, jf: 0, k: 0 },
-        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: nr::IO_URING_SETUP as u32 },
+        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: u32::try_from(nr::IO_URING_SETUP).unwrap() },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ERRNO | u32::from(Errno::NoSys.raw()) },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ALLOW },
     ]
@@ -1015,8 +1022,8 @@ fn a_raw_result_is_a_value_or_an_errno() {
     assert_eq!(raw::check(0), Ok(0));
     assert_eq!(raw::check(usize::MAX - 4095), Ok(usize::MAX - 4095), "the last value that is no error");
     assert_eq!(raw::check(usize::MAX), Err(Errno::Perm));
-    assert_eq!(raw::check((-2isize) as usize), Err(Errno::NoEnt));
-    assert_eq!(raw::check((-4095isize) as usize), Err(Errno::Unlisted(4095)));
+    assert_eq!(raw::check(usize::from_ne_bytes((-2isize).to_ne_bytes())), Err(Errno::NoEnt));
+    assert_eq!(raw::check(usize::from_ne_bytes((-4095isize).to_ne_bytes())), Err(Errno::Unlisted(4095)));
     // A bad descriptor, by both routes.
     assert_eq!(fsync(Fd::new(-1)), Err(Errno::BadF));
     // SAFETY: the call takes a number.
@@ -1027,95 +1034,95 @@ fn a_raw_result_is_a_value_or_an_errno() {
 /// The flags of the 2026-11-20 calls (inotify, fanotify, links, times, locks) are libc's.
 #[test]
 fn the_notify_link_and_lock_constants_are_libcs() {
-    assert_eq!(AtFlags::FOLLOW.bits() as libc::c_int, libc::AT_SYMLINK_FOLLOW);
-    assert_eq!(InotifyFlags::CLOSE_ON_EXEC.bits() as libc::c_int, libc::IN_CLOEXEC);
-    assert_eq!(InotifyFlags::NONBLOCK.bits() as libc::c_int, libc::IN_NONBLOCK);
+    assert_eq!(i32::from_ne_bytes(AtFlags::FOLLOW.bits().to_ne_bytes()), libc::AT_SYMLINK_FOLLOW);
+    assert_eq!(i32::from_ne_bytes(InotifyFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::IN_CLOEXEC);
+    assert_eq!(i32::from_ne_bytes(InotifyFlags::NONBLOCK.bits().to_ne_bytes()), libc::IN_NONBLOCK);
     let inotify: &[(InotifyMask, u32, &str)] = &[
-        (InotifyMask::ACCESS, libc::IN_ACCESS as u32, "IN_ACCESS"),
-        (InotifyMask::MODIFY, libc::IN_MODIFY as u32, "IN_MODIFY"),
-        (InotifyMask::ATTRIB, libc::IN_ATTRIB as u32, "IN_ATTRIB"),
-        (InotifyMask::CLOSE_WRITE, libc::IN_CLOSE_WRITE as u32, "IN_CLOSE_WRITE"),
-        (InotifyMask::CLOSE_NO_WRITE, libc::IN_CLOSE_NOWRITE as u32, "IN_CLOSE_NOWRITE"),
-        (InotifyMask::OPEN, libc::IN_OPEN as u32, "IN_OPEN"),
-        (InotifyMask::MOVED_FROM, libc::IN_MOVED_FROM as u32, "IN_MOVED_FROM"),
-        (InotifyMask::MOVED_TO, libc::IN_MOVED_TO as u32, "IN_MOVED_TO"),
-        (InotifyMask::CREATE, libc::IN_CREATE as u32, "IN_CREATE"),
-        (InotifyMask::DELETE, libc::IN_DELETE as u32, "IN_DELETE"),
-        (InotifyMask::DELETE_SELF, libc::IN_DELETE_SELF as u32, "IN_DELETE_SELF"),
-        (InotifyMask::MOVE_SELF, libc::IN_MOVE_SELF as u32, "IN_MOVE_SELF"),
-        (InotifyMask::UNMOUNT, libc::IN_UNMOUNT as u32, "IN_UNMOUNT"),
-        (InotifyMask::OVERFLOW, libc::IN_Q_OVERFLOW as u32, "IN_Q_OVERFLOW"),
-        (InotifyMask::IGNORED, libc::IN_IGNORED as u32, "IN_IGNORED"),
-        (InotifyMask::ONLY_DIR, libc::IN_ONLYDIR as u32, "IN_ONLYDIR"),
-        (InotifyMask::NO_FOLLOW, libc::IN_DONT_FOLLOW as u32, "IN_DONT_FOLLOW"),
-        (InotifyMask::EXCLUDE_UNLINKED, libc::IN_EXCL_UNLINK as u32, "IN_EXCL_UNLINK"),
-        (InotifyMask::MASK_CREATE, libc::IN_MASK_CREATE as u32, "IN_MASK_CREATE"),
-        (InotifyMask::MASK_ADD, libc::IN_MASK_ADD as u32, "IN_MASK_ADD"),
-        (InotifyMask::IS_DIR, libc::IN_ISDIR as u32, "IN_ISDIR"),
-        (InotifyMask::ONE_SHOT, libc::IN_ONESHOT as u32, "IN_ONESHOT"),
+        (InotifyMask::ACCESS, libc::IN_ACCESS, "IN_ACCESS"),
+        (InotifyMask::MODIFY, libc::IN_MODIFY, "IN_MODIFY"),
+        (InotifyMask::ATTRIB, libc::IN_ATTRIB, "IN_ATTRIB"),
+        (InotifyMask::CLOSE_WRITE, libc::IN_CLOSE_WRITE, "IN_CLOSE_WRITE"),
+        (InotifyMask::CLOSE_NO_WRITE, libc::IN_CLOSE_NOWRITE, "IN_CLOSE_NOWRITE"),
+        (InotifyMask::OPEN, libc::IN_OPEN, "IN_OPEN"),
+        (InotifyMask::MOVED_FROM, libc::IN_MOVED_FROM, "IN_MOVED_FROM"),
+        (InotifyMask::MOVED_TO, libc::IN_MOVED_TO, "IN_MOVED_TO"),
+        (InotifyMask::CREATE, libc::IN_CREATE, "IN_CREATE"),
+        (InotifyMask::DELETE, libc::IN_DELETE, "IN_DELETE"),
+        (InotifyMask::DELETE_SELF, libc::IN_DELETE_SELF, "IN_DELETE_SELF"),
+        (InotifyMask::MOVE_SELF, libc::IN_MOVE_SELF, "IN_MOVE_SELF"),
+        (InotifyMask::UNMOUNT, libc::IN_UNMOUNT, "IN_UNMOUNT"),
+        (InotifyMask::OVERFLOW, libc::IN_Q_OVERFLOW, "IN_Q_OVERFLOW"),
+        (InotifyMask::IGNORED, libc::IN_IGNORED, "IN_IGNORED"),
+        (InotifyMask::ONLY_DIR, libc::IN_ONLYDIR, "IN_ONLYDIR"),
+        (InotifyMask::NO_FOLLOW, libc::IN_DONT_FOLLOW, "IN_DONT_FOLLOW"),
+        (InotifyMask::EXCLUDE_UNLINKED, libc::IN_EXCL_UNLINK, "IN_EXCL_UNLINK"),
+        (InotifyMask::MASK_CREATE, libc::IN_MASK_CREATE, "IN_MASK_CREATE"),
+        (InotifyMask::MASK_ADD, libc::IN_MASK_ADD, "IN_MASK_ADD"),
+        (InotifyMask::IS_DIR, libc::IN_ISDIR, "IN_ISDIR"),
+        (InotifyMask::ONE_SHOT, libc::IN_ONESHOT, "IN_ONESHOT"),
     ];
     for &(ours, libcs, name) in inotify {
         assert_eq!(ours.bits(), libcs, "{name}");
     }
     let init: &[(FanInit, u32, &str)] = &[
-        (FanInit::CLOSE_ON_EXEC, libc::FAN_CLOEXEC as u32, "FAN_CLOEXEC"),
-        (FanInit::NONBLOCK, libc::FAN_NONBLOCK as u32, "FAN_NONBLOCK"),
-        (FanInit::CLASS_NOTIF, libc::FAN_CLASS_NOTIF as u32, "FAN_CLASS_NOTIF"),
-        (FanInit::CLASS_CONTENT, libc::FAN_CLASS_CONTENT as u32, "FAN_CLASS_CONTENT"),
-        (FanInit::CLASS_PRE_CONTENT, libc::FAN_CLASS_PRE_CONTENT as u32, "FAN_CLASS_PRE_CONTENT"),
-        (FanInit::UNLIMITED_QUEUE, libc::FAN_UNLIMITED_QUEUE as u32, "FAN_UNLIMITED_QUEUE"),
-        (FanInit::UNLIMITED_MARKS, libc::FAN_UNLIMITED_MARKS as u32, "FAN_UNLIMITED_MARKS"),
-        (FanInit::REPORT_TID, libc::FAN_REPORT_TID as u32, "FAN_REPORT_TID"),
-        (FanInit::REPORT_FID, libc::FAN_REPORT_FID as u32, "FAN_REPORT_FID"),
-        (FanInit::REPORT_DIR_FID, libc::FAN_REPORT_DIR_FID as u32, "FAN_REPORT_DIR_FID"),
-        (FanInit::REPORT_NAME, libc::FAN_REPORT_NAME as u32, "FAN_REPORT_NAME"),
-        (FanInit::REPORT_TARGET_FID, libc::FAN_REPORT_TARGET_FID as u32, "FAN_REPORT_TARGET_FID"),
+        (FanInit::CLOSE_ON_EXEC, libc::FAN_CLOEXEC, "FAN_CLOEXEC"),
+        (FanInit::NONBLOCK, libc::FAN_NONBLOCK, "FAN_NONBLOCK"),
+        (FanInit::CLASS_NOTIF, libc::FAN_CLASS_NOTIF, "FAN_CLASS_NOTIF"),
+        (FanInit::CLASS_CONTENT, libc::FAN_CLASS_CONTENT, "FAN_CLASS_CONTENT"),
+        (FanInit::CLASS_PRE_CONTENT, libc::FAN_CLASS_PRE_CONTENT, "FAN_CLASS_PRE_CONTENT"),
+        (FanInit::UNLIMITED_QUEUE, libc::FAN_UNLIMITED_QUEUE, "FAN_UNLIMITED_QUEUE"),
+        (FanInit::UNLIMITED_MARKS, libc::FAN_UNLIMITED_MARKS, "FAN_UNLIMITED_MARKS"),
+        (FanInit::REPORT_TID, libc::FAN_REPORT_TID, "FAN_REPORT_TID"),
+        (FanInit::REPORT_FID, libc::FAN_REPORT_FID, "FAN_REPORT_FID"),
+        (FanInit::REPORT_DIR_FID, libc::FAN_REPORT_DIR_FID, "FAN_REPORT_DIR_FID"),
+        (FanInit::REPORT_NAME, libc::FAN_REPORT_NAME, "FAN_REPORT_NAME"),
+        (FanInit::REPORT_TARGET_FID, libc::FAN_REPORT_TARGET_FID, "FAN_REPORT_TARGET_FID"),
     ];
     for &(ours, libcs, name) in init {
         assert_eq!(ours.bits(), libcs, "{name}");
     }
     let mark: &[(FanMark, u32, &str)] = &[
-        (FanMark::ADD, libc::FAN_MARK_ADD as u32, "FAN_MARK_ADD"),
-        (FanMark::REMOVE, libc::FAN_MARK_REMOVE as u32, "FAN_MARK_REMOVE"),
-        (FanMark::NO_FOLLOW, libc::FAN_MARK_DONT_FOLLOW as u32, "FAN_MARK_DONT_FOLLOW"),
-        (FanMark::ONLY_DIR, libc::FAN_MARK_ONLYDIR as u32, "FAN_MARK_ONLYDIR"),
-        (FanMark::MOUNT, libc::FAN_MARK_MOUNT as u32, "FAN_MARK_MOUNT"),
-        (FanMark::IGNORED_MASK, libc::FAN_MARK_IGNORED_MASK as u32, "FAN_MARK_IGNORED_MASK"),
-        (FanMark::IGNORED_SURVIVES_MODIFY, libc::FAN_MARK_IGNORED_SURV_MODIFY as u32, "FAN_MARK_IGNORED_SURV_MODIFY"),
-        (FanMark::FLUSH, libc::FAN_MARK_FLUSH as u32, "FAN_MARK_FLUSH"),
-        (FanMark::FILESYSTEM, libc::FAN_MARK_FILESYSTEM as u32, "FAN_MARK_FILESYSTEM"),
+        (FanMark::ADD, libc::FAN_MARK_ADD, "FAN_MARK_ADD"),
+        (FanMark::REMOVE, libc::FAN_MARK_REMOVE, "FAN_MARK_REMOVE"),
+        (FanMark::NO_FOLLOW, libc::FAN_MARK_DONT_FOLLOW, "FAN_MARK_DONT_FOLLOW"),
+        (FanMark::ONLY_DIR, libc::FAN_MARK_ONLYDIR, "FAN_MARK_ONLYDIR"),
+        (FanMark::MOUNT, libc::FAN_MARK_MOUNT, "FAN_MARK_MOUNT"),
+        (FanMark::IGNORED_MASK, libc::FAN_MARK_IGNORED_MASK, "FAN_MARK_IGNORED_MASK"),
+        (FanMark::IGNORED_SURVIVES_MODIFY, libc::FAN_MARK_IGNORED_SURV_MODIFY, "FAN_MARK_IGNORED_SURV_MODIFY"),
+        (FanMark::FLUSH, libc::FAN_MARK_FLUSH, "FAN_MARK_FLUSH"),
+        (FanMark::FILESYSTEM, libc::FAN_MARK_FILESYSTEM, "FAN_MARK_FILESYSTEM"),
     ];
     for &(ours, libcs, name) in mark {
         assert_eq!(ours.bits(), libcs, "{name}");
     }
     let mask: &[(FanMask, u64, &str)] = &[
-        (FanMask::ACCESS, libc::FAN_ACCESS as u64, "FAN_ACCESS"),
-        (FanMask::MODIFY, libc::FAN_MODIFY as u64, "FAN_MODIFY"),
-        (FanMask::ATTRIB, libc::FAN_ATTRIB as u64, "FAN_ATTRIB"),
-        (FanMask::CLOSE_WRITE, libc::FAN_CLOSE_WRITE as u64, "FAN_CLOSE_WRITE"),
-        (FanMask::CLOSE_NO_WRITE, libc::FAN_CLOSE_NOWRITE as u64, "FAN_CLOSE_NOWRITE"),
-        (FanMask::OPEN, libc::FAN_OPEN as u64, "FAN_OPEN"),
-        (FanMask::MOVED_FROM, libc::FAN_MOVED_FROM as u64, "FAN_MOVED_FROM"),
-        (FanMask::MOVED_TO, libc::FAN_MOVED_TO as u64, "FAN_MOVED_TO"),
-        (FanMask::CREATE, libc::FAN_CREATE as u64, "FAN_CREATE"),
-        (FanMask::DELETE, libc::FAN_DELETE as u64, "FAN_DELETE"),
-        (FanMask::DELETE_SELF, libc::FAN_DELETE_SELF as u64, "FAN_DELETE_SELF"),
-        (FanMask::MOVE_SELF, libc::FAN_MOVE_SELF as u64, "FAN_MOVE_SELF"),
-        (FanMask::OPEN_EXEC, libc::FAN_OPEN_EXEC as u64, "FAN_OPEN_EXEC"),
-        (FanMask::OVERFLOW, libc::FAN_Q_OVERFLOW as u64, "FAN_Q_OVERFLOW"),
-        (FanMask::FS_ERROR, libc::FAN_FS_ERROR as u64, "FAN_FS_ERROR"),
-        (FanMask::ON_CHILD, libc::FAN_EVENT_ON_CHILD as u64, "FAN_EVENT_ON_CHILD"),
-        (FanMask::RENAME, libc::FAN_RENAME as u64, "FAN_RENAME"),
-        (FanMask::ON_DIR, libc::FAN_ONDIR as u64, "FAN_ONDIR"),
+        (FanMask::ACCESS, libc::FAN_ACCESS, "FAN_ACCESS"),
+        (FanMask::MODIFY, libc::FAN_MODIFY, "FAN_MODIFY"),
+        (FanMask::ATTRIB, libc::FAN_ATTRIB, "FAN_ATTRIB"),
+        (FanMask::CLOSE_WRITE, libc::FAN_CLOSE_WRITE, "FAN_CLOSE_WRITE"),
+        (FanMask::CLOSE_NO_WRITE, libc::FAN_CLOSE_NOWRITE, "FAN_CLOSE_NOWRITE"),
+        (FanMask::OPEN, libc::FAN_OPEN, "FAN_OPEN"),
+        (FanMask::MOVED_FROM, libc::FAN_MOVED_FROM, "FAN_MOVED_FROM"),
+        (FanMask::MOVED_TO, libc::FAN_MOVED_TO, "FAN_MOVED_TO"),
+        (FanMask::CREATE, libc::FAN_CREATE, "FAN_CREATE"),
+        (FanMask::DELETE, libc::FAN_DELETE, "FAN_DELETE"),
+        (FanMask::DELETE_SELF, libc::FAN_DELETE_SELF, "FAN_DELETE_SELF"),
+        (FanMask::MOVE_SELF, libc::FAN_MOVE_SELF, "FAN_MOVE_SELF"),
+        (FanMask::OPEN_EXEC, libc::FAN_OPEN_EXEC, "FAN_OPEN_EXEC"),
+        (FanMask::OVERFLOW, libc::FAN_Q_OVERFLOW, "FAN_Q_OVERFLOW"),
+        (FanMask::FS_ERROR, libc::FAN_FS_ERROR, "FAN_FS_ERROR"),
+        (FanMask::ON_CHILD, libc::FAN_EVENT_ON_CHILD, "FAN_EVENT_ON_CHILD"),
+        (FanMask::RENAME, libc::FAN_RENAME, "FAN_RENAME"),
+        (FanMask::ON_DIR, libc::FAN_ONDIR, "FAN_ONDIR"),
     ];
     for &(ours, libcs, name) in mask {
         assert_eq!(ours.bits(), libcs, "{name}");
     }
-    assert_eq!(FAN_METADATA_VERSION, libc::FANOTIFY_METADATA_VERSION as u8);
-    assert_eq!(LockOp::SHARED.bits() as libc::c_int, libc::LOCK_SH);
-    assert_eq!(LockOp::EXCLUSIVE.bits() as libc::c_int, libc::LOCK_EX);
-    assert_eq!(LockOp::NONBLOCK.bits() as libc::c_int, libc::LOCK_NB);
-    assert_eq!(LockOp::UNLOCK.bits() as libc::c_int, libc::LOCK_UN);
+    assert_eq!(FAN_METADATA_VERSION, libc::FANOTIFY_METADATA_VERSION);
+    assert_eq!(i32::from_ne_bytes(LockOp::SHARED.bits().to_ne_bytes()), libc::LOCK_SH);
+    assert_eq!(i32::from_ne_bytes(LockOp::EXCLUSIVE.bits().to_ne_bytes()), libc::LOCK_EX);
+    assert_eq!(i32::from_ne_bytes(LockOp::NONBLOCK.bits().to_ne_bytes()), libc::LOCK_NB);
+    assert_eq!(i32::from_ne_bytes(LockOp::UNLOCK.bits().to_ne_bytes()), libc::LOCK_UN);
 }
 
 /// The structures of the 2026-11-20 calls are the kernel's: libc's where it has them, the
@@ -1211,7 +1218,14 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
     let mut theirs: libc::statfs = unsafe { core::mem::zeroed() };
     // SAFETY: a live descriptor and a live `statfs`.
     assert_eq!(unsafe { libc::fstatfs(file.fd().raw(), &mut theirs) }, 0);
-    assert_eq!((ours.kind, ours.block_size, ours.name_max), (theirs.f_type as i64, theirs.f_bsize as i64, theirs.f_namelen as i64));
+    assert_eq!(
+        (ours.kind, ours.block_size, ours.name_max),
+        (
+            i64::try_from(theirs.f_type).unwrap(),
+            i64::try_from(theirs.f_bsize).unwrap(),
+            i64::try_from(theirs.f_namelen).unwrap(),
+        ),
+    );
     assert_eq!(fstatfs(Fd::new(-1)), Err(Errno::BadF));
 }
 
@@ -1251,7 +1265,7 @@ fn an_inotify_watch_reports_a_created_child() {
 fn fanotify_answers_as_libc_and_its_walk_refuses_what_it_cannot_read() {
     let flags = FanInit::REPORT_FID | FanInit::CLOSE_ON_EXEC | FanInit::NONBLOCK;
     // SAFETY: the call takes numbers.
-    let libcs = unsafe { libc::fanotify_init(flags.bits(), libc::O_RDONLY as u32) };
+    let libcs = unsafe { libc::fanotify_init(flags.bits(), u32::from_ne_bytes(libc::O_RDONLY.to_ne_bytes())) };
     let libcs = if libcs < 0 {
         Err(libc_errno())
     } else {
@@ -1300,8 +1314,8 @@ fn fanotify_answers_as_libc_and_its_walk_refuses_what_it_cannot_read() {
 #[test]
 fn socket_options_are_set_and_read_back() {
     let get = |fd: Fd, level: libc::c_int, name: libc::c_int| {
-        let mut value = [0 as libc::c_int; 2];
-        let mut len = size_of_val(&value) as libc::socklen_t;
+        let mut value = [0i32; 2];
+        let mut len = libc::socklen_t::try_from(size_of_val(&value)).unwrap();
         // SAFETY: a live buffer of the length passed.
         let said = unsafe { libc::getsockopt(fd.raw(), level, name, value.as_mut_ptr().cast(), &mut len) };
         assert_eq!(said, 0);
@@ -1373,7 +1387,7 @@ fn landlock_answers_as_the_raw_call_and_takes_a_rule() {
     // SAFETY: VERSION with a null attribute and zero size reads no memory. Fill all six
     // machine-word argument slots consumed by the libc syscall trampoline.
     let libcs = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1usize, 0usize, 0usize, 0usize) };
-    let libcs = if libcs < 0 { Err(libc_errno()) } else { Ok(libcs as u32) };
+    let libcs = if libcs < 0 { Err(libc_errno()) } else { Ok(u32::try_from(libcs).unwrap()) };
     assert_eq!(landlock_abi(), libcs);
     let Ok(abi) = libcs else {
         println!("Landlock is not on here: {libcs:?} (the sandbox stops, naming it)");
@@ -1455,7 +1469,7 @@ fn every_close_range_form_answers_alike() {
         let higher = fdctl::dup_at_least(above.fd(), above.fd().raw(), true)?;
         let first = above.into_raw();
         let last = higher.into_raw();
-        form.close_from(first as u32, &mut [0u8; 4096])?;
+        form.close_from(u32::from_ne_bytes(first.to_ne_bytes()), &mut [0u8; 4096])?;
         if fdctl::close_on_exec(base.fd())? && fdctl::close_on_exec(kept.fd())?
             && fdctl::close_on_exec(Fd::new(first)) == Err(Errno::BadF)
             && fdctl::close_on_exec(Fd::new(last)) == Err(Errno::BadF)
@@ -1568,14 +1582,11 @@ fn every_signal_form_answers_alike() {
         }
         // SAFETY: the child only sleeps by a raw call and exits.
         let (pid, pidfd) = match unsafe { StartProcess::Clone.fork() }.unwrap() {
-            Started::Child => {
-                _ = clock_nanosleep_until(ClockId::Monotonic, Timespec { sec: i64::MAX / 2, nsec: 0 });
-                exit_group(1)
-            }
+            Started::Child => sleep_until_killed(),
             Started::Parent { pid, pidfd } => (pid, pidfd),
         };
         let present = form.send(pid, pidfd.fd(), 0);
-        assert_eq!(form.send(pid, pidfd.fd(), libc::SIGKILL as u32), Ok(()), "{form:?}: kill");
+        assert_eq!(form.send(pid, pidfd.fd(), u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes())), Ok(()), "{form:?}: kill");
         let reaped = waitid(Children::Pidfd(pidfd.fd()), WaitOptions::EXITED);
         assert_eq!(present, Ok(()), "{form:?}: is there");
         assert_eq!(reaped, Ok(Some(Waited { pid, ended: Ended::Signaled(libc::SIGKILL) })), "{form:?}");
@@ -1588,7 +1599,7 @@ fn every_copy_form_answers_alike() {
     use super::slot::CopyRange;
     let facts = kernel_facts();
     let scratch = Scratch::new("slot-copy");
-    let bytes: Vec<u8> = (0..200_000u32).map(|at| (at % 251) as u8).collect();
+    let bytes: Vec<u8> = (0..200_000u32).map(|at| u8::try_from(at % 251).unwrap()).collect();
     let from = scratch_file(&scratch, "from", &bytes);
     for form in CopyRange::ALL {
         if !form.available(&facts) {
@@ -1600,12 +1611,12 @@ fn every_copy_form_answers_alike() {
         let mut buffer = [0u8; 8192];
         let mut done = 0u64;
         loop {
-            let left = bytes.len() as u64 - done;
+            let left = crate::usize_to_u64(bytes.len()) - done;
             let step = form.step(from.fd(), done, to.fd(), done, left, &mut buffer).unwrap();
             if step == 0 {
                 break;
             }
-            done += step as u64;
+            done += crate::usize_to_u64(step);
         }
         assert_eq!(std::fs::read(scratch.path.join(&name)).unwrap(), bytes, "{form:?}");
     }
@@ -1674,7 +1685,7 @@ fn the_one_form_slots_answer_or_refuse_by_name() {
                 OpenFlags::READ_WRITE | OpenFlags::CLOSE_ON_EXEC | OpenFlags::DIRECT,
                 0,
             );
-            let len = slot.min() as usize;
+            let len = crate::u32_to_usize(slot.min());
             // SAFETY: kernel-chosen, anonymous and page-aligned. MAP_SHARED avoids private
             // COW pages during O_DIRECT if another test forks. No child accesses this buffer.
             let buf_ptr = unsafe {
@@ -1726,7 +1737,7 @@ fn in_fresh_child(body: impl FnOnce() -> i32) -> i32 {
         }
     };
     if ready != Ok(1) {
-        match pidfd_send_signal(pidfd.fd(), libc::SIGKILL as u32) {
+        match pidfd_send_signal(pidfd.fd(), u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes())) {
             Ok(()) | Err(Errno::Srch) => {}
             Err(errno) => panic!("child poll {ready:?}, kill failed: {errno}"),
         }
@@ -1862,9 +1873,9 @@ fn deny_pidfd_and_ring() -> [SockFilter; 6] {
     const ERRNO: u32 = 0x0005_0000; // SECCOMP_RET_ERRNO
     [
         SockFilter { code: LOAD_NR, jt: 0, jf: 0, k: 0 },
-        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: nr::PIDFD_OPEN as u32 },
+        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: u32::try_from(nr::PIDFD_OPEN).unwrap() },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ERRNO | u32::from(Errno::Perm.raw()) },
-        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: nr::IO_URING_SETUP as u32 },
+        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: u32::try_from(nr::IO_URING_SETUP).unwrap() },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ERRNO | u32::from(Errno::Acces.raw()) },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ALLOW },
     ]
@@ -1900,7 +1911,7 @@ fn a_denied_probe_reads_denied() {
             Wait::choose(&facts) == Err(refused),
         ];
         match checks.iter().position(|passed| !passed) {
-            Some(at) => 10 + at as i32,
+            Some(at) => 10 + i32::try_from(at).unwrap(),
             None => 0,
         }
     }

@@ -507,7 +507,7 @@ pub fn proc_fd_list_capacity(pid: c_int) -> Result<usize, Errno> {
     if said % FD_ENTRY_BYTES != 0 {
         return Err(Errno::Inval);
     }
-    usize::try_from(said / FD_ENTRY_BYTES).map_err(|_| Errno::Inval)
+    Ok(crate::u32_to_usize((said / FD_ENTRY_BYTES).unsigned_abs()))
 }
 
 /// The bytes of one [`proc_fdinfo`] (the const block above holds it to `size_of`), as the
@@ -543,7 +543,7 @@ pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errn
     if said > bytes || said % FD_ENTRY_BYTES != 0 {
         return Err(Errno::Inval);
     }
-    usize::try_from(said / FD_ENTRY_BYTES).map_err(|_| Errno::Inval)
+    Ok(crate::u32_to_usize((said / FD_ENTRY_BYTES).unsigned_abs()))
 }
 
 /// Descriptor `fd` of process `pid` as a socket: `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`.
@@ -642,7 +642,7 @@ pub unsafe fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut rusage_inf
 #[blaze::nopanic]
 pub fn proc_task_info(pid: c_int) -> Result<proc_taskinfo, Errno> {
     let mut info = proc_taskinfo::default();
-    let size = c_int::try_from(size_of::<proc_taskinfo>()).map_err(|_| Errno::Overflow)?;
+    let size = c_int::try_from(size_of::<proc_taskinfo>()).map_err(crate::overflow)?;
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: the exclusive output is exactly size bytes (96 above), all integer fields.
     let said = unsafe {

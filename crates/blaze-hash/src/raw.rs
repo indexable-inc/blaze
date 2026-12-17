@@ -89,13 +89,25 @@ pub(crate) fn groups_for(capacity: usize) -> Result<usize, AllocFailure> {
         .ok_or(overflow)
 }
 
+/// LayoutError carries no payload. Preserve the logical request that overflowed,
+/// even if an intermediate control array or a padding calculation failed.
+pub(crate) fn layout_for<T>(
+    layout: Result<T, core::alloc::LayoutError>,
+    overflow: AllocFailure,
+) -> Result<T, AllocFailure> {
+    match layout {
+        Ok(value) => Ok(value),
+        Err(_layout_error) => Err(overflow),
+    }
+}
+
 /// The allocation of `groups` groups of `T`, and the offset of the slots in it.
 pub(crate) fn layout<T>(groups: usize) -> Result<(Layout, usize), AllocFailure> {
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: groups, additional: 0 };
-    let words = Layout::array::<u64>(groups).map_err(|_| overflow)?;
+    let words = layout_for(Layout::array::<u64>(groups), overflow)?;
     let slots = groups.checked_mul(SLOTS).ok_or(overflow)?;
-    let slots = Layout::array::<T>(slots).map_err(|_| overflow)?;
-    words.extend(slots).map_err(|_| overflow)
+    let slots = layout_for(Layout::array::<T>(slots), overflow)?;
+    layout_for(words.extend(slots), overflow)
 }
 
 /// Frees a block made by [`allocate`] for `groups` groups of `T` in `alloc`.
@@ -479,7 +491,7 @@ impl<T, A: Allocator> RawTable<T, A> {
         additional: usize,
         hasher: impl Fn(&T) -> u64,
     ) -> Result<(), AllocFailure> {
-        self.try_reserve_before(additional, &mut (), |_, value| hasher(value), |_| Ok(()))
+        self.try_reserve_before(additional, &mut (), |_, value| hasher(value), |_, _| Ok(()))
     }
 
     /// Reserve companion storage after the last fallible table operation, while the
@@ -489,10 +501,10 @@ impl<T, A: Allocator> RawTable<T, A> {
         additional: usize,
         context: &mut C,
         hasher: impl Fn(&C, &T) -> u64,
-        before_commit: impl FnOnce(&mut C) -> Result<(), AllocFailure>,
+        before_commit: impl FnOnce(&mut C, &A) -> Result<(), AllocFailure>,
     ) -> Result<(), AllocFailure> {
         match growth_plan(self.items, self.growth_left, self.groups, additional)? {
-            None => before_commit(context),
+            None => before_commit(context, &self.alloc),
             Some(capacity) => self.resize(capacity, context, hasher, before_commit),
         }
     }
@@ -513,7 +525,7 @@ impl<T, A: Allocator> RawTable<T, A> {
                 min.max(self.items),
                 &mut (),
                 |_, value| hasher(value),
-                |_| Ok(()),
+                |_, _| Ok(()),
             ) {
                 fail(failure);
             }
@@ -527,7 +539,7 @@ impl<T, A: Allocator> RawTable<T, A> {
         capacity: usize,
         context: &mut C,
         hasher: impl Fn(&C, &T) -> u64,
-        before_commit: impl FnOnce(&mut C) -> Result<(), AllocFailure>,
+        before_commit: impl FnOnce(&mut C, &A) -> Result<(), AllocFailure>,
     ) -> Result<(), AllocFailure> {
         let groups = groups_for(capacity)?;
         let growth_left = checked_limit(groups)
@@ -537,7 +549,7 @@ impl<T, A: Allocator> RawTable<T, A> {
         // can unwind after releasing the block, leaving stale pointers otherwise.
         let (old_ctrl, old_groups) = (self.ctrl, self.groups);
         if groups == 0 {
-            before_commit(context)?;
+            before_commit(context, &self.alloc)?;
             self.ctrl = NonNull::dangling();
             self.slots = NonNull::dangling();
             self.groups = 0;
@@ -558,7 +570,7 @@ impl<T, A: Allocator> RawTable<T, A> {
             rehash(from, held, Parts { ctrl, slots, groups }, |value| hasher(context, value))
         };
         debug_assert_eq!(moved, held);
-        before_commit(context)?;
+        before_commit(context, &grown.table.alloc)?;
         grown.finish();
         self.ctrl = ctrl;
         self.slots = slots;
@@ -632,6 +644,18 @@ impl<T, A: Allocator> RawTable<T, A> {
         self.items = 0;
         self.growth_left = 0;
         Drain { live, held, table: self }
+    }
+}
+
+impl<A: Allocator + Clone> RawTable<u32, A> {
+    /// Release the index in O(1) and transfer the original allocator to the
+    /// entries iterator. Cloning a handle need not preserve allocator identity.
+    pub(crate) fn take_index_allocator(&mut self) -> A {
+        let empty = self.alloc.clone();
+        // Indices have no drop glue. Shrinking to zero discards all tags.
+        self.items = 0;
+        self.shrink_to(0, |index| u64::from(*index));
+        mem::replace(&mut self.alloc, empty)
     }
 }
 
@@ -731,7 +755,7 @@ pub(crate) fn allocate<T, A: Allocator>(
     groups: usize,
 ) -> Result<(NonNull<u64>, NonNull<T>), AllocFailure> {
     let (layout, offset) = layout::<T>(groups)?;
-    let block = alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what: WHAT, layout })?;
+    let block = alloc.allocate(layout).map_err(|core::alloc::AllocError| AllocFailure::Refused { what: WHAT, layout })?;
     let ctrl: NonNull<u64> = block.cast();
     // SAFETY: the block holds `groups` words at its start, aligned for `u64` by the layout.
     unsafe { ctrl.as_ptr().write_bytes(0, groups) };

@@ -850,7 +850,10 @@ pub fn get_file_size(file: Handle) -> Result<u64, WinError> {
     // SAFETY: `size` is a live `i64` the call writes; a handle that is not an open file is the
     // call's own error.
     unsafe { GetFileSizeEx(file, &mut size) }.ok()?;
-    u64::try_from(size).map_err(|_| WinError(super::foundation::ERROR_INVALID_DATA))
+    if size < 0 {
+        return Err(WinError(super::foundation::ERROR_INVALID_DATA));
+    }
+    Ok(u64::from_ne_bytes(size.to_ne_bytes()))
 }
 
 /// A fixed-size structure `GetFileInformationByHandleEx` and `SetFileInformationByHandle` take
@@ -883,12 +886,20 @@ unsafe impl FileInformation for FILE_ID_INFO {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileIdInfo;
 }
 
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn information_size<T: FileInformation>() -> Result<u32, WinError> {
+    let Ok(size) = u32::try_from(size_of::<T>()) else {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    };
+    Ok(size)
+}
+
 /// `GetFileInformationByHandleEx` for one fixed-size structure.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn get_file_information<T: FileInformation>(file: Handle) -> Result<T, WinError> {
-    let size = u32::try_from(size_of::<T>())
-        .map_err(|_| WinError(super::foundation::ERROR_INVALID_PARAMETER))?;
+    let size = information_size::<T>()?;
     let mut info = MaybeUninit::<T>::zeroed();
     // SAFETY: FileInformation pairs the class with this aligned fixed-size record.
     // The synchronous query has exclusive access to its full checked byte size.
@@ -905,15 +916,14 @@ pub fn get_file_information<T: FileInformation>(file: Handle) -> Result<T, WinEr
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_file_information<T: FileInformation>(file: Handle, info: &T) -> Result<(), WinError> {
-    let size = u32::try_from(size_of::<T>())
-        .map_err(|_| WinError(super::foundation::ERROR_INVALID_PARAMETER))?;
+    let size = information_size::<T>()?;
     // SAFETY: FileInformation matches the class to this fixed, pointer-free record.
     // The setter only reads it during the call, within the checked byte count.
     unsafe {
         SetFileInformationByHandle(
             file,
             T::CLASS,
-            (info as *const T).cast(),
+            core::ptr::from_ref(info).cast(),
             size,
         )
     }

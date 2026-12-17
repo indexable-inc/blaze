@@ -48,7 +48,7 @@ struct RawState {
 const ARM_THREAD_STATE64: i32 = 6;
 /// `ARM_THREAD_STATE64_COUNT`: the state's size in `natural_t` words.
 const STATE_COUNT: u32 = 68;
-const _: () = assert!(size_of::<RawState>() == STATE_COUNT as usize * size_of::<u32>());
+const _: () = assert!(size_of::<RawState>() == crate::u32_to_usize(STATE_COUNT) * size_of::<u32>());
 /// `MACH_PORT_RIGHT_SEND` (mach/port.h).
 const MACH_PORT_RIGHT_SEND: u32 = 0;
 /// `KERN_FAILURE` (mach/kern_return.h) for a successful call with an incomplete answer.
@@ -100,7 +100,7 @@ pub fn enter(slot: &Slot) -> Result<bool, Kern> {
     if said != 0 {
         return Err(Kern(said));
     }
-    if slot.record_stack(port, stack.low as u64, stack.high as u64) {
+    if slot.record_stack(port, crate::usize_to_u64(stack.low), crate::usize_to_u64(stack.high)) {
         return Ok(true);
     }
     // Another thread claimed the slot after our first check. Only its reference

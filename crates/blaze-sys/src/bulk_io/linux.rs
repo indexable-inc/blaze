@@ -99,7 +99,7 @@ impl Sqe {
             opcode: OP_OPENAT,
             flags: IO_LINK,
             fd: dir.raw(),
-            addr: path as u64,
+            addr: crate::usize_to_u64(path.expose_provenance()),
             // Direct opens install no process fd and reject O_CLOEXEC on older 6.x kernels.
             op_flags: OpenFlags::READ.bits(),
             file_index: u32::from(direct_slot).wrapping_add(1),
@@ -121,7 +121,7 @@ impl Sqe {
             flags: FIXED_FILE,
             fd: i32::from(direct_slot),
             off: offset,
-            addr: addr as u64,
+            addr: crate::usize_to_u64(addr.expose_provenance()),
             len,
             buf_index,
             ..Self::default()
@@ -136,7 +136,7 @@ impl Sqe {
             flags: FIXED_FILE,
             fd: i32::from(direct_slot),
             off: offset,
-            addr: addr as u64,
+            addr: crate::usize_to_u64(addr.expose_provenance()),
             len: 1,
             ..Self::default()
         }
@@ -166,7 +166,7 @@ impl Sqe {
             flags: FIXED_FILE,
             fd: i32::from(direct_slot),
             off: offset,
-            addr: addr as u64,
+            addr: crate::usize_to_u64(addr.expose_provenance()),
             len,
             buf_index,
             ..Self::default()
@@ -182,18 +182,39 @@ fn os(op: BulkOp, errno: Errno) -> BulkError {
 
 #[blaze::noalloc]
 #[blaze::nopanic]
+fn registration_error(errno: Errno) -> BulkError {
+    os(BulkOp::RingRegister, errno)
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
 fn invalid(op: BulkOp, what: &'static str) -> BulkError {
     BulkError::InvalidArg { op, what }
+}
+
+// Each io_uring field has a fixed ABI width. TryFromIntError carries no
+// payload, so identify the operation and field that overflowed.
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn ring_field<T>(
+    value: Result<T, core::num::TryFromIntError>,
+    op: BulkOp,
+    field: &'static str,
+) -> Result<T, BulkError> {
+    let Ok(value) = value else {
+        return Err(invalid(op, field));
+    };
+    Ok(value)
 }
 
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn completion(res: i32) -> Result<usize, Errno> {
     if res < 0 {
-        let code = u16::try_from(res.unsigned_abs()).map_err(|_| Errno::Overflow)?;
+        let code = u16::try_from(res.unsigned_abs()).map_err(crate::overflow)?;
         Err(Errno::from_raw(code))
     } else {
-        usize::try_from(res).map_err(|_| Errno::Overflow)
+        Ok(crate::u32_to_usize(u32::from_ne_bytes(res.to_ne_bytes())))
     }
 }
 
@@ -222,7 +243,7 @@ impl Mapping {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn at<T>(&self, offset: u32) -> *mut T {
-        self.ptr.as_ptr().wrapping_add(offset as usize).cast()
+        self.ptr.as_ptr().wrapping_add(crate::u32_to_usize(offset)).cast()
     }
 }
 
@@ -236,10 +257,10 @@ impl Drop for Mapping {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn queue_len<T>(start: u32, entries: u32) -> Result<usize, BulkError> {
-    (entries as usize)
+    crate::u32_to_usize(entries)
         .checked_mul(size_of::<T>())
-        .and_then(|bytes| (start as usize).checked_add(bytes))
-        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .and_then(|bytes| crate::u32_to_usize(start).checked_add(bytes))
+        .filter(|&bytes| bytes <= usize::from_ne_bytes(isize::MAX.to_ne_bytes()))
         .ok_or(invalid(BulkOp::RingSetup, "queue size"))
 }
 
@@ -253,7 +274,9 @@ struct RegisteredPool {
 /// Per-core synchronous `io_uring` ring with registered fixed buffers and sparse direct file table.
 pub struct LinuxBulkRing {
     // Field drop order matters: close the ring fd BEFORE unmapping SQ/CQ/SQE rings.
-    fd: Option<OwnedFd>,
+    // Closing a poisoned ring releases all direct slots. Retain the failure
+    // so the next borrower can observe an error from a writer's Drop.
+    fd: Result<OwnedFd, Errno>,
     sq: Mapping,
     cq: Option<Mapping>,
     sqes: Mapping,
@@ -282,8 +305,7 @@ impl LinuxBulkRing {
             flags: flags.bits(),
             ..UringParams::default()
         };
-        let capacity = u32::try_from(MAX_RING_BATCH)
-            .map_err(|_| invalid(BulkOp::RingSetup, "queue capacity"))?;
+        let capacity = ring_field(u32::try_from(MAX_RING_BATCH), BulkOp::RingSetup, "queue capacity")?;
         let fd = io_uring_setup(capacity, &mut params)
             .map_err(|errno| os(BulkOp::RingSetup, errno))?;
         if params.sq_entries < capacity
@@ -294,14 +316,13 @@ impl LinuxBulkRing {
             return Err(invalid(BulkOp::RingSetup, "queue capacity"));
         }
         let files = RsrcRegister {
-            nr: u32::try_from(READ_BATCH + 1)
-                .map_err(|_| invalid(BulkOp::RingRegister, "file count"))?,
+            nr: ring_field(u32::try_from(READ_BATCH + 1), BulkOp::RingRegister, "file count")?,
             flags: RSRC_REGISTER_SPARSE,
             ..RsrcRegister::default()
         };
         // SAFETY: sparse registration has null `data`/`tags`; `files` is live for the syscall.
         unsafe { io_uring_register(fd.fd(), Register::Files2(&files)) }
-            .map_err(|errno| os(BulkOp::RingRegister, errno))?;
+            .map_err(registration_error)?;
 
         let sq_len = queue_len::<u32>(params.sq_off.array, params.sq_entries)?;
         let cq_len = queue_len::<Cqe>(params.cq_off.cqes, params.cq_entries)?;
@@ -309,10 +330,8 @@ impl LinuxBulkRing {
         let common = params.features & FEAT_SINGLE_MMAP != 0;
 
         // Keep `fd` first in the tuple so any early `?` closes it before unmapping queues.
-        let mut queues = (Some(fd), None, None, None);
-        let Some(ring_fd) = queues.0.as_ref().map(OwnedFd::fd) else {
-            return Err(invalid(BulkOp::RingSetup, "ring descriptor"));
-        };
+        let mut queues = (fd, None, None, None);
+        let ring_fd = queues.0.fd();
         queues.1 = Some(Mapping::new(
             ring_fd,
             if common { sq_len.max(cq_len) } else { sq_len },
@@ -325,40 +344,41 @@ impl LinuxBulkRing {
         let (fd, Some(sq), cq, Some(sqes)) = queues else {
             return Err(invalid(BulkOp::RingSetup, "mapped queues"));
         };
-        Ok(Self { fd, sq, cq, sqes, registered: None, params })
+        Ok(Self { fd: Ok(fd), sq, cq, sqes, registered: None, params })
     }
 
     #[blaze::noalloc]
     #[blaze::nopanic]
-    fn fd(&self) -> Result<Fd, BulkError> {
-        self.fd.as_ref().map(OwnedFd::fd).ok_or(invalid(BulkOp::RingSetup, "closed ring"))
+    fn fd(&self) -> Result<Fd, Errno> {
+        match &self.fd {
+            Ok(fd) => Ok(fd.fd()),
+            Err(errno) => Err(*errno),
+        }
     }
 
     #[blaze::noalloc]
-    fn set_file(&mut self, slot: u32, fd: i32) -> Result<(), BulkError> {
+    fn set_file(&mut self, slot: u32, fd: i32) -> Result<(), Errno> {
+        let ring_fd = self.fd()?;
         let update = RsrcUpdate2 {
             offset: slot,
             nr: 1,
-            data: core::ptr::addr_of!(fd) as u64,
+            data: crate::usize_to_u64(core::ptr::addr_of!(fd).expose_provenance()),
             ..RsrcUpdate2::default()
         };
         // SAFETY: `update` points to one live `i32` descriptor; the kernel takes its own file ref.
-        unsafe { io_uring_register(self.fd()?, Register::FilesUpdate2(&update)) }
-            .map_err(|errno| os(BulkOp::RingRegister, errno))
+        unsafe { io_uring_register(ring_fd, Register::FilesUpdate2(&update)) }
     }
 
     #[blaze::noalloc]
-    fn clear_file(&mut self, slot: u32) -> Result<(), BulkError> {
-        let result = self.set_file(slot, -1);
-        if result.is_err() {
-            drop(self.fd.take());
+    fn clear_file(&mut self, slot: u32) {
+        if let Err(errno) = self.set_file(slot, -1) {
+            self.fd = Err(errno);
         }
-        result
     }
 
     #[blaze::noalloc]
     fn register_pool(&mut self, pool: &FixedSlabPool) -> Result<(), BulkError> {
-        let fd = self.fd()?;
+        let fd = self.fd().map_err(registration_error)?;
         let key = RegisteredPool {
             id: pool.id(),
             slot_count: pool.slot_count(),
@@ -373,7 +393,7 @@ impl LinuxBulkRing {
         if self.registered.is_some() {
             // SAFETY: no requests are in flight; unregistering previous slab pool before re-binding.
             unsafe { io_uring_register(fd, Register::UnregisterBuffers) }
-                .map_err(|errno| os(BulkOp::RingRegister, errno))?;
+                .map_err(registration_error)?;
             self.registered = None;
         }
         let mut iovecs = [[0usize; 2]; MAX_REGISTERED_BUFFERS];
@@ -385,7 +405,7 @@ impl LinuxBulkRing {
         // run drains all uses before the borrow ends, and a new pool ID forces unregister
         // before any reuse, even if the virtual address was recycled.
         unsafe { io_uring_register(fd, Register::Buffers(slice)) }
-            .map_err(|errno| os(BulkOp::RingRegister, errno))?;
+            .map_err(registration_error)?;
         self.registered = Some(key);
         Ok(())
     }
@@ -403,12 +423,11 @@ impl LinuxBulkRing {
         results: &mut [i32],
         stats: &mut BulkStats,
     ) -> Result<(), BulkError> {
-        let fd = self.fd()?;
+        let fd = self.fd().map_err(registration_error)?;
         if sqes.len() != results.len() || sqes.len() > MAX_RING_BATCH {
             return Err(invalid(BulkOp::RingSetup, "submission batch size"));
         }
-        let count = u32::try_from(sqes.len())
-            .map_err(|_| invalid(BulkOp::RingSetup, "submission batch size"))?;
+        let count = ring_field(u32::try_from(sqes.len()), BulkOp::RingSetup, "submission batch size")?;
         if count == 0 {
             return Ok(());
         }
@@ -442,8 +461,8 @@ impl LinuxBulkRing {
             // SAFETY: both mappings cover sq_entries slots. The mask selects a free slot
             // owned solely by this producer until the Release store to sq_tail.
             unsafe {
-                entries.add(slot as usize).write_volatile(tagged);
-                array.add(slot as usize).write_volatile(slot);
+                entries.add(crate::u32_to_usize(slot)).write_volatile(tagged);
+                array.add(crate::u32_to_usize(slot)).write_volatile(slot);
             }
         }
         sq_tail.store(end, Ordering::Release);
@@ -455,7 +474,7 @@ impl LinuxBulkRing {
         while received < count {
             let ready = cq_tail.load(Ordering::Acquire);
             while cursor != ready {
-                let slot = (cursor & cq_mask) as usize;
+                let slot = crate::u32_to_usize(cursor & cq_mask);
                 // SAFETY: the mask bounds the aligned slot in the CQ mapping. Acquire sees
                 // its initialized CQE and the kernel cannot reuse it until cq_head advances.
                 let entry = unsafe { completions.add(slot).read_volatile() };
@@ -619,10 +638,8 @@ impl LinuxBulkReader<'_> {
             };
             let read_len = req.max_bytes.min(MAX_RW_BYTES);
             // Direct file slot 0 is reserved for writer; reader chains use `1..=READ_BATCH`.
-            let direct_slot = u16::try_from(chains.wrapping_add(1))
-                .map_err(|_| invalid(BulkOp::ReadFixed, "direct file slot"))?;
-            let buf_index = u16::try_from(req.slot_index)
-                .map_err(|_| invalid(BulkOp::ReadFixed, "buffer index"))?;
+            let direct_slot = ring_field(u16::try_from(chains.wrapping_add(1)), BulkOp::ReadFixed, "direct file slot")?;
+            let buf_index = ring_field(u16::try_from(req.slot_index), BulkOp::ReadFixed, "buffer index")?;
             let sqe_base = chains.wrapping_mul(2);
             if let Some(s) = sqes.get_mut(sqe_base) {
                 *s = Sqe::open_direct(self.dir, core::ptr::null(), direct_slot);
@@ -632,7 +649,7 @@ impl LinuxBulkReader<'_> {
                     direct_slot,
                     buf_index,
                     slot_ptr,
-                    u32::try_from(read_len).map_err(|_| os(BulkOp::ReadFixed, Errno::Overflow))?,
+                    u32::try_from(read_len).map_err(|cause| os(BulkOp::ReadFixed, crate::overflow(cause)))?,
                     0,
                 );
             }
@@ -651,7 +668,7 @@ impl LinuxBulkReader<'_> {
         // Derive every path pointer from one shared base borrow after all arena writes finish.
         let arena_base = path_arena.as_ptr();
         for (open, &path_off) in sqes.iter_mut().step_by(2).zip(&chain_path_off).take(chains) {
-            open.addr = arena_base.wrapping_add(path_off) as u64;
+            open.addr = crate::usize_to_u64(arena_base.wrapping_add(path_off).expose_provenance());
         }
 
         let sqe_count = chains.wrapping_mul(2);
@@ -716,7 +733,7 @@ impl LinuxBulkReader<'_> {
                                     buf_index,
                                     slot_ptr.wrapping_add(offset),
                                     len,
-                                    offset as u64,
+                                    crate::usize_to_u64(offset),
                                 )];
                                 let mut res = [0i32; 1];
                                 // SAFETY: The registered slot stays exclusively borrowed through
@@ -766,14 +783,13 @@ impl LinuxBulkReader<'_> {
             {
                 // SAFETY: `OP_CLOSE` on direct slots holds no user buffer pointers.
                 let batch_failed = unsafe { ring.run(sqe_slice, res_slice, stats) }.is_err();
-                let mut cleanup = Ok(());
                 for (&slot, &result) in close_slots.iter().zip(res_slice.iter()) {
                     if batch_failed || completion(result).is_err() {
-                        // Eager evaluation attempts every clear while retaining the first error.
-                        cleanup = cleanup.and(ring.clear_file(slot));
+                        ring.clear_file(slot);
+                        // A failed clear closed the whole ring, including remaining slots.
+                        ring.fd().map_err(registration_error)?;
                     }
                 }
-                cleanup?;
             }
         }
 
@@ -848,7 +864,7 @@ impl BulkReader for LinuxBulkReader<'_> {
     ) -> Result<BatchReadOutcome, BulkError> {
         let req = [BatchReadReq { path, slot_index, max_bytes, expected_len: None }];
         let mut out = [Err(invalid(BulkOp::ReadFixed, "uninitialized"))];
-        let _ = self.read_batch_into_slab(&req, pool, &mut out)?;
+        self.read_batch_into_slab(&req, pool, &mut out)?;
         let [result] = out;
         result
     }
@@ -916,7 +932,7 @@ impl LinuxSliceWriter<'static> {
             ));
         }
         let mut ring = LinuxBulkRing::with_flags(flags)?;
-        ring.set_file(0, file.fd().raw())?;
+        ring.set_file(0, file.fd().raw()).map_err(registration_error)?;
         Ok(Self {
             file,
             ring: RingRef::Owned(ring),
@@ -927,7 +943,7 @@ impl LinuxSliceWriter<'static> {
 
 impl Drop for LinuxSliceWriter<'_> {
     fn drop(&mut self) {
-        let _ = self.ring.get_mut().clear_file(0);
+        self.ring.get_mut().clear_file(0);
     }
 }
 
@@ -945,7 +961,7 @@ impl LinuxSliceWriter<'_> {
     /// Sizes an open output before assigning disjoint slices to worker rings.
     #[blaze::noalloc]
     pub fn prepare_file(fd: Fd, total_bytes: u64) -> Result<(), BulkError> {
-        if total_bytes > i64::MAX as u64 {
+        if total_bytes > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) {
             return Err(invalid(BulkOp::Preallocate, "output length exceeds signed file offset"));
         }
         if total_bytes > 0 {
@@ -1000,11 +1016,10 @@ impl LinuxSliceWriter<'_> {
                 if let Some(s) = sqes.get_mut(batch) {
                     *s = Sqe::write_fixed(
                         0,
-                        u16::try_from(item.slot_index)
-                            .map_err(|_| invalid(BulkOp::WriteFixed, "buffer index"))?,
+                        ring_field(u16::try_from(item.slot_index), BulkOp::WriteFixed, "buffer index")?,
                         addr,
-                        u32::try_from(step).map_err(|_| os(BulkOp::WriteFixed, Errno::Overflow))?,
-                        item.file_offset.wrapping_add(item.transferred as u64),
+                        u32::try_from(step).map_err(|cause| os(BulkOp::WriteFixed, crate::overflow(cause)))?,
+                        item.file_offset.wrapping_add(crate::usize_to_u64(item.transferred)),
                     );
                 }
                 if let Some(map) = sqe_to_pending.get_mut(batch) {
@@ -1116,7 +1131,7 @@ impl SliceWriter for LinuxSliceWriter<'_> {
                 pool.write_slot(staged_count, 0, part)?;
                 if let Some(entry) = staged.get_mut(staged_count) {
                     *entry = FixedSliceWrite {
-                        file_offset: slice.file_offset.wrapping_add(copied as u64),
+                        file_offset: slice.file_offset.wrapping_add(crate::usize_to_u64(copied)),
                         slot_index: staged_count,
                         slot_offset: 0,
                         len: take,
@@ -1211,11 +1226,13 @@ impl BulkIo for LinuxBulkIo {
 
     #[blaze::noalloc]
     fn open_writer(&mut self, path: &[u8], total_bytes: u64) -> Result<Self::Writer<'_>, BulkError> {
-        if total_bytes > i64::MAX as u64 {
+        if total_bytes > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) {
             return Err(invalid(BulkOp::Preallocate, "output length exceeds signed file offset"));
         }
+        // Report a previous writer's failed cleanup before creating or truncating its successor.
+        self.ring.fd().map_err(registration_error)?;
         let file = open_output_linux(self.dir, path, OpenFlags::CREATE | OpenFlags::TRUNCATE)?;
-        self.ring.set_file(0, file.fd().raw())?;
+        self.ring.set_file(0, file.fd().raw()).map_err(registration_error)?;
         let mut writer = LinuxSliceWriter {
             file,
             ring: RingRef::Borrowed(&mut self.ring),

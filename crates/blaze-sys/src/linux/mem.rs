@@ -118,7 +118,7 @@ pub unsafe fn mmap(
     file: Option<Fd>,
     offset: u64,
 ) -> Result<NonNull<u8>, Errno> {
-    let hint = hint.map_or(0, |it| it.as_ptr() as usize);
+    let hint = hint.map_or(0, |it| it.as_ptr().expose_provenance());
     let exact = flags.contains(MapFlags::FIXED_NO_REPLACE);
     if (exact || flags.contains(MapFlags::FIXED)) && hint == 0 {
         return Err(Errno::Inval);
@@ -127,7 +127,15 @@ pub unsafe fn mmap(
     // SAFETY: all arguments are scalars. The caller owns any fixed destination,
     // including its rounded tail, and controls the backing file's lifetime.
     let at = raw::check(unsafe {
-        raw::syscall6(nr::MMAP, hint, len, prot.bits() as usize, flags.bits() as usize, fd, offset as usize)
+        raw::syscall6(
+            nr::MMAP,
+            hint,
+            len,
+            raw::unsigned(prot.bits()),
+            raw::unsigned(flags.bits()),
+            fd,
+            raw::word(offset),
+        )
     })?;
     // Older kernels ignore MAP_FIXED_NOREPLACE. A privileged process can also
     // map page zero, which cannot be represented by the return type.
@@ -163,7 +171,7 @@ pub unsafe fn mmap_anonymous(
 #[blaze::noalloc]
 #[blaze::nopanic(trusted = "NonNull::new checks for null before constructing the pointer")]
 fn mapped(at: usize) -> Option<NonNull<u8>> {
-    NonNull::new(at as *mut u8)
+    NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(at))
 }
 
 /// Move a mapping to `dst`, replacing the same number of bytes there.
@@ -180,10 +188,10 @@ fn mapped(at: usize) -> Option<NonNull<u8>> {
 pub unsafe fn mremap_fixed(src: NonNull<u8>, len: usize, dst: NonNull<u8>) -> Result<(), Errno> {
     const MREMAP_MAYMOVE: usize = 1;
     const MREMAP_FIXED: usize = 2;
-    let target = dst.as_ptr() as usize;
+    let target = dst.as_ptr().expose_provenance();
     // SAFETY: the caller owns both ranges, including all pages FIXED replaces.
     let moved = raw::check(unsafe {
-        raw::syscall5(nr::MREMAP, src.as_ptr() as usize, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, target)
+        raw::syscall5(nr::MREMAP, src.as_ptr().expose_provenance(), len, len, MREMAP_MAYMOVE | MREMAP_FIXED, target)
     })?;
     if moved == target { Ok(()) } else { Err(Errno::Fault) }
 }
@@ -198,7 +206,7 @@ pub unsafe fn mremap_fixed(src: NonNull<u8>, len: usize, dst: NonNull<u8>) -> Re
 #[blaze::nopanic]
 pub unsafe fn munmap(at: NonNull<u8>, len: usize) -> Result<(), Errno> {
     // SAFETY: the caller has retired all uses of the pages munmap removes.
-    raw::check(unsafe { raw::syscall2(nr::MUNMAP, at.as_ptr() as usize, len) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::MUNMAP, at.as_ptr().expose_provenance(), len) }).map(|_| ())
 }
 
 /// `madvise`: `advice` about `at..at + len`. Used by the page pool's eviction
@@ -214,7 +222,7 @@ pub unsafe fn munmap(at: NonNull<u8>, len: usize) -> Result<(), Errno> {
 pub unsafe fn madvise(at: NonNull<u8>, len: usize, advice: Advice) -> Result<(), Errno> {
     // SAFETY: the caller permits any discarded contents or fork exclusions
     // for every page the advice affects.
-    raw::check(unsafe { raw::syscall3(nr::MADVISE, at.as_ptr() as usize, len, advice.raw()) })
+    raw::check(unsafe { raw::syscall3(nr::MADVISE, at.as_ptr().expose_provenance(), len, advice.raw()) })
         .map(|_| ())
 }
 
@@ -229,7 +237,14 @@ pub unsafe fn madvise(at: NonNull<u8>, len: usize, advice: Advice) -> Result<(),
 #[blaze::nopanic]
 pub unsafe fn mprotect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), Errno> {
     // SAFETY: the caller excludes conflicting uses of every page whose permissions change.
-    raw::check(unsafe { raw::syscall3(nr::MPROTECT, at.as_ptr() as usize, len, prot.bits() as usize) })
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::MPROTECT,
+            at.as_ptr().expose_provenance(),
+            len,
+            raw::unsigned(prot.bits()),
+        )
+    })
         .map(|_| ())
 }
 
@@ -256,7 +271,14 @@ pub unsafe fn process_madvise(pidfd: Fd, ranges: &[[usize; 2]], advice: Advice) 
     // SAFETY: `ranges` is that many live `iovec`s (two `usize`s each, the kernel's layout)
     // the kernel only reads; the caller answers for the ranges' bytes.
     raw::check(unsafe {
-        raw::syscall5(nr::PROCESS_MADVISE, arg(pidfd), ranges.as_ptr() as usize, ranges.len(), advice.raw(), 0)
+        raw::syscall5(
+            nr::PROCESS_MADVISE,
+            arg(pidfd),
+            ranges.as_ptr().expose_provenance(),
+            ranges.len(),
+            advice.raw(),
+            0,
+        )
     })
 }
 
@@ -310,7 +332,15 @@ pub unsafe fn mbind(at: NonNull<u8>, len: usize, policy: MemPolicy, nodes: &[u64
     // SAFETY: `nodes` is `nodes.len()` live words the kernel reads (`maxnode - 1` bits); the
     // caller answers for the range, whose bytes the call does not touch.
     raw::check(unsafe {
-        raw::syscall6(nr::MBIND, at.as_ptr() as usize, len, policy.raw(), nodes.as_ptr() as usize, maxnode, 0)
+        raw::syscall6(
+            nr::MBIND,
+            at.as_ptr().expose_provenance(),
+            len,
+            policy.raw(),
+            nodes.as_ptr().expose_provenance(),
+            maxnode,
+            0,
+        )
     })
     .map(|_| ())
 }
@@ -326,8 +356,8 @@ mod advice_tests {
     /// this process's pages and a policy on node 0 each work where the kernel has them.
     #[test]
     fn advice_policies_and_batched_advice() {
-        assert_eq!(Advice::PopulateWrite.raw(), libc::MADV_POPULATE_WRITE as usize);
-        assert_eq!(Advice::Collapse.raw(), libc::MADV_COLLAPSE as usize);
+        assert_eq!(Advice::PopulateWrite.raw(), usize::try_from(libc::MADV_POPULATE_WRITE).unwrap());
+        assert_eq!(Advice::Collapse.raw(), usize::try_from(libc::MADV_COLLAPSE).unwrap());
         for (ours, theirs) in [
             (MemPolicy::Default, libc::MPOL_DEFAULT),
             (MemPolicy::Preferred, libc::MPOL_PREFERRED),
@@ -335,7 +365,7 @@ mod advice_tests {
             (MemPolicy::Interleave, libc::MPOL_INTERLEAVE),
             (MemPolicy::Local, libc::MPOL_LOCAL),
         ] {
-            assert_eq!(ours.raw(), theirs as usize);
+            assert_eq!(ours.raw(), usize::try_from(theirs).unwrap());
         }
         const LEN: usize = 1 << 16; // whole pages on 4, 16 and 64 KiB kernels
         // SAFETY: a new anonymous mapping the kernel places; nothing else uses it.
@@ -349,7 +379,7 @@ mod advice_tests {
             Err(other) => panic!("MADV_POPULATE_WRITE: {other}"),
         }
         // SAFETY: these unused pages are disjoint from the stack iovec.
-        match unsafe { process_madvise(PIDFD_SELF_THREAD_GROUP, &[[at.as_ptr() as usize, LEN]], Advice::DontNeed) } {
+        match unsafe { process_madvise(PIDFD_SELF_THREAD_GROUP, &[[at.as_ptr().expose_provenance(), LEN]], Advice::DontNeed) } {
             Ok(given) => assert_eq!(given, LEN),
             // Before 6.14 (no PIDFD_SELF), before 5.10 (no call), or under a filter.
             Err(Errno::BadF | Errno::NoSys | Errno::Perm | Errno::Inval) => {}
@@ -410,8 +440,8 @@ impl Membarrier {
 #[blaze::nopanic]
 pub fn membarrier(command: Membarrier) -> Result<u32, Errno> {
     // SAFETY: the call takes three numbers and touches no memory of this process.
-    let answer = raw::check(unsafe { raw::syscall3(nr::MEMBARRIER, command.raw() as usize, 0, 0) })?;
-    u32::try_from(answer).map_err(|_| Errno::Overflow)
+    let answer = raw::check(unsafe { raw::syscall3(nr::MEMBARRIER, raw::unsigned(command.raw()), 0, 0) })?;
+    u32::try_from(answer).map_err(raw::overflow)
 }
 
 #[cfg(test)]

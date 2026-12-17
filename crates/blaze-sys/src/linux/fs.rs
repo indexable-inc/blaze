@@ -44,7 +44,7 @@ impl OwnedFd {
 impl Drop for OwnedFd {
     fn drop(&mut self) {
         // SAFETY: `close` takes a number and no memory; this value owns the descriptor.
-        _ = unsafe { raw::syscall1(nr::CLOSE, self.0 as usize) };
+        _ = unsafe { raw::syscall1(nr::CLOSE, raw::signed(self.0)) };
     }
 }
 
@@ -53,7 +53,7 @@ impl Drop for OwnedFd {
 #[blaze::nopanic]
 pub(super) const fn arg(fd: Fd) -> usize {
     // Sign-extended, so `AT_FDCWD` (-100) is the kernel's.
-    fd.raw() as isize as usize
+    raw::signed(fd.raw())
 }
 
 /// The call's new descriptor, owned.
@@ -62,7 +62,7 @@ pub(super) const fn arg(fd: Fd) -> usize {
 pub(super) fn owned(result: usize) -> Result<OwnedFd, Errno> {
     let raw = raw::check(result)?;
     // Success transfers a fresh Linux int descriptor.
-    i32::try_from(raw).map(OwnedFd).map_err(|_| Errno::Overflow)
+    i32::try_from(raw).map(OwnedFd).map_err(raw::overflow)
 }
 
 /// `AT_FDCWD`: paths are resolved from the process's current directory. For blaze-core's
@@ -146,7 +146,11 @@ impl OpenHow {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn new(flags: OpenFlags, mode: u32, resolve: Resolve) -> OpenHow {
-        OpenHow { flags: flags.bits() as u64, mode: mode as u64, resolve: resolve.bits() }
+        OpenHow {
+            flags: raw::wide(raw::unsigned(flags.bits())),
+            mode: raw::wide(raw::unsigned(mode)),
+            resolve: resolve.bits(),
+        }
     }
 }
 
@@ -159,7 +163,13 @@ impl OpenHow {
 pub fn openat(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     owned(unsafe {
-        raw::syscall4(nr::OPENAT, arg(dir), path.as_ptr() as usize, flags.bits() as usize, mode as usize)
+        raw::syscall4(
+            nr::OPENAT,
+            arg(dir),
+            path.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
+            raw::unsigned(mode),
+        )
     })
 }
 
@@ -175,8 +185,8 @@ pub fn openat2(dir: Fd, path: Path<'_>, how: &OpenHow) -> Result<OwnedFd, Errno>
         raw::syscall4(
             nr::OPENAT2,
             arg(dir),
-            path.as_ptr() as usize,
-            how as *const _ as usize,
+            path.as_ptr().expose_provenance(),
+            core::ptr::from_ref(how).expose_provenance(),
             size_of::<OpenHow>(),
         )
     })
@@ -203,7 +213,7 @@ pub fn open_beneath(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Res
 pub fn close(fd: OwnedFd) -> Result<(), Errno> {
     let raw = fd.into_raw();
     // SAFETY: `close` takes a number and no memory; `fd` owned the descriptor.
-    raw::check(unsafe { raw::syscall1(nr::CLOSE, raw as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall1(nr::CLOSE, raw::signed(raw)) }).map(|_| ())
 }
 
 /// `read`: up to `into.len()` bytes from the descriptor's position; 0 at the end.
@@ -212,7 +222,7 @@ pub fn close(fd: OwnedFd) -> Result<(), Errno> {
 pub fn read(fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
     // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
     // many bytes of.
-    raw::check(unsafe { raw::syscall3(nr::READ, arg(fd), into.as_mut_ptr() as usize, into.len()) })
+    raw::check(unsafe { raw::syscall3(nr::READ, arg(fd), into.as_mut_ptr().expose_provenance(), into.len()) })
 }
 
 /// `pread64`: up to `into.len()` bytes from offset `at`; 0 at the end. It may read fewer than
@@ -222,7 +232,7 @@ pub fn read(fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
 pub fn pread(fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
     // SAFETY: the kernel writes at most the length of this exclusive slice during pread.
     raw::check(unsafe {
-        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr() as usize, into.len(), at as usize)
+        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr().expose_provenance(), into.len(), raw::word(at))
     })
 }
 
@@ -234,7 +244,7 @@ pub fn pread_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>], at: u64) ->
     // SAFETY: `into` is live writable memory of `into.len()` bytes; the kernel only writes up
     // to `into.len()` bytes and never reads from it.
     raw::check(unsafe {
-        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr() as usize, into.len(), at as usize)
+        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr().expose_provenance(), into.len(), raw::word(at))
     })
 }
 
@@ -245,7 +255,7 @@ pub fn pread_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>], at: u64) ->
 #[blaze::nopanic]
 pub fn write(fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
     // SAFETY: `bytes` is live memory of `bytes.len()` bytes the kernel only reads.
-    raw::check(unsafe { raw::syscall3(nr::WRITE, arg(fd), bytes.as_ptr() as usize, bytes.len()) })
+    raw::check(unsafe { raw::syscall3(nr::WRITE, arg(fd), bytes.as_ptr().expose_provenance(), bytes.len()) })
 }
 
 /// `write` of `len` bytes from the address `at`, which need not be readable: the kernel
@@ -272,7 +282,7 @@ mod write_from_address_tests {
     fn an_unreadable_address_is_a_fault() {
         let (reader, writer) = pipe2(PipeFlags::CLOSE_ON_EXEC).unwrap();
         let bytes = *b"0123456789abcdef";
-        assert_eq!(write_from_address(writer.fd(), bytes.as_ptr() as usize, 16), Ok(16));
+        assert_eq!(write_from_address(writer.fd(), bytes.as_ptr().expose_provenance(), 16), Ok(16));
         let mut back = [0u8; 16];
         assert_eq!(read(reader.fd(), &mut back), Ok(16));
         assert_eq!(back, bytes);
@@ -287,7 +297,7 @@ mod write_from_address_tests {
 pub fn pwrite(fd: Fd, bytes: &[u8], at: u64) -> Result<usize, Errno> {
     // SAFETY: the kernel reads at most the length of this live slice during pwrite.
     raw::check(unsafe {
-        raw::syscall4(nr::PWRITE64, arg(fd), bytes.as_ptr() as usize, bytes.len(), at as usize)
+        raw::syscall4(nr::PWRITE64, arg(fd), bytes.as_ptr().expose_provenance(), bytes.len(), raw::word(at))
     })
 }
 
@@ -309,15 +319,18 @@ pub fn fdatasync(fd: Fd) -> Result<(), Errno> {
     raw::check(unsafe { raw::syscall1(nr::FDATASYNC, arg(fd)) }).map(|_| ())
 }
 
+const SEEK_DATA: u32 = 3;
+const SEEK_HOLE: u32 = 4;
+
 /// What an [`lseek`] looks for from its offset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 pub enum Whence {
     /// `SEEK_DATA`: the first offset at or after the one given that holds data.
-    Data = 3,
+    Data = SEEK_DATA,
     /// `SEEK_HOLE`: the first offset at or after the one given that is in a hole; a file's
     /// end counts as one.
-    Hole = 4,
+    Hole = SEEK_HOLE,
 }
 
 /// `lseek` with `SEEK_DATA` or `SEEK_HOLE`: where the file's next data, or its next hole,
@@ -329,9 +342,13 @@ pub enum Whence {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn lseek(fd: Fd, at: u64, whence: Whence) -> Result<u64, Errno> {
+    let mode = match whence {
+        Whence::Data => SEEK_DATA,
+        Whence::Hole => SEEK_HOLE,
+    };
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::LSEEK, arg(fd), at as usize, whence as usize) })
-        .map(|found| found as u64)
+    raw::check(unsafe { raw::syscall3(nr::LSEEK, arg(fd), raw::word(at), raw::unsigned(mode)) })
+        .map(raw::wide)
 }
 
 /// `copy_file_range`: up to `len` bytes of `from` at `from_at` copied by the kernel to `to`
@@ -343,18 +360,18 @@ pub fn lseek(fd: Fd, at: u64, whence: Whence) -> Result<u64, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn copy_file_range(from: Fd, from_at: u64, to: Fd, to_at: u64, len: u64) -> Result<usize, Errno> {
-    let mut from_at = i64::try_from(from_at).map_err(|_| Errno::Inval)?;
-    let mut to_at = i64::try_from(to_at).map_err(|_| Errno::Inval)?;
+    let mut from_at = i64::try_from(from_at).map_err(raw::invalid)?;
+    let mut to_at = i64::try_from(to_at).map_err(raw::invalid)?;
     // SAFETY: the two offsets are live `loff_t`s of this frame the kernel reads and advances
     // during the call and does not keep; the rest are numbers. Flags are 0, the only value.
     raw::check(unsafe {
         raw::syscall6(
             nr::COPY_FILE_RANGE,
             arg(from),
-            core::ptr::addr_of_mut!(from_at) as usize,
+            core::ptr::addr_of_mut!(from_at).expose_provenance(),
             arg(to),
-            core::ptr::addr_of_mut!(to_at) as usize,
-            len as usize,
+            core::ptr::addr_of_mut!(to_at).expose_provenance(),
+            raw::word(len),
             0,
         )
     })
@@ -386,7 +403,7 @@ pub fn sync_file_range(fd: Fd, at: u64, len: u64, flags: SyncRange) -> Result<()
     // SAFETY: the call takes numbers and no memory. On both architectures the arguments are
     // (fd, offset, nbytes, flags), each 64-bit value in one register.
     raw::check(unsafe {
-        raw::syscall4(nr::SYNC_FILE_RANGE, arg(fd), at as usize, len as usize, flags.bits() as usize)
+        raw::syscall4(nr::SYNC_FILE_RANGE, arg(fd), raw::word(at), raw::word(len), raw::unsigned(flags.bits()))
     })
     .map(|_| ())
 }
@@ -397,7 +414,7 @@ pub fn sync_file_range(fd: Fd, at: u64, len: u64, flags: SyncRange) -> Result<()
 #[blaze::nopanic]
 pub fn ftruncate(fd: Fd, len: u64) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::FTRUNCATE, arg(fd), len as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::FTRUNCATE, arg(fd), raw::word(len)) }).map(|_| ())
 }
 
 flag_set! {
@@ -433,10 +450,10 @@ pub fn renameat2(
         raw::syscall5(
             nr::RENAMEAT2,
             arg(from_dir),
-            from.as_ptr() as usize,
+            from.as_ptr().expose_provenance(),
             arg(to_dir),
-            to.as_ptr() as usize,
-            flags.bits() as usize,
+            to.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
         )
     })
     .map(|_| ())
@@ -459,7 +476,14 @@ pub enum Unlink {
 #[blaze::nopanic]
 pub fn unlinkat(dir: Fd, path: Path<'_>, what: Unlink) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
-    raw::check(unsafe { raw::syscall3(nr::UNLINKAT, arg(dir), path.as_ptr() as usize, what.bits() as usize) })
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::UNLINKAT,
+            arg(dir),
+            path.as_ptr().expose_provenance(),
+            raw::unsigned(what.bits()),
+        )
+    })
         .map(|_| ())
 }
 
@@ -485,14 +509,14 @@ mod unlink_bits_tests {
     /// `Unlink::Dir`'s bits are libc's `AT_REMOVEDIR`.
     #[test]
     fn unlink_dir_is_at_removedir() {
-        assert_eq!(Unlink::Dir.bits(), libc::AT_REMOVEDIR as u32);
+        assert_eq!(Unlink::Dir.bits(), u32::from_ne_bytes(libc::AT_REMOVEDIR.to_ne_bytes()));
         assert_eq!(Unlink::File.bits(), 0);
     }
 }
 
 /// `MAX_HANDLE_SZ` (linux/fcntl.h): the most bytes a file handle has.
 /// replaces libc::MAX_HANDLE_SZ (a usize here)
-pub const MAX_HANDLE_SZ: usize = HANDLE_CAPACITY as usize;
+pub const MAX_HANDLE_SZ: usize = raw::unsigned(HANDLE_CAPACITY);
 const HANDLE_CAPACITY: u32 = 128;
 
 /// `struct file_handle` (linux/fcntl.h) with room for the largest handle (136 bytes): a file
@@ -536,7 +560,7 @@ impl FileHandle {
             *dst = src;
             i = i.wrapping_add(1);
         }
-        handle.handle_bytes = u32::try_from(bytes.len()).map_err(|_| Errno::Overflow)?;
+        handle.handle_bytes = u32::try_from(bytes.len()).map_err(raw::overflow)?;
         Ok(handle)
     }
 
@@ -544,7 +568,7 @@ impl FileHandle {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn bytes(&self) -> &[u8] {
-        let len = (self.handle_bytes as usize).min(MAX_HANDLE_SZ);
+        let len = raw::unsigned(self.handle_bytes).min(MAX_HANDLE_SZ);
         self.f_handle.get(..len).unwrap_or(&[])
     }
 }
@@ -574,10 +598,10 @@ pub fn name_to_handle_at(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<(Fil
         raw::syscall5(
             nr::NAME_TO_HANDLE_AT,
             arg(dir),
-            path.as_ptr() as usize,
-            core::ptr::addr_of_mut!(handle) as usize,
-            core::ptr::addr_of_mut!(mount_id) as usize,
-            flags.bits() as usize,
+            path.as_ptr().expose_provenance(),
+            core::ptr::addr_of_mut!(handle).expose_provenance(),
+            core::ptr::addr_of_mut!(mount_id).expose_provenance(),
+            raw::unsigned(flags.bits()),
         )
     })?;
     Ok((handle, mount_id))
@@ -593,13 +617,18 @@ pub fn name_to_handle_at(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<(Fil
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn open_by_handle_at(mount: Fd, handle: &FileHandle, flags: OpenFlags) -> Result<OwnedFd, Errno> {
-    if handle.handle_bytes as usize > handle.f_handle.len() {
+    if raw::unsigned(handle.handle_bytes) > handle.f_handle.len() {
         return Err(Errno::Overflow);
     }
     // SAFETY: the checked count fits the initialized array after the C header.
     // The kernel only reads the handle during the call and returns a fresh fd.
     owned(unsafe {
-        raw::syscall3(nr::OPEN_BY_HANDLE_AT, arg(mount), handle as *const _ as usize, flags.bits() as usize)
+        raw::syscall3(
+            nr::OPEN_BY_HANDLE_AT,
+            arg(mount),
+            core::ptr::from_ref(handle).expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
     })
 }
 
@@ -621,7 +650,7 @@ mod file_handle_tests {
     /// for want of `CAP_DAC_READ_SEARCH`).
     #[test]
     fn a_handle_is_taken_and_opened() {
-        assert_eq!(MAX_HANDLE_SZ, libc::MAX_HANDLE_SZ as usize);
+        assert_eq!(MAX_HANDLE_SZ, usize::try_from(libc::MAX_HANDLE_SZ).unwrap());
         assert_eq!(core::mem::offset_of!(FileHandle, f_handle), size_of::<libc::file_handle>());
         assert_eq!(FileHandle::new(1, &[0; MAX_HANDLE_SZ + 1]), Err(Errno::Overflow));
         let (handle, _mount) = match name_to_handle_at(CWD, Path::new(c"/"), AtFlags::FOLLOW) {
@@ -652,7 +681,7 @@ mod file_handle_tests {
 pub fn mkdirat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::MKDIRAT, arg(dir), path.as_ptr() as usize, mode as usize)
+        raw::syscall3(nr::MKDIRAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode))
     })
     .map(|_| ())
 }
@@ -864,10 +893,10 @@ pub fn statx(dir: Fd, path: Path<'_>, flags: AtFlags, mask: StatxMask) -> Result
         raw::syscall5(
             nr::STATX,
             arg(dir),
-            path.as_ptr() as usize,
-            flags.bits() as usize,
-            mask.bits() as usize,
-            core::ptr::addr_of_mut!(stat) as usize,
+            path.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
+            raw::unsigned(mask.bits()),
+            core::ptr::addr_of_mut!(stat).expose_provenance(),
         )
     })?;
     Ok(stat)
@@ -962,10 +991,10 @@ impl<'a> Iterator for Entries<'a> {
 #[blaze::nopanic]
 pub fn getdents64(fd: Fd, into: &mut [u8]) -> Result<Entries<'_>, Errno> {
     // Linux takes an unsigned int count and rejects counts above INT_MAX.
-    let count = into.len().min(i32::MAX as usize);
+    let count = into.len().min(raw::signed(i32::MAX));
     // SAFETY: count fits the exclusive buffer and the kernel retains no pointer.
     let filled = raw::check(unsafe {
-        raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr() as usize, count)
+        raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr().expose_provenance(), count)
     })?;
     Ok(Entries::from_buffer(into.get(..filled).ok_or(Errno::Overflow)?))
 }
@@ -988,7 +1017,7 @@ pub fn is_terminal(fd: Fd) -> bool {
     let mut termios = [0u32; 9];
     // SAFETY: on x86-64 and AArch64 TCGETS writes four u32 flags, a line
     // byte and 19 control bytes. This aligned 36-byte output lives through ioctl.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TCGETS, termios.as_mut_ptr() as usize) }).is_ok()
+    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TCGETS, termios.as_mut_ptr().expose_provenance()) }).is_ok()
 }
 
 /// `ioctl(TIOCGWINSZ)`: the terminal `fd`'s size in cells; [`Errno::NoTty`] when `fd` is not a
@@ -998,7 +1027,14 @@ pub fn is_terminal(fd: Fd) -> bool {
 pub fn window_size(fd: Fd) -> Result<crate::WindowSize, Errno> {
     let mut size = crate::types::Winsize::default();
     // SAFETY: TIOCGWINSZ writes one `struct winsize` into the one given.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TIOCGWINSZ, core::ptr::addr_of_mut!(size) as usize) })?;
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            TIOCGWINSZ,
+            core::ptr::addr_of_mut!(size).expose_provenance(),
+        )
+    })?;
     Ok(crate::WindowSize { cols: size.cols, rows: size.rows })
 }
 
@@ -1029,7 +1065,12 @@ impl CloneRange {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn new(from: Fd, from_at: u64, len: u64, to_at: u64) -> CloneRange {
-        CloneRange { src_fd: from.raw() as i64, src_offset: from_at, src_length: len, dest_offset: to_at }
+        CloneRange {
+            src_fd: i64::from_ne_bytes(raw::signed(from.raw()).to_ne_bytes()),
+            src_offset: from_at,
+            src_length: len,
+            dest_offset: to_at,
+        }
     }
 }
 
@@ -1041,7 +1082,7 @@ impl CloneRange {
 pub fn ficlonerange(to: Fd, range: &CloneRange) -> Result<(), Errno> {
     // SAFETY: `range` is a live `file_clone_range` the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::IOCTL, arg(to), FICLONERANGE, range as *const _ as usize)
+        raw::syscall3(nr::IOCTL, arg(to), FICLONERANGE, core::ptr::from_ref(range).expose_provenance())
     })
     .map(|_| ())
 }
@@ -1063,7 +1104,13 @@ flag_set! {
 pub fn pipe2(flags: PipeFlags) -> Result<(OwnedFd, OwnedFd), Errno> {
     let mut ends = [0i32; 2];
     // SAFETY: `ends` is two live `int`s the kernel writes.
-    raw::check(unsafe { raw::syscall2(nr::PIPE2, ends.as_mut_ptr() as usize, flags.bits() as usize) })?;
+    raw::check(unsafe {
+        raw::syscall2(
+            nr::PIPE2,
+            ends.as_mut_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
+    })?;
     let [read, write] = ends;
     // Successful pipe2 transfers two distinct fresh descriptors.
     Ok((OwnedFd(read), OwnedFd(write)))
@@ -1087,7 +1134,7 @@ flag_set! {
 #[blaze::nopanic]
 pub fn eventfd2(initial: u32, flags: EventFlags) -> Result<OwnedFd, Errno> {
     // SAFETY: the call takes numbers and no memory.
-    owned(unsafe { raw::syscall2(nr::EVENTFD2, initial as usize, flags.bits() as usize) })
+    owned(unsafe { raw::syscall2(nr::EVENTFD2, raw::unsigned(initial), raw::unsigned(flags.bits())) })
 }
 
 flag_set! {
@@ -1107,7 +1154,7 @@ pub fn getrandom(into: &mut [u8], flags: RandomFlags) -> Result<usize, Errno> {
     // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
     // many bytes of.
     raw::check(unsafe {
-        raw::syscall3(nr::GETRANDOM, into.as_mut_ptr() as usize, into.len(), flags.bits() as usize)
+        raw::syscall3(nr::GETRANDOM, into.as_mut_ptr().expose_provenance(), into.len(), raw::unsigned(flags.bits()))
     })
 }
 
@@ -1126,10 +1173,10 @@ pub fn linkat(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>, flags: AtF
         raw::syscall5(
             nr::LINKAT,
             arg(from_dir),
-            from.as_ptr() as usize,
+            from.as_ptr().expose_provenance(),
             arg(to_dir),
-            to.as_ptr() as usize,
-            flags.bits() as usize,
+            to.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
         )
     })
     .map(|_| ())
@@ -1142,7 +1189,7 @@ pub fn linkat(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>, flags: AtF
 pub fn symlinkat(target: Path<'_>, dir: Fd, link: Path<'_>) -> Result<(), Errno> {
     // SAFETY: both paths are live NUL-terminated strings the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::SYMLINKAT, target.as_ptr() as usize, arg(dir), link.as_ptr() as usize)
+        raw::syscall3(nr::SYMLINKAT, target.as_ptr().expose_provenance(), arg(dir), link.as_ptr().expose_provenance())
     })
     .map(|_| ())
 }
@@ -1155,11 +1202,17 @@ pub fn symlinkat(target: Path<'_>, dir: Fd, link: Path<'_>) -> Result<(), Errno>
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn readlinkat<'a>(dir: Fd, path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Errno> {
-    let count = into.len().min(i32::MAX as usize);
+    let count = into.len().min(raw::signed(i32::MAX));
     // SAFETY: the NUL-terminated path and exclusive buffer live through the
     // call. The signed int count fits both the ABI and the buffer.
     let len = raw::check(unsafe {
-        raw::syscall4(nr::READLINKAT, arg(dir), path.as_ptr() as usize, into.as_mut_ptr() as usize, count)
+        raw::syscall4(
+            nr::READLINKAT,
+            arg(dir),
+            path.as_ptr().expose_provenance(),
+            into.as_mut_ptr().expose_provenance(),
+            count,
+        )
     })?;
     // The buffer, lent back for as long as the caller lent it.
     let into: &'a [u8] = into;
@@ -1175,7 +1228,7 @@ pub fn readlinkat<'a>(dir: Fd, path: Path<'_>, into: &'a mut [u8]) -> Result<&'a
 #[blaze::nopanic]
 pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::FCHMOD, arg(fd), mode as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::FCHMOD, arg(fd), raw::unsigned(mode)) }).map(|_| ())
 }
 
 /// `fchmodat`: the permission bits of `path` (in `dir`) set to `mode` (`0o7777` at most), without
@@ -1187,7 +1240,7 @@ pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
 pub fn fchmodat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr() as usize, mode as usize)
+        raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode))
     })
     .map(|_| ())
 }
@@ -1231,7 +1284,13 @@ pub fn utimensat(dir: Fd, path: Path<'_>, access: FileTime, modified: FileTime, 
     // SAFETY: `path` is a live NUL-terminated string and `times` two live `struct timespec`s
     // (the layout of `Timespec`); the kernel reads both and keeps neither.
     raw::check(unsafe {
-        raw::syscall4(nr::UTIMENSAT, arg(dir), path.as_ptr() as usize, times.as_ptr() as usize, flags.bits() as usize)
+        raw::syscall4(
+            nr::UTIMENSAT,
+            arg(dir),
+            path.as_ptr().expose_provenance(),
+            times.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
     })
     .map(|_| ())
 }
@@ -1293,7 +1352,7 @@ pub fn fstatfs(fd: Fd) -> Result<Statfs, Errno> {
     let mut stat = Statfs::ZERO;
     // SAFETY: `stat` is a live `struct statfs` (integers only, any bytes valid) the kernel
     // writes and does not keep.
-    raw::check(unsafe { raw::syscall2(nr::FSTATFS, arg(fd), core::ptr::addr_of_mut!(stat) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::FSTATFS, arg(fd), core::ptr::addr_of_mut!(stat).expose_provenance()) })?;
     Ok(stat)
 }
 
@@ -1324,5 +1383,5 @@ flag_set! {
 #[blaze::nopanic]
 pub fn flock(fd: Fd, op: LockOp) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::FLOCK, arg(fd), op.bits() as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::FLOCK, arg(fd), raw::unsigned(op.bits())) }).map(|_| ())
 }

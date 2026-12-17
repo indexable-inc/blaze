@@ -376,7 +376,7 @@ mod x86_64_only_tests {
         assert_eq!(libcs.len(), super::X86_64_ONLY.len());
         for ((name, ours), (theirs_name, theirs)) in super::X86_64_ONLY.iter().zip(libcs) {
             assert_eq!(name, theirs_name);
-            assert_eq!(*ours, *theirs as usize, "{name}");
+            assert_eq!(Ok(*ours), usize::try_from(*theirs), "{name}");
         }
     }
 }

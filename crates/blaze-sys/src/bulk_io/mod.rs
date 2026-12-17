@@ -280,7 +280,7 @@ impl ReadProgress {
                 offset: self.transferred,
                 len: self.step_len(),
             },
-            ReadState::ProbingCap => ReadAction::ProbeCap { offset: self.transferred as u64 },
+            ReadState::ProbingCap => ReadAction::ProbeCap { offset: crate::usize_to_u64(self.transferred) },
             ReadState::Done(outcome) => ReadAction::Complete(outcome),
             ReadState::Failed(err) => ReadAction::Error(err),
         }
@@ -437,9 +437,9 @@ where
         if len == 0 {
             continue;
         }
-        let bytes: u64 = u64::try_from(len).map_err(|_| overflow)?;
+        let bytes: u64 = crate::usize_to_u64(len);
         let end: u64 = offset.checked_add(bytes).ok_or(overflow)?;
-        if end > i64::MAX as u64 {
+        if end > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) {
             return Err(overflow);
         }
         total = total.checked_add(bytes).ok_or(overflow)?;
@@ -471,12 +471,12 @@ where
         if first_len == 0 {
             continue;
         }
-        let first_end: u64 = first_offset.wrapping_add(first_len as u64);
+        let first_end: u64 = first_offset.wrapping_add(crate::usize_to_u64(first_len));
         for (second_offset, second_len) in outer.clone() {
             if second_len == 0 || second_offset >= first_end {
                 continue;
             }
-            let second_end: u64 = second_offset.wrapping_add(second_len as u64);
+            let second_end: u64 = second_offset.wrapping_add(crate::usize_to_u64(second_len));
             if first_offset < second_end {
                 return Err(BulkError::OverlappingWrite {
                     first_offset,
@@ -537,10 +537,13 @@ pub trait BulkWriter: SliceWriter {
         bytes: &[u8],
     ) -> Result<usize, BulkError> {
         let written = self.write_disjoint_slices(pool, &[DisjointWrite { file_offset, bytes }])?;
-        usize::try_from(written).map_err(|_| BulkError::InvalidArg {
-            op: BulkOp::WriteFixed,
-            what: "written length exceeds usize",
-        })
+        let Ok(len) = usize::try_from(written) else {
+            return Err(BulkError::InvalidArg {
+                op: BulkOp::WriteFixed,
+                what: "written length exceeds usize",
+            });
+        };
+        Ok(len)
     }
 }
 
@@ -566,13 +569,13 @@ pub trait BulkIo {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn read_output_slice_at(fd: crate::Fd, offset: u64, dst: &mut [u8]) -> Result<(), BulkError> {
     let expected = dst.len();
-    if !matches!(offset.checked_add(expected as u64), Some(end) if end <= i64::MAX as u64) {
+    if !matches!(offset.checked_add(crate::usize_to_u64(expected)), Some(end) if end <= u64::from_ne_bytes(i64::MAX.to_ne_bytes())) {
         return Err(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read range overflows" });
     }
     let mut transferred = 0;
     let mut retries = 0;
     while transferred < expected {
-        let at = offset + transferred as u64;
+        let at = offset + crate::usize_to_u64(transferred);
         let remaining = dst.get_mut(transferred..).ok_or(BulkError::InvalidArg {
             op: BulkOp::ReadFixed,
             what: "output read position exceeds buffer",
@@ -655,7 +658,13 @@ fn unix_path<'a>(
     if path.is_empty() {
         return Err(BulkError::InvalidPath { index });
     }
-    crate::Path::in_buffer(path, buffer).map_err(|_| BulkError::InvalidPath { index })
+    // InvalidPath identifies the failed request in a batch. Only validation
+    // errors belong here, so propagate any other errno with its operation.
+    match crate::Path::in_buffer(path, buffer) {
+        Ok(path) => Ok(path),
+        Err(Errno::Inval | Errno::NameTooLong) => Err(BulkError::InvalidPath { index }),
+        Err(errno) => Err(BulkError::Os { op: BulkOp::Open, errno }),
+    }
 }
 
 #[cfg(any(
@@ -711,7 +720,7 @@ mod host {
                 Ok(n) => {
                     let overflow = BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Overflow };
                     let chunk = buf.get(..n).ok_or(overflow)?;
-                    offset = offset.checked_add(n as u64).ok_or(overflow)?;
+                    offset = offset.checked_add(crate::usize_to_u64(n)).ok_or(overflow)?;
                     retries = 0;
                     stats.fixed_reads = stats.fixed_reads.saturating_add(1);
                     on_chunk(chunk);
@@ -787,7 +796,7 @@ mod validate_write_ranges_tests {
         );
 
         let overflow: [DisjointWrite<'_>; 1] =
-            [DisjointWrite { file_offset: i64::MAX as u64, bytes: b"a" }];
+            [DisjointWrite { file_offset: u64::from_ne_bytes(i64::MAX.to_ne_bytes()), bytes: b"a" }];
         assert_eq!(
             validate_disjoint_writes(&overflow),
             Err(BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" })

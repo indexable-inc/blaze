@@ -27,7 +27,8 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{BTreeMap, Vec};
+use blaze_int::Int;
+use blaze_own::{BTreeMap, BrandedAlloc, LinearGuard, cap::BrandedVec};
 
 use crate::Hasher;
 
@@ -121,13 +122,18 @@ impl<A: Allocator + Clone> Keyed<A> {
         for (key, value) in entries {
             made.entries.insert(key, (value, leaf(&key, &value)));
         }
-        made.hashed = 64 * made.entries.len() as u64;
+        made.hashed = 64 * made.entries.len().widen_to::<u64>();
         // alloc: once per set made whole, its leaves in key order
-        let mut leaves: Vec<(Hash, Hash), A> = Vec::with_capacity_in(made.entries.len(), alloc);
-        for (key, it) in made.entries.iter() {
-            leaves.push((*key, it.1));
-        }
-        made.build(&leaves, 0);
+        BrandedAlloc::scope(alloc, |cx| {
+            let mut leaves = LinearGuard::new(
+                BrandedVec::with_capacity_in(cx, made.entries.len()),
+                |v| v.free(cx),
+            );
+            for (key, it) in made.entries.iter() {
+                leaves.push(cx, (*key, it.1));
+            }
+            made.build(leaves.as_slice(), 0);
+        });
         made
     }
 
@@ -180,7 +186,7 @@ impl<A: Allocator + Clone> Keyed<A> {
 
     /// The bytes the set holds: its entries and nodes.
     pub fn held(&self) -> u64 {
-        self.entries.len() as u64 * 96 + self.nodes.len() as u64 * 66
+        self.entries.len().widen_to::<u64>() * 96 + self.nodes.len().widen_to::<u64>() * 66
     }
 
     /// What the subtree of the keys sharing `key`'s first `depth` bits holds.
@@ -272,7 +278,7 @@ impl<A: Allocator + Clone> Keyed<A> {
     pub fn root(&self) -> Hash {
         let top = self.hash_under(&EMPTY, 0);
         let mut hasher = Hasher::new(ROOT);
-        hasher.update(&(self.entries.len() as u64).to_le_bytes()).update(&top);
+        hasher.update(&(self.entries.len().widen_to::<u64>()).to_le_bytes()).update(&top);
         hasher.finish().0
     }
 }

@@ -14,10 +14,10 @@ impl LinkTable {
     const STRIDE: usize = mem::size_of::<AtomicU32>();
 
     pub(crate) fn new(count: u32, tag: Tag) -> Result<LinkTable, MemError> {
-        let bytes = (count as usize).checked_mul(Self::STRIDE).ok_or(MemError::TooLarge {
+        let bytes = crate::index(count).checked_mul(Self::STRIDE).ok_or(MemError::TooLarge {
             tag,
             what: "a link table's entries",
-            wanted: count as usize,
+            wanted: crate::index(count),
         })?;
         Ok(LinkTable { region: Region::reserve(bytes, tag)? })
     }
@@ -25,12 +25,12 @@ impl LinkTable {
     /// Commit links through `index` before claiming any slots. Concurrent callers may
     /// prepare overlapping ranges because this does not initialize or overwrite links.
     pub(crate) fn ensure(&self, index: u32) -> Result<(), MemError> {
-        let end = (index as usize).checked_add(1)
+        let end = crate::index(index).checked_add(1)
             .and_then(|count| count.checked_mul(Self::STRIDE))
             .ok_or(MemError::TooLarge {
                 tag: self.region.tag(),
                 what: "a link table's index",
-                wanted: index as usize,
+                wanted: crate::index(index),
             })?;
         self.region.ensure(end)
     }
@@ -55,8 +55,8 @@ impl LinkTable {
 impl Links for LinkTable {
     #[inline]
     fn link(&self, index: u32) -> &AtomicU32 {
-        assert!((index as usize) < self.region.committed() / Self::STRIDE, "uncommitted stack link");
-        let offset = index as usize * Self::STRIDE;
+        assert!(crate::index(index) < self.region.committed() / Self::STRIDE, "uncommitted stack link");
+        let offset = crate::index(index) * Self::STRIDE;
         // SAFETY: the check covers a whole stride and prevents offset overflow. The page-aligned
         // reservation grows only, starts zeroed (valid for both core and blaze_check AtomicU32),
         // and is accessed only through shared atomics until this table is dropped.

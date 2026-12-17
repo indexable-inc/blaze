@@ -125,7 +125,7 @@ const RULE_NET_PORT: usize = 2;
 pub fn landlock_abi() -> Result<u32, Errno> {
     // SAFETY: a null attribute of size 0 with the version flag reads no memory.
     let abi = raw::check(unsafe { raw::syscall3(nr::LANDLOCK_CREATE_RULESET, 0, 0, CREATE_RULESET_VERSION) })?;
-    u32::try_from(abi).map_err(|_| Errno::Overflow)
+    u32::try_from(abi).map_err(raw::overflow)
 }
 
 /// `landlock_create_ruleset`: a ruleset handling `attr`'s rights. [`Errno::Inval`] for a right
@@ -138,7 +138,12 @@ pub fn landlock_create_ruleset(attr: &RulesetAttr) -> Result<OwnedFd, Errno> {
     // SAFETY: `attr` is a live `struct landlock_ruleset_attr` of the size passed, which the
     // kernel reads and does not keep.
     owned(unsafe {
-        raw::syscall3(nr::LANDLOCK_CREATE_RULESET, attr as *const _ as usize, size_of::<RulesetAttr>(), 0)
+        raw::syscall3(
+            nr::LANDLOCK_CREATE_RULESET,
+            core::ptr::from_ref(attr).expose_provenance(),
+            size_of::<RulesetAttr>(),
+            0,
+        )
     })
 }
 
@@ -151,7 +156,13 @@ pub fn landlock_add_rule_path(ruleset: Fd, rule: &PathBeneath) -> Result<(), Err
     // SAFETY: `rule` is a live packed `struct landlock_path_beneath_attr` the kernel reads and
     // does not keep.
     raw::check(unsafe {
-        raw::syscall4(nr::LANDLOCK_ADD_RULE, arg(ruleset), RULE_PATH_BENEATH, rule as *const _ as usize, 0)
+        raw::syscall4(
+            nr::LANDLOCK_ADD_RULE,
+            arg(ruleset),
+            RULE_PATH_BENEATH,
+            core::ptr::from_ref(rule).expose_provenance(),
+            0,
+        )
     })
     .map(|_| ())
 }
@@ -164,7 +175,13 @@ pub fn landlock_add_rule_port(ruleset: Fd, rule: &NetPort) -> Result<(), Errno> 
     // SAFETY: `rule` is a live `struct landlock_net_port_attr` the kernel reads and does not
     // keep.
     raw::check(unsafe {
-        raw::syscall4(nr::LANDLOCK_ADD_RULE, arg(ruleset), RULE_NET_PORT, rule as *const _ as usize, 0)
+        raw::syscall4(
+            nr::LANDLOCK_ADD_RULE,
+            arg(ruleset),
+            RULE_NET_PORT,
+            core::ptr::from_ref(rule).expose_provenance(),
+            0,
+        )
     })
     .map(|_| ())
 }

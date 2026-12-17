@@ -268,7 +268,8 @@ mod on_macos {
     #[blaze::nopanic]
     pub fn openat(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
         let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
-            c_int::from(u16::try_from(mode).map_err(|_| Errno::Inval)?)
+            let Ok(mode) = u16::try_from(mode) else { return Err(Errno::Inval) };
+            c_int::from(mode)
         } else {
             0
         };
@@ -380,7 +381,7 @@ mod on_macos {
         if found < 0 {
             return Err(crate::posix::signal::errno());
         }
-        Ok(found as u64)
+        Ok(found.unsigned_abs())
     }
 
     /// `ftruncate`: the file made `len` bytes long. replaces libc::ftruncate.
@@ -433,7 +434,7 @@ mod on_macos {
     #[blaze::nopanic]
     pub fn fcntl_getpath(
         fd: Fd,
-        buf: &mut [u8; crate::posix::proc::PATH_MAX as usize],
+        buf: &mut [u8; crate::u32_to_usize(crate::posix::proc::PATH_MAX.unsigned_abs())],
     ) -> Result<usize, Errno> {
         // SAFETY: `F_GETPATH` writes a NUL-terminated path of at most `MAXPATHLEN` (1024) bytes
         // into `buf`, which is `PATH_MAX` (1024) live writable bytes for the call.
@@ -577,7 +578,7 @@ mod on_macos {
     pub fn preallocate(fd: Fd, store: &mut Fstore) -> Result<(), Errno> {
         // SAFETY: `F_PREALLOCATE` reads and writes one `fstore_t`, live for the call (the
         // layout asserted above).
-        said(unsafe { fcntl(fd.raw(), F_PREALLOCATE, (store as *mut Fstore).cast::<c_void>()) }).map(|_| ())
+        said(unsafe { fcntl(fd.raw(), F_PREALLOCATE, core::ptr::from_mut(store).cast::<c_void>()) }).map(|_| ())
     }
 
     /// `fpunchhole_t` (sys/fcntl.h): `F_PUNCHHOLE`'s argument.
@@ -718,7 +719,7 @@ pub fn flock(fd: Fd, op: LockOp) -> Result<(), Errno> {
 pub fn mkdirat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     #[cfg(target_os = "macos")]
     {
-        let mode_u16 = u16::try_from(mode).map_err(|_| Errno::Inval)?;
+        let Ok(mode_u16) = u16::try_from(mode) else { return Err(Errno::Inval) };
         // SAFETY: `path` is a live NUL-terminated string read by libSystem's `mkdirat`.
         said(unsafe { crate::macos::cold::mkdirat(dir.raw(), path.as_ptr().cast(), mode_u16) }).map(|_| ())
     }

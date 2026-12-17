@@ -28,7 +28,6 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use blaze_own::blaze_int::Int;
 use blaze_own::{Alloc, ExtendTop, Extension, Headed, Header};
 
 use crate::{
@@ -79,7 +78,14 @@ const fn is_oversized(layout: Layout) -> bool {
 
 #[inline(always)]
 fn dangling_for(layout: Layout) -> Result<NonNull<u8>, AllocError> {
-    NonNull::new(layout.align() as *mut u8).ok_or(AllocError)
+    NonNull::new(ptr::without_provenance_mut(layout.align())).ok_or(AllocError)
+}
+
+/// Header offsets are bounded by SUB_CHUNK, including the one-past-end cursor.
+#[inline]
+fn sub_offset(offset: usize) -> u32 {
+    let Ok(offset) = u32::try_from(offset) else { crate::sync::abort() };
+    offset
 }
 
 /// Intrusive 64-byte header at offset `0` of each 64 KiB sub-chunk.
@@ -287,13 +293,13 @@ impl ChunkBump {
     /// at `chunk_base + 64`, and links it into `all_chunks` and `avail_chunks`.
     #[cold]
     fn take_new_chunk(&self) -> Result<NonNull<ChunkMeta>, AllocError> {
-        let chunk = chunks::take(self.tag).map_err(|_| AllocError)?;
+        let chunk = chunks::take(self.tag).map_err(crate::error::alloc_error)?;
         let chunk_base = chunk.ptr();
         let chunk_index = chunk.index();
-        debug_assert!(chunk_base.as_ptr() as usize % SUB_CHUNK == 0);
+        debug_assert!(chunk_base.as_ptr().addr() % SUB_CHUNK == 0);
         // A caller may return a pointer reborrowed from just the payload. Expose the
         // mapping's provenance for header_from_ptr before handing out any payloads.
-        let _ = chunk_base.as_ptr() as usize;
+        let _ = chunk_base.as_ptr().expose_provenance();
 
         // `chunk_base` is a 64 KiB-aligned, 2 MiB-committed block owned by `self`;
         // bytes `64..128` are 64-byte aligned and reserved exclusively for `ChunkMeta`.
@@ -328,7 +334,7 @@ impl ChunkBump {
         let meta = unsafe { meta_ptr.as_ref() };
         let mask = meta.free_mask.get();
         debug_assert!(mask != 0, "avail_chunks node must have at least one free sub-chunk");
-        let sub_idx = mask.trailing_zeros() as usize;
+        let sub_idx = crate::index(mask.trailing_zeros());
         debug_assert!(sub_idx < SUB_CHUNKS_PER_CHUNK);
 
         let new_mask = mask & !(1u32 << sub_idx);
@@ -338,9 +344,9 @@ impl ChunkBump {
         }
 
         let floor = if sub_idx == 0 {
-            (SUB_HEADER_SIZE + CHUNK_META_SIZE).narrow_or_stop::<u32>()
+            sub_offset(SUB_HEADER_SIZE + CHUNK_META_SIZE)
         } else {
-            SUB_HEADER_SIZE.narrow_or_stop::<u32>()
+            sub_offset(SUB_HEADER_SIZE)
         };
 
         // `sub_idx < 32`, so `sub_idx * SUB_CHUNK < CHUNK`; `chunk_base` is 64 KiB aligned
@@ -355,7 +361,7 @@ impl ChunkBump {
                 live: Cell::new(0),
                 cursor: Cell::new(floor),
                 floor,
-                sub_idx: sub_idx.narrow_or_stop::<u8>(),
+                sub_idx: u8::try_from(sub_idx).unwrap_or_else(|_| crate::sync::abort()),
                 sealed: Cell::new(false),
                 _pad: [0; 2],
                 magic: SUB_MAGIC,
@@ -427,13 +433,13 @@ impl ChunkBump {
     fn try_bump_in(&self, sub_ptr: NonNull<SubChunkHeader>, layout: Layout) -> Option<NonNull<[u8]>> {
         // SAFETY: `sub_ptr` is an active or freshly prepared header exclusively owned by `self`.
         let sub = unsafe { sub_ptr.as_ref() };
-        let cur = sub.cursor.get() as usize;
+        let cur = crate::index(sub.cursor.get());
         let start = checked_align_up(cur, layout.align())?;
         let end = start.checked_add(layout.size())?;
         if end > SUB_CHUNK {
             return None;
         }
-        sub.cursor.set(end.narrow_or_stop::<u32>());
+        sub.cursor.set(sub_offset(end));
         sub.live.set(sub.live.get() + 1);
         self.live_allocs.set(self.live_allocs.get() + 1);
         self.live_bytes.set(self.live_bytes.get() + layout.size());
@@ -453,11 +459,11 @@ impl ChunkBump {
     /// sub-chunk allocation, which pins the mapping exposed in `take_new_chunk`.
     #[inline(always)]
     fn header_from_ptr(ptr: NonNull<u8>) -> (NonNull<SubChunkHeader>, usize) {
-        let addr = ptr.as_ptr() as usize;
+        let addr = ptr.as_ptr().addr();
         let sub_addr = addr & !(SUB_CHUNK - 1);
         // Recover the provenance exposed in take_new_chunk, not the caller's
         // potentially narrower payload provenance. The live block pins the chunk.
-        let raw = sub_addr as *mut SubChunkHeader;
+        let raw = ptr::with_exposed_provenance_mut::<SubChunkHeader>(sub_addr);
         let sub_ptr = NonNull::new(raw).unwrap_or_else(|| crate::sync::abort());
         (sub_ptr, addr - sub_addr)
     }
@@ -466,7 +472,7 @@ impl ChunkBump {
     /// an active or live sealed sub-chunk's `[floor, cursor)` range owned by `self`.
     #[cfg(all(test, not(blaze_check)))]
     fn holds_sub_alloc(&self, ptr: NonNull<u8>, size: usize) -> bool {
-        let addr = ptr.as_ptr() as usize;
+        let addr = ptr.as_ptr().addr();
         let Some(end) = addr.checked_add(size) else {
             return false;
         };
@@ -474,7 +480,7 @@ impl ChunkBump {
         while let Some(meta_ptr) = cur {
             // SAFETY: every node in `all_chunks` is a live `ChunkMeta` owned by `self`.
             let meta = unsafe { meta_ptr.as_ref() };
-            let base = meta.chunk_base.as_ptr() as usize;
+            let base = meta.chunk_base.as_ptr().addr();
             if size != 0 && addr >= base && end <= base + CHUNK {
                 let sub_idx = (addr - base) / SUB_CHUNK;
                 if meta.free_mask.get() & (1u32 << sub_idx) != 0 {
@@ -489,8 +495,8 @@ impl ChunkBump {
                 if sub.magic != SUB_MAGIC || sub.live.get() == 0 {
                     return false;
                 }
-                let lo = sub_base + sub.floor as usize;
-                let hi = sub_base + sub.cursor.get() as usize;
+                let lo = sub_base + crate::index(sub.floor);
+                let hi = sub_base + crate::index(sub.cursor.get());
                 return addr >= lo && end <= hi;
             }
             cur = meta.all_next.get();
@@ -631,9 +637,9 @@ unsafe impl Allocator for ChunkBump {
                     sub.cursor.set(sub.floor);
                 }
             }
-        } else if !sub.sealed.get() && ptr_off + layout.size() == sub.cursor.get() as usize {
+        } else if !sub.sealed.get() && ptr_off + layout.size() == crate::index(sub.cursor.get()) {
             // LIFO deallocation of the newest block in the active sub-chunk: rewind bump cursor.
-            sub.cursor.set(ptr_off.narrow_or_stop::<u32>());
+            sub.cursor.set(sub_offset(ptr_off));
         }
         crate::sync::DropGuard::dismiss(retiring);
     }
@@ -717,13 +723,13 @@ unsafe impl Allocator for ChunkBump {
             self.replace_oversized_bytes(old, block.len());
             return Ok(block);
         }
-        if !is_oversized(old) && !is_oversized(new) && ptr.as_ptr() as usize % new.align() == 0 {
+        if !is_oversized(old) && !is_oversized(new) && ptr.as_ptr().addr() % new.align() == 0 {
             let (sub_ptr, ptr_off) = Self::header_from_ptr(ptr);
             // SAFETY: the caller's live bump block pins its aligned header in the exposed mapping.
             let sub = unsafe { sub_ptr.as_ref() };
             debug_assert_eq!(sub.magic, SUB_MAGIC);
-            if !sub.sealed.get() && ptr_off + old.size() == sub.cursor.get() as usize {
-                sub.cursor.set((ptr_off + new.size()).narrow_or_stop::<u32>());
+            if !sub.sealed.get() && ptr_off + old.size() == crate::index(sub.cursor.get()) {
+                sub.cursor.set(sub_offset(ptr_off + new.size()));
             }
             self.live_bytes.set(self.live_bytes.get().saturating_sub(old.size() - new.size()));
             return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
@@ -760,16 +766,16 @@ impl ExtendTop for ChunkBump {
         let Some(sub_ptr) = self.active.get() else {
             return Ok(None);
         };
-        let sub_addr = sub_ptr.as_ptr() as usize;
-        let ptr_addr = ptr.as_ptr() as usize;
+        let sub_addr = sub_ptr.as_ptr().addr();
+        let ptr_addr = ptr.as_ptr().addr();
         // SAFETY: `sub_ptr` is `self`'s live active `SubChunkHeader`.
         let sub = unsafe { sub_ptr.as_ref() };
-        let floor_addr = sub_addr + sub.floor as usize;
+        let floor_addr = sub_addr + crate::index(sub.floor);
         if ptr_addr < floor_addr || ptr_addr >= sub_addr + SUB_CHUNK {
             return Ok(None);
         }
         let ptr_off = ptr_addr - sub_addr;
-        if ptr_off + old.size() != sub.cursor.get() as usize || ptr_addr % new.align() != 0 {
+        if ptr_off + old.size() != crate::index(sub.cursor.get()) || ptr_addr % new.align() != 0 {
             return Ok(None);
         }
         let Some(new_end) = ptr_off.checked_add(new.size()) else {
@@ -778,7 +784,7 @@ impl ExtendTop for ChunkBump {
         if new_end > SUB_CHUNK {
             return Ok(None);
         }
-        sub.cursor.set(new_end.narrow_or_stop::<u32>());
+        sub.cursor.set(sub_offset(new_end));
         self.live_bytes.set(self.live_bytes.get() + (new.size() - old.size()));
         // Re-derive from `sub_ptr` so the returned slice has full sub-chunk provenance.
         // `ptr_off >= sub.floor` and `new_end <= SUB_CHUNK`.
@@ -846,16 +852,16 @@ mod tests {
     }
 
     fn pattern_byte(seed: u64, i: usize) -> u8 {
-        ((seed as u8).wrapping_mul(31)) ^ (i as u8).wrapping_mul(17) ^ 0x5A
+        seed.to_le_bytes()[0].wrapping_mul(31) ^ i.to_le_bytes()[0].wrapping_mul(17) ^ 0x5A
     }
 
     fn draw_layout(tape: &Tape) -> Layout {
         let align = 1usize << tape.below(13, "align_pow2"); // 1..=4096
         let size = match tape.below(10, "size_bucket") {
             0 => 0,                                                       // ZST
-            1..=5 => 1 + tape.below(1024, "small_size") as usize,         // 1..=1024 B
-            6..=8 => 1025 + tape.below((MAX_BUMP_SIZE - 1024) as u64, "med_size") as usize, // up to 32 KiB
-            _ => MAX_BUMP_SIZE + 1 + tape.below(64 << 10, "oversized") as usize,   // > 32 KiB
+            1..=5 => 1 + tape.index(1024, "small_size"),         // 1..=1024 B
+            6..=8 => 1025 + tape.index(MAX_BUMP_SIZE - 1024, "med_size"), // up to 32 KiB
+            _ => MAX_BUMP_SIZE + 1 + tape.index(64 << 10, "oversized"),   // > 32 KiB
         };
         Layout::from_size_align(size, align).expect("valid drawn layout")
     }
@@ -866,7 +872,7 @@ mod tests {
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(live.len());
 
         for blk in live {
-            if blk.ptr.as_ptr() as usize % blk.layout.align() != 0 {
+            if blk.ptr.as_ptr().addr() % blk.layout.align() != 0 {
                 return Err(oracle(format!(
                     "block {:?} misaligned for {:?}",
                     blk.ptr, blk.layout
@@ -886,7 +892,7 @@ mod tests {
                         blk.ptr, blk.layout
                     )));
                 }
-                let start = blk.ptr.as_ptr() as usize;
+                let start = blk.ptr.as_ptr().addr();
                 let end = start + len;
                 ranges.push((start, end));
             }
@@ -940,7 +946,7 @@ mod tests {
 
         let bump = ChunkBump::new(Tag::Other);
         let mut live: Vec<LiveBlock> = Vec::new();
-        let steps = 20 + tape.below(180, "steps") as usize;
+        let steps = 20 + tape.index(180, "steps");
 
         let res = (|| -> Result<(), Broke> {
             for step in 0..steps {
@@ -955,9 +961,9 @@ mod tests {
                         } else {
                             bump.allocate(layout)
                         }
-                        .map_err(|_| oracle(format!("unexpected OOM on {layout:?}")))?;
+                        .map_err(|err| oracle(format!("{err:?}: unexpected OOM on {layout:?}")))?;
                         let ptr = block.cast::<u8>();
-                        let seed = step as u64 ^ (live.len() as u64).wrapping_mul(13);
+                        let seed = crate::tag::as_u64(step) ^ crate::tag::as_u64(live.len()).wrapping_mul(13);
                         let model = Vec::with_capacity(layout.size());
                         live.push(LiveBlock { ptr, layout, model });
                         if layout.size() > 0 {
@@ -992,7 +998,7 @@ mod tests {
                         let idx = if tape.coin("lifo") {
                             live.len() - 1
                         } else {
-                            tape.below(live.len() as u64, "free_idx") as usize
+                            tape.index(live.len(), "free_idx")
                         };
                         verify_contents(&live[idx])?;
                         let blk = live.swap_remove(idx);
@@ -1001,10 +1007,10 @@ mod tests {
                     }
                     4 if !live.is_empty() => {
                         // Grow a live block (exercises ExtendTop, sub-chunk move, and oversized transition).
-                        let idx = tape.below(live.len() as u64, "grow_idx") as usize;
+                        let idx = tape.index(live.len(), "grow_idx");
                         verify_contents(&live[idx])?;
                         let old = live[idx].layout;
-                        let delta = 1 + tape.below(4096, "grow_delta") as usize;
+                        let delta = 1 + tape.index(4096, "grow_delta");
                         let new = Layout::from_size_align(old.size() + delta, old.align())
                             .expect("valid grown layout");
                         let zeroed = tape.coin("grow_zeroed");
@@ -1016,7 +1022,7 @@ mod tests {
                                 bump.grow(live[idx].ptr, old, new)
                             }
                         }
-                        .map_err(|_| oracle(format!("unexpected grow OOM {old:?} -> {new:?}")))?;
+                        .map_err(|err| oracle(format!("{err:?}: unexpected grow OOM {old:?} -> {new:?}")))?;
                         // Cleanup must own the replacement before any fallible checks.
                         let blk = &mut live[idx];
                         blk.ptr = grown.cast();
@@ -1026,7 +1032,7 @@ mod tests {
                         }
                         verify_contents(blk)?;
                         blk.model.truncate(old.size());
-                        let seed = (step as u64).wrapping_add(0x9E37);
+                        let seed = crate::tag::as_u64(step).wrapping_add(0x9E37);
                         // SAFETY: growth grants exclusive access to this entire suffix,
                         // which may be uninitialized for ordinary grow.
                         let tail = unsafe {
@@ -1043,19 +1049,19 @@ mod tests {
                     }
                     5 if !live.is_empty() => {
                         // Shrink a live block.
-                        let idx = tape.below(live.len() as u64, "shrink_idx") as usize;
+                        let idx = tape.index(live.len(), "shrink_idx");
                         verify_contents(&live[idx])?;
                         let old = live[idx].layout;
                         let new_size = if old.size() == 0 {
                             0
                         } else {
-                            tape.below(old.size() as u64 + 1, "shrink_size") as usize
+                            tape.index(old.size() + 1, "shrink_size")
                         };
                         let new = Layout::from_size_align(new_size, old.align())
                             .expect("valid shrunk layout");
                         // SAFETY: the block fits `old` and the draw never increases its size.
                         let shrunk = unsafe { bump.shrink(live[idx].ptr, old, new) }
-                            .map_err(|_| oracle(format!("unexpected shrink OOM {old:?} -> {new:?}")))?;
+                            .map_err(|err| oracle(format!("{err:?}: unexpected shrink OOM {old:?} -> {new:?}")))?;
                         let new_ptr = shrunk.cast::<u8>();
                         live[idx].model.truncate(new_size);
                         live[idx].ptr = new_ptr;
@@ -1069,7 +1075,7 @@ mod tests {
 
             // Drain all remaining live blocks in randomized order, checking every byte before free.
             while !live.is_empty() {
-                let idx = tape.below(live.len() as u64, "drain_idx") as usize;
+                let idx = tape.index(live.len(), "drain_idx");
                 verify_contents(&live[idx])?;
                 let blk = live.swap_remove(idx);
                 // SAFETY: `blk.ptr` was allocated by `bump` with `blk.layout`.
@@ -1220,7 +1226,7 @@ mod tests {
         for i in 0..320usize {
             let p = bump.allocate(wave_layout).unwrap().cast::<u8>();
             // SAFETY: `p` is freshly allocated for `wave_layout`.
-            unsafe { p.as_ptr().write_bytes((i & 0xff) as u8, 64) };
+            unsafe { p.as_ptr().write_bytes(i.to_le_bytes()[0], 64) };
             wave.push(p);
         }
         assert!(bump.chunks_held() >= 3, "expected >= 3 chunks, got {}", bump.chunks_held());

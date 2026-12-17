@@ -37,18 +37,7 @@ impl HostMemTelemetry {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn used_pct(self) -> u8 {
-        if self.total_bytes == 0 {
-            return 0;
-        }
-        let num = (self.used_bytes as u128)
-            .saturating_mul(100)
-            .saturating_add((self.total_bytes as u128) >> 1);
-        let pct = match num.checked_div(self.total_bytes as u128) {
-            Some(v) => v,
-            None => 0,
-        };
-        // TryFrom is not const. The percentage is bounded before narrowing.
-        if pct > 100 { 100 } else { pct as u8 }
+        crate::proc_telemetry::percent(crate::u128_from_u64(self.used_bytes), crate::u128_from_u64(self.total_bytes))
     }
 }
 

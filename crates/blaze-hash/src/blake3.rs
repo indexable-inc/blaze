@@ -38,7 +38,10 @@ macro_rules! fixed_width_writes {
 
         #[inline]
         fn write_usize(&mut self, it: usize) {
-            self.write(&(it as u64).to_le_bytes());
+            #[cfg(target_pointer_width = "64")]
+            self.write(&it.to_le_bytes());
+            #[cfg(target_pointer_width = "32")]
+            self.write(&u64::from(u32::from_ne_bytes(it.to_ne_bytes())).to_le_bytes());
         }
 
         #[inline]
@@ -68,7 +71,10 @@ macro_rules! fixed_width_writes {
 
         #[inline]
         fn write_isize(&mut self, it: isize) {
-            self.write(&(it as i64).to_le_bytes());
+            #[cfg(target_pointer_width = "64")]
+            self.write(&it.to_le_bytes());
+            #[cfg(target_pointer_width = "32")]
+            self.write(&i64::from(i32::from_ne_bytes(it.to_ne_bytes())).to_le_bytes());
         }
     };
 }

@@ -286,7 +286,10 @@ pub struct XdpDesc {
 // ============================================================================
 
 /// Maximum inline WQE payload size written directly into a ConnectX `mlx5` BlueFlame register.
-pub const MLX5_BF_MAX_INLINE_BYTES: usize = INLINE_BYTES as usize;
+pub const MLX5_BF_MAX_INLINE_BYTES: usize = crate::u32_to_usize({
+    let [lo, hi] = INLINE_BYTES.to_le_bytes();
+    u32::from_le_bytes([lo, hi, 0, 0])
+});
 const INLINE_BYTES: u16 = 256;
 
 /// Required cache-line alignment (bytes) for an `mlx5` BlueFlame MMIO doorbell register.

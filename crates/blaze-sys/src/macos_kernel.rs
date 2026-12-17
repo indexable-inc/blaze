@@ -45,7 +45,7 @@
 use core::{
     ffi::{CStr, c_char, c_int, c_long, c_void},
     mem::size_of,
-    num::{NonZeroU32, NonZeroU64},
+    num::NonZeroU32,
     sync::atomic::AtomicU32,
 };
 
@@ -97,20 +97,17 @@ impl Timebase {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn nanos(self, ticks: u64) -> u64 {
-        // Division by a `NonZeroU64` cannot panic.
-        let (n, d) = (NonZeroU64::from(self.numer), NonZeroU64::from(self.denom));
-        let whole = (ticks / d).saturating_mul(n.get());
-        // `ticks % d < d <= u32::MAX` and `n <= u32::MAX`: the product fits a `u64`.
-        whole.saturating_add((ticks % d).wrapping_mul(n.get()) / d)
+        crate::macos_proc::ticks_to_ns(ticks, crate::macos_proc::MachTimebase {
+            numer: self.numer.get(),
+            denom: self.denom.get(),
+        })
     }
 
     /// `nanos` in ticks of Mach time, the inverse of [`Timebase::nanos`] (rounded down).
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn ticks(self, nanos: u64) -> u64 {
-        let (n, d) = (NonZeroU64::from(self.numer), NonZeroU64::from(self.denom));
-        let whole = (nanos / n).saturating_mul(d.get());
-        whole.saturating_add((nanos % n).wrapping_mul(d.get()) / n)
+        Self { numer: self.denom, denom: self.numer }.nanos(nanos)
     }
 }
 
@@ -157,7 +154,7 @@ fn int_said(result: c_int) -> Result<c_int, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn count_said(result: isize) -> Result<usize, Errno> {
-    if result < 0 { Err(crate::posix::signal::errno()) } else { Ok(result as usize) }
+    if result < 0 { Err(crate::posix::signal::errno()) } else { Ok(result.unsigned_abs()) }
 }
 
 /// `OS_CLOCK_MACH_ABSOLUTE_TIME` (os/clock.h): the clock of a `with_deadline` wait.
@@ -321,9 +318,15 @@ impl Entry {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn symbol(self) -> Symbol {
+        self.select(KERNEL_ENTRIES)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(crate) const fn select<T: Copy>(self, rows: [T; 10]) -> T {
         // The table has one row per variant, in this order (`ALL`; the test checks); the
         // array pattern is irrefutable, so no index can be out of range.
-        let [open, read, write, close, pread, fcntl, getpid, wait2, wake, continuous] = KERNEL_ENTRIES;
+        let [open, read, write, close, pread, fcntl, getpid, wait2, wake, continuous] = rows;
         match self {
             Entry::OpenNocancel => open,
             Entry::ReadNocancel => read,
@@ -580,7 +583,8 @@ impl Calls for Kernel {
     #[blaze::nopanic(trusted = "libsystem_kernel open_nocancel C fn pointer")]
     fn open(&self, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
         let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
-            c_int::from(u16::try_from(mode).map_err(|_| Errno::Inval)?)
+            let Ok(mode) = u16::try_from(mode) else { return Err(Errno::Inval) };
+            c_int::from(mode)
         } else {
             0
         };
@@ -641,7 +645,7 @@ impl Calls for Kernel {
         if got >= 0 {
             return Ok(());
         }
-        Err(Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(|_| Errno::Overflow)?))
+        Err(Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(crate::overflow)?))
     }
 
     #[blaze::noalloc(trusted = "libsystem_kernel __ulock_wake C fn pointer")]
@@ -652,7 +656,7 @@ impl Calls for Kernel {
         if got >= 0 {
             return Ok(true);
         }
-        let err = Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(|_| Errno::Overflow)?);
+        let err = Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(crate::overflow)?);
         if err == Errno::NoEnt { Ok(false) } else { Err(err) }
     }
 }
@@ -703,7 +707,7 @@ mod nr {
 #[blaze::nopanic(trusted = "raw svc #0x80 kernel syscall trap never panics")]
 #[inline(always)]
 // SAFETY: callers must provide the XNU operands and live buffers described above.
-unsafe fn trap(number: usize, a0: usize, a1: *const u8, a2: usize, a3: usize) -> Result<usize, Errno> {
+unsafe fn trap(number: usize, a0: i32, a1: *const u8, a2: usize, a3: u64) -> Result<usize, Errno> {
     let result: usize;
     let failed: usize;
     // SAFETY: the caller's contract for the call itself. What this rests on, stated (XNU's
@@ -718,7 +722,7 @@ unsafe fn trap(number: usize, a0: usize, a1: *const u8, a2: usize, a3: usize) ->
             "svc #0x80",
             "cset {failed}, cs",
             failed = out(reg) failed,
-            inlateout("x0") a0 => result,
+            inlateout("x0") i64::from(a0) => result,
             inlateout("x1") a1 => _,
             inlateout("x2") a2 => _,
             inlateout("x3") a3 => _,
@@ -727,7 +731,7 @@ unsafe fn trap(number: usize, a0: usize, a1: *const u8, a2: usize, a3: usize) ->
         );
     }
     if failed != 0 {
-        return Err(Errno::from_raw(u16::try_from(result).map_err(|_| Errno::Overflow)?));
+        return Err(Errno::from_raw(u16::try_from(result).map_err(crate::overflow)?));
     }
     Ok(result)
 }
@@ -762,7 +766,7 @@ impl Calls for Trap {
     fn read(&self, fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
         // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
         // many of and keeps no pointer to.
-        unsafe { trap(nr::READ, fd.raw() as usize, into.as_mut_ptr(), into.len(), 0) }
+        unsafe { trap(nr::READ, fd.raw(), into.as_mut_ptr(), into.len(), 0) }
     }
 
     #[blaze::noalloc]
@@ -773,14 +777,14 @@ impl Calls for Trap {
         }
         // SAFETY: x1 points to x2 exclusively writable bytes for this call only.
         // The checked offset fits the signed 64-bit off_t in x3.
-        unsafe { trap(nr::PREAD, fd.raw() as usize, into.as_mut_ptr(), into.len(), at as usize) }
+        unsafe { trap(nr::PREAD, fd.raw(), into.as_mut_ptr(), into.len(), at) }
     }
 
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn write(&self, fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
         // SAFETY: `bytes` is live memory of `bytes.len()` bytes the kernel only reads.
-        unsafe { trap(nr::WRITE, fd.raw() as usize, bytes.as_ptr(), bytes.len(), 0) }
+        unsafe { trap(nr::WRITE, fd.raw(), bytes.as_ptr(), bytes.len(), 0) }
     }
 
     /// [`Kernel`]'s `__open_nocancel`: not trapped.
@@ -795,7 +799,7 @@ impl Calls for Trap {
     fn close(&self, fd: OwnedFd) -> Result<(), Errno> {
         let raw = fd.into_raw();
         // SAFETY: the call takes a number and no memory; `fd` owned the descriptor.
-        unsafe { trap(nr::CLOSE, raw as usize, core::ptr::null(), 0, 0) }.map(drop)
+        unsafe { trap(nr::CLOSE, raw, core::ptr::null(), 0, 0) }.map(drop)
     }
 
     /// [`Public`]'s `fstat`: not trapped.
@@ -932,11 +936,11 @@ mod tests {
         println!("macos_kernel: {facts}");
         let dir = temp("agree");
         let public = observe(&Public, &dir);
-        assert_eq!(public.pid as u32, std::process::id());
+        assert_eq!(u32::from_ne_bytes(public.pid.to_ne_bytes()), std::process::id());
         assert_eq!(public.zero, (1, 0));
         assert_eq!(public.written, BYTES.len());
         assert_eq!(&public.pread.1, &BYTES[10..18]);
-        assert_eq!(public.size, BYTES.len() as i64);
+        assert_eq!(public.size, i64::try_from(BYTES.len()).unwrap());
         assert!(!public.wake_alone && public.wait_differs && public.timed_out, "{public:?}");
         let kernel = Kernel::new(&facts).expect("the Kernel strategy on this Mac");
         assert_eq!(observe(&kernel, &dir), public, "Kernel against Public");
@@ -1041,7 +1045,7 @@ mod tests {
     fn the_timebase_converts_exactly() {
         let base = Timebase { numer: NonZeroU32::new(125).unwrap(), denom: NonZeroU32::new(3).unwrap() };
         for ticks in [0u64, 1, 2, 3, 24_000_000, 1 << 40, u64::MAX / 200] {
-            let wide = (u128::from(ticks) * 125 / 3) as u64;
+            let wide = u64::try_from(u128::from(ticks) * 125 / 3).unwrap();
             assert_eq!(base.nanos(ticks), wide, "{ticks}");
             assert!(base.ticks(base.nanos(ticks)).abs_diff(ticks) <= 1, "{ticks}");
         }

@@ -100,7 +100,7 @@ pub fn group_pids(group: i32, out: &mut [i32]) -> Result<usize, Errno> {
         return Ok(0);
     }
     // `proc_listpgrppids` takes the buffer length in bytes and returns a count of PIDs (or -1).
-    let bytes = c_int::try_from(core::mem::size_of_val(out)).map_err(|_| Errno::Overflow)?;
+    let bytes = c_int::try_from(core::mem::size_of_val(out)).map_err(crate::overflow)?;
     // SAFETY: `out` is a live writable slice of `pid_t` (`i32`) of at least `bytes` bytes;
     // `proc_listpgrppids` writes at most `bytes / size_of::<i32>()` PIDs into `out` and returns
     // the count written, or -1 on error with `errno` set.
@@ -108,7 +108,7 @@ pub fn group_pids(group: i32, out: &mut [i32]) -> Result<usize, Errno> {
     if count < 0 {
         return Err(errno());
     }
-    let written = usize::try_from(count).map_err(|_| Errno::Overflow)?;
+    let written = usize::try_from(count).map_err(crate::overflow)?;
     if written > out.len() {
         return Err(Errno::Overflow);
     }
@@ -166,15 +166,14 @@ mod tests {
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     }
-    /// `RTLD_DEFAULT`.
-    const DEFAULT: *mut c_void = -2isize as *mut c_void;
 
     /// Rule 45: each call this module declares is exported on this macOS.
     #[test]
     fn every_seatbelt_symbol_exists() {
+        use crate::posix::thread::RTLD_DEFAULT;
         for (name, api, why) in SYMBOLS {
             // SAFETY: `dlsym` reads a live NUL-ended name and returns an address or null.
-            let found = unsafe { dlsym(DEFAULT, name.as_ptr()) };
+            let found = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
             assert!(!found.is_null(), "libSystem has no `{name:?}` ({api:?}); blaze uses it for: {why}");
         }
     }

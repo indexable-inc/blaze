@@ -8,13 +8,7 @@ use core::mem::offset_of;
 
 use super::*;
 
-/// Size and alignment of ours against libc's.
-macro_rules! same_shape {
-    ($ours:ty, $theirs:ty) => {
-        assert_eq!(size_of::<$ours>(), size_of::<$theirs>(), concat!("size of ", stringify!($ours)));
-        assert_eq!(align_of::<$ours>(), align_of::<$theirs>(), concat!("align of ", stringify!($ours)));
-    };
-}
+use crate::posix::same_shape;
 
 /// Each named field at libc's offset.
 macro_rules! same_offsets {
@@ -29,27 +23,27 @@ macro_rules! same_offsets {
 
 #[test]
 fn the_layouts_are_libcs() {
-    same_shape!(utsname, libc::utsname);
+    same_shape::<utsname, libc::utsname>();
     same_offsets!(utsname, libc::utsname, sysname, nodename, release, version, machine);
-    same_shape!(rlim_t, libc::rlim_t);
-    same_shape!(rlimit, libc::rlimit);
+    same_shape::<rlim_t, libc::rlim_t>();
+    same_shape::<rlimit, libc::rlimit>();
     same_offsets!(rlimit, libc::rlimit, rlim_cur, rlim_max);
-    same_shape!(rusage, libc::rusage);
+    same_shape::<rusage, libc::rusage>();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn the_linux_layouts_are_libcs() {
     same_offsets!(utsname, libc::utsname, domainname);
-    same_shape!(cpu_set_t, libc::cpu_set_t);
-    same_shape!(pthread_t, libc::pthread_t);
-    same_shape!(pthread_key_t, libc::pthread_key_t);
-    same_shape!(pthread_attr_t, libc::pthread_attr_t);
-    same_shape!(pthread_mutex_t, libc::pthread_mutex_t);
-    same_shape!(pthread_cond_t, libc::pthread_cond_t);
-    same_shape!(Dl_info, libc::Dl_info);
+    same_shape::<cpu_set_t, libc::cpu_set_t>();
+    same_shape::<pthread_t, libc::pthread_t>();
+    same_shape::<pthread_key_t, libc::pthread_key_t>();
+    same_shape::<pthread_attr_t, libc::pthread_attr_t>();
+    same_shape::<pthread_mutex_t, libc::pthread_mutex_t>();
+    same_shape::<pthread_cond_t, libc::pthread_cond_t>();
+    same_shape::<Dl_info, libc::Dl_info>();
     same_offsets!(Dl_info, libc::Dl_info, dli_fname, dli_fbase, dli_sname, dli_saddr);
-    same_shape!(dl_phdr_info, libc::dl_phdr_info);
+    same_shape::<dl_phdr_info, libc::dl_phdr_info>();
     same_offsets!(
         dl_phdr_info,
         libc::dl_phdr_info,
@@ -62,7 +56,7 @@ fn the_linux_layouts_are_libcs() {
         dlpi_tls_modid,
         dlpi_tls_data
     );
-    same_shape!(passwd, libc::passwd);
+    same_shape::<passwd, libc::passwd>();
     same_offsets!(passwd, libc::passwd, pw_name, pw_passwd, pw_uid, pw_gid, pw_gecos, pw_dir, pw_shell);
     assert_eq!(RTLD_DEFAULT, libc::RTLD_DEFAULT);
 }
@@ -71,20 +65,20 @@ fn the_linux_layouts_are_libcs() {
 #[test]
 fn the_macos_layouts_are_libcs() {
     // Size only for `pthread_t`, where libc's is an integer: both are one word.
-    same_shape!(pthread_t, libc::pthread_t);
-    same_shape!(pthread_key_t, libc::pthread_key_t);
-    same_shape!(pthread_attr_t, libc::pthread_attr_t);
-    same_shape!(pthread_mutex_t, libc::pthread_mutex_t);
-    same_shape!(pthread_cond_t, libc::pthread_cond_t);
-    same_shape!(Dl_info, libc::Dl_info);
+    same_shape::<pthread_t, libc::pthread_t>();
+    same_shape::<pthread_key_t, libc::pthread_key_t>();
+    same_shape::<pthread_attr_t, libc::pthread_attr_t>();
+    same_shape::<pthread_mutex_t, libc::pthread_mutex_t>();
+    same_shape::<pthread_cond_t, libc::pthread_cond_t>();
+    same_shape::<Dl_info, libc::Dl_info>();
     same_offsets!(Dl_info, libc::Dl_info, dli_fname, dli_fbase, dli_sname, dli_saddr);
-    same_shape!(passwd, libc::passwd);
+    same_shape::<passwd, libc::passwd>();
     same_offsets!(passwd, libc::passwd, pw_name, pw_passwd, pw_uid, pw_gid, pw_gecos, pw_dir, pw_shell);
     same_offsets!(passwd, libc::passwd, pw_change, pw_class, pw_expire);
-    same_shape!(mach_port_t, libc::mach_port_t);
-    same_shape!(thread_flavor_t, libc::thread_flavor_t);
-    same_shape!(mach_msg_type_number_t, libc::mach_msg_type_number_t);
-    same_shape!(thread_basic_info, libc::thread_basic_info);
+    same_shape::<mach_port_t, libc::mach_port_t>();
+    same_shape::<thread_flavor_t, libc::thread_flavor_t>();
+    same_shape::<mach_msg_type_number_t, libc::mach_msg_type_number_t>();
+    same_shape::<thread_basic_info, libc::thread_basic_info>();
     same_offsets!(
         thread_basic_info,
         libc::thread_basic_info,
@@ -97,7 +91,7 @@ fn the_macos_layouts_are_libcs() {
         suspend_count,
         sleep_time
     );
-    same_shape!(mach_task_basic_info, libc::mach_task_basic_info);
+    same_shape::<mach_task_basic_info, libc::mach_task_basic_info>();
     same_offsets!(
         mach_task_basic_info,
         libc::mach_task_basic_info,
@@ -109,7 +103,7 @@ fn the_macos_layouts_are_libcs() {
         policy,
         suspend_count
     );
-    same_shape!(proc_taskinfo, libc::proc_taskinfo);
+    same_shape::<proc_taskinfo, libc::proc_taskinfo>();
     same_offsets!(
         proc_taskinfo,
         libc::proc_taskinfo,
@@ -125,16 +119,16 @@ fn the_macos_layouts_are_libcs() {
         pti_numrunning,
         pti_priority
     );
-    same_shape!(proc_fdinfo, libc::proc_fdinfo);
+    same_shape::<proc_fdinfo, libc::proc_fdinfo>();
     same_offsets!(proc_fdinfo, libc::proc_fdinfo, proc_fd, proc_fdtype);
-    same_shape!(rusage_info_v4, libc::rusage_info_v4);
+    same_shape::<rusage_info_v4, libc::rusage_info_v4>();
     // libc has the vnode answers, not the socket ones: those rest on mach.rs's const asserts
     // and on `this_process_lists_its_own_socket_and_file` reading real answers through them.
-    same_shape!(vinfo_stat, libc::vinfo_stat);
+    same_shape::<vinfo_stat, libc::vinfo_stat>();
     same_offsets!(vinfo_stat, libc::vinfo_stat, vst_dev, vst_mode, vst_nlink, vst_ino, vst_uid, vst_gid, vst_atime, vst_mtime, vst_ctime, vst_birthtime, vst_size, vst_blocks, vst_blksize, vst_flags, vst_gen, vst_rdev, vst_qspare);
-    same_shape!(vnode_info, libc::vnode_info);
+    same_shape::<vnode_info, libc::vnode_info>();
     same_offsets!(vnode_info, libc::vnode_info, vi_stat, vi_type, vi_pad, vi_fsid);
-    same_shape!(vnode_info_path, libc::vnode_info_path);
+    same_shape::<vnode_info_path, libc::vnode_info_path>();
     same_offsets!(vnode_info_path, libc::vnode_info_path, vip_vi, vip_path);
 }
 
@@ -167,8 +161,8 @@ fn this_process_lists_its_own_socket_and_file() {
     bind(listener.fd(), &at, 16).unwrap();
     listen(listener.fd(), 1).unwrap();
     let (bound, len) = getsockname(listener.fd()).unwrap();
-    assert_eq!(len as usize, size_of::<sockaddr_in>());
-    assert_eq!(bound.ss_family as c_int, AF_INET);
+    assert_eq!(usize::try_from(len).expect("socklen"), size_of::<sockaddr_in>());
+    assert_eq!(c_int::from(bound.ss_family), AF_INET);
     // SAFETY: bound contains a complete IPv4 address and storage is aligned for sockaddr_in.
     let port = u16::from_be(unsafe { core::ptr::from_ref(&bound).cast::<sockaddr_in>().read() }.sin_port);
     let file = openat(CWD, Path::new(c"/bin/sh"), OpenFlags::READ, 0).unwrap();
@@ -187,7 +181,7 @@ fn this_process_lists_its_own_socket_and_file() {
     let info = proc_fd_socket_info(pid, listener.fd().raw()).unwrap();
     let tcp = info.psi.tcp().expect("a TCP socket");
     assert_eq!(tcp.tcpsi_state, 1, "TCPS_LISTEN");
-    assert_eq!(u16::from_be(tcp.tcpsi_ini.insi_lport as u16), port);
+    assert_eq!(u16::from_be(u16::try_from(tcp.tcpsi_ini.insi_lport).expect("port")), port);
     assert_ne!(tcp.tcpsi_ini.insi_vflag & crate::posix::proc::INI_IPV4, 0);
     assert_eq!(tcp.tcpsi_ini.insi_laddr[12..], [127, 0, 0, 1]);
     assert_eq!(info.psi.soi_protocol, 6, "IPPROTO_TCP");
@@ -229,7 +223,7 @@ fn the_constants_are_libcs() {
     assert_eq!(_SC_PAGESIZE, libc::_SC_PAGESIZE);
     assert_eq!(_SC_NPROCESSORS_ONLN, libc::_SC_NPROCESSORS_ONLN);
     // glibc's `RLIMIT_*` is an `unsigned int` enum; compared by value.
-    assert_eq!(i64::from(RLIMIT_NOFILE), libc::RLIMIT_NOFILE as i64);
+    assert_eq!(i64::from(RLIMIT_NOFILE), i64::from(libc::RLIMIT_NOFILE));
     assert_eq!(RLIM_INFINITY, libc::RLIM_INFINITY);
     assert_eq!(RUSAGE_SELF, libc::RUSAGE_SELF);
 }
@@ -238,7 +232,7 @@ fn the_constants_are_libcs() {
 #[test]
 fn the_linux_constants_are_libcs() {
     use crate::linux::host::Resource;
-    assert_eq!(CPU_SETSIZE, libc::CPU_SETSIZE as usize);
+    assert_eq!(CPU_SETSIZE, usize::try_from(libc::CPU_SETSIZE).expect("CPU count"));
     assert_eq!(RTLD_LAZY, libc::RTLD_LAZY);
     assert_eq!(RTLD_NOW, libc::RTLD_NOW);
     assert_eq!(RTLD_NOLOAD, libc::RTLD_NOLOAD);
@@ -248,15 +242,15 @@ fn the_linux_constants_are_libcs() {
     // The `*at` numbers blaze-sys's Linux wrappers already carry.
     assert_eq!(crate::linux::CWD.raw(), libc::AT_FDCWD);
     let resources: &[(Resource, u32, &str)] = &[
-        (Resource::CPU, libc::RLIMIT_CPU as u32, "RLIMIT_CPU"),
-        (Resource::FSIZE, libc::RLIMIT_FSIZE as u32, "RLIMIT_FSIZE"),
-        (Resource::DATA, libc::RLIMIT_DATA as u32, "RLIMIT_DATA"),
-        (Resource::STACK, libc::RLIMIT_STACK as u32, "RLIMIT_STACK"),
-        (Resource::CORE, libc::RLIMIT_CORE as u32, "RLIMIT_CORE"),
-        (Resource::NPROC, libc::RLIMIT_NPROC as u32, "RLIMIT_NPROC"),
-        (Resource::NOFILE, libc::RLIMIT_NOFILE as u32, "RLIMIT_NOFILE"),
-        (Resource::MEMLOCK, libc::RLIMIT_MEMLOCK as u32, "RLIMIT_MEMLOCK"),
-        (Resource::AS, libc::RLIMIT_AS as u32, "RLIMIT_AS"),
+        (Resource::CPU, u32::try_from(libc::RLIMIT_CPU).expect("resource"), "RLIMIT_CPU"),
+        (Resource::FSIZE, u32::try_from(libc::RLIMIT_FSIZE).expect("resource"), "RLIMIT_FSIZE"),
+        (Resource::DATA, u32::try_from(libc::RLIMIT_DATA).expect("resource"), "RLIMIT_DATA"),
+        (Resource::STACK, u32::try_from(libc::RLIMIT_STACK).expect("resource"), "RLIMIT_STACK"),
+        (Resource::CORE, u32::try_from(libc::RLIMIT_CORE).expect("resource"), "RLIMIT_CORE"),
+        (Resource::NPROC, u32::try_from(libc::RLIMIT_NPROC).expect("resource"), "RLIMIT_NPROC"),
+        (Resource::NOFILE, u32::try_from(libc::RLIMIT_NOFILE).expect("resource"), "RLIMIT_NOFILE"),
+        (Resource::MEMLOCK, u32::try_from(libc::RLIMIT_MEMLOCK).expect("resource"), "RLIMIT_MEMLOCK"),
+        (Resource::AS, u32::try_from(libc::RLIMIT_AS).expect("resource"), "RLIMIT_AS"),
     ];
     for &(ours, libcs, name) in resources {
         assert_eq!(ours.0, libcs, "{name}");
@@ -336,9 +330,9 @@ fn the_calls_agree_with_libcs() {
         assert_eq!(libc::uname(&raw mut theirs), 0);
         let ours = system_name().unwrap();
         // Linux's fields are bytes, libc's `c_char` (signed on x86-64): compared as bytes.
-        assert_eq!(ours.sysname.map(|c| c as u8), theirs.sysname.map(|c| c as u8));
-        assert_eq!(ours.release.map(|c| c as u8), theirs.release.map(|c| c as u8));
-        assert_eq!(ours.machine.map(|c| c as u8), theirs.machine.map(|c| c as u8));
+        assert_eq!(ours.sysname.map(|c| c.to_ne_bytes()), theirs.sysname.map(|c| c.to_ne_bytes()));
+        assert_eq!(ours.release.map(|c| c.to_ne_bytes()), theirs.release.map(|c| c.to_ne_bytes()));
+        assert_eq!(ours.machine.map(|c| c.to_ne_bytes()), theirs.machine.map(|c| c.to_ne_bytes()));
     }
 }
 
@@ -353,7 +347,7 @@ fn the_linux_calls_agree_with_libcs() {
         assert_eq!(host::getsid(0), Ok(libc::getsid(0)));
     }
     let (cpu, _node) = host::getcpu().expect("getcpu");
-    assert!((cpu as usize) < CPU_SETSIZE);
+    assert!(usize::try_from(cpu).expect("CPU") < CPU_SETSIZE);
     // A negative group is refused before anything changes, the same as glibc's `setpgid`.
     assert_eq!(set_process_group(0, -1), Err(Errno::Inval));
     // A limit set to what it already is changes nothing and reads back the same.
@@ -386,7 +380,7 @@ fn a_key_holds_this_threads_value() {
 #[test]
 fn the_stack_holds_a_local() {
     let local = 0u8;
-    let at = &raw const local as usize;
+    let at = (&raw const local).addr();
     let stack = this_thread_stack().unwrap();
     assert!(stack.low < at && at < stack.high, "{at:#x} outside {stack:x?}");
 }
@@ -395,7 +389,7 @@ fn the_stack_holds_a_local() {
 fn the_thread_id_is_the_systems() {
     #[cfg(target_os = "linux")]
     // SAFETY: `gettid` takes nothing and cannot fail.
-    let theirs = unsafe { libc::gettid() } as u64;
+    let theirs = u64::try_from(unsafe { libc::gettid() }).expect("thread id");
     #[cfg(target_os = "macos")]
     let theirs = {
         let mut id = 0u64;
@@ -437,7 +431,7 @@ fn the_affinity_is_libcs() {
         assert_eq!(ours.contains(cpu), libc_has, "cpu {cpu}");
     }
     // SAFETY: `theirs` is an initialized `cpu_set_t`.
-    assert_eq!(ours.count(), unsafe { libc::CPU_COUNT(&theirs) } as u32);
+    assert_eq!(ours.count(), u32::try_from(unsafe { libc::CPU_COUNT(&theirs) }).expect("CPU count"));
     // Setting the set it has changes nothing.
     set_affinity(&ours).unwrap();
     assert_eq!(affinity().unwrap(), ours);

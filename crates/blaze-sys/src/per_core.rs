@@ -51,18 +51,13 @@ impl CoreTicks {
     pub const fn utilization_pct(prev: Self, curr: Self) -> u8 {
         // Four u64 deltas need up to 66 bits. Saturating their sum at u64::MAX
         // would inflate utilization when both busy and idle counters advance.
-        let d_user = curr.user.saturating_sub(prev.user) as u128;
-        let d_sys = curr.system.saturating_sub(prev.system) as u128;
-        let d_nice = curr.nice.saturating_sub(prev.nice) as u128;
-        let d_idle = curr.idle.saturating_sub(prev.idle) as u128;
+        let d_user = crate::u128_from_u64(curr.user.saturating_sub(prev.user));
+        let d_sys = crate::u128_from_u64(curr.system.saturating_sub(prev.system));
+        let d_nice = crate::u128_from_u64(curr.nice.saturating_sub(prev.nice));
+        let d_idle = crate::u128_from_u64(curr.idle.saturating_sub(prev.idle));
         let busy = d_user.saturating_add(d_sys).saturating_add(d_nice);
         let total = busy.saturating_add(d_idle);
-        let num = busy.saturating_mul(100).saturating_add(total >> 1);
-        let pct = match num.checked_div(total) {
-            Some(v) => v,
-            None => 0,
-        };
-        if pct > 100 { 100 } else { pct as u8 }
+        crate::proc_telemetry::percent(busy, total)
     }
 }
 

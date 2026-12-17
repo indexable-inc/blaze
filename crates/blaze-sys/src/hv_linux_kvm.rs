@@ -177,8 +177,8 @@ impl AnonymousPrivateGuestRam {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn allocate(bytes: usize) -> Result<AnonymousPrivateGuestRam, KvmError> {
-        let mask = (HV_PAGE_SIZE_4K - 1) as usize;
-        if bytes == 0 || (bytes & mask) != 0 {
+        let mask = HV_PAGE_SIZE_4K - 1;
+        if bytes == 0 || (crate::usize_to_u64(bytes) & mask) != 0 {
             return Err(KvmError::Range(HvMapRangeError::Unaligned));
         }
         Self::map_pages(bytes).map_err(KvmError::Os)
@@ -290,7 +290,7 @@ impl KvmVm {
             flags,
             guest_phys_addr,
             memory_size: size_in_bytes,
-            userspace_addr: src as usize as u64,
+            userspace_addr: crate::usize_to_u64(src.expose_provenance()),
         };
         // SAFETY: KVM copies the live repr(C) descriptor synchronously. Validation
         // bounds the backing range, which the caller keeps live and free of host
@@ -323,7 +323,7 @@ impl KvmVm {
     pub fn create_vcpu(&self, vcpu_id: u32) -> Result<KvmVcpu<'_>, KvmError> {
         // SAFETY: `KVM_CREATE_VCPU` takes the vCPU index as an integer argument.
         let vcpu_raw = unsafe {
-            ioctl(self.vm_fd.fd(), KVM_CREATE_VCPU, vcpu_id as usize as *mut c_void)
+            ioctl(self.vm_fd.fd(), KVM_CREATE_VCPU, core::ptr::without_provenance_mut(crate::u32_to_usize(vcpu_id)))
         }
         .map_err(KvmError::Os)?;
         // SAFETY: `vcpu_raw` is a fresh open vCPU descriptor returned by `KVM_CREATE_VCPU`.
@@ -390,13 +390,14 @@ impl KvmVcpu<'_> {
                     )
                 };
                 let mut data = [0u8; 8];
-                if len == 0 || len as usize > data.len() {
+                let count = crate::u32_to_usize(len);
+                if len == 0 || count > data.len() {
                     return Err(KvmError::Os(Errno::Inval));
                 }
                 // A read exit requests a response; only writes supply data, and
                 // bytes past len may still belong to a previous union variant.
                 if is_write != 0 {
-                    for (index, byte) in data.iter_mut().take(len as usize).enumerate() {
+                    for (index, byte) in data.iter_mut().take(count).enumerate() {
                         // SAFETY: KVM initialized this write's first len bytes,
                         // index < len <= 8, and the vCPU is still stopped.
                         *byte = unsafe {
@@ -444,7 +445,7 @@ impl KvmVcpu<'_> {
             return Err(KvmError::InvalidRegisterSize);
         }
         let mut val = 0u64;
-        let mut req = KvmOneReg { id, addr: addr_of_mut!(val) as usize as u64 };
+        let mut req = KvmOneReg { id, addr: crate::usize_to_u64(addr_of_mut!(val).expose_provenance()) };
         // SAFETY: `id` was verified to carry `KVM_REG_SIZE_U64`, so the kernel writes at most 8
         // bytes into live stack storage `val`.
         unsafe { ioctl(self.vcpu_fd.fd(), KVM_GET_ONE_REG, addr_of_mut!(req).cast::<c_void>()) }
@@ -459,7 +460,7 @@ impl KvmVcpu<'_> {
             return Err(KvmError::InvalidRegisterSize);
         }
         let mut copy = val;
-        let mut req = KvmOneReg { id, addr: addr_of_mut!(copy) as usize as u64 };
+        let mut req = KvmOneReg { id, addr: crate::usize_to_u64(addr_of_mut!(copy).expose_provenance()) };
         // SAFETY: `id` was verified to carry `KVM_REG_SIZE_U64`, so the kernel reads exactly 8
         // bytes from live stack storage `copy`.
         unsafe { ioctl(self.vcpu_fd.fd(), KVM_SET_ONE_REG, addr_of_mut!(req).cast::<c_void>()) }

@@ -74,9 +74,17 @@ impl Abandoned {
         if peak_bytes == 0 || self.bytes == 0 {
             return 0;
         }
-        let peak = peak_bytes as u128;
-        let bps = (self.bytes as u128).saturating_mul(10_000) / peak;
-        if bps > 10_000 { 10_000 } else { blaze_own::blaze_int::Cast::<u128, u32>::narrow_or_stop(bps) }
+        const fn wide(bytes: u64) -> u128 {
+            let [a, b, c, d, e, f, g, h] = bytes.to_le_bytes();
+            u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
+        }
+        let peak = crate::tag::as_u64(peak_bytes);
+        if self.bytes >= peak {
+            return 10_000;
+        }
+        // The product fits in 78 bits and the quotient is strictly below 10_000.
+        let [lo, hi, ..] = (wide(self.bytes) * 10_000 / wide(peak)).to_le_bytes();
+        u32::from_le_bytes([lo, hi, 0, 0])
     }
 
     /// Whether abandoned reallocation bytes crossed the high-waste threshold (`>= 256 KiB` and
@@ -169,7 +177,7 @@ impl Frame {
     pub(super) fn left_behind(&self, bytes: usize) {
         if bytes != 0 {
             self.abandons.set(self.abandons.get().saturating_add(1));
-            self.abandoned.set(self.abandoned.get().saturating_add(bytes as u64));
+            self.abandoned.set(self.abandoned.get().saturating_add(crate::tag::as_u64(bytes)));
         }
     }
 
@@ -181,7 +189,7 @@ impl Frame {
     pub(crate) fn holds(&self, ptr: core::ptr::NonNull<u8>, size: usize) -> bool {
         use super::{data, header};
 
-        let at = ptr.as_ptr() as usize;
+        let at = ptr.as_ptr().addr();
         let Some(end) = at.checked_add(size) else { return false };
         if self.window.0 <= at && end <= self.window.1 {
             return true;
@@ -190,10 +198,10 @@ impl Frame {
         while !block.is_null() {
             let head = header(block);
             let stop = match head.span.as_deref() {
-                Some(region) => region.base().as_ptr() as usize + region.committed(),
+                Some(region) => region.base().as_ptr().addr() + region.committed(),
                 None => head.end,
             };
-            if data(block) as usize <= at && end <= stop {
+            if data(block).addr() <= at && end <= stop {
                 return true;
             }
             block = head.next;

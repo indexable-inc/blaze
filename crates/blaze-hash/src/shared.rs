@@ -29,7 +29,7 @@
 use core::{alloc::Allocator, fmt, marker::PhantomData, mem::MaybeUninit, ptr};
 
 use blaze_own::{
-    Box, Vec,
+    Box, DropWith, Erased, cap::Vec,
     planted::{NoPlant, Planted, Plants},
 };
 use blaze_reclaim::{Grace, Guard, Horizon, Limbo};
@@ -207,18 +207,34 @@ fn live<K, V>(at: *mut Entry<K, V>) -> bool {
     !at.is_null() && at != tombstone()
 }
 
+/// Build the two fixed-size arrays directly in their final allocations.
+/// A shard lock constructor can unwind after earlier shards were initialized.
+fn boxed_array<T, A: Allocator>(len: usize, allocator: A, mut make: impl FnMut() -> T) -> Box<[T], A> {
+    let erased = Erased::new(&allocator);
+    let handle = erased.handle();
+    let (ptr, count, _) = with alloc = handle {
+        let mut values = crate::DropGuard::new(Vec::<T>::with_capacity(len), |values| values.drop_with(handle));
+        for _ in 0..len {
+            values.push(make());
+        }
+        crate::DropGuard::dismiss(values).into_raw_parts()
+    };
+    // SAFETY: with_capacity reserves exactly len slots, all initialized above.
+    // The box takes that allocation and the very allocator Erased borrowed.
+    unsafe { Box::from_raw_in(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), count), allocator) }
+}
+
 impl<K, V, A: Allocator> Table<K, V, A> {
     fn new(capacity: usize, alloc: A) -> Table<K, V, A> {
         debug_assert!(capacity.is_power_of_two());
-        let mut slots = Vec::with_capacity_in(capacity, alloc);
-        slots.resize_with(capacity, || AtomicPtr::new(ptr::null_mut()));
-        Table { mask: capacity - 1, slots: slots.into_boxed_slice() }
+        let slots = boxed_array(capacity, alloc, || AtomicPtr::new(ptr::null_mut()));
+        Table { mask: capacity - 1, slots }
     }
 
     /// The mask is one less than the allocated length. Wrap once at the end.
     #[inline]
     fn probe(&self, hash: u64) -> impl Iterator<Item = &AtomicPtr<Entry<K, V>>> {
-        let start = usize::try_from(hash & self.mask as u64)
+        let start = usize::try_from(hash & crate::word64(self.mask))
             .unwrap_or_else(|_| capacity_overflow(self.slots.len(), 1));
         let (head, tail) = self.slots.split_at(start);
         tail.iter().chain(head)
@@ -451,10 +467,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
     /// room. A table of an iterator's pairs is `new`, then an insert of each through one
     /// [`Map::pin`].
     pub fn new(opts: MapOpts<S, A>) -> Map<K, V, S, A, L> {
-        let mut shards = Vec::with_capacity_in(SHARDS, opts.alloc.clone());
-        shards.resize_with(SHARDS, || Shard::new(opts.name));
         let map = Map {
-            shards: shards.into_boxed_slice(),
+            shards: boxed_array(SHARDS, opts.alloc.clone(), || Shard::new(opts.name)),
             small_cap: L::new(opts.name, ()),
             approx_len: Padded(AtomicUsize::new(0)),
             hasher: opts.hasher,
@@ -1432,7 +1446,7 @@ fn model_insert_collects_a_large_detached_table_after_its_pin_ends() {
         {
             let pin = map.pin();
             // The high bits of these prehashed keys all select shard zero.
-            for key in 0..COLLECT_AT as u64 {
+            for key in 0..crate::word64(COLLECT_AT) {
                 pin.insert(key, key);
             }
             pin.clear();

@@ -39,7 +39,7 @@ use crate::{
 
 const BATCH_SLOTS: u32 = 64;
 /// Objects moved between a cache and the pool at once.
-pub const BATCH: usize = BATCH_SLOTS as usize;
+pub const BATCH: usize = crate::index(BATCH_SLOTS);
 
 const CACHE: usize = 2 * BATCH;
 
@@ -113,16 +113,16 @@ impl<T> Pool<T> {
     pub fn new(max: u32, tag: Tag) -> Result<Pool<T>, MemError> {
         let max = max.min(crate::stack::NONE - 1);
         let max_batches = max / BATCH_SLOTS + SPARE_BATCHES;
-        let slot_bytes = (max as usize).checked_mul(Self::SIZE).ok_or(MemError::TooLarge {
+        let slot_bytes = crate::index(max).checked_mul(Self::SIZE).ok_or(MemError::TooLarge {
             tag,
             what: "a pool's slot reservation",
-            wanted: max as usize,
+            wanted: crate::index(max),
         })?;
         let batch_bytes =
-            (max_batches as usize).checked_mul(mem::size_of::<Batch>()).ok_or(MemError::TooLarge {
+            crate::index(max_batches).checked_mul(mem::size_of::<Batch>()).ok_or(MemError::TooLarge {
                 tag,
                 what: "a pool's batch reservation",
-                wanted: max_batches as usize,
+                wanted: crate::index(max_batches),
             })?;
         Ok(Pool {
             slots: Region::reserve(slot_bytes, tag)?,
@@ -166,11 +166,11 @@ impl<T> Pool<T> {
     }
 
     fn slot(&self, index: u32) -> NonNull<T> {
-        self.slots.at(index as usize * Self::SIZE).cast::<T>()
+        self.slots.at(crate::index(index) * Self::SIZE).cast::<T>()
     }
 
     fn batch(&self, index: u32) -> NonNull<Batch> {
-        self.batches.at(index as usize * mem::size_of::<Batch>()).cast::<Batch>()
+        self.batches.at(crate::index(index) * mem::size_of::<Batch>()).cast::<Batch>()
     }
 
     /// Up to `BATCH` new slots, committed, their links made; their first index and count.
@@ -183,7 +183,7 @@ impl<T> Pool<T> {
                 &self.carved.0, step, self.max, &self.slots, Self::SIZE, &self.slot_links,
             )
         }?;
-        tag::allocated(self.tag, (end - start) as usize * Self::SIZE);
+        tag::allocated(self.tag, crate::index(end - start) * Self::SIZE);
         Ok((start, end - start))
     }
 
@@ -329,7 +329,7 @@ impl<'p, T> Cache<'p, T> {
         for (slot, index) in self.items.iter_mut().zip(start..start + count) {
             *slot = index;
         }
-        self.len = count as usize;
+        self.len = crate::index(count);
         Ok(())
     }
 
@@ -437,10 +437,10 @@ impl<'p, T> Pooled<'p, T> {
     /// For guarded readers, unlink before retirement and keep the limbo and pool alive
     /// until those readers have finished.
     pub unsafe fn from_raw(pool: &'p Pool<T>, ptr: NonNull<T>) -> Pooled<'p, T> {
-        let offset = (ptr.as_ptr() as usize).wrapping_sub(pool.slots.base().as_ptr() as usize);
+        let offset = ptr.as_ptr().addr().wrapping_sub(pool.slots.base().as_ptr().addr());
         let index = offset / Pool::<T>::SIZE;
         assert!(
-            offset % Pool::<T>::SIZE == 0 && index < pool.max as usize,
+            offset % Pool::<T>::SIZE == 0 && index < crate::index(pool.max),
             "a pointer into another pool"
         );
         let index = u32::try_from(index).unwrap_or_else(|_| abort());
@@ -714,7 +714,7 @@ pub struct Limbo<'p, T> {
 impl<'p, T> Limbo<'p, T> {
     /// Reserves the column without committing pages for unused slots.
     pub fn new(pool: &'p Pool<T>) -> Result<Limbo<'p, T>, MemError> {
-        let held = RegionVec::new(pool.max() as usize, pool.tag())?;
+        let held = RegionVec::new(crate::index(pool.max()), pool.tag())?;
         Ok(Limbo { pool, held, head: 0, len: 0 })
     }
 
@@ -924,18 +924,18 @@ pub(crate) unsafe fn carve_committed(
     stride: usize,
     links: &LinkTable,
 ) -> Result<(u32, u32), MemError> {
-    debug_assert!(step != 0 && (max as usize) <= slots.reserved() / stride);
+    debug_assert!(step != 0 && crate::index(max) <= slots.reserved() / stride);
     let (start, end) = claim_prepared(
         cursor, step, max,
         |end| {
             // The entire range fits in the reservation by construction.
-            slots.ensure(end as usize * stride)?;
+            slots.ensure(crate::index(end) * stride)?;
             links.ensure(end - 1)
         },
         |cur| MemError::Exhausted {
             tag: slots.tag(),
-            reserved: max as usize * stride,
-            wanted: (cur as usize).saturating_add(1).saturating_mul(stride),
+            reserved: crate::index(max) * stride,
+            wanted: crate::index(cur).saturating_add(1).saturating_mul(stride),
         },
     )?;
     for index in start..end {
