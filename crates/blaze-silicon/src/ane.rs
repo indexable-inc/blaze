@@ -397,8 +397,8 @@ impl IoSurfaceBuf {
             // SAFETY: &mut self excludes other access. The initialized non-null mapping
             // stays write-locked, and byte_len is bounded by the validated logical size.
             let dst = unsafe { core::slice::from_raw_parts_mut(base, byte_len) };
-            for (chunk, &val) in dst.as_chunks_mut::<2>().0.iter_mut().zip(data.iter()) {
-                *chunk = fp16::f32_to_f16(val).to_le_bytes();
+            for (chunk, &val) in dst.chunks_exact_mut(2).zip(data.iter()) {
+                chunk.copy_from_slice(&fp16::f32_to_f16(val).to_le_bytes());
             }
         })
     }
@@ -430,8 +430,8 @@ impl IoSurfaceBuf {
             // SAFETY: the initialized non-null mapping stays read-locked throughout
             // the borrow, and byte_len is bounded by the validated logical size.
             let src = unsafe { core::slice::from_raw_parts(base, byte_len) };
-            for (&chunk, dst) in src.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
-                let bits = u16::from_le_bytes(chunk);
+            for (chunk, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
                 *dst = fp16::f16_to_f32(bits);
             }
         })
@@ -463,7 +463,7 @@ pub fn build_fp16_weight_blob_header(data_bytes: usize) -> Result<[u8; ANE_WEIGH
     let data_bytes = u32::try_from(data_bytes).map_err(|_| {
         SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("ANE weight payload exceeds u32"))
     })?;
-    if data_bytes == 0 || !data_bytes.is_multiple_of(2) {
+    if data_bytes == 0 || data_bytes % 2 != 0 {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
             "ANE FP16 weight blob payload must be non-empty, even-sized, and <= u32::MAX bytes",
         )));
@@ -474,8 +474,8 @@ pub fn build_fp16_weight_blob_header(data_bytes: usize) -> Result<[u8; ANE_WEIGH
         0xDEAD_BEEF, 2, data_bytes, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     let mut hdr = [0u8; ANE_WEIGHT_BLOB_HEADER_BYTES];
-    for (dst, word) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-        *dst = word.to_le_bytes();
+    for (dst, word) in hdr.chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&word.to_le_bytes());
     }
     Ok(hdr)
 }

@@ -1524,7 +1524,7 @@ fn direction(normals: &[D3]) -> Option<D3> {
                 least = d;
             }
         }
-        if best.is_none_or(|(b, _)| least > b) {
+        if best.map_or(true, |(b, _)| least > b) {
             best = Some((least, cand));
         }
     }

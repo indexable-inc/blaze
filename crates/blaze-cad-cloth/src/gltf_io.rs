@@ -101,12 +101,14 @@ impl LoadedPanelMap<'_> {
 
 #[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, GltfIoError> {
-    bytes.get(off..).and_then(<[u8]>::first_chunk).copied().map(u32::from_le_bytes).ok_or(GltfIoError::OutOfBounds)
+    let word = bytes.get(off..).and_then(|tail| tail.get(..4)).ok_or(GltfIoError::OutOfBounds)?;
+    Ok(u32::from_le_bytes(word.try_into().map_err(|_| GltfIoError::OutOfBounds)?))
 }
 
 #[inline]
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, GltfIoError> {
-    bytes.get(off..).and_then(<[u8]>::first_chunk).copied().map(u16::from_le_bytes).ok_or(GltfIoError::OutOfBounds)
+    let word = bytes.get(off..).and_then(|tail| tail.get(..2)).ok_or(GltfIoError::OutOfBounds)?;
+    Ok(u16::from_le_bytes(word.try_into().map_err(|_| GltfIoError::OutOfBounds)?))
 }
 
 #[inline]
@@ -306,7 +308,7 @@ fn parse_glb<'b, 's>(
     let mut bin_chunk: Option<&[u8]> = None;
     while off < glb_bytes.len() {
         let len = read_u32_le(glb_bytes, off)? as usize;
-        let header = glb_bytes.get(off..).and_then(<[u8]>::first_chunk::<8>).ok_or(GltfIoError::OutOfBounds)?;
+        let header = glb_bytes[off..].get(..8).ok_or(GltfIoError::OutOfBounds)?;
         let typ = &header[4..];
         off += header.len();
         let chunk = glb_bytes[off..].get(..len).ok_or(GltfIoError::OutOfBounds)?;

@@ -193,7 +193,8 @@ pub fn set_garment_texture_uv_transform(
         if !garment.panels.iter().any(|panel| panel.name == target) {
             return Err(ClothError::Invalid("unknown UV target panel"));
         }
-        for _ in 0..n.div_ceil(64) {
+        let words = n / 64 + usize::from(n % 64 != 0);
+        for _ in 0..words {
             push(&mut bits, 0u64)?;
         }
         for (tri, &id) in garment.triangles.iter().zip(garment.tri_panel.iter()) {

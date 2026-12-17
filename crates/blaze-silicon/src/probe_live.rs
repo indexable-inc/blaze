@@ -720,7 +720,7 @@ pub fn probe_metal4_fp32_relaxed(device: &MetalDevice) -> Result<f64, SiliconErr
 /// Populates a single full-period cyclic permutation over a power-of-two slot count
 /// spaced by `stride` elements using a Hull-Dobell LCG (`a % 4 == 1`, odd `c`).
 fn fill_full_period_cycle(buf: &mut [u32], stride: usize) -> Result<(), SiliconError> {
-    if stride == 0 || !buf.len().is_multiple_of(stride) {
+    if stride == 0 || buf.len() % stride != 0 {
         return Err(probe_range_error());
     }
     // Once the entire buffer fits u32, every masked slot times stride fits too.
@@ -832,7 +832,10 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     let mut fp32_in = device.new_buffer_shared(3072 * 4)?;
     let fp32_out = device.new_buffer_shared(FP32_THREADS * 4)?;
     {
-        let [x, m, c] = fp32_in.try_as_mut_slice::<f32>()?.as_chunks_mut::<1024>().0 else {
+        let mut chunks = fp32_in.try_as_mut_slice::<f32>()?.chunks_exact_mut(1024);
+        let (Some(x), Some(m), Some(c), None) =
+            (chunks.next(), chunks.next(), chunks.next(), chunks.next())
+        else {
             return Err(probe_range_error());
         };
         for (i, slot) in x.iter_mut().enumerate() {
@@ -944,7 +947,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     let mat_kernel = device.compile_msl(MSL_SIMDGROUP_MMA, "bench_simdgroup_mma")?;
     let mut mat_in = device.new_buffer_shared(512 * 4)?;
     {
-        let [ab, acc] = mat_in.try_as_mut_slice::<f32>()?.as_chunks_mut::<256>().0 else {
+        let mut chunks = mat_in.try_as_mut_slice::<f32>()?.chunks_exact_mut(256);
+        let (Some(ab), Some(acc), None) = (chunks.next(), chunks.next(), chunks.next()) else {
             return Err(probe_range_error());
         };
         for (i, slot) in ab.iter_mut().enumerate() {
@@ -960,7 +964,9 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     let target_tg = 256usize.min(mat_max_tg).min(max_tg_for_scratch);
     let mat_tg = (target_tg / mat_exec_width).max(1) * mat_exec_width;
     let mat_sg_per_tg = (mat_tg / mat_exec_width).max(1);
-    let mat_groups = MATRIX_SIMDGROUPS.div_ceil(mat_sg_per_tg).max(1);
+    let mat_groups = (MATRIX_SIMDGROUPS / mat_sg_per_tg
+        + usize::from(MATRIX_SIMDGROUPS % mat_sg_per_tg != 0))
+        .max(1);
     let mat_actual_simdgroups = mat_groups * mat_sg_per_tg;
     let mat_out = device.new_buffer_shared(mat_actual_simdgroups * 4)?;
     let mat_bufs = [&mat_in, &mat_out];

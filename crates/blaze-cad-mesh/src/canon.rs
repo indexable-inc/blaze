@@ -68,7 +68,7 @@ pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mes
     let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
     let mut last: Option<u32> = None;
     for &v in order.iter() {
-        if last.is_none_or(|l| vertex_order(view, l, v).is_ne()) {
+        if last.map_or(true, |l| vertex_order(view, l, v).is_ne()) {
             last = Some(v);
             out.copy_vertex(view, VertexId(v))?;
         }

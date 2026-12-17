@@ -688,7 +688,7 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
         };
         // Each axis is bounded by its validated voxel dimension, so the
         // product and every row offset fit in the original voxel count.
-        let shape = n.map(|size| size.div_ceil(edge));
+        let shape = n.map(|size| size / edge + usize::from(size % edge != 0));
         if shape != dims.map(|size| size as usize) {
             return Interval::ENTIRE;
         }

@@ -1496,12 +1496,11 @@ fn render_core<'a>(
 
     let mut stats = PictureStats::default();
     let spp = u64::from(o.supersample) * u64::from(o.supersample);
+    let fine_tiles = |span: u32| u64::from(span / TILE + u32::from(span % TILE != 0));
     if b.is_empty() {
         stats.rays = pixels * spp;
         if tiled {
-            let tx = u64::from(view.width.div_ceil(TILE));
-            let ty = u64::from(view.height.div_ceil(TILE));
-            stats.tiles_culled = tx * ty;
+            stats.tiles_culled = fine_tiles(view.width) * fine_tiles(view.height);
         }
         return Ok(Picture { width: view.width, height: view.height, pixels: rgba, depth, stats });
     }
@@ -1528,8 +1527,8 @@ fn render_core<'a>(
                 continue;
             }
 
-            let fine_x = u64::from((mx1 - mx0).div_ceil(TILE));
-            let fine_y = u64::from((my1 - my0).div_ceil(TILE));
+            let fine_x = fine_tiles(mx1 - mx0);
+            let fine_y = fine_tiles(my1 - my0);
             let macro_pixels = u64::from(mx1 - mx0) * u64::from(my1 - my0);
 
             let Some(macro_box) = tile_frustum_aabb(&cam, mx0, my0, mx1, my1, &b_pad) else {

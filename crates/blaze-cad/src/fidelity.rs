@@ -825,14 +825,14 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 max_outside = max_outside.max(f_c);
                 if f_c > hole_tol {
                     bridged_void_samples = bridged_void_samples.saturating_add(1);
-                    if worst_hole.is_none_or(|(_, d)| f_c > d) {
+                    if worst_hole.map_or(true, |(_, d)| f_c > d) {
                         worst_hole = Some((centroid, f_c));
                     }
                 }
             } else {
                 let depth = -f_c;
                 max_inside = max_inside.max(depth);
-                if depth > surf_tol && worst_clip.is_none_or(|(_, d)| depth > d) {
+                if depth > surf_tol && worst_clip.map_or(true, |(_, d)| depth > d) {
                     worst_clip = Some((centroid, depth));
                 }
             }
@@ -859,7 +859,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 max_normal_rad = max_normal_rad.max(confirmed_ang);
                 if confirmed_ang > max_norm_rad {
                     bevel_violation_samples = bevel_violation_samples.saturating_add(1);
-                    if worst_bevel.is_none_or(|(_, a0, _)| confirmed_ang > a0) {
+                    if worst_bevel.map_or(true, |(_, a0, _)| confirmed_ang > a0) {
                         worst_bevel = Some((centroid, confirmed_ang, f_c.abs()));
                     }
                 }
@@ -940,14 +940,14 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                         max_outside = max_outside.max(f_m);
                         if f_m > hole_tol {
                             bridged_void_samples = bridged_void_samples.saturating_add(1);
-                            if worst_hole.is_none_or(|(_, d)| f_m > d) {
+                            if worst_hole.map_or(true, |(_, d)| f_m > d) {
                                 worst_hole = Some((mid, f_m));
                             }
                         }
                     } else {
                         let d_in = -f_m;
                         max_inside = max_inside.max(d_in);
-                        if d_in > surf_tol && worst_clip.is_none_or(|(_, d)| d_in > d) {
+                        if d_in > surf_tol && worst_clip.map_or(true, |(_, d)| d_in > d) {
                             worst_clip = Some((mid, d_in));
                         }
                     }
@@ -983,7 +983,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                                     max_normal_rad = max_normal_rad.max(confirmed_ang);
                                     if confirmed_ang > max_norm_rad {
                                         bevel_violation_samples = bevel_violation_samples.saturating_add(1);
-                                        if worst_bevel.is_none_or(|(_, a0, _)| confirmed_ang > a0) {
+                                        if worst_bevel.map_or(true, |(_, a0, _)| confirmed_ang > a0) {
                                             worst_bevel = Some((mid, confirmed_ang, f_m));
                                         }
                                     }
@@ -1201,13 +1201,13 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
 fn record_feature_pos(fa: &mut FeatureAcc, p: Vec3, f: f64) {
     if f > 0.0 {
         fa.max_outside = fa.max_outside.max(f);
-        if f > fa.max_err_m && fa.worst_pos.is_none_or(|(_, d)| f > d) {
+        if f > fa.max_err_m && fa.worst_pos.map_or(true, |(_, d)| f > d) {
             fa.worst_pos = Some((p, f));
         }
     } else {
         let d_in = -f;
         fa.max_inside = fa.max_inside.max(d_in);
-        if d_in > fa.max_err_m && fa.worst_pos.is_none_or(|(_, d)| d_in > d) {
+        if d_in > fa.max_err_m && fa.worst_pos.map_or(true, |(_, d)| d_in > d) {
             fa.worst_pos = Some((p, d_in));
         }
     }
@@ -1216,7 +1216,7 @@ fn record_feature_pos(fa: &mut FeatureAcc, p: Vec3, f: f64) {
 #[inline]
 fn record_feature_norm(fa: &mut FeatureAcc, p: Vec3, ang: f64, off: f64) {
     fa.max_normal_rad = fa.max_normal_rad.max(ang);
-    if ang > fa.max_norm_rad && fa.worst_norm.is_none_or(|(_, a0, _)| ang > a0) {
+    if ang > fa.max_norm_rad && fa.worst_norm.map_or(true, |(_, a0, _)| ang > a0) {
         fa.worst_norm = Some((p, ang, off));
     }
 }

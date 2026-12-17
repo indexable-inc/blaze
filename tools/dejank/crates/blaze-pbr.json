@@ -1,7 +1,7 @@
 {
   "crate": "blaze-pbr",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4083,
   "fixed": [
     {
@@ -72,6 +72,8 @@
     "Procedural material enums are matched exhaustively and CAD-facing public signatures are preserved (#3916).",
     "Cross-crate CAD/PBR seam audit fixed AgX inverse transpose, Y-up environment/reflection basis, linear-light sRGB texture filtering, hex/triplanar normal frames, and CC0 defaults with zero remaining P0/P1 findings after adversarial diff review (#3954).",
     "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
-    "H230 (#4083) re-verified bit-for-bit shader/render determinism, cross-crate signature parity against origin/main, and Stage-0 compatibility with zero edits required (source-only audit; build/tests deferred per Horde directive)."
+    "H230 (#4083) re-verified bit-for-bit shader/render determinism, cross-crate signature parity against origin/main, and Stage-0 compatibility with zero edits required (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Replace as_chunks in RGBA sampling. Count complete four-byte pixels and fetch each texel with a checked byte range, ignoring trailing partial pixels. Reviewed texture.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests."
   ]
 }

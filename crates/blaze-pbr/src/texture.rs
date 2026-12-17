@@ -57,10 +57,10 @@ pub fn sample_bilinear_normal(tex: &TextureView<'_>, uv: [f64; 2], strength: f64
 fn bilinear<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
     let w = tex.width as usize;
     let h = tex.height as usize;
-    let (pixels, _) = tex.pixels.as_chunks::<4>();
+    let pixel_count = tex.pixels.len() / 4;
     let missing = if NORMAL { FLAT_NORMAL } else { UNTEXTURED };
     // Count whole rows without multiplying attacker-controlled dimensions.
-    if w == 0 || h == 0 || h > pixels.len() / w || !uv[0].is_finite() || !uv[1].is_finite() {
+    if w == 0 || h == 0 || h > pixel_count / w || !uv[0].is_finite() || !uv[1].is_finite() {
         return missing;
     }
     let u = core::f64::math::rem_euclid(uv[0], 1.0);
@@ -79,9 +79,10 @@ fn bilinear<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f6
     let ix1 = (ix0 + 1) % w;
     let iy1 = (iy0 + 1) % h;
 
-    // Both wrapped rows fit in the complete image above, so y * w + x fits too.
+    // Both wrapped rows fit in the complete image above, including all four bytes per texel.
     let load = |x: usize, y: usize| {
-        let Some(&[r, g, b, a]) = pixels.get(y * w + x) else { return missing };
+        let start = (y * w + x) * 4;
+        let Some(&[r, g, b, a]) = tex.pixels.get(start..start + 4) else { return missing };
         let rgb = |v: u8| if SRGB { srgb_to_linear_u8(v) } else { f64::from(v) / 255.0 };
         [rgb(r), rgb(g), rgb(b), f64::from(a) / 255.0]
     };

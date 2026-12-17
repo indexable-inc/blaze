@@ -238,7 +238,7 @@ pub(crate) fn f64_floor_to_i32(x: f64, min_val: i32, max_val: i32) -> i32 {
         return max_val;
     }
     let raw = (f + MAGIC_SIGNED_BIAS).to_bits() & MANTISSA_MASK_52;
-    let signed = raw.cast_signed() - SIGNED_OFFSET;
+    let signed = i64::from_ne_bytes(raw.to_ne_bytes()) - SIGNED_OFFSET;
     signed.saturate::<i32>()
 }
 

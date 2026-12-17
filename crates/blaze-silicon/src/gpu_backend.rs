@@ -278,7 +278,7 @@ impl MetalGpuBackend {
         let threads = spec.kernel_ref.workgroup_size().into_iter()
             .try_fold(1u64, |count, axis| count.checked_mul(u64::from(axis)));
         let max = kernel.max_total_threads_per_threadgroup().widen_to::<u64>();
-        if threads.is_none_or(|count| count > max) {
+        if threads.map_or(true, |count| count > max) {
             return Err(invalid("verified workgroup exceeds the Metal pipeline's thread limit"));
         }
         Ok((kernel, stats))
@@ -754,7 +754,8 @@ impl MetalGpuBackend {
                 match result {
                     Ok(timing) => {
                         let byte_ns = u128::from(bytes) * u128::from(timing.gpu_elapsed_ns);
-                        let byte_ms = byte_ns.div_ceil(1_000_000).saturate();
+                        let byte_ms =
+                            (byte_ns / 1_000_000 + u128::from(byte_ns % 1_000_000 != 0)).saturate();
                         (GpuDispatchStatus::Completed, Some(timing), None, fuel, byte_ms)
                     }
                     Err(error) => (GpuDispatchStatus::DeviceRejected, None, Some(error), 0, 0),

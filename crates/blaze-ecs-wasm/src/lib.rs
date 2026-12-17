@@ -100,7 +100,8 @@ fn grow_arena(st: &mut ArenaState, size: usize, align: usize) -> Option<usize> {
         let cursor = if base == st.bump_end { st.bump_ptr } else { base };
         let start = align_up(cursor, align)?;
         let end = start.checked_add(size)?;
-        let pages = end.checked_sub(base)?.div_ceil(WASM_PAGE_BYTES);
+        let growth = end.checked_sub(base)?;
+        let pages = growth / WASM_PAGE_BYTES + usize::from(growth % WASM_PAGE_BYTES != 0);
         let bytes = pages.checked_mul(WASM_PAGE_BYTES)?;
         if core::arch::wasm32::memory_grow::<0>(pages) != old_pages {
             return None;

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-ecs-wasm",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4083,
   "fixed": [
     {
@@ -74,6 +74,8 @@
     "Input buffers require handle ownership, checked bounds, and valid UTF-8; shader projection and indexing guard against OOB and nonfinite arithmetic (#3916).",
     "Crate retains #![no_std]; zero open P0/P1 issues remain after audit and adversarial diff review (#3916).",
     "Miri-grade unsafe audit (H121): eliminated WasmAlloc header-provenance UB and raw handle reconstruction, added aligned free-list reuse, and documented all remaining unsafe C-ABI boundaries with SAFETY proofs (source-only review pending runtime/Miri execution).",
-    "H230 (#4083) audited WASM linear-memory bounds/ABI safety, shader determinism, cross-crate signature parity against blaze-ecs::ui, and Stage-0 compatibility; hardened aligned allocation bounds before memory growth (source-only audit; build/tests deferred per Horde directive)."
+    "H230 (#4083) audited WASM linear-memory bounds/ABI safety, shader determinism, cross-crate signature parity against blaze-ecs::ui, and Stage-0 compatibility; hardened aligned allocation bounds before memory growth (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Round WASM page growth without div_ceil. Compute the checked growth once and add one page to the quotient only for a nonzero remainder. Reviewed lib.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests."
   ]
 }

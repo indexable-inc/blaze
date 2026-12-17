@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-poly",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4083,
   "fixed": [
     {
@@ -78,6 +78,8 @@
     "Boolean classification and welding use spatial acceleration; lattice validation checks all 27 Bernstein Jacobian coefficients (#3916).",
     "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
     "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
-    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; made boolean duplicate-triangle metadata selection deterministic (source-only audit; build/tests deferred per Horde directive)."
+    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; made boolean duplicate-triangle metadata selection deterministic (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Replace five is_none_or calls in polygon bounds checks. Use map_or(true, ...) so failed checked arithmetic still rejects oversized mesh and ring work. Reviewed ops.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests."
   ]
 }

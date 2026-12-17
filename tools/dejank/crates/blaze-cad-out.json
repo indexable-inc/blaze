@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-out",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4083,
   "fixed": [
     {
@@ -101,6 +101,8 @@
     "Long chains of valid rotations in GLB no longer falsely trip transform overflow checks; rounded STL facets verify emitted winding (#3916).",
     "Preserves #![no_std] and public function signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
     "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
-    "H230 (#4083) audited bit-for-bit export determinism, cross-crate signature parity, and Stage-0 compatibility; hardened GLB normalized accessor and PNG PLTE validation (source-only audit; build/tests deferred per Horde directive)."
+    "H230 (#4083) audited bit-for-bit export determinism, cross-crate signature parity, and Stage-0 compatibility; hardened GLB normalized accessor and PNG PLTE validation (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Replace three is_none_or calls in material validation tests. Use map_or(true, ...) to accept absent optional fields and validate present factors as before. Reviewed tests.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests."
   ]
 }
