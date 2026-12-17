@@ -92,12 +92,22 @@ pub fn plan_digest(file: Name, plans: &[Planned], tools: &crate::Tools, alloc: S
     let mut bytes = Vec::with_capacity_in(capacity, alloc);
     put_name(&mut bytes, file);
     bytes.extend_from_slice(count);
+    let mut mixed = false;
     for plan in plans {
+        mixed |= plan.file != file;
         put_member(
             &mut bytes,
             plan.name,
             Some(Claim { key: tools.key(plan.name, &plan.source), phase: plan.phase, source: plan.source }),
         );
+    }
+    // The stored representation encodes the common file only once. A mixed
+    // group must never certify a standing file, even if all task keys match.
+    if mixed {
+        for plan in plans {
+            put_name(&mut bytes, plan.file);
+        }
+        return ContentId::of("blaze-engine mixed file plan 1", &bytes);
     }
     file_digest(&bytes)
 }
@@ -2235,10 +2245,11 @@ where
 
     root.bits = new_bits;
     root.bytes = 0;
+    let batch = super::next_batch()?;
     let mut jobs: SVec<'_, PageJob<'_, '_, '_, '_, '_>> = SVec::with_capacity_in(count, alloc);
     for (index, buf) in bufs.iter().enumerate() {
         let idx_u32 = u32::try_from(index).unwrap_or(u32::MAX);
-        jobs.push(PageJob { index: idx_u32, bits: new_bits, kind: PageJobKind::Repage { buf } });
+        jobs.push(PageJob { batch, index: idx_u32, bits: new_bits, kind: PageJobKind::Repage { buf } });
     }
     let built = complete_pages(&jobs, run_pages.take().ok_or(PagesError::Base { serial: work.serial() })?)?;
     let mut flat_pages = SVec::with_capacity_in(count, alloc);
@@ -2824,6 +2835,7 @@ enum PageJobKind<'b, 'c, 'a, 'm, 't> {
 /// One changed or re-paged page ready to be encoded and content-hashed independently of every
 /// other page ([`encode_changes_radix`], [`encode_changes_compact`]).
 pub struct PageJob<'b, 'c, 'a, 'm, 't> {
+    batch: u64,
     index: u32,
     bits: u8,
     kind: PageJobKind<'b, 'c, 'a, 'm, 't>,
@@ -2831,6 +2843,7 @@ pub struct PageJob<'b, 'c, 'a, 'm, 't> {
 
 /// The merged and hashed result of one [`PageJob`].
 pub struct PageBuilt<'a> {
+    batch: u64,
     index: u32,
     result: Result<MergedPage<'a>, PagesError>,
 }
@@ -2855,9 +2868,9 @@ where
     F: FnOnce(&[PageJob<'_, '_, '_, '_, '_>]) -> SVec<'a, PageBuilt<'a>>,
 {
     let mut built = run(jobs);
-    if !built.iter().map(|p| p.index).eq(jobs.iter().map(|j| j.index)) {
+    if !built.iter().map(|p| (p.batch, p.index)).eq(jobs.iter().map(|j| (j.batch, j.index))) {
         built.sort_unstable_by_key(|p| p.index);
-        if !built.iter().map(|p| p.index).eq(jobs.iter().map(|j| j.index)) {
+        if !built.iter().map(|p| (p.batch, p.index)).eq(jobs.iter().map(|j| (j.batch, j.index))) {
             return Err(PagesError::Total { page: ROOT_PAGE, field: "completed page jobs" });
         }
     }
@@ -2874,7 +2887,7 @@ impl PageJob<'_, '_, '_, '_, '_> {
     /// `Frame`) for temporary dictionary tables and merge lists. Runs 100% of row/cell/reader
     /// encoding and BLAKE3 hashing in parallel on worker threads.
     pub fn run_in<'a, A: Allocator + Copy>(&self, alloc: SharedAlloc<'a>, scratch: A) -> PageBuilt<'a> {
-        PageBuilt { index: self.index, result: self.try_run_in(alloc, scratch) }
+        PageBuilt { batch: self.batch, index: self.index, result: self.try_run_in(alloc, scratch) }
     }
 
     fn try_run_in<'a, A: Allocator + Copy>(&self, alloc: SharedAlloc<'a>, scratch: A) -> Result<MergedPage<'a>, PagesError> {
@@ -3242,10 +3255,19 @@ where
     let answer = &kept.answer;
     let source = answer.stored().ok_or(PagesError::Base { serial: answer.serial })?;
     let work = answer.work().ok_or(PagesError::Base { serial: answer.serial })?;
-    // A fold may span several requests, but can never precede or equal its base.
-    if answer.serial != work.serial() || work.serial().0 <= last.serial.0 || staged.is_some() != last.compact {
+    if let Some(error) = source.refusal() {
+        return Err(error);
+    }
+    // A fold may span several requests but must start at the published base.
+    if answer.invalid_page.load(core::sync::atomic::Ordering::Acquire)
+        || work.base_serial() != last.serial
+        || answer.serial != work.serial()
+        || work.serial().0 <= last.serial.0
+        || staged.is_some() != last.compact
+    {
         return Err(PagesError::Base { serial: answer.serial });
     }
+    last.validate_geometry()?;
     let compact = last.compact;
     // Deleted task IDs have already been tombstoned in the output table. Read
     // old rows and file claims against the original table, including removals.
@@ -3342,6 +3364,7 @@ where
     let changed_entries = u32::try_from(delta.pages.values().map(PageEdits::entry_count).sum::<usize>()).unwrap_or(u32::MAX);
     let bloom_edits = (!work.reader_blooms.is_empty()).then_some(&work.reader_blooms);
 
+    let batch = super::next_batch()?;
     let mut encoded = if !last.is_radix() {
         let mut pages = SVec::from_slice_in(last.pages.as_slice(), alloc);
         let mut jobs: SVec<'_, PageJob<'_, '_, '_, '_, '_>> = SVec::with_capacity_in(delta.pages.len(), alloc);
@@ -3350,6 +3373,7 @@ where
             let last_key = last.pages.get(usize::try_from(index).unwrap_or(usize::MAX)).copied().unwrap_or_default();
             check_base_page(base, last_key, index, compact)?;
             jobs.push(PageJob {
+                batch,
                 index,
                 bits: last.bits,
                 kind: PageJobKind::Merge { base, change, bloom_edits, page_flags, tasks, last_key },
@@ -3416,6 +3440,7 @@ where
                 .unwrap_or_default();
             check_base_page(base, last_key, index, compact)?;
             jobs.push(PageJob {
+                batch,
                 index,
                 bits: last.bits,
                 kind: PageJobKind::Merge { base, change, bloom_edits, page_flags, tasks, last_key },

@@ -392,6 +392,50 @@ fn a_late_ask_is_answered_late_and_withdrawn() {
 }
 
 #[test]
+fn private_jobs_cannot_alias_keyed_asks() {
+    let opts = Options { alloc: alloc(), hash_seed: 7, children: 2, workers: 1, asks: 2, deadline: DEADLINE, code_wait: CODE_WAIT, most_bytes: 1024 };
+    let mut relay: Relay<'static, Order, Refusal> = Relay::new(Time(0), opts).unwrap();
+    let private = Order { key: None, child: 0, epoch: 0, at: 0 };
+    relay.ask(Time(1), Child(0), None, Affinity(0), private).unwrap();
+    let (worker, key, order) = relay.job().unwrap();
+    for now in [2, 4, 5] {
+        assert_eq!(
+            relay.ask(Time(now), Child(1), Some(key), Affinity(1), one(1, 1, 0)),
+            Err(RelayError::PrivateKey(key)),
+        );
+        assert!(!relay.asking(Child(1)));
+        if now == 2 {
+            relay.made(Time(3), worker, made(order)).unwrap();
+        } else if now == 4 {
+            assert_eq!(relay.answer(Child(0), |r| matches!(r, Reply::Made(_))), Ok(Some(true)));
+        }
+    }
+    assert_eq!(relay.held, 0);
+    relay.ask(Time(6), Child(1), Some(key_of(1)), Affinity(1), one(1, 1, 0)).unwrap();
+    assert_eq!(relay.job().unwrap().1, key_of(1));
+
+    // In reverse order an existing public job can occupy the next private ordinal.
+    let mut relay: Relay<'static, Order, Refusal> = Relay::new(Time(0), opts).unwrap();
+    let reserved = CodeKey(ContentId::of(UNKEYED, &1u64.to_le_bytes()));
+    relay.ask(Time(1), Child(1), Some(reserved), Affinity(1), one(1, 1, 0)).unwrap();
+    assert_eq!(relay.ask(Time(2), Child(0), None, Affinity(0), private), Err(RelayError::PrivateKey(reserved)));
+    assert!(!relay.asking(Child(0)));
+}
+
+#[test]
+fn retained_capacity_counts_against_the_byte_limit() {
+    let opts = Options { alloc: alloc(), hash_seed: 7, children: 1, workers: 1, asks: 1, deadline: DEADLINE, code_wait: CODE_WAIT, most_bytes: 16 };
+    let mut relay: Relay<'static, Order, Refusal> = Relay::new(Time(0), opts).unwrap();
+    relay.ask(Time(1), Child(0), Some(key_of(1)), Affinity(0), one(0, 1, 0)).unwrap();
+    let (worker, key, _) = relay.job().unwrap();
+    let entry = SVec::with_capacity_in(64, alloc());
+    let bytes = entry.capacity();
+    assert_eq!(relay.made(Time(2), worker, entry), Err(RelayError::Full { key, bytes, most: 16 }));
+    relay.refused(Time(3), worker, Refusal(1)).unwrap();
+    assert_eq!(relay.answer(Child(0), |r| matches!(r, Reply::Refused(Refusal(1)))), Ok(Some(true)));
+}
+
+#[test]
 fn idle_entries_evict_fifo_under_most_bytes_and_reask_cleanly() {
     let a = alloc();
     let payload = |tag: u8, n: usize| {

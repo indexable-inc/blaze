@@ -1711,6 +1711,25 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             bloom_skipped_by_reader: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
             bloom_skipped_by_cell: CellTable::new_in(alloc),
         };
+        // Both paths must see one complete plan per file. Overwriting a task here
+        // would key it from the last entry but retire it through either owner.
+        let mut files = Set::new(SetOpts { hasher: DigestState, alloc, capacity: None });
+        for &(file, plan) in edit.files {
+            if !files.insert(NameKey(file)) {
+                return Err(EngineError::FiledTwice { file });
+            }
+            for &planned in plan {
+                if planned.file != file {
+                    return Err(EngineError::FiledForeign { file, name: planned.name });
+                }
+                if engine.planned.insert(planned.name, planned).is_some() {
+                    return Err(EngineError::TwoValues { name: planned.name });
+                }
+                let count = engine.edit_counts.entry(planned.phase).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
+        drop(files);
         // Owed tasks arrive by name. Append to each file in that same order.
         let mut owed_before: Map<NameKey, SVec<'a, Name>, DigestState, SharedAlloc<'a>> =
             Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
@@ -1751,9 +1770,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 let mut names: SVec<'a, Name> = Vec::with_capacity_in(plan.len(), alloc);
                 for planned in plan.iter() {
                     names.push(planned.name);
-                    engine.planned.insert(planned.name, *planned);
-                    let count = engine.edit_counts.entry(planned.phase).or_insert(0);
-                    *count = count.saturating_add(1);
                 }
                 canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name))?;
                 for name in removed_members(&old.names, &names).chain(removed_members(owed, &names)) {
@@ -1789,15 +1805,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 let mut names: SVec<'a, Name> = Vec::with_capacity_in(plan.len(), alloc);
                 for planned in plan.iter() {
                     names.push(planned.name);
-                    engine.planned.insert(planned.name, *planned);
-                    let count = engine.edit_counts.entry(planned.phase).or_insert(0);
-                    *count = count.saturating_add(1);
                 }
                 names.sort_unstable();
                 let owed = owed_before.get(&NameKey(*file)).map_or(&[][..], |names| names.as_slice());
                 for name in removed_members(&old.names, &names).chain(removed_members(owed, &names)) {
                     engine.view.unowe(name);
-                    engine.report.retired += u32::from(engine.view.row(name)?.is_some());
+                    engine.report.retired = engine.report.retired.saturating_add(u32::from(engine.view.row(name)?.is_some()));
                     engine.remove_row(name, None)?;
                 }
                 let standing = old.standing.as_ref();
@@ -2002,8 +2015,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 *passed = (*passed).max(phase);
             }
         }
-        self.report.phases += 1;
-        self.report.entered += self.tasks.len() as u32;
+        self.report.phases = self.report.phases.saturating_add(1);
+        self.report.entered = self.report.entered.saturating_add(u32::try_from(self.tasks.len()).unwrap_or(u32::MAX));
         self.open = Some(phase);
         Ok(true)
     }
@@ -2041,7 +2054,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let Some(planned) = self.planned_of(name)? else { return Ok(None) };
         let key = self.tools.key(planned.name, &planned.source);
         if !self.scope.runs(&planned) {
-            self.report.not_run += 1;
+            self.report.not_run = self.report.not_run.saturating_add(1);
             // Owed when its row is not under today's key; an owed task stays owed, its plan
             // made today's (invariant 13: an owed row whose key moved and moved back is owed
             // under today's plan, never under the one it was owed with).
@@ -2062,7 +2075,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     None
                 } else {
                     let (moved, compared) = self.view.first_moved(name, reverse)?;
-                    self.report.compared += compared;
+                    self.report.compared = self.report.compared.saturating_add(compared);
                     match moved {
                         Some(_) if self.plant == Plant::WrongCause => Some(Cause::KeyMoved),
                         Some(moved) => Some(moved),
@@ -2205,11 +2218,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// driver enters it, once.
     pub fn decide(&mut self, name: Name) -> Result<Decision, EngineError> {
         let (judged, compared) = self.judge(name)?;
-        self.report.compared += compared;
+        self.report.compared = self.report.compared.saturating_add(compared);
         Ok(match judged {
             Judged::NoPlan | Judged::Stands => Decision::Stands,
             Judged::NotRun { planned, key } => {
-                self.report.not_run += 1;
+                self.report.not_run = self.report.not_run.saturating_add(1);
                 if self.view.owed(name).is_some() || self.view.row(name)?.is_none_or(|row| row.key != key) {
                     self.view.owe(planned);
                 }
@@ -2361,8 +2374,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             opened.push(*cause);
         }
         self.merge_error = Some(EngineError::OutOfTurn);
-        self.report.phases += 1;
-        self.report.entered += u32::try_from(tasks.len()).unwrap_or(u32::MAX);
+        self.report.phases = self.report.phases.saturating_add(1);
+        self.report.entered = self.report.entered.saturating_add(u32::try_from(tasks.len()).unwrap_or(u32::MAX));
         let result = self.file(None, Some((tasks, opened)), buffers);
         self.merge_error = result.err();
         result
@@ -2456,14 +2469,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
                 self.view.unowe(*name);
                 self.planned.remove(name);
-                self.report.retired += u32::from(self.view.row(*name)?.is_some());
+                self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*name)?.is_some()));
                 self.remove_row(*name, Some(after))?;
             }
         }
         let standing = old.standing.as_ref();
         for one in planned.iter() {
             self.planned.insert(one.name, *one);
-            self.report.grown += 1;
+            self.report.grown = self.report.grown.saturating_add(1);
             let key = self.tools.key(one.name, &one.source);
             if !self.view.member_stands_with(by, standing, one.name, key)? {
                 self.candidate(*one, None)?;
@@ -2625,7 +2638,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
                 self.view.unowe(*name);
                 self.planned.remove(name);
-                self.report.retired += u32::from(self.view.row(*name)?.is_some());
+                self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*name)?.is_some()));
                 self.remove_row(*name, Some(own.phase))?;
             }
         }
@@ -2652,8 +2665,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 None => Cause::New,
             };
             let mut changes: SVec<'a, (CellId, Option<ContentId>)> = Vec::new_in(alloc);
-            self.report.entered += 1;
-            self.report.results += 1;
+            self.report.entered = self.report.entered.saturating_add(1);
+            self.report.results = self.report.results.saturating_add(1);
             self.entered.push(file);
             let failed = outline.failed;
             let before_moved = changes.len();
@@ -2709,7 +2722,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         for name in old.iter() {
             self.view.unowe(*name);
             self.planned.remove(name);
-            self.report.retired += u32::from(self.view.row(*name)?.is_some());
+            self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*name)?.is_some()));
             self.remove_row(*name, self.passed)?;
         }
         Ok(())
@@ -2787,7 +2800,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if read {
                 continue;
             }
-            self.report.retired += 1;
+            self.report.retired = self.report.retired.saturating_add(1);
             self.view.unowe(name);
             self.remove_row(name, self.passed)?;
         }
@@ -2952,11 +2965,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                         return Err(EngineError::TwoValues { name: result.name });
                     }
                 }
-                (_, Some(result)) if at > 0 && done[at - 1].name == result.name => {
+                (Some(_) | None, Some(result)) if at > 0 && done[at - 1].name == result.name => {
                     return Err(EngineError::TwoValues { name: result.name });
                 }
                 (Some(task), Some(result)) if result.name < task.planned.name => return Err(EngineError::Unplanned { name: result.name }),
-                (Some(task), _) => return Err(EngineError::NoResult { name: task.planned.name }),
+                (Some(task), Some(_) | None) => return Err(EngineError::NoResult { name: task.planned.name }),
                 (None, Some(result)) => return Err(EngineError::Unplanned { name: result.name }),
                 (None, None) => break,
             }
@@ -3021,7 +3034,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // row goes in before any cell moves, so a reader merged in this phase is seen as it now
         // reads, whatever the order (invariant 2).
         let mut changes: SVec<'a, (CellId, Option<ContentId>)> = Vec::new_in(self.alloc);
-        self.report.results += done.len() as u32;
+        self.report.results = self.report.results.saturating_add(u32::try_from(done.len()).unwrap_or(u32::MAX));
         let mut done_iter = done.into_iter();
         // `owed` and `tasks` are both sorted by name: one walk matches them.
         let mut owed_at = 0usize;
@@ -3066,9 +3079,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if self.view.row_now(name).is_some_and(|row| row.serial == self.serial) {
                 continue;
             }
-            self.report.made += 1;
-            self.report.entered += 1;
-            self.report.results += 1;
+            self.report.made = self.report.made.saturating_add(1);
+            self.report.entered = self.report.entered.saturating_add(1);
+            self.report.results = self.report.results.saturating_add(1);
             self.entered.push(name);
             let failed = one.done.failed;
             let before_moved = changes.len();
@@ -3164,8 +3177,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             dur_ns: 0,
         });
         let stage = &mut self.report.stages[planned.phase.stage.index()];
-        stage.entered += 1;
-        stage.identical += u32::from(identical);
+        stage.entered = stage.entered.saturating_add(1);
+        stage.identical = stage.identical.saturating_add(u32::from(identical));
     }
 
     fn planned_of(&self, name: Name) -> Result<Option<Planned>, EngineError> {
@@ -3334,7 +3347,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.report.settle.saw_calls += 1;
             match saw {
                 Some(true) => continue,
-                Some(false) => stale += 1,
+                Some(false) => stale = stale.checked_add(1).ok_or(EngineError::StaleCount { cell: id })?,
                 None => {}
             }
             if !is_woken {
@@ -3438,7 +3451,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if let Some(rows) = detached.as_mut() {
                 rows.insert(NameKey(name));
             }
-            self.report.retired += 1;
+            self.report.retired = self.report.retired.saturating_add(1);
             self.clear_bloom_skipped_for_reader(name);
             self.view.set_findings(name, false);
             self.index.try_write_reader_batch(name, &row.reads, false)?;
@@ -3513,7 +3526,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 for one in grown.iter() {
                     self.view.unowe(*one);
                     self.planned.remove(one);
-                    self.report.retired += u32::from(self.view.row(*one)?.is_some());
+                    self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*one)?.is_some()));
                     stack.push(*one);
                 }
             }
@@ -3591,7 +3604,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         let identical = self.view.row(name)?.is_some_and(|old| old.out == done.out);
         if done.failed {
-            self.report.failed += 1;
+            self.report.failed = self.report.failed.saturating_add(1);
             if self.plant == Plant::FailureNotKept {
                 self.view.owe(planned);
                 return self.remove_row(name, Some(phase)).map(|()| identical);
@@ -3641,7 +3654,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     changes.push((CellId { of: name, cell: b.0 }, None));
                     i += 1;
                 }
-                (_, Some(n)) => {
+                (Some(_) | None, Some(n)) => {
                     changes.push((CellId { of: name, cell: n.0 }, Some(n.1)));
                     j += 1;
                 }
@@ -3924,6 +3937,20 @@ mod readers_csr_tests {
 
     fn reader(id: u32) -> Name {
         Name::new(Kind::BodyCheck, ContentId::of("readers test body", &id.to_le_bytes()))
+    }
+
+    #[test]
+    fn reject_ambiguous_edit_ownership() {
+        let alloc = crate::sim::alloc();
+        let tools = Tools([crate::sim::TOOL; key::KINDS]);
+        let file = Name::new(Kind::FileItems, ContentId([1; 32]));
+        let task = Planned { name: reader(1), file, phase: Phase::new(Stage::Bodies, 0), source: ContentId([2; 32]) };
+        let refusal = |files: &[(Name, &[Planned])]| {
+            Engine::new_in(tools, Answer::new_in(alloc), &Edit { files }, Everything, Plant::None, alloc).err()
+        };
+        assert_eq!(refusal(&[(file, &[task]), (file, &[])]), Some(EngineError::FiledTwice { file }));
+        assert_eq!(refusal(&[(file, &[task, task])]), Some(EngineError::TwoValues { name: task.name }));
+        assert_eq!(refusal(&[(reader(2), &[task])]), Some(EngineError::FiledForeign { file: reader(2), name: task.name }));
     }
 
     #[test]

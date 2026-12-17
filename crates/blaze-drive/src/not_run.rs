@@ -121,7 +121,7 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
                         Err(_) => break Cause::Dropped(next),
                         Ok(j) => match state[j] {
                             State::Done(cause) => break cause,
-                            State::Visiting => return Err(NotRunError::Cycle { at: name }),
+                            State::Visiting => return Err(NotRunError::Cycle { at: next }),
                             State::Unvisited => match on[j].1 {
                                 None => {
                                     let cause = Cause::Failed(on[j].0);

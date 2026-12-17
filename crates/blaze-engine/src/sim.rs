@@ -139,7 +139,7 @@ fn konst_read() -> CellId {
 }
 
 /// The record of the constant `v` made over the view: its value is a function of what it read.
-fn make_konst<V: CellDigests + Copy>(v: u32, view: V) -> Done<'static> {
+fn make_konst<'a, V: CellDigests + Copy>(v: u32, view: V) -> Done<'a> {
     let a = alloc();
     let read = konst_read();
     let seen = view.cell(&read);
@@ -169,7 +169,7 @@ pub(crate) fn growth_of(world: &World, c: usize) -> StdVec<Planned> {
 }
 
 /// The driver's half of growth: each names task merged grows its crate's expansions, whole.
-pub(crate) fn grow_names<L: LastAnswer, R: crate::readers::ReaderIndex<'static>>(world: &World, engine: &mut Engine<'static, impl Scope, L, R>) -> Result<(), EngineError> {
+pub(crate) fn grow_names<'a, L: LastAnswer, R: crate::readers::ReaderIndex<'a>>(world: &World, engine: &mut Engine<'a, impl Scope, L, R>) -> Result<(), EngineError> {
     let merged: StdVec<Name> = engine.merged().to_vec();
     for name in merged.iter() {
         if name.kind != Kind::CrateScope {
@@ -295,14 +295,14 @@ impl<'a> Pool<'a> for Pools {
 
 /// The model's tasks, over the world's text and the view's cells. `plant` is
 /// [`Plant::HitWithoutReads`] alone when a body drops its read of the constant it hit or made.
-pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, task: &Task, buffer: &mut Buffer<'static>) {
+pub(crate) fn work<'a, V: CellDigests + Copy>(world: &World, plant: Plant, view: V, task: &Task, buffer: &mut Buffer<'a>) {
     let name = task.planned.name;
     let a = alloc();
-    let mut defines: SVec<'static, (Cell, ContentId)> = Vec::new_in(a);
-    let mut reads: SVec<'static, (CellId, ContentId)> = Vec::new_in(a);
+    let mut defines: SVec<'a, (Cell, ContentId)> = Vec::new_in(a);
+    let mut reads: SVec<'a, (CellId, ContentId)> = Vec::new_in(a);
     let mut findings = 0;
     let mut failed = false;
-    let read = |id: CellId, reads: &mut SVec<'static, (CellId, ContentId)>| {
+    let read = |id: CellId, reads: &mut SVec<'a, (CellId, ContentId)>| {
         let seen = view.cell(&id);
         reads.push((id, seen));
         seen
@@ -329,7 +329,7 @@ pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, 
             failed = true;
             findings = 1;
         }
-        (Kind::Code, _) => {
+        (Kind::Code, Some(_) | None) => {
             // Entered as a task: only under `Plant::RemakesUnneeded`; made from its name, the
             // bytes its makers make.
             if let Some(v) = (0..4).find(|v| konst(*v) == name) {
@@ -338,7 +338,7 @@ pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, 
             }
             failed = true;
         }
-        (Kind::FileItems, _) => {
+        (Kind::FileItems, Some(_) | None) => {
             let f = (0..world.files.len()).find(|f| outline(*f) == name).expect("a file");
             let items = &world.files[f].1;
             let mut ids: StdVec<u64> = items.iter().map(|item| u64::from(item.id)).collect();
@@ -355,7 +355,7 @@ pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, 
             }
             defines.push((cell(MACROS, 0), d("sim engine macros", &calls)));
         }
-        (Kind::CrateScope, _) => {
+        (Kind::CrateScope, Some(_) | None) => {
             let c = (0..world.crates.len()).find(|c| names(*c) == name).expect("a crate");
             let mut all: StdVec<u64> = StdVec::new();
             for f in (0..world.files.len()).filter(|f| world.files[*f].0 == c) {
@@ -374,7 +374,7 @@ pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, 
             }
             defines.push((cell(ALL, 0), d("sim engine all", &all)));
         }
-        (Kind::Signature, _) => {
+        (Kind::Signature, None) => {
             let (f, item) = world.items().find(|(_, item)| head(item.id) == name).expect("an item");
             let c = world.files[f].0;
             let mut parts = StdVec::from([idd(&read(CellId { of: outline(f), cell: cell(SIG, item.id) }, &mut reads))]);
@@ -384,7 +384,7 @@ pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, 
             }
             defines.push((cell(HEAD, 0), d("sim engine head", &parts)));
         }
-        (Kind::BodyCheck, _) => {
+        (Kind::BodyCheck, None) => {
             let (f, item) = world.items().find(|(_, item)| body(item.id) == name).expect("an item");
             out_parts.push(idd(&read(CellId { of: outline(f), cell: cell(BODY, item.id) }, &mut reads)));
             for r in item.refs.iter() {
@@ -425,7 +425,11 @@ pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, 
                 }
             }
         }
-        (kind, _) => unreachable!("the model plans no {kind:?} {name:?}"),
+        (Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group
+        | Kind::Expansion | Kind::ImplBucket | Kind::Test | Kind::MacroModule | Kind::Surface
+        | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint, Some(_) | None) => {
+            unreachable!("the model plans no {name:?}")
+        }
     }
     defines.sort_unstable_by_key(|(cell, _)| *cell);
     reads.sort_unstable_by_key(|(id, _)| *id);
@@ -438,17 +442,17 @@ pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, 
 
 /// One request on the engine, over the last answer in any form `L` (last_sim.rs runs the same
 /// history over two forms and holds them equal).
-pub(crate) fn request<L: Fold<'static> + Sync>(
+pub(crate) fn request<'a, L: Fold<'a> + Sync>(
     world: &World,
     answer: L,
     changed: &BTreeMap<Name, StdVec<Planned>>,
     scope: Crates,
     plant: Plant,
     pool: Pools,
-) -> Result<Finished<'static, L::Out>, EngineError> {
+) -> Result<Finished<'a, L::Out>, EngineError> {
     let files: StdVec<(Name, &[Planned])> = changed.iter().map(|(name, plan)| (*name, plan.as_slice())).collect();
     let mut engine = Engine::new_in(crate::engine::Tools([TOOL; key::KINDS]), answer, &Edit { files: &files }, scope, plant, alloc())?;
-    let mut buffers: StdVec<Buffer<'static>> = (0..4).map(|_| Buffer::new_in(alloc())).collect();
+    let mut buffers: StdVec<Buffer<'a>> = (0..4).map(|_| Buffer::new_in(alloc())).collect();
     drive_growing(&mut engine, &mut pool.clone(), &mut buffers, &|_, view, task, buffer| work(world, plant, view, task, buffer), &mut |engine| {
         grow_names(world, engine)
     })?;

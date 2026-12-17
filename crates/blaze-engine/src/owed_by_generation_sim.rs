@@ -164,6 +164,6 @@ fn a_moved_back_cell_is_owed_by_generation_for_one_request() {
 fn control_a_cell_that_never_settles_is_caught() {
     match history(Plant::StaleKeptOnTake) {
         Err(Broke::Oracle(why)) if why.contains("never settle") => println!("plant StaleKeptOnTake caught: {why}"),
-        other => panic!("a cell kept owed after its reader ran again was not caught: {other:?}"),
+        other @ (Ok(_) | Err(_)) => panic!("a cell kept owed after its reader ran again was not caught: {other:?}"),
     }
 }

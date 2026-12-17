@@ -221,6 +221,9 @@ const MAX_AFFINITY_SKIPS: u8 = 4;
 struct Row<'a> {
     key: CodeKey,
     state: State,
+    /// A relay job may expose its synthetic key. Keep its origin even after
+    /// the sole asker has taken (and dropped) its private entry.
+    unkeyed: bool,
     demanded: bool,
     /// Suite affinity of the demand that owns this row (`None` for purely speculative rows).
     affinity: Option<Affinity>,
@@ -327,12 +330,15 @@ impl<'a> CodePool<'a> {
     }
 
     /// Commit the relay's eviction after it has taken the matching queue slot.
-    fn evict_ready(&mut self, id: RowId) {
+    fn evict_ready(&mut self, id: RowId) -> Option<()> {
         let key = self.rows[id].key;
         let removed = self.index.remove(&Probe { key, seed: self.opts.hash_seed });
-        assert_eq!(removed, Some(id), "pool eviction: indexed row changed");
+        if removed != Some(id) {
+            return None;
+        }
         self.rows[id].callers.clear();
         self.rows[id].state = State::Dormant(None);
+        Some(())
     }
 
     fn claim(&mut self, key: CodeKey, out: &mut SVec<'_, Action>) -> RowId {
@@ -341,6 +347,7 @@ impl<'a> CodePool<'a> {
         self.rows.push(Row {
             key,
             state: State::Lookup,
+            unkeyed: false,
             demanded: false,
             affinity: None,
             affinity_skips: 0,

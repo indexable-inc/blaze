@@ -2,7 +2,7 @@
   "crate": "blaze-engine",
   "status": "dirty",
   "wave": 4,
-  "last_pr": 4035,
+  "last_pr": 4077,
   "fixed": [
     {
       "pr": 3890,
@@ -107,6 +107,42 @@
         "crates/blaze-engine/src/shell_sim.rs",
         "crates/blaze-engine/src/task_table.rs"
       ]
+    },
+    {
+      "pr": 4077,
+      "lane": "H204",
+      "severity": "P1",
+      "summary": "Deep incremental cache-key/invalidation, concurrency, rollback, memory-retention, and Stage-0/wildcard sweep across blaze-engine",
+      "mechanism": "Hardened cache-key/invalidation and refusal propagation across engine.rs, kinds.rs, last.rs, last_mem.rs, overlay.rs, project.rs, delta_answer.rs, pages.rs, and pages/{bep7,changes,headers,view}.rs (rejecting duplicate/foreign plans, preserving deferred refusals and audit failures, rejecting stale base lookups in DeltaAnswerView::stands, sealing verified delta records, binding parallel encode results to their batch/source, validating compact/page/directory geometry and tombstones, and preventing retired cell resurrection); hardened concurrency, scheduling, and rollback in action_sched.rs, ready.rs, code_pool.rs, code_pool_relay.rs, and task_table.rs (saturated-deadline timer expiry, synthetic key ownership separation, retained capacity charging, typed eviction errors, prevalidated/journaled bulk rollback); released cancelled reader-edit storage in readers.rs and eliminated static snapshot leaks in sim.rs/headers_sim.rs; removed all 15 Stage-0 incompatible slice API calls (first_chunk/last_chunk/split_at_checked) and 36 finite-enum wildcard match arms across src and sim modules with zero #[allow(...)] attributes remaining.",
+      "files": [
+        "crates/blaze-engine/src/action_sched.rs",
+        "crates/blaze-engine/src/code_pool.rs",
+        "crates/blaze-engine/src/code_pool_relay.rs",
+        "crates/blaze-engine/src/code_pool_relay_sim.rs",
+        "crates/blaze-engine/src/delta_answer.rs",
+        "crates/blaze-engine/src/engine.rs",
+        "crates/blaze-engine/src/finish_scale_sim.rs",
+        "crates/blaze-engine/src/headers_sim.rs",
+        "crates/blaze-engine/src/kinds.rs",
+        "crates/blaze-engine/src/last.rs",
+        "crates/blaze-engine/src/last_gen_sim.rs",
+        "crates/blaze-engine/src/last_mem.rs",
+        "crates/blaze-engine/src/overlay.rs",
+        "crates/blaze-engine/src/owed_by_generation_sim.rs",
+        "crates/blaze-engine/src/pages.rs",
+        "crates/blaze-engine/src/pages/bep7.rs",
+        "crates/blaze-engine/src/pages/changes.rs",
+        "crates/blaze-engine/src/pages/headers.rs",
+        "crates/blaze-engine/src/pages/view.rs",
+        "crates/blaze-engine/src/pages_sim.rs",
+        "crates/blaze-engine/src/project.rs",
+        "crates/blaze-engine/src/readers.rs",
+        "crates/blaze-engine/src/ready.rs",
+        "crates/blaze-engine/src/ready_sim.rs",
+        "crates/blaze-engine/src/shell_sim.rs",
+        "crates/blaze-engine/src/sim.rs",
+        "crates/blaze-engine/src/task_table.rs"
+      ]
     }
   ],
   "open": [
@@ -116,7 +152,7 @@
       "files": [
         "crates/blaze-engine/src/pages.rs"
       ],
-      "blocked_by": "Cross-crate caller migration required in crates/blaze-cli/src/engine_answer.rs."
+      "blocked_by": "Cross-crate caller migration still required at crates/blaze-cli/src/engine_answer.rs:4691 (outside blaze-engine ownership)."
     },
     {
       "severity": "P2",
@@ -130,10 +166,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in #3958 (H94), and panicking ReaderIndex/ReaderEdits wrappers were retired with panic-free/Stage-0 hardening across blaze-engine and blaze-drive in #4035 (H164). Remaining open items are the blaze-cli migration off pages::encode_par and the v1 sim-kept.tapes refresh from #3885."
+    "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in #3958 (H94), panicking ReaderIndex/ReaderEdits wrappers retired in #4035 (H164), and deep cache-key/invalidation, concurrency, rollback, memory-retention, and Stage-0/wildcard sweep completed in H204. Remaining open items are the blaze-cli migration off pages::encode_par (crates/blaze-cli/src/engine_answer.rs:4691) and the v1 sim-kept.tapes refresh from #3885."
   },
   "conclusions": [
-    "Bounded reader-index pages prevent seal OOM (#3837), Wave-2 intra-crate invariants are hardened (#3890), Kind::wire_byte + try_encode_par landed (#3929), fallible ReaderIndexOverflow try_* APIs + (blaze-drive, blaze-engine) seam hardening landed (#3958), and panicking ReaderIndex/ReaderEdits wrappers were retired with panic-free/Stage-0 hardening in #4035 (H164).",
-    "Remaining open work: migrate blaze-cli callers from pages::encode_par to pages::try_encode_par so the panicking wrapper can be retired, plus refresh crates/blaze-engine/sim-kept.tapes from v1 to blaze-sim v4 (#3885)."
+    "Bounded reader-index pages prevent seal OOM (#3837), Wave-2 intra-crate invariants are hardened (#3890), Kind::wire_byte + try_encode_par landed (#3929), fallible ReaderIndexOverflow try_* APIs + (blaze-drive, blaze-engine) seam hardening landed (#3958), panicking ReaderIndex/ReaderEdits wrappers were retired in #4035 (H164), and H204 closed remaining incremental cache-key/refusal/concurrency/rollback/memory-retention defects plus all Stage-0 slice APIs and finite-enum wildcards.",
+    "Remaining open work: migrate crates/blaze-cli/src/engine_answer.rs:4691 from pages::encode_par to pages::try_encode_par so the panicking wrapper can be retired, plus refresh crates/blaze-engine/sim-kept.tapes from v1 to blaze-sim v4 (#3885)."
   ]
 }

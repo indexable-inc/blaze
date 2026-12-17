@@ -800,7 +800,7 @@ fn tallied(tally: &Tally, search: impl FnOnce()) {
     std::eprintln!("{report}");
     if let Err(payload) = ran {
         let message = match (payload.downcast_ref::<String>(), payload.downcast_ref::<&str>()) {
-            (Some(message), _) => message.clone(),
+            (Some(message), Some(_) | None) => message.clone(),
             (None, Some(message)) => String::from(*message),
             (None, None) => String::from("(a panic without a message)"),
         };
@@ -868,7 +868,7 @@ impl TaskKind<'static> for Outlines<'_> {
                 out.push(Planned { name: file, phase: Phase::new(Stage::Outlines, 0), source, file });
                 Ok(())
             }
-            ask => Err(Refusal::CannotPlan { kind: Kind::FileItems, ask }),
+            ask @ Ask::Grown { .. } => Err(Refusal::CannotPlan { kind: Kind::FileItems, ask }),
         }
     }
 

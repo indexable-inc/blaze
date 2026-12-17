@@ -254,7 +254,7 @@ impl<'b> StoredTaskIds<'b> {
                 started = true;
                 d
             } else {
-                prev.wrapping_add(1).wrapping_add(d)
+                prev.checked_add(1)?.checked_add(d)?
             };
             if val >= target {
                 return (val == target).then_some(i);
@@ -278,8 +278,8 @@ impl Iterator for StoredTaskIds<'_> {
             return None;
         }
         if !self.delta_varint {
-            let (head, tail) = self.bytes.split_at_checked(IDX)?;
-            self.bytes = tail;
+            let head = self.bytes.get(..IDX)?;
+            self.bytes = self.bytes.get(IDX..)?;
             self.remaining -= 1;
             return Some(word(head));
         }
@@ -288,7 +288,7 @@ impl Iterator for StoredTaskIds<'_> {
             self.started = true;
             d
         } else {
-            self.prev.wrapping_add(1).wrapping_add(d)
+            self.prev.checked_add(1)?.checked_add(d)?
         };
         self.prev = val;
         self.remaining -= 1;
@@ -493,7 +493,7 @@ impl Iterator for StoredGenReads<'_, '_> {
                     self.started = true;
                     d
                 } else {
-                    self.prev.wrapping_add(1).wrapping_add(d)
+                    self.prev.checked_add(1)?.checked_add(d)?
                 };
                 self.prev = cno;
                 self.remaining -= 1;
@@ -507,8 +507,8 @@ impl Iterator for StoredGenReads<'_, '_> {
                 }
             } else {
                 let dicts = self.dicts?;
-                let (head, tail) = self.bytes.split_at_checked(self.stride)?;
-                self.bytes = tail;
+                let head = self.bytes.get(..self.stride)?;
+                self.bytes = self.bytes.get(self.stride..)?;
                 self.remaining -= 1;
                 return Some(dicts.cell_id(word(head)));
             }
@@ -535,7 +535,7 @@ impl Iterator for StoredReads<'_> {
         Some(match (self.dicts, self.gen_reads) {
             (Some(dicts), false) => (dicts.cell_id(word(b)), dicts.id(word(b.get(IDX..).unwrap_or(&[])))),
             (Some(dicts), true) => (dicts.cell_id(word(b)), blaze_drive::key::ABSENT),
-            (None, _) => (cell_id(b), id(b.get(CELL_ID..).unwrap_or(&[]))),
+            (None, false | true) => (cell_id(b), id(b.get(CELL_ID..).unwrap_or(&[]))),
         })
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -559,7 +559,7 @@ impl Iterator for StoredDefines<'_> {
         Some(match (self.dicts, self.compact_inline) {
             (Some(dicts), true) => (cell(b), dicts.id(word(b.get(CELL..).unwrap_or(&[])))),
             (Some(dicts), false) => (dicts.cell(word(b)), dicts.id(word(b.get(IDX..).unwrap_or(&[])))),
-            (None, _) => (cell(b), id(b.get(CELL..).unwrap_or(&[]))),
+            (None, false | true) => (cell(b), id(b.get(CELL..).unwrap_or(&[]))),
         })
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -657,7 +657,13 @@ fn search_reads_gen_v7(
             let Some(d) = bep7::decode_varint(&mut slice) else {
                 return (None, compared);
             };
-            let cur = if i == 0 { d } else { prev.wrapping_add(1).wrapping_add(d) };
+            let cur = if i == 0 {
+                d
+            } else if let Some(next) = prev.checked_add(1).and_then(|v| v.checked_add(d)) {
+                next
+            } else {
+                return (None, compared);
+            };
             compared = compared.saturating_add(1);
             if cur >= target {
                 return ((cur == target).then_some(i), compared);
@@ -717,12 +723,7 @@ impl<'b> StoredRow<'b> {
                     at: bep7::sat_u32(r.at),
                 });
             }
-            let bloom_runs = if (flags & HAS_BLOOMS) != 0 {
-                let count = usize::from(r.u16()?);
-                list(&mut r, count, BLOOM_RUN_V7)?
-            } else {
-                &[]
-            };
+            let bloom_runs = read_bloom_runs(&mut r, flags, observations)?;
             if r.at != b.len() {
                 return Err(PagesError::Trailing {
                     page,
@@ -749,12 +750,7 @@ impl<'b> StoredRow<'b> {
         } else {
             &[]
         };
-        let bloom_runs = if (flags & HAS_BLOOMS) != 0 {
-            let count = usize::from(r.u16()?);
-            list(&mut r, count, BLOOM_RUN_V7)?
-        } else {
-            &[]
-        };
+        let bloom_runs = read_bloom_runs(&mut r, flags, observations)?;
         if r.at != b.len() {
             return Err(PagesError::Trailing {
                 page,
@@ -790,7 +786,7 @@ impl<'b> StoredRow<'b> {
         let stride = match (self.dicts.is_some(), self.global_delta) {
             (true, true) => DEFINE_V8_COMPACT,
             (true, false) => DEFINE_V7,
-            (false, _) => DEFINE,
+            (false, false | true) => DEFINE,
         };
         StoredDefines {
             chunks: self.defines.chunks_exact(stride),
@@ -823,7 +819,7 @@ impl<'b> StoredRow<'b> {
         let stride = match (self.dicts.is_some(), self.gen_reads) {
             (true, true) => READ_V7_GEN,
             (true, false) => READ_V7_FULL,
-            (false, _) => READ,
+            (false, false | true) => READ,
         };
         StoredReads {
             chunks: self.reads.chunks_exact(stride),
@@ -869,6 +865,9 @@ impl<'b> StoredRow<'b> {
     /// Searches a compact generation-checked row's canonically sorted reads for `wanted`.
     /// Returns `(read_position, comparisons)`.
     pub fn read_of_gen(&self, wanted: &CellId, tasks: &TaskTable<'_>) -> (Option<usize>, u32) {
+        if !self.gen_reads {
+            return (None, 0);
+        }
         let Some(dicts) = self.dicts else {
             return (None, 0);
         };
@@ -1039,6 +1038,17 @@ fn list<'b>(r: &mut Rd<'b>, n: usize, width: usize) -> Result<&'b [u8], PagesErr
     r.take(len)
 }
 
+fn read_bloom_runs<'b>(r: &mut Rd<'b>, flags: u8, observations: usize) -> Result<&'b [u8], PagesError> {
+    if flags & HAS_BLOOMS == 0 {
+        return Ok(&[]);
+    }
+    let count = r.u16()?;
+    if count == 0 || usize::from(count) > observations {
+        return Err(PagesError::Count { page: r.page, count: u32::from(count) });
+    }
+    list(r, usize::from(count), BLOOM_RUN_V7)
+}
+
 /// Check flat `BEH1` row fields on admission (`headers.rs`).
 pub(super) fn read_row<'b>(r: &mut Rd<'b>) -> Result<StoredRow<'b>, PagesError> {
     let key = Key(r.id()?);
@@ -1098,7 +1108,7 @@ pub(super) fn check_row(row: &StoredRow<'_>, page: u32, start: usize) -> Result<
     let mut previous = None;
     for field in row.defines.chunks_exact(DEFINE) {
         let cell_slice = field.get(..CELL).unwrap_or(&[]);
-        if previous.is_some_and(|last: &[u8]| last > cell_slice) {
+        if previous.is_some_and(|last: &[u8]| last >= cell_slice) {
             return Err(unsorted());
         }
         previous = Some(cell_slice);
@@ -1141,7 +1151,9 @@ fn check_name_or_task(
         Some(t) => t.raw_name_of(TaskId(raw)).ok_or(PagesError::Count { page, count: raw }),
         None => {
             check_idx(raw, dicts.names_count(), page)?;
-            Ok(dicts.name(raw))
+            // A head-only open has not validated the dictionary's kind bytes.
+            let at = bep7::sat_usize(raw) * NAME;
+            Rd { bytes: dicts.names, at, page }.name()
         }
     }
 }
@@ -1158,7 +1170,8 @@ fn check_cell_ref(
         t.raw_cell_id_of(CellNo(raw)).ok_or(PagesError::Count { page, count: raw })
     } else {
         check_idx(raw, dicts.cells_count(), page)?;
-        Ok(dicts.cell_id(raw))
+        let (owner, cell) = dicts.cell_of_idx(raw);
+        Ok(CellId { of: check_name_or_task(owner, dicts, None, page)?, cell })
     }
 }
 
@@ -1212,7 +1225,7 @@ fn read_row_v7<'b>(
         for chunk in defines.chunks_exact(DEFINE_V8_COMPACT) {
             let cell_slice = chunk.get(..CELL).unwrap_or(&[]);
             let _dig_idx = check_idx(word(chunk.get(CELL..).unwrap_or(&[])), n_ids, page)?;
-            if prev_cell.is_some_and(|last| last > cell_slice) {
+            if prev_cell.is_some_and(|last| last >= cell_slice) {
                 return Err(unsorted());
             }
             prev_cell = Some(cell_slice);
@@ -1242,15 +1255,7 @@ fn read_row_v7<'b>(
                 at: bep7::sat_u32(reads_start_at.saturating_add(reads_byte_len.saturating_sub(vbytes.len()))),
             });
         }
-        let bloom_runs = if (flags & HAS_BLOOMS) != 0 {
-            let count = usize::from(r.u16()?);
-            if count == 0 || count > observations {
-                return Err(PagesError::Count { page, count: bep7::sat_u32(count) });
-            }
-            list(r, count, BLOOM_RUN_V7)?
-        } else {
-            &[]
-        };
+        let bloom_runs = read_bloom_runs(r, flags, observations)?;
         let mut prev_bloom: Option<u16> = None;
         for chunk in bloom_runs.chunks_exact(BLOOM_RUN_V7) {
             let read_idx = u16_le(chunk);
@@ -1266,31 +1271,23 @@ fn read_row_v7<'b>(
     let read_stride = if gen_reads { READ_V7_GEN } else { READ_V7_FULL };
     let reads = list(r, observations, read_stride)?;
     let by_cell = list(r, if !gen_reads && (flags & INDEXED) != 0 { observations } else { 0 }, IDX)?;
-    let bloom_runs = if (flags & HAS_BLOOMS) != 0 {
-        let count = usize::from(r.u16()?);
-        if count == 0 || count > observations {
-            return Err(PagesError::Count { page, count: u32::try_from(count).unwrap_or(u32::MAX) });
-        }
-        list(r, count, BLOOM_RUN_V7)?
-    } else {
-        &[]
-    };
+    let bloom_runs = read_bloom_runs(r, flags, observations)?;
 
-    let mut prev_def: Option<u32> = None;
+    let mut prev_def: Option<(u32, Cell)> = None;
     for chunk in defines.chunks_exact(DEFINE_V7) {
         let cell_idx = check_idx(word(chunk), n_cells, page)?;
         let _dig_idx = check_idx(word(chunk.get(IDX..).unwrap_or(&[])), n_ids, page)?;
-        let (definer_idx, _) = dicts.cell_of_idx(cell_idx);
+        let (definer_idx, cell) = dicts.cell_of_idx(cell_idx);
         if definer_idx != row_name_or_id {
             return Err(PagesError::Magic { page });
         }
-        if prev_def.is_some_and(|last| last > cell_idx) {
+        if prev_def.is_some_and(|(idx, selector)| idx >= cell_idx || selector >= cell) {
             return Err(unsorted());
         }
-        prev_def = Some(cell_idx);
+        prev_def = Some((cell_idx, cell));
     }
 
-    let mut prev_read: Option<u32> = None;
+    let mut prev_read: Option<(u32, CellId)> = None;
     for at in 0..observations {
         let pos = if by_cell.is_empty() {
             at
@@ -1301,14 +1298,15 @@ fn read_row_v7<'b>(
             return Err(unsorted());
         }
         let chunk = reads.get(pos * read_stride..(pos + 1) * read_stride).unwrap_or(&[]);
-        let cell_idx = check_idx(word(chunk), n_cells, page)?;
+        let cell_idx = word(chunk);
+        let cid = check_cell_ref(cell_idx, dicts, false, None, page)?;
         if !gen_reads {
             let _dig_idx = check_idx(word(chunk.get(IDX..).unwrap_or(&[])), n_ids, page)?;
         }
-        if prev_read.is_some_and(|last| last >= cell_idx) {
+        if prev_read.is_some_and(|(idx, id)| idx >= cell_idx || id >= cid) {
             return Err(unsorted());
         }
-        prev_read = Some(cell_idx);
+        prev_read = Some((cell_idx, cid));
     }
 
     let mut prev_bloom: Option<u16> = None;
@@ -1473,10 +1471,9 @@ impl<'b> VerifiedPage<'b> {
         let page = self.page;
         for b in self.entries(ROWS) {
             let n = self.dicts.name(word(b));
-            let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, None, page)?;
             // Only READERS is authoritative. Filter-only edits can leave
             // a narrow row hint behind after the filter was cleared.
-            let owned = row.to_owned(alloc);
+            let owned = self.materialize_row(b, None, alloc)?;
             if owned.findings > 0 || owned.failed {
                 kept.answer.with_findings.insert(n);
             }
@@ -1549,16 +1546,17 @@ impl<'b> VerifiedPage<'b> {
         let global_delta = self.is_global_delta();
         for b in self.entries(ROWS) {
             let Some(n) = tasks.name_of(TaskId(word(b))) else { continue };
-            let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, Some(tasks), page)?;
             // Restore current filters from READERS as in the self-contained form.
-            let owned = row.to_owned_with_tasks(tasks, alloc);
+            let owned = self.materialize_row(b, Some(tasks), alloc)?;
             if owned.findings > 0 || owned.failed {
                 kept.answer.with_findings.insert(n);
             }
             kept.answer.rows.insert(n, owned);
         }
         for b in self.entries(CELLS) {
-            let Some(cid) = tasks.raw_cell_id_of(CellNo(word(b))) else { continue };
+            // Untouched pages may retain a retired slot. Restoring its raw name
+            // would attach its digest and generation to a re-interned task.
+            let Some(cid) = tasks.cell_id_of(CellNo(word(b))) else { continue };
             if cell_prefix16 {
                 let mut full = [0u8; ID];
                 if let (Some(dst), Some(src)) =
@@ -1575,7 +1573,7 @@ impl<'b> VerifiedPage<'b> {
             }
         }
         for b in self.entries(OWED_CELLS) {
-            let Some(cid) = tasks.raw_cell_id_of(CellNo(word(b))) else { continue };
+            let Some(cid) = tasks.cell_id_of(CellNo(word(b))) else { continue };
             let moved = serial(b.get(4..).unwrap_or(&[]));
             kept.answer.owed_cells.insert(cid, moved);
         }
@@ -1608,7 +1606,7 @@ impl<'b> VerifiedPage<'b> {
             }
         }
         for b in self.entries(READERS) {
-            let Some(id) = tasks.raw_cell_id_of(CellNo(word(b))) else { continue };
+            let Some(id) = tasks.cell_id_of(CellNo(word(b))) else { continue };
             let (ids, blooms) = Self::split_readers_entry(b, global_delta);
             match blooms {
                 Some(bs) => {
@@ -2123,6 +2121,41 @@ impl<'b> VerifiedPage<'b> {
             .transpose()
     }
 
+    /// Projection opens only the head. Walk the selected row as whole-page
+    /// admission would, including every index, before infallible iteration.
+    pub(crate) fn try_owned_row<'a>(
+        &self,
+        wanted: Name,
+        tasks: Option<&TaskTable<'_>>,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Option<Row<'a>>, PagesError> {
+        let tasks = self.lookup_tasks(tasks)?;
+        let Some(b) = self.try_find_name_with_tasks(ROWS, wanted, tasks)? else { return Ok(None) };
+        let mut r = Rd { bytes: b, at: 0, page: self.page };
+        let owner = r.u32()?;
+        read_row_v7(&mut r, owner, self.dicts, self.page_flags, tasks, 0)?;
+        self.materialize_row(b, tasks, alloc).map(Some)
+    }
+
+    /// Called after a whole-page or single-row walk. Distinct historical
+    /// slots must not collapse into one cell and silently lose the index.
+    fn materialize_row<'a>(
+        &self,
+        b: &'b [u8],
+        tasks: Option<&TaskTable<'_>>,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Row<'a>, PagesError> {
+        let stored = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, tasks, self.page)?;
+        let row = match tasks {
+            Some(table) => stored.to_owned_with_tasks(table, alloc),
+            None => stored.to_owned(alloc),
+        };
+        if row.reads.len() != stored.reads_count || row.by_cell.len() != row.reads.len() {
+            return Err(PagesError::Total { page: self.page, field: "stored row reads" });
+        }
+        Ok(row)
+    }
+
     pub fn row(&self, wanted: Name) -> Option<StoredRow<'b>> {
         self.try_row(wanted, None).expect("invariant (verify-once): malformed stored row")
     }
@@ -2245,6 +2278,9 @@ impl<'b> VerifiedPage<'b> {
         let source = self.dicts.id(check_idx(r.u32()?, self.dicts.ids_count(), self.page)?);
         let raw = r.u32()?;
         let file = check_name_or_task(raw, self.dicts, tasks, self.page)?;
+        if r.at != b.len() {
+            return Err(PagesError::Trailing { page: self.page, at: bep7::sat_u32(r.at) });
+        }
         if tasks.is_some_and(|t| !t.is_live(TaskId(raw))) {
             return Ok(None);
         }
@@ -2277,6 +2313,21 @@ impl<'b> VerifiedPage<'b> {
         let t = self.lookup_tasks(Some(tasks))?;
         let Some(b) = self.try_find_name_with_tasks(CAUSES, wanted, t)? else { return Ok(None) };
         read_cause_v7(&mut Rd { bytes: b, at: IDX, page: self.page }, self.dicts, self.is_global_delta(), t).map(Some)
+    }
+
+    pub(crate) fn try_record(
+        &self,
+        wanted: Name,
+        tasks: Option<&TaskTable<'_>>,
+    ) -> Result<Option<Key>, PagesError> {
+        let t = self.lookup_tasks(tasks)?;
+        let Some(b) = self.try_find_name_with_tasks(RECORDS, wanted, t)? else { return Ok(None) };
+        let mut r = Rd { bytes: b, at: IDX, page: self.page };
+        let idx = check_idx(r.u32()?, self.dicts.ids_count(), self.page)?;
+        if r.at != b.len() {
+            return Err(PagesError::Trailing { page: self.page, at: bep7::sat_u32(r.at) });
+        }
+        Ok(Some(Key(self.dicts.id(idx))))
     }
 
     pub fn record(&self, wanted: Name) -> Option<Key> {
@@ -2436,7 +2487,7 @@ impl<'b> VerifiedPage<'b> {
                     }
                 }
             }
-            (None, _) | (Some(_), None) => {
+            (None, Some(_)) | (None, None) | (Some(_), None) => {
                 for raw_id in ids.iter() {
                     if let Some(name) = resolve(raw_id) {
                         out.push(name);
@@ -2619,6 +2670,37 @@ impl<'b> VerifiedPage<'b> {
 mod field_tests {
     use super::*;
 
+    #[test]
+    fn compact_restore_does_not_rebind_a_retired_cell() {
+        let alloc = blaze_own::testing::heap().shared();
+        let owner = Name::new(Kind::Units, ContentId([1; ID]));
+        let id = CellId { of: owner, cell: Cell([2; CELL]) };
+        let mut tasks = TaskTable::new_in(alloc);
+        let old = tasks.intern_cell(id).expect("cell");
+        let index = content_page_of(owner, 1);
+        let entry = bep7::EntrySource::CellVal { id, digest: ContentId([3; ID]), moved: Gen(1) };
+        let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
+        sections[CELLS] = core::slice::from_ref(&entry);
+        let (bytes, _) = bep7::encode_page_from_sources(
+            1, index, bep7::PAGE_FLAG_COMPACT, Some(&tasks), sections, alloc, alloc,
+        ).expect("compact page");
+        tasks.tombstone(owner).expect("retire owner");
+        assert_ne!(tasks.intern_cell(id).expect("replacement"), old);
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let page = VerifiedPage::open_whole_compact(sealed, index, 1, &tasks).expect("historical page");
+        let mut kept = Kept::new_in(alloc);
+        page.restore_compact(&tasks, &mut kept, &mut SVec::new_in(alloc), alloc).expect("restore");
+        assert_eq!(page.cell_prefix(&id, Some(&tasks)), None);
+        assert!(kept.answer.cells.is_empty());
+    }
+
+    #[test]
+    fn compact_ids_cannot_wrap_back_to_task_zero() {
+        let ids = StoredTaskIds::delta(&[255, 255, 255, 255, 15, 0], 2);
+        assert_eq!(ids.get(0), Some(u32::MAX));
+        assert_eq!(ids.get(1), None);
+    }
+
     /// THE INVARIANT of `fixed`: a field cut short stops by name; TWIN: a whole field decodes.
     /// Putting back the zero default `fixed` replaced makes the cut read `0` and this test fail.
     #[test]
@@ -2755,6 +2837,15 @@ mod field_tests {
         let sealed = Sealed::hashed(content_key(&short_after_flags), &short_after_flags).expect("sealed");
         let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
         assert!(matches!(page.try_row(wanted, None), Err(PagesError::Short { .. })));
+
+        // The byte count fits, but the sole position points past the reads.
+        let mut bad_index = build_single_row(ROW_FIXED_V7 + READ_V7_FULL + IDX, true);
+        let start = bep7::body_start_v7(1, 1, 0, 1).expect("single entry");
+        bad_index[start + ROW_FIXED_V7 - 9] = INDEXED;
+        bad_index[start + ROW_FIXED_V7 + READ_V7_FULL] = 1;
+        let sealed = Sealed::hashed(content_key(&bad_index), &bad_index).expect("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
+        assert!(matches!(page.try_owned_row(wanted, None, alloc), Err(PagesError::Unsorted { .. })));
 
         // 2. Row declaring 1 read with 0 read bytes must fail closed, never clamp to 0 reads.
         let missing_read = build_single_row(ROW_FIXED_V7, true);

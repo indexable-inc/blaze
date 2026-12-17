@@ -595,6 +595,16 @@ impl<'a> ReaderEdits<'a> {
                 while self.read < self.edits.len() {
                     self.keep_current();
                 }
+                // A fully cancelled delta can outlive the request in a folded
+                // answer. Drop its dictionaries and page directory as well.
+                if self.kept == 0 {
+                    let alloc = match &self.edits.repr {
+                        EditsRepr::Compact { names, .. } => *names.allocator(),
+                        EditsRepr::Flat(edits) => *edits.allocator(),
+                    };
+                    *self.edits = ReaderEdits::new_in(alloc);
+                    return;
+                }
                 match &mut self.edits.repr {
                     EditsRepr::Compact { edges, .. } => edges.truncate(self.kept),
                     EditsRepr::Flat(edits) => edits.truncate(self.kept),
@@ -914,7 +924,8 @@ impl<'e> Iterator for ReaderEditsIter<'e> {
                 while edits.get(end).is_some_and(|next| next.0.0 == cell_id) {
                     end += 1;
                 }
-                let (group, rest) = edits.split_at_checked(end)?;
+                // The first element exists and each increment passed get(end).
+                let (group, rest) = edits.split_at(end);
                 *edits = rest;
                 Some((cell_id, Edits { slice: EditsSlice::Flat(group) }))
             }
@@ -1921,6 +1932,7 @@ mod compact_reader_edits_tests {
         assert!(single.any_removed_of(Kind::Given));
         single.retain_added()?;
         assert!(single.is_empty());
+        assert_eq!(single.byte_size(), 0);
         assert!(!single.any_removed_of(Kind::Given));
         assert!(single.edits_of(c0).is_none());
 

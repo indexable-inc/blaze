@@ -91,7 +91,7 @@ impl Profile {
             3 | 4 => 2,
             _ => 3,
         };
-        self.conditions_hist[bucket] += 1;
+        self.conditions_hist[bucket] = self.conditions_hist[bucket].saturating_add(1);
     }
 
     /// A job settled after `entries` entries.
@@ -102,7 +102,7 @@ impl Profile {
             9..=16 => 6,
             _ => 7,
         };
-        self.entries_hist[bucket] += 1;
+        self.entries_hist[bucket] = self.entries_hist[bucket].saturating_add(1);
     }
 
     pub fn of(&mut self, kind: Kind) -> &mut KindCounts {
@@ -117,8 +117,22 @@ impl Profile {
 
     /// Runs over every kind.
     pub fn runs(&self) -> u32 {
-        self.kinds.iter().map(|k| k.entries).sum()
+        self.kinds.iter().fold(0u32, |sum, k| sum.saturating_add(k.entries))
     }
+}
+
+#[test]
+fn profile_totals_saturate() {
+    let mut profile = Profile::default();
+    profile.conditions_hist[3] = u32::MAX;
+    profile.entries_hist[7] = u32::MAX;
+    profile.conditions_seen(5);
+    profile.entries_seen(17);
+    profile.of(Kind::Units).entries = u32::MAX;
+    profile.of(Kind::Fetch).entries = 1;
+    assert_eq!(profile.runs(), u32::MAX);
+    assert_eq!(profile.conditions_hist[3], u32::MAX);
+    assert_eq!(profile.entries_hist[7], u32::MAX);
 }
 
 /// One line per kind with any count, then the store's line: what `blaze` writes to its profile

@@ -141,6 +141,10 @@ pub enum SchedError {
     SelfLoop { action: ActionId },
     /// An edge referenced an [`ActionId`] outside `0..node_count`.
     InvalidEndpoint { producer: ActionId, consumer: ActionId, node_count: u32 },
+    /// A delta refers to an action outside the requested index.
+    InvalidDelta { action: ActionId, action_count: usize },
+    /// More than one delta claims the same action.
+    DuplicateDelta { action: ActionId },
     /// Node count exceeded `u32::MAX - 1`.
     TooManyNodes,
     /// Edge count exceeded `u32::MAX`.
@@ -1111,16 +1115,21 @@ impl FinalizedDeltas {
                 return Err(SchedError::TooManyNodes);
             };
             for (e_idx, entry) in slab.entries.as_slice().iter().enumerate() {
-                let Ok(action_idx) = usize::try_from(entry.action.0) else {
-                    continue;
-                };
                 let Ok(entry_index) = u32::try_from(e_idx) else {
                     index.drop_with(alloc);
                     return Err(SchedError::TooManyNodes);
                 };
-                if let Some(slot) = index.as_mut_slice().get_mut(action_idx) {
-                    *slot = Some(DeltaRef { worker_id, entry_index });
+                let action = entry.action;
+                let action_idx = usize::try_from(action.0).unwrap_or(usize::MAX);
+                let Some(slot) = index.as_mut_slice().get_mut(action_idx) else {
+                    index.drop_with(alloc);
+                    return Err(SchedError::InvalidDelta { action, action_count });
+                };
+                if slot.is_some() {
+                    index.drop_with(alloc);
+                    return Err(SchedError::DuplicateDelta { action });
                 }
+                *slot = Some(DeltaRef { worker_id, entry_index });
             }
         }
         Ok(index)
@@ -1253,6 +1262,24 @@ impl BridgePlan {
             .add_action(ActionKind::OutlineChunk, chunk_bytes, chunk_tag)
     }
 
+    /// A refused edge must never leave a dependency-free action in the plan.
+    fn add_dependent(
+        &mut self,
+        kind: ActionKind,
+        item_tag: u64,
+        producer: ActionId,
+        weight_bytes: u32,
+    ) -> Result<ActionId, SchedError>
+    using alloc: Alloc<'_> {
+        let before = self.builder.len();
+        let id = self.builder.add_action(kind, weight_bytes, item_tag)?;
+        if let Err(error) = self.builder.add_dep(producer, id) {
+            self.builder.nodes.truncate(before);
+            return Err(error);
+        }
+        Ok(id)
+    }
+
     /// Registers one item name-resolution action dependent on `outline_dep`.
     pub fn add_resolve_item(
         &mut self,
@@ -1261,11 +1288,7 @@ impl BridgePlan {
         weight_bytes: u32,
     ) -> Result<ActionId, SchedError>
     using alloc: Alloc<'_> {
-        let id = self
-            .builder
-            .add_action(ActionKind::ResolveItem, weight_bytes, item_tag)?;
-        self.builder.add_dep(outline_dep, id)?;
-        Ok(id)
+        self.add_dependent(ActionKind::ResolveItem, item_tag, outline_dep, weight_bytes)
     }
 
     /// Registers one item signature/head-check action dependent on `resolve_dep`.
@@ -1276,11 +1299,7 @@ impl BridgePlan {
         weight_bytes: u32,
     ) -> Result<ActionId, SchedError>
     using alloc: Alloc<'_> {
-        let id = self
-            .builder
-            .add_action(ActionKind::CheckHead, weight_bytes, item_tag)?;
-        self.builder.add_dep(resolve_dep, id)?;
-        Ok(id)
+        self.add_dependent(ActionKind::CheckHead, item_tag, resolve_dep, weight_bytes)
     }
 
     /// Registers one item body-check action dependent on `head_dep`.
@@ -1291,11 +1310,7 @@ impl BridgePlan {
         weight_bytes: u32,
     ) -> Result<ActionId, SchedError>
     using alloc: Alloc<'_> {
-        let id = self
-            .builder
-            .add_action(ActionKind::CheckBody, weight_bytes, item_tag)?;
-        self.builder.add_dep(head_dep, id)?;
-        Ok(id)
+        self.add_dependent(ActionKind::CheckBody, item_tag, head_dep, weight_bytes)
     }
 
     /// Registers one AIR lowering action dependent on `body_dep`.
@@ -1306,11 +1321,7 @@ impl BridgePlan {
         weight_bytes: u32,
     ) -> Result<ActionId, SchedError>
     using alloc: Alloc<'_> {
-        let id = self
-            .builder
-            .add_action(ActionKind::LowerAir, weight_bytes, item_tag)?;
-        self.builder.add_dep(body_dep, id)?;
-        Ok(id)
+        self.add_dependent(ActionKind::LowerAir, item_tag, body_dep, weight_bytes)
     }
 
     /// Registers one code emission action dependent on `lower_dep`.
@@ -1321,11 +1332,7 @@ impl BridgePlan {
         weight_bytes: u32,
     ) -> Result<ActionId, SchedError>
     using alloc: Alloc<'_> {
-        let id = self
-            .builder
-            .add_action(ActionKind::EmitCode, weight_bytes, item_tag)?;
-        self.builder.add_dep(lower_dep, id)?;
-        Ok(id)
+        self.add_dependent(ActionKind::EmitCode, item_tag, lower_dep, weight_bytes)
     }
 
     /// Adds any additional cross-item dependency edge (`producer -> consumer`).
@@ -3058,6 +3065,58 @@ mod tests {
     #[test]
     fn blaze_sim_planted_controls_catch_lost_wake_and_duplicate_claim() {
         controls(SimConfig::cases(64), |tape, plant: SchedSimPlant| run_sim_case(tape, plant));
+    }
+
+    #[test]
+    fn refused_bridge_edge_leaves_no_runnable_action() {
+        let alloc = shared_alloc().local();
+        with alloc = alloc {
+            let mut plan = BridgePlan::new();
+            assert_eq!(plan.add_resolve_item(1, ActionId(0), 1), Err(SchedError::SelfLoop { action: ActionId(0) }));
+            let outline = plan.add_outline_chunk(2, 1).expect("outline");
+            assert_eq!(outline, ActionId(0));
+            let graph = plan.into_graph().expect("recovered plan");
+            assert_eq!(graph.len(), 1);
+            graph.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn delta_index_refuses_truncation_and_duplicate_claims() {
+        let alloc = shared_alloc().local();
+        with alloc = alloc {
+            let mut slab = WorkerDeltaSlab::new(0);
+            let entry = DeltaEntry {
+                action: ActionId(1),
+                kind: ActionKind::OutlineChunk,
+                digest: action_digest(ActionKind::OutlineChunk, 1),
+                payload: PayloadSlice { offset: 0, len: 0 },
+                duration_ns: 0,
+            };
+            assert!(slab.entries.try_push(entry).is_ok());
+            assert!(slab.entries.try_push(entry).is_ok());
+            let mut slabs = Vec::new();
+            if let Err(refused) = slabs.try_push(slab) {
+                refused.value.drop_with(alloc);
+                slabs.drop_with_alloc_elems(alloc);
+                panic!("slab allocation failed");
+            }
+            let deltas = FinalizedDeltas::finalize(slabs).expect("slabs");
+            for (count, expected) in [
+                (1, SchedError::InvalidDelta { action: ActionId(1), action_count: 1 }),
+                (2, SchedError::DuplicateDelta { action: ActionId(1) }),
+            ] {
+                match deltas.build_action_index(count) {
+                    Err(error) => assert_eq!(error, expected),
+                    Ok(index) => {
+                        index.drop_with(alloc);
+                        deltas.drop_with(alloc);
+                        panic!("malformed deltas indexed");
+                    }
+                }
+            }
+            deltas.drop_with(alloc);
+        }
     }
 
     #[test]

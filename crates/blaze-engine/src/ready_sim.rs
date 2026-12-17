@@ -102,7 +102,7 @@ impl TaskKind<'static> for Model<'_> {
                 out.extend_from_slice(&sim::growth_of(self.world, c));
                 Ok(())
             }
-            ask => Err(Refusal::CannotPlan { kind: self.facts.kind, ask }),
+            Ask::File { .. } | Ask::Grown { .. } => Err(Refusal::CannotPlan { kind: self.facts.kind, ask }),
         }
     }
 
@@ -659,6 +659,26 @@ fn histories(tape: &Tape, planted: Planted) -> Result<(), Broken<ReadyBroken>> {
         again_answer = Some(again.answer);
     }
     Ok(())
+}
+
+#[test]
+fn timer_expires_at_saturated_deadline() {
+    let name = Name::new(Kind::FileItems, key::digest("ready timer", &[]));
+    let phase = crate::engine::Phase::new(Stage::Outlines, 0);
+    let plan = [Planned { name, phase, source: sim::TOOL.0, file: name }];
+    let edit = Edit { files: &[(name, &plan)] };
+    let engine = Engine::new_in(
+        Tools([sim::TOOL; key::KINDS]), Answer::new_in(alloc()), &edit,
+        crate::engine::Everything, EnginePlant::None, alloc(),
+    ).expect("one outline");
+    let kinds = KindTable::new(&[KindFacts { kind: name.kind, stage: phase.stage, grows_into: None }]).expect("kind");
+    let options = Options { alloc: alloc(), workers: 1, kinds, limits: Limits::SHIPPED };
+    let ready = Ready::new(engine, options, ReadyPlant::None).expect("ready");
+    let mut actions = Vec::new_in(alloc());
+    let Stepped::Going(ready) = ready.step(Time(u64::MAX - 1), Event::Start, &mut actions).expect("start") else {
+        panic!("the outline must be running");
+    };
+    assert!(matches!(ready.step(Time(u64::MAX), Event::Tick, &mut actions), Err(Error::Deadline { .. })));
 }
 
 /// Expected: "test ready_sim::ready_answers_as_the_phase_driver ... ok".

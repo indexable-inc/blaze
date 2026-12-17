@@ -437,7 +437,7 @@ fn writes(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 last_root = None;
                 committed = None;
             }
-            (Outcome::Pages(error), _) => return Err(Broke::Oracle(format!("request {serial}: after a crash at {crash_at:?} the stored answer does not read: {error}"))),
+            (Outcome::Pages(error), Some(_) | None) => return Err(Broke::Oracle(format!("request {serial}: after a crash at {crash_at:?} the stored answer does not read: {error}"))),
             // The answer refused before, its rewrite cut by a crash: the root still names it,
             // and it is refused again by the same name.
             (Outcome::Refused { segment }, None) => {
@@ -577,7 +577,7 @@ fn a_flipped_or_cut_page_is_refused_by_name() {
     flipped.get_mut(&page).expect("the page")[40] ^= 1;
     match decode(encoded.root, |key| flipped.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()) {
         Err(PagesError::Digest { page: at, .. }) => assert_eq!(at, index),
-        other => panic!("a flipped page read as {:?}", other.map(|_| ())),
+        other @ (Ok(_) | Err(_)) => panic!("a flipped page read as {:?}", other.map(|_| ())),
     }
     // A cut page whose key is its own bytes' (so the form's own checks are what refuse it).
     let mut cut = records.get(&page).expect("the page").clone();
@@ -591,7 +591,7 @@ fn a_flipped_or_cut_page_is_refused_by_name() {
     missing.remove(&page);
     match decode(encoded.root, |key| missing.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()) {
         Err(PagesError::Missing { page: at, key }) => assert_eq!((at, key), (index, page)),
-        other => panic!("a missing page read as {:?}", other.map(|_| ())),
+        other @ (Ok(_) | Err(_)) => panic!("a missing page read as {:?}", other.map(|_| ())),
     }
 }
 

@@ -16,7 +16,8 @@ use crate::task::{TaskFailure, Why};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Plant {
     None,
-    /// The bytes read are taken without comparing them with the content id the key holds.
+    /// Only the simulation can skip verification.
+    #[cfg(test)]
     SkipContentCompare,
 }
 
@@ -36,12 +37,18 @@ impl<'b> Verified<'b> {
 
 /// Compares the `bytes` task `name` read with `expect`, the content id its key holds; `id` is
 /// the same digest the sweep made `expect` with (the caller's: the drive does not know it).
-/// `plant` is [`Plant::SkipContentCompare`] only in a test's control.
+/// Only the test build exposes a control that skips the comparison.
 pub fn verify<'b>(name: Name, bytes: &'b [u8], expect: ContentId, id: impl FnOnce(&[u8]) -> ContentId, plant: Plant) -> Result<Verified<'b>, TaskFailure> {
-    if plant == Plant::SkipContentCompare || id(bytes) == expect {
-        return Ok(Verified { bytes });
+    match plant {
+        Plant::None => {
+            if id(bytes) != expect {
+                return Err(TaskFailure { name, why: Why::Changed });
+            }
+        }
+        #[cfg(test)]
+        Plant::SkipContentCompare => {}
     }
-    Err(TaskFailure { name, why: Why::Changed })
+    Ok(Verified { bytes })
 }
 
 #[cfg(test)]

@@ -458,7 +458,7 @@ struct KindIndex {
 
 #[inline(always)]
 fn subject_prefix32(subject: &[u8; 32]) -> u32 {
-    u32::from_be_bytes(subject.first_chunk::<4>().copied().unwrap_or([0; 4]))
+    u32::from_be_bytes([subject[0], subject[1], subject[2], subject[3]])
 }
 
 #[inline]
@@ -1026,7 +1026,12 @@ impl<'a> TaskTable<'a> {
     /// `O(M)` with zero SwissTable allocations or hash probes.
     pub fn intern_sorted_cells(&mut self, cells: &[(TaskId, Cell)]) -> Result<(), PagesError> {
         let Some(&(last_of, _)) = cells.last() else { return Ok(()) };
-        if let (0, Some(count_u32)) = (self.cell_chunks_len, crate::pages::bep7::opt_u32(cells.len())) {
+        // Bulk replacement bypasses the tail journal and is safe only on fresh chunks.
+        if let (0, true, Some(count_u32)) = (
+            self.cell_chunks_len,
+            self.base.as_ref().is_none_or(|base| base.chunks == 0),
+            crate::pages::bep7::opt_u32(cells.len()),
+        ) {
             let mut strictly_ascending = true;
             let mut prev: Option<(TaskId, Cell)> = None;
             for &pair in cells.iter() {
@@ -1061,6 +1066,12 @@ impl<'a> TaskTable<'a> {
                 return Ok(());
             }
         }
+        // Even an unsorted batch must not publish a prefix before rejecting a bad owner.
+        for &(of, _) in cells {
+            if self.raw_name_of(of).is_none() {
+                return Err(PagesError::Count { page: ROOT_PAGE, count: of.0 });
+            }
+        }
         self.cell_to_no.reserve(cells.len());
         for &(of, cell) in cells.iter() {
             let _cno = self.intern_cell_parts(of, cell)?;
@@ -1079,6 +1090,7 @@ impl<'a> TaskTable<'a> {
             return Ok(());
         }
         if self.cell_chunks_len == 0
+            && self.base.as_ref().is_none_or(|base| base.chunks == 0)
             && self.sorted_tasks > 0
             && self.sorted_tasks_live == self.sorted_tasks
             && self.name_to_id.is_empty()
@@ -1270,6 +1282,14 @@ impl<'a> TaskTable<'a> {
                 return Ok(id);
             }
         }
+        // VacantEntry::insert can grow the map. Reserve before publishing the
+        // corresponding slot so an allocation unwind cannot leave an unindexed id.
+        if self.name_to_id.len() == self.name_to_id.capacity() {
+            if let Some(&id) = self.name_to_id.get(&key) {
+                return Ok(id);
+            }
+            self.name_to_id.reserve(1);
+        }
         match self.name_to_id.entry(key) {
             Entry::Occupied(occupied) => Ok(*occupied.get()),
             Entry::Vacant(vacant) => {
@@ -1299,6 +1319,12 @@ impl<'a> TaskTable<'a> {
         if let Some(&cno) = self.base.as_ref().and_then(|base| base.cells.get(&key)) {
             return Ok(cno);
         }
+        if self.cell_to_no.len() == self.cell_to_no.capacity() {
+            if let Some(&no) = self.cell_to_no.get(&key) {
+                return Ok(no);
+            }
+            self.cell_to_no.reserve(1);
+        }
         match self.cell_to_no.entry(key) {
             Entry::Occupied(occupied) => Ok(*occupied.get()),
             Entry::Vacant(vacant) => {
@@ -1318,6 +1344,11 @@ impl<'a> TaskTable<'a> {
 
     /// Interns `cid.of` (if not already present) and `(of_tid, cid.cell)` into the global table.
     pub fn intern_cell(&mut self, cid: CellId) -> Result<CellNo, PagesError> {
+        // A new definer would need a new cell as well. Refuse exhaustion before
+        // appending its name, while still allowing lookups of existing cells.
+        if self.cell_parts_of(CellNo(u32::MAX)).is_some() {
+            return self.cell_no_of(&cid).ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX });
+        }
         let of = self.intern(cid.of)?;
         self.intern_cell_parts(of, cid.cell)
     }
@@ -1536,13 +1567,6 @@ impl<'a> TaskTable<'a> {
         Ok(())
     }
 
-    /// Commit keys returned by the page encoder, rejecting partial results before mutation.
-    pub(crate) fn commit_chunks(&mut self, keys: &[Key]) -> Result<(), PagesError> {
-        self.validate_chunk_keys(keys)?;
-        self.apply_chunk_keys(keys);
-        Ok(())
-    }
-
     fn apply_chunk_keys(&mut self, keys: &[Key]) {
         for (chunk, &key) in self.chunks.iter_mut().zip(keys) {
             if chunk.dirty || chunk.key == Key::default() {
@@ -1586,6 +1610,9 @@ impl<'a> TaskTable<'a> {
                 .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
             let sealed = crate::pages::requested(get(key), key, ROOT_PAGE)?;
             let chunk = TaskChunk::decode(sealed, expected_idx, alloc)?;
+            if chunk.names.is_empty() && chunk.cells.is_empty() {
+                return Err(PagesError::Count { page: ROOT_PAGE, count: 0 });
+            }
             if chunk.names.is_empty() {
                 tasks_closed = true;
             } else {
@@ -1863,6 +1890,18 @@ impl<'a> core::ops::Deref for TaskEdit<'_, 'a> {
 }
 
 impl TaskEdit<'_, '_> {
+    pub(crate) fn intern_sorted_names(&mut self, names: &[Name]) -> Result<(), PagesError> {
+        self.table.intern_sorted_names(names)
+    }
+
+    pub(crate) fn intern_sorted_cells(&mut self, cells: &[(TaskId, Cell)]) -> Result<(), PagesError> {
+        self.table.intern_sorted_cells(cells)
+    }
+
+    pub(crate) fn intern_cold_sorted_cell_ids(&mut self, ids: &[&CellId]) -> Result<(), PagesError> {
+        self.table.intern_cold_sorted_cell_ids(ids)
+    }
+
     pub(crate) fn intern(&mut self, name: Name) -> Result<TaskId, PagesError> {
         self.table.intern(name)
     }
@@ -1911,7 +1950,14 @@ impl Drop for TaskEdit<'_, '_> {
         table.task_chunks_len = base.task_chunks;
         table.cell_chunks_len = base.cell_chunks;
         table.sorted_tasks_live = base.sorted_live;
-        if let Some((sorted, kinds, buckets)) = base.demoted.take() {
+        if base.chunks == 0 {
+            // A cold edit may have built both indexes directly, without delta entries.
+            table.sorted_tasks = 0;
+            table.kind_index = [KindIndex::default(); KINDS];
+            table.name_buckets = Vec::new_in(table.alloc);
+            table.sorted_cells = 0;
+            table.cell_offsets = Vec::new_in(table.alloc);
+        } else if let Some((sorted, kinds, buckets)) = base.demoted.take() {
             table.sorted_tasks = sorted;
             table.kind_index = kinds;
             table.name_buckets = buckets;
@@ -1941,6 +1987,37 @@ impl Drop for TaskEdit<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_edit_rolls_back_cold_indexes_and_warm_first_cells() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut table = TaskTable::new_in(alloc);
+        let name = Name::units();
+        let cid = CellId { of: name, cell: Cell([1; 16]) };
+        {
+            let mut edit = table.edit();
+            edit.intern_sorted_names(&[name]).expect("cold names");
+            edit.intern_cold_sorted_cell_ids(&[&cid]).expect("cold cells");
+            assert_eq!(edit.sorted_task_prefix_len(), 1);
+            assert_eq!(edit.sorted_cell_prefix_len(), 1);
+        }
+        assert_eq!(table.chunk_count(), 0);
+        assert_eq!(table.sorted_task_prefix_len(), 0);
+        assert_eq!(table.sorted_cell_prefix_len(), 0);
+        let id = table.intern(name).expect("retry name");
+        let keys = table.encode_dirty(alloc).0;
+        {
+            let mut edit = table.edit();
+            edit.intern_sorted_cells(&[(id, cid.cell)]).expect("first cell");
+            assert_eq!(edit.cell_no_of(&cid), Some(CellNo(0)));
+        }
+        assert_eq!(table.cell_parts_of(CellNo(0)), None);
+        assert_eq!(table.chunks[0].current_key(), Some(keys[0]));
+        let invalid = [(id, cid.cell), (TaskId(1), cid.cell), (id, cid.cell)];
+        assert!(table.intern_sorted_cells(&invalid).is_err());
+        assert_eq!(table.cell_count(), 0);
+        assert_eq!(table.chunks[0].current_key(), Some(keys[0]));
+    }
 
     #[test]
     fn task_edit_restores_both_tails_and_retries() {

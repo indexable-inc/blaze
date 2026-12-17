@@ -189,6 +189,7 @@ pub enum DeltaCodecError {
     NonZeroFlags { flags: u8 },
     InvalidKind { byte: u8 },
     InvalidStage { byte: u8 },
+    InvalidRowFlags { flags: u8 },
     InvalidReaderFlags { flags: u8 },
     InvalidOwedCellTag { tag: u8 },
     ChecksumMismatch,
@@ -225,6 +226,9 @@ impl fmt::Display for DeltaCodecError {
             }
             DeltaCodecError::InvalidStage { byte } => {
                 write!(f, "BED8 delta contains unknown stage byte {byte}")
+            }
+            DeltaCodecError::InvalidRowFlags { flags } => {
+                write!(f, "BED8 delta contains inconsistent row flags ({flags:#x})")
             }
             DeltaCodecError::InvalidReaderFlags { flags } => {
                 write!(f, "BED8 delta contains invalid reader-edge flags ({flags:#x})")
@@ -416,6 +420,14 @@ impl DeltaRow {
         })
     }
 
+    fn defined(&self, cell: Cell) -> ContentId {
+        let defines = self.defines.as_slice();
+        match defines.binary_search_by_key(&cell, |entry| entry.0) {
+            Ok(i) => defines[i].1,
+            Err(_) => ABSENT,
+        }
+    }
+
     /// Binary-searches `self.by_cell` for `cell` in `O(log reads)`.
     pub fn read_of(&self, cell: &CellId) -> ReadOf {
         let reads = self.reads.as_slice();
@@ -482,7 +494,23 @@ fn build_read_index(reads: &[(CellId, ContentId)], alloc: Alloc<'_>) -> Result<C
 /// Decoded, integrity-verified `BED8` incremental delta record.
 #[derive(PartialEq, Eq, Debug)]
 #[blaze::linear]
-pub struct DeltaRecord {
+pub struct DeltaRecord(DeltaRecordFields);
+
+// Keep field reads available, but never let callers mutate a verified record
+// under its old digest or construct a journal head with a forged digest.
+impl core::ops::Deref for DeltaRecord {
+    type Target = DeltaRecordFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Read-only columns of a verified [`DeltaRecord`].
+#[derive(PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[non_exhaustive]
+pub struct DeltaRecordFields {
     pub delta_depth: u8,
     pub serial: Serial,
     pub base_answer_digest: [u8; 32],
@@ -730,7 +758,7 @@ impl DeltaRecord {
 
         validate_generations(serial, updated_rows.as_slice(), cell_updates.as_slice(), owed_cell_edits.as_slice())?;
         let record_digest = content_key(bytes).0.0;
-        Ok(Self {
+        Ok(Self(DeltaRecordFields {
             delta_depth,
             serial,
             base_answer_digest,
@@ -741,13 +769,13 @@ impl DeltaRecord {
             reader_edits: LinearGuard::dismiss(reader_edits),
             owed_cell_edits: LinearGuard::dismiss(owed_cell_edits),
             record_digest,
-        })
+        }))
     }
 }
 
 impl<'a> DropWith<Alloc<'a>> for DeltaRecord {
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { retired_row_ids, updated_rows, cell_updates, reader_edits, owed_cell_edits, .. } = self;
+        let DeltaRecordFields { retired_row_ids, updated_rows, cell_updates, reader_edits, owed_cell_edits, .. } = self.0;
         retired_row_ids.drop_with(alloc);
         updated_rows.drop_with_each(alloc, alloc);
         cell_updates.drop_with(alloc);
@@ -974,11 +1002,6 @@ impl DeltaJournal {
             });
         }
         self.validate_next_serial(guard.serial)?;
-        validate_generations(guard.serial, guard.updated_rows.as_slice(), guard.cell_updates.as_slice(), guard.owed_cell_edits.as_slice())?;
-        validate_delta_sections(
-            guard.retired_row_ids.as_slice(), guard.updated_rows.as_slice(), guard.cell_updates.as_slice(),
-            guard.reader_edits.as_slice(), guard.owed_cell_edits.as_slice(),
-        )?;
         with alloc = alloc {
             // A failed growth must unwind through the guard that owns the nested rows.
             self.deltas.reserve(1);
@@ -1006,7 +1029,7 @@ impl DeltaJournal {
                     owed_cell_edits,
                 } = LinearGuard::dismiss(edit_guard);
                 let mut record = LinearGuard::new(
-                    DeltaRecord {
+                    DeltaRecord(DeltaRecordFields {
                         delta_depth: next_depth,
                         serial,
                         base_answer_digest: self.base_answer_digest,
@@ -1017,7 +1040,7 @@ impl DeltaJournal {
                         reader_edits,
                         owed_cell_edits,
                         record_digest: [0u8; 32],
-                    },
+                    }),
                     |r: DeltaRecord| r.drop_with(alloc),
                 );
                 let encoded = LinearGuard::new(
@@ -1025,7 +1048,7 @@ impl DeltaJournal {
                     |v: CapVec<u8>| v.drop_with(alloc),
                 );
                 let digest = content_key(encoded.as_slice()).0.0;
-                record.record_digest = digest;
+                record.0.record_digest = digest;
 
                 let delta_bytes_written = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
                 let base_bytes_avoided = self.base_bytes.saturating_sub(delta_bytes_written);
@@ -1383,6 +1406,7 @@ pub struct DeltaAnswerView<'b, L: LastAnswer<Task = Name, Cell = CellId>> {
     base: &'b L,
     deltas: &'b [DeltaRecord],
     index: DeltaOverlayIndex,
+    invalid: Option<LastError>,
     /// Latest non-inline overrides in (file, name) order. Rollup never needs this column.
     by_file: CapVec<(Name, Name)>,
 }
@@ -1392,10 +1416,11 @@ impl<'b, L: LastAnswer<Task = Name, Cell = CellId>> DeltaAnswerView<'b, L> {
     pub fn open(base: &'b L, deltas: &'b [DeltaRecord], alloc: Alloc<'_>) -> Self {
         let index = DeltaOverlayIndex::build(deltas, alloc);
         let mut guard = LinearGuard::new(
-            Self { base, deltas, index, by_file: CapVec::new() },
+            Self { base, deltas, index, invalid: None, by_file: CapVec::new() },
             |view: Self| view.drop_with(alloc),
         );
         let view = &mut *guard;
+        view.invalid = view.validate_overlay().err();
         for &(name, ov) in view.index.rows.as_slice() {
             let RowOverride::Updated { delta_idx, row_idx } = ov else { continue };
             let row = view.delta_row(delta_idx, row_idx);
@@ -1407,6 +1432,83 @@ impl<'b, L: LastAnswer<Task = Name, Cell = CellId>> DeltaAnswerView<'b, L> {
         }
         crate::readers::canonicalize_in_place(view.by_file.as_mut_slice());
         LinearGuard::dismiss(guard)
+    }
+
+    // A caller can open a slice of independently decoded records without
+    // going through the journal. Check linkage once, then compare only dirty
+    // rows and edges against the effective answer, including inherited cells.
+    fn validate_overlay(&self) -> Result<(), LastError> {
+        let invalid = |section: &'static str, at| LastError::Answer(blaze_answer::AnswerError::Unsorted {
+            segment: blaze_answer::ROOT, section, at,
+        });
+        let mut previous = self.base.serial();
+        for (at, delta) in self.deltas.iter().enumerate() {
+            let parent = if at == 0 { delta.base_answer_digest } else { self.deltas[at - 1].record_digest };
+            if usize::from(delta.delta_depth) != at + 1 || delta.parent_digest != parent
+                || delta.base_answer_digest != self.deltas[0].base_answer_digest
+            {
+                return Err(invalid("BED8 chain linkage", at));
+            }
+            if delta.serial <= previous {
+                return Err(invalid("BED8 chain serials", at));
+            }
+            for cell in delta.cell_updates.as_slice() {
+                if cell.moved <= previous {
+                    // A carried stamp must still describe the same value.
+                    let prior = self.deltas[..at].iter().rev().find_map(|older| {
+                        let cells = older.cell_updates.as_slice();
+                        match cells.binary_search_by_key(&cell.cell, |c| c.cell) {
+                            Ok(i) => Some(cells[i]),
+                            Err(_) => None,
+                        }
+                    });
+                    let stale = match prior {
+                        Some(old) => old.moved > cell.moved || old.digest != cell.digest,
+                        None => self.base.moved(cell.cell) > cell.moved || !self.base.content_eq(cell.cell, &cell.digest),
+                    };
+                    if stale {
+                        return Err(invalid("BED8 stale cell generation", at));
+                    }
+                }
+            }
+            previous = delta.serial;
+        }
+        for (at, &(name, change)) in self.index.rows.as_slice().iter().enumerate() {
+            let defines = match change {
+                RowOverride::Retired => &[][..],
+                RowOverride::Updated { delta_idx, row_idx } => self.delta_row(delta_idx, row_idx).defines.as_slice(),
+            };
+            for &(cell, digest) in defines {
+                if !self.content_eq(CellId { of: name, cell }, &digest) {
+                    return Err(invalid("BED8 row and cell disagree", at));
+                }
+            }
+            if let Some(old) = self.base.defines(name) {
+                for (id, _) in old {
+                    if defines.binary_search_by_key(&id.cell, |d| d.0).is_err() && self.content(id) != ABSENT {
+                        return Err(invalid("BED8 missing cell tombstone", at));
+                    }
+                }
+            }
+        }
+        for (at, update) in self.index.cells.as_slice().iter().enumerate() {
+            let id = update.cell;
+            let expected = match self.index.row(id.of) {
+                Some(RowOverride::Updated { delta_idx, row_idx }) => self.delta_row(delta_idx, row_idx).defined(id.cell),
+                Some(RowOverride::Retired) => ABSENT,
+                None => self.base.content(id),
+            };
+            if update.digest != expected {
+                return Err(invalid("BED8 missing definer update", at));
+            }
+        }
+        for (at, edge) in self.index.readers.as_slice().iter().enumerate() {
+            let read = self.read_of(edge.reader, edge.cell)?.found;
+            if edge.added == matches!(read, Found::NotRead) {
+                return Err(invalid("BED8 reader edit contradicts row reads", at));
+            }
+        }
+        Ok(())
     }
 
     /// Number of active chained `BED8` delta records overlaid on top of `base`.
@@ -1446,21 +1548,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
         Self: 'r;
 
     fn refusal(&self) -> Option<LastError> {
-        if let Some(error) = self.base.refusal() {
-            return Some(error);
-        }
-        // The journal only knows the base digest. The view is the first
-        // place the base generation and the first delta can be compared.
-        let mut previous = self.base.serial();
-        for (at, delta) in self.deltas.iter().enumerate() {
-            if delta.serial <= previous {
-                return Some(LastError::Answer(blaze_answer::AnswerError::Unsorted {
-                    segment: blaze_answer::ROOT, section: "BED8 chain serials", at,
-                }));
-            }
-            previous = delta.serial;
-        }
-        None
+        self.base.refusal().or(self.invalid)
     }
 
     fn serial(&self) -> Serial {
@@ -1530,21 +1618,15 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
         if self.refusal().is_some() {
             return None;
         }
-        match self.index.row(task) {
-            Some(RowOverride::Retired) => None,
-            Some(RowOverride::Updated { delta_idx, row_idx }) => {
-                let row = self.delta_row(delta_idx, row_idx);
-                Some(row.reads.as_slice().iter().all(|&(cell, seen)| self.content(cell) == seen))
-            }
-            None => {
-                if let Some(mut seen_iter) = self.base.seen(task) {
-                    return Some(seen_iter.all(|(cell, seen)| self.content(cell) == seen));
-                }
-                let base_row = self.base.row(task).ok()??;
-                let mut reads_iter = self.base.reads(task)?;
-                Some(reads_iter.all(|cell| self.moved(cell) <= base_row.serial))
-            }
-        }
+        let stands = if let Some(mut seen) = self.seen(task) {
+            seen.all(|(cell, digest)| self.content_eq(cell, &digest))
+        } else {
+            let Ok(Some(row)) = self.row(task) else { return None };
+            let mut reads = self.reads(task)?;
+            reads.all(|cell| self.moved(cell) <= row.serial)
+        };
+        // A lookup above can be the first access to a refused base page.
+        self.refusal().is_none().then_some(stands)
     }
 
     fn read_of(&self, task: Name, cell: CellId) -> Result<ReadOf, LastError> {
@@ -1910,6 +1992,11 @@ fn fold_chain_with_edit(
         }
     }
 
+    // An independent edge or cell edit can contradict a row from an older layer.
+    validate_delta_sections(
+        retired_row_ids.as_slice(), updated_rows.as_slice(), cell_updates.as_slice(),
+        reader_edits.as_slice(), owed_cell_edits.as_slice(),
+    )?;
     Ok(FoldedDelta {
         serial,
         retired_row_ids: LinearGuard::dismiss(retired_row_ids),
@@ -2001,6 +2088,13 @@ fn validate_delta_sections(
         }
     }
     for row in updated {
+        let flags = row.flags.0;
+        if flags & !(Flags::FAILED | Flags::OWED | Flags::INLINE | Flags::UNMADE) != 0
+            || (flags & Flags::UNMADE != 0 && (flags & Flags::OWED == 0 || !row.reads.is_empty() || !row.defines.is_empty()))
+            || (flags & Flags::FAILED != 0 && !row.defines.is_empty())
+        {
+            return Err(DeltaCodecError::InvalidRowFlags { flags });
+        }
         row_counts(row.defines.len(), row.reads.len())?;
         if row.defines.as_slice().windows(2).any(|w| w[0].0 >= w[1].0) {
             return Err(DeltaCodecError::UnsortedOrDuplicate { what: "row defines" });
@@ -2029,6 +2123,16 @@ fn validate_delta_sections(
     }
     if cells.windows(2).any(|w| w[0].cell >= w[1].cell) {
         return Err(DeltaCodecError::UnsortedOrDuplicate { what: "cell_updates" });
+    }
+    for update in cells {
+        let id = update.cell;
+        if let Ok(i) = updated.binary_search_by_key(&id.of, |row| row.name) {
+            if updated[i].defined(id.cell) != update.digest {
+                return Err(DeltaCodecError::UnsortedOrDuplicate { what: "cell update contradicts row defines" });
+            }
+        } else if update.digest != ABSENT && retired.binary_search(&id.of).is_ok() {
+            return Err(DeltaCodecError::RowBothRetiredAndUpdated { task: id.of });
+        }
     }
     if readers.windows(2).any(|w| (w[0].cell, w[0].reader) >= (w[1].cell, w[1].reader)) {
         return Err(DeltaCodecError::UnsortedOrDuplicate { what: "reader_edits" });
@@ -2372,6 +2476,39 @@ mod tests {
         answer
     }
 
+    #[test]
+    fn bed8_rejects_retirement_without_tombstone_and_detached_tail() {
+        let h = heap();
+        let alloc = h.alloc();
+        let base = build_base_answer(32, h.shared());
+        let mut journal = LinearGuard::new(
+            DeltaJournal::new([1; 32], 32, 4096),
+            |j: DeltaJournal| j.drop_with(alloc),
+        );
+        let name = test_name("base_row", 0);
+        let mut edit = DeltaEdit::new(Serial(11));
+        with alloc = alloc { edit.retired_row_ids.push(name); }
+        match journal.commit_delta(edit, alloc) {
+            Ok(out) => out.drop_with(alloc),
+            Err(error) => panic!("commit failed: {error}"),
+        }
+        match journal.commit_delta(DeltaEdit::new(Serial(12)), alloc) {
+            Ok(out) => out.drop_with(alloc),
+            Err(error) => panic!("commit failed: {error}"),
+        }
+        let view = LinearGuard::new(journal.view(&base, alloc), |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc));
+        assert!(matches!(view.refusal(), Some(LastError::Answer(blaze_answer::AnswerError::Unsorted {
+            section: "BED8 missing cell tombstone", ..
+        }))));
+        let tail = LinearGuard::new(
+            DeltaAnswerView::open(&base, &journal.deltas()[1..], alloc),
+            |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc),
+        );
+        assert!(matches!(tail.refusal(), Some(LastError::Answer(blaze_answer::AnswerError::Unsorted {
+            section: "BED8 chain linkage", ..
+        }))));
+    }
+
     /// Rule-23 causal test:
     /// 50,000-row BEP9 base + 5-row edit ->
     /// 1. `answer_commit_mode == AnswerCommitMode::Delta`
@@ -2506,6 +2643,21 @@ mod tests {
             Ok(rec) => {
                 rec.drop_with(alloc);
                 panic!("expected ChecksumMismatch on tampered BED8 bytes");
+            }
+        }
+
+        // A valid checksum cannot make an unmade, unowed row a standing answer.
+        corrupted.as_mut_slice().copy_from_slice(encoded_bytes);
+        let flags_at = HEADER_BYTES + retired_ids.len() * NAME_BYTES + DELTA_ROW_MIN_BYTES - 13;
+        corrupted.as_mut_slice()[flags_at] = Flags::UNMADE;
+        let end = corrupted.len() - CHECKSUM_BYTES;
+        let checksum = ContentId::of(DELTA_CHECKSUM_DOMAIN, &corrupted.as_slice()[..end]);
+        corrupted.as_mut_slice()[end..].copy_from_slice(&checksum.0);
+        match DeltaRecord::decode(corrupted.as_slice(), alloc) {
+            Err(err) => assert_eq!(err, DeltaCodecError::InvalidRowFlags { flags: Flags::UNMADE }),
+            Ok(rec) => {
+                rec.drop_with(alloc);
+                panic!("accepted invalid BED8 row flags");
             }
         }
 

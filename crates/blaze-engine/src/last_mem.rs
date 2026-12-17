@@ -70,7 +70,7 @@ pub trait StoredPages: Sync {
                 facts: row.facts,
                 reads: u32::try_from(row.reads_len()).unwrap_or(u32::MAX),
                 defines: u32::try_from(row.defines().len()).unwrap_or(u32::MAX),
-                record: page.record_with_tasks(name, tasks),
+                record: page.try_record(name, Some(tasks))?,
             }));
         }
         Header::try_from_page(page, name)
@@ -426,6 +426,11 @@ impl<'a> LastAnswer for Answer<'a> {
         Self: 'r;
 
     fn refusal(&self) -> Option<LastError> {
+        // Direct Work::apply_to cannot return an audit failure. Keep it sticky
+        // for the next request as well as for explicit read_audit callers.
+        if let Some(Err(error)) = &self.read_audit {
+            return Some(*error);
+        }
         self.stored.and_then(StoredPages::refusal).map(LastError::Pages).or_else(|| {
             self.invalid_page.load(Ordering::Acquire).then_some(LastError::Pages(PagesError::Total {
                 page: crate::pages::ROOT_PAGE,
@@ -585,14 +590,16 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn stands(&self, task: Name) -> Option<bool> {
-        if let Some(mut reads) = self.seen(task) {
-            return Some(reads.all(|(id, seen)| self.cell(&id) == seen));
-        }
-        let Some(Entry::Stored(row, tasks)) = self.entry(task).ok()? else {
-            return None;
+        let stands = if let Some(mut reads) = self.seen(task) {
+            reads.all(|(id, seen)| self.content_eq(id, &seen))
+        } else {
+            let Some(Entry::Stored(row, tasks)) = self.entry(task).ok()? else {
+                return None;
+            };
+            let serial = Serial(row.facts.serial.0);
+            MemReads::stored(&row, tasks).all(|id| self.moved(id) <= serial)
         };
-        let serial = Serial(row.facts.serial.0);
-        Some(MemReads::stored(&row, tasks).all(|id| self.moved(id) <= serial))
+        self.refusal().is_none().then_some(stands)
     }
 
     /// A read list is in read order (engine.rs invariant 9), or canonical cell order on compact
@@ -664,8 +671,10 @@ impl<'a> LastAnswer for Answer<'a> {
         if let Some(&(digest, _)) = self.cells.get(&cell) {
             return digest == *want;
         }
-        let Ok(Some(page)) = self.page(cell.of, Ask::Cell(cell.cell)) else {
-            return *want == ABSENT;
+        let page = match self.page(cell.of, Ask::Cell(cell.cell)) {
+            Ok(Some(page)) => page,
+            Ok(None) => return *want == ABSENT,
+            Err(_) => return false,
         };
         if page.is_compact() {
             let Ok(tasks) = self.task_table() else {
@@ -713,7 +722,7 @@ impl<'a> LastAnswer for Answer<'a> {
         }
         if let Some(stored) = self.stored {
             // On its cell's own page (pages.rs `readers_slot`), not its task's.
-            if let Some(page) = stored.page_for(crate::pages::readers_slot(&cell), Ask::Readers).map_err(LastError::Pages)? {
+            if let Some(page) = stored.page_for(crate::pages::readers_slot(&cell), Ask::Readers).map_err(|error| self.page_refusal(error))? {
                 if page.is_compact() {
                     let tasks = self.task_table()?;
                     for raw_id in page.readers_ids(&cell, Some(tasks)) {
@@ -917,9 +926,9 @@ impl<'a> LastAnswer for Answer<'a> {
         for &name in self.with_findings.iter() {
             let count = match self.work.as_ref().and_then(|work| work.rows.get(&name)) {
                 Some(slot) => slot.as_ref().map(|row| row.findings),
-                None => match self.stored {
-                    Some(stored) => stored.finding(name),
-                    None => self.rows.get(&name).map(|row| row.findings),
+                None => match self.rows.get(&name) {
+                    Some(row) => Some(row.findings),
+                    None => self.stored.and_then(|stored| stored.finding(name)),
                 },
             };
             let count = count.ok_or(LastError::FindingRow { task: name })?;

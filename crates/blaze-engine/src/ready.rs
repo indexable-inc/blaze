@@ -313,7 +313,7 @@ pub enum Event<'a, 'p> {
     Ran(Returned<'a>),
     /// The growth an [`Action::Grow`] asked for: every task `by`'s result names.
     Grown { by: Name, planned: &'p [Planned] },
-    /// Nothing happened by `now`: the deadline is checked.
+    /// Nothing happened by `now`. A tick at the deadline expires the wait.
     Tick,
 }
 
@@ -730,7 +730,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             self.started = now;
             self.deadline = Time(now.0.saturating_add(self.limits.deadline.0));
         }
-        if now.0 > self.deadline.0 {
+        // A completion stamped at the deadline is on time. A timer firing then
+        // must end the wait, even when the absolute deadline saturated at MAX.
+        if now.0 > self.deadline.0 || (now.0 == self.deadline.0 && matches!(event, Event::Tick)) {
             let waiting = self.next_wait().map_or(Wait::Start, |(waiting, _)| waiting);
             return Err(Error::Deadline { waiting, parked: self.longest_parked(), deadline: self.deadline });
         }
@@ -746,8 +748,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 }
                 self.open(out)
             }
-            (_, Event::Tick) => Ok(Stepped::Going(self)),
-            (_, event) => Err(Error::OutOfTurn { event: event.what() }),
+            (State::Start | State::Ticking { .. } | State::Growing { .. }, Event::Tick) => Ok(Stepped::Going(self)),
+            (State::Ticking { .. } | State::Growing { .. }, event @ Event::Start)
+            | (State::Start | State::Growing { .. }, event @ Event::Ran(_))
+            | (State::Start | State::Ticking { .. } | State::Growing { .. }, event @ Event::Grown { .. }) => {
+                Err(Error::OutOfTurn { event: event.what() })
+            }
         }
     }
 

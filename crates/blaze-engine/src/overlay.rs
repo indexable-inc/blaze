@@ -205,7 +205,7 @@ impl CellDelta {
     #[inline]
     pub const fn wakes_bloom(&self, bloom: Option<ModBloom>) -> bool {
         match (self.mask, bloom) {
-            (None, _) => true,
+            (None, Some(_) | None) => true,
             (Some(_), None) => true,
             (Some(bits), Some(reader_bloom)) => (reader_bloom.0 & bits) != 0,
         }
@@ -334,12 +334,15 @@ impl<'a> ReadAudit<'a> {
             }
             for cell in answer.read_cells(reader)?.into_iter().flatten() {
                 if answer.row_facts(cell.of)?.is_none() && !answer.has_cell(&cell)? {
-                    audit.membership(reader, cell, true);
+                    audit.membership(reader, cell, true)?;
                 }
             }
             Ok(())
         })?;
         audit.refresh_examples(answer);
+        if let Some(error) = answer.refusal() {
+            return Err(error);
+        }
         Ok(audit)
     }
 
@@ -360,7 +363,7 @@ impl<'a> ReadAudit<'a> {
                 audit.signatures += readers.len() as u64;
             } else {
                 for &reader in readers.iter() {
-                    audit.membership(reader, id, true);
+                    audit.ordinary_membership(reader, id, true);
                 }
             }
         }
@@ -412,29 +415,37 @@ impl<'a> ReadAudit<'a> {
         self.examples_changed = false;
     }
 
-    fn membership(&mut self, reader: Name, id: CellId, missing: bool) {
+    fn membership(&mut self, reader: Name, id: CellId, missing: bool) -> Result<(), LastError> {
         if id.of.kind == Kind::Signature {
-            if missing {
-                self.signatures += 1;
+            self.signatures = if missing {
+                self.signatures.checked_add(1)
             } else {
-                self.signatures -= 1;
-            }
+                self.signatures.checked_sub(1)
+            }.ok_or(LastError::CertificateCount {
+                task: reader, column: "undefined signature reads", previous: u32::try_from(self.signatures).unwrap_or(u32::MAX),
+            })?;
         } else {
-            let changed = if missing { self.missing.insert((reader, id)) } else { self.missing.remove(&(reader, id)) };
-            // A failure after all eight reported readers cannot change their examples.
-            self.examples_changed |= changed && self.examples[7].is_none_or(|(last, _)| reader <= last);
+            self.ordinary_membership(reader, id, missing);
         }
+        Ok(())
+    }
+
+    fn ordinary_membership(&mut self, reader: Name, id: CellId, missing: bool) {
+        let changed = if missing { self.missing.insert((reader, id)) } else { self.missing.remove(&(reader, id)) };
+        // A failure after all eight reported readers cannot change their examples.
+        self.examples_changed |= changed && self.examples[7].is_none_or(|(last, _)| reader <= last);
     }
 
     /// First reclassify standing memberships whose definer or cell changed presence.
     /// Then the net membership delta is valued entirely at the final availability.
-    fn advance(&mut self, before: &Answer<'_>, work: &Work<'_>) {
+    fn advance(&mut self, before: &Answer<'_>, work: &Work<'_>) -> Result<(), LastError> {
         let row_exists = |name: &Name| work.rows.get(name).map_or_else(|| before.rows.contains_key(name), Option::is_some);
         let has_cell = |id: &CellId| work.cells.get(id).map_or_else(|| before.cells.contains_key(id), Option::is_some);
         self.examples_changed |= self.examples.iter().flatten().any(|(reader, _)| work.rows.contains_key(reader));
         for (&name, row) in work.rows.iter() {
             let old = before.rows.get(&name);
-            self.heads -= usize::from(old.is_some_and(|r| r.phase.stage == Stage::Heads));
+            self.heads = self.heads.checked_sub(usize::from(old.is_some_and(|r| r.phase.stage == Stage::Heads)))
+                .ok_or(LastError::CertificateCount { task: name, column: "heads", previous: 0 })?;
             self.heads += usize::from(row.as_ref().is_some_and(|r| r.phase.stage == Stage::Heads));
             if old.is_some() == row.is_some() || work.plant == Plant::SkipDefinerReaders {
                 continue;
@@ -446,7 +457,7 @@ impl<'a> ReadAudit<'a> {
                 let missing = row.is_none() && !has_cell(id);
                 if missing != was_missing {
                     for &reader in readers.iter() {
-                        self.membership(reader, *id, missing);
+                        self.membership(reader, *id, missing)?;
                     }
                 }
             }
@@ -460,7 +471,7 @@ impl<'a> ReadAudit<'a> {
             if cell.is_some() != before.cells.contains_key(id) {
                 if let Some(readers) = before.readers.get(id) {
                     for &reader in readers.iter() {
-                        self.membership(reader, *id, cell.is_none());
+                        self.membership(reader, *id, cell.is_none())?;
                     }
                 }
             }
@@ -468,10 +479,11 @@ impl<'a> ReadAudit<'a> {
         for (id, edits) in work.readers.iter() {
             if !row_exists(&id.of) && !has_cell(&id) {
                 for (reader, added) in edits.iter() {
-                    self.membership(reader, id, added);
+                    self.membership(reader, id, added)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Cold fast path of [`Self::advance`] when `before` is completely empty (`rows`, `cells`,
@@ -483,11 +495,11 @@ impl<'a> ReadAudit<'a> {
     /// - In `work.readers` (ascending `(id.of, id.cell)` order), caches `last_of: Option<(Name, bool)>`
     ///   so `work.rows` is probed once per distinct definer `id.of` instead of per cell, and
     ///   `work.cells` is probed only when `!row_exists`.
-    fn advance_cold(&mut self, work: &Work<'_>) {
-        self.advance_cold_impl::<false>(work);
+    fn advance_cold(&mut self, work: &Work<'_>) -> Result<(), LastError> {
+        self.advance_cold_impl::<false>(work)
     }
 
-    fn advance_cold_impl<const SKIP_CELL_CHECK: bool>(&mut self, work: &Work<'_>) {
+    fn advance_cold_impl<const SKIP_CELL_CHECK: bool>(&mut self, work: &Work<'_>) -> Result<(), LastError> {
         self.examples_changed |= self.examples.iter().flatten().any(|(reader, _)| work.rows.contains_key(reader));
         self.heads += work.rows.values().flatten().filter(|r| r.phase.stage == Stage::Heads).count();
         let mut last_of: Option<(Name, bool)> = None;
@@ -507,9 +519,10 @@ impl<'a> ReadAudit<'a> {
                 continue;
             }
             for (reader, added) in edits.iter() {
-                self.membership(reader, id, added);
+                self.membership(reader, id, added)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -588,7 +601,9 @@ impl<'a> Answer<'a> {
             }
         }
         let mut audit = ReadAudit {
-            heads: record.heads as usize, signatures: record.signatures,
+            heads: usize::try_from(record.heads).map_err(|_| EngineError::AuditCount {
+                base, field: "heads", count: record.heads, limit: usize::MAX as u64,
+            })?, signatures: record.signatures,
             missing: BTreeSet::new_in(alloc), examples: [None; 8], examples_changed: false,
         };
         let mut last = None;
@@ -609,7 +624,7 @@ impl<'a> Answer<'a> {
                 return Err(EngineError::AuditWitness { base, reader, cell: id });
             }
             last = Some((reader, id));
-            audit.membership(reader, id, true);
+            audit.ordinary_membership(reader, id, true);
         }
         audit.refresh_examples(self);
         if let Some(error) = self.refusal() {
@@ -624,6 +639,10 @@ impl<'a> Answer<'a> {
 /// [`Fold`], which reads them once at the end; nothing else writes them but the overlay.
 pub struct Work<'a> {
     alloc: SharedAlloc<'a>,
+    // Keep the original base across folds that accumulate unpublished changes.
+    base_serial: Gen,
+    // A detached overlay must carry its refusal even if applied to another answer.
+    refusal: Option<LastError>,
     serial: Gen,
     /// The bug the simulation plants (overlay.rs and [`Work::generations`] read it).
     plant: Plant,
@@ -731,12 +750,35 @@ impl<'a> Work<'a> {
         self.serial
     }
 
+    pub(crate) fn base_serial(&self) -> Gen {
+        self.base_serial
+    }
+
+    fn validate_base(&self, answer: &Answer<'_>) -> Result<(), LastError> {
+        if let Some(error) = answer.refusal().or(self.refusal) {
+            return Err(error);
+        }
+        if self.base_serial != answer.serial || self.serial <= self.base_serial {
+            return Err(LastError::Pages(crate::pages::PagesError::Base { serial: self.base_serial }));
+        }
+        Ok(())
+    }
+
     /// The in-memory form's end: `answer`, the last answer this request read, becomes the next
     /// by this request's writes, table by table; the owed sets are replaced whole.
+    /// Invalid work leaves the tables untouched and records a [`LastAnswer::refusal`].
+    /// Page-backed answers require [`Fold::fold`] to retain their delta.
     pub fn apply_to(self, answer: &mut Answer<'a>) {
+        if let Err(error) = self.validate_base(answer) {
+            answer.read_audit = Some(Err(error));
+            return;
+        }
+        if answer.stored.is_some() {
+            answer.read_audit = Some(Err(LastError::Pages(crate::pages::PagesError::Base { serial: answer.serial })));
+            return;
+        }
         let alloc = self.alloc;
-        let cold = answer.stored.is_none()
-            && answer.rows.is_empty()
+        let cold = answer.rows.is_empty()
             && answer.cells.is_empty()
             && answer.readers.is_empty()
             && answer.by_file.is_empty()
@@ -748,10 +790,10 @@ impl<'a> Work<'a> {
         }
         let mut read_audit = answer.read_audit.take();
         if let Some(Ok(audit)) = read_audit.as_mut() {
-            if cold {
-                audit.advance_cold(&self);
-            } else {
-                audit.advance(answer, &self);
+            let advanced = if cold { audit.advance_cold(&self) } else { audit.advance(answer, &self) };
+            if let Err(error) = advanced {
+                answer.read_audit = Some(Err(error));
+                return;
             }
         }
         answer.serial = self.serial;
@@ -858,6 +900,7 @@ impl<'a> Fold<'a> for Answer<'a> {
 
     fn fold(mut self, work: Work<'a>) -> Result<Answer<'a>, EngineError> {
         if self.stored.is_some() {
+            work.validate_base(&self)?;
             let audited = self.read_audit.take().transpose()?.is_some();
             let alloc = work.alloc;
             self.keep_work(work)?;
@@ -867,6 +910,9 @@ impl<'a> Fold<'a> for Answer<'a> {
             return Ok(self);
         }
         work.apply_to(&mut self);
+        if let Some(error) = self.refusal() {
+            return Err(error.into());
+        }
         Ok(self)
     }
 }
@@ -943,6 +989,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         }
         let work = Work {
             alloc,
+            base_serial: Gen(last.serial().0),
+            refusal: None,
             serial,
             plant,
             rows: BTreeMap::new_in(alloc),
@@ -962,6 +1010,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
     /// The last answer and this request's writes, for the form's [`Fold`].
     pub fn into_parts(mut self) -> (L, Work<'a>) {
+        self.work.refusal = self.last.refusal().or_else(|| {
+            self.refused().then_some(LastError::Pages(crate::pages::PagesError::Total {
+                page: crate::pages::ROOT_PAGE,
+                field: "refused overlay",
+            }))
+        });
         self.work.cells.finish_order();
         (self.last, self.work)
     }
@@ -1077,6 +1131,22 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// Like [`Self::take_row`], plus a conservative `has_grown` hint (`false` only when the
     /// single-page fast path proved `name` has no `FILES` entry in `last` or `work.by_file`).
     pub(crate) fn take_row_with_grown(&mut self, name: Name) -> Result<Option<(Taken<'a>, bool)>, EngineError> {
+        let taken = self.detach_row(name)?;
+        // A later wave may retain an edge but observe different identifiers.
+        // Invalidate only explicit writes from the previous incarnation here.
+        if !self.work.reader_blooms.is_empty() {
+            if let Some((row, _)) = &taken {
+                for &id in row.reads.iter() {
+                    if let Some(filter) = self.work.reader_blooms.get_mut(&(id, name)) {
+                        *filter = None;
+                    }
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    fn detach_row(&mut self, name: Name) -> Result<Option<(Taken<'a>, bool)>, EngineError> {
         let alloc = self.work.alloc;
         if let Some(slot) = self.work.rows.get_mut(&name) {
             self.replaced_again.insert(name);
@@ -1205,7 +1275,10 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         for (id, seen) in row.reads.iter() {
             if self.stale.contains_key(id) && *seen != self.digest(id) {
                 if let Some(count) = self.stale.get_mut(id) {
-                    *count += 1;
+                    match count.checked_add(1) {
+                        Some(next) => *count = next,
+                        None => self.refused.store(true, Ordering::Relaxed),
+                    }
                 }
             }
         }
@@ -1675,7 +1748,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                                 None => last.read_of(task, cell)?.found != Found::NotRead,
                             }
                         }
-                        (None, _) | (Some(_), None) => false,
+                        (None, Some(_) | None) | (Some(_), None) => false,
                     };
                     if added == had {
                         return Ok(false);
@@ -1967,6 +2040,8 @@ mod cold_apply_tests {
         let readers = if use_paired { paired.try_finish(alloc) } else { mapped.try_finish(alloc) }?;
         Ok(Work {
             alloc,
+            base_serial: Gen(0),
+            refusal: None,
             serial: Gen(1),
             plant: Plant::None,
             rows,
@@ -1983,7 +2058,7 @@ mod cold_apply_tests {
     fn apply_reference<'a>(work: Work<'a>, answer: &mut Answer<'a>) {
         let alloc = work.alloc;
         let mut audit = ReadAudit::from_answer(answer, alloc);
-        audit.advance(answer, &work);
+        audit.advance(answer, &work).expect("consistent reference counts");
         answer.serial = work.serial;
         for (name, row) in work.rows.into_iter() {
             match row {
@@ -2078,11 +2153,11 @@ mod cold_apply_tests {
             let work = build_cold_work(seed, true, alloc).map_err(|e| broke_harness(format_args!("cold work: {e}")))?;
             let mut audit_ref = ReadAudit::from_answer(&empty, alloc);
             let mut audit_cold = ReadAudit::from_answer(&empty, alloc);
-            audit_ref.advance(&empty, &work);
+            audit_ref.advance(&empty, &work).expect("consistent reference counts");
             if skip_cell_check {
-                audit_cold.advance_cold_impl::<true>(&work);
+                audit_cold.advance_cold_impl::<true>(&work).expect("consistent cold counts");
             } else {
-                audit_cold.advance_cold_impl::<false>(&work);
+                audit_cold.advance_cold_impl::<false>(&work).expect("consistent cold counts");
             }
             if audit_ref.heads == audit_cold.heads
                 && audit_ref.signatures == audit_cold.signatures
@@ -2101,6 +2176,109 @@ mod cold_apply_tests {
                 )))
             }
         });
+    }
+
+    #[test]
+    fn invalid_detached_work_cannot_change_the_answer() -> Result<(), EngineError> {
+        let alloc = blaze_own::testing::heap().shared();
+        let id = mk_cell(mk_name(Kind::Given, 1), 1);
+        for (base, next, target, refused) in [
+            (0, 0, 0, false),
+            (u64::MAX, 0, u64::MAX, false),
+            (1, 2, 0, false),
+            (1, 2, 1, true),
+        ] {
+            for direct in [false, true] {
+                let mut last = Answer::new_in(alloc);
+                last.serial = Gen(base);
+                let mut overlay = Overlay::new_in(last, Gen(next), Plant::None, alloc)?;
+                overlay.set_cell(id, Some(ContentId([1; 32])));
+                if refused {
+                    overlay.refuse();
+                }
+                let (mut answer, work) = overlay.into_parts();
+                answer.serial = Gen(target);
+                if direct {
+                    work.apply_to(&mut answer);
+                    assert!(answer.refusal().is_some());
+                    assert_eq!(answer.serial, Gen(target));
+                    assert!(answer.cells.is_empty());
+                } else {
+                    assert!(matches!(answer.fold(work), Err(EngineError::Last { .. })));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_cell_lookup_cannot_certify_absence() {
+        struct Refused;
+        impl crate::StoredPages for Refused {
+            fn page(&self, _: Name) -> Result<Option<&crate::pages::VerifiedPage<'_>>, crate::pages::PagesError> {
+                Err(crate::pages::PagesError::Base { serial: Gen(1) })
+            }
+            fn finding(&self, _: Name) -> Option<u32> { None }
+            fn refusal(&self) -> Option<crate::pages::PagesError> { None }
+            fn visit_rows(&self, _: &mut dyn FnMut(Name) -> Result<(), LastError>) -> Result<(), LastError> {
+                Err(LastError::Pages(crate::pages::PagesError::Base { serial: Gen(1) }))
+            }
+        }
+        let alloc = blaze_own::testing::heap().shared();
+        let reader = mk_name(Kind::BodyCheck, 1);
+        let file = mk_name(Kind::FileItems, 1);
+        let id = mk_cell(mk_name(Kind::CrateScope, 1), 1);
+        let fresh = || {
+            let mut answer = Answer::from_pages(&Refused, Gen(1), alloc);
+            let reads = Vec::from_slice_in(&[(id, ABSENT)], alloc);
+            answer.rows.insert(reader, mk_row(reader, Stage::Bodies, file, reads, alloc));
+            answer
+        };
+        let answer = fresh();
+        let view = crate::DeltaAnswerView::open(&answer, &[], Alloc::from(alloc));
+        assert_eq!(view.refusal(), None);
+        assert_eq!(view.stands(reader), None);
+        blaze_own::DropWith::drop_with(view, Alloc::from(alloc));
+        let answer = fresh();
+        assert!(matches!(answer.saw(reader, id), Err(LastError::Pages(_))));
+        assert_eq!(answer.stands(reader), None);
+        assert!(!answer.content_eq(id, &ABSENT));
+    }
+
+    #[test]
+    fn replacement_drops_the_previous_waves_filter() -> Result<(), EngineError> {
+        let alloc = blaze_own::testing::heap().shared();
+        let reader = mk_name(Kind::BodyCheck, 1);
+        let file = mk_name(Kind::FileItems, 1);
+        let id = mk_cell(mk_name(Kind::CrateScope, 1), 1);
+        let row = || mk_row(reader, Stage::Bodies, file, Vec::from_slice_in(&[(id, ABSENT)], alloc), alloc);
+        let mut overlay = Overlay::new_in(Answer::new_in(alloc), Gen(1), Plant::None, alloc)?;
+        overlay.put_row(reader, row());
+        overlay.set_reader_bloom(id, reader, ModBloom(1));
+        assert!(overlay.take_row(reader)?.is_some());
+        overlay.put_row(reader, row());
+        assert!(CellDelta::masked(id, 2).wakes_bloom(overlay.reader_bloom(&id, reader)));
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_a_head_refuses_an_inconsistent_restored_count() -> Result<(), EngineError> {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut answer = Answer::new_in(alloc);
+        let name = mk_name(Kind::Given, 1);
+        let file = mk_name(Kind::FileItems, 1);
+        answer.rows.insert(name, mk_row(name, Stage::Heads, file, Vec::new_in(alloc), alloc));
+        let base = Key(name.subject);
+        answer.restore_read_audit(base, ReadAuditRecord {
+            base, heads: 0, signatures: 0, missing: core::iter::empty::<(Name, CellId)>(),
+        }, alloc)?;
+        let mut view = Overlay::new_in(answer, Gen(1), Plant::None, alloc)?;
+        assert!(view.take_row(name)?.is_some());
+        let (answer, work) = view.into_parts();
+        assert!(matches!(answer.fold(work), Err(EngineError::Last {
+            error: LastError::CertificateCount { column: "heads", .. }
+        })));
+        Ok(())
     }
 
     #[test]

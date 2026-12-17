@@ -81,6 +81,8 @@ pub enum Refusal {
     DefinedTwice { name: Name, cell: Cell },
     /// K1: one cell was given with two digests to one task: its source moved under it.
     ReadTwoDigests { name: Name, read: CellId },
+    /// K1: the task already took its complete list for this run.
+    ReadsTaken { name: Name },
     /// K2: a task asked for a result after the host refused one of its reads.
     ResultAfterRefusal { name: Name, read: CellId },
     /// A Need of more than [`NEEDS_CAP`] cells.
@@ -101,6 +103,7 @@ impl fmt::Display for Refusal {
             Refusal::CannotPlan { kind, ask } => write!(f, "kind {} cannot plan {ask:?}", kind.name()),
             Refusal::DefinedTwice { name, cell } => write!(f, "K3: {name:?} defines {cell:?} twice"),
             Refusal::ReadTwoDigests { name, read } => write!(f, "K1: {name:?} was given {read:?} with two digests"),
+            Refusal::ReadsTaken { name } => write!(f, "K1: {name:?} already took its read list"),
             Refusal::ResultAfterRefusal { name, read } => {
                 write!(f, "K2: {name:?} gave a result after its read of {read:?} was refused; it must return Need")
             }
@@ -489,7 +492,9 @@ impl<'r, 'a> Recorded<'r, 'a> {
                 continue;
             }
             if self.source.digest(id) != *digest {
-                return Err(Refusal::ReadTwoDigests { name: self.reader, read: *id });
+                let refusal = Refusal::ReadTwoDigests { name: self.reader, read: *id };
+                self.log.borrow_mut().refusal.get_or_insert(refusal);
+                return Err(refusal);
             }
         }
         self.log.borrow_mut().reads.extend_from_slice(reads);
@@ -526,7 +531,7 @@ impl<'r, 'a> Recorded<'r, 'a> {
         Some(needs)
     }
 
-    /// The read list for the result, taken (K1). Refused after a refused read (K2).
+    /// Take the run's complete read list once (K1). Refused after a refused read (K2).
     pub fn reads(&self) -> Result<ReadList<'a>, Refusal> {
         let mut log = self.log.borrow_mut();
         if let Some(needs) = log.refused.as_ref() {
@@ -537,11 +542,11 @@ impl<'r, 'a> Recorded<'r, 'a> {
         }
         let reads = core::mem::replace(&mut log.reads, Vec::new_in(self.alloc));
         let result = ReadList::sorted(self.reader, reads);
-        // Sorting consumed the log. A retry must not certify an empty list
-        // after a conflicting observation.
-        if let Err(refusal) = &result {
-            log.refusal = Some(*refusal);
-        }
+        // Both paths consumed the log. A second call must never certify a suffix.
+        log.refusal = Some(match &result {
+            Ok(_) => Refusal::ReadsTaken { name: self.reader },
+            Err(refusal) => *refusal,
+        });
         result
     }
 
@@ -713,6 +718,27 @@ impl<'k, 'a, C: ?Sized> Kinds<'k, 'a, C> {
 #[cfg(test)]
 mod stage_order_tests {
     use super::*;
+
+    #[test]
+    fn placed_conflicts_and_consumed_logs_cannot_certify_empty_reads() {
+        struct Final;
+        impl Source for Final {
+            fn digest(&self, _: &CellId) -> ContentId { ContentId([1; 32]) }
+            fn is_final(&self, _: Name, _: Name) -> bool { true }
+            fn hit(&self, _: Name, _: Key) -> Option<RowFacts> { None }
+            fn row(&self, _: Name) -> Option<RowFacts> { None }
+        }
+        let name = Name::new(Kind::BodyCheck, ContentId([2; 32]));
+        let read = CellId { of: Name::new(Kind::Signature, ContentId([3; 32])), cell: ROW_CELL };
+        let host = Recorded::new(&Final, name, crate::sim::alloc());
+        let conflict = Refusal::ReadTwoDigests { name, read };
+        assert_eq!(host.placed(&[(read, ContentId([4; 32]))]), Err(conflict));
+        assert_eq!(host.reads(), Err(conflict));
+        let fresh = host.record();
+        assert!(fresh.cell(&read).is_ok());
+        assert_eq!(fresh.reads().expect("one answered read").len(), 1);
+        assert_eq!(fresh.reads(), Err(Refusal::ReadsTaken { name }));
+    }
 
     #[test]
     fn lints_depends_only_on_units_and_outlines_never_on_scripts_names_heads_or_bodies() {
