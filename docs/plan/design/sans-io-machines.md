@@ -121,10 +121,10 @@ combinators directly as `Request`s:
 
 ### `TaskFrame`: cross-thread migration without `Pin`
 
-A paused machine paired with its bump arena is safe to move across worker threads without `Pin`:
-under [drop-with.md](drop-with.md), `FrameVec<'id, T>` and `Ref32<'id, T>` store `NonNull<T>` into
-heap-allocated arena chunks (or relative 32-bit offsets) and **zero** back-pointers to the `Frame`
-header struct itself. `TaskFrame` pairs the owned arena with an existentially branded machine state
+Moving a paused machine with its arena requires the backing blocks to stay in place.
+A [canonical vector](using-alloc-unification.md) stores no pointer to the frame header.
+Reestablish the same allocation authority before growth or [teardown](drop-with.md).
+`TaskFrame` pairs the owned arena with an existentially branded machine state
 (`Send` iff the state's payload is `Send`) and tracks `in_flight_dma: u32`: resetting or dropping
 the arena while a cancelled kernel DMA operation is still in flight is refused until all cancelled
 CQEs drain (preventing kernel DMA use-after-free by construction).
@@ -227,7 +227,7 @@ Groups: `file` (`Open`, `Close`, `Read`, `ReadInto`, `ReadMany`, `WriteFrom`, `F
 
 | Wave | What | Effort |
 |---|---|---|
-| 1 | **ABI & compiler foundation (landed in #2850):** `EffectSet::SUSPEND` (`FnHeader` bit 16); `#[blaze::handle]` two-tier firewall (`blaze-surface`, `blaze-typeck`, `blaze-ladder`); `crates/blaze-machine` (`Request`, `Waiting`, `Ask`, `Race`, `Batch`, `Call`, `Machine`, `TaskFrame`, `Handler`, `Script`); `crates/blaze-core/src/{handle,request}.rs` (`Handle<'io, K>`, `HandleTable`, typestate `File`, `DmaBuf`, `SimHandler` + DSTs) | `[████░░░░░░]` |
+| 1 | **ABI & compiler foundation (landed in #2850):** `EffectSet::SUSPEND` (`FnHeader` bit 16); `#[blaze::handle]` two-tier firewall (`blaze-surface`, `blaze-typeck`, `blaze-ladder`); `crates/blaze-machine` (`Request`, `Waiting`, `Ask`, `Race`, `Batch`, `Call`, `Machine`, `TaskFrame`, `Handler`, `Script`); `crates/blaze-core/src/handle.rs` and `crates/blaze-core/src/request.rs` (`Handle<'io, K>`, `HandleTable`, typestate `File`, `DmaBuf`, `SimHandler` + DSTs) | `[████░░░░░░]` |
 | 2 | **Compiler `.do` + `defer`, effect polymorphism, LIR Machine pass & generic `DriverHandler` (landed):** postfix `.do` (`DO_EXPR`/`Expr::Do`) + `local-borrow-across-do`; context-sensitive lexical `defer { ... }` (`DEFER_EXPR`/`Expr::Defer`); `EffectRowSet` + `LoweringMode::{PlainFn, MachineCoroutine}` + `SuspendBehindDyn`; `blaze-lir::coroutine_machine` zero-`Pin` splitter; `Chain<A, B>` + `blaze-machine::graph` verifier & Lean 4 emitter; non-monomorphized `DriverHandler<D>` + `FixedBufIndex`/`FixedFileSlot`; `bstd::machine`, `Cx::drive_machine`, `HttpExchangeMachine` | `[███████░░░]` |
 | 3 | **Syscall Effects, live `.do`/`defer` codegen, `Join`/`LeasedBuf`/`RecordHandler` & first real ports (landed):** 8-domain `SyscallSet` (`blaze-ty`) + 0-dep `blaze-sys::effects` Seatbelt SBPL / Linux seccomp policy synthesizer + sound `blaze-typeck`/`blaze-lint` sans-IO checks; `Join<A, B>` + `ScopeBudget`, linear `LeasedBuf<'io>`/`BufferRing`, `RecordHandler<H>` -> `Script` reproducer; `MachineBudget::max_bytes` state-size bound (`blaze-lir`); `Chain`/`Batch` + zero-`Effect`-bridge `DirectFsHandler` + `UringSqePlan` (`blaze-core`); `Cx::run`/`run_with`, `bstd::fs::req` + `AtomicPublishMachine`, `bstd::net::req`; `FetchUnitMachine` (`blaze-fetch`) + `CasRecordPublishMachine` (`blaze-cas`); `blaze-build` LIFO `defer` + `.do` -> `split_machine` codegen | `[████████░░]` |
 | 4 | **Rust `.do`/`defer`, Seccomp BPF compiler, Sim Rule-16 fix & `bstd`/crate ports (landed):** `.do` and `defer` parser and type-checker coverage (`crates/parser/src/tests/do_expr.rs`, `crates/blaze-typeck/src/suite/do_expr.rs`); `#[blaze::max_state_bytes]` & `#[blaze::syscalls]` in `blaze-surface`; cross-platform classic-BPF seccomp compiler + `#![no_std]` BPF VM oracle in `blaze-sys::effects` wired into `linux/confine.rs::build_domain_filter`; Rule-16 decomposition of `Sim::submit` & `Sim::complete` + direct `DirectFsBackend for Sim` (zero `Effect`/`Done` bridge); `bstd::time::req`, `bstd::rng::req`, `procs/hermetic.rs` `DomainMask`->SBPL bridge, `HttpExchangeMachine` `RecordHandler` replay; `blaze-remote` `RemoteCacheMachine` + `bgit` dual-linear-handle `AtomicRefUpdateMachine`; `core::contracts::{requires, ensures}` fix in `blaze-scope` | `[████████░░]` |

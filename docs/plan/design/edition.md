@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: The blaze edition. Rust with eleven opt-in changes (handles that copy themselves, error unions, view types, records, contexts, effects at the border, values that must be used up, contracts and pattern types, compile-time reflection, `&uniq`, early drop), what it removes, the lints that get a crate ready for it, and the order it is built in.
+summary: "Blaze edition defaults, dual canonical projection, expression syntax and the staged language changes."
 date: 2026-11-09
 ---
 # The blaze edition
@@ -15,12 +15,40 @@ panic?). The edition fixes both directions.
 edition = "blaze-2026.11"
 ```
 
-How the opt-in is read, what it changes today (the entry and `std`) and what `blaze new`
-writes: [std](std.md#the-blaze-edition-opting-in).
+See [edition selection](std.md#the-blaze-edition-opting-in) for the manifest and standard
+library. Ordinary Rust editions keep their existing behavior.
 
-A crate on an ordinary edition builds exactly as before (rule `superset-of-rust`). The edition is
-named after the release that introduced it and is cut rarely; it fixes its Rust syntax year (this
-one is Rust 2024 plus what is below) and is separate from which blaze a project pins.
+## Safe by default
+
+[`BlazeEdition`](../../../crates/edition/src/lib.rs) defines the policy for `blaze-2026.11`.
+Crates default to `#![forbid(unsafe_code)]`. Production code denies `unwrap`, `expect`,
+`panic!`, `todo!`, `unimplemented!`, `unreachable!`, unchecked indexing and narrowing `as`.
+Name every finite enum variant, order observable and hashed collections deterministically,
+and [bound wire counts and recursion](using-alloc-unification.md#safety-packs-14).
+Closed effects by default begin in `blaze-2027`.
+
+## Dual canonical projection
+
+The design gives one content-addressed semantic graph two deterministic exports.
+
+- The GitHub `.rs` mirror renders normalized source for review. Repeated export of the
+  same graph must produce identical bytes, independent of checkout paths and traversal order.
+- The compact `.cdb` snapshot encodes items and their references as lossless S-expressions.
+  Import must reconstruct the graph and reproduce every semantic `ItemId` bit for bit.
+  Reject a mismatched identity. Re-export must reproduce the snapshot bytes.
+
+This is a format contract. The checkout has [content keys](../../../crates/blaze-ids/src/lib.rs)
+and [local demand indices](../../../crates/blaze-lazy-demand/src/lib.rs). A local `ItemId(u32)`
+cannot serve as the persistent identity. The snapshot codec and round-trip proof remain open.
+
+Normalize syntax before comparing semantic identities. [ZIR pipe lowering](../../../crates/blaze-zir/src/body/desugar.rs)
+inserts the left operand as the first explicit argument. `x |> f` becomes `f(x)`,
+`x |> f(a)` becomes `f(x, a)` and `x |> obj.m(a)` becomes `obj.m(x, a)`.
+Postfix `x.match { arms }` means `match x { arms }` with the same exhaustiveness rules.
+The [formatter](../../../crates/blaze-fmt/src/matches.rs) handles this spelling.
+Full parser support remains a target.
+
+## Design criteria
 
 Three tests decide what goes in:
 
@@ -161,7 +189,7 @@ by its type and name; a whole `Io` cannot be asked for.
 
 ## What the edition removes
 
-Each is a hard error in the edition and a lint (below) in any crate before it.
+These proposed removals extend the defaults above. The migration lints follow.
 
 | removed | instead |
 |---|---|
@@ -197,7 +225,7 @@ is an error. Where a mechanical fix exists, `blaze check --fix` applies it.
 | `blaze::mut_ref` | `&mut` and `ref mut` where `&uniq` is available | rewrites to `&uniq` and `ref uniq` |
 | `blaze::handle_clone` | `.clone()` on a `Handle` (once change 1 exists) | removes it |
 | `blaze::error_wrapper` | an error enum that is only `From` variants (once change 2 exists) | rewrites to a union |
-| `blaze::undeclared_effect` | a function that may panic, allocate from the global heap, block or not return where its `#[blaze::expect(..)]`, its trait method's, a module's default or the gate (`#![blaze::effects]`, which the edition turns on) does not allow it ([effects](effects.md)); `deny` wherever something is declared | writes the list with the missing words: under the gate, `#[blaze::may(..)]` with exactly the inferred effects on every function that needs one |
+| `blaze::undeclared_effect` | a function that may panic, allocate from the global heap, block or not return where its `#[blaze::expect(..)]`, its trait method's, a module's default or the gate (`#![blaze::effects]`) does not allow it ([effects](effects.md)); `deny` wherever something is declared | writes the list with the missing words: under the gate, `#[blaze::may(..)]` with exactly the inferred effects on every function that needs one |
 | `blaze::unfulfilled_effect` | a word of a function's own list for an effect it is proved not to have, private or public; `deny` | takes the word off |
 | `blaze::negative_effect` | `#[blaze::nopanic]`, `#[blaze::noalloc]`, `#[blaze::nonblocking]` where effects are declared positively | rewrites to the `#[blaze::expect(..)]` they stand for |
 | `blaze::many_bools` | a call passing two or more bare `bool` literals by position ([records](records.md), change 4) | none: suggests a record parameter |
