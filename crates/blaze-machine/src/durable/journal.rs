@@ -1,6 +1,6 @@
 //! Bounded journal storage and its versioned wire format.
 
-use super::codec::{CborReader, CborWriter, encoded, sha256_one_shot};
+use super::codec::{CborReader, CborWriter, decode_canonical, encoded, sha256_one_shot};
 use super::{
     DEFAULT_JOURNAL_CAP, DEFAULT_PAYLOAD_CAP, DurableCodec, DurableError, DurablePlant,
     JOURNAL_MAGIC, JOURNAL_VERSION, SchemaHash,
@@ -113,7 +113,7 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
     }
 
     /// Appends one entry with the next strictly monotonic sequence number.
-    /// A new request invalidates the checkpoint before its effect can run.
+    /// Either half of a transition invalidates a prior checkpoint.
     pub fn append(
         &mut self,
         schema_hash: SchemaHash,
@@ -134,10 +134,13 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         let mut buf = FixedVec::new();
         buf.try_extend(payload.iter().copied())
             .map_err(|full| DurableError::PayloadTooLarge { actual: payload.len(), cap: full.cap })?;
+        // A stopped outcome is encoded as an event immediately after a request.
+        let transition = kind != JournalKind::Event
+            || self.entries().last().is_some_and(|entry| entry.kind == JournalKind::Request);
         self.entries.push(JournalEntry { seq, schema_hash, kind, payload: buf })
             .map_err(|full| DurableError::JournalFull { cap: full.cap })?;
         self.next_seq = next;
-        if kind == JournalKind::Request {
+        if transition {
             self.state_snapshot.clear();
             self.suspend_point_id = 0;
         }
@@ -178,13 +181,19 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         }
         let mut tmp = [0u8; MAX_PAYLOAD];
         let written = machine.encode_durable(&mut tmp)?;
-        self.set_snapshot(suspend_point_id, encoded(&tmp, written)?)
+        if written == 0 && suspend_point_id == 0 {
+            return Err(DurableError::CodecDecode { why: "empty snapshot needs a nonzero ID" });
+        }
+        let bytes = encoded(&tmp, written)?;
+        self.validate_checkpoint_history()?;
+        drop(decode_canonical::<M, MAX_PAYLOAD>(bytes)?);
+        self.set_snapshot(suspend_point_id, bytes)
     }
 
     /// Restores a [`DurableCodec`] machine state directly from this journal's snapshot slot,
     /// verifying `M::SCHEMA_HASH == self.machine_schema`.
     /// Version 1 cannot distinguish an empty snapshot at ID zero from no snapshot.
-    /// Use a nonzero ID for empty states and check that ID before direct restore.
+    /// Use a nonzero ID for empty states. The absent marker is never decoded.
     pub fn restore_state<M: DurableCodec>(&self) -> Result<M, DurableError> {
         if M::SCHEMA_HASH != self.machine_schema {
             return Err(DurableError::SchemaMismatch {
@@ -192,7 +201,11 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
                 actual: M::SCHEMA_HASH,
             });
         }
-        M::decode_durable(self.state_snapshot.as_slice())
+        if self.suspend_point_id == 0 && self.state_snapshot.is_empty() {
+            return Err(DurableError::CodecDecode { why: "no durable snapshot" });
+        }
+        self.validate_checkpoint_history()?;
+        decode_canonical::<M, MAX_PAYLOAD>(self.state_snapshot.as_slice())
     }
 
     /// Encodes this journal into canonical RFC 8949 CBOR with a trailing 32-byte SHA-256

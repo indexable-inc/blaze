@@ -24,6 +24,7 @@ The input is one JSON object:
                        `digest=<digest>` and `archive=<path>`
               sums     hash every `blaze-*.gz`, `blaze-launcher-*.gz`, `blaze-fact-shim-*.gz`,
                        `sysroot-*.bzex01` (and historical `blaze-*.tar.{gz,xz}`) in <dir>,
+                       including library-<digest>.tar.xz in SHA256SUMS only,
                        verifying uncompressed binary `.sha256` sidecars with gzip -dc
                        before merging them into <dir>/SHA256SUMS
                        and writing <dir>/B3SUMS in sorted filename order
@@ -38,13 +39,25 @@ The input is one JSON object:
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, BufRead, Read, Seek, Write},
-    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
-use blaze_fetch::digest::{Algo, Blake3, Hashed, Hashing};
+#[path = "../regular.rs"]
+mod regular;
+#[path = "../release_io.rs"]
+mod release_io;
+#[path = "../staging.rs"]
+mod staging;
+
+use regular::open_regular;
+use release_io::{archive_command, hash_stream, verify_raw_sha256};
+#[cfg(not(target_os = "macos"))]
+use blaze_fetch::digest::Hashing;
+use blaze_fetch::digest::{Algo, Blake3};
 use blaze_script::{
     TempDir, fail,
     input::{self, Fields, Input, InputError},
@@ -78,32 +91,6 @@ fn blake3_hex(bytes: &[u8]) -> String {
     Blake3::of(bytes).hex().as_str().to_owned()
 }
 
-/// Bind the stream to the regular file seen during the directory walk.
-fn open_regular(path: &Path, expected: &fs::Metadata) -> Result<fs::File, String> {
-    let file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    let actual = file.metadata().map_err(|e| format!("stat open {}: {e}", path.display()))?;
-    if !actual.is_file() || (actual.dev(), actual.ino(), actual.len()) != (expected.dev(), expected.ino(), expected.len()) {
-        return Err(format!("{}: file changed before opening", path.display()));
-    }
-    Ok(file)
-}
-
-/// Stream large inputs once, hashing precisely the chunks sent to the writer.
-fn hash_stream(input: impl Read, mut out: impl Write, algo: Algo) -> io::Result<Hashed> {
-    let mut reader = io::BufReader::with_capacity(64 * 1024, input);
-    let mut hash = Hashing::new(algo);
-    loop {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            return Ok(hash.finish());
-        }
-        let len = chunk.len();
-        hash.update(chunk);
-        out.write_all(chunk)?;
-        reader.consume(len);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TreeEntryKind {
     File,
@@ -111,7 +98,9 @@ enum TreeEntryKind {
 }
 
 fn require_directory(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    // A trailing slash or "/." otherwise makes lstat follow a directory symlink.
+    let normalized: PathBuf = path.components().collect();
+    let meta = fs::symlink_metadata(&normalized).map_err(|e| format!("stat {}: {e}", path.display()))?;
     if !meta.is_dir() {
         return Err(format!("{}: expected a directory, refusing links", path.display()));
     }
@@ -327,10 +316,14 @@ fn walk_directory(
                 }
             }
             TreeEntryKind::File => {
-                let file = open_regular(&full, &meta)?;
                 let size = meta.len();
+                let limit = size.checked_add(1).ok_or_else(|| format!("{arc_path}: size overflow"))?;
+                let file = open_regular(&full, &meta)?.take(limit);
                 if let Some(writer) = out.as_deref_mut() {
+                    #[cfg(unix)]
                     let mode = if meta.permissions().mode() & 0o100 != 0 { 0o755 } else { 0o644 };
+                    #[cfg(not(unix))]
+                    let mode = 0o644;
                     write_tar_header(writer, &arc_path, mode, size, b'0', "")?;
                 }
                 let hashed = match out.as_deref_mut() {
@@ -382,29 +375,21 @@ fn verify_digest(kept: &str, actual: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Create exclusively in the destination directory. Neither a previous partial file
-/// nor a symlink at the destination will be opened for writing.
-fn publish(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<(), String>) -> Result<(), String> {
-    let part = path.with_extension(format!("{}.part", std::process::id()));
-    let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&part)
-        .map_err(|e| format!("creating {}: {e}", part.display()))?;
-    let result = write(&mut file).and_then(|()| {
-        file.sync_all().map_err(|e| format!("syncing {}: {e}", part.display()))?;
-        fs::rename(&part, path).map_err(|e| format!("renaming {} -> {}: {e}", part.display(), path.display()))
-    });
-    if let Err(error) = result {
-        if let Err(cleanup) = fs::remove_file(&part) {
-            return Err(format!("{error}; removing {}: {cleanup}", part.display()));
+fn stage_text(path: &Path, text: &str) -> Result<staging::Staged, String> {
+    staging::stage(path, |file| {
+        file.write_all(text.as_bytes()).and_then(|()| file.rewind())
+            .map_err(|e| format!("writing {}: {e}", path.display()))?;
+        let stored = hash_stream(file, io::sink(), Algo::Sha256)
+            .map_err(|e| format!("reading staged {}: {e}", path.display()))?;
+        if stored != blaze_fetch::digest::Hashed::of(Algo::Sha256, text.as_bytes()) {
+            return Err(format!("{}: staged contents differ", path.display()));
         }
-        return Err(error);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn publish_text(path: &Path, text: &str) -> Result<(), String> {
-    publish(path, |file| {
-        file.write_all(text.as_bytes()).map_err(|e| format!("writing {}: {e}", path.display()))
-    })
+    stage_text(path, text)?.publish()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -444,26 +429,33 @@ fn archive_tree(tree_root: &Path, out_dir: &Path) -> Result<(String, PathBuf), S
     }
     let base = ancestor.canonicalize().map_err(|e| format!("resolving {}: {e}", ancestor.display()))?;
     let suffix = absolute.strip_prefix(ancestor).map_err(|e| format!("resolving {}: {e}", out_dir.display()))?;
-    outside_tree(&base.join(suffix))?;
-    fs::create_dir_all(out_dir).map_err(|e| format!("creating {}: {e}", out_dir.display()))?;
+    let planned = base.join(suffix);
+    outside_tree(&planned)?;
+    staging::create_dir_all(&planned)?;
     let dest = out_dir.canonicalize().map_err(|e| format!("resolving {}: {e}", out_dir.display()))?;
+    if dest != planned {
+        return Err(format!("{} changed while creating output directory", out_dir.display()));
+    }
     outside_tree(&dest)?;
-    let out_path = out_dir.join(format!("library-{digest}.tar.xz"));
-    publish(&out_path, |file| {
+    let name = format!("library-{digest}.tar.xz");
+    staging::stage(&dest.join(&name), |file| {
         let mut child = spawn_xz_writer(file.try_clone().map_err(|e| format!("duplicating archive file: {e}"))?)?;
         let written = (|| {
             let stdin = child.stdin.take().ok_or_else(|| "xz writer had no stdin pipe".to_owned())?;
             #[cfg(not(target_os = "macos"))]
             let stdin = TarWriter(stdin, Hashing::new(Algo::Blake3));
             let mut buf = io::BufWriter::with_capacity(256 * 1024, stdin);
-            verify_digest(&digest, &process_tree(tree_root, Some(&mut buf), &digest)?)?;
+            verify_digest(&digest, &process_tree(&tree, Some(&mut buf), &digest)?)?;
             buf.write_all(&[0u8; 1024]).and_then(|()| buf.flush()).map_err(|e| format!("flushing tar stream: {e}"))?;
             #[cfg(not(target_os = "macos"))]
-            let expected = buf.into_inner().map_err(|e| format!("closing tar stream: {e}"))?.1.finish();
-            // Apple's bsdtar rewrites headers, so compare the canonical digest member.
+            {
+                let writer = buf.into_inner().map_err(|e| format!("closing tar stream: {e}"))?;
+                Ok::<_, String>(writer.1.finish())
+            }
             #[cfg(target_os = "macos")]
-            let expected = Hashed::of(Algo::Blake3, format!("{digest}\n").as_bytes());
-            Ok::<_, String>(expected)
+            {
+                Ok::<_, String>(())
+            }
         })();
         let status = child.wait().map_err(|e| format!("waiting for xz compressor: {e}"))?;
         if !status.success() {
@@ -472,42 +464,52 @@ fn archive_tree(tree_root: &Path, out_dir: &Path) -> Result<(String, PathBuf), S
                 Err(e) => format!("{e}; xz compressor exited {status}"),
             });
         }
+        #[cfg(not(target_os = "macos"))]
         let expected = written?;
+        #[cfg(target_os = "macos")]
+        written?;
         // A successful child must actually have emitted an XZ stream.
         let size = file.metadata().map_err(|e| format!("stat compressed archive: {e}"))?.len();
         let footer = size.checked_sub(2).ok_or("empty or truncated xz output")?;
         let mut magic = [0; 6];
         let mut end = [0; 2];
-        file.read_exact_at(&mut magic, 0).and_then(|()| file.read_exact_at(&mut end, footer))
+        file.rewind().and_then(|()| file.read_exact(&mut magic))
+            .and_then(|()| file.seek(io::SeekFrom::Start(footer)))
+            .and_then(|_| file.read_exact(&mut end))
             .map_err(|e| format!("checking xz output: {e}"))?;
         if size <= 32 || size % 4 != 0 || &magic != b"\xfd7zXZ\0" || &end != b"YZ" {
             return Err(format!("invalid xz output ({size} bytes)"));
         }
         file.rewind().map_err(|e| format!("rewinding xz output: {e}"))?;
+        let input = file.try_clone().map_err(|e| format!("duplicating xz output: {e}"))?;
         #[cfg(target_os = "macos")]
-        let mut verifier = archive_command(Command::new("/usr/bin/tar"));
-        #[cfg(target_os = "macos")]
-        verifier.args(["-xJOf", "-", "--", "library/DIGEST"]);
+        {
+            // bsdtar rewrites headers. Verify the entire restored tree, since a
+            // correct DIGEST member alone says nothing about the other members.
+            let tmp = TempDir::new("blaze-library-verify").map_err(|e| format!("tempdir: {e}"))?;
+            let status = archive_command(Command::new("/usr/bin/tar"))
+                .current_dir(tmp.path())
+                .stdin(Stdio::from(input))
+                .args(["-xJf", "-", "--"])
+                .status().map_err(|e| format!("verifying compressed library: {e}"))?;
+            if !status.success() {
+                return Err(format!("verifying compressed library: tar exited {status}"));
+            }
+            let restored = tmp.path().join("library");
+            verify_digest(&digest, &read_digest(&restored)?)?;
+            verify_digest(&digest, &digest_of(&restored)?)?;
+        }
         #[cfg(not(target_os = "macos"))]
-        let mut verifier = archive_command(Command::new("xz"));
-        #[cfg(not(target_os = "macos"))]
-        verifier.args(["-dc", "--"]);
-        if decoded_hash(verifier, file.try_clone().map_err(|e| format!("duplicating xz output: {e}"))?,
-            Algo::Blake3, "xz output")? != expected {
-            return Err("xz output disagrees with library input".to_owned());
+        {
+            let mut verifier = archive_command(Command::new("xz"));
+            verifier.args(["-dc", "--"]);
+            if release_io::decoded_hash(&mut verifier, input, Algo::Blake3, "xz output")? != expected {
+                return Err("xz output disagrees with library input".to_owned());
+            }
         }
         Ok(())
-    })?;
-    Ok((digest, out_path))
-}
-
-fn archive_command(mut command: Command) -> Command {
-    // Drop XZ_OPT, XZ_DEFAULTS, TAR_OPTIONS, GZIP and other ambient overrides.
-    command.env_clear().env("LC_ALL", "C").env("LANG", "C");
-    if let Some(path) = std::env::var_os("PATH") {
-        command.env("PATH", path);
-    }
-    command
+    })?.publish()?;
+    Ok((digest, out_dir.join(name)))
 }
 
 fn spawn_xz_writer(file: fs::File) -> Result<std::process::Child, String> {
@@ -539,31 +541,8 @@ fn is_release_hash_asset(name: &str) -> bool {
     name.starts_with("blaze-") && (name.ends_with(".gz") || name.ends_with(".tar.xz"))
 }
 
-fn decoded_hash(mut decoder: Command, file: fs::File, algo: Algo, name: &str) -> Result<Hashed, String> {
-    let mut child = decoder
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawning decoder for {name}: {e}"))?;
-    let hash = child.stdout.take().ok_or_else(|| format!("decoder for {name}: missing stdout"))
-        .and_then(|stdout| hash_stream(stdout, io::sink(), algo)
-            .map_err(|e| format!("reading decompressed {name}: {e}")));
-    let status = child.wait().map_err(|e| format!("waiting for decoder for {name}: {e}"))?;
-    if !status.success() {
-        return Err(format!("decoder for {name} exited {status}"));
-    }
-    hash
-}
-
-fn verify_raw_sha256(name: &str, mut file: fs::File, expected: &str) -> Result<(), String> {
-    file.rewind().map_err(|e| format!("rewinding {name}: {e}"))?;
-    let mut decoder = archive_command(Command::new("gzip"));
-    decoder.args(["-dc", "--"]);
-    let raw = decoded_hash(decoder, file, Algo::Sha256, name)?;
-    if raw.digest.hex().as_str() != expected {
-        return Err(format!("{name}: uncompressed SHA-256 does not match sidecar"));
-    }
-    Ok(())
+fn is_library_archive(name: &str) -> bool {
+    name.strip_prefix("library-").and_then(|rest| rest.strip_suffix(".tar.xz")).is_some_and(valid_digest)
 }
 
 /// Hash every release `.gz` binary, `.bzex01` sysroot bundle (and historical `.tar.{gz,xz}`
@@ -573,14 +552,15 @@ fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
     require_directory(dir)?;
     let mut assets = Vec::new();
     let mut sidecars = BTreeMap::new();
+    let mut sidecar_inputs = Vec::new();
     let mut sha_entries: Vec<(String, String)> = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))? {
         let entry = entry.map_err(|e| format!("reading entry in {}: {e}", dir.display()))?;
         let path = entry.path();
         let name = entry_name(&entry)?;
         let sidecar = name.strip_suffix(".sha256")
-            .filter(|stem| stem.starts_with("blaze-") || is_release_hash_asset(stem));
-        if is_release_hash_asset(&name) || sidecar.is_some() {
+            .filter(|stem| stem.starts_with("blaze-") || is_release_hash_asset(stem) || is_library_archive(stem));
+        if is_release_hash_asset(&name) || is_library_archive(&name) || sidecar.is_some() {
             let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
             if !meta.is_file() || name.chars().any(char::is_whitespace) {
                 return Err(format!("{}: expected a regular release file without whitespace", path.display()));
@@ -595,21 +575,30 @@ fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
                     return Err(format!("{}: invalid SHA-256 sidecar", path.display()));
                 }
                 sidecars.insert(stem.to_owned(), digest.to_owned());
+                sidecar_inputs.push((path, meta));
             } else {
                 assets.push((name, path, meta));
             }
         }
     }
     assets.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    if assets.is_empty() {
+    if !assets.iter().any(|(name, _, _)| is_release_hash_asset(name)) {
         return Err(format!("{}: no release assets (*.gz, *.bzex01, *.tar.xz) found to hash", dir.display()));
     }
 
     let mut b3_lines = String::new();
     for (name, path, meta) in &assets {
-        let mut file = open_regular(path, meta)?;
-        let hashed = hash_stream(&mut file, io::sink(), Algo::Sha256)
-            .map_err(|e| format!("hashing {}: {e}", path.display()))?;
+        let file = open_regular(path, meta)?;
+        let raw = name.strip_suffix(".gz").and_then(|stem| sidecars.remove(stem).map(|hash| (stem, hash)));
+        let hashed = if let Some((stem, expected)) = raw {
+            let compressed = verify_raw_sha256(name, file, &expected)?;
+            sha_entries.push((stem.to_owned(), expected));
+            compressed
+        } else {
+            let limit = meta.len().checked_add(1).ok_or_else(|| format!("{name}: size overflow"))?;
+            hash_stream(file.take(limit), io::sink(), Algo::Sha256)
+                .map_err(|e| format!("hashing {}: {e}", path.display()))?
+        };
         if hashed.len != meta.len() {
             return Err(format!("{}: size changed during read", path.display()));
         }
@@ -619,14 +608,10 @@ fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
                 return Err(format!("{name}: SHA-256 does not match sidecar"));
             }
         }
-        if let Some(stem) = name.strip_suffix(".gz") {
-            if let Some(expected) = sidecars.remove(stem) {
-                verify_raw_sha256(name, file, &expected)?;
-                sha_entries.push((stem.to_owned(), expected));
-            }
-        }
         sha_entries.push((name.clone(), digest));
-        b3_lines.push_str(&format!("{}  {name}\n", hashed.blake3.hex().as_str()));
+        if is_release_hash_asset(name) {
+            b3_lines.push_str(&format!("{}  {name}\n", hashed.blake3.hex().as_str()));
+        }
     }
     if let Some(name) = sidecars.keys().next() {
         return Err(format!("{name}.sha256: no matching release asset"));
@@ -648,8 +633,19 @@ fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
             Err(e) => return Err(format!("stat {}: {e}", path.display())),
         }
     }
-    publish_text(&sha_path, &sha_lines)?;
-    publish_text(&b3_path, &b3_lines)?;
+    let sha = stage_text(&sha_path, &sha_lines)?;
+    let b3 = stage_text(&b3_path, &b3_lines)?;
+    // Catch changes to early inputs while other archives were being hashed.
+    for (path, meta) in assets.iter().map(|(_, path, meta)| (path, meta))
+        .chain(sidecar_inputs.iter().map(|(path, meta)| (path, meta)))
+    {
+        let current = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !regular::same_file(meta, &current) {
+            return Err(format!("{} changed while generating checksums", path.display()));
+        }
+    }
+    b3.publish()?;
+    sha.publish()?;
     Ok((sha_path, b3_path, assets.len()))
 }
 
@@ -692,6 +688,7 @@ fn verify_selftest() -> Result<(), String> {
     fs::write(tree.join(&unicode), b"utf8").map_err(|e| e.to_string())?;
     let exe_path = nested.join("tool.sh");
     fs::write(&exe_path, b"#!/bin/sh\necho ok\n").map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
 
     // Long path (> 100 chars) to exercise PAX extended header support.
@@ -700,6 +697,7 @@ fn verify_selftest() -> Result<(), String> {
     fs::write(long_dir.join("leaf_with_very_long_filename.rs"), b"pub const X: u32 = 42;\n").map_err(|e| e.to_string())?;
 
     // Symlink entry.
+    #[cfg(unix)]
     std::os::unix::fs::symlink("hello.txt", tree.join("link.txt")).map_err(|e| e.to_string())?;
 
     let d1 = digest_of(&tree)?;
@@ -743,11 +741,13 @@ fn verify_selftest() -> Result<(), String> {
     if d_unpacked != d1 {
         return Err(format!("unpacked digest mismatch: got {d_unpacked}, want {d1}"));
     }
+    #[cfg(unix)]
     let unpacked_mode = fs::metadata(unpacked_lib.join("a/b/c/tool.sh"))
         .map_err(|e| e.to_string())?
         .permissions()
         .mode()
         & 0o777;
+    #[cfg(unix)]
     if unpacked_mode != 0o755 {
         return Err(format!("executable mode lost in archive: got {unpacked_mode:o}, want 755"));
     }
@@ -850,6 +850,35 @@ mod tests {
     }
 
     #[test]
+    fn library_checksum_is_required_only_in_sha_inventory() {
+        let tmp = TempDir::new("blaze-library-inventory").expect("tempdir");
+        let name = format!("library-{}.tar.xz", "a".repeat(64));
+        fs::write(tmp.join(&name), b"library").expect("archive");
+        fs::write(tmp.join("blaze-v0.1-z.gz"), b"asset").expect("asset");
+        let (sha, b3, count) = write_sums(tmp.path()).expect("sums");
+        assert_eq!(count, 2);
+        let expected = format!("{}  {name}", blaze_hex::Hex(&blaze_sha256::digest(b"library")));
+        assert!(fs::read_to_string(&sha).expect("SHA256SUMS").lines().any(|row| row == expected.as_str()));
+        assert!(!fs::read_to_string(b3).expect("B3SUMS").contains(name.as_str()));
+        fs::write(tmp.join(format!("{name}.sha256")), format!("{}  {name}\n", "0".repeat(64))).expect("sidecar");
+        assert!(write_sums(tmp.path()).is_err_and(|e| e.contains("does not match sidecar")));
+    }
+
+    #[test]
+    fn truncated_gzip_does_not_publish_either_manifest() {
+        let tmp = TempDir::new("blaze-library-truncated").expect("tempdir");
+        fs::write(tmp.join("blaze-v0.1-z.gz"), b"\x1f\x8b\x08\0").expect("gzip");
+        fs::write(tmp.join("blaze-v0.1-z.sha256"), format!("{}  blaze-v0.1-z\n", "0".repeat(64))).expect("sidecar");
+        for name in ["SHA256SUMS", "B3SUMS"] {
+            fs::write(tmp.join(name), b"old").expect("old sums");
+        }
+        assert!(write_sums(tmp.path()).is_err());
+        for name in ["SHA256SUMS", "B3SUMS"] {
+            assert_eq!(fs::read(tmp.join(name)).expect("sums"), b"old");
+        }
+    }
+
+    #[test]
     fn conflicting_b3_destination_preserves_previous_sha_sums() {
         let tmp = TempDir::new("blaze-library-sums").expect("tempdir");
         let dir = tmp.path();
@@ -860,12 +889,16 @@ mod tests {
         fs::create_dir(&b3).expect("directory");
         assert!(write_sums(dir).is_err_and(|e| e.contains("B3SUMS")));
         assert_eq!(fs::read(&sha).expect("read"), b"previous");
-        fs::remove_dir(&b3).expect("remove directory");
-        std::os::unix::fs::symlink("SHA256SUMS", &b3).expect("symlink");
-        assert!(write_sums(dir).is_err_and(|e| e.contains("B3SUMS")));
-        assert_eq!(fs::read(&sha).expect("read"), b"previous");
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&b3).expect("remove directory");
+            std::os::unix::fs::symlink("SHA256SUMS", &b3).expect("symlink");
+            assert!(write_sums(dir).is_err_and(|e| e.contains("B3SUMS")));
+            assert_eq!(fs::read(&sha).expect("read"), b"previous");
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_nested_output_before_creating_directories() {
         let tmp = TempDir::new("blaze-library-nested").expect("tempdir");
@@ -885,15 +918,18 @@ mod tests {
     fn refuses_escaping_links_and_interrupted_writes() {
         let tmp = TempDir::new("blaze-library-reject").expect("tempdir");
         let root = tmp.path();
-        let link = root.join("bad");
-        std::os::unix::fs::symlink("../outside", &link).expect("symlink");
-        assert!(digest_of(root).is_err());
-        fs::remove_file(link).expect("remove link");
+        #[cfg(unix)]
+        {
+            let link = root.join("bad");
+            std::os::unix::fs::symlink("../outside", &link).expect("symlink");
+            assert!(digest_of(root).is_err());
+            fs::remove_file(link).expect("remove link");
+        }
 
         let path = root.join("DIGEST");
         publish_text(&path, "original").expect("write");
         assert!(read_digest(root).is_err());
-        let failed = publish(&path, |file| {
+        let failed = staging::stage(&path, |file| {
             file.write_all(b"partial").map_err(|e| e.to_string())?;
             Err("interrupted".to_owned())
         });
@@ -904,6 +940,7 @@ mod tests {
         assert!(digest_of(root).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn library_archive_digest_exact_vector() {
         let tmp = TempDir::new("blaze-library-digest-vec").expect("tempdir");

@@ -16,10 +16,15 @@ use blaze_hex::Hex;
 use blaze_mem::{Kept, Tag};
 use blaze_remote::store_bundle::{BUNDLE_HEADER_LEN, StoreBundleLimits, StreamBundleDecoder};
 use blaze_script::{
-    TempDir, expect, fail, fan_out,
+    TempDir, fail, fan_out,
     input::{self, Fields, Input, InputError},
 };
 use blaze_sha256::{digest, hmac};
+
+#[path = "../regular.rs"]
+mod regular;
+#[path = "../release_io.rs"]
+mod release_io;
 
 // https://developers.cloudflare.com/r2/platform/limits/ (single PUT, footnote 4).
 const MAX_PUT: u64 = (5_u64 << 30) - (5_u64 << 20);
@@ -165,10 +170,11 @@ fn split_tagged_asset(name: &str) -> Option<(&'static str, &str, &str)> {
 }
 
 fn release_asset(name: &str) -> bool {
-    if matches!(name, "SHA256SUMS" | "B3SUMS") {
+    if matches!(name, "SHA256SUMS" | "B3SUMS" | "source-closure.tsv") {
         return true;
     }
-    if let Some(hex) = name.strip_prefix("library-").and_then(|s| s.strip_suffix(".tar.xz")) {
+    let asset = name.strip_suffix(".sha256").unwrap_or(name);
+    if let Some(hex) = asset.strip_prefix("library-").and_then(|s| s.strip_suffix(".tar.xz")) {
         return lower_hex(hex, 64);
     }
     split_tagged_asset(name).is_some()
@@ -206,12 +212,12 @@ fn files(root: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn upload_size(path: &Path) -> Result<u64, String> {
+fn upload_input(path: &Path) -> Result<(fs::File, u64), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("reading metadata for {path:?}: {e}"))?;
     if !meta.is_file() || !(1..=MAX_PUT).contains(&meta.len()) {
         return Err(format!("{path:?}: expected a nonempty regular file of at most {MAX_PUT} bytes"));
     }
-    Ok(meta.len())
+    Ok((regular::open_regular(path, &meta)?, meta.len()))
 }
 
 fn verify_bzex01(
@@ -318,8 +324,14 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
                 return Err(format!("sysroot upload requires tag vMAJOR.MINOR[.PATCH], got {:?}", args.tag));
             }
             let found = files(root, false).map_err(|e| format!("reading {}: {e}", root.display()))?;
+            let manifest = |key: &str| {
+                found.iter().find(|path| path.file_name().is_some_and(|n| n == key))
+                    .map(|path| parse_checksums(key, &read_text(path, 4 << 20)?)).transpose()
+            };
+            let sums = manifest("SHA256SUMS")?;
+            let b3 = manifest("B3SUMS")?;
             let mut puts = Vec::new();
-            for path in found {
+            for path in &found {
                 let name = path.file_name().and_then(|n| n.to_str())
                     .ok_or_else(|| format!("invalid filename: {path:?}"))?;
                 if name.ends_with(".sha256") {
@@ -331,11 +343,27 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
                 if prefix != "sysroot-" || asset_tag != args.tag {
                     continue;
                 }
-                let (hashes, _) = verify_bzex01(&path, Some(&args.pin), triple)?;
+                let (hashes, _) = verify_bzex01(path, Some(&args.pin), triple)?;
+                let sha = hashes.digest.hex();
+                if sums.as_ref().is_some_and(|rows| rows.get(name).map(String::as_str) != Some(sha.as_str())) {
+                    return Err(format!("{name}: missing or incorrect SHA256SUMS entry for sysroot alias"));
+                }
+                if b3.as_ref().is_some_and(|rows| {
+                    rows.get(name).map(String::as_str) != Some(hashes.blake3.hex().as_str())
+                }) {
+                    return Err(format!("{name}: missing or incorrect B3SUMS entry for sysroot alias"));
+                }
+                let sidecar = root.join(format!("{name}.sha256"));
+                if found.binary_search(&sidecar).is_ok() {
+                    let rows = parse_checksums(name, &read_text(&sidecar, 4 << 20)?)?;
+                    if rows.len() != 1 || rows.get(name).map(String::as_str) != Some(sha.as_str()) {
+                        return Err(format!("{name}: incorrect SHA-256 sidecar for sysroot alias"));
+                    }
+                }
                 let key = format!("sysroot/{}/sysroot-{triple}.bzex01", args.pin);
                 puts.push(Put {
                     key,
-                    path,
+                    path: path.clone(),
                     // Alias keyed by toolchain pin (not release tag) uses short CDN TTL so newer
                     // releases on the same pin never collide under `immutable`.
                     cache: FRESH,
@@ -464,13 +492,13 @@ fn valid_host(host: &str) -> bool {
 }
 
 fn read_text(path: &Path, limit: u64) -> Result<String, String> {
-    let size = upload_size(path)?;
+    let (file, size) = upload_input(path)?;
     if size > limit {
         return Err(format!("{path:?}: metadata exceeds {limit} bytes"));
     }
     let mut text = String::new();
     let limit = size.checked_add(1).ok_or_else(|| format!("{path:?}: read limit overflow"))?;
-    fs::File::open(path).and_then(|file| file.take(limit).read_to_string(&mut text))
+    file.take(limit).read_to_string(&mut text)
         .map_err(|e| format!("reading {path:?}: {e}"))?;
     let actual = u64::try_from(text.len()).map_err(|e| format!("{path:?}: metadata length: {e}"))?;
     if actual != size {
@@ -480,9 +508,9 @@ fn read_text(path: &Path, limit: u64) -> Result<String, String> {
 }
 
 fn hash_file(path: &Path, mut consume: impl FnMut(&[u8]) -> Result<(), String>) -> Result<Hashed, String> {
-    let size = upload_size(path)?;
+    let (file, size) = upload_input(path)?;
     let limit = size.checked_add(1).ok_or_else(|| format!("{path:?}: read limit overflow"))?;
-    let mut file = fs::File::open(path).map_err(|e| format!("opening {path:?}: {e}"))?.take(limit);
+    let mut file = file.take(limit);
     let mut hash = Hashing::new(Algo::Sha256);
     let mut buf = [0; 64 * 1024];
     loop {
@@ -506,15 +534,19 @@ fn checksums(put: &Put) -> Result<BTreeMap<String, String>, String> {
     if Hashed::of(Algo::Sha256, text.as_bytes()) != put.hashes {
         return Err(format!("{} changed while checking sums", put.key));
     }
+    parse_checksums(&put.key, &text)
+}
+
+fn parse_checksums(key: &str, text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut rows = BTreeMap::new();
     for line in text.lines() {
         // Match the two-space checksum format emitted by library_archive.
         let (hash, name) = line.split_once("  ")
-            .ok_or_else(|| format!("{}: invalid checksum separator", put.key))?;
+            .ok_or_else(|| format!("{key}: invalid checksum separator"))?;
         if !lower_hex(hash, 64) || name.is_empty() || name.chars().any(char::is_whitespace)
             || rows.insert(name.to_owned(), hash.to_owned()).is_some()
         {
-            return Err(format!("{}: invalid or duplicate checksum row", put.key));
+            return Err(format!("{key}: invalid or duplicate checksum row"));
         }
     }
     Ok(rows)
@@ -531,13 +563,13 @@ fn verify_inventory(root: &Path, puts: &[Put], tag: &str, pin: Option<&str>) -> 
     let mut sha = checksums(files.get("SHA256SUMS").ok_or_else(|| "missing SHA256SUMS".to_owned())?)?;
     let mut b3 = files.get("B3SUMS").map(|put| checksums(put)).transpose()?;
     // The signed CI inventory includes the provenance, library and sidecar files. The
-    // standalone sums generator covers binaries, sysroots and raw executable digests.
-    let signed_inventory = sha.contains_key("source-closure.tsv") || root.join("source-closure.tsv")
-        .try_exists().map_err(|e| format!("checking source-closure.tsv under {root:?}: {e}"))?;
-    if signed_inventory {
-        let closure = read_text(&root.join("source-closure.tsv"), 4 << 20)?;
-        let hash = Hex(&digest(closure.as_bytes())).to_string();
-        if sha.remove("source-closure.tsv") != Some(hash) {
+    // standalone sums generator covers binaries, libraries, sysroots and raw executable digests.
+    let signed_inventory = files.contains_key("source-closure.tsv");
+    if let Some(source) = files.get("source-closure.tsv") {
+        let closure = read_text(&source.path, 4 << 20)?;
+        if source.hashes != Hashed::of(Algo::Sha256, closure.as_bytes())
+            || sha.remove("source-closure.tsv").as_deref() != Some(source.hashes.digest.hex().as_str())
+        {
             return Err("source-closure.tsv: SHA256SUMS mismatch".to_owned());
         }
         let mut releases = closure.lines().filter_map(|line| line.strip_prefix("release\t"));
@@ -549,15 +581,33 @@ fn verify_inventory(root: &Path, puts: &[Put], tag: &str, pin: Option<&str>) -> 
         if !lower_hex(declared, 64) || pins.next().is_some() || pin.is_some_and(|p| p != declared) {
             return Err("source-closure.tsv: duplicate, malformed or mismatched toolchain-pin".to_owned());
         }
+        let mut outputs = BTreeMap::new();
+        for row in closure.lines().filter_map(|line| line.strip_prefix("output\t")) {
+            let (name, hash) = row.split_once('\t')
+                .ok_or_else(|| "source-closure.tsv: malformed output".to_owned())?;
+            if outputs.insert(name, hash).is_some() {
+                return Err(format!("source-closure.tsv: duplicate output {name}"));
+            }
+        }
+        for (&name, asset) in &files {
+            if !matches!(name, "SHA256SUMS" | "B3SUMS" | "source-closure.tsv")
+                && outputs.remove(name) != Some(asset.hashes.digest.hex().as_str())
+            {
+                return Err(format!("source-closure.tsv: missing or incorrect output {name}"));
+            }
+        }
+        if !outputs.is_empty() {
+            return Err("source-closure.tsv: unexpected output".to_owned());
+        }
     }
     let mut payload = false;
     for (&name, put) in &files {
-        if matches!(name, "SHA256SUMS" | "B3SUMS") {
+        if matches!(name, "SHA256SUMS" | "B3SUMS" | "source-closure.tsv") {
             continue;
         }
         let sidecar = name.strip_suffix(".sha256");
         let binary = sidecar.is_none() && !name.starts_with("library-");
-        if signed_inventory || binary || sha.contains_key(name) {
+        if signed_inventory || sidecar.is_none() || sha.contains_key(name) {
             if sha.remove(name).as_deref() != Some(put.hashes.digest.hex().as_str()) {
                 return Err(format!("{name}: missing or incorrect SHA256SUMS entry"));
             }
@@ -575,10 +625,15 @@ fn verify_inventory(root: &Path, puts: &[Put], tag: &str, pin: Option<&str>) -> 
             let expected = if let Some(asset) = files.get(stem) {
                 asset.hashes.digest.hex().as_str().to_owned()
             } else {
-                if !files.contains_key(format!("{stem}.gz").as_str()) {
-                    return Err(format!("{name}: no corresponding release asset"));
+                let gzip = files.get(format!("{stem}.gz").as_str())
+                    .ok_or_else(|| format!("{name}: no corresponding release asset"))?;
+                let raw = sha.remove(stem)
+                    .ok_or_else(|| format!("{stem}: missing uncompressed SHA256SUMS entry"))?;
+                let (file, _) = upload_input(&gzip.path)?;
+                if release_io::verify_raw_sha256(&gzip.key, file, &raw)? != gzip.hashes {
+                    return Err(format!("{} changed during gzip verification", gzip.key));
                 }
-                sha.remove(stem).ok_or_else(|| format!("{stem}: missing uncompressed SHA256SUMS entry"))?
+                raw
             };
             if rows.len() != 1 || rows.get(stem) != Some(&expected) {
                 return Err(format!("{name}: invalid SHA-256 sidecar for {stem}"));
@@ -674,14 +729,27 @@ fn upload_hash(put: &Put, mut snapshot: impl Write) -> Result<String, String> {
     Ok(put.hashes.digest.hex().as_str().to_owned())
 }
 
+fn stage_upload(put: &Put, path: &Path) -> Result<String, String> {
+    let snapshot = fs::File::create_new(path).map_err(|e| format!("creating {path:?}: {e}"))?;
+    let payload_hash = upload_hash(put, &snapshot)?;
+    snapshot.sync_all().map_err(|e| format!("syncing {path:?}: {e}"))?;
+    let meta = snapshot.metadata().map_err(|e| format!("stat {path:?}: {e}"))?;
+    let input = regular::open_regular(path, &meta)?;
+    let stored = release_io::hash_stream(input, io::sink(), Algo::Sha256)
+        .map_err(|e| format!("verifying {path:?}: {e}"))?;
+    if stored != put.hashes {
+        return Err(format!("{}: staged upload differs from verified input", put.key));
+    }
+    Ok(payload_hash)
+}
+
 fn upload(put: &Put, cfg: &Config) -> Result<(), String> {
     writeln!(io::stdout(), "{SCRIPT}: {} ({} bytes)", put.key, put.hashes.len)
         .map_err(|e| format!("reporting upload: {e}"))?;
     let staging = TempDir::new("bz-r2-").map_err(|e| format!("creating upload directory: {e}"))?;
     let path = std::path::absolute(staging.path().join("payload"))
         .map_err(|e| format!("resolving staged upload: {e}"))?;
-    let snapshot = fs::File::create_new(&path).map_err(|e| format!("creating {path:?}: {e}"))?;
-    let payload_hash = upload_hash(put, snapshot)?;
+    let payload_hash = stage_upload(put, &path)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| format!("reading UTC clock: {e}"))?;
@@ -754,17 +822,47 @@ fn upload(put: &Put, cfg: &Config) -> Result<(), String> {
             pipe.write_all(config.as_bytes()).map_err(|e| format!("writing curl config: {e}"))
         },
     );
-    let output = child.wait_with_output().map_err(|e| format!("waiting for curl: {e}"))?;
+    // Retain the child until wait even if either pipe fails.
+    let mut status_line = Vec::new();
+    let read = child.stdout.take().ok_or_else(|| "curl has no status pipe".to_owned())
+        .and_then(|pipe| pipe.take(64).read_to_end(&mut status_line)
+            .map_err(|e| format!("reading curl status: {e}")));
+    let status = child.wait().map_err(|e| format!("waiting for curl: {e}"))?;
     written?;
-    let result = upload_result(&output.stdout, put.hashes.len);
-    if !output.status.success() {
-        let code = blaze_script::exit_code(output.status);
+    if read? > 24 {
+        return Err("invalid curl status length".to_owned());
+    }
+    let result = upload_result(&status_line, put.hashes.len);
+    if !status.success() {
+        let code = blaze_script::exit_code(status);
         return Err(match result {
             Err(reason) => format!("curl exited {code}: {reason}"),
             Ok(()) => format!("curl exited {code} after upload"),
         });
     }
     result
+}
+
+fn publish_objects(puts: &[Put], send: impl Fn(&Put) -> Result<(), String> + Sync) -> Result<(), String> {
+    // The closure names payloads and sidecars. SHA256SUMS also names the closure.
+    let order = [".sha256", "/source-closure.tsv", "/B3SUMS", "/SHA256SUMS"];
+    let (metadata, assets): (Vec<&Put>, Vec<&Put>) = puts.iter()
+        .partition(|put| order.iter().any(|suffix| put.key.ends_with(*suffix)));
+    let mut errors = Vec::new();
+    fan_out(4, &assets, |put| send(put), |result| {
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    });
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    for suffix in order {
+        for put in metadata.iter().filter(|put| put.key.ends_with(suffix)) {
+            send(put)?;
+        }
+    }
+    Ok(())
 }
 
 fn run(args: &Args) -> Result<(), String> {
@@ -792,42 +890,33 @@ fn run(args: &Args) -> Result<(), String> {
             send(put)?;
         }
     } else {
-        // The inventories advertise a complete release. Keep them behind every payload.
-        let (sums, assets): (Vec<_>, Vec<_>) = puts.iter().partition(|put| {
-            put.key.ends_with("/SHA256SUMS") || put.key.ends_with("/B3SUMS")
-        });
-        let mut errors = Vec::new();
-        fan_out(4, &assets, |put| send(put), |result| {
-            if let Err(e) = result {
-                errors.push(e);
-            }
-        });
-        if !errors.is_empty() {
-            return Err(errors.join("\n"));
-        }
-        for put in sums {
-            send(put)?;
-        }
+        publish_objects(&puts, send)?;
     }
     writeln!(io::stdout(), "{SCRIPT}: put {} objects into {BUCKET}", puts.len())
         .map_err(|e| format!("reporting completed uploads: {e}"))
 }
 
+const GZIP_HELLO: &[u8] = b"\x1f\x8b\x08\0\0\0\0\0\0\x03\xcb\x48\xcd\xc9\xc9\x07\0\x86\xa6\x10\x36\x05\0\0\0";
+
 fn selftest() -> Result<(), String> {
+    // Return through the temporary directory guard before main exits on failure.
+    fn require(holds: bool, what: &str) -> Result<(), String> {
+        if holds { Ok(()) } else { Err(format!("selftest: {what}")) }
+    }
+
     for (seconds, want) in [
         (0, "19700101T000000Z"),
         (1_709_251_199, "20240229T235959Z"),
         (1_796_646_896, "20261207T123456Z"),
     ] {
-        expect(SCRIPT, amz_timestamp(seconds)? == want, want);
+        require(amz_timestamp(seconds)? == want, want)?;
     }
-    expect(SCRIPT, amz_timestamp(253_402_300_800).is_err(), "reject a five-digit year");
-    expect(
-        SCRIPT,
+    require(amz_timestamp(253_402_300_800).is_err(), "reject a five-digit year")?;
+    require(
         !requires_b3sums("v0.20000229.0") && requires_b3sums("v0.19000229.0"),
         "legacy checksum exception only for real leap days",
-    );
-    expect(SCRIPT, !version("1.2/..") && !version("1.2.3.4"), "reject malformed versions");
+    )?;
+    require(!version("1.2/..") && !version("1.2.3.4"), "reject malformed versions")?;
 
     // AWS S3 Developer Guide, sig-v4-header-based-auth, "Example: PUT Object".
     let payload = b"Welcome to Amazon S3.";
@@ -846,14 +935,12 @@ fn selftest() -> Result<(), String> {
         "us-east-1",
         &canonical,
     );
-    expect(
-        SCRIPT,
+    require(
         scope == "20130524/us-east-1/s3/aws4_request"
             && signature == "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd",
         "AWS S3 PUT Object signature vector",
-    );
-    expect(
-        SCRIPT,
+    )?;
+    require(
         authorization("AKIAIOSFODNN7EXAMPLE", &scope, signed, &signature)
             == concat!(
                 "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, ",
@@ -861,12 +948,11 @@ fn selftest() -> Result<(), String> {
                 "Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd",
             ),
         "AWS S3 PUT Object authorization value",
-    );
-    expect(
-        SCRIPT,
+    )?;
+    require(
         encode_key("native/a b/é+~") == "native/a%20b/%C3%A9%2B~",
         "S3 URI encoding preserves slashes and uses uppercase percent escapes",
-    );
+    )?;
 
     let tmp = TempDir::new("bz-r2-put-").map_err(|e| e.to_string())?;
     let path = tmp.path();
@@ -882,50 +968,49 @@ fn selftest() -> Result<(), String> {
         canary_only: false,
     };
     write("SHA256SUMS", b"")?;
-    expect(
-        SCRIPT,
+    require(
         planned(&args).is_err_and(|e| e.contains("B3SUMS")),
         "a semantic release requires B3SUMS",
-    );
+    )?;
     args.tag = "v0.20261030.0".to_owned();
-    expect(SCRIPT, planned(&args).is_err(), "refuse an empty release inventory");
+    require(planned(&args).is_err(), "refuse an empty release inventory")?;
     let legacy = "blaze-v0.20261030.0-aarch64-apple-darwin.tar.gz";
     write(legacy, payload)?;
     write("SHA256SUMS", format!("{payload_hash} {legacy}\n").as_bytes())?;
-    expect(SCRIPT, planned(&args).is_err(), "reject a missing checksum mode marker");
+    require(planned(&args).is_err(), "reject a missing checksum mode marker")?;
     write("SHA256SUMS", format!("{payload_hash}  {legacy}\n").as_bytes())?;
-    expect(SCRIPT, planned(&args)?.len() == 2, "pre-cutoff dated release");
+    require(planned(&args)?.len() == 2, "pre-cutoff dated release")?;
     fs::remove_file(path.join(legacy)).map_err(|e| e.to_string())?;
     args.tag = "v0.20261031.0".to_owned();
-    expect(
-        SCRIPT,
+    require(
         planned(&args).is_err_and(|e| e.contains("B3SUMS")),
         "cutoff date requires B3SUMS",
-    );
+    )?;
     args.tag = "v0.2.1-dev".to_owned();
-    expect(SCRIPT, planned(&args).is_err_and(|e| e.contains("vMAJOR.MINOR")), "refuse a bad tag");
+    require(planned(&args).is_err_and(|e| e.contains("vMAJOR.MINOR")), "refuse a bad tag")?;
     args.tag = "v0.2".to_owned();
     let digest = "a".repeat(64);
     let library = format!("library-{digest}.tar.xz");
     write(&library, payload)?;
-    let mut sha = String::new();
+    let mut sha = format!("{payload_hash}  {library}\n");
     let mut b3 = String::new();
+    let gzip_hash = Hashed::of(Algo::Sha256, GZIP_HELLO);
+    let raw_hash = Hex(&blaze_sha256::digest(b"hello")).to_string();
     for name in [
         "blaze-v0.2-x86_64-unknown-linux.tar.gz",
         "blaze-v0.2-aarch64-apple-darwin.gz",
         "blaze-v0.2-x86_64-pc-windows-msvc.exe.gz",
     ] {
-        let hashes = Hashed::of(Algo::Sha256, payload);
-        let row = format!("{payload_hash}  {name}\n");
+        let row = format!("{}  {name}\n", gzip_hash.digest.hex().as_str());
         sha.push_str(&row);
-        b3.push_str(&format!("{}  {name}\n", hashes.blake3.hex().as_str()));
-        write(name, payload)?;
+        b3.push_str(&format!("{}  {name}\n", gzip_hash.blake3.hex().as_str()));
+        write(name, GZIP_HELLO)?;
         if !name.contains("darwin") {
             write(&format!("{name}.sha256"), row.as_bytes())?;
         }
         if !name.ends_with(".tar.gz") {
             let stem = name.trim_end_matches(".gz");
-            let raw_row = format!("{payload_hash}  {stem}\n");
+            let raw_row = format!("{raw_hash}  {stem}\n");
             sha.push_str(&raw_row);
             write(&format!("{stem}.sha256"), raw_row.as_bytes())?;
         }
@@ -948,7 +1033,7 @@ fn selftest() -> Result<(), String> {
     b3.push_str(&format!("{}  {sysroot}\n", hashes.blake3.hex().as_str()));
     write("SHA256SUMS", sha.as_bytes())?;
     write("B3SUMS", b3.replace(hashes.blake3.hex().as_str(), &digest).as_bytes())?;
-    expect(SCRIPT, planned(&args).is_err(), "reject corrupt B3SUMS");
+    require(planned(&args).is_err(), "reject corrupt B3SUMS")?;
     write("B3SUMS", b3.as_bytes())?;
     write("unrelated.tar.gz", b"")?;
     let release = planned(&args)?;
@@ -957,8 +1042,7 @@ fn selftest() -> Result<(), String> {
     else {
         return Err(format!("expected 11 release uploads, got {}", release.len()));
     };
-    expect(
-        SCRIPT,
+    require(
         keys(&release)
             == [
                 "v0.2/B3SUMS",
@@ -983,35 +1067,38 @@ fn selftest() -> Result<(), String> {
             && archive.content_type == "application/x-xz"
             && release_sysroot.content_type == "application/octet-stream",
         "release keys, cache policy, and media types",
-    );
-    expect(
-        SCRIPT,
-        upload_hash(darwin, io::sink())? == payload_hash,
-        "streaming file digest matches the AWS example payload",
-    );
+    )?;
+    require(
+        upload_hash(darwin, io::sink())? == gzip_hash.digest.hex().as_str(),
+        "streaming file digest matches the gzip payload",
+    )?;
     // The signed CI manifest also covers the provenance, library and sidecars.
     let mut inventory = sha;
+    let mut outputs = String::new();
     for put in &release {
         let name = put.path.file_name().and_then(|s| s.to_str())
             .ok_or_else(|| "invalid fixture name".to_owned())?;
-        if name.ends_with(".sha256") || name == library.as_str() {
+        if !matches!(name, "SHA256SUMS" | "B3SUMS") {
+            outputs.push_str(&format!("output\t{name}\t{}\n", put.hashes.digest.hex().as_str()));
+        }
+        if name.ends_with(".sha256") {
             inventory.push_str(&format!("{}  {name}\n", put.hashes.digest.hex().as_str()));
         }
     }
     let write_inventory = |pin: &str, tag: &str| -> Result<(), String> {
-        let closure = format!("toolchain-pin\t{pin}\nrelease\t{tag}\n");
+        let closure = format!("toolchain-pin\t{pin}\nrelease\t{tag}\n{outputs}");
         write("source-closure.tsv", closure.as_bytes())?;
         let hash = Hex(&blaze_sha256::digest(closure.as_bytes())).to_string();
         write("SHA256SUMS", format!("{inventory}{hash}  source-closure.tsv\n").as_bytes())
     };
     write_inventory(&"b".repeat(64), &args.tag)?;
-    expect(SCRIPT, planned(&args).is_err_and(|e| e.contains("toolchain-pin")), "reject wrong CI pin");
+    require(planned(&args).is_err_and(|e| e.contains("toolchain-pin")), "reject wrong CI pin")?;
     write_inventory(&digest, "v0.3")?;
-    expect(SCRIPT, planned(&args).is_err_and(|e| e.contains("release entry")), "reject wrong CI tag");
+    require(planned(&args).is_err_and(|e| e.contains("release entry")), "reject wrong CI tag")?;
     write_inventory(&digest, &args.tag)?;
-    expect(SCRIPT, planned(&args)?.len() == release.len(), "signed CI inventory");
+    require(planned(&args)?.len() == release.len() + 1, "signed CI inventory includes provenance")?;
     write(&library, b"modified")?;
-    expect(SCRIPT, planned(&args).is_err(), "reject modified signed library");
+    require(planned(&args).is_err(), "reject modified signed library")?;
     write(&library, payload)?;
     // Verify `kind: "sysroot"` publishes the short-lived alias under the pin.
     let sysroot_args = Args {
@@ -1023,117 +1110,115 @@ fn selftest() -> Result<(), String> {
         canary_only: false,
     };
     let sysroot_puts = planned(&sysroot_args)?;
+    write("SHA256SUMS", format!("{digest}  {sysroot}\n").as_bytes())?;
+    require(planned(&sysroot_args).is_err(), "reject a stale sysroot inventory")?;
+    write_inventory(&digest, &args.tag)?;
+    write("B3SUMS", format!("{digest}  {sysroot}\n").as_bytes())?;
+    require(
+        planned(&sysroot_args).is_err_and(|e| e.contains("B3SUMS")),
+        "reject a stale BLAKE3 inventory for sysroot aliases",
+    )?;
+    write("B3SUMS", b3.as_bytes())?;
     let [pinned_sysroot] = sysroot_puts.as_slice() else {
         return Err(format!("expected one pinned sysroot upload, got {}", sysroot_puts.len()));
     };
-    expect(
-        SCRIPT,
+    require(
         keys(&sysroot_puts) == [format!("sysroot/{digest}/sysroot-aarch64-apple-darwin.bzex01")]
             && pinned_sysroot.cache == FRESH
             && pinned_sysroot.content_type == "application/octet-stream",
         "pinned sysroot R2 object key, header verification, and cache policy",
-    );
-    expect(
-        SCRIPT,
+    )?;
+    require(
         upload_hash(release_sysroot, io::sink())? == upload_hash(pinned_sysroot, io::sink())?,
         "both sysroot keys sign the validated file",
-    );
+    )?;
     let mut fake_bzex01 = bundle.as_slice().to_vec();
     // Corrupt the manifest root without changing the file size.
     *fake_bzex01.get_mut(24).ok_or("missing selftest manifest root")? ^= 1;
     write(sysroot, &fake_bzex01)?;
     for put in [release_sysroot, pinned_sysroot] {
-        expect(SCRIPT, upload_hash(put, io::sink()).is_err(), "reject a same-size sysroot replacement");
+        require(upload_hash(put, io::sink()).is_err(), "reject a same-size sysroot replacement")?;
     }
     for mode in [&args, &sysroot_args] {
-        expect(
-            SCRIPT,
+        require(
             planned(mode).is_err_and(|e| e.contains("invalid BZEX01")),
             "reject a corrupt manifest root",
-        );
+        )?;
     }
     *fake_bzex01.get_mut(24).ok_or("missing selftest manifest root")? ^= 1;
     fake_bzex01.push(0);
     write(sysroot, &fake_bzex01)?;
     for mode in [&args, &sysroot_args] {
-        expect(
-            SCRIPT,
+        require(
             planned(mode).is_err_and(|e| e.contains("invalid BZEX01")),
             "reject a sysroot with trailing bytes",
-        );
+        )?;
     }
     write(sysroot, bundle.as_slice())?;
     let wrong_pin_args = Args { pin: "b".repeat(64), ..sysroot_args };
-    expect(
-        SCRIPT,
+    require(
         planned(&wrong_pin_args).is_err_and(|e| e.contains("disagrees with requested pin")),
         "refuse uploading sysroot bundle whose BZEX01 header pin disagrees",
-    );
+    )?;
     let header = fake_bzex01.get_mut(..BUNDLE_HEADER_LEN).ok_or("short selftest BZEX01 header")?;
     header.get_mut(8..12).ok_or("missing segment count")?.copy_from_slice(&1u32.to_le_bytes());
     // Fixed contract plus one row.
     header.get_mut(16..24).ok_or("missing bundle length")?.copy_from_slice(&264u64.to_le_bytes());
     write(sysroot, header)?;
-    expect(
-        SCRIPT,
+    require(
         planned(&Args { pin: digest, ..wrong_pin_args }).is_err_and(|e| e.contains("BZEX01")),
         "refuse a sysroot missing its segment directory",
-    );
+    )?;
     write("blaze-v1.0-aarch64-apple-darwin.tar.xz", b"")?;
-    expect(
-        SCRIPT,
+    require(
         planned(&args).is_err_and(|e| e.contains("blaze-v1.0-aarch64-apple-darwin.tar.xz")),
         "refuse another release's asset",
-    );
+    )?;
 
     let native = path.join("native");
     fs::create_dir_all(native.join("nested")).map_err(|e| e.to_string())?;
     args.kind = "native".to_owned();
     args.dir = native.display().to_string();
-    expect(
-        SCRIPT,
+    require(
         planned(&args).is_err_and(|e| e.contains("no native archive")),
         "require a native archive",
-    );
+    )?;
     let short = payload_hash.get(..16).ok_or_else(|| "short selftest digest".to_owned())?;
     let archive_name = format!("SDK_1.2-{short}.tar.xz");
     write(&format!("native/nested/{archive_name}"), b"wrong")?;
-    expect(SCRIPT, planned(&args).is_err(), "reject incorrect native digest");
+    require(planned(&args).is_err(), "reject incorrect native digest")?;
     write(&format!("native/nested/{archive_name}"), payload)?;
     let puts = planned(&args)?;
-    expect(
-        SCRIPT,
+    require(
         keys(&puts) == [format!("native/{archive_name}")]
             && puts.first().is_some_and(|put| put.cache == IMMUTABLE),
         "recursive native lookup and immutable key",
-    );
+    )?;
     args.dir = native.join("nested/..").display().to_string();
-    expect(SCRIPT, keys(&planned(&args)?) == keys(&puts), "allow parent components in root");
+    require(keys(&planned(&args)?) == keys(&puts), "allow parent components in root")?;
     #[cfg(unix)]
     {
         let alias = path.join("alias");
         std::os::unix::fs::symlink("native", &alias).map_err(|e| e.to_string())?;
         args.dir = alias.display().to_string();
-        expect(SCRIPT, keys(&planned(&args)?) == keys(&puts), "allow symlinked root");
+        require(keys(&planned(&args)?) == keys(&puts), "allow symlinked root")?;
         let inner = native.join("link");
         std::os::unix::fs::symlink("nested", &inner).map_err(|e| e.to_string())?;
-        expect(SCRIPT, planned(&args).is_err(), "refuse symlink inside root");
+        require(planned(&args).is_err(), "refuse symlink inside root")?;
         fs::remove_file(inner).map_err(|e| e.to_string())?;
     }
     args.dir = native.display().to_string();
     write(&format!("native/{archive_name}"), payload)?;
-    expect(
-        SCRIPT,
+    require(
         planned(&args).is_err_and(|e| e.contains("two files for one key")),
         "refuse a duplicate native key",
-    );
+    )?;
     fs::remove_file(native.join(archive_name)).map_err(|e| e.to_string())?;
     write("native/bad.tar.xz", b"")?;
-    expect(
-        SCRIPT,
+    require(
         planned(&args).is_err_and(|e| e.contains("bad.tar.xz")),
         "refuse an invalid native archive name",
-    );
+    )?;
 
     args.kind = "channels".to_owned();
     args.dir = path.display().to_string();
@@ -1143,52 +1228,47 @@ fn selftest() -> Result<(), String> {
     let [_, stable] = channels.as_slice() else {
         return Err(format!("expected two channel uploads, got {}", channels.len()));
     };
-    expect(
-        SCRIPT,
+    require(
         keys(&channels) == ["channels/canary", "channels/stable"]
             && channels.iter().all(|put| put.cache == FRESH && put.content_type == "text/plain"),
         "sorted channel keys with a short cache lifetime",
-    );
+    )?;
     write("stable", b"0.3\n")?;
-    expect(SCRIPT, upload_hash(stable, io::sink()).is_err(), "reject a same-size channel replacement");
+    require(upload_hash(stable, io::sink()).is_err(), "reject a same-size channel replacement")?;
     fs::remove_file(path.join("stable")).map_err(|e| e.to_string())?;
     args.canary_only = true;
-    expect(SCRIPT, keys(&planned(&args)?) == ["channels/canary"], "canary-only without stable");
+    require(keys(&planned(&args)?) == ["channels/canary"], "canary-only without stable")?;
     for invalid in [b"0.2".as_slice(), b"v0.2\n", b"0.2\r\n", b"0.2\n0.3\n"] {
         write("canary", invalid)?;
-        expect(
-            SCRIPT,
+        require(
             planned(&args).is_err_and(|e| e.contains("version and a newline")),
             "refuse a bad channel",
-        );
+        )?;
     }
 
     let bad = input::read(r#"{"kind":"channels","dir":".","s3":true}"#)
         .and_then(|v| input::of::<Args>(&v, ""));
-    expect(SCRIPT, bad.is_err_and(|e| e.0.starts_with("no field s3")), "refuse an unknown field");
-    expect(
-        SCRIPT,
+    require(bad.is_err_and(|e| e.0.starts_with("no field s3")), "refuse an unknown field")?;
+    require(
         valid_host("bucket.example:443") && valid_host("[::1]")
             && !valid_host("user@host") && !valid_host("host:65536")
             && !valid_host("host\r\nheader"),
         "validate HTTPS authority",
-    );
+    )?;
     let mut config = String::new();
     header_line(&mut config, "Test", "a\"b\\c")?;
-    expect(
-        SCRIPT,
+    require(
         config == "header = \"Test: a\\\"b\\\\c\"\n"
             && header_line(&mut config, "Test", "a\r\nb").is_err(),
         "escape curl headers and refuse control characters",
-    );
-    expect(
-        SCRIPT,
+    )?;
+    require(
         upload_result(b"200 42", 42).is_ok()
             && upload_result(b"301 42", 42).is_err()
             && upload_result(b"200 41", 42).is_err()
             && upload_result(b"403 secret", 42).is_err_and(|e| !e.contains("secret")),
         "reject redirects, incomplete PUTs and untrusted diagnostics",
-    );
+    )?;
     Ok(())
 }
 
@@ -1204,5 +1284,104 @@ fn main() {
         }
         [one] => run(&input::parse(one, SCRIPT)).unwrap_or_else(|e| fail(SCRIPT, &e)),
         _ => fail(SCRIPT, "usage: r2_put '<json>' | selftest"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn library_sidecars_are_included_in_inventory_validation() {
+        let name = format!("library-{}.tar.xz.sha256", "a".repeat(64));
+        assert!(release_asset(&name));
+        assert!(!release_asset(&format!("{name}.sha256")));
+        assert!(!release_asset("library-short.tar.xz.sha256"));
+    }
+
+    #[test]
+    fn staged_upload_is_exclusive_and_bound_to_planned_bytes() -> Result<(), String> {
+        let dir = TempDir::new("bz-r2-stage-").map_err(|e| e.to_string())?;
+        let put = Put {
+            key: "channels/canary".to_owned(),
+            path: dir.join("input"),
+            cache: FRESH,
+            content_type: "text/plain",
+            hashes: Hashed::of(Algo::Sha256, b"1.0\n"),
+        };
+        let path = dir.join("payload");
+        fs::write(&put.path, b"1.0\n").map_err(|e| e.to_string())?;
+        assert_eq!(stage_upload(&put, &path)?, put.hashes.digest.hex().as_str());
+        fs::write(&put.path, b"1.1\n").map_err(|e| e.to_string())?;
+        assert!(stage_upload(&put, &path).is_err());
+        assert!(stage_upload(&put, &dir.join("other")).is_err());
+        assert_eq!(fs::read(path).map_err(|e| e.to_string())?, b"1.0\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_length_replacement_or_symlink_cannot_reuse_input_metadata() -> io::Result<()> {
+        let tmp = TempDir::new("bz-r2-replaced-")?;
+        let path = tmp.join("asset");
+        let moved = tmp.join("old");
+        fs::write(&path, b"abc")?;
+        let original = fs::symlink_metadata(&path)?;
+        fs::rename(&path, &moved)?;
+        fs::write(&path, b"def")?;
+        assert!(regular::open_regular(&path, &original).is_err());
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&moved, &path)?;
+        let target = fs::metadata(&moved)?;
+        assert!(regular::open_regular(&path, &target).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_waits_for_dependencies_and_stops_on_failure() -> Result<(), String> {
+        let keys = ["v1.0/a.gz", "v1.0/a.sha256", "v1.0/source-closure.tsv", "v1.0/B3SUMS", "v1.0/SHA256SUMS"];
+        let puts = keys.into_iter().rev().map(|key| Put {
+            key: key.to_owned(),
+            path: PathBuf::from(key),
+            cache: IMMUTABLE,
+            content_type: content_type(key),
+            hashes: Hashed::of(Algo::Sha256, b"fixture"),
+        }).collect::<Vec<_>>();
+        for (index, failed) in keys.iter().enumerate() {
+            let sent = Mutex::new(Vec::<String>::new());
+            let result = publish_objects(&puts, |put| {
+                sent.lock().map_err(|e| e.to_string())?.push(put.key.clone());
+                if put.key == *failed { Err(put.key.clone()) } else { Ok(()) }
+            });
+            assert_eq!(result, Err((*failed).to_owned()));
+            let sent = sent.into_inner().map_err(|e| e.to_string())?;
+            assert!(sent.iter().map(String::as_str).eq(keys.iter().copied().take(index + 1)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matching_wrong_sidecar_and_inventory_cannot_authorize_raw_binary() -> Result<(), String> {
+        let tmp = TempDir::new("bz-r2-gzip-").map_err(|e| e.to_string())?;
+        let stem = "blaze-v0.20261030.0-aarch64-apple-darwin";
+        let compressed = Hex(&digest(GZIP_HELLO)).to_string();
+        fs::write(tmp.join(format!("{stem}.gz")), GZIP_HELLO).map_err(|e| e.to_string())?;
+        let args = Args {
+            kind: "release".to_owned(), dir: tmp.path().display().to_string(),
+            tag: "v0.20261030.0".to_owned(), pin: String::new(), run: false, canary_only: false,
+        };
+        for raw in [b"wrong", b"hello"] {
+            let row = format!("{}  {stem}\n", Hex(&digest(raw)));
+            fs::write(tmp.join(format!("{stem}.sha256")), &row).map_err(|e| e.to_string())?;
+            fs::write(tmp.join("SHA256SUMS"), format!("{row}{compressed}  {stem}.gz\n"))
+                .map_err(|e| e.to_string())?;
+            if raw == b"hello" {
+                assert_eq!(planned(&args)?.len(), 3);
+            } else {
+                assert!(planned(&args).is_err_and(|e| e.contains("uncompressed SHA-256")));
+            }
+        }
+        Ok(())
     }
 }
