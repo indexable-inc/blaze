@@ -58,15 +58,20 @@ impl OwnUnit<'_> {
 /// in order), as a place of its own text: each child before it is [`HOLE_MARK_LEN`] bytes. The
 /// one map from a unit's text to its own (rule 30): `variant-count`'s sites use it.
 pub fn own_place(holes: &[Span], real: u32) -> u32 {
+    own_places(holes)(real)
+}
+
+/// Map ordered sites in one pass over their unit's child holes.
+pub(crate) fn own_places(holes: &[Span]) -> impl FnMut(u32) -> u32 + '_ {
+    let mut remaining = holes.iter().peekable();
     let (mut cut, mut marks) = (0u32, 0u32);
-    for hole in holes {
-        if hole.end > real {
-            break;
+    move |real| {
+        while let Some(hole) = remaining.next_if(|hole| hole.end <= real) {
+            cut = cut.saturating_add(hole.end.saturating_sub(hole.start));
+            marks = marks.saturating_add(HOLE_MARK_LEN);
         }
-        cut = cut.saturating_add(hole.end.saturating_sub(hole.start));
-        marks = marks.saturating_add(HOLE_MARK_LEN);
+        real.saturating_sub(cut).saturating_add(marks)
     }
-    real.saturating_sub(cut).saturating_add(marks)
 }
 
 /// `own`, a place of a unit's own text ([`Units::own`]), as a place of the unit's text whose

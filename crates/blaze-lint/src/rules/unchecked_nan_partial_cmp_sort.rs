@@ -14,7 +14,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedNanPartialCmpSort,
     name: "unchecked-nan-partial-cmp-sort",
     lint: "unchecked_nan_partial_cmp_sort",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unchecked-nan-partial-cmp-sort",
@@ -77,8 +77,10 @@ fn total_receiver(v: &View<'_, '_>, method: usize) -> bool {
         // A single bar can also be binary OR. Only accept a closure boundary
         // when its opening bar starts a closure containing this call.
         if first > 0 && v.punct(first - 1, b'|') {
-            let open = (0..first - 1).rev().find(|&j| v.punct(j, b'|'));
-            if !open.and_then(|j| super::closure_end(v, j, v.len())).is_some_and(|end| method <= end) {
+            let open = (0..first - 1).rev().take(super::MAX_HEADER_STEPS)
+                .find(|&j| v.punct(j, b'|'));
+            let limit = method.saturating_add(super::MAX_HEADER_STEPS).min(v.len());
+            if !open.and_then(|j| super::closure_end(v, j, limit)).is_some_and(|end| method <= end) {
                 return false;
             }
         }
@@ -87,7 +89,11 @@ fn total_receiver(v: &View<'_, '_>, method: usize) -> bool {
         return false;
     }
     let mut at = receiver;
-    while at > 0 {
+    // Repeated comparisons on untyped receivers cannot each search to
+    // the beginning of a generated file. Exhaustion proves no exemption.
+    let floor = receiver.saturating_sub(super::MAX_HEADER_STEPS);
+    let mut function = None;
+    while at > floor {
         at -= 1;
         if v.punct(at, b'}') {
             let Some(open) = v.opening(at) else { return false };
@@ -102,8 +108,11 @@ fn total_receiver(v: &View<'_, '_>, method: usize) -> bool {
                     && super::func_scan::find_stmt_semi(v, at + 1, receiver).is_some();
             }
             if typed {
-                let Some(function) = (0..before).rev().find(|&i| v.is_ident(i, "fn")) else { return false };
-                let Some((open, close, body, end)) = super::find_fn_parts(v, function) else { return false };
+                let parts = function.get_or_insert_with(|| {
+                    let keyword = (floor..before).rev().find(|&i| v.is_ident(i, "fn"))?;
+                    super::find_fn_parts(v, keyword)
+                });
+                let Some((open, close, body, end)) = *parts else { return false };
                 if open < at && at < close && body < receiver && receiver < end {
                     return total_collection(v, at + 2);
                 }
@@ -286,6 +295,21 @@ fn comparison(
 mod tests {
     use super::RULE;
     use crate::rules::tests::{FILE, found, none};
+
+    #[test]
+    fn distant_bindings_cannot_exempt_an_unchecked_comparator() {
+        let heap = blaze_own::testing::heap().alloc();
+        with alloc = heap {
+            let mut src = blaze_own::cap::String::new();
+            src.push_str("fn f(xs: &mut [i32]) {");
+            for _ in 0..super::super::MAX_HEADER_STEPS {
+                src.push(';');
+            }
+            src.push_str("xs |> sort_by(|a,b| a |> partial_cmp(b) |> unwrap); }");
+            assert_eq!(found(RULE.rule, src.as_str(), FILE).len(), 1);
+            src.free();
+        }
+    }
 
     #[test]
     fn direct_unchecked_comparators() {

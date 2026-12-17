@@ -250,7 +250,9 @@ pub(crate) struct Stream<'o, 'a> {
     module_end: usize,
     impl_type: Option<Span>,
     impl_end: usize,
+    pending_function: Option<usize>,
     function: Option<Function>,
+    enclosing_functions: Option<crate::LintOutput<'a, Vec<Function>>>,
     parameters: Parameters,
     range_loop: Option<RangeLoop>,
     #[cfg(test)]
@@ -293,7 +295,9 @@ impl<'o, 'a> Stream<'o, 'a> {
             module_end: 0,
             impl_type: None,
             impl_end: 0,
+            pending_function: None,
             function: None,
+            enclosing_functions: None,
             parameters: Parameters { end: 0, start: 0, names: [Span::new(0, 0); 12], count: 0 },
             range_loop: None,
             #[cfg(test)]
@@ -307,7 +311,9 @@ impl<'o, 'a> Stream<'o, 'a> {
         } else {
             None
         };
-        Self { active, wave2_state, out: Some(out), ..Self::disabled() }
+        let enclosing_functions = (active.0 & bit(Check::CognitiveComplexity) != 0)
+            .then(|| crate::LintOutput::keep(Vec::new(), alloc));
+        Self { active, wave2_state, enclosing_functions, out: Some(out), ..Self::disabled() }
     }
 
     pub(crate) fn runs_sequences(&self) -> bool {
@@ -332,6 +338,27 @@ impl<'o, 'a> Stream<'o, 'a> {
     ) using alloc: Alloc<'_> {
         let v = Tokens { text, toks, links };
         let t = toks[i];
+        // The engine identifies the actual function body, including after generics,
+        // return types, where constraints and using clauses. Start scoring at its
+        // first token so signature keywords never add to the score.
+        if let (true, Some(stack)) = (WAVE1, &mut self.enclosing_functions) {
+            if let (Some(start), Some(end)) = (self.pending_function, function_end) {
+                if start < parent && parent.checked_add(1) == Some(i) && end < toks.len() {
+                    self.pending_function = None;
+                    if let Some(outer) = self.function.take() {
+                        with alloc = stack.allocator() {
+                            stack.columns_mut().push(outer);
+                        }
+                    }
+                    self.function = Some(Function { start, end, score: 0, control_end: 0 });
+                }
+            }
+            // Empty bodies open and close on the same visit. A local function
+            // must not consume the enclosing function's score or nesting.
+            if self.function.as_ref().is_some_and(|f| i == f.end) {
+                self.function = stack.columns_mut().pop();
+            }
+        }
         let in_macro = i < self.macro_end;
         if WAVE2 && !in_use && !in_macro {
             if let (Some(state), Some(out)) = (&mut self.wave2_state, &mut self.out) {
@@ -443,7 +470,19 @@ impl<'t> Tokens<'t> {
     }
 
     pub(crate) fn pair(self, i: usize, a: &str, b: &str) -> bool {
-        self.is(i, a) && self.is(i + 1, b) && self.toks[i].end == self.toks[i + 1].start
+        let Some([left, right, ..]) = self.toks.get(i..) else { return false };
+        left.end == right.start && self.is(i, a) && self.is(i + 1, b)
+    }
+
+    /// Index of the operator in `expr.match { ... }` or `expr |> match { ... }`.
+    pub(crate) fn match_operator(self, keyword: usize) -> Option<usize> {
+        if !self.is(keyword, "match") || !self.is(keyword + 1, "{") {
+            return None;
+        }
+        if self.prev(keyword) == "." {
+            return keyword.checked_sub(1);
+        }
+        keyword.checked_sub(2).filter(|&op| self.pair(op, "|", ">"))
     }
 
     pub(crate) fn word_trigger(self, i: usize) -> bool {
@@ -500,6 +539,7 @@ impl Stream<'_, '_> {
         let before_prev = i.wrapping_sub(2);
         let next = i + 1;
         if v.is_kind(i, K::Ident) && !v.word_trigger(i) && !matches!(check, FormatString)
+            && !(matches!(check, CognitiveComplexity) && v.match_operator(i).is_some())
         {
             return None;
         }
@@ -536,6 +576,9 @@ impl Stream<'_, '_> {
                 end
             }
             SnakeCase | CamelCase | UpperCase => {
+                if v.is(i, "type") && i.checked_sub(2).is_some_and(|arrow| v.pair(arrow, "-", ">")) {
+                    return None;
+                }
                 let name = next + usize::from(v.is(next, "mut"));
                 if !v.ident(name) {
                     return None;
@@ -680,24 +723,20 @@ impl Stream<'_, '_> {
     }
 
     fn complexity(&mut self, v: Tokens<'_>, i: usize) -> Option<Span> {
-        if v.is(i, "fn") && v.ident(i + 1) && v.is(i + 2, "(") {
-            let close = v.close(i + 2)?;
-            let open = if v.is(close + 1, "{") { close + 1 } else { close + 4 };
-            if v.is(open, "{") {
-                let end = v.close(open)?;
-                self.function = Some(Function { start: i, end, score: 0, control_end: 0 });
-            }
+        if v.is(i, "fn") && v.ident(i + 1) {
+            self.pending_function = Some(i);
             return None;
         }
         let f = self.function.as_mut()?;
-        if i >= f.end || !v.word_trigger(i) {
+        if i >= f.end {
             return None;
         }
         if matches!(v.at(i), "if" | "while" | "for" | "match" | "loop") {
             let previous = f.score;
-            f.score += 1 + u32::from(i < f.control_end);
+            f.score = f.score.saturating_add(1 + u32::from(i < f.control_end));
             let open = match v.at(i) {
                 "loop" => i + 1,
+                "match" if v.match_operator(i).is_some() => i + 1,
                 "for" => i + 4,
                 _ => i + 2,
             };

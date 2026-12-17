@@ -14,8 +14,8 @@ use blaze_own::Alloc;
 use blaze_own::cap::{BTreeMap, Vec};
 
 use crate::engine::{Cand, K, Pass, Plan, Tok};
-use crate::loop_tokens::{is_double_colon, is_ident, is_punct, match_delim, text_slice, tok_str};
-use crate::sequences::{W_IF, W_LET, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC, W_WHILE};
+use crate::loop_tokens::{is_double_colon, is_ident, is_pipe, is_punct, match_delim, text_slice, tok_str};
+use crate::sequences::{W_IF, W_LET, W_MATCH, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC, W_WHILE};
 use crate::{Arg, Rule, Run, Span, Template};
 
 /// Maximum entries in one single-level braced `use` group analyzed without heap allocation.
@@ -90,6 +90,7 @@ struct VecField {
 
 struct VecLocal {
     start: u32,
+    typed_vec: bool,
     is_vec: bool,
     depth: u32,
 }
@@ -324,6 +325,9 @@ impl<'u> Mutations<'u> {
         let mut facts = Self { writes: BTreeMap::new(), bindings: BTreeMap::new() };
         let mut stack = Vec::new();
         let mut stmt = Statement { end: toks.len(), semi: None, eq: None, may_write: false };
+        // Right-to-left, the nearest `mut` suffices to conservatively keep
+        // scrutinees whose arms may borrow a payload with `ref mut`.
+        let mut next_mut = toks.len();
         for (i, &tok) in toks.iter().enumerate().rev() {
             match tok.k {
                 K::P(b'}' | b')' | b']') => {
@@ -357,6 +361,9 @@ impl<'u> Mutations<'u> {
                 }
                 K::P(b'=') => stmt.eq = Some(i),
                 K::Ident | K::Raw => {
+                    if tok.word() == W_MUT {
+                        next_mut = i;
+                    }
                     if tok.word() == W_LET && !conditional_let(toks, i) {
                         let pat = if toks.get(i + 1).is_some_and(|t| t.word() == W_MUT) { i + 2 } else { i + 1 };
                         if let Some(&name) = toks.get(pat) {
@@ -367,8 +374,21 @@ impl<'u> Mutations<'u> {
                     }
                     let label = toks.get(i + 1).is_some_and(|t| is_punct(*t, b':')) && !is_double_colon(toks, i + 1);
                     let borrowed = i > 0 && (toks[i - 1].word() == W_MUT || is_punct(toks[i - 1], b'*'));
-                    // Calling a local may borrow it mutably through FnMut.
-                    let accessed = toks.get(i + 1).is_some_and(|t| matches!(t.k, K::P(b'.' | b'[' | b'(')));
+                    // A postfix match reads its scrutinee. A bare pipe target
+                    // can be a FnMut even without explicit call parentheses.
+                    let match_end = |keyword: usize| {
+                        toks.get(keyword).filter(|t| t.word() == W_MATCH)?;
+                        toks.get(keyword + 1).filter(|t| is_punct(**t, b'{'))?;
+                        match_delim(matches, keyword + 1)
+                    };
+                    let piped = i.checked_sub(2).is_some_and(|bar| is_pipe(toks, bar));
+                    let accessed = piped || toks.get(i + 1).is_some_and(|t| match t.k {
+                        K::P(b'[' | b'(') => true,
+                        K::P(b'.') => match_end(i + 2).map_or(true, |close| next_mut < close),
+                        K::P(b'|') => is_pipe(toks, i + 1)
+                            && match_end(i + 3).is_some_and(|close| next_mut < close),
+                        K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => false,
+                    });
                     if !tok.after_dot() && !tok.after_colons() && !label
                         && (stmt.may_write || borrowed || accessed || is_assign_after(toks, i))
                     {
@@ -529,7 +549,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if tok.k == K::Hole {
             state.last_hole = Some(i);
         }
-        let reference = if !state.ref_use && tok.word() == W_USE {
+        let reference = if !state.ref_use && tok.word() == W_USE && !tok.in_attr() {
             state.ref_use = true;
             state.ref_first = true;
             false
@@ -550,7 +570,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             matches!(tok.k, K::Ident | K::Raw)
         };
-        if reference {
+        // A qualified attribute such as #[blaze::reflect] does not use an
+        // imported `reflect`. Keep unqualified derives and attribute arguments.
+        let qualified_attr = tok.in_attr() && tok.after_colons()
+            && i.checked_sub(3).and_then(|p| self.toks.get(p)).is_some_and(|head| matches!(head.k, K::Ident | K::Raw));
+        if reference && !qualified_attr {
             let raw = tok_str(self.text, tok);
             let name = raw.strip_prefix("r#").unwrap_or(raw);
             let _previous = state.references.insert((name, i), ());
@@ -937,7 +961,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Fused single-pass check for [`Rule::HeapLeak`] at `i` (called on `W_LEAK` inside `Pass::on_word`).
     #[inline]
     pub(crate) fn check_heap_leak_at(&mut self, i: usize, tok: Tok) using alloc: Alloc<'_> {
-        if self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'(')) && i > 0 {
+        if tok.in_comptime() || tok.in_attr() || i == 0 {
+            return;
+        }
+        let call = self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'('));
+        let piped = !call && i >= 3 && is_double_colon(self.toks, i - 2) && self.piped_call(i);
+        if call || piped {
             let hit_start = if self.toks.get(i - 1).is_some_and(|p| is_punct(*p, b'.')) {
                 self.toks.get(i - 1).map(|p| p.start)
             } else if i >= 3 && is_double_colon(self.toks, i - 2) {
@@ -965,20 +994,29 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 state.attr_end = end;
             }
         }
-        let in_attr = i < state.attr_end;
-        self.vec_field_event(i, tok, in_attr, state);
+        if i < state.attr_end {
+            return;
+        }
+        self.vec_field_event(i, tok, state);
         if let Some(stmt) = &mut state.local {
             match tok.k {
                 K::P(b';') if stmt.depth == 0 => {
-                    let is_vec = stmt.is_vec;
+                    let is_vec = stmt.typed_vec || stmt.is_vec;
                     let start = stmt.start;
                     state.local = None;
                     self.vec_run_entry(&mut state.local_run, is_vec, start, tok.end);
                 }
                 K::P(b'(' | b'[' | b'{') => stmt.depth += 1,
                 K::P(b')' | b']' | b'}') if stmt.depth > 0 => stmt.depth -= 1,
-                K::P(b':') if stmt.depth == 0 && !is_double_colon(self.toks, i) => {
-                    stmt.is_vec |= path_is_vec(self.toks, self.text, i + 1);
+                // Re-entering path_is_vec at every second colon of a long
+                // qualified path would rescan all its suffixes.
+                K::P(b':') if stmt.depth == 0 && !is_double_colon(self.toks, i)
+                    && !i.checked_sub(1).is_some_and(|p| is_double_colon(self.toks, p)) =>
+                {
+                    stmt.typed_vec |= path_is_vec(self.toks, self.text, i + 1);
+                }
+                K::P(b'|') if stmt.depth == 0 && is_pipe(self.toks, i) => {
+                    stmt.is_vec = path_is_vec(self.toks, self.text, i + 2);
                 }
                 K::P(b'=') if stmt.depth == 0
                     && !self.toks.get(i + 1).is_some_and(|t| matches!(t.k, K::P(b'=' | b'>'))) =>
@@ -987,23 +1025,21 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
             }
-        } else if !in_attr {
-            if tok.word() == W_LET {
-                state.local = Some(VecLocal { start: tok.start, is_vec: false, depth: 0 });
-            } else {
-                self.finish_vec_run(&mut state.local_run);
-            }
+        } else if tok.word() == W_LET {
+            state.local = Some(VecLocal { start: tok.start, typed_vec: false, is_vec: false, depth: 0 });
+        } else {
+            self.finish_vec_run(&mut state.local_run);
         }
     }
 
-    fn vec_field_event(&mut self, i: usize, tok: Tok, in_attr: bool, state: &mut ParallelVecs)
+    fn vec_field_event(&mut self, i: usize, tok: Tok, state: &mut ParallelVecs)
     using alloc: Alloc<'_> {
         if let Some(mut body) = state.body.take() {
             if body.field.is_none() {
                 if is_punct(tok, b'}') {
                     self.finish_vec_run(&mut body.run);
                     return;
-                } else if !in_attr {
+                } else {
                     let mut name = i;
                     if tok.word() == W_PUB {
                         name += 1;
@@ -1131,4 +1167,68 @@ fn unused_mut_uses_the_function_body_after_signature_groups() {
     assert_eq!(found(Rule::UnusedMut, source, FILE).len(), 1);
     let source = "fn f(mut x: T) { read(x).bump(); }";
     assert_eq!(found(Rule::UnusedMut, source, FILE).len(), 1);
+}
+
+#[test]
+fn pipe_targets_and_postfix_match_preserve_required_mutability() {
+    use crate::rules::tests::{FILE, found};
+    for source in [
+        "fn f(mut visit: F) { x |> visit; }",
+        "fn f(mut x: T) { x.match { Some(ref mut v) => edit(v), None => () } }",
+        "fn f(mut x: T) { x |> match { Some(ref mut v) => edit(v), None => () } }",
+        "fn f(mut x: T) { x.bump(); }",
+    ] {
+        assert!(found(Rule::UnusedMut, source, FILE).is_empty(), "{source}");
+    }
+    for source in [
+        "fn f(mut x: T) using alloc: Alloc<'_> { x.match { A => a(), B => b() } }",
+        "fn f(mut x: T) { x |> visit; }",
+        "fn f() { let mut x = get(); x.match { A => a(), B => b() } }",
+    ] {
+        assert_eq!(found(Rule::UnusedMut, source, FILE).len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn leak_only_on_runtime_calls_including_pipe_targets() {
+    use crate::rules::tests::{FILE, found};
+    for source in [
+        "fn f() { b |> Box::leak; }",
+        "fn f() { b |> alloc::boxed::Box::leak; }",
+        "fn f() { comptime { b |> Box::leak; } b |> Box::leak(); }",
+    ] {
+        assert_eq!(found(Rule::HeapLeak, source, FILE).len(), 1, "{source}");
+    }
+    for source in [
+        "fn f() { b |> Root::leak; }",
+        "fn f() { let leak_fn = Box::leak; }",
+        "pub comptime fn f() -> type { Box::leak(b); T }",
+        "fn f() { comptime { b.leak(); } }",
+    ] {
+        assert!(found(Rule::HeapLeak, source, FILE).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn qualified_reflect_is_not_a_use_of_the_imported_attribute() {
+    use crate::rules::tests::FILE;
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = crate::Findings::new_in(alloc);
+    let src = "use tools::{reflect, Serialize}; #[blaze::reflect] #[derive(Serialize)] struct S;";
+    assert!(crate::lint_file_imports(src, FILE, alloc, &mut out).is_ok());
+    assert_eq!(out.list.len(), 1);
+    assert_eq!(out.list.first().map(|f| f.range.of(src)), Some("reflect"));
+}
+
+#[test]
+fn parallel_vecs_skip_nested_attribute_groups() {
+    use crate::rules::tests::{FILE, found};
+    let source = "#[blaze::reflect] struct S { a: Vec<A>, #[tool({x})] b: Vec<B>, c: Vec<C> }";
+    assert_eq!(found(Rule::ParallelVecs, source, FILE).len(), 1);
+    let source = "#[tool(struct S { a: Vec<A>, b: Vec<B>, c: Vec<C> })] struct T;";
+    assert!(found(Rule::ParallelVecs, source, FILE).is_empty());
+    let source = "fn f() { let a = x |> Vec::from; let b = y |> Vec::from; let c = z |> Vec::from; }";
+    assert_eq!(found(Rule::ParallelVecs, source, FILE).len(), 1);
+    let source = "fn f() { let a = x |> Vec::from |> len; let b = y |> Vec::from; let c = z |> Vec::from; }";
+    assert!(found(Rule::ParallelVecs, source, FILE).is_empty());
 }

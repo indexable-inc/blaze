@@ -8,11 +8,11 @@ pub(crate) const RULE: Module = Module {
     template: Template::UnwrapExpectInProd,
     name: "unwrap-expect-in-prod",
     lint: "unwrap_expect_in_prod",
-    version: 2,
-    exempt: TestBits::ANY,
+    version: 3,
+    exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "unwrap-expect-in-prod",
-        message: "This method can panic in production. Propagate the error with `?` or handle both variants explicitly.",
+        message: "`unwrap`, `expect`, `unwrap_err` and `expect_err` can panic. `blaze-2026.11` and later deny these calls even in tests. Propagate with `?`, match both variants or assert the expected variant.",
     }],
 };
 
@@ -53,5 +53,29 @@ mod tests {
         let safe = "fn f() { r.match { Ok(x) => x, Err(e) => report(e) };
             xs |> get(i) |> unwrap_or(0); let f = Result::unwrap; helper::expect(x); x |> unwrap::safe(); }";
         assert!(found(rule, safe, scope).is_empty());
+    }
+
+    #[test]
+    fn denied_everywhere_in_blaze_edition_including_tests() {
+        use crate::tests::fixture_text;
+        use crate::{Scope, TestBits};
+
+        let rule = Rule::UnwrapExpectInProd;
+        assert_eq!(rule.exempt(), TestBits::NONE);
+        let blaze_file = FILE.in_blaze_edition();
+        let blaze_cfg_test = Scope::file(TestBits::CFG, false, false).in_blaze_edition();
+        let rust_cfg_test = Scope::file(TestBits::CFG, false, false);
+        let body = "fn t(i: usize) { let _ = u32::try_from(i).unwrap(); let _ = res.expect(\"ok\"); }";
+
+        assert_eq!(found(rule, body, blaze_cfg_test), [(rule.name(), "unwrap"), (rule.name(), "expect")]);
+        assert!(found(rule, body, rust_cfg_test).is_empty());
+        for attr in ["#[test]", "#[blaze::test]", "#[cfg(test)]"] {
+            let text = fixture_text(format_args!("{attr} {body}"));
+            assert_eq!(found(rule, &text, blaze_file), [(rule.name(), "unwrap"), (rule.name(), "expect")], "{attr}");
+            assert!(found(rule, &text, FILE).is_empty(), "{attr}");
+        }
+        let module = "#[cfg(test)] mod tests { #[test] fn t(i: usize) { let _ = u32::try_from(i).unwrap(); } }";
+        assert_eq!(found(rule, module, blaze_file), [(rule.name(), "unwrap")]);
+        assert!(found(rule, module, FILE).is_empty());
     }
 }

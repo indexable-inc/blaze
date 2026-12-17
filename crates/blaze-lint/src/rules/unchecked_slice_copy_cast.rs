@@ -6,7 +6,7 @@ use blaze_own::{Alloc, cap::Vec};
 
 use super::discarded_error::callee;
 use super::func_scan::skip_let_type_to_eq;
-use super::scope_track::{is_locally_allowed, matching_angle_close};
+use super::scope_track::{is_locally_allowed, matching_angle_close, path_start};
 use super::{Kind, Module, Sink, View, find_fn_parts, macro_input_end, nested_item_end, path_end};
 use crate::engine::K;
 use crate::{Rule, Template, TestBits};
@@ -16,7 +16,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedSliceCopyCast,
     name: "unchecked-slice-copy-cast",
     lint: "unchecked_slice_copy_cast",
-    version: 2,
+    version: 3,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "unchecked-slice-copy-cast",
@@ -385,7 +385,9 @@ fn scan<'u>(
         } else {
             statement.unwrap_or(if i >= tail.0 { tail.1 } else { Destination::Other })
         };
-        if !matches!(destination, Destination::Other) && matches!(v.ident(i), Some("if" | "while" | "match")) {
+        if !matches!(destination, Destination::Other) && matches!(v.ident(i), Some("if" | "while" | "match"))
+            && v.match_receiver_end(i).is_none()
+        {
             if let Some(open) = super::find_loop_body_open(v, i + 1) {
                 condition_end = open;
             }
@@ -507,9 +509,21 @@ fn suspicious(v: &View<'_, '_>, i: usize, params: &Params<'_>, inferred: bool, l
     } else {
         i + 1
     };
-    if !v.punct(open, b'(') {
+    let path = path_start(v, i);
+    let target_start = if path >= 2 && v.colons(path - 2) { path - 2 } else { path };
+    let piped = target_start >= 3 && v.after_pipe(target_start);
+    let after = if v.punct(open, b'(') {
+        let Some(close) = v.closing(open) else { return false };
+        close + 1
+    } else if piped && !v.colons(open) && !v.punct(open, b'!') {
+        open
+    } else {
         return false;
-    }
+    };
+    // The slice destination belongs to the arms or final pipeline stage.
+    // An explicit target still counts even when the result is consumed.
+    let inferred = inferred && !v.pair(after, b'|', b'>')
+        && !(v.punct(after, b'.') && v.is_ident(after + 1, "match") && v.punct(after + 2, b'{'));
     if name == "transmute" {
         if !explicit {
             return inferred;
@@ -564,8 +578,20 @@ fn suspicious(v: &View<'_, '_>, i: usize, params: &Params<'_>, inferred: bool, l
                 && v.path_ident(receiver).and_then(|id| locals.get(id)).is_some_and(|cast| cast.targets(target));
         }
     }
-    let Some(close) = v.closing(open) else { return false };
-    (!explicit || target) && cast_pointer(v, open + 1, close, params, locals).targets(target)
+    if explicit && !target {
+        return false;
+    }
+    let args_end = after - 1 - usize::from(v.punct(after - 2, b','));
+    let length_placeholder = args_end >= open + 4 && v.punct(args_end - 2, b',') && v.is_ident(args_end - 1, "_");
+    let (from, end) = if piped && !length_placeholder {
+        // Unless a later argument is a placeholder the pipe supplies
+        // the pointer, not the length argument in from_raw_parts(len).
+        let Some(from) = v.pipe_input_start(target_start - 3) else { return false };
+        (from, target_start - 2)
+    } else {
+        (open + 1, args_end)
+    };
+    cast_pointer(v, from, end, params, locals).targets(target)
 }
 
 #[cfg(test)]
@@ -575,6 +601,35 @@ mod tests {
 
     const R: Rule = Rule::UncheckedSliceCopyCast;
     const KIND: &str = "unchecked-slice-copy-cast";
+
+    #[test]
+    fn pipe_arguments_and_match_destinations() {
+        for src in [
+            "fn f<T: Copy>(p: *const u8) -> &[T] using io: Io { p.cast() |> from_raw_parts(n) }",
+            "fn f<T: Copy>() -> &[T] { p.cast::<T>() |> from_raw_parts(n) }",
+            "fn f<T: Copy>() -> &[T] { source::<Vec<u8>>().cast::<T,>() |> core::slice::from_raw_parts(n) }",
+            "fn f<T: Copy>() -> &[T] { n |> core::slice::from_raw_parts(p.cast(), _) }",
+            "fn f<T: Copy>() -> &[T] { p.cast() |> from_raw_parts(_, n) }",
+        ] {
+            assert_eq!(found(R, src, FILE), [(KIND, "from_raw_parts")], "{src}");
+        }
+        for src in [
+            "fn f<T: Copy>() -> &[T] { x.match { A => b |> core::mem::transmute, _ => &[] } }",
+            "fn f<T: Copy>() -> &[T] { x |> match { A => transmute(b), _ => &[] } }",
+            "fn f<T: Copy>() { b |> transmute::<_, &[T]>; }",
+        ] {
+            assert_eq!(found(R, src, FILE), [(KIND, "transmute")], "{src}");
+        }
+        none(R, &[
+            "fn f<T: Copy>() -> &[T] { transmute(b).match { true => s, false => &[] } }",
+            "fn f<T: Copy>() -> &[T] { transmute(b) |> match { true => s, false => &[] } }",
+            "fn f<T: Copy>() -> &[T] { p |> from_raw_parts(n.cast()) }",
+            "fn f<T: Copy>() -> &[T] { p.cast::<u8>() |> from_raw_parts(n) }",
+            "fn f<T: Copy>() -> &[T] { a > p.cast::<T>() |> from_raw_parts(n) }",
+            "fn f<T: Copy>() -> &[T] { b |> transmute |> convert }",
+            "fn f<T: Copy + Pod>() -> &[T] { b |> transmute }",
+        ]);
+    }
 
     #[test]
     fn method_bounds_merge_with_the_enclosing_impl_only() {

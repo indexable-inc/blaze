@@ -233,7 +233,31 @@ impl<'u> Bindings<'u> {
     }
 }
 
-/// Recognize only bare `map_err` and the standard Result paths.
+/// Operator and first handler token of a method or a piped Result handler.
+/// The receiver precedes the operator. A leading placeholder is legal only
+/// when it stands for the piped argument.
+pub(super) fn handler_start(v: &View<'_, '_>, name: usize) -> Option<(usize, usize)> {
+    if !v.punct(name + 1, b'(') {
+        return None;
+    }
+    let mut at = name + 2;
+    let operator = if name >= 2 && v.punct(name - 1, b'.') {
+        name - 1
+    } else {
+        let root = pipe_target(v, name)?;
+        if root < 3 {
+            return None;
+        }
+        if v.is_ident(at, "_") && v.punct(at + 1, b',') {
+            at += 2;
+        }
+        root - 2
+    };
+    at += usize::from(v.is_ident(at, "move"));
+    Some((operator, at))
+}
+
+/// Recognize only bare pipe targets and the standard Result paths.
 pub(super) fn pipe_target(v: &View<'_, '_>, i: usize) -> Option<usize> {
     if v.after_pipe(i) {
         return Some(i);

@@ -16,7 +16,7 @@
 //!   `#[expect(blaze::impure_combinator_capture)]` / `#![allow(blaze::impure_combinator_capture)]`.
 
 use crate::engine::K;
-use crate::rules::func_scan::{Binding, parse_let_binding_name};
+use crate::rules::func_scan::{Binding, closure_close, parse_let_binding_name};
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close};
 use crate::rules::{Kind, Module, Sink, View, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -26,7 +26,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ImpureCombinatorCapture,
     name: "impure-combinator-capture",
     lint: "impure_combinator_capture",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "impure-combinator-capture",
@@ -87,6 +87,10 @@ pub(super) fn check_combinator_call(
     call_close: usize,
 ) {
     let mut cur = call_open + 1;
+    // A piped receiver may be explicit: xs |> Iterator::map(_, |x| ...).
+    if view.is_ident(cur, "_") && view.punct(cur + 1, b',') && !super::scope_track::is_method_at(view, method_idx) {
+        cur += 2;
+    }
     if cur >= call_close {
         return;
     }
@@ -97,7 +101,7 @@ pub(super) fn check_combinator_call(
         return;
     }
     let pipe_open = cur;
-    let Some(pipe_close) = find_closure_pipe_close(view, pipe_open, call_close) else {
+    let Some(pipe_close) = closure_close(view, pipe_open, call_close) else {
         return;
     };
 
@@ -143,39 +147,6 @@ pub(super) fn check_combinator_call(
         }
         sink.report(view.span(hit_start, hit_end), IMPURE_COMBINATOR_CAPTURE);
     }
-}
-
-/// Finds the closing `|` of a closure parameter list starting at `pipe_open` within `limit`.
-fn find_closure_pipe_close(view: &View<'_, '_>, pipe_open: usize, limit: usize) -> Option<usize> {
-    let mut k = pipe_open + 1;
-    // Handle empty closure `||`.
-    if k < limit && view.punct(k, b'|') {
-        return Some(k);
-    }
-    // Bounded: advances `k` strictly forward up to `limit`.
-    while k < limit {
-        let Some(tok) = view.tok(k) else { break };
-        match tok.k {
-            K::P(b'(' | b'[' | b'{') => {
-                let close = view.closing(k)?;
-                if close >= limit {
-                    return None;
-                }
-                k = close + 1;
-                continue;
-            }
-            K::P(b'<') => {
-                if let Some(gt) = matching_angle_close(view, k).filter(|&gt| gt < limit) {
-                    k = gt + 1;
-                    continue;
-                }
-            }
-            K::P(b'|') => return Some(k),
-            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
-        }
-        k += 1;
-    }
-    None
 }
 
 /// Collects binding identifiers from a closure parameter list (`|a, (b, mut c): (u32, u32)|`).
@@ -240,14 +211,18 @@ fn find_outer_mutation<'u>(
     let mut locals_len = 0usize;
 
     let mut k = from;
-    // Bounded: advances `k` strictly forward up to `to`.
-    while k < to {
+    // A chain of nested combinators would otherwise revisit the same body
+    // at every level. Bound independent probes, keeping nested item jumps cheap.
+    for _ in 0..super::MAX_HEADER_STEPS {
+        if k >= to {
+            break;
+        }
         if let Some(end) = nested_item_end(view, k) {
             k = (end + 1).min(to);
             continue;
         }
         let Some(tok) = view.tok(k) else { break };
-        if tok.in_attr() {
+        if tok.in_attr() || tok.in_comptime() {
             k += 1;
             continue;
         }
@@ -371,6 +346,35 @@ mod tests {
         }
         let allow = RootMarks::read("#![allow(blaze::impure_combinator_capture)]\nfn f() {}");
         assert!(allow.levels(Step::Suggest.levels()).of(R) == Level::Off);
+    }
+
+    #[test]
+    fn malformed_closure_generics_stop_before_the_next_combinator() {
+        use core::fmt::Write;
+
+        let mut text = blaze_own::FixedString::<8192>::new();
+        assert!(text.write_str("fn f() { let mut c = 0; xs.map(|x: T").is_ok());
+        for _ in 0..2048 {
+            assert!(text.write_str("<T").is_ok());
+        }
+        assert!(text.write_str("| c += 1); xs |> map(|x| { c += 2; x }); }").is_ok());
+        assert_eq!(found(R, &text, FILE), [(R.name(), "c +=")]);
+    }
+
+    #[test]
+    fn piped_combinators_track_the_closure_and_ignore_compile_time_mutations() {
+        for src in [
+            "fn f(xs: X) { let mut c = 0; xs |> map(|x| { c += 1; x |> g }); }",
+            "fn f(xs: X) { let mut c = 0; xs |> Iterator::map(_, move |x| { c += 1; x }); }",
+        ] {
+            assert_eq!(found(R, src, FILE), [(R.name(), "c +=")], "{src}");
+        }
+        none(R, &[
+            "fn f(xs: X) { let mut c = 0; xs |> map(|mut c| { c += 1; c }); }",
+            "fn f(xs: X) { let mut c = 0; xs |> map(|x| x |> f(c)); }",
+            "fn f() { comptime { let mut c = 0; xs.map(|x| { c += 1; x }); } }",
+            "comptime fn f() -> type { let mut c = 0; xs |> map(|x| { c += 1; x }); T }",
+        ]);
     }
 
     #[test]

@@ -25,7 +25,8 @@
 //!
 //! Test code IS read (`exempt: TestBits::NONE`): the bug it was made from was in a test.
 
-use crate::rules::{Kind, Module, Sink, View, find_fn_parts};
+use crate::rules::func_scan::{closure_close, find_stmt_semi};
+use crate::rules::{Kind, Module, Sink, View, find_fn_parts, find_loop_body_open};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -33,7 +34,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::CapabilityShadowed,
     name: "capability-shadowed",
     lint: "capability_shadowed",
-    version: 2,
+    version: 3,
     exempt: TestBits::NONE,
     kinds: &[
         Kind { name: "let", message: "rebinds a capability of this function: after it the name means the new value, and a use that meant the capability takes it; name the binding apart" },
@@ -125,27 +126,54 @@ pub(crate) fn check_fn_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize
             each_binding(view, from, colon, |k| caps.push(view.str_at(k)));
         }
     });
-    if caps.len > 0 {
-        body(view, sink, body_open + 1, body_close, &mut caps, &generics);
-    }
+    // The first capability can also be declared locally.
+    body(view, sink, body_open + 1, body_close, &mut caps, &generics);
     Some(body_close + 1)
 }
 
 /// The bindings of the body `from..to`, each checked against `caps`.
 fn body<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize, caps: &mut Names<'u>, generics: &Names<'u>) {
     let mut j = from;
+    // Signature capabilities live at depth zero. Local names are appended
+    // in lexical order and expire when their enclosing block closes.
+    let mut depth = 0usize;
+    let mut depths = [0usize; MAX];
     // Bounded: one turn per token of the body.
     while j < to {
+        if view.tok(j).is_some_and(|tok| tok.in_attr()) {
+            j += 1;
+            continue;
+        }
         match view.ident(j) {
-            Some("let") => let_binding(view, sink, j, to, caps, generics),
+            Some("let") => {
+                let before = caps.len;
+                let_binding(view, sink, j, to, caps, generics);
+                if let Some(added) = depths.get_mut(before..caps.len) {
+                    for slot in added {
+                        *slot = depth;
+                    }
+                }
+            }
+            None if view.punct(j, b'{') => depth += 1,
+            None if view.punct(j, b'}') => {
+                depth = depth.saturating_sub(1);
+                while let Some(last) = caps.len.checked_sub(1) {
+                    if !depths.get(last).is_some_and(|&d| d > depth) {
+                        break;
+                    }
+                    caps.len = last;
+                }
+            }
             Some("for") if !view.punct(j + 1, b'<') => {
-                if let Some(end) = find_word(view, j + 1, to, "in") {
+                // Malformed repeated headers must not rescan the entire remaining body.
+                let limit = to.min(j.saturating_add(super::MAX_HEADER_STEPS));
+                if let Some(end) = find_word(view, j + 1, limit, "in") {
                     each_binding(view, j + 1, end, |k| report_if(view, sink, caps, k, FOR));
                 }
             }
             Some("match") => arms(view, sink, j, to, caps),
             Some(_) | None if closure_opens(view, j) => {
-                if let Some(end) = closure_close(view, j + 1, to) {
+                if let Some(end) = closure_close(view, j, to) {
                     each_part(view, j + 1, end, |from, to| {
                         let to = top_colon(view, from, to).unwrap_or(to);
                         each_binding(view, from, to, |k| report_if(view, sink, caps, k, CLOSURE));
@@ -160,10 +188,14 @@ fn body<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize
 
 /// `let <pattern> [: T] [= init] ..`, `at` the `let`.
 fn let_binding<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, at: usize, to: usize, caps: &mut Names<'u>, generics: &Names<'u>) {
+    let to = to.min(at.saturating_add(super::MAX_HEADER_STEPS));
     // The pattern ends at the first top-level `:` (not `::`), `=` (not `==`/`=>`), `;` or `else`.
     let mut k = at + 1;
     // Bounded: each turn moves `k` forward; a bracket jumps to its close.
     while k < to {
+        if view.is_ident(k, "let") {
+            return;
+        }
         if (view.punct(k, b':') && !view.colons(k) && !view.colons(k.wrapping_sub(1)))
             || (view.punct(k, b'=') && !view.pair(k, b'=', b'=') && !view.pair(k, b'=', b'>'))
             || view.punct(k, b';')
@@ -179,9 +211,13 @@ fn let_binding<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, at: usize, to: 
         }
         k += 1;
     }
+    if k >= to {
+        return;
+    }
     let pattern_end = k;
-    // The statement's end: its `;` (an `if let`'s is past its block, which is no matter here).
-    let end = (pattern_end..to).find(|&e| view.punct(e, b';')).unwrap_or(to);
+    // Jump over nested initializers instead of rescanning each descendant's text.
+    let semi = find_stmt_semi(view, pattern_end, to);
+    let end = semi.unwrap_or(to);
     let typed = view.punct(pattern_end, b':') && {
         let ty_end = (pattern_end + 1..end).find(|&e| view.punct(e, b'=')).unwrap_or(end);
         capability_type(view, pattern_end + 1, ty_end, generics)
@@ -190,7 +226,7 @@ fn let_binding<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, at: usize, to: 
         view.punct(e, b'=') && !view.pair(e, b'=', b'=') && !view.pair(e, b'=', b'>') && !view.punct(e.wrapping_sub(1), b'=')
     });
     let init_head = init.and_then(|e| first_name(view, e + 1, to));
-    let made_by_frame = init.is_some_and(|e| ends_in_frame(view, e + 1, to));
+    let made_by_frame = init.is_some() && semi.is_some_and(|at| ends_in_frame(view, at));
     each_binding(view, at + 1, pattern_end, |b| {
         let name = view.str_at(b);
         // `let x = x..`: made from the capability itself.
@@ -205,18 +241,13 @@ fn let_binding<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, at: usize, to: 
 
 /// `match <scrutinee> { <pattern> [if ..] => <body>, .. }`, `at` the `match`.
 fn arms(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize, to: usize, caps: &Names<'_>) {
-    let mut open = at + 1;
-    // Bounded: each turn moves `open` forward; a bracket jumps to its close.
-    while open < to && !view.punct(open, b'{') {
-        if view.punct(open, b'(') || view.punct(open, b'[') {
-            let Some(close) = view.closing(open) else { return };
-            open = close;
-        }
-        if view.punct(open, b';') {
-            return;
-        }
-        open += 1;
-    }
+    let open = if view.match_receiver_end(at).is_some() {
+        at + 1
+    } else {
+        // In `match x.match { ... } { ... }` only the second group belongs to us.
+        let Some(body) = find_loop_body_open(view, at + 1).filter(|&body| body < to) else { return };
+        body
+    };
     let Some(close) = view.closing(open) else { return };
     let mut k = open + 1;
     // Bounded: each turn passes one arm (its pattern, then its body).
@@ -269,6 +300,9 @@ fn report_if(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, caps: &Names<'_>, at:
 /// segment, a field's name, a call or struct's head, a macro, or `mut`/`ref`/`box`/`_`.
 fn each_binding(view: &View<'_, '_>, from: usize, to: usize, mut found: impl FnMut(usize)) {
     for k in from..to {
+        if view.tok(k).is_some_and(|tok| tok.in_attr()) {
+            continue;
+        }
         let Some(word) = view.ident(k) else { continue };
         let lower = word.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_');
         let keyword = matches!(word, "mut" | "ref" | "box" | "_" | "true" | "false" | "in" | "if" | "let" | "self" | "crate" | "super");
@@ -291,7 +325,7 @@ fn each_part(view: &View<'_, '_>, from: usize, to: usize, mut part: impl FnMut(u
     while k < to {
         if view.punct(k, b'<') {
             angle += 1;
-        } else if view.punct(k, b'>') && !view.punct(k.wrapping_sub(1), b'-') {
+        } else if view.punct(k, b'>') && !view.after_pipe(k + 1) && !view.punct(k.wrapping_sub(1), b'-') {
             angle = angle.saturating_sub(1);
         } else if view.punct(k, b',') && angle == 0 {
             if start < k {
@@ -377,9 +411,8 @@ fn first_name<'u>(view: &View<'u, '_>, from: usize, to: usize) -> Option<&'u str
     view.ident(k)
 }
 
-/// The initialiser at `from` ends (at its statement's `;`) in `.alloc()` or `.frame()`.
-fn ends_in_frame(view: &View<'_, '_>, from: usize, to: usize) -> bool {
-    let Some(semi) = (from..to).find(|&k| view.punct(k, b';')) else { return false };
+/// The initialiser ends at its statement's `;` in `.alloc()` or `.frame()`.
+fn ends_in_frame(view: &View<'_, '_>, semi: usize) -> bool {
     semi >= 4
         && view.punct(semi - 1, b')')
         && view.punct(semi - 2, b'(')
@@ -390,34 +423,21 @@ fn ends_in_frame(view: &View<'_, '_>, from: usize, to: usize) -> bool {
 /// A closure's parameter list opens at `at`: a `|` (not `||`, not `|=`) where an expression
 /// starts.
 fn closure_opens(view: &View<'_, '_>, at: usize) -> bool {
-    if !view.punct(at, b'|') || view.pair(at, b'|', b'|') || view.pair(at, b'|', b'=') || at == 0 {
+    if !view.punct(at, b'|') || view.pair(at, b'|', b'|') || view.pair(at, b'|', b'=')
+        || view.pair(at, b'|', b'>') || at == 0
+    {
         return false;
     }
     let before = at - 1;
     view.punct(before, b'(')
         || view.punct(before, b',')
-        || (view.punct(before, b'=') && !view.touching(before.wrapping_sub(1)))
+        || (view.punct(before, b'=') && !(before > 0 && view.touching(before - 1)
+            && matches!(view.str_at(before - 1), "=" | "!" | "<" | ">")))
         || view.punct(before, b'{')
         || view.punct(before, b';')
         || view.pair(before.wrapping_sub(1), b'=', b'>')
         || view.is_ident(before, "move")
         || view.is_ident(before, "return")
-}
-
-/// The `|` that ends a closure's parameters starting at `from`.
-fn closure_close(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
-    let mut k = from;
-    // Bounded: each turn moves `k` forward; a bracket jumps to its close.
-    while k < to {
-        if view.punct(k, b'|') {
-            return Some(k);
-        }
-        if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
-            k = view.closing(k)?;
-        }
-        k += 1;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -450,6 +470,30 @@ mod tests {
         assert_eq!(kinds(R, "fn f<A>(alloc: A) where A: Allocator + Copy { for alloc in 0..3 {} }"), ["for"]);
         // A `let` made by `.frame()` is a capability for the rest of the body.
         assert_eq!(kinds(R, "fn f(heap: &Heap) { let scratch = heap.frame(); let scratch = 1; }"), ["let"]);
+    }
+
+    #[test]
+    fn pipeline_operands_and_attributes_are_not_bindings() {
+        for src in [
+            "fn f() using alloc: Alloc<'_> { let g=|alloc| alloc |> f; }",
+            "fn f() using alloc: Alloc<'_> { xs |> map(|alloc| alloc |> f); }",
+        ] {
+            assert_eq!(found(R, src, FILE), [("closure", "alloc")]);
+        }
+        assert_eq!(
+            found(R, "fn f() { let a: Alloc<'_> = init(); x |> match { Some(a) => {} } }", FILE),
+            [("arm", "a")]
+        );
+        assert_eq!(
+            found(R, "fn f(a: Alloc<'_>) { match x.match { Some(a) => x } { Some(a) => {} } }", FILE),
+            [("arm", "a"), ("arm", "a")]
+        );
+        none(R, &[
+            "fn f(a: Alloc<'_>) { #[cfg_attr(test, custom(|a| a))] let y = x |> g(a); }",
+            "fn f(a: Alloc<'_>) { x.match { Some(y) => y |> g(a) } }",
+            "fn f() { { let a: Alloc<'_> = init(); } let a = 1; }",
+            "fn f() { if cond { let a = heap.frame(); } else { let a = 1; } }",
+        ]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! A transmute cannot make the storage behind a borrow live for the whole program.
 
+use blaze_hash::cap::Map;
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use super::scope_track::{is_locally_allowed, matching_angle_close};
 use super::{K, Kind, Module, Sink, View, func_scan};
@@ -10,7 +11,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::TransmuteLifetimeExtend,
     name: "transmute-lifetime-extend",
     lint: "transmute_lifetime_extend",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "transmute-lifetime-extend",
@@ -242,30 +243,39 @@ struct Binding<'u> {
     end: usize,
     name: &'u str,
     origin: Origin<'u>,
+    previous: Option<usize>,
 }
 
 pub(crate) struct Stream<'u> {
     names: Vec<Binding<'u>>,
+    active: Map<&'u str, usize>,
     functions: Vec<Function>,
     indexed_root: bool,
 }
 
 impl<'u> Stream<'u> {
     pub(crate) const fn new() -> Self {
-        Self { names: Vec::new(), functions: Vec::new(), indexed_root: false }
+        Self { names: Vec::new(), active: Map::new(), functions: Vec::new(), indexed_root: false }
     }
 
     pub(crate) fn finish(self, alloc: Alloc<'_>) {
         self.names.drop_with(alloc);
+        self.active.drop_with(alloc);
         self.functions.drop_with(alloc);
+    }
+
+    fn bind(&mut self, end: usize, name: &'u str, origin: Origin<'u>) using alloc: Alloc<'_> {
+        let previous = self.active.insert(name, self.names.len());
+        self.names.push(Binding { end, name, origin, previous });
     }
 
     /// Item names are visible before their declaration. Visit just direct
     /// children of each scope, jumping nested delimiters in constant time.
     fn declarations(&mut self, v: &View<'u, '_>, mut at: usize, end: usize) using alloc: Alloc<'_> {
+        let first = self.names.len();
         while at < end {
             if v.is_ident(at, "fn") && v.path_ident(at + 1) == Some("transmute") {
-                self.names.push(Binding { end, name: "transmute", origin: Origin::Other });
+                self.bind(end, "transmute", Origin::Other);
             } else if v.is_ident(at, "use") {
                 let start = at + 1;
                 let root = start + 2 * usize::from(v.colons(start));
@@ -301,7 +311,7 @@ impl<'u> Stream<'u> {
                                 Some("transmute") => via.map_or(Origin::Other, Origin::FromModule),
                                 Some(_) | None => Origin::Other,
                             };
-                            self.names.push(Binding { end, name, origin });
+                            self.bind(end, name, origin);
                         }
                     }
                     if !grouped {
@@ -314,6 +324,16 @@ impl<'u> Stream<'u> {
                 }
             }
             at = v.closing(at).unwrap_or(at) + 1;
+        }
+        // Resolve aliases once in their declaring scope, after later imports
+        // are visible and before a child scope can shadow the module.
+        for index in first..self.names.len() {
+            let Some(Origin::FromModule(module)) = self.names.get(index).map(|b| &b.origin) else { continue };
+            let mem = self.active.get(*module).and_then(|&id| self.names.get(id))
+                .is_some_and(|b| matches!(b.origin, Origin::Mem));
+            if let Some(binding) = self.names.get_mut(index) {
+                binding.origin = if mem { Origin::Transmute } else { Origin::Other };
+            }
         }
     }
 
@@ -333,7 +353,12 @@ impl<'u> Stream<'u> {
         }
         if v.punct(i, b'}') {
             while self.names.last().is_some_and(|n| n.end <= i) {
-                self.names.pop();
+                let Some(binding) = self.names.pop() else { break };
+                if let Some(previous) = binding.previous {
+                    let _shadow = self.active.insert(binding.name, previous);
+                } else {
+                    let _removed = self.active.remove(binding.name);
+                }
             }
             while self.functions.last().is_some_and(|f| f.end <= i) {
                 self.functions.pop();
@@ -350,22 +375,14 @@ impl<'u> Stream<'u> {
             return name == "transmute";
         }
         if (tok.after_colons() && name != "transmute")
-            || !(v.punct(i + 1, b'(') || v.punct(i + 1, b')') || v.colons(i + 1))
+            || !(v.punct(i + 1, b'(') || v.punct(i + 1, b')') || v.colons(i + 1) || v.after_pipe(i))
         {
             return false;
         }
-        let Some(binding) = self.names.iter().rev().find(|n| n.name == name) else {
+        let Some(binding) = self.active.get(name).and_then(|&id| self.names.get(id)) else {
             return name == "transmute";
         };
-        match binding.origin {
-            Origin::Transmute => true,
-            Origin::Mem | Origin::Other => false,
-            // Resolve in the import's scope, including items declared later.
-            Origin::FromModule(module) => {
-                self.names.iter().rev().find(|n| n.end >= binding.end && n.name == module)
-                    .is_some_and(|n| matches!(n.origin, Origin::Mem))
-            }
-        }
+        matches!(binding.origin, Origin::Transmute)
     }
 
     pub(crate) fn check_at(&self, v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
@@ -392,10 +409,19 @@ fn check_call(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, function: Opt
         start -= 1;
         next += 1;
     }
-    if !v.punct(next, b'(') {
+    let piped = v.after_pipe(start);
+    let end = if v.punct(next, b'(') {
+        let Some(close) = v.closing(next) else { return };
+        close
+    } else if piped {
+        next - 1
+    } else {
         return;
+    };
+    if piped && dst.is_none() {
+        let Some(input) = start.checked_sub(3).and_then(|last| v.pipe_input_start(last)) else { return };
+        start = input;
     }
-    let Some(end) = v.closing(next) else { return };
     let extends = match dst {
         Some(ty) => ty.extends(v, src),
         None => inferred(v, start, end, src, function),
@@ -409,6 +435,25 @@ fn check_call(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, function: Opt
 mod tests {
     use super::RULE;
     use crate::rules::tests::{FILE, found, none};
+
+    #[test]
+    fn pipe_calls_respect_scope_and_destination() {
+        for src in [
+            "fn f() { x |> core::mem::transmute::<&T, &'static T>; }",
+            "fn f(x: &T) -> &'static T using io: Io { unsafe { x |> transmute } }",
+            "fn f() { let x: &'static T = (y) |> mem::transmute(_); }",
+        ] {
+            assert_eq!(found(RULE.rule, src, FILE), [("transmute-lifetime-extend", "transmute")], "{src}");
+        }
+        let alias = "use m::transmute as cast; use core::mem as m;
+            fn f() { use other::m; let x: &'static T = y |> cast; }";
+        assert_eq!(found(RULE.rule, alias, FILE), [("transmute-lifetime-extend", "cast")]);
+        none(RULE.rule, &[
+            "fn f() { use other::transmute; x |> transmute::<_, &'static T>; }",
+            "fn f() { let x: &'static T = y |> transmute |> wrapper; }",
+            "fn f() { x |> transmute::<&'static T, &'static T>; }",
+        ]);
+    }
 
     #[test]
     fn static_destination_without_static_source() {

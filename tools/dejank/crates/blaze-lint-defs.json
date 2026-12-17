@@ -134,6 +134,15 @@
         "crates/blaze-lint-defs/src/set.rs",
         "crates/blaze-lint-defs/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H482",
+      "severity": "P1",
+      "summary": "Align loop, combinator, and unwrap/expect help with runtime pipe targets, postfix matches, and test-wide unwrap denial.",
+      "mechanism": "Updated alloc_in_loop, clone_in_loop, manual_option_result_combinator, and unwrap_expect_in_prod descriptions (reflecting that unwrap_expect_in_prod now denies unwrap/expect everywhere in Blaze editions including tests). WildcardEnumMatch is typed Rule 99. ChainedStrMatch targets if/else chains. Neither requires new token or registry entries. No changes to lint identities, defaults, groups, counts or PHF tables. Static review only.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs"
+      ]
     }
   ],
   "open": [
@@ -168,6 +177,7 @@
     "H328 Pack 2 keeps the Rust and Clippy definitions unchanged and pins the Blaze edition defaults and lookup identities in registry tests. Verification was static only.",
     "H362 Pack 3 verified exact index round trips with zero collisions across 1,910 keys in six PHF tables using BigInt arithmetic.",
     "H400 Pack 4 verified 1,911 exact index round trips with zero collisions and rejected 5,732 negative probes in a BigInt simulation of four registry and two sequence PHF tables.",
-    "H421 found no runtime uses of FrameSortedMap or FrameVecIdx in either crate. All hits in blaze-lint are rule name tables or test fixtures. LINT_COUNT and the PHF tables are unchanged."
+    "H421 found no runtime uses of FrameSortedMap or FrameVecIdx in either crate. All hits in blaze-lint are rule name tables or test fixtures. LINT_COUNT and the PHF tables are unchanged.",
+    "H482 keeps registry and lookup layout unchanged. Four help strings now describe the new syntax coverage and test-wide unwrap denial. H450 Stage-0 limitations remain open."
   ]
 }

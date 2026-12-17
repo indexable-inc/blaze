@@ -640,11 +640,11 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::shared_lock", Warn, "detects shared lock types in non-test code where `bstd::actors::Inbox`, worker-local buffers, immutable snapshots or bounded queues can avoid contention")
         .externally_loaded(),
-    l("blaze::alloc_in_loop", Warn, "detects loop-local buffers and allocating conversions that do not escape the iteration. Reuse a `bstd::cap` buffer with `.clear()` or use a loop-scoped region")
+    l("blaze::alloc_in_loop", Warn, "detects runtime loop-local buffers and allocating conversions, including pipe targets, that do not escape the iteration. Reuse a `bstd::cap` buffer with `.clear()` or use a loop-scoped region")
         .externally_loaded(),
     l("blaze::pointer_chasing_collection", Warn, "detects cache-hostile pointer-chasing collections (`LinkedList`, `Vec<Box<dyn ...>>`) that defeat NEON vectorization and inlining, where flat `Vec`/`VecDeque`, a typed `enum`, or `Soa<T>` belongs")
         .externally_loaded(),
-    l("blaze::clone_in_loop", Warn, "detects `.clone()` / `Clone::clone(..)` calls inside `for`/`while`/`loop` bodies where borrowing `&T`, `Copy` handles/IDs, or `Soa<T>` avoids per-iteration copies or refcount traffic")
+    l("blaze::clone_in_loop", Warn, "detects `.clone()`, `Clone::clone(..)` and piped clones such as `x |> clone` in runtime loops where borrowing `&T`, `Copy` handles/IDs, or `Soa<T>` avoids per-iteration copies or refcount traffic")
         .externally_loaded(),
     l("blaze::indexed_slice_loop", Warn, "detects manual indexed slice scans (`for i in 0..xs.len()` / `while i < xs.len()`) indexing slices by `i` where `.iter()`, `.iter().enumerate()`, `.windows()`, `bstd::iter::zip_exact()`, or `eq_ignore_ascii_case()` eliminates per-element bounds checks, avoids silent truncation, and improves auto-vectorization")
         .externally_loaded(),
@@ -683,7 +683,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::impure_combinator_capture", Warn, "detects closures inside functional combinators (`.map`, `.filter`, `.filter_map`, `.any`, `.all`, `.find`) that mutate an outer `let mut` local, breaking purity, iterator fusion, and vectorization")
         .externally_loaded(),
-    l("blaze::manual_option_result_combinator", Warn, "detects trivial 2-arm `match` expressions re-wrapping `Option` (`Some`/`None`) or `Result` (`Ok`/`Err`) with single-expression bodies and no early exits, where `.map(...)` or `.and_then(...)` belongs")
+    l("blaze::manual_option_result_combinator", Warn, "detects two-arm `match`, `.match` and `|> match` expressions re-wrapping `Option` or `Result` with single-expression bodies and no early exits, where `.map(...)` or `.and_then(...)` belongs")
         .externally_loaded(),
     l("blaze::prefer_expect_over_allow", Deny, "detects `#[allow(...)]` / `#![allow(...)]` attributes and `#[expect(...)]` / `#![expect(...)]` attributes omitting a non-empty `reason = \"...\"` in first-party code; use `#[expect(..., reason = \"...\")]` so every suppression documents why and self-deletes when the lint stops firing")
         .externally_loaded(),
@@ -776,7 +776,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::unordered_map_iter_in_codegen", Deny, "detects code generation that depends on unordered map iteration order")
         .externally_loaded(),
-    l("blaze::unwrap_expect_in_prod", Deny, "denies unwrap, expect, unwrap_err and expect_err calls in Blaze production code")
+    l("blaze::unwrap_expect_in_prod", Deny, "denies unwrap, expect, unwrap_err and expect_err calls everywhere in Blaze editions (including tests)")
         .externally_loaded(),
     l("blaze::unchecked_index_in_prod", Deny, "denies unchecked indexing and slicing in Blaze production code")
         .externally_loaded(),

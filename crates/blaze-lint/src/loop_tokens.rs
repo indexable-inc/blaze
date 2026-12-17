@@ -4,6 +4,34 @@ use bstd::int::Int as _;
 
 use crate::Span;
 use crate::engine::{K, NO_MATCH_POS, Tok};
+use crate::rules::{View, macro_input_end, scope_track};
+
+/// Constructor targets shared by allocation and pattern compilation. A pipe
+/// supplies the argument even when the target has no argument list.
+pub(crate) fn constructor_target(view: &View<'_, '_>, owner: usize, alternate: u16) -> Option<usize> {
+    if !view.colons(owner + 1) {
+        return None;
+    }
+    let mut method = owner + 3;
+    if view.punct(method, b'<') {
+        let gt = scope_track::matching_angle_close(view, method)?;
+        if !view.colons(gt + 1) {
+            return None;
+        }
+        method = gt + 3;
+    }
+    let word = view.tok(method)?.word();
+    if word != crate::sequences::W_NEW && word != alternate {
+        return None;
+    }
+    (view.punct(method + 1, b'(')
+        || (terminal_target(view, method) && scope_track::piped_path(view, owner))).then_some(method)
+}
+
+/// A path prefix or a macro name isn't a bare function target.
+pub(crate) fn terminal_target(view: &View<'_, '_>, at: usize) -> bool {
+    !view.colons(at + 1) && macro_input_end(view, at + 1).is_none()
+}
 
 pub(crate) trait Token: Copy {
     fn span(self) -> Span;
@@ -40,6 +68,12 @@ pub(crate) fn is_ident(text: &str, tok: impl Token, name: &str) -> bool {
 #[inline]
 pub(crate) fn is_punct(tok: impl Token, ch: u8) -> bool {
     tok.kind() == K::P(ch)
+}
+
+#[inline]
+pub(crate) fn is_pipe(toks: &[impl Token], at: usize) -> bool {
+    let Some(&bar) = toks.get(at) else { return false };
+    is_punct(bar, b'|') && toks.get(at + 1).is_some_and(|&gt| is_punct(gt, b'>') && bar.span().end == gt.span().start)
 }
 
 #[inline]
@@ -186,11 +220,11 @@ pub(crate) fn receiver_is_small_array(
     text: &str, toks: &[impl Token], match_pos: &[u32], dot_idx: usize, bound: u64,
 ) -> bool {
     let Some(close) = dot_idx.checked_sub(1) else { return false };
-    if !is_punct(toks[close], b']') {
+    if !toks.get(close).is_some_and(|&tok| is_punct(tok, b']')) {
         return false;
     }
     let Some(open) = match_delim(match_pos, close) else { return false };
-    if let Some(prev) = open.checked_sub(1).map(|i| toks[i]) {
+    if let Some(&prev) = open.checked_sub(1).and_then(|i| toks.get(i)) {
         match prev.kind() {
             K::Raw | K::Int | K::Float | K::Lit | K::P(b')' | b']' | b'}') => return false,
             K::Ident if !matches!(
@@ -212,13 +246,13 @@ pub(crate) fn preceding_iter_chain_dot(
     let mut cursor = dot;
     // Every adapter strictly decreases the cursor past its method name and dot.
     while let Some(close) = cursor.checked_sub(1) {
-        if !is_punct(toks[close], b')') {
+        if !is_punct(*toks.get(close)?, b')') {
             break;
         }
         let open = match_delim(match_pos, close)?;
         let Some(prev_dot) = open.checked_sub(2) else { break };
-        let name = toks[prev_dot + 1];
-        if !is_punct(toks[prev_dot], b'.') || name.kind() != K::Ident {
+        let name = *toks.get(prev_dot + 1)?;
+        if !is_punct(*toks.get(prev_dot)?, b'.') || name.kind() != K::Ident {
             break;
         }
         match tok_str(text, name) {

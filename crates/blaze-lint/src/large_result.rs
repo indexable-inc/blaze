@@ -79,10 +79,12 @@ impl<'u> Stream<'u> {
             }
         }
         if i >= self.macro_end && !t.in_attr() {
-            if set.runs(Rule::EagerOkOrConstruct) && t.after_dot()
-                && v.path_ident(i) == Some("ok_or") && eager_argument(v, i + 1)
-            {
-                report(v, cands, i, Template::EagerOkOrConstruct);
+            if set.runs(Rule::EagerOkOrConstruct) && !t.in_comptime() && v.path_ident(i) == Some("ok_or") {
+                let piped = v.after_pipe(i) || (i >= 3 && v.colons(i - 2)
+                    && v.is_ident(i - 3, "Option") && crate::rules::scope_track::piped_path(v, i - 3));
+                if (t.after_dot() || piped) && eager_argument(v, i + 1, piped) {
+                    report(v, cands, i, Template::EagerOkOrConstruct);
+                }
             }
             if set.runs(Rule::LargeResultErr) {
                 if t.k == K::P(b'{') {
@@ -137,7 +139,7 @@ fn report(v: &View<'_, '_>, cands: &mut Vec<Cand>, at: usize, template: Template
 
 // Accept only a complete path/receiver followed by construction. In particular
 // a trailing pair of parentheses alone could belong to a closure or tuple.
-fn eager_argument(v: &View<'_, '_>, mut open: usize) -> bool {
+fn eager_argument(v: &View<'_, '_>, mut open: usize, piped: bool) -> bool {
     if v.colons(open) {
         let Some(close) = matching_angle_close(v, open + 2) else { return false };
         open = close + 1;
@@ -147,6 +149,9 @@ fn eager_argument(v: &View<'_, '_>, mut open: usize) -> bool {
     }
     let Some(mut end) = v.closing(open) else { return false };
     let mut at = open + 1;
+    if piped && v.is_ident(at, "_") && v.punct(at + 1, b',') {
+        at += 2;
+    }
     if at < end && v.punct(end - 1, b',') {
         end -= 1;
     }
@@ -166,7 +171,7 @@ fn eager_argument(v: &View<'_, '_>, mut open: usize) -> bool {
     if v.colons(at) {
         at += 2;
     }
-    if matches!(v.ident(at), Some("if" | "match" | "loop" | "async" | "unsafe" | "const" | "return" | "move")) {
+    if matches!(v.ident(at), Some("if" | "match" | "loop" | "async" | "unsafe" | "const" | "comptime" | "return" | "move")) {
         return false;
     }
     if v.path_ident(at).is_some() || matches!(v.kind(at), Some(K::Lit | K::Int | K::Float)) {
@@ -180,7 +185,20 @@ fn eager_argument(v: &View<'_, '_>, mut open: usize) -> bool {
         if v.colons(at) && v.punct(at + 2, b'<') {
             let Some(close) = matching_angle_close(v, at + 2) else { return false };
             at = close + 1;
+        } else if v.pair(at, b'|', b'>') {
+            at += 2;
+            if v.is_ident(at, "match") {
+                return false;
+            }
+            let Some((_, after)) = crate::rules::path_end(v, at) else { return false };
+            if after == end {
+                return true;
+            }
+            at = after;
         } else if v.colons(at) || v.punct(at, b'.') {
+            if v.punct(at, b'.') && v.is_ident(at + 1, "match") {
+                return false;
+            }
             at += if v.colons(at) { 2 } else { 1 };
             if v.path_ident(at).is_none() && v.kind(at) != Some(K::Int) {
                 return false;
@@ -237,16 +255,17 @@ struct Layout<'a, 'u, 't> {
     definitions: &'a Definitions<'u>,
 }
 
-// Skip a balanced group in a type or field list, including generic commas.
+// Skip one group. A malformed angle list must not restart the same
+// failed search at every '<' that follows.
 fn next(v: &View<'_, '_>, at: usize) -> usize {
-    v.closing(at).or_else(|| matching_angle_close(v, at)).unwrap_or(at) + 1
+    if v.punct(at, b'<') {
+        return matching_angle_close(v, at).map_or(v.len(), |close| close + 1);
+    }
+    v.closing(at).unwrap_or(at) + 1
 }
 
-fn separator(v: &View<'_, '_>, mut at: usize, end: usize, ch: u8) -> usize {
-    while at < end && !v.punct(at, ch) {
-        at = next(v, at);
-    }
-    at.min(end)
+fn separator(v: &View<'_, '_>, at: usize, end: usize, ch: u8) -> usize {
+    crate::rules::thread_bound_cache::field_separator(v, at, end, ch).unwrap_or(end)
 }
 
 impl<'u> Layout<'_, 'u, '_> {
@@ -396,4 +415,41 @@ impl<'u> Layout<'_, 'u, '_> {
 fn pointer(v: &View<'_, '_>, i: usize, end: usize) -> Payload {
     let slice = v.punct(i, b'[') && separator(v, i + 1, end - 1, b';') == end - 1;
     Payload::plain(if slice || matches!(v.ident(i), Some("str" | "dyn")) { 16 } else { 8 })
+}
+
+#[cfg(test)]
+#[test]
+fn eager_errors_distinguish_pipe_calls_from_match_arms() {
+    use crate::rules::tests::{FILE, found};
+    let rule = Rule::EagerOkOrConstruct;
+    let scope = FILE.in_blaze_edition();
+    for text in [
+        "fn f() { x |> ok_or(make_error()) }",
+        "fn f() { x |> Option::ok_or(_, Error::Bad(1)) }",
+        "fn f() { x.ok_or(code |> Error::Bad) }",
+    ] {
+        let hits = found(rule, text, scope);
+        assert_eq!(hits.len(), 1, "{text}");
+        assert_eq!(hits.first().map(|hit| hit.1), Some("ok_or"));
+    }
+    for text in [
+        "fn f() { x |> ok_or(Error::Empty) }",
+        "fn f() { x.ok_or(code.match { _ => E::A }) }",
+        "fn f() { x.ok_or(code |> match { _ => E::A }) }",
+        "fn f() { x.ok_or(comptime { E::A }) }",
+        "fn f() { comptime { x |> ok_or(make_error()) } }",
+        "comptime fn make() -> type { x.ok_or(make_error()); T }",
+    ] {
+        assert!(found(rule, text, scope).is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_angles_stop_at_the_field_boundary() {
+    use crate::rules::tests::{FILE, found};
+    let rule = Rule::LargeResultErr;
+    assert!(found(rule, "enum SmallError { A(Foo<<<<<<) }", FILE).is_empty());
+    let src = "#[blaze::reflect] enum BigError { A(Pair<fn() -> T, U>, [u8; 65]) }";
+    assert_eq!(found(rule, src, FILE).len(), 1);
 }

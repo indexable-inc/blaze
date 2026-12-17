@@ -5,7 +5,8 @@
 //! `#[allow(blaze::clone_in_loop)]` / `#[expect(blaze::clone_in_loop)]` /
 //! `#![allow(blaze::clone_in_loop)]`.
 
-use crate::rules::scope_track::{is_locally_allowed, path_start};
+use crate::loop_tokens::terminal_target;
+use crate::rules::scope_track::{is_locally_allowed, path_start, piped_path};
 use crate::rules::{Kind, Module, Sink, View};
 use crate::{Rule, Template, TestBits};
 
@@ -14,7 +15,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::CloneInLoop,
     name: "clone-in-loop",
     lint: "clone_in_loop",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "clone-in-loop",
@@ -34,10 +35,14 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         if !is_locally_allowed(view, i, "clone_in_loop") {
             sink.report(view.span(i - 1, i + 2), CLONE_IN_LOOP);
         }
+    } else if view.after_pipe(i) && terminal_target(view, i) {
+        if !is_locally_allowed(view, i, "clone_in_loop") {
+            sink.report(view.span(i, i), CLONE_IN_LOOP);
+        }
     } else if tok.after_colons()
         && i >= 3
         && view.is_ident(i - 3, "Clone")
-        && view.punct(i + 1, b'(')
+        && (view.punct(i + 1, b'(') || (terminal_target(view, i) && piped_path(view, i - 3)))
         && !is_locally_allowed(view, i, "clone_in_loop")
     {
         let start = path_start(view, i - 3);
@@ -69,6 +74,20 @@ mod tests {
         }
         let allow = RootMarks::read("#![allow(blaze::clone_in_loop)]\nfn f() {}");
         assert!(allow.levels(Step::Suggest.levels()).of(R) == Level::Off);
+    }
+
+    #[test]
+    fn piped_clones_require_a_runtime_loop_and_a_complete_target() {
+        let text = "fn f() { loop { x |> clone |> consume; x |> core::clone::Clone::clone;
+            comptime { x.clone(); } x |> clone::other; x |> clone!(); let f = Clone::clone; } }";
+        assert_eq!(found(R, text, FILE), [
+            ("clone-in-loop", "clone"), ("clone-in-loop", "core::clone::Clone::clone")
+        ]);
+        none(R, &[
+            "pub comptime fn f() -> type { loop { x |> clone; x.clone(); } }",
+            "fn f() { inline for x in fields { x |> clone; } }",
+            "fn f() { loop { x | > clone; } }",
+        ]);
     }
 
     #[test]

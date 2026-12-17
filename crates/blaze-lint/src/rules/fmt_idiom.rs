@@ -19,7 +19,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::FmtIdiom,
     name: "fmt-idiom",
     lint: "fmt_idiom",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -72,31 +72,9 @@ pub(crate) fn check_hex_lit(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usi
 /// Returns `Some(close + 1)` to skip nested functions inside the checked body.
 #[inline]
 pub(crate) fn check_fn_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, j: usize) -> Option<usize> {
-    let open = find_fn_body_open(view, j + 1)?;
-    let close = view.closing(open)?;
+    let (_, _, open, close) = crate::rules::find_fn_parts(view, j)?;
     check_fn_body(view, sink, open + 1, close);
     Some(close + 1)
-}
-
-/// Finds the opening `{` of a `fn` body starting after the `fn` keyword, stopping on `;` (trait
-/// method declaration or extern fn).
-fn find_fn_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
-    let n = view.len();
-    let mut k = start;
-    // Bounded: each turn moves `k` forward (brackets jump to their close).
-    while k < n {
-        if view.punct(k, b'{') {
-            return Some(k);
-        }
-        if view.punct(k, b';') {
-            return None;
-        }
-        if view.punct(k, b'(') || view.punct(k, b'[') {
-            k = view.closing(k)?;
-        }
-        k += 1;
-    }
-    None
 }
 
 /// Checks one function body (`from..to`) for hand-rolled JSON control-character escapes and
@@ -355,6 +333,10 @@ mod tests {
         assert_eq!(
             kinds(R, "fn esc(c: char) { if c.is_ascii_control() { let _ = \"\\\\u{:04x}\"; } }"),
             ["json-escape"]
+        );
+        assert_eq!(
+            kinds(R, r#"fn fmt_units(n: u64) -> &str using { alloc: Alloc<'_> } { if n >= 1024 { "KiB" } else { "B" } }"#),
+            ["unit-format"]
         );
         assert_eq!(
             kinds(R, "fn fmt_bytes(n: u64) -> &'static str { if n >= 1024 { \"KiB\" } else { \"B\" } }"),

@@ -25,7 +25,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SequentialFloatAccum,
     name: "sequential-float-accum",
     lint: "sequential_float_accum",
-    version: 3,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "sequential-float-accum",
@@ -41,6 +41,9 @@ const SEQUENTIAL_FLOAT_ACCUM: u8 = 0;
 const MAX_ACCS: usize = 32;
 /// Maximum tracked nested item (`fn`/`impl`/`trait`/`mod`) brace depths.
 const MAX_FN_DEPTH: usize = 32;
+/// Each identifier updates all live reductions. Bound the number of
+/// simultaneous analyses, retaining the outer loops on deeper input.
+const MAX_LOOP_DEPTH: usize = 64;
 /// Maximum deduplicated `+=` hit token indices tracked per unit.
 const MAX_REPORTED: usize = 64;
 
@@ -140,7 +143,7 @@ impl<'u> Stream<'u> {
     }
 
     fn start_loop(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize) {
-        if self.accs_len == 0 {
+        if self.accs_len == 0 || self.loops.len() >= MAX_LOOP_DEPTH {
             return;
         }
         let Some(open) = find_loop_body_open(view, i + 1) else { return };
@@ -182,7 +185,7 @@ impl<'u> Stream<'u> {
             return;
         }
         let Some(tok) = view.tok(i) else { return };
-        if tok.after_dot() || tok.after_colons() {
+        if tok.in_comptime() || tok.after_dot() || tok.after_colons() {
             return;
         }
         let nested = nested_item_end(view, i);
@@ -289,7 +292,7 @@ impl<'u> Stream<'u> {
                     self.pending_item = true;
                     self.item_group = 0;
                 }
-                "let" => {
+                "let" if !tok.in_comptime() => {
                     if let Some(name) = parse_let_binding_name(view, i) {
                         // A nested binding hides the outer accumulator only until
                         // the end of this block. A same-block rebinding replaces it.
@@ -316,7 +319,7 @@ impl<'u> Stream<'u> {
                     }
                 }
                 "for" if is_for_loop_start(view, i) => self.start_loop(view, sink, i),
-                "while" => self.start_loop(view, sink, i),
+                "while" if !tok.in_comptime() => self.start_loop(view, sink, i),
                 _ => {}
             },
             K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
@@ -362,6 +365,30 @@ mod tests {
         let deny = RootMarks::read("#![deny(blaze::sequential_float_accum)]\nfn f() {}");
         assert!(deny.rules(Step::Rust.rules()).runs(R));
         assert!(deny.levels(Step::Rust.levels()).of(R) == Level::Error);
+    }
+
+    #[test]
+    fn comptime_reductions_do_not_mask_runtime_ones() {
+        let text = "fn f() { let mut x = 0.0; comptime { for n in ns { x += n; } }
+            for n in ns { x += n; } }";
+        assert_eq!(found(R, text, FILE), [("sequential-float-accum", "x +=")]);
+    }
+
+    #[test]
+    fn repeated_nested_loops_keep_the_outer_reduction_and_dyn_binding() {
+        use core::fmt::Write;
+        let mut text = blaze_own::FixedString::<16384>::new();
+        assert!(text.write_str("fn run(fs: &[&dyn Fn(u32)]) { let mut x = 0.0; ").is_ok());
+        for _ in 0..512 {
+            assert!(text.write_str("for f in fs { ").is_ok());
+        }
+        assert!(text.write_str("x += 1.0; n |> f;").is_ok());
+        for _ in 0..512 {
+            assert!(text.write_str("}").is_ok());
+        }
+        assert!(text.write_str("}").is_ok());
+        assert_eq!(found(R, text.as_str(), FILE), [("sequential-float-accum", "x +=")]);
+        assert_eq!(found(Rule::DynDispatchInHotLoop, text.as_str(), FILE), [("dyn-in-loop", "f")]);
     }
 
     #[test]

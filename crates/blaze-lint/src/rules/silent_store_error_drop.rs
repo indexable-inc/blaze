@@ -14,7 +14,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SilentStoreErrorDrop,
     name: "silent-store-error-drop",
     lint: "silent_store_error_drop",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -203,6 +203,7 @@ impl<'u> Bindings<'u> {
     fn store_receiver(&self, v: &View<'_, '_>, dot: usize) -> bool {
         self.after_call(v, dot)
             || dot > 0 && v.path_ident(dot - 1).is_some()
+                && (dot < 2 || !v.punct(dot - 2, b'.'))
                 && (dot < 3 || !v.colons(dot - 3))
                 && self.store_binding(v, dot - 1, true)
     }
@@ -241,6 +242,9 @@ impl<'u> Bindings<'u> {
     }
 
     fn store_source(&self, v: &View<'_, '_>, end: usize) -> bool {
+        if let Some(last) = end.checked_sub(1).and_then(|at| v.match_receiver_end(at)) {
+            return self.store_receiver(v, last + 1);
+        }
         if self.after_call(v, end) {
             return true;
         }
@@ -301,14 +305,23 @@ impl<'u> Bindings<'u> {
     ) using alloc: Alloc<'_> {
         self.advance(v, i);
         match v.path_ident(i) {
-            Some("ok") if i > 0 && v.punct(i - 1, b'.') && v.punct(i + 1, b'(')
-                && v.punct(i + 2, b')') && self.store_receiver(v, i - 1) => sink.report(v.span(i - 1, i + 2), 0),
+            Some("ok") => {
+                if let Some((start, last)) = super::discarded_error::unary_result_call(v, i) {
+                    if self.store_receiver(v, start) {
+                        sink.report(v.span(start, last), 0);
+                    }
+                }
+            }
             Some("_") if v.punct(i + 1, b'=') && self.assigned_store_call(v, i) => sink.report(v.span(i, i), 0),
             Some("_") if i >= 5 && v.punct(i - 1, b'|') && v.punct(i + 1, b'|')
                 && miss(v, i + 2) => {
-                let open = i - 2 - usize::from(v.is_ident(i - 2, "move"));
-                if open >= 2 && v.punct(open, b'(') && v.is_ident(open - 1, "unwrap_or_else")
-                    && v.punct(open - 2, b'.') && self.store_receiver(v, open - 2)
+                let mut open = i - 2 - usize::from(v.is_ident(i - 2, "move"));
+                if v.punct(open, b',') && v.is_ident(open - 1, "_") {
+                    open -= 2;
+                }
+                if open >= 2 && v.is_ident(open - 1, "unwrap_or_else")
+                    && super::lossy_map_err::handler_start(v, open - 1)
+                        .is_some_and(|(operator, pipe)| pipe == i - 1 && self.store_receiver(v, operator))
                 {
                     sink.report(v.span(i, i), 1);
                 }
@@ -371,7 +384,7 @@ fn miss(v: &View<'_, '_>, mut i: usize) -> bool {
         end += 1;
     }
     if v.punct(end, b'}') {
-        return !v.punct(end + 1, b'.');
+        return !v.punct(end + 1, b'.') && !v.pair(end + 1, b'|', b'>');
     }
     matches!(v.kind(end), Some(K::P(b',' | b')'))) || start < i && v.ident(end).is_some()
 }
@@ -393,11 +406,13 @@ fn typed_store(v: &View<'_, '_>, start: usize, result: bool) -> bool {
 
 /// Only use this weaker hint for an explicit ignored error, never a wildcard.
 fn ignored_read(v: &View<'_, '_>, end: usize) -> bool {
-    if end == 0 {
-        return false;
-    }
-    let Some(open) = v.opening(end - 1) else { return false };
-    open >= 2 && end == open + 2 && v.is_ident(open - 1, "read") && v.is_ident(open - 2, "match")
+    let Some(before) = end.checked_sub(1) else { return false };
+    let receiver = v.match_receiver_end(before);
+    let last = receiver.unwrap_or(before);
+    let Some(open) = v.opening(last) else { return false };
+    open > 0 && last == open + 1 && v.is_ident(open - 1, "read")
+        && (open >= 2 && v.is_ident(open - 2, "match")
+            || receiver.is_some() && v.pipe_input_start(last) == Some(open - 1))
 }
 
 #[cfg(test)]
@@ -476,6 +491,27 @@ mod tests {
             "fn f() { let x = store.get(k); let x = read(); x.ok() }",
             "fn f() { let snap = std::collections::BTreeMap::new(); snap.get(k).ok(); }",
             "fn f() { store.get(k).map_err(|err| E::Read(err)) }",
+        ]);
+    }
+
+    #[test]
+    fn postfix_store_results_keep_their_receiver() {
+        for src in [
+            "fn f() { store.get(k).match { Err(_) => None, Ok(x) => x } }",
+            "fn f() { let r = store.get(k); r |> match { Err(_) => None, Ok(x) => x } }",
+            "fn f() -> Result<Option<T>, StoreError> { read().match { Err(e) => { error::ignored(e, why); Ok(None) } } }",
+            "fn f() { store.get(k) |> Result::unwrap_or_else(|_| None) }",
+            "fn f() { store.get(k) |> Result::unwrap_or_else(_, move |_| None) }",
+        ] {
+            assert_eq!(kinds(R, src), ["miss"], "{src}");
+        }
+        assert_eq!(kinds(R, "fn f() { store.get(k) |> Result::ok }"), ["discard"]);
+        none(R, &[
+            "fn f() { map.get(k).match { Err(_) => None, Ok(x) => x } }",
+            "fn f() { let r = store.get(k); self.r.match { Err(_) => None, Ok(x) => x } }",
+            "fn f() { store.get(k) |> match { Err(e) => Err(e), Ok(x) => Ok(x) } }",
+            "fn f() { store.get(k).match { Err(e) => { None } |> ok_or(e), Ok(x) => Ok(x) } }",
+            "fn f() { store.get(k) |> other::ok }",
         ]);
     }
 

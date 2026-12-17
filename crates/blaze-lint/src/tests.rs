@@ -988,7 +988,13 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(Rule::from_lint(lint_name), Some(rule));
         let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
             | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd);
-        let version = if rule == Rule::LossyIoInDigest { 3 } else { 2 };
+        let version = if rule == Rule::LossyIoInDigest {
+            4
+        } else if matches!(rule,
+            Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::NestedLinearScan
+            | Rule::UncheckedNanPartialCmpSort
+            | Rule::UncheckedSliceCopyCast | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend
+        ) { 3 } else { 2 };
         assert_eq!(rule.version(), version);
         assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
         assert!(!rule.typed());
@@ -1131,8 +1137,8 @@ fn strict_module_rules_are_registered_with_deny_defaults() {
 fn lossy_map_err_denies_discarded_bindings() {
     let rule = Rule::LossyMapErr;
     assert_eq!(rule.version(), 4);
-    assert_eq!(Rule::SwallowedErrorCause.version(), 4);
-    assert_eq!(Rule::DiscardedError.version(), 5);
+    assert_eq!(Rule::SwallowedErrorCause.version(), 5);
+    assert_eq!(Rule::DiscardedError.version(), 6);
     assert_eq!(rule.id(), 135);
     assert_eq!(Template::LossyMapErr.id(), crate::TEMPLATE_BASE + rule.id());
     assert_eq!(Template::LossyMapErr.rule(), rule);
@@ -4656,7 +4662,7 @@ fn tok_size_and_word_table_invariants() {
         WC_MOD_STORE_DROP, WORD_CLASS, WORDS, WORD_TRIGGERS, SAW_KEY_BUILDER,
     };
     assert_eq!(core::mem::size_of::<crate::engine::Tok>(), 12, "Tok must stay 12 bytes with packed flags");
-    assert!(WORDS.len() < usize::from(NO_WORD), "WORDS must fit in 10-bit word id");
+    assert!(WORDS.len() < usize::from(NO_WORD), "WORDS must fit in 9-bit word id");
     assert!(SYMS <= 160, "SEQ_DFA symbol alphabet stayed compact: {SYMS}");
     assert!(SEQ_WORD_COUNT < WORDS.len());
     assert_eq!(WORDS[usize::from(W_MAP_ERR)], "map_err");
@@ -5149,7 +5155,8 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
     ];
     for (rule, template, id, short) in safety {
         if id >= 131 {
-            assert_eq!(rule.version(), 2, "{short}");
+            let expected = if rule == Rule::UnwrapExpectInProd { 3 } else { 2 };
+            assert_eq!(rule.version(), expected, "{short}");
         }
         assert_eq!(rule.id(), id);
         assert_eq!(template.id(), crate::TEMPLATE_BASE + id);
@@ -5187,13 +5194,15 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
 }
 
 #[test]
-fn production_panics_exempt_test_attributes_modules_and_files() {
+fn blaze_tests_exempt_unchecked_indexing_but_deny_panicking_extraction() {
     let scope = FILE.in_blaze_edition();
     let unwrap = RuleSet::only(&[Rule::UnwrapExpectInProd]);
     let index = RuleSet::only(&[Rule::UncheckedIndexInProd]);
     for call in ["x.unwrap()", "x.expect(msg)", "x.unwrap_err()", "x.expect_err(msg)"] {
         let text = fixture_text(format_args!("fn f() {{ {call}; }}"));
         assert_eq!(found(&unwrap, &text, scope).len(), 1, "{call}");
+        let test = Scope::file(TestBits::ATTR, false, false).in_blaze_edition();
+        assert_eq!(found(&unwrap, &text, test).len(), 1, "{call}");
         assert!(found(&unwrap, &text, FILE).is_empty());
     }
     assert!(found(&unwrap, "fn f() { unwrap(); x.unwrap_or(0); x.expect_ok(); let f = x.expect; }", scope).is_empty());
@@ -5205,13 +5214,27 @@ fn production_panics_exempt_test_attributes_modules_and_files() {
     let both = unwrap.with(Rule::UncheckedIndexInProd);
     let body = "fn f() { let x = s[i].unwrap(); }";
     assert_eq!(found(&both, body, scope).len(), 2);
-    assert!(found(&both, body, Scope::file(TestBits::CFG, false, false).in_blaze_edition()).is_empty());
+    // In `blaze-2026.11`+, `UnwrapExpectInProd` denies unwrap/expect everywhere (including tests),
+    // while `UncheckedIndexInProd` still exempts test files/attributes/modules.
+    assert_eq!(
+        found(&both, body, Scope::file(TestBits::CFG, false, false).in_blaze_edition()),
+        [("unwrap-expect-in-prod", "unwrap")],
+    );
+    assert!(found(&index, body, Scope::file(TestBits::CFG, false, false).in_blaze_edition()).is_empty());
+    assert!(found(&unwrap, body, Scope::file(TestBits::CFG, false, false)).is_empty());
     for attr in ["#[test]", "#[blaze::test]", "#[cfg(test)]"] {
         let text = fixture_text(format_args!("{attr} {body}"));
-        assert!(found(&both, &text, scope).is_empty(), "{attr}");
+        assert_eq!(found(&both, &text, scope), [("unwrap-expect-in-prod", "unwrap")], "{attr}");
+        assert!(found(&index, &text, scope).is_empty(), "{attr}");
+        assert!(found(&unwrap, &text, FILE).is_empty(), "{attr}");
     }
     let module = fixture_text(format_args!("#[cfg(test)] mod tests {{ {body} }} {body}"));
-    assert_eq!(found(&both, &module, scope).len(), 2);
+    assert_eq!(found(&both, &module, scope).len(), 3);
+    assert_eq!(found(&index, &module, scope).len(), 1);
+    assert_eq!(found(&unwrap, &module, scope).len(), 2);
+    let try_from_test = "#[cfg(test)] mod tests { #[test] fn idx(i: usize) { let _ = u32::try_from(i).unwrap(); } }";
+    assert_eq!(found(&unwrap, try_from_test, scope), [("unwrap-expect-in-prod", "unwrap")]);
+    assert!(found(&unwrap, try_from_test, FILE).is_empty());
 }
 
 #[test]

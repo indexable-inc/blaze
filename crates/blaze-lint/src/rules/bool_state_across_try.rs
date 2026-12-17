@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BoolStateAcrossTry,
     name: "bool-state-across-try",
     lint: "bool_state_across_try",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "bool-across-try",
@@ -146,12 +146,12 @@ fn count_guards<'u>(v: &View<'u, '_>, mut at: usize, site: usize, guards: &mut G
             at = open - 2;
             continue;
         }
-        if open < 2 || !v.punct(open - 2, b'.') || !matches!(v.ident(open - 1), Some("map_err" | "inspect_err" | "or_else")) {
+        if open < 2 || !matches!(v.ident(open - 1), Some("map_err" | "inspect_err" | "or_else")) {
             break;
         }
-        let pipe = open + 1 + usize::from(v.is_ident(open + 1, "move"));
+        let Some((operator, pipe)) = super::lossy_map_err::handler_start(v, open - 1) else { break };
         count_handler(v, pipe, at - 1, site, guards);
-        at = open - 2;
+        at = operator;
     }
 }
 
@@ -284,6 +284,21 @@ mod tests {
             "fn f(&mut self) { self.x = true; (op(a()?).inspect_err(|_| self.x = false).map(convert))?; self.x = false; }",
             "fn f(&mut self) { self.x = true; wrap(op().inspect_err(|_| self.x = false))?; self.x = false; }",
             "fn f(&mut self) { self.x = true; if !(op()?) { run(); } self.x = false; }",
+        ] {
+            assert_eq!(found(R, text, FILE), [("bool-across-try", "self.x = true")]);
+        }
+    }
+
+    #[test]
+    fn piped_error_handlers_only_guard_their_own_site() {
+        none(R, &[
+            "fn f(&mut self) { self.x = true; (op() |> inspect_err(|_| self.x = false))?; self.x = false; }",
+            "fn f(&mut self) { self.x = true; (op() |> Result::map_err(_, |e| { self.x = false; e }))?; self.x = false; }",
+        ]);
+        for text in [
+            "fn f(&mut self) { self.x = true; (op() |> map_err(|e| e))?; self.x = false; }",
+            "fn f(&mut self) { self.x = true; op().match { Ok(v) => use_it(v)?, Err(e) => log(e) } self.x = false; }",
+            "fn f(&mut self) { self.x = true; (op() |> other::map_err(|e| { self.x = false; e }))?; self.x = false; }",
         ] {
             assert_eq!(found(R, text, FILE), [("bool-across-try", "self.x = true")]);
         }

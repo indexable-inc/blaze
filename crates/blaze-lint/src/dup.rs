@@ -5,10 +5,9 @@
 //!   loop bindings get IDs in declaration order. This is lexical, without pattern resolution.
 //!   Literals, paths and member names keep their spelling.
 //! - **Near clones** use the eight smallest distinct hashes of five-token windows per exact
-//!   group representative. Two bands index the two smallest hashes in a shared bucket space.
-//!   A pair sharing at least seven of eight hashes can lose at most one minimum from either
-//!   side, so its smallest shared hash occurs in both prefixes. Only that bucket emits the
-//!   pair, and only when the larger body has at most 1.25 times the smaller body's token count.
+//!   group representative. Index all seven-hash subsets so a common boilerplate shingle
+//!   cannot force an all-pairs scan. A pair must share seven hashes, and the larger body
+//!   must have at most 1.25 times the smaller body's token count.
 //! - **Code-health smells**: flags deep nesting (`>= 5` brace levels inside a function),
 //!   oversized/high-branch god functions, and redundant boolean `if cond { true } else { false }`
 //!   expressions.
@@ -16,7 +15,7 @@
 //! Pure, deterministic, `#![no_std]`, `#![forbid(unsafe_code)]`, explicit allocator only.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::{BTreeMap, Vec}};
 use bstd::int::Int as _;
 use crate::{LintOutput, Span};
 
@@ -165,30 +164,61 @@ struct Header {
 
 // Both scanners skip function pointers, declarations and parentheses in generic bounds.
 fn header(toks: &[Tok], text: &str, i: usize) -> Option<Header> {
-    if toks[i].kind != TokenKind::Ident || toks[i].spelling(text) != "fn" || !toks[i + 1].ident() {
+    let keyword = toks.get(i)?;
+    if keyword.kind != TokenKind::Ident || keyword.spelling(text) != "fn" || !toks.get(i + 1)?.ident() {
         return None;
     }
-    let mut depth = 0usize;
+    let mut groups = 0usize;
+    let mut angles = 0usize;
+    let mut contract = false;
     let mut start = None;
     let mut params = None;
-    for j in i + 2..toks.len() {
-        let tok = toks[j];
-        if depth == 0 {
-            if tok.kind == TokenKind::OpenBrace {
-                return Some(Header { params: params?, open: j });
+    for (j, &tok) in toks.iter().enumerate().skip(i + 2) {
+        // Stop malformed headers at the next named function. A function
+        // pointer in a bound or parameter has no name after its keyword.
+        if tok.kind == TokenKind::Ident && tok.spelling(text) == "fn"
+            && toks.get(j + 1).is_some_and(|t| t.ident())
+        {
+            return None;
+        }
+        let prev = toks.get(j - 1)?;
+        if groups == 0 {
+            // A contract is an expression, so its comparisons cannot change
+            // the signature's generic depth or hide the following body.
+            if params.is_some() && angles == 0 && tok.kind == TokenKind::Ident
+                && matches!(tok.spelling(text), "requires" | "ensures" | "decreases")
+                && !matches!(prev.kind, TokenKind::Colon | TokenKind::Dot)
+            {
+                contract = true;
             }
-            if tok.kind == TokenKind::Semi {
-                return None;
-            }
-            if tok.kind == TokenKind::OpenParen && start.is_none() {
-                start = Some(j + 1);
+            if !contract && tok.kind == TokenKind::Lt {
+                angles += 1;
+            } else if !contract && tok.kind == TokenKind::Gt && !matches!(prev.kind, TokenKind::Minus | TokenKind::Or) {
+                angles = angles.checked_sub(1)?;
+            } else if angles == 0 {
+                if tok.kind == TokenKind::OpenBrace {
+                    // A contextual keyword after `->` or `::` names the return type.
+                    let type_name = j >= 3 && matches!(
+                        (toks.get(j - 3)?.kind, toks.get(j - 2)?.kind),
+                        (TokenKind::Colon, TokenKind::Colon) | (TokenKind::Minus, TokenKind::Gt)
+                    );
+                    if type_name || !matches!(prev.spelling(text), "using" | "const" | "comptime") {
+                        return Some(Header { params: params?, open: j });
+                    }
+                }
+                if tok.kind == TokenKind::Semi {
+                    return None;
+                }
+                if tok.kind == TokenKind::OpenParen && start.is_none() {
+                    start = Some(j + 1);
+                }
             }
         }
-        if tok.opens_group() || tok.kind == TokenKind::Lt {
-            depth += 1;
-        } else if tok.closes_group() || (tok.kind == TokenKind::Gt && toks[j - 1].kind != TokenKind::Minus) {
-            depth = depth.checked_sub(1)?;
-            if depth == 0 && params.is_none() && tok.kind == TokenKind::CloseParen {
+        if tok.opens_group() {
+            groups += 1;
+        } else if tok.closes_group() {
+            groups = groups.checked_sub(1)?;
+            if groups == 0 && angles == 0 && params.is_none() && tok.kind == TokenKind::CloseParen {
                 params = Some((start?)..j);
             }
         }
@@ -236,10 +266,13 @@ fn local_id<'a>(
     i: usize,
     depth: usize,
     locals: &mut Vec<Binding<'a>>,
+    active: &BTreeMap<(&'a str, usize), ()>,
 ) -> Option<usize> using alloc: Alloc<'_> {
     let word = toks[i].spelling(text);
     let prev = toks[i - 1].kind;
     let next = toks[i + 1].kind;
+    // value_name rejects `ref` and `mut` themselves, so only the final name
+    // in a long run of pattern modifiers walks back across that run.
     if !value_name(word)
         || (prev == TokenKind::Dot && toks[i - 2].kind != TokenKind::Dot)
         || (prev == TokenKind::Colon && toks[i - 2].kind == TokenKind::Colon)
@@ -251,8 +284,8 @@ fn local_id<'a>(
 
     let mut before = i - 1;
     // Reference patterns such as `for &x in xs` bind x just like `for x in xs`.
-    while matches!(toks[before].spelling(text), "ref" | "mut" | "&") {
-        before -= 1;
+    while matches!(toks.get(before)?.spelling(text), "ref" | "mut" | "&") {
+        before = before.checked_sub(1)?;
     }
     let keyword = toks[before].spelling(text);
     if matches!(keyword, "let" | "for") && !(next == TokenKind::Colon && toks[i + 2].kind == TokenKind::Colon) {
@@ -266,7 +299,7 @@ fn local_id<'a>(
     if next == TokenKind::Colon {
         return None;
     }
-    locals.iter().rposition(|b| b.pending.is_none() && b.word == word)
+    active.range((word, 0)..(word, locals.len())).next_back().map(|(&(_, id), _)| id)
 }
 
 #[inline]
@@ -298,6 +331,9 @@ fn fingerprint_file_into(
 ) using alloc: Alloc<'_> {
     let toks = lex(text);
     let mut locals = Vec::new();
+    // Keep every active shadow by id. Lookup and block exit stay logarithmic
+    // even in a generated function with thousands of distinct locals.
+    let mut active = BTreeMap::new();
     let mut norm_ids = Vec::<u64>::new();
 
     let mut i = 0usize;
@@ -329,7 +365,11 @@ fn fingerprint_file_into(
         let body_tokens = crate::low_u32(close.saturating_sub(open + 1));
         if body_tokens >= min_tokens {
             locals.clear();
+            active.clear();
             seed_params(&toks[params], text, &mut locals);
+            for (id, binding) in locals.iter().enumerate() {
+                let _previous = active.insert((binding.word, id), ());
+            }
             norm_ids.clear();
             let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint dup alpha 2");
             let mut depth = 0usize;
@@ -338,9 +378,11 @@ fn fingerprint_file_into(
                 // A semicolon inside an array repeat or macro argument is not the
                 // end of the surrounding let initializer.
                 if matches!(tok.kind, TokenKind::OpenBrace | TokenKind::Semi) {
+                    let id = locals.len().saturating_sub(1);
                     if let Some(last) = locals.last_mut() {
                         if last.depth == depth && last.pending == Some(tok.kind) {
                             last.pending = None;
+                            let _previous = active.insert((last.word, id), ());
                             if tok.kind == TokenKind::OpenBrace {
                                 last.depth += 1;
                             }
@@ -351,12 +393,14 @@ fn fingerprint_file_into(
                     depth += 1;
                 } else if tok.closes_group() && depth > 0 {
                     while locals.last().is_some_and(|b| b.depth == depth) {
-                        locals.truncate(locals.len() - 1);
+                        if let Some(binding) = locals.pop() {
+                            let _removed = active.remove(&(binding.word, locals.len()));
+                        }
                     }
                     depth -= 1;
                 }
                 if tok.ident() {
-                    if let Some(id) = local_id(&toks, text, j, depth, &mut locals) {
+                    if let Some(id) = local_id(&toks, text, j, depth, &mut locals, &active) {
                         let id = crate::low_u32(id);
                         hasher.update(&[0]).update(&id.to_le_bytes());
                         norm_ids.push(mix64(0xCAFE_BABE ^ u64::from(id)));
@@ -419,6 +463,7 @@ fn fingerprint_file_into(
     }
 
     norm_ids.free();
+    active.free();
     locals.free();
     toks.free();
 }
@@ -462,14 +507,16 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], mut emit: impl FnMut(Dup
             .then_with(|| site(&fingerprints[a]).cmp(&site(&fingerprints[b])))
     });
 
-    let mut by_sig = Vec::<(u64, usize)>::with_capacity(2 * fingerprints.len());
+    // Store the omitted hash and index, without copying seven hashes per row.
+    let mut by_sig = Vec::<(u64, usize)>::new();
     let mut i = 0;
     while i < by_hash.len() {
         let head = by_hash[i];
         let fp = &fingerprints[head];
-        if fp.shingle_count == 8 {
-            by_sig.push((fp.minhash[0], head));
-            by_sig.push((fp.minhash[1], head));
+        if fp.shingle_count == 8 && fp.minhash.windows(2).all(|w| w.first() < w.last()) {
+            for hash in fp.minhash {
+                by_sig.push((hash, head));
+            }
         }
         let mut j = i + 1;
         while j < by_hash.len() && fingerprints[by_hash[j]].exact_hash == fp.exact_hash {
@@ -490,25 +537,27 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], mut emit: impl FnMut(Dup
     by_hash.free();
 
     // 2. Stop each bucket scan as soon as the size ratio exceeds 5:4.
+    let subset = |omit: u64, idx: usize| {
+        fingerprints.get(idx).into_iter().flat_map(|fp| fp.minhash).filter(move |&hash| hash != omit)
+    };
     by_sig.sort_unstable_by(|&(ha, a), &(hb, b)| {
-        ha.cmp(&hb)
+        subset(ha, a).cmp(subset(hb, b))
             .then_with(|| fingerprints[a].token_count.cmp(&fingerprints[b].token_count))
             .then_with(|| site(&fingerprints[a]).cmp(&site(&fingerprints[b])))
     });
 
-    for (s, &(bucket, a_idx)) in by_sig.iter().enumerate() {
-        let a = &fingerprints[a_idx];
-        for &(hash, b_idx) in &by_sig[s + 1..] {
-            let b = &fingerprints[b_idx];
-            if hash != bucket || u64::from(b.token_count) * 4 > u64::from(a.token_count) * 5 {
+    for (s, &(omit_a, a_idx)) in by_sig.iter().enumerate() {
+        let Some(a) = fingerprints.get(a_idx) else { break };
+        let Some(rest) = by_sig.get(s + 1..) else { break };
+        for &(omit_b, b_idx) in rest {
+            let Some(b) = fingerprints.get(b_idx) else { break };
+            if u64::from(b.token_count) * 4 > u64::from(a.token_count) * 5
+                || !subset(omit_a, a_idx).eq(subset(omit_b, b_idx))
+            {
                 break;
             }
-            // A second shared bucket exists only when both two-hash prefixes match.
-            if bucket != a.minhash[0] && a.minhash[0] == b.minhash[0] {
-                continue;
-            }
-            let shared = a.minhash.iter().filter(|&&h| b.minhash.contains(&h)).count();
-            if shared >= 7 {
+            // Equal sketches meet in all eight buckets. Emit only at the first omission.
+            if omit_a != omit_b || a.minhash.first() == Some(&omit_a) {
                 let (first, second) = if site(a) <= site(b) { (a, b) } else { (b, a) };
                 emit(DuplicateFinding {
                     kind: CloneKind::NearClone,
@@ -517,7 +566,7 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], mut emit: impl FnMut(Dup
                     second_file: second.file_id,
                     second_range: second.range,
                     wasted_tokens: a.token_count,
-                    similarity_pct: ((shared * 100) / a.minhash.len()).to_le_bytes()[0],
+                    similarity_pct: if omit_a == omit_b { 100 } else { 87 },
                 });
             }
         }
@@ -536,24 +585,11 @@ fn ends_operand(tok: Tok, text: &str) -> bool {
     tok.closes_group() || matches!(tok.kind, TokenKind::RawIdent | TokenKind::Literal { .. } | TokenKind::Question)
 }
 
-// Walk back over the condition, skipping balanced calls, blocks and indexing.
-fn follows_if(prefix: &[Tok], text: &str) -> bool {
-    let mut depth = 0usize;
-    for tok in prefix.iter().rev() {
-        if tok.closes_group() {
-            depth += 1;
-        } else if tok.opens_group() {
-            if depth == 0 {
-                break;
-            }
-            depth -= 1;
-        } else if depth == 0 && matches!(tok.kind, TokenKind::Semi | TokenKind::Comma) {
-            break;
-        } else if depth == 0 && tok.kind == TokenKind::Ident && tok.spelling(text) == "if" {
-            return true;
-        }
-    }
-    false
+struct HealthBlock {
+    function: Option<Span>,
+    open: usize,
+    nesting: u32,
+    branches_before: u32,
 }
 
 /// Scans `text` in a single pass for maintainability smells: deep brace nesting, high-complexity
@@ -566,43 +602,46 @@ pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> us
 
     let toks = lex(text);
 
-    // 1. Scan functions for deep nesting and excessive complexity.
-    let mut i = 0usize;
-    while i + 3 < toks.len() {
-        if let Some(Header { open: body_open, .. }) = header(&toks, text, i) {
-            let t = toks[i];
-            let name_tok = toks[i + 1];
-            let mut depth = 1u32;
-            let mut max_depth = 1u32;
-            let mut branches = 0u32;
-            let mut k = body_open + 1;
-            while k < toks.len() && depth > 0 {
-                let tok = toks[k];
-                if tok.kind == TokenKind::OpenBrace {
-                    depth += 1;
-                    max_depth = max_depth.max(depth);
-                } else if tok.kind == TokenKind::CloseBrace {
-                    depth -= 1;
-                } else if tok.kind == TokenKind::Ident {
-                    if matches!(tok.spelling(text), "if" | "match" | "for" | "while" | "loop") {
-                        branches += 1;
-                    }
-                } else if matches!(tok.kind, TokenKind::And | TokenKind::Or)
-                    && k + 1 < toks.len()
-                    && ends_operand(toks[k - 1], text)
-                    && toks[k + 1].kind == tok.kind
-                    && tok.end == toks[k + 1].start
-                {
-                    branches += 1;
-                }
-                if depth > 0 {
-                    k += 1;
-                }
+    // One branch prefix counter and a stack of subtree maxima let nested
+    // functions contribute to their parents without rescanning their bodies.
+    let mut blocks = Vec::<HealthBlock>::new();
+    let mut branches = 0u32;
+    let mut pending = None;
+    let mut conditions = Vec::new();
+    let mut in_if = false;
+    for (i, &tok) in toks.iter().enumerate() {
+        if let Some(Header { open, .. }) = header(&toks, text, i) {
+            if let Some(name) = toks.get(i + 1) {
+                pending = Some((open, Span::new(tok.start, name.end)));
             }
-            if depth == 0 {
-                let fn_span = Span::new(t.start, name_tok.end);
-                let nesting = max_depth.saturating_sub(1);
-                let body_tokens = crate::low_u32(k.saturating_sub(body_open + 1));
+        }
+        let follows_if = in_if;
+        if tok.opens_group() {
+            conditions.push(in_if);
+            in_if = false;
+        } else if tok.closes_group() {
+            in_if = conditions.pop().unwrap_or(false);
+        } else if matches!(tok.kind, TokenKind::Comma | TokenKind::Semi) {
+            in_if = false;
+        } else if tok.kind == TokenKind::Ident && tok.spelling(text) == "if" {
+            in_if = true;
+        }
+        if tok.kind == TokenKind::OpenBrace {
+            let function = if pending.is_some_and(|(open, _)| open == i) {
+                pending.take().map(|(_, span)| span)
+            } else {
+                None
+            };
+            blocks.push(HealthBlock { function, open: i, nesting: 0, branches_before: branches });
+        } else if tok.kind == TokenKind::CloseBrace {
+            let Some(block) = blocks.pop() else { continue };
+            let nesting = block.nesting;
+            if let Some(parent) = blocks.last_mut() {
+                parent.nesting = parent.nesting.max(nesting + 1);
+            }
+            if let Some(fn_span) = block.function {
+                let branches = branches - block.branches_before;
+                let body_tokens = crate::low_u32(i.saturating_sub(block.open + 1));
                 if nesting >= limits.max_nesting {
                     out.push(HealthFinding {
                         kind: HealthKind::DeepNesting,
@@ -623,30 +662,31 @@ pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> us
                 }
             }
         }
-        // 2. Redundant `{ true } else { false }` or `{ false } else { true }`.
-        if i + 6 < toks.len()
-            && toks[i].kind == TokenKind::OpenBrace
-            && toks[i + 1].kind == TokenKind::Ident
-            && toks[i + 2].kind == TokenKind::CloseBrace
-            && toks[i + 3].kind == TokenKind::Ident
-            && toks[i + 3].spelling(text) == "else"
-            && toks[i + 4].kind == TokenKind::OpenBrace
-            && toks[i + 5].kind == TokenKind::Ident
-            && toks[i + 6].kind == TokenKind::CloseBrace
+        if tok.kind == TokenKind::Ident && matches!(tok.spelling(text), "if" | "match" | "for" | "while" | "loop")
+            || matches!(tok.kind, TokenKind::And | TokenKind::Or)
+                && i.checked_sub(1).and_then(|p| toks.get(p)).is_some_and(|prev| ends_operand(*prev, text))
+                && toks.get(i + 1).is_some_and(|next| next.kind == tok.kind && tok.end == next.start)
         {
-            let a = toks[i + 1].spelling(text);
-            let b = toks[i + 5].spelling(text);
-            if matches!((a, b), ("true", "false") | ("false", "true")) && follows_if(&toks[..i], text) {
-                out.push(HealthFinding {
-                    kind: HealthKind::RedundantBoolIf,
-                    range: Span::new(toks[i].start, toks[i + 6].end),
-                    metric: 1,
-                    limit: 0,
-                });
+            branches += 1;
+        }
+        if follows_if && tok.kind == TokenKind::OpenBrace {
+            if let Some([a, close, otherwise, open, b, end]) = toks.get(i + 1..i + 7) {
+                if close.kind == TokenKind::CloseBrace && otherwise.spelling(text) == "else"
+                    && open.kind == TokenKind::OpenBrace && end.kind == TokenKind::CloseBrace
+                    && matches!((a.spelling(text), b.spelling(text)), ("true", "false") | ("false", "true"))
+                {
+                    out.push(HealthFinding {
+                        kind: HealthKind::RedundantBoolIf,
+                        range: Span::new(tok.start, end.end),
+                        metric: 1,
+                        limit: 0,
+                    });
+                }
             }
         }
-        i += 1;
     }
+    conditions.free();
+    blocks.free();
 
     toks.free();
     out.sort_unstable_by(|a, b| a.range.start.cmp(&b.range.start).then_with(|| a.kind.cmp(&b.kind)));
@@ -674,5 +714,94 @@ fn span_limit_keeps_complete_functions_and_health_findings() {
         assert_eq!(health[0].kind, HealthKind::RedundantBoolIf);
         assert_eq!(health[0].range.of(src), "{ true } else { false }");
         health.free();
+    }
+}
+
+#[test]
+fn braced_using_is_not_the_function_body() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let src = "pub comptime fn f(x: T) -> type using { io: Io } { x.match { A => U, B => V } }";
+        let fps = fingerprint_file(0, src, 1, alloc);
+        assert_eq!(fps.first().map(|fp| fp.range.of(src)), src.strip_prefix("pub comptime "));
+        let health = analyze_health(src, HealthLimits { max_branches: 1, ..HealthLimits::DEFAULT });
+        assert_eq!(health.len(), 1);
+        assert_eq!(health.first().map(|f| f.metric), Some(1));
+        health.free();
+    }
+}
+
+#[test]
+fn signature_comparisons_leave_the_function_body_visible() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        for src in [
+            "fn f(len: usize) requires len > 0 { if ready() { work(); } }",
+            "fn f(i: usize, len: usize) requires i < len { if ready() { work(); } }",
+            "fn f() -> (r: usize) ensures r >= 1 { if ready() { 1 } else { 2 } }",
+            "fn f() -> using { if ready() { a() } else { b() } }",
+            "fn f() -> types::using { if ready() { a() } else { b() } }",
+        ] {
+            let fps = fingerprint_file(0, src, 1, alloc);
+            assert_eq!(fps.first().map(|fp| fp.range.of(src)), Some(src));
+            let health = analyze_health(src, HealthLimits { max_branches: 1, ..HealthLimits::DEFAULT });
+            assert_eq!(health.first().map(|f| f.metric), Some(1));
+            health.free();
+        }
+    }
+}
+
+#[test]
+fn deep_functions_and_truncated_headers_have_bounded_walks() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut src = blaze_own::cap::String::new();
+        for _ in 0..2048 {
+            src.push_str("fn f() {");
+        }
+        src.push_str("if x { true } else { false }");
+        for _ in 0..2048 {
+            src.push_str("}");
+        }
+        let health = analyze_health(src.as_str(), HealthLimits {
+            max_nesting: 1, max_fn_tokens: u32::MAX, ..HealthLimits::DEFAULT
+        });
+        assert_eq!(health.iter().filter(|h| h.kind == HealthKind::DeepNesting).count(), 2048);
+        assert_eq!(health.iter().filter(|h| h.kind == HealthKind::RedundantBoolIf).count(), 1);
+        health.free();
+        src.truncate(0);
+        src.push_str("fn f() { let ");
+        for _ in 0..2048 {
+            src.push_str("ref mut ");
+        }
+        src.push_str("x = value; use_it(x); }");
+        assert_eq!(fingerprint_file(0, src.as_str(), 1, alloc).len(), 1);
+        src.truncate(0);
+        for _ in 0..2048 {
+            src.push_str("fn f<");
+        }
+        assert!(fingerprint_file(0, src.as_str(), 1, alloc).is_empty());
+        let health = analyze_health(src.as_str(), HealthLimits::DEFAULT);
+        assert!(health.is_empty());
+        health.free();
+        src.free();
+    }
+}
+
+#[test]
+fn shared_minima_alone_do_not_make_near_clones() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut fps = Vec::new();
+        for id in 0u32..2048 {
+            let h = u64::from(id) * 6 + 3;
+            fps.push(FnFingerprint {
+                file_id: id, range: Span::new(0, 80), name_span: Span::new(3, 4),
+                token_count: 40, exact_hash: u128::from(id).to_le_bytes(),
+                minhash: [1, 2, h, h + 1, h + 2, h + 3, h + 4, h + 5], shingle_count: 8,
+            });
+        }
+        assert!(find_duplicates(&fps, alloc).is_empty());
+        fps.free();
     }
 }

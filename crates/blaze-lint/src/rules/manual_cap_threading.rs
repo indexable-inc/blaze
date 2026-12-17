@@ -17,7 +17,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualCapThreading,
     name: "manual-cap-threading",
     lint: "manual_cap_threading",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "manual-cap-threading",
@@ -53,10 +53,11 @@ impl Stream {
         if !view.scope.sans_io {
             return;
         }
-        for params in self.signatures.iter_mut() {
-            if i < params.start || i < params.skip_until || i > params.close {
-                continue;
-            }
+        // A function declared inside a parameter's delimited group lies wholly
+        // inside its parent's skip range. Only the innermost frame can advance.
+        if let Some(params) = self.signatures.last_mut()
+            .filter(|params| i >= params.start && i >= params.skip_until && i <= params.close)
+        {
             if i == params.close || (view.punct(i, b',') && params.angles == 0) {
                 if params.start < i {
                     check_one_param(view, sink, params.start, i);
@@ -68,7 +69,7 @@ impl Stream {
                 params.skip_until = close + 1;
             } else if view.punct(i, b'<') {
                 params.angles = params.angles.saturating_add(1);
-            } else if view.punct(i, b'>') && !(i > 0 && view.pair(i - 1, b'-', b'>')) {
+            } else if view.punct(i, b'>') && !view.after_pipe(i + 1) && !(i > 0 && view.pair(i - 1, b'-', b'>')) {
                 params.angles = params.angles.saturating_sub(1);
             }
         }
@@ -77,7 +78,7 @@ impl Stream {
         }
         if view.is_ident(i, "fn")
             && view.tok(i).is_some_and(|tok| !tok.in_attr() && !tok.after_dot() && !tok.after_colons())
-            && view.ident(i + 1).is_some()
+            && view.path_ident(i + 1).is_some()
             && !is_locally_allowed(view, i, "manual_cap_threading")
         {
             let Some(open) = params_open(view, i) else { return };
@@ -167,8 +168,32 @@ mod tests {
     }
 
     #[test]
+    fn nested_signatures_restore_the_outer_parameter_cursor() {
+        use core::fmt::Write;
+
+        let mut text = blaze_own::FixedString::<32768>::new();
+        for _ in 0..512 {
+            assert!(text.write_str("fn f(x: [u8; { ").is_ok());
+        }
+        assert!(text.write_str("fn inner(clock: &C) {}").is_ok());
+        for _ in 0..512 {
+            assert!(text.write_str(" 1 }]) {}").is_ok());
+        }
+        assert_eq!(found(R, &text, sans_io_scope()), [("manual-cap-threading", "clock: &C")]);
+    }
+
+    #[test]
     fn denies_manual_alloc_and_clock_threading_in_sans_io() {
         let sio = sans_io_scope();
+        assert_eq!(
+            found(R, "#[blaze::reflect] pub comptime fn r#type(alloc: &A) -> type using { clock: Clock } { T }", sio),
+            [("manual-cap-threading", "alloc: &A")]
+        );
+        assert_eq!(
+            found(R, "fn outer(x: [u8; { fn inner(clock: &C) {} 4 }], alloc: &A) {}", sio),
+            [("manual-cap-threading", "clock: &C"), ("manual-cap-threading", "alloc: &A")]
+        );
+        assert!(found(R, "comptime fn build(cb: fn(&A)) -> type using { alloc: &A } { T }", sio).is_empty());
         assert!(
             found(R, "fn parse<A>(bytes: &[u8], alloc: &A) -> u32 { 0 }", sio)
                 == [("manual-cap-threading", "alloc: &A")]

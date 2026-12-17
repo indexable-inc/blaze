@@ -39,6 +39,10 @@ pub(super) const COVERED: &[LintId] = &[
 
 #[test]
 fn paired_impls() {
+    check("clippy::derived_hash_with_manual_eq",
+        "#[derive(Hash)] #[blaze::reflect] struct T; impl ::core::cmp::PartialEq for T {}", &[
+            "#[blaze::reflect] struct T; impl ::core::cmp::PartialEq for T {}",
+        ]);
     check("clippy::derive_ord_xor_partial_ord",
         "#[derive(Ord)] struct T; impl ::core::cmp::PartialOrd for T {}", &[
             "#[derive(Ord)] struct T; impl ::core::cmp::PartialOrd for U {}",
@@ -313,6 +317,16 @@ fn mut_from_ref() {
 
 #[test]
 fn match_str_case_mismatch() {
+    for positive in [
+        r#"fn f() { "Hi".to_ascii_lowercase().as_str().match { "Hi" => {}, _ => {} } }"#,
+        r#"fn f() { "Hi".to_uppercase().as_str() |> match { "hi" => {}, _ => {} } }"#,
+    ] {
+        check("clippy::match_str_case_mismatch", positive, &[
+            r#"fn f() { "Hi".to_ascii_lowercase().as_str().match { "hi" => {}, _ => {} } }"#,
+            r#"fn f() { "Hi".to_uppercase().as_str() |> match { "HI" => {}, _ => {} } }"#,
+            r#"fn f() { x.to_ascii_lowercase().as_str().match { "Hi" => {}, _ => {} } }"#,
+        ]);
+    }
     check("clippy::match_str_case_mismatch",
         "fn f() { match \"Hi\".to_ascii_lowercase().as_str() { \"Hi\" => {}, _ => {} } }", &[
             "fn f() { match \"Hi\".to_ascii_lowercase().as_str() { \"hi\" => {}, _ => {} } }",

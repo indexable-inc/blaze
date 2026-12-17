@@ -36,7 +36,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::FreestandingBound,
     name: "freestanding-bound",
     lint: "freestanding_bound",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind { name: "root-constructor", message: "a root allocator outside the entry, the scheduler and tests: make it a share of its parent's, `frame.child(ChildOpts { name, share }, tag)` (blaze-mem bound.rs), or mark the file `#![blaze::bound_root = \"<why>\"]` if it is the scheduler" },
@@ -61,13 +61,12 @@ const DURATION: u16 = word("Duration");
 /// `Duration`'s constructors from a count.
 const DURATIONS: [&str; 4] = ["from_secs", "from_millis", "from_micros", "from_nanos"];
 
-/// Fused single-pass entry point for `Frame`/`SharedBump`/`Root` constructors and `const` bounds.
+/// Sized constructors and `const` bounds. Unsized constructors are decided at their close.
 #[inline]
 pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16, root_allowed: bool) {
     match word_id {
-        W_FRAME => constructor(view, sink, i, "Frame", root_allowed),
-        W_SHARED_BUMP => constructor(view, sink, i, "SharedBump", root_allowed),
-        W_ROOT => constructor(view, sink, i, "Root", root_allowed),
+        W_FRAME => sized_constructor(view, sink, i, "with_reserve", root_allowed),
+        W_SHARED_BUMP => sized_constructor(view, sink, i, "new", root_allowed),
         W_CONST => bound_const(view, sink, i),
         _ => {}
     }
@@ -75,28 +74,47 @@ pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize,
 
 pub(crate) struct Stream {
     open_waits: usize,
+    last_tag: usize,
+    last_opts: usize,
 }
 
 impl Stream {
     pub(crate) const fn new() -> Self {
-        Self { open_waits: 0 }
+        Self { open_waits: 0, last_tag: 0, last_opts: 0 }
     }
 
-    /// Matched parentheses delimit the wait, so nesting needs only a count. Each enclosing
-    /// wait contributes a finding, including when a wait is itself an argument of another.
+    /// Each duration has a single diagnostic site even under many nested waits.
+    /// At a constructor close the most recent Tag or RootOpts determines membership
+    /// in its arguments, including nested expressions, without rescanning the span.
     pub(crate) fn token(&mut self, view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         let Some(token) = view.tok(i) else { return };
         match token.k {
             K::P(b'(') if wait_opener(view, i) && view.closing(i).is_some() => self.open_waits += 1,
-            K::P(b')') if self.open_waits != 0 && view.opening(i).is_some_and(|open| wait_opener(view, open)) => {
-                self.open_waits -= 1;
-            }
-            K::Ident if self.open_waits != 0 && token.word() == DURATION && literal_duration(view, i) => {
-                let range = view.span(i, i + 6);
-                for _ in 0..self.open_waits {
-                    sink.report(range, LITERAL_WAIT);
+            K::P(b')') => {
+                let Some(open) = view.opening(i) else { return };
+                if self.open_waits != 0 && wait_opener(view, open) {
+                    self.open_waits -= 1;
+                }
+                let Some(start) = open.checked_sub(4) else { return };
+                if !view.colons(start + 1) || !view.is_ident(start + 3, "new")
+                    || view.scope.bin_root || view.scope.marks.has(super::BOUND_ROOT)
+                {
+                    return;
+                }
+                let owner = view.tok(start).filter(|t| t.k == K::Ident).map(|t| t.word());
+                if (owner == Some(W_FRAME) && self.last_tag > open)
+                    || (owner == Some(W_ROOT) && self.last_tag.max(self.last_opts) > open)
+                {
+                    sink.report(view.span(start, i), ROOT_CONSTRUCTOR);
                 }
             }
+            K::Ident if token.word() == DURATION && literal_duration(view, i) => {
+                if self.open_waits != 0 || piped_wait(view, i + 6) {
+                    sink.report(view.span(i, i + 6), LITERAL_WAIT);
+                }
+            }
+            K::Ident if view.is_ident(i, "Tag") => self.last_tag = i,
+            K::Ident if view.is_ident(i, "RootOpts") => self.last_opts = i,
             K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
@@ -116,50 +134,31 @@ fn literal_duration(view: &View<'_, '_>, i: usize) -> bool {
         && view.punct(i + 6, b')')
 }
 
-/// `Type :: name (` at `i`: the open paren's index.
-fn call_of(view: &View<'_, '_>, i: usize, name: &str) -> Option<usize> {
-    (view.colons(i + 1) && view.is_ident(i + 3, name) && view.punct(i + 4, b'(')).then_some(i + 4)
+fn piped_wait(view: &View<'_, '_>, last: usize) -> bool {
+    if !view.pair(last + 1, b'|', b'>') || !view.direct_pipe_input(last) {
+        return false;
+    }
+    let mut at = last + 3;
+    if view.colons(at) {
+        at += 2;
+    }
+    while view.path_ident(at).is_some() && view.colons(at + 1) && view.path_ident(at + 3).is_some() {
+        at += 3;
+    }
+    view.tok(at).is_some_and(|t| WAITS.contains(&t.word())) && crate::loop_tokens::terminal_target(view, at)
 }
 
-/// Any token from `open` to its closing bracket is the identifier `word`.
-fn mentions(view: &View<'_, '_>, open: usize, close: usize, word: &str) -> bool {
-    (open..close).any(|j| view.is_ident(j, word))
-}
-
-fn constructor(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, ty: &str, root_allowed: bool) {
-    // Not a path's last segment but its type: `blaze_mem::Frame::with_reserve` is read at
-    // `Frame`, and `HeadFrame` is another identifier.
-    let (open, sized) = match ty {
-        "Frame" => match (call_of(view, i, "with_reserve"), call_of(view, i, "new")) {
-            (Some(open), Some(_) | None) => (open, true),
-            (None, Some(open)) => (open, false),
-            (None, None) => return,
-        },
-        "SharedBump" => match call_of(view, i, "new") {
-            Some(open) => (open, true),
-            None => return,
-        },
-        _ => match call_of(view, i, "new") {
-            Some(open) => (open, false),
-            None => return,
-        },
-    };
-    let Some(close) = view.closing(open) else { return };
-    let ours = match ty {
-        "Frame" if !sized => mentions(view, open, close, "Tag"),
-        "Root" => mentions(view, open, close, "RootOpts") || mentions(view, open, close, "Tag"),
-        _ => true,
-    };
-    if !ours {
+fn sized_constructor(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, name: &str, root_allowed: bool) {
+    let open = i + 4;
+    if !view.colons(i + 1) || !view.is_ident(i + 3, name) || !view.punct(open, b'(') {
         return;
     }
+    let Some(close) = view.closing(open) else { return };
     if !root_allowed {
         sink.report(view.span(i, close), ROOT_CONSTRUCTOR);
     }
-    if sized {
-        if let Some(end) = literal_arg(view, open + 1, close) {
-            sink.report(view.span(open + 1, end), LITERAL_RESERVATION);
-        }
+    if let Some(end) = literal_arg(view, open + 1, close) {
+        sink.report(view.span(open + 1, end), LITERAL_RESERVATION);
     }
 }
 
@@ -279,13 +278,37 @@ mod tests {
         assert_eq!(found(R, "fn f() { rx.recv_timeout(core::time::Duration::from_secs(5)); }", FILE), [("literal-wait", "Duration::from_secs(5)")]);
         assert_eq!(
             found(R, "fn f() { wait(timeout(Duration::from_secs(5))); }", FILE),
-            [("literal-wait", "Duration::from_secs(5)"), ("literal-wait", "Duration::from_secs(5)")],
+            [("literal-wait", "Duration::from_secs(5)")],
+        );
+        assert_eq!(
+            found(R, "fn f() { Duration::from_secs(5) |> std::thread::sleep; }", FILE.in_blaze_edition()),
+            [("literal-wait", "Duration::from_secs(5)")],
         );
         none(R, &[
             "fn f(cx: &Cx) { clock.sleep_until(cx, cx.deadline().at); }",
             "fn f(wait: Duration) { rx.recv_timeout(wait); }",
             "fn sleep(d: Duration) {}",
+            "fn f() { Duration::from_secs(5) |> log; deadline |> sleep; }",
+            "fn f() { Duration::from_secs(5) |> sleep!(); }",
             "const TICK: Duration = Duration::from_millis(50);",
+        ]);
+    }
+
+    #[test]
+    fn nested_waits_report_each_literal_once() {
+        let mut src = blaze_own::FixedString::<16384>::new();
+        assert!(src.try_push_str("fn f() { ").is_ok());
+        for _ in 0..2048 {
+            assert!(src.try_push_str("wait(").is_ok());
+        }
+        assert!(src.try_push_str("Duration::from_secs(3), Duration::from_secs(4)").is_ok());
+        for _ in 0..2048 {
+            assert!(src.try_push_str(")").is_ok());
+        }
+        assert!(src.try_push_str("; }").is_ok());
+        assert_eq!(found(R, src.as_str(), FILE), [
+            ("literal-wait", "Duration::from_secs(3)"),
+            ("literal-wait", "Duration::from_secs(4)"),
         ]);
     }
 
@@ -296,6 +319,7 @@ mod tests {
             "fn f() { let h = HeadFrame::new(Tag::Infer); }",
             "fn f() { let s = StackFrame::new(1, 2); }",
             "fn f() { let r = Root::new(path); }",
+            "fn f() { log(Tag::Other, RootOpts::X); Frame::new(Root::new(path)); }",
             "fn f() { let f = Frame::new(bytes, at); }",
         ]);
     }

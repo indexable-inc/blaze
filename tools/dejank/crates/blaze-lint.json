@@ -278,9 +278,102 @@
         "crates/blaze-lint/src/wave2_correctness.rs",
         "crates/blaze-lint/tests/prevention.rs"
       ]
+    },
+    {
+      "lane": "H482",
+      "severity": "P1",
+      "summary": "Audit Rules 1–126, tighten Rule 131 unwrap/expect to deny everywhere (including tests) in blaze-2026.11+, and harden item, file and wave scans against hostile token streams.",
+      "mechanism": "The lexer emits touching Or and Gt tokens. Preserve 12-byte tokens with a nine-bit word mask and a separate compile-time flag. Track loop headers across match arms and groups, distinguish signatures from aliases, and share call, field and attribute boundaries. Extend pipe handling to constructors, closures, iterators, errors, casts, comparisons and cost contracts. Index angle pairs, bindings, duplicate sketches, variant counts and ordered holes. Bound overlapping probes, aggregate nested health metrics and reuse attribute targets. Tighten Rule 131 (unwrap_expect_in_prod) to TestBits::NONE (v3) with guidance on propagation, matching and assertions so `.unwrap()`/`.expect()` are denied everywhere in `blaze-2026.11`+ including tests while preserving Rust 2015–2024 behavior. Add positive, negative and deep-input fixtures. RuleSet key v14 also invalidates partial selections. Rule versions by name or module follow. v2 Stops, NoAsync, LockWithoutReason, BlockingOnPool, ConstantTime, EagerOkOrConstruct, LargeResultErr, redundant_auto_derive, blaze_edition_as_cast, chained_str_match, fmt_idiom, freestanding_bound, manual_cap_threading, path_by_spelling, query_option, raw_key_bytes, raw_thread_math. v3 Clones, Untyped, Recursion, VariantCount, BoolParam, SwappableParameters, PrimitiveMeaning, AnonTupleReturn, ManualSliceIdioms, UnusedImport, HeapLeak, ParallelVecs, aos_hot_traversal, assert_instead_of_refinement, bool_state_across_try, branch_divergent_inner_loop, capability_shadowed, clone_in_loop, compile_in_loop, dyn_dispatch_in_hot_loop, fail_open_budget_break, impure_combinator_capture, incomplete_key_hash_destructure, indexed_slice_loop, manual_any_all_find, manual_fold_reduce, manual_option_result_combinator, nested_linear_scan, parallel_maps, shared_lock, silent_store_error_drop, string_dispatch, thread_bound_cache, transmute_lifetime_extend, unchecked_nan_partial_cmp_sort, unchecked_slice_copy_cast, unchecked_symbol_underscore_strip, unwrap_expect_in_prod, zip_truncating. v4 AmbientHeap, UnusedMut, UnprovenUnsafe, alloc_in_loop, lossy_io_in_digest, manual_map_filter_push, sequential_float_accum, temp_vec_between_loops. v5 LinearInLoop, collect_then_iter, prefer_bstd_battery, swallowed_error_cause. v6 InterleavedBumpVecPush, QuadraticLoopOp, discarded_error. v7 MaxComplexityAttr. Static review only.",
+      "files": [
+        "crates/blaze-lint/src/autofix.rs",
+        "crates/blaze-lint/src/complexity_lint.rs",
+        "crates/blaze-lint/src/dup.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/large_result.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/linear_in_loop.rs",
+        "crates/blaze-lint/src/loop_tokens.rs",
+        "crates/blaze-lint/src/marks.rs",
+        "crates/blaze-lint/src/redundant_auto_derive.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/alloc_in_loop.rs",
+        "crates/blaze-lint/src/rules/aos_hot_traversal.rs",
+        "crates/blaze-lint/src/rules/assert_instead_of_refinement.rs",
+        "crates/blaze-lint/src/rules/blaze_edition_as_cast.rs",
+        "crates/blaze-lint/src/rules/bool_state_across_try.rs",
+        "crates/blaze-lint/src/rules/branch_divergent_inner_loop.rs",
+        "crates/blaze-lint/src/rules/capability_shadowed.rs",
+        "crates/blaze-lint/src/rules/chained_str_match.rs",
+        "crates/blaze-lint/src/rules/clone_in_loop.rs",
+        "crates/blaze-lint/src/rules/collect_then_iter.rs",
+        "crates/blaze-lint/src/rules/compile_in_loop.rs",
+        "crates/blaze-lint/src/rules/discarded_error.rs",
+        "crates/blaze-lint/src/rules/dyn_dispatch_in_hot_loop.rs",
+        "crates/blaze-lint/src/rules/fail_open_budget_break.rs",
+        "crates/blaze-lint/src/rules/fmt_idiom.rs",
+        "crates/blaze-lint/src/rules/freestanding_bound.rs",
+        "crates/blaze-lint/src/rules/func_scan.rs",
+        "crates/blaze-lint/src/rules/impure_combinator_capture.rs",
+        "crates/blaze-lint/src/rules/incomplete_key_hash_destructure.rs",
+        "crates/blaze-lint/src/rules/indexed_slice_loop.rs",
+        "crates/blaze-lint/src/rules/lossy_io_in_digest.rs",
+        "crates/blaze-lint/src/rules/lossy_map_err.rs",
+        "crates/blaze-lint/src/rules/manual_any_all_find.rs",
+        "crates/blaze-lint/src/rules/manual_cap_threading.rs",
+        "crates/blaze-lint/src/rules/manual_fold_reduce.rs",
+        "crates/blaze-lint/src/rules/manual_map_filter_push.rs",
+        "crates/blaze-lint/src/rules/manual_option_result_combinator.rs",
+        "crates/blaze-lint/src/rules/nested_linear_scan.rs",
+        "crates/blaze-lint/src/rules/no_expect_many_args.rs",
+        "crates/blaze-lint/src/rules/parallel_maps.rs",
+        "crates/blaze-lint/src/rules/path_by_spelling.rs",
+        "crates/blaze-lint/src/rules/prefer_bstd_battery.rs",
+        "crates/blaze-lint/src/rules/query_option.rs",
+        "crates/blaze-lint/src/rules/raw_key_bytes.rs",
+        "crates/blaze-lint/src/rules/raw_thread_math.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/sequential_float_accum.rs",
+        "crates/blaze-lint/src/rules/shared_lock.rs",
+        "crates/blaze-lint/src/rules/silent_store_error_drop.rs",
+        "crates/blaze-lint/src/rules/string_dispatch.rs",
+        "crates/blaze-lint/src/rules/swallowed_error_cause.rs",
+        "crates/blaze-lint/src/rules/temp_vec_between_loops.rs",
+        "crates/blaze-lint/src/rules/thread_bound_cache.rs",
+        "crates/blaze-lint/src/rules/transmute_lifetime_extend.rs",
+        "crates/blaze-lint/src/rules/unchecked_nan_partial_cmp_sort.rs",
+        "crates/blaze-lint/src/rules/unchecked_slice_copy_cast.rs",
+        "crates/blaze-lint/src/rules/unchecked_symbol_underscore_strip.rs",
+        "crates/blaze-lint/src/rules/unwrap_expect_in_prod.rs",
+        "crates/blaze-lint/src/rules/zip_truncating.rs",
+        "crates/blaze-lint/src/sequences.rs",
+        "crates/blaze-lint/src/tests.rs",
+        "crates/blaze-lint/src/units.rs",
+        "crates/blaze-lint/src/variants.rs",
+        "crates/blaze-lint/src/wave1.rs",
+        "crates/blaze-lint/src/wave1_tests.rs",
+        "crates/blaze-lint/src/wave2_attr.rs",
+        "crates/blaze-lint/src/wave2_attr_tests.rs",
+        "crates/blaze-lint/src/wave2_correctness.rs",
+        "crates/blaze-lint/src/wave2_correctness_tests.rs",
+        "crates/blaze-lint/src/wave2_expr.rs",
+        "crates/blaze-lint/src/wave2_expr_tests.rs",
+        "crates/blaze-lint/tests/prevention.rs"
+      ]
     }
   ],
   "open": [
+    {
+      "lane": "H482",
+      "severity": "P2",
+      "summary": "Generated code beyond probe limits may lose advisory findings or type-based exemptions. Common limits include 4,096 header steps, 256 path segments and 64 concurrent loop observers. Variant gathering returns Capped above 1,024 bracket levels or 64 MiB of estimated matching-name expansion. Duplicate output can still be quadratic when all pairs genuinely match. Runtime scaling, compilation and whole versus partitioned equivalence remain unverified.",
+      "files": [
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/unchecked_nan_partial_cmp_sort.rs",
+        "crates/blaze-lint/src/variants.rs",
+        "crates/blaze-lint/src/dup.rs"
+      ]
+    },
     {
       "lane": "H450",
       "severity": "P2",
@@ -310,7 +403,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H450 retains item-local syntax scans and typed wildcard diagnostics. RuleSet cache v13 invalidates partial rule sets affected by shared pipe and suppression handling. Public APIs, LINT_COUNT and PHF tables are unchanged."
+    "notes": "H482 retains item-local scanning and the typed wildcard boundary. RuleSet cache v14 covers shared context, signature, delimiter and suppression handling. PHF arrays and public APIs are unchanged."
   },
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
@@ -321,6 +414,7 @@
     "H328 Pack 2 raises the RuleSet cache version to v9 with 133 dense rule IDs, 70 module rules, 173 templates, 39 streaming templates and 63 Step::EDITION rules. The 256-bit RuleMask retains bit zero as reserved.",
     "H362 Pack 3 adds suppression, edition, production and partition fixtures. Verification was static only. Rule 137 limits calls to known standard-library paths because the token pass cannot infer arbitrary return types.",
     "H400 Pack 4 adds edition, exemption and suppression fixtures and removes production casts where conversions preserve semantics. Rust verification was static only.",
-    "H421 found zero runtime legacy containers (FrameSortedMap and FrameVecIdx occur only in rule tables and test fixtures) and eliminated the last production allow attribute via #![expect(internal_features, ...)]."
+    "H421 found zero runtime legacy containers (FrameSortedMap and FrameVecIdx occur only in rule tables and test fixtures) and eliminated the last production allow attribute via #![expect(internal_features, ...)].",
+    "H482 updates shared syntax and rule keys, retains the typed wildcard boundary and adds generated inputs up to 2,048 levels. No compiler, runtime or timing verification was performed."
   ]
 }

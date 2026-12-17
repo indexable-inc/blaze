@@ -167,6 +167,10 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
     while at < len {
         if let Some(word) = view.ident(at) {
             match word {
+                "inline" if view.is_ident(at + 1, "for") => {
+                    at += 1;
+                    continue;
+                }
                 "pub" => {
                     at += 1;
                     if view.punct(at, b'(') {
@@ -225,10 +229,16 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
         }
     }
     let lead = view.ident(at);
+    if lead == Some("fn") {
+        // Braced capability lists and const predicates are part of the signature.
+        // A malformed declaration must not suppress the next item's findings.
+        let Some(end) = super::item_terminator(view, at + 1, true) else { return at };
+        return view.closing(end).unwrap_or(end);
+    }
     let is_block_item = matches!(
         lead,
-        Some("fn" | "impl" | "trait" | "mod" | "struct" | "enum" | "union" | "macro" | "for" | "while" | "loop" | "match" | "if")
-    );
+        Some("impl" | "trait" | "mod" | "struct" | "enum" | "union" | "macro" | "for" | "while" | "loop" | "match" | "if")
+    ) || (lead == Some("machine") && view.path_ident(at + 1).is_some());
     let is_if = lead == Some("if");
 
     if is_block_item {
@@ -315,10 +325,13 @@ pub(crate) fn is_method_at(view: &View<'_, '_>, i: usize) -> bool {
     view.tok(i).is_some_and(|t| t.after_dot())
 }
 
-/// Walks backward across `ident::` segments ending at `i`, returning the first token index of the path.
+/// Keep at most 256 preceding path segments. A generated path can contain
+/// a rule trigger in every segment, each requesting a separate diagnostic span.
 pub(crate) fn path_start(view: &View<'_, '_>, mut i: usize) -> usize {
-    // Bounded: `i` strictly decreases by 3 each step.
-    while i >= 3 && view.colons(i - 2) && view.path_ident(i - 3).is_some() {
+    for _ in 0..256 {
+        if i < 3 || !view.colons(i - 2) || view.path_ident(i - 3).is_none() {
+            break;
+        }
         i -= 3;
     }
     i
@@ -338,8 +351,12 @@ pub(crate) fn matching_angle_close(view: &View<'_, '_>, open: usize) -> Option<u
     let len = view.len();
     let mut angles = 0u32;
     let mut j = open;
-    // Bounded: advances `j` strictly forward up to `len`.
-    while j < len {
+    // Callers can probe every '<' of a comparison chain or deeply nested type.
+    // Count grouped steps, so even large balanced const arguments cost one step.
+    for _ in 0..super::MAX_HEADER_STEPS {
+        if j >= len {
+            return None;
+        }
         if view.punct(j, b'(') || view.punct(j, b'[') || view.punct(j, b'{') {
             j = view.closing(j)?;
         } else if view.punct(j, b'<') {
@@ -352,7 +369,7 @@ pub(crate) fn matching_angle_close(view: &View<'_, '_>, open: usize) -> Option<u
                     return Some(j);
                 }
             }
-        } else if view.punct(j, b';') {
+        } else if matches!(view.kind(j), Some(K::P(b';' | b')' | b']' | b'}') | K::Hole)) {
             return None;
         }
         j += 1;
@@ -376,6 +393,9 @@ mod tests {
     fn postfix_match_preserves_the_enclosing_expectation() {
         let rule = Rule::UnwrapExpectInProd;
         for src in [
+            "#[expect(blaze::unwrap_expect_in_prod)] #[blaze::reflect] pub comptime fn t() -> type using { a: A } { r.unwrap() } fn g() { s.expect(msg) }",
+            "#[expect(blaze::unwrap_expect_in_prod)] machine M { state End; } fn g() { s.expect(msg) }",
+            "fn f() { #[expect(blaze::unwrap_expect_in_prod)] inline for x in xs { r.unwrap(); } s.expect(msg); }",
             "fn f() { #[expect(blaze::unwrap_expect_in_prod)] let y = x.match { A => 0 } + r.unwrap(); s.expect(msg); }",
             "fn f() { #[expect(blaze::unwrap_expect_in_prod)] if x.match { A => true } { r.unwrap(); } s.expect(msg); }",
             "fn f() { #[expect(blaze::unwrap_expect_in_prod)] while x |> match { A => true } { r.unwrap(); } s.expect(msg); }",

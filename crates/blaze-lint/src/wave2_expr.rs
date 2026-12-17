@@ -116,7 +116,10 @@ pub(super) fn check(
         }
         StringAsBytes => {
             let end = method0(v, i, "as_bytes")?;
-            if !short_ascii_string(v, i) || v.prev(i) == "match" {
+            if !short_ascii_string(v, i) || v.prev(i) == "match"
+                || v.match_operator(end + 2) == Some(end + 1)
+                || v.match_operator(end + 3) == Some(end + 1)
+            {
                 return None;
             }
             end
@@ -253,7 +256,7 @@ pub(super) fn check(
             }
             let args = v.close(i + 2)?;
             if !v.pair(args + 1, "-", ">") || !v.is(args + 3, "(") || v.close(args + 3)? != args + 4
-                || !matches!(v.at(args + 5), "{" | "where" | ";")
+                || !matches!(v.at(args + 5), "{" | "where" | "using" | ";")
             {
                 return None;
             }

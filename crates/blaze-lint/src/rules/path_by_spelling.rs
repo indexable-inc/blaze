@@ -38,7 +38,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::PathBySpelling,
     name: "path-by-spelling",
     lint: "path_by_spelling",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind { name: "eq", message: "a name compared to its spelling decides what it is: decide by what it resolves to (a lang item, a def id, a built-in's id), or put a language-defined spelling in a `#![blaze::spelling_table = \"..\"]` file" },
@@ -123,28 +123,13 @@ fn matches_call(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, open: usize) {
     literal_patterns(view, sink, comma + 1, close);
 }
 
-/// `match <scrutinee> { arms }`, `at` the word `match`.
+/// Read the name from the same scrutinee whose arms string-dispatch would inspect.
 fn match_arms(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
-    // The scrutinee ends at the first `{` outside brackets.
-    let mut j = at + 1;
-    let n = view.len();
-    // Bounded: each turn moves `j` forward (a bracket jumps to its close).
-    while j < n {
-        if view.punct(j, b'{') {
-            break;
-        }
-        if view.punct(j, b'(') || view.punct(j, b'[') {
-            match view.closing(j) {
-                Some(close) => j = close,
-                None => return,
-            }
-        }
-        if view.punct(j, b';') || view.punct(j, b'}') {
-            return;
-        }
-        j += 1;
-    }
-    if j >= n || j == at + 1 || !names_a_name(view, j - 1, at + 1) {
+    let Some((j, last)) = super::string_dispatch::match_head(view, at) else { return };
+    let floor = if last < at { 0 } else { at + 1 };
+    if !names_a_name(view, last, floor)
+        || (view.after_pipe(at) && !view.direct_pipe_input(last))
+    {
         return;
     }
     let Some(close) = view.closing(j) else { return };
@@ -189,7 +174,7 @@ fn literal_patterns(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, from: usize, t
 /// What may follow a literal pattern: `=>`, `|` (not `||`), `if`, `,`, `)`.
 fn pattern_end(view: &View<'_, '_>, at: usize) -> bool {
     view.pair(at, b'=', b'>')
-        || (view.punct(at, b'|') && !view.pair(at, b'|', b'|'))
+        || (view.punct(at, b'|') && !view.pair(at, b'|', b'|') && !view.pair(at, b'|', b'>'))
         || view.is_ident(at, "if")
         || view.punct(at, b',')
         || view.punct(at, b')')
@@ -285,8 +270,9 @@ fn name_word(word: &str) -> bool {
 /// with a name word in it: `seg.ident.as_str()`, `item.name()`, `self.krate`, `path`.
 fn names_a_name(view: &View<'_, '_>, end: usize, floor: usize) -> bool {
     let mut j = end;
-    // Bounded: each turn moves `j` back past one link of the chain, to `floor` at most.
-    loop {
+    // Many spelling tests may occur along one method chain. Limit each probe
+    // by the number of links, independent of the size of argument groups.
+    for _ in 0..256 {
         if j < floor {
             return false;
         }
@@ -323,6 +309,7 @@ fn names_a_name(view: &View<'_, '_>, end: usize, floor: usize) -> bool {
         }
         return false;
     }
+    false
 }
 
 /// The operand that starts at token `start` is a path or method chain with a name word in it
@@ -388,6 +375,21 @@ mod tests {
 
     #[test]
     fn patterns_by_spelling() {
+        let scope = FILE.in_blaze_edition();
+        for src in [
+            r#"fn f() { seg.ident.as_str().match { "core" => 1, _ => 0 } }"#,
+            r#"fn f() { krate |> match { "core" => 1, _ => 0 } }"#,
+            r#"fn f() { match name.match { "core" => 1, _ => 0 } { _ => 1 } }"#,
+        ] {
+            assert_eq!(found(R, src, scope), [("pattern", "\"core\"")]);
+        }
+        for src in [
+            r#"fn f() { kind.match { "core" => 1, _ => 0 } }"#,
+            r#"fn f() { kind == name |> match { "core" => 1, _ => 0 } }"#,
+            r#"fn f() { name.match { x => "core" |> convert, _ => "std" } }"#,
+        ] {
+            assert!(found(R, src, scope).is_empty());
+        }
         assert_eq!(found(R, "fn f() { let b = matches!(seg, \"core\" | \"std\"); }", FILE), [("pattern", "\"core\""), ("pattern", "\"std\"")]);
         assert_eq!(kinds(R, "fn f() { match text_of_name(x) { \"serde\" => 1, \"clap\" | \"thiserror\" => 2, _ => 0 } }"), ["pattern", "pattern", "pattern"]);
         assert_eq!(kinds(R, "fn f() { match krate { \"core\" if x => 1, _ => 0 } }"), ["pattern"]);
