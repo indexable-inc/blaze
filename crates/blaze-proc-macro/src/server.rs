@@ -242,8 +242,7 @@ pub struct Server {
     /// Spans by handle - 1.
     spans: Vec<SpanData, Global>,
     text: Vec<u8, Global>,
-    /// The call's input and attribute arguments, as the first streams' tokens: what
-    /// `source_text` prints.
+    /// Original spellings for source_text, independent of normalized bridge handles.
     input: Vec<Tok, Global>,
     attr: Vec<Tok, Global>,
     diags: Vec<Diag, Global>,
@@ -442,6 +441,16 @@ fn write_literal(out: &mut String, kind: LitKind, sym: &str, suffix: &str) {
     out.push_str(suffix);
 }
 
+/// Imported and newly constructed names share the bridge's symbol spelling.
+/// Literal bodies and source paths are never identifiers.
+fn symbol_name(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut parts: Vec<char> = bstd::unicode::nfd_chars(text).collect();
+    std::borrow::Cow::Owned(bstd::unicode::compose_nfd(&mut parts).iter().copied().collect())
+}
+
 impl Server {
     /// The server of one call of `edition`, and the bytes the client is run on
     /// (`ExpnGlobals` and the input's handles) written to `run_input`. The streams served
@@ -517,12 +526,14 @@ impl Server {
             site(Source::CallSite, Transparency::Transparent),
             site(Source::CallSite, Transparency::SemiOpaque),
         ]);
-        let item = server.import(input, |i| SpanData { place: Place::token(Source::Input, i), hygiene: TokenOrigin::Input(i) })?;
+        let mut item = server.import(input, |i| SpanData { place: Place::token(Source::Input, i), hygiene: TokenOrigin::Input(i) })?;
         server.input = item.clone();
+        server.normalize_names(&mut item)?;
         let attr_handle = match attr {
             Some(attr) => {
-                let args = server.import(attr, |i| SpanData { place: Place::token(Source::Attr, i), hygiene: TokenOrigin::AttrArgs(i) })?;
+                let mut args = server.import(attr, |i| SpanData { place: Place::token(Source::Attr, i), hygiene: TokenOrigin::AttrArgs(i) })?;
                 server.attr = args.clone();
+                server.normalize_names(&mut args)?;
                 Some(server.hold(args)?)
             }
             None => None,
@@ -673,6 +684,24 @@ impl Server {
             out.push(tok);
         }
         Ok(out)
+    }
+
+    /// Keep source spans on the original symbols. Only changed names need
+    /// another entry in the bounded text table for the bridge.
+    fn normalize_names(&mut self, tokens: &mut [Tok]) -> Result<(), ServerError> {
+        for tok in tokens {
+            let name = match tok {
+                Tok::Ident { sym, .. } | Tok::Literal { suffix: Some(sym), .. } => sym,
+                Tok::Open { .. } | Tok::Close { .. } | Tok::Punct { .. } | Tok::Literal { suffix: None, .. } => continue,
+            };
+            let spelling = self.sym_text(*name);
+            if let std::borrow::Cow::Owned(normalized) = symbol_name(spelling) {
+                if normalized != spelling {
+                    *name = self.sym(&normalized)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A handle for `toks`.
@@ -933,13 +962,7 @@ impl Server {
                     && chars.all(bstd::unicode::is_xid_continue)
                 {
                     w.ok(true);
-                    if text.is_ascii() {
-                        w.str(text);
-                    } else {
-                        let mut parts: Vec<char> = bstd::unicode::nfd_chars(text).collect();
-                        let normalized: String = bstd::unicode::compose_nfd(&mut parts).iter().copied().collect();
-                        w.str(&normalized);
-                    }
+                    w.str(&symbol_name(text));
                 } else {
                     w.ok(false);
                 }
@@ -999,7 +1022,10 @@ impl Server {
             }
             2 => {
                 let text = r.str().map_err(bad)?;
-                let sym = self.sym(text)?;
+                if text.starts_with("k#") {
+                    return Err(bad(Malformed::ForcedKeyword));
+                }
+                let sym = self.sym(&symbol_name(text))?;
                 let raw = match r.u8().map_err(bad)? {
                     0 => false,
                     1 => true,
@@ -1017,7 +1043,7 @@ impl Server {
                 let sym = self.sym(text)?;
                 let suffix = if r.some().map_err(bad)? {
                     let text = r.str().map_err(bad)?;
-                    Some(self.sym(text)?)
+                    Some(self.sym(&symbol_name(text))?)
                 } else {
                     None
                 };
@@ -1106,7 +1132,9 @@ impl Server {
             return Ok(None);
         }
         let site = SpanData { place: Place::token(Source::CallSite, 0), hygiene: TokenOrigin::Made(Transparency::Transparent) };
-        self.import(&stream, |_| site).map(Some)
+        let mut tokens = self.import(&stream, |_| site)?;
+        self.normalize_names(&mut tokens)?;
+        Ok(Some(tokens))
     }
 
     /// `text` as one literal (a `-` before a number is part of it, as rustc reads it).
@@ -1139,7 +1167,7 @@ impl Server {
         if source != spelling.as_str() && !(suffix.is_empty() && source.strip_suffix('_') == Some(spelling.as_str())) {
             return Ok(None);
         }
-        Ok(Some((kind, format!("{minus}{body}"), (!suffix.is_empty()).then(|| suffix.to_owned()))))
+        Ok(Some((kind, format!("{minus}{body}"), (!suffix.is_empty()).then(|| symbol_name(suffix).into_owned()))))
     }
 
     /// `toks` printed as rustc's `TokenStream::to_string` spaces them: a space between two
@@ -1344,6 +1372,41 @@ mod tests {
     }
 
     #[test]
+    fn imported_names_and_suffixes_compose_but_literal_bodies_do_not() {
+        use crate::protocol::Method;
+        use crate::wire::{Reader, Writer};
+
+        let (mut server, _) = start_server("r#cafe\u{301} \"e\u{301}\"e\u{301}", ProcKind::FnLike);
+        let input = server.get(Method::TsClone, 1).unwrap();
+        let Tok::Ident { sym, raw: true, span: ident } = input[0] else { panic!("expected raw name") };
+        assert_eq!(server.sym_text(sym), "café");
+        let Tok::Literal { sym, suffix: Some(suffix), span: literal, .. } = input[1] else { panic!("expected suffix") };
+        assert_eq!(server.sym_text(sym), "e\u{301}");
+        assert_eq!(server.sym_text(suffix), "é");
+        for (span, expected) in [(ident, "r#cafe\u{301}"), (literal, "\"e\u{301}\"e\u{301}")] {
+            let mut request = vec![Method::SpanSourceText as u8];
+            Writer { out: &mut request }.handle(span);
+            let mut reply = Vec::new();
+            server.dispatch(&request, &mut reply).unwrap();
+            let mut r = Reader::new(&reply);
+            assert_eq!(r.u8().unwrap(), 0);
+            assert!(r.some().unwrap());
+            assert_eq!(r.str().unwrap(), expected);
+        }
+        let mut request = vec![Method::LiteralFromStr as u8];
+        Writer { out: &mut request }.str("\"e\u{301}\"e\u{301}");
+        let mut reply = Vec::new();
+        server.dispatch(&request, &mut reply).unwrap();
+        let mut r = Reader::new(&reply);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(super::lit_read(&mut r).unwrap(), LitKind::Str);
+        assert_eq!(r.str().unwrap(), "e\u{301}");
+        assert!(r.some().unwrap());
+        assert_eq!(r.str().unwrap(), "é");
+    }
+
+    #[test]
     fn bridge_normalizes_new_identifiers_to_nfc() {
         use crate::protocol::Method;
         use crate::wire::{Reader, Writer};
@@ -1385,6 +1448,18 @@ mod tests {
             server.dispatch(&request, &mut Vec::new()),
             Err(super::ServerError::Malformed { method: Some(Method::TsFromTokenTree), what: Malformed::Tag(_, 2) })
         ));
+        for tag in [0, 1] {
+            let mut request = vec![Method::TsFromTokenTree as u8];
+            let mut w = Writer { out: &mut request };
+            w.u8(2);
+            w.str("k#gen");
+            w.u8(tag);
+            w.handle(super::CALL_SITE);
+            assert!(matches!(
+                server.dispatch(&request, &mut Vec::new()),
+                Err(super::ServerError::Malformed { what: Malformed::ForcedKeyword, .. })
+            ));
+        }
     }
 
     #[test]

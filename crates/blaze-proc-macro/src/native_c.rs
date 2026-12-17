@@ -53,7 +53,8 @@ use bstd::procs::{
     },
 };
 
-use crate::native_script::{NATIVE_BUDGET, OutDir, listed_under, store_out_dir};
+use crate::include_reads::{open_artifact, verify_unchanged};
+use crate::native_script::{NATIVE_BUDGET, OutDir, list_files, store_out_dir};
 use crate::record::subdir_for_abs;
 
 /// The longest host path a fact is asked of: macOS's `PATH_MAX`. A longer one is refused by
@@ -64,10 +65,12 @@ const PATH_MOST: usize = 1024;
 pub const NOT_LAID: u16 = u16::MAX;
 /// The facts' memo was not had within [`LOCK_MOST`] (rule 18).
 pub const BUSY: u16 = u16::MAX - 1;
-/// A folder's names were not in byte order (listed_under's contract broken).
+/// A folder's names were not in byte order.
 pub const UNSORTED: u16 = u16::MAX - 2;
 /// A host path longer than [`PATH_MOST`].
 pub const TOO_LONG: u16 = u16::MAX - 3;
+/// A search tree or compiler report could not be read completely.
+pub const INCOMPLETE: u16 = u16::MAX - 4;
 
 /// How long a fact's memo is waited for.
 const LOCK_MOST: Duration = Duration::from_secs(10);
@@ -118,12 +121,11 @@ fn laid_of<'l, 'g>(laid: impl IntoIterator<Item = Laid<'l>>, guest: &'g str) -> 
 // Today's facts of the host's files
 
 /// Today's facts of host files: the digest (BLAKE3) and length of a file, the digest of a
-/// folder's names. One per command, shared by every compile and every look-up, so a header
-/// read by a thousand objects is hashed once.
+/// folder's names and kinds. A shared header is hashed once in each snapshot.
 pub trait HostFacts {
     fn file(&self, host: &str) -> Result<Option<(Digest, u64)>, u16>;
-    /// The digest of every name under `host`, every depth, in byte order (`listed_under`'s
-    /// names, `blaze_roots::listing_digest`); `None` when there is no folder.
+    /// Every relative name and kind under `host`, every depth, in byte order.
+    /// `None` when there is no folder.
     fn listing(&self, host: &str) -> Result<Option<Digest>, u16>;
 }
 
@@ -133,8 +135,8 @@ enum Fact {
     Listing(Option<Digest>),
 }
 
-/// [`HostFacts`] read from disk, each kept for the command in a sorted memo in the caller's
-/// allocator.
+/// [`HostFacts`] read from disk, memoized for one phase. Admission starts a fresh
+/// snapshot after compilation so the lookup memo cannot mask changed inputs.
 pub struct DiskFacts<'a> {
     fs_root: &'a bstd::fs::Dir<bstd::fs::ReadWrite>,
     memo: Lock<Guarded<'a, CapVec<(ContentId, Fact)>>>,
@@ -172,22 +174,22 @@ impl HostFacts for DiskFacts<'_> {
         if let Some(Fact::File(fact)) = self.held(key)? {
             return Ok(fact);
         }
-        let fact = match std::fs::File::open(host) {
+        let fact = match open_artifact(host.as_ref()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(os_code(&error)),
-            Ok(mut opened) => {
+            Ok((file, meta)) => {
+                let mut opened = file.take(meta.len().saturating_add(1));
                 let mut hasher = bstd::digest::Blake3::new();
                 let mut buf = [0u8; 64 << 10];
-                let mut len = 0u64;
                 loop {
                     let n = opened.read(&mut buf).map_err(|e| os_code(&e))?;
                     if n == 0 {
                         break;
                     }
                     hasher.update(&buf[..n]);
-                    len += n as u64;
                 }
-                Some((Digest(hasher.finalize()), len))
+                verify_unchanged(&opened, &meta).map_err(|e| os_code(&e))?;
+                Some((Digest(hasher.finalize()), meta.len()))
             }
         };
         self.keep(key, Fact::File(fact))?;
@@ -199,14 +201,33 @@ impl HostFacts for DiskFacts<'_> {
         if let Some(Fact::Listing(fact)) = self.held(key)? {
             return Ok(fact);
         }
-        let fact = match std::fs::metadata(host) {
+        let fact = match std::fs::symlink_metadata(host) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(os_code(&error)),
+            Ok(meta) if meta.is_symlink() => return Err(INCOMPLETE),
             Ok(meta) if !meta.is_dir() => None,
             Ok(_) => {
                 let host_dir = subdir_for_abs(self.fs_root, host).map_err(|_| 0u16)?;
-                let listed = listed_under(&host_dir, host).map_err(|_| 0u16)?;
-                Some(blaze_roots::listing_digest(listed.iter().map(|l| l.name.as_str())).map_err(|_| UNSORTED)?)
+                // Clang can probe any subtree, including target/ and hidden directories.
+                // A directory becoming a header changes search even if its name stays put.
+                use bstd::fs::EntryKind;
+                let listed = list_files(&host_dir, host, true, |_| true).map_err(|_| INCOMPLETE)?;
+                let mut hash = blaze_ids::Hasher::new("native_c search tree 2");
+                let mut previous = None;
+                for entry in &listed {
+                    let name = entry.name.as_str();
+                    if previous.is_some_and(|before| before >= name) {
+                        return Err(UNSORTED);
+                    }
+                    previous = Some(name);
+                    let kind = match entry.kind {
+                        EntryKind::File => 0,
+                        EntryKind::Dir => 1,
+                        EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => return Err(INCOMPLETE),
+                    };
+                    hash.part(name.as_bytes()).update(&[kind]);
+                }
+                Some(Digest(hash.finish().0))
             }
         };
         self.keep(key, Fact::Listing(fact))?;
@@ -252,43 +273,34 @@ pub struct FileArea<'f> {
 }
 
 impl FileArea<'_> {
-    fn path<'b>(&self, sha256: &[u8; 32], suffix: &str, buf: &'b mut [u8; PATH_MOST]) -> Result<&'b str, StoreFailed> {
+    fn open(&self, file: FileRef) -> Result<std::fs::File, StoreFailed> {
+        let root = crate::include_reads::open_root(self.folder.as_ref()).map_err(|_| StoreFailed)?;
         let mut digits = [0u8; 64];
-        let name = blaze_hex::encode_into(sha256, &mut digits).map_err(|_| StoreFailed)?;
-        join(buf, &[self.folder, "/", name, suffix]).ok_or(StoreFailed)
+        let name = blaze_hex::encode_into(&file.sha256, &mut digits).map_err(|_| StoreFailed)?;
+        let opened = crate::include_reads::open_relative(&root, name).map_err(|_| StoreFailed)?.ok_or(StoreFailed)?;
+        if opened.metadata().map_err(|_| StoreFailed)?.len() != file.len {
+            return Err(StoreFailed);
+        }
+        Ok(opened)
     }
 }
 
 impl Area for FileArea<'_> {
     fn put(&mut self, bytes: &[u8]) -> Result<FileRef, StoreFailed> {
         let file = FileRef { sha256: blaze_sha256::digest(bytes), len: bytes.len() as u64 };
-        let mut at = [0u8; PATH_MOST];
-        let at = self.path(&file.sha256, "", &mut at)?;
         if self.has(file) {
             return Ok(file);
         }
-        // Written beside its name, then renamed: a reader never sees part of it.
-        let mut part = [0u8; PATH_MOST];
-        // Exclusive staging avoids a second writer truncating the published inode.
-        static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        let seq = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let suffix = format!(".part.{}.{seq}", std::process::id());
-        let part = self.path(&file.sha256, &suffix, &mut part)?;
-        let mut tmp = std::fs::File::create_new(part).map_err(|_| StoreFailed)?;
-        tmp.write_all(bytes).map_err(|_| StoreFailed)?;
-        drop(tmp);
-        std::fs::rename(part, at).map_err(|_| StoreFailed)?;
+        let root = crate::include_reads::open_root(self.folder.as_ref()).map_err(|_| StoreFailed)?;
+        crate::include_reads::stage_file(&root, std::convert::identity, |temp| {
+            temp.write_all(bytes)?;
+            Ok((Some(blaze_hex::Hex(&file.sha256).to_string()), ()))
+        }).map_err(|_| StoreFailed)?;
         Ok(file)
     }
 
     fn read(&self, file: FileRef, into: &mut CapVec<u8>) -> Result<(), StoreFailed> using alloc: Alloc<'_> {
-        let mut at = [0u8; PATH_MOST];
-        let at = self.path(&file.sha256, "", &mut at)?;
-        let mut opened = std::fs::File::open(at).map_err(|_| StoreFailed)?;
-        let meta = opened.metadata().map_err(|_| StoreFailed)?;
-        if !meta.is_file() || meta.len() != file.len {
-            return Err(StoreFailed);
-        }
+        let mut opened = self.open(file)?;
         let len = usize::try_from(file.len).map_err(|_| StoreFailed)?;
         into.clear();
         into.resize(len, 0);
@@ -301,14 +313,7 @@ impl Area for FileArea<'_> {
     }
 
     fn has(&self, file: FileRef) -> bool {
-        let mut at = [0u8; PATH_MOST];
-        let Ok(at) = self.path(&file.sha256, "", &mut at) else {
-            return false;
-        };
-        if !std::fs::symlink_metadata(at).is_ok_and(|meta| meta.is_file() && meta.len() == file.len) {
-            return false;
-        }
-        let Ok(mut opened) = std::fs::File::open(at) else { return false };
+        let Ok(mut opened) = self.open(file) else { return false };
         let mut hash = blaze_sha256::Sha256::new();
         let mut buf = [0u8; 16384];
         let mut left = file.len;
@@ -396,20 +401,25 @@ impl RootFiles for CFiles<'_> {
         // output it could not open, an argument it refused) left none. An absent depfile is an
         // empty report, so the run ends and clang's own error is what the compile says
         // (`Compiled::Failed`); an exit 0 with no read is refused by name in `compile`.
-        let mut opened = match std::fs::File::open(host) {
+        let (opened, meta) = match open_artifact(host.as_ref()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && path.as_str() == DEPFILE => {
                 into.clear();
                 return Ok(());
             }
             opened => opened.map_err(|e| refused(os_code(&e)))?,
         };
-        let len = opened.metadata().map_err(|e| refused(os_code(&e)))?.len();
+        let len = meta.len();
         if len > u64::from(most) {
             return Err(refused(0));
         }
         into.clear();
         into.resize(len as usize, 0);
-        opened.read_exact(into).map_err(|e| refused(os_code(&e)))
+        let mut input = opened.take(len + 1);
+        input.read_exact(into).map_err(|e| refused(os_code(&e)))?;
+        if input.read(&mut [0; 1]).map_err(|e| refused(os_code(&e)))? != 0 {
+            return Err(refused(INCOMPLETE));
+        }
+        verify_unchanged(&input, &meta).map_err(|e| refused(os_code(&e)))
     }
 
     fn list_output(&self, each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault> {
@@ -801,7 +811,8 @@ impl ShelfClang<'_> {
         }
         // The depfile was the report; the object alone goes to the file area, renamed in.
         std::fs::remove_file(depfile.0.as_str()).map_err(|_| refused(alloc, &["the depfile could not be removed: ", depfile.0.as_str()]))?;
-        let mut listed = listed_under(&task_out_dir, self.task_out).map_err(|e| refused(alloc, &["the task folder could not be listed: ", &e.to_string()]))?;
+        let mut listed = list_files(&task_out_dir, self.task_out, false, |_| true)
+            .map_err(|e| refused(alloc, &["the task folder could not be listed: ", &e.to_string()]))?;
         // The object alone: the preprocessed text (`-save-temps=obj`'s, or the first of two
         // runs') is the compile's own step.
         listed.retain(|entry| entry.name.as_str() == object_name);
@@ -927,6 +938,83 @@ mod tests {
     use blaze_build_script::c_tasks::Lang;
     use blaze_build_script::toolchain::Sysroot;
     use bstd::procs::hermetic::ReportParser;
+
+    #[test]
+    fn area_rejects_mutations_and_links_and_removes_failed_stages() {
+        use blaze_build_script::c_tasks::Area;
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("blaze-c-area-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut area = super::FileArea { folder: root.to_str().unwrap() };
+        let file = area.put(b"object").unwrap();
+        let path = &root.join(blaze_hex::Hex(&file.sha256).to_string());
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = super::guard(super::CapVec::new(), alloc);
+        with alloc = alloc {
+            area.read(file, &mut bytes.0).unwrap();
+            assert_eq!(bytes.0.as_slice(), b"object");
+            fs::write(path, b"broken").unwrap();
+            assert!(!area.has(file));
+            assert!(area.read(file, &mut bytes.0).is_err());
+            assert_eq!(area.put(b"object").unwrap(), file);
+            assert!(area.has(file));
+            fs::remove_file(path).unwrap();
+            #[cfg(unix)]
+            {
+                let target = root.join("target");
+                fs::write(&target, b"object").unwrap();
+                std::os::unix::fs::symlink(&target, path).unwrap();
+                assert!(!area.has(file));
+                assert!(area.read(file, &mut bytes.0).is_err());
+                fs::remove_file(path).unwrap();
+                fs::remove_file(target).unwrap();
+            }
+        }
+        fs::create_dir(path).unwrap();
+        assert!(area.put(b"object").is_err());
+        fs::remove_dir(path).unwrap();
+        fs::remove_dir(root).expect("rename failure must not leak a .part file");
+    }
+
+    #[test]
+    fn search_facts_cover_nested_hidden_names_empty_folders_and_kind_changes() {
+        use super::{DiskFacts, HostFacts};
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("blaze-c-search-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let host = root.to_str().unwrap();
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).unwrap();
+        let alloc = blaze_own::testing::heap().alloc();
+        let listing = || DiskFacts::new(&fs_root, alloc).listing(host).unwrap().unwrap();
+        let empty = listing();
+        let header = root.join("target/.git/.blaze/.blaze-tmp/.file.h");
+        fs::create_dir_all(header.parent().unwrap()).unwrap();
+        let folders = listing();
+        assert_ne!(empty, folders);
+        fs::write(&header, b"old").unwrap();
+        let named = listing();
+        assert_ne!(named, folders);
+        let file = || DiskFacts::new(&fs_root, alloc).file(header.to_str().unwrap());
+        let old = file().unwrap().unwrap();
+        fs::write(&header, b"new").unwrap();
+        assert_eq!(named, listing());
+        assert_ne!(old, file().unwrap().unwrap());
+        fs::remove_file(&header).unwrap();
+        fs::create_dir(&header).unwrap();
+        assert_ne!(named, listing());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&header).unwrap();
+            std::os::unix::fs::symlink(&root, &header).unwrap();
+            assert!(file().is_err());
+            assert!(DiskFacts::new(&fs_root, alloc).listing(host).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// CI run 46051980331: on Linux a `.S` (psm's `.s` under `-xassembler-with-cpp`, ring's,
     /// corosensei's) was one clang run of two driver jobs, which clang starts as children, and

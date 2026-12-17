@@ -1246,20 +1246,17 @@ unsafe extern "C" fn worker_cb_dispatch(ctx_ptr: *mut u8, request: *const u8, le
     if ctx_ptr.is_null() {
         return 0;
     }
-    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
     if ctx.aborted {
         ctx.reply_buf.clear();
         return 0;
     }
-    let req = if len == 0 {
-        &[][..]
-    } else if request.is_null() {
+    // SAFETY: The guest keeps the request buffer immutable and live for this callback.
+    let Some(req) = (unsafe { crate::host::callback_bytes(request, len) }) else {
         ctx.aborted = true;
+        ctx.reply_buf.clear();
         return 0;
-    } else {
-        // SAFETY: Guest guarantees `[request..request+len]` is readable for this call.
-        unsafe { core::slice::from_raw_parts(request, len) }
     };
     let Some(bytes) = ctx.request(WorkerTag::Dispatch, req, HostTag::DispatchReply) else {
         ctx.reply_buf.clear();
@@ -1274,12 +1271,16 @@ unsafe extern "C" fn worker_cb_reply(ctx_ptr: *mut u8, into: *mut u8) {
     if ctx_ptr.is_null() {
         return;
     }
-    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
-    if !ctx.reply_buf.is_empty() && !into.is_null() {
-        // SAFETY: Guest allocates at least `reply_buf.len()` bytes returned by preceding `dispatch`.
-        let dst = unsafe { core::slice::from_raw_parts_mut(into, ctx.reply_buf.len()) };
-        dst.copy_from_slice(&ctx.reply_buf);
+    if !ctx.reply_buf.is_empty() {
+        if into.is_null() {
+            ctx.aborted = true;
+        } else {
+            // SAFETY: The guest provides disjoint storage of the size returned by dispatch.
+            // Its bytes may be uninitialized until this copy.
+            unsafe { core::ptr::copy_nonoverlapping(ctx.reply_buf.as_ptr(), into, ctx.reply_buf.len()) };
+        }
     }
     ctx.reply_buf.clear();
 }
@@ -1289,19 +1290,15 @@ unsafe extern "C" fn worker_cb_output(ctx_ptr: *mut u8, bytes: *const u8, len: u
     if ctx_ptr.is_null() {
         return;
     }
-    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
     if ctx.aborted {
         return;
     }
-    let slice = if len == 0 {
-        &[][..]
-    } else if bytes.is_null() {
+    // SAFETY: The guest keeps the output buffer immutable and live for this callback.
+    let Some(slice) = (unsafe { crate::host::callback_bytes(bytes, len) }) else {
         ctx.aborted = true;
         return;
-    } else {
-        // SAFETY: Guest guarantees `[bytes..bytes+len]` is readable for this call.
-        unsafe { core::slice::from_raw_parts(bytes, len) }
     };
     drop(ctx.request(WorkerTag::Output, slice, HostTag::OutputAck));
 }
@@ -1317,19 +1314,15 @@ unsafe extern "C" fn worker_cb_env_var(
     if ctx_ptr.is_null() {
         return -1;
     }
-    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
     if ctx.aborted {
         return -1;
     }
-    let name_bytes = if len == 0 {
-        &[][..]
-    } else if name.is_null() {
+    // SAFETY: The guest keeps the name buffer immutable and live for this callback.
+    let Some(name_bytes) = (unsafe { crate::host::callback_bytes(name, len) }) else {
         ctx.aborted = true;
         return -1;
-    } else {
-        // SAFETY: Guest guarantees `[name..name+len]` is readable for this call.
-        unsafe { core::slice::from_raw_parts(name, len) }
     };
 
     let cached = ctx.cached_env.take().filter(|(key, _)| key.as_slice() == name_bytes);
@@ -1357,7 +1350,7 @@ unsafe extern "C" fn worker_cb_current_dir(ctx_ptr: *mut u8, into: *mut u8, capa
     if ctx_ptr.is_null() {
         return -1;
     }
-    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
     if ctx.aborted {
         return -1;
@@ -1389,13 +1382,17 @@ unsafe extern "C" fn worker_cb_comptime_frame(
         *reply_ptr_out = core::ptr::null();
         *reply_len_out = 0;
     }
-    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
-    if ctx.aborted || req_len == 0 || req_ptr.is_null() {
+    if ctx.aborted {
         return -1;
     }
-    // SAFETY: Checked `req_len > 0` and non-null; guest guarantees `[req_ptr..req_ptr+req_len]` readable.
-    let req = unsafe { core::slice::from_raw_parts(req_ptr, req_len) };
+    // SAFETY: The guest keeps the request immutable and live through the frame exchange.
+    let req = unsafe { crate::host::callback_bytes(req_ptr, req_len) };
+    let Some(req) = req.filter(|bytes| !bytes.is_empty()) else {
+        ctx.aborted = true;
+        return -1;
+    };
     let Some(value) = ctx.value(WorkerTag::ComptimeFrame, req, HostTag::ComptimeFrameReply) else {
         ctx.aborted = true;
         ctx.comptime_reply.clear();
@@ -1443,7 +1440,8 @@ pub fn run_worker_main() -> i32 {
     let send_err = |msg: &str| {
         let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
     };
-    // SAFETY: `dylib_path` is granted `MapExec`/`EXECUTE+READ` by our OS jail.
+    // SAFETY: The host starts this worker with the verified module path. Its initializers
+    // run in this confined child, which keeps the handle live through all callbacks.
     let Ok(_lib) = (unsafe { crate::host::NativeLib::open(dylib_path, send_err) }) else {
         return 1;
     };
@@ -1532,6 +1530,47 @@ pub fn run_worker_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_buffers_accept_empty_probes_and_reject_impossible_lengths() {
+        use crate::host::{callback_bytes, write_sized_reply};
+        let value = b"abc";
+        let mut dst = [0u8; 4];
+        // SAFETY: Null and oversized inputs are rejected before dereference. The only
+        // nonempty read is from value. The separate dst covers the entire write.
+        unsafe {
+            assert_eq!(callback_bytes(core::ptr::null(), 0), Some(&value[..0]));
+            assert_eq!(callback_bytes(core::ptr::null(), 1), None);
+            assert_eq!(callback_bytes(value.as_ptr(), usize::MAX), None);
+            assert_eq!(callback_bytes(value.as_ptr(), value.len()), Some(&value[..]));
+            assert_eq!(write_sized_reply(None, core::ptr::null_mut(), 0, value), 3);
+            assert_eq!(write_sized_reply(None, dst.as_mut_ptr(), 3, value), 3);
+        }
+        assert_eq!(&dst, b"abc\0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_dispatch_cannot_copy_a_stale_reply() {
+        let mut ctx = WorkerCallCtx {
+            fd: blaze_sys::Fd::new(PM_WORKER_FD as i32),
+            reply_buf: vec![1, 2],
+            comptime_reply: Vec::new(),
+            cached_env: None,
+            cached_cwd: None,
+            aborted: false,
+        };
+        let ptr = (&raw mut ctx).cast::<u8>();
+        let mut dst = [0u8; 2];
+        // SAFETY: The context is exclusive and live. A null request is rejected before
+        // dereference or IPC. dst can hold even the stale reply if the guard regresses.
+        unsafe {
+            assert_eq!(worker_cb_dispatch(ptr, core::ptr::null(), 1), 0);
+            worker_cb_reply(ptr, dst.as_mut_ptr());
+        }
+        assert!(ctx.aborted);
+        assert_eq!(dst, [0, 0]);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -166,6 +166,54 @@ mod tests {
     use super::*;
     use std::string::ToString;
 
+    #[test]
+    fn crossed_invisible_groups_cannot_be_restored_or_projected() {
+        use crate::tokens::{Ctx, Delim, Edition, TokenKind, TokenStream, Transparency};
+        let arena = blaze_own::testing::arena();
+        let mut stream = TokenStream::new_in(arena.alloc());
+        let ctx = Ctx::root(Edition::E2024);
+        for kind in [
+            TokenKind::Open(Delim::Paren), TokenKind::Open(Delim::Invisible),
+            TokenKind::Close(Delim::Paren), TokenKind::Close(Delim::Invisible),
+        ] {
+            stream.push(kind, "", ctx).unwrap();
+        }
+        let bytes = stream.write_record(arena.alloc());
+        assert_eq!(stream.close_of(0), None);
+        assert_eq!(stream.close_of(1), None);
+        let place = blaze_format::Aligned::copy_from(&bytes);
+        assert!(matches!(TokenStream::read_record(&place, arena.alloc()),
+            Err(RecordError::Invalid { column: RecordColumn::Tokens, at: 8, .. })));
+        let origins = [TokenOrigin::Made(Transparency::Transparent); 4];
+        assert!(matches!(crate::token_record(arena, &stream, &origins, &crate::OriginMaps::NONE),
+            Err(crate::TokenRecordError::Group { token: 2, .. })));
+    }
+
+    #[test]
+    fn equal_token_counts_do_not_prove_the_same_expansion() {
+        use crate::tokens::{Ctx, Edition, Transparency};
+        let arena = blaze_own::testing::arena();
+        let mut expansion = Expansion::new_in(arena.alloc());
+        let name = "projection_witness";
+        expansion.tokens.ident(name, Ctx::root(Edition::E2024)).unwrap();
+        expansion.origins.push(TokenOrigin::Made(Transparency::Transparent));
+        let mut bytes = expansion.write_record(arena, &crate::OriginMaps::NONE).unwrap();
+        let place = blaze_format::Aligned::copy_from(&bytes);
+        Expansion::read_record(&place, arena.alloc()).expect("the two views agree");
+        let asked = crate::kept::Asked::new_in(arena.alloc());
+        let mut entry = crate::kept::write_entry(arena, &asked, &expansion, &crate::OriginMaps::NONE).unwrap();
+        crate::kept::KeptEntry::open(&entry).unwrap().expansion(arena.alloc()).unwrap();
+        let at = entry.windows(name.len()).position(|s| s == name.as_bytes()).unwrap();
+        entry[at] = b'x';
+        assert!(matches!(crate::kept::KeptEntry::open(&entry).unwrap().expansion(arena.alloc()),
+            Err(RecordError::Invalid { column: RecordColumn::Tokens, .. })));
+        let at = bytes.windows(name.len()).position(|s| s == name.as_bytes()).unwrap();
+        bytes[at] = b'x';
+        let place = blaze_format::Aligned::copy_from(&bytes);
+        assert!(matches!(Expansion::read_record(&place, arena.alloc()),
+            Err(RecordError::Invalid { column: RecordColumn::Tokens, .. })));
+    }
+
     /// A call no rule matches keeps the matcher's words past its expansion: what the closest
     /// rule expected, the token it found, and where in the call's input (rule 19). Expected
     /// line: none printed; the assertion's text is the check.

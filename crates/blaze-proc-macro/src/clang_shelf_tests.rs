@@ -90,8 +90,10 @@ fn populate_fake_macos_shelf(dir: &Path, clang_bytes: &[u8]) {
             fs::write(p.join("23/include/stddef.h"), b"/* stddef */\n").expect("write stddef.h");
         } else {
             fs::create_dir_all(p.parent().expect("parent")).expect("create parent");
-            if member == "bin/clang-23" {
-                fs::write(&p, clang_bytes).expect("write clang-23");
+            if matches!(member, "bin/clang-23" | "bin/clang" | "bin/clang++") {
+                fs::write(&p, clang_bytes).expect("write clang program");
+            } else if member == "bin/ld64.lld" {
+                fs::write(&p, b"bin/lld").expect("write lld alias");
             } else {
                 fs::write(&p, member.as_bytes()).expect("write member");
             }
@@ -321,14 +323,17 @@ fn member_pin_mismatch_rejects_and_leaves_no_partial_dir() {
 fn idempotent_hit_when_shelf_already_exists_skips_fetch_and_unpack() {
     let home = fresh_temp_dir("idempotent-hit");
     let home_s = home.to_str().expect("utf8");
-    let paths = resolve_shelf_paths(home_s, "aarch64-apple-darwin").expect("paths");
+    let table = build_synthetic_macos_pin_table(
+        b"archive", b"clang-23", b"lib/libclang.dylib", b"bin/lld", b"bin/llvm-ar", b"bin/llvm-nm",
+    );
+    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
     populate_fake_macos_shelf(Path::new(&paths.dir), b"clang-23");
 
     for mode in [ShelfMode::Online, ShelfMode::Offline] {
         let mut fetcher = BytesFetcher::new(std::vec::Vec::new(), 1);
         let mut unpacker = CountingUnpacker::new(|_, _, _| panic!("must not unpack on hit"));
         let outcome = ensure_shelf_with(
-            blaze_pins::CLANG_JSON,
+            &table,
             &paths,
             mode,
             &mut fetcher,
@@ -340,6 +345,23 @@ fn idempotent_hit_when_shelf_already_exists_skips_fetch_and_unpack() {
         assert_eq!(fetcher.calls, 0, "fetcher must not be called on hit ({mode:?})");
         assert_eq!(unpacker.calls, 0, "unpacker must not be called on hit ({mode:?})");
     }
+
+    let mut fetcher = BytesFetcher::new(std::vec::Vec::new(), 1);
+    let mut unpacker = CountingUnpacker::new(|_, _, _| panic!("must not unpack on corruption"));
+    for alias in ["bin/clang", "bin/clang++", "bin/ld64.lld", "bin/ld.lld"] {
+        let path = Path::new(&paths.dir).join(alias);
+        fs::write(&path, b"clang-24").expect("mutate only a regular-file alias");
+        let error = ensure_shelf_with(
+            &table, &paths, ShelfMode::Offline, &mut fetcher, &mut unpacker, blaze_own::testing::heap(),
+        ).expect_err("the pinned program must not vouch for different alias bytes");
+        assert!(matches!(error, ClangShelfError::MemberPin { ref member, .. } if member == alias), "{error}");
+        fs::remove_file(path).expect("remove corrupt alias");
+        populate_fake_macos_shelf(Path::new(&paths.dir), b"clang-23");
+    }
+    fs::write(Path::new(&paths.dir).join("bin/clang-23"), b"clang-24").expect("same-size mutation");
+    let error = ensure_shelf_with(&table, &paths, ShelfMode::Offline, &mut fetcher, &mut unpacker, blaze_own::testing::heap())
+        .expect_err("cached programs must still match their pins");
+    assert!(matches!(error, ClangShelfError::MemberPin { .. }), "{error}");
 
     let _ = fs::remove_dir_all(&home);
 }
@@ -499,6 +521,34 @@ fn real_tar_xz_fetch_verify_atomic_unpack_and_idempotent_second_call() {
     assert_eq!(unpacker2.calls, 0);
 
     let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn warm_shelf_rebuilds_regular_aliases_before_offline_reuse() {
+    let home = fresh_temp_dir("warm-aliases");
+    let table = build_synthetic_macos_pin_table(
+        b"archive", b"bin/clang-23", b"lib/libclang.dylib", b"bin/lld", b"bin/llvm-ar", b"bin/llvm-nm",
+    );
+    let paths = resolve_shelf_paths_in_table(&table, home.to_str().expect("utf8"), "aarch64-apple-darwin")
+        .expect("paths");
+    let mut fetcher = BytesFetcher::new(b"archive".to_vec(), 8);
+    let mut unpacker = CountingUnpacker::new(|_, stage, _| {
+        populate_fake_macos_shelf(stage, b"bin/clang-23");
+        // Match the CLI warm-toolchain fixture's filename-as-contents unpacker.
+        for alias in ["bin/clang", "bin/clang++", "bin/ld64.lld"] {
+            fs::write(stage.join(alias), alias.as_bytes()).expect("materialize alias");
+        }
+        Ok(())
+    });
+    let heap = blaze_own::testing::heap();
+    let fetched = ensure_shelf_with(&table, &paths, ShelfMode::Online, &mut fetcher, &mut unpacker, heap)
+        .expect("warm shelf");
+    assert!(matches!(fetched, EnsureOutcome::Fetched { .. }));
+    let hit = ensure_shelf_with(&table, &paths, ShelfMode::Offline, &mut fetcher, &mut unpacker, heap)
+        .expect("reuse normalized aliases");
+    assert!(matches!(hit, EnsureOutcome::Hit { .. }));
+    assert_eq!((fetcher.calls, unpacker.calls), (1, 1));
+    fs::remove_dir_all(home).expect("remove shelf");
 }
 
 #[test]
@@ -1027,8 +1077,38 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
     assert!(!Path::new(&paths.dir).exists());
     assert_no_leftover_temps(Path::new(&paths.root));
 
-    // 5. Valid online fetch verifies SHA-256, unpacks atomically via TarXzUnpacker, and writes stamp.
     let mut good_fetcher = BytesFetcher::new(archive_bytes, 1024);
+    #[cfg(unix)]
+    {
+        let mut linked_marker = CountingUnpacker::new(|_, stage, _| {
+            fs::write(stage.join("settings"), b"{}").expect("settings");
+            std::os::unix::fs::symlink("settings", stage.join("SDKSettings.json")).expect("marker link");
+            Ok(())
+        });
+        assert!(matches!(
+            ensure_cross_sysroot_with(&paths, ShelfMode::Online, &mut good_fetcher, &mut linked_marker),
+            Err(ClangShelfError::Unpack { .. })
+        ));
+        assert!(!Path::new(&paths.dir).exists());
+    }
+    // A user can install their own tree while the archive is in flight.
+    let custom = PathBuf::from(&paths.dir);
+    let mut raced = CountingUnpacker::new(move |_, stage, _| {
+        fs::write(stage.join("SDKSettings.json"), b"staged").expect("stage marker");
+        fs::create_dir(&custom).expect("user directory");
+        fs::write(custom.join("SDKSettings.json"), b"user").expect("user marker");
+        Ok(())
+    });
+    assert!(matches!(
+        ensure_cross_sysroot_with(&paths, ShelfMode::Online, &mut good_fetcher, &mut raced),
+        Ok(EnsureOutcome::Raced { .. })
+    ));
+    let marker = Path::new(&paths.dir).join("SDKSettings.json");
+    assert_eq!(fs::read_to_string(&marker).expect("preserved user marker"), "user");
+    fs::remove_file(marker).expect("remove user marker");
+    fs::remove_dir(&paths.dir).expect("remove empty user directory");
+
+    // 5. Valid online fetch verifies SHA-256, unpacks atomically via TarXzUnpacker, and writes stamp.
     let mut real_unpacker = TarXzUnpacker;
     let outcome = ensure_cross_sysroot_with(&paths, ShelfMode::Online, &mut good_fetcher, &mut real_unpacker)
         .expect("valid sysroot fetch + unpack must succeed");
@@ -1050,5 +1130,89 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
     assert_eq!(offline_fetcher.calls, 0);
     assert_eq!(offline_unpacker.calls, 0);
 
+    let library = Path::new(&paths.dir).join("usr/lib/libSystem.B.tbd");
+    let stamp = Path::new(&paths.dir).join(crate::clang_shelf::SYSROOT_TREE_STAMP);
+    let original = fs::read(&stamp).expect("authenticated tree stamp");
+    let mut changed = fs::read(&library).expect("published sysroot library");
+    changed[0] ^= 1;
+    fs::write(&library, &changed).expect("same-length edit");
+    let forged = crate::native_setting::installed_digest(&paths.dir, paths.marker).expect("hash altered tree");
+    fs::write(&stamp, std::format!("{}", blaze_hex::Hex(&forged))).expect("forge payload stamp");
+    assert!(matches!(
+        ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker),
+        Err(ClangShelfError::Offline { .. })
+    ));
+    changed[0] ^= 1;
+    fs::write(&library, &changed).expect("restore bytes");
+    fs::write(&stamp, &original).expect("restore stamp");
+    fs::create_dir(Path::new(&paths.dir).join("usr/.extra")).expect("extra empty subtree");
+    assert!(matches!(
+        ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker),
+        Err(ClangShelfError::Offline { .. })
+    ));
+
+    fs::remove_dir(Path::new(&paths.dir).join("usr/.extra")).expect("restore subtree");
+    fs::remove_file(&stamp).expect("remove tree stamp");
+    fs::remove_file(Path::new(&paths.dir).join(SYSROOT_ARCHIVE_STAMP)).expect("remove archive stamp");
+    assert!(matches!(
+        ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker),
+        Err(ClangShelfError::Offline { .. })
+    ));
     let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn default_sysroot_uses_live_contents_until_any_install_evidence_exists() {
+    use crate::clang_shelf::{
+        SYSROOT_ARCHIVE_STAMP, SYSROOT_TREE_STAMP, ensure_cross_sysroot_with, resolve_cross_sysroot_paths,
+    };
+    use crate::native_setting::{installed_digest, pinned_digest, resolve_verified_pinned_sysroot};
+
+    let home = fresh_temp_dir("managed-resolution");
+    let home_str = home.to_str().expect("utf8 home");
+    let target = "aarch64-apple-darwin";
+    let paths = resolve_cross_sysroot_paths(home_str, target).expect("archive pin");
+    let dir = Path::new(&paths.dir);
+    fs::create_dir_all(dir).expect("managed root");
+    fs::write(dir.join(paths.marker), b"{}").expect("marker");
+    let alloc = blaze_own::testing::heap().alloc();
+    let resolve = |env: Option<&str>| resolve_verified_pinned_sysroot(target, env, Some(home_str), alloc);
+    let (real, live, _) = resolve(None).expect("user-installed SDK");
+    assert_eq!(live, resolve(Some(paths.dir.as_str())).expect("explicit SDK").1);
+    assert_eq!(live, pinned_digest(real.as_str(), paths.marker, alloc).expect("live task key"));
+    let mut fetcher = BytesFetcher::new(std::vec![], 1);
+    let mut unpacker = CountingUnpacker::new(|_, _, _| panic!("must preserve user SDK"));
+    fs::write(dir.join("user.h"), b"custom").expect("user header");
+    assert!(matches!(
+        ensure_cross_sysroot_with(&paths, ShelfMode::Online, &mut fetcher, &mut unpacker),
+        Ok(EnsureOutcome::Hit { .. })
+    ));
+    assert_eq!(fetcher.calls, 0);
+    let changed = resolve(None).expect("updated SDK").1;
+    assert_ne!(live, changed);
+    assert_eq!(changed, pinned_digest(real.as_str(), paths.marker, alloc).expect("updated task key"));
+
+    fs::write(dir.join(SYSROOT_ARCHIVE_STAMP), std::format!("{}\n", paths.digest)).expect("archive stamp");
+    assert!(resolve(None).is_err());
+    assert!(resolve(Some(paths.dir.as_str())).is_err());
+    let digest = installed_digest(&paths.dir, paths.marker).expect("digest");
+    let stamp = dir.join(SYSROOT_TREE_STAMP);
+    let receipt = dir.with_file_name(std::format!(".{}.tree.sha256", paths.digest));
+    let hex = std::format!("{}", blaze_hex::Hex(&digest));
+    fs::write(&stamp, &hex).expect("tree stamp");
+    assert!(resolve(None).is_err());
+    fs::write(&receipt, &hex).expect("installer receipt");
+    let (real, key, _) = resolve(None).expect("verified tree");
+    assert_eq!(key, pinned_digest(real.as_str(), paths.marker, alloc).expect("task key"));
+    fs::write(dir.join(paths.marker), b"[]").expect("mutate marker");
+    assert!(resolve(None).is_err());
+    fs::write(dir.join(paths.marker), b"{}").expect("restore marker");
+    fs::remove_file(&stamp).expect("delete tree stamp");
+    assert!(resolve(None).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&receipt, &stamp).expect("replace stamp with link");
+        assert!(resolve(None).is_err());
+    }
+    fs::remove_dir_all(&home).expect("remove managed fixture");
 }

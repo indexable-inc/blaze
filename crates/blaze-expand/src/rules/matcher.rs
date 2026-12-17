@@ -1086,11 +1086,11 @@ fn expect_literal_fragment(view: &View<'_, '_>, src: &mut Level) -> Option<Fragm
 
 /// `'name`: the name's index.
 fn expect_lifetime(view: &View<'_, '_>, src: &mut Level) -> Option<u32> {
-    let quote = expect_leaf(view, src)?;
-    if view.char(quote) != Some('\'') {
+    if !view.lifetime_at(src.at, src.end) {
         return None;
     }
-    expect_ident(view, src, true)
+    src.at += 2;
+    Some(src.at - 1)
 }
 
 /// One token tree: a lifetime, glued punctuation, or any other tree.
@@ -1099,7 +1099,7 @@ pub(super) fn expect_tt(view: &View<'_, '_>, src: &mut Level) -> bool {
         return false;
     }
     match view.char(src.at) {
-        Some('\'') => expect_lifetime(view, src).is_some(),
+        Some('\'') if expect_lifetime(view, src).is_some() => true,
         Some(_) => {
             src.at += u32::from(view.glued(src.at, src.end));
             true

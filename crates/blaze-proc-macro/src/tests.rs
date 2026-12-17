@@ -77,6 +77,9 @@ fn proc_def(krate: blaze_id::CrateItemKey, name: &str) -> blaze_expand::MacroDef
 }
 
 /// Mock native proc-macro: writes an empty token stream (`Ok(None)` = `[0, 1]`).
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_empty_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -92,6 +95,9 @@ unsafe extern "C-unwind" fn mock_empty_expand(
 
 /// Mock native proc-macro: sends `Method::TsFromStr("pub const ANSWER: u32 = 42;")` through
 /// `dispatch` + `reply`, then emits the resulting handle via `output`.
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_ts_from_str_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -123,6 +129,9 @@ unsafe extern "C-unwind" fn mock_ts_from_str_expand(
 
 /// Mock native proc-macro: reads `FOO` (first querying length with 0 capacity, then filling),
 /// reads `UNSET_VAR` (expecting `-1`), reads `current_dir`, then emits `const X: &str = "<val>";`.
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_env_and_cwd_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -144,7 +153,7 @@ unsafe extern "C-unwind" fn mock_env_and_cwd_expand(
     let missing = unsafe { ((*cb).env_var)((*cb).ctx, unset.as_ptr(), unset.len(), core::ptr::null_mut(), 0) };
     assert_eq!(missing, -1, "UNSET_VAR must return -1");
 
-    // SAFETY: Query `current_dir` required size first.
+    // SAFETY: The live host accepts a null destination for a zero-capacity query.
     let cwd_need = unsafe { ((*cb).current_dir)((*cb).ctx, core::ptr::null_mut(), 0) };
     assert!(cwd_need > 0);
     let mut cwd_buf = vec![0u8; usize::try_from(cwd_need).expect("non-negative")];
@@ -171,6 +180,9 @@ unsafe extern "C-unwind" fn mock_env_and_cwd_expand(
 }
 
 /// Mock native proc-macro: reads an unknown environment variable `"SECRET_HOST_VAR"`.
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_unknown_env_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -179,12 +191,15 @@ unsafe extern "C-unwind" fn mock_unknown_env_expand(
     _len: usize,
 ) -> u32 {
     let name = b"SECRET_HOST_VAR";
-    // SAFETY: Valid host callback table.
+    // SAFETY: The host accepts null for a zero-capacity query and name is live.
     let _ = unsafe { ((*cb).env_var)((*cb).ctx, name.as_ptr(), name.len(), core::ptr::null_mut(), 0) };
     0
 }
 
 /// Mock native proc-macro: calls `output` twice.
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_double_output_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -193,7 +208,7 @@ unsafe extern "C-unwind" fn mock_double_output_expand(
     _len: usize,
 ) -> u32 {
     let out = [0u8, 1u8];
-    // SAFETY: Valid host callback table.
+    // SAFETY: Both synchronous calls borrow the same live output slice read-only.
     unsafe {
         ((*cb).output)((*cb).ctx, out.as_ptr(), out.len());
         ((*cb).output)((*cb).ctx, out.as_ptr(), out.len());
@@ -202,6 +217,9 @@ unsafe extern "C-unwind" fn mock_double_output_expand(
 }
 
 /// Mock native proc-macro: writes an oversized output buffer.
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_huge_output_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -210,12 +228,15 @@ unsafe extern "C-unwind" fn mock_huge_output_expand(
     _len: usize,
 ) -> u32 {
     let out = [0u8; 64];
-    // SAFETY: Valid host callback table.
+    // SAFETY: The live host copies the initialized output slice before returning.
     unsafe { ((*cb).output)((*cb).ctx, out.as_ptr(), out.len()) };
     0
 }
 
 /// Mock native proc-macro: emits malformed non-bridge output bytes.
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_malformed_output_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -224,13 +245,16 @@ unsafe extern "C-unwind" fn mock_malformed_output_expand(
     _len: usize,
 ) -> u32 {
     let bad = b"not-bridge";
-    // SAFETY: Valid host callback table.
+    // SAFETY: The live host copies the initialized output slice before returning.
     unsafe { ((*cb).output)((*cb).ctx, bad.as_ptr(), bad.len()) };
     0
 }
 
 /// Mock native proc-macro: asks `Method::SpanLine` (tag 20, span handle 2 = `call_site`), which
 /// blaze refuses because expansions are item-relative (rule 71).
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_span_line_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -240,12 +264,15 @@ unsafe extern "C-unwind" fn mock_span_line_expand(
 ) -> u32 {
     let mut req = [20u8; 5]; // Method::SpanLine
     req[1..].copy_from_slice(&2u32.to_le_bytes()); // CALL_SITE
-    // SAFETY: Valid host callback table.
+    // SAFETY: The live host borrows the initialized request only for this call.
     let _ = unsafe { ((*cb).dispatch)((*cb).ctx, req.as_ptr(), req.len()) };
     0
 }
 
 /// Mock native proc-macro: writes a bridge `Panicked` frame.
+///
+/// # Safety
+/// Keep the host callback table and its exclusive context live until return.
 unsafe extern "C-unwind" fn mock_panic_frame_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -258,7 +285,7 @@ unsafe extern "C-unwind" fn mock_panic_frame_expand(
     out.extend_from_slice(&[1u8, 0u8]);
     out.extend_from_slice(&(msg.len() as u64).to_le_bytes());
     out.extend_from_slice(msg);
-    // SAFETY: Valid host callback table.
+    // SAFETY: The live host copies the initialized output slice before returning.
     unsafe { ((*cb).output)((*cb).ctx, out.as_ptr(), out.len()) };
     0
 }

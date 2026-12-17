@@ -103,13 +103,9 @@ impl Tracker {
         }
         let at = src.at;
         match view.kind(at) {
-            TokenKind::Punct { char, .. } => {
+            TokenKind::Punct { .. } => {
                 let len = view.glued(at, src.end);
-                if len == 1
-                    && char == '\''
-                    && at + 1 < src.end
-                    && matches!(view.kind(at + 1), TokenKind::Ident { .. })
-                {
+                if view.lifetime_at(at, src.end) {
                     return (Found::Lifetime { name: at + 1 }, view.origin(at));
                 }
                 (Found::Puncts { at, len }, view.origin(at))

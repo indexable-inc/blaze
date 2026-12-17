@@ -55,6 +55,10 @@ impl fmt::Display for Stream {
 /// A token stream refused an operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StreamError {
+    /// An outer attribute starts at this token but its bracket group is malformed.
+    MalformedAttribute { token: u32 },
+    /// A forced keyword cannot be represented by the plain/raw identifier bit.
+    ForcedKeyword,
     /// A table cannot represent an index or byte offset. For [`Table::Text`]
     /// this includes suffixes starting outside a literal or inside a UTF-8 character.
     TooLarge { table: Table },
@@ -66,6 +70,8 @@ pub enum StreamError {
 impl fmt::Display for StreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StreamError::MalformedAttribute { token } => write!(f, "malformed outer attribute at token {token}"),
+            StreamError::ForcedKeyword => f.write_str("a forced keyword cannot be a single macro identifier"),
             StreamError::TooLarge { table: Table::Text } => {
                 f.write_str("token text exceeds the 32-bit offset limit or has an invalid literal suffix boundary")
             }

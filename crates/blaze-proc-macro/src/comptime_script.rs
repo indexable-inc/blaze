@@ -39,11 +39,9 @@ use blaze_build_script::{
     probe::{self, Row, Table},
     probe_ask::{self, Ask, Snippet, Verdict},
 };
-#[cfg(unix)]
-use blaze_comptime::HostState;
 use blaze_comptime::{
     BuildScriptOpts, Call, CallKey, Crash, Deadline as ComptimeDeadline, Done, Effect, Ended, EnvGrant, EnvValue,
-    Event, Found, Fuel, Grants, GrantsError, Host, HostError, HostOpts, Nanos, OutputCaps, Spawns,
+    Event, Found, Fuel, Grants, GrantsError, Host, HostError, HostOpts, HostState, Nanos, OutputCaps, Spawns,
     WireError, WireLimits, Words,
     wire::{split_frame, write_call},
 };
@@ -100,6 +98,13 @@ pub const INPROC_INSTALL_SYMBOL: &str = "__blaze_comptime_install_inproc";
 pub const INPROC_CLEAR_SYMBOL: &str = "__blaze_comptime_clear_inproc";
 
 /// C-ABI frame exchange callback matching `blaze_comptime_sys::c_export::InprocFrameFn`.
+///
+/// # Safety
+/// Use the installed context exclusively on its installing thread, without reentry.
+/// A nonempty request must be readable in one allocation for the call. The two
+/// aligned writable output slots, request and context must be disjoint. Copy a
+/// nonempty successful reply before the next call or hook removal. A terminal
+/// reply may be null with length zero.
 pub type InprocFrameFn = unsafe extern "C" fn(
     ctx: *mut u8,
     req_ptr: *const u8,
@@ -1423,7 +1428,9 @@ trait InprocFrameHandler {
 
 /// Thin single-lifetime wrapper passed as `ctx: *mut u8` to [`inproc_script_frame_trampoline`].
 struct InprocCtx<'c> {
-    handler: &'c mut dyn InprocFrameHandler,
+    // Only a successful exchange restores the handler. A guest cannot ignore
+    // a rejected frame or a caught host panic and still publish outputs.
+    handler: Option<&'c mut dyn InprocFrameHandler>,
 }
 
 /// Stack-local host state driven synchronously by [`inproc_script_frame_trampoline`] during one
@@ -1718,6 +1725,9 @@ impl<P: Planted<ComptimePlant>> InprocFrameHandler for InprocScriptContext<'_, '
 
 /// [`InprocFrameFn`] trampoline serving `blaze-comptime` wire frames directly in memory through
 /// [`Host`] and [`TracedDriver`] (0 `fork`/`exec`, 0 Seatbelt compile, 0 socketpair syscalls).
+///
+/// # Safety
+/// Follow [`InprocFrameFn`] with the live `InprocCtx` passed to the installer.
 unsafe extern "C" fn inproc_script_frame_trampoline(
     ctx_ptr: *mut u8,
     req_ptr: *const u8,
@@ -1725,7 +1735,14 @@ unsafe extern "C" fn inproc_script_frame_trampoline(
     reply_ptr_out: *mut *const u8,
     reply_len_out: *mut usize,
 ) -> core::ffi::c_int {
-    if ctx_ptr.is_null() || reply_ptr_out.is_null() || reply_len_out.is_null() {
+    if ctx_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: The installer passes back the live stack-local context on its
+    // owning thread, with no simultaneous or reentrant callback.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<InprocCtx<'_>>() };
+    let handler = ctx.handler.take();
+    if reply_ptr_out.is_null() || reply_len_out.is_null() {
         return -1;
     }
     // SAFETY: Checked non-null above; caller passes writable out-pointers for this call.
@@ -1736,16 +1753,15 @@ unsafe extern "C" fn inproc_script_frame_trampoline(
     if req_len == 0 || req_ptr.is_null() || req_len > (WireLimits::SHIPPED.most_frame as usize).saturating_add(4) {
         return -1;
     }
-    // SAFETY: `ctx_ptr` points to the stack-local `InprocCtx` alive for the entire
-    // `run_traced_inproc_fn_planted` invocation; calls are serialized on one thread.
-    let ctx = unsafe { &mut *ctx_ptr.cast::<InprocCtx<'_>>() };
+    let Some(handler) = handler else { return -1 };
     // SAFETY: Checked `req_len > 0` and `req_ptr` non-null; guest guarantees `[req_ptr..req_ptr+req_len]`
     // is readable until this synchronous callback returns.
     let req = unsafe { core::slice::from_raw_parts(req_ptr, req_len) };
-    match catch_unwind(AssertUnwindSafe(|| ctx.handler.on_frame(req))) {
+    match catch_unwind(AssertUnwindSafe(|| handler.on_frame(req))) {
         Ok(Ok((ptr, len))) => {
-            // SAFETY: Checked non-null above; `ptr[..len]` points into `InprocScriptContext::reply`,
-            // valid until the next callback invocation.
+            ctx.handler = Some(handler);
+            // SAFETY: The disjoint out-slots remain writable. A nonempty reply
+            // lives in the handler until its next call, an empty one may be null.
             unsafe {
                 *reply_ptr_out = ptr;
                 *reply_len_out = len;
@@ -1788,6 +1804,9 @@ fn panic_payload_text(payload: &(dyn core::any::Any + Send)) -> String {
 ///
 /// `install`, `entry`, and `clear` must obey the [`InprocInstallFn`], [`InprocScriptMainFn`],
 /// and [`InprocClearFn`] C-ABI contracts and be safe to invoke on the current worker thread.
+/// Calls must follow [`InprocFrameFn`]. On all paths including failure and unwind,
+/// `clear` must discard the installed callback and context. Without a clear hook
+/// the guest itself must discard both before control returns to the host.
 pub unsafe fn run_traced_inproc_fn<'a>(
     script: &TracedScript<'_>,
     install: InprocInstallFn,
@@ -1825,7 +1844,7 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
     let mut driver = TracedDriver::from_script(script, plant);
 
     let started_at = Instant::now();
-    let (call_result, host_error) = {
+    let (call_result, host_error, rejected) = {
         let mut state = InprocScriptContext {
             host: &mut host,
             driver: &mut driver,
@@ -1835,13 +1854,13 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
             error: None,
             killed: false,
         };
-        let result = {
-            let mut ctx = InprocCtx { handler: &mut state };
+        let (result, rejected) = {
+            let mut ctx = InprocCtx { handler: Some(&mut state) };
             let ctx_ptr = core::ptr::from_mut(&mut ctx).cast::<u8>();
-            let _clear_guard = InprocClearGuard(clear);
-            catch_unwind(AssertUnwindSafe(|| -> Result<i32, ComptimeScriptError> {
+            let clear_guard = InprocClearGuard(clear);
+            let result = catch_unwind(AssertUnwindSafe(|| -> Result<i32, ComptimeScriptError> {
                 // SAFETY: `ctx_ptr` points to `ctx`, alive until after `catch_unwind` exits and
-                // `_clear_guard` drops.
+                // `clear_guard` drops.
                 let rc = unsafe { install(inproc_script_frame_trampoline, ctx_ptr) };
                 if rc != 0 {
                     return Err(ComptimeScriptError::Inproc {
@@ -1853,13 +1872,23 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
                 // `catch_unwind` (Rule 20).
                 let exit_code = unsafe { entry() };
                 Ok(exit_code)
-            }))
+            }));
+            drop(clear_guard);
+            (result, ctx.handler.is_none())
         };
-        (result, state.error.take())
+        (result, state.error.take(), rejected)
     };
 
     if let Some(err) = host_error {
         return Err(err);
+    }
+    // Preserve the host's typed kill/crash cause. Otherwise do not synthesize
+    // an exit or run further effects after a rejected exchange.
+    if rejected && (!host.state().ended() || host.state() == HostState::Finished) {
+        return Err(ComptimeScriptError::Inproc {
+            package: script.package.to_owned(),
+            why: "guest completed after a rejected frame or host callback panic".to_owned(),
+        });
     }
 
     let mut panic_stderr = String::new();
@@ -1996,11 +2025,12 @@ pub fn run_traced_inproc<'a>(
     let entry_sym = lib.require(path, INPROC_SCRIPT_ENTRY_SYMBOL, c"blaze_script_main", fail_str)?;
     let clear_sym = lib.require(path, INPROC_CLEAR_SYMBOL, c"__blaze_comptime_clear_inproc", fail_str)?;
 
-    // SAFETY: Symbols resolved from the verified `VerifiedSafe` build-script shared library.
+    // SAFETY: require returned the non-null interceptor install export of the
+    // verified library, whose C ABI takes the frame callback and context.
     let install: InprocInstallFn = unsafe { core::mem::transmute::<*mut c_void, InprocInstallFn>(install_sym) };
-    // SAFETY: As above.
+    // SAFETY: The verified script exports this non-null entry as C-unwind fn() -> c_int.
     let entry: InprocScriptMainFn = unsafe { core::mem::transmute::<*mut c_void, InprocScriptMainFn>(entry_sym) };
-    // SAFETY: As above. The loader requires the clear hook before installing any callback.
+    // SAFETY: The verified interceptor exports this non-null hook as C fn().
     let clear = Some(unsafe { core::mem::transmute::<*mut c_void, InprocClearFn>(clear_sym) });
 
     // SAFETY: `lib` remains alive across the entire call and symbols were resolved from it.

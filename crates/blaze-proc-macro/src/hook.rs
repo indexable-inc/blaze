@@ -352,8 +352,10 @@ impl<T> AtomicList<T> {
             let head = self.head.load(Ordering::Acquire);
             let mut cur = head;
             while cur != checked_to {
-                // SAFETY: Published nodes stay valid until `self` drops; `node` is unlinked.
+                // SAFETY: The append-only chain reaches checked_to, so cur is a live
+                // published node until self drops while it differs from checked_to.
                 let existing = unsafe { &*cur };
+                // SAFETY: The initialized candidate remains exclusively owned until publication.
                 let candidate = unsafe { &(*node).value };
                 if let Some(res) = check(&existing.value, candidate) {
                     // SAFETY: `node` was never published; drop it in `self.alloc`.

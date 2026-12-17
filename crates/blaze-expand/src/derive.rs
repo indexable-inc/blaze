@@ -22,7 +22,7 @@ use crate::{
     expansion::{Diagnostic, TokenOrigin},
     guarded::{GuardedVec, guard},
     literal::{self, Buf},
-    tokens::{Delim, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
+    tokens::{Delim, Ident, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
 };
 
 /// What the derives write: def-site.
@@ -97,7 +97,11 @@ pub fn derive_attr<'a>(attr: &TokenStream<'_>) -> Option<(Constness, GuardedVec<
     if !(is_hash && is_bracket) {
         return None;
     }
-    derive_meta(attr, 2..index(attr.close_of(1)?))
+    let close = attr.close_of(1)?;
+    if close + 1 != tokens.len() {
+        return None;
+    }
+    derive_meta(attr, 2..index(close))
 }
 
 /// [`derive_attr`] of the meta at `meta` of `tokens` (`derive(A, b::C)`, as a
@@ -279,7 +283,8 @@ impl<'a> W<'_, '_, 'a> {
         let mut text = Buf::new_in(self.out.alloc);
         name(&mut text);
         let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
-        self.out.made(ident, text.as_str(), MADE)
+        let mut scratch = Buf::new_in(self.out.alloc);
+        self.out.made(ident, Ident(text.as_str()).nfc(&mut scratch), MADE)
     }
 
     /// The binding of field `field` of `side`: the field's name, or `f{i}` for tuple field `i`,
@@ -300,7 +305,8 @@ impl<'a> W<'_, '_, 'a> {
     /// A made string literal of the name the item's token `at` is (`r#` not included).
     fn name_literal(&mut self, at: usize) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
-        literal::escape_str(self.input.text_at(at), &mut text);
+        let mut scratch = Buf::new_in(self.out.alloc);
+        literal::escape_str(Ident(self.input.text_at(at)).nfc(&mut scratch), &mut text);
         let kind =
             TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
         self.out.made(kind, text.as_str(), MADE)
@@ -888,6 +894,34 @@ mod tests {
 
     fn expand_copy(src: &str) -> Expansion<'static> {
         expand_derive(BuiltinDerive::Copy, src)
+    }
+
+    #[test]
+    fn attribute_readers_require_matched_delimiters() {
+        use super::Delim;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let ctx = Ctx::root(Edition::E2021);
+        let mut attr = lex("#[derive(Clone)]", Edition::E2021, alloc).unwrap().copy_in(0..5, alloc).unwrap();
+        attr.close(Delim::Invisible, ctx).unwrap();
+        attr.close(Delim::Bracket, ctx).unwrap();
+        assert!(super::attr_call(&attr).is_none());
+        let derive = with alloc = alloc { super::derive_attr(&attr) };
+        assert!(derive.is_none());
+    }
+
+    #[test]
+    fn derived_bounds_match_canonical_parameters_and_debug_prints_nfc() {
+        let copy = expand_copy("struct S<Café>(Cafe\u{301}::Assoc);");
+        assert!(copy.diagnostics.is_empty());
+        assert!(copy.tokens.tokens().iter().any(|token| copy.tokens.text_of(token) == "Assoc"));
+
+        let debug = expand_derive(BuiltinDerive::Debug, "struct Cafe\u{301} { e\u{301}: u8 }");
+        assert!(debug.diagnostics.is_empty());
+        let names = debug.tokens.tokens().iter()
+            .filter(|token| matches!(token.kind, super::TokenKind::Literal { kind: super::LitKind::Str, .. }))
+            .map(|token| debug.tokens.text_of(token));
+        assert!(names.eq(["Café", "é"]));
     }
 
     #[test]

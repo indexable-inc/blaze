@@ -48,6 +48,45 @@ fn answer(tree: &Tree, read: TreeRead, rel: &str) -> Option<ContentId> {
     read.answer(tree, rel).expect("the fixture's paths stay in the tree")
 }
 
+#[test]
+fn listing_tracks_link_kind_without_trusting_the_parent_stamp() {
+    let dir = checkout("linked-list", false);
+    let served = tree(&dir);
+    assert!(served.is_direct("src"));
+    symlink("../other", dir.join("src/.alias")).expect("dangling link");
+    let dangling = answer(&served, TreeRead::Listing, "src");
+    assert!(!served.is_direct("src"));
+    put(&dir, "other/.nested", b"one");
+    let folder = answer(&served, TreeRead::Listing, "src");
+    assert_ne!(folder, dangling);
+    let file = answer(&served, TreeRead::File, "src/.alias/.nested");
+    put(&dir, "other/.nested", b"two");
+    assert_eq!(answer(&served, TreeRead::Listing, "src"), folder);
+    assert_ne!(answer(&served, TreeRead::File, "src/.alias/.nested"), file);
+    symlink("../..", dir.join("src/escape")).expect("link out of the tree");
+    assert!(TreeRead::Listing.answer(&served, "src").is_err());
+    std::fs::remove_dir_all(dir).expect("remove linked fixture");
+}
+
+#[test]
+fn a_cache_tag_must_be_readable_inside_the_checkout() {
+    let dir = checkout("tag-link", false);
+    let outside = checkout("outside-tag", true);
+    let served = tree(&dir);
+    put(&dir, "target/input", b"x");
+    assert!(!served.is_direct(""));
+    assert!(!served.is_direct("target/input"));
+    let tag = dir.join("target/CACHEDIR.TAG");
+    symlink(outside.join("target/CACHEDIR.TAG"), &tag).expect("tag outside");
+    assert!(TreeRead::Listing.answer(&served, "").is_err());
+    assert!(TreeRead::File.answer(&served, "target/input").is_err());
+    std::fs::remove_file(&tag).expect("unlink tag");
+    std::fs::create_dir(tag).expect("invalid tag");
+    assert!(TreeRead::Listing.answer(&served, "").is_err());
+    std::fs::remove_dir_all(dir).expect("remove tag fixture");
+    std::fs::remove_dir_all(outside).expect("remove outside fixture");
+}
+
 /// THE CAUSE REMOVED: a checkout holding `.blaze/` and a cargo-tagged `target/` is served
 /// exactly as its twin without them: the root's listing has the same answer, and neither
 /// folder nor anything in it, by name or through a link, is there. Rewriting the profile (what

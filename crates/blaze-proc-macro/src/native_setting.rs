@@ -412,58 +412,34 @@ pub fn native_setting<'a>(
 /// in an ambient Nix rpath must hash cleanly without failing sysroot resolution).
 const MAX_SDK_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-fn open_regular(path: &str) -> io::Result<(fs::File, u64)> {
-    let meta = stat_meta(path)?;
-    if !meta.is_file() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    let file = fs::File::open(path)?;
-    let opened = file.metadata()?;
-    if !opened.is_file() || opened.len() != meta.len() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    Ok((file, opened.len()))
-}
-
 fn read_bounded<'a>(path: &str) -> io::Result<Scratch<'a, u8>> using alloc: Alloc<'a> {
-    let (mut file, expected_len) = open_regular(path)?;
+    let (file, meta) = crate::include_reads::open_artifact(path.as_ref())?;
+    let expected_len = meta.len();
     if expected_len > MAX_SDK_FILE_BYTES {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
     let cap = usize::try_from(expected_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
     let mut out = Scratch::with_capacity(cap);
-    if stream_file(&mut file, expected_len, |chunk| { out.extend_from_slice(chunk); })? != expected_len {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
-    }
+    stream_file(file, &meta, |chunk| out.extend_from_slice(chunk))?;
     Ok(out)
 }
 
-fn stream_file(file: &mut fs::File, limit: u64, mut consume: impl FnMut(&[u8])) -> io::Result<u64> {
+fn stream_file(file: fs::File, meta: &fs::Metadata, mut consume: impl FnMut(&[u8])) -> io::Result<()> {
+    let mut file = file.take(meta.len().saturating_add(1));
     let mut buf = [0u8; 16 * 1024];
-    let mut total = 0u64;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
-            return Ok(total);
+            return crate::include_reads::verify_unchanged(&file, meta);
         }
-        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if total > limit {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        if let Some(chunk) = buf.get(..n) {
-            consume(chunk);
-        }
+        consume(&buf[..n]);
     }
 }
 
 fn hash_regular(sha: &mut blaze_sha256::Sha256, path: &str) -> io::Result<()> {
-    let (mut file, expected_len) = open_regular(path)?;
-    sha.update(&expected_len.to_le_bytes());
-    let total = stream_file(&mut file, expected_len, |chunk| { sha.update(chunk); })?;
-    if total != expected_len {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
-    }
-    Ok(())
+    let (file, meta) = crate::include_reads::open_artifact(path.as_ref())?;
+    sha.update(&meta.len().to_le_bytes());
+    stream_file(file, &meta, |chunk| { sha.update(chunk); })
 }
 
 /// Resolved and content-keyed Linux host C library sysroot (headers + optional split NixOS
@@ -1235,12 +1211,16 @@ fn hash_pinned_tree(
     root: &std::path::Path,
     dir: &str,
     depth: usize,
+    exclude: Option<&str>,
 ) -> io::Result<()> using alloc: Alloc<'_> {
     if depth > MAX_DIR_DEPTH {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "pinned sysroot exceeds directory depth limit"));
     }
     let entries = list_sysroot_dir_unfiltered(dir)?;
     for (name, kind) in entries.iter() {
+        if exclude == Some(name.0.as_str()) {
+            continue;
+        }
         let path = text(&[dir, "/", name.0.as_str()]);
         let path = path.0.as_str();
         sha.update(name.0.as_bytes());
@@ -1252,7 +1232,7 @@ fn hash_pinned_tree(
             }
             SysrootEntryKind::Dir => {
                 sha.update(b"D");
-                hash_pinned_tree(sha, root, path, depth + 1)?;
+                hash_pinned_tree(sha, root, path, depth + 1, None)?;
             }
             SysrootEntryKind::Link => {
                 if !fs::canonicalize(path)?.starts_with(root) {
@@ -1299,6 +1279,47 @@ pub(crate) fn apple_sdk_key(path: &str, alloc: Alloc<'_>) -> io::Result<[u8; bla
 }
 
 pub(crate) fn pinned_digest(path: &str, marker: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
+    // Revalidation by the native task cache must use the same tree identity
+    // as resolution. Never count the self-referential tree stamp as payload.
+    let dir = std::path::Path::new(path);
+    if dir.parent().is_some_and(|root| root.ends_with(toolchain::PINNED_SYSROOT_HOME_SUBDIR)) {
+        let target = dir.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let pin = match toolchain::cross_sysroot_pin(CLANG_JSON, target) {
+            Ok(pin) => pin,
+            // An explicitly selected SDK may live beside the managed triples.
+            Err(PinError::NoSysroot { .. }) => return pinned_tree_digest(path, marker, None, alloc),
+            Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string())),
+        };
+        if let Some(archive) = pin.sha256 {
+            if marker != pin.marker {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "wrong managed sysroot marker"));
+            }
+            return default_sysroot_digest(path, marker, archive, alloc);
+        }
+    }
+    pinned_tree_digest(path, marker, None, alloc)
+}
+
+fn default_sysroot_digest(path: &str, marker: &str, archive: [u8; 32], alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
+    use crate::clang_shelf::{SysrootReady, probe_cross_sysroot};
+    match probe_cross_sysroot(std::path::Path::new(path), marker, archive) {
+        SysrootReady::Ready(digest) => Ok(digest),
+        SysrootReady::Unmanaged => pinned_tree_digest(path, marker, None, alloc),
+        SysrootReady::Stale => Err(io::Error::new(io::ErrorKind::InvalidData,
+            "missing or stale managed sysroot stamps or tree, reinstall the pinned sysroot")),
+        SysrootReady::MissingMarker => Err(io::Error::from(io::ErrorKind::NotFound)),
+        SysrootReady::ReadStampFailed(error) => Err(error),
+    }
+}
+
+/// The installed tree includes the archive stamp. Exclude only the root file
+/// that stores this digest, never a same-named file in a subdirectory.
+pub(crate) fn installed_digest(path: &str, marker: &str) -> io::Result<[u8; 32]> {
+    pinned_tree_digest(path, marker, Some(crate::clang_shelf::SYSROOT_TREE_STAMP), Alloc::global())
+}
+
+fn pinned_tree_digest(path: &str, marker: &str, exclude: Option<&str>, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
     let root = fs::canonicalize(path)?;
     if marker.contains('\\') || marker.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid sysroot marker path"));
@@ -1312,15 +1333,15 @@ pub(crate) fn pinned_digest(path: &str, marker: &str, alloc: Alloc<'_>) -> io::R
     sha.update(b"blaze pinned sysroot tree 2\0");
     sha.update(marker.as_bytes());
     sha.update(&[0]);
-    with alloc = alloc { hash_pinned_tree(&mut sha, &root, dir, 0) }?;
+    with alloc = alloc { hash_pinned_tree(&mut sha, &root, dir, 0, exclude) }?;
     Ok(sha.finish())
 }
 
 /// Resolves and verifies a [`Sysroot::Pinned`] directory for `target` via
 /// `BLAZE_SYSROOT_<TRIPLE>` (if set) or `<home>/.blaze/sysroots/<target>`, checking the marker
-/// from `pins/clang.json` (`cross_sysroots`) and, for Blaze-managed sysroots under
-/// `~/.blaze/sysroots/<target>` carrying `.blaze-archive.sha256`, verifying that the unpacked
-/// archive digest matches `pins/clang.json` (Rule 74). Returns `(canonical_path, content_sha256, source)`.
+/// from `pins/clang.json` and the archive and installed tree for managed roots.
+/// Unmanaged SDKs (including those at the default path) and targets without an archive pin use their live
+/// content digest. Returns `(canonical_path, content_sha256, source)`.
 pub fn resolve_verified_pinned_sysroot<'t, 'a>(
     target: &'t str,
     env_override: Option<&str>,
@@ -1333,63 +1354,29 @@ where
     let pin = toolchain::cross_sysroot_pin(CLANG_JSON, target).map_err(NativeSettingError::Pin)?;
     let (candidate, source) = toolchain::resolve_pinned_sysroot_path(target, env_override, home, alloc)
         .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: with alloc = alloc { err.format_message() } })?;
-    let content_sha = match pinned_digest(candidate.as_str(), pin.marker, alloc) {
-        Ok(digest) => digest,
+    let inspect = || -> io::Result<(GuardedString<'a>, [u8; 32])> {
+        let dir = std::path::Path::new(candidate.as_str());
+        let real = fs::canonicalize(dir)?;
+        let path = real.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        // Explicit overrides can also name the default tree. Its stamps and
+        // external receipt determine whether this is a managed installation.
+        let default_tree = source == toolchain::PinnedSysrootSource::HomeDefault
+            || dir.ends_with(pin.rel_dir) || real.ends_with(pin.rel_dir);
+        let digest = match pin.sha256 {
+            Some(archive) if default_tree => default_sysroot_digest(candidate.as_str(), pin.marker, archive, alloc)?,
+            Some(_) | None => pinned_digest(path, pin.marker, alloc)?,
+        };
+        Ok((GuardedString::from_str_in(path, alloc), digest))
+    };
+    let (real, digest) = match inspect() {
+        Ok(pair) => pair,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let err = toolchain::PinnedSysrootError::Missing { target, path: candidate.as_str(), source };
             return Err(NativeSettingError::PinnedSysrootInvalid { words: with alloc = alloc { err.format_message() } });
         }
         Err(error) => return Err(NativeSettingError::NoSdk { path: candidate, error }),
     };
-    if let (toolchain::PinnedSysrootSource::HomeDefault, Some(expected_archive_sha)) = (source, pin.sha256) {
-        let stamp_path = with alloc = alloc {
-            text(&[candidate.as_str().trim_end_matches('/'), "/", crate::clang_shelf::SYSROOT_ARCHIVE_STAMP])
-        };
-        let stamp_path = stamp_path.0.as_str();
-        let has_stamp = match fs::symlink_metadata(stamp_path) {
-            Ok(meta) if meta.is_file() => true,
-            Ok(_) => return Err(NativeSettingError::NoSdk {
-                path: GuardedString::from_str_in(stamp_path, alloc),
-                error: io::Error::new(io::ErrorKind::InvalidInput, "archive stamp must be a regular file"),
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(NativeSettingError::NoSdk { path: GuardedString::from_str_in(stamp_path, alloc), error }),
-        };
-        if has_stamp {
-            let stamp_bytes = (with alloc = alloc { read_bounded(stamp_path) }).map_err(|error| NativeSettingError::NoSdk {
-                path: GuardedString::from_str_in(stamp_path, alloc),
-                error,
-            })?;
-            let stamp_text = core::str::from_utf8(&stamp_bytes).map_err(|err| NativeSettingError::NoSdk {
-                path: GuardedString::from_str_in(stamp_path, alloc),
-                error: io::Error::new(io::ErrorKind::InvalidData, err),
-            })?;
-            let got_archive_sha = blaze_hex::decode_array::<32>(stamp_text.trim().as_bytes()).map_err(|err| {
-                NativeSettingError::NoSdk {
-                    path: GuardedString::from_str_in(stamp_path, alloc),
-                    error: io::Error::new(io::ErrorKind::InvalidData, err),
-                }
-            })?;
-            let _archive_proof = toolchain::verify_pinned_sysroot(
-                target,
-                candidate.as_str(),
-                source,
-                expected_archive_sha,
-                |_| Some(got_archive_sha),
-            )
-            .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: with alloc = alloc { err.format_message() } })?;
-        }
-    }
-    let verified = toolchain::verify_pinned_sysroot(
-        target,
-        candidate.as_str(),
-        source,
-        content_sha,
-        |_| Some(content_sha),
-    )
-    .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: with alloc = alloc { err.format_message() } })?;
-    let real = resolved_sdk(candidate.as_str(), alloc)?;
-    Ok((real, verified.sha256(), verified.source()))
+    Ok((real, digest, source))
 }
 
 /// Builds an [`OwnedNativeSetting`] for a verified [`toolchain::VerifiedPinnedSysroot`] proof
@@ -1484,18 +1471,9 @@ fn validate_shelf_in<'a>(
     if shelf.as_str().rsplit('/').next() != Some(digest) {
         return Err(NativeSettingError::ShelfNotPin { path: GuardedString::from_str_in(named, alloc), real: GuardedString::from_str_in(shelf.as_str(), alloc) });
     }
-    // nm-row: every member the native runs start or load is on the shelf (a link must lead to
-    // a file); a shelf unpacked before a member was added is refused naming it.
-    let member_there = |member: &str| with alloc = alloc {
-        let path = text(&[shelf.as_str(), "/", member]);
-        let Ok(real) = fs::canonicalize(path.0.as_str()) else {
-            return false;
-        };
-        real.starts_with(shelf.as_str()) && fs::metadata(&real).is_ok_and(|meta| {
-            if member == "lib/clang" { meta.is_dir() } else { meta.is_file() }
-        })
-    };
-    if let Some(member) = toolchain::shelf_missing_for(sysroot, member_there) {
+    // The command verifies member hashes when ensuring its shelf. Check the original
+    // directory here too, before canonicalization can hide a redirected digest folder.
+    if let Err(member) = crate::clang_shelf::shelf_complete(std::path::Path::new(named), sysroot) {
         return Err(NativeSettingError::ShelfIncomplete { shelf: GuardedString::from_str_in(shelf.as_str(), alloc), member });
     }
     Ok((shelf, sysroot))

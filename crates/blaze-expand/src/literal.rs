@@ -19,6 +19,10 @@ impl<'a> Buf<'a> {
         Buf(guard(String::new(), alloc))
     }
 
+    pub(crate) fn allocator(&self) -> Alloc<'a> {
+        self.0.1
+    }
+
     pub(crate) fn push_str(&mut self, text: &str) {
         with alloc = self.0.1 {
             self.0.0.push_str(text);

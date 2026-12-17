@@ -36,7 +36,7 @@ use bstd::{
 use crate::{
     guarded::{Guarded, Scratch, format_scratch, guard, join_parts},
     native_facts,
-    native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, listed_under, listed_workspace_with_dirs, remove, run_script, walk_tree},
+    native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, list_files, listed_workspace_with_dirs, remove, run_script, walk_tree},
     record::subdir_for_abs,
     script::ScriptRun,
     script_sandbox::{
@@ -387,8 +387,8 @@ pub const COMPTIME_TRACED_MARKER_FILE: &str = "comptime-traced";
 /// FD 4 `run_traced`).
 pub fn module_has_comptime_transport(module_dir: &str) -> bool {
     let dir = Path::new(module_dir);
-    dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE).is_file()
-        || dir.join(COMPTIME_TRACED_MARKER_FILE).is_file()
+    [crate::comptime_script::INPROC_SCRIPT_LIB_FILE, COMPTIME_TRACED_MARKER_FILE]
+        .iter().any(|name| symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()))
 }
 
 /// Reads `<module_dir>/safety` into a [`PublishedSafetyKind`]. Missing files return
@@ -401,15 +401,19 @@ pub fn read_published_safety(module_dir: &str) -> Result<PublishedSafetyKind, Na
 // A legacy marker still describes the published classification, but cannot admit a
 // dynamically loaded library without the current producer's closure proof.
 fn published_safety(module_dir: &str) -> Result<(PublishedSafetyKind, bool), NativeUnitError> {
+    use std::io::Read as _;
     let path = Path::new(module_dir).join(SAFETY_MARKER_FILE);
     let failed = |why: String| NativeUnitError::Read { path: path.display().to_string(), why };
-    match symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() <= 1024 => {}
+    let (file, meta) = match crate::include_reads::open_artifact(&path) {
+        Ok((file, meta)) if meta.len() <= 1024 => (file, meta),
         Ok(_) => return Err(failed("expected a regular safety marker of at most 1024 bytes".to_owned())),
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok((PublishedSafetyKind::Unknown, false)),
         Err(err) => return Err(failed(err.to_string())),
-    }
-    let text = std::fs::read_to_string(&path).map_err(|err| failed(err.to_string()))?;
+    };
+    let mut input = file.take(meta.len() + 1);
+    let mut text = String::new();
+    input.read_to_string(&mut text).map_err(|err| failed(err.to_string()))?;
+    crate::include_reads::verify_unchanged(&input, &meta).map_err(|err| failed(err.to_string()))?;
     let kind = parse_published_safety(&text);
     Ok((kind, kind == PublishedSafetyKind::VerifiedSafe && text.trim() != VERIFIED_SAFE_MARKER))
 }
@@ -546,7 +550,7 @@ fn read_file_on(
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
     let mut bytes = Bytes::new_in(cx.frame(), "a native build script's input");
     let path = bstd::path::Path::new(name).map_err(|_| failed("not a relative path".to_owned()))?;
-    root.read_all(&cx, &path, &mut bytes).map_err(|e| failed(e.to_string()))?;
+    root.read_all_confined(&cx, &path, &mut bytes).map_err(|e| failed(e.to_string()))?;
     Ok(bytes.as_slice().to_vec())
 }
 
@@ -1023,6 +1027,51 @@ fn cached_mem_pkg_folder(
             let real = std::fs::canonicalize(&final_dir).map_err(|e| failed(e.to_string()))?;
             if real != Path::new(&final_dir) {
                 return Err(failed("cached package path was redirected".to_owned()));
+            }
+            // Recheck the complete published tree, including empty directories.
+            let path = bstd::path::Path::new(final_rel.0.as_str()).map_err(|_| failed("invalid package path".to_owned()))?;
+            let dir = root.subdir(&path);
+            let entries = list_files(&dir, &final_dir, true, |_| true).map_err(|e| failed(e.to_string()))?;
+            let mut expected = std::collections::BTreeMap::new();
+            for (name, bytes) in files {
+                for (end, _) in name.match_indices('/') {
+                    expected.entry(&name[..end]).or_insert(None);
+                }
+                expected.insert(name.as_str(), Some(bytes.as_slice()));
+            }
+            if expected.len() != entries.len() {
+                return Err(failed("cached package entry count changed".to_owned()));
+            }
+            let matches_file = |name: &str, bytes: &[u8]| -> Result<bool, NativeUnitError> {
+                let path = bstd::path::Path::new(name).map_err(|_| failed(format!("invalid cached path: {name}")))?;
+                let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
+                let mut chunk = Bytes::new_in(cx.frame(), "cached package bytes");
+                let mut at = 0;
+                loop {
+                    chunk.clear();
+                    let n = dir.read_range_confined(&cx, &path, at as u64, 64 << 10, &mut chunk)
+                        .map_err(|e| failed(format!("{name}: {e}")))?;
+                    if n == 0 {
+                        return Ok(at == bytes.len());
+                    }
+                    if !bytes[at..].starts_with(chunk.as_slice()) {
+                        return Ok(false);
+                    }
+                    at += n;
+                }
+            };
+            for entry in entries {
+                let valid = match expected.get(entry.name.as_str()).copied() {
+                    Some(None) => entry.kind == bstd::fs::EntryKind::Dir,
+                    Some(Some(bytes)) => entry.kind == bstd::fs::EntryKind::File
+                        && entry.len == bytes.len() as u64
+                        && (!cfg!(unix) || entry.executable == bytes.starts_with(b"#!"))
+                        && matches_file(&entry.name, bytes)?,
+                    None => false,
+                };
+                if !valid {
+                    return Err(failed(format!("cached package entry changed: {}", entry.name)));
+                }
             }
             Ok(true)
         }
@@ -1734,7 +1783,7 @@ fn cleanup_cert_dir(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, dir: &str) {
             return;
         }
     };
-    let entries = match listed_under(&sub, dir) {
+    let entries = match list_files(&sub, dir, false, |_| true) {
         Ok(entries) => entries,
         Err(err) => {
             bstd::error::ignored(err, UnitIgnore::WorkCleanup);
@@ -2053,6 +2102,28 @@ pub(crate) mod tests {
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
     use blaze_unit_graph::scratch as graph_column;
+
+    #[test]
+    fn cached_package_rechecks_nested_bytes_and_empty_directories() {
+        let work = std::env::temp_dir().join(format!("blaze-pkg-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).expect("work");
+        let work = work.canonicalize().expect("canonical work");
+        let (io, fs_root) = crate::record::native_fs_root_for_test(&work).expect("fs root");
+        let name = work.to_str().expect("utf8");
+        let root = crate::record::subdir_for_abs(&fs_root, name).expect("work root");
+        let files = [("sub/.input".to_owned(), b"abc".to_vec())];
+        let cached = || super::cached_mem_pkg_folder(&io, &root, name, "run", "pkg", &files, blaze_own::testing::heap().alloc());
+        let folder = cached().expect("publish");
+        assert_eq!(cached().expect("hit"), folder);
+        let nested = std::path::Path::new(&folder).join("sub/.input");
+        std::fs::write(&nested, b"xyz").expect("mutate");
+        assert!(cached().is_err());
+        std::fs::write(&nested, b"abc").expect("restore");
+        std::fs::create_dir(std::path::Path::new(&folder).join(".extra")).expect("empty dir");
+        assert!(cached().is_err());
+        std::fs::remove_dir_all(work).expect("cleanup");
+    }
 
     pub(crate) fn unit_text(s: &str) -> Text<'static> {
         Text::from_str_in(s, blaze_own::testing::heap().alloc())

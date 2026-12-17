@@ -13,7 +13,7 @@
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::{
     fs,
-    io::{Read as _, Write as _},
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -494,9 +494,10 @@ impl ScriptRuntime {
         let mut scratch = blaze_build_script::guarded::GuardedVec::new_in(alloc);
         // Brief S1: the `links` dependencies' files the sandbox serves are not text of this
         // script; their content is in the key (`DepViews::key`: the base itself with none).
-        let mut run = blaze_ids::Hasher::new("blaze direct native build script 2");
+        // Direct facts cover the full live checkout and executable permissions.
+        let mut run = blaze_ids::Hasher::new("blaze direct native build script 5");
         match &script.tree {
-            Tree::Dir(_) => { run.part(b"workspace"); }
+            Tree::Dir(root) => { run.part(b"workspace").part(root.path().as_os_str().as_encoded_bytes()); }
             Tree::Mem { files, .. } => {
                 let mut tree = blaze_ids::Hasher::new("blaze direct materialized package 1");
                 for (path, bytes) in files.iter() {
@@ -585,27 +586,27 @@ impl ScriptRuntime {
         fs::create_dir(&real_out).map_err(|e| io(&real_out, e))?;
 
         let tree_root = match &script.tree {
-            Tree::Dir(root) => root.path().to_path_buf(),
+            Tree::Dir(root) => root.path().to_owned(),
             Tree::Mem { files, submodules, .. } => {
+                let tree_root = work_dir.join("pkg");
+                fs::create_dir(&tree_root).map_err(|e| io(&tree_root, e))?;
                 if !submodules.is_empty() {
                     return Err(named(ScriptWhy::Load("unpopulated package submodules".to_owned())));
                 }
-                let pkg_dir = work_dir.join("pkg");
-                fs::create_dir(&pkg_dir).map_err(|e| io(&pkg_dir, e))?;
                 for (rel, content) in files.iter() {
                     if !blaze_expand::is_root_relative(rel)
                         || !Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)))
                     {
                         return Err(named(ScriptWhy::Refused(Refusal::Path(rel.clone()))));
                     }
-                    let target = pkg_dir.join(rel);
+                    let target = tree_root.join(rel);
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
                     }
                     fs::OpenOptions::new().write(true).create_new(true).open(&target)
                         .and_then(|mut file| file.write_all(content)).map_err(|e| io(&target, e))?;
                 }
-                canonical(&pkg_dir)?
+                canonical(&tree_root)?
             }
         };
         let canon_manifest = canonical(&tree_root.join(script.root.seen().folder()))?;
@@ -651,6 +652,11 @@ impl ScriptRuntime {
         let env_refs: Vec<(&str, &str)> = env_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let extra_refs: Vec<&Path> = extra_reads.iter().map(PathBuf::as_path).collect();
 
+        let snapshot = || match &script.tree {
+            Tree::Dir(root) => direct_reads(root, crate::script_sandbox::READS_CAP).map_err(named),
+            Tree::Mem { .. } => Ok(Vec::new()),
+        };
+        let before = snapshot()?;
         let ran = run_native_build_script(
             &self.fs_root,
             &loaded.program,
@@ -672,6 +678,10 @@ impl ScriptRuntime {
             return Err(named(ScriptWhy::Exit { code, stderr: ran.stderr }));
         }
 
+        if before != snapshot()? {
+            return Err(named(ScriptWhy::Load("workspace changed during direct build script execution".to_owned())));
+        }
+        let reads = before.into_iter().map(|(read, _)| read).collect();
         let remapped_stdout = ran
             .stdout
             .replace(&out_str, &seen_out_dir)
@@ -687,6 +697,7 @@ impl ScriptRuntime {
             files: usize::try_from(limits.out_dir_files)
                 .map_err(|e| named(ScriptWhy::Limit(ScriptLimit::OutDir, format!("files: {e}"))))?,
         };
+        let out_root = crate::include_reads::open_root(&canon_out).map_err(|e| io(&canon_out, e))?;
         let mut total = 0u64;
         for (rel, digest, len) in &ran.output_files {
             total = total.checked_add(*len).ok_or_else(|| named(ScriptWhy::Limit(
@@ -703,23 +714,126 @@ impl ScriptRuntime {
                 return Err(named(ScriptWhy::File { name: rel.clone(), error: FileError::BadName }));
             }
             let full = canon_out.join(rel);
-            let resolved = canonical(&full)?;
-            let meta = fs::symlink_metadata(&full).map_err(|e| io(&full, e))?;
-            if resolved != full || !meta.is_file() || meta.len() != *len {
+            let file = crate::include_reads::open_relative(&out_root, rel).map_err(|e| io(&full, e))?
+                .ok_or_else(|| named(ScriptWhy::Load(format!("{} disappeared after output listing", full.display()))))?;
+            let meta = file.metadata().map_err(|e| io(&full, e))?;
+            if meta.len() != *len {
                 return Err(named(ScriptWhy::Load(format!("{} changed after output listing", full.display()))));
             }
-            let mut bytes = Vec::new();
-            let file = fs::File::open(&full).map_err(|e| io(&full, e))?;
-            file.take(len.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| io(&full, e))?;
-            if u64::try_from(bytes.len()) != Ok(*len) || Digest(bstd::digest::blake3(&bytes)) != *digest {
+            let bytes = crate::include_reads::read_bytes(file, &meta).map_err(|e| io(&full, e))?;
+            if Digest(bstd::digest::blake3(&bytes)) != *digest {
                 return Err(named(ScriptWhy::Load(format!("{} changed after output listing", full.display()))));
             }
             outputs
                 .add_file(rel, &bytes, file_limits, alloc)
                 .map_err(|error| named(ScriptWhy::File { name: rel.clone(), error }))?;
         }
-        Ok(ScriptRun { outputs, base, reads: Vec::new(), fuel: 0, peak_memory: 0, spawns: 0 })
+        Ok(ScriptRun { outputs, base, reads, fuel: 0, peak_memory: 0, spawns: 0 })
     }
+}
+
+/// Direct execution grants the entire live root, including .blaze and tagged
+/// target trees. Keep this view separate from the filtered virtual filesystem.
+/// Bracketing execution detects persistent edits, not transient ones.
+pub(crate) fn direct_reads(
+    root: &crate::script_sandbox::RealRoot,
+    cap: usize,
+) -> Result<Vec<(Read, Option<[u8; 32]>)>, ScriptWhy> {
+    let source = crate::include_reads::open_root(root.path())
+        .map_err(|e| ScriptWhy::Load(format!("{}: {e}", root.path().display())))?;
+    let mut pending = vec![String::new()];
+    let mut answers = Vec::new();
+    while let Some(rel) = pending.pop() {
+        let remaining = cap.checked_sub(answers.len() + pending.len() + 1)
+            .ok_or_else(|| ScriptWhy::Load(format!("workspace exceeds READS_CAP ({cap} entries including the root)")))?;
+        let (digest, sha) = direct_answer(root, &source, &rel, remaining, |child| pending.push(child))?;
+        answers.push((Read { subject: format!("direct:{rel}"), digest: Some(digest) }, sha));
+    }
+    answers.sort_unstable_by(|a, b| a.0.subject.cmp(&b.0.subject));
+    Ok(answers)
+}
+
+/// Answer exactly one fact, queuing children only during discovery. A link
+/// contributes its own spelling. Its target has a separate row in the same
+/// walk, so cycles and fan-out never multiply file reads.
+pub(crate) fn direct_answer(
+    root: &crate::script_sandbox::RealRoot,
+    source: &fs::File,
+    rel: &str,
+    remaining: usize,
+    mut enqueue: impl FnMut(String),
+) -> Result<(ContentId, Option<[u8; 32]>), ScriptWhy> {
+    use std::io::Read as _;
+    let refused = || ScriptWhy::Refused(Refusal::Path(rel.to_owned()));
+    if !rel.is_empty() && (!blaze_expand::is_root_relative(rel) || rel.contains(':')) {
+        return Err(refused());
+    }
+    let path = root.path().join(rel);
+    let io = |error: std::io::Error| ScriptWhy::Load(format!("{}: {error}", path.display()));
+    let kind = fs::symlink_metadata(&path).map_err(io)?.file_type();
+    if kind.is_symlink() {
+        let parent = path.parent().ok_or_else(refused)?;
+        if fs::canonicalize(parent).map_err(io)? != parent {
+            return Err(refused());
+        }
+        match fs::canonicalize(&path) {
+            Ok(target) if !target.starts_with(root.path()) => return Err(refused()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(e) => return Err(io(e)),
+        }
+        let target = fs::read_link(&path).map_err(io)?;
+        return Ok((ContentId::of("blaze direct link", target.as_os_str().as_encoded_bytes()), None));
+    }
+    if kind.is_dir() {
+        if fs::canonicalize(&path).map_err(io)? != path {
+            return Err(refused());
+        }
+        let mut listing = Vec::new();
+        for entry in fs::read_dir(&path).map_err(io)? {
+            if listing.len() == remaining {
+                return Err(ScriptWhy::Load(format!("workspace exceeds READS_CAP under {}", path.display())));
+            }
+            let name = entry.map_err(io)?.file_name().into_string()
+                .map_err(|name| ScriptWhy::Load(format!("non-UTF-8 entry {name:?} in {}", path.display())))?;
+            enqueue(if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") });
+            listing.push(name);
+        }
+        // Each child's own domain identifies its kind.
+        listing.sort_unstable();
+        let mut names = blaze_ids::Hasher::new("blaze direct directory");
+        for name in listing {
+            names.update(name.as_bytes()).update(&[0]);
+        }
+        return Ok((names.finish(), None));
+    }
+    if !kind.is_file() {
+        return Err(refused());
+    }
+    let file = crate::include_reads::open_relative(source, rel).map_err(io)?
+        .ok_or_else(|| ScriptWhy::Load(format!("{} disappeared during scan", path.display())))?;
+    let before = file.metadata().map_err(io)?;
+    #[cfg(unix)]
+    let executable = before.mode() & 0o111;
+    #[cfg(not(unix))]
+    let executable = 0u32;
+    let mut input = file.take(before.len().saturating_add(1));
+    let mut cell = blaze_ids::Hasher::new("blaze direct file");
+    let mut sha = blaze_sha256::Sha256::new();
+    cell.update(&executable.to_le_bytes());
+    sha.update(b"blaze direct file\0");
+    sha.update(&executable.to_le_bytes());
+    let mut chunk = [0; 32 * 1024];
+    loop {
+        let n = input.read(&mut chunk).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        cell.update(&chunk[..n]);
+        sha.update(&chunk[..n]);
+    }
+    crate::include_reads::verify_unchanged(&input, &before).map_err(io)?;
+    Ok((cell.finish(), Some(sha.finish())))
 }
 
 /// Parsed output of running a native host build-script binary under `bstd::procs::hermetic`.
@@ -763,7 +877,14 @@ fn run_native_build_script_in(
     deadline_dur: Duration,
 ) -> Result<NativeScriptOutput, String> using alloc: Alloc<'_> {
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let canon_bin = fs::canonicalize(binary).map_err(|e| format!("{}: {e}", binary.display()))?;
+    // Resolve the parent only. Keep the final component for the no-follow
+    // open, and use the same spelling for verification and execution.
+    let executable = |path: &Path| -> Result<PathBuf, String> {
+        let name = path.file_name().ok_or_else(|| format!("invalid executable path: {}", path.display()))?;
+        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::canonicalize(parent).map(|dir| dir.join(name)).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let canon_bin = executable(binary)?;
     let canon_manifest = fs::canonicalize(manifest_dir).map_err(|e| format!("{}: {e}", manifest_dir.display()))?;
     let canon_out = fs::canonicalize(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let bin_str = canon_bin.to_str().ok_or_else(|| "non-UTF-8 binary path".to_owned())?;
@@ -777,7 +898,7 @@ fn run_native_build_script_in(
         canon_extra.push(s);
     }
 
-    let bin_bytes = fs::read(&canon_bin).map_err(|e| format!("{}: {e}", canon_bin.display()))?;
+    let bin_bytes = crate::include_reads::read_artifact(&canon_bin).map_err(|e| format!("{}: {e}", canon_bin.display()))?;
     if expected.is_some_and(|digest| *digest != blaze_sha256::digest(&bin_bytes)) {
         return Err(format!("{bin_str}: build script changed after load"));
     }
@@ -817,11 +938,11 @@ fn run_native_build_script_in(
     };
     let mut needs_sh = bin_bytes.starts_with(b"#!");
     if let Some(&(_, value)) = dedup_env.iter().find(|&&(k, _)| k == "RUSTC") {
-        let path = fs::canonicalize(value).map_err(|e| format!("RUSTC {value}: {e}"))?;
+        let path = executable(Path::new(value)).map_err(|e| format!("RUSTC {e}"))?;
         // Access::Exec already grants read access to this file. Granting
         // the whole staging directory exposes other runs' files and outputs.
         let helper = path.to_str().ok_or_else(|| "non-UTF-8 RUSTC path".to_owned())?;
-        let bytes = fs::read(&path).map_err(|e| format!("RUSTC {helper}: {e}"))?;
+        let bytes = crate::include_reads::read_artifact(&path).map_err(|e| format!("RUSTC {helper}: {e}"))?;
         let expected = format!("pinned-rustc-{}.sh", sha256_hex(&bytes));
         if path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
             return Err(format!("RUSTC {helper}: shim content differs from its staged digest"));
@@ -1543,25 +1664,30 @@ pub(crate) fn stage_pinned_rustc_shim_in<'e>(
     let dir_owner = dir_meta.uid();
     #[cfg(not(unix))]
     let dir_owner = 0;
-    let dest = dir.join(format!("pinned-rustc-{hash}.sh"));
+    let dest = fs::canonicalize(dir).map_err(|e| io(dir, e))?.join(format!("pinned-rustc-{hash}.sh"));
 
     stage_executable(&dest, shim_bytes, dir_owner).map_err(|e| io(&dest, e))?;
-    fs::canonicalize(&dest).map_err(|e| io(&dest, e))
+    Ok(dest)
 }
 
 /// A cache hit is a regular, private executable with the exact expected
 /// contents. Publish completed bytes atomically, never truncate a live file.
 fn stage_executable(dest: &Path, bytes: &[u8], owner: u32) -> std::io::Result<bool> {
+    let trusted = |meta: &fs::Metadata| {
+        #[cfg(unix)]
+        let executable = meta.uid() == owner && meta.mode() & 0o7777 == 0o755;
+        #[cfg(not(unix))]
+        let executable = { let _ = owner; true };
+        meta.is_file() && executable && meta.len() == bytes.len() as u64
+    };
     match fs::symlink_metadata(dest) {
-        Ok(meta) => {
-            #[cfg(unix)]
-            let trusted = meta.uid() == owner && meta.mode() & 0o7777 == 0o755;
-            #[cfg(not(unix))]
-            let trusted = { let _ = owner; true };
-            if trusted && meta.is_file() && fs::read(dest)?.as_slice() == bytes {
+        Ok(entry) if trusted(&entry) => {
+            let (file, meta) = crate::include_reads::open_artifact(dest)?;
+            if trusted(&meta) && crate::include_reads::read_bytes(file, &meta)?.as_slice() == bytes {
                 return Ok(false);
             }
         }
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }

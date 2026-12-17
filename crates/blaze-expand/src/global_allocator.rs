@@ -103,6 +103,10 @@ pub(crate) fn expand(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
         out.made_code(symbol.name, MADE)?;
         out.made_code(symbol.params, MADE)?;
         out.made_code(symbol.ret, MADE)?;
+        // SAFETY: The generated unsafe allocator entry points take the runtime's
+        // valid size/alignment pair. Deallocation and reallocation also require
+        // a live pointer from this allocator with that layout. Forward those
+        // arguments unchanged to the same static's GlobalAlloc implementation.
         out.made_code("{ unsafe { $crate::alloc::GlobalAlloc::", MADE)?;
         out.made_code(symbol.method, MADE)?;
         out.made_code("(&", MADE)?;

@@ -13,6 +13,8 @@ use blaze_format::cursor::{self, Put as _};
 /// A request outside the bridge protocol supported by this server.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Malformed {
+    /// A plain or raw name carrying the unsupported forced-keyword prefix.
+    ForcedKeyword,
     /// Cut short in the named value.
     Short(&'static str),
     /// A tag the server cannot decode or represent.
@@ -28,6 +30,7 @@ impl core::fmt::Display for Malformed {
         match self {
             Malformed::Short(what) => write!(f, "a request cut short in {what}, which the pinned bridge never sends"),
             Malformed::Tag(what, value) => write!(f, "{what} {value}, which the server does not support"),
+            Malformed::ForcedKeyword => f.write_str("a forced keyword in a macro identifier"),
             Malformed::ZeroHandle => f.write_str("the handle 0, which no handle is"),
             Malformed::NotUtf8 => f.write_str("a string that is not UTF-8"),
         }

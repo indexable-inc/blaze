@@ -117,6 +117,8 @@ pub const EXPANSION_SCHEMA: SchemaHash = blaze_format::schema_of(&[
 /// Why bytes are not an expansion record.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RecordError {
+    /// Could not allocate aligned storage for a kept entry's embedded token record.
+    AlignmentCopy(blaze_own::AllocFailure),
     /// Not a buffer of [`EXPANSION_SCHEMA`], or its root does not check.
     Format(FormatError),
     /// The entry at byte `at` of `column` is not one this crate writes: `what` says why.
@@ -142,6 +144,7 @@ impl From<FormatError> for RecordError {
 impl fmt::Display for RecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            RecordError::AlignmentCopy(error) => write!(f, "aligning a kept expansion's token record: {error}"),
             RecordError::Format(error) => write!(f, "an expansion record: {error}"),
             RecordError::Invalid { column, at, what } => {
                 write!(f, "an expansion record's {column:?} column, at byte {at}: {what}")
@@ -365,6 +368,7 @@ impl<'a> TokenStream<'a> {
     pub fn read_record(buffer: &[u8], alloc: Alloc<'a>) -> Result<TokenStream<'a>, RecordError> {
         let mut r = open_columns(buffer, STREAM_SCHEMA)?;
         let stream = read_tokens(&mut r, alloc)?;
+        check_pairs(&stream)?;
         for col in &r.columns {
             col.done()?;
         }
@@ -747,36 +751,48 @@ pub(crate) fn ctx_of(raw: u64, nodes: &[Ctx]) -> Option<Ctx> {
 impl<'a> Expansion<'a> {
     /// The expansion a [`Expansion::write_record`] buffer holds, in `alloc`, checked once:
     /// equal to the expansion written, and refused with the column and byte otherwise. Its
-    /// token record is opened by blaze-tokens and must hold one token per parser word of the
-    /// stream read ([`RecordError::TokenCount`]); the expansion read holds no copy of it (read
+    /// token record is opened by blaze-tokens and must agree with the parser words, groups,
+    /// spellings and hygiene of the stream. The expansion read holds no copy of it (read
     /// it in place: [`expansion_tokens`]). The buffer is 16-aligned, as blaze-format buffers
     /// are, so the token record inside it opens where it is.
     pub fn read_record(buffer: &[u8], alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
+        Self::read_projected(buffer, alloc, None)
+    }
+
+    /// Additionally require each projected origin to name the exact record token
+    /// of its source. Use this when the call and definition are available.
+    pub fn read_record_with_maps(
+        buffer: &[u8], alloc: Alloc<'a>, maps: &OriginMaps<'_>,
+    ) -> Result<Expansion<'a>, RecordError> {
+        Self::read_projected(buffer, alloc, Some(maps))
+    }
+
+    fn read_projected(
+        buffer: &[u8], alloc: Alloc<'a>, maps: Option<&OriginMaps<'_>>,
+    ) -> Result<Expansion<'a>, RecordError> {
         let (mut r, token_record) = open_expansion(buffer)?;
         let tokens = read_tokens(&mut r, alloc)?;
         let record = Tokens::open(token_record).map_err(|error| RecordError::Tokens { error })?;
-        let words = crate::body::emit_words(&tokens, |_| {}, |_| {});
-        if record.len() != words {
-            return Err(RecordError::TokenCount {
-                tokens: crate::tokens::index(record.len()),
-                words: crate::tokens::index(words),
-            });
-        }
-        Expansion::read_rest(r, tokens, alloc)
+        let expansion = Expansion::read_rest(r, tokens, alloc)?;
+        crate::token_record::verify_projection(&expansion, record, maps)?;
+        Ok(expansion)
     }
 
     /// The expansion whose columns ([`Expansion::write_columns`]'s) are `columns`, checked as
     /// [`Expansion::read_record`] checks: a kept expansion's entry ([`crate::kept::KeptEntry`]).
-    pub(crate) fn read_columns(columns: [&[u8]; COLUMNS], alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
+    pub(crate) fn read_columns(columns: [&[u8]; COLUMNS], record: Tokens<'_>, alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
         let mut r = Reader { columns: core::array::from_fn(|i| Col { column: RecordColumn::ALL[i], bytes: columns[i], at: 0 }) };
         let tokens = read_tokens(&mut r, alloc)?;
-        Expansion::read_rest(r, tokens, alloc)
+        let expansion = Expansion::read_rest(r, tokens, alloc)?;
+        crate::token_record::verify_projection(&expansion, record, None)?;
+        Ok(expansion)
     }
 
     /// `tokens`, read already where they are kept (a kept set's atoms: [`crate::kept_set`]), with
     /// the rest of an expansion's columns: `columns` with the stream's columns
     /// ([`RecordColumn::Tokens`] to [`RecordColumn::Contexts`]) empty.
     pub(crate) fn read_after_tokens(columns: [&[u8]; COLUMNS], tokens: TokenStream<'a>, alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
+        check_pairs(&tokens)?;
         let r = Reader { columns: core::array::from_fn(|i| Col { column: RecordColumn::ALL[i], bytes: columns[i], at: 0 }) };
         Expansion::read_rest(r, tokens, alloc)
     }
@@ -851,6 +867,16 @@ impl<'a> Expansion<'a> {
         }
         Ok(exp)
     }
+}
+
+/// Standalone streams and detached columns lack a parser projection to verify.
+fn check_pairs(stream: &TokenStream<'_>) -> Result<(), RecordError> {
+    if let Some(at) = stream.unbalanced() {
+        return Err(RecordError::Invalid {
+            column: RecordColumn::Tokens, at: at as usize * 4, what: "unpaired or crossing delimiters",
+        });
+    }
+    Ok(())
 }
 
 /// The token stream: the context table first, then each token.
