@@ -68,6 +68,10 @@
     "split_candidates": [],
     "notes": "Clean binary-size inspection CLI crate; audited clean with zero additional seam mismatches in Wave-3 H91 (#3924, #3948). H331 reviewed size arithmetic, demangling and report allocation."
   },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-size/src/main.rs — main() starts the process runtime via blaze_tool_rt::entry::main and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
   "conclusions": [
     "ELF/Mach-O/PE bounds, demangler safety, arithmetic checks, and baseline attribution hardened in H41 (#3924).",
     "Wave-3 H91 cross-crate seam audit confirmed zero remaining P0/P1 or protocol/exit-code mismatches (#3948).",
@@ -77,6 +81,7 @@
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 5 to zero. No local compilation.",
     "H360 P2 (src/size_command.rs). Use a guarded buffer for JSON escaping. Report length, reservation, encoding and rendering failures and retain serializer-owned values.",
-    "H411 diff_rows uses key_runs for equal sorted keys with checked byte totals. JSON rows retain Value::List storage. No public panic targets found."
+    "H411 diff_rows uses key_runs for equal sorted keys with checked byte totals. JSON rows retain Value::List storage. No public panic targets found.",
+    "H443 Used allocator-aware text formatting for wide deltas and guarded formatting for unexpected test errors."
   ]
 }

@@ -1109,8 +1109,8 @@ fn fetch_github_candidates_live<'a>(
         .or_else(|| optional_non_empty_env(env, "GH_TOKEN", Ignore::CompletionNetworkFetch));
 
     let places = blaze_http::roots::Places {
-        cert_file: cert_file.map(std::ffi::OsStr::new),
-        cert_dir: cert_dir.map(std::ffi::OsStr::new),
+        cert_file: cert_file.map(AsRef::as_ref),
+        cert_dir: cert_dir.map(AsRef::as_ref),
     };
     let tls = match blaze_http::roots::system(places, heap.alloc()) {
         Ok(t) => t,
@@ -1664,9 +1664,12 @@ mod tests {
         Io::simulated(world)
     }
 
-    fn stdout_of(io: &Io) -> std::string::String {
-        let out = io.script(|host| host.out.clone()).expect("sim host");
-        std::string::String::from_utf8(out).expect("utf8")
+    fn stdout_of(io: &Io) -> OwnString<blaze_own::Alloc<'static>> {
+        io.script(|host| {
+            let text = core::str::from_utf8(&host.out).expect("utf8");
+            OwnString::from_str_in(text, blaze_own::testing::heap().alloc())
+        })
+        .expect("sim host")
     }
 
     #[test]
@@ -1924,12 +1927,15 @@ mod tests {
             candidates: cands,
         };
         let encoded = encode_cache_entry_in(&entry, erased.handle()).expect("encode");
-        let cache_rel = format!("h/{}/{}", blaze_paths::home::COMPLETIONS, fname.as_str());
+        let cache_rel = super::format_scratch(
+            erased.handle(),
+            format_args!("h/{}/{}", blaze_paths::home::COMPLETIONS, fname.as_str()),
+        );
         fs_gh
             .root()
             .publish(
                 &cx_gh,
-                &Path::new(&cache_rel).expect("cache path"),
+                &Path::new(cache_rel.as_str()).expect("cache path"),
                 Content::bytes(encoded.as_bytes()),
                 Durable::No,
             )
@@ -2000,7 +2006,7 @@ mod tests {
             &inline.need_out().expect("out"),
             heap,
         ).expect("inline grant completion");
-        assert_eq!(stdout_of(&inline), "--grant=fs=ro:.\n--grant=fs=rw:.\n");
+        assert_eq!(stdout_of(&inline).as_str(), "--grant=fs=ro:.\n--grant=fs=rw:.\n");
     }
 
     #[test]
@@ -2164,12 +2170,15 @@ mod tests {
             heap.alloc(),
         )
         .expect("encode BZIX01");
-        let idx_rel = format!("h/{}/{}", blaze_paths::home::ROOT, blaze_tool_rt::pkg_index::PKG_INDEX_NAME);
+        let idx_rel = super::format_scratch(
+            heap.alloc(),
+            format_args!("h/{}/{}", blaze_paths::home::ROOT, blaze_tool_rt::pkg_index::PKG_INDEX_NAME),
+        );
         fs_ov
             .root()
             .publish(
                 &cx_ov,
-                &Path::new(&idx_rel).expect("p"),
+                &Path::new(idx_rel.as_str()).expect("p"),
                 Content::bytes(bzix.as_slice()),
                 Durable::No,
             )

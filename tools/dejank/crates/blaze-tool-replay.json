@@ -61,6 +61,10 @@
     "split_candidates": [],
     "notes": "Clean replay CLI driver over blaze-replay; Wave-3 H91 seam audit complete (#3924, #3948). H331 reviewed trace path allocation."
   },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-replay/src/main.rs — main() starts the process runtime via blaze_tool_rt::entry::main and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
   "conclusions": [
     "Trace allocation bounds, header/EOF framing, and range checks hardened in H41 (#3924).",
     "Version handling and inspection-only flag validation closed in H91 (#3948); zero open P0/P1 findings.",
@@ -70,6 +74,7 @@
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 5 to zero. No local compilation.",
     "H360 P2 (src/replay_command.rs). Preserve trace and numeric parsing errors. Share integer parsing and report size conversion and buffer reservation failures.",
-    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found."
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
+    "H443 Reviewed command and test paths. No removable host standard library paths or casts."
   ]
 }

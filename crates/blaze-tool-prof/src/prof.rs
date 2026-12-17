@@ -57,12 +57,33 @@ pub(crate) enum ProfError {
     Trace(bstd::fs::FsError),
 }
 
-blaze_own::enum_from!(ProfError {
-    Home(bstd::fs::HomeError),
-    Memory(MemError),
-    Net(bstd::net::NetError),
-    Rpc(RpcError),
-});
+impl From<bstd::fs::HomeError> for ProfError {
+    #[inline]
+    fn from(value: bstd::fs::HomeError) -> Self {
+        Self::Home(value)
+    }
+}
+
+impl From<MemError> for ProfError {
+    #[inline]
+    fn from(value: MemError) -> Self {
+        Self::Memory(value)
+    }
+}
+
+impl From<bstd::net::NetError> for ProfError {
+    #[inline]
+    fn from(value: bstd::net::NetError) -> Self {
+        Self::Net(value)
+    }
+}
+
+impl From<RpcError> for ProfError {
+    #[inline]
+    fn from(value: RpcError) -> Self {
+        Self::Rpc(value)
+    }
+}
 
 impl core::fmt::Display for ProfError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -814,7 +835,7 @@ mod tests {
         let profiles = fs.open_dir(&cx, &Path::new("profiles").unwrap()).expect("profiles");
         let out = io.need_out().expect("stdout");
         let err = io.need_err().expect("stderr");
-        let long = bstd::mem::format_in!(cx.frame(), "{:0180}.tab", 1);
+        let long = blaze_own::text::format(cx.frame(), format_args!("{:0180}.tab", 1));
         for (selector, name) in [
             (None, "jit-latest.tab"),
             (Some("saved.tab"), "saved.tab"),
@@ -822,7 +843,7 @@ mod tests {
         ] {
             let failure = run_jit_prof(&cx, &profiles, selector, false, false, &out, &err, cx.frame())
                 .expect_err("a missing trace must fail");
-            let message = bstd::mem::format_in!(cx.frame(), "{failure}");
+            let message = blaze_own::text::format(cx.frame(), format_args!("{failure}"));
             assert!(message.as_str().contains(name));
             assert!(message.as_str().contains("--jit-trace"));
         }

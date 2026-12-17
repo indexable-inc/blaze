@@ -594,14 +594,9 @@ fn extract_positive_terms_trigrams_demorgan_and_bounded_dnf() {
     let extracted = extract_positive_terms(&expr, alloc).expect("positive terms");
 
     // Positive literals include insta, instagram, post, story, fuzzy — NEVER install!
-    let lit_names: std::vec::Vec<&str> =
-        extracted.literals.iter().map(|l| l.lower.as_str()).collect();
-    assert!(lit_names.contains(&"insta"));
-    assert!(lit_names.contains(&"instagram"));
-    assert!(lit_names.contains(&"post"));
-    assert!(lit_names.contains(&"story"));
-    assert!(lit_names.contains(&"fuzzy"));
-    assert!(!lit_names.contains(&"install"));
+    assert!(extracted.literals.iter().map(|l| l.lower.as_str()).eq([
+        "insta", "instagram", "post", "story", "fuzzy",
+    ]));
 
     // `post`, `story`, `fuzzy` are on the required AND spine; `insta` & `instagram` are OR branches.
     for lit in extracted.literals.iter() {
@@ -619,10 +614,14 @@ fn extract_positive_terms_trigrams_demorgan_and_bounded_dnf() {
     assert!(extracted.trigrams.contains(b"pos"));
     assert!(!extracted.trigrams.contains(b"tal"));
     assert!(!extracted.trigrams.contains(b"fuz"));
+    assert!(!extracted.trigrams.contains(b"uzz"));
+    assert!(!extracted.trigrams.contains(b"zzy"));
 
     // DNF has 2 clauses: [insta, post, story, fuzzy] and [instagram, post, story, fuzzy]
     let dnf = extracted.dnf_clauses.as_ref().expect("DNF within bound");
-    assert_eq!(dnf.len(), 2);
+    let [first, second] = dnf.as_slice() else { panic!("expected two clauses") };
+    assert_eq!(first.as_slice(), &[0, 2, 3, 4]);
+    assert_eq!(second.as_slice(), &[1, 2, 3, 4]);
 
     // Double negation restores positive polarity (`!!insta` -> positive `insta`),
     // De Morgan `!(a AND !b)` -> `!a OR b` (`b` is positive non-required, `a` is negative).

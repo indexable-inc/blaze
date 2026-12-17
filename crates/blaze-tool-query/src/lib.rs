@@ -17,7 +17,7 @@ static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
 
 pub fn query() -> Exit {
     entry::main(SiblingTool::Query, |cx, args, io, heap| {
-        query_command::command(cx, args, &io.need_fs()?, io.env().as_ref(), &io.need_out()?, heap)
+        query_command::command(cx, args, &io.need_fs()?, io.env().as_ref(), &io.need_out()?, io.input(), heap)
     })
 }
 

@@ -61,6 +61,10 @@
     "split_candidates": [],
     "notes": "Thin host driver over sans-IO #![no_std] blaze-env; Wave-3 H91 provenance and seam audit complete (#3924, #3948). H331 static production audit. Remove full-range indexing of empty arrays."
   },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-env/src/bin/blaze-env.rs, crates/blaze-tool-env/src/bin/blaze-home.rs, crates/blaze-tool-env/src/bin/blaze-os.rs, crates/blaze-tool-env/src/bin/blaze-update.rs — main() starts the process runtime via blaze_tool_env::launch and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
   "conclusions": [
     "Synthetic artifact receipts were removed in H41 (#3924); H91 closed remaining full-digest store path, capability/platform binding, bounded read, stored-byte verification, and generation/unlock seam gaps (#3948).",
     "Independent external SLSA cryptographic signature verification remains an upstream trusted-provenance capability outside local artifact digest verification; zero open P0/P1 in-crate defects.",
@@ -69,6 +73,7 @@
     "H252 reviewed lock publication, Git detection, active package selection and escaped plan output. No signature or listed Stage-0 issues found by inspection.",
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 9 to zero. No local compilation.",
     "H360 P2 (src/lib.rs). Preserve environment allocation failures. Forward the environment error or allocator refusal for text, artifact, package and ledger operations.",
-    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found."
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
+    "H443 Reviewed the library and all four binary roots. No removable host standard library paths or casts."
   ]
 }

@@ -14,7 +14,7 @@ pub(crate) use blaze_tool_rt::{checkout, guarded};
 #[global_allocator]
 static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
 
-type CliError = entry::CliError<deploy::DeployError>;
+type CliError = entry::CliError<deploy::DeployError<'static>>;
 
 fn main() -> bstd::entry::Exit {
     entry::main(SiblingTool::Deploy, |cx, args, io, heap| {

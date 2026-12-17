@@ -56,12 +56,33 @@ impl fmt::Display for CliError {
 
 impl core::error::Error for CliError {}
 
-blaze_own::enum_from!(CliError {
-    Missing(Missing),
-    Path(PathError),
-    Fs(FsError),
-    Out(OutError),
-});
+impl From<Missing> for CliError {
+    #[inline]
+    fn from(value: Missing) -> Self {
+        Self::Missing(value)
+    }
+}
+
+impl From<PathError> for CliError {
+    #[inline]
+    fn from(value: PathError) -> Self {
+        Self::Path(value)
+    }
+}
+
+impl From<FsError> for CliError {
+    #[inline]
+    fn from(value: FsError) -> Self {
+        Self::Fs(value)
+    }
+}
+
+impl From<OutError> for CliError {
+    #[inline]
+    fn from(value: OutError) -> Self {
+        Self::Out(value)
+    }
+}
 
 #[inline]
 pub(crate) fn check_cancelled() -> Result<(), CliError> {

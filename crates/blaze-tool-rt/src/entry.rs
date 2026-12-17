@@ -60,13 +60,40 @@ impl<E: fmt::Display> fmt::Display for CliError<E> {
 
 impl<E: fmt::Debug + fmt::Display> core::error::Error for CliError<E> {}
 
-blaze_own::enum_from!(<E> CliError<E> {
-    Missing(Missing),
-    Path(PathError),
-    Fs(FsError),
-    Out(OutError),
-    Env(EnvReadError),
-});
+impl<E> From<Missing> for CliError<E> {
+    #[inline]
+    fn from(value: Missing) -> Self {
+        Self::Missing(value)
+    }
+}
+
+impl<E> From<PathError> for CliError<E> {
+    #[inline]
+    fn from(value: PathError) -> Self {
+        Self::Path(value)
+    }
+}
+
+impl<E> From<FsError> for CliError<E> {
+    #[inline]
+    fn from(value: FsError) -> Self {
+        Self::Fs(value)
+    }
+}
+
+impl<E> From<OutError> for CliError<E> {
+    #[inline]
+    fn from(value: OutError) -> Self {
+        Self::Out(value)
+    }
+}
+
+impl<E> From<EnvReadError> for CliError<E> {
+    #[inline]
+    fn from(value: EnvReadError) -> Self {
+        Self::Env(value)
+    }
+}
 
 pub fn parse_error_to_cli<E>(error: bstd::cli::CliError<'_>) -> CliError<E> {
     CliError::UsageText(format_usage_text(&error))

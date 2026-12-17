@@ -51,6 +51,10 @@
     "split_candidates": [],
     "notes": "Clean profiler CLI driver over blaze-profile and blaze-tool-rt; Wave-3 H91 seam audit complete (#3924, #3948). H331 static production audit. No production changes needed."
   },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-prof/src/main.rs — main() starts the process runtime via blaze_tool_rt::entry::main and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
   "conclusions": [
     "Trace/PID validation, RPC bounds, and deterministic snapshot selection hardened in H41 (#3924).",
     "Shared RPC framing, typed error preservation, and flag conflict checks closed in H91 (#3948); zero open P0/P1 findings.",
@@ -59,6 +63,7 @@
     "H252 reviewed child frame leases, profile reads, RPC variants and JIT telemetry. No signature or listed Stage-0 issues found by inspection.",
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 7 to zero. No local compilation.",
     "H360 P2 (src/prof.rs). Remove temporary profile path and rendering owners. Bound generated names, borrow selectors and preserve path, size, UTF-8 and formatting causes.",
-    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found."
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
+    "H443 Replaced enum_from! with explicit ProfError conversions and used allocator-aware formatting directly in tests."
   ]
 }

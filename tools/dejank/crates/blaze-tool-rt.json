@@ -95,6 +95,7 @@
     "split_candidates": [],
     "notes": "Shared runtime foundation for all blaze-tool-* crates; Wave-3 H91 cross-crate seam audit complete (#3924, #3948). H331 reviewed checkout traversal and scratch allocation."
   },
+  "edition_2026_11_ready": true,
   "conclusions": [
     "Auth/endpoint security, confined I/O, linear sibling discovery, and bounded reads landed in H41 (#3924).",
     "Env-file confinement, Unix path splitting, and canonical synchronized live-slot publication closed in H91 (#3948); zero open P0/P1 findings.",
@@ -104,6 +105,7 @@
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 8 changed source files. Wildcard error mappings went from 25 to zero. No local compilation.",
     "H360 P2 (src/auth.rs, src/checkout.rs, src/cli_util.rs, src/entry.rs, src/env_files.rs, src/guarded.rs, src/home.rs, src/sibling.rs). Replace the sibling command macro with typed metadata. Use a const specification for all 20 commands, guard checkout scratch, and preserve bounded runtime, filesystem and redacted authentication details.",
-    "H411 read_complete uses no_std eintr_retry with one interrupt budget across short reads. Added a regression case. No public legacy Vec or panic targets found."
+    "H411 read_complete uses no_std eintr_retry with one interrupt budget across short reads. Added a regression case. No public legacy Vec or panic targets found.",
+    "H443 Removed the test std import, implicit test string allocation and teardown cast. Replaced enum_from!, format_in! and path! with direct conversions, formatting and path construction. Only the manifest edition change remains by static review."
   ]
 }

@@ -51,6 +51,10 @@
     "split_candidates": [],
     "notes": "Clean shell completion/man-page driver crate; Wave-3 H91 seam audit complete (#3924, #3948). H331 reviewed completion candidate allocation."
   },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-shell/src/complete.rs, crates/blaze-tool-shell/src/completions.rs and crates/blaze-tool-shell/src/man.rs each define main() -> bstd::entry::Exit. Their complete_main, completions_main and man_main wrappers in crates/blaze-tool-shell/src/lib.rs start the process through blaze_tool_rt::entry::main. The edition supplies the world and requires an Outcome return type, which Exit does not implement."
+  ],
   "conclusions": [
     "Shell escaping, cursor/Unicode bounds, cache validation, and TOML discovery hardened in H41 (#3924).",
     "Guest passthrough completion and dash-prefixed path protection closed in H91 (#3948); zero open P0/P1 findings.",
@@ -60,6 +64,7 @@
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 10 to zero. No local compilation.",
     "H360 P2 (src/lib.rs). Use guarded shell completion scratch storage. Build paths and diagnostics in cap::String, collect temporary rows in Scratch and preserve completion errors.",
-    "H411 push_truncated_str uses truncate_utf8 for the prefix before the ellipsis. Stored vectors remain at HTTP and CompletionCacheEntry boundaries. No public panic targets found."
+    "H411 push_truncated_str uses truncate_utf8 for the prefix before the ellipsis. Stored vectors remain at HTTP and CompletionCacheEntry boundaries. No public panic targets found.",
+    "H443 static audit replaced test stdout and path formatting with allocator-backed text. The HTTP roots Places fields still require borrowed OsStr values, supplied via AsRef. All three binary entry points still need migration."
   ]
 }

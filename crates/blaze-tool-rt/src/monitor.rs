@@ -546,7 +546,7 @@ fn read_complete(
     }, |err| matches!(err, Errno::Intr))
 }
 
-/// Bounded write-all helper over `blaze_sys::posix::io::write` (Rule 18, zero `std::io` panic).
+/// Bounded write-all helper over `blaze_sys::posix::io::write`.
 #[cfg(unix)]
 pub fn write_all_fd(fd: Fd, mut bytes: &[u8]) {
     let mut spins = 0usize;

@@ -69,6 +69,11 @@
     "H252 reviewed framing, sibling RPC capture, REPL ownership and session cleanup. No signature or listed Stage-0 issues found by inspection.",
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. No wildcard error mappings found. No local compilation.",
     "H360 P2 (src/main.rs). Use guarded argument and diagnostic buffers. Collect arguments in Scratch and format RPC, input and cleanup diagnostics with format_scratch.",
-    "H411 Response::Err diagnostics require the external blaze_api vector. No public panic or exact Pack 3–4 match found. Interrupted fill_buf retries are unbounded."
+    "H411 Response::Err diagnostics require the external blaze_api vector. No public panic or exact Pack 3–4 match found. Interrupted fill_buf retries are unbounded.",
+    "H443 Uses bstd BufReader and REPL ToolInput with simulated short reads and explicit allocation. The non-Unix std bridge lives in blaze-tool-repl. Static review only."
+  ],
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-mcp/src/main.rs main calls run_with_heap_at(Os::process(), ...) and returns Exit. Blaze entry supplies the world and requires an Outcome, which Exit does not implement."
   ]
 }

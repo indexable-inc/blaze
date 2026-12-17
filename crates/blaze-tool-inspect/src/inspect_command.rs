@@ -5,9 +5,7 @@
 //! LLM-first file and slice viewer combining `blaze-zir` outlines, `front2` semantic inlay
 //! hints, and workspace-aware LSP-style inline hover documentation.
 //!
-//! All filesystem reads go strictly through `bstd::fs::Fs` / `bstd::fs::Dir` (zero `std::fs` or
-//! `std::path::Path`), and all output allocations live in the request's `Frame` or the caller's
-//! `Heap`.
+//! Filesystem reads use `bstd::fs::Fs` and `bstd::fs::Dir`. Output lives in the request frame or heap.
 
 use blaze_hash::cap::Set;
 use blaze_ladder::front2::inspect::BLAZE_EDITION;

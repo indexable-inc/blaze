@@ -95,11 +95,11 @@ mod tests {
 
     #[test]
     fn truncation_reserves_the_ellipsis_across_writes() {
-        let prefix = "a".repeat(156);
+        let prefix = core::str::from_utf8(&[b'a'; 156]).expect("ASCII prefix");
         let exact = format_usage_text(&format_args!("{prefix}𐐀"));
         assert_eq!(exact.len(), 160);
         assert!(exact.as_str().ends_with('𐐀'));
         let cut = format_usage_text(&format_args!("{prefix}𐐀{}", 1));
-        assert_eq!(cut.as_str().strip_suffix("..."), Some(prefix.as_str()));
+        assert_eq!(cut.as_str().strip_suffix("..."), Some(prefix));
     }
 }

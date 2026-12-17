@@ -26,13 +26,12 @@ use crate::CliError;
 use blaze_tool_rt::auth::{AuthError, RedactedToken, resolve_opt_in_code_db_auth};
 use blaze_tool_rt::checkout::{Checkout, checkout};
 use blaze_tool_rt::cli_util::format_usage_text;
-use blaze_tool_rt::guarded::{Guarded, Scratch, format_into, format_scratch, guard};
+use blaze_tool_rt::guarded::{Guarded, format_into, format_scratch, guard};
 
 const MAX_RESPONSE_BYTES: u32 = 8 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Matches ix `host_core::MAX_EXEC_EXPR_BYTES` (32 KiB).
 const MAX_EXEC_EXPR_BYTES: usize = 32 * 1024;
-const MAX_EXEC_EXPR_BYTES_U64: u64 = 32 * 1024;
 /// Matches ix `host_core::MAX_EXEC_FUEL`.
 const MAX_EXEC_FUEL: u64 = 100_000;
 
@@ -250,29 +249,42 @@ trait QueryStdin {
     fn read(&mut self, out: &mut CapString) -> Result<(), CliError> using alloc: Alloc<'_>;
 }
 
-struct HostQueryStdin;
+struct HostQueryStdin<'a> {
+    cx: &'a Cx,
+    input: Option<bstd::input::In>,
+}
 
-impl QueryStdin for HostQueryStdin {
+impl QueryStdin for HostQueryStdin<'_> {
     fn read(&mut self, out: &mut CapString) -> Result<(), CliError> using alloc: Alloc<'_> {
-        use std::io::Read as _;
-
-        let stdin = std::io::stdin();
-        let mut locked = stdin.lock().take(MAX_EXEC_EXPR_BYTES_U64 + 1);
-        let mut bytes = Scratch::new();
-        let mut chunk = [0u8; 4096];
+        let input = self.input.as_ref().ok_or(bstd::io::Missing { capability: "input" })?;
+        let failed = |err: &dyn fmt::Display| CliError::UsageText(format_usage_text(
+            &format_args!("blaze query: failed reading expression from stdin: {err}"),
+        ));
+        let read = |into: &mut [u8]| {
+            // Native Windows and WASI drivers refuse Effect::ReadStdin.
+            #[cfg(not(unix))]
+            if !self.cx.is_simulated() {
+                use std::io::{ErrorKind, Read};
+                let mut stdin = std::io::stdin().lock();
+                loop {
+                    match stdin.read(into) {
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        result => return result.map_err(|err| failed(&err)),
+                    }
+                }
+            }
+            input.read_into(into).wait(self.cx).map_err(|err| failed(&err))
+        };
+        let mut bytes = Bytes::new_in(self.cx.frame(), "query stdin");
         loop {
-            let n = locked.read(&mut chunk).map_err(|err| CliError::UsageText(format_usage_text(
-                &format_args!("blaze query: failed reading expression from stdin: {err}"),
-            )))?;
+            let start = bytes.len();
+            let remaining = MAX_EXEC_EXPR_BYTES + 1 - start;
+            let slot = bytes.grow_zeroed(remaining.min(4096)).map_err(|err| failed(&err))?;
+            let n = read(slot)?;
+            bytes.truncate(start + n);
             if n == 0 {
                 break;
             }
-            let Some(slice) = chunk.get(..n) else {
-                return Err(CliError::Text {
-                    what: "blaze query: failed reading expression from stdin",
-                });
-            };
-            bytes.extend_from_slice(slice);
             if bytes.len() > MAX_EXEC_EXPR_BYTES {
                 return Err(CliError::Usage(
                     "blaze query: stdin expression exceeds the 32 KiB Code DB expression limit",
@@ -741,10 +753,11 @@ pub(crate) fn command(
     fs: &Fs,
     env: Option<&Env>,
     out: &Out,
+    input: Option<bstd::input::In>,
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let mut transport = HttpCodeDbQueryTransport { heap };
-    let mut stdin = HostQueryStdin;
+    let mut stdin = HostQueryStdin { cx, input };
     command_with_transport_and_stdin(cx, args, fs, env, out, &mut transport, &mut stdin)
 }
 

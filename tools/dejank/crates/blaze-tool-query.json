@@ -83,6 +83,12 @@
     "H252 found no signature mismatches in authentication, HTTP responses or top-level JSON handling by inspection.",
     "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 16 to zero. No local compilation.",
     "H360 P2 (src/query_command.rs, src/tests/query_command_tests.rs). Retain query failure context without exposing credentials. Report JSON byte offsets, transport failure classes, input errors and invalid fuel. Keep HTTP and JSON wire buffers.",
-    "H411 Request headers, body and Fetched::Answered response bytes retain blaze_http vector types. No other public legacy Vec, panic or matching Pack 3–4 targets found."
+    "H411 Request headers, body and Fetched::Answered response bytes retain blaze_http vector types. No other public legacy Vec, panic or matching Pack 3–4 targets found.",
+    "H443 Moved bounded Unix and simulated stdin to bstd In and removed host formatting, strings and vectors from tests. Static review only."
+  ],
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-query/src/query.rs, crates/blaze-tool-query/src/login.rs and crates/blaze-tool-query/src/logout.rs main return Exit through crates/blaze-tool-query/src/lib.rs query, login and logout. blaze_tool_rt::entry::main constructs a host world and returns Exit, which does not implement Blaze entry Outcome.",
+    "crates/blaze-tool-query/src/query_command.rs HostQueryStdin::read retains std::io::stdin and Read on native non-Unix targets. blaze-core/src/host.rs refused rejects Effect::ReadStdin on Windows and WASI."
   ]
 }
