@@ -58,10 +58,6 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// The tests' `format!` and `catch_unwind`: `core` has neither.
-#[cfg(test)]
-extern crate std;
-
 use core::{fmt, marker::PhantomData};
 
 /// The conversions from `S` to `T` as `const fn`s, one inherent impl per pair the table has:
@@ -201,46 +197,7 @@ pub const fn len32(len: usize) -> Result<u32, Narrowed> {
     Cast::<usize, u32>::narrow(len)
 }
 
-/// The table: for each primitive integer, its sign and the targets of each conversion. Calls
-/// `$then!` with it, so the impls and the tests are made from the same rows. A source's
-/// `widen`, `widen_ptr` and `narrow` together name each other integer type once; `truncate` is
-/// the part of `narrow` whose target has no more bits on a 32-bit or a 64-bit target.
-/// `widen_ptr` are the widenings that need `usize`/`isize` of at least 32 bits.
-macro_rules! table {
-    ($then:ident) => {
-        $then! {
-            u8 unsigned: widen [u16, u32, u64, u128, usize, i16, i32, i64, i128, isize] widen_ptr []
-                narrow [i8] truncate [];
-            u16 unsigned: widen [u32, u64, u128, usize, i32, i64, i128] widen_ptr [isize]
-                narrow [u8, i8, i16] truncate [u8, i8];
-            u32 unsigned: widen [u64, u128, i64, i128] widen_ptr [usize]
-                narrow [u8, u16, i8, i16, i32, isize] truncate [u8, u16, i8, i16];
-            u64 unsigned: widen [u128, i128] widen_ptr []
-                narrow [u8, u16, u32, usize, i8, i16, i32, i64, isize]
-                truncate [u8, u16, u32, usize, i8, i16, i32, isize];
-            u128 unsigned: widen [] widen_ptr []
-                narrow [u8, u16, u32, u64, usize, i8, i16, i32, i64, i128, isize]
-                truncate [u8, u16, u32, u64, usize, i8, i16, i32, i64, isize];
-            usize unsigned: widen [u64, u128, i128] widen_ptr []
-                narrow [u8, u16, u32, i8, i16, i32, i64, isize] truncate [u8, u16, u32, i8, i16, i32];
-            i8 signed: widen [i16, i32, i64, i128, isize] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize] truncate [];
-            i16 signed: widen [i32, i64, i128, isize] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize, i8] truncate [u8, i8];
-            i32 signed: widen [i64, i128] widen_ptr [isize]
-                narrow [u8, u16, u32, u64, u128, usize, i8, i16] truncate [u8, u16, i8, i16];
-            i64 signed: widen [i128] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32, isize]
-                truncate [u8, u16, u32, usize, i8, i16, i32, isize];
-            i128 signed: widen [] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, isize]
-                truncate [u8, u16, u32, u64, usize, i8, i16, i32, i64, isize];
-            isize signed: widen [i64, i128] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32] truncate [u8, u16, u32, i8, i16, i32];
-        }
-    };
-}
-
+// Emit the const methods, trait impls and edge tests from the same rows.
 macro_rules! impls {
     ($(
         $s:ident $sign:ident: widen [$($w:ident),*] widen_ptr [$($p:ident),*]
@@ -256,6 +213,54 @@ macro_rules! impls {
             $( narrow! { $s $sign => $n } )*
             $( truncate! { $s => $t } )*
         )*
+
+        #[cfg(test)]
+        mod pair_tests {
+            use super::Cast;
+            use super::tests::{Primitive, check_narrow, check_truncate, check_widen, each_other_once};
+
+            $(
+                impl Primitive for $s {
+                    type Bytes = [u8; core::mem::size_of::<$s>()];
+                    const NAME: &'static str = stringify!($s);
+                    const MIN: Self = <$s>::MIN;
+                    const MAX: Self = <$s>::MAX;
+                    const ZERO: Self = 0;
+                    const CASES: [Self; 9] = [
+                        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
+                        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+                    ];
+
+                    fn big_endian(self) -> Self::Bytes {
+                        self.to_be_bytes()
+                    }
+
+                    fn neighbors(self) -> [Self; 3] {
+                        [self, self.wrapping_add(1), self.wrapping_sub(1)]
+                    }
+                }
+            )*
+
+            #[test]
+            fn every_pair_at_its_edges() {
+                $(
+                    $( check_widen(Cast::<$s, $w>::widen); )*
+                    $(
+                        #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+                        check_widen(Cast::<$s, $p>::widen);
+                    )*
+                    $( check_narrow(Cast::<$s, $n>::narrow, Cast::<$s, $n>::saturate, Cast::<$s, $n>::narrow_or_stop); )*
+                    $( check_truncate(Cast::<$s, $t>::truncate); )*
+                    let named: &[&str] = &[$(stringify!($w),)* $(stringify!($p),)* $(stringify!($n),)*];
+                    let narrowed: &[&str] = &[$(stringify!($n),)*];
+                    let truncated: &[&str] = &[$(stringify!($t),)*];
+                    each_other_once(stringify!($s), named);
+                    for it in truncated {
+                        assert!(narrowed.contains(it), "{} -> {it} truncates but is no narrowing", stringify!($s));
+                    }
+                )*
+            }
+        }
     };
 }
 
@@ -431,7 +436,39 @@ macro_rules! truncate {
     };
 }
 
-table!(impls);
+// For each source, widen, widen_ptr and narrow name every other integer once.
+// widen_ptr requires at least 32 pointer bits. Truncation targets are narrowing
+// targets with no more bits than the source on both supported pointer widths.
+impls! {
+    u8 unsigned: widen [u16, u32, u64, u128, usize, i16, i32, i64, i128, isize] widen_ptr []
+        narrow [i8] truncate [];
+    u16 unsigned: widen [u32, u64, u128, usize, i32, i64, i128] widen_ptr [isize]
+        narrow [u8, i8, i16] truncate [u8, i8];
+    u32 unsigned: widen [u64, u128, i64, i128] widen_ptr [usize]
+        narrow [u8, u16, i8, i16, i32, isize] truncate [u8, u16, i8, i16];
+    u64 unsigned: widen [u128, i128] widen_ptr []
+        narrow [u8, u16, u32, usize, i8, i16, i32, i64, isize]
+        truncate [u8, u16, u32, usize, i8, i16, i32, isize];
+    u128 unsigned: widen [] widen_ptr []
+        narrow [u8, u16, u32, u64, usize, i8, i16, i32, i64, i128, isize]
+        truncate [u8, u16, u32, u64, usize, i8, i16, i32, i64, isize];
+    usize unsigned: widen [u64, u128, i128] widen_ptr []
+        narrow [u8, u16, u32, i8, i16, i32, i64, isize] truncate [u8, u16, u32, i8, i16, i32];
+    i8 signed: widen [i16, i32, i64, i128, isize] widen_ptr []
+        narrow [u8, u16, u32, u64, u128, usize] truncate [];
+    i16 signed: widen [i32, i64, i128, isize] widen_ptr []
+        narrow [u8, u16, u32, u64, u128, usize, i8] truncate [u8, i8];
+    i32 signed: widen [i64, i128] widen_ptr [isize]
+        narrow [u8, u16, u32, u64, u128, usize, i8, i16] truncate [u8, u16, i8, i16];
+    i64 signed: widen [i128] widen_ptr []
+        narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32, isize]
+        truncate [u8, u16, u32, usize, i8, i16, i32, isize];
+    i128 signed: widen [] widen_ptr []
+        narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, isize]
+        truncate [u8, u16, u32, u64, usize, i8, i16, i32, i64, isize];
+    isize signed: widen [i64, i128] widen_ptr []
+        narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32] truncate [u8, u16, u32, i8, i16, i32];
+}
 
 /// A `usize` statically proved strictly less than `N` (checked once at construction,
 /// Rule 74 `verify-once` and Rule 76 `correct-by-construction`).

@@ -1,6 +1,7 @@
 //! The cell core's tests: one fixture per rule with its planted bug as the control, and the
 //! comparison with the solver on generated crates without macro calls, in shuffled push orders.
 
+use blaze_own::blaze_int::idx;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -416,11 +417,11 @@ fn same_why(a: Unresolved, b: Unresolved) -> bool {
 
 /// The core run with items first pushed in a drawn order.
 fn shuffled(w: &World, root: ItemKey, tape: &Tape) -> Result<Cells<'static, N>, String> {
-    let count = Cells::load(w, root, Alloc::global()).map_err(|e| format!("{e}"))?.items.len() as u32;
+    let count = u32::try_from(Cells::load(w, root, Alloc::global()).map_err(|e| format!("{e}"))?.items.len()).expect("fixture fits u32");
     let mut order: Vec<u32> = (0..count).collect();
     let mut drawn: Vec<u32> = Vec::new();
     while !order.is_empty() {
-        drawn.push(order.remove(tape.below(order.len() as u64, "push order") as usize));
+        drawn.push(order.remove(tape.index(order.len(), "push order")));
     }
     solved(w, root, CellPlant::None, &drawn)
 }
@@ -433,7 +434,7 @@ fn compare(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64; 3], 
     // Imports compared: bound by name, globs, failed.
     let mut seen = [0u64; 3];
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.0.uses.len() as u32 {
+        for i in 0..u32::try_from(d.0.uses.len()).expect("fixture fits u32") {
             let want = reference.get(&(m, i)).copied();
             let got = c.outcome(m, i);
             let ok = match (got, want) {
@@ -445,7 +446,7 @@ fn compare(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64; 3], 
                 _ => false,
             };
             if !ok {
-                let u = &d.0.uses[i as usize];
+                let u = &d.0.uses[idx(i)];
                 let parent = w.modules[&m].parent;
                 return Err(format!(
                     "the reference says {want:?}, the cells {got:?}: import {i} ({:?} {:?} {:?}) of {m:x} (parent {parent:?})",
@@ -477,7 +478,7 @@ fn case_in(tape: &Tape, calls: bool) -> Result<(CellStats, [u64; 3]), Broke> {
         return Err(Broke::Oracle(format!("counters differ by push order: {:?} then {:?}", first.stats, second.stats)));
     }
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.0.uses.len() as u32 {
+        for i in 0..u32::try_from(d.0.uses.len()).expect("fixture fits u32") {
             if first.outcome(m, i) != second.outcome(m, i) {
                 return Err(Broke::Oracle(format!("import {i} of {m:x} differs by push order")));
             }
@@ -547,7 +548,7 @@ fn the_counters_on_the_largest_case() {
         s.waiters,
         s.wakes,
         s.evaluations,
-        s.evaluations as f64 / s.items.max(1) as f64,
+        crate::tests::count_f64(s.evaluations) / crate::tests::count_f64(s.items.max(1)),
         s.max_evaluations,
         s.quiet_points,
         s.cycle_passes,
@@ -780,7 +781,7 @@ fn compare_wide(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64;
     // equal, outside, R6 errors
     let mut seen = [0u64; 3];
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.0.uses.len() as u32 {
+        for i in 0..u32::try_from(d.0.uses.len()).expect("fixture fits u32") {
             let got = c.outcome(m, i);
             if got == Some(Outcome::Outside) {
                 seen[1] += 1;
@@ -798,7 +799,7 @@ fn compare_wide(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64;
                 _ => false,
             };
             if !ok {
-                let u = &d.0.uses[i as usize];
+                let u = &d.0.uses[idx(i)];
                 return Err(format!("the reference says {want:?}, the cells {got:?}: import {i} ({:?} {:?} {:?}) of {m:x}", u.path.kind, u.path.segments, u.leaf));
             }
             seen[0] += 1;
@@ -872,7 +873,7 @@ struct SolvedDep {
 
 impl super::DepNames<N> for SolvedDep {
     fn has_module(&self, module: ItemKey) -> bool {
-        self.cells.borrow().by_key.get(&module).map_or(false, |&m| !self.cells.borrow().modules[m as usize].foreign)
+        self.cells.borrow().by_key.get(&module).map_or(false, |&m| !self.cells.borrow().modules[idx(m)].foreign)
     }
 
     fn name_in(&self, module: ItemKey, ns: Namespace, name: N) -> super::DepAnswer {
@@ -1443,7 +1444,7 @@ fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
     );
 
     let m = c.by_key[&child];
-    c.modules[m as usize].text = super::FragId::MAX;
+    c.modules[idx(m)].text = super::FragId::MAX;
     cuts.clear();
     c.textual_cuts(&places, &mut cuts).expect("textual cuts fit");
     assert_eq!(&cuts[..], &[((root, 0), 0), ((root, 1), 1), ((root, 2), 2), ((call, 0), 1), ((call, 1), 2)]);
@@ -1470,7 +1471,7 @@ fn growth_skips_are_local_and_appended_calls_still_run() {
     };
     c.run(&w, &expand, &[]).expect("run");
     assert!(w.expanded.borrow().contains(&nested));
-    assert!(c.modules[c.root as usize].growth_candidates().is_empty());
+    assert!(c.modules[idx(c.root)].growth_candidates().is_empty());
 }
 
 /// Expansion depth is tracked as `u32` (never saturating at `u16::MAX` = 65,535), so limits
@@ -1486,8 +1487,8 @@ fn u32_depth_does_not_saturate_at_u16_max() {
     // reaches 65,536 without saturating at 65,535, and `read_fragment` marks a call at depth
     // 65,536 `deep = true` under limit 65,536 and `deep = false` under limit 65,537.
     let mut c = Cells::load_planted(&w, root, None, CellPlant::None, alloc).expect("load");
-    let mut parent = c.modules[c.root as usize].text;
-    assert_eq!(c.frags[parent as usize].depth, 0);
+    let mut parent = c.modules[idx(c.root)].text;
+    assert_eq!(c.frags[idx(parent)].depth, 0);
     for depth in 1..=65_535u32 {
         let fid = c.frags.len() as super::FragId;
         c.frags.push(super::Frag {
@@ -1502,7 +1503,7 @@ fn u32_depth_does_not_saturate_at_u16_max() {
         });
         parent = fid;
     }
-    assert_eq!(c.frags[parent as usize].depth, 65_535);
+    assert_eq!(c.frags[idx(parent)].depth, 65_535);
 
     let mut decls = guard(crate::DeclsBuilder::new(), alloc);
     let call_key = ItemKey(blaze_id::ContentId([9; 32]));
@@ -1519,13 +1520,13 @@ fn u32_depth_does_not_saturate_at_u16_max() {
 
     // At parent depth 65_535, the new fragment's depth is 65_536 -> deep under limit 65_536.
     let deep_frag = c.read_fragment(c.root, &decls.0, Some((parent, 0))).expect("read_fragment at 65536");
-    assert_eq!(c.frags[deep_frag as usize].depth, 65_536);
+    assert_eq!(c.frags[idx(deep_frag)].depth, 65_536);
     assert!(c.items.last().expect("call pushed").deep, "depth 65_536 must be TooDeep under limit 65_536");
 
     // Under limit 65_537, the exact same depth 65_536 is allowed (`deep == false`).
     c.recursion_limit = 65_537;
     let ok_frag = c.read_fragment(c.root, &decls.0, Some((parent, 0))).expect("read_fragment allowed at 65536");
-    assert_eq!(c.frags[ok_frag as usize].depth, 65_536);
+    assert_eq!(c.frags[idx(ok_frag)].depth, 65_536);
     assert!(!c.items.last().expect("call pushed").deep, "depth 65_536 must be allowed under limit 65_537");
 }
 
@@ -2130,7 +2131,7 @@ fn many_mutually_globbed_modules_with_unresolved_calls_converge_quickly() {
     };
     let fwd = run(false);
     let bwd = run(true);
-    let root_use_idx = MODS.len() as u32;
+    let root_use_idx = u32::try_from(MODS.len()).expect("fixture fits u32");
     assert_eq!(named_def(outcome(&fwd, root, root_use_idx), Namespace::Values), Some(ok_fn));
     assert_eq!(named_def(outcome(&bwd, root, root_use_idx), Namespace::Values), Some(ok_fn));
     for &call in &calls {

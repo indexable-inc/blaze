@@ -2,14 +2,9 @@
 //! dispatch, per-item fault isolation, and `blaze-sim` property tests with planted-bug controls.
 
 use core::fmt;
-use std::{
-    collections::BTreeMap,
-    string::{String as StdString, ToString},
-    vec::Vec as StdVec,
-};
 
-use blaze_own::{Alloc, String, planted::Planted};
-use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
+use blaze_own::{BTreeMap, String, Vec, planted::Planted, text::format};
+use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 
 use crate::{
     Cursor, Decoded, FromValue, FromValueLossy, Int, ItemOutcome, Kind, LossyPlant, Map, Shape,
@@ -17,15 +12,7 @@ use crate::{
     decode_versioned_str, merge_unknown_into, merge_unknown_into_planted,
 };
 
-type Heap = Alloc<'static>;
-
-fn heap() -> Heap {
-    blaze_own::testing::heap().alloc()
-}
-
-fn text(s: &str) -> String<Heap> {
-    String::from_str_in(s, heap())
-}
+use crate::tests::{Heap, deep_case, heap, shown, text};
 
 #[test]
 fn strict_decode_rejects_nested_fields_skipped_by_permissive_readers() {
@@ -75,7 +62,7 @@ fn strict_decode_rejects_nested_fields_skipped_by_permissive_readers() {
 
 #[derive(Debug, PartialEq, Eq)]
 struct ThemeV1 {
-    name: StdString,
+    name: String<Heap>,
     bold: bool,
 }
 
@@ -83,7 +70,7 @@ impl FromValue<Heap> for ThemeV1 {
     fn from_value(c: &Cursor<'_, '_, Heap>) -> Result<ThemeV1, ShapeError<Heap>> {
         c.fields(|f| {
             Ok(ThemeV1 {
-                name: f.cursor("name")?.text()?.to_string(),
+                name: text(f.cursor("name")?.text()?),
                 bold: f.take_opt("bold")?.unwrap_or(false),
             })
         })
@@ -94,7 +81,7 @@ impl FromValueLossy<Heap> for ThemeV1 {
     fn from_value_lossy(c: &Cursor<'_, '_, Heap>) -> Result<Decoded<ThemeV1, Heap>, ShapeError<Heap>> {
         c.fields_lossy(|f| {
             Ok(ThemeV1 {
-                name: f.cursor("name")?.text()?.to_string(),
+                name: text(f.cursor("name")?.text()?),
                 bold: f.opt_or_default("bold", || false)?,
             })
         })
@@ -112,7 +99,7 @@ impl ToValue<Heap> for ThemeV1 {
 
 #[derive(Debug, PartialEq, Eq)]
 struct ConfigV1 {
-    schema: StdString,
+    schema: String<Heap>,
     font_size: u32,
     theme: ThemeV1,
 }
@@ -120,7 +107,7 @@ struct ConfigV1 {
 impl FromValue<Heap> for ConfigV1 {
     fn from_value(c: &Cursor<'_, '_, Heap>) -> Result<ConfigV1, ShapeError<Heap>> {
         c.fields(|f| {
-            let schema = f.cursor("schema")?.text()?.to_string();
+            let schema = text(f.cursor("schema")?.text()?);
             let font_size = f.take_opt("font_size")?.unwrap_or(12);
             let theme = f.take("theme")?;
             Ok(ConfigV1 { schema, font_size, theme })
@@ -131,7 +118,7 @@ impl FromValue<Heap> for ConfigV1 {
 impl FromValueLossy<Heap> for ConfigV1 {
     fn from_value_lossy(c: &Cursor<'_, '_, Heap>) -> Result<Decoded<ConfigV1, Heap>, ShapeError<Heap>> {
         c.fields_lossy(|f| {
-            let schema = f.version_str("schema", &["v1", "v2"])?.to_string();
+            let schema = text(f.version_str("schema", &["v1", "v2"])?);
             let font_size = f.opt_or_default("font_size", || 12)?;
             let theme = f.req_lossy("theme")?;
             Ok(ConfigV1 { schema, font_size, theme })
@@ -174,9 +161,9 @@ impl ToValue<Heap> for ShaderV2 {
 
 #[derive(Debug, PartialEq, Eq)]
 struct ThemeV2 {
-    name: StdString,
+    name: String<Heap>,
     bold: bool,
-    accent: StdString,
+    accent: String<Heap>,
     shader: ShaderV2,
 }
 
@@ -184,9 +171,9 @@ impl FromValue<Heap> for ThemeV2 {
     fn from_value(c: &Cursor<'_, '_, Heap>) -> Result<ThemeV2, ShapeError<Heap>> {
         c.fields(|f| {
             Ok(ThemeV2 {
-                name: f.cursor("name")?.text()?.to_string(),
+                name: text(f.cursor("name")?.text()?),
                 bold: f.take("bold")?,
-                accent: f.cursor("accent")?.text()?.to_string(),
+                accent: text(f.cursor("accent")?.text()?),
                 shader: f.take("shader")?,
             })
         })
@@ -197,9 +184,9 @@ impl FromValueLossy<Heap> for ThemeV2 {
     fn from_value_lossy(c: &Cursor<'_, '_, Heap>) -> Result<Decoded<ThemeV2, Heap>, ShapeError<Heap>> {
         c.fields_lossy(|f| {
             Ok(ThemeV2 {
-                name: f.cursor("name")?.text()?.to_string(),
+                name: text(f.cursor("name")?.text()?),
                 bold: f.opt_or_default("bold", || false)?,
-                accent: f.opt_or_default("accent", || text("#00ffaa"))?.as_str().to_string(),
+                accent: f.opt_or_default("accent", || text("#00ffaa"))?,
                 shader: f.opt_lossy_or_default("shader", || ShaderV2 { bloom: 0 })?,
             })
         })
@@ -219,7 +206,7 @@ impl ToValue<Heap> for ThemeV2 {
 
 #[derive(Debug, PartialEq, Eq)]
 struct ConfigV2 {
-    schema: StdString,
+    schema: String<Heap>,
     font_size: u32,
     telemetry: bool,
     theme: ThemeV2,
@@ -228,7 +215,7 @@ struct ConfigV2 {
 impl FromValue<Heap> for ConfigV2 {
     fn from_value(c: &Cursor<'_, '_, Heap>) -> Result<ConfigV2, ShapeError<Heap>> {
         c.fields(|f| {
-            let schema = f.cursor("schema")?.text()?.to_string();
+            let schema = text(f.cursor("schema")?.text()?);
             let font_size = f.take("font_size")?;
             let telemetry = f.take("telemetry")?;
             let theme = f.take("theme")?;
@@ -240,7 +227,7 @@ impl FromValue<Heap> for ConfigV2 {
 impl FromValueLossy<Heap> for ConfigV2 {
     fn from_value_lossy(c: &Cursor<'_, '_, Heap>) -> Result<Decoded<ConfigV2, Heap>, ShapeError<Heap>> {
         c.fields_lossy(|f| {
-            let schema = f.version_str("schema", &["v1", "v2"])?.to_string();
+            let schema = text(f.version_str("schema", &["v1", "v2"])?);
             let font_size = f.opt_or_default("font_size", || 12)?;
             let telemetry = f.opt_or_default("telemetry", || false)?;
             let theme = f.req_lossy("theme")?;
@@ -272,12 +259,12 @@ fn strict_vs_lossy_missing_required_defaulted_and_unknown_fields() {
     assert_eq!(decode_strict::<ConfigV1, _>(&root).unwrap_err().shape, Shape::Missing);
     let lossy_err = decode_lossy::<ConfigV1, _>(&root).unwrap_err();
     assert_eq!(lossy_err.shape, Shape::Missing);
-    assert_eq!(lossy_err.to_string(), "theme: missing");
+    assert_eq!(shown(lossy_err), "theme: missing");
 
     // Near-miss typo on missing required field still gives the helpful hint in lossy mode.
     let typo_req = value!(in heap(); { "schema": "v1", "theem": { "name": "dark" } });
     let err = decode_lossy::<ConfigV1, _>(&Cursor::root(&typo_req, heap())).unwrap_err();
-    assert_eq!(err.to_string(), r#"theme: missing (found unknown field "theem")"#);
+    assert_eq!(shown(err), r#"theme: missing (found unknown field "theem")"#);
 
     // Wrong kind on a defaulted field is REFUSED (never silently replaced with default!).
     let bad_kind = value!(in heap(); {
@@ -286,7 +273,7 @@ fn strict_vs_lossy_missing_required_defaulted_and_unknown_fields() {
         "theme": { "name": "dark" },
     });
     let err = decode_lossy::<ConfigV1, _>(&Cursor::root(&bad_kind, heap())).unwrap_err();
-    assert_eq!(err.to_string(), "font_size: expected integer, found text");
+    assert_eq!(shown(err), "font_size: expected integer, found text");
 
     // Missing and null defaulted fields are recorded with exact dotted paths.
     let with_defaults = value!(in heap(); {
@@ -298,15 +285,15 @@ fn strict_vs_lossy_missing_required_defaulted_and_unknown_fields() {
     assert_eq!(
         decoded.value,
         ConfigV1 {
-            schema: "v1".into(),
+            schema: text("v1"),
             font_size: 12,
-            theme: ThemeV1 { name: "dark".into(), bold: false },
+            theme: ThemeV1 { name: text("dark"), bold: false },
         }
     );
     assert!(!decoded.is_exact());
     assert!(!decoded.has_unknown());
     assert!(decoded.has_defaulted());
-    let defaulted: StdVec<&str> = decoded.defaulted.iter().map(String::as_str).collect();
+    let defaulted = Vec::from_iter_in(decoded.defaulted.iter().map(String::as_str), heap());
     assert_eq!(defaulted, ["font_size", "theme.bold"]);
 
     // Unknown extra fields are refused in strict mode, preserved in `unknown` in lossy mode.
@@ -337,7 +324,7 @@ fn strict_vs_lossy_missing_required_defaulted_and_unknown_fields() {
         .unwrap()
     );
     let paths = decoded.unknown_paths(heap());
-    let path_strs: StdVec<&str> = paths.iter().map(String::as_str).collect();
+    let path_strs = Vec::from_iter_in(paths.iter().map(String::as_str), heap());
     assert_eq!(path_strs, ["future_top", "theme.accent"]);
 
     // Exact document reports `is_exact() == true`.
@@ -378,18 +365,18 @@ fn evolving_schema_v1_to_v2_downgrade_and_reupgrade_zero_data_loss() {
     let upgraded = decode_lossy::<ConfigV2, _>(&Cursor::root(&v1_disk, heap())).unwrap();
     assert!(!upgraded.has_unknown());
     assert!(upgraded.has_defaulted());
-    let defaulted: StdVec<&str> = upgraded.defaulted.iter().map(String::as_str).collect();
+    let defaulted = Vec::from_iter_in(upgraded.defaulted.iter().map(String::as_str), heap());
     assert_eq!(defaulted, ["telemetry", "theme.accent", "theme.shader"]);
 
     // Step 3: User configures V2-only features and writes the V2 document to disk.
     let v2_config = ConfigV2 {
-        schema: "v2".into(),
+        schema: text("v2"),
         font_size: upgraded.value.font_size,
         telemetry: true,
         theme: ThemeV2 {
             name: upgraded.value.theme.name,
             bold: upgraded.value.theme.bold,
-            accent: "#88c0d0".into(),
+            accent: text("#88c0d0"),
             shader: ShaderV2 { bloom: 7 },
         },
     };
@@ -417,7 +404,7 @@ fn evolving_schema_v1_to_v2_downgrade_and_reupgrade_zero_data_loss() {
 
     // Step 5: V1 user edits V1-known fields and saves back using `merge_unknown_into`.
     downgraded.value.font_size = 18;
-    downgraded.value.theme.name = "solarized".into();
+    downgraded.value.theme.name = text("solarized");
     let mut saved_map = downgraded.value.to_value(heap()).into_map().unwrap();
     merge_unknown_into(&mut saved_map, &downgraded.unknown, heap());
     let saved_disk = Value::Map(saved_map);
@@ -428,13 +415,13 @@ fn evolving_schema_v1_to_v2_downgrade_and_reupgrade_zero_data_loss() {
     assert_eq!(
         reupgraded,
         ConfigV2 {
-            schema: "v2".into(),
+            schema: text("v2"),
             font_size: 18,
             telemetry: true,
             theme: ThemeV2 {
-                name: "solarized".into(),
+                name: text("solarized"),
                 bold: true,
-                accent: "#88c0d0".into(),
+                accent: text("#88c0d0"),
                 shader: ShaderV2 { bloom: 7 },
             },
         }
@@ -517,7 +504,7 @@ fn versioned_str_dispatches_strictly_with_closest_match_hints() {
     let err = decode_versioned_str(&Cursor::root(&bad_ver, heap()), "version", &["v1", "v2"]).unwrap_err();
     assert_eq!(err.shape, Shape::UnknownVariant);
     assert_eq!(
-        err.to_string(),
+        shown(err),
         r#"version: unknown variant "v3" (did you mean "v1"?); known: "v1", "v2""#
     );
 
@@ -525,13 +512,13 @@ fn versioned_str_dispatches_strictly_with_closest_match_hints() {
     let typo_key = value!(in heap(); { "verson": "v1" });
     let err = decode_versioned_str(&Cursor::root(&typo_key, heap()), "version", &["v1", "v2"]).unwrap_err();
     assert_eq!(err.shape, Shape::Missing);
-    assert_eq!(err.to_string(), r#"version: missing (found unknown field "verson")"#);
+    assert_eq!(shown(err), r#"version: missing (found unknown field "verson")"#);
 
     // Non-text version value -> Shape::Expected.
     let int_ver = value!(in heap(); { "version": 2 });
     let err = decode_versioned_str(&Cursor::root(&int_ver, heap()), "version", &["v1", "v2"]).unwrap_err();
     assert_eq!(err.shape, Shape::Expected { expected: Kind::Text, found: Kind::Int });
-    assert_eq!(err.to_string(), "version: expected text, found integer");
+    assert_eq!(shown(err), "version: expected text, found integer");
 }
 
 // ---------------------------------------------------------------------------
@@ -540,8 +527,8 @@ fn versioned_str_dispatches_strictly_with_closest_match_hints() {
 
 #[derive(Debug, PartialEq, Eq)]
 struct HistoryBlock {
-    version: StdString,
-    command: StdString,
+    version: String<Heap>,
+    command: String<Heap>,
     exit_code: i32,
 }
 
@@ -550,8 +537,8 @@ impl FromValue<Heap> for HistoryBlock {
         decode_versioned_str(c, "version", &["v1"])?;
         c.fields(|f| {
             Ok(HistoryBlock {
-                version: f.cursor("version")?.text()?.to_string(),
-                command: f.cursor("command")?.text()?.to_string(),
+                version: text(f.cursor("version")?.text()?),
+                command: text(f.cursor("command")?.text()?),
                 exit_code: f.take("exit_code")?,
             })
         })
@@ -563,8 +550,8 @@ impl FromValueLossy<Heap> for HistoryBlock {
         c: &Cursor<'_, '_, Heap>,
     ) -> Result<Decoded<HistoryBlock, Heap>, ShapeError<Heap>> {
         c.fields_lossy(|f| {
-            let version = f.version_str("version", &["v1"])?.to_string();
-            let command = f.cursor("command")?.text()?.to_string();
+            let version = text(f.version_str("version", &["v1"])?);
+            let command = text(f.cursor("command")?.text()?);
             let exit_code = f.opt_or_default("exit_code", || 0)?;
             Ok(HistoryBlock { version, command, exit_code })
         })
@@ -592,13 +579,13 @@ fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
     assert!(isolated.has_degraded());
     assert!(!isolated.is_all_ok());
 
-    let healthy: StdVec<&str> = isolated.ok_items().map(|b| b.command.as_str()).collect();
+    let healthy = Vec::from_iter_in(isolated.ok_items().map(|b| b.command.as_str()), heap());
     assert_eq!(healthy, ["cargo check", "git status"]);
 
-    let degraded: StdVec<_> = isolated.degraded_items().collect();
+    let degraded = Vec::from_iter_in(isolated.degraded_items(), heap());
     assert_eq!(degraded.len(), 2);
     assert_eq!(degraded[0].0, 1);
-    assert_eq!(degraded[0].1.to_string(), "blocks[1].exit_code: expected integer, found text");
+    assert_eq!(shown(degraded[0].1), "blocks[1].exit_code: expected integer, found text");
     assert_eq!(
         *degraded[0].2,
         value!(in heap(); { "version": "v1", "command": "broken", "exit_code": "not-an-int" })
@@ -607,7 +594,7 @@ fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
     assert_eq!(degraded[1].0, 3);
     assert_eq!(degraded[1].1.shape, Shape::UnknownVariant);
     assert_eq!(
-        degraded[1].1.to_string(),
+        shown(degraded[1].1),
         r#"blocks[3].version: unknown variant "v99" (did you mean "v1"?); known: "v1""#
     );
     assert_eq!(
@@ -631,7 +618,7 @@ fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
         ItemOutcome::Ok(decoded) => {
             assert_eq!(decoded.value.command, "ls");
             assert_eq!(decoded.value.exit_code, 0);
-            let defaulted: StdVec<&str> = decoded.defaulted.iter().map(String::as_str).collect();
+            let defaulted = Vec::from_iter_in(decoded.defaulted.iter().map(String::as_str), heap());
             assert_eq!(defaulted, ["blocks[0].exit_code"]);
             assert_eq!(decoded.unknown.get("future_meta"), Some(&Value::Int(Int::from_u64(42))));
         }
@@ -640,7 +627,7 @@ fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
     match &lossy_list.items[1] {
         ItemOutcome::Degraded { index, error, raw } => {
             assert_eq!(*index, 1);
-            assert_eq!(error.to_string(), "blocks[1]: expected map, found text");
+            assert_eq!(shown(error), "blocks[1]: expected map, found text");
             assert_eq!(*raw, value!(in heap(); "not-even-a-map"));
         }
         ItemOutcome::Ok(_) => panic!("block 1 should be degraded"),
@@ -653,7 +640,7 @@ fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
         decode_strict::<HistoryBlock, _>,
     )
     .unwrap_err();
-    assert_eq!(err.to_string(), "blocks: expected list, found integer");
+    assert_eq!(shown(err), "blocks: expected list, found integer");
 }
 
 // ---------------------------------------------------------------------------
@@ -678,15 +665,15 @@ struct SimDoc {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum LossyBroken {
     /// `Decoded::unknown` did not match the model's exact unknown sub-map.
-    UnknownMismatch { got_keys: StdVec<StdString>, want_keys: StdVec<StdString> },
+    UnknownMismatch { got_keys: Vec<String<Heap>, Heap>, want_keys: Vec<String<Heap>, Heap> },
     /// `Decoded::defaulted` did not match the model's exact list of defaulted dotted paths.
-    DefaultedMismatch { got: StdVec<StdString>, want: StdVec<StdString> },
+    DefaultedMismatch { got: Vec<String<Heap>, Heap>, want: Vec<String<Heap>, Heap> },
     /// `is_exact` / `has_unknown` / `has_defaulted` disagreed with `unknown` and `defaulted`.
     FlagsMismatch,
     /// Round-tripping through `merge_unknown_into_planted` lost an unknown field.
-    MergeLostUnknown { key: StdString },
+    MergeLostUnknown { key: String<Heap> },
     /// `merge_unknown_into_planted` overwrote a current field.
-    MergeOverwroteCurrent { key: StdString },
+    MergeOverwroteCurrent { key: String<Heap> },
 }
 
 impl fmt::Display for LossyBroken {
@@ -720,13 +707,13 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
     let top_extra_pool = ["extra_1", "extra_2", "a.dotted", "sub_map"];
     let nested_extra_pool = ["n_extra_1", "n_extra_2", "k.dot"];
 
-    let mut top_extras: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut top_extras: BTreeMap<&str, u64, Heap> = BTreeMap::new_in(heap());
     for &k in &top_extra_pool {
         if tape.coin("include_top_extra") {
             top_extras.insert(k, tape.range(1..100, "top_extra_val"));
         }
     }
-    let mut nested_extras: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut nested_extras: BTreeMap<&str, u64, Heap> = BTreeMap::new_in(heap());
     for &k in &nested_extra_pool {
         if tape.coin("include_nested_extra") {
             nested_extras.insert(k, tape.range(1..100, "nested_extra_val"));
@@ -736,12 +723,12 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
     // Build nested input map.
     let mut nested_map = Map::new_in(heap());
     nested_map.insert(text("req_n"), Value::Int(Int::from_u64(7)));
-    let mut want_defaulted: StdVec<StdString> = StdVec::new();
+    let mut want_defaulted = Vec::new_in(heap());
     if top_opt_x != 2 {
-        want_defaulted.push("opt_x".to_string());
+        want_defaulted.push(text("opt_x"));
     }
     if top_opt_y != 2 {
-        want_defaulted.push("opt_y".to_string());
+        want_defaulted.push(text("opt_y"));
     }
     if nested_opt_a == 1 {
         nested_map.insert(text("opt_a"), Value::Null);
@@ -749,7 +736,7 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
         nested_map.insert(text("opt_a"), Value::Int(Int::from_u64(11)));
     }
     if nested_opt_a != 2 {
-        want_defaulted.push("nested.opt_a".to_string());
+        want_defaulted.push(text("nested.opt_a"));
     }
     if nested_opt_b == 1 {
         nested_map.insert(text("opt_b"), Value::Null);
@@ -757,7 +744,7 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
         nested_map.insert(text("opt_b"), Value::Int(Int::from_u64(22)));
     }
     if nested_opt_b != 2 {
-        want_defaulted.push("nested.opt_b".to_string());
+        want_defaulted.push(text("nested.opt_b"));
     }
     for (&k, &v) in &nested_extras {
         nested_map.insert(text(k), Value::Int(Int::from_u64(v)));
@@ -825,17 +812,15 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
         want_unknown.insert(text(k), val);
     }
     if decoded.unknown != want_unknown {
-        let got_keys = decoded.unknown.sorted().map(|(k, _)| k.to_string()).collect();
-        let want_keys = want_unknown.sorted().map(|(k, _)| k.to_string()).collect();
+        let got_keys = Vec::from_iter_in(decoded.unknown.sorted().map(|(k, _)| text(k)), heap());
+        let want_keys = Vec::from_iter_in(want_unknown.sorted().map(|(k, _)| text(k)), heap());
         return Err(Broken::Oracle(LossyBroken::UnknownMismatch { got_keys, want_keys }));
     }
 
     // Oracle 2: Exact dotted paths in `defaulted`.
-    let got_defaulted: StdVec<StdString> =
-        decoded.defaulted.iter().map(|s| s.as_str().to_string()).collect();
-    if got_defaulted != want_defaulted {
+    if decoded.defaulted != want_defaulted {
         return Err(Broken::Oracle(LossyBroken::DefaultedMismatch {
-            got: got_defaulted,
+            got: decoded.defaulted,
             want: want_defaulted,
         }));
     }
@@ -871,7 +856,7 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
 
     if resaved.get("req_id").and_then(Value::as_u64) != Some(decoded.value.req_id + 1000) {
         return Err(Broken::Oracle(LossyBroken::MergeOverwroteCurrent {
-            key: "req_id".to_string(),
+            key: text("req_id"),
         }));
     }
     for (&k, &v) in &top_extras {
@@ -881,14 +866,14 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
             Value::Int(Int::from_u64(v))
         };
         if resaved.get(k) != Some(&want_val) {
-            return Err(Broken::Oracle(LossyBroken::MergeLostUnknown { key: k.to_string() }));
+            return Err(Broken::Oracle(LossyBroken::MergeLostUnknown { key: text(k) }));
         }
     }
     let resaved_nested = resaved.get("nested").and_then(Value::as_map).unwrap();
     for (&k, &v) in &nested_extras {
         if resaved_nested.get(k) != Some(&Value::Int(Int::from_u64(v))) {
             return Err(Broken::Oracle(LossyBroken::MergeLostUnknown {
-                key: std::format!("nested.{k}"),
+                key: format(heap(), format_args!("nested.{k}")),
             }));
         }
     }
@@ -896,28 +881,25 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
     Ok(())
 }
 
-blaze_sim::plants! {
-    /// Bugs planted in lossy decoding and merging, each paired with the oracle invariant that
-    /// must catch it.
-    enum LossyControl breaks LossyBroken {
-        /// Lossy decoding as shipped.
-        None,
-        /// Dropping unknown fields must break the `UnknownMismatch` invariant.
-        DropUnknownFields => LossyBroken::UnknownMismatch { .. },
-        /// Dropping a defaulted field path must break the `DefaultedMismatch` invariant.
-        DropDefaultedPath => LossyBroken::DefaultedMismatch { .. },
-        /// Overwriting a current field during merge must break `MergeOverwroteCurrent`.
-        OverwriteOnMerge => LossyBroken::MergeOverwroteCurrent { .. },
-    }
-}
+impl Plant<LossyBroken> for LossyPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::DropUnknownFields, Self::DropDefaultedPath, Self::OverwriteOnMerge];
 
-impl LossyControl {
-    fn planted(self) -> LossyPlant {
+    fn name(self) -> &'static str {
         match self {
-            LossyControl::None => LossyPlant::None,
-            LossyControl::DropUnknownFields => LossyPlant::DropUnknownFields,
-            LossyControl::DropDefaultedPath => LossyPlant::DropDefaultedPath,
-            LossyControl::OverwriteOnMerge => LossyPlant::OverwriteOnMerge,
+            Self::None => "None",
+            Self::DropUnknownFields => "DropUnknownFields",
+            Self::DropDefaultedPath => "DropDefaultedPath",
+            Self::OverwriteOnMerge => "OverwriteOnMerge",
+        }
+    }
+
+    fn breaks(self) -> Expect<LossyBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::DropUnknownFields => Expect::new("unknown fields", |e| matches!(e, LossyBroken::UnknownMismatch { .. })),
+            Self::DropDefaultedPath => Expect::new("default paths", |e| matches!(e, LossyBroken::DefaultedMismatch { .. })),
+            Self::OverwriteOnMerge => Expect::new("preserved fields", |e| matches!(e, LossyBroken::MergeOverwroteCurrent { .. })),
         }
     }
 }
@@ -929,43 +911,38 @@ fn lossy_decoding_accounts_for_every_extra_and_defaulted_field() {
 
 #[test]
 fn every_lossy_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(500), |tape, plant: LossyControl| lossy_agrees(tape, plant.planted()));
+    controls(Config::cases(500), |tape, plant: LossyPlant| lossy_agrees(tape, plant));
 }
 
 #[test]
 fn deep_merge_and_unknown_paths_run_without_recursion() {
-    // 64 KiB stack would overflow if `merge_unknown_into` or `unknown_paths` recursed on depth.
-    let thread = std::thread::Builder::new()
-        .stack_size(64 << 10)
-        .spawn(|| {
-            let depth = 4_000usize;
-            let mut dst_val = value!(in heap(); { "keep": 1 });
-            let mut src_val = value!(in heap(); { "extra": 2 });
-            for _ in 0..depth {
-                let mut d = Map::new_in(heap());
-                d.insert(text("n"), dst_val);
-                dst_val = Value::Map(d);
-                let mut s = Map::new_in(heap());
-                s.insert(text("n"), src_val);
-                src_val = Value::Map(s);
-            }
-            let mut dst = dst_val.into_map().unwrap();
-            let src = src_val.into_map().unwrap();
+    deep_case(|| {
+        let depth = 4_000usize;
+        let mut dst_val = value!(in heap(); { "keep": 1 });
+        let mut src_val = value!(in heap(); { "extra": 2 });
+        for _ in 0..depth {
+            let mut d = Map::new_in(heap());
+            d.insert(text("n"), dst_val);
+            dst_val = Value::Map(d);
+            let mut s = Map::new_in(heap());
+            s.insert(text("n"), src_val);
+            src_val = Value::Map(s);
+        }
+        let mut dst = dst_val.into_map().unwrap();
+        let src = src_val.into_map().unwrap();
 
-            let decoded = Decoded { value: (), unknown: src.copy_in(heap()), defaulted: blaze_own::Vec::new_in(heap()) };
-            let paths = decoded.unknown_paths(heap());
-            assert_eq!(paths.len(), 1);
-            assert!(paths[0].as_str().ends_with(".extra"));
+        let decoded = Decoded { value: (), unknown: src.copy_in(heap()), defaulted: blaze_own::Vec::new_in(heap()) };
+        let paths = decoded.unknown_paths(heap());
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].as_str().ends_with(".extra"));
 
-            merge_unknown_into(&mut dst, &src, heap());
-            // Walk to the bottom iteratively to confirm both `keep` and `extra` survived.
-            let mut cur = &dst;
-            for _ in 0..depth {
-                cur = cur.get("n").and_then(Value::as_map).unwrap();
-            }
-            assert_eq!(cur.get("keep").and_then(Value::as_u64), Some(1));
-            assert_eq!(cur.get("extra").and_then(Value::as_u64), Some(2));
-        })
-        .unwrap();
-    thread.join().unwrap();
+        merge_unknown_into(&mut dst, &src, heap());
+        // Walk to the bottom iteratively to confirm both `keep` and `extra` survived.
+        let mut cur = &dst;
+        for _ in 0..depth {
+            cur = cur.get("n").and_then(Value::as_map).unwrap();
+        }
+        assert_eq!(cur.get("keep").and_then(Value::as_u64), Some(1));
+        assert_eq!(cur.get("extra").and_then(Value::as_u64), Some(2));
+    });
 }

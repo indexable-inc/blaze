@@ -2,7 +2,7 @@
 use core::{fmt, marker::PhantomData};
 
 use blaze_own::{Alloc, testing::heap};
-use blaze_sim::{Broken, Config, Tape, check, controls};
+use blaze_sim::{Broken, Config, Expect, Plant, Plants, Tape, check, controls};
 
 use super::{FeatureCfg, FeatureSources, GuardedString, Jump, Lex, LibFeatures, LibFeaturesOpts, Listed, ScanError, Scalar, Vector};
 
@@ -72,15 +72,34 @@ impl fmt::Display for LexBroken {
     }
 }
 
-blaze_sim::plants! {
-    /// Searches that do not find what a byte-at-a-time look finds.
-    enum JumpPlant breaks LexBroken {
-        /// blaze-memchr, the walk's.
-        None,
-        /// The hay's last byte is not searched.
-        MissesLast => LexBroken::Parts { .. },
-        /// `either` finds its second needle only.
-        SecondOnly => LexBroken::Parts { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JumpPlant {
+    None,
+    MissesLast,
+    SecondOnly,
+}
+
+impl Plants for JumpPlant {}
+
+impl Plant<LexBroken> for JumpPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::MissesLast, Self::SecondOnly];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::MissesLast => "MissesLast",
+            Self::SecondOnly => "SecondOnly",
+        }
+    }
+
+    fn breaks(self) -> Expect<LexBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::MissesLast | Self::SecondOnly => {
+                Expect::new("LexBroken::Parts { .. }", |broken| matches!(broken, LexBroken::Parts { .. }))
+            }
+        }
     }
 }
 

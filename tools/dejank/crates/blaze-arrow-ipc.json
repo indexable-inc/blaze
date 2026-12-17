@@ -1,5 +1,7 @@
 {
   "crate": "blaze-arrow-ipc",
+  "edition_2026_11_ready": true,
+  "edition_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -83,6 +85,10 @@
         "crates/blaze-arrow-ipc/src/write.rs",
         "crates/blaze-arrow-ipc/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H439",
+      "summary": "Replaced test Global and std buffers with blaze_own::Inline and Vec. Compare logical rows directly across dictionary remaps. Static review covered allocator bounds, column accessors and manifests."
     }
   ],
   "open": [],

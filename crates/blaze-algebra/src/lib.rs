@@ -23,9 +23,6 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod comptime;
 pub mod diff;
 pub mod egraph;

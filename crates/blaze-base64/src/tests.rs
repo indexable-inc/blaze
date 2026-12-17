@@ -1,11 +1,10 @@
 //! RFC 4648 section 10's vectors, both alphabets, every refusal by its offset, and the round
 //! trip as a property with its planted-bug control.
 
-use core::fmt;
-use std::{format, string::String as StdString, vec::Vec as StdVec};
+use core::fmt::{self, Write as _};
 
-use blaze_own::Alloc;
-use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
+use blaze_own::{Alloc, String, Vec};
+use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Planted, Tape, check, controls};
 
 use crate::{
     Base64Plant, DecodeError, Engine, OutputTooSmall, Padding, STANDARD, STANDARD_FORGIVING,
@@ -17,12 +16,15 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn enc(engine: Engine, input: &[u8]) -> StdString {
-    StdString::from(engine.encode_in(input, heap()).as_str())
+type Text = String<Alloc<'static>>;
+type Bytes = Vec<u8, Alloc<'static>>;
+
+fn enc(engine: Engine, input: &[u8]) -> Text {
+    engine.encode_in(input, heap())
 }
 
-fn dec(engine: Engine, input: &str) -> Result<StdVec<u8>, DecodeError> {
-    engine.decode_in(input.as_bytes(), heap()).map(|v| v.as_slice().to_vec())
+fn dec(engine: Engine, input: &str) -> Result<Bytes, DecodeError> {
+    engine.decode_in(input.as_bytes(), heap())
 }
 
 #[test]
@@ -124,8 +126,9 @@ fn every_refusal_names_its_offset() {
     );
     assert_eq!(STANDARD.encode_into(b"foo", &mut small), Err(OutputTooSmall { need: 4, have: 2 }));
     // Every refusal's text names the offset.
-    let text = format!("{}", DecodeError::NotASymbol { at: 7, byte: b'!' });
-    assert!(text.contains("offset 7") && text.contains("0x21"), "{text}");
+    let mut text = String::new_in(heap());
+    write!(text, "{}", DecodeError::NotASymbol { at: 7, byte: b'!' }).unwrap();
+    assert!(text.as_str().contains("offset 7") && text.as_str().contains("0x21"), "{text}");
 }
 
 #[test]
@@ -152,13 +155,13 @@ const ENGINES: [Engine; 4] = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_P
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum TripBroken {
     /// `encoded_len` is not the length of the encoding.
-    Length { text: StdVec<u8>, said: Option<usize> },
+    Length { text: Bytes, said: Option<usize> },
     /// The encoding decoded to other bytes.
-    Differs { bytes: StdVec<u8>, text: StdVec<u8>, back: StdVec<u8> },
+    Differs { bytes: Bytes, text: Bytes, back: Bytes },
     /// The encoding was refused by the decoder of the same engine.
-    Refused { bytes: StdVec<u8>, text: StdVec<u8>, error: DecodeError },
+    Refused { bytes: Bytes, text: Bytes, error: DecodeError },
     /// A text that decoded encodes back as another text: two texts mean the same bytes.
-    NotCanonical { text: StdString, again: StdString },
+    NotCanonical { text: Text, again: Text },
 }
 
 impl fmt::Display for TripBroken {
@@ -180,22 +183,23 @@ impl fmt::Display for TripBroken {
     }
 }
 
-blaze_sim::plants! {
-    /// The bugs planted in the round trip, each with the invariant that must catch it.
-    enum TripPlant breaks TripBroken {
-        /// The encoder as it is.
-        None,
-        /// A two-byte tail's third symbol carries a stray bit: its decoder refuses it.
-        TailSetsBit => TripBroken::Refused { error: DecodeError::TrailingBits { .. }, .. },
-    }
-}
+impl Plant<TripBroken> for Base64Plant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::TailSetsBit];
 
-impl TripPlant {
-    /// The encoder's plant this control plants.
-    fn planted(self) -> Base64Plant {
+    fn name(self) -> &'static str {
         match self {
-            TripPlant::None => Base64Plant::None,
-            TripPlant::TailSetsBit => Base64Plant::TailSetsBit,
+            Self::None => "None",
+            Self::TailSetsBit => "TailSetsBit",
+        }
+    }
+
+    fn breaks(self) -> Expect<TripBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::TailSetsBit => Expect::new("decoder rejects trailing bits", |failure| {
+                matches!(failure, TripBroken::Refused { error: DecodeError::TrailingBits { .. }, .. })
+            }),
         }
     }
 }
@@ -211,20 +215,28 @@ fn round_trip(tape: &Tape, plant: impl Planted<Base64Plant>) -> Result<(), Broke
     let mut room = [0u8; ENCODED_ROOM];
     let n = engine
         .encode_into_planted(&bytes, &mut room, plant)
-        .map_err(|small| Broken::Harness(format!("the room for {} bytes is too small: {small}", bytes.len())))?;
+        .map_err(|small| {
+            let mut message = String::new_in(heap());
+            write!(message, "the room for {} bytes is too small: {small}", bytes.len()).unwrap();
+            Broken::Harness(message.as_str().into())
+        })?;
     let text = &room[..n];
     if Some(n) != engine.encoded_len(bytes.len()) {
         let said = engine.encoded_len(bytes.len());
-        return Err(Broken::Oracle(TripBroken::Length { text: text.to_vec(), said }));
+        return Err(Broken::Oracle(TripBroken::Length { text: Vec::from_slice_in(text, heap()), said }));
     }
     match engine.decode_in(text, heap()) {
         Ok(back) if back.as_slice() == bytes.as_slice() => Ok(()),
         Ok(back) => Err(Broken::Oracle(TripBroken::Differs {
-            bytes,
-            text: text.to_vec(),
-            back: back.as_slice().to_vec(),
+            bytes: Vec::from_slice_in(bytes.as_slice(), heap()),
+            text: Vec::from_slice_in(text, heap()),
+            back,
         })),
-        Err(error) => Err(Broken::Oracle(TripBroken::Refused { bytes, text: text.to_vec(), error })),
+        Err(error) => Err(Broken::Oracle(TripBroken::Refused {
+            bytes: Vec::from_slice_in(bytes.as_slice(), heap()),
+            text: Vec::from_slice_in(text, heap()),
+            error,
+        })),
     }
 }
 
@@ -235,7 +247,7 @@ fn decode_inverts_encode() {
 
 #[test]
 fn every_round_trip_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(500), |tape, plant: TripPlant| round_trip(tape, plant.planted()));
+    controls(Config::cases(500), |tape, plant: Base64Plant| round_trip(tape, plant));
 }
 
 /// Any text of the alphabet's bytes and `=` either decodes and encodes back to itself (one
@@ -248,12 +260,12 @@ fn a_text_that_decodes_is_the_canonical_one() {
         match engine.decode_in(text.as_bytes(), heap()) {
             Err(_) => Ok(()),
             Ok(bytes) => {
-                let again = engine.encode_in(&bytes, heap());
+                let again = engine.encode_in(bytes.as_slice(), heap());
                 match again.as_str() == text.as_str() {
                     true => Ok(()),
                     false => Err(Broken::Oracle(TripBroken::NotCanonical {
-                        text: StdString::from(text.as_str()),
-                        again: StdString::from(again.as_str()),
+                        text: String::from_str_in(text.as_str(), heap()),
+                        again,
                     })),
                 }
             }
@@ -265,16 +277,18 @@ fn a_text_that_decodes_is_the_canonical_one() {
 /// here with the decoder from blaze-vt's `kitty/command.rs`.
 #[test]
 fn the_forgiving_reading_skips_whitespace_and_takes_padding_or_none() {
-    let loose = |s: &[u8]| {
-        let mut v = s.to_vec();
-        STANDARD_FORGIVING.decode_in_place(&mut v).map(|n| v[..n].to_vec())
+    let loose = |s: &[u8]| -> Result<Bytes, DecodeError> {
+        let mut v = Vec::from_slice_in(s, heap());
+        let n = STANDARD_FORGIVING.decode_in_place(v.as_mut_slice())?;
+        v.truncate(n);
+        Ok(v)
     };
-    assert_eq!(loose(b"QUFBQQ"), Ok(b"AAAA".to_vec()));
-    assert_eq!(loose(b"QUFBQQ=="), Ok(b"AAAA".to_vec()));
-    assert_eq!(loose(b"QUF BQQ\n=\n="), Ok(b"AAAA".to_vec()));
-    assert_eq!(loose(b"QUFBQUE"), Ok(b"AAAAA".to_vec()));
-    assert_eq!(loose(b"QUFBQUE="), Ok(b"AAAAA".to_vec()));
-    assert_eq!(loose(b""), Ok(b"".to_vec()));
+    assert_eq!(loose(b"QUFBQQ").unwrap(), *b"AAAA");
+    assert_eq!(loose(b"QUFBQQ==").unwrap(), *b"AAAA");
+    assert_eq!(loose(b"QUF BQQ\n=\n=").unwrap(), *b"AAAA");
+    assert_eq!(loose(b"QUFBQUE").unwrap(), *b"AAAAA");
+    assert_eq!(loose(b"QUFBQUE=").unwrap(), *b"AAAAA");
+    assert!(loose(b"").unwrap().is_empty());
     assert_eq!(loose(b"QUFBQUE=="), Err(DecodeError::Padding { at: 7 }));
     assert_eq!(loose(b"QUFBQQ==="), Err(DecodeError::Padding { at: 6 }));
     assert_eq!(loose(b"QUFBQ"), Err(DecodeError::Length { len: 5 }));
@@ -283,7 +297,7 @@ fn the_forgiving_reading_skips_whitespace_and_takes_padding_or_none() {
     assert_eq!(loose(b"QU=FB"), Err(DecodeError::Padding { at: 2 }));
     assert_eq!(loose(b"QU-B"), Err(DecodeError::NotASymbol { at: 2, byte: b'-' }));
     // Loose: the bits after the last byte are not checked.
-    assert_eq!(loose(b"QR"), Ok(b"A".to_vec()));
+    assert_eq!(loose(b"QR").unwrap(), *b"A");
     // What a canonical engine reads, the forgiving one reads the same.
     for text in ["Zg==", "Zm8=", "Zm9v", "Zm9vYmFy"] {
         assert_eq!(loose(text.as_bytes()).unwrap(), dec(STANDARD, text).unwrap(), "{text:?}");

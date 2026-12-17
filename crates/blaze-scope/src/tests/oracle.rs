@@ -11,6 +11,7 @@
 //! bound. Through glob edges it is the least fixpoint of the edges' values. When nothing moves,
 //! the items in sink components of the wait graph fail as not found, and the loop goes on.
 
+use blaze_own::blaze_int::idx;
 use std::boxed::Box;
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::{String, ToString};
@@ -102,7 +103,7 @@ fn any_vis(tape: &Tape, plan: &[PlanMod], at: usize, label: &'static str) -> V {
         1 => V::Pub,
         2 => V::Crate,
         3 if anc.len() > 1 => V::Super,
-        _ => V::In(leak(crate_path(plan, anc[tape.below(anc.len() as u64, "in which") as usize]))),
+        _ => V::In(leak(crate_path(plan, anc[tape.index(anc.len(), "in which")]))),
     }
 }
 
@@ -297,10 +298,10 @@ fn emit(w: &mut World, at: ItemKey, e: &Ev, plan: &[PlanMod], keys: &mut [Option
 }
 
 fn draw_dist(tape: &Tape, wide: bool, calls: bool, deep: bool) -> (World, ItemKey) {
-    let n = 1 + tape.below(MODS.len() as u64, "modules") as usize;
+    let n = 1 + tape.index(MODS.len(), "modules");
     let mut plan: Vec<PlanMod> = Vec::new();
     for i in 0..n {
-        let parent = if i == 0 { None } else { Some(tape.below(i as u64, "parent") as usize) };
+        let parent = if i == 0 { None } else { Some(tape.index(i, "parent")) };
         // A module's visibility is written in its parent's text: restricted relative to it.
         let vis = match parent {
             Some(p) => any_vis(tape, &plan, p, "mod vis"),
@@ -380,7 +381,7 @@ fn draw_dist(tape: &Tape, wide: bool, calls: bool, deep: bool) -> (World, ItemKe
             }
             for e in evs.iter_mut() {
                 if matches!(e, Ev::Call { child: Some(_), .. }) && tape.bool("nest child mk") {
-                    let inner = std::mem::replace(e, Ev::Mod { child: 0 });
+                    let inner = core::mem::replace(e, Ev::Mod { child: 0 });
                     *e = Ev::Call { name: "mk", child: None, item: None, body: vec![inner] };
                 }
             }
@@ -401,7 +402,7 @@ fn draw_dist(tape: &Tape, wide: bool, calls: bool, deep: bool) -> (World, ItemKe
         // Text order: a drawn permutation.
         let mut ordered = Vec::new();
         while !evs.is_empty() {
-            let at = tape.below(evs.len() as u64, "order") as usize;
+            let at = tape.index(evs.len(), "order");
             ordered.push(evs.remove(at));
         }
         if i == 0 {
@@ -421,7 +422,7 @@ fn draw_dist(tape: &Tape, wide: bool, calls: bool, deep: bool) -> (World, ItemKe
 
     let mut w = World::new();
     // Keys in an order unrelated to the tree (drawn last, so earlier tapes replay unchanged).
-    w.key_mix = tape.below(64, "key order") as u16;
+    w.key_mix = u16::try_from(tape.below(64, "key order")).expect("six bits");
     let mut keys: Vec<Option<ItemKey>> = vec![None; n];
     keys[0] = Some(w.root(1, Edition::E2021));
     if wide {
@@ -771,7 +772,7 @@ impl<'w> Ref<'w> {
                     let defined = e.mods.iter().any(|d| d.name == s0)
                         || e.items.iter().any(|it| it.ns == Namespace::Types && it.name == s0)
                         || e.extern_crates.iter().any(|ec| ec.rename == Rename::To(s0));
-                    let imported = e.uses.iter().enumerate().any(|(j, v)| match (v.leaf, self.imports.get(&(g, j as u32))) {
+                    let imported = e.uses.iter().enumerate().any(|(j, v)| match (v.leaf, self.imports.get(&(g, u32::try_from(j).expect("fixture fits u32")))) {
                         (UseForm::Named { rename, .. }, Some(Imp::Named(bs))) => {
                             let to = match rename {
                                 Rename::To(t) => t,
@@ -1049,7 +1050,7 @@ impl<'w> Ref<'w> {
             if f != m && self.bug == Some(Bug::ExpansionImportsIgnored) {
                 continue;
             }
-            out.extend(w.decls[&f].0.uses.iter().enumerate().map(|(i, u)| (f, i as u32, u)));
+            out.extend(w.decls[&f].0.uses.iter().enumerate().map(|(i, u)| (f, u32::try_from(i).expect("fixture fits u32"), u)));
         }
         out
     }
@@ -1198,7 +1199,7 @@ impl<'w> Ref<'w> {
     /// is failed in a sink of the wait graph, so what is undecided is taken as absent.
     /// `Err` also carries what the leaf found so far in each namespace.
     fn try_import(&self, f: ItemKey, i: u32, stall: bool) -> Result<Imp, (Vec<Bk>, [Option<B>; 3])> {
-        let u = &self.w.decls[&f].0.uses[i as usize];
+        let u = &self.w.decls[&f].0.uses[idx(i)];
         let m = self.module_of(f);
         let mut cur = match u.path.kind {
             PathKind::Crate => self.root,
@@ -1348,7 +1349,7 @@ impl<'w> Ref<'w> {
     /// module's own scope, then for a type the outer candidate (the extern prelude, R8). This
     /// states no R6 finding for the leaf: the generator writes no such import.
     fn try_one_segment(&self, f: ItemKey, i: u32, stall: bool) -> Result<Imp, (Vec<Bk>, [Option<B>; 3])> {
-        let u = &self.w.decls[&f].0.uses[i as usize];
+        let u = &self.w.decls[&f].0.uses[idx(i)];
         let m = self.module_of(f);
         let me = Some(Bk::Imp(f, i));
         let leaf = u.path.segments[0];
@@ -1478,7 +1479,7 @@ impl<'w> Ref<'w> {
             let frags: Vec<ItemKey> = self.live().into_iter().flat_map(|m| self.frags(m)).collect();
             for m in frags {
                 let d = &self.w.decls[&m].0;
-                for i in 0..d.uses.len() as u32 {
+                for i in 0..u32::try_from(d.uses.len()).expect("fixture fits u32") {
                     let was = self.imports.get(&(m, i)).copied().unwrap_or(Imp::Pending);
                     match (was, self.try_import(m, i, false)) {
                         (Imp::Failed(_), _) => {}
@@ -1801,14 +1802,15 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
         let uses: Vec<(ItemKey, usize, &crate::UseDecl<N, crate::Path<N>>)> =
             r.frags(m).into_iter().flat_map(|f| w.decls[&f].0.uses.iter().enumerate().map(move |(i, u)| (f, i, u))).collect();
         for (f, i, u) in uses {
-            let site = crate::UseSite { expansion: (f != m).then_some(f), index: i as u32 };
+            let i = u32::try_from(i).expect("fixture import index");
+            let site = crate::UseSite { expansion: (f != m).then_some(f), index: i };
             let got = errors.iter().find_map(|e| match e {
                 ScopeError::Import { site: s, why, .. } if *s == site => Some(*why),
                 _ => None,
             });
-            let want = r.imports.get(&(f, i as u32)).copied().unwrap_or(Imp::Pending);
+            let want = r.imports.get(&(f, i)).copied().unwrap_or(Imp::Pending);
             let first = u.path.segments.first().copied().unwrap_or("");
-            let r6 = r6_all.contains(&(m, f, i as u32, first));
+            let r6 = r6_all.contains(&(m, f, i, first));
             let ok = match (want, got) {
                 // The solver reports the import's plain first segment ambiguous (R7's
                 // glob-vs-outer, reported early: r7f) where the reference resolved it: the
@@ -1836,7 +1838,7 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
             // the reference left for the round after a spared call expanded (R5).
             if !ok
                 && matches!((want, got), (Imp::Named(_) | Imp::Glob(_), Some(Unresolved::NotFound)))
-                && r.behind_spared.contains(&Bk::Imp(f, i as u32))
+                && r.behind_spared.contains(&Bk::Imp(f, i))
                 && super::name_rules::KNOWN.iter().any(|(n, _)| *n == "r5f")
             {
                 skipped.push("r5f");
@@ -1846,7 +1848,7 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
             // a stall resolves through a later segment taken with the undecided as absent (R5).
             if !ok
                 && matches!((want, got), (Imp::Named(_) | Imp::Glob(_), Some(Unresolved::NotFound)))
-                && r.middle_stalled.contains(&Bk::Imp(f, i as u32))
+                && r.middle_stalled.contains(&Bk::Imp(f, i))
                 && super::name_rules::KNOWN.iter().any(|(n, _)| *n == "r5g")
             {
                 skipped.push("r5g");
@@ -2086,7 +2088,7 @@ fn rust_of(w: &World, root: ItemKey) -> String {
             let mut p = match u.path.kind {
                 PathKind::Crate => "crate".to_string(),
                 PathKind::SelfMod => "self".to_string(),
-                PathKind::Super(n) => vec!["super"; n as usize].join("::"),
+                PathKind::Super(n) => vec!["super"; usize::from(n)].join("::"),
                 // A lexical first segment: the segments alone (the `::` before it is cut below).
                 PathKind::Plain => String::new(),
                 _ => unreachable!("the generator writes crate, self, super and plain paths"),
@@ -2366,7 +2368,7 @@ pub(super) fn keep(line: &str) {
     if let Ok(out) = std::env::var("ORACLE_OUT") {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&out).expect("ORACLE_OUT is writable");
-        std::writeln!(f, "{line}").expect("ORACLE_OUT is writable");
+        core::writeln!(f, "{line}").expect("ORACLE_OUT is writable");
     }
 }
 

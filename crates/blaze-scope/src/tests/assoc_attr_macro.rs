@@ -6,7 +6,7 @@
 //! block, the attribute macro's `CallSrc.owner` is the container's key, so its expansion is
 //! lowered through `Lower::assoc(None, owner)` and joins the container's members.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
 use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads};

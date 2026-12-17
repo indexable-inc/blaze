@@ -44,6 +44,17 @@
         "crates/blaze-bytes/src/le.rs",
         "crates/blaze-bytes/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H439",
+      "severity": "P2",
+      "summary": "Make tests no_std and remove unused panicking le readers.",
+      "mechanism": "Use core formatting, blaze_ids::Hasher, implicit owner coercion and tag::snapshot to fold frees. Guard the offset and remaining length before split_at and copy_from_slice for all four readers because the Stage-0 lint rejects split_at_checked and first_chunk.",
+      "files": [
+        "crates/blaze-bytes/src/lib.rs",
+        "crates/blaze-bytes/src/le.rs",
+        "crates/blaze-bytes/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -69,6 +80,15 @@
     {
       "lane": "H408",
       "summary": "Retained le::u16, u32, u64 and u128 because crates/blaze-std/src/lib.rs:531 re-exports the module as bstd::bytes::le. crates/syntax/src/image.rs:16 and crates/syntax-tree/src/flat/image.rs:27 use the checked get_u32. No direct calls to the panicking readers found."
+    },
+    {
+      "lane": "H439",
+      "summary": "Static review found only the module re-export in blaze-std and checked reader callers. Unsafe ownership and UTF-8 views have explicit blaze::trust. No build script, separate tests or registry dependencies."
     }
+  ],
+  "edition_2026_11_ready": false,
+  "edition_blockers": [
+    "Bytes Deref<[u8]> is required by crates/syntax-tree/src/flat/image.rs:241 and :254 for bytes.get and bytes.len.",
+    "Text Deref<str> is required by crates/syntax-tree/src/flat.rs:2146 and :2156 for &*source, len and is_char_boundary."
   ]
 }

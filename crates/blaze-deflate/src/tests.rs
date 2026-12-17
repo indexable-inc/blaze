@@ -8,10 +8,9 @@
 //! - each frame's checksum is checked.
 
 use core::fmt;
-use std::{format, string::String, vec::Vec as StdVec};
 
-use blaze_own::{Alloc, Vec};
-use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls, points};
+use blaze_own::{Alloc, Vec, text::format};
+use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Planted, Plants, Point, PointId, Tape, check, controls};
 
 use crate::{
     Adler32, Crc32, DeflatePlant, Error, Fed, Level, Limits, MAX_RATIO, PlantedDeflate, PlantedGzipDecoder,
@@ -26,14 +25,21 @@ fn heap() -> Alloc<'static> {
 
 const LOOSE: Limits = Limits { most_out: 1 << 30, most_ratio: 1 << 11, most_header: 1 << 12 };
 
-fn empty() -> Vec<u8, Alloc<'static>> {
+type Buffer<T> = Vec<T, Alloc<'static>>;
+type Message = blaze_own::String<Alloc<'static>>;
+
+fn harness<E>(error: crate::DeflateError) -> Broken<E> {
+    Broken::Harness(format(heap(), format_args!("{error}")).as_str().into())
+}
+
+fn empty() -> Buffer<u8> {
     Vec::new_in(heap())
 }
 
 #[test]
 fn zlib_window_limits_matches_in_both_readers() {
     // Stored block of 257 zeros, then fixed codes for length 3, distance 257, EOB.
-    let mut stream = StdVec::from([0x08, 0x1d, 0, 1, 1, 0xfe, 0xfe]);
+    let mut stream = Vec::from_array_in([0x08, 0x1d, 0, 1, 1, 0xfe, 0xfe], heap());
     stream.extend_from_slice(&[0; 257]);
     stream.extend_from_slice(&[3, 6, 0, 0]);
     stream.extend_from_slice(&adler32(&[0; 260]).to_be_bytes());
@@ -75,15 +81,15 @@ fn frame_errors_survive_retries_and_read_ahead() {
 
 #[test]
 fn gzip_optional_fields_and_trailer_split_at_every_byte() {
-    let mut member = StdVec::from([0x1f, 0x8b, 8, 0x1e, 0, 0, 0, 0, 0, 3]);
+    let mut member = Vec::from_array_in([0x1f, 0x8b, 8, 0x1e, 0, 0, 0, 0, 0, 3], heap());
     member.extend_from_slice(&[4, 0, b'A', b'B', 0, 0]);
     member.extend_from_slice(b"file\0comment\0");
-    let header_crc = crc32(&member) as u16;
-    member.extend_from_slice(&header_crc.to_le_bytes());
+    let [lo, hi, ..] = crc32(&member).to_le_bytes();
+    member.extend_from_slice(&[lo, hi]);
     member.extend_from_slice(&[3, 0]); // Empty final fixed block.
     let trailer = member.len();
     member.extend_from_slice(&[0; 8]);
-    let limits = Limits { most_header: (trailer - 12) as u32, ..LOOSE };
+    let limits = Limits { most_header: u32::try_from(trailer - 12).expect("short header"), ..LOOSE };
     let mut decoder = crate::GzipDecoder::new_in(limits, heap());
     let mut out = empty();
     for byte in member.chunks(1) {
@@ -101,8 +107,8 @@ fn gzip_optional_fields_and_trailer_split_at_every_byte() {
             Why::Size { stored: 1, computed: 0 }
         };
         assert_eq!(error.why, expected);
-        assert_eq!(error.at, (trailer + offset) as u64);
-        assert_eq!(decoder.stream_len(), member.len() as u64);
+        assert_eq!(error.at, crate::byte_count(trailer + offset));
+        assert_eq!(decoder.stream_len(), crate::byte_count(member.len()));
         assert_eq!(decoder.feed(&[], &mut out), Err(error));
         assert_eq!(decoder.finish(), Err(error));
         member[trailer + offset] = 0;
@@ -110,7 +116,7 @@ fn gzip_optional_fields_and_trailer_split_at_every_byte() {
 }
 
 /// `data` deflated, written in pieces of the sizes `splits` gives (the rest in one).
-fn compress(data: &[u8], level: Level, splits: &[usize], plant: impl Planted<DeflatePlant>) -> Vec<u8, Alloc<'static>> {
+fn compress(data: &[u8], level: Level, splits: &[usize], plant: impl Planted<DeflatePlant>) -> Buffer<u8> {
     let mut d = PlantedDeflate::new_planted(level, heap(), plant);
     let mut out = empty();
     let mut at = 0;
@@ -130,7 +136,7 @@ fn decompress(
     limits: Limits,
     splits: &[usize],
     plant: impl Planted<DeflatePlant>,
-) -> Result<Vec<u8, Alloc<'static>>, Error> {
+) -> Result<Buffer<u8>, Error> {
     let mut i = PlantedInflate::new_planted(limits, heap(), plant);
     let mut out = empty();
     let mut at = 0usize;
@@ -156,38 +162,38 @@ fn decompress_into(stream: &[u8], out: &mut [u8], splits: &[usize]) -> Result<us
         at += i.feed(&stream[at..end], out)?.consumed;
     }
     i.finish()?;
-    Ok(i.written() as usize)
+    Ok(usize::try_from(i.written()).expect("written into a slice"))
 }
 
 /// Input of a shape that tests one edge of the matcher.
-fn shaped(tape: &Tape) -> StdVec<u8> {
+fn shaped(tape: &Tape) -> Buffer<u8> {
     let len = tape.int_in(0usize..=200_000, "len");
     match tape.below(6, "shape") {
         // Random bytes: incompressible, so blocks are stored.
-        0 => tape.bytes(0..=len.min(70_000), "random"),
+        0 => Vec::from_iter_in(tape.bytes(0..=len.min(70_000), "random"), heap()),
         // All one byte: matches of 258 at distance 1, overlapping their own output.
         1 => {
             let byte = tape.int_in(0u8..=255, "byte");
-            std::vec![byte; len]
+            Vec::from_elem_in(byte, len, heap())
         }
         // A short period: overlapping matches of every distance below it.
         2 => {
             let period = tape.bytes(1..=40, "period");
-            (0..len).map(|i| period[i % period.len()]).collect()
+            Vec::from_iter_in(period.iter().copied().cycle().take(len), heap())
         }
         // A piece repeated at the window's edge: 32768 back is a match, 32769 is not.
         3 => {
             let piece = tape.bytes(3..=600, "piece");
             let gap = tape.int_in(32_760usize..=32_775, "gap");
-            let mut data = tape.bytes(gap..=gap, "filler");
-            data.splice(0..0, piece.iter().copied());
+            let mut data = Vec::from_slice_in(&piece, heap());
+            data.extend(tape.bytes(gap..=gap, "filler"));
             data.extend_from_slice(&piece);
             data
         }
         // Text-like: few symbols, uneven counts, many short matches.
         4 => {
             let words: [&[u8]; 8] = [b"the ", b"crate ", b"blaze ", b"fn ", b"{\n", b"}\n", b"let x = ", b"0;\n"];
-            let mut data = StdVec::new();
+            let mut data = Vec::new_in(heap());
             while data.len() < len.min(60_000) {
                 data.extend_from_slice(words[tape.index(words.len(), "word")]);
             }
@@ -195,10 +201,12 @@ fn shaped(tape: &Tape) -> StdVec<u8> {
         }
         // A mix: runs, then random, then a copy of an earlier run: blocks of each kind.
         _ => {
-            let mut data = std::vec![7u8; len.min(30_000)];
+            let mut data = Vec::from_elem_in(7u8, len.min(30_000), heap());
             data.extend(tape.bytes(0..=5_000, "noise"));
-            let copy: StdVec<u8> = data[..data.len().min(1_000)].to_vec();
-            data.extend_from_slice(&copy);
+            for index in 0..data.len().min(1_000) {
+                let byte = data[index];
+                data.push(byte);
+            }
             data
         }
     }
@@ -208,8 +216,8 @@ fn level(tape: &Tape) -> Level {
     *tape.pick(&[Level::Store, Level::Fast, Level::Default], "level").expect("three levels")
 }
 
-fn splits(tape: &Tape, label: &'static str) -> StdVec<usize> {
-    tape.vec(0..=6, label, |t| t.int_in(0usize..=70_000, label))
+fn splits(tape: &Tape, label: &'static str) -> Buffer<usize> {
+    Vec::from_iter_in(tape.vec(0..=6, label, |t| t.int_in(0usize..=70_000, label)), heap())
 }
 
 /// The round trip's invariants.
@@ -226,9 +234,9 @@ enum TripBroken {
     /// The slice inflater read our stream as other bytes.
     SliceDiffers { len: usize, back: usize },
     /// A slice one byte short of the output was not refused as `OutputOver`.
-    ShortNotRefused { got: String },
+    ShortNotRefused { got: Result<usize, Error> },
     /// The reference refused our stream.
-    ReferenceRefuses { error: String },
+    ReferenceRefuses { error: Message },
     /// The reference read our stream as other bytes.
     ReferenceDiffers,
     /// We refused the reference's stream.
@@ -249,7 +257,10 @@ impl fmt::Display for TripBroken {
             TripBroken::SliceDiffers { len, back } => {
                 write!(f, "the slice inflater differs: {len} bytes in, {back} back")
             }
-            TripBroken::ShortNotRefused { got } => write!(f, "a slice one byte short gave {got}, not OutputOver"),
+            TripBroken::ShortNotRefused { got: Err(error) } => {
+                write!(f, "a slice one byte short gave {error} instead of OutputOver")
+            }
+            TripBroken::ShortNotRefused { got: Ok(n) } => write!(f, "a slice one byte short accepted {n} bytes"),
             TripBroken::ReferenceRefuses { error } => write!(f, "the reference refuses our stream: {error}"),
             TripBroken::ReferenceDiffers => write!(f, "the reference reads our stream differently"),
             TripBroken::TheirsRefused { why } => write!(f, "we refuse the reference's stream: {why}"),
@@ -258,14 +269,36 @@ impl fmt::Display for TripBroken {
     }
 }
 
-blaze_sim::plants! {
-    /// The bugs planted in the round trip, each with the invariant that must catch it.
-    enum TripPlant breaks TripBroken {
-        /// The deflater as it is.
-        None,
-        /// Every match one byte farther back: the inflater reads other bytes, or, where the match
-        /// reached the stream's first byte, refuses the distance as too far.
-        DistanceOffByOne => TripBroken::Differs { .. } | TripBroken::Refused { why: Why::TooFar { .. } },
+/// The bugs planted in the round trip, each with the invariant that must catch it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TripPlant {
+    /// The deflater as it is.
+    None,
+    /// Every match one byte farther back: the inflater reads other bytes, or, where the match
+    /// reached the stream's first byte, refuses the distance as too far.
+    DistanceOffByOne,
+}
+
+impl Plants for TripPlant {}
+
+impl Plant<TripBroken> for TripPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::DistanceOffByOne];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::DistanceOffByOne => "DistanceOffByOne",
+        }
+    }
+
+    fn breaks(self) -> Expect<TripBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::DistanceOffByOne => Expect::new("wrong bytes or invalid distance", |broken| {
+                matches!(broken, TripBroken::Differs { .. } | TripBroken::Refused { why: Why::TooFar { .. } })
+            }),
+        }
     }
 }
 
@@ -293,23 +326,22 @@ fn round_trip(tape: &Tape, plant: impl Planted<DeflatePlant>) -> Result<(), Brok
     if back[..] != data[..] {
         return Err(Broken::Oracle(TripBroken::Differs { len: data.len(), back: back.len() }));
     }
-    let mut flat = std::vec![0u8; data.len()];
+    let mut flat = Vec::from_elem_in(0u8, data.len(), heap());
     let n = decompress_into(&whole, &mut flat, &splits(tape, "slice splits"))
         .map_err(|e| Broken::Oracle(TripBroken::SliceRefused { why: e.why }))?;
     if n != data.len() || flat != data {
         return Err(Broken::Oracle(TripBroken::SliceDiffers { len: data.len(), back: n }));
     }
     if !data.is_empty() {
-        let mut short = std::vec![0u8; data.len() - 1];
-        match decompress_into(&whole, &mut short, &[]) {
-            Err(e) if matches!(e.why, Why::OutputOver { .. }) => {}
-            Err(e) => return Err(Broken::Oracle(TripBroken::ShortNotRefused { got: format!("{e}") })),
-            Ok(n) => return Err(Broken::Oracle(TripBroken::ShortNotRefused { got: format!("{n} bytes") })),
+        let mut short = Vec::from_elem_in(0u8, data.len() - 1, heap());
+        let got = decompress_into(&whole, &mut short, &[]);
+        if !matches!(got, Err(Error { why: Why::OutputOver { .. }, .. })) {
+            return Err(Broken::Oracle(TripBroken::ShortNotRefused { got }));
         }
     }
     let theirs = miniz_oxide::inflate::decompress_to_vec(&whole)
-        .map_err(|e| Broken::Oracle(TripBroken::ReferenceRefuses { error: format!("{e:?}") }))?;
-    if theirs != data {
+        .map_err(|e| Broken::Oracle(TripBroken::ReferenceRefuses { error: format(heap(), format_args!("{e:?}")) }))?;
+    if theirs[..] != data[..] {
         return Err(Broken::Oracle(TripBroken::ReferenceDiffers));
     }
     let reference = miniz_oxide::deflate::compress_to_vec(&data, 6);
@@ -360,7 +392,7 @@ fn known_answers_from_rfc_1951() {
 #[test]
 fn stored_blocks_cover_empty_and_exact_boundaries() {
     for (len, blocks) in [(0, 1), (65_535, 1), (65_536, 2), (131_070, 2)] {
-        let data = std::vec![42u8; len];
+        let data = Vec::from_elem_in(42u8, len, heap());
         let stream = compress(&data, Level::Store, &[], NoPlant);
         assert_eq!(stream.len(), len + 5 * blocks);
         let mut out = empty();
@@ -390,19 +422,19 @@ fn ignored_alignment_bits_do_not_hide_trailing_bytes() {
 }
 
 /// `(value, bits)` pairs packed lowest bit first, as DEFLATE sends its fields.
-fn pack_bits(fields: &[(u32, u32)]) -> StdVec<u8> {
-    let (mut out, mut acc, mut n) = (StdVec::new(), 0u64, 0u32);
+fn pack_bits(fields: &[(u32, u32)]) -> Buffer<u8> {
+    let (mut out, mut acc, mut n) = (Vec::new_in(heap()), 0u64, 0u32);
     for &(value, bits) in fields {
         acc |= u64::from(value) << n;
         n += bits;
         while n >= 8 {
-            out.push(acc as u8);
+            out.push(acc.to_le_bytes()[0]);
             acc >>= 8;
             n -= 8;
         }
     }
     if n > 0 {
-        out.push(acc as u8);
+        out.push(acc.to_le_bytes()[0]);
     }
     out
 }
@@ -413,7 +445,7 @@ fn checksums_known_answers() {
     assert_eq!(adler32(b""), 1);
     assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
     assert_eq!(crc32(b""), 0);
-    let data: StdVec<u8> = (0..100_000u32).map(|i| (i * 7 + i / 13) as u8).collect();
+    let data = Vec::from_iter_in((0..100_000u32).map(|i| (i * 7 + i / 13).to_le_bytes()[0]), heap());
     let (mut a, mut c) = (Adler32::new(), Crc32::new());
     for piece in data.chunks(997) {
         a.update(piece);
@@ -441,13 +473,35 @@ impl fmt::Display for BombBroken {
     }
 }
 
-blaze_sim::plants! {
-    /// The bugs planted in the bomb bound.
-    enum BombPlant breaks BombBroken {
-        /// The inflater as it is.
-        None,
-        /// The ratio is never checked: the bomb is read whole.
-        RatioUnchecked => BombBroken::NotRefused { .. },
+/// The bugs planted in the bomb bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BombPlant {
+    /// The inflater as it is.
+    None,
+    /// The ratio is never checked: the bomb is read whole.
+    RatioUnchecked,
+}
+
+impl Plants for BombPlant {}
+
+impl Plant<BombBroken> for BombPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::RatioUnchecked];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::RatioUnchecked => "RatioUnchecked",
+        }
+    }
+
+    fn breaks(self) -> Expect<BombBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::RatioUnchecked => Expect::new("BombBroken::NotRefused { .. }", |broken| {
+                matches!(broken, BombBroken::NotRefused { .. })
+            }),
+        }
     }
 }
 
@@ -464,7 +518,7 @@ impl BombPlant {
 /// A bomb: a long run of zeros, read with a ratio bound below its own.
 fn bomb(tape: &Tape, plant: impl Planted<DeflatePlant>) -> Result<(), Broken<BombBroken>> {
     let len = tape.int_in(1usize << 20..=4 << 20, "bomb size");
-    let stream = compress(&std::vec![0u8; len], Level::Default, &[], NoPlant);
+    let stream = compress(&Vec::from_elem_in(0u8, len, heap()), Level::Default, &[], NoPlant);
     let limits = Limits { most_out: 1 << 30, most_ratio: 64, most_header: 0 };
     match decompress(&stream, limits, &splits(tape, "bomb splits"), plant) {
         Err(Error { why: Why::RatioOver { output, input, most_ratio: 64 }, .. })
@@ -544,15 +598,37 @@ impl blaze_sim::Limits for Limits {
     }
 }
 
-points! {
-    /// Where the bounds' simulation has to get: each bound refusing a member.
-    enum BoundPoint {
-        /// `Limits::most_out` refused the output.
-        OutputOver,
-        /// `Limits::most_ratio` refused the output.
-        RatioOver,
-        /// `Limits::most_header` refused a gzip header.
-        GzipHeaderOver,
+/// Where the bounds' simulation has to get: each bound refusing a member.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoundPoint {
+    /// `Limits::most_out` refused the output.
+    OutputOver,
+    /// `Limits::most_ratio` refused the output.
+    RatioOver,
+    /// `Limits::most_header` refused a gzip header.
+    GzipHeaderOver,
+}
+
+impl BoundPoint {
+    const fn point_id(self) -> PointId {
+        PointId::from_points_macro(match self {
+            Self::OutputOver => concat!(module_path!(), "::BoundPoint::OutputOver"),
+            Self::RatioOver => concat!(module_path!(), "::BoundPoint::RatioOver"),
+            Self::GzipHeaderOver => concat!(module_path!(), "::BoundPoint::GzipHeaderOver"),
+        })
+    }
+}
+
+impl Point for BoundPoint {
+    const ALL: &'static [Self] = &[Self::OutputOver, Self::RatioOver, Self::GzipHeaderOver];
+    const IDS: &'static [PointId] = &[
+        Self::OutputOver.point_id(),
+        Self::RatioOver.point_id(),
+        Self::GzipHeaderOver.point_id(),
+    ];
+
+    fn id(self) -> PointId {
+        self.point_id()
     }
 }
 
@@ -560,32 +636,33 @@ points! {
 fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
     let limits: Limits = tape.limits();
     let data = match tape.coin("zeros or random") {
-        true => std::vec![0u8; tape.int_in(0usize..=20_000, "zeros")],
-        false => tape.bytes(0..=2_000, "random"),
+        true => Vec::from_elem_in(0u8, tape.int_in(0usize..=20_000, "zeros"), heap()),
+        false => Vec::from_iter_in(tape.bytes(0..=2_000, "random"), heap()),
     };
     let name = match tape.coin("named") {
         true => Some(tape.int_in(0usize..=40, "name length")),
         false => None,
     };
     let mut body = empty();
-    crate::deflate(&data, level(tape), heap(), &mut body).map_err(|e| Broken::Harness(format!("{e}")))?;
+    crate::deflate(&data, level(tape), heap(), &mut body).map_err(harness)?;
     let flags = match name {
         Some(_) => 0x08,
         None => 0,
     };
-    let mut member = StdVec::from([0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 3]);
+    let mut member = Vec::from_array_in([0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 3], heap());
     if let Some(len) = name {
         member.extend(core::iter::repeat(b'n').take(len));
         member.push(0);
     }
     member.extend_from_slice(&body);
     member.extend_from_slice(&crc32(&data).to_le_bytes());
-    member.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    member.extend_from_slice(&u32::try_from(data.len()).expect("bounded test input").to_le_bytes());
 
     let (out, body) = (data.len(), body.len());
+    let out_len = crate::byte_count(out);
     // The most the inflater can have taken by the end: its body and the trailer it reads ahead.
-    let most_by_ratio = ((body + 8) as u64).saturating_mul(limits.most_ratio).saturating_add(RATIO_SLACK);
-    let header_past = name.is_some_and(|len| len as u64 + 1 > u64::from(limits.most_header));
+    let most_by_ratio = crate::byte_count(body + 8).saturating_mul(limits.most_ratio).saturating_add(RATIO_SLACK);
+    let header_past = name.is_some_and(|len| crate::byte_count(len + 1) > u64::from(limits.most_header));
     let early = |why| Broken::Oracle(BoundBroken::RefusedEarly { why, limits, out, body, name });
     let mut back = empty();
     match gunzip(&member, limits, heap(), &mut back) {
@@ -594,10 +671,10 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
             if header_past {
                 return passed("most header");
             }
-            if out as u64 > limits.most_out {
+            if out_len > limits.most_out {
                 return passed("most out");
             }
-            if out as u64 > most_by_ratio {
+            if out_len > most_by_ratio {
                 return passed("most ratio");
             }
             if back[..] != data[..] {
@@ -614,7 +691,7 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
         }
         Err(Error { why: why @ Why::OutputOver { most }, .. }) => {
             tape.reach(BoundPoint::OutputOver);
-            match out as u64 > limits.most_out && most == limits.most_out && back.len() as u64 <= most {
+            match out_len > limits.most_out && most == limits.most_out && crate::byte_count(back.len()) <= most {
                 true => Ok(()),
                 false => Err(early(why)),
             }
@@ -622,7 +699,7 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
         Err(Error { why: why @ Why::RatioOver { input, output, most_ratio }, .. }) => {
             tape.reach(BoundPoint::RatioOver);
             let said = input.saturating_mul(most_ratio).saturating_add(RATIO_SLACK);
-            match most_ratio == limits.most_ratio && output > said && back.len() as u64 <= said {
+            match most_ratio == limits.most_ratio && output > said && crate::byte_count(back.len()) <= said {
                 true => Ok(()),
                 false => Err(early(why)),
             }
@@ -642,16 +719,16 @@ fn zlib_round_trip_and_prefix() {
         let data = shaped(tape);
         let level = level(tape);
         let mut first = empty();
-        zlib(&data, level, heap(), &mut first).map_err(|e| Broken::Harness(format!("{e}")))?;
+        zlib(&data, level, heap(), &mut first).map_err(harness)?;
         let theirs = miniz_oxide::inflate::decompress_to_vec_zlib(&first)
-            .map_err(|e| Broken::Oracle(TripBroken::ReferenceRefuses { error: format!("{e:?}") }))?;
-        if theirs != data {
+            .map_err(|e| Broken::Oracle(TripBroken::ReferenceRefuses { error: format(heap(), format_args!("{e:?}")) }))?;
+        if theirs[..] != data[..] {
             return Err(Broken::Oracle(TripBroken::ReferenceDiffers));
         }
         let refused = |e: Error| Broken::Oracle(TripBroken::Refused { why: e.why });
         // Two streams end to end, as a git pack has them: the first's length is found.
         let mut both = Vec::from_slice_in(&first, heap());
-        zlib(b"second", Level::Fast, heap(), &mut both).map_err(|e| Broken::Harness(format!("{e}")))?;
+        zlib(b"second", Level::Fast, heap(), &mut both).map_err(harness)?;
         let mut out = empty();
         let len = unzlib_prefix(&both, LOOSE, heap(), &mut out).map_err(refused)?;
         if len != first.len() || out[..] != data[..] {
@@ -674,14 +751,15 @@ fn zlib_round_trip_and_prefix() {
         }
         // Into a slice, a byte at a time, the same; the bytes after it stay its next thing's.
         let mut z = ZlibInto::new(LOOSE);
-        let mut flat = std::vec![0u8; data.len()];
+        let mut flat = Vec::from_elem_in(0u8, data.len(), heap());
         let mut at = 0;
         while !z.finish().is_ok() && at < both.len() {
             at += z.feed(&both[at..at + 1], &mut flat).map_err(refused)?.consumed;
         }
         z.finish().map_err(refused)?;
-        if flat != data || z.written() as usize != data.len() || z.stream_len() as usize != first.len() {
-            return Err(Broken::Oracle(TripBroken::SliceDiffers { len: data.len(), back: z.written() as usize }));
+        let written = usize::try_from(z.written()).expect("written into a slice");
+        if flat != data || written != data.len() || z.stream_len() != crate::byte_count(first.len()) {
+            return Err(Broken::Oracle(TripBroken::SliceDiffers { len: data.len(), back: written }));
         }
         Ok(())
     });
@@ -725,13 +803,35 @@ impl fmt::Display for GzipBroken {
     }
 }
 
-blaze_sim::plants! {
-    /// The bugs planted in the gzip reader.
-    enum GzipPlant breaks GzipBroken {
-        /// The reader as it is.
-        None,
-        /// Any trailer CRC is taken: a corrupted one is read as good.
-        GzipCrcUnchecked => GzipBroken::CorruptAccepted,
+/// The bugs planted in the gzip reader.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GzipPlant {
+    /// The reader as it is.
+    None,
+    /// Any trailer CRC is taken: a corrupted one is read as good.
+    GzipCrcUnchecked,
+}
+
+impl Plants for GzipPlant {}
+
+impl Plant<GzipBroken> for GzipPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::GzipCrcUnchecked];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::GzipCrcUnchecked => "GzipCrcUnchecked",
+        }
+    }
+
+    fn breaks(self) -> Expect<GzipBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::GzipCrcUnchecked => Expect::new("GzipBroken::CorruptAccepted", |broken| {
+                matches!(broken, GzipBroken::CorruptAccepted)
+            }),
+        }
     }
 }
 
@@ -749,7 +849,7 @@ impl GzipPlant {
 fn gzip_case(tape: &Tape, plant: impl Planted<DeflatePlant>) -> Result<(), Broken<GzipBroken>> {
     let data = shaped(tape);
     let mut member = empty();
-    gzip(&data, level(tape), heap(), &mut member).map_err(|e| Broken::Harness(format!("{e}")))?;
+    gzip(&data, level(tape), heap(), &mut member).map_err(harness)?;
     let corrupt = tape.coin("corrupt the CRC");
     if corrupt {
         let at = member.len() - 8 + tape.index(4, "CRC byte");
@@ -795,11 +895,11 @@ fn gzip_header_fields_and_bounds() {
     // A member with every optional field, as other writers make it.
     let mut body = empty();
     crate::deflate(b"payload", Level::Fast, heap(), &mut body).expect("deflate");
-    let mut member = StdVec::from([0x1f, 0x8b, 8, 0x02 | 0x04 | 0x08 | 0x10, 1, 2, 3, 4, 0, 3]);
+    let mut member = Vec::from_array_in([0x1f, 0x8b, 8, 0x02 | 0x04 | 0x08 | 0x10, 1, 2, 3, 4, 0, 3], heap());
     member.extend_from_slice(&[3, 0, b'x', b'y', b'z']);
     member.extend_from_slice(b"name.tar\0a comment\0");
-    let hcrc = (crc32(&member) & 0xffff) as u16;
-    member.extend_from_slice(&hcrc.to_le_bytes());
+    let [lo, hi, ..] = crc32(&member).to_le_bytes();
+    member.extend_from_slice(&[lo, hi]);
     member.extend_from_slice(&body);
     member.extend_from_slice(&crc32(b"payload").to_le_bytes());
     member.extend_from_slice(&7u32.to_le_bytes());
@@ -808,7 +908,7 @@ fn gzip_header_fields_and_bounds() {
     assert_eq!(&out[..], b"payload");
 
     // The header bound: a name with no end is refused at it, not buffered.
-    let mut endless = StdVec::from([0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3]);
+    let mut endless = Vec::from_array_in([0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3], heap());
     endless.extend(core::iter::repeat(b'n').take(10_000));
     let limits = Limits { most_header: 100, ..LOOSE };
     let got = gunzip(&endless, limits, heap(), &mut empty()).map_err(|e| e.why);
@@ -841,7 +941,7 @@ fn encoder_refusals_are_terminal() {
     let fail = FailAt::at(heap(), 0);
     let mut out = Vec::new_in(&fail);
     let mut encoder = crate::Deflate::new_in(Level::Store, heap());
-    let result = encoder.write(&std::vec![0; 140_000], &mut out);
+    let result = encoder.write(&Vec::from_elem_in(0, 140_000, heap()), &mut out);
     assert!(matches!(result, Err(crate::DeflateError::Alloc(_))));
     assert_eq!(encoder.write(b"more", &mut out), result);
     assert_eq!(encoder.finish(&mut out), result);
@@ -880,7 +980,7 @@ fn a_large_write_keeps_only_bounded_scratch() {
     let scratch = blaze_own::testing::Counting::new(heap());
     let mut encoder = crate::Deflate::new_in(Level::Store, &scratch);
     let mut out = empty();
-    let data = std::vec![0; 2_000_000];
+    let data = Vec::from_elem_in(0, 2_000_000, heap());
     encoder.write(&data, &mut out).expect("write");
     assert!(scratch.live_bytes() < data.len());
     encoder.finish(&mut out).expect("finish");
@@ -907,7 +1007,7 @@ fn vector_helpers_bound_extreme_arguments() {
 #[test]
 fn deflate_is_deterministic_across_runs() {
     // Equal input and level, equal bytes: the record keys of compressed records rest on it.
-    let data: StdVec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
+    let data = Vec::from_iter_in((0..300_000u32).map(|i| (i.wrapping_mul(i) >> 7).to_le_bytes()[0]), heap());
     for level in [Level::Store, Level::Fast, Level::Default] {
         let a = compress(&data, level, &[], NoPlant);
         let b = compress(&data, level, &[1, 2, 3, 65_536, 100_000], NoPlant);
@@ -921,9 +1021,9 @@ fn run_into<P: Planted<DeflatePlant>>(
     stream: &[u8],
     room: usize,
     splits: &[usize],
-) -> (StdVec<Result<Fed, Error>>, StdVec<u8>) {
-    let mut out = std::vec![0u8; room];
-    let mut feeds = StdVec::new();
+) -> (Buffer<Result<Fed, Error>>, Buffer<u8>) {
+    let mut out = Vec::from_elem_in(0u8, room, heap());
+    let mut feeds = Vec::new_in(heap());
     let mut at = 0usize;
     let mut sizes = splits.iter().copied().chain(core::iter::repeat(usize::MAX));
     while at < stream.len() && !i.is_done() {
@@ -941,7 +1041,7 @@ fn run_into<P: Planted<DeflatePlant>>(
         }
     }
     feeds.push(i.finish().map(|()| Fed { consumed: 0, done: true }));
-    out.truncate(i.written() as usize);
+    out.truncate(usize::try_from(i.written()).expect("written into a slice"));
     (feeds, out)
 }
 
@@ -949,7 +1049,7 @@ fn run_into<P: Planted<DeflatePlant>>(
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum FastBroken {
     /// The fast loop answered a feed otherwise than the careful decoder.
-    Answers { fast: String, careful: String },
+    Answers { fast: Message, careful: Message },
     /// The fast loop wrote other bytes.
     Bytes { fast: usize, careful: usize },
 }
@@ -967,13 +1067,35 @@ impl fmt::Display for FastBroken {
     }
 }
 
-blaze_sim::plants! {
-    /// The bugs planted in the fast loop.
-    enum FastPlant breaks FastBroken {
-        /// The fast loop as it is.
-        None,
-        /// Every match copied from one byte farther back: the answers agree, the bytes do not.
-        FastDistanceOffByOne => FastBroken::Bytes { .. },
+/// The bugs planted in the fast loop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastPlant {
+    /// The fast loop as it is.
+    None,
+    /// Every match copied from one byte farther back: the answers agree, the bytes do not.
+    FastDistanceOffByOne,
+}
+
+impl Plants for FastPlant {}
+
+impl Plant<FastBroken> for FastPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::FastDistanceOffByOne];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::FastDistanceOffByOne => "FastDistanceOffByOne",
+        }
+    }
+
+    fn breaks(self) -> Expect<FastBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::FastDistanceOffByOne => Expect::new("FastBroken::Bytes { .. }", |broken| {
+                matches!(broken, FastBroken::Bytes { .. })
+            }),
+        }
     }
 }
 
@@ -1000,8 +1122,8 @@ fn fast_equals_careful(
     let careful = run_into(crate::InflateInto::careful(limits), stream, room, splits);
     if fast.0 != careful.0 {
         return Err(Broken::Oracle(FastBroken::Answers {
-            fast: format!("{:?}", fast.0),
-            careful: format!("{:?}", careful.0),
+            fast: format(heap(), format_args!("{:?}", fast.0)),
+            careful: format(heap(), format_args!("{:?}", careful.0)),
         }));
     }
     if fast.1 != careful.1 {
@@ -1011,16 +1133,16 @@ fn fast_equals_careful(
 }
 
 /// The streams the twin test reads: the crate's own source by every encoder at hand.
-fn corpus() -> StdVec<StdVec<u8>> {
+fn corpus() -> Buffer<Buffer<u8>> {
     let files: [&[u8]; 4] =
         [include_bytes!("inflate.rs"), include_bytes!("deflate.rs"), include_bytes!("tables.rs"), include_bytes!("tests.rs")];
-    let mut streams = StdVec::new();
+    let mut streams = Vec::new_in(heap());
     for file in files {
         for level in [Level::Store, Level::Fast, Level::Default] {
-            streams.push(compress(file, level, &[], NoPlant).as_slice().to_vec());
+            streams.push(compress(file, level, &[], NoPlant));
         }
         for level in [1, 6, 9] {
-            streams.push(miniz_oxide::deflate::compress_to_vec(file, level));
+            streams.push(Vec::from_iter_in(miniz_oxide::deflate::compress_to_vec(file, level), heap()));
         }
     }
     streams
@@ -1031,8 +1153,8 @@ fn the_fast_loop_equals_the_careful_decoder() {
     let streams = corpus();
     check(Config::cases(300), |tape| {
         let mut stream = match tape.coin("corpus or shaped") {
-            true => streams[tape.index(streams.len(), "stream")].clone(),
-            false => compress(&shaped(tape), level(tape), &[], NoPlant).as_slice().to_vec(),
+            true => Vec::from_slice_in(&streams[tape.index(streams.len(), "stream")], heap()),
+            false => compress(&shaped(tape), level(tape), &[], NoPlant),
         };
         // A truncation, a corrupted byte, both or neither.
         if tape.coin("truncate") && !stream.is_empty() {
@@ -1056,7 +1178,8 @@ fn the_fast_loop_equals_the_careful_decoder() {
 /// The fast loop's control: a periodic input at the fast level, all matches of short distance.
 fn fast_periodic(tape: &Tape, plant: impl Planted<DeflatePlant>) -> Result<(), Broken<FastBroken>> {
     let period = tape.bytes(2..=15, "period");
-    let data: StdVec<u8> = (0..tape.int_in(2_000usize..=20_000, "len")).map(|i| period[i % period.len()]).collect();
+    let len = tape.int_in(2_000usize..=20_000, "len");
+    let data = Vec::from_iter_in(period.iter().copied().cycle().take(len), heap());
     let stream = compress(&data, Level::Fast, &[], NoPlant);
     fast_equals_careful(&stream, LOOSE, data.len() + 300, &[], plant)
 }
@@ -1069,9 +1192,9 @@ fn every_fast_loop_plant_is_caught_by_its_invariant() {
 #[test]
 fn the_fast_loop_equals_the_careful_decoder_at_every_truncation() {
     let file = include_bytes!("tables.rs");
-    for stream in
-        [compress(file, Level::Default, &[], NoPlant).as_slice().to_vec(), miniz_oxide::deflate::compress_to_vec(file, 9)]
-    {
+    let ours = compress(file, Level::Default, &[], NoPlant);
+    let theirs = miniz_oxide::deflate::compress_to_vec(file, 9);
+    for stream in [ours.as_slice(), theirs.as_slice()] {
         for keep in 0..=stream.len() {
             if let Err(why) = fast_equals_careful(&stream[..keep], LOOSE, file.len() + 300, &[], NoPlant) {
                 panic!("cut at {keep} of {}: {why}", stream.len());
@@ -1092,7 +1215,7 @@ fn dynamic_lengths_reject_invalid_precodes_and_repeats() {
         (0, &[(1, 1), (127, 7), (1, 1), (110, 7)][..], Why::RepeatPastEnd),
         (0, &[(1, 1), (127, 7), (1, 1), (109, 7)][..], Why::NoEndOfBlock),
     ] {
-        let mut fields = StdVec::from([(5, 3), (0, 14), (1, 3), (len17, 3), (1, 3), (0, 3)]);
+        let mut fields = Vec::from_array_in([(5, 3), (0, 14), (1, 3), (len17, 3), (1, 3), (0, 3)], heap());
         fields.extend_from_slice(runs);
         let stream = pack_bits(&fields);
         let splits = [1; 6];
@@ -1166,13 +1289,13 @@ fn dynamic_distance_slots_and_missing_codes() {
             (0, 1, Some(Tree::Literals)),
             (1, 1, Some(Tree::Distances)),
         ] {
-            let mut fields = StdVec::from([
+            let mut fields = Vec::from_array_in([
                 (5, 3), (hlit, 5), (hdist, 5), (14, 4),
                 (0, 6), (1, 3), (0, 32), (0, 10), (1, 3),
                 (1, 1), (127, 7), (1, 1), (107, 7), // 256 zeros
                 (0, 1 + hlit), // end, optionally length 3
                 (1, 1), (hdist - 10, 7), // no distance codes
-            ]);
+            ], heap());
             fields.push((bit, 1));
             let stream = pack_bits(&fields);
             let expected = match bad {

@@ -26,7 +26,7 @@
 
 use std::string::{String, ToString};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
 use blaze_expand::seen::SeenRoot;

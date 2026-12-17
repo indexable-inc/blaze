@@ -2,7 +2,7 @@
 //! `quick_error!` shape: `#![recursion_limit = "256"]` at the crate root allowing a >128-deep
 //! recursive `macro_rules!` chain in a submodule to expand its enum, variants, and impls).
 
-use std::fmt::Write as _;
+use core::fmt::Write as _;
 use std::format;
 use std::string::String;
 
@@ -15,7 +15,7 @@ use crate::names_record::{NamesRecord, Verified, encode};
 use crate::resolve::{CrateNames, MadeNote, NamesError, NamesNote, SourceTexts, aligned};
 use crate::task::Serial;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 struct CrateFiles<'a>(&'a [(&'a str, &'a str)]);
 

@@ -3,13 +3,12 @@
 //! planted-bug control.
 
 use core::fmt;
-use std::{format, string::String as StdString, string::ToString};
 
 use blaze_mem::{Frame, Tag};
 
-use blaze_data::{Int, Map, Value, value};
+use blaze_data::{Int, Map, ToValue, Value};
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String, Vec, cap};
-use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
+use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Planted, Point, PointId, Tape, check, controls};
 
 use crate::{
     CborPlant, Decoder, Encoder, Error, Event, Head, Limits, Reader, StreamError, StreamWhat, major,
@@ -47,6 +46,14 @@ fn refused(text: &str, alloc: Alloc<'_>) -> Error {
     }
 }
 
+fn map_value<'a, const N: usize>(alloc: Alloc<'a>, entries: [(&str, Value<Alloc<'a>>); N]) -> Value<Alloc<'a>> {
+    let mut map = Map::new_in(alloc);
+    for (key, value) in entries {
+        map.insert(String::from_str_in(key, alloc), value);
+    }
+    Value::Map(map)
+}
+
 /// Appendix A's vectors that are deterministic: read as the value, and the value written back
 /// as the same bytes.
 #[test]
@@ -55,61 +62,61 @@ fn appendix_a_reads_and_writes_back() {
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let ints: &[(&str, Value<Alloc<'_>>)] = &[
-        ("00", value!(in alloc; 0)),
-        ("01", value!(in alloc; 1)),
-        ("0a", value!(in alloc; 10)),
-        ("17", value!(in alloc; 23)),
-        ("1818", value!(in alloc; 24)),
-        ("1819", value!(in alloc; 25)),
-        ("1864", value!(in alloc; 100)),
-        ("1903e8", value!(in alloc; 1000)),
-        ("1a000f4240", value!(in alloc; 1_000_000)),
-        ("1b000000e8d4a51000", value!(in alloc; 1_000_000_000_000u64)),
-        ("1bffffffffffffffff", value!(in alloc; u64::MAX)),
-        ("20", value!(in alloc; -1)),
-        ("29", value!(in alloc; -10)),
-        ("3863", value!(in alloc; -100)),
-        ("3903e7", value!(in alloc; -1000)),
-        ("3b7fffffffffffffff", value!(in alloc; i64::MIN)),
-        ("f90000", value!(in alloc; 0.0)),
-        ("f98000", value!(in alloc; -0.0)),
-        ("f93c00", value!(in alloc; 1.0)),
-        ("fb3ff199999999999a", value!(in alloc; 1.1)),
-        ("f93e00", value!(in alloc; 1.5)),
-        ("f97bff", value!(in alloc; 65504.0)),
-        ("fa47c35000", value!(in alloc; 100_000.0)),
-        ("fa7f7fffff", value!(in alloc; 3.4028234663852886e38)),
-        ("fb7e37e43c8800759c", value!(in alloc; 1.0e300)),
-        ("f90001", value!(in alloc; 5.960464477539063e-8)),
-        ("fa00000001", value!(in alloc; f64::from(f32::from_bits(1)))),
-        ("fb0000000000000001", value!(in alloc; f64::from_bits(1))),
-        ("f90400", value!(in alloc; 0.00006103515625)),
-        ("f9c400", value!(in alloc; -4.0)),
-        ("fbc010666666666666", value!(in alloc; -4.1)),
-        ("f97c00", value!(in alloc; f64::INFINITY)),
-        ("f97e00", value!(in alloc; f64::NAN)),
-        ("f9fc00", value!(in alloc; f64::NEG_INFINITY)),
-        ("f4", value!(in alloc; false)),
-        ("f5", value!(in alloc; true)),
-        ("f6", value!(in alloc; null)),
-        ("60", value!(in alloc; "")),
-        ("6161", value!(in alloc; "a")),
-        ("6449455446", value!(in alloc; "IETF")),
-        ("62225c", value!(in alloc; "\"\\")),
-        ("62c3bc", value!(in alloc; "\u{fc}")),
-        ("63e6b0b4", value!(in alloc; "\u{6c34}")),
-        ("64f0908591", value!(in alloc; "\u{10151}")),
-        ("80", value!(in alloc; [])),
-        ("83010203", value!(in alloc; [1, 2, 3])),
-        ("8301820203820405", value!(in alloc; [1, [2, 3], [4, 5]])),
+        ("00", 0.to_value(alloc)),
+        ("01", 1.to_value(alloc)),
+        ("0a", 10.to_value(alloc)),
+        ("17", 23.to_value(alloc)),
+        ("1818", 24.to_value(alloc)),
+        ("1819", 25.to_value(alloc)),
+        ("1864", 100.to_value(alloc)),
+        ("1903e8", 1000.to_value(alloc)),
+        ("1a000f4240", 1_000_000.to_value(alloc)),
+        ("1b000000e8d4a51000", 1_000_000_000_000u64.to_value(alloc)),
+        ("1bffffffffffffffff", u64::MAX.to_value(alloc)),
+        ("20", (-1).to_value(alloc)),
+        ("29", (-10).to_value(alloc)),
+        ("3863", (-100).to_value(alloc)),
+        ("3903e7", (-1000).to_value(alloc)),
+        ("3b7fffffffffffffff", i64::MIN.to_value(alloc)),
+        ("f90000", 0.0.to_value(alloc)),
+        ("f98000", (-0.0).to_value(alloc)),
+        ("f93c00", 1.0.to_value(alloc)),
+        ("fb3ff199999999999a", 1.1.to_value(alloc)),
+        ("f93e00", 1.5.to_value(alloc)),
+        ("f97bff", 65504.0.to_value(alloc)),
+        ("fa47c35000", 100_000.0.to_value(alloc)),
+        ("fa7f7fffff", 3.4028234663852886e38.to_value(alloc)),
+        ("fb7e37e43c8800759c", 1.0e300.to_value(alloc)),
+        ("f90001", 5.960464477539063e-8.to_value(alloc)),
+        ("fa00000001", f64::from(f32::from_bits(1)).to_value(alloc)),
+        ("fb0000000000000001", f64::from_bits(1).to_value(alloc)),
+        ("f90400", 0.00006103515625.to_value(alloc)),
+        ("f9c400", (-4.0).to_value(alloc)),
+        ("fbc010666666666666", (-4.1).to_value(alloc)),
+        ("f97c00", f64::INFINITY.to_value(alloc)),
+        ("f97e00", f64::NAN.to_value(alloc)),
+        ("f9fc00", f64::NEG_INFINITY.to_value(alloc)),
+        ("f4", false.to_value(alloc)),
+        ("f5", true.to_value(alloc)),
+        ("f6", Value::Null),
+        ("60", "".to_value(alloc)),
+        ("6161", "a".to_value(alloc)),
+        ("6449455446", "IETF".to_value(alloc)),
+        ("62225c", "\"\\".to_value(alloc)),
+        ("62c3bc", "\u{fc}".to_value(alloc)),
+        ("63e6b0b4", "\u{6c34}".to_value(alloc)),
+        ("64f0908591", "\u{10151}".to_value(alloc)),
+        ("80", Value::List(Vec::new_in(alloc))),
+        ("83010203", [1, 2, 3].to_value(alloc)),
+        ("8301820203820405", [1.to_value(alloc), [2, 3].to_value(alloc), [4, 5].to_value(alloc)].to_value(alloc)),
         (
             "98190102030405060708090a0b0c0d0e0f101112131415161718181819",
-            value!(in alloc; [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25].to_value(alloc),
         ),
-        ("a0", value!(in alloc; {})),
-        ("a26161016162820203", value!(in alloc; {"a": 1, "b": [2, 3]})),
-        ("826161a161626163", value!(in alloc; ["a", {"b": "c"}])),
-        ("a56161614161626142616361436164614461656145", value!(in alloc; {"a": "A", "b": "B", "c": "C", "d": "D", "e": "E"})),
+        ("a0", Value::Map(Map::new_in(alloc))),
+        ("a26161016162820203", map_value(alloc, [("a", 1.to_value(alloc)), ("b", [2, 3].to_value(alloc))])),
+        ("826161a161626163", ["a".to_value(alloc), map_value(alloc, [("b", "c".to_value(alloc))])].to_value(alloc)),
+        ("a56161614161626142616361436164614461656145", map_value(alloc, [("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("e", "E")].map(|(k, v)| (k, v.to_value(alloc))))),
     ];
     for (text, value) in ints {
         let bytes = hex(text, alloc);
@@ -168,7 +175,7 @@ fn each_deterministic_rule_refuses_its_breach() {
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     // Shortest heads: numbers, and every length's head.
-    assert_eq!(read(&hex("17", alloc), alloc), value!(in alloc; 23));
+    assert_eq!(read(&hex("17", alloc), alloc), 23.to_value(alloc));
     assert_eq!(refused("1817", alloc), Error { at: 0, why: why::NOT_SHORTEST });
     assert_eq!(refused("190017", alloc), Error { at: 0, why: why::NOT_SHORTEST });
     assert_eq!(refused("1a0000ffff", alloc), Error { at: 0, why: why::NOT_SHORTEST });
@@ -184,8 +191,8 @@ fn each_deterministic_rule_refuses_its_breach() {
     assert_eq!(refused("bfff", alloc), Error { at: 0, why: why::INDEFINITE });
     assert_eq!(refused("ff", alloc), Error { at: 0, why: why::INDEFINITE });
     // Keys in their encodings' bytewise order, the shorter first, none twice.
-    assert_eq!(read(&hex("a2 6162 01 626161 02", alloc), alloc), value!(in alloc; {"b": 1, "aa": 2}));
-    assert_eq!(to_vec_in(&value!(in alloc; {"aa": 2, "b": 1}), alloc).as_slice(), hex("a2 6162 01 626161 02", alloc).as_slice());
+    assert_eq!(read(&hex("a2 6162 01 626161 02", alloc), alloc), map_value(alloc, [("b", 1.to_value(alloc)), ("aa", 2.to_value(alloc))]));
+    assert_eq!(to_vec_in(&map_value(alloc, [("aa", 2.to_value(alloc)), ("b", 1.to_value(alloc))]), alloc).as_slice(), hex("a2 6162 01 626161 02", alloc).as_slice());
     assert_eq!(refused("a2 626161 02 6162 01", alloc), Error { at: 5, why: why::KEY_ORDER });
     assert_eq!(refused("a2 6162 01 6161 02", alloc), Error { at: 4, why: why::KEY_ORDER });
     assert_eq!(refused("a2 6161 01 6161 02", alloc), Error { at: 4, why: why::KEY_TWICE });
@@ -196,10 +203,10 @@ fn each_deterministic_rule_refuses_its_breach() {
     assert_eq!(refused("fb47efffffe0000000", alloc), Error { at: 0, why: why::FLOAT_NOT_SHORTEST });
     assert_eq!(refused("f97e01", alloc), Error { at: 0, why: why::NAN_NOT_CANONICAL });
     assert_eq!(refused("f9fe00", alloc), Error { at: 0, why: why::NAN_NOT_CANONICAL });
-    assert_eq!(to_vec_in(&value!(in alloc; f64::from_bits(0x7ff8_0000_0000_0001)), alloc).as_slice(), hex("f97e00", alloc).as_slice(), "every NaN is one");
-    assert_eq!(to_vec_in(&value!(in alloc; 1.0e-7), alloc).as_slice(), hex("fb3e7ad7f29abcaf48", alloc).as_slice());
-    assert_eq!(to_vec_in(&value!(in alloc; 0.5f32), alloc).as_slice(), hex("f93800", alloc).as_slice());
-    assert_eq!(to_vec_in(&value!(in alloc; f64::from(f32::MIN_POSITIVE)), alloc).as_slice(), hex("fa00800000", alloc).as_slice());
+    assert_eq!(to_vec_in(&f64::from_bits(0x7ff8_0000_0000_0001).to_value(alloc), alloc).as_slice(), hex("f97e00", alloc).as_slice(), "every NaN is one");
+    assert_eq!(to_vec_in(&1.0e-7.to_value(alloc), alloc).as_slice(), hex("fb3e7ad7f29abcaf48", alloc).as_slice());
+    assert_eq!(to_vec_in(&0.5f32.to_value(alloc), alloc).as_slice(), hex("f93800", alloc).as_slice());
+    assert_eq!(to_vec_in(&f64::from(f32::MIN_POSITIVE).to_value(alloc), alloc).as_slice(), hex("fa00800000", alloc).as_slice());
     // One value, then the end.
     assert_eq!(refused("0000", alloc), Error { at: 1, why: why::BYTES_AFTER });
     assert_eq!(refused("", alloc), Error { at: 0, why: why::END_AT_VALUE });
@@ -258,13 +265,6 @@ fn check_agrees_with_the_reader() {
     assert_eq!(crate::check(&swapped, Limits::DEFAULT, alloc), Err(Error { at: 4, why: why::KEY_ORDER }));
 }
 
-/// `body` on a thread with a 64 KiB stack, where a recursion on depth overflows long before a
-/// million levels.
-fn small_stack(body: impl FnOnce() + Send + 'static) {
-    let thread = std::thread::Builder::new().stack_size(64 << 10).spawn(body).unwrap();
-    thread.join().unwrap();
-}
-
 /// `n` levels, one-element arrays and one-entry maps (key `"k"`) by turns, around a `0`.
 fn nested<'a>(n: usize, alloc: Alloc<'a>) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a> {
     with alloc = alloc {
@@ -282,22 +282,20 @@ fn nested<'a>(n: usize, alloc: Alloc<'a>) -> LinearGuard<cap::Vec<u8>, impl FnOn
 }
 
 #[test]
-fn deep_nesting_reads_writes_and_drops_in_a_small_stack() {
+fn deep_nesting_reads_writes_copies_and_drops() {
     let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
-    small_stack(move || {
-        let erased = Erased::new(&frame);
-        let alloc = erased.handle();
-        for (n, limits) in [(128, Limits::DEFAULT), (1_000_000, Limits { most_depth: 1_000_000, ..Limits::DEFAULT })] {
-            let bytes = nested(n, alloc);
-            let value = read_in(&bytes, limits, alloc).unwrap();
-            assert_eq!(to_vec_in(&value, alloc).as_slice(), bytes.as_slice(), "write(read(bytes)) is the bytes");
-            let copy = value.copy_in(alloc);
-            assert_eq!(to_vec_in(&copy, alloc).as_slice(), bytes.as_slice(), "the copy writes the same");
-            assert_eq!(read_in(&nested(n + 1, alloc), limits, alloc).unwrap_err().why, why::TOO_DEEP);
-            drop(value);
-            drop(copy);
-        }
-    });
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    for (n, limits) in [(128, Limits::DEFAULT), (1_000_000, Limits { most_depth: 1_000_000, ..Limits::DEFAULT })] {
+        let bytes = nested(n, alloc);
+        let value = read_in(&bytes, limits, alloc).unwrap();
+        assert_eq!(to_vec_in(&value, alloc).as_slice(), bytes.as_slice(), "write(read(bytes)) is the bytes");
+        let copy = value.copy_in(alloc);
+        assert_eq!(to_vec_in(&copy, alloc).as_slice(), bytes.as_slice(), "the copy writes the same");
+        assert_eq!(read_in(&nested(n + 1, alloc), limits, alloc).unwrap_err().why, why::TOO_DEEP);
+        drop(value);
+        drop(copy);
+    }
 }
 
 /// The field reader blaze-watch's records are read with, as it was moved.
@@ -578,84 +576,83 @@ fn draw_value<'a>(tape: &Tape, depth: u32, alloc: Alloc<'a>) -> Value<Alloc<'a>>
 
 /// read(write(v)) == v (a NaN read back as the one NaN), the bytes written twice equal, and
 /// the decoder's events through the encoder give the same bytes.
-fn round_trip(tape: &Tape, alloc: Alloc<'_>, plant: impl Planted<CborPlant>) -> Result<(), Broken<TripBroken>> {
+fn round_trip<'a>(tape: &Tape, alloc: Alloc<'a>, plant: impl Planted<CborPlant>) -> Result<(), Broken<TripBroken<'a>>> {
     let v = draw_value(tape, 3, alloc);
     let mut bytes = Vec::new_in(alloc);
     write_into_planted(&v, &mut bytes, alloc, plant);
     // `check` takes what was written, as the reader below must (and refuses a planted breach
     // with the reader's error).
-    crate::check(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|error| {
-        Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), bytes: format!("{:02x?}", bytes.as_slice()), error })
-    })?;
-    let back = read_in(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|error| {
-        Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), bytes: format!("{:02x?}", bytes.as_slice()), error })
-    })?;
+    let back = match crate::check(bytes.as_slice(), Limits::SHIPPED, alloc)
+        .and_then(|()| read_in(bytes.as_slice(), Limits::SHIPPED, alloc))
+    {
+        Ok(back) => back,
+        Err(error) => return Err(Broken::Oracle(TripBroken::Unread { value: v, bytes, error })),
+    };
     let canonical = |x: &Value<Alloc<'_>>| to_vec_in(x, alloc);
     if canonical(&back) != bytes.as_slice() || (!has_nan(&v) && back != v) {
-        return Err(Broken::Oracle(TripBroken::Differs { value: format!("{v:?}"), back: format!("{back:?}") }));
+        return Err(Broken::Oracle(TripBroken::Differs { value: v, back }));
     }
     let mut out = Vec::new_in(alloc);
     let mut encoder = Encoder::new_in(&mut out, alloc);
     let mut decoder =
-        Decoder::new_in(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|e| Broken::Harness(e.to_string()))?;
+        Decoder::new_in(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|error| Broken::Oracle(TripBroken::Decoder { error }))?;
     while let Some(item) = decoder.next().map_err(|error| Broken::Oracle(TripBroken::Decoder { error }))? {
         encoder.event(&item.event).map_err(|error| Broken::Oracle(TripBroken::Encoder { error }))?;
     }
     encoder.finish().map_err(|error| Broken::Oracle(TripBroken::Encoder { error }))?;
+    drop(decoder);
     if out.as_slice() != bytes.as_slice() {
-        return Err(Broken::Oracle(TripBroken::Events {
-            events: format!("{:02x?}", out.as_slice()),
-            bytes: format!("{:02x?}", bytes.as_slice()),
-        }));
+        return Err(Broken::Oracle(TripBroken::Events { events: out, bytes }));
     }
     Ok(())
 }
 
 /// The round trip's invariants, each its own value (D165: a control names one by pattern).
 #[derive(Clone, PartialEq, Debug)]
-enum TripBroken {
+enum TripBroken<'a> {
     /// The bytes written for a value were refused by the reader.
-    Unread { value: StdString, bytes: StdString, error: Error },
+    Unread { value: Value<Alloc<'a>>, bytes: Vec<u8, Alloc<'a>>, error: Error },
     /// The value read back is not the one written, or writes other bytes.
-    Differs { value: StdString, back: StdString },
+    Differs { value: Value<Alloc<'a>>, back: Value<Alloc<'a>> },
     /// The decoder refused bytes the reader took.
     Decoder { error: Error },
     /// The encoder refused the decoder's events.
     Encoder { error: StreamError },
     /// The decoder's events through the encoder gave other bytes.
-    Events { events: StdString, bytes: StdString },
+    Events { events: Vec<u8, Alloc<'a>>, bytes: Vec<u8, Alloc<'a>> },
 }
 
-impl fmt::Display for TripBroken {
+impl fmt::Display for TripBroken<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TripBroken::Unread { value, bytes, error } => {
-                write!(f, "the round trip of {value} wrote {bytes}: {error}")
+                write!(f, "the round trip of {value:?} wrote {bytes:02x?}: {error}")
             }
-            TripBroken::Differs { value, back } => write!(f, "the round trip of {value} gave {back}"),
+            TripBroken::Differs { value, back } => write!(f, "the round trip of {value:?} gave {back:?}"),
             TripBroken::Decoder { error } => write!(f, "the decoder: {error}"),
             TripBroken::Encoder { error } => write!(f, "the encoder: {error}"),
-            TripBroken::Events { events, bytes } => write!(f, "events gave {events}, not {bytes}"),
+            TripBroken::Events { events, bytes } => write!(f, "events gave {events:02x?}, not {bytes:02x?}"),
         }
     }
 }
 
-blaze_sim::plants! {
-    /// The bugs planted in the writer, each with the invariant that must catch it.
-    enum TripPlant breaks TripBroken {
-        /// The writer as it is.
-        None,
-        /// Keys written in their bytes' order: the reader refuses the order of their encodings.
-        KeysBytewise => TripBroken::Unread { error: Error { why: why::KEY_ORDER, .. }, .. },
-    }
-}
+impl<'a> Plant<TripBroken<'a>> for CborPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::KeysBytewise];
 
-impl TripPlant {
-    /// The writer's plant this control plants.
-    fn planted(self) -> CborPlant {
+    fn name(self) -> &'static str {
         match self {
-            TripPlant::None => CborPlant::None,
-            TripPlant::KeysBytewise => CborPlant::KeysBytewise,
+            Self::None => "None",
+            Self::KeysBytewise => "KeysBytewise",
+        }
+    }
+
+    fn breaks(self) -> Expect<TripBroken<'a>> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::KeysBytewise => Expect::new("noncanonical key order", |failure| {
+                matches!(failure, TripBroken::Unread { error: Error { why: why::KEY_ORDER, .. }, .. })
+            }),
         }
     }
 }
@@ -682,7 +679,7 @@ fn every_writer_plant_is_caught_by_its_invariant() {
     let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
-    controls(Config::cases(400), |tape, plant: TripPlant| round_trip(tape, alloc, plant.planted()));
+    controls(Config::cases(400), |tape, plant: CborPlant| round_trip(tape, alloc, plant));
 }
 
 // The decoder's caps (D165): drawn down to their least legal values, each reached.
@@ -698,13 +695,27 @@ impl blaze_sim::Limits for Limits {
     }
 }
 
-blaze_sim::points! {
-    /// Where the decoder's limits simulation has to get.
-    enum CapPoint {
-        /// An input was refused for passing `most_bytes`.
-        TooLarge,
-        /// A container was refused for passing `most_depth`.
-        TooDeep,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CapPoint {
+    TooLarge,
+    TooDeep,
+}
+
+impl CapPoint {
+    const fn point_id(self) -> PointId {
+        match self {
+            Self::TooLarge => PointId::from_points_macro(concat!(module_path!(), "::CapPoint::TooLarge")),
+            Self::TooDeep => PointId::from_points_macro(concat!(module_path!(), "::CapPoint::TooDeep")),
+        }
+    }
+}
+
+impl Point for CapPoint {
+    const ALL: &'static [Self] = &[Self::TooLarge, Self::TooDeep];
+    const IDS: &'static [PointId] = &[Self::TooLarge.point_id(), Self::TooDeep.point_id()];
+
+    fn id(self) -> PointId {
+        self.point_id()
     }
 }
 
@@ -716,7 +727,7 @@ enum CapBroken {
     /// Refused as too deep at or under `most_depth`.
     DeepUnder { depth: usize, most: usize },
     /// Read although past a cap, or refused for another reason within both.
-    Wrong { len: usize, depth: usize, limits: Limits, got: StdString },
+    Wrong { len: usize, depth: usize, limits: Limits, got: Result<(), Error> },
 }
 
 impl fmt::Display for CapBroken {
@@ -725,7 +736,11 @@ impl fmt::Display for CapBroken {
             CapBroken::LargeUnder { len, most } => write!(f, "{len} bytes refused as past a cap of {most}"),
             CapBroken::DeepUnder { depth, most } => write!(f, "{depth} deep refused as past a cap of {most}"),
             CapBroken::Wrong { len, depth, limits, got } => {
-                write!(f, "{len} bytes {depth} deep under {limits:?}: {got}")
+                write!(f, "{len} bytes {depth} deep under {limits:?}: ")?;
+                match got {
+                    Ok(()) => f.write_str("read"),
+                    Err(error) => write!(f, "{error}"),
+                }
             }
         }
     }
@@ -745,7 +760,7 @@ fn caps(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broken<CapBroken>> {
     let v = draw_value(tape, 3, alloc);
     let bytes = to_vec_in(&v, alloc);
     let (len, depth) = (bytes.len(), depth_of(&v));
-    let wrong = |got: StdString| Broken::Oracle(CapBroken::Wrong { len, depth, limits, got });
+    let wrong = |got: Result<(), Error>| Broken::Oracle(CapBroken::Wrong { len, depth, limits, got });
     match read_in(bytes.as_slice(), limits, alloc) {
         Err(Error { why: why::TOO_LARGE, .. }) => {
             tape.reach(CapPoint::TooLarge);
@@ -761,8 +776,8 @@ fn caps(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broken<CapBroken>> {
                 false => Err(Broken::Oracle(CapBroken::DeepUnder { depth, most: limits.most_depth })),
             }
         }
-        Err(error) => Err(wrong(error.to_string())),
-        Ok(_) if len > limits.most_bytes || depth > limits.most_depth => Err(wrong(StdString::from("read"))),
+        Err(error) => Err(wrong(Err(error))),
+        Ok(_) if len > limits.most_bytes || depth > limits.most_depth => Err(wrong(Ok(()))),
         Ok(_) => Ok(()),
     }
 }

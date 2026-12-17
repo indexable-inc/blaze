@@ -1,5 +1,10 @@
 {
   "crate": "blaze-int",
+  "edition_2026_11_ready": false,
+  "edition_blockers": [
+    "Private impls!, widen!, narrow! and truncate! generate 43 widening, 89 narrowing and 60 truncation conversions with pair-specific const methods and trait impls.",
+    "Narrowed::stop and Cast::narrow_or_stop panic in production. blaze-cas/src/plain/extent.rs uses both Int::narrow_or_stop and const Cast::narrow_or_stop."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -30,6 +35,16 @@
       "summary": "Replace four integer edge and conversion test macros with generic functions.",
       "mechanism": "Keep table expansion for concrete const methods, trait implementations and test dispatch. Test-only casts remain independent oracles. Static review only.",
       "files": [
+        "crates/blaze-int/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H439",
+      "severity": "P2",
+      "summary": "Removed test std and casts. Consolidated table! and check_pairs! into impls! to retain exhaustive checks without duplicating conversion rows.",
+      "mechanism": "Static review only. Use core TryFrom, big-endian suffixes, fixed sign-extension cases, fmt::Write and two expected-panic tests. No dependencies, build script or integration tests.",
+      "files": [
+        "crates/blaze-int/src/lib.rs",
         "crates/blaze-int/src/tests.rs"
       ]
     }

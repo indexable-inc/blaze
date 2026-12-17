@@ -1,6 +1,7 @@
-use std::alloc::Global;
-use std::path::{Path, PathBuf};
-use std::string::{String, ToString};
+use core::fmt::Write;
+
+use blaze_own::FixedString;
+use blaze_sim::Root;
 
 use super::*;
 
@@ -61,7 +62,7 @@ fn patterns_match_as_glob_s_do() {
         ("é?", "éé", true),
     ];
     for &(pattern, text, want) in cases {
-        let parsed = Pattern::new_in(pattern, Global).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+        let parsed = Pattern::new_in(pattern, Root::default()).unwrap_or_else(|e| panic!("{pattern}: {e}"));
         assert_eq!(parsed.matches(text), want, "{pattern:?} on {text:?}");
         assert_eq!(naive(&parsed, text), want, "naive {pattern:?} on {text:?}");
     }
@@ -69,7 +70,7 @@ fn patterns_match_as_glob_s_do() {
 
 #[test]
 fn cloned_class_ranges_outlive_the_original() {
-    let copy = Pattern::new_in("[a-b]*[!x]*[α-γ]", Global).unwrap().clone();
+    let copy = Pattern::new_in("[a-b]*[!x]*[α-γ]", Root::default()).unwrap().clone();
     assert!(copy.matches("axzβ"));
     assert!(!copy.matches("axxβ"));
     assert!(!copy.matches("zxzβ"));
@@ -91,22 +92,24 @@ fn bad_patterns_are_glob_s_errors() {
         ("[!]", 0, Refusal::InvalidRange),
     ];
     for &(pattern, pos, refusal) in cases {
-        assert_eq!(Pattern::new_in(pattern, Global), Err(PatternError { pos, refusal }), "{pattern:?}");
+        assert_eq!(Pattern::new_in(pattern, Root::default()), Err(PatternError { pos, refusal }), "{pattern:?}");
     }
-    let shown = Pattern::new_in("[", Global).unwrap_err().to_string();
-    assert_eq!(shown, "Pattern syntax error near position 0: invalid range pattern");
+    let error = Pattern::new_in("[", Root::default()).unwrap_err();
+    let mut shown = FixedString::<64>::new();
+    write!(shown, "{error}").unwrap();
+    assert_eq!(shown.as_str(), "Pattern syntax error near position 0: invalid range pattern");
 }
 
 #[test]
 fn metachars_are_glob_s() {
-    assert!(!Pattern::new_in("abc", Global).unwrap().has_metachars());
+    assert!(!Pattern::new_in("abc", Root::default()).unwrap().has_metachars());
     for it in ["a*", "?", "[a]"] {
-        assert!(Pattern::new_in(it, Global).unwrap().has_metachars(), "{it}");
+        assert!(Pattern::new_in(it, Root::default()).unwrap().has_metachars(), "{it}");
     }
 }
 
 /// glob 0.3's matcher, backtracking, under its default options: the oracle for the table.
-fn naive(pattern: &Pattern<'_, Global>, text: &str) -> bool {
+fn naive(pattern: &Pattern<'_, Root>, text: &str) -> bool {
     #[derive(PartialEq)]
     enum Got {
         Match,
@@ -114,7 +117,7 @@ fn naive(pattern: &Pattern<'_, Global>, text: &str) -> bool {
         Entire,
     }
     // glob's `follows_separator` is read only under options cargo does not set, but for `**`.
-    fn from(tokens: &[Token], classes: &[Class], mut text: std::str::Chars<'_>) -> Got {
+    fn from(tokens: &[Token], classes: &[Class], mut text: core::str::Chars<'_>) -> Got {
         for (at, token) in tokens.iter().enumerate() {
             match token {
                 Token::AnySequence | Token::AnyRecursiveSequence => {
@@ -160,63 +163,68 @@ const LETTERS: &[char] = &['a', 'b', 'c', '/', '.'];
 /// The table matcher and the backtracker agree on every pattern that parses.
 #[test]
 fn the_table_is_the_backtracker() {
-    blaze_sim::check_kept(blaze_sim::Config::DEFAULT, blaze_sim::sim_kept!(), |tape| {
-        let pattern: String = tape.vec(0..=6, "pattern", |tape| *tape.one_of(PIECES, "piece")).concat();
-        let text: String = tape.vec(0..=8, "text", |tape| *tape.one_of(LETTERS, "char")).into_iter().collect();
-        if let Ok(parsed) = Pattern::new_in(&pattern, Global) {
+    let kept = blaze_sim::kept::File::new(include_str!("../sim-kept.tapes"), env!("CARGO_PKG_NAME"));
+    blaze_sim::check_kept(blaze_sim::Config::DEFAULT, kept, |tape| {
+        let mut pattern = FixedString::<30>::new();
+        for piece in tape.vec(0..=6, "pattern", |tape| *tape.one_of(PIECES, "piece")) {
+            pattern.try_push_str(piece).unwrap();
+        }
+        let mut text = FixedString::<8>::new();
+        for letter in tape.vec(0..=8, "text", |tape| *tape.one_of(LETTERS, "char")) {
+            text.try_push(letter).unwrap();
+        }
+        if let Ok(parsed) = Pattern::new_in(&pattern, Root::default()) {
             assert_eq!(parsed.matches(&text), naive(&parsed, &text), "{pattern:?} on {text:?}");
         }
     });
 }
 
-/// A tree in memory: each path a file (`false`) or a directory (`true`).
+/// Sorted fixture paths include parents. A trailing slash marks a directory.
 struct Mem {
-    entries: std::collections::BTreeMap<PathBuf, bool>,
-    dir_link: Option<PathBuf>,
-    denied: Option<PathBuf>,
+    entries: &'static [&'static str],
+    dir_link: Option<&'static str>,
+    denied: Option<&'static str>,
 }
 
 impl Mem {
-    fn of(paths: &[&str]) -> Mem {
-        let mut out = std::collections::BTreeMap::new();
-        for it in paths {
-            let path = Path::new(it.trim_end_matches('/'));
-            for dir in path.ancestors().skip(1) {
-                out.insert(dir.to_path_buf(), true);
-            }
-            out.insert(path.to_path_buf(), it.ends_with('/'));
-        }
-        Mem { entries: out, dir_link: None, denied: None }
+    fn of(entries: &'static [&'static str]) -> Mem {
+        Mem { entries, dir_link: None, denied: None }
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MemError {
+    PermissionDenied,
+    NotFound,
+}
+
 impl Tree for Mem {
-    type Error = std::io::Error;
+    type Error = MemError;
 
     fn exists(&self, path: &str) -> bool {
-        self.entries.contains_key(Path::new(path))
+        path == "/" || self.entries.iter().any(|entry| entry.trim_end_matches('/') == path)
     }
 
     fn is_dir(&self, path: &str) -> bool {
-        self.entries.get(Path::new(path)) == Some(&true)
+        path == "/" || self.entries.iter().any(|entry| entry.strip_suffix('/') == Some(path))
     }
 
     fn list(&self, path: &str) -> Result<cap::Vec<DirEntry>, Self::Error> using alloc: Alloc<'_> {
-        let path = Path::new(path);
-        if self.denied.as_deref() == Some(path) {
-            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        if self.denied == Some(path) {
+            return Err(MemError::PermissionDenied);
         }
-        if self.entries.get(path) != Some(&true) {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        if !self.is_dir(path) {
+            return Err(MemError::NotFound);
         }
         let mut out = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_alloc_elems(alloc));
-        for (child, dir) in &self.entries {
-            if child.parent() == Some(path) {
-                let name = child.file_name().unwrap().to_str().unwrap();
+        for entry in self.entries {
+            let child = entry.trim_end_matches('/');
+            let Some((parent, name)) = child.rsplit_once('/') else { continue };
+            if parent == path.trim_end_matches('/') {
                 out.reserve(1);
                 out.push(DirEntry {
                     name: cap::String::from_str(name),
-                    dir: *dir && self.dir_link.as_ref() != Some(child),
+                    dir: entry.ends_with('/') && self.dir_link != Some(child),
                 });
             }
         }
@@ -225,7 +233,7 @@ impl Tree for Mem {
 }
 
 fn assert_walk(tree: &Mem, pattern: &str, want: &[&str]) {
-    let erased = Erased::new(&Global);
+    let erased = Erased::new(Root::default());
     let a = erased.handle();
     let entries = with alloc = a { glob_in(tree, pattern).unwrap() };
     let entries = LinearGuard::new(entries, move |v| v.drop_with_alloc_elems(a));
@@ -238,23 +246,23 @@ fn assert_walk(tree: &Mem, pattern: &str, want: &[&str]) {
 
 #[test]
 fn directory_errors_keep_the_path_and_do_not_stop_siblings() {
-    let mut tree = Mem::of(&["/w/a/file", "/w/b/file"]);
-    tree.denied = Some(PathBuf::from("/w/a"));
-    let erased = Erased::new(&Global);
+    let mut tree = Mem::of(&["/w/", "/w/a/", "/w/a/file", "/w/b/", "/w/b/file"]);
+    tree.denied = Some("/w/a");
+    let erased = Erased::new(Root::default());
     let a = erased.handle();
     let entries = with alloc = a { glob_in(&tree, "/w/*/*").unwrap() };
     let entries = LinearGuard::new(entries, move |v| v.drop_with_alloc_elems(a));
     let [denied, found] = entries.as_slice() else { panic!("expected one error and one match") };
     assert_eq!(denied.path.as_str(), "/w/a");
-    assert_eq!(denied.status.as_ref().unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(denied.status, Err(MemError::PermissionDenied));
     assert_eq!(found.path.as_str(), "/w/b/file");
     assert!(found.status.is_ok());
 }
 
 #[test]
 fn globstar_matches_directory_links_without_recursing_through_them() {
-    let mut tree = Mem::of(&["/w/link/leaf", "/w/real/leaf"]);
-    tree.dir_link = Some(PathBuf::from("/w/link"));
+    let mut tree = Mem::of(&["/w/", "/w/link/", "/w/link/leaf", "/w/real/", "/w/real/leaf"]);
+    tree.dir_link = Some("/w/link");
     assert_walk(&tree, "/w/**", &["/w/link", "/w/real"]);
     assert_walk(&tree, "/w/**/leaf", &["/w/real/leaf"]);
     assert_walk(&tree, "/w/link/*", &["/w/link/leaf"]);
@@ -264,13 +272,23 @@ fn globstar_matches_directory_links_without_recursing_through_them() {
 #[test]
 fn deep_literal_walk_uses_the_worklist() {
     let tree = Mem::of(&["./"]);
-    let pattern = "./".repeat(16_384);
+    let storage = Erased::new(Root::default());
+    let a = storage.handle();
+    let mut pattern = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    with alloc = a {
+        for _ in 0..16_384 {
+            pattern.push_str("./");
+        }
+    };
     assert_walk(&tree, &pattern, &["."]);
 }
 
 #[test]
 fn a_walk_is_glob_s() {
-    let tree = Mem::of(&["/w/m/a/Cargo.toml", "/w/m/a/src/", "/w/m/b/", "/w/m/.c/", "/w/m/file", "/w/n/"]);
+    let tree = Mem::of(&[
+        "/w/", "/w/m/", "/w/m/.c/", "/w/m/a/", "/w/m/a/Cargo.toml", "/w/m/a/src/",
+        "/w/m/b/", "/w/m/file", "/w/n/",
+    ]);
     let cases: &[(&str, &[&str])] = &[
         ("/w/m/*", &["/w/m/.c", "/w/m/a", "/w/m/b", "/w/m/file"]),
         ("/w/m/*/", &["/w/m/.c", "/w/m/a", "/w/m/b"]),
@@ -290,7 +308,10 @@ fn a_walk_is_glob_s() {
 
 #[test]
 fn separated_globstars_expand_each_directory_once_per_position() {
-    let tree = Mem::of(&["/a/a/a/b/b/c", "/a/a/a/b/b/d/", "/a/a/a/b/b/e"]);
+    let tree = Mem::of(&[
+        "/a/", "/a/a/", "/a/a/a/", "/a/a/a/b/", "/a/a/a/b/b/",
+        "/a/a/a/b/b/c", "/a/a/a/b/b/d/", "/a/a/a/b/b/e",
+    ]);
     assert_walk(&tree, "/**/a/**/b/**/c", &["/a/a/a/b/b/c"]);
     assert_walk(&tree, "/**/a/**/b/**", &["/a/a/a/b/b", "/a/a/a/b/b/d"]);
     assert_walk(&tree, "/**/**/a/**/**/e", &["/a/a/a/b/b/e"]);
@@ -299,9 +320,18 @@ fn separated_globstars_expand_each_directory_once_per_position() {
 
 #[test]
 fn fixed_ends_and_single_stars_scale_with_characters() {
-    let fixed = "?".repeat(16_384);
-    let text = "é".repeat(16_384);
-    assert!(Pattern::new_in(&fixed, Global).unwrap().matches(&text));
-    let suffix = String::from("*") + &fixed;
-    assert!(Pattern::new_in(&suffix, Global).unwrap().matches(&text));
+    let storage = Erased::new(Root::default());
+    let a = storage.handle();
+    let mut suffix = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    let mut text = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    with alloc = a {
+        suffix.push('*');
+        for _ in 0..16_384 {
+            suffix.push('?');
+            text.push('é');
+        }
+    };
+    let fixed = suffix.strip_prefix('*').unwrap();
+    assert!(Pattern::new_in(fixed, Root::default()).unwrap().matches(&text));
+    assert!(Pattern::new_in(&suffix, Root::default()).unwrap().matches(&text));
 }

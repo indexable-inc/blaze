@@ -1,9 +1,20 @@
 {
   "crate": "blaze-zstd",
+  "edition_2026_11_ready": true,
+  "edition_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
+    {
+      "lane": "H439",
+      "severity": "P2",
+      "summary": "Remove six user macro calls from Zstd simulation diagnostics.",
+      "mechanism": "Call blaze_own::text::format with format_args! and pass the result to Broke::oracle. Static review of the blaze-2026.11 manifest and src found no remaining edition blockers. The two impl Deref return types are bounds on guarded test buffers.",
+      "files": [
+        "crates/blaze-zstd/src/tests.rs"
+      ]
+    },
     {
       "pr": 3925,
       "lane": "H43",

@@ -15,10 +15,10 @@
 //! on every read, or copy every file restored from the image.
 //!
 //! Costs: a [`Bytes`] or [`Text`] is 40 bytes (the slice, and the owner's tag and pointer);
-//! its deref is the slice, one load of a pointer and a length. The check is std's, after the
+//! its deref is the slice, one load of a pointer and a length. The check is core's, after the
 //! ASCII the bytes start with is skipped 64 bytes at a time.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_ext, ptr_metadata)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]

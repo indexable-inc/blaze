@@ -3,7 +3,7 @@
 //! text form against bitflags' own outputs, and a planted-bug control (rule 53): a complement
 //! that keeps undeclared bits, which the oracle must catch.
 
-use std::{format, string::String};
+use core::fmt::{self, Write};
 
 use blaze_sim::{Broke, Config, Tape};
 
@@ -76,38 +76,69 @@ impl Ops for KeepsUndeclared {
     }
 }
 
-fn same<T: PartialEq + core::fmt::Debug>(what: String, got: T, want: T) -> Result<(), Broke> {
-    if got == want { Ok(()) } else { Err(Broke::Oracle(format!("{what}: got {got:?}, the model {want:?}"))) }
+// The largest diagnostic has two u8 operands and two Option<u8> results.
+struct Text {
+    bytes: [u8; 128],
+    len: usize,
+}
+
+impl Text {
+    fn new() -> Self {
+        Self { bytes: [0; 128], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).expect("writes are UTF-8")
+    }
+}
+
+impl Write for Text {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
+        self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn failure(why: fmt::Arguments<'_>) -> Broke {
+    let mut text = Text::new();
+    text.write_fmt(why).expect("diagnostic fits");
+    Broke::oracle(text.as_str())
+}
+
+fn same<T: PartialEq + fmt::Debug>(what: fmt::Arguments<'_>, got: T, want: T) -> Result<(), Broke> {
+    if got == want { Ok(()) } else { Err(failure(format_args!("{what}: got {got:?}, the model {want:?}"))) }
 }
 
 /// The refinement: each operation on two drawn sets is the model's on their bits.
 fn case<O: Ops>(tape: &Tape) -> Result<(), Broke> {
     let (a, b) = (tape.int_in(0u8..=255, "a"), tape.int_in(0u8..=255, "b"));
     let (x, y) = (Set::from_bits_retain(a), Set::from_bits_retain(b));
-    same(format!("{a:#x} | {b:#x}"), (x | y).bits(), a | b)?;
-    same(format!("{a:#x} & {b:#x}"), (x & y).bits(), a & b)?;
-    same(format!("{a:#x} ^ {b:#x}"), (x ^ y).bits(), a ^ b)?;
-    same(format!("{a:#x} - {b:#x}"), (x - y).bits(), a & !b)?;
-    same(format!("!{a:#x}"), (!x).bits(), !a & SET_ALL)?;
-    same(format!("complement of {a:#x}"), O::from_bits_retain(a).complement().bits(), !a & SET_ALL)?;
-    same(format!("{a:#x} contains {b:#x}"), x.contains(y), a & b == b)?;
-    same(format!("{a:#x} intersects {b:#x}"), x.intersects(y), a & b != 0)?;
-    same(format!("from_bits {a:#x}"), Set::from_bits(a).map(|s| s.bits()), (a & !SET_ALL == 0).then_some(a))?;
-    same(format!("from_bits_truncate {a:#x}"), Set::from_bits_truncate(a).bits(), a & SET_ALL)?;
-    same(format!("{a:#x} is_all"), x.is_all(), a & SET_ALL == SET_ALL)?;
+    same(format_args!("{a:#x} | {b:#x}"), (x | y).bits(), a | b)?;
+    same(format_args!("{a:#x} & {b:#x}"), (x & y).bits(), a & b)?;
+    same(format_args!("{a:#x} ^ {b:#x}"), (x ^ y).bits(), a ^ b)?;
+    same(format_args!("{a:#x} - {b:#x}"), (x - y).bits(), a & !b)?;
+    same(format_args!("!{a:#x}"), (!x).bits(), !a & SET_ALL)?;
+    same(format_args!("complement of {a:#x}"), O::from_bits_retain(a).complement().bits(), !a & SET_ALL)?;
+    same(format_args!("{a:#x} contains {b:#x}"), x.contains(y), a & b == b)?;
+    same(format_args!("{a:#x} intersects {b:#x}"), x.intersects(y), a & b != 0)?;
+    same(format_args!("from_bits {a:#x}"), Set::from_bits(a).map(|s| s.bits()), (a & !SET_ALL == 0).then_some(a))?;
+    same(format_args!("from_bits_truncate {a:#x}"), Set::from_bits_truncate(a).bits(), a & SET_ALL)?;
+    same(format_args!("{a:#x} is_all"), x.is_all(), a & SET_ALL == SET_ALL)?;
     let mut z = x;
     z.insert(y);
-    same(format!("insert {b:#x} into {a:#x}"), z.bits(), a | b)?;
+    same(format_args!("insert {b:#x} into {a:#x}"), z.bits(), a | b)?;
     z.remove(y);
-    same(format!("remove {b:#x}"), z.bits(), (a | b) & !b)?;
+    same(format_args!("remove {b:#x}"), z.bits(), (a | b) & !b)?;
     z.set(y, true);
     z.toggle(x);
-    same(format!("set {b:#x}, toggle {a:#x}"), z.bits(), (((a | b) & !b) | b) ^ a)?;
+    same(format_args!("set {b:#x}, toggle {a:#x}"), z.bits(), (((a | b) & !b) | b) ^ a)?;
     // The iterator yields flags whose union is the set, and collecting it rebuilds the set.
-    same(format!("iter of {a:#x}"), x.iter().collect::<Set>().bits(), a)?;
+    same(format_args!("iter of {a:#x}"), x.iter().collect::<Set>().bits(), a)?;
     for (name, _) in x.iter_names() {
-        let flag = Set::from_name(name).ok_or_else(|| Broke::Oracle(format!("no flag named {name}")))?;
-        same(format!("{name} in {a:#x}"), x.contains(flag), true)?;
+        let flag = Set::from_name(name).ok_or_else(|| failure(format_args!("no flag named {name}")))?;
+        same(format_args!("{name} in {a:#x}"), x.contains(flag), true)?;
     }
     Ok(())
 }
@@ -158,15 +189,21 @@ fn the_oracle_catches_a_complement_that_keeps_undeclared_bits() {
 /// flag, a composite flag that adds no bit, and bits no flag names.
 #[test]
 fn debug_is_bitflags_text_form() {
-    assert_eq!(format!("{:?}", Set::empty()), "Set(0x0)");
-    assert_eq!(format!("{:?}", Set::A), "Set(A)");
-    assert_eq!(format!("{:?}", Set::A | Set::B), "Set(A | B)");
-    assert_eq!(format!("{:?}", Set::AB | Set::C), "Set(A | B | C)");
-    assert_eq!(format!("{:?}", Set::from_bits_retain(0b0100_0001)), "Set(A | 0x40)");
-    assert_eq!(format!("{:?}", Set::from_bits_retain(0b0100_0000)), "Set(0x40)");
-    let mut text = String::new();
+    for (flags, expected) in [
+        (Set::empty(), "Set(0x0)"),
+        (Set::A, "Set(A)"),
+        (Set::A | Set::B, "Set(A | B)"),
+        (Set::AB | Set::C, "Set(A | B | C)"),
+        (Set::from_bits_retain(0b0100_0001), "Set(A | 0x40)"),
+        (Set::from_bits_retain(0b0100_0000), "Set(0x40)"),
+    ] {
+        let mut text = Text::new();
+        write!(text, "{flags:?}").expect("set fits");
+        assert_eq!(text.as_str(), expected);
+    }
+    let mut text = Text::new();
     parser::to_writer(&(Own::X | Own::Y), &mut text).unwrap();
-    assert_eq!(text, "X | Y");
+    assert_eq!(text.as_str(), "X | Y");
     assert_eq!(<Own as Flags>::FLAGS.len(), 2);
     assert_eq!(Own::all().bits(), 0b10_0000_0001);
     assert_eq!(Own::from_bits(1 << 4), None);

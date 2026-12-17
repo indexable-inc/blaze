@@ -134,6 +134,14 @@ fn site() -> CallSite {
     CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) }
 }
 
+fn token_place(start: usize, end: usize, token: usize) -> (u32, u32, u32) {
+    (
+        u32::try_from(start).expect("token start"),
+        u32::try_from(end).expect("token end"),
+        u32::try_from(token).expect("token index"),
+    )
+}
+
 /// `m!()` of `macro_rules! m { () => { b!{ (Hidden) } } }` defined in [`DEP_KEY`]: its
 /// expansion rendered as `expand_decls` renders it, its tokens sealed with the call's key, and
 /// the nested call's input as [`ExpansionTokens::input`] cuts it (with that key and the
@@ -155,7 +163,7 @@ fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, GuardedS
         &expansion.tokens,
         Some(USER_KEY),
         |at| expansion.hygiene(at).mark.map(|mark| mark.site.krate),
-        &mut |token, start, end, _| places.push((start as u32, end as u32, token as u32)),
+        &mut |token, start, end, _| places.push(token_place(start, end, token)),
         Some(&mut words),
         None,
         alloc,
@@ -291,7 +299,7 @@ fn nested_input_indexes_follow_the_rendered_negative_literal_and_dollar_punctuat
         &stream, Some(USER_KEY), |_| Some(DEP_KEY),
         &mut |at, start, end, krate| {
             assert!(krate.is_none());
-            places.push((start as u32, end as u32, at as u32));
+            places.push(token_place(start, end, at));
         },
         Some(&mut words), None, alloc,
     ).expect("the stream renders");

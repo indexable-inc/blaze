@@ -20,6 +20,7 @@
 //! and 10,000 lookups take no allocator at all; the control decode allocates per table. The
 //! floor (rule 67) is printed, one line: `SCOPE RECORD IN PLACE: ...`.
 
+use blaze_own::blaze_int::idx;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -27,7 +28,7 @@ use std::vec::Vec;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::testing::Counting;
 use crate::guarded::GuardedVec;
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, Erased, Int};
 use blaze_surface::{
     Binding, BindingState, BuildError, CallShape, Def, DefKind, Edition, GlobEdge, Namespace, Origin, ProcKind,
     ScopeBuilder, ScopeEntry, Visibility,
@@ -40,7 +41,7 @@ use crate::resolve::aligned;
 use crate::scope_record::{CheckedHead, DepRecord, Module, ModuleBitmap, Parts, Verified, write};
 use crate::task::{MacroBody, MacroSrc, Serial, Variant};
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 const K0: &str = "#![no_core]
 #![feature(no_core, decl_macro)]
@@ -111,7 +112,7 @@ fn set32(bytes: &mut [u8], at: usize, v: u32) {
 
 fn key(tag: &str, i: usize) -> ItemKey {
     let mut bytes = [0u8; 40];
-    bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+    bytes[..8].copy_from_slice(&i.widen_to::<u64>().to_le_bytes());
     let tag = tag.as_bytes();
     let n = tag.len().min(32);
     bytes[8..8 + n].copy_from_slice(&tag[..n]);
@@ -130,7 +131,7 @@ fn names<'a>(prefix: &str, n: usize, buf: &'a mut GuardedVec<'_, u8>, g: Alloc<'
         buf.extend_from_slice(prefix.as_bytes());
         let mut x = i;
         loop {
-            buf.push(b'a' + (x % 26) as u8);
+            buf.push(b'a' + u8::try_from(x % 26).expect("base-26 digit"));
             x /= 26;
             if x == 0 {
                 break;
@@ -153,7 +154,7 @@ fn binding(def: ItemKey, i: usize) -> Binding {
         _ => Visibility::Restricted(key("restricted", i)),
     };
     let origin = if i % 2 == 0 { Origin::Declared } else { Origin::Import };
-    Binding { def: Def { key: def, kind: DefKind::Other }, vis, origin, expansion: (i % 3) as u16, state: BindingState::Determined }
+    Binding { def: Def { key: def, kind: DefKind::Other }, vis, origin, expansion: u16::try_from(i % 3).expect("expansion"), state: BindingState::Determined }
 }
 
 /// A module's exports scope: `entries` (sorted here) and `globs` (sorted here), written in `g`.
@@ -219,7 +220,7 @@ fn generated(bump: blaze_own::Bump<'static>) -> Vec<(&'static str, &'static [u8]
 
     // Many globs: one module with 400, and three names.
     let globs: Vec<GlobEdge> = (0..400)
-        .map(|i| GlobEdge { source: Def::module(key("source", i)), vis: if i % 2 == 0 { Visibility::Public } else { Visibility::Crate(crate_key(1)) }, expansion: (i % 4) as u16 })
+        .map(|i| GlobEdge { source: Def::module(key("source", i)), vis: if i % 2 == 0 { Visibility::Public } else { Visibility::Crate(crate_key(1)) }, expansion: u16::try_from(i % 4).expect("expansion") })
         .collect();
     let entries = [("a", 0), ("b", 1), ("c", 2)].map(|(n, i)| (Namespace::Values, n, binding(key("g", i), i)));
     let scope = scope_bytes(root, &entries, &globs, g);
@@ -504,7 +505,7 @@ fn hostile_bytes_are_refused_by_table_and_offset_never_a_panic() {
     bad[75] = 1;
     let as_inner = crate::scope_record::inner_binds(aligned(&bad, g), solved[0].names.root, "a");
     assert!(matches!(as_inner, Err(RecordRead::BadByte { what: "declarations in an inner record", .. })));
-    let base = le32(&k0, field(8) + 4) as usize;
+    let base = idx(le32(&k0, field(8) + 4));
     let mut bad = k0.clone();
     bad[base] = u8::MAX;
     assert!(matches!(check_or_read(&bad), Err(RecordRead::BadByte { at, .. }) if at == base));
@@ -521,14 +522,14 @@ fn hostile_bytes_are_refused_by_table_and_offset_never_a_panic() {
         for i in 0..SECTIONS.len() {
             let (count, at) = (le32(good, field(i)), le32(good, field(i) + 4));
             // A count one too many, past the end, or u32::MAX: refused, naming this section.
-            for c in [count.wrapping_add(1), good.len() as u32, u32::MAX] {
+            for c in [count.wrapping_add(1), u32::try_from(good.len()).expect("fixture fits u32"), u32::MAX] {
                 let mut bad = good.clone();
                 set32(&mut bad, field(i), c);
                 let e = check_or_read(&bad).err().unwrap_or_else(|| panic!("{what}: {} count {c} accepted", SECTIONS[i]));
                 assert_eq!(table_of(&e), Some(SECTIONS[i]), "{what}: {} count {c}: {e:?}", SECTIONS[i]);
             }
             // An offset moved: refused, naming the section whose rows end there.
-            for o in [at.wrapping_add(16), good.len() as u32 + 16, u32::MAX] {
+            for o in [at.wrapping_add(16), u32::try_from(good.len()).expect("fixture fits u32") + 16, u32::MAX] {
                 let mut bad = good.clone();
                 set32(&mut bad, field(i) + 4, o);
                 let e = check_or_read(&bad).err().unwrap_or_else(|| panic!("{what}: {} offset {o} accepted", SECTIONS[i]));
@@ -542,14 +543,14 @@ fn hostile_bytes_are_refused_by_table_and_offset_never_a_panic() {
         assert!(matches!(check_or_read(&bad), Err(RecordRead::Past { table: "crate name", at: 108 })), "{what}: a name past the strings");
         // A row lying about its run: the first enum's count, the first module's scope length.
         if le32(good, field(3)) > 0 {
-            let row = le32(good, field(3) + 4) as usize;
+            let row = idx(le32(good, field(3) + 4));
             let mut bad = good.clone();
             set32(&mut bad, row + 36, le32(good, row + 36) + 1);
             let e = check_or_read(&bad).err().unwrap_or_else(|| panic!("{what}: an enum's count one too many, accepted"));
             assert!(matches!(table_of(&e), Some("variant rows" | "enum rows")), "{what}: {e:?}");
         }
         if le32(good, field(1)) > 0 {
-            let row = le32(good, field(1) + 4) as usize;
+            let row = idx(le32(good, field(1) + 4));
             let mut bad = good.clone();
             set32(&mut bad, row + 36, le32(good, row + 36) + 16);
             assert!(check_or_read(&bad).is_err(), "{what}: a module scope 16 bytes long too many, accepted");
@@ -597,7 +598,7 @@ fn rebind_refuses_invalid_utf8_at_the_same_address() {
     bytes.copy_from_slice(&raw);
     let full = CheckedHead::check(bytes).expect("check");
     let lazy = CheckedHead::check_header(bytes).expect("header");
-    let strings = le32(bytes, field(6) + 4) as usize;
+    let strings = idx(le32(bytes, field(6) + 4));
     bytes[strings] = 0xff;
     let bitmap = ModuleBitmap::<1>::for_bytes(bytes);
     for head in [full, lazy] {

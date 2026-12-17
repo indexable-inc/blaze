@@ -6,7 +6,8 @@
 // lint's `blaze::std_use` reads it as test code.
 #![cfg(test)]
 
-use std::cell::RefCell;
+use blaze_own::blaze_int::idx;
+use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::format;
 use std::string::String;
@@ -31,7 +32,7 @@ impl SolvedCrates {
     fn holding(&self, module: ItemKey) -> Option<&'static RefCell<Cells<'static, N>>> {
         self.crates.borrow().iter().map(|c| c.2).find(|c| {
             let c = c.borrow();
-            c.by_key.get(&module).map_or(false, |&m| !c.modules[m as usize].foreign)
+            c.by_key.get(&module).map_or(false, |&m| !c.modules[idx(m)].foreign)
         })
     }
 }
@@ -126,9 +127,9 @@ pub(crate) fn solve_world<F: ScopeFacts<Name = N>>(
         let mut c = Cells::load_planted(facts, root, Some(solved), plant, alloc).map_err(|e| format!("crate {krate:?}: the load: {e}"))?;
         let mut order: Vec<u32> = Vec::new();
         if let Some(tape) = tape {
-            let mut left: Vec<u32> = (0..c.items.len() as u32).collect();
+            let mut left: Vec<u32> = (0..u32::try_from(c.items.len()).expect("fixture fits u32")).collect();
             while !left.is_empty() {
-                order.push(left.remove(tape.below(left.len() as u64, "push order") as usize));
+                order.push(left.remove(tape.index(left.len(), "push order")));
             }
         }
         c.run(facts, &expand, &order).map_err(|e| format!("crate {krate:?}: the run: {e}"))?;

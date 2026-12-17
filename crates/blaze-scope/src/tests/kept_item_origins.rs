@@ -7,6 +7,7 @@
 //! a keep call (resolve.rs `keep_item`). That call's text kept no origins (`Rewritten`), so no
 //! reader could walk from the head to the file entry the call is at, and no `Signature` covered it.
 
+use blaze_own::blaze_int::idx;
 use blaze_expand::origin_column::{InputShape, Mapped, TextOrigin, input_places, map_range};
 use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads};
 use blaze_id::{ContentId, CrateItemKey};
@@ -95,14 +96,14 @@ fn a_kept_item_s_origins_name_its_entry() {
     assert_eq!(view.column.len(), places.len(), "a row a token");
     for (i, &(start, end)) in places.iter().enumerate() {
         let row = view.column.row(i);
-        assert_eq!((row.start, row.end, row.origin, row.mark), (start, end, TextOrigin::Input(i as u32), None), "row {i}");
+        assert_eq!((row.start, row.end, row.origin, row.mark), (start, end, TextOrigin::Input(u32::try_from(i).expect("fixture fits u32")), None), "row {i}");
     }
     // A range in the kept text maps to the user's bytes: `u16` of field `b`.
-    let at = made.text.find("u16").expect("the kept text holds `b: u16`") as u32;
+    let at = u32::try_from(made.text.find("u16").expect("the kept text holds `b: u16`")).expect("token offset");
     let Mapped::Input { first, last } = map_range(view.column, at, at + 3) else { panic!("`u16` is an input token") };
     let input_at = entry.range.start + view.input_start;
-    let written = &USER[input_at as usize..(input_at + view.input_len) as usize];
+    let written = &USER[idx(input_at)..idx(input_at + view.input_len)];
     let written_places = input_places(written, InputShape::Whole, Edition::E2021, alloc).expect("the call's input lexes");
-    let (start, end) = (input_at + written_places[first as usize].0, input_at + written_places[last as usize].1);
-    assert_eq!((start as usize, &USER[start as usize..end as usize]), (USER.find("u16").expect("the file holds `u16`"), "u16"), "`u16` maps to its own bytes");
+    let (start, end) = (input_at + written_places[idx(first)].0, input_at + written_places[idx(last)].1);
+    assert_eq!((idx(start), &USER[idx(start)..idx(end)]), (USER.find("u16").expect("the file holds `u16`"), "u16"), "`u16` maps to its own bytes");
 }

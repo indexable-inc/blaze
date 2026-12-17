@@ -2,9 +2,8 @@
 //! ignore patterns (git's `t3070-wildmatch.sh` rows that are about one path), every refusal,
 //! and the matcher against a naive recursive reference as a property.
 
-use std::string::String as StdString;
-
-use blaze_sim::{Config, check};
+use blaze_own::{DropWith, Erased, FixedString, LinearGuard, cap};
+use blaze_sim::{Config, Root, check};
 
 use super::*;
 
@@ -203,9 +202,9 @@ mod reference {
 #[test]
 fn property_matches_the_recursive_reference() {
     check(Config::DEFAULT, |tape| {
-        let draw = |label: &'static str, wild: bool| -> StdString {
+        let draw = |label: &'static str, wild: bool| -> FixedString<11> {
             let count: usize = tape.int_in(1..=4, label);
-            let mut text = StdString::new();
+            let mut text = FixedString::new();
             for _ in 0..count {
                 let choice: u8 = tape.int_in(0..=if wild { 6 } else { 2 }, label);
                 let segment = match choice {
@@ -218,9 +217,9 @@ fn property_matches_the_recursive_reference() {
                     _ => "?b",
                 };
                 if !text.is_empty() {
-                    text.push('/');
+                    text.try_push('/').unwrap();
                 }
-                text.push_str(segment);
+                text.try_push_str(segment).unwrap();
             }
             text
         };
@@ -236,10 +235,21 @@ fn property_matches_the_recursive_reference() {
 
 #[test]
 fn long_anchored_suffixes_and_disjoint_star_runs() {
-    let segments = "a/".repeat(16_384);
-    let pattern = StdString::from("**/") + &segments + "b";
-    assert!(pat(&pattern).matches(&(segments.clone() + "b")));
-    assert!(!pat(&pattern).matches(&(segments.repeat(2) + "c")));
+    let storage = Erased::new(Root::default());
+    let a = storage.handle();
+    let mut pattern = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    let mut longer = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    with alloc = a {
+        pattern.push_str("**/");
+        for _ in 0..16_384 {
+            pattern.push_str("a/");
+            longer.push_str("a/a/");
+        }
+        pattern.push('b');
+        longer.push('c');
+    };
+    assert!(pat(&pattern).matches(pattern.strip_prefix("**/").unwrap()));
+    assert!(!pat(&pattern).matches(&longer));
     assert!(pat("**/**/x").matches("x"));
     assert!(!pat("a/**/x").matches("x"));
     assert!(pat("α*β**γ*δ").matches("αβγδ"));

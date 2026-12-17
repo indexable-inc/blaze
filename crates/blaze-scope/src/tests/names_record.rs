@@ -22,7 +22,7 @@ use crate::names_record::{LoadNames, RecordNames, encode};
 use crate::resolve::{CrateNames, Names, aligned};
 use crate::task::Serial;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 const CRATES: [&str; 4] = ["k0", "k1", "k2", "k3"];
 const MODULES: [&str; 5] = ["g", "h", "u0", "u1", "u2"];
 const LEAVES: [&str; 8] = ["x", "y", "z", "px", "py", "pz", "named", "g"];

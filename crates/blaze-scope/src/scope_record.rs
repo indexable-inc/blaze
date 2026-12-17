@@ -1445,7 +1445,7 @@ mod bzcs_v12_export_bloom_tests {
             let alloc = heap.alloc();
             let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
             let bump = arena.arena().bump();
-            let krate = CrateItemKey(ContentId::of("bzcs v12 krate", &[tape.range(0..256, "k") as u8]));
+            let krate = CrateItemKey(ContentId::of("bzcs v12 krate", &[u8::try_from(tape.range(0..256, "k")).expect("byte draw")]));
             let root = key("root");
             let sub = key("sub");
 
@@ -1575,14 +1575,14 @@ mod bzcs_v12_export_bloom_tests {
         let record = DepRecord::open(lazy.bind_cache(&cache));
         assert!(record.scope(root).is_some());
         assert!(record.scope(root).is_some());
-        let blob_at = le32(&raw, field_of(BLOB) + 4) as usize;
+        let blob_at = idx(le32(&raw, field_of(BLOB) + 4));
         raw[blob_at] ^= 1;
         let copied = crate::resolve::aligned(&raw, bump);
         let other = Verified::check_header(copied).expect("intact outer header");
         assert!(DepRecord::open(other.bind_cache(&cache)).scope(root).is_none());
         assert!(Verified::check(copied).is_err());
         raw[blob_at] ^= 1;
-        let mod_at = le32(&raw, field_of(MODULES) + 4) as usize;
+        let mod_at = idx(le32(&raw, field_of(MODULES) + 4));
         raw[mod_at + 48] ^= 0xFF;
         let aligned_corrupt = crate::resolve::aligned(&raw, bump);
         assert!(matches!(Verified::check(aligned_corrupt), Err(RecordRead::BadByte { what: "module export bloom", .. })));

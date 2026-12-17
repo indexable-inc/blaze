@@ -1,9 +1,23 @@
 {
   "crate": "blaze-base64",
+  "edition_2026_11_ready": false,
+  "edition_blockers": [
+    "Alphabet::new can panic on non-ASCII, padding or repeated symbols at runtime. Returning a typed error requires porting the const Alphabet callers SPECIAL and NUL in crates/blaze-json/src/tests.rs:300-301."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
+    {
+      "lane": "H439",
+      "severity": "P2",
+      "summary": "Removed test std imports and the plants! invocation.",
+      "mechanism": "Use allocator-backed Blaze buffers, core formatting and a direct Plant implementation on Base64Plant. Static review found no casts, build script, integration tests or external normal dependencies.",
+      "files": [
+        "crates/blaze-base64/src/lib.rs",
+        "crates/blaze-base64/src/tests.rs"
+      ]
+    },
     {
       "pr": 3909,
       "lane": "H49",

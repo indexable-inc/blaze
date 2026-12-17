@@ -42,9 +42,6 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-extern crate std;
-
-#[cfg(test)]
 mod tests;
 
 use core::{
@@ -257,7 +254,7 @@ macro_rules! bitflags {
             }
         }
 
-        $crate::__flags! { $Name: $T { $($(#[$inner])* const $Flag = $value;)* } }
+        $crate::bitflags! { @flags $Name: $T { $($(#[$inner])* const $Flag = $value;)* } }
 
         $crate::bitflags! { $($rest)* }
     };
@@ -286,19 +283,13 @@ macro_rules! bitflags {
             }
         }
 
-        $crate::__flags! { $Name: $T { $($(#[$inner])* const $Flag = $value;)* } }
+        $crate::bitflags! { @flags $Name: $T { $($(#[$inner])* const $Flag = $value;)* } }
 
         $crate::bitflags! { $($rest)* }
     };
     () => {};
-}
-
-/// The flags, the set operations and the trait impls of both forms of [`bitflags!`], over the
-/// type's `bits` and `from_bits_retain`.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __flags {
-    ($Name:ident: $T:ty { $($(#[$inner:meta])* const $Flag:ident = $value:expr;)* }) => {
+    // Shared implementations over the two forms' bits and from_bits_retain.
+    (@flags $Name:ident: $T:ty { $($(#[$inner:meta])* const $Flag:ident = $value:expr;)* }) => {
         impl $Name {
             $(
                 $(#[$inner])*

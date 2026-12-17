@@ -10,7 +10,7 @@
 //! text and asked cfg atoms are unchanged has the expansion it had.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::vec;
 use std::vec::Vec;
 
@@ -23,7 +23,7 @@ use crate::resolve::{CrateInput, aligned};
 use crate::task::{ExpandPart, Par};
 use blaze_ids::producer::{Expander, ProducerId, Producers, Row};
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// The library: two builtin derives and a `macro_rules!` macro.
 const DEP: &str = "#![no_core]

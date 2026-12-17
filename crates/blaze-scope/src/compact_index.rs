@@ -424,10 +424,10 @@ mod tests {
         CompactSymbolEntry {
             parent_mod: i / 97,
             name_sym: i % 97,
-            ns: (i % 3) as u8,
+            ns: (i % 3).truncate_to::<u8>(),
             item_id: i,
             row: ItemIndexRow {
-                kind_vis_flags: ItemIndexRow::pack(i as u8, 2, 3, 0x81),
+                kind_vis_flags: ItemIndexRow::pack(i.truncate_to::<u8>(), 2, 3, 0x81),
                 head_off: i * 7,
                 body_off: if i % 2 == 0 { BODYLESS } else { i * 11 },
             },
@@ -440,7 +440,7 @@ mod tests {
         for n in [0u32, 1, 2, 100, 10_000, 12_345] {
             let entries = GuardedVec::from_iter_in((0..n).rev().map(entry), alloc);
             let index = CompactSymbolIndex::build(&entries, alloc, alloc);
-            assert_eq!(index.len(), n as usize);
+            assert_eq!(index.len(), idx(n));
             assert_eq!(index.is_empty(), n == 0);
             assert_eq!(index.row(n), None);
             assert_eq!(index.row(u32::MAX), None);
@@ -454,12 +454,12 @@ mod tests {
                     entry(id).key() == (m, name, space)
                 }), Some(e.item_id));
                 assert_eq!((e.row.kind(), e.row.visibility(), e.row.edition(), e.row.flags()),
-                    (e.item_id as u8, 2, 3, 0x81));
+                    (e.item_id.truncate_to::<u8>(), 2, 3, 0x81));
             }
-            let bytes = 19 * n as usize + (5 * n as usize + 15) / 16
+            let bytes = 19 * idx(n) + (5 * idx(n) + 15) / 16
                 + 4 * (index.prefixes.len() + index.seeds.len());
             assert_eq!(index.memory_bytes(), bytes);
-            assert!(bytes <= n as usize * 20);
+            assert!(bytes <= idx(n) * 20);
         }
     }
 
@@ -513,8 +513,8 @@ mod tests {
             assert_eq!(index.lookup(p, s + 97, ns), None);
             assert_eq!(index.lookup(p, s, (ns + 1) % 3), None);
             let bits = mix(1 + u64::from(e.item_id));
-            let absent = (bits >> 32) as u32 | 0x8000_0000;
-            assert_eq!(index.lookup(absent, bits as u32, ns), None);
+            let absent = (bits >> 32).truncate_to::<u32>() | 0x8000_0000;
+            assert_eq!(index.lookup(absent, bits.truncate_to::<u32>(), ns), None);
         }
     }
 
@@ -539,8 +539,8 @@ mod tests {
         let a = entry(0);
         let pair = mix(1);
         let b = CompactSymbolEntry {
-            parent_mod: (pair >> 32) as u32,
-            name_sym: pair as u32,
+            parent_mod: (pair >> 32).truncate_to::<u32>(),
+            name_sym: pair.truncate_to::<u32>(),
             ns: 1,
             ..entry(1)
         };
@@ -556,8 +556,8 @@ mod tests {
         let alloc = Alloc::global();
         let mut index = CompactSymbolIndex::build(&[entry(0)], alloc, alloc);
         let h = hash(0, 1, 0, index.seed);
-        index.fp8[0] = h as u8;
-        index.verify16[0] = (h >> 8) as u16 ^ 1;
+        index.fp8[0] = h.truncate_to::<u8>();
+        index.verify16[0] = (h >> 8).truncate_to::<u16>() ^ 1;
         assert_eq!(index.lookup(0, 1, 0), None);
         index.verify16[0] ^= 1;
         assert_eq!(index.lookup(0, 1, 0), Some(0));

@@ -275,8 +275,8 @@ fn blaze_sim_property_random_exprs_match_dual_oracle_and_egraph_preserves_value(
         let depth = t.range(2..7, "steps");
         for _ in 0..depth {
             let kind = t.range(0..11, "op");
-            let ia = t.range(0..count as u64, "a") as usize;
-            let ib = t.range(0..count as u64, "b") as usize;
+            let ia = t.index(count, "a");
+            let ib = t.index(count, "b");
             let a = pool[ia];
             let b = pool[ib];
             let next = match kind {
@@ -598,7 +598,7 @@ fn blaze_sim_property_exact_poly_div_gcd_diff_and_planted_bugs() {
         let draw_poly = |deg: u32, label: &'static str| -> Poly<_> {
             let mut acc = Poly::zero_in(heap());
             for d in 0..=deg {
-                let c = (t.range(0..7, label) as i64) - 3;
+                let c = i64::try_from(t.range(0..7, label)).unwrap() - 3;
                 let coeff = if d == deg && c == 0 { 1 } else { c };
                 let x_pow = Poly::var_in(vx, heap()).pow_u32(d).unwrap();
                 let term = x_pow.scale(Rat::from_i64(coeff)).unwrap();
@@ -607,9 +607,9 @@ fn blaze_sim_property_exact_poly_div_gcd_diff_and_planted_bugs() {
             acc
         };
 
-        let p = draw_poly(t.range(1..3, "deg_p") as u32, "cp");
-        let q = draw_poly(t.range(1..3, "deg_q") as u32, "cq");
-        let r = draw_poly(t.range(1..3, "deg_r") as u32, "cr");
+        let p = draw_poly(u32::try_from(t.range(1..3, "deg_p")).unwrap(), "cp");
+        let q = draw_poly(u32::try_from(t.range(1..3, "deg_q")).unwrap(), "cq");
+        let r = draw_poly(u32::try_from(t.range(1..3, "deg_r")).unwrap(), "cr");
 
         // 1. Exact division round-trip: (p * r) / r == (p, 0).
         let pr = oracle_value("mul", p.mul(&r))?;

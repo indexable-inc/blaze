@@ -70,11 +70,6 @@ mod std_types;
 mod value;
 mod walk;
 
-// The tests' models are std's maps and vectors (`std_types` brings in its own `extern crate std`
-// under the `std` feature).
-#[cfg(test)]
-extern crate std;
-
 #[cfg(test)]
 mod frame_types_tests;
 #[cfg(test)]

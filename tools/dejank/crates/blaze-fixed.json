@@ -1,5 +1,10 @@
 {
   "crate": "blaze-fixed",
+  "edition_2026_11_ready": false,
+  "edition_blockers": [
+    "FixedVec Deref and DerefMut supply slice iteration and mutable indexing in crates/blaze-cli/src/journal_wire/since.rs, where Tree::change calls self.entries.iter() and writes self.entries[at].version.",
+    "FixedVec::remove_at panics for invalid indices. crates/blaze-borrow/src/inst.rs consumes remove_shift as T and crates/blaze-core/src/request/handler.rs destructures remove_swap as a tuple."
+  ],
   "status": "dirty",
   "wave": 4,
   "last_pr": 4066,
@@ -30,6 +35,7 @@
     "notes": "Zero-dependency #![no_std] core primitives shared across blaze-machine and blaze-own; audited clean in H49 (#3909) and synced in H75 (#3935)."
   },
   "conclusions": [
+    "H439 static review confirmed both slice coercions have external callers. The crate is core-only and explicitly opts into unsafe via blaze::trust for slot and brand invariants.",
     "Deep H49 audit (#3909) found zero P0/P1 defects inside crates/blaze-fixed/src/**; out-of-scope note recorded that crates/blaze-own/src/arena_ptr.rs trusts copyable Brand (tracked in blaze-own). Ledger synced in H75 (#3935).",
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
     {

@@ -1,7 +1,5 @@
-use std::{alloc::Global, borrow::ToOwned, format, string::ToString};
-
 use blaze_columns::{Batch, Column, Field, Scalar, Texts, Type, Values};
-use blaze_own::Vec;
+use blaze_own::{Inline, Vec};
 
 use crate::{
     END, IpcError, Message, StreamReader, StreamWriter,
@@ -9,15 +7,17 @@ use crate::{
     file, messages, read_file, read_stream, stream,
 };
 
-fn texts(values: &[&str]) -> Texts<Global> {
-    let mut out = Texts::new_in(Global);
+type Arena = Inline<{ 256 * 1024 }>;
+
+fn texts<'a>(alloc: &'a Arena, values: &[&str]) -> Texts<&'a Arena> {
+    let mut out = Texts::new_in(alloc);
     for value in values {
         out.push(value);
     }
     out
 }
 
-fn fields() -> [Field<Global>; 11] {
+fn fields<'a>() -> [Field<&'a Arena>; 11] {
     [
         Field::new("flag", Type::One(Scalar::Bool), true),
         Field::new("small", Type::One(Scalar::I32), true),
@@ -34,61 +34,58 @@ fn fields() -> [Field<Global>; 11] {
 }
 
 /// Three rows naming `kinds` and `frames`, and a null of each nullable column.
-fn batch(kinds: [&str; 2], frames: [&str; 3]) -> Batch<Global> {
+fn batch<'a>(alloc: &'a Arena, kinds: [&str; 2], frames: [&str; 3]) -> Batch<&'a Arena> {
     let columns = [
-        Column::options([Some(true), None, Some(false)], Global),
-        Column::options([Some(-1), None, Some(i32::MAX)], Global),
-        Column::values([i64::MIN, 0, 5], Global),
-        Column::values([0u16, 7, u16::MAX], Global),
-        Column::values([u32::MAX, 0, 1], Global),
-        Column::options([Some(u64::MAX), Some(1), None], Global),
-        Column::options([Some(1.5), Some(-0.25), None], Global),
-        Column::opt_texts(&[Some("x"), None, Some("")], Global),
-        Column::dict([Some(1), None, Some(0)], texts(&kinds), Global).unwrap(),
+        Column::options([Some(true), None, Some(false)], alloc),
+        Column::options([Some(-1), None, Some(i32::MAX)], alloc),
+        Column::values([i64::MIN, 0, 5], alloc),
+        Column::values([0u16, 7, u16::MAX], alloc),
+        Column::values([u32::MAX, 0, 1], alloc),
+        Column::options([Some(u64::MAX), Some(1), None], alloc),
+        Column::options([Some(1.5), Some(-0.25), None], alloc),
+        Column::opt_texts(&[Some("x"), None, Some("")], alloc),
+        Column::dict([Some(1), None, Some(0)], texts(alloc, &kinds), alloc).unwrap(),
         Column::list(
-            Vec::from_slice_in(&[0, 2, 2, 3], Global),
-            Some(Vec::from_slice_in(&[true, false, true], Global)),
-            Values::Dict { keys: Vec::from_slice_in(&[0, 1, 2], Global), values: texts(&frames) },
+            Vec::from_slice_in(&[0, 2, 2, 3], alloc),
+            Some(Vec::from_slice_in(&[true, false, true], alloc)),
+            Values::Dict { keys: Vec::from_slice_in(&[0, 1, 2], alloc), values: texts(alloc, &frames) },
         )
         .unwrap(),
-        Column::list(Vec::from_slice_in(&[0, 1, 1, 3], Global), None, Values::U64(Vec::from_slice_in(&[1, u64::MAX, 7], Global)))
+        Column::list(Vec::from_slice_in(&[0, 1, 1, 3], alloc), None, Values::U64(Vec::from_slice_in(&[1, u64::MAX, 7], alloc)))
             .unwrap(),
     ];
-    Batch::try_new(Vec::from_iter_in(fields(), Global), Vec::from_iter_in(columns, Global)).unwrap()
+    Batch::try_new(Vec::from_iter_in(fields(), alloc), Vec::from_iter_in(columns, alloc)).unwrap()
 }
 
-/// Every row of `batch` as text, so a column re-keyed onto a stream's dictionary compares by
-/// what it says.
-fn rows(batch: &Batch<Global>) -> std::vec::Vec<std::string::String> {
-    (0..batch.num_rows())
-        .map(|row| {
-            let cells: std::vec::Vec<std::string::String> = batch
-                .columns()
-                .iter()
-                .map(|column| match column.lists() {
-                    Some(lists) if lists.is_null(row) => "null".to_owned(),
-                    Some(lists) => match lists.texts(row) {
-                        Some(texts) => format!("{:?}", texts.collect::<std::vec::Vec<_>>()),
-                        None => format!("{:?}", lists.slice::<u64>(row)),
-                    },
-                    None if column.is_null(row) => "null".to_owned(),
-                    None => match (column.text(row), column.int(row), column.float(row), column.bools()) {
-                        (Some(text), ..) => format!("{text:?}"),
-                        (_, Some(int), ..) => int.to_string(),
-                        (_, _, Some(float), _) => float.to_string(),
-                        (_, _, _, Some(bools)) => bools.value(row).to_string(),
-                        (None, None, None, None) => "?".to_owned(),
-                    },
-                })
-                .collect();
-            cells.join("|")
-        })
-        .collect()
+/// Compare logical values so a stream may re-key a batch onto its own dictionary.
+fn assert_rows<'a>(got: &Batch<&'a Arena>, want: &Batch<&'a Arena>) {
+    assert_eq!(got.fields(), want.fields());
+    assert_eq!(got.num_rows(), want.num_rows());
+    for (left, right) in got.columns().iter().zip(want.columns()) {
+        for row in 0..got.num_rows() {
+            assert_eq!(left.is_null(row), right.is_null(row));
+            match (left.lists(), right.lists()) {
+                (Some(a), Some(b)) => match (a.texts(row), b.texts(row)) {
+                    (Some(xs), Some(ys)) => assert!(xs.eq(ys)),
+                    (None, None) => assert_eq!(a.slice::<u64>(row), b.slice::<u64>(row)),
+                    (None, Some(_)) | (Some(_), None) => panic!("list types differ at row {row}"),
+                },
+                (None, None) => {
+                    assert_eq!(left.text(row), right.text(row));
+                    assert_eq!(left.int(row), right.int(row));
+                    assert_eq!(left.float(row).map(f64::to_bits), right.float(row).map(f64::to_bits));
+                    assert_eq!(left.bools().and_then(|v| v.get(row)), right.bools().and_then(|v| v.get(row)));
+                }
+                (None, Some(_)) | (Some(_), None) => panic!("column types differ at row {row}"),
+            }
+        }
+    }
 }
 
 #[test]
 fn a_table_of_one_field_is_these_bytes() {
-    let mut b = Builder::new_in(Global);
+    let alloc = &Arena::new();
+    let mut b = Builder::new_in(alloc);
     let mut t = b.start();
     b.i32(&mut t, 0, 7);
     let root = b.end(t);
@@ -102,33 +99,35 @@ fn a_table_of_one_field_is_these_bytes() {
 
 #[test]
 fn a_stream_reads_back_as_written() {
-    let one = batch(["a", "bb"], ["main", "f", "g"]);
-    let two = batch(["bb", "c"], ["main", "h", "f"]);
+    let alloc = &Arena::new();
+    let one = batch(alloc, ["a", "bb"], ["main", "f", "g"]);
+    let two = batch(alloc, ["bb", "c"], ["main", "h", "f"]);
     let metadata = [("blaze.table", "spans"), ("blaze.schema", "5")];
-    let bytes = stream(&fields(), &metadata, &[one.clone(), two.clone()], Global).unwrap();
+    let bytes = stream(&fields(), &metadata, &[one.clone(), two.clone()], alloc).unwrap();
     assert!(bytes.as_slice().ends_with(&END));
-    let read = read_stream(bytes.as_slice(), Global).unwrap();
+    let read = read_stream(bytes.as_slice(), alloc).unwrap();
     assert_eq!(read.fields.as_slice(), fields().as_slice());
     assert_eq!(read.value("blaze.schema"), Some("5"));
     assert_eq!(read.batches.len(), 2);
-    assert_eq!(rows(&read.batches[0]), rows(&one));
-    assert_eq!(rows(&read.batches[1]), rows(&two));
+    assert_rows(&read.batches[0], &one);
+    assert_rows(&read.batches[1], &two);
     // Every message is 8-aligned.
     assert_eq!(bytes.len() % 8, 0);
 }
 
 #[test]
 fn a_dictionary_crosses_once_and_then_as_deltas_of_new_values() {
-    let mut writer = StreamWriter::new(&fields(), &[], Global);
-    let mut out = Vec::new_in(Global);
-    writer.write(&batch(["a", "bb"], ["main", "f", "g"]), &mut out).unwrap();
+    let alloc = &Arena::new();
+    let mut writer = StreamWriter::new(&fields(), &[], alloc);
+    let mut out = Vec::new_in(alloc);
+    writer.write(&batch(alloc, ["a", "bb"], ["main", "f", "g"]), &mut out).unwrap();
     let first = out.len();
-    writer.write(&batch(["bb", "c"], ["main", "h", "f"]), &mut out).unwrap();
+    writer.write(&batch(alloc, ["bb", "c"], ["main", "h", "f"]), &mut out).unwrap();
     let second = out.len();
-    writer.write(&batch(["c", "a"], ["g", "h", "main"]), &mut out).unwrap();
+    writer.write(&batch(alloc, ["c", "a"], ["g", "h", "main"]), &mut out).unwrap();
     // `kind`: bb, a, c; `stack`: main, f, g, h.
     assert_eq!(writer.dictionary_size(), (3 + 4, 4 + 7));
-    let got = messages(out.as_slice(), Global).unwrap();
+    let got = messages(out.as_slice(), alloc).unwrap();
     use Message::{Batch as B, Dictionary as D};
     assert_eq!(
         got.as_slice(),
@@ -145,59 +144,63 @@ fn a_dictionary_crosses_once_and_then_as_deltas_of_new_values() {
         ]
     );
     // A client reads them a frame at a time.
-    let mut reader = StreamReader::new(Global);
-    let mut batches = Vec::new_in(Global);
+    let mut reader = StreamReader::new(alloc);
+    let mut batches = Vec::new_in(alloc);
     for frame in [&out.as_slice()[..first], &out.as_slice()[first..second], &out.as_slice()[second..]] {
         reader.read(frame, &mut batches).unwrap();
     }
-    assert_eq!(rows(&batches[2]), rows(&batch(["c", "a"], ["g", "h", "main"])));
+    assert_rows(&batches[2], &batch(alloc, ["c", "a"], ["g", "h", "main"]));
 }
 
 #[test]
 fn a_new_stream_begins_after_the_end() {
-    let one = stream(&fields(), &[], &[batch(["a", "b"], ["x", "y", "z"])], Global).unwrap();
-    let two = stream(&fields(), &[], &[batch(["q", "r"], ["x", "w", "z"])], Global).unwrap();
-    let mut reader = StreamReader::new(Global);
-    let mut batches = Vec::new_in(Global);
+    let alloc = &Arena::new();
+    let one = stream(&fields(), &[], &[batch(alloc, ["a", "b"], ["x", "y", "z"])], alloc).unwrap();
+    let two = stream(&fields(), &[], &[batch(alloc, ["q", "r"], ["x", "w", "z"])], alloc).unwrap();
+    let mut reader = StreamReader::new(alloc);
+    let mut batches = Vec::new_in(alloc);
     reader.read(one.as_slice(), &mut batches).unwrap();
     reader.read(two.as_slice(), &mut batches).unwrap();
     assert_eq!((reader.streams(), batches.len()), (2, 2));
-    assert_eq!(rows(&batches[1]), rows(&batch(["q", "r"], ["x", "w", "z"])));
+    assert_rows(&batches[1], &batch(alloc, ["q", "r"], ["x", "w", "z"]));
 }
 
 #[test]
 fn a_file_reads_back_as_written() {
-    let batches = [batch(["a", "bb"], ["main", "f", "g"]), batch(["bb", "c"], ["main", "h", "f"])];
-    let bytes = file(&fields(), &[("ixprof.table", "spans")], &batches, Global).unwrap();
+    let alloc = &Arena::new();
+    let batches = [batch(alloc, ["a", "bb"], ["main", "f", "g"]), batch(alloc, ["bb", "c"], ["main", "h", "f"])];
+    let bytes = file(&fields(), &[("ixprof.table", "spans")], &batches, alloc).unwrap();
     assert!(bytes.as_slice().starts_with(b"ARROW1\0\0") && bytes.as_slice().ends_with(b"ARROW1"));
-    let read = read_file(bytes.as_slice(), Global).unwrap();
+    let read = read_file(bytes.as_slice(), alloc).unwrap();
     assert_eq!(read.value("ixprof.table"), Some("spans"));
     assert_eq!(read.batches.len(), 2);
     for (got, want) in read.batches.iter().zip(&batches) {
-        assert_eq!(rows(got), rows(want));
+        assert_rows(got, want);
     }
-    let empty = file(&fields(), &[], &[], Global).unwrap();
-    assert_eq!(read_file(empty.as_slice(), Global).unwrap().batches.len(), 0);
+    let empty = file(&fields(), &[], &[], alloc).unwrap();
+    assert_eq!(read_file(empty.as_slice(), alloc).unwrap().batches.len(), 0);
 }
 
 #[test]
 fn same_batches_give_the_same_bytes() {
-    let batches = [batch(["a", "bb"], ["main", "f", "g"])];
-    assert_eq!(stream(&fields(), &[], &batches, Global).unwrap(), stream(&fields(), &[], &batches, Global).unwrap());
+    let alloc = &Arena::new();
+    let batches = [batch(alloc, ["a", "bb"], ["main", "f", "g"])];
+    assert_eq!(stream(&fields(), &[], &batches, alloc).unwrap(), stream(&fields(), &[], &batches, alloc).unwrap());
 }
 
 #[test]
 fn a_cut_stream_and_another_batch_are_refused() {
-    let bytes = stream(&fields(), &[], &[batch(["a", "b"], ["x", "y", "z"])], Global).unwrap();
+    let alloc = &Arena::new();
+    let bytes = stream(&fields(), &[], &[batch(alloc, ["a", "b"], ["x", "y", "z"])], alloc).unwrap();
     let cut = &bytes.as_slice()[..bytes.len() - 20];
-    assert!(matches!(read_stream(cut, Global), Err(IpcError::Truncated { .. })), "{:?}", read_stream(cut, Global).err());
-    let mut writer = StreamWriter::new(&fields()[..1], &[], Global);
-    let mut out = Vec::new_in(Global);
-    assert_eq!(writer.write(&batch(["a", "b"], ["x", "y", "z"]), &mut out), Err(IpcError::FieldsDiffer));
+    assert!(matches!(read_stream(cut, alloc), Err(IpcError::Truncated { .. })), "{:?}", read_stream(cut, alloc).err());
+    let mut writer = StreamWriter::new(&fields()[..1], &[], alloc);
+    let mut out = Vec::new_in(alloc);
+    assert_eq!(writer.write(&batch(alloc, ["a", "b"], ["x", "y", "z"]), &mut out), Err(IpcError::FieldsDiffer));
     assert!(out.is_empty());
-    assert_eq!(writer.write(&batch(["a", "b"], ["x", "y", "z"]), &mut out), Err(IpcError::Failed));
+    assert_eq!(writer.write(&batch(alloc, ["a", "b"], ["x", "y", "z"]), &mut out), Err(IpcError::Failed));
     writer.finish(&mut out);
-    assert_eq!(out, stream(&fields()[..1], &[], &[], Global).unwrap());
+    assert_eq!(out, stream(&fields()[..1], &[], &[], alloc).unwrap());
 }
 
 #[test]
@@ -257,7 +260,8 @@ fn flatbuffer_strings_and_vector_bounds() {
 
 #[test]
 fn flatbuffer_depth_counts_vector_children_too() {
-    let mut b = Builder::new_in(Global);
+    let alloc = &Arena::new();
+    let mut b = Builder::new_in(alloc);
     let empty = b.start();
     let mut root = b.end(empty);
     for _ in 0..8 {
@@ -276,43 +280,46 @@ fn flatbuffer_depth_counts_vector_children_too() {
 
 #[test]
 fn an_end_marker_is_only_recognized_between_messages() {
+    let alloc = &Arena::new();
     let fields = [Field::new("x", Type::One(Scalar::U64), false)];
-    let column = Column::values([u64::from_le_bytes(END)], Global);
-    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), Global), Vec::from_iter_in([column], Global)).unwrap();
-    let bytes = stream(&fields, &[], &[batch], Global).unwrap();
-    let mut body = bytes.as_slice()[..bytes.len() - END.len()].to_vec();
-    assert_eq!(read_stream(&body, Global).unwrap().batches.len(), 1);
+    let column = Column::values([u64::from_le_bytes(END)], alloc);
+    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), alloc), Vec::from_iter_in([column], alloc)).unwrap();
+    let bytes = stream(&fields, &[], &[batch], alloc).unwrap();
+    let mut body = Vec::from_slice_in(&bytes.as_slice()[..bytes.len() - END.len()], alloc);
+    assert_eq!(read_stream(body.as_slice(), alloc).unwrap().batches.len(), 1);
     body.extend_from_slice(&[0; 4]); // Legacy end marker.
-    assert_eq!(read_stream(&body, Global).unwrap().batches.len(), 1);
+    assert_eq!(read_stream(body.as_slice(), alloc).unwrap().batches.len(), 1);
     body.extend_from_slice(&END);
-    assert!(matches!(read_stream(&body, Global), Err(IpcError::Order { .. })));
+    assert!(matches!(read_stream(body.as_slice(), alloc), Err(IpcError::Order { .. })));
 }
 
 #[test]
 fn continuation_requires_a_length_and_padded_metadata() {
-    let bytes = stream(&fields(), &[], &[], Global).unwrap();
-    let mut schema = bytes[..bytes.len() - END.len()].to_vec();
+    let alloc = &Arena::new();
+    let bytes = stream(&fields(), &[], &[], alloc).unwrap();
+    let mut schema = Vec::from_slice_in(&bytes[..bytes.len() - END.len()], alloc);
     let len = i32::try_from(schema.len() - 8).unwrap();
-    assert!(read_stream(&schema[4..], Global).is_ok()); // Legacy length prefix.
-    assert!(matches!(read_stream(&schema[..4], Global), Err(IpcError::Truncated { .. })));
+    assert!(read_stream(&schema[4..], alloc).is_ok()); // Legacy length prefix.
+    assert!(matches!(read_stream(&schema[..4], alloc), Err(IpcError::Truncated { .. })));
     schema.push(0);
     schema[4..8].copy_from_slice(&(len + 1).to_le_bytes());
-    assert!(matches!(read_stream(&schema, Global), Err(IpcError::Corrupt { .. })));
+    assert!(matches!(read_stream(schema.as_slice(), alloc), Err(IpcError::Corrupt { .. })));
 }
 
 #[test]
 fn record_extents_are_validated_before_reserving_rows() {
+    let alloc = &Arena::new();
     let read = |scalar, rows: i64, nulls: i64, buffers: &[i64], body: &[u8]| {
         let fields = [Field::new("x", Type::One(scalar), true)];
-        let mut bytes = stream(&fields, &[], &[], Global).unwrap();
+        let mut bytes = stream(&fields, &[], &[], alloc).unwrap();
         bytes.truncate(bytes.len() - END.len());
-        let mut b = Builder::new_in(Global);
+        let mut b = Builder::new_in(alloc);
         let mut node = [0; 16];
         node[..8].copy_from_slice(&rows.to_le_bytes());
         node[8..].copy_from_slice(&nulls.to_le_bytes());
         let nodes = b.structs(&node, 1);
-        let raw: std::vec::Vec<u8> = buffers.iter().flat_map(|n| n.to_le_bytes()).collect();
-        let buffers = b.structs(&raw, raw.len() / 16);
+        let raw = Vec::from_iter_in(buffers.iter().flat_map(|n| n.to_le_bytes()), alloc);
+        let buffers = b.structs(raw.as_slice(), raw.len() / 16);
         let mut record = b.start();
         b.i64(&mut record, 0, rows);
         b.offset(&mut record, 1, nodes);
@@ -329,7 +336,7 @@ fn record_extents_are_validated_before_reserving_rows() {
         bytes.extend_from_slice(&i32::try_from(meta.len()).unwrap().to_le_bytes());
         bytes.extend_from_slice(meta);
         bytes.extend_from_slice(body);
-        read_stream(bytes.as_slice(), Global)
+        read_stream(bytes.as_slice(), alloc)
     };
     let buffers = [0, 0, 0, 8];
     assert!(read(Scalar::I64, 1, 0, &buffers, &[0; 8]).is_ok());
@@ -369,79 +376,82 @@ fn record_extents_are_validated_before_reserving_rows() {
 
 #[test]
 fn footer_cannot_repeat_a_record_block() {
-    let batches = [batch(["a", "bb"], ["main", "f", "g"]), batch(["bb", "c"], ["main", "h", "f"])];
-    let bytes = file(&fields(), &[], &batches, Global).unwrap();
+    let alloc = &Arena::new();
+    let batches = [batch(alloc, ["a", "bb"], ["main", "f", "g"]), batch(alloc, ["bb", "c"], ["main", "h", "f"])];
+    let bytes = file(&fields(), &[], &batches, alloc).unwrap();
     let len_at = bytes.len() - 10;
-    let len = usize::try_from(crate::fb::i32_of(&bytes, len_at).unwrap()).unwrap();
+    let len = usize::try_from(crate::fb::i32_of(bytes.as_slice(), len_at).unwrap()).unwrap();
     let footer = &bytes[len_at - len..len_at];
     let records = Tab::root(footer).unwrap().structs(3, 24).unwrap();
     let at = len_at - len + footer.windows(48).position(|it| it == records).unwrap();
     let mut broken = bytes.clone();
     broken[at + 24..at + 48].copy_from_slice(&records[..24]);
-    assert!(matches!(read_file(&broken, Global), Err(IpcError::NotArrow { .. })));
+    assert!(matches!(read_file(broken.as_slice(), alloc), Err(IpcError::NotArrow { .. })));
 }
 
 #[test]
 fn footer_blocks_must_describe_the_actual_message() {
-    let batches = [batch(["a", "bb"], ["main", "f", "g"])];
-    let bytes = file(&fields(), &[], &batches, Global).unwrap();
+    let alloc = &Arena::new();
+    let batches = [batch(alloc, ["a", "bb"], ["main", "f", "g"])];
+    let bytes = file(&fields(), &[], &batches, alloc).unwrap();
     let len_at = bytes.len() - 10;
-    let len = usize::try_from(crate::fb::i32_of(&bytes, len_at).unwrap()).unwrap();
+    let len = usize::try_from(crate::fb::i32_of(bytes.as_slice(), len_at).unwrap()).unwrap();
     let footer = &bytes[len_at - len..len_at];
     let records = Tab::root(footer).unwrap().structs(3, 24).unwrap();
     let at = len_at - len + footer.windows(24).position(|it| it == records).unwrap();
     for (slot, width) in [(0, 8), (8, 4), (16, 8)] {
         let mut broken = bytes.clone();
         broken[at + slot..at + slot + width].fill(0xff);
-        assert!(read_file(&broken, Global).is_err());
+        assert!(read_file(broken.as_slice(), alloc).is_err());
     }
     let mut broken = bytes.clone();
     broken[at + 16..at + 24].fill(0);
-    assert!(read_file(&broken, Global).is_err());
+    assert!(read_file(broken.as_slice(), alloc).is_err());
 
     // Shift only the record, leaving the footer and all relative offsets intact.
     let offset = crate::fb::i64_of(records, 0).unwrap();
     let start = usize::try_from(offset).unwrap();
-    let mut shifted = bytes[..start].to_vec();
+    let mut shifted = Vec::from_slice_in(&bytes[..start], alloc);
     shifted.push(0);
     shifted.extend_from_slice(&bytes[start..len_at - len]);
     shifted.extend_from_slice(&[0; 7]);
     shifted.extend_from_slice(&bytes[len_at - len..]);
     shifted[at + 8..at + 16].copy_from_slice(&(offset + 1).to_le_bytes());
-    assert!(matches!(read_file(&shifted, Global), Err(IpcError::NotArrow { .. })));
+    assert!(matches!(read_file(shifted.as_slice(), alloc), Err(IpcError::NotArrow { .. })));
 }
 
 #[test]
 fn null_dictionary_indices_ignore_negative_physical_values() {
+    let alloc = &Arena::new();
     let fields = [Field::new("key", Type::One(Scalar::Dict), true)];
-    let column = Column::dict([Some(0), None], texts(&["a"]), Global).unwrap();
-    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), Global), Vec::from_iter_in([column], Global)).unwrap();
-    let mut bytes = stream(&fields, &[], &[batch], Global).unwrap();
+    let column = Column::dict([Some(0), None], texts(alloc, &["a"]), alloc).unwrap();
+    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), alloc), Vec::from_iter_in([column], alloc)).unwrap();
+    let mut bytes = stream(&fields, &[], &[batch], alloc).unwrap();
     // The writer's Int table contains the vtable distance, padding, is_signed and bit_width.
     let index = [8u8, 0, 12, 0, 8, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0];
-    let at = bytes.windows(index.len()).position(|it| it == &index[..]).unwrap();
+    let at = bytes.as_slice().windows(index.len()).position(|it| it == &index[..]).unwrap();
     bytes[at + 15] = 1;
     let end = bytes.len() - END.len();
     bytes[end - 4..end].copy_from_slice(&(-1i32).to_le_bytes());
-    let read = read_stream(&bytes, Global).unwrap();
+    let read = read_stream(bytes.as_slice(), alloc).unwrap();
     let column = read.batches[0].column(0);
     assert_eq!(column.text(0), Some("a"));
     assert!(column.is_null(1));
     let Values::Dict { keys, .. } = column.buffer() else { panic!("expected dictionary") };
     assert_eq!(keys.as_slice(), &[0, 0]);
     bytes[end - 8..end - 4].copy_from_slice(&(-1i32).to_le_bytes());
-    assert!(matches!(read_stream(&bytes, Global), Err(IpcError::Corrupt { .. })));
+    assert!(matches!(read_stream(bytes.as_slice(), alloc), Err(IpcError::Corrupt { .. })));
 }
 
 #[test]
 fn dictionary_rehash_preserves_existing_keys_and_skips_nulls() {
+    let alloc = &Arena::new();
     let fields = [Field::new("key", Type::One(Scalar::Dict), true)];
-    let values = texts(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
+    let values = texts(alloc, &["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
     let keys = (0u32..9).map(Some).chain([None, Some(0)]);
-    let column = Column::dict(keys, values, Global).unwrap();
-    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), Global), Vec::from_iter_in([column], Global)).unwrap();
-    let expected = rows(&batch);
-    let bytes = stream(&fields, &[], &[batch], Global).unwrap();
-    let read = read_stream(&bytes, Global).unwrap();
-    assert_eq!(rows(&read.batches[0]), expected);
+    let column = Column::dict(keys, values, alloc).unwrap();
+    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), alloc), Vec::from_iter_in([column], alloc)).unwrap();
+    let bytes = stream(&fields, &[], core::slice::from_ref(&batch), alloc).unwrap();
+    let read = read_stream(bytes.as_slice(), alloc).unwrap();
+    assert_rows(&read.batches[0], &batch);
 }
