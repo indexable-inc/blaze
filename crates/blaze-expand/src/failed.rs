@@ -174,9 +174,9 @@ impl fmt::Display for Failed<'_> {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
+    extern crate alloc;
+    use self::alloc::string::ToString;
     use super::*;
-    use std::string::ToString;
 
     #[test]
     fn crossed_invisible_groups_cannot_be_restored_or_projected() {

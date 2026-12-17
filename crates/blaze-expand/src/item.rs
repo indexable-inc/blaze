@@ -22,7 +22,7 @@ use crate::{
     call::{AlsoCopy, CallSite, Constness, DeriveFacts},
     cfg::{CfgAttrError, CfgPredicateError, cfg_attr_ranges, cfg_predicate_at_with_version},
     derive::{attr_call, derive_meta},
-    error::StreamError,
+    error::{StreamError, Table},
     extent::ExtentError,
     guarded::{Guarded, GuardedVec, guard},
     tokens::{Ctx, Delim, Edition, Ident, TokenKind, TokenStream, index},
@@ -440,6 +440,7 @@ impl<'a> ItemAttrs<'a> {
             };
             if let Some((constness, paths)) = derive {
                 for p in paths.iter() {
+                    uses.try_reserve(1, Table::Tokens)?;
                     let tokens = attr.copy_in(wide(p.start)..wide(p.end), alloc)?;
                     uses.push(DeriveUse { path: path_text(&attr, p.clone(), alloc)?, tokens, constness });
                 }
@@ -575,10 +576,13 @@ fn path_text<'a>(attr: &TokenStream<'_>, path: Range<u32>, alloc: Alloc<'a>) -> 
     for at in path {
         let token = attr.tokens().get(wide(at)).ok_or(StreamError::MalformedAttribute { token: at })?;
         match token.kind {
-            TokenKind::Punct { char, .. } => out.push_char(char),
-            TokenKind::Ident { .. } => out.push_str(Ident(attr.text_of(token)).nfc(&mut scratch)),
+            TokenKind::Punct { char, .. } => {
+                out.check_output(char.len_utf8())?;
+                out.push_char(char);
+            }
+            TokenKind::Ident { .. } => out.push_output(Ident(attr.text_of(token)).nfc(&mut scratch)?)?,
             TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
-                out.push_str(attr.text_of(token));
+                out.push_output(attr.text_of(token))?;
             }
         }
     }
@@ -666,6 +670,9 @@ fn derive_input<'a, E>(
             }
             continue;
         }
+        // Each attribute contributes at most one edit, including owner removal.
+        crate::limit::check_table::<Edit<'a>>(edits.len(), 1, Table::Tokens)?;
+        edits.try_reserve(1).map_err(|_| StreamError::TooLarge { table: Table::Tokens })?;
         // A derive by any path (libc writes `::core::prelude::v1::derive(..)`) goes.
         if derive_meta(item, index(meta.start)..index(meta.end)).is_some() {
             edits.push(Edit { cut: attr, with: None });
@@ -706,7 +713,6 @@ fn derive_input<'a, E>(
                 }
                 if !removed {
                     metas.0.truncate(kept);
-                    edits.reserve(1);
                     edits.push(Edit { cut: attr, with: Some((copy, metas)) });
                 }
                 removed

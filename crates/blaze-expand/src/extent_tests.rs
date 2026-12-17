@@ -2,13 +2,10 @@
 //! the hand walks this crate had got wrong (each case's CONTROL comment states the old walk's
 //! answer on that input; the walk itself is gone), and a negative twin per kind: malformed
 //! input is a typed [`ExtentError`] naming the element, never a silent cut (rule 23, 3, 19).
-//!
-//! `cargo test -p blaze-expand --lib extent_tests` prints
-//! "extent: a field default `g::<A, B>()` is one field; a param default `HashMap<K, V>` one
-//! param".
 
-extern crate std;
+extern crate alloc;
 
+use self::alloc::{format, string::String, vec::Vec};
 use core::ops::Range;
 
 use blaze_own::Alloc;
@@ -28,8 +25,8 @@ fn tokens(text: &str) -> TokenStream<'static> {
 
 /// The tokens `range` of `stream`, one space between two: punctuation and delimiters by their
 /// character.
-fn text(stream: &TokenStream<'_>, range: Range<usize>) -> std::string::String {
-    let mut out = std::string::String::new();
+fn text(stream: &TokenStream<'_>, range: Range<usize>) -> String {
+    let mut out = String::new();
     for at in range {
         if !out.is_empty() {
             out.push(' ');
@@ -72,7 +69,6 @@ fn a_field_default_with_a_comma_is_one_field() {
         Err(NotAnAdt::Syntax(ExtentError { what: Extent::Field, why: ExtentWhy::Refused, .. })) => {}
         other => panic!("a field with no type must be refused naming the field: {:?}", other.err()),
     }
-    std::println!("extent: a field default `g::<A, B>()` is one field; a param default `HashMap<K, V>` one param");
 }
 
 /// Generic parameters: a type parameter's bounds and default holding commas inside `<..>`, a
@@ -138,7 +134,7 @@ fn a_tuple_field_visibility_is_the_parsers() {
 fn associated_path_types_are_rustcs() {
     let item = tokens("struct S<T, const N: usize> { a: T::A::B, b: Vec<T::C<T::D>>, c: <T as Tr>::E, d: ::T::F, e: N::G }");
     let adt = adt::read(&item, alloc()).expect("the struct reads");
-    let assoc: std::vec::Vec<_> = adt.assoc().iter().map(|r| text(&item, r.clone())).collect();
+    let assoc: Vec<_> = adt.assoc().iter().map(|r| text(&item, r.clone())).collect();
     assert_eq!(assoc, ["T : : A : : B", "T : : C < T : : D >", "T : : D"]);
 }
 
@@ -308,11 +304,10 @@ fn a_struct_written_from_fragments_is_one_item() {
     assert!(input.contains("repr ( align ( 8 ) )"), "the `cfg_attr` applied: {input}");
     assert!(!input.contains("cfg") && !input.contains("st_gone"), "the `cfg`s applied: {input}");
     let adt = adt::read(&derives.input, alloc()).expect("the struct reads");
-    let tys: std::vec::Vec<_> = adt.fields().iter().map(|f| text(&derives.input, f.ty.clone())).collect();
+    let tys: Vec<_> = adt.fields().iter().map(|f| text(&derives.input, f.ty.clone())).collect();
     assert_eq!(tys, ["~ dev_t ~", "~ crate : : uid_t ~", "~ [ i64 ; 2 ] ~"]);
-    let names: std::vec::Vec<_> = adt.fields().iter().map(|f| derives.input.text_at(f.name.expect("a named field"))).collect();
+    let names: Vec<_> = adt.fields().iter().map(|f| derives.input.text_at(f.name.expect("a named field"))).collect();
     assert_eq!(names, ["st_dev", "st_uid", "st_qspare"]);
-    std::println!("extent: libc's `stat` written from fragments derives Copy; its fields' types are their fragments whole");
 }
 
 /// stdarch `static_assert_uimm_bits!` and `static_assert!` (crates/core_arch/src/macros.rs).
@@ -380,19 +375,18 @@ fn an_assert_message_fragment_is_the_template() {
         },
         other => panic!("a refusal is the expansion's diagnostic: {:?}", other.err()),
     }
-    std::println!("extent: stdarch's static_assert message reaches const_format_args as its template, a nested concat! first");
 }
 
 /// `range` of `stream` as [`text`] writes it, without the invisible delimiters.
-fn plain(stream: &TokenStream<'_>, range: Range<usize>) -> std::string::String {
+fn plain(stream: &TokenStream<'_>, range: Range<usize>) -> String {
     let all = text(stream, range);
-    let words: std::vec::Vec<&str> = all.split(' ').filter(|word| *word != "~").collect();
+    let words: Vec<&str> = all.split(' ').filter(|word| *word != "~").collect();
     words.join(" ")
 }
 
 /// The first node of `kind` in the item that is all of `stream`: its child nodes (not its
 /// tokens), each one as its kind and its tokens as [`plain`] writes them (`PAREN_EXPR ( 1 )`).
-fn child_nodes(stream: &TokenStream<'_>, kind: SyntaxKind) -> std::vec::Vec<std::string::String> {
+fn child_nodes(stream: &TokenStream<'_>, kind: SyntaxKind) -> Vec<String> {
     let all = || text(stream, 0..stream.len());
     let tree = crate::extent::item(stream, alloc()).unwrap_or_else(|error| panic!("the item reads: {error:?} in {}", all()));
     let node = (0..tree.len())
@@ -400,7 +394,7 @@ fn child_nodes(stream: &TokenStream<'_>, kind: SyntaxKind) -> std::vec::Vec<std:
         .unwrap_or_else(|| panic!("no {kind:?} in {}", all()));
     tree.children(node)
         .filter(|&child| !tree.is_token(child))
-        .map(|child| std::format!("{:?} {}", tree.kind(child), plain(stream, tree.range(child))))
+        .map(|child| format!("{:?} {}", tree.kind(child), plain(stream, tree.range(child))))
         .collect()
 }
 
@@ -440,7 +434,6 @@ fn an_expression_fragment_is_one_operand() {
     assert_eq!(child_nodes(&group, SyntaxKind::PREFIX_EXPR), ["PAREN_EXPR ( 1 + 2 )"]);
     let negative = expand_rules("($e:expr) => { const C: i32 = 2 * $e; };", 1, &tokens("-1"));
     assert_eq!(child_nodes(&negative, SyntaxKind::BIN_EXPR), ["LITERAL 2", "PREFIX_EXPR - 1"]);
-    std::println!("extent: `2 * $e` of `1 + 2` is `2 * (1 + 2)`, `-$e` and `$e.method()` take the fragment whole");
 }
 
 /// A `ty` fragment of bounds is one type where it is put: `&$t` of `A + B` is `&(A + B)`, not
@@ -463,7 +456,6 @@ fn a_type_of_bounds_is_one_operand() {
     // The twin: one pair of parentheses, the call's own.
     let written = derive_input(rules, "(dyn A + Send)");
     assert_eq!(child_nodes(&written, SyntaxKind::PAREN_TYPE), ["DYN_TRAIT_TYPE dyn A + Send"]);
-    std::println!("extent: `&$t` of `A + B` is `&(A + B)`");
 }
 
 /// A `pat` fragment that is an or-pattern is one pattern where it is put: in the tuple pattern
@@ -480,7 +472,6 @@ fn an_or_pattern_fragment_is_one_pattern() {
     // The twin.
     let single = expand_rules(rules, 1, &tokens("A"));
     assert_eq!(child_nodes(&single, SyntaxKind::TUPLE_PAT), ["REF_PAT & A", "IDENT_PAT A"]);
-    std::println!("extent: `&$p` of `A | B` is `&(A | B)`");
 }
 
 /// Chained tuple field indices (`x.0.0`, `x.3.2.is_some()`, `x.0. bar`) lex the `0.0`/`3.2`

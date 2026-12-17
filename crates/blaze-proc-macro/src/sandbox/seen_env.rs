@@ -81,7 +81,7 @@ impl Package {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! D96, one mount row: a member's macro that joins `CARGO_MANIFEST_DIR` with a relative path
     //! (`sol!`'s file form, include-style macros) reads where the variable says. No macro runs:
     //! the tests ask the sandbox what a guest's `getenv` and `path_open` are answered (the WASI
@@ -105,17 +105,16 @@ mod tests {
     use blaze_expand::ProcLimit;
     use crate::vfs::{Open, ROOT_FD, System};
 
-    use super::super::{Files, Package, Sandbox};
+    use super::super::{Files, Package, Sandbox, ScriptRoot};
     use super::SeenMismatch;
     use crate::package_env::PackageEnv;
-    use crate::script_sandbox::ScriptRoot;
 
     /// `path_open` as wasi-libc asks for `O_RDONLY`: the right `fd_read`, no `oflags`.
     const READ_ONLY: Open = Open { dirflags: 1, oflags: 0, rights_base: 1 << 1, rights_inheriting: 0, fdflags: 0 };
 
     /// A workspace on disk: the member `crates/m` with `abi/x.json` ("member"), its sibling
     /// `crates/sibling` with `x.json` ("sibling").
-    fn workspace() -> PathBuf {
+    pub(in crate::sandbox) fn workspace() -> PathBuf {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let ws = std::env::temp_dir().join(format!("blaze-proc-macro-seen-env-{}-{n}", std::process::id()));

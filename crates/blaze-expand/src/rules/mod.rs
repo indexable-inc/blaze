@@ -1511,7 +1511,16 @@ pub(crate) enum CallError {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
     Limit(RulesLimit),
+    Stream(StreamError),
     Invalid,
+}
+
+/// One step can fork positions and retain several multiword records. Bound
+/// each matcher column in bytes independently of the operation budget.
+#[inline]
+fn push_match<T: Copy>(rows: &mut CapVec<T>, row: T) -> Result<(), Bound> using alloc: Alloc<'_> {
+    crate::limit::check_table::<T>(rows.len(), 1, Table::Tokens).map_err(Bound::Stream)?;
+    rows.try_push(row).map_err(|_| Bound::Stream(StreamError::TooLarge { table: Table::Tokens }))
 }
 
 /// Counts the steps of one call.
@@ -1573,6 +1582,7 @@ pub(crate) fn expand(
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error),
         Err(Bound::Limit(bound)) => Err(refused(bound, out)),
+        Err(Bound::Stream(error)) => Err(error.into()),
         Err(Bound::Invalid) => {
             out.exp.tokens.truncate(start);
             out.exp.origins.truncate(start.tokens);
@@ -1785,7 +1795,8 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         self.budget.charge(u64::try_from(text.len()).unwrap_or(u64::MAX))?;
         let start = crate::tokens::index(self.parser_texts.0.len());
         with alloc = self.parser_texts.1 {
-            self.parser_texts.0.extend_from_slice(text.as_bytes());
+            self.parser_texts.0.try_extend_from_slice(text.as_bytes())
+                .map_err(|_| Bound::Stream(StreamError::TooLarge { table: Table::Text }))?;
         }
         Ok(Msg::Parser { start, len: crate::tokens::index(text.len()) })
     }

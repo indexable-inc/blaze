@@ -4,6 +4,9 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
+use alloc::{string::String, vec};
 use blaze_expand::{
     Call, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, Expanded, Expansion, Export, HostAsk, HostError,
     HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, OriginMaps, Place, PlaceOf, ProcCall, Produced,

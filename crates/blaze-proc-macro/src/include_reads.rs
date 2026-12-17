@@ -37,14 +37,25 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.into())
 }
 
-fn validate(path: &str) -> io::Result<()> {
+pub(crate) fn validate(path: &str) -> io::Result<()> {
     if path.len() > MAX_PATH {
         return Err(invalid("oversized include path"));
     }
-    if path.contains(['\0', ':']) || !blaze_expand::is_root_relative(path) {
+    if !blaze_expand::is_root_relative(path) {
         return Err(invalid(format!("non-canonical include path {path:?}")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn logical_paths_have_only_portable_normal_components() {
+    for path in ["", ".", "a/../b", "a//b", "/abs", "C:rel", "a\\b", "a\0b", "a\nb", "a\u{85}b"] {
+        assert!(validate(path).is_err(), "{path:?}");
+    }
+    assert!(validate("a/name with spaces").is_ok());
+    assert!(validate(&"x".repeat(MAX_PATH)).is_ok());
+    assert!(validate(&"x".repeat(MAX_PATH + 1)).is_err());
 }
 
 /// A missing file is different from an empty file. Repeated observations must agree.
@@ -368,6 +379,17 @@ pub(crate) fn open_artifact(path: &Path) -> io::Result<(File, fs::Metadata)> {
     Ok((file, meta))
 }
 
+/// Reopen a resolved absolute path with no links in any component, even if a
+/// directory was replaced after resolution. Keep the descriptor for the read.
+#[cfg(feature = "runtime")]
+pub(crate) fn open_resolved(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    let parent = path.parent().ok_or_else(|| invalid("expected a file beneath a directory"))?;
+    let name = path.file_name().ok_or_else(|| invalid("missing resolved file name"))?;
+    let file = child(&open_root(parent)?, name, false)?;
+    let meta = regular(&file)?;
+    Ok((file, meta))
+}
+
 pub(crate) fn read_artifact(path: &Path) -> io::Result<Vec<u8>> {
     let (file, meta) = open_artifact(path)?;
     read_bytes(file, &meta)
@@ -392,7 +414,7 @@ fn regular(file: &File) -> io::Result<fs::Metadata> {
 }
 
 fn file_digest(root: &File, path: &str) -> io::Result<Option<[u8; 32]>> {
-    open_relative(root, path)?.map(digest_file).transpose()
+    open_relative(root, path)?.map(|file| digest_file(file, &mut io::sink())).transpose()
 }
 
 /// Open a regular package input relative to a pinned directory, without following links.
@@ -424,7 +446,7 @@ pub(crate) fn open_native(root: &File, path: &Path) -> io::Result<Option<File>> 
 
 // The type check, length bound and digest all use the same open handle. Bound the
 // read by its initial length so a concurrently growing input cannot keep it alive.
-fn digest_file(file: File) -> io::Result<[u8; 32]> {
+pub(crate) fn digest_file(file: File, output: &mut impl Write) -> io::Result<[u8; 32]> {
     let before = file.metadata()?;
     let mut input = file.take(before.len().saturating_add(1));
     let mut hash = blaze_sha256::Sha256::new();
@@ -434,7 +456,9 @@ fn digest_file(file: File) -> io::Result<[u8; 32]> {
         if n == 0 {
             break;
         }
-        hash.update(buffer.get(..n).ok_or_else(|| invalid("oversized include read"))?);
+        let data = buffer.get(..n).ok_or_else(|| invalid("oversized include read"))?;
+        output.write_all(data)?;
+        hash.update(data);
     }
     verify_unchanged(&input, &before)?;
     Ok(hash.finish())

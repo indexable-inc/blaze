@@ -545,7 +545,7 @@ fn run_bytes((tag, first, len, stride): (u8, u32, u32, u32)) -> [u8; RUN] {
 /// origins as greedy maximal runs and the rest of it appended to `made`.
 fn loose_part<'r>(bytes: &[u8], builder: &mut AtomsBuilder<'_>, ids: &mut CapVec<u32>, made: &mut CapVec<u8>) -> Result<Part<'r>, Corrupt> using alloc: Alloc<'_> {
     let mut c = Cursor { bytes };
-    let count = c.u32("the token count")?;
+    let count = c.loose_count()?;
     let first_id = ids.len();
     for _ in 0..count {
         let kind: [u8; 8] = c.take(8, "a token")?.try_into().map_err(|_| Corrupt::Shape("a token"))?;

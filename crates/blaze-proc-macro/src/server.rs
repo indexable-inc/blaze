@@ -38,8 +38,25 @@ use crate::{
     wire::{Malformed, Reader, Writer},
 };
 
+/// Groups imported from source and groups assembled over RPC share this bound.
+const MAX_GROUP_DEPTH: usize = 4096;
+
+fn check_rpc(len: usize, growth: usize) -> Result<(), ServerError> {
+    if len.saturating_add(growth) > crate::confined_worker::MAX_PAYLOAD_BYTES {
+        return Err(ServerError::Limit(ProcLimit::Output));
+    }
+    Ok(())
+}
+
+/// A scalar string reply, including the bridge's eight-byte length.
+fn reply_string(w: &mut Writer<'_, '_>, text: &str) -> Result<(), ServerError> {
+    check_rpc(w.out.len(), 8usize.saturating_add(text.len()))?;
+    w.str(text);
+    Ok(())
+}
+
 /// The most tokens the streams of one expansion hold together, the most bytes of symbol text,
-/// spans and live handles. Text also bounds each spelling and the tracked name and
+/// spans and issued handles. Text also bounds each spelling and the tracked name and
 /// diagnostic tables. Each table's entry count is capped by the handle limit.
 /// An expansion past a limit is stopped by [`ProcLimit::Output`].
 #[derive(Clone, Copy, Debug)]
@@ -240,7 +257,6 @@ pub struct Server {
     limits: ServerLimits,
     /// Streams by handle - 1; `None` once taken back.
     streams: GuardedVec<'static, Option<GuardedVec<'static, Tok>>>,
-    live: usize,
     tokens: usize,
     /// Spans by handle - 1.
     spans: GuardedVec<'static, SpanData>,
@@ -389,7 +405,7 @@ fn source_tokens_in(text: &str, edition: Edition) -> impl Iterator<Item = &str> 
     })
 }
 
-fn balanced_source(text: &str, edition: Edition, scratch: Alloc<'_>) -> bool {
+fn balanced_source(text: &str, edition: Edition, scratch: Alloc<'_>) -> Result<bool, ServerError> {
     // A bracket after trivia starts an inner attribute, not a shebang.
     let text = match text.strip_prefix("#!") {
         Some(rest) if source_tokens_in(rest, edition).next() != Some("[") => {
@@ -405,13 +421,16 @@ fn balanced_source(text: &str, edition: Edition, scratch: Alloc<'_>) -> bool {
             "{" => expected.push('}'),
             ")" | "]" | "}" => {
                 if expected.pop() != token.chars().next() {
-                    return false;
+                    return Ok(false);
                 }
             }
             _ => {}
         }
+        if expected.len() > MAX_GROUP_DEPTH {
+            return Err(ServerError::Limit(ProcLimit::Output));
+        }
     }
-    expected.is_empty()
+    Ok(expected.is_empty())
 }
 
 /// Check each fragment before appending it, including escapes, quotes and raw delimiters.
@@ -503,7 +522,7 @@ impl Server {
             text: limits.text.min(crate::wide(u32::MAX)),
             spans: limits.spans.min(crate::wide(u32::MAX)),
             tokens: limits.tokens.min(crate::wide(u32::MAX)),
-            ..limits
+            handles: limits.handles.min(crate::wide(u32::MAX)),
         };
         if limits.spans < crate::wide(MIXED_SITE) {
             return Err(ServerError::Limit(ProcLimit::Output));
@@ -547,7 +566,6 @@ impl Server {
             edition,
             limits,
             streams: GuardedVec::new_in(scratch),
-            live: 0,
             tokens: 0,
             spans: GuardedVec::new_in(scratch),
             text,
@@ -669,7 +687,12 @@ impl Server {
         let mut stack = GuardedVec::new_in(self.scratch);
         for (at, token) in tokens.iter().enumerate() {
             match token.kind {
-                TokenKind::Open(delim) => stack.push((at, delim)),
+                TokenKind::Open(delim) => {
+                    if stack.len() >= MAX_GROUP_DEPTH {
+                        return Err(ServerError::Limit(ProcLimit::Output));
+                    }
+                    stack.push((at, delim));
+                }
                 TokenKind::Close(delim) => {
                     let (open, expected) = stack.pop().ok_or(ServerError::UnbalancedGroup { at })?;
                     if delim != expected {
@@ -758,11 +781,11 @@ impl Server {
 
     /// A handle for `toks`.
     fn hold(&mut self, toks: GuardedVec<'static, Tok>) -> Result<u32, ServerError> {
-        if toks.len() > self.limits.tokens - self.tokens || self.live >= self.limits.handles || self.streams.len() >= crate::wide(u32::MAX) {
+        // Consuming a handle leaves a tombstone. Charge the slot for the whole run.
+        if toks.len() > self.limits.tokens - self.tokens || self.streams.len() >= self.limits.handles {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
         self.tokens += toks.len();
-        self.live += 1;
         self.streams.push(Some(toks));
         output_offset(self.streams.len())
     }
@@ -770,7 +793,6 @@ impl Server {
     fn take(&mut self, method: Method, handle: u32) -> Result<GuardedVec<'static, Tok>, ServerError> {
         let slot = handle.checked_sub(1).and_then(|at| self.streams.get_mut(crate::wide(at)));
         let toks = slot.and_then(Option::take).ok_or(ServerError::NoSuchStream { method, handle })?;
-        self.live -= 1;
         self.tokens -= toks.len();
         Ok(toks)
     }
@@ -796,6 +818,7 @@ impl Server {
     pub fn dispatch(&mut self, request: &[u8], reply: &mut GuardedVec<'_, u8>) -> Result<(), ServerError> {
         self.requests = self.requests.checked_add(1).ok_or(ServerError::Limit(ProcLimit::Output))?;
         reply.clear();
+        check_rpc(request.len(), 0)?;
         let mut r = Reader::new(request);
         let tag = r.u8().map_err(|what| ServerError::Malformed { method: None, what })?;
         let method = Method::of(tag).ok_or(ServerError::NoSuchMethod(tag))?;
@@ -826,10 +849,10 @@ impl Server {
                     Some((kind, sym, suffix)) => {
                         w.ok(true);
                         lit_write(&mut w, kind);
-                        w.str(&sym);
+                        reply_string(&mut w, &sym)?;
                         w.some(suffix.is_some());
                         if let Some(suffix) = &suffix {
-                            w.str(suffix);
+                            reply_string(&mut w, suffix)?;
                         }
                         w.handle(CALL_SITE);
                     }
@@ -837,7 +860,7 @@ impl Server {
                         w.ok(false);
                         let mut error = Spelling { text: String::new(), limit: self.limits.text };
                         error.append(format_args!("{text:?} is not a literal"))?;
-                        w.str(&error.text);
+                        reply_string(&mut w, &error.text)?;
                     }
                 }
             }
@@ -849,7 +872,7 @@ impl Server {
             Method::TsClone => {
                 let handle = r.handle().map_err(bad)?;
                 let toks = self.get(method, handle)?;
-                if toks.len() > self.limits.tokens - self.tokens || self.live >= self.limits.handles {
+                if toks.len() > self.limits.tokens - self.tokens || self.streams.len() >= self.limits.handles {
                     return Err(ServerError::Limit(ProcLimit::Output));
                 }
                 let copy = GuardedVec::from_slice_in(toks, self.scratch);
@@ -884,7 +907,7 @@ impl Server {
             Method::TsToString => {
                 let handle = r.handle().map_err(bad)?;
                 let text = self.print(self.get(method, handle)?)?;
-                w.str(&text);
+                reply_string(&mut w, &text)?;
             }
             Method::TsFromTokenTree => {
                 let mut toks = GuardedVec::new_in(self.scratch);
@@ -957,7 +980,7 @@ impl Server {
                 let span = self.span_data(method, r.handle().map_err(bad)?)?;
                 let file = self.file_of(span)?;
                 self.asked_file = true;
-                w.str(self.sym_text(file));
+                reply_string(&mut w, self.sym_text(file))?;
             }
             Method::SpanByteRange | Method::SpanLine | Method::SpanColumn | Method::SpanLocalFile => {
                 // Where the item sits in its file is not an input of an expansion (rule 71):
@@ -1012,7 +1035,7 @@ impl Server {
                     let range = offset(span.place.start)?..offset(span.place.end)?;
                     let text = self.print(toks.get(range).ok_or(invalid)?)?;
                     w.some(true);
-                    w.str(&text);
+                    reply_string(&mut w, &text)?;
                 } else {
                     w.some(false);
                 }
@@ -1035,7 +1058,7 @@ impl Server {
                     && chars.all(bstd::unicode::is_xid_continue)
                 {
                     w.ok(true);
-                    w.str(&symbol_name(text, self.limits.text, self.scratch)?);
+                    reply_string(&mut w, &symbol_name(text, self.limits.text, self.scratch)?)?;
                 } else {
                     w.ok(false);
                 }
@@ -1044,7 +1067,7 @@ impl Server {
         if !r.is_empty() {
             return Err(ServerError::Trailing { method });
         }
-        Ok(())
+        check_rpc(reply.len(), 0)
     }
 
     /// `Option<TokenStream>`: the base's tokens, taken, or none.
@@ -1073,6 +1096,23 @@ impl Server {
                 let tag = r.u8().map_err(bad)?;
                 let delim = record::delim_of(tag).ok_or_else(|| bad(Malformed::Tag("the Delimiter tag", tag)))?;
                 let inner = self.read_base(r, method)?;
+                // Concatenation preserves depth. Wrapping a stream adds one level.
+                // Short streams cannot contain enough pairs to reach the cap.
+                if inner.len() >= 2 * MAX_GROUP_DEPTH {
+                    let mut depth = 1usize;
+                    for tok in inner.iter() {
+                        match tok {
+                            Tok::Open { .. } => {
+                                if depth == MAX_GROUP_DEPTH {
+                                    return Err(ServerError::Limit(ProcLimit::Output));
+                                }
+                                depth += 1;
+                            }
+                            Tok::Close { .. } => depth -= 1,
+                            Tok::Punct { .. } | Tok::Ident { .. } | Tok::Literal { .. } => {}
+                        }
+                    }
+                }
                 let open = r.handle().map_err(bad)?;
                 let close = r.handle().map_err(bad)?;
                 let entire = r.handle().map_err(bad)?;
@@ -1151,12 +1191,15 @@ impl Server {
         let mut i = 0;
         while let Some(tok) = toks.get(i) {
             // Nested symbols stay behind group handles until those streams are requested.
-            left = Self::bound_text(left, tok)?;
+            let remaining = Self::bound_text(left, tok)?;
+            let payload = left - remaining;
+            left = remaining;
             count += 1;
             match *tok {
                 Tok::Open { delim, open, close, entire } => {
                     let end = close_index(toks, i)?;
                     let inner = toks.get(i + 1..end).ok_or(ServerError::UnbalancedGroup { at: i })?;
+                    check_rpc(out.len(), if inner.is_empty() { 15 } else { 19 })?;
                     let mut w = Writer { out };
                     w.u8(0);
                     w.u8(record::delim_byte(delim));
@@ -1178,6 +1221,7 @@ impl Server {
                 }
                 Tok::Close { .. } => return Err(ServerError::UnbalancedGroup { at: i }),
                 Tok::Ident { sym, raw, span } => {
+                    check_rpc(out.len(), payload.saturating_add(14))?;
                     let mut w = Writer { out };
                     w.u8(2);
                     w.str(self.sym_text(sym));
@@ -1185,6 +1229,7 @@ impl Server {
                     w.handle(span);
                 }
                 Tok::Punct { ch, joint, span } => {
+                    check_rpc(out.len(), 7)?;
                     let mut w = Writer { out };
                     w.u8(1);
                     w.u8(ch);
@@ -1195,6 +1240,8 @@ impl Server {
                     let mut w = Writer { out };
                     w.u8(3);
                     lit_write(&mut w, kind);
+                    // Symbol length, suffix option and optional length, then span.
+                    check_rpc(w.out.len(), payload.saturating_add(if suffix.is_some() { 21 } else { 13 }))?;
                     w.str(self.sym_text(sym));
                     w.some(suffix.is_some());
                     if let Some(suffix) = suffix {
@@ -1210,13 +1257,25 @@ impl Server {
         Ok(())
     }
 
+    /// Invalid source is an ordinary parse failure. Exhausting a stream budget stops the run.
+    fn lex_source(&self, text: &str) -> Result<Option<TokenStream<'static>>, ServerError> {
+        use blaze_expand::{LexError, StreamError};
+        match lex(text, self.edition, self.scratch) {
+            Ok(stream) => Ok(Some(stream)),
+            Err(LexError::Stream(StreamError::TooLarge { .. })) => Err(ServerError::Limit(ProcLimit::Output)),
+            Err(LexError::Refused { .. } | LexError::Stream(
+                StreamError::ForcedKeyword | StreamError::MalformedAttribute { .. } | StreamError::NoSuchContext { .. }
+            )) => Ok(None),
+        }
+    }
+
     /// `text` lexed as the edition's tokens, each spanned `call_site`; `None` when it is not
     /// tokens.
     fn from_str(&mut self, text: &str) -> Result<Option<GuardedVec<'static, Tok>>, ServerError> {
-        if !balanced_source(text, self.edition, self.scratch) {
+        if !balanced_source(text, self.edition, self.scratch)? {
             return Ok(None);
         }
-        let Ok(stream) = lex(text, self.edition, self.scratch) else { return Ok(None) };
+        let Some(stream) = self.lex_source(text)? else { return Ok(None) };
         if stream.tokens().iter().any(|t| matches!(t.kind, TokenKind::Literal { kind: LitKind::Err, .. })) {
             return Ok(None);
         }
@@ -1228,7 +1287,7 @@ impl Server {
 
     /// `text` as one literal (a `-` before a number is part of it, as rustc reads it).
     fn literal_from_str(&mut self, text: &str) -> Result<Option<(LitKind, String, Option<String>)>, ServerError> {
-        let Ok(stream) = lex(text, self.edition, self.scratch) else { return Ok(None) };
+        let Some(stream) = self.lex_source(text)? else { return Ok(None) };
         let tokens = stream.tokens();
         let (minus, token) = match tokens {
             [token] => ("", token),
@@ -1348,6 +1407,7 @@ impl Server {
 
     /// What the run gave: `Result<TokenStream, PanicMessage>`.
     pub fn outcome(&self, output: &[u8]) -> Result<Outcome, ServerError> {
+        check_rpc(output.len(), 0)?;
         let mut r = Reader::new(output);
         let bad = |what| ServerError::Malformed { method: None, what };
         let ok = r.u8().map_err(bad)?;
@@ -1576,7 +1636,59 @@ mod tests {
     }
 
     #[test]
-    fn failed_hold_keeps_the_live_count_and_expand_checks_its_borrow() {
+    fn exhausted_token_span_symbol_and_handle_tables_refuse_growth() {
+        use super::{ProcLimit, ServerError};
+        use crate::protocol::Method;
+
+        let (mut server, alloc) = start_server("x", ProcKind::FnLike);
+        let limit = ServerError::Limit(ProcLimit::Output);
+        server.limits.spans = server.spans.len();
+        let span = *server.spans.first().expect("site span");
+        assert_eq!(server.span(span), Err(limit));
+        server.limits.text = server.text.len();
+        assert!(matches!(server.sym("y"), Err(e) if e == limit));
+        server.limits.tokens = server.tokens;
+        assert_eq!(server.hold(server.input.clone()), Err(limit));
+        server.limits.handles = server.streams.len();
+        let taken = server.take(Method::TsDrop, 1).expect("input handle");
+        assert_eq!(server.tokens, 0);
+        assert_eq!(server.hold(taken), Err(limit));
+        assert_eq!(server.hold(GuardedVec::new_in(alloc)), Err(limit));
+    }
+
+    #[test]
+    fn rpc_bounds_include_bytes_already_written() {
+        use crate::confined_worker::MAX_PAYLOAD_BYTES;
+        let limit = Err(super::ServerError::Limit(super::ProcLimit::Output));
+        assert_eq!(super::check_rpc(9, MAX_PAYLOAD_BYTES - 9), Ok(()));
+        assert_eq!(super::check_rpc(9, MAX_PAYLOAD_BYTES - 8), limit);
+        assert_eq!(super::check_rpc(9, usize::MAX), limit);
+    }
+
+    #[test]
+    fn source_and_rpc_wrapping_share_the_group_limit() {
+        use super::{Delim, MAX_GROUP_DEPTH, ProcLimit, ServerError};
+        use crate::protocol::Method;
+        use crate::wire::Writer;
+
+        let src = format!("{}x{}", "(".repeat(MAX_GROUP_DEPTH), ")".repeat(MAX_GROUP_DEPTH));
+        let (mut server, alloc) = start_server(&src, ProcKind::FnLike);
+        assert!(matches!(server.from_str(&format!("({src})")), Err(ServerError::Limit(ProcLimit::Output))));
+        let mut request = GuardedVec::new_in(alloc);
+        let mut w = Writer { out: &mut request };
+        w.u8(Method::TsFromTokenTree.tag());
+        w.u8(0);
+        w.u8(crate::record::delim_byte(Delim::Paren));
+        w.some(true);
+        w.handle(1);
+        for _ in 0..3 {
+            w.handle(super::CALL_SITE);
+        }
+        assert_eq!(server.dispatch(&request, &mut GuardedVec::new_in(alloc)), Err(ServerError::Limit(ProcLimit::Output)));
+    }
+
+    #[test]
+    fn failed_hold_keeps_the_token_count_and_expand_checks_its_borrow() {
         use crate::protocol::Method;
         let (mut server, _) = start_server("x", ProcKind::FnLike);
         server.limits.tokens = 1;
@@ -1597,7 +1709,7 @@ mod tests {
 
     #[test]
     fn balance_respects_shebangs_and_edition_specific_prefixes() {
-        let balanced_source = |text: &str, edition| super::balanced_source(text, edition, Alloc::global());
+        let balanced_source = |text: &str, edition| super::balanced_source(text, edition, Alloc::global()).expect("shallow source");
 
         assert!(balanced_source("#!/bin/tool (\nfn f() {}", Edition::E2021));
         assert!(!balanced_source("#! [cfg(]", Edition::E2021));

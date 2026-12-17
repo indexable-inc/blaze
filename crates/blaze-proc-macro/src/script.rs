@@ -226,7 +226,7 @@ pub(crate) fn source_run<'a>(
         Tree::Dir(root) => {
             let Ok(Some((real, _))) = crate::script_sandbox::disk_node(root, &path, blaze_own::planted::NoPlant)
                 else { return InprocOutcome::Bail(BailReason::Host) };
-            let Ok((file, meta)) = crate::include_reads::open_artifact(&real)
+            let Ok((file, meta)) = crate::include_reads::open_resolved(&real)
                 else { return InprocOutcome::Bail(BailReason::Host) };
             if meta.len() > SOURCE_LIMIT { return InprocOutcome::Bail(BailReason::Limit); }
             let Ok(data) = crate::include_reads::read_bytes(file, &meta)
@@ -420,6 +420,10 @@ impl ScriptRuntime {
     /// reusing the caller's existing filesystem-root capability `fs_root` instead of opening a
     /// fresh native world (Rule 75).
     pub fn new(store: &Path, fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>) -> Result<ScriptRuntime, RuntimeError> {
+        // Resolve once, before keying any guest-visible staging path. A fresh
+        // store may not exist yet when the caller supplies its directory.
+        let store = fs::create_dir_all(store).and_then(|()| fs::canonicalize(store))
+            .map_err(|e| RuntimeError::Link(format!("{}: {e}", store.display())))?;
         let code_id = sha256_hex(
             format!(
                 "blaze build-script host native 1\n{}\n{}\n",
@@ -430,7 +434,7 @@ impl ScriptRuntime {
         );
         Ok(ScriptRuntime {
             code_id,
-            store: store.to_owned(),
+            store,
             fs_root,
         })
     }
@@ -463,15 +467,19 @@ impl ScriptRuntime {
 
     /// Loads an existing native host binary at `program`, verifying it is not stale Wasm bytecode.
     pub fn load_path(&self, package: &str, program: &Path) -> Result<LoadedScript, ScriptError> {
-        Self::verify_includes(package, program)?;
-        let bytes = crate::include_reads::read_artifact(program).map_err(|error| ScriptError {
+        let program = executable_path(program).map_err(|why| ScriptError {
+            package: package.to_owned(),
+            why: ScriptWhy::Load(why),
+        })?;
+        Self::verify_includes(package, &program)?;
+        let bytes = crate::include_reads::read_artifact(&program).map_err(|error| ScriptError {
             package: package.to_owned(),
             why: ScriptWhy::Load(format!("{}: {error}", program.display())),
         })?;
         reject_wasm_magic(package, &bytes)?;
         let sha256 = blaze_sha256::digest(&bytes);
         Ok(LoadedScript {
-            program: program.to_path_buf(),
+            program,
             sha256,
             compiled: false,
         })
@@ -530,7 +538,14 @@ impl ScriptRuntime {
         // Brief S1: the `links` dependencies' files the sandbox serves are not text of this
         // script; their content is in the key (`DepViews::key`: the base itself with none).
         // Direct facts cover the full live checkout and executable permissions.
-        let mut run = blaze_ids::Hasher::new("blaze direct native build script 5");
+        let mut run = blaze_ids::Hasher::new("blaze direct native build script 6");
+        // The direct runner exposes these spellings through OUT_DIR, RUSTC
+        // and argv[0]. A guest can write them into arbitrary binary outputs.
+        run.part(crate::sandbox::os_bytes(self.store.as_os_str()))
+            .part(crate::sandbox::os_bytes(loaded.program.as_os_str()));
+        for (name, value) in blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV {
+            run.part(name.as_bytes()).part(value.as_bytes());
+        }
         match &script.tree {
             Tree::Dir(root) => { run.part(b"workspace").part(crate::sandbox::os_bytes(root.path().as_os_str())); }
             Tree::Mem { files, .. } => {
@@ -587,6 +602,23 @@ impl ScriptRuntime {
 
     /// Runs `loaded` under pre-computed `base`.
     pub(crate) fn fresh<'a>(&self, loaded: &LoadedScript, script: Arc<Script>, base: ContentId, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
+        // Serialize identical runs across processes. Guest-visible directories
+        // must not depend on the host PID or the order jobs reached this worker.
+        let failed = |why| ScriptError { package: script.package.clone(), why: ScriptWhy::Load(why) };
+        let store = self.store.to_str().ok_or_else(|| failed("non-UTF-8 build-script store".to_owned()))?;
+        let dir = crate::record::subdir_for_abs(&self.fs_root, store).map_err(|e| failed(e.to_string()))?;
+        let records = crate::record::DirStore::build_scripts(dir.world().spawner(), None, &dir);
+        let key = ContentId::of("blaze direct work directory", &base.0);
+        let (result, unlocked) = records.with_spawn_lock(&key, || self.run_locked(loaded, &script, base, alloc))
+            .map_err(|e| failed(format!("locking direct build-script directory: {e}")))?;
+        match (result, unlocked) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(e)) => Err(failed(format!("unlocking direct build-script directory: {e}"))),
+            (Err(run), Err(e)) => Err(failed(format!("{run}, unlocking direct build-script directory also failed: {e}"))),
+        }
+    }
+
+    fn run_locked<'a>(&self, loaded: &LoadedScript, script: &Script, base: ContentId, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
         Self::verify_includes(&script.package, &loaded.program)?;
         let package = script.package.clone();
         let named = |why: ScriptWhy| ScriptError { package: package.clone(), why };
@@ -604,20 +636,9 @@ impl ScriptRuntime {
         let work = self.store.join("build-script/work");
         fs::create_dir_all(&work).map_err(|e| io(&work, e))?;
         private_dir(&package, &work)?;
-        // Each runtime in this process shares the same namespace. Claim
-        // exclusively before arming cleanup, even across PID reuse.
-        static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
-        let mut attempts = 0;
-        let work_dir = loop {
-            attempts += 1;
-            let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = work.join(format!("direct-{}-{seq}", std::process::id()));
-            match fs::create_dir(&dir) {
-                Ok(()) => break dir,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < TEMP_NAME_ATTEMPTS => {}
-                Err(e) => return Err(io(&dir, e)),
-            }
-        };
+        let work_dir = work.join(format!("direct-{}", blaze_hex::Hex(&base.0)));
+        // Never reuse or arm cleanup on an existing tree left by a previous run.
+        fs::create_dir(&work_dir).map_err(|e| io(&work_dir, e))?;
         let _cleanup = TempDirGuard(work_dir.clone());
         let real_out = work_dir.join("out");
         fs::create_dir(&real_out).map_err(|e| io(&real_out, e))?;
@@ -651,7 +672,7 @@ impl ScriptRuntime {
             return Err(named(ScriptWhy::Refused(Refusal::Path(seen_root))));
         }
         let extra_reads = [tree_root.as_path()];
-        let pinned_rustc = self.stage_pinned_rustc_shim(&package, &script)?;
+        let pinned_rustc = self.stage_pinned_rustc_shim(&package, script)?;
         let pinned_rustc_str = utf8(&pinned_rustc)?;
         let canon_out = canonical(&real_out)?;
         let manifest_str = utf8(&canon_manifest)?;
@@ -935,6 +956,13 @@ fn run_native_build_script(
     }
 }
 
+// Preserve the final name for no-follow verification and execution.
+fn executable_path(path: &Path) -> Result<PathBuf, String> {
+    let name = path.file_name().ok_or_else(|| format!("invalid executable path: {}", path.display()))?;
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::canonicalize(parent).map(|dir| dir.join(name)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn run_native_build_script_in<'a>(
     fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     binary: &Path,
@@ -946,14 +974,7 @@ fn run_native_build_script_in<'a>(
     deadline_dur: Duration,
 ) -> Result<NativeScriptOutput<'a>, String> using alloc: Alloc<'a> {
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    // Resolve the parent only. Keep the final component for the no-follow
-    // open, and use the same spelling for verification and execution.
-    let executable = |path: &Path| -> Result<PathBuf, String> {
-        let name = path.file_name().ok_or_else(|| format!("invalid executable path: {}", path.display()))?;
-        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        fs::canonicalize(parent).map(|dir| dir.join(name)).map_err(|e| format!("{}: {e}", path.display()))
-    };
-    let canon_bin = executable(binary)?;
+    let canon_bin = executable_path(binary)?;
     let canon_manifest = fs::canonicalize(manifest_dir).map_err(|e| format!("{}: {e}", manifest_dir.display()))?;
     let canon_out = fs::canonicalize(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let bin_str = canon_bin.to_str().ok_or_else(|| "non-UTF-8 binary path".to_owned())?;
@@ -997,7 +1018,11 @@ fn run_native_build_script_in<'a>(
     dedup_env.try_reserve_exact(env.len()).map_err(|e| format!("deduplicated script environment: {e}"))?;
     for &pair in env.iter() {
         match dedup_env.last_mut() {
-            Some(last) if last.0 == pair.0 => *last = pair,
+            Some(last) if last.0 == pair.0 => {
+                if last.1 != pair.1 {
+                    return Err(format!("conflicting direct build-script environment values for {:?}", pair.0));
+                }
+            }
             Some(_) | None => dedup_env.push(pair),
         }
     }
@@ -1005,7 +1030,7 @@ fn run_native_build_script_in<'a>(
     let mut helper_paths = GuardedVec::new();
     let mut needs_sh = bin_bytes.starts_with(b"#!");
     if let Some(&(_, value)) = dedup_env.iter().find(|&&(k, _)| k == "RUSTC") {
-        let path = executable(Path::new(value)).map_err(|e| format!("RUSTC {e}"))?;
+        let path = executable_path(Path::new(value)).map_err(|e| format!("RUSTC {e}"))?;
         // Access::Exec already grants read access to this file. Granting
         // the whole staging directory exposes other runs' files and outputs.
         let helper = path.to_str().ok_or_else(|| "non-UTF-8 RUSTC path".to_owned())?;
@@ -1062,7 +1087,7 @@ fn run_native_build_script_in<'a>(
         Some((_, value)) => ClockSpec::Fixed {
             unix_secs: value.parse::<u64>().map_err(|e| format!("invalid SOURCE_DATE_EPOCH {value:?}: {e}"))?,
         },
-        None => ClockSpec::NeverAsks,
+        None => return Err("missing SOURCE_DATE_EPOCH in direct build-script environment".to_owned()),
     };
 
     let spec = HermeticSpec::new(HermeticOpts {
@@ -2213,6 +2238,10 @@ fi
         let alloc = blaze_own::testing::heap().alloc();
         let env = blaze_build_script::Env { vars: blaze_build_script::guarded::GuardedVec::new_in(alloc) };
         let base = rt.base(&loaded, &script_no_rustc, &env, alloc);
+        let other = ScriptRuntime::new(&manifest, blaze_own::Share::share(&fs_root)).expect("other store");
+        assert_ne!(base, other.base(&loaded, &script_no_rustc, &env, alloc));
+        let alias = super::LoadedScript { program: manifest.join("other"), sha256: loaded.sha256, compiled: false };
+        assert_ne!(base, rt.base(&alias, &script_no_rustc, &env, alloc));
         let mut changed = Script::clone(&script_no_rustc);
         changed.target = "wasm32-wasip1".to_owned();
         assert_ne!(base, rt.base(&loaded, &changed, &env, alloc));
@@ -2224,6 +2253,11 @@ fi
         };
         assert!(matches!(rt.fresh(&loaded, Arc::new(changed), base, alloc),
             Err(super::ScriptError { why: super::ScriptWhy::Refused(super::Refusal::Path(_)), .. })));
+        let occupied = store.join("build-script/work").join(format!("direct-{}", blaze_hex::Hex(&base.0)));
+        fs::create_dir(&occupied).expect("simulate interrupted run");
+        assert!(matches!(rt.fresh(&loaded, Arc::clone(&script_no_rustc), base, alloc),
+            Err(super::ScriptError { why: super::ScriptWhy::Load(_), .. })));
+        fs::remove_dir(&occupied).expect("a failed claim leaves the previous directory intact");
         let ran = rt
             .fresh(&loaded, script_no_rustc, base, alloc)
             .expect("ScriptRuntime::fresh must inject pinned RUSTC shim even when omitted");
@@ -2385,6 +2419,12 @@ esac
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod script");
 
         let (_world, fs_root) = crate::record::native_fs_root_for_test(&out).expect("native fs root");
+        for name in ["TZ", "SOURCE_DATE_EPOCH", "OUT_DIR", "TMPDIR"] {
+            let result = run_native_build_script(
+                &fs_root, &bin, None, &manifest, &out, &[], &[(name, "conflict")], Duration::from_secs(30),
+            );
+            assert!(matches!(result, Err(why) if why.contains("conflicting") && why.contains(name)));
+        }
         let res = run_native_build_script(&fs_root, &bin, None, &manifest, &out, &[], &[], Duration::from_secs(30))
             .expect("run_native_build_script");
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);

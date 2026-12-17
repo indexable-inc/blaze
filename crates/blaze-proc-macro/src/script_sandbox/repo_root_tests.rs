@@ -111,6 +111,10 @@ fn a_git_dependency_s_script_is_refused_what_leaves_its_repository() {
     for (path, words) in [
         ("/repo/crates/flecs-c/../../../etc/passwd", "outside /repo and OUT_DIR"),
         ("/repo/../../etc/passwd", "climbs above the root"),
+        ("/repo/C:dir/../Cargo.toml", "forbidden character"),
+        ("/repo/dir\\file", "forbidden character"),
+        ("/repo/dir\0file", "forbidden character"),
+        ("/repo/dir\nfile", "forbidden character"),
         ("/Users/someone/.ssh/id_ed25519", "outside /repo and OUT_DIR"),
         ("/etc/passwd", "outside /repo and OUT_DIR"),
         ("/package/build.rs", "outside /repo and OUT_DIR"),

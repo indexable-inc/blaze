@@ -114,8 +114,8 @@ pub fn lay<'a>(
     lay_with_area(work_dir, work, rel, None, producers, deps, alloc)
 }
 
-/// Like [`lay`], also materializing stored `OUT_DIR` files from `file_area` (hardlinked,
-/// falling back to copy) when `file_area` is `Some`.
+/// Like [`lay`], also streaming stored `OUT_DIR` files from `file_area` into
+/// private files. Publish each only after its digest matches the record.
 pub fn lay_with_area<'a>(
     work_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     work: &str,
@@ -126,7 +126,7 @@ pub fn lay_with_area<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Laid<'a>, LayError> {
     let work = work.trim_end_matches('/');
-    let rel = rel.trim_matches('/');
+    crate::include_reads::validate(rel).map_err(|error| LayError::Files { folder: rel.to_owned(), why: error.to_string() })?;
     let root = format!("{work}/{rel}");
     let resolved = with alloc = alloc { resolve(Sight::Native { root: &root }, producers, deps) }?;
 
@@ -137,12 +137,12 @@ pub fn lay_with_area<'a>(
         let links = match mount {
             DepMount::Out { links, .. } | DepMount::Tree { links } => links,
         };
-        if links.is_empty() || links == "." || links == ".." || links.contains('/') || links.contains('\\') {
+        if links.contains('/') || crate::include_reads::validate(links).is_err() {
             return Err(LayError::LinksName { links: links.to_owned() });
         }
         let (files, stored): (&[(String, Vec<u8>)], &[(String, [u8; 32])]) = match mount {
             DepMount::Out { .. } => {
-                if let Some(file) = producer.stored.first().filter(|_| file_area.is_none()) {
+                if let Some(file) = producer.stored.first().or_else(|| producer.stored_files.first().map(|(name, _)| name)).filter(|_| file_area.is_none()) {
                     return Err(LayError::View(DepViewError::StoredOut { links: links.to_owned(), file: file.clone() }));
                 }
                 (producer.out.as_slice(), producer.stored_files.as_slice())
@@ -163,6 +163,9 @@ pub fn lay_with_area<'a>(
                 Tree::Dir(_) => return Err(LayError::MemberTree { links: links.to_owned() }),
             },
         };
+        for name in files.iter().map(|(name, _)| name).chain(stored.iter().map(|(name, _)| name)) {
+            crate::include_reads::validate(name).map_err(|error| LayError::Files { folder: root.clone(), why: error.to_string() })?;
+        }
         let mut native = GuardedString::new_in(alloc);
         Sight::Native { root: &root }.seen_at(mount, &mut native);
         let mut shown = GuardedString::new_in(alloc);
@@ -207,32 +210,28 @@ pub fn lay_with_area<'a>(
             }
             file.close(&cx, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
         }
-        if let Some(area) = file_area {
+        if let Some(area) = file_area.filter(|_| !stored.is_empty()) {
+            use crate::include_reads::{digest_file, ensure_child, open_relative, open_root, stage_file};
+            let source = open_root(area).map_err(|e| failed(format!("stored file area: {e}")))?;
+            let work_root = open_root(Path::new(work)).map_err(|e| failed(format!("work root: {e}")))?;
             for (name, digest) in stored {
                 let mut digits = [0u8; 64];
-                let src = area.join(blaze_hex::encode_into(digest, &mut digits).map_err(|e| failed(format!("{name}: {e}")))?);
-                let dst = Path::new(folder).join(name);
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| failed(format!("{name}: {e}")))?;
+                let io_error = |e: std::io::Error| failed(format!("{name}: {e}"));
+                let hex = blaze_hex::encode_into(digest, &mut digits).map_err(|e| failed(format!("{name}: {e}")))?;
+                let input = open_relative(&source, hex).map_err(io_error)?
+                    .ok_or_else(|| failed(format!("{name}: missing stored OUT_DIR file")))?;
+                let mut parts = name.rsplit('/');
+                let leaf = parts.next().ok_or_else(|| failed("missing stored file name".to_owned()))?;
+                let mut parent = None;
+                for part in under.split('/').chain(parts.rev()) {
+                    parent = Some(ensure_child(parent.as_ref().unwrap_or(&work_root), part).map_err(io_error)?);
                 }
-                if std::fs::hard_link(&src, &dst).is_err() {
-                    std::fs::copy(&src, &dst).map_err(|e| failed(format!("{name} (from {}): {e}", src.display())))?;
-                }
-                // Check the bytes the reader will see against the digest in its key.
-                let mut file = std::fs::File::open(&dst).map_err(|e| failed(format!("{name}: {e}")))?;
-                let mut sha = blaze_sha256::Sha256::new();
-                let mut chunk = [0u8; 16 * 1024];
-                loop {
-                    match std::io::Read::read(&mut file, &mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => { sha.update(chunk.get(..n).ok_or_else(|| failed(format!("{name}: invalid read size {n}")))?); }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(failed(format!("{name}: {e}"))),
+                stage_file(parent.as_ref().unwrap_or(&work_root), io_error, |stage| {
+                    if digest_file(input, stage).map_err(io_error)? != *digest {
+                        return Err(failed(format!("{name}: stored OUT_DIR SHA-256 mismatch")));
                     }
-                }
-                if sha.finish() != *digest {
-                    return Err(failed(format!("{name}: stored OUT_DIR SHA-256 mismatch")));
-                }
+                    Ok((Some(leaf.to_owned()), ()))
+                })?;
             }
         }
         if empty_tree {
@@ -319,6 +318,31 @@ mod tests {
         let work = root.canonicalize().expect("its real path");
         let (_work_io, work_dir) = crate::record::native_world(&work).expect("work native world");
         let work = work.to_str().expect("a UTF-8 temp path").to_owned();
+        for invalid in ["", "../deps", "/deps", "deps/../key", "a\nb", "C:dir"] {
+            assert!(matches!(lay(&work_dir, &work, invalid, &producers, &served.deps, alloc.clone()), Err(super::LayError::Files { .. })));
+        }
+        #[cfg(unix)]
+        {
+            let mut producer = served.producers.first().expect("lz4").1.clone();
+            let digest = blaze_sha256::digest(HEADER);
+            let area = std::path::Path::new(&work).join("area");
+            std::fs::create_dir(&area).expect("file area");
+            let source = area.join(blaze_hex::Hex(&digest).to_string());
+            producer.stored = Arc::new(vec!["lib/nested/file".to_owned()]);
+            producer.stored_files = Arc::new(vec![("lib/nested/file".to_owned(), digest)]);
+            let mount = |rel: &str| super::lay_with_area(&work_dir, &work, rel, Some(&area), &[("lz4", &producer)], &served.deps, alloc);
+            std::fs::write(&source, HEADER).expect("stored bytes");
+            mount("deps/good").expect("verified stored file");
+            let laid_file = |key: &str| format!("{work}/deps/{key}/lz4/out/lib/nested/file");
+            std::fs::write(&source, b"changed").expect("change store");
+            assert_eq!(std::fs::read(laid_file("good")).expect("private copy").as_slice(), HEADER);
+            assert!(mount("deps/bad").is_err());
+            assert!(!std::path::Path::new(&laid_file("bad")).exists());
+            std::fs::remove_file(&source).expect("remove stored file");
+            std::fs::write(area.join("other"), HEADER).expect("same bytes");
+            std::os::unix::fs::symlink("other", &source).expect("link");
+            assert!(mount("deps/link").is_err());
+        }
         let laid = lay(&work_dir, &work, "deps/k", &producers, &served.deps, alloc.clone());
         let read = |path: String| std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let (header, b) = match &laid {

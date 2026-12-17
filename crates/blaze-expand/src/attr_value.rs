@@ -27,7 +27,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump};
 
 use crate::builtin::stringified;
-use crate::error::{ExpandError, LexError};
+use crate::error::{ExpandError, LexError, StreamError, Table};
 use crate::extent::{Prefix, Words};
 use crate::guarded::guard;
 use crate::literal::{Buf, concat_piece, string_value};
@@ -98,7 +98,8 @@ pub fn attr_literal<'a>(expr: &str, edition: Edition, bump: Bump<'a>) -> Result<
     let mut words = None;
     let mut work = guard(Vec::<Piece>::new(), alloc);
     with alloc = alloc {
-        work.0.push(Piece { start: 0, end: stream.len(), depth: 0, top: true });
+        let root = Piece { start: 0, end: stream.len(), depth: 0, top: true };
+        read_piece(&stream, root, &mut value, &mut work.0, &mut words, bump)?;
         while let Some(piece) = work.0.pop() {
             read_piece(&stream, piece, &mut value, &mut work.0, &mut words, bump)?;
         }
@@ -183,6 +184,9 @@ fn read_piece<'s, 'a>(
                 .list(Prefix::Expr, inner)
                 .map_err(|error| AttrLiteralError::Malformed { index: error.token })?;
 
+            let failed = |error: StreamError| AttrLiteralError::Expansion { index: at(open), error: error.into() };
+            crate::limit::check_table::<Piece>(work.len(), args.0.len(), Table::Tokens).map_err(failed)?;
+            work.try_reserve(args.0.len()).map_err(|_| failed(StreamError::TooLarge { table: Table::Tokens }))?;
             for arg in args.0.iter().rev() {
                 work.push(Piece { start: arg.start, end: arg.end, depth: depth + 1, top: false });
             }
@@ -235,4 +239,23 @@ fn call_path<'s>(stream: &'s TokenStream<'_>, start: usize, end: usize) -> Optio
     // (`$crate::concat!`, `my::stringify!`) names a macro only resolution can tell.
     let built_in = (segments == 1 && !rooted) || (segments == 2 && matches!(first, "core" | "std"));
     Some((last, i, built_in))
+}
+
+#[cfg(test)]
+#[test]
+fn attribute_depth_includes_the_innermost_stringify() {
+    let bump = blaze_own::testing::bump();
+    let mut source = Buf::new_in(bump.alloc());
+    for depth in [MOST_ATTR_VALUE_DEPTH, MOST_ATTR_VALUE_DEPTH + 1] {
+        source.clear();
+        for _ in 1..depth {
+            source.push_str("concat!(");
+        }
+        source.push_str("stringify!(leaf)");
+        for _ in 1..depth {
+            source.push_char(')');
+        }
+        let expected = if depth == MOST_ATTR_VALUE_DEPTH { Ok("leaf") } else { Err(AttrLiteralError::TooDeep) };
+        assert_eq!(attr_literal(source.as_str(), Edition::E2021, bump), expected);
+    }
 }

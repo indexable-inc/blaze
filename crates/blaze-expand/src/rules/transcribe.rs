@@ -9,7 +9,7 @@ use parser::SyntaxKind;
 
 use super::{
     Arm, Bound, CallError, ConcatElem, DEPTH_BOUND, DefTok, Engine, Frag, Msg, NONE, Op, REP_LIMIT, RepKind,
-    SITE, Sep,
+    SITE, Sep, push_match,
     copy::{self, Copying, set_last_alone, written, written_input},
     input::View,
     linear::{NodeKind, Values},
@@ -92,9 +92,9 @@ impl<'f> Scratch<'f> {
         }
     }
 
-    fn push_stack(&mut self, entry: Entry) {
+    fn push_stack(&mut self, entry: Entry) -> Result<(), Bound> {
         with alloc = self.stack.1 {
-            self.stack.0.push(entry);
+            push_match(&mut self.stack.0, entry)
         }
     }
 
@@ -162,7 +162,8 @@ fn memo_ctx(
     if memo.is_empty() {
         let ctx = out.ctx_for(origin)?;
         with alloc = alloc {
-            memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
+            memo.try_push(Memo { key, ctx, at: out.exp.tokens.len() })
+                .map_err(|_| StreamError::TooLarge { table: Table::Contexts })?;
         }
         return Ok(ctx);
     }
@@ -185,7 +186,9 @@ fn memo_ctx(
     let ctx = out.ctx_for(origin)?;
     scratch.last = memo.len();
     with alloc = alloc {
-        memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
+        crate::limit::check_table::<Memo>(memo.len(), 1, Table::Contexts)?;
+        memo.try_push(Memo { key, ctx, at: out.exp.tokens.len() })
+            .map_err(|_| StreamError::TooLarge { table: Table::Contexts })?;
     }
     *cell = index(memo.len());
     Ok(ctx)
@@ -328,7 +331,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
 ) -> Result<Result<Option<CallError>, ExpandError>, Bound> {
     scratch.stack.0.clear();
     scratch.nesting.0.clear();
-    scratch.push_stack(Entry { at: arm.ops, end: arm.ops_end, seq: Seq::Top });
+    scratch.push_stack(Entry { at: arm.ops, end: arm.ops_end, seq: Seq::Top })?;
     let program = engine.program;
     loop {
         engine.budget.step()?;
@@ -438,7 +441,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         return Ok(Ok(Some(CallError::LimitExceeded)));
                     }
                     with alloc = scratch.nesting.1 {
-                        scratch.nesting.0.push(Nesting { idx: 0, len });
+                        push_match(&mut scratch.nesting.0, Nesting { idx: 0, len })?;
                     }
                     let seq = Seq::Repeat { body: at + 1, sep };
                     push_entry(scratch, Entry { at: at + 1, end, seq })?;
@@ -534,7 +537,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                             return Ok(Err(error));
                         }
                     }
-                    scratch.push_stack(Entry { at: body, end: done.end, seq: done.seq });
+                    scratch.push_stack(Entry { at: body, end: done.end, seq: done.seq })?;
                 } else {
                     scratch.nesting.0.pop();
                 }
@@ -547,8 +550,7 @@ fn push_entry(scratch: &mut Scratch<'_>, entry: Entry) -> Result<(), Bound> {
     if scratch.stack.0.len() >= DEPTH_BOUND {
         return Err(Bound::Limit(crate::error::RulesLimit::Depth));
     }
-    scratch.push_stack(entry);
-    Ok(())
+    scratch.push_stack(entry)
 }
 
 enum Run<N> {
@@ -674,7 +676,7 @@ fn count<B: Values>(
     match bindings.kind(binding) {
         NodeKind::Nested(len) => match max == 0 {
             true => return Ok(len),
-            false => stack.push((binding, 0, 0, len)),
+            false => push_match(stack, (binding, 0, 0, len))?,
         },
         NodeKind::Empty => return Ok(0),
         NodeKind::Fragment(_) | NodeKind::Missing(_) => return Ok(1),
@@ -692,7 +694,7 @@ fn count<B: Values>(
         match bindings.kind(child) {
             NodeKind::Nested(n) => match next_d == max {
                 true => total = total.checked_add(n).ok_or(Bound::Limit(crate::error::RulesLimit::Steps))?,
-                false => stack.push((child, next_d, 0, n)),
+                false => push_match(stack, (child, next_d, 0, n))?,
             },
             NodeKind::Empty => {}
             NodeKind::Fragment(_) | NodeKind::Missing(_) => {
@@ -996,11 +998,11 @@ fn concat<'f, B: Values>(
         };
         // One reference can append a large captured token on every iteration.
         engine.budget.charge(u64::try_from(piece.len()).unwrap_or(u64::MAX))?;
-        text.push_str(piece);
+        text.push_output(piece).map_err(Bound::Stream)?;
     }
     // Composition can cross element boundaries (e.g. two Hangul jamo).
     let mut normalized = Buf::new_in(Alloc::of(engine.frame));
-    let mut s = Ident(text.as_str()).nfc(&mut normalized);
+    let mut s = Ident(text.as_str()).nfc(&mut normalized).map_err(Bound::Stream)?;
     if !rustc_lexer::is_ident(s) {
         let msg = Msg::Static("`${concat(..)}` is not generating a valid identifier");
         err = err.or(Some(CallError::Binding(func.origin(), msg)));

@@ -26,6 +26,9 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
+use alloc::{borrow::ToOwned, format, string::{String, ToString}, vec::Vec};
 use blaze_expand::origin_column::TextMark;
 use blaze_expand::{
     Call, CallSite, Ctx, DefAt, DefSite, Diagnostic, Edition, ExpandCx, Expanded, Expansion, Export, HostAsk, HostError,
@@ -220,9 +223,12 @@ fn call(def: &MacroDefinition<'static>, input: &TokenStream<'static>) -> Expansi
 fn diags(exp: &Expansion<'_>) -> Vec<String> {
     exp.diagnostics
         .iter()
-        .map(|d| match *d {
-            Diagnostic::Binding { message, .. } => format!("Binding: {}", exp.note_text(message)),
-            other => format!("{other:?}"),
+        .map(|d| {
+            if let Diagnostic::Binding { message, .. } = *d {
+                format!("Binding: {}", exp.note_text(message))
+            } else {
+                format!("{d:?}")
+            }
         })
         .collect()
 }

@@ -4,6 +4,7 @@
 //! cells shared with the positions it forked from, built into a tree only for the match kept.
 
 use crate::atoms::wide;
+use crate::error::{StreamError, Table};
 use crate::frame::Frame;
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use crate::guarded::{Guarded, guard};
@@ -11,7 +12,7 @@ use parser::PrefixEntryPoint;
 
 use super::{
     Arm, At, Bound, CallError, DEPTH_BOUND, Engine, Frag, Loc, Msg, NONE, RepKind, SITE, Sep,
-    failure::Tracker,
+    failure::Tracker, push_match,
     linear::{Outcome, ambiguous},
     input::{Joins, Level, View, same_puncts},
 };
@@ -114,14 +115,14 @@ impl Bindings {
         self.children.clear();
     }
 
-    fn push_node(&mut self, binding: Binding) -> u32 using alloc: Alloc<'_> {
-        self.nodes.push(binding);
-        crate::tokens::index(self.nodes.len() - 1)
+    fn push_node(&mut self, binding: Binding) -> Result<u32, Bound> using alloc: Alloc<'_> {
+        push_match(&mut self.nodes, binding)?;
+        Ok(crate::tokens::index(self.nodes.len() - 1))
     }
 
-    fn push_fragment(&mut self, fragment: Fragment) -> u32 using alloc: Alloc<'_> {
-        self.fragments.push(fragment);
-        crate::tokens::index(self.fragments.len() - 1)
+    fn push_fragment(&mut self, fragment: Fragment) -> Result<u32, Bound> using alloc: Alloc<'_> {
+        push_match(&mut self.fragments, fragment)?;
+        Ok(crate::tokens::index(self.fragments.len() - 1))
     }
 
     pub(crate) fn root(&self, binder: u32) -> Option<Binding> {
@@ -142,11 +143,11 @@ impl Bindings {
     }
 
     /// How many values a node binds.
-    fn bound(&self, binding: Binding) -> usize using alloc: Alloc<'_> {
-        let Binding::Nested { start, len } = binding else { return 1 };
+    fn bound(&self, binding: Binding) -> Result<usize, Bound> using alloc: Alloc<'_> {
+        let Binding::Nested { start, len } = binding else { return Ok(1) };
         let mut storage = guard(Vec::<(u32, u32, u32)>::new(), alloc);
         let stack = &mut storage.0;
-        stack.push((start, 0, len));
+        push_match(stack, (start, 0, len))?;
         let mut total = 0usize;
         while let Some((s, idx, n)) = stack.last_mut() {
             if *idx >= *n {
@@ -156,11 +157,11 @@ impl Bindings {
             let cur = *idx;
             *idx = cur + 1;
             match self.child(*s, cur) {
-                Binding::Nested { start, len } => stack.push((start, 0, len)),
+                Binding::Nested { start, len } => push_match(stack, (start, 0, len))?,
                 Binding::Empty | Binding::Fragment(_) | Binding::Missing(_) => total += 1,
             }
         }
-        total
+        Ok(total)
     }
 }
 
@@ -415,25 +416,27 @@ impl Buffers {
         self.stack.clear();
     }
 
-    fn push(&mut self, head: &mut u32, binder: u32, kind: EntryKind) using alloc: Alloc<'_> {
-        self.entries.push(Entry { prev: *head, binder, kind });
+    fn push(&mut self, head: &mut u32, binder: u32, kind: EntryKind) -> Result<(), Bound> using alloc: Alloc<'_> {
+        push_match(&mut self.entries, Entry { prev: *head, binder, kind })?;
         *head = crate::tokens::index(self.entries.len() - 1);
+        Ok(())
     }
 
-    fn push_iteration(&mut self, item: &mut Pos) using alloc: Alloc<'_> {
-        self.iterations.push(Iteration { prev: item.iterations, head: item.cur });
+    fn push_iteration(&mut self, item: &mut Pos) -> Result<(), Bound> using alloc: Alloc<'_> {
+        push_match(&mut self.iterations, Iteration { prev: item.iterations, head: item.cur })?;
         item.iterations = crate::tokens::index(self.iterations.len() - 1);
         item.cur = NONE;
+        Ok(())
     }
 
-    fn push_fragment(&mut self, fragment: Fragment) -> u32 using alloc: Alloc<'_> {
-        self.fragments.push(fragment);
-        crate::tokens::index(self.fragments.len() - 1)
+    fn push_fragment(&mut self, fragment: Fragment) -> Result<u32, Bound> using alloc: Alloc<'_> {
+        push_match(&mut self.fragments, fragment)?;
+        Ok(crate::tokens::index(self.fragments.len() - 1))
     }
 
-    fn push_meta(&mut self, at: u32, fragment: u32) -> u32 using alloc: Alloc<'_> {
-        self.metas.push(Meta { at, fragment });
-        crate::tokens::index(self.metas.len() - 1)
+    fn push_meta(&mut self, at: u32, fragment: u32) -> Result<u32, Bound> using alloc: Alloc<'_> {
+        push_match(&mut self.metas, Meta { at, fragment })?;
+        Ok(crate::tokens::index(self.metas.len() - 1))
     }
 
     /// The bindings of the position whose entries end at `head`.
@@ -443,7 +446,8 @@ impl Buffers {
         let binders = wide(binders);
         out.clear();
         self.build_levels(head, binders, out, budget)?;
-        out.roots.resize(binders, NONE);
+        out.roots.try_resize(binders, NONE)
+            .map_err(|_| Bound::Stream(StreamError::TooLarge { table: Table::Tokens }))?;
         let touched = self.touched.first_mut().ok_or(Bound::Invalid)?;
         for &binder in touched.iter() {
             let root = out.roots.get_mut(wide(binder)).ok_or(Bound::Invalid)?;
@@ -462,7 +466,7 @@ impl Buffers {
                     if wide(link.node) >= node_count {
                         return Err(Bound::Invalid);
                     }
-                    out.children.push(link.node);
+                    push_match(&mut out.children, link.node)?;
                     at = link.next;
                 }
                 *node = Binding::Nested { start, len };
@@ -479,25 +483,25 @@ impl Buffers {
     ) -> Result<(), Bound> using alloc: Alloc<'_> {
         let mut level = 0usize;
         let mut idx = 0usize;
-        self.order.push(Build::Level(head));
+        push_match(&mut self.order, Build::Level(head))?;
         while let Some(work) = self.order.pop() {
             let entry = match work {
                 Build::Level(mut at) => {
                     while self.touched.len() <= level {
-                        self.touched.reserve(1);
+                        self.touched.try_reserve(1)
+                            .map_err(|_| Bound::Stream(StreamError::TooLarge { table: Table::Tokens }))?;
                         self.touched.push(Vec::new());
                     }
                     let slots = (level + 1).checked_mul(binders)
                         .ok_or(Bound::Limit(crate::error::RulesLimit::Steps))?;
                     if self.slots.len() < slots {
-                        if crate::limit::check_table::<u32>(0, slots, crate::error::Table::Tokens).is_err() {
-                            return Err(Bound::Limit(crate::error::RulesLimit::Steps));
-                        }
+                        crate::limit::check_table::<u32>(0, slots, Table::Tokens).map_err(Bound::Stream)?;
                         budget.charge(u64::try_from(slots - self.slots.len()).unwrap_or(u64::MAX))?;
-                        self.slots.resize(slots, NONE);
+                        self.slots.try_resize(slots, NONE)
+                            .map_err(|_| Bound::Stream(StreamError::TooLarge { table: Table::Tokens }))?;
                     }
                     while at != NONE {
-                        self.order.push(Build::Entry(at));
+                        push_match(&mut self.order, Build::Entry(at))?;
                         at = self.entries.get(wide(at)).copied().ok_or(Bound::Invalid)?.prev;
                     }
                     continue;
@@ -507,8 +511,8 @@ impl Buffers {
                         return Err(Bound::Limit(crate::error::RulesLimit::Depth));
                     }
                     level += 1;
-                    self.order.push(Build::Append(idx));
-                    self.order.push(Build::Level(head));
+                    push_match(&mut self.order, Build::Append(idx))?;
+                    push_match(&mut self.order, Build::Level(head))?;
                     continue;
                 }
                 Build::Append(iteration) => {
@@ -520,23 +524,23 @@ impl Buffers {
                 Build::Entry(at) => self.entries.get(wide(at)).copied().ok_or(Bound::Invalid)?,
             };
             let node = match entry.kind {
-                EntryKind::Empty => out.push_node(Binding::Empty),
+                EntryKind::Empty => out.push_node(Binding::Empty)?,
                 EntryKind::Optional => {
-                    let fragment = out.push_fragment(Fragment::Empty);
-                    out.push_node(Binding::Fragment(fragment))
+                    let fragment = out.push_fragment(Fragment::Empty)?;
+                    out.push_node(Binding::Fragment(fragment))?
                 }
                 EntryKind::Fragment(fragment) => {
-                    let fragment = out.push_fragment(self.fragments.get(wide(fragment)).copied().ok_or(Bound::Invalid)?);
-                    out.push_node(Binding::Fragment(fragment))
+                    let fragment = out.push_fragment(self.fragments.get(wide(fragment)).copied().ok_or(Bound::Invalid)?)?;
+                    out.push_node(Binding::Fragment(fragment))?
                 }
-                EntryKind::Missing(kind) => out.push_node(Binding::Missing(kind)),
+                EntryKind::Missing(kind) => out.push_node(Binding::Missing(kind))?,
                 EntryKind::Nested { iterations, last } => {
                     idx = 0;
-                    self.order.push(Build::Iteration(last));
+                    push_match(&mut self.order, Build::Iteration(last))?;
                     let mut at = iterations;
                     while at != NONE {
                         let iteration = self.iterations.get(wide(at)).copied().ok_or(Bound::Invalid)?;
-                        self.order.push(Build::Iteration(iteration.head));
+                        push_match(&mut self.order, Build::Iteration(iteration.head))?;
                         at = iteration.prev;
                     }
                     continue;
@@ -547,7 +551,7 @@ impl Buffers {
             }
             let slot = self.slots.get_mut(level * binders + wide(entry.binder)).ok_or(Bound::Invalid)?;
             if *slot == NONE {
-                self.touched.get_mut(level).ok_or(Bound::Invalid)?.push(entry.binder);
+                push_match(self.touched.get_mut(level).ok_or(Bound::Invalid)?, entry.binder)?;
             }
             *slot = node;
         }
@@ -567,16 +571,16 @@ impl Buffers {
             let slot = level * binders + wide(binder);
             let mut target = *self.slots.get(slot).ok_or(Bound::Invalid)?;
             if target == NONE {
-                let list = self.new_list();
-                target = out.push_node(Binding::Nested { start: list, len: 0 });
+                let list = self.new_list()?;
+                target = out.push_node(Binding::Nested { start: list, len: 0 })?;
                 *self.slots.get_mut(slot).ok_or(Bound::Invalid)? = target;
-                self.touched.get_mut(level).ok_or(Bound::Invalid)?.push(binder);
+                push_match(self.touched.get_mut(level).ok_or(Bound::Invalid)?, binder)?;
             }
             if let Binding::Nested { start: list, .. } = out.nodes.get(wide(target)).copied().ok_or(Bound::Invalid)? {
                 while wide(self.lists.get(wide(list)).copied().ok_or(Bound::Invalid)?.len) < idx {
                     budget.step()?;
-                    let empty = self.new_list();
-                    let empty = out.push_node(Binding::Nested { start: empty, len: 0 });
+                    let empty = self.new_list()?;
+                    let empty = out.push_node(Binding::Nested { start: empty, len: 0 })?;
                     self.append(list, empty)?;
                 }
                 self.append(list, value)?;
@@ -586,14 +590,14 @@ impl Buffers {
         Ok(())
     }
 
-    fn new_list(&mut self) -> u32 using alloc: Alloc<'_> {
-        self.lists.push(List { head: NONE, tail: NONE, len: 0 });
-        crate::tokens::index(self.lists.len() - 1)
+    fn new_list(&mut self) -> Result<u32, Bound> using alloc: Alloc<'_> {
+        push_match(&mut self.lists, List { head: NONE, tail: NONE, len: 0 })?;
+        Ok(crate::tokens::index(self.lists.len() - 1))
     }
 
     fn append(&mut self, list: u32, node: u32) -> Result<(), Bound> using alloc: Alloc<'_> {
         let link = crate::tokens::index(self.links.len());
-        self.links.push(Link { node, next: NONE });
+        push_match(&mut self.links, Link { node, next: NONE })?;
         let list = self.lists.get_mut(wide(list)).ok_or(Bound::Invalid)?;
         if list.len == 0 {
             list.head = link;
@@ -621,7 +625,7 @@ pub(crate) fn match_<'f>(
         let mut total = 0;
         for &node in bindings.roots.iter().filter(|&&node| node != NONE) {
             let binding = *bindings.nodes.get(wide(node)).ok_or(Bound::Invalid)?;
-            total += bindings.bound(binding);
+            total += bindings.bound(binding)?;
         }
         res.bound = total;
         Ok(outcome)
@@ -653,11 +657,11 @@ pub(super) fn pending_vis(kind: Frag, view: &View<'_, '_>, src: Level) -> bool {
     }
 }
 
-fn push_position(items: &mut Vec<Pos>, errors: &mut Vec<Pos>, item: Pos) using alloc: Alloc<'_> {
+fn push_position(items: &mut Vec<Pos>, errors: &mut Vec<Pos>, item: Pos) -> Result<(), Bound> using alloc: Alloc<'_> {
     if item.is_error {
-        errors.push(item);
+        push_match(errors, item)
     } else {
-        items.push(item);
+        push_match(items, item)
     }
 }
 
@@ -689,7 +693,7 @@ fn match_loop_inner<'f>(
         }
         let loc = *program.locs.get(wide(item.dot)).ok_or(Bound::Invalid)?;
         match loc {
-            Loc::Eof => push_position(&mut a.eof_items, &mut a.error_items, item),
+            Loc::Eof => push_position(&mut a.eof_items, &mut a.error_items, item)?,
             Loc::RepEnd(rep) => {
                 let rep = program.reps.get(wide(rep)).copied().ok_or(Bound::Invalid)?;
                 if !item.sep_matched {
@@ -698,23 +702,23 @@ fn match_loop_inner<'f>(
                         &mut new_pos.cur,
                         NONE,
                         EntryKind::Nested { iterations: item.iterations, last: item.cur },
-                    );
+                    )?;
                     new_pos.dot = rep.after;
                     new_pos.is_error = new_pos.is_error || item.is_error;
-                    a.cur_items.push(new_pos);
+                    push_match(&mut a.cur_items, new_pos)?;
                 }
                 if rep.sep != NONE && !item.sep_matched {
                     let sep = program.seps.get(wide(rep.sep)).copied().ok_or(Bound::Invalid)?;
                     if let Some(after) = expect_separator(view, def, src, sep) {
-                        item.meta = a.push_meta(after, NONE);
+                        item.meta = a.push_meta(after, NONE)?;
                         item.sep_matched = true;
-                        push_position(&mut a.next_items, &mut a.error_items, item);
+                        push_position(&mut a.next_items, &mut a.error_items, item)?;
                     }
                 } else if rep.kind != RepKind::ZeroOrOne {
                     item.dot = rep.body;
                     item.sep_matched = false;
-                    a.push_iteration(&mut item);
-                    a.cur_items.push(item);
+                    a.push_iteration(&mut item)?;
+                    push_match(&mut a.cur_items, item)?;
                 }
             }
             Loc::RepStart(rep) => {
@@ -726,18 +730,18 @@ fn match_loop_inner<'f>(
                     let vars = program.rep_vars.get(wide(rep.vars)..wide(end)).ok_or(Bound::Invalid)?;
                     engine.budget.charge(u64::from(rep.vars_len))?;
                     for &binder in vars {
-                        a.push(&mut new_item.cur, binder, EntryKind::Empty);
+                        a.push(&mut new_item.cur, binder, EntryKind::Empty)?;
                     }
-                    a.cur_items.push(new_item);
+                    push_match(&mut a.cur_items, new_item)?;
                 }
                 let up = crate::tokens::index(a.ups.len());
-                a.ups.push(item);
-                a.cur_items.push(Pos { up, ..Pos::start(rep.body) });
+                push_match(&mut a.ups, item)?;
+                push_match(&mut a.cur_items, Pos { up, ..Pos::start(rep.body) })?;
             }
             Loc::Subtree(delim) => {
                 if token.map_or(false, |at| view.kind(at) == TokenKind::Open(delim)) {
                     item.dot += 1;
-                    a.cur_items.push(item);
+                    push_match(&mut a.cur_items, item)?;
                 }
             }
             Loc::Var { binder, kind, .. } => {
@@ -747,28 +751,28 @@ fn match_loop_inner<'f>(
                     match err {
                         None => {
                             if !value.is_empty() {
-                                let fragment = a.push_fragment(value);
-                                item.meta = a.push_meta(fork.at, fragment);
-                                push_position(&mut a.bb_items, &mut a.error_items, item);
+                                let fragment = a.push_fragment(value)?;
+                                item.meta = a.push_meta(fork.at, fragment)?;
+                                push_position(&mut a.bb_items, &mut a.error_items, item)?;
                             } else if pending_vis(kind, view, src) {
-                                item.meta = a.push_meta(src.at, NONE);
-                                push_position(&mut a.bb_items, &mut a.error_items, item);
+                                item.meta = a.push_meta(src.at, NONE)?;
+                                push_position(&mut a.bb_items, &mut a.error_items, item)?;
                             } else {
-                                a.push(&mut item.cur, binder, EntryKind::Optional);
+                                a.push(&mut item.cur, binder, EntryKind::Optional)?;
                                 item.dot += 1;
-                                a.cur_items.push(item);
+                                push_match(&mut a.cur_items, item)?;
                             }
                         }
                         Some(err) => {
                             failed_starts += usize::from(err.started(kind, view, src));
                             res.add_err(err);
                             let entry = match value.is_empty() {
-                                false => EntryKind::Fragment(a.push_fragment(value)),
+                                false => EntryKind::Fragment(a.push_fragment(value)?),
                                 true => EntryKind::Missing(kind),
                             };
-                            a.push(&mut item.cur, binder, entry);
+                            a.push(&mut item.cur, binder, entry)?;
                             item.is_error = true;
-                            a.error_items.push(item);
+                            push_match(&mut a.error_items, item)?;
                         }
                     }
                 }
@@ -788,7 +792,7 @@ fn match_loop_inner<'f>(
                         item.is_error = true;
                     }
                 }
-                push_position(&mut a.next_items, &mut a.error_items, item);
+                push_position(&mut a.next_items, &mut a.error_items, item)?;
             }
             Loc::Ident(lhs) | Loc::Crate(lhs) => {
                 let is_crate = matches!(loc, Loc::Crate(_));
@@ -820,7 +824,7 @@ fn match_loop_inner<'f>(
                         item.is_error = true;
                     }
                 }
-                push_position(&mut a.next_items, &mut a.error_items, item);
+                push_position(&mut a.next_items, &mut a.error_items, item)?;
             }
             Loc::Punct { at: lhs, len: lhs_len } => {
                 let len = *glued.get_or_insert_with(|| match token {
@@ -831,11 +835,11 @@ fn match_loop_inner<'f>(
                     let at = src.at;
                     if same_puncts(view, at, len, def, lhs, lhs_len) {
                         if glued_meta == NONE {
-                            glued_meta = a.push_meta(at + u32::from(len), NONE);
+                            glued_meta = a.push_meta(at + u32::from(len), NONE)?;
                         }
                         item.meta = glued_meta;
                         item.dot += 1;
-                        a.next_items.push(item);
+                        push_match(&mut a.next_items, item)?;
                         continue;
                     }
                     let error = match view.char(at) == Some('\'') {
@@ -853,18 +857,18 @@ fn match_loop_inner<'f>(
                     res.add_err(MatchError::Built(CallError::UnexpectedToken(token_at(view, src))));
                 }
                 item.is_error = true;
-                a.error_items.push(item);
+                push_match(&mut a.error_items, item)?;
             }
             Loc::Open(_) => {
                 if token.map_or(false, |at| matches!(view.kind(at), TokenKind::Open(_))) {
                     item.dot += 1;
-                    push_position(&mut a.next_items, &mut a.error_items, item);
+                    push_position(&mut a.next_items, &mut a.error_items, item)?;
                 }
             }
             Loc::Close(_) => {
                 if is_delim_closed {
                     item.dot += 1;
-                    push_position(&mut a.next_items, &mut a.error_items, item);
+                    push_position(&mut a.next_items, &mut a.error_items, item)?;
                 }
             }
         }
@@ -889,7 +893,7 @@ fn match_loop<'f>(
     if let Some(track) = track.as_deref_mut() {
         track.start();
     }
-    a.cur_items.push(Pos::start(arm.locs));
+    push_match(&mut a.cur_items, Pos::start(arm.locs))?;
     loop {
         a.bb_items.clear();
         a.eof_items.clear();
@@ -944,7 +948,7 @@ fn match_loop<'f>(
                     Some(at) => match view.kind(at) {
                         TokenKind::Open(_) => {
                             let close = view.close_of(at);
-                            a.stack.push(Level { at: close + 1, end: src.end });
+                            push_match(&mut a.stack, Level { at: close + 1, end: src.end })?;
                             if a.stack.len() > DEPTH_BOUND {
                                 return Err(Bound::Limit(crate::error::RulesLimit::Depth));
                             }
@@ -976,13 +980,13 @@ fn match_loop<'f>(
                 true => EntryKind::Fragment(fragment),
                 false => EntryKind::Optional,
             };
-            a.push(&mut item.cur, binder, entry);
+            a.push(&mut item.cur, binder, entry)?;
             if let Some(track) = track.as_deref_mut() {
                 track.bump(super::failure::tokens(view, src.at, at));
             }
             src.at = at;
             item.dot += 1;
-            a.cur_items.push(item);
+            push_match(&mut a.cur_items, item)?;
         }
     }
 }

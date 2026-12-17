@@ -48,7 +48,7 @@ use bstd::sync::PublishOnce;
 
 use crate::{
     guarded::{Scratch, shared_guard},
-    confined_worker::{ConfinedWorkerPool, WORKER_EXPAND_DEADLINE},
+    confined_worker::{ConfinedWorkerPool, MAX_PAYLOAD_BYTES, WORKER_EXPAND_DEADLINE},
     hook::AtomicList,
     module::{Exported, ModuleRecord, SAFETY_MARKER_FILE, sha256_hex},
     package_env::EnvRefused,
@@ -250,6 +250,7 @@ enum SlotOutcome {
 /// One module's load slot in a runtime: lock-free single-flight state (`0` loading, `1` finished)
 /// paired with `PublishOnce` and futex/ulock wake (`blaze_core::wait::{wait_shared, wake_shared}`).
 struct Slot {
+    tier: ProcMacroExecTier,
     key: String,
     dir: PathBuf,
     digest: String,
@@ -259,8 +260,20 @@ struct Slot {
 }
 
 impl Slot {
-    fn matches(&self, module: &ModuleRecord) -> bool {
-        self.key == module.key && self.dir == module.dir
+    fn new(module: &ModuleRecord, tier: ProcMacroExecTier) -> Self {
+        Self {
+            tier,
+            key: module.key.clone(),
+            dir: module.dir.clone(),
+            digest: module.wasm_sha256.clone(),
+            decls: module.decls.clone(),
+            state: AtomicU64::new(0),
+            result: PublishOnce::new(),
+        }
+    }
+
+    fn matches(&self, module: &ModuleRecord, tier: ProcMacroExecTier) -> bool {
+        self.tier == tier && self.key == module.key && self.dir == module.dir
             && self.digest == module.wasm_sha256 && self.decls == module.decls
     }
 
@@ -272,6 +285,24 @@ impl Slot {
         self.state.store(1, Ordering::Release);
         blaze_core::wait::wake_shared(&self.state);
     }
+}
+
+#[test]
+fn module_slot_cannot_reuse_an_in_process_backend_for_a_confined_load() {
+    let module = ModuleRecord {
+        key: "key".into(),
+        name: "test".into(),
+        version: "1".into(),
+        wasm_sha256: "ab".repeat(32),
+        macros: Vec::new(),
+        decls: "_DECLS".into(),
+        dir: PathBuf::new(),
+        compiled: PathBuf::new(),
+    };
+    let slot = Slot::new(&module, ProcMacroExecTier::InProcVerifiedSafe);
+    assert!(slot.matches(&module, ProcMacroExecTier::InProcVerifiedSafe));
+    assert!(!slot.matches(&module, ProcMacroExecTier::ConfinedWorker));
+    assert!(!slot.matches(&module, ProcMacroExecTier::InProcSfiVerified));
 }
 
 /// Owned handle returned by `dlopen` (Unix) or `LoadLibraryW` (Windows), closed once when
@@ -615,18 +646,17 @@ impl Runtime {
     pub fn load(&self, module: &ModuleRecord) -> Result<Arc<Loaded>, RuntimeError> {
         use crate::ShareArc as _;
         crate::module::verify_includes(&module.dir).map_err(RuntimeError::Wasm)?;
-        let (slot, mine) = match self.slots.find(|slot| slot.matches(module)) {
+        // A fresh command may see a downgraded or missing safety marker for the same
+        // library. Select the tier once and use it for both slot lookup and loading.
+        let tier = module.exec_tier().map_err(|error| RuntimeError::Io {
+            path: module.dir.join(SAFETY_MARKER_FILE),
+            error,
+        })?;
+        let (slot, mine) = match self.slots.find(|slot| slot.matches(module, tier)) {
             Some(slot) => (slot, false),
             None => {
-                let fresh = Slot {
-                    key: module.key.clone(),
-                    dir: module.dir.clone(),
-                    digest: module.wasm_sha256.clone(),
-                    decls: module.decls.clone(),
-                    state: AtomicU64::new(0),
-                    result: PublishOnce::new(),
-                };
-                self.slots.insert_if_absent(fresh, |existing, _| existing.matches(module))
+                let fresh = Slot::new(module, tier);
+                self.slots.insert_if_absent(fresh, |existing, _| existing.matches(module, tier))
             }
         };
         let label = || format!("{} {}", module.name, module.version);
@@ -643,7 +673,7 @@ impl Runtime {
                 }
             }
             let mut guard = PanicGuard { slot, published: false };
-            let loaded = self.load_now(module);
+            let loaded = self.load_now(module, tier);
             let outcome = match &loaded {
                 Ok(loaded) => SlotOutcome::Ready(loaded.share_arc()),
                 Err(error) => SlotOutcome::Failed(error.to_string()),
@@ -742,7 +772,7 @@ impl Runtime {
 
     /// Verifies permissions and SHA-256 of `module.module_path()`, opens it with `dlopen`,
     /// and resolves `blaze_proc_macro_expand` and `module.decls` with `dlsym`.
-    fn load_now(&self, module: &ModuleRecord) -> Result<Arc<Loaded>, RuntimeError> {
+    fn load_now(&self, module: &ModuleRecord, tier: ProcMacroExecTier) -> Result<Arc<Loaded>, RuntimeError> {
         let started = Instant::now();
         let crate_name = format!("{} {}", module.name, module.version);
         let compile = |why: String| RuntimeError::Compile { module: crate_name.clone(), why };
@@ -794,11 +824,6 @@ impl Runtime {
         }
         let c_decls = CString::new(decls_name)
             .map_err(|error| compile(format!("decls symbol `{decls_name}` contains interior NUL byte at {}", error.nul_position())))?;
-
-        let tier = module.exec_tier().map_err(|error| RuntimeError::Io {
-            path: module.dir.join(SAFETY_MARKER_FILE),
-            error,
-        })?;
 
         let backend = match tier {
             ProcMacroExecTier::InProcVerifiedSafe => {
@@ -965,13 +990,13 @@ pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> Str
 /// Validate the representable bounds before borrowing an ABI input. Empty buffers may be null.
 ///
 /// # Safety
-/// For non-null inputs of representable length the guest must supply one initialized,
+/// For non-null inputs of representable length up to MAX_PAYLOAD_BYTES the guest must supply one initialized,
 /// immutable allocation covering the input for `'a`, bounded by the synchronous callback.
 pub(crate) unsafe fn callback_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         return Some(&[]);
     }
-    if ptr.is_null() || isize::try_from(len).is_err() || ptr.addr().checked_add(len).is_none() {
+    if len > MAX_PAYLOAD_BYTES || ptr.is_null() || isize::try_from(len).is_err() || ptr.addr().checked_add(len).is_none() {
         return None;
     }
     // SAFETY: Non-null, non-wrapping byte range within isize. The caller guarantees its
@@ -1071,6 +1096,12 @@ unsafe extern "C" fn host_dispatch(ctx_ptr: *mut u8, request: *const u8, len: us
             ctx.reply.clear();
             return 0;
         }
+        if len > MAX_PAYLOAD_BYTES {
+            ctx.server_error = Some(ServerError::Limit(ProcLimit::Output));
+            ctx.stop = Some(Stop("dispatch request exceeds frame limit".to_owned()));
+            ctx.reply.clear();
+            return 0;
+        }
         // SAFETY: The guest keeps the request buffer immutable and live for this callback.
         let Some(req) = (unsafe { callback_bytes(request, len) }) else {
             ctx.stop = Some(Stop("null or oversized request buffer passed to host dispatch".to_owned()));
@@ -1124,6 +1155,11 @@ unsafe extern "C" fn host_output(ctx_ptr: *mut u8, bytes: *const u8, len: usize)
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| {
         if ctx.stop.is_some() {
+            return;
+        }
+        if len > MAX_PAYLOAD_BYTES {
+            ctx.over_output = true;
+            ctx.stop = Some(Stop(format!("gave {len} bytes of output, more than its {}", ctx.output_limit)));
             return;
         }
         // SAFETY: The guest keeps the output buffer immutable and live for this callback.
@@ -1611,7 +1647,7 @@ impl Runtime {
         let call_ctx = CallContext {
             server,
             sandbox: Sandbox::new(package),
-            output_limit: limits.output,
+            output_limit: limits.output.min(MAX_PAYLOAD_BYTES),
             reply: GuardedVec::new_in(self.heap.alloc()),
             comptime_reply: crate::guarded::guard(blaze_own::cap::Vec::new(), self.heap.alloc()),
             output: None,

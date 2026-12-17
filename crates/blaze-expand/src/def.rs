@@ -117,6 +117,9 @@ pub struct MacroDefinition<'a> {
     /// remains the crate that defines this macro (so `local_inner_macros` bare calls still resolve
     /// in the defining crate).
     dollar_crate: Option<CrateItemKey>,
+    /// True when this definition belongs to a sysroot library crate (`core`, `alloc`, or
+    /// `std`) whose standard declarative macros remain callable from Blaze 2026.11+ crates.
+    library_macro: bool,
     transparency: Transparency,
     content: MacroContent,
 }
@@ -262,6 +265,7 @@ impl<'a> MacroDefinition<'a> {
             proc_name,
             at,
             dollar_crate: None,
+            library_macro: false,
             transparency: at.transparency.unwrap_or(kind.own_transparency()),
             content: MacroContent(ContentId([0; 32])),
         };
@@ -279,6 +283,20 @@ impl<'a> MacroDefinition<'a> {
             self.content = self.hash();
         }
         self
+    }
+
+    /// Marks this definition as coming from a sysroot library crate (`core`, `alloc`,
+    /// or `std`), exempting its declarative macros (`assert!`, `assert_eq!`, `write!`,
+    /// `matches!`, `todo!`, `unreachable!`, `panic!`, etc.) from the Blaze 2026.11+
+    /// user-macro refusal while still refusing proc macros and user `macro_rules!`.
+    pub fn with_library_macro(mut self, library: bool) -> Self {
+        self.library_macro = library;
+        self
+    }
+
+    /// Whether this definition was marked as a sysroot library macro (`core`/`alloc`/`std`).
+    pub fn is_library_macro(&self) -> bool {
+        self.library_macro
     }
 
     /// The definition `view` and its token stream records hold, in `alloc`: `body` and

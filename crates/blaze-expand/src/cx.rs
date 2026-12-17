@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use blaze_id::ContentId;
+use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::{Alloc, cap::Vec};
 use crate::guarded::{GuardedVec, guard};
 
@@ -41,6 +41,13 @@ pub trait ExpandCx {
     /// Rust 2015–2024 crate where Rust macros remain permitted).
     fn blaze_edition(&self) -> Option<BlazeEdition> {
         None
+    }
+
+    /// Whether `krate` is a sysroot library crate (`core`, `alloc`, or `std`) whose
+    /// declarative macros (`assert!`, `assert_eq!`, `write!`, `matches!`, `todo!`,
+    /// `unreachable!`, `panic!`, etc.) remain callable from Blaze 2026.11+ crates.
+    fn allows_library_macros(&self, _krate: CrateItemKey) -> bool {
+        false
     }
 
     /// The file `path` names, as written in the call, from the file of the call.
@@ -443,11 +450,15 @@ impl fmt::Display for OutsideRoot {
 impl core::error::Error for OutsideRoot {}
 
 /// Whether `path` is a root-relative file path as [`include_target`]'s segments joined by `/`
-/// make one: not empty, no leading or doubled `/`, no `.` or `..` segment, no `\`. A path a
+/// make one: nonempty normal components without controls, backslashes or drive/stream prefixes. A path a
 /// host answers in [`Included::At`] or [`Included::MissingAt`] must be one, or a record would
 /// hold the machine's folder or a spelling of the path.
 pub fn is_root_relative(path: &str) -> bool {
-    !path.is_empty() && !path.contains('\\') && path.split('/').all(|segment| !matches!(segment, "" | "." | ".."))
+    path.split('/').all(|part| !matches!(part, "" | "." | "..") && portable_component(part))
+}
+
+fn portable_component(part: &str) -> bool {
+    !part.contains(['\\', ':']) && !part.chars().any(char::is_control)
 }
 
 /// The file `include!`, `include_str!` or `include_bytes!` reads when the call is written in a
@@ -464,7 +475,10 @@ pub fn include_target<'s, 'a>(
     alloc: Alloc<'a>,
 ) -> Result<GuardedVec<'a, &'s str>, OutsideRoot> {
     let outside = OutsideRoot { origin: root.origin };
-    if written.starts_with('/') {
+    if written.is_empty() || written.starts_with('/')
+        || (!root.package.is_empty() && !is_root_relative(root.package))
+        || (!folder.is_empty() && !is_root_relative(folder))
+    {
         return Err(outside);
     }
     let mut at = guard(Vec::<&'s str>::new(), alloc);
@@ -476,8 +490,12 @@ pub fn include_target<'s, 'a>(
                     return Err(outside);
                 }
             }
-            name => with alloc = alloc { at.0.push(name) },
+            name if portable_component(name) => with alloc = alloc { at.0.push(name) },
+            _ => return Err(outside),
         }
+    }
+    if at.0.is_empty() {
+        return Err(outside);
     }
     let mut bound = root.bound().split('/').filter(|s| !s.is_empty());
     let mut ours = at.0.iter();
@@ -487,5 +505,19 @@ pub fn include_target<'s, 'a>(
             (Some(want), Some(have)) if want == *have => {}
             (Some(_), Some(_) | None) => return Err(outside),
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn includes_reject_nonportable_components_before_normalization() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for origin in [SourceOrigin::Package, SourceOrigin::GitCheckout, SourceOrigin::Checkout] {
+        let root = ReadRoot { origin, package: "pkg" };
+        for path in ["C:/x", "dir/c:x", "x\\y", "dir/\0", "x\n", "x\u{85}", "C:/../x"] {
+            assert!(!is_root_relative(path));
+            assert_eq!(include_target(root, "src", path, alloc).err(), Some(OutsideRoot { origin }));
+        }
+        assert!(include_target(root, "src", "../lib.rs", alloc).is_ok());
     }
 }

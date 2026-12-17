@@ -93,6 +93,19 @@ fn a_link_out_of_the_served_tree_is_refused() {
     std::fs::remove_dir_all(tree.parent().expect("the fixture's folder")).expect("the fixture removed");
 }
 
+#[test]
+fn reopening_a_resolved_file_refuses_a_replaced_parent() {
+    let tree = fixture("changed-parent");
+    let root = RealRoot::resolve(&tree).expect("fixture root");
+    let (path, _) = disk_node(&root, "in/a.txt", blaze_own::planted::NoPlant)
+        .expect("resolve").expect("regular file");
+    assert!(crate::include_reads::open_resolved(&path).is_ok());
+    std::fs::rename(tree.join("in"), tree.join("moved")).expect("move parent");
+    symlink("moved", tree.join("in")).expect("replace parent");
+    assert!(crate::include_reads::open_resolved(&path).is_err());
+    std::fs::remove_dir_all(tree.parent().expect("fixture directory")).expect("cleanup");
+}
+
 /// The root is taken as given only when absolute: a relative one is refused by name, never
 /// resolved against the process's folder (rule 75).
 #[test]

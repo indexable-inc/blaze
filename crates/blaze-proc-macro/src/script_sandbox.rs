@@ -342,6 +342,9 @@ fn missing(error: &std::io::Error) -> bool {
 pub(crate) fn disk_node(root: &RealRoot, rel: impl AsRef<Path>, plant: impl blaze_own::planted::Planted<TreePlant>) -> Result<Option<(PathBuf, std::fs::Metadata)>, TreeFault> {
     let rel = rel.as_ref();
     let fault = |op, error| TreeFault::Io { path: PathBuf::from(rel), op, error };
+    if rel.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return Err(TreeFault::Outside(rel.to_owned()));
+    }
     let real = match std::fs::canonicalize(root.path().join(rel)) {
         Ok(path) => path,
         Err(error) if missing(&error) => return Ok(None),
@@ -390,7 +393,7 @@ pub(crate) fn served_at_root(root: &RealRoot, name: &[u8]) -> Result<bool, TreeF
         return Err(fault("read", std::io::Error::new(std::io::ErrorKind::InvalidData, "cache tag is not a regular file")));
     }
     let mut head = [0u8; CACHEDIR_SIGNATURE.len()];
-    let (mut file, _) = crate::include_reads::open_artifact(&real).map_err(|error| fault("open", error))?;
+    let (mut file, _) = crate::include_reads::open_resolved(&real).map_err(|error| fault("open", error))?;
     match file.read_exact(&mut head) {
         Ok(()) => Ok(served::served_at_root(name, Some(&head))),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(served::served_at_root(name, None)),
@@ -512,7 +515,7 @@ impl Tree {
                 if meta.is_dir() {
                     return Ok(None);
                 }
-                crate::include_reads::open_artifact(&path).and_then(|(file, meta)| read_input(file, &meta))
+                crate::include_reads::open_resolved(&path).and_then(|(file, meta)| read_input(file, &meta))
                     .map(|bytes| Some(Cow::Owned(bytes)))
                     .map_err(|error| TreeFault::Io { path: PathBuf::from(rel), op: "read", error })
             }
@@ -528,6 +531,9 @@ impl Tree {
     /// What `rel` is: its bytes or its entries; `None` when absent. `Err`: a link out of the
     /// tree, or a path inside an unpopulated git submodule.
     pub(crate) fn node(&self, rel: &str) -> Result<Option<Node<'_>>, TreeFault> {
+        if !rel.is_empty() {
+            crate::include_reads::validate(rel).map_err(|error| TreeFault::Io { path: PathBuf::from(rel), op: "validate", error })?;
+        }
         match self {
             Tree::Dir(root) => {
                 let fault = |op, error| TreeFault::Io { path: PathBuf::from(rel), op, error };
@@ -556,7 +562,7 @@ impl Tree {
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     return Ok(Some(Node::Folder(entries)));
                 }
-                let bytes = crate::include_reads::open_artifact(&real).and_then(|(file, meta)| read_input(file, &meta))
+                let bytes = crate::include_reads::open_resolved(&real).and_then(|(file, meta)| read_input(file, &meta))
                     .map_err(|error| fault("read", error))?;
                 Ok(Some(Node::File(Cow::Owned(bytes))))
             }
@@ -1016,8 +1022,9 @@ enum Place {
     Ancestor(Vec<(Vec<u8>, Filetype)>),
 }
 
-/// `a/./b/../c` from `/`, as parts; `None` when it climbs above `/`.
-fn normalized_path(path: &str) -> Option<String> {
+/// Normalize guest separators and parents before mount selection. Reject host
+/// prefixes and controls even in components removed by a later parent.
+pub(crate) fn normalized_path(path: &str) -> Option<String> {
     let mut normalized = String::new();
     for part in path.split('/') {
         match part {
@@ -1027,6 +1034,9 @@ fn normalized_path(path: &str) -> Option<String> {
                 normalized.truncate(normalized.rfind('/').unwrap_or(0));
             }
             part => {
+                if !blaze_expand::is_root_relative(part) {
+                    return None;
+                }
                 if !normalized.is_empty() {
                     normalized.push('/');
                 }
@@ -1178,7 +1188,7 @@ impl ScriptSandbox {
             self.refuse(Refusal::Path(format!("named the path {:?}, which is not UTF-8: {error}", String::from_utf8_lossy(path))))
         })?;
         let Some(normalized) = normalized_path(text) else {
-            return Err(self.refuse(Refusal::Path(format!("named /{text}, which climbs above the root"))));
+            return Err(self.refuse(Refusal::Path(format!("path {text:?} climbs above the root or contains a forbidden character"))));
         };
         let mut parts = GuardedVec::new_in(self.c_states.1);
         parts.extend_from_iter(normalized.split('/').filter(|part| !part.is_empty()));
@@ -1851,7 +1861,7 @@ impl<'s> GitView<'s> {
 
     /// [`Self::inside`], telling a path absent from one behind a link or a non-folder.
     fn reach(&mut self, root: &Path, rel: &str) -> Reach {
-        if rel.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        if crate::include_reads::validate(rel).is_err() {
             return Reach::Absent;
         }
         for (end, _) in rel.match_indices('/') {
@@ -1935,7 +1945,7 @@ impl GitFiles for GitView<'_> {
             }
             let start = into.len();
             use std::io::Read as _;
-            let read = crate::include_reads::open_artifact(&path).and_then(|(file, meta)| {
+            let read = crate::include_reads::open_resolved(&path).and_then(|(file, meta)| {
                 if meta.len() > MAX_INPUT_BYTES {
                     return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
                 }
@@ -1984,7 +1994,7 @@ impl GitFiles for GitView<'_> {
             Tree::Dir(root) => {
                 let Some(path) = self.inside(root, rel) else { return false };
                 // The last part is not followed either: a link here is not a file.
-                let (file, meta) = match crate::include_reads::open_artifact(&path) {
+                let (file, meta) = match crate::include_reads::open_resolved(&path) {
                     Ok(opened) => opened,
                     Err(error) if missing(&error) => return false,
                     Err(_) => {

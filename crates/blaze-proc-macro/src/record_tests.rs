@@ -12,6 +12,20 @@ use super::{DirStore, FilesError, OnDir, RecordPlant};
 
 const KEYS: u32 = 24;
 
+#[test]
+fn loose_count_requires_space_for_origins_and_tail() {
+    let mut bytes = [0u8; 4 + 17 + 8];
+    bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(super::Cursor { bytes: &bytes }.loose_count().expect("exact fit"), 1);
+    assert!(matches!(
+        super::Cursor { bytes: &bytes[..bytes.len() - 1] }.loose_count(),
+        Err(super::Corrupt::Shape("the token count"))
+    ));
+    bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(super::Cursor { bytes: &bytes }.loose_count().is_err());
+    assert!(super::Cursor { bytes: &[0; 11] }.loose_count().is_err());
+}
+
 fn key(k: u32) -> ContentId {
     ContentId::of("blaze-proc-macro record test", &k.to_le_bytes())
 }

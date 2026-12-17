@@ -105,6 +105,34 @@ fn cfg_rejects_crossed_groups_before_asking_for_an_atom() {
 
 #[cfg(test)]
 #[test]
+fn deep_cfg_attr_visits_each_predicate_once_and_keeps_one_leaf() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let depth = if cfg!(miri) { 16 } else { 2048 };
+    let mut input = Buf::new_in(alloc);
+    input.push_str("#[");
+    for _ in 0..depth {
+        input.push_str("cfg_attr(on,");
+    }
+    input.push_str("leaf");
+    for _ in 0..depth {
+        input.push_char(')');
+    }
+    input.push_char(']');
+    let attr = crate::lex(input.as_str(), crate::Edition::E2018, alloc).expect("nested attributes");
+    let mut visits = 0;
+    let metas = cfg_attr_metas_with_version(&attr, false, alloc, &mut |name, _| {
+        visits += 1;
+        Ok::<bool, ()>(name == "on")
+    }).expect("iterative walk");
+    assert_eq!(visits, depth);
+    assert_eq!(metas.len(), 1);
+    let leaf = metas.first().expect("one meta");
+    assert_eq!(leaf.end - leaf.start, 1);
+    assert_eq!(attr.text_at(wide(leaf.start)), "leaf");
+}
+
+#[cfg(test)]
+#[test]
 fn cfg_attr_does_not_cut_a_forwarded_group_at_an_inner_comma() {
     let alloc = blaze_own::testing::heap().alloc();
     let edition = crate::Edition::E2021;
@@ -358,7 +386,7 @@ fn predicate_in<V: Truth, E>(
         // A predicate starts here: a group opens, or an atom gives a value.
         let token = tok(pos).ok_or(malformed(pos))?;
         let TokenKind::Ident { .. } = token.kind else { return Err(malformed(pos)) };
-        let name = Ident(tokens.text_of(token)).nfc(&mut name_buf);
+        let name = Ident(tokens.text_of(token)).nfc(&mut name_buf).map_err(|_| malformed(pos))?;
         let next = tok(pos + 1).map(|t| t.kind);
         let op = match name {
             "any" => Some(Op::Any),

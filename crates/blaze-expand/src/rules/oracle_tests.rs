@@ -403,6 +403,52 @@ fn repetition_lengths_are_known_before_the_first_capture() {
 }
 
 #[test]
+fn matcher_refuses_growth_without_publishing_a_position() {
+    use blaze_own::{Erased, testing::FailAt};
+    use crate::{StreamError, Table};
+
+    let refusing = FailAt::at(alloc(), 0);
+    let storage = Erased::new(&refusing);
+    let mut rows = super::guard(super::CapVec::new(), storage.handle());
+    with alloc = storage.handle() {
+        assert_eq!(
+            super::push_match(&mut rows.0, 7u32),
+            Err(super::Bound::Stream(StreamError::TooLarge { table: Table::Tokens }))
+        );
+        assert!(rows.0.is_empty());
+        assert_eq!(super::push_match(&mut rows.0, 8u32), Ok(()));
+        assert_eq!(rows.0.as_slice(), &[8u32]);
+    }
+}
+
+#[test]
+fn forwarding_checks_group_depth_before_copying() {
+    use crate::{ExpandError, RulesLimit};
+
+    let def = definition(tokens(FORWARD));
+    let program = compile(&def).expect("forwarding arm");
+    for depth in [super::DEPTH_BOUND, super::DEPTH_BOUND + 1] {
+        let mut input = TokenStream::new_in(alloc());
+        for _ in 0..depth {
+            input.push(TokenKind::Open(Delim::Paren), "", ROOT).unwrap();
+        }
+        for _ in 0..depth {
+            input.push(TokenKind::Close(Delim::Paren), "", ROOT).unwrap();
+        }
+        let call = Call::fn_like(&input, SITE);
+        let mut out = Out { exp: Expansion::new_in(alloc()), def: &def, call: &call, alloc: alloc() };
+        let result = super::expand(&program, &mut out);
+        if depth == super::DEPTH_BOUND {
+            assert_eq!(result, Ok(()));
+            assert_eq!(out.exp.tokens.len(), input.len());
+        } else {
+            assert!(matches!(result, Err(ExpandError::RulesBound { bound: RulesLimit::Depth, .. })));
+            assert!(out.exp.tokens.is_empty());
+        }
+    }
+}
+
+#[test]
 fn repetition_limit_is_in_iterations() {
     let mut input = TokenStream::new_in(alloc());
     for _ in 0..65535 {
