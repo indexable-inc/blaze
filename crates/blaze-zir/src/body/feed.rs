@@ -223,9 +223,13 @@ fn run_events<'s>(
             continue;
         }
         spent += 1;
-        let mut out = BodyOut::new_in(alloc);
         // The body's cfg set answers the call's `cfg!`; it is back before the next step.
-        let cfg = m.lend_cfg();
+        let Some(cfg) = m.lend_cfg() else {
+            m.parse_error();
+            m.unexpanded(request, Why::ExpansionFailed);
+            continue;
+        };
+        let mut out = BodyOut::new_in(alloc);
         while locals.len() < m.local_macro_count() {
             let added = m.local_macro(locals.len(), &generated, &starts, &bytes);
             with alloc = scratch { locals.push(added) };

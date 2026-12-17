@@ -3265,14 +3265,26 @@ pub fn is_windows_system_library(name: &str) -> bool {
 ///
 /// Supports explicit `"dll!symbol"` syntax; otherwise maps standard Win32/NT/Winsock/BCrypt/UCRT
 /// API families deterministically to their canonical Windows system DLL (`kernel32.dll` default).
-fn classify_windows_import<'a>(imp: crate::layout::Import<'a>) -> Result<(&'a str, &'a str), ExportError> {
+/// This only selects names. Loaders must independently validate explicit DLLs and exports.
+pub fn classify_windows_import(raw: &str) -> (&str, &str) {
+    if let Some(pair) = raw.split_once('!') {
+        return pair;
+    }
+    match raw {
+        "atexit" => ("ucrtbase.dll", "_crt_atexit"),
+        "hypotf" => ("ucrtbase.dll", "_hypotf"),
+        _ => (default_windows_dll(raw), raw),
+    }
+}
+
+fn validated_windows_import<'a>(imp: crate::layout::Import<'a>) -> Result<(&'a str, &'a str), ExportError> {
     // The PE import directory has no optional lookup. A weak-only symbol
     // would otherwise become a mandatory load-time dependency.
     if imp.weak {
         return Err(ExportError::UnsupportedPlatform);
     }
-    let (dll, sym) = imp.name.split_once('!').unwrap_or_else(|| (default_windows_dll(imp.name), imp.name));
-    validate_ascii_cstr(dll, PeEmitError::EmptyImportDllName).map_err(ExportError::PeEmit)?;
+    let (dll, sym) = classify_windows_import(imp.name);
+    validate_import_dll_name(dll).map_err(ExportError::PeEmit)?;
     validate_ascii_cstr(sym, PeEmitError::EmptyImportSymbolName).map_err(ExportError::PeEmit)?;
     Ok((dll, sym))
 }
@@ -3285,7 +3297,7 @@ fn default_windows_dll(raw: &str) -> &'static str {
         return "bcrypt.dll";
     }
     if raw == "ProcessPrng" {
-        return ("bcryptprimitives.dll", raw);
+        return "bcryptprimitives.dll";
     }
     // Exact names precede the broader registry and CryptoAPI families below.
     // In particular, RegisterClass* belongs to user32 and Crypt* can live in
@@ -3299,25 +3311,25 @@ fn default_windows_dll(raw: &str) -> &'static str {
             | "DefWindowProcA" | "DefWindowProcW" | "GetMessageA" | "GetMessageW" | "TranslateMessage"
             | "DispatchMessageA" | "DispatchMessageW" | "PostQuitMessage"
     ) {
-        return ("user32.dll", raw);
+        return "user32.dll";
     }
     if matches!(raw, "CommandLineToArgvW" | "ShellExecuteA" | "ShellExecuteW" | "SHGetKnownFolderPath") {
-        return ("shell32.dll", raw);
+        return "shell32.dll";
     }
     if matches!(raw, "CoInitialize" | "CoInitializeEx" | "CoUninitialize" | "CoCreateInstance"
         | "CoTaskMemAlloc" | "CoTaskMemFree" | "CoTaskMemRealloc" | "CoCreateGuid")
     {
-        return ("ole32.dll", raw);
+        return "ole32.dll";
     }
     if matches!(raw, "CertOpenStore" | "CertCloseStore" | "CertEnumCertificatesInStore"
         | "CertFreeCertificateContext" | "CertVerifyTimeValidity" | "CryptStringToBinaryA"
         | "CryptStringToBinaryW" | "CryptBinaryToStringA" | "CryptBinaryToStringW"
         | "CryptProtectData" | "CryptUnprotectData")
     {
-        return ("crypt32.dll", raw);
+        return "crypt32.dll";
     }
     if matches!(raw, "AcceptEx" | "GetAcceptExSockaddrs" | "TransmitFile") {
-        return ("mswsock.dll", raw);
+        return "mswsock.dll";
     }
     if raw.starts_with("WSA")
         || matches!(
@@ -3355,17 +3367,14 @@ fn default_windows_dll(raw: &str) -> &'static str {
         return "ws2_32.dll";
     }
     if matches!(raw, "WaitOnAddress" | "WakeByAddressSingle" | "WakeByAddressAll") {
-        return "synchronization.dll";
+        // Synchronization.lib is the import library. The loader needs the API set
+        // named by std's windows_sys and blaze-sys's raw-dylib declarations.
+        return "api-ms-win-core-synch-l1-2-0.dll";
     }
-    if raw == "GetUserProfileDirectoryW" {
+    if matches!(raw, "GetUserProfileDirectoryA" | "GetUserProfileDirectoryW"
+        | "CreateEnvironmentBlock" | "DestroyEnvironmentBlock")
+    {
         return "userenv.dll";
-    }
-    if raw == "atexit" {
-        // The UCRT exports the callback registration entry under its CRT name.
-        return ("ucrtbase.dll", "_crt_atexit");
-    }
-    if raw == "hypotf" {
-        return ("ucrtbase.dll", "_hypotf");
     }
     // RegisterWait* and Register*Notification are not registry functions.
     if (raw.starts_with("Reg") && !raw.starts_with("Register"))
@@ -3633,7 +3642,10 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         move |v| v.drop_with(alloc),
     );
     for (k, imp) in laid.imports.iter().enumerate() {
-        let (dll, sym) = classify_windows_import(*imp)?;
+        let (dll, sym) = validated_windows_import(*imp)?;
+        if text_plan.arm64_runtime.address(k).is_some() {
+            continue;
+        }
         grouped_imports.push((dll, sym, k));
     }
     grouped_imports.sort_unstable_by(|a, b| {
@@ -4621,8 +4633,62 @@ mod tests {
         assert_eq!(parts, ("a.dll", "f"));
         assert!(matches!(classify_windows_import(crate::layout::Import { weak: true, ..import }),
             Err(ExportError::UnsupportedPlatform)));
-        for name in ["!f", "a.dll!"] {
-            assert!(classify_windows_import(crate::layout::Import { name, ..import }).is_err());
+        for name in ["", "!f", "a.dll!", "../a.dll!f"] {
+            assert!(validated_windows_import(crate::layout::Import { name, ..import }).is_err());
+        }
+    }
+
+    #[test]
+    fn mapped_image_size_includes_the_last_aligned_section() {
+        assert_eq!(checked_image_size(0x8000_0000), Ok(0x8000_0000));
+        assert_eq!(checked_image_size(0x8000_0000 + SECTION_ALIGNMENT), Err(PeEmitError::ImageTooLarge));
+    }
+
+    #[test]
+    fn windows_system_imports_resolve_without_an_import_archive() {
+        for (library, symbol, dll) in [
+            ("KeRnEl32", "GetLastError", "kernel32.dll"),
+            ("user32", "GetSystemMetrics", "user32.dll"),
+            ("user32", "RegisterClassExW", "user32.dll"),
+            ("shell32", "CommandLineToArgvW", "shell32.dll"),
+            ("ole32", "CoTaskMemFree", "ole32.dll"),
+            ("advapi32", "OpenProcessToken", "advapi32.dll"),
+            ("crypt32", "CryptStringToBinaryW", "crypt32.dll"),
+            ("bcrypt", "BCryptGenRandom", "bcrypt.dll"),
+            ("mswsock", "AcceptEx", "mswsock.dll"),
+            ("ws2_32", "htons", "ws2_32.dll"),
+            ("ntdll", "RtlUnwindEx", "ntdll.dll"),
+            ("synchronization", "WaitOnAddress", "api-ms-win-core-synch-l1-2-0.dll"),
+            ("userenv", "CreateEnvironmentBlock", "userenv.dll"),
+        ] {
+            assert!(is_windows_system_library(library));
+            assert_eq!(classify_windows_import(symbol), (dll, symbol));
+        }
+        for other in ["", "custom", "user32.lib", "user32.dll", "../user32", r"C:\sdk\kernel32", "msvcrt", "libcmt"] {
+            assert!(!is_windows_system_library(other));
+        }
+        assert_eq!(classify_windows_import("user32.dll!GetSystemMetrics"), ("user32.dll", "GetSystemMetrics"));
+        assert_eq!(classify_windows_import("other.dll!GetSystemMetrics"), ("other.dll", "GetSystemMetrics"));
+        for qualified in ["../user32.dll!GetSystemMetrics", r"C:\sdk\user32.dll!GetSystemMetrics"] {
+            let (dll, _) = classify_windows_import(qualified);
+            assert_eq!(validate_import_dll_name(dll), Err(PeEmitError::ImportDllPath));
+        }
+    }
+
+    #[test]
+    fn windows_runtime_imports_use_the_loader_names() {
+        assert_eq!(classify_windows_import("hypotf"), ("ucrtbase.dll", "_hypotf"));
+        for name in ["_hypot", "_hypotf", "expm1f", "log1p", "asinhf", "acosh", "tgamma", "erff", "erfcf"] {
+            assert_eq!(classify_windows_import(name), ("ucrtbase.dll", name));
+        }
+        assert_eq!(classify_windows_import("ProcessPrng"), ("bcryptprimitives.dll", "ProcessPrng"));
+        assert_eq!(classify_windows_import("RegisterWaitForSingleObject"), ("kernel32.dll", "RegisterWaitForSingleObject"));
+        assert_eq!(classify_windows_import("RegOpenKeyExW"), ("advapi32.dll", "RegOpenKeyExW"));
+        assert_eq!(classify_windows_import("GetHostNameW"), ("ws2_32.dll", "GetHostNameW"));
+        assert_eq!(classify_windows_import("atexit"), ("ucrtbase.dll", "_crt_atexit"));
+        assert_eq!(classify_windows_import("other.dll!atexit"), ("other.dll", "atexit"));
+        for name in ["WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll"] {
+            assert_eq!(classify_windows_import(name), ("api-ms-win-core-synch-l1-2-0.dll", name));
         }
     }
 

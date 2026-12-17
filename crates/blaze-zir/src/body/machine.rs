@@ -80,16 +80,6 @@ use crate::body::form::{
 };
 use crate::body::{Cfg, CfgAnswer, ZirBody, Need, ValueName, ValueNames, lit};
 
-// A second loan cannot borrow the live cfg. A zero-length array can be
-// borrowed for any lifetime and answers every query with an unresolved need.
-struct MissingCfg;
-
-impl Cfg for [MissingCfg; 0] {
-    fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
-        CfgAnswer::Need
-    }
-}
-
 /// Where a body-local `macro_rules!` template's locals and labels resolve: at its definition.
 mod def_site;
 /// `asm!`'s `target_arch`, read as `cfg` atoms at the `asm!` (INTRINSICS.md P9b).
@@ -1288,16 +1278,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     /// The cfg set, lent to the expander for one call: a `cfg!` in the body is answered by the
     /// set its `#[cfg]`s are, never by a host's own answer. Given back by [`Machine::return_cfg`]
-    /// before the next step.
-    pub(crate) fn lend_cfg(&mut self) -> &'c mut dyn Cfg {
-        match self.cfg.take() {
-            Some(cfg) => cfg,
-            None => {
-                self.parse_error();
-                let missing: &mut [MissingCfg; 0] = &mut [];
-                missing
-            }
-        }
+    /// before the next step. A second loan cannot borrow the live cfg.
+    pub(crate) fn lend_cfg(&mut self) -> Option<&'c mut dyn Cfg> {
+        self.cfg.take()
     }
 
     pub(crate) fn return_cfg(&mut self, cfg: &'c mut dyn Cfg) {
