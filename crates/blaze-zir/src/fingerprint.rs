@@ -68,6 +68,11 @@ fn signature_nodes<'a>(view: ZirView<'a>, item: usize) -> impl Iterator<Item = u
                 if tag != Some(ZirTag::Token) {
                     return tag != Some(ZirTag::MacroCall);
                 }
+                // The parser remaps only real function and parameter qualifiers.
+                // Both make a call depend on compile-time work in this body.
+                if view.data.get(inst) == Some(&u64::from(u16::from(K::COMPTIME_KW))) {
+                    return true;
+                }
                 // Unlike async, gen has no instruction flag. The parser emits
                 // the modifier and fn as adjacent tokens, even across trivia.
                 view.data.get(inst) == Some(&u64::from(u16::from(K::GEN_KW)))
@@ -77,6 +82,11 @@ fn signature_nodes<'a>(view: ZirView<'a>, item: usize) -> impl Iterator<Item = u
                     && view.inst_item.get(inst + 1) == view.inst_item.get(inst)
             })
     })
+}
+
+/// A deferred block is parsed without the tokens that enabled its syntax.
+pub(crate) fn has_comptime_qualifier(view: ZirView<'_>, item: usize) -> bool {
+    signature_nodes(view, item).any(|i| view.data.get(i) == Some(&u64::from(u16::from(K::COMPTIME_KW))))
 }
 
 const MAX_CFG_ATTR_DEPTH: usize = 16;
@@ -189,9 +199,9 @@ fn item_exports_body_with_cache(
             let Some(&flags) = view.flags.get(wide(range.start)) else { return true };
             // `IMPL_TRAIT_TYPE` covers both APIT generics (`fn f(_: impl T)`) and RPIT opaque
             // return types (`fn f() -> impl T`), whose hidden concrete type is inferred from the body.
-            if flags & (inst_flags::CONST | inst_flags::ASYNC) != 0
+            if flags & (inst_flags::CONST | inst_flags::ASYNC | inst_flags::COMPTIME) != 0
                 || signature_nodes(view, item).any(|inst| {
-                    [K::TYPE_PARAM, K::CONST_PARAM, K::IMPL_TRAIT_TYPE, K::GEN_KW]
+                    [K::TYPE_PARAM, K::CONST_PARAM, K::IMPL_TRAIT_TYPE, K::GEN_KW, K::COMPTIME_KW]
                         .map(|kind| u64::from(u16::from(kind)))
                         .contains(&view.data.get(inst).map_or(0, |&data| data & 0xffff))
                         || (matches!(view.tags.get(inst).copied().and_then(ZirTag::from_byte),

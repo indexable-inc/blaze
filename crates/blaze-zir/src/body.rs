@@ -356,7 +356,8 @@ pub fn lower_signature_in_context_with_extensions_and_scratch<'a, 's, 't>(
     let lexed = parser::LexedStr::new_outline(pe, text);
     let (words, ranges) = with alloc = scratch { input_columns(&lexed, pe) };
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
-    let tokens = parser::Tokens::new(&words, true).with_extensions(extensions);
+    let mut adapted = crate::scratch::vector::<u32>(scratch);
+    let tokens = crate::syntax::item_tokens(&words, true, extensions, &mut adapted);
     let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));
     feed::feed_input(&mut m, &output, ranges, end);
     m.finish()
@@ -604,12 +605,17 @@ fn lower_body_text<'a, 't>(
     }
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new(pe, text);
-    let mut input = lexed.to_input(pe);
-    if !extensions.is_none() {
-        input.mark_extensions(0, extensions);
+    if text.contains("type") {
+        let (words, ranges) = with alloc = alloc { input_columns(&lexed, pe) };
+        return lower_body_from_words(
+            text, ItemWords { words: &words, ranges: &ranges }, marks, edition, context,
+            extensions, cfg, values, expand, alloc,
+        );
     }
+    let input = lexed.to_input(pe);
     let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    let output = context.reparser().parse(input.tokens().with_verification(m.verification()));
+    let tokens = input.tokens().with_extensions(extensions).with_verification(m.verification());
+    let output = context.reparser().parse(tokens);
     if let Some(marks) = marks {
         m.mark_item(marks);
     }
@@ -741,7 +747,8 @@ fn lower_signature_from_words<'a, 's, 't>(
         return Err(refused_input(alloc));
     }
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
-    let tokens = parser::Tokens::new(words.words, false).with_extensions(extensions);
+    let mut adapted = crate::scratch::vector::<u32>(scratch);
+    let tokens = crate::syntax::item_tokens(words.words, false, extensions, &mut adapted);
     let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));
     feed::feed_words(&mut m, &output, words.ranges, None);
     m.finish()
@@ -793,7 +800,8 @@ fn lower_body_from_words<'a, 't>(
         return Err(refused_input(alloc));
     }
     let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    let tokens = parser::Tokens::new(words.words, false).with_extensions(extensions);
+    let mut adapted = crate::scratch::vector::<u32>(alloc);
+    let tokens = crate::syntax::item_tokens(words.words, false, extensions, &mut adapted);
     let output = context.reparser().parse(tokens.with_verification(m.verification()));
     if let Some(marks) = marks {
         m.mark_item(marks);

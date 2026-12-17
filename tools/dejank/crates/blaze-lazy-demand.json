@@ -44,9 +44,36 @@
       "files": [
         "crates/blaze-lazy-demand/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H412",
+      "severity": "P1",
+      "summary": "Handle graph and scheduler allocation failures and remove stored wake buffers.",
+      "mechanism": "Use fallible cap::Vec construction for graph tables, CSR offsets, work scheduling and live session data. Return allocation failures from solve, reserving all-workspace selection for incomplete traversals. Distinguish invalid graphs, cycles and allocation refusals. Send wake events directly to a callback. Return frame slices from test-only demand and cone helpers. Added allocation refusal, cycle and wake assertions.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "DemandPlan.skipped_module_files retains Vec<Name, &Frame>. The analyzer still declines pruning via Option when graph construction or solving fails.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ],
+      "blocked_by": "One external analyzer call at crates/blaze-cli/src/engine_check.rs:10915 and one field read at :10931."
+    },
+    {
+      "severity": "P2",
+      "summary": "LivePlanError::Cycle carries the typed coordinator error, including allocation failures. The CLI still labels all such errors as cycles.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ],
+      "blocked_by": "One exhaustive match at crates/blaze-cli/src/engine_check.rs:8836-8837 prevents adding a separate top-level allocation variant."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -60,6 +87,7 @@
     "H299 static review passed all six safe-by-default rules. Dense graph storage follows materialized input rows. Attribute recursion retains its 64-level budget. Checked blaze-own vector APIs, no_std imports and unchanged public signatures. No compilation or tests.",
     "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. Production matches are nine occurrences in comments and two keyword string literals. No source changes, compilation or tests.",
     "H344 static audit. Migrated private graph, adjacency, scheduler and session vectors to cap::Vec with guarded construction and allocator-matched teardown. Frame scratch uses bump cleanup and borrowed path segments. Kept stored vectors at public DemandPlan and completion boundaries. Checked slot conversions and inline fixture writes. No compilation or tests.",
-    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests."
+    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests.",
+    "H412 static review. No direct external callers of LazyModuleGraph::build or solve, StreamingCoordinator::new or complete, or test-only plan helpers. Preserved the live-session and outlined-module entry points. Only skipped_module_files retains a stored vector. No builds or tests."
   ]
 }

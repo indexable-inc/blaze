@@ -36,7 +36,16 @@
       ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Bpg2Profile::encode_bytes still returns blaze_own::Vec<u8, Alloc> and signals allocation or length failure with an empty record.",
+      "files": [
+        "crates/blaze-bpg2/src/lib.rs"
+      ],
+      "blocked_by": "One external call at crates/blaze-cli/src/pgo_store.rs:523 returns that exact type from merge_bpg2_profiles."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -51,6 +60,7 @@
     "H299 safe-by-default source audit found no production violations. Checked record lengths bound row reads and fallible reservations. Iterative coalescing uses total key order. Production code has no panic sites, unchecked indexing, lossy casts, unordered output, finite-enum catchalls or listed Stage-0 traps. The no_std crate already forbids unsafe code. No source changes, compilation or tests.",
     "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. No standalone as tokens occur in the source. No source changes, compilation or tests.",
     "H344 static audit. Checked decoded row counts explicitly and reused the encoded buffer for corruption checks. Kept the public encode_bytes return type blaze_own::Vec<u8, Alloc> used by blaze-cli. No compilation or tests.",
-    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests."
+    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests.",
+    "H412 static review. Profile tables already use cap::Vec and guarded reservations. No reachable production panics found. Preserved empty-profile behavior on allocation failure for new_in (seven external calls in blaze-cli/src/pgo_store.rs, blaze-cfg-layout/src/layout.rs and blaze-emit/src/opt/{misel,x86_64}.rs) and merge_decayed (one in blaze-cli/src/pgo_store.rs:517). No source changes, builds or tests."
   ]
 }

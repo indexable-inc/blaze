@@ -507,6 +507,8 @@ fn template_fn_modifiers(text: &str) -> u8 {
                 "unsafe" => flags |= inst_flags::UNSAFE,
                 "const" => flags |= inst_flags::CONST,
                 "async" => flags |= inst_flags::ASYNC,
+                "comptime" => flags |= inst_flags::COMPTIME,
+                "pure" => flags |= inst_flags::PURE,
                 _ => {}
             }
         }
@@ -875,6 +877,10 @@ mod tests {
 
     #[test]
     fn template_modifiers_stop_before_suffix_types() {
+        assert_eq!(
+            template_fn_modifiers("pub comptime fn Pair(T: type, U: type) -> type { T }"),
+            inst_flags::COMPTIME,
+        );
         for suffix in [
             "(&self) -> unsafe fn() { callback }",
             "<const N: usize, F: Fn(unsafe fn())>(&self) {}",

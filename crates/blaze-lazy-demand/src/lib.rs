@@ -51,7 +51,7 @@ use blaze_drive::Kind;
 use blaze_drive::key::Name;
 use blaze_engine::{Planned, Stage, Task};
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{Alloc, BTreeSet, DropWith, Erased, LinearGuard, Vec, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, BTreeSet, DropWith, Erased, LinearGuard, Vec, cap, replace_linear};
 use bstd::sort::sort_stable_by_in;
 use blaze_surface::{AttrKind, FileItemsView, ItemDetail, ItemKind, Rename, WrittenVis};
 use bstd::mem::Frame;
@@ -255,20 +255,43 @@ impl<A: Allocator> Drop for LazyModuleGraph<A> {
 pub struct DemandPlan<'f> {
     /// Indexed by `module_id.0`: `true` iff module is in the pulled demand frontier.
     #[cfg(test)]
-    pub pulled_modules: Vec<bool, &'f Frame>,
+    pub pulled_modules: &'f [bool],
     /// Indexed by `item_id.0`: `true` iff item is reachable from entry + soundness roots.
     #[cfg(test)]
-    pub pulled_items: Vec<bool, &'f Frame>,
+    pub pulled_items: &'f [bool],
     /// Sorted, deduplicated `Name`s of pulled module files.
     #[cfg(test)]
-    pub pulled_module_files: Vec<Name, &'f Frame>,
+    pub pulled_module_files: &'f [Name],
     /// Sorted, deduplicated `Name`s of skipped non-entry module files.
     pub skipped_module_files: Vec<Name, &'f Frame>,
     /// Sorted, deduplicated `Kind::Signature` head `Name`s for pulled items (partition-invariant!).
     #[cfg(test)]
-    pub pulled_head_names: Vec<Name, &'f Frame>,
+    pub pulled_head_names: &'f [Name],
     /// Exact Rule-23 causal counters.
     pub counts: LazyDemandCounts,
+}
+
+#[cfg(test)]
+fn sorted_names(frame: &Frame, names: impl Iterator<Item = Name>) -> Result<&[Name], AllocFailure> {
+    with alloc = frame.arena().alloc() {
+        let mut sorted = guarded(cap::Vec::new(), frame.arena().alloc());
+        sorted.try_extend_from_iter(names)?;
+        sorted.sort_unstable();
+        sorted.dedup();
+        let slice = frame.arena().try_put_slice(sorted.as_slice())?;
+        Ok(slice)
+    }
+}
+
+enum ReachabilityError {
+    Incomplete,
+    Allocation(AllocFailure),
+}
+
+impl From<AllocFailure> for ReachabilityError {
+    fn from(cause: AllocFailure) -> Self {
+        Self::Allocation(cause)
+    }
 }
 
 impl<A: Allocator + Copy> LazyModuleGraph<A> {
@@ -279,15 +302,15 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         mod_edges_in: &[ModuleEdge],
         item_edges_in: &[ItemEdge],
         alloc: A,
-    ) -> LazyModuleGraph<A> {
+    ) -> Result<LazyModuleGraph<A>, AllocFailure> {
         let storage = alloc;
         let erased = Erased::new(storage);
         with alloc = erased.handle() {
             let mod_count = modules_in.len();
             let item_count = items_in.len();
 
-            let modules = guarded(cap::Vec::from_slice(modules_in), erased.handle());
-            let items = guarded(cap::Vec::from_slice(items_in), erased.handle());
+            let modules = guarded(cap::Vec::try_from_slice(modules_in)?, erased.handle());
+            let items = guarded(cap::Vec::try_from_slice(items_in)?, erased.handle());
 
             let mod_edges = Adjacency::new(
                 mod_count,
@@ -298,15 +321,15 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                 }),
                 (0, EdgeKind::SubmoduleDecl),
                 storage,
-            );
+            )?;
 
-            let mut crate_mods = guarded(cap::Vec::with_capacity(mod_count), erased.handle());
+            let mut crate_mods = guarded(cap::Vec::try_with_capacity(mod_count)?, erased.handle());
             for (idx, m) in modules.iter().enumerate() {
                 crate_mods.push((m.crate_id, idx));
             }
             crate_mods.sort_unstable();
 
-            let mut item_id_map = guarded(cap::Vec::with_capacity(item_count), erased.handle());
+            let mut item_id_map = guarded(cap::Vec::try_with_capacity(item_count)?, erased.handle());
             for (idx, item) in items.iter().enumerate() {
                 item_id_map.push((item.item_id, idx));
             }
@@ -325,8 +348,8 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                 dependencies.clone().map(|(from, to)| (to, from)),
                 0,
                 storage,
-            );
-            let item_fwd = Adjacency::new(item_count, dependencies, 0, storage);
+            )?;
+            let item_fwd = Adjacency::new(item_count, dependencies, 0, storage)?;
             let mod_items = Adjacency::new(
                 mod_count,
                 items.iter().enumerate().filter_map(|(idx, item)| {
@@ -334,9 +357,9 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                 }),
                 0,
                 storage,
-            );
+            )?;
 
-            LazyModuleGraph {
+            Ok(LazyModuleGraph {
                 storage,
                 modules: LinearGuard::dismiss(modules),
                 items: LinearGuard::dismiss(items),
@@ -346,86 +369,60 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                 #[cfg(test)]
                 item_rev,
                 mod_items,
-            }
+            })
         }
     }
 
-    /// Solves the minimal transitive demand frontier under `demand`.
-    pub fn solve<'f>(&self, demand: DemandMode, frame: &'f Frame) -> DemandPlan<'f> {
-        let mod_count = self.modules.len();
-        #[cfg(test)]
-        let item_count = self.items.len();
-
+    /// Solves the minimal transitive demand frontier under `demand`. If reachability
+    /// is incomplete, keep all modules. Allocation failures are returned to the caller.
+    pub fn solve<'f>(&self, demand: DemandMode, frame: &'f Frame) -> Result<DemandPlan<'f>, AllocFailure> {
         match demand {
             DemandMode::AllWorkspace => {
-                #[cfg(test)]
-                let pulled_modules = Vec::from_elem_in(true, mod_count, frame);
-                #[cfg(test)]
-                let pulled_items = Vec::from_elem_in(true, item_count, frame);
-                #[cfg(test)]
-                let mut pulled_module_files =
-                    Vec::from_iter_in(self.modules.iter().map(|m| m.file_name), frame);
-                #[cfg(test)]
-                {
-                    pulled_module_files.sort_unstable();
-                    pulled_module_files.dedup();
-                }
-                #[cfg(test)]
-                let mut pulled_head_names = Vec::from_iter_in(
-                    self.items.iter().filter_map(|item| item.head_name),
-                    frame,
-                );
-                #[cfg(test)]
-                {
-                    pulled_head_names.sort_unstable();
-                    pulled_head_names.dedup();
-                }
-                DemandPlan {
+                Ok(DemandPlan {
                     #[cfg(test)]
-                    pulled_modules,
+                    pulled_modules: frame.arena().try_put_iter(self.modules.iter().map(|_| true))?,
                     #[cfg(test)]
-                    pulled_items,
+                    pulled_items: frame.arena().try_put_iter(self.items.iter().map(|_| true))?,
                     #[cfg(test)]
-                    pulled_module_files,
+                    pulled_module_files: sorted_names(frame, self.modules.iter().map(|m| m.file_name))?,
                     skipped_module_files: Vec::new_in(frame),
                     #[cfg(test)]
-                    pulled_head_names,
+                    pulled_head_names: sorted_names(frame, self.items.iter().filter_map(|item| item.head_name))?,
                     counts: LazyDemandCounts {
-                        lazy_modules_pulled: u32::try_from(mod_count).unwrap_or(u32::MAX),
+                        lazy_modules_pulled: u32::try_from(self.modules.len()).unwrap_or(u32::MAX),
                         lazy_modules_skipped: 0,
                         lazy_heads_skipped: 0,
                         fail_closed_globs: 0,
                         fail_closed_macros: 0,
                     },
-                }
+                })
             }
-            DemandMode::ReachableFromEntry => self.solve_reachable(frame)
-                .unwrap_or_else(|| self.solve(DemandMode::AllWorkspace, frame)),
+            DemandMode::ReachableFromEntry => match self.solve_reachable(frame) {
+                Ok(plan) => Ok(plan),
+                Err(ReachabilityError::Incomplete) => self.solve(DemandMode::AllWorkspace, frame),
+                Err(ReachabilityError::Allocation(cause)) => Err(cause),
+            },
         }
     }
 
-    fn solve_reachable<'f>(&self, frame: &'f Frame) -> Option<DemandPlan<'f>> {
-        with alloc = frame.arena().alloc() {
+    fn solve_reachable<'f>(&self, frame: &'f Frame) -> Result<DemandPlan<'f>, ReachabilityError> {
+        let storage = frame.arena().alloc();
+        with alloc = storage {
             let mod_count = self.modules.len();
             let item_count = self.items.len();
 
-            let visited = |count: usize| {
-                let mut flags = scratch(frame, count)?;
-                flags.resize(count, false);
-                Some(flags)
-            };
-            let mut pulled_modules = visited(mod_count)?;
-            let mut pulled_items = visited(item_count)?;
-            let mut glob_expanded = visited(mod_count)?;
+            let mut pulled_modules = guarded(cap::Vec::try_from_elem(false, mod_count)?, storage);
+            let mut pulled_items = guarded(cap::Vec::try_from_elem(false, item_count)?, storage);
+            let mut glob_expanded = guarded(cap::Vec::try_from_elem(false, mod_count)?, storage);
             // A sparse frontier only needs space for slots it actually visits.
-            let mut mod_queue = scratch(frame, 0)?;
-            let mut glob_queue = scratch(frame, 0)?;
-            let mut item_queue = scratch(frame, 0)?;
+            let mut mod_queue = guarded(cap::Vec::new(), storage);
+            let mut glob_queue = guarded(cap::Vec::new(), storage);
+            let mut item_queue = guarded(cap::Vec::new(), storage);
             let mut fail_closed_globs = 0u32;
             let mut fail_closed_macros = 0u32;
 
             // Each queue admits a slot only on its first visit, even in cyclic graphs.
-            let mut crate_expanded = visited(mod_count)?;
+            let mut crate_expanded = guarded(cap::Vec::try_from_elem(false, mod_count)?, storage);
             for (idx, m) in self.modules.iter().enumerate() {
                 if m.is_entry_file || m.has_soundness_root || m.has_foreign_implicit_impl {
                     enqueue_once(idx, &mut pulled_modules, &mut mod_queue)?;
@@ -434,13 +431,13 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
             for (idx, item) in self.items.iter().enumerate() {
                 if item.is_entry_root || item.is_soundness_root {
                     enqueue_once(idx, &mut pulled_items, &mut item_queue)?;
-                    let Ok(m) = usize::try_from(item.module_id.0) else { return None };
+                    let Ok(m) = usize::try_from(item.module_id.0) else { return Err(ReachabilityError::Incomplete) };
                     enqueue_once(m, &mut pulled_modules, &mut mod_queue)?;
                 }
             }
 
             if mod_queue.is_empty() && item_queue.is_empty() {
-                return None;
+                return Err(ReachabilityError::Incomplete);
             }
 
             // Interleaved fixed-point BFS over item edges, module edges, and fail-closed globs.
@@ -450,8 +447,8 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
             while item_head < item_queue.len() || mod_head < mod_queue.len() || glob_head < glob_queue.len() {
                 while let Some(&u) = item_queue.get(item_head) {
                     item_head = item_head.saturating_add(1);
-                    let item = self.items.get(u)?;
-                    let Ok(m) = usize::try_from(item.module_id.0) else { return None };
+                    let item = self.items.get(u).ok_or(ReachabilityError::Incomplete)?;
+                    let Ok(m) = usize::try_from(item.module_id.0) else { return Err(ReachabilityError::Incomplete) };
                     enqueue_once(m, &mut pulled_modules, &mut mod_queue)?;
                     if item.fail_closed_mod && enqueue_once(m, &mut glob_expanded, &mut glob_queue)? {
                         fail_closed_macros = fail_closed_macros.saturating_add(1);
@@ -463,7 +460,7 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
 
                 while let Some(&m) = mod_queue.get(mod_head) {
                     mod_head = mod_head.saturating_add(1);
-                    let spec = self.modules.get(m)?;
+                    let spec = self.modules.get(m).ok_or(ReachabilityError::Incomplete)?;
                     match spec.fail_closed {
                         FailClosedScope::None => {}
                         FailClosedScope::Module => {
@@ -474,7 +471,7 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                         FailClosedScope::Crate => {
                             fail_closed_macros = fail_closed_macros.saturating_add(1);
                             let lo = self.crate_mods.partition_point(|&(id, _)| id < spec.crate_id);
-                            let expanded = crate_expanded.get_mut(lo)?;
+                            let expanded = crate_expanded.get_mut(lo).ok_or(ReachabilityError::Incomplete)?;
                             if !*expanded {
                                 *expanded = true;
                                 for &(id, cm) in self.crate_mods.iter().skip(lo) {
@@ -520,51 +517,37 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
             let mut lazy_modules_pulled = 0u32;
             let mut lazy_modules_skipped = 0u32;
             let mut lazy_heads_skipped = 0u32;
-            #[cfg(test)]
-            let mut pulled_module_files = Vec::new_in(frame);
             let mut skipped_module_files = Vec::new_in(frame);
             for (m, &pulled) in self.modules.iter().zip(pulled_modules.iter()) {
                 if pulled {
                     lazy_modules_pulled = lazy_modules_pulled.saturating_add(1);
-                    #[cfg(test)]
-                    pulled_module_files.push(m.file_name);
                 } else {
                     lazy_modules_skipped = lazy_modules_skipped.saturating_add(1);
                     lazy_heads_skipped = lazy_heads_skipped.saturating_add(m.head_count);
-                    if skipped_module_files.try_push(m.file_name).is_err() {
-                        return None;
-                    }
+                    skipped_module_files.try_push(m.file_name).map_err(|r| r.why)?;
                 }
-            }
-            #[cfg(test)]
-            {
-                pulled_module_files.sort_unstable();
-                pulled_module_files.dedup();
             }
             skipped_module_files.sort_unstable();
             skipped_module_files.dedup();
 
-            // Partition-invariant: `pulled_head_names` depends strictly on `pulled_items[idx]`
-            // (fail-closed modules already marked all their items in `pulled_items` via `glob_queue`).
             #[cfg(test)]
-            let mut pulled_head_names = Vec::from_iter_in(
-                self.items
-                    .iter()
-                    .zip(pulled_items.iter())
-                    .filter_map(|(item, &pulled)| pulled.then_some(item.head_name).flatten()),
-                frame,
-            );
+            let pulled_module_files = sorted_names(frame, self.modules.iter()
+                .zip(pulled_modules.iter())
+                .filter_map(|(m, &pulled)| pulled.then_some(m.file_name)))?;
             #[cfg(test)]
-            {
-                pulled_head_names.sort_unstable();
-                pulled_head_names.dedup();
-            }
+            let pulled_head_names = sorted_names(frame, self.items.iter()
+                .zip(pulled_items.iter())
+                .filter_map(|(item, &pulled)| pulled.then_some(item.head_name).flatten()))?;
+            #[cfg(test)]
+            let pulled_modules = frame.arena().try_put_slice(pulled_modules.as_slice())?;
+            #[cfg(test)]
+            let pulled_items = frame.arena().try_put_slice(pulled_items.as_slice())?;
 
-            Some(DemandPlan {
+            Ok(DemandPlan {
                 #[cfg(test)]
-                pulled_modules: Vec::from_slice_in(pulled_modules.as_slice(), frame),
+                pulled_modules,
                 #[cfg(test)]
-                pulled_items: Vec::from_slice_in(pulled_items.as_slice(), frame),
+                pulled_items,
                 #[cfg(test)]
                 pulled_module_files,
                 skipped_module_files,
@@ -584,25 +567,25 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
     /// Computes the exact reverse dependency cone `Cone_G(Δ)` for edited items in
     /// `O(|Cone_G(Δ)|)` time — strictly independent of `|C|` and `|F|`.
     #[cfg(test)]
-    pub fn incremental_cone<'f>(&self, edited: &[ItemId], frame: &'f Frame) -> Vec<ItemId, &'f Frame> {
+    pub fn incremental_cone<'f>(&self, edited: &[ItemId], frame: &'f Frame) -> Result<&'f [ItemId], AllocFailure> {
         with alloc = frame.arena().alloc() {
             let item_count = self.items.len();
-            let mut id_to_slot = guarded(cap::Vec::<(u32, usize)>::with_capacity(item_count), frame.arena().alloc());
+            let mut id_to_slot = guarded(cap::Vec::<(u32, usize)>::try_with_capacity(item_count)?, frame.arena().alloc());
             for (slot, item) in self.items.iter().enumerate() {
                 id_to_slot.push((item.item_id.0, slot));
             }
             id_to_slot.sort_unstable_by_key(|&(id, _)| id);
 
             let mut visited: BTreeSet<usize, &'f Frame> = BTreeSet::new_in(frame);
-            let mut queue = guarded(cap::Vec::<usize>::with_capacity(edited.len()), frame.arena().alloc());
-            let mut out: Vec<ItemId, &'f Frame> = Vec::with_capacity_in(edited.len(), frame);
+            let mut queue = guarded(cap::Vec::<usize>::try_with_capacity(edited.len())?, frame.arena().alloc());
+            let mut out = guarded(cap::Vec::try_with_capacity(edited.len())?, frame.arena().alloc());
 
             for &id in edited.iter() {
                 if let Ok(pos) = id_to_slot.binary_search_by_key(&id.0, |&(k, _)| k) {
                     if let Some(&(_, slot)) = id_to_slot.get(pos) {
-                        if visited.insert(slot) {
-                            queue.push(slot);
-                            out.push(id);
+                        if visited.try_insert(slot).map_err(|r| r.why)? {
+                            queue.try_push(slot).map_err(|r| r.why)?;
+                            out.try_push(id).map_err(|r| r.why)?;
                         }
                     }
                 }
@@ -612,15 +595,16 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                 head = head.saturating_add(1);
                 for &dep_slot in self.item_rev.row(u) {
                     if let Some(item) = self.items.get(dep_slot) {
-                        if visited.insert(dep_slot) {
-                            queue.push(dep_slot);
-                            out.push(item.item_id);
+                        if visited.try_insert(dep_slot).map_err(|r| r.why)? {
+                            queue.try_push(dep_slot).map_err(|r| r.why)?;
+                            out.try_push(item.item_id).map_err(|r| r.why)?;
                         }
                     }
                 }
             }
             out.sort_unstable();
-            out
+            let slice = frame.arena().try_put_slice(out.as_slice())?;
+            Ok(slice)
         }
     }
 }
@@ -634,8 +618,9 @@ pub fn filter_planned_by_demand<'f>(
     plan: &DemandPlan<'_>,
     planned: &[Planned],
     frame: &'f Frame,
-) -> (Vec<Planned, &'f Frame>, u32) {
-    let mut kept = Vec::with_capacity_in(planned.len(), frame);
+) -> Result<(&'f [Planned], u32), AllocFailure> {
+    let buffer = with alloc = frame.arena().alloc() { cap::Vec::try_with_capacity(planned.len())? };
+    let mut kept = guarded(buffer, frame.arena().alloc());
     let mut skipped_heads = 0u32;
     for &task in planned.iter() {
         if task.name.kind == Kind::Signature
@@ -644,9 +629,10 @@ pub fn filter_planned_by_demand<'f>(
             skipped_heads = skipped_heads.saturating_add(1);
             continue;
         }
-        kept.push(task);
+        with alloc = frame.arena().alloc() { kept.push(task); }
     }
-    (kept, skipped_heads)
+    let slice = frame.arena().try_put_slice(kept.as_slice())?;
+    Ok((slice, skipped_heads))
 }
 
 // ================================================================================================
@@ -710,8 +696,9 @@ where
         return None;
     }
     if n == 0 {
-        let empty = LazyModuleGraph::build(&[], &[], &[], &[], frame);
-        return Some(empty.solve(demand, frame));
+        let Ok(empty) = LazyModuleGraph::build(&[], &[], &[], &[], frame) else { return None };
+        let Ok(plan) = empty.solve(demand, frame) else { return None };
+        return Some(plan);
     }
 
     if demand == DemandMode::AllWorkspace {
@@ -727,8 +714,9 @@ where
                 head_count: f.sig_count,
             });
         }
-        let graph = LazyModuleGraph::build(specs.as_slice(), &[], &[], &[], frame);
-        return Some(graph.solve(DemandMode::AllWorkspace, frame));
+        let Ok(graph) = LazyModuleGraph::build(specs.as_slice(), &[], &[], &[], frame) else { return None };
+        let Ok(plan) = graph.solve(DemandMode::AllWorkspace, frame) else { return None };
+        return Some(plan);
     }
 
     let mut root_count = 0usize;
@@ -1328,14 +1316,17 @@ where
     }
 
     // Solve the unified CSR `LazyModuleGraph` to produce the canonical `DemandPlan`!
-    let graph = LazyModuleGraph::build(specs.as_slice(), &[], mod_edges.as_slice(), &[], frame);
-    Some(graph.solve(DemandMode::ReachableFromEntry, frame))
+    let Ok(graph) = LazyModuleGraph::build(specs.as_slice(), &[], mod_edges.as_slice(), &[], frame) else { return None };
+    let Ok(plan) = graph.solve(DemandMode::ReachableFromEntry, frame) else { return None };
+    Some(plan)
 }
 
 // Mark on insertion so even cyclic imports schedule each module once per queue.
 fn enqueue_module(idx: usize, seen: &mut [bool], queue: &mut cap::Vec<usize>) -> Option<()> using alloc: Alloc<'_> {
-    enqueue_once(idx, seen, queue)?;
-    Some(())
+    match enqueue_once(idx, seen, queue) {
+        Ok(_) => Some(()),
+        Err(ReachabilityError::Incomplete | ReachabilityError::Allocation(_)) => None,
+    }
 }
 
 fn push_module_edge(
@@ -1476,9 +1467,19 @@ enum UnitStatus {
     Done,
 }
 
-/// Error returned for a cyclic graph or work IDs that cannot uniquely identify its slots.
+/// A scheduling graph could not be constructed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CycleError;
+pub enum CycleError {
+    InvalidGraph,
+    Cycle,
+    Allocation(AllocFailure),
+}
+
+impl From<AllocFailure> for CycleError {
+    fn from(cause: AllocFailure) -> Self {
+        Self::Allocation(cause)
+    }
+}
 
 /// Exact telemetry captured by [`StreamingCoordinator`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1548,23 +1549,23 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         // The heap stores zero-based slots. Reject oversized input before copying it.
         if let Some(last) = n.checked_sub(1) {
             if u32::try_from(last).is_err() {
-                return Err(CycleError);
+                return Err(CycleError::InvalidGraph);
             }
         }
         let storage = alloc;
         let erased = Erased::new(storage);
         with alloc = erased.handle() {
-            let units = guarded(cap::Vec::from_slice(units_in), erased.handle());
+            let units = guarded(cap::Vec::try_from_slice(units_in)?, erased.handle());
 
-            let mut id_to_slot = guarded(cap::Vec::with_capacity(n), erased.handle());
+            let mut id_to_slot = guarded(cap::Vec::try_with_capacity(n)?, erased.handle());
             for (slot, u) in units.iter().enumerate() {
-                let Ok(index) = u32::try_from(slot) else { return Err(CycleError) };
+                let Ok(index) = u32::try_from(slot) else { return Err(CycleError::InvalidGraph) };
                 id_to_slot.push((u.id.0, index));
             }
             id_to_slot.sort_unstable_by_key(|&(id, _)| id);
             // Two slots sharing an ID cannot be completed independently.
             if id_to_slot.iter().zip(id_to_slot.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
-                return Err(CycleError);
+                return Err(CycleError::InvalidGraph);
             }
 
             let lookup = |id: WorkUnitId| -> Option<u32> {
@@ -1578,22 +1579,22 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
                 }),
                 0,
                 storage,
-            );
+            )?;
             // Every edge must resolve once. Dropping an unknown producer would
             // let its consumer run before the dependency was satisfied.
             if forward.values.len() != edges_in.len() {
-                return Err(CycleError);
+                return Err(CycleError::InvalidGraph);
             }
-            let mut in_degree = guarded(cap::Vec::from_elem(0usize, n), erased.handle());
+            let mut in_degree = guarded(cap::Vec::try_from_elem(0usize, n)?, erased.handle());
             for &to in forward.values.iter() {
-                let Ok(slot) = usize::try_from(to) else { return Err(CycleError) };
-                let degree = in_degree.get_mut(slot).ok_or(CycleError)?;
-                *degree = degree.checked_add(1).ok_or(CycleError)?;
+                let Ok(slot) = usize::try_from(to) else { return Err(CycleError::InvalidGraph) };
+                let degree = in_degree.get_mut(slot).ok_or(CycleError::InvalidGraph)?;
+                *degree = degree.checked_add(1).ok_or(CycleError::InvalidGraph)?;
             }
 
             // Kahn topological sort to detect cycles and compute bottom-up critical heights.
-            let mut deg_copy = guarded(cap::Vec::from_slice(in_degree.as_slice()), erased.handle());
-            let mut topo = guarded(cap::Vec::with_capacity(n), erased.handle());
+            let mut deg_copy = guarded(cap::Vec::try_from_slice(in_degree.as_slice())?, erased.handle());
+            let mut topo = guarded(cap::Vec::try_with_capacity(n)?, erased.handle());
             for (idx, &deg) in deg_copy.iter().enumerate() {
                 if deg == 0 {
                     topo.push(idx);
@@ -1603,39 +1604,39 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
             while let Some(&u) = topo.get(head) {
                 head = head.saturating_add(1);
                 for &v_u32 in forward.row(u) {
-                    let Ok(v) = usize::try_from(v_u32) else { return Err(CycleError) };
-                    let degree = deg_copy.get_mut(v).ok_or(CycleError)?;
-                    *degree = degree.checked_sub(1).ok_or(CycleError)?;
+                    let Ok(v) = usize::try_from(v_u32) else { return Err(CycleError::InvalidGraph) };
+                    let degree = deg_copy.get_mut(v).ok_or(CycleError::InvalidGraph)?;
+                    *degree = degree.checked_sub(1).ok_or(CycleError::InvalidGraph)?;
                     if *degree == 0 {
                         topo.push(v);
                     }
                 }
             }
             if topo.len() != n {
-                return Err(CycleError);
+                return Err(CycleError::Cycle);
             }
 
-            let mut critical_height = guarded(cap::Vec::from_elem(0u64, n), erased.handle());
+            let mut critical_height = guarded(cap::Vec::try_from_elem(0u64, n)?, erased.handle());
             for &u in topo.iter().rev() {
                 let mut max_child = 0u64;
                 for &child in forward.row(u) {
-                    let Ok(v) = usize::try_from(child) else { return Err(CycleError) };
-                    max_child = max_child.max(*critical_height.get(v).ok_or(CycleError)?);
+                    let Ok(v) = usize::try_from(child) else { return Err(CycleError::InvalidGraph) };
+                    max_child = max_child.max(*critical_height.get(v).ok_or(CycleError::InvalidGraph)?);
                 }
-                let weight = units.get(u).ok_or(CycleError)?.weight;
-                *critical_height.get_mut(u).ok_or(CycleError)? =
+                let weight = units.get(u).ok_or(CycleError::InvalidGraph)?.weight;
+                *critical_height.get_mut(u).ok_or(CycleError::InvalidGraph)? =
                     u64::from(weight).saturating_add(max_child);
             }
 
             let mut unfinished_by_stage = [0usize; 4];
-            let statuses = guarded(cap::Vec::from_elem(UnitStatus::Pending, n), erased.handle());
+            let statuses = guarded(cap::Vec::try_from_elem(UnitStatus::Pending, n)?, erased.handle());
             for u in units.iter() {
                 let si = u.stage.index();
-                let count = unfinished_by_stage.get_mut(si).ok_or(CycleError)?;
+                let count = unfinished_by_stage.get_mut(si).ok_or(CycleError::InvalidGraph)?;
                 *count = count.saturating_add(1);
             }
 
-            let ready_heap = cap::Vec::with_capacity(n);
+            let ready_heap = cap::Vec::try_with_capacity(n)?;
             let mut coord = StreamingCoordinator {
                 storage,
                 units: LinearGuard::dismiss(units),
@@ -1653,8 +1654,8 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
 
             for idx in 0..n {
                 if coord.remaining_deps.get(idx) == Some(&0) {
-                    *coord.statuses.get_mut(idx).ok_or(CycleError)? = UnitStatus::Ready;
-                    let Ok(slot) = u32::try_from(idx) else { return Err(CycleError) };
+                    *coord.statuses.get_mut(idx).ok_or(CycleError::InvalidGraph)? = UnitStatus::Ready;
+                    let Ok(slot) = u32::try_from(idx) else { return Err(CycleError::InvalidGraph) };
                     coord.heap_push(slot);
                 }
             }
@@ -1732,18 +1733,8 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
 
     /// Marks `id` complete with `cpu_ns` work at wall timestamp `now_ns`, immediately waking all
     /// newly ready downstream consumers (`Names -> Heads`, `Heads -> Bodies`) into the shared LPT
-    /// ready heap (zero global phase barrier!).
-    pub fn complete<B: Allocator>(
-        &mut self,
-        id: WorkUnitId,
-        cpu_ns: u64,
-        now_ns: u64,
-        woken_out: &mut Vec<WorkUnitId, B>,
-    ) {
-        self.complete_with(id, cpu_ns, now_ns, |child| woken_out.push(child));
-    }
-
-    fn complete_with(&mut self, id: WorkUnitId, cpu_ns: u64, now_ns: u64, mut wake: impl FnMut(WorkUnitId)) {
+    /// ready heap. Calls `wake` once per newly ready consumer.
+    pub fn complete(&mut self, id: WorkUnitId, cpu_ns: u64, now_ns: u64, mut wake: impl FnMut(WorkUnitId)) {
         let Some(u) = self.slot_of(id) else {
             return;
         };
@@ -1863,11 +1854,18 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     }
 }
 
-/// A plan must fit the work-unit ID space and form an acyclic graph.
+/// A plan must fit the work-unit ID space and construct an acyclic graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LivePlanError {
     TooManyUnits,
+    /// Includes failures to allocate the graph before cycle detection.
     Cycle(CycleError),
+}
+
+impl From<AllocFailure> for LivePlanError {
+    fn from(cause: AllocFailure) -> Self {
+        Self::Cycle(CycleError::Allocation(cause))
+    }
 }
 
 /// Live production streaming coordinator session driven directly by `engine_check::drive` /
@@ -1911,16 +1909,16 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
                     return Err(LivePlanError::TooManyUnits);
                 };
                 let uid = WorkUnitId(id_u32);
-                units.push(WorkUnit {
+                units.try_push(WorkUnit {
                     id: uid,
                     stage: stream_stage,
                     item_id: ItemId(id_u32),
                     weight: 1,
-                });
-                name_to_unit.push((task.name, uid));
+                }).map_err(|r| r.why)?;
+                name_to_unit.try_push((task.name, uid)).map_err(|r| r.why)?;
                 match stream_stage {
-                    StreamStage::Heads => file_heads.push((task.file, uid)),
-                    StreamStage::Bodies => file_bodies.push((task.file, uid)),
+                    StreamStage::Heads => file_heads.try_push((task.file, uid)).map_err(|r| r.why)?,
+                    StreamStage::Bodies => file_bodies.try_push((task.file, uid)).map_err(|r| r.why)?,
                     StreamStage::Outline | StreamStage::Names => {}
                 }
             }
@@ -1935,7 +1933,7 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
                 let lo = file_heads.partition_point(|&(f, _)| f < file);
                 let hi = file_heads.partition_point(|&(f, _)| f <= file);
                 if let Some(&(_, first_head)) = file_heads.get(lo..hi).and_then(|heads| heads.first()) {
-                    edges.push(WorkEdge { from: first_head, to: body_uid });
+                    edges.try_push(WorkEdge { from: first_head, to: body_uid }).map_err(|r| r.why)?;
                 }
             }
 
@@ -1990,7 +1988,7 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
         let per_task_cpu = cpu_ns / count;
         for task in entered.iter() {
             if let Some(uid) = self.planned_unit(task.planned.name) {
-                self.coord.complete_with(uid, per_task_cpu, now_ns, |_| {});
+                self.coord.complete(uid, per_task_cpu, now_ns, |_| {});
             }
         }
     }
@@ -2064,16 +2062,18 @@ pub fn format_profile_line(
 // Pure Internal Helpers (Zero IO, Zero `as` Casts, Zero Ambient Heap)
 // ================================================================================================
 
-fn enqueue_once(slot: usize, seen: &mut [bool], queue: &mut cap::Vec<usize>) -> Option<bool> using alloc: Alloc<'_> {
-    let flag = seen.get_mut(slot)?;
+fn enqueue_once(
+    slot: usize,
+    seen: &mut [bool],
+    queue: &mut cap::Vec<usize>,
+) -> Result<bool, ReachabilityError> using alloc: Alloc<'_> {
+    let flag = seen.get_mut(slot).ok_or(ReachabilityError::Incomplete)?;
     if *flag {
-        return Some(false);
+        return Ok(false);
     }
-    if queue.try_push(slot).is_err() {
-        return None;
-    }
+    queue.try_push(slot).map_err(|r| r.why)?;
     *flag = true;
-    Some(true)
+    Ok(true)
 }
 
 /// Private CSR storage. Offsets count entries in a slice, independently of the u32 ID space.
@@ -2096,17 +2096,17 @@ impl<T: Copy, A: Allocator + Copy> Adjacency<T, A> {
         edges: impl Iterator<Item = (usize, T)> + Clone,
         empty: T,
         alloc: A,
-    ) -> Self {
+    ) -> Result<Self, AllocFailure> {
         let storage = alloc;
         let erased = Erased::new(storage);
         with alloc = erased.handle() {
-            let mut cursor = guarded(cap::Vec::from_elem(0usize, rows), erased.handle());
+            let mut cursor = guarded(cap::Vec::try_from_elem(0usize, rows)?, erased.handle());
             for (from, _) in edges.clone() {
                 if let Some(count) = cursor.get_mut(from) {
                     *count = count.saturating_add(1);
                 }
             }
-            let mut offsets = guarded(cap::Vec::with_capacity(rows.saturating_add(1)), erased.handle());
+            let mut offsets = guarded(cap::Vec::try_with_capacity(rows.saturating_add(1))?, erased.handle());
             let mut total = 0usize;
             for count in cursor.iter_mut() {
                 offsets.push(total);
@@ -2115,7 +2115,7 @@ impl<T: Copy, A: Allocator + Copy> Adjacency<T, A> {
                 *count = start;
             }
             offsets.push(total);
-            let mut values = guarded(cap::Vec::from_elem(empty, total), erased.handle());
+            let mut values = guarded(cap::Vec::try_from_elem(empty, total)?, erased.handle());
             for (from, value) in edges {
                 if let Some(pos) = cursor.get_mut(from) {
                     if let Some(dest) = values.get_mut(*pos) {
@@ -2124,11 +2124,11 @@ impl<T: Copy, A: Allocator + Copy> Adjacency<T, A> {
                     }
                 }
             }
-            Self {
+            Ok(Self {
                 storage,
                 offsets: LinearGuard::dismiss(offsets),
                 values: LinearGuard::dismiss(values),
-            }
+            })
         }
     }
 
@@ -2874,9 +2874,34 @@ mod tests {
         };
         let child = ModuleSpec { file_name: file_name("child.rs"), is_entry_file: false, ..entry };
         let other = ModuleSpec { crate_id: CrateId(0), file_name: file_name("other.rs"), ..child };
-        let graph = LazyModuleGraph::build(&[entry, other, child], &[], &[], &[], &frame);
-        let plan = graph.solve(DemandMode::ReachableFromEntry, &frame);
-        assert_eq!(plan.pulled_modules.as_slice(), &[true, false, true]);
+        let graph = LazyModuleGraph::build(&[entry, other, child], &[], &[], &[], &frame).expect("graph allocation");
+        let plan = graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
+        assert_eq!(plan.pulled_modules, &[true, false, true]);
+    }
+
+    #[test]
+    fn allocation_refusals_are_distinct_from_graph_errors() {
+        let empty = blaze_own::Inline::<0>::new();
+        let erased = Erased::new(&empty);
+        with alloc = erased.handle() {
+            let mut queue = guarded(cap::Vec::new(), erased.handle());
+            let mut seen = [false];
+            assert!(matches!(
+                enqueue_once(0, &mut seen, &mut queue),
+                Err(ReachabilityError::Allocation(AllocFailure::Refused { .. }))
+            ));
+            assert_eq!(seen, [false]);
+            assert!(matches!(enqueue_once(1, &mut seen, &mut queue), Err(ReachabilityError::Incomplete)));
+        }
+        // Even an empty graph needs a terminal CSR offset.
+        assert!(matches!(
+            LazyModuleGraph::build(&[], &[], &[], &[], &empty),
+            Err(AllocFailure::Refused { .. })
+        ));
+        assert!(matches!(
+            StreamingCoordinator::new(&[], &[], &empty),
+            Err(CycleError::Allocation(AllocFailure::Refused { .. }))
+        ));
     }
 
     #[test]
@@ -2889,13 +2914,15 @@ mod tests {
             weight: 1,
         };
         let other = WorkUnit { item_id: ItemId(1), ..unit };
-        assert!(matches!(StreamingCoordinator::new(&[unit, other], &[], &frame), Err(CycleError)));
+        let cycle = WorkEdge { from: unit.id, to: unit.id };
+        assert!(matches!(StreamingCoordinator::new(&[unit], &[cycle], &frame), Err(CycleError::Cycle)));
+        assert!(matches!(StreamingCoordinator::new(&[unit, other], &[], &frame), Err(CycleError::InvalidGraph)));
         let missing = WorkUnitId(0);
         for edge in [
             WorkEdge { from: missing, to: unit.id },
             WorkEdge { from: unit.id, to: missing },
         ] {
-            assert!(matches!(StreamingCoordinator::new(&[unit], &[edge], &frame), Err(CycleError)));
+            assert!(matches!(StreamingCoordinator::new(&[unit], &[edge], &frame), Err(CycleError::InvalidGraph)));
         }
     }
 
@@ -2999,8 +3026,8 @@ mod tests {
                 mod_edges.as_slice(),
                 item_edges.as_slice(),
                 &frame,
-            );
-            let plan = graph.solve(DemandMode::ReachableFromEntry, &frame);
+            ).expect("graph allocation");
+            let plan = graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
             assert!(plan.counts.lazy_modules_skipped >= 95);
             assert_eq!(plan.counts.lazy_modules_pulled, 4);
             assert_eq!(plan.counts.lazy_modules_skipped, 99);
@@ -3019,14 +3046,14 @@ mod tests {
                 mod_edges.as_slice(),
                 item_edges.as_slice(),
                 &frame,
-            );
-            let glob_plan = glob_graph.solve(DemandMode::ReachableFromEntry, &frame);
+            ).expect("graph allocation");
+            let glob_plan = glob_graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
             assert!(glob_plan.pulled_modules[usize::try_from(big_mod.0).expect("idx")]);
             assert!(glob_plan.pulled_modules[usize::try_from(big_mod_child.0).expect("idx")]);
             assert!(glob_plan.counts.fail_closed_globs >= 1);
             assert_eq!(glob_plan.counts.lazy_modules_skipped, 97);
 
-            let all_plan = glob_graph.solve(DemandMode::AllWorkspace, &frame);
+            let all_plan = glob_graph.solve(DemandMode::AllWorkspace, &frame).expect("demand scratch");
             assert_eq!(all_plan.counts.lazy_modules_skipped, 0);
             assert_eq!(all_plan.counts.lazy_heads_skipped, 0);
         }
@@ -3236,7 +3263,6 @@ mod tests {
         const WORKERS: usize = 4;
         let mut worker_slot: [Option<(WorkUnitId, u64, u64)>; WORKERS] = [None; WORKERS];
         let mut done_at_ns = [0u64; 24];
-        let mut woken: Vec<WorkUnitId, &Frame> = Vec::new_in(&frame);
         let mut now_ns = 0u64;
 
         while !coord.is_done() {
@@ -3258,8 +3284,11 @@ mod tests {
             for slot in worker_slot.iter_mut() {
                 if let Some((uid, dur, _)) = (*slot).filter(|&(_, _, end)| end <= now_ns) {
                     *slot = None;
-                    woken.clear();
-                    coord.complete(uid, dur, now_ns, &mut woken);
+                    let mut woken = None;
+                    coord.complete(uid, dur, now_ns, |child| {
+                        assert!(woken.replace(child).is_none());
+                    });
+                    assert_eq!(woken, (uid.0 % 3 != 2).then_some(WorkUnitId(uid.0 + 1)));
                     done_at_ns[usize::try_from(uid.0).expect("idx")] = now_ns;
                 }
             }
@@ -3350,14 +3379,14 @@ mod tests {
             &[],
             &item_edges,
             &frame,
-        );
-        let reach_plan = graph.solve(DemandMode::ReachableFromEntry, &frame);
-        let all_plan = graph.solve(DemandMode::AllWorkspace, &frame);
+        ).expect("graph allocation");
+        let reach_plan = graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
+        let all_plan = graph.solve(DemandMode::AllWorkspace, &frame).expect("demand scratch");
 
         let (kept_reach, skipped_reach) =
-            filter_planned_by_demand(&reach_plan, planned_all.as_slice(), &frame);
+            filter_planned_by_demand(&reach_plan, planned_all.as_slice(), &frame).expect("demand scratch");
         let (kept_all, skipped_all) =
-            filter_planned_by_demand(&all_plan, planned_all.as_slice(), &frame);
+            filter_planned_by_demand(&all_plan, planned_all.as_slice(), &frame).expect("demand scratch");
 
         assert_eq!(skipped_reach, 8);
         assert_eq!(skipped_all, 0);
@@ -3450,7 +3479,7 @@ mod tests {
                     &[],
                     item_edges,
                     frame,
-                )
+                ).expect("graph allocation")
             }
         }
 
@@ -3492,20 +3521,20 @@ mod tests {
         let mega_graph = build_graph(false, &item_edges, &frame);
         let split_graph = build_graph(true, &item_edges, &frame);
 
-        let mega_plan = mega_graph.solve(DemandMode::ReachableFromEntry, &frame);
-        let split_plan = split_graph.solve(DemandMode::ReachableFromEntry, &frame);
-        assert_eq!(mega_plan.pulled_items.as_slice(), split_plan.pulled_items.as_slice());
+        let mega_plan = mega_graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
+        let split_plan = split_graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
+        assert_eq!(mega_plan.pulled_items, split_plan.pulled_items);
         assert_eq!(
-            mega_plan.pulled_head_names.as_slice(),
-            split_plan.pulled_head_names.as_slice(),
+            mega_plan.pulled_head_names,
+            split_plan.pulled_head_names,
             "pulled_head_names MUST be partition-invariant (9 heads in both 1 mega-file and 20 split files)"
         );
         assert_eq!(mega_plan.pulled_head_names.len(), 9);
 
-        let mega_cone = mega_graph.incremental_cone(&[ItemId(7)], &frame);
-        let split_cone = split_graph.incremental_cone(&[ItemId(7)], &frame);
-        assert_eq!(mega_cone.as_slice(), &[ItemId(0), ItemId(3), ItemId(7)]);
-        assert_eq!(mega_cone.as_slice(), split_cone.as_slice());
+        let mega_cone = mega_graph.incremental_cone(&[ItemId(7)], &frame).expect("demand scratch");
+        let split_cone = split_graph.incremental_cone(&[ItemId(7)], &frame).expect("demand scratch");
+        assert_eq!(mega_cone, &[ItemId(0), ItemId(3), ItemId(7)]);
+        assert_eq!(mega_cone, split_cone);
 
         let mega_coord = build_streaming_from_plan(&mega_plan, &item_edges, &frame);
         let split_coord = build_streaming_from_plan(&split_plan, &item_edges, &frame);
@@ -3517,7 +3546,6 @@ mod tests {
         ) -> (u64, u64) {
             let span = coord.critical_path_span();
             let mut slots: [Option<(WorkUnitId, u64, u64)>; 4] = [None; 4];
-            let mut woken: Vec<WorkUnitId, &Frame> = Vec::new_in(frame);
             let mut now = 0u64;
             while !coord.is_done() {
                 for slot in slots.iter_mut() {
@@ -3536,8 +3564,7 @@ mod tests {
                 for slot in slots.iter_mut() {
                     if let Some((uid, dur, _)) = (*slot).filter(|&(_, _, end)| end <= now) {
                         *slot = None;
-                        woken.clear();
-                        coord.complete(uid, dur, now, &mut woken);
+                        coord.complete(uid, dur, now, |_| {});
                     }
                 }
             }

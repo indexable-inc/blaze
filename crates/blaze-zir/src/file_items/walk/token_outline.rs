@@ -130,6 +130,10 @@ pub fn outline_token_record<'a>(
     let input = tokens
         .parser_tokens()
         .ok_or(TokenOutlineRefused::NotWhole { offset: tokens.offset(), tokens: count })?;
+    let mut adapted = crate::scratch::vector::<u32>(alloc);
+    let input = crate::syntax::metatype_tokens(
+        input, tokens.words(tokens.all()), true, parser::Extensions::NONE, false, &mut adapted,
+    );
     let output = TopEntryPoint::SourceFile.parse(input.with_verification(verification));
     let mut out = TokenOutline {
         entries: vector(alloc),

@@ -288,7 +288,8 @@ pub mod inst_flags {
     pub const CONST: u8 = 4;
     pub const ASYNC: u8 = 8;
     pub const PURE: u8 = 16;
-    pub const EXTENSION: u8 = 32;
+    /// Explicit `comptime` on a function or parameter, independent of `const`.
+    pub const COMPTIME: u8 = 32;
     pub const TOKEN: u8 = 64;
     /// An explicit `move` modifier on a closure or effect block.
     pub const MOVE: u8 = 128;
@@ -518,29 +519,31 @@ impl ZirFile {
                 return Err(invalid());
             }
             previous = local.end;
-            file.token_ranges.push(local);
+            file.token_ranges.try_push(local).map_err(ParseError::refused)?;
         }
-        file.strings.extend_from_slice(bytes);
-        file.raw_tokens.extend_from_slice(words);
+        file.strings.try_extend_from_slice(bytes).map_err(ParseError::allocation)?;
+        file.raw_tokens.try_extend_from_slice(words).map_err(ParseError::allocation)?;
         if self.rendered_expansion {
-            file.hygiene.extend_from_slice(&self.hygiene);
+            file.hygiene.try_extend_from_slice(&self.hygiene).map_err(ParseError::allocation)?;
             // These indexes are relative to the original expansion stream. Keep that coordinate
             // space even though the body owns only its slice of parser words.
-            file.token_contexts.extend_from_slice(&self.token_contexts);
-            file.origin_map.extend_from_slice(&self.origin_map);
+            file.token_contexts.try_extend_from_slice(&self.token_contexts).map_err(ParseError::allocation)?;
+            file.origin_map.try_extend_from_slice(&self.origin_map).map_err(ParseError::allocation)?;
             for token in tokens.start..tokens.end {
-                file.token_inputs.push(parent.token_input(token)
-                    .ok_or(ParseError::BadExpansion("missing body token provenance"))?);
+                file.token_inputs.try_push(parent.token_input(token)
+                    .ok_or(ParseError::BadExpansion("missing body token provenance"))?)
+                    .map_err(ParseError::refused)?;
             }
             let first = self.holes.partition_point(|hole| hole.token < tokens.start);
             let end = self.holes.partition_point(|hole| hole.token < tokens.end);
             for hole in self.holes.get(first..end).ok_or_else(invalid)? {
                 if hole.token >= tokens.end { return Err(invalid()); }
                 let token = hole.token.checked_sub(tokens.start).ok_or_else(invalid)?;
-                file.holes.push(Hole { token, ..*hole });
+                file.holes.try_push(Hole { token, ..*hole }).map_err(ParseError::refused)?;
             }
         }
-        let file = lower::lower_tokens(LinearGuard::dismiss(file), parser::TopEntryPoint::Expr, false)?;
+        let comptime = self.extensions.is_none() && fingerprint::has_comptime_qualifier(parent, i);
+        let file = lower::lower_tokens(LinearGuard::dismiss(file), parser::TopEntryPoint::Expr, comptime)?;
         Ok(ZirSlab { file })
     }
 
