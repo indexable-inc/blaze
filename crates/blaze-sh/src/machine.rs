@@ -15,7 +15,7 @@ use core::cmp::Ordering;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{ARc, Alloc, Rc, Share};
 
-use crate::{MAX_BYTES, MAX_DEPTH, MAX_ITEMS, Scoped};
+use crate::{MAX_BYTES, MAX_DEPTH, MAX_ITEMS, Scoped, int_float};
 
 use crate::ast::{
     AssignOp, AssignTarget, BinaryOp, Block, CallArg, CallExpr, Expr, ExprKind, InterpPart,
@@ -187,9 +187,9 @@ impl<'a> Machine<'a> {
     }
 
     /// Cwd and environment for the outstanding [`Step::Need`], including earlier
-    /// changes on this line. Lexical scopes have unwound. Panics outside a request.
+    /// changes on this line. Returns the initial state outside a request.
     pub fn request_state(&self) -> &EngineState<'a> {
-        self.pending_state.as_ref().expect("request_state requires an outstanding Step::Need")
+        self.pending_state.as_ref().unwrap_or(&self.initial_state)
     }
 
     /// Supply the host's [`Answer`] for the last [`Step::Need`] request.
@@ -1126,7 +1126,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let mut table = Table::new(cols, alloc);
                 for row_exprs in rows.iter() {
                     self.charge_cells(row_exprs.len(), 1, expr.span)?;
-                    let mut vals = Scoped::new(with alloc = alloc { Vec::with_capacity(row_exprs.len()) }, alloc);
+                    let mut vals = Scoped::new(with alloc = alloc { Vec::with_capacity(row_exprs.len().min(MAX_ITEMS)) }, alloc);
                     for cell in row_exprs.iter() {
                         let value = self.eval_expr_inner(cell, None, false)?;
                         with alloc = alloc { vals.push(value); }
@@ -1767,8 +1767,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Control::Error(ShellError::new(ErrorKind::Overflow, span, "integer addition overflow", alloc))
                 }),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
-                (Value::Int(a), Value::Float(b)) => Ok(Value::Float((a as f64) + b)),
-                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + (b as f64))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(int_float(a) + b)),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + int_float(b))),
                 (Value::Size(Bytes(a)), Value::Size(Bytes(b))) => {
                     a.checked_add(b).map(|x| Value::Size(Bytes(x))).ok_or_else(|| {
                         Control::Error(ShellError::new(ErrorKind::Overflow, span, "size addition overflow", alloc))
@@ -1799,8 +1799,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Control::Error(ShellError::new(ErrorKind::Overflow, span, "integer subtraction overflow", alloc))
                 }),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
-                (Value::Int(a), Value::Float(b)) => Ok(Value::Float((a as f64) - b)),
-                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - (b as f64))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(int_float(a) - b)),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - int_float(b))),
                 (Value::Size(Bytes(a)), Value::Size(Bytes(b))) => {
                     a.checked_sub(b).map(|x| Value::Size(Bytes(x))).ok_or_else(|| {
                         Control::Error(ShellError::new(ErrorKind::Overflow, span, "size subtraction overflow", alloc))
@@ -1832,8 +1832,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Control::Error(ShellError::new(ErrorKind::Overflow, span, "integer multiplication overflow", alloc))
                 }),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
-                (Value::Int(a), Value::Float(b)) => Ok(Value::Float((a as f64) * b)),
-                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * (b as f64))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(int_float(a) * b)),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * int_float(b))),
                 (Value::Size(Bytes(a)), Value::Int(b)) | (Value::Int(b), Value::Size(Bytes(a))) => {
                     a.checked_mul(b).map(|x| Value::Size(Bytes(x))).ok_or_else(|| {
                         Control::Error(ShellError::new(ErrorKind::Overflow, span, "size multiplication overflow", alloc))
@@ -1872,7 +1872,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         )));
                     }
                     self.charge_bytes(total, span)?;
-                    let mut out = Scoped::new(with alloc = alloc { String::with_capacity(total) }, alloc);
+                    let mut out = Scoped::new(with alloc = alloc { String::with_capacity(total.min(MAX_STRING_REPEAT)) }, alloc);
                     for _ in 0..count {
                         self.charge(1, span)?;
                         with alloc = alloc { out.push_str(s.as_ref()); }
@@ -1891,7 +1891,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float((a as f64) / (b as f64)))
+                    Ok(Value::Float(int_float(a) / int_float(b)))
                 }
                 (Value::Float(a), Value::Float(b)) => {
                     if b == 0.0 {
@@ -1913,7 +1913,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float((a as f64) / b))
+                    Ok(Value::Float(int_float(a) / b))
                 }
                 (Value::Float(a), Value::Int(b)) => {
                     if b == 0 {
@@ -1924,7 +1924,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float(a / (b as f64)))
+                    Ok(Value::Float(a / int_float(b)))
                 }
                 (Value::Size(Bytes(a)), Value::Int(b)) => {
                     if b == 0 {
@@ -1960,7 +1960,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float((a as f64) / (b as f64)))
+                    Ok(Value::Float(int_float(a) / int_float(b)))
                 }
                 (Value::Duration(Nanos(a)), Value::Int(b)) => {
                     if b == 0 {
@@ -1996,7 +1996,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float((a as f64) / (b as f64)))
+                    Ok(Value::Float(int_float(a) / int_float(b)))
                 }
                 (a, b) => binary_type_err("/", &a, &b, span, alloc),
             },
@@ -2022,7 +2022,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float(f64_floor((a as f64) / b)))
+                    Ok(Value::Float(f64_floor(int_float(a) / b)))
                 }
                 (Value::Float(a), Value::Int(b)) => {
                     if b == 0 {
@@ -2033,7 +2033,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float(f64_floor(a / (b as f64))))
+                    Ok(Value::Float(f64_floor(a / int_float(b))))
                 }
                 (Value::Size(Bytes(a)), Value::Int(b)) => {
                     floor_quotient(a, b, span, alloc).map(|q| Value::Size(Bytes(q)))
@@ -2077,7 +2077,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float((a as f64) % b))
+                    Ok(Value::Float(int_float(a) % b))
                 }
                 (Value::Float(a), Value::Int(b)) => {
                     if b == 0 {
@@ -2088,7 +2088,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Float(a % (b as f64)))
+                    Ok(Value::Float(a % int_float(b)))
                 }
                 (a, b) => binary_type_err("mod", &a, &b, span, alloc),
             },
@@ -2102,11 +2102,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             Control::Error(ShellError::new(ErrorKind::Overflow, span, "power overflow", alloc))
                         })
                     } else {
-                        Ok(Value::Float(f64_powi(a as f64, b)))
+                        Ok(Value::Float(f64_powi(int_float(a), b)))
                     }
                 }
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(f64_powf(a, b))),
-                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(f64_powf(a as f64, b))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(f64_powf(int_float(a), b))),
                 (Value::Float(a), Value::Int(b)) => Ok(Value::Float(f64_powi(a, b))),
                 (a, b) => binary_type_err("**", &a, &b, span, alloc),
             },
@@ -2261,7 +2261,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 (Value::Binary(a), Value::Binary(b)) => {
                     self.charge_bytes(a.len().saturating_add(b.len()), span)?;
                     with alloc = alloc {
-                        let mut out = Scoped::new(Vec::with_capacity(a.len().saturating_add(b.len())), alloc);
+                        let mut out = Scoped::new(Vec::with_capacity(a.len().saturating_add(b.len()).min(MAX_BYTES)), alloc);
                         out.extend_from_slice(a.as_ref());
                         out.extend_from_slice(b.as_ref());
                         Ok(Value::binary(out.as_slice(), alloc))
@@ -2407,7 +2407,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
 
         // 4. External process execution via `Request::SpawnExternal`.
-        let mut ext_args = Scoped::new(with alloc = alloc { Vec::with_capacity(call.args.len()) }, alloc);
+        let mut ext_args = Scoped::new(with alloc = alloc { Vec::with_capacity(call.args.len().min(MAX_ITEMS)) }, alloc);
         for arg in call.args.iter() {
             match arg {
                 CallArg::Positional(e) => {
@@ -2467,7 +2467,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
 
         self.charge_bytes(call.head.len().saturating_add(self.state.cwd.len()), call.head_span)?;
         self.charge_cells(self.state.env.len(), 1, call.head_span)?;
-        let mut env_pairs = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.env.len()) }, alloc);
+        let mut env_pairs = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.env.len().min(MAX_ITEMS)) }, alloc);
         with alloc = alloc { self.state.env.collect_entries(&mut env_pairs); }
         let env_bytes = env_pairs.iter().fold(0usize, |n, (key, value)| {
             n.saturating_add(key.len()).saturating_add(value.len())
@@ -2720,7 +2720,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         self.charge_bytes(input_json.len(), span)?;
         self.charge_bytes(code.len().saturating_add(self.state.cwd.len()), span)?;
         self.charge_cells(self.state.rust_cells.len(), 1, span)?;
-        let mut prior_cells = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.rust_cells.len()) }, alloc);
+        let mut prior_cells = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.rust_cells.len().min(MAX_ITEMS)) }, alloc);
         for cell in self.state.rust_cells.iter() {
             with alloc = alloc { prior_cells.push(cell.code.share()); }
         }
@@ -2789,12 +2789,12 @@ fn scale_unit<'a>(
             Control::Error(ShellError::new(ErrorKind::Overflow, span, "unit overflow", alloc))
         })
     } else {
-        integer_result(scale(value as f64, factor), span, alloc)
+        integer_result(scale(int_float(value), factor), span, alloc)
     }
 }
 
 fn concat_text<'a>(left: &str, right: &str) -> Value<'a> using alloc: Alloc<'a> {
-    let mut out = Scoped::new(String::with_capacity(left.len().saturating_add(right.len())), alloc);
+    let mut out = Scoped::new(String::with_capacity(left.len().saturating_add(right.len()).min(MAX_BYTES)), alloc);
     out.push_str(left);
     out.push_str(right);
     Value::string(out.as_str(), alloc)
@@ -2952,7 +2952,9 @@ fn match_pattern_str<'a>(
         if used == rest.len() {
             return Ok(matched);
         }
-        rest = &rest[used + 1..];
+        rest = rest.get(used.saturating_add(1)..).ok_or_else(|| {
+            Control::Error(ShellError::new(ErrorKind::Format, span, "invalid regex branch", alloc))
+        })?;
     }
 }
 
@@ -2963,31 +2965,32 @@ fn match_regex_branch<'a>(
 ) -> Result<(bool, usize), Control<'a>> using alloc: Alloc<'a> {
     let anchored_start = bchars.first() == Some(&'^');
     let mut at = if anchored_start { 1 } else { 0 };
-    let end_len = bchars.len();
     let mut anchored_end = false;
     let mut terms = Scoped::new(Vec::new(), alloc);
-    while at < end_len && bchars[at] != '|' {
-        if bchars[at] == '$' && (at + 1 == end_len || bchars[at + 1] == '|') {
+    while let Some(&ch) = bchars.get(at) {
+        if ch == '|' {
+            break;
+        }
+        if ch == '$' && matches!(bchars.get(at + 1), None | Some('|')) {
             anchored_end = true;
             at += 1;
             break;
         }
-        let atom = match bchars[at] {
+        let atom = match ch {
             '.' => {
                 at += 1;
                 Atom::Any
             }
             '\\' => {
                 at += 1;
-                if at >= end_len {
+                let Some(&esc) = bchars.get(at) else {
                     return Err(Control::Error(ShellError::new(
                         ErrorKind::Format,
                         span,
                         "trailing backslash in regex pattern",
                         alloc,
                     )));
-                }
-                let esc = bchars[at];
+                };
                 at += 1;
                 match esc {
                     'd' => Atom::Digit,
@@ -3004,7 +3007,7 @@ fn match_regex_branch<'a>(
             }
             '[' => {
                 at += 1;
-                let negated = if at < end_len && (bchars[at] == '^' || bchars[at] == '!') {
+                let negated = if matches!(bchars.get(at), Some('^' | '!')) {
                     at += 1;
                     true
                 } else {
@@ -3012,17 +3015,20 @@ fn match_regex_branch<'a>(
                 };
                 let mut ranges = Scoped::new(Vec::new(), alloc);
                 let endpoint = |pos: &mut usize| -> Result<char, Control<'a>> {
-                    let c = bchars[*pos];
+                    let Some(&c) = bchars.get(*pos) else {
+                        return Err(Control::Error(ShellError::new(
+                            ErrorKind::Format, span, "missing character class endpoint", alloc,
+                        )));
+                    };
                     *pos += 1;
                     if c != '\\' {
                         return Ok(c);
                     }
-                    if *pos == end_len {
+                    let Some(&escaped) = bchars.get(*pos) else {
                         return Err(Control::Error(ShellError::new(
                             ErrorKind::Format, span, "trailing backslash in character class", alloc,
                         )));
-                    }
-                    let escaped = bchars[*pos];
+                    };
                     *pos += 1;
                     Ok(match escaped {
                         'n' => '\n',
@@ -3032,14 +3038,14 @@ fn match_regex_branch<'a>(
                     })
                 };
                 let mut closed = false;
-                while at < end_len {
-                    if bchars[at] == ']' && !ranges.is_empty() {
+                while let Some(&current) = bchars.get(at) {
+                    if current == ']' && !ranges.is_empty() {
                         at += 1;
                         closed = true;
                         break;
                     }
                     let lo = endpoint(&mut at)?;
-                    if at + 1 < end_len && bchars[at] == '-' && bchars[at + 1] != ']' {
+                    if bchars.get(at) == Some(&'-') && matches!(bchars.get(at + 1), Some(&c) if c != ']') {
                         at += 1;
                         let hi = endpoint(&mut at)?;
                         if lo > hi {
@@ -3068,8 +3074,8 @@ fn match_regex_branch<'a>(
             }
         };
 
-        let quant = if at < end_len {
-            match bchars[at] {
+        let quant = if let Some(&suffix) = bchars.get(at) {
+            match suffix {
                 '*' => {
                     at += 1;
                     Quant::ZeroOrMore
@@ -3093,78 +3099,40 @@ fn match_regex_branch<'a>(
     Ok((dp_match(text, terms.as_slice(), anchored_start, anchored_end), at))
 }
 
-/// Advance all possible match starts together, reusing two rows per branch.
+/// Each slot records reachability before its term. Carry the previous row's
+/// diagonal through the scan so nullable terms can advance in the same pass.
 fn dp_match(
     text: &[char],
     terms: &[RegexTerm<'_>],
     anchored_start: bool,
     anchored_end: bool,
 ) -> bool using alloc: Alloc<'_> {
-    let width = terms.len() + 1;
-    let mut rows = Vec::from_elem(false, 2 * width);
-    let matched = match_rows(text, terms, anchored_start, anchored_end, rows.split_at_mut(width));
-    rows.free();
-    matched
-}
-
-fn match_rows<'r>(
-    text: &[char],
-    terms: &[RegexTerm<'_>],
-    anchored_start: bool,
-    anchored_end: bool,
-    (mut cur, mut next): (&'r mut [bool], &'r mut [bool]),
-) -> bool {
-    let m = terms.len();
-    cur[0] = true;
-    // Epsilon closure over nullable quantifiers (`*`, `?`).
-    for j in 0..m {
-        if cur[j] && matches!(terms[j].quant, Quant::ZeroOrMore | Quant::ZeroOrOne) {
-            cur[j + 1] = true;
-        }
+    let mut row = Scoped::new(Vec::from_elem(false, terms.len()), alloc);
+    let mut accepted = true;
+    for (slot, term) in row.iter_mut().zip(terms) {
+        *slot = accepted;
+        accepted &= matches!(term.quant, Quant::ZeroOrMore | Quant::ZeroOrOne);
     }
-
-    if cur[m] && (!anchored_end || text.is_empty()) {
+    if accepted && !anchored_end {
         return true;
     }
 
-    for (i, &ch) in text.iter().enumerate() {
-        next.fill(false);
-        next[0] = !anchored_start;
-        for j in 0..m {
-            if !cur[j] {
-                continue;
-            }
-            if terms[j].atom.matches(ch) {
-                match terms[j].quant {
-                    Quant::One | Quant::ZeroOrOne => {
-                        next[j + 1] = true;
-                    }
-                    Quant::ZeroOrMore => {
-                        next[j] = true;
-                        next[j + 1] = true;
-                    }
-                    Quant::OneOrMore => {
-                        // Staying in state `j` requires matching at least once, which we just did;
-                        // also allow advancing to `j + 1` (and via epsilon closure from `j + 1`).
-                        next[j] = true;
-                        next[j + 1] = true;
-                    }
-                }
-            }
+    for &ch in text {
+        let mut advance = !anchored_start;
+        for (slot, term) in row.iter_mut().zip(terms) {
+            let hit = *slot && term.atom.matches(ch);
+            let repeat = matches!(term.quant, Quant::ZeroOrMore | Quant::OneOrMore);
+            *slot = advance || (hit && repeat);
+            let nullable = matches!(term.quant, Quant::ZeroOrMore | Quant::ZeroOrOne);
+            advance = hit || (*slot && nullable);
         }
-        // Epsilon closure on `next`.
-        for j in 0..m {
-            if next[j] && matches!(terms[j].quant, Quant::ZeroOrMore | Quant::ZeroOrOne) {
-                next[j + 1] = true;
-            }
-        }
-        core::mem::swap(&mut cur, &mut next);
-        if cur[m] && (!anchored_end || i + 1 == text.len()) {
+        accepted = advance;
+        if accepted && !anchored_end {
             return true;
         }
-        if anchored_start && !cur.iter().any(|&b| b) {
+        if anchored_start && !accepted && !row.iter().any(|&b| b) {
             return false;
         }
     }
-    cur[m]
+    accepted
 }

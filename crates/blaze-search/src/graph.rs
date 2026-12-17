@@ -6,6 +6,7 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use crate::model::{DocId, Edge, EdgeKind};
+use crate::{narrow, u64_to_f64};
 
 /// Default upper bound on documents linked pairwise by [`EntityGraph::add_cochange_group`]
 /// so a massive refactor commit cannot cause $O(N^2)$ edge blowup.
@@ -97,7 +98,8 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             return;
         }
         // Divide by the peer count before rounding the finite result to edge precision.
-        let pair_weight = (f64::from(weight) / (n - 1) as f64) as f32;
+        let peers = u64_to_f64(u64::try_from(n - 1).unwrap_or(u64::MAX));
+        let pair_weight = narrow(f64::from(weight) / peers);
         if pair_weight == 0.0 {
             return;
         }
@@ -160,7 +162,8 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             0.85
         };
         let tol = if eps.is_finite() && eps > 0.0 { eps } else { 1e-6 };
-        let inv_n = 1.0 / doc_count as f64;
+        let n = f64::from(u32::try_from(doc_count).unwrap_or(u32::MAX));
+        let inv_n = 1.0 / n;
 
         // Repeated finite f32 weights can overflow before normalization.
         let mut teleport = Vec::with_capacity_in(doc_count, self.alloc.clone());
@@ -198,7 +201,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             }
         }
 
-        rank.resize(doc_count, inv_n as f32);
+        rank.resize(doc_count, narrow(inv_n));
         let mut next = Vec::with_capacity_in(doc_count, self.alloc.clone());
         next.resize(doc_count, 0.0f32);
 
@@ -212,7 +215,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
 
             let base_scale = (1.0 - f64::from(d)) + f64::from(d) * dangling_mass;
             for (dst_slot, &tp) in next.iter_mut().zip(teleport.iter()) {
-                *dst_slot = (base_scale * tp) as f32;
+                *dst_slot = narrow(base_scale * tp);
             }
 
             for edge in self.edges.iter() {
@@ -223,7 +226,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
                     let src_rank = rank.get(s).copied().unwrap_or(0.0);
                     if os > 0.0 {
                         if let Some(dst_slot) = next.get_mut(t) {
-                            *dst_slot += d * src_rank * (f64::from(edge.weight) / os) as f32;
+                            *dst_slot += d * src_rank * narrow(f64::from(edge.weight) / os);
                         }
                     }
                 }
@@ -242,9 +245,9 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         // Normalize so mean authority across all documents equals 1.0.
         let total_mass: f64 = rank.iter().map(|&v| f64::from(v)).sum();
         if total_mass > 0.0 {
-            let scale = doc_count as f64 / total_mass;
+            let scale = n / total_mass;
             for slot in rank.iter_mut() {
-                *slot = (f64::from(*slot) * scale) as f32;
+                *slot = narrow(f64::from(*slot) * scale);
             }
         } else {
             for slot in rank.iter_mut() {

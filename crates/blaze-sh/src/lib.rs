@@ -8,6 +8,7 @@
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
+#![feature(fn_traits, unboxed_closures)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
@@ -17,10 +18,9 @@
 extern crate std;
 
 use core::fmt;
-use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 
-use blaze_own::{Alloc, DropWith, take_option};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{Box, String, Vec};
 
 // Shared ceilings for shell-produced collections, buffers and nested expansions.
@@ -28,27 +28,58 @@ pub(crate) const MAX_ITEMS: usize = 65_536;
 pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_DEPTH: usize = 32;
 
+// Both halves are exact in binary64. Only the final addition rounds.
+fn int_float(n: i64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+    f64::from(i32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
+        + f64::from(u32::from_le_bytes([a, b, c, d]))
+}
+
+fn len_float(n: usize) -> f64 {
+    unsigned_float(n as u128)
+}
+
+fn wide_float(n: i128) -> f64 {
+    let magnitude = unsigned_float(n.unsigned_abs());
+    if n < 0 { -magnitude } else { magnitude }
+}
+
+fn unsigned_float(n: u128) -> f64 {
+    // Keep 64 significant bits and fold any lower bits into the low bit
+    // so a value above a rounding midpoint cannot become an exact tie.
+    let shift = 64u32.saturating_sub(n.leading_zeros());
+    let top = n >> shift;
+    let sticky = u128::from((top << shift) != n);
+    let high = u32::try_from(top >> 32).unwrap_or(u32::MAX);
+    let low = u32::try_from((top | sticky) & u128::from(u32::MAX)).unwrap_or(u32::MAX);
+    let scale = f64::from_bits((1023 + u64::from(shift)) << 52);
+    (f64::from(high) * 4_294_967_296.0 + f64::from(low)) * scale
+}
+
 /// Bind a capability owner to the shell lifetime when it crosses a context-free
 /// boundary (Clone, fmt::Write, or the last release of a shared syntax node).
 /// Each nested owner has its own guard, so ordinary element destruction also
 /// handles partial parses, replacement, truncation and abandoned requests.
 pub struct Scoped<'a, T: DropWith<Alloc<'a>>> {
-    // Drop discharges the linear obligation here. A teardown fn(T) would make
-    // the shell's recursive syntax and value types invariant in their lifetimes.
-    value: ManuallyDrop<Option<T>>,
-    alloc: Alloc<'a>,
+    owner: LinearGuard<(T, Alloc<'a>), Release>,
+}
+
+// A single callable type keeps the guard covariant in the syntax and value
+// lifetimes. A stored fn(T) would make those lifetimes invariant.
+struct Release;
+
+impl<'a, T: DropWith<Alloc<'a>>> FnOnce<((T, Alloc<'a>),)> for Release {
+    type Output = ();
+
+    extern "rust-call" fn call_once(self, ((value, alloc),): ((T, Alloc<'a>),)) {
+        value.drop_with(alloc);
+    }
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> Scoped<'a, T> {
     /// The allocator must be the one used to construct and grow this value.
     pub fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
-        Self { value: ManuallyDrop::new(Some(value)), alloc }
-    }
-}
-
-impl<'a, T: DropWith<Alloc<'a>>> Drop for Scoped<'a, T> {
-    fn drop(&mut self) {
-        take_option(&mut *self.value).drop_with(self.alloc);
+        Self { owner: LinearGuard::new((value, alloc), Release) }
     }
 }
 
@@ -56,31 +87,31 @@ impl<'a, T: DropWith<Alloc<'a>>> Deref for Scoped<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.value.as_ref().expect("only Drop takes the shell owner")
+        &self.owner.0
     }
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Scoped<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.value.as_mut().expect("only Drop takes the shell owner")
+        &mut self.owner.0
     }
 }
 
 impl<T: Clone> Clone for Scoped<'_, Vec<T>> {
     fn clone(&self) -> Self {
-        with alloc = self.alloc { Self::new(self.clone_in(), self.alloc) }
+        with alloc = self.owner.1 { Self::new(self.clone_in(), self.owner.1) }
     }
 }
 
 impl<T: Clone> Clone for Scoped<'_, Box<T>> {
     fn clone(&self) -> Self {
-        with alloc = self.alloc { Self::new(Box::new((**self).deref().clone()), self.alloc) }
+        with alloc = self.owner.1 { Self::new(Box::new((**self).deref().clone()), self.owner.1) }
     }
 }
 
 impl Clone for Scoped<'_, String> {
     fn clone(&self) -> Self {
-        with alloc = self.alloc { Self::new(String::from_str(self.as_str()), self.alloc) }
+        with alloc = self.owner.1 { Self::new(String::from_str(self.as_str()), self.owner.1) }
     }
 }
 
@@ -157,7 +188,7 @@ impl fmt::Write for Writer<'_, '_> {
 
 impl fmt::Write for Scoped<'_, String> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let alloc = self.alloc;
+        let alloc = self.owner.1;
         Writer(self, alloc).write_str(text)
     }
 }

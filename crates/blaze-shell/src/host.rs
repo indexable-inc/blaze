@@ -331,7 +331,7 @@ fn handle_request(
         }
         Request::Now => Answer::Now(now_datetime()),
         Request::Sleep { duration } => {
-            let total_ns = duration.0.max(0) as u64;
+            let total_ns = u64::try_from(duration.0).unwrap_or(0);
             let max_ns = 3_600_000_000_000u64; // 1hr hard upper bound per sleep call
             let capped = total_ns.min(max_ns);
             let deadline = Instant::now() + Duration::from_nanos(capped);
@@ -506,8 +506,8 @@ fn file_kind_from_meta(meta: &fs::Metadata) -> FileKind {
 
 fn system_time_to_datetime(t: SystemTime, offset_secs: i32) -> DateTime {
     let ns = match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,
-        Err(e) => -(e.duration().as_nanos().min(i64::MAX as u128) as i64),
+        Ok(d) => nanos_of(d),
+        Err(e) => -nanos_of(e.duration()),
     };
     DateTime { utc_ns: ns, offset_secs }
 }
@@ -531,7 +531,7 @@ fn sniff_entry_label(entry_path: &Path, name: &str, kind: FileKind) -> String {
             let n = fs::File::open(entry_path)
                 .and_then(|mut f| f.read(&mut head))
                 .unwrap_or(0);
-            blaze_sniff::sniff_file(name, &head[..n])
+            blaze_sniff::sniff_file(name, head.get(..n).unwrap_or_default())
         }
         FileKind::Other => blaze_sniff::sniff_file(name, &[]),
     };
@@ -589,7 +589,7 @@ fn dir_entry(
         name: Scoped::new(CapString::from_str(name), alloc),
         kind,
         analysis: Some(Scoped::new(CapString::from_str(&analysis), alloc)),
-        size: Bytes(meta.len().min(i64::MAX as u64) as i64),
+        size: Bytes(i64::try_from(meta.len()).unwrap_or(i64::MAX)),
         modified: meta
             .modified()
             .map(|t| system_time_to_datetime(t, tz))
@@ -796,8 +796,8 @@ fn local_tz_offset_secs() -> i32 {
     #[cfg(target_os = "macos")]
     {
         let now_secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_secs().min(i64::MAX as u64) as i64,
-            Err(e) => -(e.duration().as_secs().min(i64::MAX as u64) as i64),
+            Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(i64::MAX),
         };
         blaze_sys::posix::io::localtime(now_secs).map_or(0, |tm| i32::try_from(tm.gmtoff).unwrap_or(0))
     }
@@ -832,7 +832,7 @@ fn read_hostname() -> String {
             .nodename
             .iter()
             .take_while(|&&c| c != 0)
-            .map(|&c| c.to_ne_bytes()[0])
+            .flat_map(|&c| c.to_ne_bytes())
             .collect();
         #[cfg(target_os = "linux")]
         let bytes: Vec<u8> = uts
@@ -860,8 +860,8 @@ fn read_os_mem_uptime() -> (i64, i64, i64) {
                     .saturating_add(vm.wired_bytes)
                     .saturating_add(vm.compressed_bytes);
                 (
-                    vm.total_bytes.min(i64::MAX as u64) as i64,
-                    used.min(i64::MAX as u64) as i64,
+                    i64::try_from(vm.total_bytes).unwrap_or(i64::MAX),
+                    i64::try_from(used).unwrap_or(i64::MAX),
                 )
             }
             Err(_) => (0, 0),
@@ -872,7 +872,7 @@ fn read_os_mem_uptime() -> (i64, i64, i64) {
                 let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
                 Some(now_secs.saturating_sub(boot_secs).saturating_mul(1_000_000_000))
             })
-            .map_or(0, |ns| ns.min(i64::MAX as u64) as i64);
+            .map_or(0, |ns| i64::try_from(ns).unwrap_or(i64::MAX));
         (mem_total, mem_used, uptime_ns)
     }
     #[cfg(not(target_os = "macos"))]
@@ -1065,7 +1065,7 @@ fn run_external_captured(
 }
 
 fn nanos_of(d: Duration) -> i64 {
-    d.as_nanos().min(i64::MAX as u128) as i64
+    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
 }
 
 /// How a captured run is bounded (rule 18).
@@ -1322,7 +1322,7 @@ fn run_child(
                 }
             },
             Err(RecvTimeoutError::Disconnected) => {
-                unreachable!("the run holds a sender of its own channel")
+                break Err(ExternalError::Wait { program: program.to_owned(), pid, errno: None });
             }
         }
     };
@@ -1413,7 +1413,8 @@ impl<P: AsRawFd> RunPipe<P> {
                 PollFd::new(blaze_sys::Fd::new(self.wake.as_raw_fd()), PollEvents::IN),
             ];
             poll(&mut fds, None).map_err(|e| std::io::Error::from_raw_os_error(i32::from(e.raw())))?;
-            if fds[1].found() != PollEvents::NONE {
+            let [_, wake] = &fds;
+            if wake.found() != PollEvents::NONE {
                 return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "capture ended"));
             }
         }
@@ -1457,12 +1458,15 @@ fn spawn_reader(
                         if chunks_left == 0 {
                             break Err(format!("{} exceeded the {MAX_PIPE_CHUNKS}-chunk capture limit", stream.as_str()));
                         }
+                        let Some(bytes) = buf.get(..kept) else {
+                            break Err(format!("{} reported {n} bytes for a {}-byte buffer", stream.as_str(), buf.len()));
+                        };
                         chunks_left -= 1;
                         total += kept;
                         let chunk = RunChunk {
                             at_ns: nanos_of(started.elapsed()),
                             stream,
-                            bytes: buf[..kept].to_vec(),
+                            bytes: bytes.to_vec(),
                         };
                         if tx.send(RunEvent::Chunk(chunk)).is_err() {
                             return;
@@ -1585,8 +1589,8 @@ impl core::fmt::Display for ExternalEnd {
             ExternalOutcome::DeadlinePassed { after, limit } => write!(
                 f,
                 "`{program}` stopped: its deadline passed after {:.1}s (limit {}s, `[external] capture_deadline_secs`)",
-                Duration::from_nanos(after.0.max(0) as u64).as_secs_f64(),
-                Duration::from_nanos(limit.0.max(0) as u64).as_secs()
+                Duration::from_nanos(u64::try_from(after.0).unwrap_or(0)).as_secs_f64(),
+                Duration::from_nanos(u64::try_from(limit.0).unwrap_or(0)).as_secs()
             )?,
             ExternalOutcome::SpawnFailed { errno } => write!(f, "`{program}` did not start (errno {errno})")?,
             ExternalOutcome::AttachedToTerminal => write!(f, "`{program}` runs in its terminal block")?,
@@ -1845,9 +1849,10 @@ enum Esc {
 
 impl LiveTail {
     fn feed(&mut self, stream: OutputStream, bytes: &[u8]) {
+        let [stdout, stderr] = &mut self.lines;
         let tail = match stream {
-            OutputStream::Stdout => &mut self.lines[0],
-            OutputStream::Stderr => &mut self.lines[1],
+            OutputStream::Stdout => stdout,
+            OutputStream::Stderr => stderr,
         };
         for &b in bytes {
             // A UTF-8 C1 control can straddle reads. Feed its ESC equivalent
@@ -1909,9 +1914,10 @@ impl StreamTail {
 impl LiveTail {
     fn last_line(&self) -> Option<(OutputStream, String)> {
         let stream = self.latest?;
+        let [stdout, stderr] = &self.lines;
         let tail = match stream {
-            OutputStream::Stdout => &self.lines[0],
-            OutputStream::Stderr => &self.lines[1],
+            OutputStream::Stdout => stdout,
+            OutputStream::Stderr => stderr,
         };
         let line = if tail.current.is_empty() { &tail.done } else { &tail.current };
         if line.is_empty() {
@@ -1922,7 +1928,7 @@ impl LiveTail {
         let mut text = match core::str::from_utf8(line) {
             Ok(text) => text.to_owned(),
             Err(err) if err.error_len().is_none() => {
-                String::from_utf8_lossy(&line[..err.valid_up_to()]).into_owned()
+                String::from_utf8_lossy(line.get(..err.valid_up_to())?).into_owned()
             }
             Err(_) => String::from_utf8_lossy(line).into_owned(),
         };
@@ -1976,7 +1982,7 @@ fn try_run_in_process_bgit(
         bgit::try_run_git_via_bgit(&arg_refs, cwd_path, rich_color, alloc)?
     };
 
-    let duration_ns = started.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+    let duration_ns = nanos_of(started.elapsed());
     let stdout = Scoped::new(CapVec::from_slice(&exec.stdout), alloc);
     let stderr = Scoped::new(CapVec::from_slice(&exec.stderr), alloc);
     let mut chunks = Scoped::new(CapVec::new(), alloc);

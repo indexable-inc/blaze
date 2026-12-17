@@ -156,6 +156,9 @@ pub struct HandedOffTerminal {
 /// Session tree store managing all branches and blocks.
 pub struct BlockStore {
     branches: Vec<Branch>,
+    // Branches are append-only. Keep the initial CoW snapshot as a total
+    // fallback for the reference-returning accessors if the list is ever empty.
+    initial_branch: Branch,
     blocks: Vec<Block>,
     active_branch: BranchId,
     next_block_id: u64,
@@ -176,16 +179,17 @@ impl Drop for BlockStore {
 impl BlockStore {
     pub fn new(initial_state: EngineState<'static>) -> Self {
         let main_id = BranchId(1);
-        let main_branch = Branch {
+        let main_branch = |state| Branch {
             id: main_id,
             name: "main".to_owned(),
             parent_branch: None,
             parent_block: None,
-            state: initial_state,
+            state,
             blocks: Vec::new(),
         };
         Self {
-            branches: vec![main_branch],
+            branches: vec![main_branch(initial_state.fork())],
+            initial_branch: main_branch(initial_state),
             blocks: Vec::new(),
             active_branch: main_id,
             next_block_id: 1,
@@ -202,16 +206,20 @@ impl BlockStore {
     }
 
     pub fn active_branch(&self) -> &Branch {
-        self.branches
-            .iter()
-            .find(|b| b.id == self.active_branch)
-            .unwrap_or(&self.branches[0])
+        self.branches.iter().find(|b| b.id == self.active_branch)
+            .or_else(|| self.branches.first())
+            .unwrap_or(&self.initial_branch)
     }
 
     pub fn active_branch_mut(&mut self) -> &mut Branch {
         let id = self.active_branch;
-        let idx = self.branches.iter().position(|b| b.id == id).unwrap_or(0);
-        &mut self.branches[idx]
+        let Some((first, rest)) = self.branches.split_first_mut() else {
+            return &mut self.initial_branch;
+        };
+        if first.id == id {
+            return first;
+        }
+        rest.iter_mut().find(|b| b.id == id).unwrap_or(first)
     }
 
     pub fn active_state(&self) -> &EngineState<'static> {
@@ -232,15 +240,18 @@ impl BlockStore {
         duration_ns: u64,
         apply: impl Fn(&mut EngineState<'static>),
     ) -> bool {
-        let block = self.block_mut(id).expect("live blocks are pinned until completion");
+        let Some(block) = self.blocks.iter_mut().find(|block| block.id == id) else {
+            return false;
+        };
+        let owner = block.branch_id;
+        let Some(branch) = self.branches.iter_mut().find(|b| b.id == owner) else {
+            return false;
+        };
         block.exit_code = code;
         block.duration_ns = duration_ns;
         block.duration_ms = duration_ns / 1_000_000;
         apply(&mut block.state_after);
         block.state_after.last_exit = code;
-        let owner = block.branch_id;
-        let branch = self.branches.iter_mut().find(|b| b.id == owner)
-            .expect("a live block retains its submitting branch");
         apply(&mut branch.state);
         branch.state.last_exit = code;
         self.active_branch == owner
@@ -249,7 +260,7 @@ impl BlockStore {
     /// Allocate the next [`BlockId`] and append `block` to the active branch.
     pub fn push_block(&mut self, mut block: Block) -> BlockId {
         let id = BlockId(self.next_block_id);
-        self.next_block_id += 1;
+        self.next_block_id = self.next_block_id.saturating_add(1);
         block.id = id;
         block.branch_id = self.active_branch;
         self.blocks.push(block);
@@ -406,7 +417,7 @@ impl BlockStore {
         };
         let parent_branch = source_branch.id;
         let prefix: Vec<BlockId> = match source_branch.blocks.iter().position(|&id| id == block_id) {
-            Some(idx) => source_branch.blocks[..=idx].to_vec(),
+            Some(idx) => source_branch.blocks.get(..=idx)?.to_vec(),
             None => vec![block_id],
         };
 
@@ -431,7 +442,7 @@ impl BlockStore {
         label: Option<&str>,
     ) -> BranchId {
         let id = BranchId(self.next_branch_id);
-        self.next_branch_id += 1;
+        self.next_branch_id = self.next_branch_id.saturating_add(1);
         let name = match label {
             Some(l) if !l.trim().is_empty() => l.trim().to_owned(),
             Some(_) | None => format!("fork-{}", id.0 - 1),

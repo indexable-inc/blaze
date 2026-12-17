@@ -33,7 +33,7 @@ fn layout_usage_line(
     let arg_col = theme::rgb(0xe8, 0xa8, 0x48);
 
     for (ti, tok) in line.split_whitespace().enumerate() {
-        let tok_w = tok.chars().count() as f32 * m.cw;
+        let tok_w = crate::count_f32(tok.chars().count()) * m.cw;
         if ti > 0 {
             if cx + m.cw + tok_w > x1 && cx > x0 {
                 cy += line_h;
@@ -47,18 +47,19 @@ fn layout_usage_line(
         let mut may_have_placeholder = true;
         while !rest.is_empty() {
             if let Some(ch) = rest.chars().next().filter(|&ch| matches!(ch, '[' | ']' | '|' | '(' | ')')) {
-                let s = &rest[..ch.len_utf8()];
+                let n = ch.len_utf8();
+                let (Some(s), Some(tail)) = (rest.get(..n), rest.get(n..)) else { break };
                 scene.text(cx, cy, s, theme::INK_4, false, false, clip_id);
                 cx += m.cw;
-                rest = &rest[ch.len_utf8()..];
+                rest = tail;
                 continue;
             }
             if may_have_placeholder && rest.starts_with('<') {
                 if let Some(end) = rest.find('>') {
-                    let seg = &rest[..=end];
+                    let (Some(seg), Some(tail)) = (rest.get(..=end), rest.get(end + 1..)) else { break };
                     scene.text(cx, cy, seg, arg_col, false, false, clip_id);
-                    cx += seg.chars().count() as f32 * m.cw;
-                    rest = &rest[end + 1..];
+                    cx += crate::count_f32(seg.chars().count()) * m.cw;
+                    rest = tail;
                     continue;
                 }
                 // No suffix can close a placeholder. Consume unmatched '<' as
@@ -70,8 +71,8 @@ fn layout_usage_line(
                     matches!(c, '[' | ']' | '|' | '(' | ')') || (may_have_placeholder && c == '<')
                 })
                 .unwrap_or(rest.len());
-            let seg = &rest[..seg_end];
-            let seg_w = seg.chars().count() as f32 * m.cw;
+            let (Some(seg), Some(tail)) = (rest.get(..seg_end), rest.get(seg_end..)) else { break };
+            let seg_w = crate::count_f32(seg.chars().count()) * m.cw;
             if ti == 0 && seg == root_cmd.split_whitespace().next().unwrap_or("") {
                 scene.text(cx, cy, seg, theme::INK_1, true, false, clip_id);
             } else if seg.starts_with('-') {
@@ -93,7 +94,7 @@ fn layout_usage_line(
                 scene.text(cx, cy, seg, theme::INK_2, false, false, clip_id);
             }
             cx += seg_w;
-            rest = &rest[seg_end..];
+            rest = tail;
         }
     }
     (cy - y0) + m.ch
@@ -152,7 +153,7 @@ pub fn layout_help_doc(
     let cmd_x = inner_x0 + ic_s + 8.0;
     let cmd_str = doc.command.as_str();
     scene.text(cmd_x, hdr_ty, cmd_str, theme::INK_1, true, false, clip_id);
-    let cmd_w = cmd_str.chars().count() as f32 * m.cw;
+    let cmd_w = crate::count_f32(cmd_str.chars().count()) * m.cw;
     let sub_x = cmd_x + cmd_w + 10.0;
     let sub_avail = (inner_x1 - top_right_reserve - sub_x - 8.0).max(0.0);
     if sub_avail >= 60.0 {
@@ -161,9 +162,8 @@ pub fn layout_help_doc(
             .as_ref()
             .map(|s| s.as_str())
             .unwrap_or("manual & quick reference");
-        let max_c = (sub_avail / m.measure("n", TextFace::UiSmall).max(5.5))
-            .floor()
-            .max(8.0) as usize;
+        let char_w = m.measure("n", TextFace::UiSmall).max(5.5);
+        let max_c = crate::pixel_count((sub_avail / char_w).floor().max(8.0));
         scene.ui_small(
             sub_x,
             hdr_ty + 1.0,
@@ -207,7 +207,7 @@ pub fn layout_help_doc(
             cur_y += h + 3.0;
         }
         cur_y += 4.0;
-        scene.rects[u_box_idx].rect[3] = cur_y;
+        scene.set_rect_bottom(u_box_idx, cur_y);
         cur_y += 12.0;
     }
 
@@ -255,7 +255,7 @@ pub fn layout_help_doc(
             .max()
             .unwrap_or(16)
             .clamp(16, 36);
-        let cmd_col_w = ((max_cmd_c + 3) as f32 * m.cw).min(ex_in_w * 0.56);
+        let cmd_col_w = (crate::count_f32(max_cmd_c + 3) * m.cw).min(ex_in_w * 0.56);
         let row_h = m.ch + 5.0;
 
         for ex in doc.examples.iter().take(6) {
@@ -267,32 +267,38 @@ pub fn layout_help_doc(
             let mut sx = ex_in_x + 2.0 * m.cw;
             let cmd_shown = truncate_chars(
                 ex_cmd,
-                ((cmd_col_w - 2.0 * m.cw) / m.cw).floor().max(8.0) as usize,
+                crate::pixel_count(((cmd_col_w - 2.0 * m.cw) / m.cw).floor().max(8.0)),
             );
             let spans = highlight(&cmd_shown, Alloc::global());
             let mut prev_b = 0usize;
             for sp in spans.iter() {
-                let s = crate::editor::clamp_char_boundary(&cmd_shown, sp.span.start as usize);
-                let e = crate::editor::clamp_char_boundary(&cmd_shown, sp.span.end as usize);
+                let (Ok(s), Ok(e)) = (usize::try_from(sp.span.start), usize::try_from(sp.span.end)) else {
+                    break;
+                };
+                let s = crate::editor::clamp_char_boundary(&cmd_shown, s);
+                let e = crate::editor::clamp_char_boundary(&cmd_shown, e);
+                if s < prev_b || e < s {
+                    break;
+                }
                 if s > prev_b {
-                    let gap = &cmd_shown[prev_b..s];
+                    let Some(gap) = cmd_shown.get(prev_b..s) else { break };
                     scene.text(sx, ty, gap, theme::INK_2, false, false, clip_id);
-                    sx += gap.chars().count() as f32 * m.cw;
+                    sx += crate::count_f32(gap.chars().count()) * m.cw;
                 }
                 if e > s {
-                    let s_txt = &cmd_shown[s..e];
+                    let Some(s_txt) = cmd_shown.get(s..e) else { break };
                     scene.text(sx, ty, s_txt, theme::highlight_color(sp.kind), false, false, clip_id);
-                    sx += s_txt.chars().count() as f32 * m.cw;
+                    sx += crate::count_f32(s_txt.chars().count()) * m.cw;
                 }
                 prev_b = e;
             }
-            if prev_b < cmd_shown.len() {
-                scene.text(sx, ty, &cmd_shown[prev_b..], theme::INK_2, false, false, clip_id);
+            if let Some(tail) = cmd_shown.get(prev_b..).filter(|s| !s.is_empty()) {
+                scene.text(sx, ty, tail, theme::INK_2, false, false, clip_id);
             }
             if !ex_desc.is_empty() {
                 let desc_x = ex_in_x + cmd_col_w + 10.0;
                 let rem_w = (inner_x1 - 10.0 - desc_x).max(40.0);
-                let max_dc = (rem_w / m.cw).floor().max(8.0) as usize;
+                let max_dc = crate::pixel_count((rem_w / m.cw).floor().max(8.0));
                 scene.text(
                     desc_x,
                     ty,
@@ -315,8 +321,8 @@ pub fn layout_help_doc(
             cur_y += row_h;
         }
         cur_y += 5.0;
-        scene.rects[ex_bg_idx].rect[3] = cur_y;
-        scene.rects[ex_rail_idx].rect[3] = cur_y;
+        scene.set_rect_bottom(ex_bg_idx, cur_y);
+        scene.set_rect_bottom(ex_rail_idx, cur_y);
         cur_y += 12.0;
     }
 
@@ -376,15 +382,15 @@ pub fn layout_help_doc(
 
         let has_subcmd_drill = sec.items.iter().any(|it| !it.is_flag);
         let drill_extra = if has_subcmd_drill { 20.0 } else { 0.0 };
-        let left_col_w = ((global_max_name_c as f32 * m.cw) + 18.0 + drill_extra).min(inner_w * 0.42);
+        let left_col_w = ((crate::count_f32(global_max_name_c) * m.cw) + 18.0 + drill_extra).min(inner_w * 0.42);
         let desc_x = inner_x0 + left_col_w + 10.0;
         let desc_w = (inner_x1 - desc_x).max(100.0);
 
         for item in sec.items.iter() {
             let item_name = item.name.as_str();
-            let name_max_c = ((left_col_w - 14.0 - drill_extra) / m.cw).floor().max(6.0) as usize;
+            let name_max_c = crate::pixel_count(((left_col_w - 14.0 - drill_extra) / m.cw).floor().max(6.0));
             let shown_name = truncate_chars(item_name, name_max_c);
-            let nw = shown_name.chars().count() as f32 * m.cw;
+            let nw = crate::count_f32(shown_name.chars().count()) * m.cw;
 
             let chip_x0 = inner_x0;
             let chip_w = nw + 10.0;
@@ -538,7 +544,7 @@ pub fn layout_help_doc(
     }
 
     cur_y += 8.0;
-    scene.rects[bg_idx].rect[3] = cur_y;
+    scene.set_rect_bottom(bg_idx, cur_y);
     cur_y - y0
 }
 

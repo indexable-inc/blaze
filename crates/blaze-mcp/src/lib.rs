@@ -890,10 +890,11 @@ pub fn parse_blaze_diagnostics(text: &str) -> CompactVec<EvalDiagnostic> using a
     let mut truncated = text.len() > MAX_MESSAGE_BYTES;
     let complete = if truncated {
         // ASCII LF always starts a UTF-8 character, even if the byte limit splits one.
-        text.as_bytes()[..MAX_MESSAGE_BYTES]
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or("", |end| &text[..end])
+        text.as_bytes()
+            .get(..MAX_MESSAGE_BYTES)
+            .and_then(|bytes| bytes.iter().rposition(|&byte| byte == b'\n'))
+            .and_then(|end| text.get(..end))
+            .unwrap_or_default()
     } else {
         text
     };

@@ -31,7 +31,7 @@ pub struct CommandToken<'a> {
     pub start: usize,
     /// Exclusive end byte offset in `source`.
     pub end: usize,
-    /// Exact token text (`&source[start..end]`).
+    /// Exact token text from the source byte range `start..end`.
     pub text: String,
     /// Classified semantic role of the token.
     pub role: TokenRole,
@@ -168,7 +168,7 @@ pub fn tokenize_command_spans<'a>(source: &str, alloc: Alloc<'a>) -> Vec<Command
 
 fn tokenize<'a>(source: &str) -> Vec<CommandToken<'a>> using alloc: Alloc<'a> {
     let raw_spans = LinearGuard::new(scan_raw_spans(source), move |v| v.drop_with(alloc));
-    let mut out = Vec::with_capacity(raw_spans.len());
+    let mut out = Vec::new();
 
     let mut stage_has_cmd = false;
     let mut in_wrapper = false;
@@ -182,7 +182,9 @@ fn tokenize<'a>(source: &str) -> Vec<CommandToken<'a>> using alloc: Alloc<'a> {
     let mut prev_was_redir = false;
 
     for span in raw_spans.iter() {
-        let raw = &source[span.start..span.end];
+        let Some(raw) = source.get(span.start..span.end) else {
+            break;
+        };
         let mut emit = |role, base: &str, sub: Option<&str>, flag: Option<&str>| {
             out.push(CommandToken {
                 alloc,
@@ -323,11 +325,9 @@ fn tokenize<'a>(source: &str) -> Vec<CommandToken<'a>> using alloc: Alloc<'a> {
 
 fn scan_raw_spans(source: &str) -> Vec<RawSpan> using alloc: Alloc<'_> {
     let mut spans = Vec::new();
-    let len = source.len();
     let mut i = 0usize;
 
-    while i < len {
-        let rest = &source[i..];
+    while let Some(rest) = source.get(i..) {
         let Some(ch) = rest.chars().next() else {
             break;
         };
@@ -350,8 +350,7 @@ fn scan_raw_spans(source: &str) -> Vec<RawSpan> using alloc: Alloc<'_> {
         let mut quote: Option<char> = None;
         let mut escape = false;
 
-        while i < len {
-            let tail = &source[i..];
+        while let Some(tail) = source.get(i..) {
             let Some(c) = tail.chars().next() else {
                 break;
             };
@@ -442,8 +441,8 @@ fn is_midword_delimiter(tail: &str) -> bool {
 fn extract_cmd_base(raw: &str) -> &str {
     let unquoted = strip_outer_quotes(raw);
     let no_caret = unquoted.strip_prefix('^').unwrap_or(unquoted);
-    let base = match no_caret.rfind('/') {
-        Some(idx) if idx + 1 < no_caret.len() => &no_caret[idx + 1..],
+    let base = match no_caret.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => name,
         Some(_) | None => no_caret,
     };
     base.strip_prefix('^').unwrap_or(base)
@@ -451,25 +450,15 @@ fn extract_cmd_base(raw: &str) -> &str {
 
 /// Remove one pair of matched shell quotes, preserving an empty argument.
 pub fn strip_outer_quotes(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
+    s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
+        .unwrap_or(s)
 }
 
 fn is_env_assignment(raw: &str) -> bool {
-    let Some(eq) = raw.find('=') else {
+    let Some((name, _)) = raw.split_once('=') else {
         return false;
     };
-    if eq == 0 {
-        return false;
-    }
-    let name = &raw[..eq];
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -867,8 +856,6 @@ fn explain_flag_in<'a>(
         let mut details = Vec::new();
         let mut matched_count = 0usize;
         let mut total_count = 0usize;
-        let mut short_buf = [0u8; 5];
-        short_buf[0] = b'-';
 
         // Index once for the whole group. Reverse insertion keeps the first
         // matching declaration, just like the single-flag lookup.
@@ -878,13 +865,13 @@ fn explain_flag_in<'a>(
                 aliases.insert(alias, flag);
             }
         }
-        for ch in flag_part[1..].chars() {
+        for ch in flag_part.chars().skip(1) {
             total_count += 1;
-            let ch_len = ch.encode_utf8(&mut short_buf[1..]).len();
-            let short_str = core::str::from_utf8(&short_buf[..1 + ch_len]).expect("ASCII dash and one encoded character");
-            if let Some(&f) = aliases.get(short_str) {
+            let mut tag = String::from_str("-");
+            tag.push(ch);
+            let desc = if let Some(&f) = aliases.get(tag.as_str()) {
                 matched_count += 1;
-                let desc = if !f.description.as_str().is_empty() {
+                if !f.description.as_str().is_empty() {
                     f.description.as_str()
                 } else if let Some(l) = f.long.as_ref() {
                     l.as_str()
@@ -892,17 +879,14 @@ fn explain_flag_in<'a>(
                     h.as_str()
                 } else {
                     "Option flag"
-                };
-                details.push(ExplainLine {
-                    tag: String::from_str(short_str),
-                    text: String::from_str(desc),
-                });
+                }
             } else {
-                details.push(ExplainLine {
-                    tag: String::from_str(short_str),
-                    text: String::from_str("unrecognized flag"),
-                });
-            }
+                "unrecognized flag"
+            };
+            details.push(ExplainLine {
+                tag,
+                text: String::from_str(desc),
+            });
         }
 
         aliases.free();
@@ -1075,8 +1059,8 @@ fn explain_flag_value_in<'a>(
 }
 
 fn split_flag_eq(raw: &str) -> (&str, Option<&str>) {
-    if let Some(eq) = raw.find('=').filter(|&eq| eq >= 2) {
-        return (&raw[..eq], Some(&raw[eq + 1..]));
+    if let Some((name, value)) = raw.split_once('=').filter(|(name, _)| name.len() >= 2) {
+        return (name, Some(value));
     }
     (raw, None)
 }

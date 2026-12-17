@@ -105,7 +105,7 @@ fn main() {
         args.push(text);
     }
     if args.get(1).map(String::as_str) == Some("api") {
-        std::process::exit(blaze_shell::term_server::run_cli_api(&args[2..]));
+        std::process::exit(blaze_shell::term_server::run_cli_api(args.get(2..).unwrap_or_default()));
     }
     #[cfg(target_os = "macos")]
     macos_app::run(args);
@@ -140,11 +140,12 @@ fn headless_repl() {
     let mut stdout = io::stdout();
     let mut input = stdin.lock();
     // Match the lexer budget, allowing a trailing CRLF. Never execute a partial line.
-    const MAX_LINE: usize = 8 << 20;
+    const MAX_LINE: u32 = 8 << 20;
+    let read_limit = u64::from(MAX_LINE + 2);
     'commands: loop {
         // The byte limit may split a UTF-8 character in an oversized command.
         let mut bytes = Vec::new();
-        match input.by_ref().take((MAX_LINE + 2) as u64).read_until(b'\n', &mut bytes) {
+        match input.by_ref().take(read_limit).read_until(b'\n', &mut bytes) {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
@@ -155,12 +156,12 @@ fn headless_repl() {
         let line = bytes.strip_suffix(b"\r\n")
             .or_else(|| bytes.strip_suffix(b"\n"))
             .unwrap_or(&bytes);
-        if line.len() > MAX_LINE {
+        if line.len() > usize::try_from(MAX_LINE).unwrap_or(usize::MAX) {
             eprintln!("blaze-shell: command exceeds {MAX_LINE} bytes");
             // Reuse the bounded buffer until the entire command has been discarded.
             while !bytes.ends_with(b"\n") {
                 bytes.clear();
-                match input.by_ref().take((MAX_LINE + 2) as u64).read_until(b'\n', &mut bytes) {
+                match input.by_ref().take(read_limit).read_until(b'\n', &mut bytes) {
                     Ok(0) => break 'commands,
                     Ok(_) => {}
                     Err(error) => {
@@ -449,7 +450,7 @@ mod macos_app {
 
     fn remote_cd(path: &str) -> String {
         let (prefix, literal) = if path == "~" || path.starts_with("~/") {
-            ("\"$HOME\"", &path[1..])
+            ("\"$HOME\"", path.strip_prefix('~').unwrap_or(path))
         } else if path.starts_with('-') {
             ("./", path)
         } else {
@@ -601,7 +602,7 @@ mod macos_app {
                     && y >= r.y - 1.0
                     && y <= r.y + 18.0
                     && x >= r.x
-                    && x <= r.x + r.text.chars().count() as f32 * 9.0
+                    && x <= r.x + ui_coord(f64::from(u32::try_from(r.text.chars().count()).unwrap_or(u32::MAX))) * 9.0
             })
         {
             return CursorKind::IBeam;
@@ -1271,7 +1272,7 @@ mod macos_app {
             leaves.clear();
             tab.root.collect_leaves(&mut leaves);
             for &pid in &leaves {
-                pane_num += 1;
+                pane_num = pane_num.saturating_add(1);
                 let Some(pane) = panes.get(&pid) else {
                     continue;
                 };
@@ -1653,7 +1654,7 @@ mod macos_app {
             if matches!(val, Value::Nothing | Value::Error(_)) {
                 return;
             }
-            *seq += 1;
+            *seq = seq.saturating_add(1);
             let effective_subject = match val {
                 Value::Record(r) if blaze_shell::schema_view::is_schema_record(r) => {
                     r.get(blaze_sh::schema::SCHEMA_SUBJECT_KEY).cloned()
@@ -1981,7 +1982,7 @@ mod macos_app {
             if let Some(git_val) = try_native_git_command(trimmed, &prompt_snap.cwd) {
                 let elapsed = t_git.elapsed();
                 let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+                let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
                 let mut state_after = state_before.fork();
                 state_after.last_exit = 0;
                 Self::bind_output_refs(&mut self.output_seq, &mut state_after, &git_val);
@@ -2034,7 +2035,7 @@ mod macos_app {
                     0,
                     BlockBody::Running { label, run: Arc::clone(&run) },
                 );
-                self.running_jobs += 1;
+                self.running_jobs = self.running_jobs.saturating_add(1);
                 self.auto_scroll_bottom = true;
 
                 let tx = self.job_tx.clone();
@@ -2080,7 +2081,7 @@ mod macos_app {
                         );
                         let elapsed = t0.elapsed();
                         let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                        let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+                        let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
                         let new_rust_cells = res.outcome.state.rust_cells.iter()
                             .skip(prior_count)
                             .map(|cell| cell.code.as_ref().to_owned())
@@ -2115,7 +2116,7 @@ mod macos_app {
                         });
                     });
                 if let Err(error) = worker {
-                    self.running_jobs -= 1;
+                    self.running_jobs = self.running_jobs.saturating_sub(1);
                     self.fail_job(block_id, 1, &format!("failed to start shell worker: {error}"));
                 }
                 return;
@@ -2133,7 +2134,7 @@ mod macos_app {
             );
             let elapsed = t0.elapsed();
             let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+            let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
 
             if let Some(spawn) = res.interactive_spawn {
                 self.spawn_pty_block(
@@ -2234,10 +2235,13 @@ mod macos_app {
         }
 
         fn fail_job(&mut self, id: BlockId, code: i32, message: &str) {
-            let visible = self.store.finish_run(id, code, 0, |_| {});
+            let Some(block) = self.store.block_mut(id) else {
+                eprintln!("blaze-shell: missing failed job {}: {message}", id.0);
+                return;
+            };
             let err = blaze_sh::ShellError::new(ErrorKind::External, Span::ZERO, message, Alloc::global());
-            self.store.block_mut(id).expect("pinned job").body = BlockBody::Error { err };
-            if visible {
+            block.body = BlockBody::Error { err };
+            if self.store.finish_run(id, code, 0, |_| {}) {
                 self.refresh_prompt(code, 0);
             }
         }
@@ -2248,6 +2252,10 @@ mod macos_app {
                 self.running_jobs = self.running_jobs.saturating_sub(1);
                 updated = true;
 
+                let Some(block) = self.store.block(done.block_id) else {
+                    eprintln!("blaze-shell: missing completed job {}", done.block_id.0);
+                    continue;
+                };
                 let new_rust_cells = done.new_rust_cells;
                 let append_cells = |state: &mut EngineState<'static>| {
                     for cell_code in &new_rust_cells {
@@ -2256,7 +2264,6 @@ mod macos_app {
                 };
                 if let Some(spawn) = done.interactive_spawn {
                     // Upgrade the existing `Running` block in-place to a live PTY (never duplicate!).
-                    let block = self.store.block(done.block_id).expect("pinned job");
                     if matches!(&block.body, BlockBody::Running { run, .. } if run.view(Instant::now()).cancelling) {
                         self.fail_job(done.block_id, 130, "cancelled before terminal launch");
                         continue;
@@ -2298,7 +2305,7 @@ mod macos_app {
                     append_cells(state);
                 });
                 if !matches!(val_for_ref, Value::Nothing | Value::Error(_)) {
-                    self.output_seq += 1;
+                    self.output_seq = self.output_seq.saturating_add(1);
                 }
                 if let Some(blk) = self.store.block_mut(done.block_id) {
                     blk.body = body;
@@ -2432,7 +2439,11 @@ mod macos_app {
                         alloc,
                     );
                     let id = if let Some(id) = existing_block {
-                        self.store.block_mut(id).expect("pinned job").body = BlockBody::Error { err };
+                        let Some(block) = self.store.block_mut(id) else {
+                            eprintln!("blaze-shell: missing PTY job {}: {msg}", id.0);
+                            return;
+                        };
+                        block.body = BlockBody::Error { err };
                         id
                     } else {
                         self.store.record_block(
@@ -2635,22 +2646,49 @@ mod macos_app {
     fn now_ns() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
             .unwrap_or(0)
+    }
+
+    // Keep AppKit coordinates finite when crossing into the single-precision renderer.
+    fn ui_coord(value: f64) -> f32 {
+        if value.is_nan() { return 0.0; }
+        value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    }
+
+    fn ui_units(value: f64) -> u32 {
+        // At 2^52 the spacing between f64 values is exactly one. Adding the
+        // truncated, bounded count therefore advances the bits by that count.
+        const BASE: f64 = 4_503_599_627_370_496.0;
+        let count = value.max(0.0).min(f64::from(u32::MAX)).trunc();
+        u32::try_from((BASE + count).to_bits().saturating_sub(BASE.to_bits())).unwrap_or(u32::MAX)
+    }
+
+    fn ui_index(value: f32) -> usize {
+        usize::try_from(ui_units(f64::from(value))).unwrap_or(usize::MAX)
+    }
+
+    fn wheel_steps(value: f64) -> i32 {
+        let steps = i32::try_from(ui_units(value.abs()).min(65_536)).unwrap_or(65_536);
+        if value.is_sign_negative() { -steps } else { steps }
     }
 
     // Bound both the initial terminal and subsequent resizes to at most 2 Mi cells.
     fn bounded_grid(w: f64, h: f64) -> (u16, u16) {
-        (w.min(2048.0) as u16, h.min(1024.0) as u16)
+        (
+            u16::try_from(ui_units(w)).unwrap_or(u16::MAX).min(2048),
+            u16::try_from(ui_units(h)).unwrap_or(u16::MAX).min(1024),
+        )
     }
 
     fn grid_for(size: NSSize, m: Metrics, scale: f64) -> (u16, u16) {
         // Account for horizontal padding + unified `TOP_BAR_H` so full-screen TUIs (`claude`, `vim`)
         // never clip below the bottom edge or collide with session tabs!
-        let w = ((size.width - 28.0) * scale / m.cell_w as f64)
+        let (cell_w, cell_h) = cell_px_of(m);
+        let w = ((size.width - 28.0) * scale / f64::from(cell_w))
             .floor()
             .max(20.0);
-        let h = ((size.height - f64::from(TOP_BAR_H) - 20.0) * scale / m.cell_h as f64)
+        let h = ((size.height - f64::from(TOP_BAR_H) - 20.0) * scale / f64::from(cell_h))
             .floor()
             .max(8.0);
         bounded_grid(w, h)
@@ -2665,7 +2703,7 @@ mod macos_app {
     }
 
     fn zoom_pct_of(font_points: f64) -> u16 {
-        ((font_points / FONT_POINTS) * 100.0).round() as u16
+        u16::try_from(ui_units(((font_points / FONT_POINTS) * 100.0).round())).unwrap_or(u16::MAX)
     }
 
     /// A pane's text size after one zoom step: `1` larger, `-1` smaller, anything else the default.
@@ -2684,8 +2722,7 @@ mod macos_app {
     ) -> f64 {
         panes
             .get(&wm.focused_pane())
-            .expect("focused pane must exist")
-            .font_points
+            .map_or(FONT_POINTS, |pane| pane.font_points)
     }
 
     /// The icon atlas resolution that keeps the most zoomed pane's icons sharp.
@@ -2697,8 +2734,9 @@ mod macos_app {
     fn grid_for_rect(rect: HitRect, m: Metrics, scale: f64) -> (u16, u16) {
         let rw = f64::from((rect.x1 - rect.x0).max(100.0));
         let rh = f64::from((rect.y1 - rect.y0).max(80.0));
-        let w = ((rw - 24.0) * scale / m.cell_w as f64).floor().max(20.0);
-        let h = ((rh - 16.0) * scale / m.cell_h as f64).floor().max(6.0);
+        let (cell_w, cell_h) = cell_px_of(m);
+        let w = ((rw - 24.0) * scale / f64::from(cell_w)).floor().max(20.0);
+        let h = ((rh - 16.0) * scale / f64::from(cell_h)).floor().max(6.0);
         bounded_grid(w, h)
     }
 
@@ -2754,17 +2792,23 @@ mod macos_app {
         let active_hit = blaze_shell::layout::apply_find_overlay(
             scene,
             fb,
-            size.width as f32,
+            ui_coord(size.width),
             TOP_BAR_H,
-            size.height as f32,
+            ui_coord(size.height),
             fonts.cell_metrics(font_points),
             cursor_vis,
             mouse_pt,
         );
-        for run in &mut scene.overlay_text[first_new_run..] {
+        for run in scene.overlay_text.iter_mut().skip(first_new_run) {
             run.font = font_set;
         }
         active_hit
+    }
+
+    fn offset_selection(selection: TextSelection, dx: f32, dy: f32) -> TextSelection {
+        let [ax, ay] = selection.anchor;
+        let [hx, hy] = selection.head;
+        TextSelection { anchor: [ax + dx, ay + dy], head: [hx + dx, hy + dy] }
     }
 
     fn build_window_scene(
@@ -2850,14 +2894,12 @@ mod macos_app {
                 None
             };
             let local_trail = if pl.focused {
-                active_trail.map(|t| CursorTrail {
-                    prev_rect: [
-                        t.prev_rect[0] - local_dx,
-                        t.prev_rect[1] - local_dy,
-                        t.prev_rect[2] - local_dx,
-                        t.prev_rect[3] - local_dy,
-                    ],
-                    progress: t.progress,
+                active_trail.map(|t| {
+                    let [x0, y0, x1, y1] = t.prev_rect;
+                    CursorTrail {
+                        prev_rect: [x0 - local_dx, y0 - local_dy, x1 - local_dx, y1 - local_dy],
+                        progress: t.progress,
+                    }
                 })
             } else {
                 None
@@ -2908,10 +2950,7 @@ mod macos_app {
                     if !pl.focused {
                         return None;
                     }
-                    output_selection.map(|s| TextSelection {
-                        anchor: [s.anchor[0] - local_dx, s.anchor[1] - sy - local_dy],
-                        head: [s.head[0] - local_dx, s.head[1] - sy - local_dy],
-                    })
+                    output_selection.map(|s| offset_selection(s, -local_dx, -sy - local_dy))
                 };
                 let first = build_pane_scene(&LayoutInput {
                     store: &pane.store,
@@ -3045,8 +3084,7 @@ mod macos_app {
             .filter(|_| command_palette.is_none())
             .and_then(|[mx, my]| master.hit_test(mx, my))
         {
-            let max_chars = (((vw * 0.55) / metrics.measure("n", TextFace::UiSmall).max(5.0))
-                .floor() as usize)
+            let max_chars = ui_index((vw * 0.55) / metrics.measure("n", TextFace::UiSmall).max(5.0))
                 .clamp(24, 96);
             let shown = blaze_shell::view::truncate_chars(&href, max_chars);
             let tw = metrics.measure(&shown, TextFace::UiSmall);
@@ -3137,7 +3175,7 @@ mod macos_app {
         if !wm.active_tab_panes().iter().any(|&p| p == origin) {
             return Err(AltScreenMoveError::OriginNotInActiveTab);
         }
-        let Some(src) = panes.get(&origin) else {
+        let Some(src) = panes.get_mut(&origin) else {
             return Err(AltScreenMoveError::NoRunningTerminal);
         };
         let Some(block_id) = src.active_pty.as_ref().map(|ap| ap.block_id) else {
@@ -3154,20 +3192,25 @@ mod macos_app {
         let prev_focus = wm.focused_pane();
         wm.focus_pane(origin);
         let new_pid = wm.split_focused(axis);
-        if wm.focused_pane() != new_pid {
+        if new_pid == origin || wm.focused_pane() != new_pid {
             wm.focus_pane(prev_focus);
             return Err(AltScreenMoveError::SplitFailed);
         }
 
-        let Some(src) = panes.get_mut(&origin) else {
-            unreachable!("origin pane checked above");
-        };
-        let (Some(ap), Some(handoff)) = (
-            src.active_pty.take(),
-            src.store
-                .take_running_terminal(block_id, "↗ moved to its own pane (alternate screen)"),
-        ) else {
-            unreachable!("running terminal checked above");
+        let handoff = src.active_pty.take().and_then(|ap| {
+            if let Some(terminal) = src.store.take_running_terminal(
+                block_id, "↗ moved to its own pane (alternate screen)",
+            ) {
+                Some((ap, terminal))
+            } else {
+                src.active_pty = Some(ap);
+                None
+            }
+        });
+        let Some((ap, handoff)) = handoff else {
+            let _ = wm.close_pane(new_pid);
+            wm.focus_pane(prev_focus);
+            return Err(AltScreenMoveError::NoRunningTerminal);
         };
         src.pty_fullscreen = false;
         src.pty_focused = false;
@@ -3573,7 +3616,7 @@ mod macos_app {
     ) -> (R, bool) {
         let (fonts, icon_atlas, image_atlas) = atlases;
 
-        let vh = size.height as f32;
+        let vh = ui_coord(size.height);
         let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
         let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
         fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
@@ -3593,8 +3636,8 @@ mod macos_app {
         image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
 
         let vp = ViewportUniform {
-            size: [size.width as f32, size.height as f32],
-            dpr: scale as f32,
+            size: [ui_coord(size.width), ui_coord(size.height)],
+            dpr: ui_coord(scale),
             time: 0.0,
         };
         let frame = FrameDraw {
@@ -3713,8 +3756,8 @@ mod macos_app {
                 let (mut scene, next_tl) = build_window_scene(
                     wm,
                     panes,
-                    size.width as f32,
-                    size.height as f32,
+                    ui_coord(size.width),
+                    ui_coord(size.height),
                     fonts,
                     cursor_vis,
                     now_ns(),
@@ -3784,6 +3827,10 @@ mod macos_app {
     }
 
     pub fn run(args: Vec<String>) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            eprintln!("blaze-shell must run on the main thread");
+            return;
+        };
         let mut startup = StartupTrace::begin();
         let cli = parse_cli(args);
 
@@ -3814,7 +3861,6 @@ mod macos_app {
         let mut last_term_rev = term_server.revision();
         startup.mark("term server");
 
-        let mtm = MainThreadMarker::new().expect("blaze-shell must run on the main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(if cli.screenshot.is_some() {
             NSApplicationActivationPolicy::Accessory
@@ -3994,8 +4040,8 @@ mod macos_app {
             let (scene, _) = build_window_scene(
                 &wm,
                 &mut panes,
-                size.width as f32,
-                size.height as f32,
+                ui_coord(size.width),
+                ui_coord(size.height),
                 &mut fonts,
                 true,
                 frame_now,
@@ -4008,13 +4054,14 @@ mod macos_app {
                 None,
                 None,
                 if cli.sidebar {
-                    Chrome::docked(size.width as f32)
+                    Chrome::docked(ui_coord(size.width))
                 } else {
-                    Chrome::hidden(size.width as f32)
+                    Chrome::hidden(ui_coord(size.width))
                 },
             );
-            let w_px = (size.width * scale).round().max(1.0) as usize;
-            let h_px = (size.height * scale).round().max(1.0) as usize;
+            let pixels = drawable_size(size, scale);
+            let w_px = usize::try_from(ui_units(pixels.width)).unwrap_or(16_384);
+            let h_px = usize::try_from(ui_units(pixels.height)).unwrap_or(16_384);
             let (capture, _) = with_frame(
                 &scene, size, scale, None, &renderer,
                 (&mut fonts, &mut icon_atlas, &mut image_atlas),
@@ -4104,7 +4151,7 @@ mod macos_app {
             // Sidebar geometry for this iteration's events and frame; the traffic lights live
             // in the sidebar, so they show only while it does.
             let now_s = anim_epoch.elapsed().as_secs_f64();
-            chrome = sidebar.chrome(size.width as f32, now_s);
+            chrome = sidebar.chrome(ui_coord(size.width), now_s);
             if sidebar.moving(now_s) {
                 dirty = true;
             }
@@ -4213,10 +4260,7 @@ mod macos_app {
                                         let sy = panes
                                             .get(&wm.focused_pane())
                                             .map_or(0.0, |p| p.scroll_y);
-                                        let screen_sel = TextSelection {
-                                            anchor: [doc_sel.anchor[0], doc_sel.anchor[1] - sy],
-                                            head: [doc_sel.head[0], doc_sel.head[1] - sy],
-                                        };
+                                        let screen_sel = offset_selection(doc_sel, 0.0, -sy);
                                         let (_, txt) = compute_text_selection(
                                             &composite_scene.text_runs,
                                             fonts.cell_metrics(focused_font_points(&wm, &panes)),
@@ -4245,10 +4289,7 @@ mod macos_app {
                                         let sy = panes
                                             .get(&wm.focused_pane())
                                             .map_or(0.0, |p| p.scroll_y);
-                                        let screen_sel = TextSelection {
-                                            anchor: [doc_sel.anchor[0], doc_sel.anchor[1] - sy],
-                                            head: [doc_sel.head[0], doc_sel.head[1] - sy],
-                                        };
+                                        let screen_sel = offset_selection(doc_sel, 0.0, -sy);
                                         let (_, txt) = compute_text_selection(
                                             &composite_scene.text_runs,
                                             fonts.cell_metrics(focused_font_points(&wm, &panes)),
@@ -4532,7 +4573,7 @@ mod macos_app {
                                 // 7. `Cmd+Opt+Arrow` or `Cmd+Opt+H/J/K/L`: spatial directional pane focus.
                                 if alt && !ctrl {
                                     if let Some(d) = focus_direction(key) {
-                                        let area = chrome.content(size.width as f32, size.height as f32);
+                                        let area = chrome.content(ui_coord(size.width), ui_coord(size.height));
                                         if wm.focus_direction(d, area.into(), TILE_GAP).is_some() {
                                             workspace_changed!();
                                         }
@@ -4611,8 +4652,8 @@ mod macos_app {
                                                     HitRect::new(
                                                         0.0,
                                                         TOP_BAR_H,
-                                                        size.width as f32,
-                                                        size.height as f32,
+                                                        ui_coord(size.width),
+                                                        ui_coord(size.height),
                                                     )
                                                 });
                                             let (_, raw_rows) = grid_for_rect(pane_rect, fonts.metrics(pane.font_points), scale);
@@ -4644,9 +4685,7 @@ mod macos_app {
                                         dirty = true;
                                     } else {
                                         // Zoom only the focused pane's text.
-                                        let pane = panes
-                                            .get_mut(&wm.focused_pane())
-                                            .expect("focused pane must exist");
+                                        let Some(pane) = panes.get_mut(&wm.focused_pane()) else { continue };
                                         pane.font_points = zoomed_font_points(pane.font_points, dir);
                                         zoom_changed = true;
                                         dirty = true;
@@ -4659,9 +4698,7 @@ mod macos_app {
                                 }
                             }
 
-                            let shell = panes
-                                .get_mut(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
 
                             // Per-pane macOS Command shortcuts (`Cmd+Escape`, `Cmd+K/B/A/C/X/V/Z` & line navigation).
                             if flags.contains(NSEventModifierFlags::Command) {
@@ -4779,10 +4816,7 @@ mod macos_app {
                                     "c" => {
                                         // Copy selected output/scrollback text first, else composer selection, else full line!
                                         if let Some(doc_sel) = output_selection {
-                                            let screen_sel = TextSelection {
-                                                anchor: [doc_sel.anchor[0], doc_sel.anchor[1] - shell.scroll_y],
-                                                head: [doc_sel.head[0], doc_sel.head[1] - shell.scroll_y],
-                                            };
+                                            let screen_sel = offset_selection(doc_sel, 0.0, -shell.scroll_y);
                                             let (_, selected) = compute_text_selection(
                                                 &composite_scene.text_runs,
                                                 fonts.cell_metrics(shell.font_points),
@@ -4849,7 +4883,7 @@ mod macos_app {
                             if let Some(sid) = shell.active_sysmon {
                                 let vis_rows = if shell.sysmon_fullscreen {
                                     blaze_shell::sysmon_view::visible_rows_for_height(
-                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                        Some((ui_coord(size.height) - TOP_BAR_H - 12.0).max(200.0)),
                                         true,
                                         false,
                                     )
@@ -5176,15 +5210,16 @@ mod macos_app {
                                     &composite_scene.text_runs,
                                     m,
                                     TOP_BAR_H,
-                                    size.height as f32,
+                                    ui_coord(size.height),
                                 );
-                                if vlines.is_empty() {
+                                nav.line = nav.line.min(vlines.len().saturating_sub(1));
+                                let Some(line) = vlines.get(nav.line) else {
                                     output_nav = None;
                                     dirty = true;
                                     continue;
-                                }
-                                nav.line = nav.line.min(vlines.len() - 1);
-                                let max_col = vlines[nav.line].chars.len().saturating_sub(1);
+                                };
+                                let row = &line.chars;
+                                let max_col = row.len().saturating_sub(1);
                                 nav.col = nav.col.min(max_col);
                                 let ch = if !ctrl && !alt { text.chars().next() } else { None };
 
@@ -5241,23 +5276,21 @@ mod macos_app {
                                     (_, Some('g')) => nav.pending_g = true,
                                     (_, Some('G')) => nav.line = vlines.len() - 1,
                                     (_, Some('w')) => {
-                                        let row = &vlines[nav.line].chars;
                                         let mut c = nav.col;
-                                        while c < row.len() && !row[c].1.is_whitespace() {
+                                        while row.get(c).is_some_and(|cell| !cell.1.is_whitespace()) {
                                             c += 1;
                                         }
-                                        while c < row.len() && row[c].1.is_whitespace() {
+                                        while row.get(c).is_some_and(|cell| cell.1.is_whitespace()) {
                                             c += 1;
                                         }
                                         nav.col = c.min(max_col);
                                     }
                                     (_, Some('b')) => {
-                                        let row = &vlines[nav.line].chars;
                                         let mut c = nav.col.saturating_sub(1);
-                                        while c > 0 && row[c].1.is_whitespace() {
+                                        while c > 0 && row.get(c).is_some_and(|cell| cell.1.is_whitespace()) {
                                             c -= 1;
                                         }
-                                        while c > 0 && !row[c - 1].1.is_whitespace() {
+                                        while c > 0 && row.get(c - 1).is_some_and(|cell| !cell.1.is_whitespace()) {
                                             c -= 1;
                                         }
                                         nav.col = c;
@@ -5696,15 +5729,16 @@ mod macos_app {
                         }
                         NSEventType::ScrollWheel => {
                             let pt = ev.locationInWindow();
-                            let mx = pt.x as f32;
-                            let my = (size.height - pt.y) as f32;
+                            let mx = ui_coord(pt.x);
+                            let my = ui_coord(size.height - pt.y);
                             let dy = ev.scrollingDeltaY();
                             let step_px = if ev.hasPreciseScrollingDeltas() {
-                                dy as f32
+                                ui_coord(dy)
                             } else {
-                                dy as f32 * 24.0
+                                ui_coord(dy) * 24.0
                             };
-                            let rows_delta = (-step_px / 18.0).round().clamp(-65_536.0, 65_536.0) as isize;
+                            let rows = wheel_steps(f64::from((-step_px / 18.0).round()));
+                            let rows_delta = isize::try_from(rows).unwrap_or(0);
 
                             // 1. Scroll active Command Palette (`Cmd+Shift+P`).
                             if let Some(pal) = &mut command_palette {
@@ -5741,7 +5775,7 @@ mod macos_app {
                                 .map(|p| p.pane)
                                 .unwrap_or_else(|| wm.focused_pane());
                             let pane_x0 = hovered_pl.map_or(0.0, |p| p.rect.x0);
-                            let pane_w = hovered_pl.map_or(size.width as f32, |p| p.rect.x1 - p.rect.x0);
+                            let pane_w = hovered_pl.map_or(ui_coord(size.width), |p| p.rect.x1 - p.rect.x0);
                             let Some(shell) = panes.get_mut(&scroll_pid) else {
                                 continue;
                             };
@@ -5767,7 +5801,7 @@ mod macos_app {
                             {
                                 let vis_rows = if shell.sysmon_fullscreen {
                                     blaze_shell::sysmon_view::visible_rows_for_height(
-                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                        Some((ui_coord(size.height) - TOP_BAR_H - 12.0).max(200.0)),
                                         true,
                                         sm.filter_focused || !sm.filter_input.is_empty(),
                                     )
@@ -5796,26 +5830,27 @@ mod macos_app {
                                 // of a row left over is carried to the next event; a wheel mouse
                                 // sends whole lines, at least one a notch.
                                 let pane_m = fonts.metrics(shell.font_points);
-                                let cw = (pane_m.cell_w as f32 / scale as f32).max(1.0);
-                                let ch = (pane_m.cell_h as f32 / scale as f32).max(1.0);
+                                let (cell_w, cell_h) = cell_px_of(pane_m);
+                                let cw = ui_coord(f64::from(cell_w) / scale).max(1.0);
+                                let ch = ui_coord(f64::from(cell_h) / scale).max(1.0);
                                 let steps = if ev.hasPreciseScrollingDeltas() {
                                     let carried = match pty_wheel_px {
                                         Some((pid, px)) if pid == scroll_pid && (px > 0.0) == (dy > 0.0) => px,
                                         Some(_) | None => 0.0,
                                     };
-                                    let travelled = carried + dy as f32;
+                                    let travelled = carried + ui_coord(dy);
                                     let whole = (travelled / ch).trunc();
                                     pty_wheel_px = Some((scroll_pid, travelled - whole * ch));
-                                    whole as i32
+                                    wheel_steps(f64::from(whole))
                                 } else if dy > 0.0 {
-                                    (dy.round() as i32).max(1)
+                                    wheel_steps(dy.round()).max(1)
                                 } else if dy < 0.0 {
-                                    (dy.round() as i32).min(-1)
+                                    wheel_steps(dy.round()).min(-1)
                                 } else {
                                     0
                                 };
                                 // No single event scrolls further than one screen.
-                                let max_steps = term.screen().rows().clamp(1, 1000) as i32;
+                                let max_steps = i32::try_from(term.screen().rows().clamp(1, 1000)).unwrap_or(1000);
                                 let steps = steps.clamp(-max_steps, max_steps);
                                 let up = steps > 0;
                                 if steps == 0 {
@@ -5827,7 +5862,7 @@ mod macos_app {
                                     let pane_rect: HitRect = hovered_pl
                                         .map(|p| p.rect.into())
                                         .unwrap_or_else(|| {
-                                            HitRect::new(0.0, TOP_BAR_H, size.width as f32, size.height as f32)
+                                            HitRect::new(0.0, TOP_BAR_H, ui_coord(size.width), ui_coord(size.height))
                                         });
                                     let target_rect = if !shell.pty_fullscreen {
                                         composite_scene.inline_pty_rect.unwrap_or(pane_rect)
@@ -5840,12 +5875,12 @@ mod macos_app {
                                     let rows = u32::try_from(term.screen().rows()).unwrap_or(u32::MAX);
                                     let msize = blaze_vt::input::mouse::Size {
                                         screen: blaze_vt::input::mouse::Pixels {
-                                            width: (cols as f32 * cw).round().max(1.0) as u32,
-                                            height: (rows as f32 * ch).round().max(1.0) as u32,
+                                            width: ui_units((f64::from(cols) * f64::from(cw)).round()).max(1),
+                                            height: ui_units((f64::from(rows) * f64::from(ch)).round()).max(1),
                                         },
                                         cell: blaze_vt::input::mouse::Pixels {
-                                            width: cw.round().max(1.0) as u32,
-                                            height: ch.round().max(1.0) as u32,
+                                            width: ui_units(f64::from(cw.round())).max(1),
+                                            height: ui_units(f64::from(ch.round())).max(1),
                                         },
                                         padding: blaze_vt::input::mouse::Padding::default(),
                                     };
@@ -5890,14 +5925,14 @@ mod macos_app {
                                 }
                             } else {
                                 let step_y = if ev.hasPreciseScrollingDeltas() {
-                                    dy as f32
+                                    ui_coord(dy)
                                 } else {
-                                    dy as f32 * 24.0
+                                    ui_coord(dy) * 24.0
                                 };
                                 let step_x = if ev.hasPreciseScrollingDeltas() {
-                                    ev.scrollingDeltaX() as f32
+                                    ui_coord(ev.scrollingDeltaX())
                                 } else {
-                                    ev.scrollingDeltaX() as f32 * 24.0
+                                    ui_coord(ev.scrollingDeltaX()) * 24.0
                                 };
                                 if composite_scene.scroll_region_at(mx, my).is_some_and(|reg| {
                                     shell.store.scroll_table(
@@ -5925,8 +5960,8 @@ mod macos_app {
                             if ev.windowNumber() == window.windowNumber() =>
                         {
                             let pt = ev.locationInWindow();
-                            let x = pt.x as f32;
-                            let y = (size.height - pt.y) as f32;
+                            let x = ui_coord(pt.x);
+                            let y = ui_coord(size.height - pt.y);
                             // Always yield native window resize edges/corners (and traffic lights
                             // on unfocused windows) directly to AppKit via `with_resize_hook` below.
                             let in_traffic_lights = chrome.in_traffic_lights(x, y);
@@ -5936,7 +5971,7 @@ mod macos_app {
                             let window_drag_gesture = ev
                                 .modifierFlags()
                                 .contains(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
-                            let yield_to_appkit = on_resize_edge(x, y, size.width as f32, size.height as f32)
+                            let yield_to_appkit = on_resize_edge(x, y, ui_coord(size.width), ui_coord(size.height))
                                 || (!window.isKeyWindow() && in_traffic_lights)
                                 || window_drag_gesture;
                             if yield_to_appkit {
@@ -5976,8 +6011,8 @@ mod macos_app {
                             }
                             // Let macOS AppKit handle native window edge/corner resize drags directly!
                             if !yield_to_appkit {
-                                let in_sidebar = chrome.sidebar_contains(x, y, size.height as f32);
-                                let in_header = chrome.header_contains(x, y, size.height as f32);
+                                let in_sidebar = chrome.sidebar_contains(x, y, ui_coord(size.height));
+                                let in_header = chrome.header_contains(x, y, ui_coord(size.height));
                                 // 1. Grabbing a tiled split divider starts live drag resize!
                                 if !in_sidebar {
                                     if let Some(&sh) = tile_layout.handles.iter().find(|h| h.hit_rect.contains(x, y)) {
@@ -6083,10 +6118,8 @@ mod macos_app {
                                                 }
                                             }
                                             HitAction::ResetZoom => {
-                                                panes
-                                                    .get_mut(&wm.focused_pane())
-                                                    .expect("focused pane must exist")
-                                                    .font_points = FONT_POINTS;
+                                                let Some(pane) = panes.get_mut(&wm.focused_pane()) else { continue };
+                                                pane.font_points = FONT_POINTS;
                                                 zoom_changed = true;
                                                 dirty = true;
                                             }
@@ -6250,7 +6283,7 @@ mod macos_app {
                                             | HitAction::AgentCancelKill => {}
                                         }
                                     }
-                                    if chrome.sidebar_contains(x, y, size.height as f32) {
+                                    if chrome.sidebar_contains(x, y, ui_coord(size.height)) {
                                         active_popover = None;
                                         dirty = true;
                                         continue;
@@ -6272,9 +6305,7 @@ mod macos_app {
                                     }
                                 }
                             }
-                            let shell = panes
-                                .get_mut(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
                             if !yield_to_appkit
                                 && shell.agent_hub.is_some()
                             {
@@ -6483,7 +6514,7 @@ mod macos_app {
                                             {
                                                 let vis = if shell.sysmon_fullscreen {
                                                     blaze_shell::sysmon_view::visible_rows_for_height(
-                                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                                        Some((ui_coord(size.height) - TOP_BAR_H - 12.0).max(200.0)),
                                                         true,
                                                         sm.filter_focused || !sm.filter_input.is_empty(),
                                                     )
@@ -6625,7 +6656,7 @@ mod macos_app {
                                             dirty = true;
                                         }
                                         HitAction::ResizeTableColumn { block, col, col_x0 } => {
-                                            dragging_table_col = Some((block, col, col_x0 as f32));
+                                            dragging_table_col = Some((block, col, ui_coord(f64::from(col_x0))));
                                             active_popover = None;
                                             apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
                                         }
@@ -6832,8 +6863,8 @@ mod macos_app {
                                     let m = fonts.cell_metrics(shell.font_points);
                                     let [ox, oy] = composite_scene.composer_text_origin;
                                     let line_step = (m.ch + 2.0).max(1.0);
-                                    let line = ((y - oy).max(0.0) / line_step).floor() as usize;
-                                    let col = (((x - ox).max(0.0) + m.cw * 0.45) / m.cw).floor() as usize;
+                                    let line = ui_index((y - oy).max(0.0) / line_step);
+                                    let col = ui_index(((x - ox).max(0.0) + m.cw * 0.45) / m.cw);
                                     let clicks = ev.clickCount();
                                     let shift = ev.modifierFlags().contains(NSEventModifierFlags::Shift);
                                     if clicks >= 3 {
@@ -6865,7 +6896,7 @@ mod macos_app {
                                 }
 
                                 // Drag-select (or double/triple click) any rendered block/terminal output text!
-                                if !chrome.sidebar_contains(x, y, size.height as f32) {
+                                if !chrome.sidebar_contains(x, y, ui_coord(size.height)) {
                                     shell.editor.selection_anchor = None;
                                     let m = fonts.cell_metrics(shell.font_points);
                                     let clicks = ev.clickCount();
@@ -6878,10 +6909,7 @@ mod macos_app {
                                             clicks >= 3,
                                             TOP_BAR_H,
                                         ) {
-                                            output_selection = Some(TextSelection {
-                                                anchor: [sel.anchor[0], sel.anchor[1] + shell.scroll_y],
-                                                head: [sel.head[0], sel.head[1] + shell.scroll_y],
-                                            });
+                                            output_selection = Some(offset_selection(sel, 0.0, shell.scroll_y));
                                         } else {
                                             output_selection = None;
                                         }
@@ -6900,14 +6928,14 @@ mod macos_app {
                         }
                         NSEventType::MouseMoved if window.isKeyWindow() => {
                             let pt = ev.locationInWindow();
-                            let x = pt.x as f32;
-                            let y = (size.height - pt.y) as f32;
+                            let x = ui_coord(pt.x);
+                            let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
                             // Dia-style peek: resting the pointer on the window's left edge
                             // slides the hidden sidebar in over the content; leaving it slides
                             // it back out.
                             if !sidebar.docked() {
-                                let vh = size.height as f32;
+                                let vh = ui_coord(size.height);
                                 let inside_y = (0.0..=vh).contains(&y);
                                 let peek = if sidebar.peeking() {
                                     inside_y
@@ -6921,11 +6949,9 @@ mod macos_app {
                                 }
                             }
                             let in_traffic_lights = chrome.in_traffic_lights(x, y);
-                            let near_resize_edge = on_resize_edge(x, y, size.width as f32, size.height as f32);
-                            let in_window = x >= 0.0 && y >= 0.0 && x <= size.width as f32 && y <= size.height as f32;
-                            let shell = panes
-                                .get(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let near_resize_edge = on_resize_edge(x, y, ui_coord(size.width), ui_coord(size.height));
+                            let in_window = x >= 0.0 && y >= 0.0 && x <= ui_coord(size.width) && y <= ui_coord(size.height);
+                            let Some(shell) = panes.get(&wm.focused_pane()) else { continue };
                             if in_window && !in_traffic_lights && !near_resize_edge {
                                 // Smooth native hover popover tracking:
                                 // - For interactive prompt menus (branches/dir/changes), keep alive while
@@ -7034,7 +7060,7 @@ mod macos_app {
                                     dirty = true;
                                 }
 
-                                if chrome.sidebar_contains(x, y, size.height as f32) {
+                                if chrome.sidebar_contains(x, y, ui_coord(size.height)) {
                                     dirty = true;
                                 }
                                 let hovered_link = if let Some(HitAction::OpenLink { href, .. }) =
@@ -7062,8 +7088,8 @@ mod macos_app {
                                     selecting_composer || selecting_output,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 continue;
@@ -7093,8 +7119,8 @@ mod macos_app {
                         }
                         NSEventType::LeftMouseDragged if window.isKeyWindow() => {
                             let pt = ev.locationInWindow();
-                            let x = pt.x as f32;
-                            let y = (size.height - pt.y) as f32;
+                            let x = ui_coord(pt.x);
+                            let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
                             if let Some(sh) = dragging_split {
                                 let ratio = match sh.axis {
@@ -7137,7 +7163,7 @@ mod macos_app {
                                     .find(|p| p.focused)
                                     .map(|p| p.rect.into())
                                     .unwrap_or_else(|| {
-                                        HitRect::new(0.0, 0.0, size.width as f32, size.height as f32)
+                                        HitRect::new(0.0, 0.0, ui_coord(size.width), ui_coord(size.height))
                                     });
                                 let pw = (pane_rect.x1 - pane_rect.x0).max(240.0);
                                 let ratio = (x - pane_rect.x0) / pw;
@@ -7150,9 +7176,7 @@ mod macos_app {
                                 apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
                                 continue;
                             }
-                            let shell = panes
-                                .get_mut(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
                             if let Some(d) = &mut pending_drag {
                                 d.x = x;
                                 d.y = y;
@@ -7162,7 +7186,7 @@ mod macos_app {
                                 if d.active {
                                     let cr = composite_scene.composer_rect;
                                     d.over_composer = cr.contains(x, y)
-                                        || (y >= cr.y0 && y <= size.height as f32 && x >= cr.x0 && x <= cr.x1);
+                                        || (y >= cr.y0 && y <= ui_coord(size.height) && x >= cr.x0 && x <= cr.x1);
                                     apply_cursor(&mut cur_cursor, CursorKind::ClosedHand);
                                     dirty = true;
                                 }
@@ -7172,8 +7196,8 @@ mod macos_app {
                                 let m = fonts.cell_metrics(shell.font_points);
                                 let [ox, oy] = composite_scene.composer_text_origin;
                                 let line_step = (m.ch + 2.0).max(1.0);
-                                let line = ((y - oy).max(0.0) / line_step).floor() as usize;
-                                let col = (((x - ox).max(0.0) + m.cw * 0.45) / m.cw).floor() as usize;
+                                let line = ui_index((y - oy).max(0.0) / line_step);
+                                let col = ui_index(((x - ox).max(0.0) + m.cw * 0.45) / m.cw);
                                 shell.editor.set_cursor_at_line_col(line, col, true);
                                 apply_cursor(&mut cur_cursor, CursorKind::IBeam);
                                 dirty = true;
@@ -7190,8 +7214,8 @@ mod macos_app {
                         }
                         NSEventType::LeftMouseUp => {
                             let pt = ev.locationInWindow();
-                            let x = pt.x as f32;
-                            let y = (size.height - pt.y) as f32;
+                            let x = ui_coord(pt.x);
+                            let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
                             if dragging_table_col.take().is_some() {
                                 apply_cursor(&mut cur_cursor, CursorKind::Arrow);
@@ -7217,19 +7241,17 @@ mod macos_app {
                                     false,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 continue;
                             }
-                            let shell = panes
-                                .get_mut(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
                             if let Some(d) = pending_drag.take() {
                                 let cr = composite_scene.composer_rect;
                                 let dropped_in_prompt = cr.contains(x, y)
-                                    || (y >= cr.y0 && y <= size.height as f32 && x >= cr.x0 && x <= cr.x1);
+                                    || (y >= cr.y0 && y <= ui_coord(size.height) && x >= cr.x0 && x <= cr.x1);
                                 if d.active && dropped_in_prompt {
                                     shell.editor.enter_vim_insert();
                                     shell.editor.insert_dropped_token(&d.payload.insert_text);
@@ -7271,8 +7293,8 @@ mod macos_app {
                                     false,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 dirty = true;
@@ -7289,8 +7311,8 @@ mod macos_app {
                                     false,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 continue;
@@ -7298,7 +7320,9 @@ mod macos_app {
                             if selecting_output {
                                 selecting_output = false;
                                 if output_selection.as_ref().is_some_and(|sel| {
-                                    (sel.head[0] - sel.anchor[0]).hypot(sel.head[1] - sel.anchor[1]) < 3.0
+                                    let [ax, ay] = sel.anchor;
+                                    let [hx, hy] = sel.head;
+                                    (hx - ax).hypot(hy - ay) < 3.0
                                 }) {
                                     output_selection = None;
                                     dirty = true;
@@ -7312,8 +7336,8 @@ mod macos_app {
                                     false,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 continue;
@@ -7474,7 +7498,7 @@ mod macos_app {
                             sm.engine.ingest(snap);
                             let vis = if pane.sysmon_fullscreen {
                                 blaze_shell::sysmon_view::visible_rows_for_height(
-                                    Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                    Some((ui_coord(size.height) - TOP_BAR_H - 12.0).max(200.0)),
                                     true,
                                     sm.filter_focused || !sm.filter_input.is_empty(),
                                 )
@@ -7526,7 +7550,11 @@ mod macos_app {
                             if let Some(BlockBody::Terminal { term, .. }) =
                                 pane.store.block_mut(ap.block_id).map(|blk| &mut blk.body)
                             {
-                                term.feed(&pty_buf[..n]);
+                                let Some(bytes) = pty_buf.get(..n) else {
+                                    eprintln!("blaze-shell: invalid PTY read length {n}");
+                                    return PtyRead::Closed;
+                                };
+                                term.feed(bytes);
                                 let replies = term.take_replies();
                                 if !replies.is_empty() {
                                     ap.pty.write_all(&replies);
@@ -7560,7 +7588,7 @@ mod macos_app {
                         || ap.pty.try_wait(),
                     );
                     if let Some(code) = status {
-                        let ns = ap.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        let ns = u64::try_from(ap.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         pty_finished = Some((ap.block_id, code, ns));
                         let drain_deadline = Instant::now() + core::time::Duration::from_millis(15);
                         while Instant::now() < drain_deadline {
@@ -7579,7 +7607,8 @@ mod macos_app {
                     pane.pty_focused = false;
                     pane.pty_inline_rows_override = None;
                     pane.active_pty = None;
-                    let visible = pane.store.finish_run(block_id, code, dur_ns, |_| {});
+                    let visible = pane.store.block(block_id).is_some()
+                        && pane.store.finish_run(block_id, code, dur_ns, |_| {});
                     if let Some(blk) = pane.store.block_mut(block_id) {
                         if let BlockBody::Terminal { running, exit_code, .. } = &mut blk.body {
                             *running = false;
@@ -7607,9 +7636,9 @@ mod macos_app {
                     alt_screen_entered.push(pid);
                 }
             }
-            if !alt_screen_entered.is_empty() {
+            if let Some(first) = alt_screen_entered.first() {
                 let home = panes
-                    .get(&alt_screen_entered[0])
+                    .get(first)
                     .map(|p| p.home.as_str().to_owned())
                     .unwrap_or_default();
                 let cfg = blaze_shell::config::load_cached(&home);
@@ -7688,8 +7717,8 @@ mod macos_app {
                 // Size terminals for where the sidebar is heading, not for each frame of its
                 // motion, so programs see one resize per toggle.
                 let area = sidebar
-                    .settled_chrome(size.width as f32)
-                    .content(size.width as f32, size.height as f32);
+                    .settled_chrome(ui_coord(size.width))
+                    .content(ui_coord(size.width), ui_coord(size.height));
                 let next_tl = wm.layout(area.into(), TILE_GAP);
                 sync_pty_sizes(&mut panes, &next_tl, &mut fonts, scale);
                 pty_sizes_dirty = false;
@@ -7743,8 +7772,8 @@ mod macos_app {
                 let (mut scene, next_tl) = build_window_scene(
                     &wm,
                     &mut panes,
-                    size.width as f32,
-                    size.height as f32,
+                    ui_coord(size.width),
+                    ui_coord(size.height),
                     &mut fonts,
                     cursor_vis,
                     frame_now,
@@ -7777,7 +7806,7 @@ mod macos_app {
                             let delta = blaze_shell::find::scroll_delta_for_match(
                                 &fm,
                                 TOP_BAR_H,
-                                size.height as f32,
+                                ui_coord(size.height),
                             );
                             if delta.abs() > 1.0 {
                                 if let Some(pane) = panes.get_mut(&wm.focused_pane()) {
@@ -7789,8 +7818,8 @@ mod macos_app {
                                     let (mut rescene, next_tl2) = build_window_scene(
                                         &wm,
                                         &mut panes,
-                                        size.width as f32,
-                                        size.height as f32,
+                                        ui_coord(size.width),
+                                        ui_coord(size.height),
                                         &mut fonts,
                                         cursor_vis,
                                         frame_now,
@@ -7823,8 +7852,10 @@ mod macos_app {
 
                 // Detect significant cursor jump to trigger Ghostty eased sweep trail!
                 if let (Some(prev), Some(curr)) = (last_cursor_rect, scene.cursor_rect) {
-                    let dx = (curr[0] + curr[2] * 0.5) - (prev[0] + prev[2] * 0.5);
-                    let dy = (curr[1] + curr[3] * 0.5) - (prev[1] + prev[3] * 0.5);
+                    let [px, py, pw, ph] = prev;
+                    let [x, y, w, h] = curr;
+                    let dx = (x + w * 0.5) - (px + pw * 0.5);
+                    let dy = (y + h * 0.5) - (py + ph * 0.5);
                     if dx.hypot(dy) > 10.0 {
                         trail_prev = Some(prev);
                         trail_start = Some(Instant::now());
@@ -7848,10 +7879,10 @@ mod macos_app {
                         && window.isKeyWindow()
                         && mx >= 0.0
                         && my >= 0.0
-                        && mx <= size.width as f32
-                        && my <= size.height as f32
+                        && mx <= ui_coord(size.width)
+                        && my <= ui_coord(size.height)
                         && !chrome.in_traffic_lights(mx, my)
-                        && !on_resize_edge(mx, my, size.width as f32, size.height as f32)
+                        && !on_resize_edge(mx, my, ui_coord(size.width), ui_coord(size.height))
                     {
                         let alt_scr = panes
                             .get(&wm.focused_pane())
@@ -7865,8 +7896,8 @@ mod macos_app {
                             selecting_composer || selecting_output,
                             mx,
                             my,
-                            size.width as f32,
-                            size.height as f32,
+                            ui_coord(size.width),
+                            ui_coord(size.height),
                         );
                         apply_cursor(&mut cur_cursor, next);
                     }

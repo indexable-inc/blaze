@@ -120,7 +120,9 @@ pub fn workspace_hash_hex(workspace_root: &str) -> [u8; WORKSPACE_HASH_HEX_LEN] 
     let digest = hasher.finalize();
     let full_hex = blaze_hex::encode_array::<32, 64>(&digest);
     let mut out = [0u8; WORKSPACE_HASH_HEX_LEN];
-    out.copy_from_slice(&full_hex[..WORKSPACE_HASH_HEX_LEN]);
+    for (dst, src) in out.iter_mut().zip(full_hex.iter()) {
+        *dst = *src;
+    }
     out
 }
 
@@ -304,7 +306,9 @@ pub fn encode_session_request(
             }
             Ok(CompactString::from_str(s.as_str()))
         }
-        Err(_) => unreachable!("SessionRequest contains only JSON-safe values"),
+        Err(err) => Err(CompactString::from_str(
+            blaze_own::format_in!(alloc, "cannot encode session request: {err}").as_str(),
+        )),
     }
 }
 
@@ -336,7 +340,7 @@ pub fn decode_session_request(
                     Some(c) => match c.one_of(&["tab", "tty"])? {
                         0 => OutputFormat::Tab,
                         1 => OutputFormat::Tty,
-                        _ => unreachable!(),
+                        _ => return Err(c.invalid("format", &"unknown output format")),
                     },
                     None => OutputFormat::Tab,
                 };
@@ -350,7 +354,7 @@ pub fn decode_session_request(
             1 => SessionRequest::Reset,
             2 => SessionRequest::Close,
             3 => SessionRequest::Ping,
-            _ => unreachable!(),
+            _ => return Err(cursor.invalid("op", &"unknown session operation")),
         };
         if let Some(old) = replace_linear(&mut built, Some(req)) {
             old.free();
@@ -437,7 +441,9 @@ pub fn encode_session_reply(
             }
             Ok(CompactString::from_str(s.as_str()))
         }
-        Err(_) => unreachable!("SessionReply contains only JSON-safe values"),
+        Err(err) => Err(CompactString::from_str(
+            blaze_own::format_in!(alloc, "cannot encode session reply: {err}").as_str(),
+        )),
     }
 }
 
@@ -468,7 +474,7 @@ pub fn decode_session_reply(
                 let msg = f.cursor("message")?.text()?;
                 SessionReply::Error(CompactString::from_str(msg))
             }
-            _ => unreachable!(),
+            _ => return Err(cursor.invalid("kind", &"unknown session reply kind")),
         };
         if let Some(old) = replace_linear(&mut built, Some(reply)) {
             old.free();

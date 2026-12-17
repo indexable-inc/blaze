@@ -497,7 +497,7 @@ pub(crate) fn is_valid_image_bytes(bytes: &[u8]) -> bool {
     }
     let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     let is_jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
-    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_webp = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP");
     is_png || is_jpeg || is_webp
 }
 

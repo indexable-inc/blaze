@@ -279,13 +279,11 @@ fn mad_and_iqr_sorted(sorted: &[f64], scratch: &mut [f64]) -> (f64, f64) {
         return (0.0, 0.0);
     }
     let med = median_sorted(sorted);
-    let mut i = 0usize;
-    while i < n {
-        scratch[i] = fabs(sorted[i] - med);
-        i += 1;
+    for (slot, &value) in scratch.iter_mut().zip(sorted) {
+        *slot = fabs(value - med);
     }
-    sort_f64(&mut scratch[..n]);
-    let mad = median_sorted(&scratch[..n]);
+    sort_f64(scratch);
+    let mad = median_sorted(scratch);
     let q1 = quantile_sorted(sorted, 0.25);
     let q3 = quantile_sorted(sorted, 0.75);
     (mad, (q3 - q1).max(0.0))
@@ -294,37 +292,32 @@ fn mad_and_iqr_sorted(sorted: &[f64], scratch: &mut [f64]) -> (f64, f64) {
 /// Counts pairs `(i, j)` with `0 <= i <= j < sorted.len()` such that
 /// their average is at most `target` in `O(N)` time using a monotone two-pointer walk.
 fn count_walsh_le(sorted: &[f64], target: f64) -> Result<u128, core::num::TryFromIntError> {
-    let n = sorted.len();
-    if n == 0 {
-        return Ok(0);
-    }
     let mut count = 0u128;
-    let mut j = n - 1;
-    let mut i = 0usize;
-    while i <= j {
-        while j > i && midpoint(sorted[i], sorted[j]) > target {
-            j -= 1;
+    let mut remaining = sorted;
+    while let Some((&left, tail)) = remaining.split_first() {
+        remaining = tail;
+        while let Some((&right, shorter)) = remaining.split_last() {
+            if midpoint(left, right) <= target {
+                break;
+            }
+            remaining = shorter;
         }
-        if midpoint(sorted[i], sorted[j]) <= target {
-            let span = (j - i) + 1;
-            count += u128::try_from(span)?;
-        } else {
+        if remaining.is_empty() && midpoint(left, left) > target {
             break;
         }
-        i += 1;
+        count += u128::try_from(remaining.len() + 1)?;
     }
     Ok(count)
 }
 
-/// Finds the 1-indexed `rank`-th smallest Walsh average `0.5 * (sorted[i] + sorted[j])` (`i <= j`)
+/// Finds the 1-indexed `rank`-th smallest Walsh average
 /// via 64 iterations of bisection in `O(N)` memoryless steps.
 fn select_walsh_average(sorted: &[f64], rank: u128) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
+    let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
         return 0.0;
-    }
-    if sorted[0] == sorted[n - 1] {
-        return sorted[0];
+    };
+    if first == last {
+        return first;
     }
     // Bisect representable values. Arithmetic bisection can leave a nonzero
     // residual at an exact zero median, changing a strict gate decision.
@@ -334,8 +327,8 @@ fn select_walsh_average(sorted: &[f64], rank: u128) -> f64 {
         if bits & SIGN == 0 { bits ^ SIGN } else { !bits }
     };
     let value = |k: u64| f64::from_bits(if k & SIGN == 0 { !k } else { k ^ SIGN });
-    let mut lo = key(sorted[0]);
-    let mut hi = key(sorted[n - 1]);
+    let mut lo = key(first);
+    let mut hi = key(last);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         match count_walsh_le(sorted, value(mid)) {
@@ -352,15 +345,15 @@ fn select_walsh_average(sorted: &[f64], rank: u128) -> f64 {
 /// Returns NaN if any Walsh average is undefined or a rank cannot be represented.
 pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
     let n = sorted.len();
-    if n == 0 {
+    let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
         return 0.0;
-    }
+    };
     if n == 1 {
-        return sorted[0];
+        return first;
     }
     // In total order NaNs sort at the ends. Opposite infinities also give
     // an unordered average, which invalidates the monotone rank predicate.
-    if midpoint(sorted[0], sorted[n - 1]).is_nan() {
+    if midpoint(first, last).is_nan() {
         return f64::NAN;
     }
     // Widen before multiplying. Even a 2^32-element slice overflows u64 here.
@@ -384,29 +377,16 @@ pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
 /// Uses exact mid-ranks for ties, tie-corrected variance `n(n+1)(2n+1)/24 - sum(t^3 - t)/48`,
 /// and a `0.5` continuity correction on the normal z-score.
 pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
-    let mut abs_vals = [0.0f64; MAX_PAIRS];
-    let mut signs = [0i8; MAX_PAIRS];
-    let mut order = [0u16; MAX_PAIRS];
+    // Keep the sign with each magnitude so sorting needs no parallel index table.
+    let mut storage = [0.0f64; MAX_PAIRS];
     let mut non_zero_n = 0usize;
-
-    let limit = diffs.len().min(MAX_PAIRS);
-    let mut i = 0usize;
-    while i < limit {
-        let d = diffs[i];
-        let ad = fabs(d);
-        if ad > 0.0 && d.is_finite() {
-            abs_vals[non_zero_n] = ad;
-            signs[non_zero_n] = if d > 0.0 { 1 } else { -1 };
-            order[non_zero_n] = match u16::try_from(non_zero_n) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            non_zero_n += 1;
-        }
-        i += 1;
+    for (slot, &d) in storage.iter_mut().zip(
+        diffs.iter().take(MAX_PAIRS).filter(|&&d| d.is_finite() && d != 0.0),
+    ) {
+        *slot = d;
+        non_zero_n += 1;
     }
-
-    if non_zero_n == 0 {
+    let Some(values) = storage.get_mut(..non_zero_n).filter(|v| !v.is_empty()) else {
         return WilcoxonResult {
             w_plus: 0.0,
             w_minus: 0.0,
@@ -414,38 +394,29 @@ pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
             z_score: 0.0,
             two_sided_p: 1.0,
         };
-    }
-
-    // Iterative heapsort on `order[..non_zero_n]` keyed by `abs_vals[idx]`.
-    sort_indices_by_f64(&mut order[..non_zero_n], &abs_vals);
+    };
+    values.sort_unstable_by(|a, b| fabs(*a).total_cmp(&fabs(*b)));
 
     let mut w_plus = 0.0f64;
     let mut w_minus = 0.0f64;
     let mut tie_correction = 0.0f64;
-
     let mut idx = 0usize;
-    while idx < non_zero_n {
-        let val = abs_vals[usize::from(order[idx])];
+    let mut ranks = values.iter().peekable();
+    while let Some(&d) = ranks.next() {
+        let mut positives = usize::from(d > 0.0);
         let mut end = idx + 1;
-        while end < non_zero_n && abs_vals[usize::from(order[end])] == val {
+        while let Some(&tied) = ranks.next_if(|&&next| fabs(next) == fabs(d)) {
+            positives += usize::from(tied > 0.0);
             end += 1;
         }
-        // Ranks are 1-based: (idx + 1) ..= end; average rank is 0.5 * ((idx + 1) + end).
         let avg_rank = 0.5 * usize_to_f64(idx + 1 + end);
         let tie_len = end - idx;
         if tie_len > 1 {
             let t = usize_to_f64(tie_len);
             tie_correction += (t * t * t - t) / 48.0;
         }
-        let mut k = idx;
-        while k < end {
-            if signs[usize::from(order[k])] > 0 {
-                w_plus += avg_rank;
-            } else {
-                w_minus += avg_rank;
-            }
-            k += 1;
-        }
+        w_plus += avg_rank * usize_to_f64(positives);
+        w_minus += avg_rank * usize_to_f64(tie_len - positives);
         idx = end;
     }
 
@@ -475,12 +446,7 @@ pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
     // Use exact signed-rank permutation distribution for small untied samples (`n <= 16`) so
     // small-sample p-values are exact (e.g. n=4 all-positive => p = 0.125, never anti-conservative).
     let two_sided_p = if non_zero_n <= 16 && tie_correction == 0.0 {
-        let w_min_f = if w_plus < w_minus { w_plus } else { w_minus };
-        let w_min = match usize::try_from(f64_to_i64_round(w_min_f)) {
-            Ok(v) => v,
-            Err(_) => 0,
-        };
-        exact_wilcoxon_two_sided_p(non_zero_n, w_min)
+        exact_wilcoxon_two_sided_p(non_zero_n, w_plus.min(w_minus))
     } else {
         normal_two_sided_p(z_score)
     };
@@ -488,76 +454,27 @@ pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
 }
 
 /// Exact two-sided Wilcoxon signed-rank p-value for untied `n <= 16` via subset-sum DP.
-fn exact_wilcoxon_two_sided_p(n: usize, w_min: usize) -> f64 {
+fn exact_wilcoxon_two_sided_p(n: usize, w_min: f64) -> f64 {
     const MAX_EXACT_SUM: usize = 16 * 17 / 2; // 136
-    let max_sum = (n * (n + 1) / 2).min(MAX_EXACT_SUM);
     let mut ways = [0u64; MAX_EXACT_SUM + 1];
-    ways[0] = 1;
-    let mut r = 1usize;
-    while r <= n {
-        let mut s = max_sum;
-        while s >= r {
-            ways[s] = ways[s].saturating_add(ways[s - r]);
-            s -= 1;
+    let [initial, ..] = &mut ways;
+    *initial = 1;
+    for r in 1..=n {
+        let previous = ways;
+        let active = r * (r + 1) / 2 + 1;
+        for (sum, addend) in ways.iter_mut().take(active).skip(r).zip(previous.iter()) {
+            *sum = sum.saturating_add(*addend);
         }
-        r += 1;
     }
-    let limit = w_min.min(max_sum);
     let mut tail = 0u64;
-    let mut s = 0usize;
-    while s <= limit {
-        tail = tail.saturating_add(ways[s]);
-        s += 1;
+    for (sum, &count) in ways.iter().enumerate() {
+        if usize_to_f64(sum) > w_min {
+            break;
+        }
+        tail += count;
     }
     let total = 1u64 << n;
     (2.0 * u64_to_f64(tail) / u64_to_f64(total)).clamp(0.0, 1.0)
-}
-
-/// Iterative in-place heapsort over index slice `order` ordered by `keys[idx]`.
-fn sort_indices_by_f64(order: &mut [u16], keys: &[f64]) {
-    let len = order.len();
-    if len <= 1 {
-        return;
-    }
-    let mut start = len / 2;
-    while start > 0 {
-        start -= 1;
-        sift_down_indices(order, keys, start, len);
-    }
-    let mut end = len;
-    while end > 1 {
-        end -= 1;
-        order.swap(0, end);
-        sift_down_indices(order, keys, 0, end);
-    }
-}
-
-#[inline]
-fn sift_down_indices(order: &mut [u16], keys: &[f64], mut root: usize, end: usize) {
-    loop {
-        let left = root * 2 + 1;
-        if left >= end {
-            break;
-        }
-        let mut largest = root;
-        if keys[usize::from(order[largest])].total_cmp(&keys[usize::from(order[left])])
-            == core::cmp::Ordering::Less
-        {
-            largest = left;
-        }
-        let right = left + 1;
-        if right < end
-            && keys[usize::from(order[largest])].total_cmp(&keys[usize::from(order[right])])
-                == core::cmp::Ordering::Less
-        {
-            largest = right;
-        }
-        if largest == root {
-            break;
-        }
-        order.swap(root, largest);
-        root = largest;
-    }
 }
 
 /// Deterministic seeded paired bootstrap percentile confidence interval over paired log-ratios.
@@ -571,39 +488,37 @@ fn paired_bootstrap_ci(
     seed: u64,
     resamples: usize,
     confidence_level_bps: u32,
-) -> ConfidenceInterval {
+) -> Result<ConfidenceInterval, StatsError> {
     let n = diffs.len();
     let count = resamples.clamp(64, MAX_BOOTSTRAP_RESAMPLES);
     let mut rng = SplitMix64::new(seed ^ 0x517c_c1b7_2722_0a95);
     let mut estimates = [0.0f64; MAX_BOOTSTRAP_RESAMPLES];
 
-    let mut r = 0usize;
-    while r < count {
-        let mut i = 0usize;
-        while i < n {
-            let pick = rng.index(n);
-            sample_buf[i] = diffs[pick];
-            i += 1;
+    let estimates = estimates.get_mut(..count).ok_or(StatsError::InvalidPolicy {
+        reason: "bootstrap resamples exceed storage",
+    })?;
+    for estimate in estimates.iter_mut() {
+        for slot in sample_buf.iter_mut() {
+            *slot = *diffs.get(rng.index(n)).ok_or(StatsError::EmptySamples)?;
         }
-        sort_f64(&mut sample_buf[..n]);
-        estimates[r] = hodges_lehmann_sorted(&sample_buf[..n]);
-        r += 1;
+        sort_f64(sample_buf);
+        *estimate = hodges_lehmann_sorted(sample_buf);
     }
 
-    sort_f64(&mut estimates[..count]);
+    sort_f64(estimates);
     let alpha = 1.0 - (f64::from(confidence_level_bps) / 10_000.0);
     let lo_q = (0.5 * alpha).clamp(0.0, 0.5);
     let hi_q = (1.0 - 0.5 * alpha).clamp(0.5, 1.0);
-    let lower_log_ratio = quantile_sorted(&estimates[..count], lo_q);
-    let upper_log_ratio = quantile_sorted(&estimates[..count], hi_q);
+    let lower_log_ratio = quantile_sorted(estimates, lo_q);
+    let upper_log_ratio = quantile_sorted(estimates, hi_q);
 
-    ConfidenceInterval {
+    Ok(ConfidenceInterval {
         lower_log_ratio,
         upper_log_ratio,
         lower_speedup_pct: log_ratio_to_speedup_pct(upper_log_ratio),
         upper_speedup_pct: log_ratio_to_speedup_pct(lower_log_ratio),
         confidence_level_bps,
-    }
+    })
 }
 
 /// Evaluates the final [`BenchVerdict`] from paired stats, policy, and optional silicon delta.
@@ -685,21 +600,21 @@ pub fn analyze_paired_scaled(
     if n == 0 {
         return Err(StatsError::EmptySamples);
     }
-    if n > MAX_PAIRS {
-        return Err(StatsError::TooManySamples { count: n, max: MAX_PAIRS });
-    }
-
     let batch_f = u64_to_f64(batch_iters);
     let mut base_ns = [0.0f64; MAX_PAIRS];
     let mut cand_ns = [0.0f64; MAX_PAIRS];
     let mut diffs = [0.0f64; MAX_PAIRS];
     let mut scratch = [0.0f64; MAX_PAIRS];
+    let too_many = StatsError::TooManySamples { count: n, max: MAX_PAIRS };
+    let base_ns = base_ns.get_mut(..n).ok_or(too_many)?;
+    let cand_ns = cand_ns.get_mut(..n).ok_or(too_many)?;
+    let diffs = diffs.get_mut(..n).ok_or(too_many)?;
+    let scratch = scratch.get_mut(..n).ok_or(too_many)?;
     let mut ab_order_count = 0usize;
     let mut ba_order_count = 0usize;
 
-    let mut i = 0usize;
-    while i < n {
-        let s = samples[i];
+    let slots = base_ns.iter_mut().zip(cand_ns.iter_mut()).zip(diffs.iter_mut());
+    for (i, (s, ((base, cand), diff))) in samples.iter().zip(slots).enumerate() {
         if s.baseline_ns == 0 || s.candidate_ns == 0 {
             return Err(StatsError::ZeroDuration {
                 index: i,
@@ -713,36 +628,34 @@ pub fn analyze_paired_scaled(
         }
         let a = u64_to_f64(s.baseline_ns);
         let b = u64_to_f64(s.candidate_ns);
-        base_ns[i] = a / batch_f;
-        cand_ns[i] = b / batch_f;
-        diffs[i] = ln(b / a);
-        i += 1;
+        *base = a / batch_f;
+        *cand = b / batch_f;
+        *diff = ln(b / a);
     }
 
     // Sort baseline & candidate per-iteration distributions for medians/MAD/IQR.
-    sort_f64(&mut base_ns[..n]);
-    sort_f64(&mut cand_ns[..n]);
-    let baseline_median_ns = median_sorted(&base_ns[..n]);
-    let candidate_median_ns = median_sorted(&cand_ns[..n]);
-    let (baseline_mad_ns, baseline_iqr_ns) = mad_and_iqr_sorted(&base_ns[..n], &mut scratch[..n]);
-    let (candidate_mad_ns, candidate_iqr_ns) =
-        mad_and_iqr_sorted(&cand_ns[..n], &mut scratch[..n]);
+    sort_f64(base_ns);
+    sort_f64(cand_ns);
+    let baseline_median_ns = median_sorted(base_ns);
+    let candidate_median_ns = median_sorted(cand_ns);
+    let (baseline_mad_ns, baseline_iqr_ns) = mad_and_iqr_sorted(base_ns, scratch);
+    let (candidate_mad_ns, candidate_iqr_ns) = mad_and_iqr_sorted(cand_ns, scratch);
 
     // Wilcoxon & bootstrap run on paired log-ratios.
-    let wilcoxon = wilcoxon_signed_rank(&diffs[..n]);
+    let wilcoxon = wilcoxon_signed_rank(diffs);
     let ci = paired_bootstrap_ci(
-        &diffs[..n],
-        &mut scratch[..n],
+        diffs,
+        scratch,
         seed,
         policy.bootstrap_resamples,
         policy.confidence_level_bps,
-    );
+    )?;
 
     // Sort diffs for median, Hodges-Lehmann, MAD, and IQR.
-    sort_f64(&mut diffs[..n]);
-    let median_log_ratio = median_sorted(&diffs[..n]);
-    let hodges_lehmann_log_ratio = hodges_lehmann_sorted(&diffs[..n]);
-    let (log_ratio_mad, log_ratio_iqr) = mad_and_iqr_sorted(&diffs[..n], &mut scratch[..n]);
+    sort_f64(diffs);
+    let median_log_ratio = median_sorted(diffs);
+    let hodges_lehmann_log_ratio = hodges_lehmann_sorted(diffs);
+    let (log_ratio_mad, log_ratio_iqr) = mad_and_iqr_sorted(diffs, scratch);
 
     let speedup_pct = log_ratio_to_speedup_pct(hodges_lehmann_log_ratio);
     let speedup_bps = f64_to_i64_round(speedup_pct * 100.0);
@@ -814,67 +727,56 @@ pub fn analyze_unpaired(
 ) -> Result<UnpairedStats, StatsError> {
     let na = baseline_ns.len();
     let nb = candidate_ns.len();
-    if na == 0 || nb == 0 {
-        return Err(StatsError::EmptySamples);
-    }
-    if na > MAX_PAIRS {
-        return Err(StatsError::TooManySamples { count: na, max: MAX_PAIRS });
-    }
-    if nb > MAX_PAIRS {
-        return Err(StatsError::TooManySamples { count: nb, max: MAX_PAIRS });
-    }
-
+    let &first_a = baseline_ns.first().ok_or(StatsError::EmptySamples)?;
+    let &first_b = candidate_ns.first().ok_or(StatsError::EmptySamples)?;
     let mut a_vals = [0.0f64; MAX_PAIRS];
     let mut b_vals = [0.0f64; MAX_PAIRS];
-    let mut i = 0usize;
-    while i < na {
-        if baseline_ns[i] == 0 {
-            return Err(StatsError::ZeroDuration {
-                index: i,
-                baseline_ns: 0,
-                candidate_ns: 1,
-            });
+    let a_vals = a_vals.get_mut(..na).ok_or(StatsError::TooManySamples {
+        count: na,
+        max: MAX_PAIRS,
+    })?;
+    let b_vals = b_vals.get_mut(..nb).ok_or(StatsError::TooManySamples {
+        count: nb,
+        max: MAX_PAIRS,
+    })?;
+    for (index, (slot, &ns)) in a_vals.iter_mut().zip(baseline_ns).enumerate() {
+        if ns == 0 {
+            return Err(StatsError::ZeroDuration { index, baseline_ns: 0, candidate_ns: 1 });
         }
-        a_vals[i] = u64_to_f64(baseline_ns[i]);
-        i += 1;
+        *slot = u64_to_f64(ns);
+    }
+    for (index, (slot, &ns)) in b_vals.iter_mut().zip(candidate_ns).enumerate() {
+        if ns == 0 {
+            return Err(StatsError::ZeroDuration { index, baseline_ns: 1, candidate_ns: 0 });
+        }
+        *slot = u64_to_f64(ns);
     }
 
-    let mut j = 0usize;
-    while j < nb {
-        if candidate_ns[j] == 0 {
-            return Err(StatsError::ZeroDuration {
-                index: j,
-                baseline_ns: 1,
-                candidate_ns: 0,
-            });
-        }
-        b_vals[j] = u64_to_f64(candidate_ns[j]);
-        j += 1;
-    }
-
-    sort_f64(&mut a_vals[..na]);
-    sort_f64(&mut b_vals[..nb]);
-    let baseline_median_ns = median_sorted(&a_vals[..na]);
-    let candidate_median_ns = median_sorted(&b_vals[..nb]);
+    sort_f64(a_vals);
+    sort_f64(b_vals);
+    let baseline_median_ns = median_sorted(a_vals);
+    let candidate_median_ns = median_sorted(b_vals);
     let baseline_iqr_ns =
-        (quantile_sorted(&a_vals[..na], 0.75) - quantile_sorted(&a_vals[..na], 0.25)).max(0.0);
+        (quantile_sorted(a_vals, 0.75) - quantile_sorted(a_vals, 0.25)).max(0.0);
     let candidate_iqr_ns =
-        (quantile_sorted(&b_vals[..nb], 0.75) - quantile_sorted(&b_vals[..nb], 0.25)).max(0.0);
+        (quantile_sorted(b_vals, 0.75) - quantile_sorted(b_vals, 0.25)).max(0.0);
     let (welch_t, two_sided_p) = if na < 2 || nb < 2 {
         (0.0, 1.0)
-    } else if baseline_ns.iter().all(|&x| x == baseline_ns[0])
-        && candidate_ns.iter().all(|&x| x == candidate_ns[0])
+    } else if baseline_ns.iter().all(|&x| x == first_a)
+        && candidate_ns.iter().all(|&x| x == first_b)
     {
         // Adjacent u64 timings can round to the same f64.
-        match candidate_ns[0].cmp(&baseline_ns[0]) {
+        match first_b.cmp(&first_a) {
             core::cmp::Ordering::Greater => (f64::MAX, 0.0),
             core::cmp::Ordering::Less => (-f64::MAX, 0.0),
             core::cmp::Ordering::Equal => (0.0, 1.0),
         }
     } else {
-        let reference = a_vals[0].min(b_vals[0]);
-        let (mean_a, var_a) = centered_log_moments(&mut a_vals[..na], reference);
-        let (mean_b, var_b) = centered_log_moments(&mut b_vals[..nb], reference);
+        let &min_a = a_vals.first().ok_or(StatsError::EmptySamples)?;
+        let &min_b = b_vals.first().ok_or(StatsError::EmptySamples)?;
+        let reference = min_a.min(min_b);
+        let (mean_a, var_a) = centered_log_moments(a_vals, reference);
+        let (mean_b, var_b) = centered_log_moments(b_vals, reference);
         let se = sqrt(var_a / usize_to_f64(na) + var_b / usize_to_f64(nb));
         if mean_a == mean_b {
             (0.0, 1.0)

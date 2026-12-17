@@ -834,14 +834,17 @@ impl fmt::Debug for Value<'_> {
 pub(crate) const VALUE_SLOT: usize = MAX_BYTES / MAX_ITEMS;
 const VALUE_BUDGET: usize = MAX_BYTES + VALUE_SLOT;
 
-// The truncated float can exceed i64::MAX. Widen before comparing, then
-// inspect the fraction only on a tie, when the integer is exactly representable.
+// Compare against the truncated float, inspecting the fraction only on a tie,
+// when the integer is exactly representable.
 fn compare_int_float(n: i64, f: f64) -> Option<Ordering> {
     if f.is_nan() {
         return None;
     }
-    match i128::from(n).cmp(&(f as i128)) {
-        Ordering::Equal => (n as f64).partial_cmp(&f),
+    let Some(integer) = crate::builtins::checked_integer(f) else {
+        return Some(if f.is_sign_negative() { Ordering::Greater } else { Ordering::Less });
+    };
+    match n.cmp(&integer) {
+        Ordering::Equal => crate::int_float(n).partial_cmp(&f),
         Ordering::Less => Some(Ordering::Less),
         Ordering::Greater => Some(Ordering::Greater),
     }
@@ -931,7 +934,7 @@ impl<'a> Value<'a> {
     pub fn as_float(&self) -> Option<f64> {
         match self {
             Value::Float(f) => Some(*f),
-            Value::Int(n) => Some(*n as f64),
+            Value::Int(n) => Some(crate::int_float(*n)),
             Value::Nothing | Value::Bool(_) | Value::String(_) | Value::Path { .. }
             | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
             | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
@@ -1395,7 +1398,7 @@ impl<'a> Value<'a> {
                 blaze_data::Value::Map(map)
             }
             Value::List(items) => {
-                let mut out = DataVec::with_capacity_in(items.len(), alloc);
+                let mut out = DataVec::with_capacity_in(items.len().min(MAX_ITEMS), alloc);
                 for item in items.iter() {
                     out.push(item.encode_data(alloc)?);
                 }
@@ -1409,7 +1412,7 @@ impl<'a> Value<'a> {
                 blaze_data::Value::Map(map)
             }
             Value::Table(t) => {
-                let mut out = DataVec::with_capacity_in(t.nrows(), alloc);
+                let mut out = DataVec::with_capacity_in(t.nrows().min(MAX_ITEMS), alloc);
                 for r in 0..t.nrows() {
                     let mut map = blaze_data::Map::new_in(alloc);
                     for (c, name) in t.columns.iter().enumerate() {
@@ -1568,11 +1571,11 @@ pub fn format_u64_commas(n: u64, out: &mut impl fmt::Write) -> fmt::Result {
     let mut group = 0usize;
     loop {
         if group == 3 {
-            buf[len] = b',';
+            *buf.get_mut(len).ok_or(fmt::Error)? = b',';
             len += 1;
             group = 0;
         }
-        buf[len] = b'0' + u8::try_from(x % 10).map_err(|_| fmt::Error)?;
+        *buf.get_mut(len).ok_or(fmt::Error)? = b'0' + u8::try_from(x % 10).map_err(|_| fmt::Error)?;
         len += 1;
         group += 1;
         x /= 10;
@@ -1580,8 +1583,8 @@ pub fn format_u64_commas(n: u64, out: &mut impl fmt::Write) -> fmt::Result {
             break;
         }
     }
-    for i in (0..len).rev() {
-        out.write_char(char::from(buf[i]))?;
+    for &byte in buf.iter().take(len).rev() {
+        out.write_char(char::from(byte))?;
     }
     Ok(())
 }

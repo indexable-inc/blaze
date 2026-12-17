@@ -8,10 +8,12 @@ use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
 use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
 
 // Four fixed bytes plus at most 39 and 20 decimal digits.
-fn cache_header(bin_mtime: u128, bin_len: u64) -> FixedString<63> {
+fn cache_header(bin_mtime: u128, bin_len: u64) -> Option<FixedString<63>> {
     let mut header = FixedString::new();
-    write!(header, "v2\t{bin_mtime}\t{bin_len}").expect("bounded cache header");
-    header
+    match write!(header, "v2\t{bin_mtime}\t{bin_len}") {
+        Ok(()) => Some(header),
+        Err(_) => None,
+    }
 }
 
 /// Encode `spec` with binary stamp `(bin_mtime, bin_len)` into `alloc`.
@@ -23,7 +25,9 @@ pub fn encode_cache_in<'a>(
 ) -> LinearGuard<String, impl FnOnce(String) + 'a> {
     let mut out = LinearGuard::new(String::new(), move |s| s.drop_with(alloc));
     with alloc = alloc {
-        out.push_str(cache_header(bin_mtime, bin_len).as_str());
+        // Never publish a partial header as a valid cache record.
+        let Some(header) = cache_header(bin_mtime, bin_len) else { return out };
+        out.push_str(header.as_str());
         out.push('\n');
         for f in spec.flags.iter() {
             out.push_str("F\t");
@@ -65,7 +69,7 @@ pub fn decode_cache_in<'a>(
     // A cut between complete rows must also invalidate the cache.
     let mut lines = raw.strip_suffix("\nE\n")?.split('\n');
     let header = lines.next()?;
-    if header != cache_header(bin_mtime, bin_len).as_str() {
+    if header != cache_header(bin_mtime, bin_len)?.as_str() {
         return None;
     }
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Help, alloc);

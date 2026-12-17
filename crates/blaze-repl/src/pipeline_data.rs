@@ -7,6 +7,7 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
+use crate::MAX_PREALLOC;
 use core::cmp::Ordering;
 use core::fmt;
 
@@ -104,7 +105,7 @@ impl CrateRecord {
 
     /// Deep-clone into `alloc`.
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        let mut deps = CompactVec::with_capacity(self.deps.len());
+        let mut deps = CompactVec::with_capacity(self.deps.len().min(MAX_CATALOG_CRATES));
         for d in self.deps.iter() {
             deps.push(CompactString::from_str(d.as_str()));
         }
@@ -162,7 +163,7 @@ pub struct WorkspaceCatalog {
     crates: CompactVec<CrateRecord>,
     /// Deterministic topological order (dependencies before dependents; alphabetical tie-break).
     topo_order: CompactVec<usize>,
-    /// Rank of crate `i` inside `topo_order` (`topo_rank[topo_order[r]] == r`).
+    /// Inverse permutation of the catalog's topological order.
     topo_rank: CompactVec<usize>,
     /// Workspace-internal direct dependency count per crate.
     ws_deps_count: CompactVec<usize>,
@@ -201,21 +202,23 @@ impl WorkspaceCatalog {
         }
 
         let mut ws_deps_count = CompactVec::from_elem(0usize, n);
-        let mut dependents = CompactVec::with_capacity(n);
+        let mut dependents = CompactVec::with_capacity(n.min(MAX_CATALOG_CRATES));
         for _ in 0..n {
             dependents.push(CompactVec::new());
         }
 
         // Build in-degree = number of workspace dependencies of crate `i` (so leaves have 0).
-        for i in 0..n {
-            for dep in crates[i].deps.iter() {
+        for (i, (krate, degree)) in crates.iter().zip(ws_deps_count.as_mut_slice()).enumerate() {
+            for dep in krate.deps.iter() {
                 if let Ok(dep_idx) = crates
                     .as_slice()
                     .binary_search_by(|c| c.name.as_str().cmp(dep.as_str()))
                 {
                     if dep_idx != i {
-                        ws_deps_count.as_mut_slice()[i] += 1;
-                        dependents.as_mut_slice()[dep_idx].push(i);
+                        if let Some(edges) = dependents.as_mut_slice().get_mut(dep_idx) {
+                            *degree += 1;
+                            edges.push(i);
+                        }
                     }
                 }
             }
@@ -229,7 +232,7 @@ impl WorkspaceCatalog {
                 ready.push(idx);
             }
         }
-        let mut topo_order = CompactVec::with_capacity(n);
+        let mut topo_order = CompactVec::with_capacity(n.min(MAX_CATALOG_CRATES));
         let mut topo_rank = CompactVec::from_elem(usize::MAX, n);
         let mut first_unplaced = 0;
         while topo_order.len() < n {
@@ -237,18 +240,20 @@ impl WorkspaceCatalog {
                 Some(idx) => idx,
                 None => {
                     // Break cycles in alphabetical order without rescanning earlier nodes.
-                    while topo_rank[first_unplaced] != usize::MAX {
+                    while topo_rank.get(first_unplaced).is_some_and(|&rank| rank != usize::MAX) {
                         first_unplaced += 1;
                     }
                     first_unplaced
                 }
             };
-            topo_rank.as_mut_slice()[chosen] = topo_order.len();
+            let Some(rank) = topo_rank.as_mut_slice().get_mut(chosen) else { break };
+            *rank = topo_order.len();
             topo_order.push(chosen);
-            for &j in dependents[chosen].iter() {
-                if topo_rank[j] == usize::MAX {
-                    in_degree.as_mut_slice()[j] -= 1;
-                    if in_degree[j] == 0 {
+            for &j in dependents.get(chosen).into_iter().flat_map(|edges| edges.iter()) {
+                if topo_rank.get(j) == Some(&usize::MAX) {
+                    let Some(degree) = in_degree.as_mut_slice().get_mut(j) else { break };
+                    *degree = degree.saturating_sub(1);
+                    if *degree == 0 {
                         ready.push(j);
                     }
                 }
@@ -337,11 +342,11 @@ impl WorkspaceCatalog {
 
     /// Deep-clone into `alloc`.
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        let mut crates = CompactVec::with_capacity(self.crates.len());
+        let mut crates = CompactVec::with_capacity(self.crates.len().min(MAX_CATALOG_CRATES));
         for c in self.crates.iter() {
             crates.push(c.clone_in());
         }
-        let mut dependents = CompactVec::with_capacity(self.dependents.len());
+        let mut dependents = CompactVec::with_capacity(self.dependents.len().min(MAX_CATALOG_CRATES));
         for edges in self.dependents.iter() {
             dependents.push(edges.clone_in());
         }
@@ -419,18 +424,10 @@ impl CrateSet {
         indices
             .as_mut_slice()
             .sort_unstable_by_key(|&idx| (catalog.topo_rank(idx), idx));
-        let mut kept = 0;
-        for pos in 0..indices.len() {
-            let idx = indices[pos];
-            if idx < catalog.len() && (kept == 0 || indices[kept - 1] != idx) {
-                indices.as_mut_slice()[kept] = idx;
-                kept += 1;
-            }
-        }
-        if kept == 0 {
+        indices.retain_mut(|idx| *idx < catalog.len());
+        indices.dedup();
+        if indices.is_empty() {
             indices.clear_and_free();
-        } else {
-            indices.truncate(kept);
         }
         Self { indices }
     }
@@ -440,7 +437,7 @@ impl CrateSet {
         catalog: &WorkspaceCatalog,
         names: &[&str],
     ) -> Self using alloc: Alloc<'_> {
-        let mut raw = CompactVec::with_capacity(names.len().min(catalog.len()));
+        let mut raw = CompactVec::with_capacity(names.len().min(catalog.len()).min(MAX_CATALOG_CRATES));
         // Small inputs already fit the catalog budget; normalize those below.
         let mut seen = BTreeSet::new();
         for &name in names {
@@ -480,7 +477,7 @@ impl CrateSet {
         &self,
         catalog: &WorkspaceCatalog,
     ) -> CompactVec<CompactString> using alloc: Alloc<'_> {
-        let mut out = CompactVec::with_capacity(self.indices.len());
+        let mut out = CompactVec::with_capacity(self.indices.len().min(MAX_CATALOG_CRATES));
         for &idx in self.indices.iter() {
             if let Some(krate) = catalog.get(idx) {
                 out.push(CompactString::from_str(krate.name.as_str()));
@@ -614,14 +611,16 @@ impl CrateSet {
         match seed_name {
             Some(name) => {
                 if let Some(idx) = catalog.index_of(name) {
-                    visited.as_mut_slice()[idx] = true;
+                    if let Some(mark) = visited.as_mut_slice().get_mut(idx) {
+                        *mark = true;
+                    }
                     queue.push(idx);
                 }
             }
             None => {
                 for &idx in self.indices.iter() {
-                    if idx < n {
-                        visited.as_mut_slice()[idx] = true;
+                    if let Some(mark) = visited.as_mut_slice().get_mut(idx) {
+                        *mark = true;
                         queue.push(idx);
                     }
                 }
@@ -630,36 +629,37 @@ impl CrateSet {
         // The initial prefix is excluded from strict reachability.
         let seeds = if strict { queue.len() } else { 0 };
         let mut head = 0;
-        while head < queue.len() {
-            let cur = queue[head];
+        while let Some(&cur) = queue.get(head) {
             head += 1;
             let mut visit = |idx: usize| {
-                if !visited[idx] {
-                    visited.as_mut_slice()[idx] = true;
+                if let Some(mark) = visited.as_mut_slice().get_mut(idx).filter(|seen| !**seen) {
+                    *mark = true;
                     queue.push(idx);
                 }
             };
             if rdeps {
-                for &idx in catalog.dependents[cur].iter() {
+                for &idx in catalog.dependents.get(cur).into_iter().flat_map(|edges| edges.iter()) {
                     visit(idx);
                 }
             }
             if deps {
-                for dep in catalog.crates[cur].deps.iter() {
+                for dep in catalog.get(cur).into_iter().flat_map(|krate| krate.deps.iter()) {
                     if let Some(idx) = catalog.index_of(dep.as_str()) {
                         visit(idx);
                     }
                 }
             }
         }
-        for &idx in &queue.as_slice()[..seeds] {
-            visited.as_mut_slice()[idx] = false;
+        for &idx in queue.iter().take(seeds) {
+            if let Some(mark) = visited.as_mut_slice().get_mut(idx) {
+                *mark = false;
+            }
         }
         queue.free();
         let ordered = if seed_name.is_some() { self.indices() } else { catalog.topo_order() };
         let mut indices = CompactVec::new();
         for &idx in ordered {
-            if idx < n && visited[idx] {
+            if visited.get(idx) == Some(&true) {
                 indices.push(idx);
             }
         }
@@ -673,7 +673,9 @@ impl CrateSet {
         catalog: &WorkspaceCatalog,
         other: &CrateSet,
     ) -> Self using alloc: Alloc<'_> {
-        let mut raw = CompactVec::with_capacity(self.indices.len() + other.indices.len());
+        let mut raw = CompactVec::with_capacity(
+            self.indices.len().saturating_add(other.indices.len()).min(MAX_CATALOG_CRATES),
+        );
         raw.extend_from_slice(self.indices());
         raw.extend_from_slice(other.indices());
         Self::from_indices_topo(catalog, raw)
@@ -720,7 +722,7 @@ impl CrateSet {
         for c in cols {
             columns.push(CompactString::from_str(c));
         }
-        let mut rows = CompactVec::with_capacity(self.indices.len());
+        let mut rows = CompactVec::with_capacity(self.indices.len().min(MAX_CATALOG_CRATES));
         for &idx in self.indices.iter() {
             if let Some(krate) = catalog.get(idx) {
                 let mut row = CompactVec::with_capacity(cols.len());
@@ -730,8 +732,8 @@ impl CrateSet {
                 row.push(CellValue::Bool(krate.is_proc_macro));
                 row.push(CellValue::Bool(krate.has_bin));
                 row.push(CellValue::Bool(krate.has_lib));
-                row.push(CellValue::Int(catalog.ws_deps_count(idx) as i64));
-                row.push(CellValue::Int(catalog.ws_rdeps_count(idx) as i64));
+                row.push(CellValue::Int(i64::try_from(catalog.ws_deps_count(idx)).unwrap_or(i64::MAX)));
+                row.push(CellValue::Int(i64::try_from(catalog.ws_rdeps_count(idx)).unwrap_or(i64::MAX)));
                 rows.push(row);
             }
         }
@@ -814,20 +816,20 @@ pub fn reachable_from_edge<E>(
     mut edge: impl FnMut(usize, usize) -> Result<bool, E>,
 ) -> Result<CrateSet, E> using alloc: Alloc<'_> {
     let n = catalog.len();
-    let mut visited = CompactVec::with_capacity(n);
+    let mut visited = CompactVec::with_capacity(n.min(MAX_CATALOG_CRATES));
     visited.resize(n, false);
     let mut queue = CompactVec::new();
 
     for &idx in seed.indices() {
-        if idx < n && !visited[idx] {
-            visited.as_mut_slice()[idx] = true;
+        if let Some(mark) = visited.as_mut_slice().get_mut(idx).filter(|seen| !**seen) {
+            *mark = true;
             queue.push(idx);
         }
     }
 
     // An arbitrary predicate may require every pair. Compact the unresolved
     // targets in place so each loop iteration is a necessary predicate call.
-    let mut remaining = CompactVec::with_capacity(n - queue.len());
+    let mut remaining = CompactVec::with_capacity(n.saturating_sub(queue.len()).min(MAX_CATALOG_CRATES));
     for (idx, &seen) in visited.iter().enumerate() {
         if !seen {
             remaining.push(idx);
@@ -836,15 +838,16 @@ pub fn reachable_from_edge<E>(
     visited.free();
     let mut head = 0usize;
     while head < queue.len() && !remaining.is_empty() {
-        let from = queue[head];
+        let Some(&from) = queue.get(head) else { break };
         head += 1;
         let mut kept = 0;
         for i in 0..remaining.len() {
-            let to = remaining[i];
+            let Some(&to) = remaining.get(i) else { break };
             match edge(from, to) {
                 Ok(true) => queue.push(to),
                 Ok(false) => {
-                    remaining.as_mut_slice()[kept] = to;
+                    let Some(slot) = remaining.as_mut_slice().get_mut(kept) else { break };
+                    *slot = to;
                     kept += 1;
                 }
                 Err(err) => {
@@ -870,21 +873,23 @@ pub fn tarjan_sccs_table(
     subset: &CrateSet,
 ) -> TableValue using alloc: Alloc<'_> {
     let n = catalog.len();
-    let mut in_subset = CompactVec::with_capacity(n);
+    let mut in_subset = CompactVec::with_capacity(n.min(MAX_CATALOG_CRATES));
     in_subset.resize(n, false);
     for &idx in subset.indices() {
-        if idx < n {
-            in_subset.as_mut_slice()[idx] = true;
+        if let Some(member) = in_subset.as_mut_slice().get_mut(idx) {
+            *member = true;
         }
     }
 
     // Build adjacency lists restricted to `subset`.
-    let mut adj: CompactVec<CompactVec<usize>> = CompactVec::with_capacity(n);
-    for i in 0..n {
+    let mut adj: CompactVec<CompactVec<usize>> = CompactVec::with_capacity(n.min(MAX_CATALOG_CRATES));
+    for (krate, &included) in catalog.crates.iter().zip(in_subset.iter()) {
         let mut neighbors = CompactVec::new();
-        if in_subset[i] {
-            for dep in catalog.crates[i].deps.iter() {
-                if let Some(d_idx) = catalog.index_of(dep.as_str()).filter(|&d| in_subset[d]) {
+        if included {
+            for dep in krate.deps.iter() {
+                if let Some(d_idx) = catalog.index_of(dep.as_str())
+                    .filter(|&d| in_subset.get(d) == Some(&true))
+                {
                     neighbors.push(d_idx);
                 }
             }
@@ -892,12 +897,13 @@ pub fn tarjan_sccs_table(
         adj.push(neighbors);
     }
 
-    let mut index_of: CompactVec<i32> = CompactVec::with_capacity(n);
-    let mut lowlink: CompactVec<i32> = CompactVec::with_capacity(n);
-    let mut on_stack: CompactVec<bool> = CompactVec::with_capacity(n);
-    index_of.resize(n, -1);
-    lowlink.resize(n, 0);
-    on_stack.resize(n, false);
+    #[derive(Clone, Copy)]
+    struct Node {
+        index: i32,
+        low: i32,
+        active: bool,
+    }
+    let mut nodes = CompactVec::from_elem(Node { index: -1, low: 0, active: false }, n);
 
     let mut tarjan_stack: CompactVec<usize> = CompactVec::new();
     // Explicit DFS call stack: `(node, next_neighbor_pos)`.
@@ -906,50 +912,47 @@ pub fn tarjan_sccs_table(
 
     let mut components: CompactVec<CompactVec<usize>> = CompactVec::new();
 
-    for start in 0..n {
-        if !in_subset[start] || index_of[start] != -1 {
+    for (start, &included) in in_subset.iter().enumerate() {
+        let Some(node) = nodes.as_mut_slice().get_mut(start) else { break };
+        if !included || node.index != -1 {
             continue;
         }
-        index_of.as_mut_slice()[start] = next_index;
-        lowlink.as_mut_slice()[start] = next_index;
+        *node = Node { index: next_index, low: next_index, active: true };
         next_index += 1;
         tarjan_stack.push(start);
-        on_stack.as_mut_slice()[start] = true;
         dfs_stack.push((start, 0));
 
         while let Some(&(v, edge_i)) = dfs_stack.as_slice().last() {
-            if edge_i < adj[v].len() {
-                let w = adj[v][edge_i];
+            if let Some(&w) = adj.get(v).and_then(|edges| edges.get(edge_i)) {
                 if let Some(top) = dfs_stack.as_mut_slice().last_mut() {
                     top.1 = edge_i + 1;
                 }
-                if index_of[w] == -1 {
-                    index_of.as_mut_slice()[w] = next_index;
-                    lowlink.as_mut_slice()[w] = next_index;
+                let Some(child) = nodes.as_mut_slice().get_mut(w) else { break };
+                if child.index == -1 {
+                    *child = Node { index: next_index, low: next_index, active: true };
                     next_index += 1;
                     tarjan_stack.push(w);
-                    on_stack.as_mut_slice()[w] = true;
                     dfs_stack.push((w, 0));
-                } else if on_stack[w] {
-                    let lv = lowlink[v];
-                    let iw = index_of[w];
-                    if iw < lv {
-                        lowlink.as_mut_slice()[v] = iw;
+                } else if child.active {
+                    let index = child.index;
+                    if let Some(node) = nodes.as_mut_slice().get_mut(v) {
+                        node.low = node.low.min(index);
                     }
                 }
             } else {
                 let _ = dfs_stack.pop();
+                let Some(&node) = nodes.get(v) else { break };
                 if let Some(&(parent, _)) = dfs_stack.as_slice().last() {
-                    let lp = lowlink[parent];
-                    let lv = lowlink[v];
-                    if lv < lp {
-                        lowlink.as_mut_slice()[parent] = lv;
+                    if let Some(parent) = nodes.as_mut_slice().get_mut(parent) {
+                        parent.low = parent.low.min(node.low);
                     }
                 }
-                if lowlink[v] == index_of[v] {
+                if node.low == node.index {
                     let mut comp = CompactVec::new();
                     while let Some(w) = tarjan_stack.pop() {
-                        on_stack.as_mut_slice()[w] = false;
+                        if let Some(member) = nodes.as_mut_slice().get_mut(w) {
+                            member.active = false;
+                        }
                         comp.push(w);
                         if w == v {
                             break;
@@ -968,19 +971,19 @@ pub fn tarjan_sccs_table(
     for c in cols {
         columns.push(CompactString::from_str(c));
     }
-    let mut rows = CompactVec::with_capacity(components.len());
+    let mut rows = CompactVec::with_capacity(components.len().min(MAX_CATALOG_CRATES));
     for (scc_id, comp) in components.iter().enumerate() {
         let is_cycle = comp.len() > 1
-            || (comp.len() == 1 && adj[comp[0]].iter().any(|&d| d == comp[0]));
-        let mut members = CompactVec::with_capacity(comp.len());
+            || comp.first().is_some_and(|&v| adj.get(v).is_some_and(|edges| edges.contains(&v)));
+        let mut members = CompactVec::with_capacity(comp.len().min(MAX_CATALOG_CRATES));
         for &idx in comp.iter() {
             if let Some(krate) = catalog.get(idx) {
                 members.push(CompactString::from_str(krate.name.as_str()));
             }
         }
         let mut row = CompactVec::with_capacity(4);
-        row.push(CellValue::Int(scc_id as i64));
-        row.push(CellValue::Int(comp.len() as i64));
+        row.push(CellValue::Int(i64::try_from(scc_id).unwrap_or(i64::MAX)));
+        row.push(CellValue::Int(i64::try_from(comp.len()).unwrap_or(i64::MAX)));
         row.push(CellValue::Bool(is_cycle));
         row.push(CellValue::List(members));
         rows.push(row);
@@ -989,9 +992,7 @@ pub fn tarjan_sccs_table(
     components.drop_with_alloc_elems(alloc);
     dfs_stack.free();
     tarjan_stack.free();
-    on_stack.free();
-    lowlink.free();
-    index_of.free();
+    nodes.free();
     adj.drop_with_alloc_elems(alloc);
     in_subset.free();
 
@@ -1009,14 +1010,14 @@ pub fn edges_table(
     let mut rows = CompactVec::new();
     let mut members = CompactVec::from_elem(false, catalog.len());
     for &idx in subset.indices() {
-        if idx < catalog.len() {
-            members.as_mut_slice()[idx] = true;
+        if let Some(member) = members.as_mut_slice().get_mut(idx) {
+            *member = true;
         }
     }
     for &idx in subset.indices() {
         if let Some(krate) = catalog.get(idx) {
             for dep in krate.deps.iter() {
-                if catalog.index_of(dep.as_str()).is_some_and(|d| members[d]) {
+                if catalog.index_of(dep.as_str()).is_some_and(|d| members.get(d) == Some(&true)) {
                     let mut row = CompactVec::with_capacity(2);
                     row.push(CellValue::Text(CompactString::from_str(krate.name.as_str())));
                     row.push(CellValue::Text(CompactString::from_str(dep.as_str())));
@@ -1064,7 +1065,7 @@ impl CellValue {
             Self::Float(n) => Self::Float(*n),
             Self::Text(s) => Self::Text(CompactString::from_str(s.as_str())),
             Self::List(items) => {
-                let mut out = CompactVec::with_capacity(items.len());
+                let mut out = CompactVec::with_capacity(items.len().min(MAX_PREALLOC));
                 for item in items.iter() {
                     out.push(CompactString::from_str(item.as_str()));
                 }
@@ -1081,7 +1082,7 @@ impl CellValue {
             Self::Float(n) => Value::Float(*n),
             Self::Text(s) => Value::Text(DataString::from_str_in(s.as_str(), alloc)),
             Self::List(items) => {
-                let mut out = DataVec::with_capacity_in(items.len(), alloc.clone());
+                let mut out = DataVec::with_capacity_in(items.len().min(MAX_PREALLOC), alloc.clone());
                 for item in items.iter() {
                     out.push(Value::Text(DataString::from_str_in(item.as_str(), alloc.clone())));
                 }
@@ -1254,9 +1255,9 @@ impl TableValue {
         let mut out = CompactString::from_str("== Logical Plan ==\n");
         if self.plan_steps.is_empty() {
             out.push_str("  Scan(table, cols=");
-            push_i64(&mut out, self.columns.len() as i64);
+            push_i64(&mut out, i64::try_from(self.columns.len()).unwrap_or(i64::MAX));
             out.push_str(", rows=");
-            push_i64(&mut out, self.rows.len() as i64);
+            push_i64(&mut out, i64::try_from(self.rows.len()).unwrap_or(i64::MAX));
             out.push_str(")\n");
         } else {
             for (depth, step) in self.plan_steps.iter().rev().enumerate() {
@@ -1317,7 +1318,7 @@ impl TableValue {
         if filters.len() > 1 {
             push_indent(&mut out, depth);
             out.push_str("Filter(fused ");
-            push_i64(&mut out, filters.len() as i64);
+            push_i64(&mut out, i64::try_from(filters.len()).unwrap_or(i64::MAX));
             out.push_str(" pure predicates)\n");
             depth += 1;
         } else if let Some(&f) = filters.as_slice().first() {
@@ -1333,9 +1334,9 @@ impl TableValue {
             out.push_str("Scan(table)");
         }
         out.push_str(" [projected_cols=");
-        push_i64(&mut out, self.columns.len() as i64);
+        push_i64(&mut out, i64::try_from(self.columns.len()).unwrap_or(i64::MAX));
         out.push_str(", out_rows=");
-        push_i64(&mut out, self.rows.len() as i64);
+        push_i64(&mut out, i64::try_from(self.rows.len()).unwrap_or(i64::MAX));
         out.push_str("]");
 
         filters.free();
@@ -1367,19 +1368,19 @@ impl TableValue {
     /// Deep-clone columns and rows without carrying any pre-rendered custom TTY view
     /// (used after `.sort_by`, `.sort_by_desc`, `.take`, etc. alter the rows).
     pub fn clone_rows_in(&self) -> Self using alloc: Alloc<'_> {
-        let mut columns = CompactVec::with_capacity(self.columns.len());
+        let mut columns = CompactVec::with_capacity(self.columns.len().min(MAX_PREALLOC));
         for c in self.columns.iter() {
             columns.push(CompactString::from_str(c.as_str()));
         }
-        let mut rows = CompactVec::with_capacity(self.rows.len());
+        let mut rows = CompactVec::with_capacity(self.rows.len().min(MAX_PREALLOC));
         for r in self.rows.iter() {
-            let mut row = CompactVec::with_capacity(r.len());
+            let mut row = CompactVec::with_capacity(r.len().min(MAX_PREALLOC));
             for cell in r.iter() {
                 row.push(cell.clone_in());
             }
             rows.push(row);
         }
-        let mut plan_steps = CompactVec::with_capacity(self.plan_steps.len());
+        let mut plan_steps = CompactVec::with_capacity(self.plan_steps.len().min(MAX_PREALLOC));
         for s in self.plan_steps.iter() {
             plan_steps.push(CompactString::from_str(s.as_str()));
         }
@@ -1418,7 +1419,7 @@ impl TableValue {
 
     /// Remove duplicate rows (preserving first-seen order).
     pub fn distinct(&self) -> Self using alloc: Alloc<'_> {
-        let mut columns = CompactVec::with_capacity(self.columns.len());
+        let mut columns = CompactVec::with_capacity(self.columns.len().min(MAX_PREALLOC));
         for c in self.columns.iter() {
             columns.push(CompactString::from_str(c.as_str()));
         }
@@ -1426,7 +1427,7 @@ impl TableValue {
         let mut seen = BTreeSet::new();
         for r in self.rows.iter() {
             if seen.insert(r.as_slice()) {
-                let mut row = CompactVec::with_capacity(r.len());
+                let mut row = CompactVec::with_capacity(r.len().min(MAX_PREALLOC));
                 for cell in r.iter() {
                     row.push(cell.clone_in());
                 }
@@ -1445,7 +1446,7 @@ impl TableValue {
         if col_names.len() > self.columns.len() {
             return None;
         }
-        let mut col_indices = CompactVec::with_capacity(col_names.len());
+        let mut col_indices = CompactVec::with_capacity(col_names.len().min(MAX_PREALLOC));
         let mut remaining = BTreeMap::new();
         for (idx, name) in self.columns.iter().enumerate().rev() {
             let _ = remaining.insert(name.as_str(), idx);
@@ -1459,13 +1460,13 @@ impl TableValue {
             col_indices.push(idx);
         }
         remaining.free();
-        let mut columns = CompactVec::with_capacity(col_names.len());
+        let mut columns = CompactVec::with_capacity(col_names.len().min(MAX_PREALLOC));
         for &name in col_names {
             columns.push(CompactString::from_str(name));
         }
-        let mut rows = CompactVec::with_capacity(self.rows.len());
+        let mut rows = CompactVec::with_capacity(self.rows.len().min(MAX_PREALLOC));
         for r in self.rows.iter() {
-            let mut row = CompactVec::with_capacity(col_indices.len());
+            let mut row = CompactVec::with_capacity(col_indices.len().min(MAX_PREALLOC));
             for &idx in col_indices.iter() {
                 let cell = match r.as_slice().get(idx) {
                     Some(c) => c.clone_in(),
@@ -1501,7 +1502,11 @@ impl TableValue {
         let right_count = other.columns.len() - usize::from(shared_key);
         let column_count = self.columns.len().checked_add(right_count)?;
         let prefix_count = other.rows.len().checked_add(1)?;
-        let mut columns = match CompactVec::try_with_capacity(column_count) {
+        // A capped initial reserve does not check the final CompactVec length.
+        if u32::try_from(column_count).is_err() || u32::try_from(prefix_count).is_err() {
+            return None;
+        }
+        let mut columns = match CompactVec::try_with_capacity(column_count.min(MAX_PREALLOC)) {
             Ok(columns) => columns,
             Err(_) => return None,
         };
@@ -1538,7 +1543,7 @@ impl TableValue {
                 if suffix > 1 {
                     candidate.truncate(prefix_len);
                     candidate.push('_');
-                    push_i64(candidate, suffix as i64);
+                    push_i64(candidate, i64::try_from(suffix).unwrap_or(i64::MAX));
                 }
                 suffix += 1;
                 if !names.contains(candidate.as_str()) {
@@ -1552,15 +1557,15 @@ impl TableValue {
         names.free();
 
         // Sort borrowed keys with input positions so ties retain right-table order.
-        let mut right = CompactVec::with_capacity(other.rows.len());
+        let mut right = CompactVec::with_capacity(other.rows.len().min(MAX_PREALLOC));
         for (idx, row) in other.rows.iter().enumerate() {
             if let Some(key) = row.get(r_idx) {
-                right.push((key, idx));
+                right.push((key, idx, row));
             }
         }
-        right.as_mut_slice().sort_unstable();
+        right.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
         // Prefix sums price each matching range without expanding the product.
-        let mut prefix = match CompactVec::try_with_capacity(prefix_count) {
+        let mut prefix = match CompactVec::try_with_capacity(prefix_count.min(MAX_PREALLOC)) {
             Ok(prefix) => prefix,
             Err(_) => {
                 right.free();
@@ -1570,8 +1575,8 @@ impl TableValue {
         };
         let mut total = 0usize;
         prefix.push(total);
-        for &(_, idx) in right.iter() {
-            for (ri, cell) in other.rows[idx].iter().enumerate() {
+        for &(_, _, row) in right.iter() {
+            for (ri, cell) in row.iter().enumerate() {
                 if ri != r_idx || !shared_key {
                     total = total.saturating_add(cell.join_bytes());
                 }
@@ -1584,13 +1589,22 @@ impl TableValue {
         );
         let mut budget = 64usize * 1024 * 1024;
         let mut count = 0usize;
-        let mut ranges = CompactVec::with_capacity(self.rows.len());
+        let mut ranges = CompactVec::with_capacity(self.rows.len().min(MAX_PREALLOC));
         for lr in self.rows.iter() {
-            let lk = &lr[l_idx];
-            let start = right.partition_point(|(key, _)| *key < lk);
-            let end = right.partition_point(|(key, _)| *key <= lk);
+            let Some(lk) = lr.get(l_idx) else {
+                ranges.free();
+                prefix.free();
+                right.free();
+                columns.drop_with_alloc_elems(alloc);
+                return None;
+            };
+            let start = right.partition_point(|(key, _, _)| *key < lk);
+            let end = right.partition_point(|(key, _, _)| *key <= lk);
             let left = lr.iter().fold(overhead, |n, c| n.saturating_add(c.join_bytes()));
-            let cost = left.saturating_mul(end - start).saturating_add(prefix[end] - prefix[start]);
+            let right_cost = prefix.get(end).zip(prefix.get(start))
+                .and_then(|(&hi, &lo)| hi.checked_sub(lo))
+                .unwrap_or(usize::MAX);
+            let cost = left.saturating_mul(end - start).saturating_add(right_cost);
             if total == usize::MAX || cost > budget {
                 ranges.free();
                 prefix.free();
@@ -1603,11 +1617,10 @@ impl TableValue {
             ranges.push((start, end));
         }
         prefix.free();
-        let mut rows = CompactVec::with_capacity(count);
+        let mut rows = CompactVec::with_capacity(count.min(MAX_PREALLOC));
         for (lr, &(start, end)) in self.rows.iter().zip(ranges.iter()) {
-            for &(_, idx) in &right.as_slice()[start..end] {
-                let rr = &other.rows[idx];
-                let mut joined = CompactVec::with_capacity(columns.len());
+            for &(_, _, rr) in right.iter().skip(start).take(end - start) {
+                let mut joined = CompactVec::with_capacity(columns.len().min(MAX_PREALLOC));
                 for cell in lr.iter() {
                     joined.push(cell.clone_in());
                 }
@@ -1627,9 +1640,9 @@ impl TableValue {
 
     /// Convert to `blaze_data::Value::List` of row maps (preserving column order via `blaze-tab`).
     pub fn to_data_value<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let mut list = DataVec::with_capacity_in(self.rows.len(), alloc.clone());
+        let mut list = DataVec::with_capacity_in(self.rows.len().min(MAX_PREALLOC), alloc.clone());
         for r in self.rows.iter() {
-            let mut map = Map::with_capacity_in(self.columns.len().min(r.len()), alloc.clone());
+            let mut map = Map::with_capacity_in(self.columns.len().min(r.len()).min(MAX_PREALLOC), alloc.clone());
             for (c, cell) in self.columns.iter().zip(r.iter()) {
                 map.insert(
                     DataString::from_str_in(c.as_str(), alloc.clone()),
@@ -1679,22 +1692,20 @@ impl TableValue {
         // One outlier must not multiply its byte length by every other row.
         // Bound alignment only. Cell and header contents remain intact.
         const MAX_ALIGNMENT: usize = 128;
-        let mut widths = CompactVec::with_capacity(ncols);
+        let mut widths = CompactVec::with_capacity(ncols.min(MAX_PREALLOC));
         for c in self.columns.iter() {
             widths.push(c.as_str().chars().take(MAX_ALIGNMENT).count());
         }
         let mut formatted_rows: CompactVec<CompactVec<CompactString>> =
-            CompactVec::with_capacity(self.rows.len());
+            CompactVec::with_capacity(self.rows.len().min(MAX_PREALLOC));
         for r in self.rows.iter() {
             // Keep missing trailing cells implicit until emission on ragged rows.
-            let mut frow = CompactVec::with_capacity(ncols.min(r.len()));
-            for (col, cell) in r.iter().take(ncols).enumerate() {
+            let mut frow = CompactVec::with_capacity(ncols.min(r.len()).min(MAX_PREALLOC));
+            for (width, cell) in widths.as_mut_slice().iter_mut().zip(r.iter()) {
                 let mut s = CompactString::new();
                 cell.format_plain_in(&mut s);
                 let w = s.as_str().chars().take(MAX_ALIGNMENT).count();
-                if w > widths[col] {
-                    widths.as_mut_slice()[col] = w;
-                }
+                *width = (*width).max(w);
                 frow.push(s);
             }
             formatted_rows.push(frow);
@@ -1702,13 +1713,13 @@ impl TableValue {
 
         let mut out = CompactString::new();
         // Header row
-        for (i, c) in self.columns.iter().enumerate() {
+        for (i, (c, &width)) in self.columns.iter().zip(widths.iter()).enumerate() {
             if i > 0 {
                 out.push_str("  ");
             }
             out.push_str(c.as_str());
             if i + 1 < ncols {
-                let pad = widths[i].saturating_sub(c.as_str().chars().count());
+                let pad = width.saturating_sub(c.as_str().chars().count());
                 for _ in 0..pad {
                     out.push(' ');
                 }
@@ -1811,15 +1822,15 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == b'*' {
+        if p.get(pi) == Some(&b'*') {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
-        } else if pi < p.len() && p[pi] == b'?' && text.is_char_boundary(ti) {
+        } else if p.get(pi) == Some(&b'?') && text.is_char_boundary(ti) {
             pi += 1;
-            let ch_len = text[ti..].chars().next().map_or(1, char::len_utf8);
+            let ch_len = text.get(ti..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8);
             ti += ch_len;
-        } else if pi < p.len() && p[pi] == t[ti] {
+        } else if p.get(pi) == t.get(ti) {
             pi += 1;
             ti += 1;
         } else if let Some(sp) = star_pi {
@@ -1830,7 +1841,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
+    while p.get(pi) == Some(&b'*') {
         pi += 1;
     }
     pi == p.len()
@@ -1844,9 +1855,8 @@ pub fn parse_workspace_edition(root_toml: &str) -> &str {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let hdr = line[1..line.len() - 1].trim();
-            in_ws_pkg = hdr == "workspace.package";
+        if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_ws_pkg = hdr.trim() == "workspace.package";
             continue;
         }
         if in_ws_pkg {
@@ -1895,7 +1905,7 @@ pub fn parse_cargo_toml_crate_record(
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             if section == Section::DepSubtable && !subtable_renamed {
                 if let Some(dep_name) = subtable_default.take() {
                     push_unique_ustr(&mut deps, &mut seen, dep_name);
@@ -1904,15 +1914,14 @@ pub fn parse_cargo_toml_crate_record(
             subtable_default = None;
             subtable_renamed = false;
 
-            if line.starts_with("[[") && line.ends_with("]]") {
-                let arr_hdr = line[2..line.len() - 2].trim();
-                if arr_hdr == "bin" {
+            if let Some(arr_hdr) = inner.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                if arr_hdr.trim() == "bin" {
                     has_bin = true;
                 }
                 section = Section::Other;
                 continue;
             }
-            let header = line[1..line.len() - 1].trim();
+            let header = inner.trim();
             if header == "package" {
                 section = Section::Package;
             } else if header == "lib" {
@@ -2030,7 +2039,7 @@ fn strip_toml_comment(line: &str) -> &str {
         } else if b == b'\'' {
             in_single = true;
         } else if b == b'#' {
-            return &line[..idx];
+            return line.get(..idx).unwrap_or(line);
         }
     }
     line
@@ -2067,16 +2076,16 @@ fn dep_subtable_name(header: &str) -> Option<&str> {
 }
 
 fn extract_inline_package_rename(val: &str) -> Option<&str> {
-    let pos = val.find("package")?;
-    let after = val[pos + "package".len()..].trim_start();
+    let (_, after) = val.split_once("package")?;
+    let after = after.trim_start();
     let after_eq = after.strip_prefix('=')?.trim_start();
     let quote = after_eq.as_bytes().first().copied()?;
     if quote != b'"' && quote != b'\'' {
         return None;
     }
-    let rest = &after_eq[1..];
+    let rest = after_eq.get(1..)?;
     let end = rest.find(char::from(quote))?;
-    Some(&rest[..end])
+    rest.get(..end)
 }
 
 /// Emit one text token safe in both column/key and value position.
@@ -2107,21 +2116,21 @@ pub(crate) fn push_i64(
     let mut n = val.unsigned_abs();
     let mut buf = [0u8; 24];
     let mut i = buf.len();
-    loop {
+    for digit in buf.iter_mut().rev() {
         i -= 1;
-        buf[i] = b'0' + (n % 10).to_le_bytes()[0];
+        *digit = b'0' + u8::try_from(n % 10).unwrap_or_default();
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+    if let Some(Ok(s)) = buf.get(i..).map(core::str::from_utf8) {
         out.push_str(s);
     }
 }
 
 #[inline]
-fn canonical_f64(v: f64) -> f64 {
+pub(super) fn canonical_f64(v: f64) -> f64 {
     if v == 0.0 {
         0.0
     } else if v.is_nan() {
@@ -2131,23 +2140,36 @@ fn canonical_f64(v: f64) -> f64 {
     }
 }
 
-/// Exact comparison between `i64` and `f64` without precision-lossy rounding for `|a| > 2^53`.
+/// Truncate a finite binary64 toward zero, rejecting out-of-range integers.
+pub(super) fn trunc_i64(v: f64) -> Option<i64> {
+    let bits = v.to_bits();
+    let Ok(biased) = i32::try_from((bits >> 52) & 0x7ff) else { return None };
+    let exponent = biased - 1023;
+    if exponent < 0 {
+        return Some(0);
+    }
+    if exponent > 63 {
+        return None;
+    }
+    // The implicit leading one sits at bit 52. The largest shift yields 64 bits.
+    let significand = i128::from((bits & ((1 << 52) - 1)) | (1 << 52));
+    let magnitude = (significand << exponent) >> 52;
+    match i64::try_from(if v.is_sign_negative() { -magnitude } else { magnitude }) {
+        Ok(value) => Some(value),
+        Err(_) => None,
+    }
+}
+
+/// Exact comparison between `i64` and `f64` without rounding integers above 2^53.
 pub(crate) fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
-    if b.is_nan() {
-        return Ordering::Less;
-    }
-    if b < (i64::MIN as f64) {
-        return Ordering::Greater;
-    }
-    if b >= 9_223_372_036_854_775_808.0_f64 {
-        return Ordering::Less;
-    }
-    let b_trunc = b as i64;
-    match a.cmp(&b_trunc) {
-        Ordering::Equal => (0.0_f64).total_cmp(&(b - (b_trunc as f64))),
-        Ordering::Less => Ordering::Less,
-        Ordering::Greater => Ordering::Greater,
-    }
+    let Some(truncated) = trunc_i64(b) else {
+        return if b < 0.0 { Ordering::Greater } else { Ordering::Less };
+    };
+    a.cmp(&truncated).then_with(|| {
+        // A truncated binary64 is exactly representable, including beyond 2^53.
+        let integer = Int::from_i64(truncated).as_f64_exact().unwrap_or(b);
+        canonical_f64(integer).total_cmp(&canonical_f64(b))
+    })
 }
 
 fn push_indent(

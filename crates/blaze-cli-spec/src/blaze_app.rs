@@ -22,10 +22,9 @@ pub fn resolve_blaze_target<'a>(words: &mut [&'a str]) -> Option<CompleteTarget<
     let index = words.len().checked_sub(1)?;
     let target = resolve_complete_target(&BLAZE_APP, words, index);
     if matches!(target, CompleteTarget::Positional { .. }) {
-        let prefix = words[index];
-        words[index] = "--";
+        let prefix = core::mem::replace(words.last_mut()?, "--");
         let probe = resolve_complete_target(&BLAZE_APP, words, index);
-        words[index] = prefix;
+        *words.last_mut()? = prefix;
         if matches!(probe, CompleteTarget::Positional { .. }) {
             return None;
         }

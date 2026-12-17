@@ -57,7 +57,8 @@ impl<const N: usize> ReportBuf<N> {
     /// Valid UTF-8 view of the formatted report (truncation always stops on a UTF-8 boundary).
     #[inline]
     pub fn as_str(&self) -> &str {
-        match core::str::from_utf8(&self.bytes[..self.len]) {
+        let Some(bytes) = self.bytes.get(..self.len) else { return "" };
+        match core::str::from_utf8(bytes) {
             Ok(s) => s,
             Err(_) => "",
         }
@@ -65,8 +66,8 @@ impl<const N: usize> ReportBuf<N> {
 
     #[inline]
     fn push_byte(&mut self, b: u8) {
-        if self.len < N {
-            self.bytes[self.len] = b;
+        if let Some(slot) = self.bytes.get_mut(self.len) {
+            *slot = b;
             self.len += 1;
         } else {
             self.truncated = true;
@@ -75,11 +76,10 @@ impl<const N: usize> ReportBuf<N> {
 
     fn push_str(&mut self, s: &str) {
         let bytes = s.as_bytes();
-        if self.len.saturating_add(bytes.len()) <= N {
-            for &b in bytes {
-                self.bytes[self.len] = b;
-                self.len += 1;
-            }
+        let end = self.len.saturating_add(bytes.len());
+        if let Some(dst) = self.bytes.get_mut(self.len..end) {
+            dst.copy_from_slice(bytes);
+            self.len = end;
             return;
         }
         // Preserve UTF-8 validity even when truncating mid-string.
@@ -91,8 +91,7 @@ impl<const N: usize> ReportBuf<N> {
                 break;
             }
             for &b in encoded {
-                self.bytes[self.len] = b;
-                self.len += 1;
+                self.push_byte(b);
             }
         }
     }
@@ -104,19 +103,21 @@ impl<const N: usize> ReportBuf<N> {
             return;
         }
         let mut tmp = [0u8; 39];
-        let mut idx = 0usize;
-        while n > 0 && idx < tmp.len() {
+        let mut count = 0usize;
+        for slot in &mut tmp {
             let digit = n % 10;
-            tmp[idx] = b'0' + match u8::try_from(digit) {
+            *slot = b'0' + match u8::try_from(digit) {
                 Ok(d) => d,
                 Err(_) => 0,
             };
             n /= 10;
-            idx += 1;
+            count += 1;
+            if n == 0 {
+                break;
+            }
         }
-        while idx > 0 {
-            idx -= 1;
-            self.push_byte(tmp[idx]);
+        for &digit in tmp.iter().take(count).rev() {
+            self.push_byte(digit);
         }
     }
 
@@ -237,13 +238,12 @@ impl<const N: usize> Default for ReportBuf<N> {
 
 fn is_bare_tab_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.is_empty() {
+    let Some(&first) = bytes.first() else {
         return false;
-    }
+    };
     if matches!(s, "null" | "true" | "false" | "inf" | "nan" | "_") {
         return false;
     }
-    let first = bytes[0];
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }

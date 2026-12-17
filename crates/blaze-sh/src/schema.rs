@@ -641,7 +641,7 @@ fn profile_value_series<'a>(
                 int_min = int_min.min(*n);
                 int_max = int_max.max(*n);
                 int_sum += i128::from(*n);
-                let f = *n as f64;
+                let f = crate::int_float(*n);
                 nums.push(f);
                 num_min = num_min.min(f);
                 num_max = num_max.max(f);
@@ -681,7 +681,7 @@ fn profile_value_series<'a>(
                 if !st.is_empty() {
                     common_prefix = Some(match common_prefix {
                         None => st,
-                        Some(cp) => &cp[..common_char_prefix_len(cp, st)],
+                        Some(cp) => cp.get(..common_char_prefix_len(cp, st)).unwrap_or(""),
                     });
                 }
             }
@@ -691,7 +691,7 @@ fn profile_value_series<'a>(
                 list_min_len = list_min_len.min(len);
                 list_max_len = list_max_len.max(len);
                 list_sum_len += len as u128;
-                let lf = len as f64;
+                let lf = crate::len_float(len);
                 nums.push(lf);
                 num_min = num_min.min(lf);
                 num_max = num_max.max(lf);
@@ -750,7 +750,7 @@ fn profile_value_series<'a>(
     }
 
     // Sort distinct entries descending by frequency for top-value reporting.
-    let mut distinct = Vec::with_capacity(counts.len());
+    let mut distinct = Vec::with_capacity(counts.len().min(MAX_DISTINCT_TRACK));
     while let Some(entry) = counts.pop_first() {
         distinct.push(entry);
     }
@@ -828,7 +828,9 @@ fn profile_value_series<'a>(
         for &v in nums.iter() {
             let norm = (v * scale - low) / span;
             let idx = edges.partition_point(|edge| *edge <= norm);
-            bins[idx] = bins[idx].saturating_add(1);
+            if let Some(bin) = bins.get_mut(idx) {
+                *bin = bin.saturating_add(1);
+            }
         }
         hist.push_str("num:");
         for (i, &b) in bins.iter().enumerate() {
@@ -861,14 +863,15 @@ fn profile_value_series<'a>(
     } else if !mixed_types && !nums.is_empty()
         && matches!(primary_ty, Some("int" | "float" | "size" | "duration"))
     {
+        let count = crate::len_float(nums.len());
         let mean = if primary_ty == Some("int") {
-            int_sum as f64 / nums.len() as f64
+            crate::wide_float(int_sum) / count
         } else if num_sum.is_finite() {
-            num_sum / (nums.len() as f64)
+            num_sum / count
         } else {
             let scale = num_min.abs().max(num_max.abs());
             let normalized = nums.iter().map(|n| *n / scale).sum::<f64>();
-            (normalized / nums.len() as f64).clamp(-1.0, 1.0) * scale
+            (normalized / count).clamp(-1.0, 1.0) * scale
         };
         match primary_ty {
             Some("size") => {
@@ -904,7 +907,7 @@ fn profile_value_series<'a>(
             }
         }
     } else if primary_ty == Some("list") && list_count > 0 {
-        let avg = list_sum_len as f64 / list_count as f64;
+        let avg = crate::unsigned_float(list_sum_len) / crate::len_float(list_count);
         let _ = write!(Writer(&mut sample, alloc), "{list_min_len}..{list_max_len} items · avg {avg:.1}");
         if let Some(ex) = first_list_sample {
             sample.push_str(" · ");
@@ -915,8 +918,10 @@ fn profile_value_series<'a>(
         }
     } else if !distinct.is_empty() {
         if !distinct_overflow && distinct.len() == 1 {
-            sample.push_str("= ");
-            sample.push_str(distinct[0].0.as_str());
+            if let Some((value, _)) = distinct.first() {
+                sample.push_str("= ");
+                sample.push_str(value.as_str());
+            }
         } else if !distinct_overflow && distinct.len() <= 4 {
             for (i, (val, cnt)) in distinct.iter().enumerate() {
                 if i > 0 {
@@ -1108,23 +1113,17 @@ fn is_hex_hash(s: &str) -> bool {
 fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
-        && b[8] == b'-'
-        && b[13] == b'-'
-        && b[18] == b'-'
-        && b[23] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+        && b.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
+        })
 }
 
 fn is_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b.iter().take(10).enumerate().all(|(i, &c)| {
+            if matches!(i, 4 | 7) { c == b'-' } else { c.is_ascii_digit() }
+        })
 }
 
 fn is_email(s: &str) -> bool {
@@ -1157,6 +1156,6 @@ fn common_char_prefix_len(a: &str, b: &str) -> usize {
 fn truncate_prefix_display(s: &str, max_chars: usize) -> &str {
     s.char_indices()
         .nth(max_chars)
-        .map(|(i, _)| &s[..i])
+        .and_then(|(i, _)| s.get(..i))
         .unwrap_or(s)
 }

@@ -62,6 +62,7 @@
     "H190 verified the TOML limits of 64 levels and 64 MiB. No P0 or P1 findings remain.",
     "H217 reviewed decoded TOML text, project matching and Stage-0 syntax by inspection.",
     "H244 static review confirmed blaze-own and blaze-toml signatures, including test allocator calls. No direct blaze-data calls or targeted Stage-0 constructs remain.",
-    "H267 static audit verified source-ordered rule ties, scoped TOML extraction into a fresh configuration and no targeted Stage-0 traps, including inline tests."
+    "H267 static audit verified source-ordered rule ties, scoped TOML extraction into a fresh configuration and no targeted Stage-0 traps, including inline tests.",
+    "H302 static review verified checked deadline conversion."
   ]
 }

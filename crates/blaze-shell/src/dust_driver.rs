@@ -140,7 +140,7 @@ fn run_dust_scan(cache: &Mutex<DustCache>, root: &Path) {
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+                    .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
                 let entry = DirEntryMeta {
                     name: &name,
                     kind,

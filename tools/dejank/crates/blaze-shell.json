@@ -377,6 +377,7 @@
     "H190 bounded scans in agent, Git, prompt, zoxide, yazi, find, layout, editor, diagnostic, help and sysmon paths. No P0 or P1 findings remain.",
     "H217 reviewed PTY and subprocess ownership, quoting, terminal framing, control parsing and Stage-0 syntax by inspection.",
     "H244 reviewed all 36 source files against workspace dependency signatures on origin/main, including bgit, platform-specific code and inline tests. Static verification only. No shell public API changes.",
-    "H267 static audit fixed ordering ties, pane traversal, cancellation and PTY cleanup, and cache publication and retry paths. No targeted Stage-0 traps found."
+    "H267 static audit fixed ordering ties, pane traversal, cancellation and PTY cleanup, and cache publication and retry paths. No targeted Stage-0 traps found.",
+    "H302 static audit across all 36 production files removed production panic sites, unchecked indexing/slicing, and narrowing numeric casts, bounded allocations, cache borrows, and recursion depths, and verified deterministic ordering, exhaustive enum matches, and Stage-0 compatibility."
   ]
 }

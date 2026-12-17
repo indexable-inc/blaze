@@ -60,15 +60,16 @@ impl fmt::Display for Grouped {
         let mut len = 0;
         let mut rest = n;
         loop {
-            groups[len] = u16::try_from(rest % 1000).map_err(|_| fmt::Error)?;
+            *groups.get_mut(len).ok_or(fmt::Error)? = u16::try_from(rest % 1000).map_err(|_| fmt::Error)?;
             len += 1;
             rest /= 1000;
             if rest == 0 {
                 break;
             }
         }
-        write!(f, "{}", groups[len - 1])?;
-        for group in groups[..len - 1].iter().rev() {
+        let (first, tail) = groups.get(..len).and_then(|digits| digits.split_last()).ok_or(fmt::Error)?;
+        write!(f, "{first}")?;
+        for group in tail.iter().rev() {
             write!(f, ",{group:03}")?;
         }
         Ok(())
@@ -220,7 +221,7 @@ impl fmt::Display for Used {
         }
         // The lock that made the stretch wait longest, and who held it: `waited 12 ms on lock
         // `store.head`, held by `merge``.
-        if let Some(row) = self.locks.by_wait()[0] {
+        if let Some(Some(row)) = self.locks.by_wait().first() {
             sep(f, first)?;
             write!(f, "waited {} on lock `{}`", Ns(row.ns), row.lock)?;
             if let Some(top) = row.top {

@@ -8,6 +8,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Vec;
 
 use crate::model::{ActorKind, DocId, EventKind, SignalEvent};
+use crate::{narrow, u64_to_f64};
 use crate::normalize::for_each_token;
 
 /// Magic header for serialized signal ledgers (`BSG1`).
@@ -78,7 +79,7 @@ pub fn query_signature(query_text: &str) -> u64 {
             return;
         }
         let h = blaze_hash::fnv1a_64(tok.as_bytes());
-        if hashes[..count].contains(&h) {
+        if hashes.iter().take(count).any(|&seen| seen == h) {
             return;
         }
         if let Some(slot) = hashes.get_mut(count) {
@@ -102,25 +103,32 @@ pub fn query_signature(query_text: &str) -> u64 {
         for_each_token(query_text, |tok, _, _, _| {
             let digest = blaze_blake3::hash(tok.as_bytes());
             let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&digest[..16]);
+            for (dst, src) in bytes.iter_mut().zip(digest.iter()) {
+                *dst = *src;
+            }
             sum = sum.wrapping_add(u128::from_le_bytes(bytes));
         });
         // The marker makes this length disjoint from every sorted set encoding.
-        buf[0] = 1;
-        buf[1..17].copy_from_slice(&sum.to_le_bytes());
+        let Some((marker, rest)) = buf.split_first_mut() else { return 0 };
+        *marker = 1;
+        let Some(encoded) = rest.get_mut(..16) else { return 0 };
+        encoded.copy_from_slice(&sum.to_le_bytes());
         17
     } else {
         // Preserve existing signatures through 64 distinct tokens.
-        let used = &mut hashes[..count];
+        let Some(used) = hashes.get_mut(..count) else { return 0 };
         used.sort_unstable();
         for (dst, h) in buf.chunks_exact_mut(8).zip(used.iter()) {
             dst.copy_from_slice(&h.to_le_bytes());
         }
         count * 8
     };
-    let digest = blaze_blake3::hash(&buf[..len]);
+    let Some(encoded) = buf.get(..len) else { return 0 };
+    let digest = blaze_blake3::hash(encoded);
     let mut out = [0u8; 8];
-    out.copy_from_slice(&digest[..8]);
+    for (dst, src) in out.iter_mut().zip(digest.iter()) {
+        *dst = *src;
+    }
     u64::from_le_bytes(out)
 }
 
@@ -131,11 +139,11 @@ pub fn decay_factor(event_ts_ms: u64, now_ms: u64, half_life_ms: u64) -> f32 {
         return 1.0;
     }
     let dt = now_ms - event_ts_ms;
-    let age_half_lives = (dt as f64) / (half_life_ms as f64);
+    let age_half_lives = u64_to_f64(dt) / u64_to_f64(half_life_ms);
     if age_half_lives >= 120.0 {
         return 0.0;
     }
-    blaze_math::exp2(-age_half_lives) as f32
+    narrow(blaze_math::exp2(-age_half_lives))
 }
 
 /// Base weight of a single behavioral event for document frecency.
@@ -151,7 +159,7 @@ pub fn frecency_event_weight(kind: EventKind) -> f32 {
                 0.0
             } else {
                 let secs = f64::from(ms) / 1000.0;
-                let w = (blaze_math::ln(1.0 + secs) * 0.65) as f32;
+                let w = narrow(blaze_math::ln(1.0 + secs) * 0.65);
                 w.min(3.0)
             }
         }
@@ -175,7 +183,7 @@ fn navboost_event_weight(kind: EventKind) -> f32 {
                 0.0
             } else {
                 let secs = f64::from(ms) / 1000.0;
-                ((blaze_math::ln(1.0 + secs) * 0.4) as f32).min(1.5)
+                narrow(blaze_math::ln(1.0 + secs) * 0.4).min(1.5)
             }
         }
         EventKind::VoteDown => -2.0,
@@ -236,7 +244,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
             .get(&doc_id)
             .into_iter()
             .flat_map(|positions| positions.iter())
-            .map(move |&pos| &self.events[pos])
+            .filter_map(move |&pos| self.events.get(pos))
     }
 
     /// Records a query-specific thumbs-up or thumbs-down vote from a human or LLM actor.
@@ -266,7 +274,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
             let decay = f64::from(decay_factor(ev.ts_ms, now_ms, half_life_ms));
             sum += w * decay;
         }
-        sum as f32
+        narrow(sum)
     }
 
     /// Computes the capped, exponentially decayed Navboost score for `(query_sig, doc_id)` at `now_ms`.
@@ -289,7 +297,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
             }
         }
         let limit = f64::from(NAVBOOST_MAX_ABS);
-        sum.clamp(-limit, limit) as f32
+        narrow(sum.clamp(-limit, limit))
     }
 
     /// Encodes the ledger into the compact `BSG1` binary format with a trailing 32-byte
@@ -301,20 +309,17 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     /// Encodes the ledger into the compact `BSG1` binary format in `alloc`.
     pub fn encode_bsg1_in<B: Allocator>(&self, alloc: B) -> Vec<u8, B> {
         let count = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
-        let emit_len = usize::try_from(count).expect("count is bounded by events.len()");
-        let emit_events = &self.events[..emit_len];
-        let total_len = emit_len
-            .checked_mul(BSG1_RECORD_LEN)
-            .and_then(|n| n.checked_add(BSG1_HEADER_LEN + blaze_blake3::OUT_LEN))
-            .expect("BSG1 records are smaller than the resident events");
-        let mut out = Vec::with_capacity_in(total_len, alloc);
+        let emit_len = usize::try_from(count).unwrap_or(self.events.len());
+        let initial_len =
+            BSG1_HEADER_LEN + emit_len.min(4096) * BSG1_RECORD_LEN + blaze_blake3::OUT_LEN;
+        let mut out = Vec::with_capacity_in(initial_len, alloc);
 
         out.extend_from_slice(&BSG1_MAGIC);
         out.extend_from_slice(&BSG1_VERSION.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
 
-        for ev in emit_events {
+        for ev in self.events.iter().take(emit_len) {
             let actor_tag: u8 = match ev.actor {
                 ActorKind::Human => 0,
                 ActorKind::Llm => 1,
@@ -436,20 +441,23 @@ impl<A: Allocator + Clone> SignalLedger<A> {
 #[inline]
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset.checked_add(2)?)?;
-    let arr: [u8; 2] = slice.try_into().ok()?;
-    Some(u16::from_le_bytes(arr))
+    let mut bytes = [0; 2];
+    bytes.copy_from_slice(slice);
+    Some(u16::from_le_bytes(bytes))
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    let arr: [u8; 4] = slice.try_into().ok()?;
-    Some(u32::from_le_bytes(arr))
+    let mut bytes = [0; 4];
+    bytes.copy_from_slice(slice);
+    Some(u32::from_le_bytes(bytes))
 }
 
 #[inline]
 fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     let slice = bytes.get(offset..offset.checked_add(8)?)?;
-    let arr: [u8; 8] = slice.try_into().ok()?;
-    Some(u64::from_le_bytes(arr))
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(slice);
+    Some(u64::from_le_bytes(bytes))
 }

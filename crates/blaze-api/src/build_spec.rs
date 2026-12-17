@@ -20,14 +20,12 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Cursor, Fields, FromValue, Kind, Map, ShapeError, ToValue, Value};
-use blaze_json::{
-    Limits as JsonLimits, WriteOptions as JsonWriteOptions, from_slice_in, to_string_of_in,
-};
+use blaze_json::{Limits as JsonLimits, from_slice_in};
 use blaze_own::{Alloc, String, Vec, cap};
 
 use crate::{
     ApiDecodeError, ApiTabDecodeError, CompileMode, DebugOpts, Request, SafetyPolicy, Target,
-    decode_tab, encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none,
+    decode_tab, encode_json, encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none,
     take_optional_text, take_vec_or_empty,
 };
 
@@ -880,7 +878,7 @@ impl<A: Allocator + Clone> FromValue<A> for LinkMode {
         match c.one_of(&["full", "incremental"])? {
             0 => Ok(Self::Full),
             1 => Ok(Self::Incremental),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("LinkMode variant index", &index)),
         }
     }
 }
@@ -896,7 +894,7 @@ impl<A: Allocator + Clone> FromValue<A> for LtoMode {
         match c.one_of(&["thin", "full"])? {
             0 => Ok(Self::Thin),
             1 => Ok(Self::Full),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("LtoMode variant index", &index)),
         }
     }
 }
@@ -912,7 +910,7 @@ impl<A: Allocator + Clone> FromValue<A> for Profile {
         match c.one_of(&["dev", "release"])? {
             0 => Ok(Self::Dev),
             1 => Ok(Self::Release),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("Profile variant index", &index)),
         }
     }
 }
@@ -951,7 +949,7 @@ fn decode_emit_mode_with_profile<A: Allocator + Clone>(
                 link: LinkMode::default_for_profile(profile),
                 lto: LtoMode::Thin,
             }),
-            _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+            index => Err(c.invalid("EmitMode variant index", &index)),
         },
         Kind::Map => c.fields(|f| {
             if let Some(sc) = f.cursor_opt("standalone")? {
@@ -962,7 +960,7 @@ fn decode_emit_mode_with_profile<A: Allocator + Clone>(
                 1 => Ok(EmitMode::Precompiled),
                 2 => Ok(EmitMode::Bundle),
                 3 => decode_standalone_fields(f, profile),
-                _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+                index => Err(c.invalid("EmitMode variant index", &index)),
             }
         }),
         Kind::Null | Kind::Bool | Kind::Int | Kind::Float | Kind::Bytes | Kind::List => {
@@ -1176,7 +1174,7 @@ impl<A: Allocator + Clone> FromValue<A> for CfgMatrixMode {
         match c.one_of(&["default", "all_cfgs"])? {
             0 => Ok(Self::Default),
             1 => Ok(Self::AllCfgs),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("CfgMatrixMode variant index", &index)),
         }
     }
 }
@@ -1302,10 +1300,7 @@ pub fn decode_emit_mode_json<A: Allocator + Clone>(
 
 /// Encode `mode` as deterministic compact JSON.
 pub fn encode_emit_mode_json<B: Allocator + Clone>(mode: EmitMode, alloc: B) -> String<B> {
-    match to_string_of_in(&mode, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("EmitMode contains no Value::Bytes or non-finite floats"),
-    }
+    encode_json(&mode, alloc)
 }
 
 /// Strictly decode a canonical [`BuildSpec`] from JSON (`blaze build '{...}'` / `blaze repl`).
@@ -1322,10 +1317,7 @@ pub fn encode_build_spec_json<A: Allocator, B: Allocator + Clone>(
     spec: &BuildSpec<A>,
     alloc: B,
 ) -> String<B> {
-    match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("BuildSpec contains no Value::Bytes or non-finite floats"),
-    }
+    encode_json(spec, alloc)
 }
 
 /// Strictly decode a [`BuildSpec`] from compact `blaze-tab`.
@@ -1354,10 +1346,7 @@ pub fn encode_test_spec_json<A: Allocator, B: Allocator + Clone>(
     spec: &TestSpec<A>,
     alloc: B,
 ) -> String<B> {
-    match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("TestSpec contains no Value::Bytes or non-finite floats"),
-    }
+    encode_json(spec, alloc)
 }
 
 /// Strictly decode a [`TestSpec`] from compact `blaze-tab`.
@@ -1387,10 +1376,7 @@ pub fn encode_check_spec_json<A: Allocator, B: Allocator + Clone>(
     spec: &CheckSpec<A>,
     alloc: B,
 ) -> String<B> {
-    match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("CheckSpec contains no Value::Bytes or non-finite floats"),
-    }
+    encode_json(spec, alloc)
 }
 
 /// Strictly decode a [`CheckSpec`] from compact `blaze-tab`.
@@ -1419,10 +1405,7 @@ pub fn encode_run_spec_json<A: Allocator, B: Allocator + Clone>(
     spec: &RunSpec<A>,
     alloc: B,
 ) -> String<B> {
-    match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("RunSpec contains no Value::Bytes or non-finite floats"),
-    }
+    encode_json(spec, alloc)
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,7 +1416,7 @@ fn clone_str_vec<A: Allocator, B: Allocator + Clone>(
     src: &Vec<String<A>, A>,
     alloc: B,
 ) -> Vec<String<B>, B> {
-    let mut out = Vec::with_capacity_in(src.len(), alloc.clone());
+    let mut out = Vec::with_capacity_in(src.len().min(crate::MAX_INITIAL_ITEMS), alloc.clone());
     for item in src.iter() {
         out.push(String::from_str_in(item.as_str(), alloc.clone()));
     }
@@ -1463,18 +1446,6 @@ fn push_debug<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, debug: DebugOpt
     }
 }
 
-fn push_u32<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, mut n: u32, alloc: &B) {
-    let mut buf = [0u8; 10];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10).to_le_bytes()[0];
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push(String::from_str_in(s, alloc.clone()));
-    }
+fn push_u32<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, n: u32, alloc: &B) {
+    out.push(blaze_own::format_in!(alloc.clone(), "{n}"));
 }

@@ -19,7 +19,7 @@ use crate::blocks::BlockStore;
 use crate::icons::{Icon, draw_icon};
 use crate::layout::{TOP_BAR_H, layout_top_bar};
 use crate::prompt::{PromptInfo, abbreviate_home, read_text_limited};
-use crate::sysmon_view::{format_iec_bytes, format_uptime};
+use crate::sysmon_view::{count_f32, format_iec_bytes, format_uptime, layout_count};
 use crate::theme;
 use crate::ui_widgets::{
     ScrollState, draw_pill_button, draw_scrollbar, draw_section_header, draw_status_pill,
@@ -332,15 +332,15 @@ impl AgentHub {
         let initial_rows = self.sysmon.rows().len().min(4096);
         let mut pid_ancestry: HashMap<u32, (u32, Option<String>)> =
             HashMap::with_capacity(initial_rows);
-        let mut pid_row_idx: HashMap<u32, usize> = HashMap::with_capacity(initial_rows);
-        for (i, row) in self.sysmon.rows().iter().enumerate() {
+        let mut pid_rows = HashMap::with_capacity(initial_rows);
+        for row in self.sysmon.rows() {
             let bundle = row
                 .app_bundle_path
                 .as_ref()
                 .map(|p| p.as_str().to_owned())
                 .or_else(|| extract_app_bundle_path(row.exe_path.as_str()).map(str::to_owned));
             pid_ancestry.insert(row.pid, (row.ppid, bundle));
-            pid_row_idx.insert(row.pid, i);
+            pid_rows.insert(row.pid, row);
         }
 
         // 1. Seed with in-shell managed agent sessions, enriched with live native telemetry.
@@ -354,11 +354,7 @@ impl AgentHub {
                     "claude".to_owned()
                 };
             }
-            if let Some((pid, ridx)) = rec.pid.and_then(|pid| {
-                pid_row_idx.get(&pid).map(|&idx| (pid, idx))
-            })
-            {
-                let row = &self.sysmon.rows()[ridx];
+            if let Some(row) = rec.pid.and_then(|pid| pid_rows.get(&pid).copied()) {
                 rec.cpu_pct = row.cpu_pct;
                 rec.mem_bytes = row.mem_bytes;
                 rec.threads = row.threads;
@@ -371,7 +367,7 @@ impl AgentHub {
                     rec.cwd = row.cwd.as_str().to_owned();
                 }
                 if rec.origin_app_name.is_empty() {
-                    let (app_name, app_icon) = resolve_origin_app(pid, &pid_ancestry);
+                    let (app_name, app_icon) = resolve_origin_app(row.pid, &pid_ancestry);
                     rec.origin_app_name = app_name;
                     rec.origin_app_icon_path = app_icon;
                 }
@@ -526,7 +522,8 @@ impl AgentHub {
         // 4. Discover remote servers from `~/.ssh/config` via sans-IO `blaze-ssh`,
         //    deduplicating aliases that share `(user, hostname, port)` and querying O(1) reachability!
         let ssh_path = PathBuf::from(home).join(".ssh/config");
-        let ssh_limit = blaze_ssh::ConfigLimits::SHIPPED.max_file_bytes as u64;
+        let ssh_limit = u64::try_from(blaze_ssh::ConfigLimits::SHIPPED.max_file_bytes)
+            .unwrap_or(u64::MAX);
         if let Ok(raw) = read_text_limited(&ssh_path, ssh_limit) {
             let cfg = blaze_ssh::parse_config(&raw, blaze_ssh::ConfigLimits::SHIPPED, alloc);
             struct SshGroup {
@@ -551,9 +548,9 @@ impl AgentHub {
                     target_hostname.to_ascii_lowercase(),
                     port,
                 );
-                if let Some(&gidx) = key_to_idx.get(&key) {
-                    if !groups[gidx].aliases.iter().any(|a| a == alias) {
-                        groups[gidx].aliases.push(alias.to_owned());
+                if let Some(group) = key_to_idx.get(&key).and_then(|&idx| groups.get_mut(idx)) {
+                    if !group.aliases.iter().any(|a| a == alias) {
+                        group.aliases.push(alias.to_owned());
                     }
                 } else {
                     let gidx = groups.len();
@@ -569,7 +566,7 @@ impl AgentHub {
 
             for group in groups {
                 // Keep the longest / most descriptive alias (e.g. `dev-aws-1` over `da1`) as primary.
-                let primary_idx = group
+                let Some((primary_idx, primary)) = group
                     .aliases
                     .iter()
                     .enumerate()
@@ -579,8 +576,10 @@ impl AgentHub {
                             .then_with(|| a.contains('-').cmp(&b.contains('-')))
                             .then_with(|| b.cmp(a))
                     })
-                    .map_or(0, |(idx, _)| idx);
-                let primary = group.aliases[primary_idx].clone();
+                else {
+                    continue;
+                };
+                let primary = primary.clone();
                 if discovered.iter().any(|a| a.is_remote && a.host == primary) {
                     continue;
                 }
@@ -1125,17 +1124,15 @@ fn resolve_origin_app(
     pid: u32,
     ancestry: &HashMap<u32, (u32, Option<String>)>,
 ) -> (String, Option<String>) {
-    let mut visited = [0u32; MAX_ANCESTOR_DEPTH + 1];
-    visited[0] = pid;
-    let mut visited_len = 1usize;
+    let mut visited = [pid; MAX_ANCESTOR_DEPTH];
 
     let mut cur = ancestry.get(&pid).map_or(0, |(ppid, _)| *ppid);
-    for _ in 0..MAX_ANCESTOR_DEPTH {
-        if cur <= 1 || visited[..visited_len].contains(&cur) {
+    for depth in 0..MAX_ANCESTOR_DEPTH {
+        if cur <= 1 || visited.contains(&cur) {
             break;
         }
-        visited[visited_len] = cur;
-        visited_len += 1;
+        let Some(slot) = visited.get_mut(depth) else { break };
+        *slot = cur;
 
         let Some((next_ppid, bundle)) = ancestry.get(&cur) else {
             break;
@@ -1175,14 +1172,14 @@ fn abbreviate_cmd_paths(cmd: &str, home: &str) -> String {
         cmd.to_owned()
     };
     if s.contains("/private/var/folders/") {
-        let parts: Vec<&str> = s.split_whitespace().collect();
-        if let Some(bin) = parts.first()
+        let mut parts = s.split_whitespace();
+        if let Some(bin) = parts.next()
             .filter(|first| first.starts_with("/private/var/folders/"))
             .and_then(|first| Path::new(first).file_name())
             .and_then(|n| n.to_str())
         {
             let mut rebuilt = bin.to_owned();
-            for a in &parts[1..] {
+            for a in parts {
                 rebuilt.push(' ');
                 rebuilt.push_str(a);
             }
@@ -1193,8 +1190,8 @@ fn abbreviate_cmd_paths(cmd: &str, home: &str) -> String {
 }
 
 fn strip_tailscale_suffix(host: &str) -> &str {
-    if let Some(idx) = host.find(".tail").filter(|_| host.ends_with(".ts.net")) {
-        return &host[..idx];
+    if host.ends_with(".ts.net") {
+        return host.split_once(".tail").map_or(host, |(name, _)| name);
     }
     host
 }
@@ -1268,7 +1265,8 @@ fn draw_compact_chip(
     let h = (text_h + 3.0).max(15.0);
     let w = m.measure_styled(label, TextFace::UiSmall, bold) + 10.0;
     let y0 = y_center - h * 0.5;
-    let bw = if border[3] > 0.0 { 1.0 } else { 0.0 };
+    let [_, _, _, alpha] = border;
+    let bw = if alpha > 0.0 { 1.0 } else { 0.0 };
     scene.round_rect(x0, y0, x0 + w, y0 + h, 4.0, bg, bw, border, clip_id);
     let ty = y0 + (h - text_h) * 0.5;
     scene.ui_small(x0 + 5.0, ty, label, fg, bold, false, clip_id);
@@ -1489,7 +1487,7 @@ fn layout_agent_hub_inner(
             hub.online_server_count
         )
     };
-    let max_hdr_chars = ((hdr_rx - 36.0) / (m.cw * 0.88).max(4.0)).floor().max(8.0) as usize;
+    let max_hdr_chars = layout_count((hdr_rx - 36.0) / (m.cw * 0.88).max(4.0)).max(8);
     scene.ui_text(
         34.0,
         hty,
@@ -1643,9 +1641,7 @@ fn layout_agent_hub_inner(
                 let msg = format!(
                     "All {count} SSH servers unreachable · click Offline or press o"
                 );
-                let max_c = ((row_x1 - row_x0 - 16.0) / (m.cw * 0.78).max(4.0))
-                    .floor()
-                    .max(12.0) as usize;
+                let max_c = layout_count((row_x1 - row_x0 - 16.0) / (m.cw * 0.78).max(4.0)).max(12);
                 let ty = sy0 + (helper_h - m.line_h(TextFace::UiSmall)) * 0.5;
                 scene.ui_small(
                     row_x0 + 8.0,
@@ -1774,7 +1770,7 @@ fn layout_agent_hub_inner(
         let (st_label, st_dot, st_fg, st_bg, st_border) = status_pill_spec(&ag);
         let status_est_w = m.measure_styled(&st_label, TextFace::UiSmall, true) + 28.0;
         let title_budget = (tool_x - lx - status_est_w - 10.0).max(48.0);
-        let max_title_chars = (title_budget / (m.cw * 0.92).max(4.0)).floor().max(6.0) as usize;
+        let max_title_chars = layout_count(title_budget / (m.cw * 0.92).max(4.0)).max(6);
         let shown_title = truncate_chars(&ag.name, max_title_chars);
         let title_col = if ag.is_remote {
             if matches!(ag.reachability, Some(ServerReachability::Offline)) {
@@ -1841,7 +1837,7 @@ fn layout_agent_hub_inner(
             );
 
             let prompt_msg = format!("Terminate {kname} (PID {kpid})?");
-            let max_km = ((bx - rx - 14.0) / (m.cw * 0.85).max(4.0)).floor().max(10.0) as usize;
+            let max_km = layout_count((bx - rx - 14.0) / (m.cw * 0.85).max(4.0)).max(10);
             let kty = cy + (banner_h - m.line_h(TextFace::UiSmall)) * 0.5;
             scene.ui_small(
                 rx + 12.0,
@@ -1866,7 +1862,7 @@ fn layout_agent_hub_inner(
                 theme::LINE,
                 right_clip,
             );
-            let max_sc = ((rw - 20.0) / (m.cw * 0.82).max(4.0)).floor().max(12.0) as usize;
+            let max_sc = layout_count((rw - 20.0) / (m.cw * 0.82).max(4.0)).max(12);
             scene.ui_small(
                 rx + 10.0,
                 cy + (strip_h - m.line_h(TextFace::UiSmall)) * 0.5,
@@ -1950,7 +1946,7 @@ fn layout_agent_hub_inner(
             } else {
                 theme::INK_1
             };
-            let max_pc = ((rw - 34.0) / m.cw).floor().max(12.0) as usize;
+            let max_pc = layout_count((rw - 34.0) / m.cw).max(12);
             scene.text(
                 rx + 10.0 + 1.8 * m.cw,
                 ity,
@@ -2119,7 +2115,7 @@ fn draw_sidebar_agent_row(
             SERVER_SKY
         };
         let avail_name_w = (right_cursor - text_left).max(24.0);
-        let max_name_c = (avail_name_w / (m.cw * 0.88).max(4.0)).floor().max(5.0) as usize;
+        let max_name_c = layout_count(avail_name_w / (m.cw * 0.88).max(4.0)).max(5);
         let shown_name = truncate_chars(&ag.name, max_name_c);
         scene.ui_text(text_left, ty1, &shown_name, name_col, true, false, clip_id);
 
@@ -2144,9 +2140,7 @@ fn draw_sidebar_agent_row(
         }
 
         // Subtitle: clean `user@host`
-        let max_sub_c = ((x1 - text_left - 10.0) / (m.cw * 0.78).max(4.0))
-            .floor()
-            .max(8.0) as usize;
+        let max_sub_c = layout_count((x1 - text_left - 10.0) / (m.cw * 0.78).max(4.0)).max(8);
         scene.ui_small(
             text_left,
             ty2,
@@ -2248,9 +2242,7 @@ fn draw_sidebar_agent_row(
         }
     }
 
-    let max_title_c = ((right_cursor - title_x) / (m.cw * 0.88).max(4.0))
-        .floor()
-        .max(5.0) as usize;
+    let max_title_c = layout_count((right_cursor - title_x) / (m.cw * 0.88).max(4.0)).max(5);
     scene.ui_text(
         title_x,
         ty1,
@@ -2262,9 +2254,7 @@ fn draw_sidebar_agent_row(
     );
 
     // Subtitle: `cwd · uptime · in Ghostty`
-    let max_sub_c = ((x1 - text_left - 10.0) / (m.cw * 0.78).max(4.0))
-        .floor()
-        .max(8.0) as usize;
+    let max_sub_c = layout_count((x1 - text_left - 10.0) / (m.cw * 0.78).max(4.0)).max(8);
     scene.ui_small(
         text_left,
         ty2,
@@ -2457,7 +2447,7 @@ fn draw_metadata_card(
 
     let row_h = (m.line_h(TextFace::UiSmall) + 7.0).max(20.0);
     let pad_y = 9.0;
-    let total_h = pad_y * 2.0 + rows.len() as f32 * row_h;
+    let total_h = pad_y * 2.0 + count_f32(rows.len()) * row_h;
 
     scene.round_rect(x0, y0, x1, y0 + total_h, 8.0, CARD_BG, 1.0, theme::LINE, clip_id);
 
@@ -2481,7 +2471,7 @@ fn draw_metadata_card(
         }
 
         if row.mono {
-            let max_c = (avail_w / m.cw).floor().max(8.0) as usize;
+            let max_c = layout_count(avail_w / m.cw).max(8);
             let shown = if row.key == "Directory" {
                 truncate_middle(&row.val, max_c)
             } else {
@@ -2490,7 +2480,7 @@ fn draw_metadata_card(
             let ty = ry + (row_h - m.ch) * 0.5;
             scene.text(vx, ty, shown, row.val_col, false, false, clip_id);
         } else {
-            let max_c = (avail_w / (m.cw * 0.82).max(4.0)).floor().max(8.0) as usize;
+            let max_c = layout_count(avail_w / (m.cw * 0.82).max(4.0)).max(8);
             let shown = truncate_chars(&row.val, max_c);
             let ty = ry + (row_h - m.line_h(TextFace::UiSmall)) * 0.5;
             scene.ui_small(vx, ty, shown, row.val_col, false, false, clip_id);
@@ -2576,30 +2566,30 @@ fn draw_preview_card(
                 PreviewRole::User => (
                     "YOU",
                     false,
-                    (inner_w / (m.cw * 0.88).max(4.0)).floor().max(16.0) as usize,
+                    layout_count(inner_w / (m.cw * 0.88).max(4.0)).max(16),
                     ui_lh,
                 ),
                 PreviewRole::Assistant => (
                     agent_role_lbl,
                     false,
-                    (inner_w / (m.cw * 0.88).max(4.0)).floor().max(16.0) as usize,
+                    layout_count(inner_w / (m.cw * 0.88).max(4.0)).max(16),
                     ui_lh,
                 ),
                 PreviewRole::Tool => (
                     "TOOL",
                     true,
-                    (inner_w / m.cw).floor().max(16.0) as usize,
+                    layout_count(inner_w / m.cw).max(16),
                     mono_lh,
                 ),
                 PreviewRole::Meta => (
                     "INFO",
                     false,
-                    (inner_w / (m.cw * 0.80).max(4.0)).floor().max(16.0) as usize,
+                    layout_count(inner_w / (m.cw * 0.80).max(4.0)).max(16),
                     small_lh,
                 ),
             };
             let lines = wrap_text_lines(&entry.text, chars_per_line);
-            let h = badge_h + 4.0 + lines.len() as f32 * lh + 8.0;
+            let h = badge_h + 4.0 + count_f32(lines.len()) * lh + 8.0;
             wrapped.push(WrappedEntry {
                 y0: cy,
                 y1: cy + h,
@@ -2667,7 +2657,7 @@ fn draw_preview_card(
         }
     } else {
         // Fallback live session context (PTY/in-shell agents, remote servers, or agents with no JSONL yet).
-        let max_c = (inner_w / m.cw).floor().max(16.0) as usize;
+        let max_c = layout_count(inner_w / m.cw).max(16);
         let mut display_lines: Vec<(String, [f32; 4])> = Vec::new();
         for line in &ag.preview_lines {
             for wrapped_l in wrap_text_lines(line, max_c) {
@@ -2701,7 +2691,7 @@ fn draw_preview_card(
         }
 
         let lh = m.ch + 4.0;
-        let content_h = 8.0 + display_lines.len() as f32 * lh;
+        let content_h = 8.0 + count_f32(display_lines.len()) * lh;
         scroll.set_bounds(content_h, vp_h);
         let off_y = scroll.offset_y;
 

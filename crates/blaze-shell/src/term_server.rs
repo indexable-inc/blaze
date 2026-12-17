@@ -923,7 +923,10 @@ pub fn exec_term_command(
     cwd: &str,
     args: &[String],
 ) -> Result<Value<'static>, String> {
-    let sub = args.first().map(String::as_str).unwrap_or("info");
+    let (sub, tail) = match args.split_first() {
+        Some((command, tail)) => (command.as_str(), tail),
+        None => ("info", args),
+    };
     match sub {
         "info" | "status" => {
             let syms = server.list_symbols();
@@ -954,13 +957,13 @@ pub fn exec_term_command(
              term emit <symbol_name>",
         )),
         "symbol" | "sym" => with alloc = Alloc::global() {
-            exec_symbol_subcommand(server, cwd, &args[1..])
+            exec_symbol_subcommand(server, cwd, tail)
         },
         "bind" | "tag" => with alloc = Alloc::global() {
-            exec_bind_subcommand(server, cwd, &args[1..], true)
+            exec_bind_subcommand(server, cwd, tail, true)
         },
         "unbind" | "untag" => with alloc = Alloc::global() {
-            exec_bind_subcommand(server, cwd, &args[1..], false)
+            exec_bind_subcommand(server, cwd, tail, false)
         },
         "list" | "entities" => {
             let filter = match args.get(1).map(String::as_str) {
@@ -1069,8 +1072,8 @@ fn exec_symbol_subcommand(
             let mut tint: Option<[u8; 4]> = None;
 
             let mut i = 2usize;
-            while i < args.len() {
-                match args[i].as_str() {
+            while let Some(flag) = args.get(i) {
+                match flag.as_str() {
                     "--svg" => {
                         i += 1;
                         svg_markup = Some(args.get(i).ok_or("--svg requires SVG markup")?.clone());
@@ -1210,8 +1213,8 @@ fn exec_bind_subcommand(
     let mut hint_path: Option<String> = None;
 
     let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    while let Some(flag) = args.get(i) {
+        match flag.as_str() {
             "--kind" => {
                 if kind.is_some() {
                     return Err("provide --kind only once".to_owned());
@@ -1342,7 +1345,11 @@ pub fn run_cli_api(args: &[String]) -> i32 {
         Some("symbols") => "{\"op\":\"symbol.list\"}".to_owned(),
         Some("entities") => "{\"op\":\"entity.list\"}".to_owned(),
         Some(s) if s.trim_start().starts_with('{') => rest.join(" "),
-        Some("bind") if (2..=4).contains(&rest.len()) && !rest[1].is_empty() => {
+        Some("bind") => {
+            let Some(path) = rest.get(1).filter(|path| !path.is_empty() && rest.len() <= 4) else {
+                eprintln!("usage: blaze-shell api bind <path> [symbol] [display_name]");
+                return 2;
+            };
             // Ergonomic external client shorthand: `blaze-shell api bind <path> <symbol> [display_name]`
             let cwd = match std::env::current_dir() {
                 Ok(path) => path,
@@ -1351,7 +1358,7 @@ pub fn run_cli_api(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let p = resolve_cli_path(cwd, &rest[1]);
+            let p = resolve_cli_path(cwd, path);
             let Some((dev, ino)) = stat_file_dev_ino(&p) else {
                 eprintln!("blaze-shell api: cannot stat {}", p.display());
                 return 1;
@@ -1370,10 +1377,6 @@ pub fn run_cli_api(args: &[String]) -> i32 {
             }
             obj.push('}');
             obj
-        }
-        Some("bind") => {
-            eprintln!("usage: blaze-shell api bind <path> [symbol] [display_name]");
-            return 2;
         }
         Some(other) => {
             eprintln!(

@@ -18,6 +18,7 @@ use blaze_vt::screen::CursorShape as VtCursor;
 use blaze_vt::style::{Color as VtColor, Rgb as VtRgb, Underline as VtUnderline};
 use blaze_vt::terminal::{Mode as VtMode, Terminal};
 
+use crate::{count_f32 as layout_count, pixel_count as layout_usize};
 use crate::blocks::{Block, BlockBody, BlockId, BlockStore, BranchId, TABLE_FOLD_ROWS};
 use crate::editor::{
     COMPLETION_VISIBLE_ROWS, CommandPalette, CompletionKind, Editor, HISTORY_VISIBLE_ROWS,
@@ -101,12 +102,15 @@ pub struct LayoutInput<'a> {
 /// Convert `[r, g, b, a]` bytes from `TermServer` entity metadata into normalized RGBA floats.
 #[inline]
 fn rgba_u8_to_f32(c: [u8; 4]) -> [f32; 4] {
-    [
-        f32::from(c[0]) / 255.0,
-        f32::from(c[1]) / 255.0,
-        f32::from(c[2]) / 255.0,
-        f32::from(c[3]) / 255.0,
-    ]
+    c.map(|channel| f32::from(channel) / 255.0)
+}
+
+fn dirty_count(status: &crate::prompt::GitStatusSummary) -> u32 {
+    status.conflicted
+        .saturating_add(status.staged)
+        .saturating_add(status.modified)
+        .saturating_add(status.deleted)
+        .saturating_add(status.untracked)
 }
 
 /// Logical display width of a symbol spec: checks the live `TermServer` custom symbol registry
@@ -304,24 +308,22 @@ fn build_scene_inner(input: &LayoutInput<'_>, draw_top_bar: bool) -> Scene {
                     let mut sel_x1 = cx1;
                     if let Some(row) = vlines.get(li).filter(|row| !row.chars.is_empty()) {
                         let ci = nav.col.min(row.chars.len() - 1);
-                        let is_word = |ch: char| !ch.is_whitespace();
-                        if is_word(row.chars[ci].1) {
-                            let mut s = ci;
-                            while s > 0
-                                && is_word(row.chars[s - 1].1)
-                                && (row.chars[s].0 - row.chars[s - 1].0) <= m.cw * 1.6
-                            {
-                                s -= 1;
+                        if let Some(&(x, ch)) = row.chars.get(ci) && !ch.is_whitespace() {
+                            sel_x0 = x;
+                            for &(prev, ch) in row.chars.get(..ci).unwrap_or_default().iter().rev() {
+                                if ch.is_whitespace() || sel_x0 - prev > m.cw * 1.6 {
+                                    break;
+                                }
+                                sel_x0 = prev;
                             }
-                            let mut e = ci;
-                            while e + 1 < row.chars.len()
-                                && is_word(row.chars[e + 1].1)
-                                && (row.chars[e + 1].0 - row.chars[e].0) <= m.cw * 1.6
-                            {
-                                e += 1;
+                            let mut last = x;
+                            for &(next, ch) in row.chars.get(ci + 1..).unwrap_or_default() {
+                                if ch.is_whitespace() || next - last > m.cw * 1.6 {
+                                    break;
+                                }
+                                last = next;
                             }
-                            sel_x0 = row.chars[s].0;
-                            sel_x1 = row.chars[e].0 + m.cw;
+                            sel_x1 = last + m.cw;
                         }
                     }
                     scene.overlay_round_rect(
@@ -363,7 +365,7 @@ fn build_scene_inner(input: &LayoutInput<'_>, draw_top_bar: bool) -> Scene {
             Some((_, _, OutputVisualMode::Char)) => "OUTPUT VISUAL  ·  hjkl move  y yank  esc exit",
             None => "OUTPUT NORMAL  ·  hjkl move  v/V select  y yank  i/esc prompt",
         };
-        let pill_w = mode_lbl.chars().count() as f32 * m.cw + 20.0;
+        let pill_w = layout_count(mode_lbl.chars().count()) * m.cw + 20.0;
         let pill_h = m.ch + 8.0;
         let px1 = (vw - 14.0).max(pill_w + 14.0);
         let px0 = px1 - pill_w;
@@ -476,7 +478,7 @@ pub(crate) fn layout_top_bar(
     // Quiet clickable zoom pill when zoomed in/out (`Cmd+`/`Cmd-`; click or `Cmd+0` to reset).
     if zoom_pct != 100 {
         let z_lbl = format!("{zoom_pct}%");
-        let z_w = z_lbl.len() as f32 * m.cw + 14.0;
+        let z_w = layout_count(z_lbl.len()) * m.cw + 14.0;
         let zx0 = (rx - z_w).max(x + 20.0);
         if zx0 > x + 60.0 {
             scene.round_rect(zx0, btn_y0, rx, btn_y1, 6.0, theme::BG_CHIP, 1.0, theme::LINE, 0);
@@ -497,7 +499,7 @@ pub(crate) fn layout_top_bar(
     let top_dirty_total: u32 = prompt
         .git_status
         .as_ref()
-        .map(|s| s.conflicted + s.staged + s.modified + s.deleted + s.untracked)
+        .map(dirty_count)
         .unwrap_or(0);
     let dir_icon_s = 13.0;
     let mini_icon_s = 11.5;
@@ -507,13 +509,13 @@ pub(crate) fn layout_top_bar(
     } else {
         String::new()
     };
-    let mut info_w = dir_icon_s + 6.0 + dir_txt.chars().count() as f32 * m.cw;
+    let mut info_w = dir_icon_s + 6.0 + layout_count(dir_txt.chars().count()) * m.cw;
     if !branch_part.is_empty() {
-        info_w += 14.0 + icon_s + 5.0 + branch_part.chars().count() as f32 * m.cw;
+        info_w += 14.0 + icon_s + 5.0 + layout_count(branch_part.chars().count()) * m.cw;
         if shown_top_icons > 0 {
-            info_w += 8.0 + shown_top_icons as f32 * (mini_icon_s + 2.5);
+            info_w += 8.0 + layout_count(shown_top_icons) * (mini_icon_s + 2.5);
             if !dirty_count_str.is_empty() {
-                info_w += 2.0 + dirty_count_str.len() as f32 * m.cw;
+                info_w += 2.0 + layout_count(dirty_count_str.len()) * m.cw;
             }
         }
     }
@@ -523,13 +525,13 @@ pub(crate) fn layout_top_bar(
         scene.svg_icon(ix, (TOP_BAR_H - dir_icon_s) * 0.5, dir_icon_s, "folder_macos", 0);
         ix += dir_icon_s + 6.0;
         scene.text(ix, mid_y, &dir_txt, theme::INK_2, false, false, 0);
-        ix += dir_txt.chars().count() as f32 * m.cw;
+        ix += layout_count(dir_txt.chars().count()) * m.cw;
         if !branch_part.is_empty() {
             ix += 14.0;
             draw_icon(scene, Icon::Branch, ix, icon_y, icon_s, theme::INK_3, 0);
             ix += icon_s + 5.0;
             scene.text(ix, mid_y, branch_part, theme::INK_2, false, false, 0);
-            ix += branch_part.chars().count() as f32 * m.cw;
+            ix += layout_count(branch_part.chars().count()) * m.cw;
             if shown_top_icons > 0 {
                 ix += 8.0;
                 let miy = (TOP_BAR_H - mini_icon_s) * 0.5;
@@ -553,8 +555,8 @@ pub(crate) fn layout_top_bar(
         let is_active = branch.id == active_id;
         let name = branch.name.as_str();
         let count_str = format!(" {}", branch.blocks.len());
-        let name_w = name.chars().count() as f32 * m.cw;
-        let count_w = count_str.chars().count() as f32 * m.cw;
+        let name_w = layout_count(name.chars().count()) * m.cw;
+        let count_w = layout_count(count_str.chars().count()) * m.cw;
         let pad_x = 9.0;
         let tab_w = pad_x * 2.0 + icon_s + 6.0 + name_w + count_w;
         if x + tab_w > tabs_limit {
@@ -620,9 +622,10 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
     } else {
         0
     };
-    let branches = &branches[start..][..branches.len().min(MAX_BRANCHES)];
+    let end = start.saturating_add(MAX_BRANCHES).min(branches.len());
+    let branches = branches.get(start..end).unwrap_or_default();
     let mut visited = vec![false; branches.len()];
-    let mut out = Vec::with_capacity(branches.len());
+    let mut out = Vec::with_capacity(branches.len().min(MAX_BRANCHES));
 
     fn dfs(
         store: &BlockStore,
@@ -635,11 +638,13 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
         visited: &mut [bool],
         out: &mut Vec<SidebarBranchNode>,
     ) {
-        if visited[idx] || depth > 16 {
+        let (Some(seen), Some(br)) = (visited.get_mut(idx), branches.get(idx)) else {
+            return;
+        };
+        if *seen || depth > 16 {
             return;
         }
-        visited[idx] = true;
-        let br = &branches[idx];
+        *seen = true;
         let fork_cmd = br
             .parent_block
             .and_then(|bid| store.block(bid))
@@ -659,7 +664,7 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
         let child_indices: Vec<usize> = branches
             .iter()
             .enumerate()
-            .filter(|&(ci, cand)| !visited[ci] && cand.parent_branch == Some(br.id))
+            .filter(|&(ci, cand)| visited.get(ci) == Some(&false) && cand.parent_branch == Some(br.id))
             .map(|(ci, _)| ci)
             .collect();
         let next_mask = if depth > 0 && !is_last && depth < 31 {
@@ -708,7 +713,7 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
     }
     // Safety net: append any remaining unvisited cycle nodes at root depth.
     for i in 0..branches.len() {
-        if !visited[i] {
+        if visited.get(i) == Some(&false) {
             dfs(store, branches, i, 0, true, 0, active_id, &mut visited, &mut out);
         }
     }
@@ -778,7 +783,7 @@ impl Spring {
         }
         let w = Self::OMEGA * t;
         let k = 1.0 - (1.0 + w) * (-w).exp();
-        self.from + (self.to - self.from) * k as f32
+        self.from + (self.to - self.from) * k.clamp(0.0, 1.0) as f32
     }
 
     /// True while the spring has not yet settled at its target.
@@ -1127,7 +1132,7 @@ pub fn layout_workspace_sidebar(
         }
 
         let avail_w = (rx - tx - 2.0).max(20.0);
-        let max_ch = (avail_w / m.measure("n", TextFace::Chrome).max(5.5)).floor().max(4.0) as usize;
+        let max_ch = layout_usize((avail_w / m.measure("n", TextFace::Chrome).max(5.5)).floor().max(4.0));
         let shown = truncate_chars(tab.title, max_ch);
         scene.chrome_text(
             tx,
@@ -1170,20 +1175,20 @@ pub fn layout_workspace_sidebar(
                 // Vertical ancestor continuation rails.
                 for anc_d in 0..node.depth.saturating_sub(1).min(8) {
                     if (node.ancestor_cont_mask & (1u32 << anc_d)) != 0 {
-                        let ax = tree_base_x + anc_d as f32 * indent_step + 4.0;
+                        let ax = tree_base_x + layout_count(anc_d) * indent_step + 4.0;
                         scene.line(ax, cur_y, ax, cur_y + branch_row_h, 1.15, rail_col, clip_id);
                     }
                 }
                 // L / T connector from the parent rail into this fork node.
                 if node.depth > 0 {
-                    let parent_x = tree_base_x + (node.depth - 1).min(8) as f32 * indent_step + 4.0;
-                    let target_x = tree_base_x + node.depth.min(8) as f32 * indent_step;
+                    let parent_x = tree_base_x + layout_count((node.depth - 1).min(8)) * indent_step + 4.0;
+                    let target_x = tree_base_x + layout_count(node.depth.min(8)) * indent_step;
                     let y_end = if node.is_last { cy } else { cur_y + branch_row_h };
                     scene.line(parent_x, cur_y, parent_x, y_end, 1.15, rail_col, clip_id);
                     scene.line(parent_x, cy, target_x - 2.0, cy, 1.15, rail_col, clip_id);
                 }
 
-                let nx = tree_base_x + node.depth.min(8) as f32 * indent_step;
+                let nx = tree_base_x + layout_count(node.depth.min(8)) * indent_step;
                 scene.over_circle(
                     nx + 4.0,
                     cy,
@@ -1221,7 +1226,7 @@ pub fn layout_workspace_sidebar(
                     theme::INK_3
                 };
                 let max_name_c =
-                    (avail_name_w / m.measure("n", TextFace::UiSmall).max(5.0)).floor().max(4.0) as usize;
+                    layout_usize((avail_name_w / m.measure("n", TextFace::UiSmall).max(5.0)).floor().max(4.0));
                 let shown_name = truncate_chars(&node.name, max_name_c);
                 scene.ui_small(name_x, b_ty, &shown_name, name_col, is_active_node, false, clip_id);
 
@@ -1231,7 +1236,7 @@ pub fn layout_workspace_sidebar(
                     let cmd_x = name_x + nw + 5.0;
                     let rem_w = br_rx - cmd_x;
                     if rem_w >= 28.0 {
-                        let rem_c = (rem_w / m.measure("n", TextFace::UiSmall).max(5.0)).floor() as usize;
+                        let rem_c = layout_usize((rem_w / m.measure("n", TextFace::UiSmall).max(5.0)).floor());
                         if rem_c >= 4 {
                             let hint = truncate_chars(cmd, rem_c);
                             scene.ui_small(cmd_x, b_ty, &hint, theme::INK_4, false, true, clip_id);
@@ -1406,7 +1411,7 @@ fn layout_starship_line(
         if !host_label_raw.is_empty() {
             let host_lbl = truncate_chars(host_label_raw, 16);
             scene.text(cx, ty, &host_lbl, host_col, prompt.is_remote, false, clip_id);
-            cx += host_lbl.chars().count() as f32 * m.cw;
+            cx += layout_count(host_lbl.chars().count()) * m.cw;
         }
         scene.push_hover_clipped(
             HitRect::new(seg0_x0, y, cx + 4.0, y + cap_h),
@@ -1461,18 +1466,18 @@ fn layout_starship_line(
     }
 
     if !raw_dir_lbl.is_empty() {
-        let max_dir = ((max_w * 0.58) / m.cw).floor().max(16.0) as usize;
+        let max_dir = layout_usize(((max_w * 0.58) / m.cw).floor().max(16.0));
         let dir_lbl = truncate_chars(raw_dir_lbl, max_dir);
         if let Some(slash) = dir_lbl.rfind('/').filter(|&s| s + 1 < dir_lbl.len()) {
-            let parent = &dir_lbl[..=slash];
-            let leaf = &dir_lbl[slash + 1..];
+            let parent = dir_lbl.get(..=slash).unwrap_or_default();
+            let leaf = dir_lbl.get(slash + 1..).unwrap_or_default();
             scene.text(cx, ty, parent, meta_col, false, false, clip_id);
-            cx += parent.chars().count() as f32 * m.cw;
+            cx += layout_count(parent.chars().count()) * m.cw;
             scene.text(cx, ty, leaf, eff_dir_col, true, false, clip_id);
-            cx += leaf.chars().count() as f32 * m.cw;
+            cx += layout_count(leaf.chars().count()) * m.cw;
         } else {
             scene.text(cx, ty, &dir_lbl, eff_dir_col, true, false, clip_id);
-            cx += dir_lbl.chars().count() as f32 * m.cw;
+            cx += layout_count(dir_lbl.chars().count()) * m.cw;
         }
     }
     if let Some(badge) = prompt.project_badge.as_deref().filter(|s| !s.is_empty()) {
@@ -1481,15 +1486,16 @@ fn layout_starship_line(
         let bh = m.ch - 2.0;
         let by = ty + 1.0;
         let bc = prompt.project_color.unwrap_or(theme::SERIES_BLUE);
+        let [red, green, blue, _] = bc;
         scene.round_rect(
             cx,
             by,
             cx + bw,
             by + bh,
             bh * 0.5,
-            [bc[0], bc[1], bc[2], 0.16],
+            [red, green, blue, 0.16],
             1.0,
-            [bc[0], bc[1], bc[2], 0.42],
+            [red, green, blue, 0.42],
             clip_id,
         );
         scene.mono_small(cx + 5.0, ty + 1.0, badge, bc, true, false, clip_id);
@@ -1513,7 +1519,7 @@ fn layout_starship_line(
         if prompt.git_detached {
             let branch_lbl = format!("@{branch}");
             scene.text(cx, ty, &branch_lbl, theme::FIRE, false, false, clip_id);
-            cx += branch_lbl.chars().count() as f32 * m.cw;
+            cx += layout_count(branch_lbl.chars().count()) * m.cw;
         } else {
             cx += draw_styled_branch_name(scene, cx, ty, branch, is_live, false, m, clip_id);
         }
@@ -1522,7 +1528,7 @@ fn layout_starship_line(
             if let Some(state_lbl) = &st.state_label {
                 cx += 6.0;
                 scene.text(cx, ty, state_lbl, theme::FIRE, true, false, clip_id);
-                cx += state_lbl.chars().count() as f32 * m.cw;
+                cx += layout_count(state_lbl.chars().count()) * m.cw;
             }
             // Compact inline divergence indicator + mini visual bar vs `main` / `origin/main`
             // right on the branch segment (hovering opens the full visual commit graph popover!).
@@ -1537,7 +1543,7 @@ fn layout_starship_line(
                 if rel.ahead > 0 {
                     let s = format!("↑{}", rel.ahead);
                     scene.text(cx, ty, &s, a_col, false, false, clip_id);
-                    cx += s.chars().count() as f32 * m.cw;
+                    cx += layout_count(s.chars().count()) * m.cw;
                     if rel.behind > 0 {
                         cx += 4.0;
                     }
@@ -1545,7 +1551,7 @@ fn layout_starship_line(
                 if rel.behind > 0 {
                     let s = format!("↓{}", rel.behind);
                     scene.text(cx, ty, &s, b_col, rel.behind >= 10, false, clip_id);
-                    cx += s.chars().count() as f32 * m.cw;
+                    cx += layout_count(s.chars().count()) * m.cw;
                 }
                 // Proportional mini ahead/behind bar (`20px × 3.5px`) so divergence reads at a glance.
                 cx += 5.0;
@@ -1553,13 +1559,14 @@ fn layout_starship_line(
                 let bar_h = 3.5f32;
                 let bar_y0 = ty + (m.ch - bar_h) * 0.5;
                 scene.fill_rect([cx, bar_y0, cx + bar_w, bar_y0 + bar_h], 1.75, theme::BG_TRACK, clip_id);
-                let total_d = rel.ahead as f32 + rel.behind as f32;
+                let total = u64::from(rel.ahead) + u64::from(rel.behind);
+                let total_d = layout_count(usize::try_from(total).unwrap_or(usize::MAX));
                 let fill_scale = ((total_d + 1.0).ln() / 20.0f32.ln()).clamp(0.28, 1.0);
                 let fill_w = (bar_w * fill_scale).max(4.0);
                 if rel.ahead > 0 && rel.behind > 0 {
                     let gap = 1.0;
-                    let avail = (fill_w - gap).max(3.0);
-                    let aw = ((rel.ahead as f32 / total_d) * avail).clamp(2.0, avail - 2.0);
+                    let avail = (fill_w - gap).max(4.0);
+                    let aw = (layout_ratio(u64::from(rel.ahead), total) * avail).clamp(2.0, avail - 2.0);
                     scene.fill_rect([cx, bar_y0, cx + aw, bar_y0 + bar_h], 1.5, a_col, clip_id);
                     scene.fill_rect([cx + aw + gap, bar_y0, cx + fill_w, bar_y0 + bar_h], 1.5, b_col, clip_id);
                 } else if rel.ahead > 0 {
@@ -1591,7 +1598,7 @@ fn layout_starship_line(
         if let Some(st) = &prompt.git_status {
             // Segment 3: Uncommitted counts as Starship-style text, `=1+2!3✘1?4` (conflicted,
             // staged, modified, deleted, untracked); hover lists exact files.
-            let total_dirty = st.conflicted + st.staged + st.modified + st.deleted + st.untracked;
+            let total_dirty = dirty_count(st);
             if total_dirty > 0 {
                 cx += sep_pad;
                 draw_divider(scene, cx);
@@ -1612,7 +1619,7 @@ fn layout_starship_line(
                 }
                 let cnt_col = if st.conflicted > 0 { theme::DANGER } else { theme::PROMPT_STATUS };
                 scene.text(cx, ty, &counts, cnt_col, false, false, clip_id);
-                cx += counts.chars().count() as f32 * m.cw;
+                cx += layout_count(counts.chars().count()) * m.cw;
                 if !st.changed_icons.is_empty() {
                     scene.push_hover_clipped(
                         HitRect::new(seg3_x0, y, cx + 4.0, y + cap_h),
@@ -1656,7 +1663,7 @@ fn layout_starship_line(
                     if st.ahead > 0 {
                         let s = format!("↑{}", st.ahead);
                         scene.text(cx, ty, &s, meta_col, false, false, clip_id);
-                        cx += s.chars().count() as f32 * m.cw;
+                        cx += layout_count(s.chars().count()) * m.cw;
                         need_gap = true;
                     }
                     if st.behind > 0 {
@@ -1665,7 +1672,7 @@ fn layout_starship_line(
                         }
                         let s = format!("↓{}", st.behind);
                         scene.text(cx, ty, &s, meta_col, false, false, clip_id);
-                        cx += s.chars().count() as f32 * m.cw;
+                        cx += layout_count(s.chars().count()) * m.cw;
                         need_gap = true;
                     }
                     scene.push_hover_clipped(
@@ -1685,7 +1692,7 @@ fn layout_starship_line(
                     // Starship's stash mark, `$N`, as text.
                     let s = format!("${}", st.stashed);
                     scene.text(cx, ty, &s, meta_col, false, false, clip_id);
-                    cx += s.len() as f32 * m.cw;
+                    cx += layout_count(s.len()) * m.cw;
                     scene.push_hover_clipped(
                         HitRect::new(stash_x0, y, cx + 4.0, y + cap_h),
                         clip_id,
@@ -1757,12 +1764,12 @@ fn layout_starship_line(
         }
         let proc_s = file_s;
         let cnt_lbl = if fp.is_hot {
-            let hot_pct = fp.total_cpu_pct.max(fp.total_gpu_pct).round() as u32;
+            let hot_pct = layout_u32(fp.total_cpu_pct.max(fp.total_gpu_pct).round());
             format!("{hot_pct}% · {count}")
         } else {
             format!("{count}")
         };
-        let cnt_w = cnt_lbl.chars().count() as f32 * m.cw;
+        let cnt_w = layout_count(cnt_lbl.chars().count()) * m.cw;
 
         // Reserve pill background first, then patch its exact right edge after laying out icons, bar & count!
         let hot_pill_idx = if fp.is_hot {
@@ -1822,7 +1829,10 @@ fn layout_starship_line(
         cx += cnt_w + 2.0;
         if let Some(idx) = hot_pill_idx {
             cx += 3.0;
-            scene.rects[idx].rect[2] = cx.min(x0 + max_w - pad_x + 4.0);
+            if let Some(pill) = scene.rects.get_mut(idx) {
+                let [_, _, right, _] = &mut pill.rect;
+                *right = cx.min(x0 + max_w - pad_x + 4.0);
+            }
         }
         scene.push_hover_clipped(
             HitRect::new(seg6_x0, y, cx + 4.0, y + cap_h),
@@ -1832,7 +1842,10 @@ fn layout_starship_line(
     }
 
     let cap_x1 = (cx + pad_x).min(x0 + max_w);
-    scene.rects[cap_idx].rect[2] = cap_x1;
+    if let Some(cap) = scene.rects.get_mut(cap_idx) {
+        let [_, _, right, _] = &mut cap.rect;
+        *right = cap_x1;
+    }
     // The previous command's time is not repeated here: the composer's right edge shows it
     // (with the exit code when it failed).
 
@@ -1912,7 +1925,7 @@ fn layout_block(
     if matches!(&block.body, BlockBody::Running { .. } | BlockBody::Terminal { running: true, .. }) {
         if matches!(&block.body, BlockBody::Terminal { running: true, .. }) {
             let fs_lbl = "⤢ ⌘⇧F";
-            let fsw = fs_lbl.chars().count() as f32 * m.cw + 10.0;
+            let fsw = layout_count(fs_lbl.chars().count()) * m.cw + 10.0;
             let fx0 = rx - fsw;
             scene.round_rect(
                 fx0,
@@ -1948,7 +1961,7 @@ fn layout_block(
             } else {
                 ("click to type", theme::INK_3, theme::BG_CHIP, theme::LINE_FAINT)
             };
-            let foc_w = foc_lbl.chars().count() as f32 * m.cw + 10.0;
+            let foc_w = layout_count(foc_lbl.chars().count()) * m.cw + 10.0;
             let foc_x0 = rx - foc_w;
             scene.round_rect(
                 foc_x0,
@@ -1980,13 +1993,13 @@ fn layout_block(
             );
             rx = foc_x0 - 10.0;
         }
-        let elapsed_ms = (now_ns.max(0) as u64 / 1_000_000).saturating_sub(block.started_ms);
+        let elapsed_ms = (u64::try_from(now_ns).unwrap_or(0) / 1_000_000).saturating_sub(block.started_ms);
         let dur = format_duration_ms(elapsed_ms);
         let lbl = match running_pid {
             Some(p) => format!("pid {p} · {dur}"),
             None => dur,
         };
-        let w = lbl.chars().count() as f32 * m.cw;
+        let w = layout_count(lbl.chars().count()) * m.cw;
         scene.text(rx - w, cur_y, lbl, theme::FIRE, false, false, clip_id);
         scene.over_circle(rx - w - 9.0, cur_y + m.ch * 0.5, 3.0, theme::FIRE, clip_id);
         rx -= w + 20.0;
@@ -1997,7 +2010,7 @@ fn layout_block(
             block.duration_ms.saturating_mul(1_000_000)
         };
         let dur_lbl = format_duration_ns(eff_ns);
-        let dur_w = dur_lbl.chars().count() as f32 * m.cw;
+        let dur_w = layout_count(dur_lbl.chars().count()) * m.cw;
         let dx0 = rx - dur_w;
         scene.text(dx0, cur_y, &dur_lbl, theme::INK_4, false, false, clip_id);
         let mut ns_commas = String::new();
@@ -2014,14 +2027,14 @@ fn layout_block(
 
         if let BlockBody::Terminal { pid: Some(p), .. } = &block.body {
             let pid_lbl = format!("pid {p}");
-            let pw = pid_lbl.len() as f32 * m.cw;
+            let pw = layout_count(pid_lbl.len()) * m.cw;
             scene.text(rx - pw, cur_y, pid_lbl, theme::INK_4, false, false, clip_id);
             rx -= pw + 12.0;
         }
 
         if block.exit_code != 0 {
             let lbl = format!("exit {}", block.exit_code);
-            let w = lbl.len() as f32 * m.cw;
+            let w = layout_count(lbl.len()) * m.cw;
             scene.text(rx - w, cur_y, lbl, theme::DANGER, false, false, clip_id);
             rx -= w + 12.0;
         }
@@ -2066,7 +2079,7 @@ fn layout_block(
             }
             BlockBody::StreamAndValue { lines, value } => {
                 let mut sy = cur_y;
-                let max_cols = (body_w / m.cw).floor().max(20.0) as usize;
+                let max_cols = layout_usize((body_w / m.cw).floor().max(20.0));
                 for line in lines {
                     for wrapped in wrap_lines(line, max_cols) {
                         scene.text(x0, sy, wrapped, theme::INK_2, false, false, clip_id);
@@ -2122,7 +2135,7 @@ fn layout_block(
                 } else {
                     label.clone()
                 };
-                let max_cols = ((body_w - 15.0) / m.cw).floor().max(10.0) as usize;
+                let max_cols = layout_usize(((body_w - 15.0) / m.cw).floor().max(10.0));
                 scene.text(
                     x0 + 15.0,
                     cur_y,
@@ -2154,7 +2167,7 @@ fn layout_block(
     // under the output it kept, in the duration's muted ink.
     if let Some(end) = &block.external_end {
         cur_y += 3.0;
-        let max_cols = ((x1 - x0).max(120.0) / m.cw).floor().max(20.0) as usize;
+        let max_cols = layout_usize(((x1 - x0).max(120.0) / m.cw).floor().max(20.0));
         for wrapped in wrap_lines(&end.to_string(), max_cols) {
             scene.text(x0, cur_y, wrapped, theme::INK_4, false, false, clip_id);
             cur_y += m.ch + 1.0;
@@ -2180,7 +2193,7 @@ fn layout_highlighted_source(
     if source.is_empty() {
         return m.ch;
     }
-    let max_cols = ((x1 - x0) / m.cw).floor().max(10.0) as usize;
+    let max_cols = layout_usize(((x1 - x0) / m.cw).floor().max(10.0));
     let line_step = m.ch + 4.0;
 
     // Per-byte colors and hover coordinates amplify large pasted commands.
@@ -2191,10 +2204,10 @@ fn layout_highlighted_source(
     let mut byte_colors: Vec<[f32; 4]> = vec![theme::INK_1; source.len()];
     let spans = highlight(source, Alloc::global());
     for sp in spans.iter() {
-        let s = clamp_char_boundary(source, sp.span.start as usize);
-        let e = clamp_char_boundary(source, sp.span.end as usize).max(s);
+        let s = clamp_char_boundary(source, usize::try_from(sp.span.start).unwrap_or(source.len()));
+        let e = clamp_char_boundary(source, usize::try_from(sp.span.end).unwrap_or(source.len())).max(s);
         let col = if sp.kind == blaze_sh::lex::HighlightKind::Command && s < e {
-            let tok = &source[s..e];
+            let tok = source.get(s..e).unwrap_or_default();
             match crate::editor::classify_command_token(tok, abbrevs) {
                 crate::editor::CommandHighlightKind::Builtin => theme::CMD_BUILTIN,
                 crate::editor::CommandHighlightKind::Abbrev => theme::CMD_ABBREV,
@@ -2220,8 +2233,8 @@ fn layout_highlighted_source(
         } else {
             theme::highlight_color(sp.kind)
         };
-        for c in &mut byte_colors[s..e] {
-            *c = col;
+        if let Some(colors) = byte_colors.get_mut(s..e) {
+            colors.fill(col);
         }
     }
 
@@ -2241,7 +2254,7 @@ fn layout_highlighted_source(
             let c = byte_colors.get(line_start + rel_idx).copied().unwrap_or(theme::INK_1);
             if !run_buf.is_empty() && (col >= max_cols || c != run_color) {
                 scene.text(
-                    x0 + run_start_col as f32 * m.cw,
+                    x0 + layout_count(run_start_col) * m.cw,
                     cur_y,
                     core::mem::take(&mut run_buf),
                     run_color,
@@ -2263,7 +2276,7 @@ fn layout_highlighted_source(
         }
         if !run_buf.is_empty() {
             scene.text(
-                x0 + run_start_col as f32 * m.cw,
+                x0 + layout_count(run_start_col) * m.cw,
                 cur_y,
                 run_buf,
                 run_color,
@@ -2296,7 +2309,7 @@ fn layout_highlighted_source(
                     col = 0;
                 }
                 if let Some(slot) = byte_pos_xy.get_mut(b_off + rel_idx) {
-                    *slot = Some((x0 + col as f32 * m.cw, ly));
+                    *slot = Some((x0 + layout_count(col) * m.cw, ly));
                 }
                 col += 1;
             }
@@ -2319,7 +2332,8 @@ fn layout_highlighted_source(
             };
             // Find last char inside [tok.start, tok.end) on the same wrapped line.
             let mut tx1 = tx0 + m.cw;
-            for pos in byte_pos_xy[tok.start..tok.end].iter().flatten() {
+            let positions = byte_pos_xy.get(tok.start..tok.end).unwrap_or_default();
+            for pos in positions.iter().flatten() {
                 if (pos.1 - ty0).abs() < 0.5 {
                     tx1 = tx1.max(pos.0 + m.cw);
                 }
@@ -2412,12 +2426,7 @@ fn with_cached_open_preview<R>(
             RefCell::new(HashMap::new());
     }
     CACHE.with(|cell| {
-        let key = (block_id, fname.to_owned(), bytes.len());
-        let mut map = cell.borrow_mut();
-        if map.len() >= 32 && !map.contains_key(&key) {
-            map.clear();
-        }
-        let doc = map.entry(key).or_insert_with(|| {
+        let build = || {
             let open_limits = blaze_preview::PreviewLimits {
                 max_rows: 64,
                 max_cols: 8,
@@ -2429,8 +2438,16 @@ fn with_cached_open_preview<R>(
                 blaze_preview::build_preview(fname, bytes, bytes.len() as u64, open_limits)
             };
             Scoped::new(doc, alloc)
-        });
-        f(doc)
+        };
+        // A nested preview may run while the outer callback still holds the cache.
+        let Ok(mut map) = cell.try_borrow_mut() else {
+            return f(&build());
+        };
+        let key = (block_id, fname.to_owned(), bytes.len());
+        if map.len() >= 32 && !map.contains_key(&key) {
+            map.clear();
+        }
+        f(map.entry(key).or_insert_with(build))
     })
 }
 
@@ -2537,7 +2554,10 @@ fn cached_ls_git_statuses(
     }
     let key = (block.id.0, entries.len());
     let cached = CACHE.with(|c| {
-        c.borrow()
+        let Ok(cache) = c.try_borrow() else {
+            return None;
+        };
+        cache
             .get(&key)
             .filter(|(t, _)| t.elapsed() < Duration::from_millis(750))
             .map(|(_, v)| v.clone())
@@ -2549,7 +2569,9 @@ fn cached_ls_git_statuses(
     let computed =
         crate::prompt::git_ls_entry_statuses(&dir, entries, block.prompt_snapshot.git_status.as_ref());
     CACHE.with(|c| {
-        let mut m = c.borrow_mut();
+        let Ok(mut m) = c.try_borrow_mut() else {
+            return;
+        };
         if m.len() > 128 {
             m.clear();
         }
@@ -2631,10 +2653,13 @@ fn layout_file_grid(
     let row_h = m.ch + 2.0;
     let pane_h = scene
         .clips
-        .get(clip_id as usize)
-        .map(|c| (c.rect[3] - c.rect[1]).max(220.0))
+        .get(usize::try_from(clip_id).unwrap_or(usize::MAX))
+        .map(|c| {
+            let [_, top, _, bottom] = c.rect;
+            (bottom - top).max(220.0)
+        })
         .unwrap_or(720.0);
-    let max_grid_rows = ((pane_h / 3.0 - 24.0) / row_h).floor().clamp(4.0, 9.0) as usize;
+    let max_grid_rows = layout_usize(((pane_h / 3.0 - 24.0) / row_h).floor().clamp(4.0, 9.0));
     // Cap initial scan for optimal column packing; after packing we enforce `<= 1/3` pane height.
     let grid_scan_cap = (max_grid_rows * 6).min(54);
     let visible_scan = if block.folded && total > grid_scan_cap {
@@ -2660,8 +2685,8 @@ fn layout_file_grid(
         git: Option<GitFileStatus>,
         w_px: f32,
     }
-    let mut raw_entries: Vec<(String, bool)> = Vec::with_capacity(visible_scan);
-    let mut items: Vec<GridItem> = Vec::with_capacity(visible_scan);
+    let mut raw_entries: Vec<(String, bool)> = Vec::with_capacity(visible_scan.min(MAX_LAYOUT_ROWS));
+    let mut items: Vec<GridItem> = Vec::with_capacity(visible_scan.min(MAX_LAYOUT_ROWS));
     for r in 0..visible_scan {
         let raw = table
             .cell(r, name_col)
@@ -2688,7 +2713,7 @@ fn layout_file_grid(
     for (idx, item) in items.iter_mut().enumerate() {
         item.git = git_statuses.as_ref().and_then(|v| v.get(idx).copied());
         let label_chars = item.label.chars().count().min(32);
-        item.w_px = icon_s + icon_gap + label_chars as f32 * m.cw + badge_pad;
+        item.w_px = icon_s + icon_gap + layout_count(label_chars) * m.cw + badge_pad;
     }
     // In default `ls` grids inside a git repo, place active non-ignored entries first and group
     // `.gitignore`d build artifacts (`target/`, `node_modules/`, etc.) cleanly at the end.
@@ -2706,11 +2731,11 @@ fn layout_file_grid(
         let mut widths = vec![0.0f32; nc];
         for (i, item) in items.iter().enumerate() {
             let c = i / nrows;
-            if c < nc {
-                widths[c] = widths[c].max(item.w_px);
+            if let Some(width) = widths.get_mut(c) {
+                *width = (*width).max(item.w_px);
             }
         }
-        let sum: f32 = widths.iter().sum::<f32>() + (nc.saturating_sub(1) as f32) * col_gap;
+        let sum: f32 = widths.iter().sum::<f32>() + (layout_count(nc.saturating_sub(1))) * col_gap;
         if sum <= width || nc == 1 {
             best_cols = nc;
             best_col_widths = widths;
@@ -2734,11 +2759,10 @@ fn layout_file_grid(
         let ty = cur_y + 1.0;
         let iy = ty + (m.ch - icon_s) * 0.5;
         let mut cx = x0;
-        for c in 0..best_cols {
+        for (c, &cw) in best_col_widths.iter().enumerate() {
             let idx = c * nrows + r;
-            let cw = best_col_widths[c];
             if let Some(item) = items.get(idx) {
-                let max_ch = ((cw - icon_s - icon_gap - badge_pad).max(m.cw * 3.0) / m.cw).floor() as usize;
+                let max_ch = layout_usize(((cw - icon_s - icon_gap - badge_pad).max(m.cw * 3.0) / m.cw).floor());
                 let full_p = full_path_for_entry(block.state_after.cwd.as_ref(), ls_prefix, &item.raw);
                 let entity = crate::term_server::lookup_global_path_entity(std::path::Path::new(&full_p));
                 let eff_label = entity
@@ -2747,7 +2771,7 @@ fn layout_file_grid(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&item.label);
                 let txt = truncate_chars(eff_label, max_ch.max(3));
-                let txt_w = txt.chars().count() as f32 * m.cw;
+                let txt_w = layout_count(txt.chars().count()) * m.cw;
                 let (icon_alpha, mut col, badge, tracked_dot) = match item.git {
                     Some(st) => git_status_style(st, item.is_dir),
                     None => (1.0, if item.is_dir { theme::INK_1 } else { theme::INK_2 }, None, false),
@@ -2821,7 +2845,7 @@ fn layout_file_grid(
         } else {
             format!("− collapse to {grid_fold_items} entries")
         };
-        let pw = lbl.chars().count() as f32 * m.cw + 8.0;
+        let pw = layout_count(lbl.chars().count()) * m.cw + 8.0;
         scene.text(x0, cur_y, lbl, theme::INK_3, false, false, clip_id);
         scene.push_hit_clipped(
             HitRect::new(x0 - 4.0, cur_y - 2.0, x0 + pw, cur_y + m.ch + 2.0),
@@ -2904,20 +2928,22 @@ fn layout_table(
     let row_h_est = m.ch + 7.0;
     let pane_h = scene
         .clips
-        .get(clip_id as usize)
-        .map(|c| (c.rect[3] - c.rect[1]).max(240.0))
+        .get(usize::try_from(clip_id).unwrap_or(usize::MAX))
+        .map(|c| {
+            let [_, top, _, bottom] = c.rect;
+            (bottom - top).max(240.0)
+        })
         .unwrap_or(720.0);
     // Keep default folded tables compact: never more than ~1/3 of the pane height (4..=TABLE_FOLD_ROWS).
-    let fold_rows = ((pane_h / 3.0 - (m.ch + 28.0)) / row_h_est)
-        .floor()
-        .clamp(4.0, TABLE_FOLD_ROWS as f32) as usize;
+    let fold_rows = layout_usize(((pane_h / 3.0 - (m.ch + 28.0)) / row_h_est).floor())
+        .clamp(4, TABLE_FOLD_ROWS);
     let type_col_idx = table.col_index("type");
     let sample_rows = total_rows.min(256);
 
     // Pre-compute column displays & non-blocking `blaze-dust` folder sizes BEFORE sorting so
     // clicking `size ↓` / `size ↑` sorts folders by their real progressive disk usage (`43.9 MiB`)
     // instead of the raw directory inode `st_size` (`96 B`)!
-    let mut col_displays: Vec<ColDisplay> = Vec::with_capacity(ncols);
+    let mut col_displays: Vec<ColDisplay> = Vec::with_capacity(ncols.min(MAX_LAYOUT_COLS));
     for c in 0..ncols {
         col_displays.push(effective_col_display(table, c, sample_rows));
     }
@@ -2940,7 +2966,7 @@ fn layout_table(
         } else {
             total_rows.min(64)
         };
-        for r in 0..dust_scan_rows {
+        for (r, slot) in all_row_dust.iter_mut().take(dust_scan_rows).enumerate() {
             let fk = type_col_idx.and_then(|ti| table.cell(r, ti)).and_then(Value::as_str);
             let raw = tree_path_col
                 .and_then(|pc| table.cell(r, pc))
@@ -2960,7 +2986,7 @@ fn layout_table(
                     if prog.bytes > dust_max_bytes {
                         dust_max_bytes = prog.bytes;
                     }
-                    all_row_dust[r] = Some(prog);
+                    *slot = Some(prog);
                 }
             }
         }
@@ -2981,7 +3007,7 @@ fn layout_table(
             let ord = if sort_is_file_size {
                 let eff_bytes = |row_idx: usize| -> i64 {
                     if let Some(prog) = all_row_dust.get(row_idx).copied().flatten() {
-                        return prog.bytes.min(i64::MAX as u64) as i64;
+                        return i64::try_from(prog.bytes).unwrap_or(i64::MAX);
                     }
                     if let Some(Value::Size(Bytes(n)) | Value::Int(n)) = table.cell(row_idx, sort_col) {
                         *n
@@ -3022,10 +3048,10 @@ fn layout_table(
         Some(fc)
             if depth <= 1
                 && block.table_sort.is_none()
-                && col_displays[fc] == ColDisplay::FileEntry
+                && col_displays.get(fc) == Some(&ColDisplay::FileEntry)
                 && is_git_status_table(table, fc) =>
         {
-            let mut entries: Vec<(usize, &str)> = Vec::with_capacity(total_rows);
+            let mut entries: Vec<(usize, &str)> = Vec::with_capacity(total_rows.min(MAX_LAYOUT_ROWS));
             for r in 0..total_rows {
                 entries.push((r, table.cell(r, fc).and_then(Value::as_str).unwrap_or("")));
             }
@@ -3040,11 +3066,11 @@ fn layout_table(
     let disp_rows = git_tree.as_ref().map_or(total_rows, |t| t.rows.len());
     let disp_table_row = |disp_idx: usize| -> Option<usize> {
         match git_tree.as_ref() {
-            Some(tree) => match &tree.rows[disp_idx].kind {
+            Some(tree) => match &tree.rows.get(disp_idx)?.kind {
                 GitTreeRowKind::Entry { row, .. } => Some(*row),
                 GitTreeRowKind::Dir { .. } => None,
             },
-            None => Some(row_order[disp_idx]),
+            None => row_order.get(disp_idx).copied(),
         }
     };
     let is_scrollable = depth <= 1 && block.folded && disp_rows > fold_rows;
@@ -3060,25 +3086,25 @@ fn layout_table(
         .filter_map(|c| table.columns.get(c).map(|s| s.as_ref()))
         .collect();
     let mut has_hidden_toggle = depth <= 1 && !hidden_col_names.is_empty();
-    let mut col_visible: Vec<bool> = (0..ncols)
-        .map(|c| block.show_hidden_cols || !table.is_col_hidden(c))
-        .collect();
 
     let icon_s = m.icon_md();
     let icon_pad = icon_s + (m.cw * 0.85).round().max(6.0);
 
     let idx_chars = total_rows.max(1).to_string().len().max(2);
-    let idx_w = idx_chars as f32 * m.cw + 16.0;
+    let idx_w = layout_count(idx_chars) * m.cw + 16.0;
     let col_gap = 22.0;
     let scrollbar_reserve = if is_scrollable { 12.0 } else { 0.0 };
 
-    let mut col_chars: Vec<usize> = Vec::with_capacity(ncols);
-    let mut col_right_align: Vec<bool> = Vec::with_capacity(ncols);
-    let mut col_extra_px: Vec<f32> = Vec::with_capacity(ncols);
-    let mut col_max_num: Vec<f64> = Vec::with_capacity(ncols);
-
-    for c in 0..ncols {
-        let disp = col_displays[c];
+    struct Column {
+        display: ColDisplay,
+        visible: bool,
+        flex: bool,
+        width: f32,
+        right_align: bool,
+        max_bytes: u64,
+    }
+    let mut columns = Vec::with_capacity(ncols.min(MAX_LAYOUT_COLS));
+    for (c, &disp) in col_displays.iter().enumerate() {
 
         let hdr = table.columns.get(c).map(|s| s.as_ref()).unwrap_or("");
         let is_icon_only_bool = hdr == "readonly"
@@ -3093,7 +3119,8 @@ fn layout_table(
         };
         let mut numeric_votes = 0usize;
         let mut non_empty = 0usize;
-        let mut max_num = 0.0f64;
+        let mut max_bytes = 0u64;
+        let mut has_positive_percent = false;
 
         for r in 0..sample_rows {
             if let Some(cell) = table.cell(r, c) {
@@ -3136,14 +3163,15 @@ fn layout_table(
                                 if segs == 0 {
                                     0
                                 } else {
-                                    ((segs as f32 * DATAFRAME_TREE_STEP + 4.0) / m.cw.max(1.0))
-                                        .ceil() as usize
+                                    layout_usize(
+                                        ((layout_count(segs) * DATAFRAME_TREE_STEP + 4.0) / m.cw.max(1.0)).ceil(),
+                                    )
                                 }
                             })
                     } else {
                         0
                     };
-                    max_c = max_c.max(txt.chars().count() + extra_prefix_c);
+                    max_c = max_c.max(txt.chars().count().saturating_add(extra_prefix_c));
                 }
                 if !matches!(cell, Value::Nothing) {
                     non_empty += 1;
@@ -3152,11 +3180,11 @@ fn layout_table(
                     }
                     if let Value::Size(Bytes(b)) = cell {
                         if !row_is_dir {
-                            max_num = max_num.max((*b).max(0) as f64);
+                            max_bytes = max_bytes.max(u64::try_from(*b).unwrap_or(0));
                         }
                     } else if let Value::Float(f) = cell {
                         if disp == ColDisplay::Percent {
-                            max_num = max_num.max(f.max(0.0));
+                            has_positive_percent |= *f > 0.0;
                         }
                     }
                 }
@@ -3165,7 +3193,8 @@ fn layout_table(
         let has_dust_dirs = all_row_dust.iter().any(Option::is_some);
         // Reserve full IEC size + bar width up front (including while `blaze-dust` is scanning)
         // so `20.0 KiB` / `~999.9 MiB` never clips and columns never jump when scans complete.
-        if disp == ColDisplay::FileSize && (max_num > 0.0 || dust_max_bytes > 0 || has_dust_dirs) {
+        let reserve_size_bar = max_bytes > 0 || dust_max_bytes > 0 || has_dust_dirs;
+        if disp == ColDisplay::FileSize && reserve_size_bar {
             max_c = max_c.max(10);
         }
         let col_cap = if matches!(hdr, "code" | "message" | "subject" | "summary") {
@@ -3175,11 +3204,8 @@ fn layout_table(
         } else {
             40
         };
-        col_chars.push(max_c.min(col_cap));
-        col_right_align.push(
-            matches!(disp, ColDisplay::FileSize | ColDisplay::Percent | ColDisplay::HumanTime)
-                || (!is_icon_only_bool && non_empty > 0 && numeric_votes * 2 >= non_empty),
-        );
+        let right_align = matches!(disp, ColDisplay::FileSize | ColDisplay::Percent | ColDisplay::HumanTime)
+            || (!is_icon_only_bool && non_empty > 0 && numeric_votes * 2 >= non_empty);
         let extra = if is_icon_only_bool {
             10.0
         } else {
@@ -3190,56 +3216,47 @@ fn layout_table(
                 | ColDisplay::Process
                 | ColDisplay::GitAuthor => icon_pad + 10.0,
                 ColDisplay::Status => 14.0,
-                ColDisplay::FileSize if max_num > 0.0 || dust_max_bytes > 0 || has_dust_dirs => {
-                    SIZE_BAR_W + 10.0
-                }
-                ColDisplay::Percent if max_num > 0.0 => SIZE_BAR_W + 10.0,
+                ColDisplay::FileSize if reserve_size_bar => SIZE_BAR_W + 10.0,
+                ColDisplay::Percent if has_positive_percent || max_bytes > 0 => SIZE_BAR_W + 10.0,
                 ColDisplay::Auto | ColDisplay::Duration | ColDisplay::HumanTime
                 | ColDisplay::FileSize | ColDisplay::Percent | ColDisplay::GitCommit => 0.0,
             }
         };
-        col_extra_px.push(extra);
-        col_max_num.push(max_num);
-    }
-    // A tree's name column needs room for guides plus leaf names, not the full paths it holds.
-    if let Some(tree) = git_tree.as_ref() {
-        let hdr_c = table
-            .columns
-            .get(tree.name_col)
-            .map_or(0, |s| s.as_ref().chars().count())
-            + 2;
-        let mut max_c = hdr_c.max(3);
-        for row in &tree.rows {
-            let (segs, _, _) = parse_tree_prefix(&row.prefix);
-            let guide_c = if segs == 0 {
-                0
-            } else {
-                ((segs as f32 * DATAFRAME_TREE_STEP + 4.0) / m.cw.max(1.0)).ceil() as usize
-            };
-            let name_c = match &row.kind {
-                GitTreeRowKind::Dir { label, .. } => label.chars().count(),
-                GitTreeRowKind::Entry { leaf, .. } => leaf.chars().count(),
-            };
-            max_c = max_c.max(guide_c + name_c);
-        }
-        col_chars[tree.name_col] = max_c.min(64);
-    }
-
-    // Priority-based responsive column widths: hidden columns take 0px; user-dragged overrides win;
-    // otherwise preserve intrinsic widths for short fixed columns (`size`, `modified`) & flex paths!
-    let mut col_widths: Vec<f32> = (0..ncols)
-        .map(|c| {
-            if !col_visible[c] {
-                0.0
-            } else if let Some(&(_, custom_w)) =
-                block.col_width_overrides.iter().find(|&&(oc, _)| oc == c)
-            {
-                custom_w
-            } else {
-                col_chars[c] as f32 * m.cw + col_extra_px[c] + col_gap
+        // Tree guides and leaf names replace full paths in the name column.
+        let chars = if let Some(tree) = git_tree.as_ref().filter(|tree| tree.name_col == c) {
+            let mut max_c = (hdr.chars().count() + 2).max(3);
+            for row in &tree.rows {
+                let (segs, _, _) = parse_tree_prefix(&row.prefix);
+                let guide_c = if segs == 0 {
+                    0
+                } else {
+                    layout_usize(((layout_count(segs) * DATAFRAME_TREE_STEP + 4.0) / m.cw.max(1.0)).ceil())
+                };
+                let name_c = match &row.kind {
+                    GitTreeRowKind::Dir { label, .. } => label.chars().count(),
+                    GitTreeRowKind::Entry { leaf, .. } => leaf.chars().count(),
+                };
+                max_c = max_c.max(guide_c.saturating_add(name_c));
             }
-        })
-        .collect();
+            max_c.min(64)
+        } else {
+            max_c.min(col_cap)
+        };
+        let visible = block.show_hidden_cols || !table.is_col_hidden(c);
+        let width = if !visible {
+            0.0
+        } else if let Some(&(_, custom_w)) = block.col_width_overrides.iter().find(|&&(oc, _)| oc == c) {
+            custom_w
+        } else {
+            layout_count(chars) * m.cw + extra + col_gap
+        };
+        let flex = hdr != "readonly"
+            && !matches!(
+                disp,
+                ColDisplay::FileSize | ColDisplay::HumanTime | ColDisplay::Percent | ColDisplay::Status
+            );
+        columns.push(Column { display: disp, visible, flex, width, right_align, max_bytes });
+    }
 
     // Auto-compress overflow columns on wide tables by default (collapsible via the `+N cols` pill):
     // keep the primary columns readable (at most 5 default columns, or fewer if wider than the pane),
@@ -3247,101 +3264,66 @@ fn layout_table(
     if depth <= 1 {
         const DEFAULT_MAX_VISIBLE_COLS: usize = 5;
         let sort_col = block.table_sort.map(|(sc, _)| sc);
-        let natural_visible: Vec<usize> = (0..ncols).filter(|&c| !table.is_col_hidden(c)).collect();
         let mut kept = 0usize;
         let mut running_w = 0.0f32;
         let toggle_budget = (width - idx_w - scrollbar_reserve - 58.0).max(80.0);
-        let mut auto_hidden: Vec<usize> = Vec::new();
-        for &c in &natural_visible {
-            let cw = if let Some(&(_, custom_w)) =
-                block.col_width_overrides.iter().find(|&&(oc, _)| oc == c)
-            {
-                custom_w
-            } else {
-                col_chars[c] as f32 * m.cw + col_extra_px[c] + col_gap
-            };
+        for (c, column) in columns.iter_mut().enumerate() {
+            if table.is_col_hidden(c) {
+                continue;
+            }
+            let cw = column.width;
             let must_keep = kept < 3 || Some(c) == file_entry_col || Some(c) == sort_col;
             let fits_budget = kept < DEFAULT_MAX_VISIBLE_COLS && running_w + cw <= toggle_budget + 40.0;
             if must_keep || fits_budget {
                 kept += 1;
                 running_w += cw;
             } else {
-                auto_hidden.push(c);
-            }
-        }
-        if !auto_hidden.is_empty() {
-            has_hidden_toggle = true;
-            for &c in &auto_hidden {
+                has_hidden_toggle = true;
                 if let Some(name) = table.columns.get(c).map(|s| s.as_ref()).filter(|s| !hidden_col_names.contains(s)) {
                     hidden_col_names.push(name);
                 }
                 if !block.show_hidden_cols {
-                    col_visible[c] = false;
-                    col_widths[c] = 0.0;
+                    column.visible = false;
+                    column.width = 0.0;
                 }
             }
         }
     }
     let hidden_toggle_reserve = if has_hidden_toggle { 58.0 } else { 0.0 };
     let avail_w = (width - idx_w - scrollbar_reserve - hidden_toggle_reserve).max(80.0);
-    let total_w: f32 = col_widths.iter().sum();
+    let total_w: f32 = columns.iter().map(|col| col.width).sum();
     if total_w > avail_w && total_w > 0.0 {
-        let is_flex: Vec<bool> = (0..ncols)
-            .map(|c| {
-                if !col_visible[c] {
-                    return false;
-                }
-                let col_name = table.columns.get(c).map(|s| s.as_ref()).unwrap_or("");
-                col_name != "readonly"
-                    && !matches!(
-                        col_displays[c],
-                        ColDisplay::FileSize
-                            | ColDisplay::HumanTime
-                            | ColDisplay::Percent
-                            | ColDisplay::Status
-                    )
-            })
-            .collect();
-        let fixed_sum: f32 = (0..ncols)
-            .filter(|&c| col_visible[c] && !is_flex[c])
-            .map(|c| col_widths[c])
-            .sum();
+        let fixed_sum: f32 = columns.iter().filter(|col| !col.flex).map(|col| col.width).sum();
         let flex_sum: f32 = total_w - fixed_sum;
         let flex_budget = avail_w - fixed_sum;
         if flex_sum > 0.0 && flex_budget >= 110.0 {
             let fscale = flex_budget / flex_sum;
-            for c in 0..ncols {
-                if is_flex[c] {
-                    col_widths[c] = (col_widths[c] * fscale).max(96.0);
-                }
+            for col in columns.iter_mut().filter(|col| col.visible && col.flex) {
+                col.width = (col.width * fscale).max(96.0);
             }
         } else {
             // Very narrow pane: compact status column to single-letter badge first before shrinking sizes/times!
-            for c in 0..ncols {
-                if col_visible[c]
-                    && col_displays[c] == ColDisplay::Status
+            for (c, col) in columns.iter_mut().enumerate() {
+                if col.visible
+                    && col.display == ColDisplay::Status
                     && table.columns.get(c).map(|s| s.as_ref()) != Some("readonly")
                 {
-                    col_widths[c] = (m.cw * 3.2 + col_gap).min(col_widths[c]);
+                    col.width = (m.cw * 3.2 + col_gap).min(col.width);
                 }
             }
-            let new_total: f32 = col_widths.iter().sum();
+            let new_total: f32 = columns.iter().map(|col| col.width).sum();
             if new_total > avail_w && new_total > 0.0 {
-                let fsum2: f32 = (0..ncols).filter(|&c| is_flex[c]).map(|c| col_widths[c]).sum();
+                let fsum2: f32 = columns.iter().filter(|col| col.flex).map(|col| col.width).sum();
                 let fix2 = new_total - fsum2;
                 if fsum2 > 0.0 && avail_w - fix2 >= 90.0 {
                     let fs = (avail_w - fix2) / fsum2;
-                    for c in 0..ncols {
-                        if is_flex[c] {
-                            col_widths[c] = (col_widths[c] * fs).max(86.0);
-                        }
+                    for col in columns.iter_mut().filter(|col| col.visible && col.flex) {
+                        col.width = (col.width * fs).max(86.0);
                     }
                 } else {
                     let scale = avail_w / new_total;
-                    for c in 0..ncols {
-                        if col_visible[c] {
-                            col_widths[c] = (col_widths[c] * scale).max(38.0);
-                        }
+                    for col in columns.iter_mut().filter(|col| col.visible) {
+                        col.width = (col.width * scale).max(38.0);
                     }
                 }
             }
@@ -3361,7 +3343,7 @@ fn layout_table(
     } else {
         None
     };
-    let base_cols_w: f32 = col_widths.iter().sum();
+    let base_cols_w: f32 = columns.iter().map(|col| col.width).sum();
     let ls_commit_col_w: f32 = if ls_dir_commits.is_some() {
         if let Some(&(_, custom_w)) = block.col_width_overrides.iter().find(|&&(oc, _)| oc == ncols) {
             custom_w
@@ -3386,11 +3368,11 @@ fn layout_table(
     // Clickable sortable column headers in crisp compact monospace (`MonoSmall`) + hairline underneath.
     scene.mono_small(x0, y0, "#", theme::INK_4, false, false, clip_id);
     let mut cx = x0 + idx_w;
-    for c in 0..ncols {
-        if !col_visible[c] {
+    for (c, column) in columns.iter().enumerate() {
+        if !column.visible {
             continue;
         }
-        let cw = col_widths[c];
+        let cw = column.width;
         let content_w = (cw - col_gap).max(m.cw * 2.0);
         let col_raw = table.columns.get(c).map(|s| s.as_ref()).unwrap_or("");
         let active_sort = if depth <= 1 {
@@ -3412,11 +3394,11 @@ fn layout_table(
             }
         } else {
             let avg_cw = m.measure("n", TextFace::MonoSmall).max(4.5);
-            let max_ch = (content_w / avg_cw).floor().max(2.0) as usize;
+            let max_ch = layout_usize((content_w / avg_cw).floor().max(2.0));
             let hdr_base = truncate_chars(col_raw, max_ch.saturating_sub(suffix.chars().count()).max(1));
             let hdr = format!("{hdr_base}{suffix}");
             let hdr_w = m.measure(&hdr, TextFace::MonoSmall);
-            let tx = if col_right_align[c] {
+            let tx = if column.right_align {
                 cx + content_w - hdr_w
             } else {
                 cx
@@ -3452,7 +3434,7 @@ fn layout_table(
                 HitAction::ResizeTableColumn {
                     block: block.id,
                     col: c,
-                    col_x0: cx.round() as i32,
+                    col_x0: layout_i32(cx.round()),
                 },
             );
         }
@@ -3469,7 +3451,7 @@ fn layout_table(
             HitAction::ResizeTableColumn {
                 block: block.id,
                 col: ncols,
-                col_x0: cx.round() as i32,
+                col_x0: layout_i32(cx.round()),
             },
         );
         cx += ls_commit_col_w;
@@ -3478,16 +3460,11 @@ fn layout_table(
     // Sleek clickable pill to reveal or re-hide default-hidden columns (e.g. `+2 cols` -> `type, readonly`).
     if has_hidden_toggle {
         let n_hid = hidden_col_names.len();
-        let pill_lbl = if block.show_hidden_cols {
-            if n_hid == 1 {
-                format!("−{}", hidden_col_names[0])
-            } else {
-                format!("−{n_hid} cols")
-            }
-        } else if n_hid == 1 {
-            format!("+{}", hidden_col_names[0])
+        let sign = if block.show_hidden_cols { "−" } else { "+" };
+        let pill_lbl = if let [name] = hidden_col_names.as_slice() {
+            format!("{sign}{name}")
         } else {
-            format!("+{n_hid} cols")
+            format!("{sign}{n_hid} cols")
         };
         let pw = m.measure(&pill_lbl, TextFace::MonoSmall) + 12.0;
         let px0 = (x1 - pw).max(cx - 8.0);
@@ -3537,9 +3514,9 @@ fn layout_table(
 
     // Snap scroll offset cleanly to exact integer row grid boundaries (never half-clipped rows!).
     let max_first_row = disp_rows.saturating_sub(visible_rows);
-    let max_scroll_y = max_first_row as f32 * row_h;
+    let max_scroll_y = layout_count(max_first_row) * row_h;
     let first_row = if is_scrollable && max_first_row > 0 {
-        (block.table_scroll_y / row_h).round().clamp(0.0, max_first_row as f32) as usize
+        layout_usize((block.table_scroll_y / row_h).round()).min(max_first_row)
     } else {
         0
     };
@@ -3555,7 +3532,7 @@ fn layout_table(
         None
     };
     let table_git_statuses: Option<Vec<GitFileStatus>> = if let Some(fc) = file_entry_col.filter(|_| !has_status_col) {
-        let mut raw_entries = Vec::with_capacity(total_rows);
+        let mut raw_entries = Vec::with_capacity(total_rows.min(MAX_LAYOUT_ROWS));
         for r in 0..total_rows {
             let raw = table
                 .cell(r, fc)
@@ -3576,7 +3553,8 @@ fn layout_table(
             let Some(r) = disp_table_row(first_row + vis_i) else {
                 continue;
             };
-            if all_row_dust[r].is_some() {
+            let Some(slot) = all_row_dust.get_mut(r) else { continue };
+            if slot.is_some() {
                 continue;
             }
             let fk = type_col_idx.and_then(|ti| table.cell(r, ti)).and_then(Value::as_str);
@@ -3592,7 +3570,7 @@ fn layout_table(
                     if prog.bytes > dust_max_bytes {
                         dust_max_bytes = prog.bytes;
                     }
-                    all_row_dust[r] = Some(prog);
+                    *slot = Some(prog);
                 }
             }
         }
@@ -3611,12 +3589,13 @@ fn layout_table(
             let (r, tree_entry): (usize, Option<(usize, &str, &str)>) = if let Some(tree) =
                 git_tree.as_ref()
             {
-                let tree_row = &tree.rows[disp_idx];
+                let Some(tree_row) = tree.rows.get(disp_idx) else { break };
                 match &tree_row.kind {
                     GitTreeRowKind::Dir { label, path } => {
                         let name_col = tree.name_col;
-                        let rx = x0 + idx_w + col_widths[..name_col].iter().sum::<f32>();
-                        let content_w = (col_widths[name_col] - col_gap).max(m.cw * 2.0);
+                        let Some(column) = columns.get(name_col) else { break };
+                        let rx = x0 + idx_w + columns.iter().take(name_col).map(|col| col.width).sum::<f32>();
+                        let content_w = (column.width - col_gap).max(m.cw * 2.0);
                         let pref_w = draw_dataframe_tree_guides(
                             scene,
                             rx,
@@ -3629,11 +3608,11 @@ fn layout_table(
                         );
                         let item_x = rx + pref_w;
                         let icon_name = icon_name_for_file(path, None);
-                        let max_ch = ((content_w - pref_w - icon_pad - 6.0) / m.cw)
+                        let max_ch = layout_usize(((content_w - pref_w - icon_pad - 6.0) / m.cw)
                             .floor()
-                            .max(4.0) as usize;
+                            .max(4.0));
                         let txt = truncate_middle(label, max_ch);
-                        let txt_w = txt.chars().count() as f32 * m.cw;
+                        let txt_w = layout_count(txt.chars().count()) * m.cw;
                         scene.svg_icon_alpha(item_x, iy, icon_s, icon_name, 0.7, clip_id);
                         draw_shaded_filename(
                             scene,
@@ -3686,7 +3665,8 @@ fn layout_table(
                 }
             } else {
                 scene.text(x0, ty, disp_idx.to_string(), theme::INK_4, false, false, clip_id);
-                (row_order[disp_idx], None)
+                let Some(&row) = row_order.get(disp_idx) else { break };
+                (row, None)
             };
 
             let row_file_kind = type_col_idx
@@ -3702,37 +3682,38 @@ fn layout_table(
                     return base;
                 };
                 let modified = dt.utc_ns.max(directory_mtime(is_dir));
-                let age_secs = now_ns.saturating_sub(modified).max(0) as u64 / 1_000_000_000;
+                let age_secs = u64::try_from(now_ns.saturating_sub(modified)).unwrap_or(0) / 1_000_000_000;
                 if age_secs >= 7_200 {
                     return base;
                 }
-                let heat = theme::recency_heat_color(age_secs);
+                let [hr, hg, hb, _] = theme::recency_heat_color(age_secs);
                 let blend = if age_secs < 600 { 0.42 } else { 0.28 };
+                let [red, green, blue, alpha] = base;
                 [
-                    base[0] + (heat[0] - base[0]) * blend,
-                    base[1] + (heat[1] - base[1]) * blend,
-                    base[2] + (heat[2] - base[2]) * blend,
-                    base[3],
+                    red + (hr - red) * blend,
+                    green + (hg - green) * blend,
+                    blue + (hb - blue) * blend,
+                    alpha,
                 ]
             };
 
             let mut expanded_for_row: Vec<(usize, &Value<'_>)> = Vec::new();
             let mut rx = x0 + idx_w;
-            for c in 0..ncols {
-                if !col_visible[c] {
+            for (c, column) in columns.iter().enumerate() {
+                if !column.visible {
                     continue;
                 }
-                let cw = col_widths[c];
+                let cw = column.width;
                 let content_w = (cw - col_gap).max(m.cw * 2.0);
-                let disp = col_displays[c];
+                let disp = column.display;
 
                 if let Some(cell) = table.cell(r, c) {
                     if depth == 0 && is_expandable_cell(cell) {
                         let raw = format_value_cell_at(cell, Some(now_ns));
-                        let max_ch = (content_w / m.cw).floor().max(2.0) as usize;
+                        let max_ch = layout_usize((content_w / m.cw).floor().max(2.0));
                         let txt = truncate_chars(&raw, max_ch);
                         let expanded = block.is_cell_expanded(r, c);
-                        let badge_w = (txt.chars().count() as f32 * m.cw + 12.0).min(content_w + 4.0);
+                        let badge_w = (layout_count(txt.chars().count()) * m.cw + 12.0).min(content_w + 4.0);
                         let bx0 = rx - 4.0;
                         let by0 = cur_y + 2.0;
                         let by1 = cur_y + row_h - 2.0;
@@ -3773,9 +3754,9 @@ fn layout_table(
                                 };
                                 let has_visible_child = is_dir && vis_i + 1 < visible_rows && {
                                     let (cur_segs, _, _) = parse_tree_prefix(prefix);
-                                    let next_r = row_order[disp_idx + 1];
-                                    let next_prefix = tree_prefix_col
-                                        .and_then(|pc| table.cell(next_r, pc))
+                                    let next_prefix = row_order
+                                        .get(disp_idx + 1)
+                                        .and_then(|&next_r| tree_prefix_col.and_then(|pc| table.cell(next_r, pc)))
                                         .and_then(Value::as_str)
                                         .unwrap_or("");
                                     let (next_segs, next_mask, next_elbow) =
@@ -3794,11 +3775,11 @@ fn layout_table(
                                     clip_id,
                                 );
                                 let item_x = rx + pref_w;
-                                let max_ch = ((content_w - pref_w - icon_pad - 6.0) / m.cw)
+                                let max_ch = layout_usize(((content_w - pref_w - icon_pad - 6.0) / m.cw)
                                     .floor()
-                                    .max(4.0) as usize;
+                                    .max(4.0));
                                 let txt = truncate_chars(&display_name, max_ch);
-                                let txt_w = txt.chars().count() as f32 * m.cw;
+                                let txt_w = layout_count(txt.chars().count()) * m.cw;
                                 let mut name_col = if is_dir { theme::INK_1 } else { theme::INK_2 };
                                 name_col = recent_name_color(name_col, is_dir);
                                 let tree_full_path = full_path_for_entry(
@@ -3923,14 +3904,14 @@ fn layout_table(
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or(tree_leaf.unwrap_or(&display_name));
                                 let git_pad = if badge.is_some() { m.cw * 1.8 } else { 0.0 };
-                                let max_ch = ((content_w - icon_pad - 8.0 - git_pad) / m.cw).floor().max(4.0) as usize;
+                                let max_ch = layout_usize(((content_w - icon_pad - 8.0 - git_pad) / m.cw).floor().max(4.0));
                                 // Middle-truncate nested paths (`crates/…/layout.rs`) so filenames stay visible!
                                 let txt = if shown_name.contains('/') {
                                     truncate_middle(shown_name, max_ch)
                                 } else {
                                     truncate_chars(shown_name, max_ch)
                                 };
-                                let txt_w = txt.chars().count() as f32 * m.cw;
+                                let txt_w = layout_count(txt.chars().count()) * m.cw;
                                 let drawn_icon_pad = if let Some(sym) =
                                     entry_entity.as_ref().and_then(|e| e.symbol.as_deref())
                                 {
@@ -4010,9 +3991,9 @@ fn layout_table(
                             }
                             ColDisplay::Crate => {
                                 let raw = format_value_cell_at(cell, Some(now_ns));
-                                let max_ch = ((content_w - icon_pad) / m.cw).floor().max(3.0) as usize;
+                                let max_ch = layout_usize(((content_w - icon_pad) / m.cw).floor().max(3.0));
                                 let txt = truncate_chars(&raw, max_ch);
-                                let item_w = icon_pad + txt.chars().count() as f32 * m.cw + 6.0;
+                                let item_w = icon_pad + layout_count(txt.chars().count()) * m.cw + 6.0;
                                 scene.svg_icon(rx, iy, icon_s, "rust_dark", clip_id);
                                 scene.text(rx + icon_pad, ty, txt, theme::INK_1, false, false, clip_id);
                                 scene.push_drag_source_clipped(
@@ -4027,7 +4008,7 @@ fn layout_table(
                             }
                             ColDisplay::Process => {
                                 let raw = format_value_cell_at(cell, Some(now_ns));
-                                let max_ch = ((content_w - icon_pad) / m.cw).floor().max(3.0) as usize;
+                                let max_ch = layout_usize(((content_w - icon_pad) / m.cw).floor().max(3.0));
                                 let txt = truncate_chars(&raw, max_ch);
                                 draw_icon(scene, Icon::Terminal, rx, iy, icon_s, theme::INK_3, clip_id);
                                 scene.text(rx + icon_pad, ty, txt, theme::INK_1, false, false, clip_id);
@@ -4059,7 +4040,7 @@ fn layout_table(
                                     m,
                                     clip_id,
                                 );
-                                let max_ch = ((content_w - av_pad) / m.cw).floor().max(2.0) as usize;
+                                let max_ch = layout_usize(((content_w - av_pad) / m.cw).floor().max(2.0));
                                 let txt = truncate_chars(&author, max_ch);
                                 scene.text(rx + av_pad, ty, txt, theme::INK_2, false, false, clip_id);
                                 let title = if let Some(login) = av.github_login.as_deref() {
@@ -4078,7 +4059,7 @@ fn layout_table(
                             }
                             ColDisplay::GitCommit => {
                                 let short_sha = format_value_cell_at(cell, Some(now_ns));
-                                let max_ch = (content_w / m.cw).floor().max(2.0) as usize;
+                                let max_ch = layout_usize((content_w / m.cw).floor().max(2.0));
                                 let txt = truncate_chars(&short_sha, max_ch);
                                 scene.text(rx, ty, txt, theme::rgb(0x8a, 0xa8, 0xd4), false, false, clip_id);
                                 let cell_rect = HitRect::new(rx, cur_y, rx + content_w, cur_y + row_h);
@@ -4186,7 +4167,7 @@ fn layout_table(
                                         } else {
                                             scene.over_ring(rx + 4.0, dot_y, 3.0, 1.1, theme::INK_3, clip_id);
                                         }
-                                        let max_ch = ((content_w - 14.0) / m.cw).floor().max(2.0) as usize;
+                                        let max_ch = layout_usize(((content_w - 14.0) / m.cw).floor().max(2.0));
                                         let txt = truncate_chars(&raw, max_ch);
                                         let col = if is_ok { theme::INK_2 } else { theme::INK_3 };
                                         scene.mono_small(rx + 13.0, ty, txt, col, false, false, clip_id);
@@ -4195,9 +4176,8 @@ fn layout_table(
                             }
                             ColDisplay::FileSize => {
                                 let row_is_dir = row_file_kind.is_some_and(blaze_sniff::is_dir_label);
-                                let effective_max = col_max_num[c].max(dust_max_bytes as f64);
-                                let max_bytes_u64 = effective_max.round().max(1.0) as u64;
-                                let bar_on = effective_max > 0.0;
+                                let effective_max = column.max_bytes.max(dust_max_bytes);
+                                let bar_on = effective_max > 0;
                                 let text_area_w = if bar_on {
                                     (content_w - SIZE_BAR_W - 10.0).max(m.cw * 3.0)
                                 } else {
@@ -4219,15 +4199,15 @@ fn layout_table(
                                                  bytes: Option<u64>,
                                                  progress: Option<blaze_dust::DustProgress>| {
                                     let scanning = progress.is_some_and(|prog| !prog.done);
-                                    let max_ch = (text_area_w / m.cw).floor().max(2.0) as usize;
+                                    let max_ch = layout_usize((text_area_w / m.cw).floor().max(2.0));
                                     let txt = truncate_chars(raw, max_ch);
-                                    let tx = rx + text_area_w - txt.chars().count() as f32 * m.cw;
+                                    let tx = rx + text_area_w - layout_count(txt.chars().count()) * m.cw;
                                     let color = if scanning { theme::INK_3 } else { theme::INK_2 };
                                     scene.text(tx, ty, txt, color, false, false, clip_id);
 
                                     let Some(bytes) = bytes else { return };
                                     if bar_on && bytes > 0 {
-                                        let frac = blaze_dust::bar_fraction(bytes, max_bytes_u64);
+                                        let frac = blaze_dust::bar_fraction(bytes, effective_max);
                                         if frac >= 0.02 {
                                             let bx = rx + text_area_w + 10.0;
                                             let by = ty + m.ch * 0.5 - 2.0;
@@ -4265,7 +4245,7 @@ fn layout_table(
                                 } else {
                                     let raw = format_value_cell_at(cell, Some(now_ns));
                                     let bytes = if let Value::Size(Bytes(b)) = cell {
-                                        (*b >= 0).then_some(*b as u64)
+                                        (*b >= 0).then(|| b.unsigned_abs())
                                     } else {
                                         None
                                     };
@@ -4282,8 +4262,8 @@ fn layout_table(
                                         offset_secs: dt.offset_secs,
                                     };
                                     let eff_val = Value::Date(eff_dt);
-                                    let age_secs =
-                                        (now_ns.saturating_sub(eff_ns)).max(0) as u64 / 1_000_000_000;
+                                    let age_secs = u64::try_from(now_ns.saturating_sub(eff_ns))
+                                        .unwrap_or(0) / 1_000_000_000;
                                     (
                                         format_value_cell_at(&eff_val, Some(now_ns)),
                                         theme::recency_heat_color(age_secs),
@@ -4292,9 +4272,9 @@ fn layout_table(
                                 } else {
                                     (format_value_cell_at(cell, Some(now_ns)), theme::INK_3, None)
                                 };
-                                let max_ch = (content_w / m.cw).floor().max(2.0) as usize;
+                                let max_ch = layout_usize((content_w / m.cw).floor().max(2.0));
                                 let txt = truncate_chars(&raw, max_ch);
-                                let tx = rx + content_w - txt.chars().count() as f32 * m.cw;
+                                let tx = rx + content_w - layout_count(txt.chars().count()) * m.cw;
                                 scene.text(tx, ty, txt, txt_col, false, false, clip_id);
                                 if let Some((eff_dt, is_recursive)) = hover_dt {
                                     push_exact_date_hover(
@@ -4309,7 +4289,7 @@ fn layout_table(
                             }
                             ColDisplay::Auto | ColDisplay::Duration | ColDisplay::Percent => {
                                 let raw = format_value_cell_at(cell, Some(now_ns));
-                                let max_ch = (content_w / m.cw).floor().max(2.0) as usize;
+                                let max_ch = layout_usize((content_w / m.cw).floor().max(2.0));
                                 let txt = truncate_chars(&raw, max_ch);
                                 let color = if c == 0 && matches!(cell, Value::String(_)) {
                                     theme::INK_1
@@ -4322,7 +4302,7 @@ fn layout_table(
                                 // table cells (e.g. `term symbol list`'s `preview` column!).
                                 if let Some(sym) = raw.chars().next()
                                     .filter(|ch| ch.len_utf8() == raw.len())
-                                    .and_then(|ch| crate::term_server::lookup_global_codepoint(ch as u32))
+                                    .and_then(|ch| crate::term_server::lookup_global_codepoint(u32::from(ch)))
                                 {
                                     let sh = m.icon_md();
                                     let sw = (sym.width_cells.max(1) as f32 * sh).max(sh);
@@ -4338,8 +4318,8 @@ fn layout_table(
                                         clip_id,
                                     );
                                 } else {
-                                    let tx = if col_right_align[c] {
-                                        rx + content_w - txt.chars().count() as f32 * m.cw
+                                    let tx = if column.right_align {
+                                        rx + content_w - layout_count(txt.chars().count()) * m.cw
                                     } else {
                                         rx
                                     };
@@ -4389,11 +4369,11 @@ fn layout_table(
                         clip_id,
                     );
                     let sha_x = rx + av_pad;
-                    let sha_w = cm.short_sha.chars().count() as f32 * m.cw;
+                    let sha_w = layout_count(cm.short_sha.chars().count()) * m.cw;
                     scene.text(sha_x, ty, &cm.short_sha, theme::rgb(0x8a, 0xa8, 0xd4), false, false, clip_id);
                     let subj_x = sha_x + sha_w + m.cw;
                     let subj_avail = (rx + content_w - subj_x).max(0.0);
-                    let subj_max_ch = (subj_avail / m.cw).floor() as usize;
+                    let subj_max_ch = layout_usize((subj_avail / m.cw).floor());
                     if subj_max_ch >= 3 {
                         let subj_txt = truncate_chars(&cm.subject, subj_max_ch);
                         scene.text(subj_x, ty, subj_txt, theme::INK_3, false, false, clip_id);
@@ -4475,8 +4455,8 @@ fn layout_table(
     if is_scrollable && max_first_row > 0 {
         scene.row_scrollbar(
             x1 + 5.0, rows_top_y, cur_y,
-            visible_rows as f32 / disp_rows as f32,
-            first_row as f32 / max_first_row as f32,
+            layout_count(visible_rows) / layout_count(disp_rows),
+            layout_count(first_row) / layout_count(max_first_row),
             clip_id,
         );
         scene.push_scroll_region(
@@ -4500,7 +4480,7 @@ fn layout_table(
         } else {
             format!("− collapse to {fold_rows}-row scrollable view")
         };
-        let pw = lbl.chars().count() as f32 * m.cw + 8.0;
+        let pw = layout_count(lbl.chars().count()) * m.cw + 8.0;
         scene.text(x0 + idx_w, cur_y, lbl, theme::INK_3, false, false, clip_id);
         scene.push_hit_clipped(
             HitRect::new(x0 + idx_w - 4.0, cur_y - 2.0, x0 + idx_w + pw, cur_y + m.ch + 2.0),
@@ -4584,13 +4564,13 @@ fn split_git_tree_path<'p>(path: &'p str) -> CapVec<&'p str> using alloc: Alloc<
                 if segs.len() == MAX_TREE_DEPTH {
                     break;
                 }
-                segs.push(&body[start..i]);
+                segs.push(body.get(start..i).unwrap_or_default());
             }
             start = i + 1;
         }
     }
     if start < path.len() || segs.is_empty() {
-        segs.push(&path[start.min(path.len())..]);
+        segs.push(path.get(start..).unwrap_or_default());
     }
     segs
 }
@@ -4626,14 +4606,16 @@ fn push_git_tree_level(
 ) using alloc: Alloc<'_> {
     // Group into leaves (one item ending here) and directories (items sharing segment `level`).
     let mut i = 0usize;
-    while i < items.len() {
+    while let Some((row, segments)) = items.get(i) {
         let start = i;
-        let segs = &items[i].1;
+        let segs = segments.as_slice();
+        let Some(&seg) = segs.get(level) else { return };
         let is_dir = segs.len() > level + 1;
         i += 1;
         if is_dir {
-            let seg = segs[level];
-            while i < items.len() && items[i].1.len() > level + 1 && items[i].1[level] == seg {
+            while items.get(i).is_some_and(|(_, parts)| {
+                parts.len() > level + 1 && parts.as_slice().get(level) == Some(&seg)
+            }) {
                 i += 1;
             }
         }
@@ -4646,16 +4628,15 @@ fn push_git_tree_level(
             }
             prefix.push_str(if is_last { "└── " } else { "├── " });
         }
-        let group = &items[start..end];
+        let Some(group) = items.get(start..end) else { return };
         if !is_dir {
             // Every item here has more than `level` segments: the top level splits to at least
             // one, and a directory group recurses at `next` only while all go past it.
-            let (row, segs) = &group[0];
             out.push(GitTreeRow {
                 prefix,
                 kind: GitTreeRowKind::Entry {
                     row: *row,
-                    leaf: segs[level].to_owned(),
+                    leaf: seg.to_owned(),
                 },
             });
             continue;
@@ -4663,14 +4644,13 @@ fn push_git_tree_level(
         // Collapse the chain while every entry goes deeper through one shared directory.
         let mut next = level + 1;
         while group.iter().all(|(_, s)| s.len() > next + 1)
-            && group.iter().all(|(_, s)| s[next] == group[0].1[next])
+            && group.iter().all(|(_, s)| s.as_slice().get(next) == segs.get(next))
         {
             next += 1;
         }
-        let segs0 = &group[0].1;
-        let mut label = segs0[level..next].join("/");
+        let mut label = segs.get(level..next).unwrap_or_default().join("/");
         label.push('/');
-        let mut path = segs0[..next].join("/");
+        let mut path = segs.get(..next).unwrap_or_default().join("/");
         path.push('/');
         out.push(GitTreeRow {
             prefix,
@@ -4752,7 +4732,7 @@ fn draw_dataframe_tree_guides(
     // Continuous pass-through vertical ancestor rails spanning the exact full row height.
     for lvl in 0..pass_through_end.min(64) {
         if ((continuing_mask >> lvl) & 1) != 0 {
-            let sx = (rx + 6.0 + lvl as f32 * TREE_STEP).round();
+            let sx = (rx + 6.0 + layout_count(lvl) * TREE_STEP).round();
             scene.fill_rect([sx - 0.5, cur_y, sx + 0.5, row_y1], 0.0, guide_col, clip_id);
         }
     }
@@ -4760,7 +4740,7 @@ fn draw_dataframe_tree_guides(
     // Final L (`└── `) or T (`├── `) elbow connecting the ancestor rail to this entry's icon.
     if let Some(is_last) = last_is_elbow_last.filter(|_| segments_count > 0) {
         let elbow_lvl = segments_count - 1;
-        let sx = (rx + 6.0 + elbow_lvl as f32 * TREE_STEP).round();
+        let sx = (rx + 6.0 + layout_count(elbow_lvl) * TREE_STEP).round();
         let branch_x1 = (sx + TREE_STEP - 5.0).round();
         if is_last {
             if cy - 0.5 > cur_y {
@@ -4775,7 +4755,7 @@ fn draw_dataframe_tree_guides(
 
     // Parent-folder drop-stem meeting the first child's top edge with zero vertical gap.
     if has_visible_child {
-        let drop_x = (rx + 6.0 + segments_count as f32 * TREE_STEP).round();
+        let drop_x = (rx + 6.0 + layout_count(segments_count) * TREE_STEP).round();
         let drop_y0 = cy + (icon_s * 0.5).ceil() + 1.0;
         if drop_y0 < row_y1 {
             scene.fill_rect([drop_x - 0.5, drop_y0, drop_x + 0.5, row_y1], 0.0, guide_col, clip_id);
@@ -4785,7 +4765,7 @@ fn draw_dataframe_tree_guides(
     if segments_count == 0 {
         0.0
     } else {
-        segments_count as f32 * TREE_STEP + 2.0
+        layout_count(segments_count) * TREE_STEP + 2.0
     }
 }
 
@@ -4804,12 +4784,12 @@ fn draw_shaded_filename(
     m: CellMetrics,
     clip_id: u32,
 ) {
-    let scale_alpha = |c: [f32; 4], factor: f32| [c[0], c[1], c[2], (c[3] * factor).clamp(0.15, 1.0)];
+    let scale_alpha = |[r, g, b, a]: [f32; 4], factor: f32| [r, g, b, (a * factor).clamp(0.15, 1.0)];
 
     if is_dir {
         if let Some(stem) = name.strip_suffix('/').filter(|s| !s.is_empty()) {
             scene.text(x, y, stem, base_col, false, false, clip_id);
-            let sx = x + stem.chars().count() as f32 * m.cw;
+            let sx = x + layout_count(stem.chars().count()) * m.cw;
             scene.text(sx, y, "/", scale_alpha(base_col, 0.50), false, false, clip_id);
             return;
         }
@@ -4819,14 +4799,14 @@ fn draw_shaded_filename(
 
     // Separate optional parent path prefix (`crates/…/foo.rs`) from the leaf filename.
     let (dir_prefix, leaf) = match name.rfind('/') {
-        Some(idx) => (&name[..=idx], &name[idx + 1..]),
+        Some(idx) => (name.get(..=idx).unwrap_or_default(), name.get(idx + 1..).unwrap_or_default()),
         None => ("", name),
     };
 
     let mut cur_x = x;
     if !dir_prefix.is_empty() {
         scene.text(cur_x, y, dir_prefix, scale_alpha(base_col, 0.62), false, false, clip_id);
-        cur_x += dir_prefix.chars().count() as f32 * m.cw;
+        cur_x += layout_count(dir_prefix.chars().count()) * m.cw;
     }
 
     // Split leaf into `(stem, ext)` without mis-splitting dotfiles like `.gitignore` or `.env`.
@@ -4838,7 +4818,7 @@ fn draw_shaded_filename(
         return;
     };
 
-    let ext = &leaf[dot_idx..]; // includes leading `.`
+    let ext = leaf.get(dot_idx..).unwrap_or_default(); // includes leading `.`
     let ext_lower = ext.to_ascii_lowercase();
     let is_secondary = matches!(
         ext_lower.as_str(),
@@ -4847,13 +4827,13 @@ fn draw_shaded_filename(
 
     // For compound backups like `Cargo.toml.rust-2024.bak`, dim from the secondary suffix onward!
     let split_idx = if is_secondary && ext_lower == ".bak" {
-        leaf[..dot_idx].rfind('.').filter(|&i| i > 0).unwrap_or(dot_idx)
+        leaf.get(..dot_idx).and_then(|s| s.rfind('.')).filter(|&i| i > 0).unwrap_or(dot_idx)
     } else {
         dot_idx
     };
 
-    let stem = &leaf[..split_idx];
-    let suffix = &leaf[split_idx..];
+    let stem = leaf.get(..split_idx).unwrap_or(leaf);
+    let suffix = leaf.get(split_idx..).unwrap_or_default();
 
     let stem_col = if is_secondary {
         scale_alpha(base_col, 0.80)
@@ -4867,7 +4847,7 @@ fn draw_shaded_filename(
     };
 
     scene.text(cur_x, y, stem, stem_col, false, false, clip_id);
-    let ex = cur_x + stem.chars().count() as f32 * m.cw;
+    let ex = cur_x + layout_count(stem.chars().count()) * m.cw;
     scene.text(ex, y, suffix, ext_col, false, false, clip_id);
 }
 
@@ -4893,7 +4873,7 @@ fn with_cached_help_doc<R>(
 
     let key = (block_id, stdout_len, stderr_len);
     CACHE.with(|cell| {
-        let mut map = cell.borrow_mut();
+        let Ok(mut map) = cell.try_borrow_mut() else { return f(None) };
         if !map.contains_key(&key) {
             if map.len() > 48 {
                 map.clear();
@@ -4919,7 +4899,7 @@ fn layout_command_output(
 ) -> f32 {
     let stdout_len = out.stdout_len();
     let stderr_len = out.stderr_len();
-    let dur_s = format_duration_ns(out.duration.0.max(0) as u64);
+    let dur_s = format_duration_ns(out.duration.0.max(0).unsigned_abs());
     let out_b = crate::dust_driver::format_bytes_compact(stdout_len as u64);
     let err_b = crate::dust_driver::format_bytes_compact(stderr_len as u64);
 
@@ -5001,7 +4981,7 @@ fn layout_command_output(
             blaze_sh::OutputStream::Stdout => &mut stdout_line,
             blaze_sh::OutputStream::Stderr => &mut stderr_line,
         };
-        for seg in bytes[..take].split_inclusive(|&b| b == b'\n') {
+        for seg in bytes.get(..take).unwrap_or_default().split_inclusive(|&b| b == b'\n') {
             let index = match *open_line {
                 Some(index) => index,
                 None => {
@@ -5013,11 +4993,15 @@ fn layout_command_output(
                     lines.len() - 1
                 }
             };
+            let Some((_, _, line)) = lines.get_mut(index) else {
+                truncated = true;
+                break 'chunks;
+            };
             *open_line = if let Some(text) = seg.strip_suffix(b"\n") {
-                lines[index].2.extend_from_slice(text);
+                line.extend_from_slice(text);
                 None
             } else {
-                lines[index].2.extend_from_slice(seg);
+                line.extend_from_slice(seg);
                 Some(index)
             };
         }
@@ -5027,10 +5011,10 @@ fn layout_command_output(
     }
     if truncated {
         for index in [stdout_line, stderr_line].into_iter().flatten() {
-            let last = &mut lines[index].2;
+            let Some((_, _, last)) = lines.get_mut(index) else { break };
             // Discard an incomplete scalar at the preview boundary only.
             for start in last.len().saturating_sub(3)..last.len() {
-                if let Err(err) = core::str::from_utf8(&last[start..]) {
+                if let Err(err) = core::str::from_utf8(last.get(start..).unwrap_or_default()) {
                     if err.error_len().is_none() {
                         last.truncate(start + err.valid_up_to());
                         break;
@@ -5117,8 +5101,8 @@ fn layout_command_output(
     });
 
     let text_w_first = (bx0 - x0 - 12.0).max(m.cw * 16.0);
-    let full_cols = ((width - 10.0) / m.cw).floor().max(16.0) as usize;
-    let first_cols = ((text_w_first - 10.0) / m.cw).floor().max(16.0) as usize;
+    let full_cols = layout_usize(((width - 10.0) / m.cw).floor().max(16.0));
+    let first_cols = layout_usize(((text_w_first - 10.0) / m.cw).floor().max(16.0));
     let step_y = m.ch + 2.0;
     let mut cur_y = y0;
     let mut row_idx = 0usize;
@@ -5126,10 +5110,9 @@ fn layout_command_output(
     let mut stdout_style = AnsiStyle::default();
     let mut stderr_style = AnsiStyle::default();
 
-    let display_lines = &lines[..lines.len().min(max_display_lines)];
+    let display_lines = lines.get(..lines.len().min(max_display_lines)).unwrap_or_default();
     let mut li = 0usize;
-    while li < display_lines.len() {
-        let (at_ns, stream, raw_line) = &display_lines[li];
+    while let Some((at_ns, stream, raw_line)) = display_lines.get(li) {
         let is_err = *stream == blaze_sh::OutputStream::Stderr;
 
         // Contiguous uncolored `stderr` lines — and diagnostic `stdout` groups (such as
@@ -5141,11 +5124,11 @@ fn layout_command_output(
             let group_start = li;
             let mut end = li;
             let mut group: Vec<(i64, &str)> = Vec::new();
-            while end < display_lines.len()
-                && display_lines[end].1 == *stream
-                && plain(&display_lines[end].2)
-            {
-                group.push((display_lines[end].0, display_lines[end].2.as_str()));
+            while let Some((at, next_stream, line)) = display_lines.get(end) {
+                if next_stream != stream || !plain(line) {
+                    break;
+                }
+                group.push((*at, line.as_str()));
                 end += 1;
             }
             if is_err || crate::diag_view::looks_like_diagnostic_output(&group, out.exit_code) {
@@ -5165,7 +5148,7 @@ fn layout_command_output(
                 );
                 cur_y += h + 4.0;
                 row_idx += li - group_start;
-                let at_lbl = format_duration_ns((*at_ns).max(0) as u64);
+                let at_lbl = format_duration_ns((*at_ns).max(0).unsigned_abs());
                 let _ = (card_y0, at_lbl);
                 continue;
             }
@@ -5189,7 +5172,7 @@ fn layout_command_output(
             for sp in &spans {
                 let mut fg = sp.style.fg.unwrap_or(default_fg);
                 if sp.style.dim {
-                    fg[3] *= 0.65;
+                    if let Some(alpha) = fg.last_mut() { *alpha *= 0.65; }
                 }
                 let bg = sp.style.bg;
                 let mut rest = sp.text.as_str();
@@ -5221,15 +5204,15 @@ fn layout_command_output(
                             }
                         }
                         if let Some(sb) = last_space_b.filter(|&sb| sb > 0) {
-                            (&rest[..sb], rest[sb + 1..].trim_start_matches(' '))
+                            (rest.get(..sb).unwrap_or(rest), rest.get(sb + 1..).unwrap_or_default().trim_start_matches(' '))
                         } else {
-                            (&rest[..cut_b], &rest[cut_b..])
+                            (rest.get(..cut_b).unwrap_or(rest), rest.get(cut_b..).unwrap_or_default())
                         }
                     };
                     let taken = chunk.chars().count();
                     if taken > 0 {
-                        let rx = line_x + col as f32 * m.cw;
-                        let rw = taken as f32 * m.cw;
+                        let rx = line_x + layout_count(col) * m.cw;
+                        let rw = layout_count(taken) * m.cw;
                         if let Some(bg_col) = bg {
                             scene.fill_rect([rx, cur_y, rx + rw, cur_y + m.ch], 2.0, bg_col, clip_id);
                         }
@@ -5260,7 +5243,7 @@ fn layout_command_output(
                 clip_id,
             );
         }
-        let at_lbl = format_duration_ns((*at_ns).max(0) as u64);
+        let at_lbl = format_duration_ns((*at_ns).max(0).unsigned_abs());
         let max_line_x1 = if block_y0 == y0 { bx0 - 8.0 } else { x0 + width };
         scene.push_hover_clipped(
             HitRect::new(x0, block_y0, max_line_x1.max(x0 + 40.0), cur_y),
@@ -5317,7 +5300,7 @@ struct StyledSpan {
 
 /// The Ghostty 16-colour palette ([`theme::ANSI_16`]); callers pass `idx < 16`.
 fn ansi_16_color(idx: u8) -> [f32; 4] {
-    theme::vt(theme::ANSI_16[usize::from(idx & 0x0f)])
+    theme::ANSI_16.get(usize::from(idx & 0x0f)).copied().map(theme::vt).unwrap_or(theme::INK_1)
 }
 
 fn ansi_256_color(n: u8) -> [f32; 4] {
@@ -5357,9 +5340,10 @@ fn apply_sgr_params(params: &str, target: &mut AnsiStyle) {
     }
     let mut pending = *target;
     let style = &mut pending;
-    let mut i = 0usize;
-    while i < nums.len() {
-        match nums[i] {
+    let channel = |n: u16| u8::try_from(n).unwrap_or(u8::MAX);
+    let mut codes = nums.into_iter();
+    while let Some(code) = codes.next() {
+        match code {
             0 => *style = AnsiStyle::default(),
             1 => style.bold = true,
             2 => style.dim = true,
@@ -5369,42 +5353,35 @@ fn apply_sgr_params(params: &str, target: &mut AnsiStyle) {
                 style.dim = false;
             }
             23 => style.italic = false,
-            30..=37 => style.fg = Some(ansi_16_color((nums[i] - 30) as u8)),
+            30..=37 => style.fg = Some(ansi_16_color(channel(code - 30))),
             39 => style.fg = None,
-            40..=47 => style.bg = Some(ansi_16_color((nums[i] - 40) as u8)),
+            40..=47 => style.bg = Some(ansi_16_color(channel(code - 40))),
             49 => style.bg = None,
-            90..=97 => style.fg = Some(ansi_16_color((nums[i] - 90 + 8) as u8)),
-            100..=107 => style.bg = Some(ansi_16_color((nums[i] - 100 + 8) as u8)),
+            90..=97 => style.fg = Some(ansi_16_color(channel(code - 90 + 8))),
+            100..=107 => style.bg = Some(ansi_16_color(channel(code - 100 + 8))),
             38 | 48 => {
-                let is_fg = nums[i] == 38;
-                if i + 2 < nums.len() && nums[i + 1] == 5 {
-                    let col = ansi_256_color(nums[i + 2].min(255) as u8);
-                    if is_fg {
-                        style.fg = Some(col);
-                    } else {
-                        style.bg = Some(col);
+                // An incomplete colour must not reinterpret its components as SGR.
+                let col = match codes.next() {
+                    Some(5) => {
+                        let Some(n) = codes.next() else { return };
+                        ansi_256_color(channel(n))
                     }
-                    i += 2;
-                } else if i + 4 < nums.len() && nums[i + 1] == 2 {
-                    let col = theme::rgb(
-                        nums[i + 2].min(255) as u8,
-                        nums[i + 3].min(255) as u8,
-                        nums[i + 4].min(255) as u8,
-                    );
-                    if is_fg {
-                        style.fg = Some(col);
-                    } else {
-                        style.bg = Some(col);
+                    Some(2) => {
+                        let (Some(r), Some(g), Some(b)) = (codes.next(), codes.next(), codes.next()) else {
+                            return;
+                        };
+                        theme::rgb(channel(r), channel(g), channel(b))
                     }
-                    i += 4;
+                    Some(_) | None => return,
+                };
+                if code == 38 {
+                    style.fg = Some(col);
                 } else {
-                    // An incomplete colour must not reinterpret its components as SGR.
-                    return;
+                    style.bg = Some(col);
                 }
             }
             _ => {}
         }
-        i += 1;
     }
     *target = pending;
 }
@@ -5418,11 +5395,12 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
     let mut i = 0usize;
     while i < bytes.len() {
         if let Some(kind) = style.control_string {
-            if bytes[i..].starts_with(b"\x1b\\") || bytes[i..].starts_with(b"\xc2\x9c") {
+            let tail = bytes.get(i..).unwrap_or_default();
+            if tail.starts_with(b"\x1b\\") || tail.starts_with(b"\xc2\x9c") {
                 style.control_string = None;
                 i += 2;
             } else {
-                if matches!(bytes[i], 0x18 | 0x1a) || (kind == b']' && bytes[i] == 0x07) {
+                if matches!(tail.first(), Some(0x18 | 0x1a)) || (kind == b']' && tail.first() == Some(&0x07)) {
                     style.control_string = None;
                 }
                 i += 1;
@@ -5440,18 +5418,18 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
                 b'[' => {
                     let start = i + 2;
                     let mut j = start;
-                    while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
+                    while matches!(bytes.get(j), Some(0x20..=0x3f)) {
                         j += 1;
                     }
-                    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
-                        if bytes[j] == b'm' {
+                    if matches!(bytes.get(j), Some(0x40..=0x7e)) {
+                        if bytes.get(j) == Some(&b'm') {
                             if !cur.is_empty() {
                                 out.push(StyledSpan {
                                     text: core::mem::take(&mut cur),
                                     style: *style,
                                 });
                             }
-                            if let Ok(params) = core::str::from_utf8(&bytes[start..j]) {
+                            if let Some(params) = s.get(start..j) {
                                 apply_sgr_params(params, style);
                             }
                         }
@@ -5475,7 +5453,7 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
                 }
             }
         }
-        if let Some(ch) = s[i..].chars().next() {
+        if let Some(ch) = s.get(i..).and_then(|s| s.chars().next()) {
             if ch == '\t' {
                 cur.push_str("    ");
             } else if !ch.is_control() {
@@ -5521,7 +5499,7 @@ fn draw_git_avatar(
         let (init_bytes, len) = blaze_git_meta::author_initials(author_name);
         // Fit cleanly inside the circular badge: measure exact `UiSmall` bold advance horizontally
         // and compensate for `UiSmall`'s mono-baseline vertical nudge (`baseline - cap_h/2 ≈ 0.565 * ch`).
-        if let (true, Ok(init_str)) = (len >= 1, core::str::from_utf8(&init_bytes[..1])) {
+        if let (true, Ok(init_str)) = (len >= 1, core::str::from_utf8(init_bytes.get(..1).unwrap_or_default())) {
             let tw = m.measure_styled(init_str, TextFace::UiSmall, true);
             let tx = cx - tw * 0.5;
             let ty = cy - m.ch * 0.565;
@@ -5589,7 +5567,7 @@ fn push_exact_date_hover(
     let diff_secs = (now_ns.saturating_sub(dt.utc_ns)) / 1_000_000_000;
     let mut elapsed = String::new();
     if diff_secs >= 0 {
-        let _ = blaze_sh::format_exact_elapsed(diff_secs as u64, &mut elapsed);
+        let _ = blaze_sh::format_exact_elapsed(diff_secs.unsigned_abs(), &mut elapsed);
     } else {
         let _ = core::fmt::Write::write_fmt(&mut elapsed, format_args!("in {}s", diff_secs.unsigned_abs()));
     }
@@ -5620,7 +5598,7 @@ fn push_exact_value_hover(
 ) -> bool {
     match val {
         Value::Size(Bytes(b)) if *b >= 0 => {
-            push_exact_size_hover(scene, rect, *b as u64, None, clip_id);
+            push_exact_size_hover(scene, rect, b.unsigned_abs(), None, clip_id);
             true
         }
         Value::Date(dt) => {
@@ -5632,12 +5610,16 @@ fn push_exact_value_hover(
             let abs = ns.unsigned_abs();
             let mut ns_str = String::new();
             let _ = blaze_sh::format_u64_commas(abs, &mut ns_str);
+            // Round to the nearest microsecond, breaking ties toward even.
+            let micros = abs / 1_000;
+            let nanos = abs % 1_000;
+            let rounded = micros + u64::from(nanos > 500 || (nanos == 500 && micros % 2 == 1));
             let sub = if abs >= 1_000_000_000 {
-                Some(format!("{neg}{:.6} s", abs as f64 / 1e9))
+                Some(format!("{neg}{}.{:06} s", rounded / 1_000_000, rounded % 1_000_000))
             } else if abs >= 1_000_000 {
-                Some(format!("{neg}{:.3} ms", abs as f64 / 1e6))
+                Some(format!("{neg}{}.{:03} ms", rounded / 1_000, rounded % 1_000))
             } else if abs >= 1_000 {
-                Some(format!("{neg}{:.3} µs", abs as f64 / 1e3))
+                Some(format!("{neg}{micros}.{nanos:03} µs"))
             } else {
                 None
             };
@@ -5711,13 +5693,13 @@ fn layout_record(
         .max()
         .unwrap_or(4)
         .clamp(4, 28);
-    let key_col_w = (icon_gutter + max_key_chars as f32 * m.cw + 22.0).min(width * 0.38);
+    let key_col_w = (icon_gutter + layout_count(max_key_chars) * m.cw + 22.0).min(width * 0.38);
     let val_x = x0 + key_col_w;
     let val_w = (width - key_col_w).max(80.0);
-    let max_val_cols = (val_w / m.cw).floor().max(12.0) as usize;
+    let max_val_cols = layout_usize((val_w / m.cw).floor().max(12.0));
 
     let mem_total_bytes = if let Some(Value::Size(Bytes(b))) = rec.get("mem_total") {
-        (*b > 0).then_some(*b as f64)
+        (*b > 0).then_some(b.unsigned_abs())
     } else {
         None
     };
@@ -5745,7 +5727,7 @@ fn layout_record(
             for (li, line) in lines.iter().enumerate() {
                 scene.text(
                     val_x,
-                    start_y + TABLE_ROW_PAD_Y + li as f32 * (m.ch + 2.0),
+                    start_y + TABLE_ROW_PAD_Y + layout_count(li) * (m.ch + 2.0),
                     line,
                     color,
                     false,
@@ -5756,8 +5738,8 @@ fn layout_record(
             // Live proportional usage bar right beside `mem_used` when `mem_total` is present.
             if let ("mem_used", Some(total), Value::Size(Bytes(used))) = (k, mem_total_bytes, v) {
                 if *used > 0 {
-                    let frac = (*used as f64 / total).clamp(0.0, 1.0) as f32;
-                    let bar_x0 = val_x + (formatted.chars().count() as f32 * m.cw) + 14.0;
+                    let frac = layout_ratio(used.unsigned_abs(), total).clamp(0.0, 1.0);
+                    let bar_x0 = val_x + (layout_count(formatted.chars().count()) * m.cw) + 14.0;
                     let bar_w = 88.0f32.min((val_w - (bar_x0 - val_x) - 42.0).max(0.0));
                     if bar_w >= 24.0 {
                         let by0 = ty + m.ch * 0.5 - 2.5;
@@ -5772,7 +5754,7 @@ fn layout_record(
                     }
                 }
             }
-            let text_h = lines.len() as f32 * (m.ch + 2.0) + TABLE_ROW_PAD_Y * 2.0 - 2.0;
+            let text_h = layout_count(lines.len()) * (m.ch + 2.0) + TABLE_ROW_PAD_Y * 2.0 - 2.0;
             let row_advance = text_h.max(row_h);
             push_exact_value_hover(
                 scene,
@@ -5812,9 +5794,9 @@ fn layout_list(
         total_items
     };
     let max_first_item = total_items.saturating_sub(visible_items);
-    let max_scroll_y = max_first_item as f32 * row_h;
+    let max_scroll_y = layout_count(max_first_item) * row_h;
     let first_item = if is_scrollable {
-        ((block.table_scroll_y.clamp(0.0, max_scroll_y) / row_h).round() as usize)
+        layout_usize((block.table_scroll_y.max(0.0).min(max_scroll_y.max(0.0)) / row_h).round())
             .min(max_first_item)
     } else {
         0
@@ -5822,9 +5804,9 @@ fn layout_list(
 
     let sb_reserve = if is_scrollable && max_first_item > 0 { 14.0 } else { 0.0 };
     let content_w = (width - sb_reserve).max(80.0);
-    let idx_w = (total_items.to_string().len().max(2) as f32 * m.cw + 16.0).max(32.0);
+    let idx_w = (layout_count(total_items.to_string().len().max(2)) * m.cw + 16.0).max(32.0);
     let val_x = x0 + idx_w;
-    let max_val_cols = ((content_w - idx_w) / m.cw).floor().max(12.0) as usize;
+    let max_val_cols = layout_usize(((content_w - idx_w) / m.cw).floor().max(12.0));
 
     let mut cur_y = y0;
     for i in first_item..(first_item + visible_items) {
@@ -5852,8 +5834,8 @@ fn layout_list(
     if is_scrollable && max_first_item > 0 {
         scene.row_scrollbar(
             x0 + content_w + 5.0, y0, cur_y,
-            visible_items as f32 / total_items as f32,
-            first_item as f32 / max_first_item as f32,
+            layout_count(visible_items) / layout_count(total_items),
+            layout_count(first_item) / layout_count(max_first_item),
             clip_id,
         );
         scene.push_scroll_region(
@@ -5877,7 +5859,7 @@ fn layout_list(
         } else {
             format!("− collapse to {TABLE_FOLD_ROWS}-item scrollable view")
         };
-        let pw = lbl.chars().count() as f32 * m.cw + 8.0;
+        let pw = layout_count(lbl.chars().count()) * m.cw + 8.0;
         scene.text(val_x, cur_y, lbl, theme::INK_3, false, false, clip_id);
         scene.push_hit_clipped(
             HitRect::new(val_x - 4.0, cur_y - 2.0, val_x + pw, cur_y + m.ch + 2.0),
@@ -5917,7 +5899,7 @@ fn layout_scalar(
         let icon_s = 14.0;
         let icon_pad = icon_s + 6.0;
         let type_lbl = "path";
-        let pill_w = type_lbl.len() as f32 * m.cw + 14.0;
+        let pill_w = layout_count(type_lbl.len()) * m.cw + 14.0;
         let bx0 = x0 + width - pill_w;
         scene.round_rect(
             bx0,
@@ -5933,17 +5915,17 @@ fn layout_scalar(
         scene.text(bx0 + 7.0, y0, type_lbl, theme::INK_3, false, false, clip_id);
 
         let avail_w = (bx0 - 14.0 - x0 - icon_pad).max(m.cw * 8.0);
-        let max_ch = (avail_w / m.cw).floor().max(8.0) as usize;
+        let max_ch = layout_usize((avail_w / m.cw).floor().max(8.0));
         let shown = truncate_chars(raw, max_ch);
-        let chip_w = (icon_pad + shown.chars().count() as f32 * m.cw + 12.0).min(bx0 - 10.0 - x0);
+        let chip_w = (icon_pad + layout_count(shown.chars().count()) * m.cw + 12.0).min(bx0 - 10.0 - x0);
         scene.fill_rect([x0 - 4.0, y0 - 2.0, x0 - 4.0 + chip_w, y0 + m.ch + 2.0], 5.0, theme::BG_CHIP, clip_id);
         scene.svg_icon(x0 + 2.0, y0 + (m.ch - icon_s) * 0.5, icon_s, icon_name, clip_id);
         let tx = x0 + 2.0 + icon_pad;
         if let Some(slash) = shown.rfind('/').filter(|&s| s + 1 < shown.len()) {
-            let parent = &shown[..=slash];
-            let leaf = &shown[slash + 1..];
+            let parent = shown.get(..=slash).unwrap_or_default();
+            let leaf = shown.get(slash + 1..).unwrap_or_default();
             scene.text(tx, y0, parent, theme::INK_3, false, false, clip_id);
-            let px = tx + parent.chars().count() as f32 * m.cw;
+            let px = tx + layout_count(parent.chars().count()) * m.cw;
             let leaf_col = if *kind == PathKind::Dir { theme::PROMPT_DIR } else { theme::INK_1 };
             scene.text(px, y0, leaf, leaf_col, true, false, clip_id);
         } else {
@@ -5963,9 +5945,9 @@ fn layout_scalar(
     }
 
     let type_lbl = val.type_name();
-    let type_w = type_lbl.len() as f32 * m.cw;
+    let type_w = layout_count(type_lbl.len()) * m.cw;
     let text_w = (width - type_w - 20.0).max(80.0);
-    let max_cols = (text_w / m.cw).floor().max(10.0) as usize;
+    let max_cols = layout_usize((text_w / m.cw).floor().max(10.0));
     let formatted = format_value_cell_at(val, Some(now_ns));
     let lines = wrap_lines(&formatted, max_cols);
     let color = theme::value_color(val);
@@ -6041,19 +6023,19 @@ fn layout_error_panel(
     if !source.is_empty() {
         cur_y += 3.0;
         let lc = line_col(source, err.span.start);
-        let line_text = &source[lc.line_start..lc.line_end];
+        let line_text = source.get(lc.line_start..lc.line_end).unwrap_or_default();
         let gutter = format!("{} │ ", lc.line);
-        let gutter_w = gutter.chars().count() as f32 * m.cw;
+        let gutter_w = layout_count(gutter.chars().count()) * m.cw;
 
         scene.text(px, cur_y, gutter, theme::INK_4, false, false, clip_id);
         scene.text(px + gutter_w, cur_y, line_text, theme::INK_2, false, false, clip_id);
 
-        let start_b = clamp_char_boundary(source, (err.span.start as usize).clamp(lc.line_start, lc.line_end));
-        let end_b = round_up_char_boundary(source, (err.span.end as usize).clamp(start_b, lc.line_end));
-        let col0 = source[lc.line_start..start_b].chars().count();
-        let span_chars = source[start_b..end_b].chars().count().max(1);
-        let ux0 = px + gutter_w + col0 as f32 * m.cw;
-        let ux1 = (ux0 + span_chars as f32 * m.cw).min(x1 - 12.0);
+        let start_b = clamp_char_boundary(source, usize::try_from(err.span.start).unwrap_or(usize::MAX).max(lc.line_start).min(lc.line_end));
+        let end_b = round_up_char_boundary(source, usize::try_from(err.span.end).unwrap_or(usize::MAX).max(start_b).min(lc.line_end));
+        let col0 = source.get(lc.line_start..start_b).unwrap_or_default().chars().count();
+        let span_chars = source.get(start_b..end_b).unwrap_or_default().chars().count().max(1);
+        let ux0 = px + gutter_w + layout_count(col0) * m.cw;
+        let ux1 = (ux0 + layout_count(span_chars) * m.cw).min(x1 - 12.0);
         let uy = cur_y + m.ch + 1.0;
         scene.over_round_rect(ux0, uy, ux1.max(ux0 + m.cw), uy + 2.0, 1.0, theme::DANGER, clip_id);
 
@@ -6091,8 +6073,8 @@ fn layout_error_panel(
     }
 
     cur_y += 6.0;
-    scene.rects[bg_idx].rect[3] = cur_y;
-    scene.rects[rail_idx].rect[3] = cur_y;
+    scene.set_rect_bottom(bg_idx, cur_y);
+    scene.set_rect_bottom(rail_idx, cur_y);
     cur_y - y0
 }
 
@@ -6132,7 +6114,7 @@ fn layout_rust_cell_body(
     cur_y += m.ch + 7.0;
 
     if !stdout.is_empty() {
-        let max_cols = (inner_w / m.cw).floor().max(16.0) as usize;
+        let max_cols = layout_usize((inner_w / m.cw).floor().max(16.0));
         for line in wrap_lines(stdout, max_cols) {
             scene.text(px, cur_y, line, theme::INK_2, false, false, clip_id);
             cur_y += m.ch + 2.0;
@@ -6145,7 +6127,7 @@ fn layout_rust_cell_body(
     }
 
     let end_y = cur_y.max(y0 + m.ch);
-    scene.rects[rail_idx].rect[3] = end_y;
+    scene.set_rect_bottom(rail_idx, end_y);
     end_y - y0
 }
 
@@ -6182,7 +6164,7 @@ fn layout_inline_terminal(
         (last_non_empty + 1).min(rows).max(1)
     };
     let pad = 10.0;
-    let total_h = show_rows as f32 * m.ch + pad * 2.0;
+    let total_h = layout_count(show_rows) * m.ch + pad * 2.0;
     let x1 = x0 + width;
 
     let (border_w, border_col) = if running && focused {
@@ -6329,7 +6311,7 @@ fn draw_terminal_rows(
 
     for y in 0..row_count.min(screen.rows()) {
         let cells = screen.pages.cells(top + y);
-        let y0 = origin_y + y as f32 * m.ch;
+        let y0 = origin_y + layout_count(y) * m.ch;
         for (x, cell) in cells.iter().enumerate() {
             let wide = cell.wide();
             if wide == Wide::SpacerTail || wide == Wide::SpacerHead {
@@ -6344,7 +6326,7 @@ fn draw_terminal_rows(
                 core::mem::swap(&mut fg, &mut bg);
             }
             let span = if wide == Wide::Wide { 2.0 } else { 1.0 };
-            let x0 = origin_x + x as f32 * m.cw;
+            let x0 = origin_x + layout_count(x) * m.cw;
             let x1 = x0 + m.cw * span;
             let at_cursor = cursor_visible && x == cx && y == cy;
             // A solid cursor replaces the cell background. Every other shape draws on top.
@@ -6359,7 +6341,7 @@ fn draw_terminal_rows(
                     VtCursor::Underline => scene.over_round_rect(x0, y1 - 2.0, x1, y1, 0.0, color, clip_id),
                     VtCursor::BlockHollow => {
                         if !cursor_focused {
-                            color[3] = 0.34;
+                            if let Some(alpha) = color.last_mut() { *alpha = 0.34; }
                         }
                         scene.round_rect(x0, y0, x1, y1, 1.0, [0.0; 4], 1.0, color, clip_id);
                     }
@@ -6371,7 +6353,7 @@ fn draw_terminal_rows(
             }
             let mut color = vt_rgbf(fg);
             if f.faint {
-                color[3] = 0.55;
+                if let Some(alpha) = color.last_mut() { *alpha = 0.55; }
             }
             if f.underline != VtUnderline::None {
                 let uy = y0 + m.ch - 2.0;
@@ -6391,7 +6373,8 @@ fn draw_terminal_rows(
                 let sym_w = (m.cw * sym.width_cells.max(1) as f32).max(m.cw);
                 let sym_h = m.ch;
                 let tint = if sym.monochrome { Some(color) } else { None };
-                scene.custom_symbol(x0, y0, sym_w, sym_h, sym.name, tint, color[3], clip_id);
+                let [_, _, _, alpha] = color;
+                scene.custom_symbol(x0, y0, sym_w, sym_h, sym.name, tint, alpha, clip_id);
                 continue;
             }
             // Custom pixel-exact GPU SDF renderer for Unicode block elements (`U+2580..=U+259F`)
@@ -6432,7 +6415,7 @@ fn draw_custom_terminal_glyph(
     // edges that touch the cell boundary so adjacent block cells join with alpha == 1.0.
     let mut emit_frac = |fx0: f32, fy0: f32, fx1: f32, fy1: f32, alpha_scale: f32| {
         let mut c = color;
-        c[3] *= alpha_scale;
+        if let Some(alpha) = c.last_mut() { *alpha *= alpha_scale; }
         let rx0 = x0 + w * fx0 - if fx0 <= 0.001 { BLEED } else { 0.0 };
         let ry0 = y0 + h * fy0 - if fy0 <= 0.001 { BLEED } else { 0.0 };
         let rx1 = x0 + w * fx1 + if fx1 >= 0.999 { BLEED } else { 0.0 };
@@ -6630,7 +6613,7 @@ fn resolve_vt_color(c: VtColor, colors: &Colors, fallback: VtRgb, bold_bright: b
         VtColor::None => fallback,
         VtColor::Palette(i) => {
             let idx = if bold_bright && i < 8 { i + 8 } else { i };
-            colors.palette.current[usize::from(idx)]
+            colors.palette.current.get(usize::from(idx)).copied().unwrap_or(fallback)
         }
         VtColor::Rgb(rgb) => rgb,
     }
@@ -6672,7 +6655,7 @@ fn layout_inline_prompt(
         } else {
             format!("{} {vim_pending}", vim_mode.short_label())
         };
-        let mw = mode_lbl.chars().count() as f32 * m.cw + 12.0;
+        let mw = layout_count(mode_lbl.chars().count()) * m.cw + 12.0;
         let mx0 = rx - mw;
         let (pill_bg, pill_fg) = match vim_mode {
             VimMode::Normal => (theme::BG_CHIP, theme::INK_2),
@@ -6703,7 +6686,7 @@ fn layout_inline_prompt(
         } else {
             theme::INK_4
         };
-        let rw = right_txt.chars().count() as f32 * m.cw;
+        let rw = layout_count(right_txt.chars().count()) * m.cw;
         scene.text(rx - rw, meta_y, right_txt, right_col, false, false, clip_id);
     }
 
@@ -6712,7 +6695,7 @@ fn layout_inline_prompt(
     let line_step = m.ch + 2.0;
     let oversized = editor.text.len() > MAX_HIGHLIGHT_BYTES;
     let num_lines = if oversized { 1 } else { editor.text.split('\n').count() };
-    let text_h = (num_lines as f32 * line_step - 2.0).max(m.ch);
+    let text_h = (layout_count(num_lines) * line_step - 2.0).max(m.ch);
 
     // Subtle inline drop halo ONLY when dragging an item (`Cargo.lock`, etc.) into the prompt.
     if drag.is_some() {
@@ -6764,11 +6747,11 @@ fn layout_inline_prompt(
             if sel_e > line_start_b && sel_s < line_end_b {
                 let s_in = clamp_char_boundary(line, sel_s.saturating_sub(line_start_b));
                 let e_in = round_up_char_boundary(line, sel_e.saturating_sub(line_start_b));
-                let col_s = line[..s_in].chars().count();
-                let col_e = line[..e_in].chars().count();
-                let sx0 = text_x + col_s as f32 * m.cw;
-                let sx1 = text_x + col_e as f32 * m.cw;
-                let sy0 = input_y + li as f32 * line_step;
+                let col_s = line.get(..s_in).unwrap_or_default().chars().count();
+                let col_e = line.get(..e_in).unwrap_or_default().chars().count();
+                let sx0 = text_x + layout_count(col_s) * m.cw;
+                let sx1 = text_x + layout_count(col_e) * m.cw;
+                let sy0 = input_y + layout_count(li) * line_step;
                 scene.fill_rect([sx0, sy0, sx1, sy0 + m.ch], 2.0, theme::BG_SELECTION, clip_id);
             }
             line_start_b = line_end_b + 1;
@@ -6796,8 +6779,8 @@ fn layout_inline_prompt(
         if let Some(ghost) = editor.ghost.as_ref().filter(|_| {
             vim_mode == VimMode::Insert && !editor.text.contains('\n') && editor.cursor == editor.text.len()
         }) {
-            let gx = text_x + editor.text.chars().count() as f32 * m.cw;
-            let avail_ch = ((x1 - gx) / m.cw).floor().max(0.0) as usize;
+            let gx = text_x + layout_count(editor.text.chars().count()) * m.cw;
+            let avail_ch = layout_usize(((x1 - gx) / m.cw).floor().max(0.0));
             if avail_ch > 0 {
                 let gtxt = truncate_chars(ghost, avail_ch);
                 scene.text(gx, input_y, gtxt, theme::GHOST_INK, false, false, clip_id);
@@ -6808,8 +6791,8 @@ fn layout_inline_prompt(
 
     // Vim cursor shape (Block / Beam / Underline) + Ghostty-style EaseOutCubic sweep trail!
     let (cline, ccol) = editor.cursor_line_col();
-    let cur_x = text_x + ccol as f32 * m.cw;
-    let cur_y = input_y + cline as f32 * line_step;
+    let cur_x = text_x + layout_count(ccol) * m.cw;
+    let cur_y = input_y + layout_count(cline) * line_step;
     let shape = editor.vim_cursor_shape();
     let cur_rect = match shape {
         CursorShape::Beam => [cur_x, cur_y + 1.0, cur_x + 2.0, cur_y + m.ch - 1.0],
@@ -6836,15 +6819,8 @@ fn layout_inline_prompt(
 
         match shape {
             CursorShape::Beam | CursorShape::Underline => {
-                scene.over_round_rect(
-                    cur_rect[0],
-                    cur_rect[1],
-                    cur_rect[2],
-                    cur_rect[3],
-                    1.0,
-                    cur_col,
-                    clip_id,
-                );
+                let [left, top, right, bottom] = cur_rect;
+                scene.over_round_rect(left, top, right, bottom, 1.0, cur_col, clip_id);
             }
             CursorShape::Block => {
                 // Solid Vim block behind text + re-render character under block in inverted dark ink.
@@ -6878,13 +6854,16 @@ fn layout_ghostty_cursor_trail(
     // EaseOutCubic: 1 - (1 - p)^3
     let shrink = 1.0 - (1.0 - p).powi(3);
 
-    let prev_c = [(prev[0] + prev[2]) * 0.5, (prev[1] + prev[3]) * 0.5];
-    let cur_c = [(cur[0] + cur[2]) * 0.5, (cur[1] + cur[3]) * 0.5];
-    let cur_w = (cur[2] - cur[0]).max(2.0);
-    let cur_h = (cur[3] - cur[1]).max(2.0);
+    let [prev_x0, prev_y0, prev_x1, prev_y1] = prev;
+    let [cur_x0, cur_y0, cur_x1, cur_y1] = cur;
+    let [r, g, b, _] = color;
+    let [prev_cx, prev_cy] = [(prev_x0 + prev_x1) * 0.5, (prev_y0 + prev_y1) * 0.5];
+    let [cur_cx, cur_cy] = [(cur_x0 + cur_x1) * 0.5, (cur_y0 + cur_y1) * 0.5];
+    let cur_w = (cur_x1 - cur_x0).max(2.0);
+    let cur_h = (cur_y1 - cur_y0).max(2.0);
 
-    let dx = cur_c[0] - prev_c[0];
-    let dy = cur_c[1] - prev_c[1];
+    let dx = cur_cx - prev_cx;
+    let dy = cur_cy - prev_cy;
     let dist = dx.hypot(dy);
     // Skip tiny 1-char typing jitters; fire cleanly on Vim motions / jumps / completions.
     if dist <= cur_h * 0.85 {
@@ -6900,10 +6879,10 @@ fn layout_ghostty_cursor_trail(
     let is_straight = dx.abs() < 1.0 || dy.abs() < 1.0;
     if is_straight {
         // Exact `crt.glsl` straight-move shrunk bounding-rect sweep + 2px soft glow.
-        let min_cx = prev_c[0].min(cur_c[0]);
-        let max_cx = prev_c[0].max(cur_c[0]);
-        let min_cy = prev_c[1].min(cur_c[1]);
-        let max_cy = prev_c[1].max(cur_c[1]);
+        let min_cx = prev_cx.min(cur_cx);
+        let max_cx = prev_cx.max(cur_cx);
+        let min_cy = prev_cy.min(cur_cy);
+        let max_cy = prev_cy.max(cur_cy);
 
         let full_w = (max_cx - min_cx) + cur_w;
         let full_h = (max_cy - min_cy) + cur_h;
@@ -6912,36 +6891,36 @@ fn layout_ghostty_cursor_trail(
 
         let start_w = mix(cur_w, full_w, TRAIL_LENGTH);
         let start_h = mix(cur_h, full_h, TRAIL_LENGTH);
-        let start_cx = mix(cur_c[0], full_cx, TRAIL_LENGTH);
-        let start_cy = mix(cur_c[1], full_cy, TRAIL_LENGTH);
+        let start_cx = mix(cur_cx, full_cx, TRAIL_LENGTH);
+        let start_cy = mix(cur_cy, full_cy, TRAIL_LENGTH);
 
         let anim_w = mix(start_w, cur_w, shrink);
         let anim_h = mix(start_h, cur_h, shrink);
-        let anim_cx = mix(start_cx, cur_c[0], shrink);
-        let anim_cy = mix(start_cy, cur_c[1], shrink);
+        let anim_cx = mix(start_cx, cur_cx, shrink);
+        let anim_cy = mix(start_cy, cur_cy, shrink);
 
         let rx0 = anim_cx - anim_w * 0.5;
         let ry0 = anim_cy - anim_h * 0.5;
         let rx1 = anim_cx + anim_w * 0.5;
         let ry1 = anim_cy + anim_h * 0.5;
-        let glow_col = [color[0], color[1], color[2], alpha * 0.65];
+        let glow_col = [r, g, b, alpha * 0.65];
         scene.shadow(rx0, ry0, rx1, ry1, 1.5, 2.5, glow_col, clip_id);
-        scene.fill_rect([rx0, ry0, rx1, ry1], 1.5, [color[0], color[1], color[2], alpha], clip_id);
+        scene.fill_rect([rx0, ry0, rx1, ry1], 1.5, [r, g, b, alpha], clip_id);
     } else {
         // Smooth diagonal sweep tail (e.g. `gg`/`G`/multi-line jumps).
-        let tail_start_x = mix(cur_c[0], prev_c[0], TRAIL_LENGTH);
-        let tail_start_y = mix(cur_c[1], prev_c[1], TRAIL_LENGTH);
-        let tail_x = mix(tail_start_x, cur_c[0], shrink);
-        let tail_y = mix(tail_start_y, cur_c[1], shrink);
+        let tail_start_x = mix(cur_cx, prev_cx, TRAIL_LENGTH);
+        let tail_start_y = mix(cur_cy, prev_cy, TRAIL_LENGTH);
+        let tail_x = mix(tail_start_x, cur_cx, shrink);
+        let tail_y = mix(tail_start_y, cur_cy, shrink);
         const STEPS: usize = 6;
         for i in 1..=STEPS {
-            let frac = i as f32 / STEPS as f32;
-            let cx = mix(tail_x, cur_c[0], frac);
-            let cy = mix(tail_y, cur_c[1], frac);
+            let frac = layout_count(i) / layout_count(STEPS);
+            let cx = mix(tail_x, cur_cx, frac);
+            let cy = mix(tail_y, cur_cy, frac);
             let step_a = alpha * (0.25 + 0.75 * frac) * 0.65;
             scene.fill_rect(
                 [cx - cur_w * 0.5, cy - cur_h * 0.5, cx + cur_w * 0.5, cy + cur_h * 0.5],
-                1.5, [color[0], color[1], color[2], step_a], clip_id,
+                1.5, [r, g, b, step_a], clip_id,
             );
         }
     }
@@ -7002,8 +6981,9 @@ fn layout_live_hint_strip(
                 + chips_total_w
                 + 8.0
                 + tab_w)
-                .clamp(220.0, max_avail_w);
-            let px0 = scene.composer_text_origin[0].clamp(x0, (x1 - desired_w).max(x0));
+                .clamp(220.0_f32.min(max_avail_w), max_avail_w);
+            let [origin_x, _] = scene.composer_text_origin;
+            let px0 = origin_x.clamp(x0, (x1 - desired_w).max(x0));
             let px1 = (px0 + desired_w).min(x1);
             let below_y0 = prompt_y1 + 5.0;
             let py0 = if below_y0 + card_h <= vh - 10.0 {
@@ -7024,7 +7004,7 @@ fn layout_live_hint_strip(
             let right_limit = if show_tab { px1 - pad_x - tab_w - 6.0 } else { px1 - pad_x };
 
             // 1. Monospace usage signature.
-            let max_sig_chars = (((right_limit - cx).max(40.0)) / (m.cw * 0.84)).floor() as usize;
+            let max_sig_chars = layout_usize((((right_limit - cx).max(40.0)) / (m.cw * 0.84)).floor());
             let sig_txt = truncate_chars(signature, max_sig_chars.max(8));
             let sig_draw_w = m.measure(&sig_txt, TextFace::MonoSmall);
             scene.overlay_mono_small(cx, ty, sig_txt, theme::INK_1, true, false, 0);
@@ -7036,7 +7016,7 @@ fn layout_live_hint_strip(
                 scene.overlay_ui_small(cx, ty, " · ", theme::INK_4, false, false, 0);
                 cx += sep_w;
                 let about_budget = (right_limit - min_chip_reserve - cx).max(40.0);
-                let max_about_chars = (about_budget / (m.cw * 0.62)).floor() as usize;
+                let max_about_chars = layout_usize((about_budget / (m.cw * 0.62)).floor());
                 let about_txt = truncate_chars(about, max_about_chars.max(10));
                 let about_draw_w = m.measure(&about_txt, TextFace::UiSmall);
                 scene.overlay_ui_small(cx, ty, about_txt, theme::INK_2, false, false, 0);
@@ -7058,7 +7038,7 @@ fn layout_live_hint_strip(
                         break;
                     };
                     let rect = HitRect::new(cx, chip_y0, cx + chip_w, chip_y1);
-                    let hovered = mouse_pos.is_some_and(|p| rect.contains(p[0], p[1]));
+                    let hovered = mouse_pos.is_some_and(|[mx, my]| rect.contains(mx, my));
                     scene.overlay_round_rect(
                         rect.x0,
                         rect.y0,
@@ -7147,7 +7127,7 @@ fn layout_completion_popup(
     let sb_pad = if has_sb { 10.0 } else { 0.0 };
     let row_h = m.ch + 8.0;
     let doc_h = m.ch + 12.0;
-    let popup_h = show as f32 * row_h + doc_h + 10.0;
+    let popup_h = layout_count(show) * row_h + doc_h + 10.0;
 
     // Precompute live filesystem recency (`mtime_ns` + recursive `blaze-dust` `max_mtime_ns`),
     // progressive byte sizes, and unified right-hand column widths so every row's recency age,
@@ -7179,8 +7159,8 @@ fn layout_completion_popup(
     let mut any_size_bar = false;
     let mut any_age = false;
     let mut max_detail_w = 0.0f32;
-    for offset in 0..show {
-        let item = &editor.completions[win_start + offset];
+    let visible = editor.completions.iter().skip(win_start).take(show);
+    for item in visible.clone() {
         let mut bytes = item.fs_meta.as_ref().and_then(|f| f.size_bytes);
         let mut bytes_done = true;
         let mut bytes_capped = false;
@@ -7223,7 +7203,7 @@ fn layout_completion_popup(
         max_detail_w = max_detail_w.max(m.measure(&detail_txt, TextFace::UiSmall));
 
         let (age_txt, heat) = if let (true, Some(mt)) = (now_ns > 0, mtime_ns.filter(|&mt| mt > 0)) {
-            let age_secs = now_ns.saturating_sub(mt).max(0) as u64 / 1_000_000_000;
+            let age_secs = u64::try_from(now_ns.saturating_sub(mt)).unwrap_or(0) / 1_000_000_000;
             let hcol = theme::recency_heat_color(age_secs);
             let blend = if age_secs < 600 {
                 0.42
@@ -7254,8 +7234,8 @@ fn layout_completion_popup(
     };
     let icon_s = m.icon_md();
     let max_inline_label_w = if inline_doc_mode {
-        (0..show)
-            .map(|offset| editor.completions[win_start + offset].label.chars().count() as f32 * m.cw)
+        visible.clone()
+            .map(|item| layout_count(item.label.chars().count()) * m.cw)
             .fold(0.0f32, f32::max)
             .clamp(76.0, 210.0)
     } else {
@@ -7274,8 +7254,8 @@ fn layout_completion_popup(
     };
 
     let popup_w = if inline_doc_mode {
-        let max_doc_w = (0..show)
-            .map(|offset| m.measure(&editor.completions[win_start + offset].doc, TextFace::UiSmall))
+        let max_doc_w = visible.clone()
+            .map(|item| m.measure(&item.doc, TextFace::UiSmall))
             .fold(0.0f32, f32::max)
             .min(if show_preview_pane { 220.0 } else { 340.0 });
         (13.0 + icon_s + 9.0 + max_inline_label_w + 18.0 + max_doc_w + 18.0 + sb_pad)
@@ -7299,12 +7279,13 @@ fn layout_completion_popup(
     // Anchor horizontally to the start of the active token being completed (rock-steady while typing),
     // shifting gently left if needed so the right-hand preview card stays fully visible inside the window.
     let tok_start = clamp_char_boundary(&editor.text, editor.completion_replace_start);
-    let anchor_col = editor.text[..tok_start]
+    let anchor_col = editor.text.get(..tok_start).unwrap_or_default()
         .rsplit('\n')
         .next()
         .map(|line| line.chars().count())
         .unwrap_or(0);
-    let desired_x = scene.composer_text_origin[0] + (anchor_col as f32 * m.cw) - (13.0 + icon_s + 9.0);
+    let [origin_x, _] = scene.composer_text_origin;
+    let desired_x = origin_x + (layout_count(anchor_col) * m.cw) - (13.0 + icon_s + 9.0);
     let px0 = desired_x.clamp(x0, (x1 - group_w).max(x0));
     let px1 = px0 + popup_w;
 
@@ -7332,9 +7313,8 @@ fn layout_completion_popup(
 
     let list_y0 = py0 + 5.0;
     let mut ry = list_y0;
-    for offset in 0..show {
+    for (offset, (item, vis)) in visible.zip(&row_vis).enumerate() {
         let idx = win_start + offset;
-        let item = &editor.completions[idx];
         let is_sel = idx == editor.completion_selected;
         if is_sel {
             scene.overlay_fill_rect(
@@ -7480,7 +7460,6 @@ fn layout_completion_popup(
         // - In unified subcommand/flag mode (`inline_doc_mode`): `[label] [inline 1-line description]`
         // Note: `UiSmall` already carries `y_nudge_px = mono_baseline - ui_small_baseline` in
         // `Fonts::rasterize_runs`, so passing `ty` aligns its baseline pixel-for-pixel with `Mono`!
-        let vis = &row_vis[offset];
         let ty_small = ty;
         let right_edge = px1 - 14.0 - sb_pad;
         let label_x = ix + icon_s + 9.0;
@@ -7511,7 +7490,7 @@ fn layout_completion_popup(
             }
             if !item.doc.is_empty() && doc_x + 36.0 < doc_right {
                 let avg_cw = m.measure("n", TextFace::UiSmall).max(4.5);
-                let max_doc_ch = ((doc_right - doc_x) / avg_cw).floor().max(8.0) as usize;
+                let max_doc_ch = layout_usize(((doc_right - doc_x) / avg_cw).floor().max(8.0));
                 let doc_txt = truncate_chars(&item.doc, max_doc_ch);
                 scene.overlay_ui_small(
                     doc_x,
@@ -7572,7 +7551,7 @@ fn layout_completion_popup(
 
         // Label with IntelliJ-style vivid blue matched-character highlighting (`#589DF6`)
         // blended with `ls`-matching recency heat warmth when recently modified.
-        let max_label_ch = ((col_left - label_x) / m.cw).floor().max(6.0) as usize;
+        let max_label_ch = layout_usize(((col_left - label_x) / m.cw).floor().max(6.0));
         let label_txt = truncate_chars(&item.label, max_label_ch);
         let mut base_col = if is_sel {
             theme::INK_1
@@ -7582,12 +7561,9 @@ fn layout_completion_popup(
             theme::INK_2
         };
         if let Some((heat, blend)) = vis.heat.filter(|&(_, blend)| blend > 0.0) {
-            base_col = [
-                base_col[0] + (heat[0] - base_col[0]) * blend,
-                base_col[1] + (heat[1] - base_col[1]) * blend,
-                base_col[2] + (heat[2] - base_col[2]) * blend,
-                base_col[3],
-            ];
+            for (channel, target) in base_col.iter_mut().zip(heat).take(3) {
+                *channel += (target - *channel) * blend;
+            }
         }
 
         if item.match_indices.is_empty() {
@@ -7601,7 +7577,7 @@ fn layout_completion_popup(
                 if !run.is_empty() && matched != run_matched {
                     let col = if run_matched { theme::MATCH_HIGHLIGHT } else { base_col };
                     scene.overlay_text_run(
-                        label_x + run_start_col as f32 * m.cw,
+                        label_x + layout_count(run_start_col) * m.cw,
                         ty,
                         core::mem::take(&mut run),
                         col,
@@ -7620,7 +7596,7 @@ fn layout_completion_popup(
             if !run.is_empty() {
                 let col = if run_matched { theme::MATCH_HIGHLIGHT } else { base_col };
                 scene.overlay_text_run(
-                    label_x + run_start_col as f32 * m.cw,
+                    label_x + layout_count(run_start_col) * m.cw,
                     ty,
                     run,
                     col,
@@ -7658,7 +7634,7 @@ fn layout_completion_popup(
     if !inline_doc_mode {
         if let Some(sel) = editor.completions.get(editor.completion_selected) {
             let avg_cw = m.measure("n", TextFace::UiSmall).max(4.5);
-            let max_doc = ((px1 - 24.0 - hint_w - (px0 + 13.0)) / avg_cw).floor().max(8.0) as usize;
+            let max_doc = layout_usize(((px1 - 24.0 - hint_w - (px0 + 13.0)) / avg_cw).floor().max(8.0));
             let doc_txt = truncate_chars(&sel.doc, max_doc);
             scene.overlay_ui_small(px0 + 13.0, doc_ty, doc_txt, theme::INK_3, false, false, 0);
         }
@@ -7704,7 +7680,7 @@ fn layout_completion_preview_card(
         m.ch + 10.0
     };
     let body_rows = preview.rows.len().max(1);
-    let content_h = header_h + 6.0 + table_hdr_h + body_rows as f32 * row_h + 6.0 + footer_h;
+    let content_h = header_h + 6.0 + table_hdr_h + layout_count(body_rows) * row_h + 6.0 + footer_h;
     let max_h = (vh - y0 - 12.0).max(min_h.min(220.0));
     let card_h = content_h.clamp(min_h.min(content_h.max(120.0)).min(max_h), max_h);
     let y1 = y0 + card_h;
@@ -7780,7 +7756,7 @@ fn layout_completion_preview_card(
         let avail = (x1 - pad_x - meta_x).max(0.0);
         if avail > 28.0 {
             let avg_cw = m.measure("n", TextFace::UiSmall).max(4.5);
-            let max_ch = (avail / avg_cw).floor().max(6.0) as usize;
+            let max_ch = layout_usize((avail / avg_cw).floor().max(6.0));
             let meta_txt = truncate_chars(&preview.meta, max_ch);
             scene.overlay_ui_small(meta_x, hdr_ty, meta_txt, theme::INK_3, false, false, 0);
         }
@@ -7796,11 +7772,11 @@ fn layout_completion_preview_card(
         // Mini-table preview (`Cargo.lock.package`, etc.)
         let ncols = preview.table_headers.len();
         let inner_w = (w - pad_x * 2.0).max(80.0);
-        let col_w = inner_w / ncols as f32;
-        let max_col_ch = ((col_w - 8.0) / m.cw).floor().max(4.0) as usize;
+        let col_w = inner_w / layout_count(ncols);
+        let max_col_ch = layout_usize(((col_w - 8.0) / m.cw).floor().max(4.0));
         let th_ty = ry + (table_hdr_h - m.ch) * 0.5;
         for (ci, hdr) in preview.table_headers.iter().enumerate() {
-            let cx = x0 + pad_x + ci as f32 * col_w;
+            let cx = x0 + pad_x + layout_count(ci) * col_w;
             let txt = truncate_chars(hdr, max_col_ch);
             scene.overlay_ui_small(cx, th_ty, txt, theme::INK_4, true, false, 0);
         }
@@ -7813,7 +7789,7 @@ fn layout_completion_preview_card(
             }
             let ty = ry + (row_h - m.ch) * 0.5;
             for (ci, cell) in row.cells.iter().take(ncols).enumerate() {
-                let cx = x0 + pad_x + ci as f32 * col_w;
+                let cx = x0 + pad_x + layout_count(ci) * col_w;
                 let txt = truncate_chars(cell, max_col_ch);
                 let col = if cell == "—" { theme::INK_4 } else { theme::INK_2 };
                 scene.overlay_text_run(cx, ty, txt, col, false, false, 0);
@@ -7834,12 +7810,12 @@ fn layout_completion_preview_card(
         let key_col_w = if max_key_chars == 0 {
             0.0
         } else {
-            ((max_key_chars.min(14) as f32) * m.cw + 12.0).min(w * 0.40)
+            ((layout_count(max_key_chars.min(14))) * m.cw + 12.0).min(w * 0.40)
         };
         let val_x = x0 + pad_x + key_col_w;
-        let val_max_ch = ((x1 - pad_x - val_x) / m.cw).floor().max(8.0) as usize;
+        let val_max_ch = layout_usize(((x1 - pad_x - val_x) / m.cw).floor().max(8.0));
         let key_max_ch = if key_col_w > 0.0 {
-            ((key_col_w - 10.0) / m.cw).floor().max(2.0) as usize
+            layout_usize(((key_col_w - 10.0) / m.cw).floor().max(2.0))
         } else {
             0
         };
@@ -7871,7 +7847,7 @@ fn layout_completion_preview_card(
         scene.overlay_line(x0 + 1.0, fdiv_y, x1 - 1.0, fdiv_y, 1.0, theme::LINE, 0);
         let fty = fdiv_y + (footer_h - m.ch) * 0.5;
         let avg_cw = m.measure("n", TextFace::UiSmall).max(4.5);
-        let max_fch = ((w - pad_x * 2.0) / avg_cw).floor().max(10.0) as usize;
+        let max_fch = layout_usize(((w - pad_x * 2.0) / avg_cw).floor().max(10.0));
         let ftxt = truncate_chars(&preview.footer, max_fch);
         scene.overlay_ui_small(x0 + pad_x, fty, ftxt, theme::INK_4, false, false, 0);
     }
@@ -7888,12 +7864,12 @@ fn draw_overlay_scrollbar(
     total: usize,
 ) {
     let track_h = (y1 - y0).max(16.0);
-    let frac = (visible as f32 / total.max(1) as f32).clamp(0.12, 1.0);
+    let frac = (layout_count(visible) / layout_count(total.max(1))).clamp(0.12, 1.0);
     let thumb_h = (track_h * frac).max(18.0).min(track_h);
     let ratio = if max_scroll == 0 {
         0.0
     } else {
-        scroll as f32 / max_scroll as f32
+        layout_count(scroll) / layout_count(max_scroll)
     };
     let ty0 = y0 + ratio * (track_h - thumb_h);
     scene.overlay_fill_rect([x, y0, x + 3.5, y1], 1.75, theme::rgba(0x28, 0x28, 0x2d, 0.45), 0);
@@ -7904,7 +7880,7 @@ fn draw_overlay_scrollbar(
 fn layout_drag_overlay(scene: &mut Scene, drag: &ActiveDrag, m: CellMetrics) {
     let icon_s = m.icon_md();
     let label = truncate_chars(&drag.payload.label, 34);
-    let text_w = label.chars().count() as f32 * m.cw;
+    let text_w = layout_count(label.chars().count()) * m.cw;
     let has_icon = drag.payload.icon.is_some();
     let pad_x = 10.0;
     let pill_w = pad_x * 2.0 + if has_icon { icon_s + 7.0 } else { 0.0 } + text_w;
@@ -7949,7 +7925,7 @@ fn layout_reverse_search_overlay(
     let row_h = m.ch + 7.0;
     let input_h = m.ch + 16.0;
     let preview_h = m.ch + 14.0;
-    let list_h = visible as f32 * row_h + 8.0;
+    let list_h = layout_count(visible) * row_h + 8.0;
     let modal_h = (header_h + list_h + input_h + preview_h).min(vh - TOP_BAR_H - 28.0);
     let modal_w = (vw - 48.0).clamp(240.0, 900.0).min((vw - 24.0).max(200.0));
     let x0 = ((vw - modal_w) * 0.5).max(12.0);
@@ -8000,14 +7976,13 @@ fn layout_reverse_search_overlay(
         };
 
         let show_count = total_matches.saturating_sub(win_start).min(max_rows);
-        for slot in 0..show_count {
+        for (slot, item) in rs.results.iter().skip(win_start).take(show_count).enumerate() {
             let idx = win_start + slot;
             let row_from_top = show_count - 1 - slot;
-            let ry = list_top + row_from_top as f32 * row_h;
+            let ry = list_top + layout_count(row_from_top) * row_h;
             if ry + row_h > list_bottom + 2.0 {
                 continue;
             }
-            let item = &rs.results[idx];
             let is_sel = idx == rs.selected;
             let ty = ry + (row_h - m.ch) * 0.5;
 
@@ -8042,7 +8017,7 @@ fn layout_reverse_search_overlay(
             } else {
                 theme::INK_3
             };
-            let dur_x = cx + (dur_col_w - dur_lbl.len() as f32 * m.cw - m.cw).max(0.0);
+            let dur_x = cx + (dur_col_w - layout_count(dur_lbl.len()) * m.cw - m.cw).max(0.0);
             scene.overlay_text_run(dur_x, ty, dur_lbl, dur_col, false, false, 0);
             cx += dur_col_w;
 
@@ -8058,7 +8033,7 @@ fn layout_reverse_search_overlay(
             } else {
                 "now".to_owned()
             };
-            let ago_x = cx + (ago_col_w - ago_lbl.len() as f32 * m.cw - m.cw).max(0.0);
+            let ago_x = cx + (ago_col_w - layout_count(ago_lbl.len()) * m.cw - m.cw).max(0.0);
             scene.overlay_text_run(ago_x, ty, ago_lbl, theme::INK_4, false, false, 0);
             cx += ago_col_w;
 
@@ -8067,7 +8042,7 @@ fn layout_reverse_search_overlay(
                 let host_raw = if item.entry.host.is_empty() { &rs.host } else { &item.entry.host };
                 let host_lbl = truncate_chars(host_raw, 10);
                 let is_other_host = !rs.host.is_empty() && !host_raw.is_empty() && *host_raw != rs.host;
-                let pill_w = (host_lbl.chars().count() as f32 * m.cw + 8.0).min(host_col_w - m.cw);
+                let pill_w = (layout_count(host_lbl.chars().count()) * m.cw + 8.0).min(host_col_w - m.cw);
                 if !host_lbl.is_empty() {
                     let pill_bg = if is_other_host {
                         theme::BG_TRACK
@@ -8083,7 +8058,7 @@ fn layout_reverse_search_overlay(
 
             // Command text with crisp white bold fuzzy-match highlights + subtle soft pill.
             let cmd_right = x1 - pad_x - dir_col_w;
-            let max_cmd_ch = ((cmd_right - cx) / m.cw).floor().max(10.0) as usize;
+            let max_cmd_ch = layout_usize(((cmd_right - cx) / m.cw).floor().max(10.0));
             let cmd_one_line = item.entry.command.replace('\n', " ↵ ");
             let shown_cmd = truncate_chars(&cmd_one_line, max_cmd_ch);
             let base_col = if is_sel { theme::INK_1 } else { theme::INK_2 };
@@ -8095,9 +8070,9 @@ fn layout_reverse_search_overlay(
                 let mut run_start = 0usize;
                 let mut run_m = false;
                 let emit_run = |scene: &mut Scene, start: usize, text: String, matched: bool| {
-                    let rx = cx + start as f32 * m.cw;
+                    let rx = cx + layout_count(start) * m.cw;
                     if matched {
-                        let rw = text.chars().count() as f32 * m.cw;
+                        let rw = layout_count(text.chars().count()) * m.cw;
                         scene.overlay_fill_rect(
                             [rx - 0.5, ty, rx + rw + 0.5, ty + m.ch],
                             2.5, [1.0, 1.0, 1.0, 0.10], 0,
@@ -8127,7 +8102,7 @@ fn layout_reverse_search_overlay(
             if dir_col_w > 0.0 && !item.entry.cwd.is_empty() {
                 let leaf = item.entry.cwd.rsplit('/').next().unwrap_or(&item.entry.cwd);
                 let leaf_txt = truncate_chars(leaf, 13);
-                let lw = leaf_txt.chars().count() as f32 * m.cw;
+                let lw = layout_count(leaf_txt.chars().count()) * m.cw;
                 scene.overlay_text_run(x1 - pad_x - lw, ty, leaf_txt, theme::INK_4, false, false, 0);
             }
 
@@ -8143,7 +8118,7 @@ fn layout_reverse_search_overlay(
     scene.overlay_line(x0 + 1.0, in_y0, x1 - 1.0, in_y0, 1.0, theme::LINE, 0);
     let in_ty = in_y0 + (input_h - m.ch) * 0.5;
     let scope_lbl = rs.scope.label();
-    let scope_w = scope_lbl.len() as f32 * m.cw + 16.0;
+    let scope_w = layout_count(scope_lbl.len()) * m.cw + 16.0;
     let sb_x0 = x0 + pad_x;
     let sb_y0 = in_y0 + 5.0;
     let sb_y1 = in_y0 + input_h - 5.0;
@@ -8159,7 +8134,7 @@ fn layout_reverse_search_overlay(
     } else {
         scene.overlay_text_run(q_txt_x, in_ty, &rs.query, theme::INK_1, false, false, 0);
     }
-    let cur_x = q_txt_x + rs.query.chars().count() as f32 * m.cw;
+    let cur_x = q_txt_x + layout_count(rs.query.chars().count()) * m.cw;
     scene.overlay_fill_rect([cur_x, in_ty + 1.0, cur_x + 1.8, in_ty + m.ch - 1.0], 0.9, theme::INK_1, 0);
 
     // 4. Bottom full-command preview & host/dir/branch metadata strip.
@@ -8189,12 +8164,12 @@ fn layout_reverse_search_overlay(
             }
             meta.push_str(&format!("exit {}", sel.entry.exit_code));
         }
-        let meta_w = (meta.chars().count().min(44) as f32) * m.cw;
+        let meta_w = (layout_count(meta.chars().count().min(44))) * m.cw;
         let meta_shown = truncate_chars(&meta, 44);
         if !meta_shown.is_empty() {
             scene.overlay_text_run(x1 - pad_x - meta_w, pv_ty, meta_shown, theme::INK_4, false, false, 0);
         }
-        let max_pv = ((x1 - pad_x * 2.0 - meta_w - 14.0) / m.cw).floor().max(12.0) as usize;
+        let max_pv = layout_usize(((x1 - pad_x * 2.0 - meta_w - 14.0) / m.cw).floor().max(12.0));
         let pv_cmd = truncate_chars(&sel.entry.command.replace('\n', " ↵ "), max_pv);
         scene.overlay_text_run(x0 + pad_x, pv_ty, pv_cmd, theme::INK_3, false, false, 0);
     }
@@ -8212,9 +8187,9 @@ fn branch_graph_row_count(rel: &crate::prompt::BranchRelation) -> usize {
         }
     } else {
         let shown_ahead = rel.ahead_commits.len().min(5);
-        let more_ahead = usize::from(rel.ahead as usize > shown_ahead);
+        let more_ahead = usize::from(usize::try_from(rel.ahead).unwrap_or(usize::MAX) > shown_ahead);
         let shown_behind = rel.behind_commits.len().min(3);
-        let more_behind = usize::from(rel.behind as usize > shown_behind);
+        let more_behind = usize::from(usize::try_from(rel.behind).unwrap_or(usize::MAX) > shown_behind);
         let has_mb = usize::from(!rel.merge_base_short.is_empty());
         shown_ahead + more_ahead + shown_behind + more_behind + has_mb
     }
@@ -8256,7 +8231,7 @@ fn layout_active_popover(
                 .count()
                 .max(subtitle.as_ref().map_or(0, |s| s.chars().count()))
                 .min(48);
-            let w = (max_c as f32 * m.cw + pad_x * 2.0).clamp(110.0, 420.0);
+            let w = (layout_count(max_c) * m.cw + pad_x * 2.0).clamp(110.0, 420.0);
             let h = pad_y * 2.0 + m.ch + if subtitle.is_some() { m.ch + 2.0 } else { 0.0 };
             (w, h)
         }
@@ -8266,7 +8241,7 @@ fn layout_active_popover(
                 let graph_rows = branch_graph_row_count(rel);
                 let graph_hdr_h = m.ch + 10.0;
                 let card_h = if graph_rows > 0 {
-                    graph_hdr_h + graph_rows as f32 * commit_row_h + 10.0
+                    graph_hdr_h + layout_count(graph_rows) * commit_row_h + 10.0
                 } else {
                     m.ch + 16.0
                 };
@@ -8283,9 +8258,9 @@ fn layout_active_popover(
                         .unwrap_or(10)
                         .max(24)
                         .min(48);
-                    (max_br as f32 * m.cw + pad_x * 2.0 + 36.0).clamp(300.0, 450.0)
+                    (layout_count(max_br) * m.cw + pad_x * 2.0 + 36.0).clamp(300.0, 450.0)
                 };
-                let h = (hdr_h + card_h + 8.0 + shown as f32 * row_h + pad_y).min(vh - 36.0);
+                let h = (hdr_h + card_h + 8.0 + layout_count(shown) * row_h + pad_y).min(vh - 36.0);
                 (w, h)
             } else {
                 let shown = branches.len().clamp(1, 10);
@@ -8297,8 +8272,8 @@ fn layout_active_popover(
                     .unwrap_or(10)
                     .max(24)
                     .min(42);
-                let w = (max_c as f32 * m.cw + pad_x * 2.0 + 36.0).clamp(220.0, 380.0);
-                let h = hdr_h + shown as f32 * row_h + pad_y;
+                let w = (layout_count(max_c) * m.cw + pad_x * 2.0 + 36.0).clamp(220.0, 380.0);
+                let h = hdr_h + layout_count(shown) * row_h + pad_y;
                 (w, h)
             }
         }
@@ -8310,8 +8285,8 @@ fn layout_active_popover(
                 for (idx, ent) in entries.iter().take(shown_entries).enumerate() {
                     total_h += row_h; // stash summary header
                     let shown_files = ent.files.len().min(4);
-                    total_h += shown_files as f32 * file_row_h;
-                    if ent.total_files as usize > shown_files {
+                    total_h += layout_count(shown_files) * file_row_h;
+                    if usize::try_from(ent.total_files).unwrap_or(usize::MAX) > shown_files {
                         total_h += file_row_h;
                     }
                     if idx + 1 < shown_entries {
@@ -8330,8 +8305,8 @@ fn layout_active_popover(
                     .unwrap_or(20)
                     .max(22)
                     .min(58);
-                let w = (max_c as f32 * m.cw + pad_x * 2.0).clamp(260.0, 520.0);
-                let h = hdr_h + shown as f32 * row_h + pad_y;
+                let w = (layout_count(max_c) * m.cw + pad_x * 2.0).clamp(260.0, 520.0);
+                let h = hdr_h + layout_count(shown) * row_h + pad_y;
                 (w, h)
             }
         }
@@ -8354,8 +8329,8 @@ fn layout_active_popover(
                     .unwrap_or(28)
             };
             let max_c = row_chars.max(hdr_chars).min(68);
-            let w = (max_c as f32 * m.cw + pad_x * 2.0 + icon_s + 18.0).clamp(350.0, 580.0);
-            let h = hdr_h + shown as f32 * row_h + pad_y;
+            let w = (layout_count(max_c) * m.cw + pad_x * 2.0 + icon_s + 18.0).clamp(350.0, 580.0);
+            let h = hdr_h + layout_count(shown) * row_h + pad_y;
             (w, h)
         }
         HoverKind::Directory { cwd } => {
@@ -8367,14 +8342,14 @@ fn layout_active_popover(
                 .take(shown)
                 .enumerate()
                 .map(|(i, (lbl, _))| {
-                    let indent = i as f32 * indent_step;
+                    let indent = layout_count(i) * indent_step;
                     let right_tag_w = if i + 1 == shown { 9.0 * m.cw } else { 5.0 * m.cw };
-                    indent + icon_s + 8.0 + lbl.chars().count().min(36) as f32 * m.cw + right_tag_w
+                    indent + icon_s + 8.0 + layout_count(lbl.chars().count().min(36)) * m.cw + right_tag_w
                 })
                 .fold(0.0f32, f32::max);
-            let hdr_min_w = ("directory".len() + "click to cd".len() + 6) as f32 * m.cw;
+            let hdr_min_w = layout_count("directory".len() + "click to cd".len() + 6) * m.cw;
             let w = (max_row_w.max(hdr_min_w) + pad_x * 2.0 + 8.0).clamp(240.0, 440.0);
-            let h = hdr_h + shown as f32 * row_h + pad_y;
+            let h = hdr_h + layout_count(shown) * row_h + pad_y;
             (w, h)
         }
         HoverKind::Toolchains { items } => {
@@ -8386,13 +8361,13 @@ fn layout_active_popover(
                 .map(|&(_, name, marker)| name.chars().count() + marker.chars().count() + 6)
                 .max()
                 .unwrap_or(20);
-            let w = ((hdr_chars.max(row_chars) as f32 * m.cw) + pad_x * 2.0 + icon_s + 12.0)
+            let w = ((layout_count(hdr_chars.max(row_chars)) * m.cw) + pad_x * 2.0 + icon_s + 12.0)
                 .clamp(280.0, 460.0);
-            let h = hdr_h + shown as f32 * row_h + pad_y;
+            let h = hdr_h + layout_count(shown) * row_h + pad_y;
             (w, h)
         }
         HoverKind::FileEntry { name, .. } => {
-            let w = (name.chars().count() as f32 * m.cw + pad_x * 2.0 + 30.0).clamp(180.0, 380.0);
+            let w = (layout_count(name.chars().count()) * m.cw + pad_x * 2.0 + 30.0).clamp(180.0, 380.0);
             (w, hdr_h + row_h + pad_y)
         }
         HoverKind::FilePreview { name, meta, lines, truncated, .. } => {
@@ -8408,12 +8383,12 @@ fn layout_active_popover(
                 .unwrap_or(28)
                 .max(name.chars().count() + meta.chars().count() + 6)
                 .min(72);
-            let w = (max_line_c as f32 * m.cw + pad_x * 2.0 + 16.0)
+            let w = (layout_count(max_line_c) * m.cw + pad_x * 2.0 + 16.0)
                 .clamp(300.0, 580.0)
                 .min((vw - 24.0).max(240.0));
             let line_h = m.ch + 2.0;
             let extra = if *truncated { m.ch + 4.0 } else { 0.0 };
-            let h = hdr_h + 6.0 + shown as f32 * line_h + extra + pad_y;
+            let h = hdr_h + 6.0 + layout_count(shown) * line_h + extra + pad_y;
             (w, h)
         }
         HoverKind::DirPreview { name, meta, entries, total_items, hidden_count, .. } => {
@@ -8433,13 +8408,13 @@ fn layout_active_popover(
                 + if has_size { 10 } else { 0 };
             let hdr_chars = name.chars().count() + meta.chars().count() + 7;
             let total_c = row_chars.max(hdr_chars).min(64);
-            let w = (total_c as f32 * m.cw + pad_x * 2.0 + icon_s + 14.0)
+            let w = (layout_count(total_c) * m.cw + pad_x * 2.0 + icon_s + 14.0)
                 .clamp(340.0, 540.0)
                 .min((vw - 24.0).max(240.0));
             let dir_row_h = m.ch + 5.0;
             let has_footer = *total_items > shown || *hidden_count > 0;
             let extra = if has_footer { m.ch + 10.0 } else { 0.0 };
-            let h = hdr_h + 6.0 + shown as f32 * dir_row_h + extra + pad_y;
+            let h = hdr_h + 6.0 + layout_count(shown) * dir_row_h + extra + pad_y;
             (w, h)
         }
         HoverKind::FolderProcs { summary } => {
@@ -8447,7 +8422,7 @@ fn layout_active_popover(
             let w = 616.0f32.min((vw - 24.0).max(340.0));
             let proc_row_h = m.ch * 2.0 + 16.0;
             let foot_h = if summary.items.len() > shown { m.ch + 6.0 } else { 0.0 };
-            let h = hdr_h + 4.0 + shown as f32 * proc_row_h + foot_h + pad_y;
+            let h = hdr_h + 4.0 + layout_count(shown) * proc_row_h + foot_h + pad_y;
             (w, h)
         }
         HoverKind::CommandToken { .. } => (200.0, hdr_h + row_h),
@@ -8455,7 +8430,7 @@ fn layout_active_popover(
             let base_w = 440.0f32.min((vw - 24.0).max(260.0));
             let title_w = m.measure(title, TextFace::Mono) + 160.0;
             let w = base_w.max(title_w.min(520.0)).min((vw - 24.0).max(260.0));
-            let wrap_cols = ((w - pad_x * 2.0) / m.cw).floor().max(24.0) as usize;
+            let wrap_cols = layout_usize(((w - pad_x * 2.0) / m.cw).floor().max(24.0));
             let sum_lines = if summary.is_empty() { 0 } else { wrap_lines(summary, wrap_cols).len().min(4) };
             let mut det_lines = 0usize;
             for (tag, txt) in details.iter().take(6) {
@@ -8465,9 +8440,9 @@ fn layout_active_popover(
             let det_pad = if det_lines > 0 { 6.0 } else { 0.0 };
             let h = hdr_h
                 + 8.0
-                + sum_lines as f32 * (m.ch + 3.0)
+                + layout_count(sum_lines) * (m.ch + 3.0)
                 + det_pad
-                + det_lines as f32 * (m.ch + 4.0)
+                + layout_count(det_lines) * (m.ch + 4.0)
                 + pad_y;
             (w, h.max(hdr_h + row_h + pad_y))
         }
@@ -8568,7 +8543,7 @@ fn layout_active_popover(
         let hy = y0 + (hdr_h - m.ch) * 0.5;
         scene.overlay_text_run(x0 + pad_x, hy, left, theme::INK_3, true, false, 0);
         if !right.is_empty() {
-            let rw = right.chars().count() as f32 * m.cw;
+            let rw = layout_count(right.chars().count()) * m.cw;
             scene.overlay_text_run(x1 - pad_x - rw, hy, right, theme::INK_4, false, false, 0);
         }
         scene.overlay_line(x0 + 1.0, y0 + hdr_h, x1 - 1.0, y0 + hdr_h, 1.0, theme::LINE_FAINT, 0);
@@ -8577,7 +8552,7 @@ fn layout_active_popover(
 
     match &pop.kind {
         HoverKind::Tooltip { title, subtitle } => {
-            let max_c = ((pop_w - pad_x * 2.0) / m.cw).floor().max(8.0) as usize;
+            let max_c = layout_usize(((pop_w - pad_x * 2.0) / m.cw).floor().max(8.0));
             scene.overlay_text_run(x0 + pad_x, y0 + pad_y, truncate_chars(title, max_c), theme::INK_1, false, false, 0);
             if let Some(sub) = subtitle {
                 scene.overlay_text_run(
@@ -8605,7 +8580,7 @@ fn layout_active_popover(
                 let card_x1 = x1 - 8.0;
                 let card_bg = theme::BG_SURFACE;
                 let card_h = if graph_rows > 0 {
-                    graph_hdr_h + graph_rows as f32 * commit_row_h + 10.0
+                    graph_hdr_h + layout_count(graph_rows) * commit_row_h + 10.0
                 } else {
                     m.ch + 16.0
                 };
@@ -8639,7 +8614,7 @@ fn layout_active_popover(
                                   label: &str,
                                   fg: [f32; 4],
                                   bg: [f32; 4]| {
-                    let bw = label.chars().count() as f32 * m.cw + 10.0;
+                    let bw = layout_count(label.chars().count()) * m.cw + 10.0;
                     let bx0 = *rx - bw;
                     scene.overlay_fill_rect([bx0, pill_y0, *rx, pill_y0 + pill_h], 4.0, bg, 0);
                     scene.overlay_text_run(bx0 + 5.0, row1_y, label, fg, true, false, 0);
@@ -8688,14 +8663,14 @@ fn layout_active_popover(
                 // Aggregate branch diff `+total_added -total_deleted` right beside the divergence badge.
                 if rel.total_deleted > 0 {
                     let s = format!("-{}", rel.total_deleted);
-                    let sw = s.len() as f32 * m.cw;
+                    let sw = layout_count(s.len()) * m.cw;
                     rx -= sw + 2.0;
                     scene.overlay_text_run(rx, row1_y, &s, del_col, false, false, 0);
                     rx -= 4.0;
                 }
                 if rel.total_added > 0 {
                     let s = format!("+{}", rel.total_added);
-                    let sw = s.len() as f32 * m.cw;
+                    let sw = layout_count(s.len()) * m.cw;
                     rx -= sw;
                     scene.overlay_text_run(rx, row1_y, &s, add_col, false, false, 0);
                     rx -= 8.0;
@@ -8703,7 +8678,7 @@ fn layout_active_popover(
 
                 scene.overlay_text_run(inner_x0, row1_y, "vs ", theme::INK_4, false, false, 0);
                 let base_x = inner_x0 + 3.0 * m.cw;
-                let max_base_c = ((rx - base_x - 4.0) / m.cw).floor().max(6.0) as usize;
+                let max_base_c = layout_usize(((rx - base_x - 4.0) / m.cw).floor().max(6.0));
                 scene.overlay_text_run(
                     base_x,
                     row1_y,
@@ -8738,11 +8713,11 @@ fn layout_active_popover(
                         let bar_h = 3.5f32;
                         let bar_x0 = cur_rx - bar_w;
                         let bar_y0 = cy - bar_h * 0.5;
-                        let total = added as f32 + deleted as f32;
                         if added > 0 && deleted > 0 {
                             let gap = 1.0;
                             let avail = bar_w - gap;
-                            let aw = ((added as f32 / total) * avail).clamp(2.5, avail - 2.5);
+                            let total = u64::from(added) + u64::from(deleted);
+                            let aw = (layout_ratio(u64::from(added), total) * avail).clamp(2.5, avail - 2.5);
                             scene.overlay_fill_rect(
                                 [bar_x0, bar_y0, bar_x0 + aw, bar_y0 + bar_h],
                                 1.5, add_col, 0,
@@ -8760,14 +8735,14 @@ fn layout_active_popover(
 
                         if deleted > 0 {
                             let ds = format!("-{deleted}");
-                            let dw = ds.len() as f32 * m.cw;
+                            let dw = layout_count(ds.len()) * m.cw;
                             cur_rx -= dw;
                             scene.overlay_text_run(cur_rx, ty, &ds, del_col, false, false, 0);
                             cur_rx -= 5.0;
                         }
                         if added > 0 {
                             let as_ = format!("+{added}");
-                            let aw = as_.len() as f32 * m.cw;
+                            let aw = layout_count(as_.len()) * m.cw;
                             cur_rx -= aw;
                             scene.overlay_text_run(cur_rx, ty, &as_, add_col, false, false, 0);
                             cur_rx -= 6.0;
@@ -8781,12 +8756,13 @@ fn layout_active_popover(
                                          sha: &str,
                                          accent: [f32; 4]| -> f32 {
                         let short: String = sha.chars().take(7).collect();
-                        let sw = short.chars().count() as f32 * m.cw;
+                        let sw = layout_count(short.chars().count()) * m.cw;
                         let r = HitRect::new(sx - 2.0, ty - 1.0, sx + sw + 2.0, ty + m.ch + 1.0);
+                        let [red, green, blue, _] = accent;
                         let bg = if is_hovered(r) {
-                            [accent[0], accent[1], accent[2], 0.24]
+                            [red, green, blue, 0.24]
                         } else {
-                            [accent[0], accent[1], accent[2], 0.10]
+                            [red, green, blue, 0.10]
                         };
                         scene.overlay_fill_rect([r.x0, r.y0, r.x1, r.y1], 3.0, bg, 0);
                         scene.overlay_text_run(sx, ty, &short, accent, false, false, 0);
@@ -8822,11 +8798,11 @@ fn layout_active_popover(
                         if count > 0 {
                             if count > 1 {
                                 let y_start = g_top + commit_row_h * 0.5;
-                                let y_end = g_top + (count - 1) as f32 * commit_row_h + commit_row_h * 0.5;
+                                let y_end = g_top + layout_count(count - 1) * commit_row_h + commit_row_h * 0.5;
                                 scene.overlay_line(lx0, y_start, lx0, y_end, 1.5, theme::LINE_STRONG, 0);
                             }
                             for (idx, c) in rel.recent_commits.iter().take(count).enumerate() {
-                                let row_y = g_top + idx as f32 * commit_row_h;
+                                let row_y = g_top + layout_count(idx) * commit_row_h;
                                 let ty = row_y + (commit_row_h - m.ch) * 0.5;
                                 let cy = row_y + commit_row_h * 0.5;
                                 if idx == 0 {
@@ -8843,7 +8819,7 @@ fn layout_active_popover(
                                     if idx == 0 { theme::OK } else { sha_col },
                                 );
                                 let right_limit = draw_diff_stats(scene, inner_x1, ty, cy, c.added_lines, c.deleted_lines);
-                                let rem_c = ((right_limit - sx - 2.0) / m.cw).floor().max(0.0) as usize;
+                                let rem_c = layout_usize(((right_limit - sx - 2.0) / m.cw).floor().max(0.0));
                                 if rem_c >= 3 {
                                     scene.overlay_text_run(
                                         sx,
@@ -8862,7 +8838,7 @@ fn layout_active_popover(
                             let cy = row_y + commit_row_h * 0.5;
                             draw_dot(scene, lx0, cy, 3.4, card_bg, 1.8, sha_col);
                             let sx = draw_sha_chip(scene, text_x0, ty, &rel.merge_base_short, sha_col);
-                            let rem_c = ((inner_x1 - sx) / m.cw).floor().max(0.0) as usize;
+                            let rem_c = layout_usize(((inner_x1 - sx) / m.cw).floor().max(0.0));
                             if rem_c >= 3 {
                                 scene.overlay_text_run(sx, ty, truncate_chars(&rel.merge_base_subject, rem_c), theme::INK_3, false, false, 0);
                             }
@@ -8877,16 +8853,16 @@ fn layout_active_popover(
                         let text_x0 = lx1 + 12.0;
 
                         let shown_ahead = rel.ahead_commits.len().min(5);
-                        let more_ahead = rel.ahead.saturating_sub(shown_ahead as u32);
+                        let more_ahead = rel.ahead.saturating_sub(u32::try_from(shown_ahead).unwrap_or(u32::MAX));
                         let ahead_rows = shown_ahead + usize::from(more_ahead > 0);
 
                         let shown_behind = rel.behind_commits.len().min(3);
-                        let more_behind = rel.behind.saturating_sub(shown_behind as u32);
+                        let more_behind = rel.behind.saturating_sub(u32::try_from(shown_behind).unwrap_or(u32::MAX));
                         let behind_rows = shown_behind + usize::from(more_behind > 0);
 
                         let has_mb = !rel.merge_base_short.is_empty();
                         let mb_idx = ahead_rows + behind_rows;
-                        let row_cy = |i: usize| g_top + i as f32 * commit_row_h + commit_row_h * 0.5;
+                        let row_cy = |i: usize| g_top + layout_count(i) * commit_row_h + commit_row_h * 0.5;
 
                         // 1. Draw vector rails first so circular commit dots render crisply on top.
                         if two_lanes && ahead_rows > 0 {
@@ -8915,7 +8891,7 @@ fn layout_active_popover(
                         // 2. Render `ahead` commits on Lane 1 (`HEAD`, emerald).
                         let mut cur_row = 0usize;
                         for (idx, c) in rel.ahead_commits.iter().take(shown_ahead).enumerate() {
-                            let row_y = g_top + cur_row as f32 * commit_row_h;
+                            let row_y = g_top + layout_count(cur_row) * commit_row_h;
                             let ty = row_y + (commit_row_h - m.ch) * 0.5;
                             let cy = row_y + commit_row_h * 0.5;
                             if idx == 0 {
@@ -8926,7 +8902,7 @@ fn layout_active_popover(
                             }
                             let sx = draw_sha_chip(scene, text_x0, ty, &c.short_sha, theme::OK);
                             let right_limit = draw_diff_stats(scene, inner_x1, ty, cy, c.added_lines, c.deleted_lines);
-                            let rem_c = ((right_limit - sx - 2.0) / m.cw).floor().max(0.0) as usize;
+                            let rem_c = layout_usize(((right_limit - sx - 2.0) / m.cw).floor().max(0.0));
                             if rem_c >= 3 {
                                 scene.overlay_text_run(
                                     sx,
@@ -8941,7 +8917,7 @@ fn layout_active_popover(
                             cur_row += 1;
                         }
                         if more_ahead > 0 {
-                            let row_y = g_top + cur_row as f32 * commit_row_h;
+                            let row_y = g_top + layout_count(cur_row) * commit_row_h;
                             let ty = row_y + (commit_row_h - m.ch) * 0.5;
                             let cy = row_y + commit_row_h * 0.5;
                             draw_dot(scene, lx1, cy, 2.5, card_bg, 1.3, theme::OK);
@@ -8956,7 +8932,7 @@ fn layout_active_popover(
 
                         // 3. Render `behind` commits on Lane 0 (`<base_ref>`, amber).
                         for (idx, c) in rel.behind_commits.iter().take(shown_behind).enumerate() {
-                            let row_y = g_top + cur_row as f32 * commit_row_h;
+                            let row_y = g_top + layout_count(cur_row) * commit_row_h;
                             let ty = row_y + (commit_row_h - m.ch) * 0.5;
                             let cy = row_y + commit_row_h * 0.5;
                             if idx == 0 {
@@ -8967,7 +8943,7 @@ fn layout_active_popover(
                             }
                             let sx = draw_sha_chip(scene, text_x0, ty, &c.short_sha, behind_col);
                             let right_limit = draw_diff_stats(scene, inner_x1, ty, cy, c.added_lines, c.deleted_lines);
-                            let rem_c = ((right_limit - sx - 2.0) / m.cw).floor().max(0.0) as usize;
+                            let rem_c = layout_usize(((right_limit - sx - 2.0) / m.cw).floor().max(0.0));
                             if rem_c >= 3 {
                                 scene.overlay_text_run(
                                     sx,
@@ -8982,7 +8958,7 @@ fn layout_active_popover(
                             cur_row += 1;
                         }
                         if more_behind > 0 {
-                            let row_y = g_top + cur_row as f32 * commit_row_h;
+                            let row_y = g_top + layout_count(cur_row) * commit_row_h;
                             let ty = row_y + (commit_row_h - m.ch) * 0.5;
                             let cy = row_y + commit_row_h * 0.5;
                             draw_dot(scene, lx0, cy, 2.5, card_bg, 1.3, behind_col);
@@ -8997,7 +8973,7 @@ fn layout_active_popover(
 
                         // 4. Render common ancestor (`merge-base`) anchor node on Lane 0.
                         if has_mb {
-                            let row_y = g_top + cur_row as f32 * commit_row_h;
+                            let row_y = g_top + layout_count(cur_row) * commit_row_h;
                             let ty = row_y + (commit_row_h - m.ch) * 0.5;
                             let cy = row_y + commit_row_h * 0.5;
                             let (node_col, tag_lbl) = if rel.ahead == 0 {
@@ -9011,11 +8987,12 @@ fn layout_active_popover(
 
                             // Right-aligned anchor pill (`[main]` / `[base]` / `[HEAD]`).
                             let tag_shown = truncate_chars(tag_lbl, 14);
-                            let tag_w = tag_shown.chars().count() as f32 * m.cw + 8.0;
+                            let tag_w = layout_count(tag_shown.chars().count()) * m.cw + 8.0;
                             let tag_x0 = inner_x1 - tag_w;
+                            let [r, g, b, _] = node_col;
                             scene.overlay_fill_rect(
                                 [tag_x0, ty - 1.0, inner_x1, ty + m.ch + 1.0],
-                                3.5, [node_col[0], node_col[1], node_col[2], 0.14], 0,
+                                3.5, [r, g, b, 0.14], 0,
                             );
                             scene.overlay_text_run(tag_x0 + 4.0, ty, &tag_shown, node_col, true, false, 0);
 
@@ -9031,13 +9008,13 @@ fn layout_active_popover(
                                     &mut age,
                                 );
                                 let age_lbl = format!("{age} · ");
-                                let age_w = age_lbl.chars().count() as f32 * m.cw;
+                                let age_w = layout_count(age_lbl.chars().count()) * m.cw;
                                 if cx + age_w + 6.0 * m.cw < tag_x0 {
                                     scene.overlay_text_run(cx, ty, &age_lbl, theme::INK_4, false, false, 0);
                                     cx += age_w;
                                 }
                             }
-                            let rem_c = ((tag_x0 - cx - 6.0) / m.cw).floor().max(0.0) as usize;
+                            let rem_c = layout_usize(((tag_x0 - cx - 6.0) / m.cw).floor().max(0.0));
                             if rem_c >= 3 && !rel.merge_base_subject.is_empty() {
                                 scene.overlay_text_run(
                                     cx,
@@ -9077,14 +9054,14 @@ fn layout_active_popover(
                 } else {
                     None
                 };
-                let right_reserve = right_tag.map_or(0.0, |t| (t.len() as f32 + 2.0) * m.cw);
-                let max_c = ((pop_w - pad_x * 2.0 - 18.0 - right_reserve) / m.cw)
+                let right_reserve = right_tag.map_or(0.0, |t| (layout_count(t.len()) + 2.0) * m.cw);
+                let max_c = layout_usize(((pop_w - pad_x * 2.0 - 18.0 - right_reserve) / m.cw)
                     .floor()
-                    .max(8.0) as usize;
+                    .max(8.0));
                 let shown_br = truncate_chars(br, max_c);
                 draw_styled_branch_name(scene, x0 + pad_x + 14.0, ty, &shown_br, is_cur, true, m, 0);
                 if let Some(tag) = right_tag {
-                    let tw = tag.len() as f32 * m.cw;
+                    let tw = layout_count(tag.len()) * m.cw;
                     scene.overlay_text_run(x1 - pad_x - tw, ty, tag, theme::INK_4, false, false, 0);
                 }
                 if !is_cur {
@@ -9109,7 +9086,7 @@ fn layout_active_popover(
                     highlight_row(scene, row_rect);
                     let ty = ry + (row_h - m.ch) * 0.5;
                     let idx_lbl = format!("@{{{}}}", ent.index);
-                    let idx_w = idx_lbl.len() as f32 * m.cw;
+                    let idx_w = layout_count(idx_lbl.len()) * m.cw;
                     scene.overlay_fill_rect(
                         [x0 + pad_x - 2.0, ty, x0 + pad_x + idx_w + 4.0, ty + m.ch],
                         3.5, theme::BG_TRACK, 0,
@@ -9120,21 +9097,21 @@ fn layout_active_popover(
                     let mut stat_x = x1 - pad_x;
                     if ent.total_removed > 0 {
                         let del_s = format!("-{}", ent.total_removed);
-                        let dw = del_s.len() as f32 * m.cw;
+                        let dw = layout_count(del_s.len()) * m.cw;
                         stat_x -= dw;
                         scene.overlay_text_run(stat_x, ty, del_s, del_col, true, false, 0);
                         stat_x -= 6.0;
                     }
                     if ent.total_added > 0 {
                         let add_s = format!("+{}", ent.total_added);
-                        let aw = add_s.len() as f32 * m.cw;
+                        let aw = layout_count(add_s.len()) * m.cw;
                         stat_x -= aw;
                         scene.overlay_text_run(stat_x, ty, add_s, add_col, true, false, 0);
                         stat_x -= 8.0;
                     }
                     if ent.total_files > 0 {
                         let fc = format!("{}f", ent.total_files);
-                        let fw = fc.len() as f32 * m.cw;
+                        let fw = layout_count(fc.len()) * m.cw;
                         stat_x -= fw;
                         scene.overlay_text_run(stat_x, ty, fc, theme::INK_4, false, false, 0);
                         stat_x -= 8.0;
@@ -9143,13 +9120,13 @@ fn layout_active_popover(
                     let mut tx = x0 + pad_x + idx_w + 10.0;
                     if !ent.branch.is_empty() {
                         let br = truncate_chars(&ent.branch, 16);
-                        let bw = br.chars().count() as f32 * m.cw;
+                        let bw = layout_count(br.chars().count()) * m.cw;
                         if tx + bw + 24.0 < stat_x {
                             scene.overlay_text_run(tx, ty, &br, theme::INK_3, false, false, 0);
                             tx += bw + 7.0;
                         }
                     }
-                    let max_sum = ((stat_x - tx - 6.0) / m.cw).floor().max(6.0) as usize;
+                    let max_sum = layout_usize(((stat_x - tx - 6.0) / m.cw).floor().max(6.0));
                     scene.overlay_text_run(
                         tx,
                         ty,
@@ -9178,28 +9155,28 @@ fn layout_active_popover(
                         let mut rx = x1 - pad_x;
                         if f.is_binary {
                             let b = "bin";
-                            let bw = b.len() as f32 * m.cw;
+                            let bw = layout_count(b.len()) * m.cw;
                             rx -= bw;
                             scene.overlay_text_run(rx, fty, b, theme::INK_4, false, false, 0);
                             rx -= 8.0;
                         } else {
                             if f.removed > 0 {
                                 let rs = format!("-{}", f.removed);
-                                let rw = rs.len() as f32 * m.cw;
+                                let rw = layout_count(rs.len()) * m.cw;
                                 rx -= rw;
                                 scene.overlay_text_run(rx, fty, rs, del_col, false, false, 0);
                                 rx -= 6.0;
                             }
                             if f.added > 0 {
                                 let as_ = format!("+{}", f.added);
-                                let aw = as_.len() as f32 * m.cw;
+                                let aw = layout_count(as_.len()) * m.cw;
                                 rx -= aw;
                                 scene.overlay_text_run(rx, fty, as_, add_col, false, false, 0);
                                 rx -= 8.0;
                             }
                         }
                         let name_x = fx + file_icon_s + 6.0;
-                        let max_fc = ((rx - name_x - 4.0) / m.cw).floor().max(8.0) as usize;
+                        let max_fc = layout_usize(((rx - name_x - 4.0) / m.cw).floor().max(8.0));
                         scene.overlay_text_run(
                             name_x,
                             fty,
@@ -9211,8 +9188,8 @@ fn layout_active_popover(
                         );
                         ry += file_row_h;
                     }
-                    if ent.total_files as usize > shown_files && ry + file_row_h <= y1 - 4.0 {
-                        let rem = ent.total_files as usize - shown_files;
+                    if usize::try_from(ent.total_files).unwrap_or(usize::MAX) > shown_files && ry + file_row_h <= y1 - 4.0 {
+                        let rem = usize::try_from(ent.total_files).unwrap_or(usize::MAX) - shown_files;
                         let fty = ry + (file_row_h - m.ch) * 0.5;
                         scene.overlay_text_run(
                             x0 + pad_x + 14.0 + file_icon_s + 6.0,
@@ -9237,9 +9214,9 @@ fn layout_active_popover(
                 for (i, msg) in stashes.iter().take(8).enumerate() {
                     let ty = ry + (row_h - m.ch) * 0.5;
                     let idx_lbl = format!("@{{{i}}}");
-                    let idx_w = idx_lbl.len() as f32 * m.cw + 8.0;
+                    let idx_w = layout_count(idx_lbl.len()) * m.cw + 8.0;
                     scene.overlay_text_run(x0 + pad_x, ty, idx_lbl, theme::INK_3, false, false, 0);
-                    let max_c = ((pop_w - pad_x * 2.0 - idx_w) / m.cw).floor().max(8.0) as usize;
+                    let max_c = layout_usize(((pop_w - pad_x * 2.0 - idx_w) / m.cw).floor().max(8.0));
                     scene.overlay_text_run(
                         x0 + pad_x + idx_w,
                         ty,
@@ -9280,14 +9257,14 @@ fn layout_active_popover(
                     if let (Some(add), Some(del)) = (d.added_lines, d.deleted_lines) {
                         if del > 0 {
                             let del_s = format!("-{del}");
-                            let dw = del_s.len() as f32 * m.cw;
+                            let dw = layout_count(del_s.len()) * m.cw;
                             right_edge -= dw;
                             scene.overlay_text_run(right_edge, ty, del_s, theme::DANGER, false, false, 0);
                             right_edge -= 5.0;
                         }
                         if add > 0 {
                             let add_s = format!("+{add}");
-                            let aw = add_s.len() as f32 * m.cw;
+                            let aw = layout_count(add_s.len()) * m.cw;
                             right_edge -= aw;
                             scene.overlay_text_run(right_edge, ty, add_s, theme::OK, false, false, 0);
                             right_edge -= 8.0;
@@ -9310,7 +9287,7 @@ fn layout_active_popover(
                     }
 
                     let name_x = x0 + pad_x + icon_s + 7.0;
-                    let max_c = ((right_edge - name_x) / m.cw).floor().max(8.0) as usize;
+                    let max_c = layout_usize(((right_edge - name_x) / m.cw).floor().max(8.0));
                     let shown_p = if d.path.contains('/') {
                         truncate_middle(&d.path, max_c)
                     } else {
@@ -9321,7 +9298,7 @@ fn layout_active_popover(
                     ry += row_h;
                 }
             } else {
-                let max_c = ((pop_w - pad_x * 2.0 - icon_s - 28.0) / m.cw).floor().max(8.0) as usize;
+                let max_c = layout_usize(((pop_w - pad_x * 2.0 - icon_s - 28.0) / m.cw).floor().max(8.0));
                 for (path, icon, tag) in files.iter().take(12) {
                     let row_rect = HitRect::new(x0 + 4.0, ry, x1 - 4.0, ry + row_h);
                     highlight_row(scene, row_rect);
@@ -9359,11 +9336,11 @@ fn layout_active_popover(
                 highlight_row(scene, row_rect);
                 let ty = ry + (row_h - m.ch) * 0.5;
                 let cy = ry + row_h * 0.5;
-                let ix = x0 + pad_x + i as f32 * indent_step;
+                let ix = x0 + pad_x + layout_count(i) * indent_step;
 
                 // Subtle GPU vector L-connector linking each nested folder to its parent icon.
                 if i > 0 {
-                    let parent_cx = x0 + pad_x + (i - 1) as f32 * indent_step + icon_s * 0.5;
+                    let parent_cx = x0 + pad_x + layout_count(i - 1) * indent_step + icon_s * 0.5;
                     let top_y = ry - row_h * 0.5 + icon_s * 0.5 + 1.0;
                     scene.overlay_line(parent_cx, top_y, parent_cx, cy, 1.25, theme::LINE_STRONG, 0);
                     scene.overlay_line(parent_cx, cy, ix - 3.0, cy, 1.25, theme::LINE_STRONG, 0);
@@ -9378,9 +9355,9 @@ fn layout_active_popover(
                 } else {
                     format!("↑{depth_up}")
                 };
-                let tag_w = right_tag.chars().count() as f32 * m.cw;
+                let tag_w = layout_count(right_tag.chars().count()) * m.cw;
                 let tx = ix + icon_s + 7.0;
-                let max_c = ((x1 - pad_x - tag_w - 10.0 - tx) / m.cw).floor().max(6.0) as usize;
+                let max_c = layout_usize(((x1 - pad_x - tag_w - 10.0 - tx) / m.cw).floor().max(6.0));
                 let col = if is_cur { theme::INK_1 } else { theme::INK_2 };
                 scene.overlay_text_run(
                     tx,
@@ -9411,7 +9388,7 @@ fn layout_active_popover(
                 let ty = ry + (row_h - m.ch) * 0.5;
                 scene.overlay_svg_icon(x0 + pad_x, ty + (m.ch - icon_s) * 0.5, icon_s, icon, 0);
                 scene.overlay_text_run(x0 + pad_x + icon_s + 7.0, ty, name, theme::INK_1, false, false, 0);
-                let mw = marker.len() as f32 * m.cw;
+                let mw = layout_count(marker.len()) * m.cw;
                 scene.overlay_text_run(x1 - pad_x - mw, ty, marker, theme::INK_4, false, false, 0);
                 ry += row_h;
             }
@@ -9427,8 +9404,8 @@ fn layout_active_popover(
                 scene.overlay_svg_icon(hx, hy + (m.ch - icon_s) * 0.5, icon_s, ic, 0);
                 hx += icon_s + 7.0;
             }
-            let mw = meta.chars().count() as f32 * m.cw;
-            let max_name = ((x1 - pad_x - mw - 12.0 - hx) / m.cw).floor().max(8.0) as usize;
+            let mw = layout_count(meta.chars().count()) * m.cw;
+            let max_name = layout_usize(((x1 - pad_x - mw - 12.0 - hx) / m.cw).floor().max(8.0));
             scene.overlay_text_run(hx, hy, truncate_chars(name, max_name), theme::INK_1, true, false, 0);
             if !meta.is_empty() {
                 scene.overlay_text_run(x1 - pad_x - mw, hy, meta, theme::INK_4, false, false, 0);
@@ -9439,7 +9416,7 @@ fn layout_active_popover(
             let line_h = m.ch + 2.0;
             let has_gutter = lines.iter().any(|l| l.line_no.is_some());
             let gutter_w = if has_gutter { 3.5 * m.cw } else { 0.0 };
-            let max_c = ((pop_w - pad_x * 2.0 - gutter_w) / m.cw).floor().max(12.0) as usize;
+            let max_c = layout_usize(((pop_w - pad_x * 2.0 - gutter_w) / m.cw).floor().max(12.0));
             for pl in lines.iter().take(16) {
                 if let Some(ln) = pl.line_no {
                     scene.overlay_text_run(x0 + pad_x, ry, format!("{ln:>2}"), theme::INK_4, false, false, 0);
@@ -9453,7 +9430,7 @@ fn layout_active_popover(
                     let txt = truncate_chars(&sp.text, rem);
                     let len = txt.chars().count();
                     scene.overlay_text_run(cx, ry, txt, sp.color, sp.bold, sp.italic, 0);
-                    cx += len as f32 * m.cw;
+                    cx += layout_count(len) * m.cw;
                     rem = rem.saturating_sub(len);
                 }
                 ry += line_h;
@@ -9482,7 +9459,7 @@ fn layout_active_popover(
             };
             let mw = m.measure(&header_meta, TextFace::UiSmall);
             let avg_ui = m.measure("n", TextFace::Ui).max(4.5);
-            let max_name = ((x1 - pad_x - mw - 12.0 - hx) / avg_ui).floor().max(8.0) as usize;
+            let max_name = layout_usize(((x1 - pad_x - mw - 12.0 - hx) / avg_ui).floor().max(8.0));
             scene.overlay_ui_text(hx, hy, truncate_chars(name, max_name), theme::INK_1, true, false, 0);
             if !header_meta.is_empty() {
                 scene.overlay_ui_small(x1 - pad_x - mw, hy, &header_meta, theme::INK_4, false, false, 0);
@@ -9510,9 +9487,9 @@ fn layout_active_popover(
                 let show_kind = inner_w >= 320.0 && entries.iter().take(16).any(|e| !e.kind_label.is_empty());
                 let kind_w = if show_kind { 11.5 * m.cw } else { 0.0 };
                 let name_x = x0 + pad_x + icon_s + 8.0;
-                let name_max_c = ((x1 - pad_x - size_w - kind_w - 8.0 - name_x) / m.cw)
+                let name_max_c = layout_usize(((x1 - pad_x - size_w - kind_w - 8.0 - name_x) / m.cw)
                     .floor()
-                    .max(10.0) as usize;
+                    .max(10.0));
                 let base_dir = std::path::Path::new(full_path);
 
                 for ent in entries.iter().take(16) {
@@ -9574,7 +9551,7 @@ fn layout_active_popover(
                         (ent.size_label.clone(), theme::INK_3)
                     };
                     if !sz_txt.is_empty() {
-                        let sw = sz_txt.chars().count() as f32 * m.cw;
+                        let sw = layout_count(sz_txt.chars().count()) * m.cw;
                         scene.overlay_text_run(x1 - pad_x - sw, ty, &sz_txt, sz_col, false, false, 0);
                     }
                     ry += dir_row_h;
@@ -9706,7 +9683,7 @@ fn layout_active_popover(
                 rx -= mem_col_w + 4.0;
                 let mem_bar_w = 30.0f32;
                 let mem_bx0 = rx - mem_bar_w;
-                let mem_frac = (item.mem_bytes as f32 / max_mem as f32).clamp(0.0, 1.0);
+                let mem_frac = layout_ratio(item.mem_bytes, max_mem).clamp(0.0, 1.0);
                 scene.overlay_fill_rect([mem_bx0, bar_y0, rx, bar_y0 + bar_h], 2.0, theme::BG_TRACK, 0);
                 if item.mem_bytes > 0 {
                     let mw = (mem_bar_w * mem_frac).max(2.5);
@@ -9789,7 +9766,7 @@ fn layout_active_popover(
                     .filter(|(_, _, pw)| total_avail_w >= pw + pill_gap + m.cw * 6.0)
                     .map_or(0.0, |(_, _, pw)| pw + pill_gap);
                 let name_avail_w = (total_avail_w - reserve_for_pill).max(m.cw * 6.0);
-                let avail_ch = (name_avail_w / m.cw).floor().max(6.0) as usize;
+                let avail_ch = layout_usize((name_avail_w / m.cw).floor().max(6.0));
                 let shown_name = truncate_chars(&item.name, avail_ch);
                 scene.overlay_text_run(name_x, ty1, &shown_name, theme::INK_1, true, false, 0);
 
@@ -9841,7 +9818,7 @@ fn layout_active_popover(
                     sub_parts.push(format!("{} thr", item.threads));
                 }
                 let sub_line = sub_parts.join(" · ");
-                let max_sub_ch = ((x1 - pad_x - name_x) / (m.cw * 0.85)).floor().max(16.0) as usize;
+                let max_sub_ch = layout_usize(((x1 - pad_x - name_x) / (m.cw * 0.85)).floor().max(16.0));
                 let shown_sub = truncate_chars(&sub_line, max_sub_ch);
                 scene.overlay_ui_small(name_x, ty2, &shown_sub, theme::INK_4, false, false, 0);
 
@@ -9886,7 +9863,7 @@ fn layout_active_popover(
             scene.overlay_line(x0 + 1.0, y0 + hdr_h, x1 - 1.0, y0 + hdr_h, 1.0, theme::LINE_FAINT, 0);
 
             let mut ry = y0 + hdr_h + 6.0;
-            let wrap_cols = ((x1 - x0 - pad_x * 2.0) / m.cw).floor().max(24.0) as usize;
+            let wrap_cols = layout_usize(((x1 - x0 - pad_x * 2.0) / m.cw).floor().max(24.0));
             if !summary.is_empty() {
                 for line in wrap_lines(summary, wrap_cols).into_iter().take(4) {
                     scene.overlay_ui_small(x0 + pad_x, ry, line, theme::INK_2, false, false, 0);
@@ -9896,9 +9873,9 @@ fn layout_active_popover(
             if !details.is_empty() {
                 ry += 4.0;
                 for (tag, txt) in details.iter().take(6) {
-                    let tag_w = (tag.chars().count() as f32 * m.cw + 10.0).max(34.0);
+                    let tag_w = (layout_count(tag.chars().count()) * m.cw + 10.0).max(34.0);
                     scene.overlay_text_run(x0 + pad_x, ry, tag, b_fg, true, false, 0);
-                    let rem_cols = ((x1 - x0 - pad_x * 2.0 - tag_w) / m.cw).floor().max(16.0) as usize;
+                    let rem_cols = layout_usize(((x1 - x0 - pad_x * 2.0 - tag_w) / m.cw).floor().max(16.0));
                     for (li, line) in wrap_lines(txt, rem_cols).into_iter().take(2).enumerate() {
                         scene.overlay_ui_small(x0 + pad_x + tag_w, ry, line, theme::INK_3, false, false, 0);
                         if li == 0 {
@@ -9933,7 +9910,7 @@ pub fn layout_command_palette(
     let input_h = m.ch + 20.0;
     let row_h = m.ch + 10.0;
     let footer_h = m.ch + 12.0;
-    let list_h = show as f32 * row_h + 8.0;
+    let list_h = layout_count(show) * row_h + 8.0;
     let modal_w = (vw - 48.0).clamp(320.0, 580.0).min((vw - 24.0).max(240.0));
     let modal_h = (input_h + list_h + footer_h).min(vh - TOP_BAR_H - 28.0);
     let x0 = ((vw - modal_w) * 0.5).max(12.0);
@@ -9965,9 +9942,8 @@ pub fn layout_command_palette(
     if palette.matches.is_empty() {
         scene.overlay_ui_small(x0 + pad_x, ry + 6.0, "No matching commands", theme::INK_4, false, true, 0);
     } else {
-        for offset in 0..show {
+        for (offset, (cmd, _)) in palette.matches.iter().skip(win_start).take(show).enumerate() {
             let idx = win_start + offset;
-            let (cmd, _) = &palette.matches[idx];
             let is_sel = idx == palette.selected;
             let ty = ry + (row_h - m.ch) * 0.5;
 
@@ -9977,7 +9953,7 @@ pub fn layout_command_palette(
             }
 
             // Right-aligned monospace shortcut keycap pill (`⌘D`, `⌘⇧↵`, `⌘T`).
-            let sc_w = cmd.shortcut.chars().count() as f32 * m.cw + 12.0;
+            let sc_w = layout_count(cmd.shortcut.chars().count()) * m.cw + 12.0;
             let sc_x1 = x1 - pad_x - sb_pad;
             let sc_x0 = sc_x1 - sc_w;
             scene.overlay_round_rect(
@@ -9998,7 +9974,7 @@ pub fn layout_command_palette(
             scene.overlay_ui_small(x0 + pad_x + 4.0, ty, cmd.category, theme::INK_4, false, false, 0);
             let title_x = x0 + pad_x + 4.0 + cat_w.max(66.0);
             let avg_ui = m.measure("n", TextFace::Ui).max(4.5);
-            let max_c = ((sc_x0 - 10.0 - title_x) / avg_ui).floor().max(8.0) as usize;
+            let max_c = layout_usize(((sc_x0 - 10.0 - title_x) / avg_ui).floor().max(8.0));
             scene.overlay_ui_text(
                 title_x,
                 ty,
@@ -10058,11 +10034,7 @@ pub fn apply_find_overlay(
 
     // 2. Paint amber match highlights (clipped to the visible scrollback viewport).
     let feed_clip = scene.push_clip(0.0, feed_top, vw, feed_bottom, 0.0);
-    let active_match = if matches.is_empty() {
-        None
-    } else {
-        Some(matches[fb.current])
-    };
+    let active_match = matches.get(fb.current).copied();
     for (idx, fm) in matches.iter().enumerate() {
         if fm.y + fm.h < feed_top || fm.y > feed_bottom {
             continue;
@@ -10194,7 +10166,7 @@ pub fn apply_find_overlay(
     scene.overlay_text_run(qx, ty, "⌕", theme::INK_3, false, false, 0);
     let text_x = qx + m.cw + 7.0;
     let avail_w = (counter_x - 8.0 - text_x).max(40.0);
-    let max_ch = (avail_w / m.cw).floor().max(4.0) as usize;
+    let max_ch = layout_usize((avail_w / m.cw).floor().max(4.0));
     if fb.query.is_empty() {
         scene.overlay_ui_small(text_x, ty, "Find in output…  (⌘G next)", theme::INK_4, false, false, 0);
         if cursor_visible {
@@ -10205,8 +10177,8 @@ pub fn apply_find_overlay(
         scene.overlay_text_run(text_x, ty, &display_q, theme::INK_1, false, false, 0);
         if cursor_visible {
             let cursor = clamp_char_boundary(&fb.query, fb.cursor);
-            let cur_cols = fb.query[..cursor].chars().count().min(max_ch);
-            let cx = text_x + cur_cols as f32 * m.cw;
+            let cur_cols = fb.query.get(..cursor).unwrap_or_default().chars().count().min(max_ch);
+            let cx = text_x + layout_count(cur_cols) * m.cw;
             scene.overlay_fill_rect([cx, ty + 1.0, cx + 1.5, ty + m.ch - 1.0], 0.5, theme::INK_1, 0);
         }
     }
@@ -10251,9 +10223,7 @@ fn draw_styled_branch_name(
             scene.text(cx, y, txt, col, bold, false, clip_id);
         }
     };
-    if let Some(slash) = branch.rfind('/').filter(|&s| (1..branch.len() - 1).contains(&s)) {
-        let prefix = &branch[..slash];
-        let leaf = &branch[slash + 1..];
+    if let Some((prefix, leaf)) = branch.rsplit_once('/').filter(|(p, l)| !p.is_empty() && !l.is_empty()) {
         let head = prefix.split('/').next().unwrap_or(prefix);
         let prefix_col = if !live {
             theme::INK_4
@@ -10278,8 +10248,8 @@ fn draw_styled_branch_name(
         };
         let slash_col = theme::INK_4;
         let leaf_col = if live { theme::INK_1 } else { theme::INK_3 };
-        let pw = prefix.chars().count() as f32 * m.cw;
-        let lw = leaf.chars().count() as f32 * m.cw;
+        let pw = layout_count(prefix.chars().count()) * m.cw;
+        let lw = layout_count(leaf.chars().count()) * m.cw;
         emit(x, prefix, prefix_col, false);
         emit(x + pw, "/", slash_col, false);
         emit(x + pw + m.cw, leaf, leaf_col, false);
@@ -10287,7 +10257,7 @@ fn draw_styled_branch_name(
     }
     let col = if live { theme::INK_1 } else { theme::INK_3 };
     emit(x, branch, col, false);
-    branch.chars().count() as f32 * m.cw
+    layout_count(branch.chars().count()) * m.cw
 }
 
 /// Resolved icon source for a running folder process (native macOS app icon or semantic SVG badge).
@@ -10348,6 +10318,41 @@ fn parent_breadcrumbs(cwd: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[inline]
+fn layout_u32(value: f32) -> u32 {
+    if value.is_nan() || value <= 0.0 {
+        0
+    } else if value >= 4_294_967_296.0 {
+        u32::MAX
+    } else {
+        value as u32
+    }
+}
+
+#[inline]
+fn layout_i32(value: f32) -> i32 {
+    if value.is_nan() {
+        0
+    } else if value <= -2_147_483_648.0 {
+        i32::MIN
+    } else if value >= 2_147_483_648.0 {
+        i32::MAX
+    } else {
+        value as i32
+    }
+}
+
+#[inline]
+fn layout_ratio(part: u64, total: u64) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    // Scale before converting so large byte counts retain their proportions.
+    let scaled = (u128::from(part.min(total)) << f32::MANTISSA_DIGITS) / u128::from(total);
+    let scale = 1usize << f32::MANTISSA_DIGITS;
+    layout_count(usize::try_from(scaled).unwrap_or(scale)) / layout_count(scale)
 }
 
 #[cfg(test)]

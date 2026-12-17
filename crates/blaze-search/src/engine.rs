@@ -11,6 +11,7 @@ use blaze_own::{Alloc, String, Vec};
 
 use crate::graph::{EntityGraph, authority_boost};
 use crate::model::{ActorKind, DocId, DocInput, DocKind, Edge, FieldKind, SignalEvent};
+use crate::{narrow, u64_to_f64};
 use crate::normalize::{ScriptKind, dominant_script_from_counts, for_each_token};
 use crate::signals::{
     DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, SignalLedger, decay_factor,
@@ -19,6 +20,9 @@ use crate::signals::{
 
 /// Default Reciprocal Rank Fusion smoothing constant $k$.
 pub const DEFAULT_RRF_K: f32 = 60.0;
+
+// Bound eager reservations independently of the number of results emitted.
+const MAX_INITIAL_ROWS: usize = 4096;
 
 /// Default half-life for document recency decay (30 days in milliseconds).
 pub const DEFAULT_RECENCY_HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -275,7 +279,7 @@ impl<A: Allocator + Clone> SearchResponse<A> {
             Value::Int(Int::from_u64(self.elapsed_us)),
         );
 
-        let mut hits_list = Vec::with_capacity_in(self.hits.len(), alloc.clone());
+        let mut hits_list = Vec::with_capacity_in(self.hits.len().min(MAX_INITIAL_ROWS), alloc.clone());
         for hit in self.hits.iter() {
             let mut row = DataMap::new_in(alloc.clone());
             row.insert(
@@ -331,7 +335,8 @@ impl<A: Allocator + Clone> SearchResponse<A> {
                 Value::Float(round4(hit.breakdown.external)),
             );
 
-            let mut terms = Vec::with_capacity_in(hit.matched_terms.len(), alloc.clone());
+            let mut terms =
+                Vec::with_capacity_in(hit.matched_terms.len().min(MAX_INITIAL_ROWS), alloc.clone());
             for t in hit.matched_terms.iter() {
                 terms.push(Value::Text(String::from_str_in(t.as_str(), alloc.clone())));
             }
@@ -430,7 +435,7 @@ impl<A: Allocator + Clone> SearchResponse<A> {
             Value::Int(Int::from_u64(self.elapsed_us)),
         );
 
-        let mut hits_list = Vec::with_capacity_in(self.hits.len(), alloc.clone());
+        let mut hits_list = Vec::with_capacity_in(self.hits.len().min(MAX_INITIAL_ROWS), alloc.clone());
         for hit in self.hits.iter() {
             let mut row = DataMap::new_in(alloc.clone());
             row.insert(
@@ -486,7 +491,8 @@ impl<A: Allocator + Clone> SearchResponse<A> {
                 Value::Float(round4(hit.breakdown.external)),
             );
 
-            let mut terms = Vec::with_capacity_in(hit.matched_terms.len(), alloc.clone());
+            let mut terms =
+                Vec::with_capacity_in(hit.matched_terms.len().min(MAX_INITIAL_ROWS), alloc.clone());
             for t in hit.matched_terms.iter() {
                 terms.push(Value::Text(String::from_str_in(t.as_str(), alloc.clone())));
             }
@@ -531,7 +537,7 @@ fn facets_to_value_in<A: Allocator, B: Allocator + Clone>(
     facets: &[FacetCount<A>],
     alloc: B,
 ) -> Value<B> {
-    let mut list = Vec::with_capacity_in(facets.len(), alloc.clone());
+    let mut list = Vec::with_capacity_in(facets.len().min(MAX_INITIAL_ROWS), alloc.clone());
     for fc in facets {
         let mut m = DataMap::new_in(alloc.clone());
         m.insert(
@@ -721,7 +727,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         }
 
         match existing {
-            Some(id) => self.remove_doc_postings(id),
+            Some(id) => self.remove_doc_postings(id)?,
             None => {
                 self.uri_to_id
                     .insert(String::from_str_in(input.uri, self.alloc.clone()), doc_id);
@@ -742,37 +748,36 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             *total = total.saturating_add(u64::from(added));
         }
 
-        let mut indexed_terms = Vec::with_capacity_in(doc_terms.len(), self.alloc.clone());
+        let mut indexed_terms =
+            Vec::with_capacity_in(doc_terms.len().min(MAX_INITIAL_ROWS), self.alloc.clone());
         for (&term_id, &field_tf) in doc_terms.iter() {
-            let list = &mut self.postings[term_id as usize];
+            let term_index = usize::try_from(term_id).map_err(|_| IndexError::TermIdsExhausted)?;
+            let list = self.postings.get_mut(term_index).ok_or(IndexError::TermIdsExhausted)?;
             // Each pair is unique and both IDs fit in u32. Neither list contains
             // this pair yet, so each length is strictly below 2^32.
             let doc_slot = u32::try_from(indexed_terms.len())
-                .expect("one slot per distinct term ID in a document");
+                .map_err(|_| IndexError::TermIdsExhausted)?;
             let slot = u32::try_from(list.len())
-                .expect("one posting per distinct document ID for a term");
+                .map_err(|_| IndexError::DocumentIdsExhausted)?;
             indexed_terms.push((term_id, slot));
             list.push(Posting { doc_id, field_tf, doc_slot });
         }
 
-        if let Some(rec) = self.docs.get_mut(doc_id.index()) {
-            rec.namespace.clear();
-            rec.namespace.push_str(input.namespace);
-            rec.kind = input.kind;
-            rec.script = dominant;
-            rec.updated_ms = input.updated_ms;
-            rec.field_lengths = field_lengths;
-            rec.indexed_terms = indexed_terms;
-        }
+        let rec = self.docs.get_mut(doc_id.index()).ok_or(IndexError::DocumentIdsExhausted)?;
+        rec.namespace.clear();
+        rec.namespace.push_str(input.namespace);
+        rec.kind = input.kind;
+        rec.script = dominant;
+        rec.updated_ms = input.updated_ms;
+        rec.field_lengths = field_lengths;
+        rec.indexed_terms = indexed_terms;
 
         Ok(doc_id)
     }
 
     /// Removes old inverted-index postings and field-length totals for `doc_id` before re-indexing.
-    fn remove_doc_postings(&mut self, doc_id: DocId) {
-        let Some(rec) = self.docs.get_mut(doc_id.index()) else {
-            return;
-        };
+    fn remove_doc_postings(&mut self, doc_id: DocId) -> Result<(), IndexError> {
+        let rec = self.docs.get_mut(doc_id.index()).ok_or(IndexError::DocumentIdsExhausted)?;
         let old_lengths = rec.field_lengths;
         let old_terms = core::mem::replace(
             &mut rec.indexed_terms,
@@ -782,12 +787,24 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             *total = total.saturating_sub(u64::from(sub));
         }
         for &(term_id, slot) in old_terms.iter() {
-            let list = &mut self.postings[term_id as usize];
-            list.remove_swap(slot as usize);
-            if let Some(moved) = list.get(slot as usize) {
-                self.docs[moved.doc_id.index()].indexed_terms[moved.doc_slot as usize].1 = slot;
+            let term_index = usize::try_from(term_id).map_err(|_| IndexError::TermIdsExhausted)?;
+            let list = self.postings.get_mut(term_index).ok_or(IndexError::TermIdsExhausted)?;
+            let index = usize::try_from(slot).map_err(|_| IndexError::DocumentIdsExhausted)?;
+            if index >= list.len() {
+                return Err(IndexError::DocumentIdsExhausted);
+            }
+            list.remove_swap(index);
+            if let Some(moved) = list.get(index) {
+                let doc_slot = usize::try_from(moved.doc_slot)
+                    .map_err(|_| IndexError::TermIdsExhausted)?;
+                let moved_rec = self.docs.get_mut(moved.doc_id.index())
+                    .ok_or(IndexError::DocumentIdsExhausted)?;
+                let backlink = moved_rec.indexed_terms.get_mut(doc_slot)
+                    .ok_or(IndexError::TermIdsExhausted)?;
+                backlink.1 = slot;
             }
         }
+        Ok(())
     }
 
     /// Interns a folded term and returns its dense term ID.
@@ -923,11 +940,11 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         };
 
         // Precompute average field lengths across corpus.
-        let n_f64 = doc_count as f64;
+        let n_f64 = u64_to_f64(u64::try_from(doc_count).unwrap_or(u64::MAX));
         let mut avg_field_len = [1.0f32; FieldKind::COUNT];
         for (dst, &total) in avg_field_len.iter_mut().zip(self.total_field_lengths.iter()) {
-            let avg = (total as f64) / n_f64;
-            *dst = if avg > 0.0 { avg as f32 } else { 1.0 };
+            let avg = u64_to_f64(total) / n_f64;
+            *dst = if avg > 0.0 { narrow(avg) } else { 1.0 };
         }
 
         let mut candidates: Map<DocId, CandidateAcc<A>, FixedState, A> = Map::new(MapOpts {
@@ -984,14 +1001,15 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
 
             for &(tid, first_branch) in branch_terms.iter() {
-                let Some(posting_list) = self.postings.get(tid as usize) else {
+                let term_index = usize::try_from(tid).unwrap_or(usize::MAX);
+                let Some(posting_list) = self.postings.get(term_index) else {
                     continue;
                 };
                 if posting_list.is_empty() {
                     continue;
                 }
-                let df = posting_list.len() as f64;
-                let idf = blaze_math::ln(1.0 + (n_f64 - df + 0.5) / (df + 0.5)) as f32;
+                let df = u64_to_f64(u64::try_from(posting_list.len()).unwrap_or(u64::MAX));
+                let idf = narrow(blaze_math::ln(1.0 + (n_f64 - df + 0.5) / (df + 0.5)));
 
                 for posting in posting_list.iter() {
                     let Some(rec) = self.docs.get(posting.doc_id.index()) else {
@@ -1008,7 +1026,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                         if tf == 0 {
                             continue;
                         }
-                        let dl = f64::from(rec.field_lengths.get(fi).copied().unwrap_or(1)) as f32;
+                        let dl = narrow(f64::from(rec.field_lengths.get(fi).copied().unwrap_or(1)));
                         let avg_dl = avg_field_len.get(fi).copied().unwrap_or(1.0);
                         let norm = 1.0 - BM25_B + BM25_B * (dl / avg_dl);
                         weighted_tf += fk.weight() * (f32::from(tf) / norm);
@@ -1044,7 +1062,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
             // Rank this branch's docs by descending BM25F score (ties broken by DocId ascending).
             let mut ranked: Vec<(DocId, f32), A> =
-                Vec::with_capacity_in(branch_scores.len(), self.alloc.clone());
+                Vec::with_capacity_in(branch_scores.len().min(MAX_INITIAL_ROWS), self.alloc.clone());
             for (&doc_id, &score) in branch_scores.iter() {
                 ranked.push((doc_id, score));
             }
@@ -1053,7 +1071,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
 
             for (rank_zero, &(doc_id, bm25f)) in ranked.iter().enumerate() {
-                let rank_one = (rank_zero + 1) as f64;
+                let rank_one = u64_to_f64(u64::try_from(rank_zero + 1).unwrap_or(u64::MAX));
                 let weight = f64::from(branch.weight);
                 let rrf_contrib = weight / (f64::from(rrf_k) + rank_one);
                 if let Some(cand) = candidates.get_mut(&doc_id) {
@@ -1065,8 +1083,10 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
         // Fuse optional external/dense scores (both slice & callback hook).
         if let Some(ext_slice) = query.external_scores {
-            let mut ext_ranked: Vec<(DocId, f32), A> =
-                Vec::with_capacity_in(ext_slice.len().min(doc_count), self.alloc.clone());
+            let mut ext_ranked: Vec<(DocId, f32), A> = Vec::with_capacity_in(
+                ext_slice.len().min(doc_count).min(MAX_INITIAL_ROWS),
+                self.alloc.clone(),
+            );
             for &(doc_id, score) in ext_slice {
                 if !score.is_normal() || score <= 0.0 {
                     continue;
@@ -1094,7 +1114,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 // the signed callback runs later, so zero means unranked here.
                 if cand.external_raw == 0.0 {
                     rank_one += 1;
-                    let ext_rrf = (rrf_k + 1.0) / (rrf_k + rank_one as f32);
+                    let rank = u64_to_f64(u64::try_from(rank_one).unwrap_or(u64::MAX));
+                    let ext_rrf = (rrf_k + 1.0) / (rrf_k + narrow(rank));
                     cand.external_raw = blaze_math::lnf(1.0 + score) + ext_rrf;
                 }
             }
@@ -1102,7 +1123,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
         if let Some(scorer) = query.external_scorer {
             // A callback can observe call order even through an immutable Fn.
-            let mut ordered = Vec::with_capacity_in(candidates.len(), self.alloc.clone());
+            let mut ordered =
+                Vec::with_capacity_in(candidates.len().min(MAX_INITIAL_ROWS), self.alloc.clone());
             for (&doc_id, cand) in candidates.iter_mut() {
                 ordered.push((doc_id, cand));
             }
@@ -1132,7 +1154,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
         let w = query.weights;
         let mut scored: Vec<SearchHit<A>, A> =
-            Vec::with_capacity_in(total_matched, self.alloc.clone());
+            Vec::with_capacity_in(total_matched.min(MAX_INITIAL_ROWS), self.alloc.clone());
 
         for (&doc_id, cand) in candidates.iter() {
             let Some(rec) = self.docs.get(doc_id.index()) else {
@@ -1170,7 +1192,6 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
             // Wide products prevent finite branch and signal weights overflowing
             // before the log or cancelling in the sum as infinity - infinity.
-            let narrow = |x: f64| x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
             let weighted = |weight: f32, value: f64| {
                 if weight.is_finite() { f64::from(weight) * value } else { 0.0 }
             };
@@ -1185,10 +1206,12 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
             );
 
-            let mut matched_terms =
-                Vec::with_capacity_in(cand.matched_term_ids.len(), self.alloc.clone());
+            let mut matched_terms = Vec::with_capacity_in(
+                cand.matched_term_ids.len().min(MAX_INITIAL_ROWS),
+                self.alloc.clone(),
+            );
             for &tid in cand.matched_term_ids.iter() {
-                if let Some(t) = self.terms.get(tid as usize) {
+                if let Some(t) = self.terms.get(usize::try_from(tid).unwrap_or(usize::MAX)) {
                     matched_terms.push(String::from_str_in(t.as_str(), self.alloc.clone()));
                 }
             }
@@ -1232,7 +1255,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 .map(|s| (s.as_str(), script_counts.get(s.index()).copied().unwrap_or(0))),
             self.alloc.clone(),
         );
-        let mut top_namespaces = Vec::with_capacity_in(ns_counts.len(), self.alloc.clone());
+        let mut top_namespaces =
+            Vec::with_capacity_in(ns_counts.len().min(MAX_INITIAL_ROWS), self.alloc.clone());
         for (ns, &count) in ns_counts.iter() {
             top_namespaces.push(FacetCount {
                 label: String::from_str_in(ns.as_str(), self.alloc.clone()),

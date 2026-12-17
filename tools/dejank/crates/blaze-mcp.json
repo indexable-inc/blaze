@@ -88,6 +88,7 @@
     "H190 verified RPC framing and JSON depth limits. No P0 or P1 findings remain.",
     "H217 audited newline framing and Stage-0 syntax in the core. Notifications with control characters in the method remain silent. Requests with the same method receive an error with their valid ID.",
     "H244 static review found no signature mismatches in REPL evaluation, API RPC, allocator, data or JSON calls. Diagnostic truncation no longer requires floor_char_boundary.",
-    "H267 verified sorted JSON keys, fixed tool order and validation before initialization or eval dispatch. Cancellation retains no pending work in the core. No targeted Stage-0 traps found."
+    "H267 verified sorted JSON keys, fixed tool order and validation before initialization or eval dispatch. Cancellation retains no pending work in the core. No targeted Stage-0 traps found.",
+    "H302 replaced unchecked diagnostic truncation with checked byte and UTF-8 ranges."
   ]
 }

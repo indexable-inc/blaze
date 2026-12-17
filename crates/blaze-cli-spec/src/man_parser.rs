@@ -39,7 +39,7 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 }
                 "-s" | "--short-option" => {
                     if let Some(s) = words.next().filter(|s| {
-                        s.len() == 1 && (s.as_bytes()[0].is_ascii_alphanumeric() || *s == "?")
+                        *s == "?" || (s.len() == 1 && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric))
                     }) {
                         short = Some(s);
                     }
@@ -306,23 +306,20 @@ fn extract_after_dash_sep(s: &str) -> &str {
         " \u{2010} ",
         " \u{2212} ",
     ];
-    let mut best: Option<(usize, usize)> = None;
+    let mut best: Option<(usize, usize, &str)> = None;
     for sep in SEPS {
-        if let Some(pos) = s.find(sep) {
+        if let Some((before, after)) = s.split_once(*sep) {
+            let pos = before.len();
             let take = match best {
                 None => true,
-                Some((best_pos, best_len)) => pos < best_pos || (pos == best_pos && sep.len() > best_len),
+                Some((best_pos, best_len, _)) => pos < best_pos || (pos == best_pos && sep.len() > best_len),
             };
             if take {
-                best = Some((pos, sep.len()));
+                best = Some((pos, sep.len(), after));
             }
         }
     }
-    if let Some((pos, len)) = best {
-        &s[pos + len..]
-    } else {
-        s
-    }
+    best.map_or(s, |(_, _, after)| after)
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -330,10 +327,13 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
         return s;
     }
     let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    while end > 0 {
+        if let Some(prefix) = s.get(..end) {
+            return prefix;
+        }
         end -= 1;
     }
-    &s[..end]
+    ""
 }
 
 fn split_shell_words(line: &str) -> Vec<String> using alloc: Alloc<'_> {

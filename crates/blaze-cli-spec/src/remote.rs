@@ -253,9 +253,9 @@ pub fn detect_remote_context<'a>(
 
     let completed = tokens.as_slice();
     let cmd_idx = skip_env_and_wrappers(completed);
-    let cmd_tok = completed.get(cmd_idx)?;
-    let cmd_name = cmd_tok.raw.rsplit('/').next().unwrap_or(cmd_tok.raw);
-    let rest = &completed[cmd_idx + 1..];
+    let command = completed.get(cmd_idx..)?;
+    let (cmd_tok, rest) = command.split_first()?;
+    let cmd_name = cmd_tok.raw.rsplit('/').next()?;
 
     let (provider, query_text, final_replace_start) = match cmd_name {
         "git" => (detect_git(rest)?, active_text, replace_start),
@@ -266,9 +266,9 @@ pub fn detect_remote_context<'a>(
         "brew" => (detect_brew(rest)?, active_text, replace_start),
         "blaze" => {
             let (provider, query, offset) = with alloc = alloc {
-                detect_blaze(&completed[cmd_idx..], active_text)?
+                detect_blaze(command, active_text)?
             };
-            (provider, query, replace_start + offset)
+            (provider, query, replace_start.checked_add(offset)?)
         }
         _ => return None,
     };
@@ -282,7 +282,7 @@ pub fn detect_remote_context<'a>(
     })
 }
 
-fn current_command_segment(line: &str) -> (usize, &str) {
+fn current_command_segment(line: &str) -> Option<(usize, &str)> {
     let bytes = line.as_bytes();
     let mut seg_start = 0usize;
     let mut in_single = false;
@@ -290,8 +290,7 @@ fn current_command_segment(line: &str) -> (usize, &str) {
     let mut escaped = false;
     let mut i = 0usize;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if escaped {
             escaped = false;
             i += 1;
@@ -331,7 +330,7 @@ fn current_command_segment(line: &str) -> (usize, &str) {
                 i += 1;
             }
             b'|' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                if bytes.get(i + 1) == Some(&b'|') {
                     seg_start = i + 2;
                     i += 2;
                 } else {
@@ -352,13 +351,15 @@ fn current_command_segment(line: &str) -> (usize, &str) {
         }
     }
 
-    (seg_start, &line[seg_start..])
+    Some((seg_start, line.get(seg_start..)?))
 }
 
 /// Visit raw words of the last command with absolute byte offsets. Returns
 /// true when the cursor is in a fresh argument slot (outside quotes).
 pub fn visit_command_words<'s>(line: &'s str, mut visit: impl FnMut(usize, &'s str)) -> bool {
-    let (base, segment) = current_command_segment(line);
+    let Some((base, segment)) = current_command_segment(line) else {
+        return false;
+    };
     let mut start = None;
     let mut quote = None;
     let mut escaped = false;
@@ -375,14 +376,20 @@ pub fn visit_command_words<'s>(line: &'s str, mut visit: impl FnMut(usize, &'s s
             quote = Some(c);
         } else if matches!(c, ' ' | '\t') {
             if let Some(s) = start.take() {
-                visit(base + s, &segment[s..i]);
+                let Some(word) = segment.get(s..i) else {
+                    return false;
+                };
+                visit(base + s, word);
             }
             continue;
         }
         start.get_or_insert(i);
     }
     if let Some(s) = start {
-        visit(base + s, &segment[s..]);
+        let Some(word) = segment.get(s..) else {
+            return false;
+        };
+        visit(base + s, word);
         false
     } else {
         true
@@ -390,21 +397,20 @@ pub fn visit_command_words<'s>(line: &'s str, mut visit: impl FnMut(usize, &'s s
 }
 
 fn is_env_assignment(tok: &str) -> bool {
-    let Some(eq) = tok.find('=') else {
+    let Some((name, _)) = tok.split_once('=') else {
         return false;
     };
-    if eq == 0 {
+    let Some((&first, rest)) = name.as_bytes().split_first() else {
         return false;
-    }
-    let name = tok[..eq].as_bytes();
-    let first_ok = name[0].is_ascii_alphabetic() || name[0] == b'_';
-    first_ok && name[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    let first_ok = first.is_ascii_alphabetic() || first == b'_';
+    first_ok && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn skip_env_and_wrappers(tokens: &[Token<'_>]) -> usize {
     let mut idx = 0usize;
-    while idx < tokens.len() {
-        let raw = tokens[idx].raw;
+    while let Some(token) = tokens.get(idx) {
+        let raw = token.raw;
         if is_env_assignment(raw) {
             idx += 1;
             continue;
@@ -412,8 +418,11 @@ fn skip_env_and_wrappers(tokens: &[Token<'_>]) -> usize {
         match raw {
             "sudo" => {
                 idx += 1;
-                while idx < tokens.len() && tokens[idx].raw.starts_with('-') {
-                    let flag = tokens[idx].raw;
+                while let Some(token) = tokens.get(idx) {
+                    let flag = token.raw;
+                    if !flag.starts_with('-') {
+                        break;
+                    }
                     idx += 1;
                     if matches!(flag, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-D")
                         && idx < tokens.len()
@@ -424,8 +433,11 @@ fn skip_env_and_wrappers(tokens: &[Token<'_>]) -> usize {
             }
             "env" => {
                 idx += 1;
-                while idx < tokens.len() && tokens[idx].raw.starts_with('-') {
-                    let flag = tokens[idx].raw;
+                while let Some(token) = tokens.get(idx) {
+                    let flag = token.raw;
+                    if !flag.starts_with('-') {
+                        break;
+                    }
                     idx += 1;
                     if matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir")
                         && idx < tokens.len()
@@ -436,7 +448,7 @@ fn skip_env_and_wrappers(tokens: &[Token<'_>]) -> usize {
             }
             "time" => {
                 idx += 1;
-                while idx < tokens.len() && tokens[idx].raw.starts_with('-') {
+                while tokens.get(idx).is_some_and(|token| token.raw.starts_with('-')) {
                     idx += 1;
                 }
             }
@@ -532,8 +544,11 @@ fn is_git_clone_value_flag(flag: &str) -> bool {
 
 fn detect_git(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     let mut i = 0usize;
-    while i < rest.len() && rest[i].raw.starts_with('-') {
-        let flag = rest[i].raw;
+    while let Some(token) = rest.get(i) {
+        let flag = token.raw;
+        if !flag.starts_with('-') {
+            break;
+        }
         i += 1;
         if !flag.contains('=') && is_git_global_value_flag(flag) {
             if i >= rest.len() {
@@ -546,7 +561,7 @@ fn detect_git(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     if sub != "clone" {
         return None;
     }
-    let pos = count_positionals(&rest[i + 1..], is_git_clone_value_flag)?;
+    let pos = count_positionals(rest.get(i + 1..)?, is_git_clone_value_flag)?;
     if pos != 0 {
         return None;
     }
@@ -573,13 +588,13 @@ fn is_gh_repo_value_flag(flag: &str) -> bool {
 }
 
 fn detect_gh(rest: &[Token<'_>]) -> Option<RemoteProvider> {
-    if rest.len() < 2 || rest[0].raw != "repo" {
+    if rest.first()?.raw != "repo" {
         return None;
     }
-    if !matches!(rest[1].raw, "clone" | "view" | "fork") {
+    if !matches!(rest.get(1)?.raw, "clone" | "view" | "fork") {
         return None;
     }
-    let pos = count_positionals(&rest[2..], is_gh_repo_value_flag)?;
+    let pos = count_positionals(rest.get(2..)?, is_gh_repo_value_flag)?;
     if pos != 0 {
         return None;
     }
@@ -628,7 +643,7 @@ fn detect_cargo(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     if !matches!(sub, "add" | "install") {
         return None;
     }
-    let _pos = count_positionals(&rest[i + 1..], is_cargo_value_flag)?;
+    let _pos = count_positionals(rest.get(i + 1..)?, is_cargo_value_flag)?;
     Some(RemoteProvider::CratesIo)
 }
 
@@ -665,7 +680,7 @@ fn detect_js_pkg(
     if !valid_sub {
         return None;
     }
-    let _pos = count_positionals(&rest[1..], is_js_pkg_value_flag)?;
+    let _pos = count_positionals(rest.get(1..)?, is_js_pkg_value_flag)?;
     Some(RemoteProvider::NpmRegistry)
 }
 
@@ -678,7 +693,7 @@ fn detect_brew(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     if !matches!(sub, "install" | "info") {
         return None;
     }
-    let _pos = count_positionals(&rest[1..], is_brew_value_flag)?;
+    let _pos = count_positionals(rest.get(1..)?, is_brew_value_flag)?;
     Some(RemoteProvider::Homebrew)
 }
 
@@ -692,7 +707,7 @@ fn detect_blaze<'s>(
     if !active_text.contains(':') {
         return None;
     }
-    let mut words = Vec::with_capacity(completed.len().checked_add(1)?);
+    let mut words = Vec::new();
     for token in completed {
         words.push(crate::explain::strip_outer_quotes(token.raw));
     }
@@ -766,14 +781,15 @@ fn endpoint<'a>(provider: RemoteProvider, q: &str) -> Option<RemoteEndpoint<'a>>
 }
 
 fn push_percent_encoded(out: &mut String, s: &str) using alloc: Alloc<'_> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(b));
         } else {
             out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+            for digit in [b >> 4, b & 0x0F] {
+                let ascii = if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) };
+                out.push(char::from(ascii));
+            }
         }
     }
 }
@@ -782,9 +798,10 @@ fn push_percent_encoded(out: &mut String, s: &str) using alloc: Alloc<'_> {
 /// `340_000_000` -> `"340M"`).
 pub fn format_compact_count(n: u64) -> FixedString<20> {
     // A u64 has at most 20 digits. Suffixes replace at least three digits.
+    // FixedString retains any write refusal in the returned value.
     let mut out = FixedString::new();
     if n < 1_000 {
-        write!(out, "{n}").expect("compact count fits 20 bytes");
+        let _ = write!(out, "{n}");
         return out;
     }
     let (unit, suffix) = if n < 1_000_000 {
@@ -797,9 +814,9 @@ pub fn format_compact_count(n: u64) -> FixedString<20> {
     let whole = n / unit;
     let tenth = (n % unit) / (unit / 10);
     if whole >= 100 || tenth == 0 {
-        write!(out, "{whole}{suffix}").expect("compact count fits 20 bytes");
+        let _ = write!(out, "{whole}{suffix}");
     } else {
-        write!(out, "{whole}.{tenth}{suffix}").expect("compact count fits 20 bytes");
+        let _ = write!(out, "{whole}.{tenth}{suffix}");
     }
     out
 }

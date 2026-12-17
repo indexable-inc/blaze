@@ -140,8 +140,8 @@ pub fn draw_icon(
             scene.over_ring(cx, cy, r_outer, s * 0.15, color, clip_id);
             let tooth_r = s * 0.41;
             let dot_r = s * 0.095;
-            for i in 0..6 {
-                let angle = (i as f32) * core::f32::consts::FRAC_PI_3;
+            for i in 0u8..6 {
+                let angle = f32::from(i) * core::f32::consts::FRAC_PI_3;
                 let tx = cx + tooth_r * angle.cos();
                 let ty = cy + tooth_r * angle.sin();
                 scene.over_circle(tx, ty, dot_r, color, clip_id);

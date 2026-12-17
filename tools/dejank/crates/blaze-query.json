@@ -16,6 +16,7 @@
     "H190 verified allocation-free combinators and exhaustive matches. The audit found no Stage-0 traps and required no source edits. No P0 or P1 findings remain.",
     "H217 found no wire or process handling in this sans-IO crate. Local enum matches are exhaustive and the Stage-0 audit required no source changes.",
     "H244 static review found only core imports, consistent Try and FromResidual signatures and exhaustive matches. No edition or Stage-0 syntax issues were found.",
-    "H267 found no unordered collections, ranked outputs, persistent state or targeted Stage-0 traps in the query combinators or inline tests."
+    "H267 found no unordered collections, ranked outputs, persistent state or targeted Stage-0 traps in the query combinators or inline tests.",
+    "H302 found no production panic paths, unchecked indexing, lossy casts, unbounded allocation or recursion, ordering issues, enum wildcards or Stage-0 traps. No source edits were needed."
   ]
 }

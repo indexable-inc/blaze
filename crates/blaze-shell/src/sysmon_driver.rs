@@ -42,7 +42,7 @@ const PROCARGS2_MAX_LEN: usize = 256 * 1024;
 /// Monotonic nanoseconds elapsed since this process's telemetry epoch (never jumps backwards).
 fn monotonic_now_ns() -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
-    epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Monotonic revision bumped whenever an `.app` Retina icon finishes caching to disk.
@@ -65,8 +65,7 @@ fn fnv1a_64_hex(input: &str) -> String {
 
 /// Parse a PID from an IOKit `IOUserClientCreator` string such as `"pid 465, WindowServer"`.
 pub fn parse_creator_pid(creator: &str) -> Option<u32> {
-    let idx = creator.find("pid ")?;
-    let rest = &creator[idx + 4..];
+    let (_, rest) = creator.split_once("pid ")?;
     let digits_len = rest
         .bytes()
         .take_while(|b| b.is_ascii_digit())
@@ -74,7 +73,7 @@ pub fn parse_creator_pid(creator: &str) -> Option<u32> {
     if digits_len == 0 {
         return None;
     }
-    rest[..digits_len].parse::<u32>().ok()
+    rest.get(..digits_len)?.parse::<u32>().ok()
 }
 
 /// Parse a macOS `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` byte buffer into a concise
@@ -83,36 +82,24 @@ pub fn parse_kern_procargs2(buf: &[u8]) -> String {
     const MAX_ARGS: usize = 64;
     const MAX_CMDLINE_CHARS: usize = 120;
 
-    if buf.len() < 4 || buf.len() > PROCARGS2_MAX_LEN {
+    if buf.len() > PROCARGS2_MAX_LEN {
         return String::new();
     }
-    let raw_argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let [a, b, c, d, tail @ ..] = buf else {
+        return String::new();
+    };
+    let raw_argc = i32::from_ne_bytes([*a, *b, *c, *d]);
     if raw_argc <= 0 {
         return String::new();
     }
     let argc = usize::try_from(raw_argc).unwrap_or(MAX_ARGS).min(MAX_ARGS);
 
     // Skip the NUL-terminated `exec_path` immediately following `argc`.
-    let mut pos = 4usize;
-    let Some(exec_nul) = buf[pos..].iter().position(|&b| b == 0) else {
-        return String::new();
-    };
-    pos += exec_nul;
-    // Skip the `exec_path` NUL terminator plus any trailing NUL alignment padding bytes.
-    while pos < buf.len() && buf[pos] == 0 {
-        pos += 1;
-    }
-
+    let fields = tail.split(|&byte| byte == 0).skip(1);
+    // Ignore alignment padding before argv[0]. Subsequent empty arguments count toward argc.
     let mut args: Vec<String> = Vec::with_capacity(argc.min(16));
-    for arg_idx in 0..argc {
-        if pos >= buf.len() {
-            break;
-        }
-        let end = match buf[pos..].iter().position(|&b| b == 0) {
-            Some(rel) => pos + rel,
-            None => buf.len(),
-        };
-        let raw = String::from_utf8_lossy(&buf[pos..end]);
+    for (arg_idx, field) in fields.skip_while(|field| field.is_empty()).take(argc).enumerate() {
+        let raw = String::from_utf8_lossy(field);
         if !raw.is_empty() {
             if arg_idx == 0 {
                 let display = Path::new(raw.as_ref())
@@ -125,7 +112,6 @@ pub fn parse_kern_procargs2(buf: &[u8]) -> String {
                 args.push(raw.into_owned());
             }
         }
-        pos = end.saturating_add(1);
     }
 
     let joined = args.join(" ");
@@ -674,7 +660,8 @@ fn folder_proc_worker_loop() {
         let raw = sample_snapshot(alloc);
         engine.ingest(raw);
 
-        let mut updated: Vec<(String, FolderProcSnapshot)> = Vec::with_capacity(active.len());
+        let mut updated: Vec<(String, FolderProcSnapshot)> =
+            Vec::with_capacity(active.len().min(MAX_WATCHED_FOLDERS));
         for (folder, roots) in &active {
             let summary = with alloc = alloc { engine.folder_processes_in(folder, own_pid, roots) };
             let mut items = Vec::with_capacity(summary.entries.len().min(256));
@@ -901,7 +888,7 @@ mod macos {
             return None;
         }
         let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
+        Some(String::from_utf8_lossy(buf.get(..nul)?).into_owned())
     }
 
     // -------------------------------------------------------------------------
@@ -934,7 +921,7 @@ mod macos {
         };
         let n = count.min(raw.len());
         let mut vec = cap::Vec::with_capacity(n);
-        for core in &raw[..n] {
+        for core in raw.iter().take(n) {
             vec.push(CoreTicks {
                 user: u64::from(core.user),
                 system: u64::from(core.system),
@@ -980,7 +967,7 @@ mod macos {
             .unwrap_or(0);
 
         let load_avg = match macos_proc::load_average() {
-            Ok(raw) => [raw[0] as f32, raw[1] as f32, raw[2] as f32],
+            Ok(raw) => raw.map(crate::finite_f32),
             Err(_) => [0.0; 3],
         };
 
@@ -1045,13 +1032,13 @@ mod macos {
                             .and_then(|n| n.as_i64())
                             .and_then(|v| u64::try_from(v).ok());
                         if let Some(v) = percent("Device Utilization %") {
-                            gpu.device_util_pct = v as f32;
+                            gpu.device_util_pct = crate::finite_f32(v);
                         }
                         if let Some(v) = percent("Renderer Utilization %") {
-                            gpu.renderer_util_pct = v as f32;
+                            gpu.renderer_util_pct = crate::finite_f32(v);
                         }
                         if let Some(v) = percent("Tiler Utilization %") {
-                            gpu.tiler_util_pct = v as f32;
+                            gpu.tiler_util_pct = crate::finite_f32(v);
                         }
                         if let Some(v) = bytes("In use system memory") {
                             gpu.vram_in_use_bytes = v;
@@ -1112,9 +1099,9 @@ mod macos {
                             let values = unsafe { dict.cast_unchecked::<CFString, CFType>() };
                             if let Some(ns) = property_number(values, "accumulatedGPUTime")
                                 .and_then(|n| n.as_i64())
-                                .filter(|&ns| ns > 0)
+                                .and_then(|ns| u64::try_from(ns).ok())
                             {
-                                client_gpu_ns = client_gpu_ns.saturating_add(ns as u64);
+                                client_gpu_ns = client_gpu_ns.saturating_add(ns);
                             }
                         }
                     }
@@ -1135,7 +1122,7 @@ mod macos {
 
     fn c_bytes_to_str(bytes: &[u8]) -> &str {
         let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        core::str::from_utf8(&bytes[..nul]).unwrap_or("")
+        core::str::from_utf8(bytes.get(..nul).unwrap_or_default()).unwrap_or("")
     }
 
     pub(super) fn sample_processes(
@@ -1167,13 +1154,13 @@ mod macos {
         if actual_count == 0 {
             return cap::Vec::new();
         }
-        let pid_slice = &pids[..actual_count.min(pids.len())];
+        let count = actual_count.min(pids.len());
 
-        let mut out = cap::Vec::with_capacity(pid_slice.len());
+        let mut out = cap::Vec::with_capacity(count);
         let mut path_buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
         let mut cwd_buf = [0u8; MAXPATHLEN];
 
-        for &raw_pid in pid_slice {
+        for &raw_pid in pids.iter().take(count) {
             // Skip PID 0 (`kernel_task`) and PID 1 (`launchd`) so top-level apps sit cleanly at
             // depth 0 in `top` while root bridge processes like `/usr/bin/login` stay in the tree.
             if raw_pid <= 1 {
@@ -1214,8 +1201,7 @@ mod macos {
             let exe_path_str = match macos_proc::proc_exe_path(raw_pid, &mut path_buf) {
                 Ok(0) | Err(_) => String::new(),
                 Ok(len) => {
-                    let used = len.min(path_buf.len());
-                    String::from_utf8_lossy(&path_buf[..used]).into_owned()
+                    String::from_utf8_lossy(path_buf.get(..len).unwrap_or_default()).into_owned()
                 }
             };
             let app_bundle_path =
@@ -1270,8 +1256,7 @@ mod macos {
             let cwd = match macos_proc::proc_cwd(raw_pid, &mut cwd_buf) {
                 Ok(0) | Err(_) => cap::String::new(),
                 Ok(len) => {
-                    let used = len.min(cwd_buf.len());
-                    cap::String::from_str(c_bytes_to_str(&cwd_buf[..used]))
+                    cap::String::from_str(c_bytes_to_str(cwd_buf.get(..len).unwrap_or_default()))
                 }
             };
 
@@ -1324,8 +1309,7 @@ mod macos {
             if size == 0 {
                 return String::new();
             }
-            let used = size.min(stack_buf.len());
-            parse_kern_procargs2(&stack_buf[..used])
+            parse_kern_procargs2(stack_buf.get(..size).unwrap_or_default())
         } else {
             let mut heap_buf = vec![0u8; needed];
             let Ok(size) = macos_proc::proc_args2(raw_pid, &mut heap_buf) else {
@@ -1334,8 +1318,7 @@ mod macos {
             if size == 0 {
                 return String::new();
             }
-            let used = size.min(heap_buf.len());
-            parse_kern_procargs2(&heap_buf[..used])
+            parse_kern_procargs2(heap_buf.get(..size).unwrap_or_default())
         }
     }
 

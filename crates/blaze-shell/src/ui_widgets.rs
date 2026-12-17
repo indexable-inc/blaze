@@ -159,7 +159,8 @@ pub fn draw_pill_button(
     let text_h = m.line_h(TextFace::UiSmall);
     let h = text_h + 7.0;
     let w = m.measure_styled(label, TextFace::UiSmall, bold) + 16.0;
-    let border_w = if border[3] > 0.0 { 1.0 } else { 0.0 };
+    let [_, _, _, alpha] = border;
+    let border_w = if alpha > 0.0 { 1.0 } else { 0.0 };
 
     scene.round_rect(x0, y0, x0 + w, y0 + h, 5.0, bg, border_w, border, clip_id);
 
@@ -196,7 +197,8 @@ pub fn draw_status_pill(
     let text_x = dot_cx + dot_r + gap;
     let text_w = m.measure_styled(label, TextFace::UiSmall, true);
     let w = (text_x - x0) + text_w + pad_r;
-    let border_w = if border[3] > 0.0 { 1.0 } else { 0.0 };
+    let [_, _, _, alpha] = border;
+    let border_w = if alpha > 0.0 { 1.0 } else { 0.0 };
 
     scene.round_rect(x0, y0, x0 + w, y0 + h, radius, bg, border_w, border, clip_id);
     scene.over_circle(dot_cx, y0 + h * 0.5, dot_r, dot_col, clip_id);

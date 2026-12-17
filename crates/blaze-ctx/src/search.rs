@@ -253,7 +253,7 @@ pub fn tokenize<'a>(text: &str, alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
             if let Some(source) = full_source {
                 let mut full = Text::new();
                 for byte in source.bytes() {
-                    full.push(byte.to_ascii_lowercase() as char);
+                    full.push(char::from(byte.to_ascii_lowercase()));
                 }
                 out.push(full);
             } else {
@@ -275,10 +275,21 @@ fn add_trigrams(tokens: &[Text<'_>], tris: &mut ABTreeSet<'_, [u8; 3]>) {
     for tok in tokens {
         for win in tok.as_bytes().windows(3) {
             if win.is_ascii() {
-                tris.insert([win[0], win[1], win[2]]);
+                if let [a, b, c] = win {
+                    tris.insert([*a, *b, *c]);
+                }
             }
         }
     }
+}
+
+/// Keep corpus statistics independent of the display rank's u32 limit.
+#[blaze::pure]
+fn score_count(count: usize) -> f64 {
+    let [a, b, c, d, e, f, g, h] = blaze_own::blaze_int::Cast::<usize, u64>::widen(count).to_le_bytes();
+    let low = u32::from_le_bytes([a, b, c, d]);
+    let high = u32::from_le_bytes([e, f, g, h]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
 }
 
 /// Computes query-focused character 3-gram overlap in `[0.0, 1.0]`.
@@ -295,8 +306,10 @@ fn trigram_similarity(query_tris: &ABTreeSet<'_, [u8; 3]>, doc_tris: &ABTreeSet<
     if shared == 0 {
         return 0.0;
     }
-    let coverage = (shared as f64) / (query_tris.len() as f64);
-    let dice = (2.0 * shared as f64) / ((query_tris.len() + doc_tris.len()) as f64);
+    let shared = score_count(shared);
+    let query_len = score_count(query_tris.len());
+    let coverage = shared / query_len;
+    let dice = (2.0 * shared) / (query_len + score_count(doc_tris.len()));
     0.75 * coverage + 0.25 * dice
 }
 
@@ -321,6 +334,7 @@ fn is_stopword(tok: &str) -> bool {
 // Internal Search Document Representation
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum NodeRef<'idx, 'storage> {
     Crate(&'idx CrateNode<'storage>),
     Doc(&'idx DocNode<'storage>),
@@ -579,38 +593,39 @@ pub fn search<'a>(
                 }
             }
         }
-        let avgdl = (total_len / (n_docs as f64)).max(1.0);
+        let n_docs = score_count(n_docs);
+        let avgdl = (total_len / n_docs).max(1.0);
 
         // Precompute IDF per query term.
         let mut idf: ABTreeMap<'a, &str, f64> = ABTreeMap::new_in(alloc);
         for qterm in unique_qterms.iter() {
-            let freq = df.get(qterm.as_str()).copied().unwrap_or(0) as f64;
-            let num = (n_docs as f64) - freq + 0.5;
+            let freq = score_count(df.get(qterm.as_str()).copied().unwrap_or(0));
+            let num = n_docs - freq + 0.5;
             let den = freq + 0.5;
             let val = ln_f64((num / den) + 1.0).max(0.0);
             idf.insert(qterm.as_str(), val);
         }
 
         // Score every node in the corpus.
-        struct ScoredCand<'b> {
-            corpus_idx: usize,
+        struct ScoredCand<'b, 'idx, 'storage> {
+            node: NodeRef<'idx, 'storage>,
             score: f64,
             match_source: &'static str,
             best_ptr: Text<'b>,
             via: Option<Text<'b>>,
         }
 
-        let mut id_to_idx: ABTreeMap<'a, &str, usize> = ABTreeMap::new_in(alloc);
-        let mut scored: Scratch<'a, ScoredCand<'a>> = Scratch::new();
+        let mut nodes_by_id: ABTreeMap<'a, &str, NodeRef<'_, '_>> = ABTreeMap::new_in(alloc);
+        let mut scored: Scratch<'a, ScoredCand<'a, '_, '_>> = Scratch::new();
         let mut section_hits: Scratch<'a, SectionHit<'a>> = Scratch::new();
         let mut stale_counted: ABTreeSet<'a, &str> = ABTreeSet::new_in(alloc);
         let mut kb_stale_omitted = 0u32;
 
         let threshold = if opts.dense.is_some() { 0.08 } else { 0.12 };
 
-        for (idx, doc) in corpus.as_slice().iter().enumerate() {
+        for doc in corpus.as_slice() {
             let node_id = doc.node.id();
-            id_to_idx.insert(node_id, idx);
+            nodes_by_id.insert(node_id, doc.node);
 
             // 1. BM25 score.
             let mut bm25_raw = 0.0f64;
@@ -631,7 +646,7 @@ pub fn search<'a>(
             };
             // Bonus when multiple distinct query terms co-occur in the same node.
             let term_cov = if !unique_qterms.is_empty() {
-                (matched_terms as f64) / (unique_qterms.len() as f64)
+                score_count(matched_terms) / score_count(unique_qterms.len())
             } else {
                 0.0
             };
@@ -707,7 +722,7 @@ pub fn search<'a>(
             }
 
             scored.push(ScoredCand {
-                corpus_idx: idx,
+                node: doc.node,
                 score: combined,
                 match_source,
                 best_ptr,
@@ -718,7 +733,7 @@ pub fn search<'a>(
         scored.sort_unstable_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
-                .then_with(|| corpus[a.corpus_idx].node.id().cmp(corpus[b.corpus_idx].node.id()))
+                .then_with(|| a.node.id().cmp(b.node.id()))
         });
 
         // 4. 1-hop graph expansion from top seeds (including top crate/doc seeds for `AppliesTo` KB surfacing).
@@ -726,16 +741,16 @@ pub fn search<'a>(
             let mut seeds: Scratch<'a, (&str, f64)> = Scratch::new();
             let mut seed_ids: ABTreeSet<'a, &str> = ABTreeSet::new_in(alloc);
             for c in scored.as_slice().iter().take(6) {
-                let sid = corpus[c.corpus_idx].node.id();
+                let sid = c.node.id();
                 if seed_ids.insert(sid) {
                     seeds.push((sid, c.score));
                 }
             }
             let mut primary_seed_count = 0usize;
             for c in scored.as_slice() {
-                if !corpus[c.corpus_idx].node.kind().is_kb() {
+                if !c.node.kind().is_kb() {
                     primary_seed_count += 1;
-                    let sid = corpus[c.corpus_idx].node.id();
+                    let sid = c.node.id();
                     if seed_ids.insert(sid) {
                         seeds.push((sid, c.score));
                     }
@@ -750,28 +765,28 @@ pub fn search<'a>(
             // Track already-scored IDs so we annotate or append neighbors cleanly.
             let mut present: ABTreeSet<'a, &str> = ABTreeSet::new_in(alloc);
             for c in scored.as_slice() {
-                present.insert(corpus[c.corpus_idx].node.id());
+                present.insert(c.node.id());
             }
 
             for nb in neighbors {
                 if present.contains(nb.node_id.as_str()) {
                     continue;
                 }
-                if let Some(&cidx) = id_to_idx.get(nb.node_id.as_str()) {
-                    let mult = corpus[cidx].node.freshness_multiplier(opts.include_stale);
+                if let Some(&node) = nodes_by_id.get(nb.node_id.as_str()) {
+                    let mult = node.freshness_multiplier(opts.include_stale);
                     if mult == 0.0 {
                         continue;
                     }
                     let adj = nb.score * mult;
-                    let ptr = corpus[cidx].node.default_ptr(alloc);
+                    let ptr = node.default_ptr(alloc);
                     scored.push(ScoredCand {
-                        corpus_idx: cidx,
+                        node,
                         score: adj,
                         match_source: "graph-1hop",
                         best_ptr: ptr,
                         via: Some(nb.via),
                     });
-                    present.insert(corpus[cidx].node.id());
+                    present.insert(node.id());
                 }
             }
 
@@ -800,15 +815,15 @@ pub fn search<'a>(
                             kb_stale_omitted = kb_stale_omitted.saturating_add(1);
                         }
                     } else if !present.contains(n.id.as_str()) {
-                        let Some(&cidx) = id_to_idx.get(n.id.as_str()) else {
+                        let Some(&node) = nodes_by_id.get(n.id.as_str()) else {
                             continue;
                         };
                         let adj = sscore
                             * EdgeKind::AppliesTo.expansion_weight()
-                            * corpus[cidx].node.freshness_multiplier(true);
+                            * node.freshness_multiplier(true);
                         let ptr = n.ptr(alloc);
                         scored.push(ScoredCand {
-                            corpus_idx: cidx,
+                            node,
                             score: adj,
                             match_source: "graph-1hop",
                             best_ptr: ptr,
@@ -822,7 +837,7 @@ pub fn search<'a>(
             scored.sort_unstable_by(|a, b| {
                 b.score
                     .total_cmp(&a.score)
-                    .then_with(|| corpus[a.corpus_idx].node.id().cmp(corpus[b.corpus_idx].node.id()))
+                    .then_with(|| a.node.id().cmp(b.node.id()))
             });
         }
 
@@ -831,10 +846,10 @@ pub fn search<'a>(
 
         // Partition into primary (crate/doc) and KB candidates so fresh KB entries get a reserved
         // budget slice (up to 20% of `budget_tokens`, max 5 entries) without crowding out primary hits.
-        let mut primary_cands: Scratch<'a, ScoredCand<'a>> = Scratch::new();
-        let mut kb_cands: Scratch<'a, ScoredCand<'a>> = Scratch::new();
+        let mut primary_cands: Scratch<'a, ScoredCand<'a, '_, '_>> = Scratch::new();
+        let mut kb_cands: Scratch<'a, ScoredCand<'a, '_, '_>> = Scratch::new();
         for cand in scored {
-            if corpus[cand.corpus_idx].node.kind().is_kb() {
+            if cand.node.kind().is_kb() {
                 kb_cands.push(cand);
             } else {
                 primary_cands.push(cand);
@@ -847,18 +862,18 @@ pub fn search<'a>(
         }
 
         kb_cands.sort_unstable_by(|a, b| {
-            let (af, ap) = match corpus[a.corpus_idx].node {
+            let (af, ap) = match a.node {
                 NodeRef::Note(n) => (n.fresh, n.kind.kb_priority()),
                 NodeRef::Crate(_) | NodeRef::Doc(_) => (true, 4),
             };
-            let (bf, bp) = match corpus[b.corpus_idx].node {
+            let (bf, bp) = match b.node {
                 NodeRef::Note(n) => (n.fresh, n.kind.kb_priority()),
                 NodeRef::Crate(_) | NodeRef::Doc(_) => (true, 4),
             };
             bf.cmp(&af)
                 .then_with(|| b.score.total_cmp(&a.score))
                 .then_with(|| ap.cmp(&bp))
-                .then_with(|| corpus[a.corpus_idx].node.id().cmp(corpus[b.corpus_idx].node.id()))
+                .then_with(|| a.node.id().cmp(b.node.id()))
         });
         if kb_cands.len() > QUERY_KB_MAX_ENTRIES {
             kb_cands.truncate(QUERY_KB_MAX_ENTRIES);
@@ -877,9 +892,10 @@ pub fn search<'a>(
         }
 
         // 5. Build SearchHit lists and pack strictly inside `opts.budget_tokens`.
-        let mut primary_hits: Scratch<'a, SearchHit<'a>> = Scratch::with_capacity(primary_cands.len());
+        let mut primary_hits: Scratch<'a, SearchHit<'a>> =
+            Scratch::with_capacity(primary_cands.len().min(crate::tree::MAX_CACHE_RESERVE));
         for cand in primary_cands {
-            let node = &corpus[cand.corpus_idx].node;
+            let node = &cand.node;
             primary_hits.push(SearchHit {
                 rank: 0,
                 kind: node.kind(),
@@ -894,9 +910,10 @@ pub fn search<'a>(
             });
         }
 
-        let mut kb_hits: Scratch<'a, SearchHit<'a>> = Scratch::with_capacity(kb_cands.len());
+        let mut kb_hits: Scratch<'a, SearchHit<'a>> =
+            Scratch::with_capacity(kb_cands.len().min(crate::tree::MAX_CACHE_RESERVE));
         for cand in kb_cands {
-            let node = &corpus[cand.corpus_idx].node;
+            let node = &cand.node;
             kb_hits.push(SearchHit {
                 rank: 0,
                 kind: node.kind(),
@@ -950,8 +967,8 @@ fn score_heading<'a>(
             exc_hits += 1;
         }
     }
-    let denom = query_terms.len().max(1) as f64;
-    let lex = 0.65 * (title_hits as f64 / denom) + 0.35 * (exc_hits as f64 / denom);
+    let denom = score_count(query_terms.len().max(1));
+    let lex = 0.65 * (score_count(title_hits) / denom) + 0.35 * (score_count(exc_hits) / denom);
     let tris = extract_trigrams(title_toks.as_slice(), alloc);
     let tri = trigram_similarity(query_tris, &tris);
     0.70 * lex + 0.30 * tri
@@ -1047,7 +1064,8 @@ fn pack_to_budget<'a>(
     let mut last_fit = 0;
     let mut first_over = primary_count.checked_add(1).ok_or(SearchError::BudgetRender)?;
     loop {
-        let hits = merge_ranked_hits(&kept_primary.as_slice()[..primary_count], kept_kb.as_slice());
+        let prefix = kept_primary.as_slice().get(..primary_count).ok_or(SearchError::BudgetRender)?;
+        let hits = merge_ranked_hits(prefix, kept_kb.as_slice());
         let mut probe = SearchResult {
             query: Text::from_str(query),
             budget_tokens,
@@ -1176,7 +1194,7 @@ pub fn doc_outline<'a>(index: &CtxIndex<'_>, doc_path: &str, alloc: Alloc<'a>) -
                     .find(|d| d.path.as_str().ends_with(norm))
             })?;
 
-        let mut headings = Scratch::with_capacity(doc.headings.len());
+        let mut headings = Scratch::with_capacity(doc.headings.len().min(crate::tree::MAX_CACHE_RESERVE));
         for h in doc.headings.as_slice() {
             let lines = h.end_line.saturating_sub(h.start_line).saturating_add(1);
             headings.push(OutlineEntry {
@@ -1272,7 +1290,7 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
             dependents.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
 
             // Collect candidate KB notes: exact path/crate matches first (tier 0), indirect mentions second (tier 1).
-            let mut kb_cands: Scratch<'a, (u8, usize)> = Scratch::new();
+            let mut kb_cands = Scratch::new();
             let mut kb_stale_omitted = 0u32;
             for (idx, n) in index.notes.as_slice().iter().enumerate() {
                 let exact = note_matches_crate_name(n, c.name.as_str())
@@ -1303,10 +1321,10 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
                     kb_stale_omitted = kb_stale_omitted.saturating_add(1);
                     continue;
                 }
-                kb_cands.push((tier, idx));
+                kb_cands.push((tier, idx, n));
             }
 
-            let kb = pack_area_kb(index.notes.as_slice(), kb_cands);
+            let kb = pack_area_kb(kb_cands);
 
             return AreaReport {
                 target: Text::from_str(target),
@@ -1344,7 +1362,7 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
             }
         }
 
-        let mut kb_cands: Scratch<'a, (u8, usize)> = Scratch::new();
+        let mut kb_cands = Scratch::new();
         let mut kb_stale_omitted = 0u32;
         for (idx, n) in index.notes.as_slice().iter().enumerate() {
             let exact = n.tags.as_slice().iter().any(|t| t.as_str().eq_ignore_ascii_case(clean))
@@ -1363,10 +1381,10 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
                 kb_stale_omitted = kb_stale_omitted.saturating_add(1);
                 continue;
             }
-            kb_cands.push((tier, idx));
+            kb_cands.push((tier, idx, n));
         }
 
-        let kb = pack_area_kb(index.notes.as_slice(), kb_cands);
+        let kb = pack_area_kb(kb_cands);
 
         AreaReport {
             target: Text::from_str(target),
@@ -1389,12 +1407,9 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
 /// Orders KB candidates by `(match_tier, !fresh, kb_priority, note_id)` and packs up to
 /// [`AREA_KB_MAX_ENTRIES`] entries within [`AREA_KB_BUDGET_TOKENS`] rendered `blaze-tab` tokens.
 fn pack_area_kb<'a>(
-    notes: &[AgentNoteNode<'_>],
-    mut cands: Scratch<'a, (u8, usize)>,
+    mut cands: Scratch<'a, (u8, usize, &AgentNoteNode<'_>)>,
 ) -> Scratch<'a, AreaNote<'a>> using alloc: Alloc<'a> {
-    cands.sort_unstable_by(|&(ta, ia), &(tb, ib)| {
-        let na = &notes[ia];
-        let nb = &notes[ib];
+    cands.sort_unstable_by(|&(ta, ia, na), &(tb, ib, nb)| {
         ta.cmp(&tb)
             .then_with(|| nb.fresh.cmp(&na.fresh))
             .then_with(|| na.kind.kb_priority().cmp(&nb.kind.kb_priority()))
@@ -1403,11 +1418,10 @@ fn pack_area_kb<'a>(
     });
 
     let mut kb = Scratch::new();
-    for (_, idx) in cands {
+    for (_, _, n) in cands {
         if kb.len() >= AREA_KB_MAX_ENTRIES {
             break;
         }
-        let n = &notes[idx];
         kb.push(AreaNote {
             kind: Text::from_str(n.kind.as_str()),
             note_id: Text::from_str(n.note_id.as_str()),

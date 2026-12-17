@@ -82,6 +82,7 @@
     "H190 verified the 64-level JSON recursion cap. No P0 or P1 findings remain.",
     "H217 reviewed completion boundaries, Unicode and controls. No owned descriptors, child processes or targeted Stage-0 constructs were found.",
     "H244 statically verified blaze-own and blaze-std signatures and CLI literal fields against origin/main. The Stage-0 sweep found no targeted constructs in source or inline tests.",
-    "H267 verified declaration and input order for help, flags and completions, all-or-error response parsing and H244 Stage-0 compatibility. No source changes were needed."
+    "H267 verified declaration and input order for help, flags and completions, all-or-error response parsing and H244 Stage-0 compatibility. No source changes were needed.",
+    "H302 static review verified bounds checks on token and help slices, fallible cache formatting and bounded preallocation."
   ]
 }

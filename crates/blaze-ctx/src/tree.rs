@@ -213,7 +213,7 @@ impl<'a> CrateNode<'a> {
                 design_docs: clone_str_vec(&self.design_docs),
                 deps: clone_str_vec(&self.deps),
                 exports: {
-                    let mut out = Scratch::with_capacity(self.exports.len());
+                    let mut out = Scratch::with_capacity(self.exports.len().min(MAX_CACHE_RESERVE));
                     for item in self.exports.as_slice() {
                         out.push(item.clone_in(alloc));
                     }
@@ -300,7 +300,7 @@ impl<'a> DocNode<'a> {
                 summary: Text::from_str(self.summary.as_str()),
                 line_count: self.line_count,
                 headings: {
-                    let mut out = Scratch::with_capacity(self.headings.len());
+                    let mut out = Scratch::with_capacity(self.headings.len().min(MAX_CACHE_RESERVE));
                     for h in self.headings.as_slice() {
                         out.push(h.clone_in(alloc));
                     }
@@ -597,12 +597,12 @@ impl<'a> CtxIndex<'a> {
             for &path in snapshot.excluded_paths {
                 excluded.insert(path);
             }
-            let mut crates = Scratch::with_capacity(snapshot.crates.len());
+            let mut crates = Scratch::with_capacity(snapshot.crates.len().min(MAX_CACHE_RESERVE));
             for snap in snapshot.crates {
                 alive_paths.insert(Text::from_str(snap.dir));
                 let is_excluded = excluded.contains(snap.dir);
                 let hash = hash_crate_snapshot(snap, is_excluded);
-                let previous = existing.and_then(|old| prev_crates.get(snap.dir).map(|&i| &old.crates[i]));
+                let previous = existing.and_then(|old| prev_crates.get(snap.dir).and_then(|&i| old.crates.as_slice().get(i)));
                 if let Some(node) = previous.filter(|node| node.hash == hash) {
                     crates.push(node.clone_in(alloc));
                     reused = reused.saturating_add(1);
@@ -614,11 +614,11 @@ impl<'a> CtxIndex<'a> {
             crates.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
 
             // 2. Docs.
-            let mut docs = Scratch::with_capacity(snapshot.docs.len());
+            let mut docs = Scratch::with_capacity(snapshot.docs.len().min(MAX_CACHE_RESERVE));
             for snap in snapshot.docs {
                 alive_paths.insert(Text::from_str(snap.path));
                 let hash = blaze_blake3::hash(snap.bytes);
-                let previous = existing.and_then(|old| prev_docs.get(snap.path).map(|&i| &old.docs[i]));
+                let previous = existing.and_then(|old| prev_docs.get(snap.path).and_then(|&i| old.docs.as_slice().get(i)));
                 if let Some(node) = previous.filter(|node| node.hash == hash) {
                     docs.push(node.clone_in(alloc));
                     reused = reused.saturating_add(1);
@@ -721,7 +721,7 @@ impl<'a> CtxIndex<'a> {
             // reuse its prebuilt graph edges directly without re-running edge discovery.
             let edges = match existing {
                 Some(old) if reindexed == 0 && removed == 0 => {
-                    let mut cloned = Scratch::with_capacity(old.edges.len());
+                    let mut cloned = Scratch::with_capacity(old.edges.len().min(MAX_CACHE_RESERVE));
                     for e in old.edges.as_slice() {
                         cloned.push(e.clone_in(alloc));
                     }
@@ -790,7 +790,7 @@ impl<'a> CtxIndex<'a> {
     pub fn to_cbor(&self) -> Scratch<'a, u8> {
         let encoded = blaze_cbor::to_vec_in(&self.to_value(self.alloc), self.alloc);
         with alloc = self.alloc {
-            let mut bytes = Scratch::with_capacity(encoded.len());
+            let mut bytes = Scratch::with_capacity(encoded.len().min(MAX_CACHE_RESERVE));
             bytes.extend_from_slice(encoded.as_slice());
             bytes
         }
@@ -1111,14 +1111,16 @@ fn hash_crate_snapshot(snap: &CrateSnapshot<'_>, is_excluded: bool) -> [u8; 32] 
         None => [0u8; 32],
     };
     // Moving identical source from lib.rs to main.rs changes every export pointer.
-    let mut combined = [0u8; 97];
-    combined[..32].copy_from_slice(&manifest_hash);
-    combined[32..64].copy_from_slice(&entry_hash);
-    combined[64] = u8::from(is_excluded);
-    if let Some(path) = snap.entry_path {
-        combined[65..].copy_from_slice(&blaze_blake3::hash(path.as_bytes()));
-    }
-    blaze_blake3::hash(&combined)
+    let path_hash = match snap.entry_path {
+        Some(path) => blaze_blake3::hash(path.as_bytes()),
+        None => [0u8; 32],
+    };
+    let mut hasher = blaze_blake3::Hasher::new();
+    hasher.update(&manifest_hash);
+    hasher.update(&entry_hash);
+    hasher.update(&[u8::from(is_excluded)]);
+    hasher.update(&path_hash);
+    hasher.finalize()
 }
 
 fn parse_crate<'a>(
@@ -1210,11 +1212,11 @@ fn parse_crate<'a>(
     let domain = Text::from_str(classify_domain(name.as_str()));
     let id = Text::formatted(format_args!("crate:{}", name.as_str()));
 
-    let mut deps_vec = Scratch::with_capacity(deps.len());
+    let mut deps_vec = Scratch::with_capacity(deps.len().min(MAX_CACHE_RESERVE));
     for d in deps {
         deps_vec.push(d);
     }
-    let mut docs_vec = Scratch::with_capacity(design_docs.len());
+    let mut docs_vec = Scratch::with_capacity(design_docs.len().min(MAX_CACHE_RESERVE));
     for d in design_docs {
         docs_vec.push(d);
     }
@@ -1284,11 +1286,8 @@ fn take_rust_ident(s: &str) -> Option<&str> {
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;
     }
-    let mut end = 1;
-    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-        end += 1;
-    }
-    Some(&s[..end])
+    let end = s.bytes().take_while(|&b| b.is_ascii_alphanumeric() || b == b'_').count();
+    s.get(..end)
 }
 
 fn extract_pub_use_target(after_use: &str) -> Option<&str> {
@@ -1297,12 +1296,11 @@ fn extract_pub_use_target(after_use: &str) -> Option<&str> {
         return None;
     }
     // For `pub use foo::Bar;` or `pub use foo::{A, B};`, capture the module or leaf name.
-    if let Some(brace) = clean.find("::{") {
-        let prefix = clean[..brace].rsplit("::").next().unwrap_or(&clean[..brace]);
-        return take_rust_ident(prefix);
+    if let Some((prefix, _)) = clean.split_once("::{") {
+        return take_rust_ident(prefix.rsplit("::").next()?);
     }
-    if let Some(pos) = clean.find(" as ") {
-        return take_rust_ident(clean[pos + 4..].trim());
+    if let Some((_, alias)) = clean.split_once(" as ") {
+        return take_rust_ident(alias.trim());
     }
     let leaf = clean.rsplit("::").next().unwrap_or(clean);
     take_rust_ident(leaf)
@@ -1327,8 +1325,8 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
     let mut body_start = 0usize;
     if lines.first().is_some_and(|l| l.trim() == "---") {
         let mut idx = 1usize;
-        while idx < lines.len() {
-            let trimmed = lines[idx].trim();
+        while let Some(line) = lines.as_slice().get(idx) {
+            let trimmed = line.trim();
             if trimmed == "---" {
                 body_start = idx + 1;
                 break;
@@ -1350,8 +1348,8 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
                         if raw_v.is_empty() {
                             // Multi-line YAML bullet list under `unbuilt:`.
                             let mut next = idx + 1;
-                            while next < lines.len() {
-                                let nt = lines[next].trim();
+                            while let Some(line) = lines.as_slice().get(next) {
+                                let nt = line.trim();
                                 if nt == "---" {
                                     break;
                                 }
@@ -1401,7 +1399,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
 
         // Check code fence toggle (``` or ~~~).
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let ch = trimmed.as_bytes()[0];
+            let ch = if trimmed.starts_with('`') { b'`' } else { b'~' };
             if !in_fence {
                 in_fence = true;
                 fence_char = ch;
@@ -1448,9 +1446,15 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
     // A heading closes sections at its own level and deeper. The parser accepts levels 1..=6.
     let mut end_by_level = [line_count; 6];
     for heading in headings.as_mut_slice().iter_mut().rev() {
-        let level = usize::from(heading.level - 1);
-        heading.end_line = end_by_level[level].max(heading.start_line);
-        end_by_level[level..].fill(heading.start_line.saturating_sub(1));
+        let level = usize::from(heading.level.saturating_sub(1));
+        let mut affected = end_by_level.iter_mut().skip(level);
+        if let Some(end) = affected.next() {
+            heading.end_line = (*end).max(heading.start_line);
+            *end = heading.start_line.saturating_sub(1);
+            for deeper in affected {
+                *deeper = *end;
+            }
+        }
     }
 
     if title.is_empty() {
@@ -1477,11 +1481,11 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
         }
     }
 
-    let mut crates_vec = Scratch::with_capacity(mentioned_crates.len());
+    let mut crates_vec = Scratch::with_capacity(mentioned_crates.len().min(MAX_CACHE_RESERVE));
     for c in mentioned_crates {
         crates_vec.push(c);
     }
-    let mut linked_vec = Scratch::with_capacity(linked_docs.len());
+    let mut linked_vec = Scratch::with_capacity(linked_docs.len().min(MAX_CACHE_RESERVE));
     for l in linked_docs {
         if l.as_str() != snap.path {
             linked_vec.push(l);
@@ -1582,7 +1586,7 @@ fn parse_md_heading(trimmed: &str) -> Option<(u8, &str)> {
     if level == 0 || bytes.get(hashes) != Some(&b' ') {
         return None;
     }
-    let text = trimmed[hashes..].trim().trim_end_matches('#').trim();
+    let text = trimmed.get(hashes..)?.trim().trim_end_matches('#').trim();
     if text.is_empty() {
         return None;
     }
@@ -1650,7 +1654,7 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> S
                 }
             }
         }
-        let mut out = Scratch::with_capacity(unique.len());
+        let mut out = Scratch::with_capacity(unique.len().min(MAX_CACHE_RESERVE));
         for p in unique {
             out.push(p);
         }
@@ -1849,15 +1853,15 @@ fn parse_kb_jsonl<'a>(
             dom = classify_domain(summary.as_str());
         }
 
-        let mut tags = Scratch::with_capacity(tags_set.len());
+        let mut tags = Scratch::with_capacity(tags_set.len().min(MAX_CACHE_RESERVE));
         for t in tags_set {
             tags.push(t);
         }
-        let mut paths = Scratch::with_capacity(paths_set.len());
+        let mut paths = Scratch::with_capacity(paths_set.len().min(MAX_CACHE_RESERVE));
         for p in paths_set {
             paths.push(p);
         }
-        let mut symbols = Scratch::with_capacity(symbols_set.len());
+        let mut symbols = Scratch::with_capacity(symbols_set.len().min(MAX_CACHE_RESERVE));
         for s in symbols_set {
             symbols.push(s);
         }
@@ -1912,10 +1916,11 @@ fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
+    let mut digits = bytes.iter();
+    for byte in &mut out {
+        let hi = hex_nibble(*digits.next()?)?;
+        let lo = hex_nibble(*digits.next()?)?;
+        *byte = (hi << 4) | lo;
     }
     Some(out)
 }
@@ -2029,7 +2034,7 @@ fn build_domains<'a>(
         }
     }
 
-    let mut out = Scratch::with_capacity(by_domain.len());
+    let mut out = Scratch::with_capacity(by_domain.len().min(MAX_CACHE_RESERVE));
     for (domain, mut acc) in by_domain {
         acc.crates
             .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
@@ -2073,15 +2078,9 @@ fn build_domains<'a>(
 // ---------------------------------------------------------------------------
 
 fn unquote_yaml(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
+    s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
+        .unwrap_or(s)
 }
 
 fn clean_single_line<'a>(s: &str, max_bytes: usize) -> Text<'a> using alloc: Alloc<'a> {
@@ -2166,21 +2165,15 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
 /// Scans arbitrary text for `docs/.../*.md` repo-relative paths.
 fn extract_doc_paths_from_text<'a>(text: &str, out: &mut ABTreeSet<'a, Text<'a>>) using alloc: Alloc<'a> {
     let mut rest = text;
-    while let Some(pos) = rest.find("docs/") {
-        let candidate = &rest[pos..];
-        let mut end = 0usize;
-        for (i, ch) in candidate.char_indices() {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '_' | '.') {
-                end = i + ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let slice = candidate[..end].trim_end_matches('.');
+    while let Some(candidate) = rest.find("docs/").and_then(|pos| rest.get(pos..)) {
+        let mut parts = candidate.splitn(2, |ch: char| {
+            !(ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '_' | '.'))
+        });
+        let slice = parts.next().unwrap_or_default().trim_end_matches('.');
         if slice.ends_with(".md") {
             out.insert(Text::from_str(slice));
         }
-        rest = &candidate[end.max(5)..];
+        rest = parts.next().unwrap_or_default();
     }
 }
 
@@ -2193,10 +2186,9 @@ fn extract_doc_links_from_markdown<'a>(
     extract_doc_paths_from_text(line, out);
 
     let mut rest = line;
-    while let Some(open) = rest.find("](") {
-        let after = &rest[open + 2..];
-        if let Some(close) = after.find(')') {
-            let raw_target = after[..close].trim();
+    while let Some((_, after)) = rest.split_once("](") {
+        if let Some((raw_target, tail)) = after.split_once(')') {
+            let raw_target = raw_target.trim();
             let target = raw_target.split('#').next().unwrap_or(raw_target).trim();
             if target.ends_with(".md") && !target.starts_with("http://") && !target.starts_with("https://") {
                 let resolved = resolve_relative_path(doc_path, target);
@@ -2204,7 +2196,7 @@ fn extract_doc_links_from_markdown<'a>(
                     out.insert(resolved);
                 }
             }
-            rest = &after[close + 1..];
+            rest = tail;
         } else {
             break;
         }
@@ -2248,43 +2240,39 @@ fn resolve_relative_path<'a>(base_file: &str, rel: &str) -> Text<'a> using alloc
 fn extract_crate_mentions<'a>(text: &str, out: &mut ABTreeSet<'a, Text<'a>>) using alloc: Alloc<'a> {
     // 1. Explicit `crates/<dir>` references.
     let mut rest = text;
-    while let Some(pos) = rest.find("crates/") {
-        let after = &rest[pos + 7..];
+    while let Some((_, after)) = rest.split_once("crates/") {
         let end = after
             .bytes()
             .take_while(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             .count();
-        if end >= 2 {
-            out.insert(Text::from_str(&after[..end]));
+        let Some(name) = after.get(..end) else { break };
+        if name.len() >= 2 {
+            out.insert(Text::from_str(name));
         }
         // The prefix already advanced the cursor, even for an empty or non-ASCII suffix.
-        rest = &after[end..];
+        let Some(tail) = after.get(end..) else { break };
+        rest = tail;
     }
 
     // 2. Explicit `blaze-<name>` tokens (hyphenated crate names).
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i + 6 < bytes.len() {
-        if bytes[i..].starts_with(b"blaze-")
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-' || bytes[i - 1] == b'_'))
-        {
-            let mut end = i + 6;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
-                end += 1;
-            }
-            let cand = text[i..end].trim_end_matches('-');
+    for (pos, _) in text.match_indices("blaze-") {
+        let prev = pos.checked_sub(1).and_then(|i| text.as_bytes().get(i));
+        if prev.is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            continue;
+        }
+        let Some(token) = text.get(pos..) else { break };
+        let end = token.bytes().take_while(|&b| b.is_ascii_alphanumeric() || b == b'-').count();
+        if let Some(name) = token.get(..end) {
+            let cand = name.trim_end_matches('-');
             if cand.len() > 6 {
                 out.insert(Text::from_str(cand));
             }
-            i = end;
-        } else {
-            i += 1;
         }
     }
 }
 
 fn clone_str_vec<'a>(src: &[Text<'_>]) -> Scratch<'a, Text<'a>> using alloc: Alloc<'a> {
-    let mut out = Scratch::with_capacity(src.len());
+    let mut out = Scratch::with_capacity(src.len().min(MAX_CACHE_RESERVE));
     for s in src {
         out.push(Text::from_str(s.as_str()));
     }

@@ -115,11 +115,18 @@ impl RawMemSample {
     /// Percentage of total physical memory currently in use (`0.0..=100.0`).
     #[inline]
     pub fn used_pct(self) -> f32 {
-        if self.total_bytes == 0 {
-            return 0.0;
-        }
-        ((self.used_bytes() as f64 / self.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+        counter_pct(u128::from(self.used_bytes()), u128::from(self.total_bytes), 100.0)
     }
+}
+
+// Round once after division. A process can consume more than one core.
+#[blaze::pure]
+fn counter_pct(active: u128, total: u128, ceiling: f32) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    let pct = (active as f64 / total as f64) * 100.0;
+    pct.clamp(0.0, f64::from(ceiling)) as f32
 }
 
 /// Raw per-process counters collected by the host driver for one snapshot.
@@ -248,7 +255,8 @@ impl<const N: usize> HistoryRing<N> {
             let c = v.clamp(0.0, 100.0);
             if c == 0.0 { 0.0 } else { c }
         };
-        self.buf[self.head] = clamped;
+        let Some(slot) = self.buf.get_mut(self.head) else { return };
+        *slot = clamped;
         self.head = (self.head + 1) % N;
         if self.len < N {
             self.len += 1;
@@ -274,7 +282,7 @@ impl<const N: usize> HistoryRing<N> {
             return 0.0;
         }
         let start = if self.len < N { 0 } else { self.head };
-        self.buf[(start + chronological_idx) % N]
+        self.buf.get((start + chronological_idx) % N).map_or(0.0, |&v| v)
     }
 
     /// Returns the most recently pushed sample, or `0.0` when empty.
@@ -283,7 +291,7 @@ impl<const N: usize> HistoryRing<N> {
         if N == 0 || self.len == 0 {
             return 0.0;
         }
-        self.buf[(self.head + N - 1) % N]
+        self.get(self.len - 1)
     }
 }
 
@@ -775,12 +783,10 @@ impl<'a> SysMonEngine<'a> {
             };
         }
 
-        // Index PID -> computed_procs index (first occurrence wins).
-        let mut pid_to_idx: ABTreeMap<'b, u32, usize> = BTreeMap::new_in(alloc);
-        for (i, proc) in self.state.computed_procs.iter().enumerate() {
-            if !pid_to_idx.contains_key(&proc.pid) {
-                pid_to_idx.insert(proc.pid, i);
-            }
+        // First occurrence wins for duplicate PIDs.
+        let mut by_pid: ABTreeMap<'b, u32, &ComputedProc> = BTreeMap::new_in(alloc);
+        for proc in self.state.computed_procs.iter() {
+            by_pid.entry(proc.pid).or_insert(proc);
         }
 
         // Index pane root PID -> ShellPanePid and identify panes whose root cwd is in `folder`.
@@ -790,8 +796,8 @@ impl<'a> SysMonEngine<'a> {
             if !pane_by_pid.contains_key(&root.pid) {
                 pane_by_pid.insert(root.pid, root);
             }
-            if let Some(&idx) = pid_to_idx.get(&root.pid) {
-                if path_is_within(self.state.computed_procs[idx].cwd.as_str(), folder) {
+            if let Some(root_proc) = by_pid.get(&root.pid) {
+                if path_is_within(root_proc.cwd.as_str(), folder) {
                     panes_in_folder.insert(root.pane_id);
                 }
             }
@@ -808,88 +814,55 @@ impl<'a> SysMonEngine<'a> {
                         .get(&proc.pid)
                         .is_some_and(|sp| panes_in_folder.contains(&sp.pane_id)));
 
-            let via_descendant = if direct_match {
-                false
-            } else {
-                let mut matched_ancestor = false;
-                let mut visited = [0u32; MAX_ANCESTOR_DEPTH + 1];
-                visited[0] = proc.pid;
-                let mut visited_len = 1usize;
-                let mut cur = proc.ppid;
-
-                for _ in 0..MAX_ANCESTOR_DEPTH {
-                    if cur == 0 || cur == 1 || cur == own_pid {
-                        break;
-                    }
-                    if visited[..visited_len].contains(&cur) {
-                        break;
-                    }
-                    visited[visited_len] = cur;
-                    visited_len += 1;
-
-                    match pid_to_idx.get(&cur) {
-                        Some(&anc_idx) => {
-                            let anc = &self.state.computed_procs[anc_idx];
-                            if path_is_within(anc.cwd.as_str(), folder) {
-                                matched_ancestor = true;
-                                break;
-                            }
-                            if anc.cwd.is_empty()
-                                && pane_by_pid
-                                    .get(&anc.pid)
-                                    .is_some_and(|sp| panes_in_folder.contains(&sp.pane_id))
-                            {
-                                matched_ancestor = true;
-                                break;
-                            }
-                            cur = anc.ppid;
-                        }
-                        None => {
-                            if pane_by_pid
-                                .get(&cur)
-                                .is_some_and(|sp| panes_in_folder.contains(&sp.pane_id))
-                            {
-                                matched_ancestor = true;
-                            }
-                            break;
-                        }
-                    }
+            // A missing process can still be a known pane root. Keep that final PID
+            // in the walk, and never cross the shell when attributing folder membership.
+            let mut lineage = [proc; MAX_ANCESTOR_DEPTH];
+            let mut count = 0;
+            let mut cur = proc.ppid;
+            let mut below_shell = true;
+            let mut matched = direct_match;
+            for depth in 0..MAX_ANCESTOR_DEPTH {
+                if cur <= 1 || cur == proc.pid || lineage.iter().take(count).any(|p| p.pid == cur) {
+                    break;
                 }
-                if !matched_ancestor {
-                    continue;
+                below_shell &= cur != own_pid;
+                let ancestor = by_pid.get(&cur).copied();
+                if below_shell && !matched {
+                    matched = match ancestor {
+                        Some(p) if !p.cwd.is_empty() => path_is_within(p.cwd.as_str(), folder),
+                        Some(_) | None => pane_by_pid
+                            .get(&cur)
+                            .is_some_and(|sp| panes_in_folder.contains(&sp.pane_id)),
+                    };
                 }
-                true
-            };
+                let (Some(p), Some(slot)) = (ancestor, lineage.get_mut(depth)) else { break };
+                *slot = p;
+                count += 1;
+                cur = p.ppid;
+            }
+            if !matched {
+                continue;
+            }
+            let via_descendant = !direct_match;
+            let ancestors = lineage.iter().copied().take(count);
 
-            // Attribute nearest matching ShellPanePid across self -> ancestors (up to depth 32).
-            let shell_pane = if pane_by_pid.is_empty() {
-                None
-            } else {
-                let mut found = None;
-                let mut visited = [0u32; MAX_ANCESTOR_DEPTH + 1];
-                let mut visited_len = 0usize;
+            // Pane attribution starts at the first observation of this PID, even
+            // when a later duplicate names a different parent.
+            let mut shell_pane = None;
+            if !pane_by_pid.is_empty() {
                 let mut cur = proc.pid;
                 for _ in 0..=MAX_ANCESTOR_DEPTH {
-                    if cur == 0 || cur == 1 || cur == own_pid {
+                    if cur <= 1 || cur == own_pid {
                         break;
                     }
-                    if visited[..visited_len].contains(&cur) {
-                        break;
-                    }
-                    visited[visited_len] = cur;
-                    visited_len += 1;
-
                     if let Some(&sp) = pane_by_pid.get(&cur) {
-                        found = Some(sp);
+                        shell_pane = Some(sp);
                         break;
                     }
-                    match pid_to_idx.get(&cur) {
-                        Some(&idx) => cur = self.state.computed_procs[idx].ppid,
-                        None => break,
-                    }
+                    let Some(p) = by_pid.get(&cur) else { break };
+                    cur = p.ppid;
                 }
-                found
-            };
+            }
 
             let is_hot = proc.cpu_pct >= HOT_CPU_PCT || proc.gpu_pct >= HOT_GPU_PCT;
             let uptime_secs = if self.state.wall_time_secs > 0 && proc.start_time_secs > 0 {
@@ -897,40 +870,10 @@ impl<'a> SysMonEngine<'a> {
             } else {
                 0
             };
-            let parent_name = match pid_to_idx.get(&proc.ppid) {
-                Some(&parent_idx) => {
-                    String::from_str(self.state.computed_procs[parent_idx].name.as_str())
-                }
+            let parent_name = match by_pid.get(&proc.ppid) {
+                Some(parent) => String::from_str(parent.name.as_str()),
                 None => String::new(),
             };
-
-            // Walk ancestors `[parent, grandparent, ...]` (up to MAX_ANCESTOR_DEPTH, cycle-guarded,
-            // stopping at 0, 1, or missing PID) to discover host `.app` origin & clean ancestor chain.
-            let mut ancestor_indices = [0usize; MAX_ANCESTOR_DEPTH];
-            let mut ancestor_len = 0usize;
-            {
-                let mut visited = [0u32; MAX_ANCESTOR_DEPTH + 1];
-                visited[0] = proc.pid;
-                let mut visited_len = 1usize;
-                let mut cur = proc.ppid;
-                for _ in 0..MAX_ANCESTOR_DEPTH {
-                    if cur == 0 || cur == 1 {
-                        break;
-                    }
-                    if visited[..visited_len].contains(&cur) {
-                        break;
-                    }
-                    visited[visited_len] = cur;
-                    visited_len += 1;
-                    let Some(&anc_idx) = pid_to_idx.get(&cur) else {
-                        break;
-                    };
-                    ancestor_indices[ancestor_len] = anc_idx;
-                    ancestor_len += 1;
-                    cur = self.state.computed_procs[anc_idx].ppid;
-                }
-            }
-            let ancestors = &ancestor_indices[..ancestor_len];
 
             let mut origin_app_pos: Option<usize> = None;
             let mut origin_app_bundle_path: Option<&str> = None;
@@ -938,35 +881,17 @@ impl<'a> SysMonEngine<'a> {
 
             if shell_pane.is_some() {
                 origin_app_name.push_str("blaze-shell");
-                if let Some(&own_idx) = pid_to_idx.get(&own_pid) {
-                    origin_app_bundle_path = self.state.computed_procs[own_idx].app_bundle_path.as_deref();
-                }
-                origin_app_pos = ancestors
-                    .iter()
-                    .position(|&idx| self.state.computed_procs[idx].pid == own_pid);
+                origin_app_bundle_path = by_pid.get(&own_pid).and_then(|p| p.app_bundle_path.as_deref());
+                origin_app_pos = ancestors.clone().position(|p| p.pid == own_pid);
             } else {
-                let mut found_app_pos = None;
-                for (pos, &anc_idx) in ancestors.iter().enumerate() {
-                    let anc = &self.state.computed_procs[anc_idx];
-                    if anc.pid == own_pid {
-                        continue;
-                    }
-                    if anc.app_bundle_path.is_some() {
-                        found_app_pos = Some(pos);
-                        break;
-                    }
-                }
-                if let Some(mut app_pos) = found_app_pos {
-                    let bundle = self.state.computed_procs[ancestors[app_pos]]
-                        .app_bundle_path
-                        .as_ref()
-                        .map(|p| p.as_str())
-                        .unwrap_or("");
+                let found_app = ancestors.clone().enumerate()
+                    .filter(|(_, p)| p.pid != own_pid)
+                    .find_map(|(pos, p)| p.app_bundle_path.as_deref().map(|bundle| (pos, bundle)));
+                if let Some((mut app_pos, bundle)) = found_app {
                     // Walk up through contiguous ancestors belonging to the same `.app` bundle
                     // so helper binaries inside the bundle (e.g. `Antigravity.app -> language_server`)
                     // stay visible in `origin_chain` underneath the host app.
-                    while app_pos + 1 < ancestors.len() {
-                        let next = &self.state.computed_procs[ancestors[app_pos + 1]];
+                    for next in ancestors.clone().skip(app_pos + 1) {
                         if next.pid == own_pid {
                             break;
                         }
@@ -983,8 +908,7 @@ impl<'a> SysMonEngine<'a> {
                     origin_app_bundle_path = Some(bundle.as_str());
                     origin_app_name.push_str(app_display_name(bundle.as_str()));
                 } else {
-                    for &anc_idx in ancestors.iter() {
-                        let anc = &self.state.computed_procs[anc_idx];
+                    for anc in ancestors.clone() {
                         if anc.pid == own_pid {
                             continue;
                         }
@@ -999,51 +923,39 @@ impl<'a> SysMonEngine<'a> {
 
             let mut hop_buf = [""; MAX_ANCESTOR_DEPTH];
             let mut hop_len = 0usize;
-            if !ancestors.is_empty() {
-                let start_pos = origin_app_pos.unwrap_or(ancestors.len() - 1);
-                for pos in (0..=start_pos).rev() {
-                    let is_origin_hop = origin_app_pos == Some(pos);
-                    let hop_name = if is_origin_hop {
-                        origin_app_name.as_str()
-                    } else {
-                        self.state.computed_procs[ancestors[pos]].name.as_str()
-                    };
-                    if hop_name.is_empty() || (!is_origin_hop && is_noisy_chain_wrapper(hop_name)) {
+            let mut prev = "";
+            let limit = origin_app_pos.map_or(count, |pos| pos + 1);
+            for (pos, ancestor) in ancestors.take(limit).enumerate().rev() {
+                let hop = if origin_app_pos == Some(pos) {
+                    origin_app_name.as_str()
+                } else {
+                    let name = ancestor.name.as_str();
+                    if is_noisy_chain_wrapper(name) {
                         continue;
                     }
-                    if hop_len > 0 && hop_buf[hop_len - 1].eq_ignore_ascii_case(hop_name) {
-                        continue;
+                    name
+                };
+                if !hop.is_empty() && !prev.eq_ignore_ascii_case(hop) {
+                    if let Some(slot) = hop_buf.get_mut(hop_len) {
+                        *slot = hop;
+                        hop_len += 1;
+                        prev = hop;
                     }
-                    hop_buf[hop_len] = hop_name;
-                    hop_len += 1;
                 }
             }
 
             const MAX_CHAIN_HOPS: usize = 4;
             let mut origin_chain = String::new();
-            if hop_len <= MAX_CHAIN_HOPS {
-                for (i, &hop) in hop_buf[..hop_len].iter().enumerate() {
-                    if i > 0 {
+            let keep_origin = origin_app_pos.is_some() && hop_len > MAX_CHAIN_HOPS;
+            let tail = hop_len.saturating_sub(MAX_CHAIN_HOPS - usize::from(keep_origin));
+            let mut last = "";
+            for (i, &hop) in hop_buf.iter().take(hop_len).enumerate() {
+                if (i >= tail || (i == 0 && keep_origin)) && !last.eq_ignore_ascii_case(hop) {
+                    if !origin_chain.is_empty() {
                         origin_chain.push_str(" › ");
                     }
                     origin_chain.push_str(hop);
-                }
-            } else if origin_app_pos.is_some() {
-                origin_chain.push_str(hop_buf[0]);
-                let mut prev = hop_buf[0];
-                for &hop in &hop_buf[hop_len - (MAX_CHAIN_HOPS - 1)..hop_len] {
-                    if !prev.eq_ignore_ascii_case(hop) {
-                        origin_chain.push_str(" › ");
-                        origin_chain.push_str(hop);
-                        prev = hop;
-                    }
-                }
-            } else {
-                for (i, &hop) in hop_buf[hop_len - MAX_CHAIN_HOPS..hop_len].iter().enumerate() {
-                    if i > 0 {
-                        origin_chain.push_str(" › ");
-                    }
-                    origin_chain.push_str(hop);
+                    last = hop;
                 }
             }
 
@@ -1146,20 +1058,11 @@ impl<'a> MonitorState<'a> {
                 let d_idle = tick_delta(cur.idle, prev.idle, range);
                 let d_active = d_user + d_sys + d_nice;
                 let d_total = d_active + d_idle;
-                let pct = if d_total == 0 {
-                    0.0
-                } else {
-                    ((d_active as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0) as f32
-                };
-                self.core_utils.push(pct);
+                self.core_utils.push(counter_pct(d_active, d_total, 100.0));
                 sum_active += d_active;
                 sum_total += d_total;
             }
-            self.total_cpu_pct = if sum_total == 0 {
-                0.0
-            } else {
-                ((sum_active as f64 / sum_total as f64) * 100.0).clamp(0.0, 100.0) as f32
-            };
+            self.total_cpu_pct = counter_pct(sum_active, sum_total, 100.0);
         } else {
             for _ in 0..snap.cores.len() {
                 self.core_utils.push(0.0);
@@ -1203,8 +1106,8 @@ impl<'a> MonitorState<'a> {
                     let d_disk = u128::from(reads) + u128::from(writes);
                     // dt_ns >= 1 bounds both percentages by u64::MAX * 100,
                     // well within finite f32 range even for multi-core usage.
-                    let cpu = ((d_cpu as f64 / dt_ns as f64) * 100.0) as f32;
-                    let gpu = ((d_gpu as f64 / dt_ns as f64) * 100.0) as f32;
+                    let cpu = counter_pct(u128::from(d_cpu), u128::from(dt_ns), f32::MAX);
+                    let gpu = counter_pct(u128::from(d_gpu), u128::from(dt_ns), f32::MAX);
                     let bps = u64::try_from((d_disk * 1_000_000_000u128) / u128::from(dt_ns))
                         .unwrap_or(u64::MAX);
                     (cpu, gpu, bps)
@@ -1289,19 +1192,16 @@ impl<'a> MonitorState<'a> {
 
     fn rebuild_flat_rows(&mut self) using alloc: Alloc<'a> {
         let query = self.filter.as_str();
-        let mut indices: Vec<usize> = Vec::new();
-        for (i, proc) in self.computed_procs.iter().enumerate() {
+        let mut matching: Vec<&ComputedProc> = Vec::new();
+        for proc in self.computed_procs.iter() {
             if matches_filter(proc, query) {
-                indices.push(i);
+                matching.push(proc);
             }
         }
 
         let sort = self.sort;
         let ascending = self.ascending;
-        let procs = self.computed_procs.as_slice();
-        indices.as_mut_slice().sort_unstable_by(|&a, &b| {
-            let pa = &procs[a];
-            let pb = &procs[b];
+        matching.as_mut_slice().sort_unstable_by(|&pa, &pb| {
             compare_rows(
                 sort,
                 ascending,
@@ -1322,9 +1222,8 @@ impl<'a> MonitorState<'a> {
             )
         });
 
-        let total = indices.len();
-        for (pos, idx) in indices.iter().copied().enumerate() {
-            let proc = &self.computed_procs[idx];
+        let total = matching.len();
+        for (pos, &proc) in matching.iter().enumerate() {
             self.rows.push(ProcessRow {
                 pid: proc.pid,
                 ppid: proc.ppid,
@@ -1356,7 +1255,7 @@ impl<'a> MonitorState<'a> {
                 start_time_secs: proc.start_time_secs,
             });
         }
-        indices.drop_with(alloc);
+        matching.drop_with(alloc);
     }
 
     fn rebuild_tree_rows(&mut self) using alloc: Alloc<'a> {
@@ -1373,7 +1272,8 @@ impl<'a> MonitorState<'a> {
         }
 
         // 2. Resolve parent index per node, treating ppid == 0 or self-parent as root.
-        let mut parent_idx: Vec<Option<usize>> = Vec::with_capacity(n);
+        let initial = n.min(4096);
+        let mut parent_idx: Vec<Option<usize>> = Vec::with_capacity(initial);
         for proc in self.computed_procs.iter() {
             let parent = if proc.ppid == 0 || proc.ppid == proc.pid {
                 None
@@ -1385,32 +1285,36 @@ impl<'a> MonitorState<'a> {
 
         // 3. Break any multi-node parent cycles defensively so the graph is a strict forest.
         // state: 0 = unvisited, 1 = on current path, 2 = verified acyclic.
-        let mut state: Vec<u8> = Vec::with_capacity(n);
+        let mut state: Vec<u8> = Vec::with_capacity(initial);
         for _ in 0..n {
             state.push(0);
         }
         let mut path: Vec<usize> = Vec::new();
         for start in 0..n {
-            if state[start] != 0 {
+            if state.as_slice().get(start) != Some(&0) {
                 continue;
             }
             path.clear();
             let mut cur = start;
-            loop {
-                state[cur] = 1;
+            while let Some(mark) = state.get_mut_at(cur) {
+                *mark = 1;
                 path.push(cur);
-                match parent_idx[cur] {
-                    Some(p) if state[p] == 0 => cur = p,
-                    Some(p) if state[p] == 1 => {
-                        // Cycle detected: detach `cur` as a root.
-                        parent_idx[cur] = None;
+                let Some(parent) = parent_idx.get_mut_at(cur) else { break };
+                let Some(p) = *parent else { break };
+                match state.as_slice().get(p) {
+                    Some(0) => cur = p,
+                    Some(1) => {
+                        // Cycle detected: detach the current node as a root.
+                        *parent = None;
                         break;
                     }
                     Some(_) | None => break,
                 }
             }
             for &node in path.iter() {
-                state[node] = 2;
+                if let Some(mark) = state.get_mut_at(node) {
+                    *mark = 2;
+                }
             }
         }
 
@@ -1418,7 +1322,7 @@ impl<'a> MonitorState<'a> {
         state.drop_with(alloc);
 
         // 4. Build parent -> children adjacency lists and roots list.
-        let mut children: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut children: Vec<Vec<usize>> = Vec::with_capacity(initial);
         for _ in 0..n {
             children.push(Vec::new());
         }
@@ -1436,7 +1340,7 @@ impl<'a> MonitorState<'a> {
         }
 
         // 5. Compute top-down order iteratively so its reverse is a valid bottom-up post-order.
-        let mut order: Vec<usize> = Vec::with_capacity(n);
+        let mut order: Vec<usize> = Vec::with_capacity(initial);
         // Reuse the cycle walk's scratch space. Each process in the
         // cycle-free forest enters the stack exactly once.
         for &r in roots.iter() {
@@ -1444,42 +1348,53 @@ impl<'a> MonitorState<'a> {
         }
         while let Some(node) = path.pop() {
             order.push(node);
-            for &child in children[node].iter() {
-                path.push(child);
+            if let Some(list) = children.as_slice().get(node) {
+                for &child in list.iter() {
+                    path.push(child);
+                }
             }
         }
         path.drop_with(alloc);
 
         // 6. Bottom-up rollup of subtree CPU, GPU, memory, disk, threads, descendant counts, and filter visibility.
-        let mut subtree_cpu: Vec<f32> = Vec::with_capacity(n);
-        let mut subtree_gpu: Vec<f32> = Vec::with_capacity(n);
-        let mut subtree_mem: Vec<u64> = Vec::with_capacity(n);
-        let mut subtree_disk: Vec<u64> = Vec::with_capacity(n);
-        let mut subtree_threads: Vec<u32> = Vec::with_capacity(n);
-        let mut child_count: Vec<u32> = Vec::with_capacity(n);
-        let mut visible: Vec<bool> = Vec::with_capacity(n);
+        #[derive(Clone, Copy)]
+        struct Subtree<'p> {
+            proc: &'p ComputedProc,
+            cpu: f32,
+            gpu: f32,
+            mem: u64,
+            disk: u64,
+            threads: u32,
+            descendants: u32,
+            visible: bool,
+        }
+        let mut totals: Vec<Subtree<'_>> = Vec::with_capacity(initial);
         for proc in self.computed_procs.iter() {
-            subtree_cpu.push(proc.cpu_pct);
-            subtree_gpu.push(proc.gpu_pct);
-            subtree_mem.push(proc.mem_bytes);
-            subtree_disk.push(proc.disk_bps);
-            subtree_threads.push(proc.threads);
-            child_count.push(0);
-            visible.push(!filtering || matches_filter(proc, query));
+            totals.push(Subtree {
+                proc,
+                cpu: proc.cpu_pct,
+                gpu: proc.gpu_pct,
+                mem: proc.mem_bytes,
+                disk: proc.disk_bps,
+                threads: proc.threads,
+                descendants: 0,
+                visible: !filtering || matches_filter(proc, query),
+            });
         }
 
         for &idx in order.iter().rev() {
-            if let Some(p) = parent_idx[idx] {
-                subtree_cpu[p] = subtree_cpu[p] + subtree_cpu[idx];
-                subtree_gpu[p] = subtree_gpu[p] + subtree_gpu[idx];
-                subtree_mem[p] = subtree_mem[p].saturating_add(subtree_mem[idx]);
-                subtree_disk[p] = subtree_disk[p].saturating_add(subtree_disk[idx]);
-                subtree_threads[p] = subtree_threads[p].saturating_add(subtree_threads[idx]);
-                child_count[p] = child_count[p]
-                    .saturating_add(1)
-                    .saturating_add(child_count[idx]);
-                if visible[idx] {
-                    visible[p] = true;
+            if let (Some(&Some(p)), Some(&child)) =
+                (parent_idx.as_slice().get(idx), totals.as_slice().get(idx))
+            {
+                if let Some(parent) = totals.get_mut_at(p) {
+                    parent.cpu += child.cpu;
+                    parent.gpu += child.gpu;
+                    parent.mem = parent.mem.saturating_add(child.mem);
+                    parent.disk = parent.disk.saturating_add(child.disk);
+                    parent.threads = parent.threads.saturating_add(child.threads);
+                    parent.descendants = parent.descendants.saturating_add(1)
+                        .saturating_add(child.descendants);
+                    parent.visible |= child.visible;
                 }
             }
         }
@@ -1490,38 +1405,29 @@ impl<'a> MonitorState<'a> {
         // 7. Filter roots and child lists to visible nodes, and sort each sibling list by subtree values.
         let sort = self.sort;
         let ascending = self.ascending;
-        let procs = self.computed_procs.as_slice();
-        let scpu = subtree_cpu.as_slice();
-        let sgpu = subtree_gpu.as_slice();
-        let smem = subtree_mem.as_slice();
-        let vis = visible.as_slice();
-
+        let nodes = totals.as_slice();
+        let key = |idx: usize| nodes.get(idx).map(|node| SortKey {
+            cpu: node.cpu,
+            gpu: node.gpu,
+            mem: node.mem,
+            pid: node.proc.pid,
+            name: node.proc.name.as_str(),
+        });
         let cmp_nodes = |&a: &usize, &b: &usize| -> Ordering {
-            compare_rows(
-                sort,
-                ascending,
-                SortKey {
-                    cpu: scpu[a],
-                    gpu: sgpu[a],
-                    mem: smem[a],
-                    pid: procs[a].pid,
-                    name: procs[a].name.as_str(),
-                },
-                SortKey {
-                    cpu: scpu[b],
-                    gpu: sgpu[b],
-                    mem: smem[b],
-                    pid: procs[b].pid,
-                    name: procs[b].name.as_str(),
-                },
-            )
+            match (key(a), key(b)) {
+                (Some(left), Some(right)) => compare_rows(sort, ascending, left, right)
+                    .then_with(|| a.cmp(&b)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => a.cmp(&b),
+            }
         };
 
         let sort_siblings = |list: &mut Vec<usize>| {
             if filtering {
                 // The order before sorting is irrelevant. Each swap removes one invisible PID.
                 for pos in (0..list.len()).rev() {
-                    if !vis[list[pos]] {
+                    if list.as_slice().get(pos).and_then(|&i| nodes.get(i)).is_some_and(|node| !node.visible) {
                         list.remove_swap(pos);
                     }
                 }
@@ -1543,7 +1449,7 @@ impl<'a> MonitorState<'a> {
             ancestor_mask: u64,
         }
 
-        let mut stack: Vec<DfsFrame> = Vec::with_capacity(n);
+        let mut stack: Vec<DfsFrame> = Vec::with_capacity(initial);
         let root_count = roots.len();
         for (pos, &r) in roots.iter().enumerate().rev() {
             stack.push(DfsFrame {
@@ -1555,6 +1461,11 @@ impl<'a> MonitorState<'a> {
         }
 
         while let Some(frame) = stack.pop() {
+            let (Some(node), Some(list)) = (nodes.get(frame.node), children.as_slice().get(frame.node)) else {
+                break;
+            };
+            let proc = node.proc;
+            let node_children = list.as_slice();
             let ancestor_mask = frame.ancestor_mask;
             let mut tree_prefix = String::new();
             if frame.depth > 0 {
@@ -1574,8 +1485,6 @@ impl<'a> MonitorState<'a> {
                 }
             }
 
-            let proc = &self.computed_procs[frame.node];
-            let node_children = children[frame.node].as_slice();
             let has_children = !node_children.is_empty();
             // Auto-expand filtered branches so matching descendants stay visible.
             let collapsed = has_children && !filtering && self.collapsed.contains(&proc.pid);
@@ -1588,7 +1497,7 @@ impl<'a> MonitorState<'a> {
                 collapsed,
                 is_last_sibling: frame.is_last,
                 ancestor_mask,
-                child_count: child_count[frame.node],
+                child_count: node.descendants,
                 tree_prefix,
                 name: String::from_str(proc.name.as_str()),
                 cwd: String::from_str(proc.cwd.as_str()),
@@ -1598,16 +1507,16 @@ impl<'a> MonitorState<'a> {
                     .as_ref()
                     .map(|p| String::from_str(p.as_str())),
                 cpu_pct: proc.cpu_pct,
-                subtree_cpu_pct: subtree_cpu[frame.node],
+                subtree_cpu_pct: node.cpu,
                 gpu_pct: proc.gpu_pct,
-                subtree_gpu_pct: subtree_gpu[frame.node],
+                subtree_gpu_pct: node.gpu,
                 gpu_queues: proc.gpu_queues,
                 mem_bytes: proc.mem_bytes,
-                subtree_mem_bytes: subtree_mem[frame.node],
+                subtree_mem_bytes: node.mem,
                 disk_bps: proc.disk_bps,
-                subtree_disk_bps: subtree_disk[frame.node],
+                subtree_disk_bps: node.disk,
                 threads: proc.threads,
-                subtree_threads: subtree_threads[frame.node],
+                subtree_threads: node.threads,
                 start_time_secs: proc.start_time_secs,
             });
 
@@ -1631,13 +1540,7 @@ impl<'a> MonitorState<'a> {
         stack.drop_with(alloc);
         roots.drop_with(alloc);
         children.drop_with_alloc_elems(alloc);
-        visible.drop_with(alloc);
-        child_count.drop_with(alloc);
-        subtree_threads.drop_with(alloc);
-        subtree_disk.drop_with(alloc);
-        subtree_mem.drop_with(alloc);
-        subtree_gpu.drop_with(alloc);
-        subtree_cpu.drop_with(alloc);
+        totals.drop_with(alloc);
     }
 }
 
@@ -1693,18 +1596,19 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 fn format_u32_decimal(mut v: u32, buf: &mut [u8; 10]) -> &str {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + u8::try_from(v % 10).expect("decimal digit fits in u8");
+    let mut digits = buf.len();
+    for slot in buf.iter_mut().rev() {
+        let Ok(digit) = u8::try_from(v % 10) else { return "" };
+        *slot = b'0' + digit;
+        digits -= 1;
         v /= 10;
         if v == 0 {
             break;
         }
     }
-    match core::str::from_utf8(&buf[i..]) {
-        Ok(s) => s,
-        Err(_) => "",
+    match buf.get(digits..).map(core::str::from_utf8) {
+        Some(Ok(s)) => s,
+        Some(Err(_)) | None => "",
     }
 }
 
