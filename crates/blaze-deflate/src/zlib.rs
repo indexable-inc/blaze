@@ -170,13 +170,11 @@ pub struct ZlibDecoder<A: Allocator> {
     frame: Frame,
 }
 
-impl<A: Allocator + Clone> ZlibDecoder<A> {
+impl<A: Allocator> ZlibDecoder<A> {
     pub fn new_in(limits: Limits, alloc: A) -> ZlibDecoder<A> {
         ZlibDecoder { inflate: Inflate::new_in(limits, alloc), frame: Frame::NEW }
     }
-}
 
-impl<A: Allocator> ZlibDecoder<A> {
     /// Takes what it can of `input`, appending the output to `out`; see [`Inflate::feed`].
     pub fn feed<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<Fed, Error> {
         let mut at = 0;
@@ -303,13 +301,11 @@ pub struct ZlibEncoder<A: Allocator> {
     head: Begun,
 }
 
-impl<A: Allocator + Clone> ZlibEncoder<A> {
+impl<A: Allocator> ZlibEncoder<A> {
     pub fn new_in(level: Level, alloc: A) -> ZlibEncoder<A> {
         ZlibEncoder { deflate: Deflate::new_in(level, alloc), level, adler: Adler32::new(), head: Begun::No }
     }
-}
 
-impl<A: Allocator> ZlibEncoder<A> {
     fn start<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
         if self.head == Begun::No {
             let flg = match self.level {

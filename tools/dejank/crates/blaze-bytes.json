@@ -34,6 +34,16 @@
         "crates/blaze-bytes/src/le.rs",
         "crates/blaze-bytes/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Compare all four little-endian widths against checked slices and replace test vectors with fixed arrays.",
+      "mechanism": "Keep the panic oracle and compare each infallible reader with its checked counterpart for valid offsets. Derive the UTF-8 oracle buffer size from the longest fixture. Three 10-byte insertions into 299 bytes require 329 bytes and could overrun the original 312-byte array.",
+      "files": [
+        "crates/blaze-bytes/src/le.rs",
+        "crates/blaze-bytes/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,6 +65,10 @@
     },
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review only. Public const get_u16/get_u32/get_u64/get_u128 retain the Stage-0 loop because checked split and chunk methods are unsupported. The offset guard and i < width <= len - at prove both indices in bounds. Short checked reads return None. The infallible u16/u32/u64/u128 assertion preserves the documented panic and the diagnostic required by a_read_past_the_end_panics.",
-    "H376 static review only. The checked readers remain const and the infallible readers preserve the caller location and short-read diagnostic."
+    "H376 static review only. The checked readers remain const and the infallible readers preserve the caller location and short-read diagnostic.",
+    {
+      "lane": "H408",
+      "summary": "Retained le::u16, u32, u64 and u128 because crates/blaze-std/src/lib.rs:531 re-exports the module as bstd::bytes::le. crates/syntax/src/image.rs:16 and crates/syntax-tree/src/flat/image.rs:27 use the checked get_u32. No direct calls to the panicking readers found."
+    }
   ]
 }

@@ -49,7 +49,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Box, Erased, Vec, cap, replace_linear,
+    Erased, Vec, cap, replace_linear,
     planted::{NoPlant, Planted},
 };
 
@@ -326,8 +326,8 @@ impl<B: Allocator> Ring<'_, B> {
         let head = self.window.get(start..start + first).ok_or(full)?;
         let tail = self.window.get(..pending - first).ok_or(full)?;
         self.out.try_reserve(pending).map_err(Why::Alloc)?;
-        self.out.extend_from_slice(head);
-        self.out.extend_from_slice(tail);
+        self.out.try_extend_from_slice(head).map_err(Why::Alloc)?;
+        self.out.try_extend_from_slice(tail).map_err(Why::Alloc)?;
         *self.flushed = at;
         Ok(())
     }
@@ -992,47 +992,59 @@ fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize, full: W
 /// A streaming inflater appending to the caller's vector: see the module. `P` is the plant seam
 /// (D165): shipped code names [`Inflate`], this with [`NoPlant`].
 pub struct PlantedInflate<A: Allocator, P> {
-    core: Box<Core<P>, A>,
+    // A failed allocation is terminal and reported by both feed and finish.
+    core: Result<cap::Box<Core<P>>, Error>,
     window: cap::Vec<u8>,
-    storage: A,
+    storage: Erased<A>,
     /// Bytes of the window already appended to the caller's output.
     flushed: u64,
 }
 
 impl<A: Allocator, P> Drop for PlantedInflate<A, P> {
     fn drop(&mut self) {
-        replace_linear(&mut self.window, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        with alloc = self.storage.handle() {
+            replace_linear(&mut self.window, cap::Vec::new()).free();
+            let ended = Error::new(Format::Deflate, 0, Why::Truncated);
+            if let Ok(core) = replace_linear(&mut self.core, Err(ended)) {
+                core.free();
+            }
+        }
     }
 }
 
 /// The inflater as it ships: [`PlantedInflate`] with no plant.
 pub type Inflate<A> = PlantedInflate<A, NoPlant>;
 
-impl<A: Allocator + Clone> PlantedInflate<A, NoPlant> {
+impl<A: Allocator> PlantedInflate<A, NoPlant> {
     /// An inflater held to `limits`, its window and tables in `alloc`.
     pub fn new_in(limits: Limits, alloc: A) -> Inflate<A> {
         PlantedInflate::new_planted(limits, alloc, NoPlant)
     }
 }
 
-impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
+impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
     /// [`Inflate::new_in`] with its plant seam: `plant` is a control's [`DeflatePlant`].
     pub fn new_planted(limits: Limits, alloc: A, plant: P) -> PlantedInflate<A, P> {
-        PlantedInflate {
-            core: Box::new_in(Core::new(limits, Path::Careful, plant), alloc.clone()),
-            window: {
-                let storage = Erased::new(&alloc);
-                with alloc = storage.handle() { cap::Vec::from_elem(0u8, WINDOW) }
-            },
-            storage: alloc,
-            flushed: 0,
-        }
+        let storage = Erased::new(alloc);
+        let (core, window) = with alloc = storage.handle() {
+            match cap::Box::try_new(Core::new(limits, Path::Careful, plant)) {
+                Err(refused) => (Err(Error::new(Format::Deflate, 0, Why::Alloc(refused.why))), cap::Vec::new()),
+                Ok(core) => match cap::Vec::try_from_elem(0u8, WINDOW) {
+                    Ok(window) => (Ok(core), window),
+                    Err(why) => {
+                        core.free();
+                        (Err(Error::new(Format::Deflate, 0, Why::Alloc(why))), cap::Vec::new())
+                    }
+                },
+            }
+        };
+        PlantedInflate { core, window, storage, flushed: 0 }
     }
-}
 
-impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
     pub(crate) fn set_window(&mut self, window: usize) {
-        self.core.window = window;
+        if let Ok(core) = &mut self.core {
+            core.window = window;
+        }
     }
 
     /// Takes what it can of `input`, appending the output it makes to `out`. Once the stream has
@@ -1040,7 +1052,7 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
     /// was made before it, which the caller must not take as the stream's output.
     pub fn feed<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<Fed, Error> {
         let mut at = 0usize;
-        let core = &mut *self.core;
+        let core = self.core.as_mut().map_err(|error| *error)?;
         let mut ring = Ring { window: &mut self.window, flushed: &mut self.flushed, out };
         if let State::Failed(why) = core.state {
             return Err(Error::new(Format::Deflate, core.taken, why));
@@ -1057,17 +1069,20 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
 
     /// Whether the final block has ended.
     pub fn is_done(&self) -> bool {
-        self.core.state == State::Done
+        matches!(&self.core, Ok(core) if core.state == State::Done)
     }
 
     /// The input ended: an error unless the stream did.
     pub fn finish(&self) -> Result<(), Error> {
-        self.core.finish()
+        self.core.as_ref().map_err(|error| *error)?.finish()
     }
 
     /// The whole bytes read past the final block: the next thing's (see the module).
     pub fn tail(&self) -> &[u8] {
-        self.core.tail()
+        match &self.core {
+            Ok(core) => core.tail(),
+            Err(_) => &[],
+        }
     }
 
     /// Bytes of output so far.
@@ -1077,7 +1092,10 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
 
     /// Bytes of input taken so far, the bit buffer's included.
     pub fn taken(&self) -> u64 {
-        self.core.taken
+        match &self.core {
+            Ok(core) => core.taken,
+            Err(_) => 0,
+        }
     }
 }
 

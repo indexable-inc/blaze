@@ -1,9 +1,7 @@
 //! RFC 8878 §4.1 Finite State Entropy (FSE) tables, sequence code tables, and bitstreams.
 
-use core::alloc::Allocator;
-
 use blaze_own::blaze_int::Cast;
-use blaze_own::{AllocFailure, Int, Pow2Array, Vec, low_u32};
+use blaze_own::{AllocFailure, Int, Pow2Array, low_u32};
 
 use crate::ZstdError;
 
@@ -276,15 +274,15 @@ impl<'a> FwdBitReader<'a> {
 }
 
 /// Forward LSB-first bit writer for RFC 8878 §4.1.1 FSE distribution headers.
-pub(crate) struct FwdBitWriter<'a, A: Allocator> {
-    out: &'a mut Vec<u8, A>,
+pub(crate) struct FwdBitWriter<F> {
+    write_byte: F,
     buf: u64,
     bits: u32,
 }
 
-impl<'a, A: Allocator> FwdBitWriter<'a, A> {
-    pub(crate) fn new(out: &'a mut Vec<u8, A>) -> Self {
-        Self { out, buf: 0, bits: 0 }
+impl<F: FnMut(u8) -> Result<(), AllocFailure>> FwdBitWriter<F> {
+    pub(crate) fn new(write_byte: F) -> Self {
+        Self { write_byte, buf: 0, bits: 0 }
     }
 
     #[inline]
@@ -296,25 +294,25 @@ impl<'a, A: Allocator> FwdBitWriter<'a, A> {
         self.buf |= masked << self.bits;
         self.bits += n;
         while self.bits >= 8 {
-            self.out.try_push(self.buf.truncate_to::<u8>()).map_err(|r| r.why)?;
+            (self.write_byte)(self.buf.truncate_to::<u8>())?;
             self.buf >>= 8;
             self.bits -= 8;
         }
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<(), AllocFailure> {
+    pub(crate) fn finish(mut self) -> Result<(), AllocFailure> {
         if self.bits > 0 {
-            self.out.try_push(self.buf.truncate_to::<u8>()).map_err(|r| r.why)?;
+            (self.write_byte)(self.buf.truncate_to::<u8>())?;
         }
         Ok(())
     }
 }
 
-fn write_fse_header_inner<A: Allocator>(
+fn write_fse_header_inner(
     norm: &[i16],
     accuracy_log: u8,
-    out: &mut Vec<u8, A>,
+    write_byte: impl FnMut(u8) -> Result<(), AllocFailure>,
 ) -> Result<bool, AllocFailure> {
     if !(5..=MAX_FSE_LOG).contains(&accuracy_log) || norm.len() > MAX_FSE_SYMBOLS {
         return Ok(false);
@@ -334,7 +332,7 @@ fn write_fse_header_inner<A: Allocator>(
         return Ok(false);
     }
 
-    let mut bw = FwdBitWriter::new(out);
+    let mut bw = FwdBitWriter::new(write_byte);
     bw.write(u32::from(accuracy_log - 5), 4)?;
 
     let mut remaining: i32 = table_size + 1;
@@ -392,14 +390,14 @@ fn write_fse_header_inner<A: Allocator>(
     Ok(true)
 }
 
-/// Write an RFC 8878 §4.1.1 FSE distribution header for `norm` (`accuracy_log` in `5..=9`) into
-/// `out`. Exact inverse of [`FseDecTable::decode_header_and_build`].
-pub(crate) fn write_fse_header<A: Allocator>(
+/// Write an RFC 8878 §4.1.1 FSE distribution header for `norm` (`accuracy_log` in `5..=9`) one
+/// byte at a time. Exact inverse of [`FseDecTable::decode_header_and_build`].
+pub(crate) fn write_fse_header(
     norm: &[i16],
     accuracy_log: u8,
-    out: &mut Vec<u8, A>,
+    write_byte: impl FnMut(u8) -> Result<(), AllocFailure>,
 ) -> Result<(), ZstdError> {
-    if !write_fse_header_inner(norm, accuracy_log, out)? {
+    if !write_fse_header_inner(norm, accuracy_log, write_byte)? {
         return Err(ZstdError::CorruptFse);
     }
     Ok(())

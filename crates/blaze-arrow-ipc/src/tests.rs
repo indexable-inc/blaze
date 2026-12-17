@@ -1,4 +1,4 @@
-use std::{alloc::Global, borrow::ToOwned, format, string::ToString, vec};
+use std::{alloc::Global, borrow::ToOwned, format, string::ToString};
 
 use blaze_columns::{Batch, Column, Field, Scalar, Texts, Type, Values};
 use blaze_own::Vec;
@@ -17,8 +17,8 @@ fn texts(values: &[&str]) -> Texts<Global> {
     out
 }
 
-fn fields() -> std::vec::Vec<Field<Global>> {
-    vec![
+fn fields() -> [Field<Global>; 11] {
+    [
         Field::new("flag", Type::One(Scalar::Bool), true),
         Field::new("small", Type::One(Scalar::I32), true),
         Field::new("t_ns", Type::One(Scalar::I64), false),
@@ -198,6 +198,18 @@ fn a_cut_stream_and_another_batch_are_refused() {
     assert_eq!(writer.write(&batch(["a", "b"], ["x", "y", "z"]), &mut out), Err(IpcError::Failed));
     writer.finish(&mut out);
     assert_eq!(out, stream(&fields()[..1], &[], &[], Global).unwrap());
+}
+
+#[test]
+fn finish_restores_the_prefix_if_the_schema_does_not_fit() {
+    let storage = blaze_own::Inline::<2048>::new();
+    let output = blaze_own::Inline::<2048>::new();
+    let prefix = [0x55u8; 2032];
+    let mut out = Vec::with_capacity_in(2048, &output);
+    out.extend_from_slice(&prefix);
+    let writer = StreamWriter::new(&[], &[], &storage);
+    writer.finish(&mut out);
+    assert_eq!(out.as_slice(), prefix.as_slice());
 }
 
 #[test]

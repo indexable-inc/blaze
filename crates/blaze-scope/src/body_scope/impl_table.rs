@@ -17,7 +17,7 @@ use core::fmt;
 
 use blaze_id::ItemKey;
 use blaze_own::blaze_int::idx;
-use blaze_own::{Alloc, Arena, Bump, FrameStringIdx, FrameVecIdx, Int};
+use blaze_own::{Alloc, Arena, Bump, Int};
 
 use super::{BodyScope, BodyScopeRefusal};
 use crate::guarded::GuardedVec;
@@ -133,15 +133,20 @@ impl<'o> ModulesSide<'o> {
         }
         u32::try_from(total).map_err(|_| ItemsRecordError::TooBig { what: "impl module chains" })?;
         let chains = arena.put_iter((0..modules).map(|_| ModuleChain { row: 0, end: 0 }));
-        let mut ancestors = FrameVecIdx::<ItemKey, u32>::with_capacity_in(&arena, total);
+        let ancestors = arena.put_iter((0..total).map(|_| ItemKey(c.key.0)));
+        let mut at = 0usize;
         let mut previous_module = None;
         for r in order.iter() {
             if previous_module != Some(r.module) {
                 previous_module = Some(r.module);
                 let module = item(r)?.module;
-                ancestors.extend_from_slice(&arena, chain(module));
+                let keys = chain(module);
+                let end = at.checked_add(keys.len()).ok_or(ItemsRecordError::TooBig { what: "impl module chains" })?;
+                ancestors.get_mut(at..end).ok_or(ItemsRecordError::Short { what: "impl module chains", at })?
+                    .copy_from_slice(keys);
                 let entry = chains.get_mut(idx(r.module)).ok_or(ItemsRecordError::NotListed { module })?;
-                entry.end = u32::try_from(ancestors.len()).map_err(|_| ItemsRecordError::TooBig { what: "impl module chains" })?;
+                entry.end = u32::try_from(end).map_err(|_| ItemsRecordError::TooBig { what: "impl module chains" })?;
+                at = end;
             }
         }
 
@@ -160,14 +165,20 @@ impl<'o> ModulesSide<'o> {
             }
             r.header = range;
         }
-        let mut text = FrameStringIdx::<u32>::with_capacity_in(&arena, idx(range.end));
+        let text = arena.put_iter((0..idx(range.end)).map(|_| 0u8));
         let mut previous_header = None;
         for r in order.iter() {
             if previous_header != Some(r.header) {
                 previous_header = Some(r.header);
-                text.push_str(&arena, item(r)?.header);
+                let start = idx(r.header.start);
+                let header = item(r)?.header.as_bytes();
+                let dst = text.get_mut(start..idx(r.header.end)).filter(|dst| dst.len() == header.len())
+                    .ok_or(ItemsRecordError::Short { what: "impl headers", at: start })?;
+                dst.copy_from_slice(header);
             }
         }
+        let text = core::str::from_utf8(text)
+            .map_err(|err| ItemsRecordError::Utf8 { what: "impl headers", at: err.valid_up_to() })?;
 
         order.sort_unstable_by_key(|r| (source.get(idx(r.source)).map(|i| i.key), r.source));
         let mut rows = GuardedVec::with_capacity_in(source.len(), out.alloc());
@@ -177,7 +188,7 @@ impl<'o> ModulesSide<'o> {
             rows.push(filed_row(c, i, scratch)?);
         }
         let headers = arena.put_iter(order.iter().map(|r| r.header));
-        Ok(ModulesSide { rows, chains, ancestors: ancestors.into_slice(), headers, text: text.into_str() })
+        Ok(ModulesSide { rows, chains, ancestors, headers, text })
     }
 
     /// The chain of `module` (a module a row is written in), itself first.

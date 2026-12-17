@@ -218,7 +218,7 @@ fn bomb_limits_and_header_refusals() {
 
     // Checksum mismatch refusal.
     let mut bad_cksum = blaze_hex::decode_in(SHORT_L3_CHECK_HEX, alloc).expect("hex");
-    if let Some(last) = bad_cksum.last_mut() {
+    if let Some(last) = bad_cksum.as_mut_slice().last_mut() {
         *last ^= 0x01;
     }
     assert!(matches!(
@@ -582,6 +582,8 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
     for level in [Level::Fast, Level::Default] {
         let opts = CompressOpts { level, checksum: true };
         let plain = enc.compress(sample, opts).expect("plain compress");
+        let plain_d = dec.decompress(plain.as_slice(), ZstdLimits::SHIPPED).expect("plain decode");
+        assert_eq!(plain_d.as_slice(), sample);
         let with_dict = enc.compress_with_dict(sample, &dict, opts).expect("dict compress");
         enc.compress_with_dict(sample, &other, opts).expect("switch dictionary");
         let again = enc.compress_with_dict(sample, &dict, opts).expect("restore dictionary");
@@ -601,14 +603,30 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
         let sample2 = b"use core::slice;\n#[inline]\n#[must_use]\npub fn len(s: &[u8]) -> usize { s.len() }\n";
         let with_dict2 = compress_with_dict_in(sample2, &dict, opts, alloc).expect("dict compress 2");
         let mut out2 = OwnVec::new_in(alloc);
+        out2.extend_from_slice(b"prefix");
+        let prefix = out2.len();
         dec.decompress_with_dict_into(with_dict2.as_slice(), dict.bytes(), ZstdLimits::SHIPPED, &mut out2)
             .expect("dict decompress 2");
-        assert_eq!(out2.as_slice(), sample2, "{level:?}: second frame round-trip mismatch");
+        assert_eq!(out2.as_slice().get(..prefix), Some(b"prefix".as_slice()));
+        assert_eq!(
+            out2.as_slice().get(prefix..),
+            Some(sample2.as_slice()),
+            "{level:?}: second frame round-trip mismatch",
+        );
 
         // Wrong dictionary must fail checksum (or offset) verification!
         let wrong_dict = b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
         let bad = decompress_with_dict_in(with_dict.as_slice(), wrong_dict, ZstdLimits::SHIPPED, alloc);
         assert!(bad.is_err(), "{level:?}: wrong dictionary must not match checksum");
+        let bad_append = dec.decompress_with_dict_into(
+            with_dict.as_slice(),
+            wrong_dict,
+            ZstdLimits::SHIPPED,
+            &mut out2,
+        );
+        assert!(bad_append.is_err());
+        assert_eq!(out2.as_slice().get(..prefix), Some(b"prefix".as_slice()));
+        assert_eq!(out2.as_slice().get(prefix..), Some(sample2.as_slice()));
     }
 
     // Empty input and multi-block (> 128 KiB) input with dictionary.

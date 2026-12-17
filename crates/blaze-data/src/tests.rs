@@ -21,6 +21,21 @@ fn heap() -> Heap {
     blaze_own::testing::heap().alloc()
 }
 
+#[test]
+fn extracting_list_and_bytes_transfers_the_original_buffers() {
+    let bytes = blaze_own::Vec::from_slice_in(b"hi", heap());
+    let data = bytes.as_ptr();
+    let list = blaze_own::Vec::from_array_in([Value::Null, Value::Bytes(bytes)], heap());
+    let items = list.as_ptr();
+    let mut children = Value::List(list).into_list().unwrap();
+    assert_eq!(children.as_ptr(), items);
+    let bytes = children.pop().unwrap().into_bytes().unwrap();
+    assert_eq!(bytes.as_ptr(), data);
+    assert_eq!(bytes.as_slice(), b"hi");
+    assert!(children.pop().unwrap().into_bytes().is_none());
+    assert!(Value::<Heap>::Null.into_list().is_none());
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn std_types_are_read_and_written_strictly() {

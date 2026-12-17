@@ -130,14 +130,14 @@ fn every_refusal_names_its_offset() {
 
 #[test]
 fn encode_append_pads_only_the_last_piece() {
-    // Past 48 bytes the encoder works in pieces; only the whole input's end is padded.
-    let input: std::vec::Vec<u8> = (0..=100u8).collect();
+    // Exercise alphabet-specific symbols and a partial final quantum.
+    let input = [0xfb; 101];
     let mut buf = [0u8; 200];
     let n = STANDARD.encode_into(&input, &mut buf).unwrap();
     assert_eq!(enc(STANDARD, &input).as_bytes(), &buf[..n]);
     assert_eq!(STANDARD.padding(), Padding::Padded);
     // The bytes form appends the same symbols after what the vector held.
-    for engine in [STANDARD, URL_SAFE_NO_PAD] {
+    for engine in ENGINES {
         let mut bytes = blaze_own::Vec::new_in(heap());
         bytes.extend_from_slice(b"Basic ");
         engine.encode_append_bytes(&input, &mut bytes);

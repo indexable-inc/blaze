@@ -33,6 +33,14 @@
       "summary": "Audit scanner code and fixtures for executable macros, lint allowances and lost errors.",
       "mechanism": "Inspect the scanner, buffers and both test modules. The lexer maps its offset to ScanError::Text with the file. All macro_rules! occurrences are documentation, comments or scanner inputs.",
       "files": []
+    },
+    {
+      "pr": null,
+      "lane": "H408",
+      "severity": "P1",
+      "summary": "Audit scanner ownership, public bounds and feature-list transfer to scope.",
+      "mechanism": "Checked cap::Vec and cap::String teardown in buffers.rs and lib.rs and the only workspace adapter in blaze-scope. No source changes needed.",
+      "files": []
     }
   ],
   "open": [],
@@ -51,6 +59,7 @@
     "H293 found no unordered hash containers or executable Stage-0 traps. FeatureNames sorts and deduplicates both lists before removing declared names from mentions. Added reverse discovery order coverage with repeated and overlapping mentions. Escaped the C-string include fixture without changing scanner input. Static review only, without compilation or tests.",
     "H322 reviewed scanner limits, ordered and deduplicated output, exhaustive token handling and forbid(unsafe_code). No wire, float or alignment operations needed changes. Static review only, without compilation or tests.",
     "H356 found no production casts or legacy vectors. The scanner already uses cap::Vec and cap::String. FeatureNames::into_parts transfers its vector and allocator to scope, leaving an empty vector for teardown. Source review only, without compilation or tests.",
-    "H385 found no compiled macro definitions, allow attributes or discarded failures. Reviewed buffers.rs, jump_tests.rs, lib.rs and tests.rs. No source edits were needed. Source review only."
+    "H385 found no compiled macro definitions, allow attributes or discarded failures. Reviewed buffers.rs, jump_tests.rs, lib.rs and tests.rs. No source edits were needed. Source review only.",
+    "H408 found no legacy Vec, Frame containers, executable macro_rules! definitions or explicit production panic, unwrap or expect sites. crates/blaze-scope/src/lib_features.rs consumes Listed and crates/blaze-scope/src/guarded.rs transfers FeatureNames::into_parts without copying. Both use the original allocator for teardown. Static review only."
   ]
 }

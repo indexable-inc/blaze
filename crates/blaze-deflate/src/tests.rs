@@ -373,7 +373,11 @@ fn stored_blocks_cover_empty_and_exact_boundaries() {
 fn ignored_alignment_bits_do_not_hide_trailing_bytes() {
     // RFC 1951 ignores the five bits after the stored block header.
     let raw = [0xf9, 0, 0, 0xff, 0xff, 42];
-    assert_eq!(crate::inflate_prefix(&raw, LOOSE, heap(), &mut empty()), Ok(5));
+    let mut out = empty();
+    assert_eq!(crate::inflate_prefix(&raw, LOOSE, heap(), &mut out), Ok(5));
+    let literal = [0x4b, 0x04, 0x00, 42];
+    assert_eq!(crate::inflate_prefix(&literal, LOOSE, heap(), &mut out), Ok(3));
+    assert_eq!(out.as_slice(), b"a");
     let extra = Err(Why::AfterEnd { extra: 1 });
     assert_eq!(inflate(&raw, LOOSE, heap(), &mut empty()).map_err(|e| e.why), extra);
     let z = [0x78, 1, 3, 0, 0, 0, 0, 1, 42];
@@ -842,6 +846,33 @@ fn encoder_refusals_are_terminal() {
     assert_eq!(encoder.write(b"more", &mut out), result);
     assert_eq!(encoder.finish(&mut out), result);
     assert!(out.is_empty());
+}
+
+#[test]
+fn inflater_scratch_refusals_are_terminal() {
+    for at in 0..2 {
+        let fail = blaze_own::testing::FailAt::at(heap(), at);
+        let mut decoder = crate::Inflate::new_in(LOOSE, &fail);
+        let mut out = empty();
+        let error = decoder.feed(&[3, 0], &mut out).expect_err("scratch");
+        assert!(matches!(error.why, Why::Alloc(_)));
+        assert_eq!(decoder.finish(), Err(error));
+        assert_eq!(decoder.feed(&[], &mut out), Err(error));
+        assert!(out.is_empty());
+        assert_eq!(fail.seen(), at + 1);
+    }
+}
+
+#[test]
+fn split_gzip_matches_one_shot() {
+    let mut encoder = crate::GzipEncoder::new_in(Level::Default, heap());
+    let mut out = empty();
+    encoder.write(b"one", &mut out).expect("first piece");
+    encoder.write(b"two", &mut out).expect("second piece");
+    encoder.finish(&mut out).expect("trailer");
+    let mut whole = empty();
+    gzip(b"onetwo", Level::Default, heap(), &mut whole).expect("member");
+    assert_eq!(out.as_slice(), whole.as_slice());
 }
 
 #[test]

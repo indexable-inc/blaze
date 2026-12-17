@@ -69,6 +69,17 @@
         "crates/blaze-glob/src/lib.rs",
         "crates/blaze-glob/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Migrate Tree::list and glob_in to cap::Vec and cap::String under using alloc.",
+      "mechanism": "Remove the allocator parameter from Tree. Return DirEntry listings and GlobEntry paths with Result<(), E> instead of allocator-bearing GlobError. WalkError distinguishes pattern and traversal allocation failures. Guard listings, queued names, traversal state and partial output. Use cap::BTreeMap and cap::BTreeSet for recursive walks and release edge keys explicitly. Port Mem, compare results by reference, cover directory errors followed by matches and remove reference-matcher std vectors. Propagate allocation refusal from the component parser and match rows through WalkError::Alloc. Preserve standalone Pattern construction and matching contracts.",
+      "files": [
+        "crates/blaze-glob/src/lib.rs",
+        "crates/blaze-glob/src/tests.rs",
+        "crates/blaze-glob/src/path/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -84,6 +95,7 @@
     "H234 static audit found no Stage-0 or blaze-own/blaze-sim signature issues. Both matchers take valid UTF-8, and traversal follows the sorted Tree listing.",
     "H260 source review found no listed Stage-0 methods, let-chains or precise capture syntax. Reviewed both matchers and sorted traversal. No builds or tests run.",
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static review. Pattern matching uses one row cell per character boundary."
+    "H330 static review. Pattern matching uses one row cell per character boundary.",
+    "H408 static audit. Only crates/blaze-glob/src/tests.rs implements Tree or calls glob_in. No external GlobError consumer. crates/blaze-std/src/glob.rs re-exports Pattern, PatternError and Refusal only. Restored the exhaustive three-variant Refusal enum for that explicit re-export at crates/blaze-std/src/glob.rs:15. No external exhaustive match found. Pattern::new_in and Pattern::matches keep their signatures for crates/blaze-manifest/src/layout/mod.rs, crates/blaze-sh/src/machine.rs, crates/blaze-new/src/lib.rs and bstd users. Standalone Pattern::new_in, Pattern::matches and Clone still use infallible growth. No legacy Vec, Frame containers, local macros or direct production panic sites remain. No compilation or tests ran."
   ]
 }

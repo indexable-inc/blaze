@@ -2,7 +2,7 @@
 //! ignore patterns (git's `t3070-wildmatch.sh` rows that are about one path), every refusal,
 //! and the matcher against a naive recursive reference as a property.
 
-use std::{string::String as StdString, vec::Vec as StdVec};
+use std::string::String as StdString;
 
 use blaze_sim::{Config, check};
 
@@ -159,21 +159,30 @@ fn refusals_name_their_offset() {
 
 /// A naive recursive matcher over the same language, the spec the iterative one is held to.
 mod reference {
+    use core::str::Split;
+
     pub fn matches(pattern: &str, path: &str) -> bool {
-        let pattern: Vec<&str> = pattern.split('/').collect();
-        let path: Vec<&str> = if path.is_empty() { Vec::new() } else { path.split('/').collect() };
-        segments(&pattern, &path)
+        let mut names = path.split('/');
+        if path.is_empty() {
+            let _empty = names.next();
+        }
+        segments(pattern.split('/'), names)
     }
 
-    use std::vec::Vec;
-
-    fn segments(pattern: &[&str], path: &[&str]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some((&"**", [])) => !path.is_empty(),
-            Some((&"**", rest)) => (0..=path.len()).any(|skip| segments(rest, &path[skip..])),
-            Some((first, rest)) => match path.split_first() {
-                Some((name, tail)) => segment(first.as_bytes(), name.as_bytes()) && segments(rest, tail),
+    fn segments(mut pattern: Split<'_, char>, mut path: Split<'_, char>) -> bool {
+        match pattern.next() {
+            None => path.next().is_none(),
+            Some("**") if pattern.clone().next().is_none() => path.next().is_some(),
+            Some("**") => loop {
+                if segments(pattern.clone(), path.clone()) {
+                    break true;
+                }
+                if path.next().is_none() {
+                    break false;
+                }
+            },
+            Some(first) => match path.next() {
+                Some(name) => segment(first.as_bytes(), name.as_bytes()) && segments(pattern, path),
                 None => false,
             },
         }
@@ -196,21 +205,24 @@ fn property_matches_the_recursive_reference() {
     check(Config::DEFAULT, |tape| {
         let draw = |label: &'static str, wild: bool| -> StdString {
             let count: usize = tape.int_in(1..=4, label);
-            let mut segments: StdVec<StdString> = StdVec::new();
+            let mut text = StdString::new();
             for _ in 0..count {
                 let choice: u8 = tape.int_in(0..=if wild { 6 } else { 2 }, label);
                 let segment = match choice {
-                    0 => StdString::from("a"),
-                    1 => StdString::from("b"),
-                    2 => StdString::from("ab"),
-                    3 => StdString::from("*"),
-                    4 => StdString::from("**"),
-                    5 => StdString::from("a*"),
-                    _ => StdString::from("?b"),
+                    0 => "a",
+                    1 => "b",
+                    2 => "ab",
+                    3 => "*",
+                    4 => "**",
+                    5 => "a*",
+                    _ => "?b",
                 };
-                segments.push(segment);
+                if !text.is_empty() {
+                    text.push('/');
+                }
+                text.push_str(segment);
             }
-            segments.join("/")
+            text
         };
         let pattern = draw("pattern", true);
         let path = draw("path", false);

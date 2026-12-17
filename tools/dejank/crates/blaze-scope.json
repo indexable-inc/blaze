@@ -458,12 +458,26 @@
         "crates/blaze-scope/src/units.rs",
         "crates/blaze-scope/src/units/macro_side.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H408",
+      "severity": "P1",
+      "summary": "Remove frame containers, migrate compression scratch and make CrateGraph::wave return Option<u32>.",
+      "mechanism": "Guard cap::Box in the parallel block queue and consume it under the same shared bump. Fill arena slices directly for alignment, module chains, headers and decoded origins. Reuse guarded cap::Vec scratch through ZstdEncoder::compress_to. Propagate allocation failures from delta encoding because four five-byte varints and one tag can exceed the 20-byte raw row reservation. Check payload, key and call-part ranges and share padding across hashing and writing. Propagate the checked wave lookup through waves.",
+      "files": [
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/body_scope/impl_table.rs",
+        "crates/blaze-scope/src/expansion_records.rs",
+        "crates/blaze-scope/src/graph.rs",
+        "crates/blaze-scope/src/resolve.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "H385. Require graph-bound IDs or typed lookup failures for CrateGraph::{get,wave,externs} and Names::{krate,edition,root}. Port callers together and remove the panicking entry points.",
+      "summary": "H408. Require graph-bound IDs or typed lookup failures for CrateGraph::{get,externs} and Names::{krate,edition,root}. Port callers together and remove the panicking entry points.",
       "files": [
         "crates/blaze-scope/src/graph.rs",
         "crates/blaze-scope/src/resolve.rs"
@@ -483,7 +497,7 @@
     },
     {
       "severity": "P1",
-      "summary": "H385. Migrate expansion_records::compress_chunk and blaze_zstd record buffers to cap::Vec or BrandedVec with explicit allocation. Reuse encoder scratch across records and keep retained output separate. Preserve decoder limits and bump lifetimes.",
+      "summary": "H408. expansion_records::compress_chunk still returns blaze_own::Vec<(ContentId, blaze_own::Vec<u8, A>), A> to crates/blaze-cli/src/names.rs:1090, crates/blaze-cli/src/native_sysroot.rs:377 and crates/blaze-cli/src/engine_answer.rs:7618. Migrate retained output and callers together. ScratchBump::decode takes the bump slice from blaze_zstd::decompress_in without copying.",
       "files": [
         "crates/blaze-scope/src/expansion_records.rs"
       ],
@@ -513,6 +527,8 @@
     "notes": "H172 moved the library feature walk into blaze-lib-features. Scope adapts SourceTexts and Cfg and retains its existing scanner methods and listing types."
   },
   "conclusions": [
+    "H408 supersedes earlier compression notes. Scope now writes via ZstdEncoder::compress_to. ScratchBump::decode retains blaze_zstd::decompress_in for Vec::into_bump_slice. The other callers are crates/blaze-fetch/src/native.rs:329, crates/blaze-pack/src/pack.rs:956, crates/blaze-git/src/slab.rs:596, crates/blaze-cli/src/store/record_codec.rs:363 via bstd::zstd and crates/blaze-std/src/tests/forms.rs:599 via crate::zstd.",
+    "H408 found no external CrateGraph::wave callers. CrateGraph::get remains indexed for crates/blaze-scope/examples/crates.rs:1167 and externs. Source fixtures still contain Rust macro syntax and test-only std vectors. Production frame containers are gone. Static review only.",
     "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876).",
     "HeldBody::cut, ModuleOrigin, #[link] parsing, and caller-aware traits_exported_for landed in H27 (#3888).",
     "DepLookup failure preservation, TraitEntry shadowed-glob elimination, strict pub(in) alias rejection, complex impl/fn-ptr public_api traversal, cfg-aware Wasm imports, and scaling/directory hardening landed in H55 (#3928).",

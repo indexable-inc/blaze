@@ -85,6 +85,18 @@ fn malformed_input_allocates_nothing() {
 }
 
 #[test]
+fn decoded_storage_releases_bytes() {
+    let alloc = blaze_own::testing::Counting::new(heap());
+    {
+        let bytes: Result<blaze_own::Vec<u8, _>, DecodeError> = decode_in(b"aB", &alloc);
+        let bytes = bytes.unwrap();
+        assert_eq!(bytes.as_slice(), &[0xab]);
+        assert_eq!(alloc.live(), 1);
+    }
+    alloc.assert_empty();
+}
+
+#[test]
 fn every_refusal_names_its_offset() {
     assert_eq!(decode_in(b"abc", heap()).map(|_| ()), Err(DecodeError::OddLength { len: 3 }));
     assert_eq!(

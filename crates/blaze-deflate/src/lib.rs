@@ -64,19 +64,18 @@ pub use plant::DeflatePlant;
 pub use zlib::{ZlibDecoder, ZlibEncoder, ZlibInto};
 
 /// `input` deflated at `level`, appended to `out`; the deflater's buffers in `alloc`.
-pub fn deflate<A: Allocator + Clone, B: Allocator>(
+pub fn deflate<A: Allocator, B: Allocator>(
     input: &[u8],
     level: Level,
     alloc: A,
     out: &mut Vec<u8, B>,
 ) -> Result<(), DeflateError> {
     let mut d = Deflate::new_in(level, alloc);
-    d.write(input, out)?;
-    d.finish(out)
+    d.process(input, out, true)
 }
 
 /// `input` as one zlib stream, appended to `out`.
-pub fn zlib<A: Allocator + Clone, B: Allocator>(
+pub fn zlib<A: Allocator, B: Allocator>(
     input: &[u8],
     level: Level,
     alloc: A,
@@ -88,15 +87,14 @@ pub fn zlib<A: Allocator + Clone, B: Allocator>(
 }
 
 /// `input` as one gzip member, appended to `out`.
-pub fn gzip<A: Allocator + Clone, B: Allocator>(
+pub fn gzip<A: Allocator, B: Allocator>(
     input: &[u8],
     level: Level,
     alloc: A,
     out: &mut Vec<u8, B>,
 ) -> Result<(), DeflateError> {
     let mut g = GzipEncoder::new_in(level, alloc);
-    g.write(input, out)?;
-    g.finish(out)
+    g.process(input, out, true)
 }
 
 /// Stream byte counters saturate at u64::MAX on wider pointer targets.
@@ -116,7 +114,7 @@ fn whole(format: Format, len: usize, stream: u64) -> Result<(), Error> {
 }
 
 /// The raw DEFLATE stream that is all of `input`, inflated into `out`.
-pub fn inflate<A: Allocator + Clone, B: Allocator>(
+pub fn inflate<A: Allocator, B: Allocator>(
     input: &[u8],
     limits: Limits,
     alloc: A,
@@ -127,7 +125,7 @@ pub fn inflate<A: Allocator + Clone, B: Allocator>(
 }
 
 /// The raw DEFLATE stream at the start of `input`, inflated into `out`; returns its length.
-pub fn inflate_prefix<A: Allocator + Clone, B: Allocator>(
+pub fn inflate_prefix<A: Allocator, B: Allocator>(
     input: &[u8],
     limits: Limits,
     alloc: A,
@@ -140,7 +138,7 @@ pub fn inflate_prefix<A: Allocator + Clone, B: Allocator>(
 }
 
 /// The zlib stream that is all of `input`, inflated into `out`.
-pub fn unzlib<A: Allocator + Clone, B: Allocator>(
+pub fn unzlib<A: Allocator, B: Allocator>(
     input: &[u8],
     limits: Limits,
     alloc: A,
@@ -151,7 +149,7 @@ pub fn unzlib<A: Allocator + Clone, B: Allocator>(
 }
 
 /// The zlib stream at the start of `input`, inflated into `out`; returns its length.
-pub fn unzlib_prefix<A: Allocator + Clone, B: Allocator>(
+pub fn unzlib_prefix<A: Allocator, B: Allocator>(
     input: &[u8],
     limits: Limits,
     alloc: A,
@@ -167,7 +165,7 @@ pub fn unzlib_prefix<A: Allocator + Clone, B: Allocator>(
 }
 
 /// The gzip member that is all of `input`, inflated into `out`.
-pub fn gunzip<A: Allocator + Clone, B: Allocator>(
+pub fn gunzip<A: Allocator, B: Allocator>(
     input: &[u8],
     limits: Limits,
     alloc: A,

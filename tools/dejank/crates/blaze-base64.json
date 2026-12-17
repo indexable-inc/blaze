@@ -53,6 +53,16 @@
       "files": [
         "crates/blaze-base64/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Reserve the known Base64 byte count and exercise all four engines.",
+      "mechanism": "Keep the public allocator-generic byte append and decode signatures. Reserve the full encoded size before appending and the exact decoded size after validation.",
+      "files": [
+        "crates/blaze-base64/src/lib.rs",
+        "crates/blaze-base64/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -68,6 +78,8 @@
     "H260 static review found no listed Stage-0 incompatibilities. Strict engines reject interior padding, trailing data and lengths congruent to one modulo four. Added unit cases for mixed alphabets and every nonzero pad-bit pattern across all four engines. No tests run.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. The public const Alphabet::new contract rejects duplicate symbols, non-ASCII bytes and padding by assertion. Its byte-to-usize cast only widens.",
-    "H376 static review only. The decode output and the append test buffer retain the Vec type required by the public API."
+    "H376 static review only. The decode output and the append test buffer retain the Vec type required by the public API.",
+    "H408 static review. crates/blaze-std/src/lib.rs:901 re-exports blaze_base64::* in base64. Restored Engine::encode_append_bytes accepting &mut Vec<u8, A> and returning (), and Engine::decode_in returning Result<Vec<u8, A>, DecodeError>. crates/blaze-std/src/bridge.rs:406 passes decoded bytes to into_std_vec and crates/blaze-tool-deploy/src/deploy.rs:3441 decodes a blob. crates/blaze-git/src/ssh_sign.rs matches DecodeError exhaustively. Allocation refusal cannot be added to these contracts in this lane. No external direct encode_append_bytes call found.",
+    "H408 retained Engine::encode_append for crates/blaze-http/src/proxy.rs and Engine::encode_in for crates/bgit/src/remote_transport.rs (BASE64_STD), crates/blaze-core/src/trust/tests.rs, crates/blaze-std/src/bridge.rs, crates/blaze-std/src/tests/forms.rs, crates/blaze-term-api/src/tests.rs and crates/blaze-tool-deploy/src/deploy.rs. Alphabet::new assertions remain because crates/blaze-json/src/tests.rs constructs SPECIAL and NUL as const Alphabet values."
   ]
 }

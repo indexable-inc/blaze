@@ -42,7 +42,7 @@ use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Arena, Bump, FrameVecIdx, replace_linear};
+use blaze_own::{Alloc, Arena, Bump, LinearGuard, replace_linear};
 pub use blaze_own::found::{Found, Unread};
 use blaze_surface::{
     Binding, BindingState, BuildError, BuiltinFn, CallShape, CrateRootBuilder, CrateRootView,
@@ -1968,14 +1968,12 @@ pub fn aligned<'a>(bytes: &[u8], alloc: Bump<'a>) -> &'a [u8] {
     // A slice spans at most isize::MAX bytes. ALIGN is 16, so adding
     // the maximum byte padding cannot overflow usize.
     let capacity = bytes.len() + (ALIGN - 1);
-    let arena = Arena::of(alloc);
-    let mut buf = FrameVecIdx::<u8, usize>::with_capacity_in(&arena, capacity);
+    let buf = Arena::of(alloc).put_iter((0..capacity).map(|_| 0u8));
     let pad = buf.as_mut_ptr().align_offset(ALIGN);
-    // A byte pointer needs at most ALIGN - 1 bytes of padding, so neither
-    // operation can grow the buffer and invalidate the measured offset.
-    buf.resize(&arena, pad, 0);
-    buf.extend_from_slice(&arena, bytes);
-    let (_, aligned) = buf.into_slice().split_at(pad);
+    // A byte pointer needs at most ALIGN - 1 bytes of padding.
+    let (_, tail) = buf.split_at_mut(pad);
+    let (aligned, _) = tail.split_at_mut(bytes.len());
+    aligned.copy_from_slice(bytes);
     aligned
 }
 
@@ -8441,8 +8439,7 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
     work.extend(bodies.iter().map(|&b| (b, 0u32, copied_file)));
     // The prepared prefix mirrors the bottom of the original LIFO stack. New
     // children go above it and must all commit before the next prepared sibling.
-    type Part<'a> = Option<blaze_own::FrameBox<'a, Result<PreparedBlock<'a, 'a>, NamesNote<'a>>>>;
-    let mut ready: GuardedVec<'_, Part<'a>> = GuardedVec::new_in(scratch);
+    let mut ready = GuardedVec::new_in(scratch);
     let mut inputs: GuardedVec<'_, (crate::task::BodySrc<'a>, u32)> = GuardedVec::new_in(scratch);
     let (krate, edition, tools, cfg, walked, procs) = (base.key, base.edition, base.root.tools.as_slice(), base.cfg, base.tree, base.expansion_procs());
     let order = base.sources.attr_order();
@@ -8461,14 +8458,18 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
                 let (body, depth) = wave.get(i)?;
                 crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(shared), |arena| {
                     prepare_block(context(), (body, *depth), call_part, shared.alloc(), arena.alloc(), shared)
-                        .map(|result| blaze_own::FrameBox::new_in(&Arena::of(shared), result))
+                        .map(|result| {
+                            // Uncommitted slots still own the prepared block on unwind.
+                            let slot = with alloc = shared.alloc() { blaze_own::cap::Box::new(result) };
+                            LinearGuard::new(slot, blaze_own::cap::Box::drop_in_bump)
+                        })
                 })
             }, &mut ready);
         }
         let Some((body, block_depth, copied_file)) = work.pop() else { break };
-        let mut prepared = if work.len() < ready.len() {
+        let mut prepared = if let Some((_, shared)) = parallel.filter(|_| work.len() < ready.len()) {
             let Some(Some(slot)) = ready.pop() else { continue };
-            Some(blaze_own::FrameBox::into_inner(slot))
+            Some(with alloc = shared.alloc() { LinearGuard::dismiss(slot).into_inner() })
         } else {
             None
         };

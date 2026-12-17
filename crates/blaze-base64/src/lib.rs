@@ -391,7 +391,7 @@ impl Engine {
     /// for a writer that builds a wire message (an HTTP header, a protocol frame) as bytes.
     pub fn encode_append_bytes<A: Allocator>(&self, input: &[u8], out: &mut Vec<u8, A>) {
         if let Some(need) = self.encoded_len(input.len()) {
-            out.reserve(need.min(INITIAL_BYTES));
+            out.reserve(need);
         }
         self.encode_quanta(input, NoPlant, |symbols| out.extend_from_slice(symbols));
     }
@@ -473,7 +473,7 @@ impl Engine {
     pub fn decode_in<A: Allocator>(&self, input: &[u8], alloc: A) -> Result<Vec<u8, A>, DecodeError> {
         let symbols = self.symbols_of(input)?;
         let need = self.decode_symbols(input, symbols, |_| Ok(()))?;
-        let mut out = Vec::with_capacity_in(need.min(INITIAL_BYTES), alloc);
+        let mut out = Vec::with_capacity_in(need, alloc);
         self.decode_symbols(input, symbols, |byte| {
             out.push(byte);
             Ok(())

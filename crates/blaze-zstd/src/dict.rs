@@ -81,12 +81,10 @@ impl<A: Allocator + Copy> ZstdDict<A> {
     }
 
     #[inline]
-    pub(crate) fn fast_table(&self) -> &[u32] {
-        self.fast_table.as_slice()
-    }
-
-    #[inline]
-    pub(crate) fn default_table(&self) -> &[u64] {
-        self.default_table.as_slice()
+    pub(crate) fn history(&self) -> Option<(&[u8], &[u32], &[u64])> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        Some((self.bytes(), self.fast_table.as_slice(), self.default_table.as_slice()))
     }
 }

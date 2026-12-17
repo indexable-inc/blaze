@@ -65,6 +65,8 @@ fn power_and_reciprocal_pruning_preserve_both_zero_signs() {
         let branch = g.select(reciprocal, x, one);
         let pruned = prune_branches(&mut g, branch, &bounds).unwrap();
         let iv = eval_interval(&g, power, &bounds).unwrap();
+        let all = crate::eval_intervals(&g, power, &bounds).unwrap();
+        assert_eq!(all.get(crate::u32_to_usize(power.0)), Some(&Some(iv)));
         assert_eq!(eval_interval(&g, reciprocal, &bounds).unwrap(), Interval::ENTIRE);
         for v in [-2.0, -0.0, 0.0, 1.0] {
             let expected = if exponent == 3.0 { v * v * v } else { v * v * v * v };

@@ -475,10 +475,10 @@ pub fn solve_linear_system<A: Allocator + Copy>(
     let alloc = g.alloc();
     let storage = Erased::new(alloc);
     let mut mat = crate::scratch(alloc);
-    let mut rhs = crate::scratch(alloc);
+    let bound = AlgebraError::SaturationBoundHit { limit: MAX_LINEAR_DIM };
+    let mut rhs = OwnVec::try_with_capacity_in(n, alloc).map_err(|_| bound)?;
     with alloc = storage.handle() {
-        mat.reserve_exact(n * n);
-        rhs.reserve_exact(n);
+        mat.try_reserve_exact(n * n).map_err(|_| bound)?;
     }
     for &e in a_row_major {
         if g.node(e)?.as_const().is_some_and(|v| !v.is_finite()) {
@@ -490,7 +490,7 @@ pub fn solve_linear_system<A: Allocator + Copy>(
         if g.node(e)?.as_const().is_some_and(|v| !v.is_finite()) {
             return Ok(None);
         }
-        with alloc = storage.handle() { rhs.push(e); }
+        rhs.push(e);
     }
 
     // Forward elimination with non-zero pivot selection.
@@ -560,19 +560,14 @@ pub fn solve_linear_system<A: Allocator + Copy>(
         }
     }
 
-    // Back-substitution.
-    let zero = g.lit(0.0);
-    let mut x: OwnVec<ExprId, A> = OwnVec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        x.push(zero);
-    }
+    // Back-substitute in place. Rows after i already hold their solutions.
     for i in (0..n).rev() {
         let Some(&mut_acc) = rhs.get(i) else {
             return Ok(None);
         };
         let mut acc = mut_acc;
         for j in (i + 1)..n {
-            let (Some(&m_ij), Some(&x_j)) = (mat.get(i * n + j), x.get(j)) else {
+            let (Some(&m_ij), Some(&x_j)) = (mat.get(i * n + j), rhs.get(j)) else {
                 return Ok(None);
             };
             let prod = g.mul(m_ij, x_j);
@@ -587,11 +582,11 @@ pub fn solve_linear_system<A: Allocator + Copy>(
         if g.node(simp)?.as_const().is_some_and(|v| !v.is_finite()) {
             return Ok(None);
         }
-        if let Some(slot) = x.get_mut(i) {
+        if let Some(slot) = rhs.get_mut(i) {
             *slot = simp;
         }
     }
-    Ok(Some(x))
+    Ok(Some(rhs))
 }
 
 /// Construct the simplified symbolic Newton-Raphson update expression `x - f(x) / f'(x)`.

@@ -217,7 +217,7 @@ pub fn compress_in<A: Allocator + Copy>(
     opts: CompressOpts,
     alloc: A,
 ) -> Result<Vec<u8, A>, ZstdError> {
-    encode::compress_in_inner(input, opts, alloc)
+    ZstdEncoder::try_new_in(alloc)?.compress(input, opts)
 }
 
 /// Compress `input` using a pre-hashed raw-content dictionary `dict` into `alloc`.

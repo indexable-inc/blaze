@@ -337,10 +337,10 @@ fn message<A: Allocator + Clone>(
     let meta = b.try_finish(root)?;
     let (payload, metadata) = metadata_lengths(meta.len())?;
     let offset = out.len();
-    out.extend_from_slice(&u32::MAX.to_le_bytes());
-    out.extend_from_slice(&payload.to_le_bytes());
-    out.extend_from_slice(meta);
-    out.extend_from_slice(body);
+    out.try_extend_from_slice(&u32::MAX.to_le_bytes())?;
+    out.try_extend_from_slice(&payload.to_le_bytes())?;
+    out.try_extend_from_slice(meta)?;
+    out.try_extend_from_slice(body)?;
     Ok(Block { offset, metadata, body: body.len() })
 }
 
@@ -458,7 +458,7 @@ impl<A: Allocator + Clone> Dict<A> {
             let storage = &self.storage;
             let erased = Erased::new(storage);
             let mut slots = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(storage, drop));
-            with alloc = erased.handle() { slots.resize(capacity, EMPTY); }
+            with alloc = erased.handle() { slots.try_resize(capacity, EMPTY)?; }
             for key in 0..self.values.len() {
                 let slot = Dict::place(&mut slots, &self.values, self.values.get(key))?;
                 let Ok(key) = u32::try_from(key) else { return Err(full) };
@@ -479,13 +479,13 @@ impl<A: Allocator + Clone> Dict<A> {
         let erased = Erased::new(storage);
         let mut ours = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(storage, drop));
         with alloc = erased.handle() {
-            ours.resize(values.len(), EMPTY);
-            out.reserve(keys.len().min(4096));
+            ours.try_resize(values.len(), EMPTY)?;
+            out.try_reserve(keys.len().min(4096))?;
         }
         for (row, key) in keys.iter().enumerate() {
             if let Some(bits) = valid {
                 if !*bits.get(row).ok_or(IpcError::FieldsDiffer)? {
-                    with alloc = erased.handle() { out.push(0); }
+                    with alloc = erased.handle() { out.try_push(0).map_err(|r| r.why)?; }
                     continue;
                 }
             }
@@ -494,7 +494,7 @@ impl<A: Allocator + Clone> Dict<A> {
             if *mapped == EMPTY {
                 *mapped = self.key(values.get(key), field)?;
             }
-            with alloc = erased.handle() { out.push(*mapped); }
+            with alloc = erased.handle() { out.try_push(*mapped).map_err(|r| r.why)?; }
         }
         Ok(())
     }
@@ -581,7 +581,7 @@ impl<A: Allocator + Clone> StreamWriter<A> {
         let storage = &self.alloc;
         let mut keys = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(storage, drop));
         for dict in self.dicts.iter_mut() {
-            dict.rekey(batch.column(dict.field), &mut keys, storage)?;
+            dict.rekey(batch.columns().get(dict.field).ok_or(IpcError::FieldsDiffer)?, &mut keys, storage)?;
             let from = dict.sent.unwrap_or(0);
             if dict.sent.is_none() || dict.values.len() > from {
                 dictionary_message(out, dict.id, dict.sent.is_some(), &dict.values, from, dict.field, storage)?;
@@ -594,18 +594,20 @@ impl<A: Allocator + Clone> StreamWriter<A> {
 
     /// The distinct values and the bytes of their text the stream's dictionaries hold.
     pub fn dictionary_size(&self) -> (usize, usize) {
-        self.dicts.iter().fold((0, 0), |(values, bytes), it| (values + it.values.len(), bytes + it.values.text().len()))
+        self.dicts.iter().fold((0usize, 0usize), |(values, bytes), it| {
+            (values.saturating_add(it.values.len()), bytes.saturating_add(it.values.text().len()))
+        })
     }
 
     fn try_finish(&mut self, out: &mut Vec<u8, A>) -> Result<(), IpcError> {
         self.begin(out)?;
-        out.extend_from_slice(&END);
+        out.try_extend_from_slice(&END)?;
         Ok(())
     }
 
     /// Appends the schema if no batch was written, then [`END`].
-    /// If the schema and its prefix exceed i32::MAX bytes, this leaves `out` unchanged
-    /// without an end marker. Use [`stream`] to receive [`IpcError::TooLarge`] in that case.
+    /// If the schema or end marker cannot fit, this leaves `out` unchanged.
+    /// Use [`stream`] to receive [`IpcError::TooLarge`] in that case.
     pub fn finish(mut self, out: &mut Vec<u8, A>) {
         let before = out.len();
         if self.try_finish(out).is_err() {
@@ -630,11 +632,12 @@ pub fn stream<A: Allocator + Clone>(
     Ok(out)
 }
 
-fn block_bytes(block: Block, out: &mut cap::Vec<u8>) using alloc: Alloc<'_> {
-    out.extend_from_slice(&block.offset.widen_to::<u64>().to_le_bytes());
-    out.extend_from_slice(&block.metadata.to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&block.body.widen_to::<u64>().to_le_bytes());
+fn block_bytes(block: Block, out: &mut cap::Vec<u8>) -> Result<(), IpcError> using alloc: Alloc<'_> {
+    out.try_extend_from_slice(&block.offset.widen_to::<u64>().to_le_bytes())?;
+    out.try_extend_from_slice(&block.metadata.to_le_bytes())?;
+    out.try_extend_from_slice(&[0; 4])?;
+    out.try_extend_from_slice(&block.body.widen_to::<u64>().to_le_bytes())?;
+    Ok(())
 }
 
 /// `batches` as one Arrow IPC file: each dictionary whole, once, before the record batches.
@@ -653,25 +656,25 @@ pub fn file<A: Allocator + Clone>(
             return Err(IpcError::FieldsDiffer);
         }
         for dict in writer.dicts.iter_mut() {
-            dict.rekey(batch.column(dict.field), &mut keyed, storage)?;
+            dict.rekey(batch.columns().get(dict.field).ok_or(IpcError::FieldsDiffer)?, &mut keyed, storage)?;
         }
     }
     let mut out = Vec::new_in(alloc.clone());
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&[0; 2]);
+    out.try_extend_from_slice(&MAGIC)?;
+    out.try_extend_from_slice(&[0; 2])?;
     writer.begin(&mut out)?;
     let mut bytes = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(storage, drop));
     for dict in writer.dicts.iter() {
         let block = dictionary_message(&mut out, dict.id, false, &dict.values, 0, dict.field, storage)?;
-        with alloc = erased.handle() { block_bytes(block, &mut bytes); }
+        with alloc = erased.handle() { block_bytes(block, &mut bytes)?; }
     }
     let records_start = bytes.len();
     let mut keys = keyed.as_slice();
     for batch in batches {
         let block = record_message(&mut out, batch, &mut keys, storage)?;
-        with alloc = erased.handle() { block_bytes(block, &mut bytes); }
+        with alloc = erased.handle() { block_bytes(block, &mut bytes)?; }
     }
-    out.extend_from_slice(&END);
+    out.try_extend_from_slice(&END)?;
     let mut b = Builder::new_in(alloc.clone());
     let (dictionaries, records) = bytes.as_slice().split_at(records_start);
     let records = b.structs(records, batches.len());
@@ -687,8 +690,8 @@ pub fn file<A: Allocator + Clone>(
     let Ok(len) = i32::try_from(footer.len()) else {
         return Err(IpcError::TooLarge { field: 0, what: "file footer past i32::MAX" });
     };
-    out.extend_from_slice(footer);
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&MAGIC);
+    out.try_extend_from_slice(footer)?;
+    out.try_extend_from_slice(&len.to_le_bytes())?;
+    out.try_extend_from_slice(&MAGIC)?;
     Ok(out)
 }
