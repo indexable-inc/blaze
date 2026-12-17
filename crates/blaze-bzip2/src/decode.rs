@@ -517,7 +517,8 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     if !self.fill(input, at, 5) {
                         return Ok(Status::NeedsInput);
                     }
-                    self.table_bits[usize::from(table)] = self.bit;
+                    let mark = self.table_bits.get_mut(usize::from(table)).ok_or(Why::BadCode { table })?;
+                    *mark = self.bit;
                     let length = self.take(5).to_le_bytes()[0];
                     if !(1..=MAX_LEN).contains(&length) {
                         return Err(Why::CodeLength { table, symbol: 0, length });
@@ -677,7 +678,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     return Err(Why::Selector { selector: self.group, tables: self.tables });
                 }
                 if self.huffman.get(usize::from(table)).ok_or(Why::BadCode { table })?.oversubscribed {
-                    self.mark = self.table_bits[usize::from(table)];
+                    self.mark = *self.table_bits.get(usize::from(table)).ok_or(Why::BadCode { table })?;
                     return Err(Why::Oversubscribed { table });
                 }
                 self.table = table;
@@ -687,8 +688,8 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             if !self.fill(input, at, u32::from(MAX_LEN)) {
                 return Ok(false);
             }
-            let next = self.peek(u32::from(MAX_LEN)).to_le_bytes();
-            let next = u32::from_le_bytes([next[0], next[1], next[2], next[3]]);
+            let [a, b, c, d, _, _, _, _] = self.peek(u32::from(MAX_LEN)).to_le_bytes();
+            let next = u32::from_le_bytes([a, b, c, d]);
             let table = self.table;
             let Some((symbol, len)) = self.huffman.get(usize::from(table)).and_then(|t| t.decode(next)) else {
                 return Err(Why::BadCode { table });
@@ -704,7 +705,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                 let overflow = Why::BlockOver { most: self.block_max, run: u32::MAX };
                 let add = self.run_weight.checked_mul(u32::from(symbol) + 1).ok_or(overflow)?;
                 self.run = self.run.checked_add(add).ok_or(overflow)?;
-                if self.run > self.block_max - self.nblock {
+                if self.run > self.block_max.checked_sub(self.nblock).ok_or(overflow)? {
                     return Err(Why::BlockOver { most: self.block_max, run: self.run });
                 }
                 self.run_weight = self.run_weight.checked_mul(2).ok_or(overflow)?;
@@ -819,12 +820,12 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                 return Ok(false);
             }
             let len = self.nblock;
-            let entry = self
-                .tt
-                .get(usize::try_from(self.t_pos).unwrap_or(usize::MAX))
-                .copied()
-                .filter(|_| self.t_pos < len)
-                .ok_or(Why::Link { pos: self.t_pos, len })?;
+            let bad = Why::Link { pos: self.t_pos, len };
+            if self.t_pos >= len {
+                return Err(bad);
+            }
+            let index = usize::try_from(self.t_pos).map_err(|_| bad)?;
+            let entry = *self.tt.get(index).ok_or(bad)?;
             let byte = entry.to_le_bytes()[0];
             self.t_pos = entry >> 8;
             self.left -= 1;

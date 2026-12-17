@@ -212,7 +212,11 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     }
 
     fn peek_at(&self, n: usize) -> Option<u8> {
-        self.b.get(self.at + n).copied()
+        self.b.get(self.at.checked_add(n)?).copied()
+    }
+
+    fn char_at(&self, at: usize) -> Option<char> {
+        self.text.get(at..)?.chars().next()
     }
 
     fn err(&self, at: usize, what: What) -> Error {
@@ -221,7 +225,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
 
     /// The error for what stands at `at`, where `expected` was wanted.
     fn unexpected(&self, at: usize, expected: Expected) -> Error {
-        match self.text[at..].chars().next() {
+        match self.char_at(at) {
             None => self.err(at, What::End { expected }),
             Some(found) => self.err(at, What::Unexpected { found, expected }),
         }
@@ -255,7 +259,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             return Ok(());
         }
         self.at += 1;
-        while let Some(ch) = self.text[self.at..].chars().next() {
+        while let Some(ch) = self.char_at(self.at) {
             match ch {
                 '\n' => break,
                 '\r' if self.peek_at(1) == Some(b'\n') => break,
@@ -519,8 +523,9 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     /// A node under `parent`, last among its children.
     fn add<A: Allocator>(&mut self, kind: Kind, origin: Origin, parent: u32, key: Part, span: Span, payload: u64, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
         let nodes = &mut self.doc.nodes;
-        if nodes.len() >= self.limits.most_nodes {
-            return Err(Error { at: widen(span.start), what: What::TooManyNodes { most: self.limits.most_nodes } });
+        let most = self.limits.most_nodes.min(widen(NONE));
+        if nodes.len() >= most {
+            return Err(Error { at: widen(span.start), what: What::TooManyNodes { most } });
         }
         let id = narrow(nodes.len());
         nodes
@@ -689,7 +694,8 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     /// the cursor, never a panic (rule 20: the caller's job fails, not the process).
     fn arena_str(&mut self, piece: core::ops::Range<usize>) -> Result<(), Error> using alloc: Alloc<'_> {
         let at = self.at;
-        self.doc.arena.try_push_str(&self.text[piece]).map_err(|why| Error { at, what: What::Memory(why) })
+        let text = self.text.get(piece).ok_or_else(|| self.unexpected(at, Expected::Quote))?;
+        self.doc.arena.try_push_str(text).map_err(|why| Error { at, what: What::Memory(why) })
     }
 
     /// `ch` appended to the arena, as [`Parser::arena_str`].
@@ -747,13 +753,13 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
 
     /// One character of a string that is not a quote, escape or newline: refused if control.
     fn text_char(&mut self) -> Result<(), Error> {
-        match self.text[self.at..].chars().next() {
+        match self.char_at(self.at) {
             Some(ch) if is_control(ch) => Err(self.err(self.at, What::Control { ch })),
             Some(ch) => {
                 self.at += ch.len_utf8();
                 Ok(())
             }
-            None => unreachable!("the caller saw a byte"),
+            None => Err(self.err(self.at, What::End { expected: Expected::Quote })),
         }
     }
 
@@ -789,8 +795,10 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 }
             }
             Some(_) => {
-                let found = self.text[at + 1..].chars().next().unwrap_or_else(|| unreachable!("a byte is there"));
-                return Err(self.err(at + 1, What::BadEscape { found }));
+                let escaped = at + 1;
+                let found = self.char_at(escaped)
+                    .ok_or_else(|| self.err(escaped, What::End { expected: Expected::Quote }))?;
+                return Err(self.err(escaped, What::BadEscape { found }));
             }
         };
         self.arena_char(ch)?;
@@ -880,7 +888,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         Ok(value)
     }
 
-    fn expect(&mut self, byte: u8) -> Result<(), Error> {
+    fn datetime_separator(&mut self, byte: u8) -> Result<(), Error> {
         match self.peek() == Some(byte) {
             true => {
                 self.at += 1;
@@ -894,15 +902,15 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     fn datetime(&mut self) -> Result<u64, Error> using alloc: Alloc<'_> {
         let start = self.at;
         let no_such = |p: &Self| p.err(start, What::NoSuchDatetime);
-        let narrow8 = |n: u32| u8::try_from(n).unwrap_or_else(|_| unreachable!("two digits fit"));
+        let narrow8 = |n: u32| u8::try_from(n).map_err(|_| Error { at: start, what: What::NoSuchDatetime });
         let mut dt = Datetime { date: None, time: None, offset: None };
         let mut want_time = true;
         if self.peek_at(4) == Some(b'-') {
-            let year = u16::try_from(self.digits(4)?).unwrap_or_else(|_| unreachable!("four digits fit"));
-            self.expect(b'-')?;
-            let month = narrow8(self.digits(2)?);
-            self.expect(b'-')?;
-            let day = narrow8(self.digits(2)?);
+            let year = u16::try_from(self.digits(4)?).map_err(|_| no_such(self))?;
+            self.datetime_separator(b'-')?;
+            let month = narrow8(self.digits(2)?)?;
+            self.datetime_separator(b'-')?;
+            let day = narrow8(self.digits(2)?)?;
             if month == 0 || day == 0 || day > days_in_month(year, month) {
                 return Err(no_such(self));
             }
@@ -924,25 +932,31 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             };
         }
         if want_time {
-            let hour = narrow8(self.digits(2)?);
-            self.expect(b':')?;
-            let minute = narrow8(self.digits(2)?);
+            let hour = narrow8(self.digits(2)?)?;
+            self.datetime_separator(b':')?;
+            let minute = narrow8(self.digits(2)?)?;
             let mut second = 0;
             let mut nanosecond = 0;
             // TOML 1.1: the seconds, and the fraction only they take, may be left out.
             if self.peek() == Some(b':') {
                 self.at += 1;
-                second = narrow8(self.digits(2)?);
+                second = narrow8(self.digits(2)?)?;
                 if self.peek() == Some(b'.') {
                     self.at += 1;
-                    let digits = self.b[self.at..].iter().take_while(|b| b.is_ascii_digit()).count();
-                    if digits == 0 {
+                    if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
                         return Err(self.unexpected(self.at, Expected::Digit));
                     }
-                    for (i, &d) in self.b[self.at..self.at + digits].iter().enumerate().take(9) {
-                        nanosecond += u32::from(d - b'0') * 10u32.pow(8 - narrow(i));
+                    // Keep at most nine places, then consume any remaining precision.
+                    for _ in 0..9 {
+                        nanosecond *= 10;
+                        if let Some(d @ b'0'..=b'9') = self.peek() {
+                            nanosecond += u32::from(d - b'0');
+                            self.at += 1;
+                        }
                     }
-                    self.at += digits;
+                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        self.at += 1;
+                    }
                 }
             }
             if hour > 23 || minute > 59 || second > 60 {
@@ -958,12 +972,12 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                     Some(sign @ (b'+' | b'-')) => {
                         self.at += 1;
                         let hours = self.digits(2)?;
-                        self.expect(b':')?;
+                        self.datetime_separator(b':')?;
                         let minutes = self.digits(2)?;
                         if hours > 23 || minutes > 59 {
                             return Err(no_such(self));
                         }
-                        let total = i16::try_from(hours * 60 + minutes).unwrap_or_else(|_| unreachable!("under a day"));
+                        let total = i16::try_from(hours * 60 + minutes).map_err(|_| no_such(self))?;
                         Some(Offset::Minutes(if sign == b'-' { -total } else { total }))
                     }
                     Some(_) | None => None,
@@ -973,7 +987,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         let index = self.doc.datetimes.len();
         let at = self.at;
         self.doc.datetimes.try_push(dt).map_err(|refused| Error { at, what: What::Memory(refused.why) })?;
-        Ok(u64::try_from(index).unwrap_or_else(|_| unreachable!("an index fits")))
+        u64::try_from(index).map_err(|_| self.err(at, What::TooManyNodes { most: self.limits.most_nodes }))
     }
 
     /// Digits of `radix` with single `_`s between them, from `i`; the end.
@@ -1075,7 +1089,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 buf[len] = b;
                 len += 1;
             }
-            let written = core::str::from_utf8(&buf[..len]).unwrap_or_else(|_| unreachable!("ASCII"));
+            let written = core::str::from_utf8(&buf[..len]).map_err(|_| self.err(start, What::FloatOutOfRange))?;
             return match written.parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok((Kind::Float, f.to_bits())),
                 Ok(_) => Err(self.err(start, What::FloatOutOfRange)),

@@ -825,7 +825,8 @@ fn validate_reflected_fields(
     if fields.len() > MAX_LAYOUT_FIELDS {
         return Err(HotReloadRefused::bound_exceeded("layout fields", MAX_LAYOUT_FIELDS));
     }
-    for (i, f) in fields.iter().enumerate() {
+    let mut remaining = fields.iter();
+    while let Some(f) = remaining.next() {
         if !f.align.is_power_of_two() || f.align > align {
             return Err(HotReloadRefused::AlignmentUnsupported {
                 type_name: TextHead::of(type_name),
@@ -852,7 +853,7 @@ fn validate_reflected_fields(
                 struct_size: size,
             });
         }
-        for other in fields.get(i + 1..).unwrap_or(&[]) {
+        for other in remaining.as_slice() {
             if f.name == other.name {
                 return Err(HotReloadRefused::DuplicateFieldName {
                     type_name: TextHead::of(type_name),
@@ -925,7 +926,7 @@ fn validate_struct_layout<A: Allocator>(
         }
 
         // Pairwise check for duplicate field names and overlapping non-ZST spans.
-        for prev in &fields[..i] {
+        for prev in fields.iter().take(i) {
             if prev.name.as_str() == f.name.as_str() {
                 return Err(HotReloadRefused::DuplicateFieldName {
                     type_name: TextHead::of(type_name),
@@ -1930,16 +1931,16 @@ pub(crate) fn migrate_raw_batch<A: Allocator + Copy>(
         validate_migration(&src, &dst, plan, hooks)?;
     }
 
-    for (index, (_, plan, _)) in plans.iter().enumerate() {
-        let (_, old, new) = &mut buffers[index];
-        if let Err(error) = construct_fields(plan, old, new, hooks) {
-            for ((_, prior, _), (_, _, dst)) in plans[..index].iter()
-                .zip(buffers[..index].iter_mut()).rev()
-            {
-                rollback_constructed(prior, prior.ops.len(), dst, hooks);
-            }
-            return Err(error);
+    let construction = plans.iter().zip(buffers.iter_mut()).enumerate().try_for_each(
+        |(index, ((_, plan, _), (_, old, new)))| {
+            construct_fields(plan, old, new, hooks).map(|_| ()).map_err(|error| (index, error))
+        },
+    );
+    if let Err((index, error)) = construction {
+        for ((_, prior, _), (_, _, dst)) in plans.iter().zip(buffers.iter_mut()).take(index).rev() {
+            rollback_constructed(prior, prior.ops.len(), dst, hooks);
         }
+        return Err(error);
     }
     for ((_, plan, _), (_, old, _)) in plans.iter().zip(buffers.iter()) {
         drop_removed_fields(plan, old, hooks);
@@ -2102,7 +2103,7 @@ fn rollback_constructed<A: Allocator>(
     new: &mut [u8],
     hooks: &mut impl RawMigrationHooks,
 ) {
-    for op in plan.ops.as_slice()[..completed].iter().rev() {
+    for op in plan.ops.as_slice().iter().take(completed).rev() {
         match *op {
             RawFieldOp::DefaultInit { needs_drop: true, dst_offset, dst_size, .. }
             | RawFieldOp::Convert { dst_needs_drop: true, dst_offset, dst_size, .. } => {

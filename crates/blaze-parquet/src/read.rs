@@ -358,7 +358,7 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         let len = meta.total_compressed_size.narrow::<usize>().map_err(|_| corrupt(name, "a chunk of negative size"))?;
         let end = start.checked_add(len).filter(|&it| it <= self.data_end && start >= MAGIC.len());
         let end = end.ok_or_else(|| corrupt(name, "a chunk past the file's data"))?;
-        let bytes = &self.bytes[start..end];
+        let bytes = self.bytes.get(start..end).ok_or_else(|| corrupt(name, "a chunk past the file's data"))?;
         let entries = meta.num_values.narrow::<usize>().map_err(|_| corrupt(name, "a chunk of negative values"))?;
         if entries < rows || (!leaf.list && entries != rows) {
             return Err(corrupt(name, "a chunk count inconsistent with the row group"));
@@ -375,14 +375,16 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         let mut inflated = Vec::new_in(self.alloc);
         // The chunk's byte range includes any index pages after the last value.
         while at < bytes.len() {
-            let (header, header_len, counts) = meta::read_page_header(&bytes[at..])?;
+            let page = bytes.get(at..).ok_or_else(|| corrupt(name, "a page past its chunk"))?;
+            let (header, header_len, counts) = meta::read_page_header(page)?;
             let body_len = header.compressed_page_size.narrow::<usize>().map_err(|_| corrupt(name, "a page of negative size"))?;
             let page_start = start + at;
             let body_start = at.checked_add(header_len).ok_or_else(|| corrupt(name, "a header past memory"))?;
+            let body_end = body_start.checked_add(body_len).ok_or_else(|| corrupt(name, "a page past memory"))?;
             let stored = bytes
-                .get(body_start..body_start.checked_add(body_len).ok_or_else(|| corrupt(name, "a page past memory"))?)
+                .get(body_start..body_end)
                 .ok_or(ParquetError::Truncated { what: "a page", at: start + body_start })?;
-            at = body_start + body_len;
+            at = body_end;
             match header.ty {
                 page::DICTIONARY_PAGE => {
                     if dict.is_some() || saw_data || page_start != start || meta.dictionary_page_offset.is_none() {
@@ -456,9 +458,9 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         } else {
             0
         };
-        if levels > stored.len() || levels > size {
-            return Err(corrupt(name, "a page's levels past its bytes"));
-        }
+        let (level_bytes, values) = stored.split_at_checked(levels)
+            .ok_or_else(|| corrupt(name, "a page's levels past its bytes"))?;
+        let value_size = size.checked_sub(levels).ok_or_else(|| corrupt(name, "a page's levels past its bytes"))?;
         inflated.clear();
         if codec == codec::UNCOMPRESSED || (v2.is_some() && levels == size && levels == stored.len()
             && matches!(codec, codec::LZ4_RAW | codec::ZSTD))
@@ -471,8 +473,8 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         }
         inflated.try_reserve_exact(levels)
             .map_err(|_| ParquetError::TooLarge { column: column_name(name), what: "cannot allocate a page's levels" })?;
-        inflated.extend_from_slice(&stored[..levels]);
-        crate::compress::decompress(name, codec, &stored[levels..], size - levels, inflated)?;
+        inflated.extend_from_slice(level_bytes);
+        crate::compress::decompress(name, codec, values, value_size, inflated)?;
         Ok(inflated)
     }
 }
@@ -482,18 +484,18 @@ pub(crate) fn footer<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<(Fil
     if bytes.len() < 12 {
         return Err(ParquetError::NotParquet { why: "fewer than 12 bytes" });
     }
-    if bytes[..4] != MAGIC || bytes[bytes.len() - 4..] != MAGIC {
-        return Err(ParquetError::NotParquet { why: "no PAR1 at its start and end (an encrypted footer is PARE)" });
+    let no_magic = ParquetError::NotParquet { why: "no PAR1 at its start and end (an encrypted footer is PARE)" };
+    if !bytes.starts_with(&MAGIC) {
+        return Err(no_magic);
     }
-    let len_at = bytes.len() - 8;
-    let mut len = [0u8; 4];
-    len.copy_from_slice(&bytes[len_at..len_at + 4]);
-    let len = u32::from_le_bytes(len).widen_to::<usize>();
-    if len > len_at - 4 {
-        return Err(ParquetError::NotParquet { why: "a footer longer than the file" });
-    }
-    let start = len_at - len;
-    Ok((meta::read_file_meta(&bytes[start..len_at], alloc)?, start))
+    let rest = bytes.strip_suffix(&MAGIC).ok_or(no_magic)?;
+    let (data, len) = rest.split_last_chunk::<4>()
+        .ok_or(ParquetError::NotParquet { why: "fewer than 12 bytes" })?;
+    let len = u32::from_le_bytes(*len).widen_to::<usize>();
+    let start = data.len().checked_sub(len).filter(|&at| at >= MAGIC.len())
+        .ok_or(ParquetError::NotParquet { why: "a footer longer than the file" })?;
+    let metadata = data.get(start..).ok_or(ParquetError::NotParquet { why: "a footer longer than the file" })?;
+    Ok((meta::read_file_meta(metadata, alloc)?, start))
 }
 
 /// A column's values as they are read: one buffer of the type the column is read as.
@@ -647,13 +649,9 @@ fn text<A: Allocator>(sink: &mut Sink<A>, raw: &[u8], name: &str) -> Result<(), 
     append_text(it, room, text, name)
 }
 
-/// A length of DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY: not negative, and within `room`.
-fn length(raw: i64, room: usize, name: &str) -> Result<usize, ParquetError> {
-    let len = usize::try_from(raw).map_err(|_| corrupt(name, "a negative delta-encoded length"))?;
-    if len > room {
-        return Err(corrupt(name, "a delta-encoded length past its page"));
-    }
-    Ok(len)
+/// A nonnegative length of DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY.
+fn length(raw: i64, name: &str) -> Result<usize, ParquetError> {
+    usize::try_from(raw).map_err(|_| corrupt(name, "a negative delta-encoded length"))
 }
 
 /// `present` values of a page in a delta encoding or RLE, decoded into `sink`.
@@ -674,9 +672,8 @@ fn decode<A: Allocator + Copy>(
         | (encoding::DELTA_LENGTH_BYTE_ARRAY | encoding::DELTA_BYTE_ARRAY, physical::BYTE_ARRAY)
             if present == 0 && values.is_empty() => {}
         (encoding::RLE, physical::BOOLEAN) => {
-            let len = values.get(..4).ok_or_else(|| corrupt(name, "a page ends inside its booleans' length"))?;
-            let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]).widen_to::<usize>();
-            let bytes = &values[4..];
+            let (len, bytes) = values.split_first_chunk::<4>().ok_or_else(|| corrupt(name, "a page ends inside its booleans' length"))?;
+            let len = u32::from_le_bytes(*len).widen_to::<usize>();
             if bytes.len() != len {
                 return Err(corrupt(name, "a boolean length inconsistent with the page"));
             }
@@ -722,16 +719,18 @@ fn decode<A: Allocator + Copy>(
             if total != present {
                 return Err(corrupt(name, "delta-encoded lengths of another number than the page's values"));
             }
-            let mut at = used;
+            let mut remaining = values.get(used..).ok_or_else(|| corrupt(name, "lengths past the page"))?;
             if let Sink::Text(_, room) = &*sink {
-                text_room(*room, values.len() - at, name)?;
+                text_room(*room, remaining.len(), name)?;
             }
             for &raw in lengths.iter() {
-                let len = length(raw, values.len() - at, name)?;
-                text(sink, &values[at..at + len], name)?;
-                at += len;
+                let len = length(raw, name)?;
+                let (value, rest) = remaining.split_at_checked(len)
+                    .ok_or_else(|| corrupt(name, "a delta-encoded length past its page"))?;
+                text(sink, value, name)?;
+                remaining = rest;
             }
-            if at != values.len() {
+            if !remaining.is_empty() {
                 return Err(corrupt(name, "trailing bytes in delta-length text"));
             }
         }
@@ -739,23 +738,27 @@ fn decode<A: Allocator + Copy>(
             let mut prefixes = Vec::with_capacity_in(present.min(INITIAL_CAPACITY), alloc);
             let (total, used) = delta::decode_i32(values, present, |it| prefixes.push(it)).map_err(bad)?;
             let mut suffixes = Vec::with_capacity_in(present.min(INITIAL_CAPACITY), alloc);
-            let (rest, more) = delta::decode_i32(&values[used..], present, |it| suffixes.push(it)).map_err(bad)?;
+            let tail = values.get(used..).ok_or_else(|| corrupt(name, "prefix lengths past the page"))?;
+            let (rest, more) = delta::decode_i32(tail, present, |it| suffixes.push(it)).map_err(bad)?;
             if total != present || rest != present {
                 return Err(corrupt(name, "delta-encoded lengths of another number than the page's values"));
             }
-            let mut at = used + more;
+            let mut payload = tail.get(more..).ok_or_else(|| corrupt(name, "suffix lengths past the page"))?;
             // Every suffix byte is stored once. Prefixes can repeat it arbitrarily
             // often. Account for both before growing the reconstruction buffer.
             if let Sink::Text(_, room) = &*sink {
-                let mut left = text_room(*room, values.len() - at, name)?;
+                let mut left = text_room(*room, payload.len(), name)?;
                 let mut previous = 0;
-                let mut remaining = values.len() - at;
+                let mut remaining = payload.len();
                 for (&prefix, &suffix) in prefixes.iter().zip(suffixes.iter()) {
-                    let prefix = length(prefix, previous, name)?;
-                    let suffix = length(suffix, remaining, name)?;
+                    let prefix = length(prefix, name)?;
+                    if prefix > previous {
+                        return Err(corrupt(name, "a delta-encoded length past its page"));
+                    }
+                    let suffix = length(suffix, name)?;
+                    remaining = remaining.checked_sub(suffix).ok_or_else(|| corrupt(name, "a delta-encoded length past its page"))?;
                     left = text_room(left, prefix, name)?;
-                    previous = prefix + suffix;
-                    remaining -= suffix;
+                    previous = prefix.checked_add(suffix).ok_or_else(|| corrupt(name, "a text past memory"))?;
                 }
                 if remaining != 0 {
                     return Err(corrupt(name, "trailing bytes in delta-prefixed text"));
@@ -763,14 +766,19 @@ fn decode<A: Allocator + Copy>(
             }
             let mut last: Vec<u8, A> = Vec::new_in(alloc);
             for (&prefix, &suffix) in prefixes.iter().zip(suffixes.iter()) {
-                let prefix = length(prefix, last.len(), name)?;
-                let suffix = length(suffix, values.len() - at, name)?;
+                let prefix = length(prefix, name)?;
+                if prefix > last.len() {
+                    return Err(corrupt(name, "a delta-encoded length past its page"));
+                }
+                let len = length(suffix, name)?;
+                let (bytes, rest) = payload.split_at_checked(len)
+                    .ok_or_else(|| corrupt(name, "a delta-encoded length past its page"))?;
                 last.truncate(prefix);
-                last.extend_from_slice(&values[at..at + suffix]);
-                at += suffix;
+                last.extend_from_slice(bytes);
+                payload = rest;
                 text(sink, &last, name)?;
             }
-            if at != values.len() {
+            if !payload.is_empty() {
                 return Err(corrupt(name, "trailing bytes in delta-prefixed text"));
             }
         }
@@ -800,11 +808,10 @@ impl<'b> Plain<'b> {
 
     fn take<const N: usize>(&mut self, name: &str) -> Result<[u8; N], ParquetError> {
         let end = self.at.checked_add(N).ok_or_else(|| corrupt(name, "a value past memory"))?;
-        let raw = self.bytes.get(self.at..end).ok_or_else(|| corrupt(name, "a page ends inside a value"))?;
+        let raw = self.bytes.get(self.at..).and_then(|rest| rest.first_chunk::<N>())
+            .ok_or_else(|| corrupt(name, "a page ends inside a value"))?;
         self.at = end;
-        let mut out = [0u8; N];
-        out.copy_from_slice(raw);
-        Ok(out)
+        Ok(*raw)
     }
 
     /// The next value, read into `sink` as the leaf says.
@@ -825,9 +832,8 @@ impl<'b> Plain<'b> {
             (physical::DOUBLE, Sink::F64(it)) => it.push(f64::from_le_bytes(self.take::<8>(name)?)),
             (physical::BYTE_ARRAY, sink @ Sink::Text(_, _)) => {
                 let len = usize::try_from(i32::from_le_bytes(self.take::<4>(name)?)).map_err(|_| corrupt(name, "a negative text length"))?;
-                let end = self.at.checked_add(len).filter(|&it| it <= self.bytes.len());
-                let end = end.ok_or_else(|| corrupt(name, "a page ends inside a text"))?;
-                let raw = &self.bytes[self.at..end];
+                let end = self.at.checked_add(len).ok_or_else(|| corrupt(name, "a page ends inside a text"))?;
+                let raw = self.bytes.get(self.at..end).ok_or_else(|| corrupt(name, "a page ends inside a text"))?;
                 self.at = end;
                 text(sink, raw, name)?;
             }
@@ -920,9 +926,10 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
             let len = match len {
                 Some(it) => it,
                 None => {
-                    let raw = body.get(at..at + 4).ok_or_else(|| corrupt(name, "a page ends inside its levels' length"))?;
-                    at += 4;
-                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).widen_to::<usize>()
+                    let raw = body.get(at..).and_then(|rest| rest.first_chunk::<4>())
+                        .ok_or_else(|| corrupt(name, "a page ends inside its levels' length"))?;
+                    at = at.checked_add(4).ok_or_else(|| corrupt(name, "levels past memory"))?;
+                    u32::from_le_bytes(*raw).widen_to::<usize>()
                 }
             };
             let end = at.checked_add(len).ok_or_else(|| corrupt(name, "levels past memory"))?;
@@ -950,7 +957,7 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
         } else if v2 && data.definition_levels_byte_length > 0 {
             return Err(corrupt(name, "definition levels in a column that has none"));
         }
-        let values = &body[at..];
+        let values = body.get(at..).ok_or_else(|| corrupt(name, "levels past the page"))?;
         let present = if leaf.max_def == 0 { count } else { defs.iter().filter(|&&it| it == leaf.max_def).count() };
         if let Some((rows, nulls)) = counts {
             let starts = if leaf.max_rep == 0 { count } else { reps.iter().filter(|&&rep| rep == 0).count() };

@@ -253,7 +253,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let item = self.text_of(value, span.start)?;
         let source = self.doc.text();
         let bytes = source.as_bytes();
-        let Some(last) = array.at(len.wrapping_sub(1)) else {
+        let Some(last) = array.children().last() else {
             let mut text = String::new_in(self.alloc.clone());
             if source[span.start + 1..span.end - 1].trim().is_empty() {
                 text.push('[');
@@ -275,9 +275,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         // The layout, from the element `index` names or else the last: its line's indent when
         // it starts its line.
         let model = array.at(index).unwrap_or(last).span().start;
-        let line_start = bytes[..model].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let multi = bytes[line_start..model].iter().all(|&b| blank(b)) && line_start > span.start;
+        let line_start = line_start(bytes, model);
         let indent = &source[line_start..model];
+        let multi = line_start > span.start && indent.bytes().all(blank);
         let mut text = String::new_in(self.alloc.clone());
         if index < len {
             text.push_str(item.as_str());
@@ -352,10 +352,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
             // of tables is a table with a header (`Origin::Header` on the array).
             Origin::Value => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Value } }),
             Origin::Inline => match parent.origin() == Origin::Inline && item.origin() != Origin::Dotted {
-                true => {
-                    self.remove_inline_entry(item, parent);
-                    Ok(())
-                }
+                true => self.remove_inline_entry(item, parent),
                 false => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Dotted } }),
             },
             Origin::Header | Origin::Dotted | Origin::Implicit => {
@@ -369,15 +366,16 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     /// from the entry's place among its siblings: an entry of a dotted table (`a.c` after `x`
     /// in `{ a.b = 1, x = 2, a.c = 3 }`) stands between siblings, and a TOML 1.1 table has
     /// comments, newlines and a trailing comma between its entries.
-    fn remove_inline_entry(&mut self, item: Item<'_, '_, 'id>, table: Item<'_, '_, 'id>) {
+    fn remove_inline_entry(&mut self, item: Item<'_, '_, 'id>, table: Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
         let bytes = self.doc.text().as_bytes();
         let start = item.key_span().start;
         let end = item.span().end;
         let mut text = String::new_in(self.alloc.clone());
         if let Some(comma) = comma_after(bytes, end) {
             // TOML 1.1 also allows comments before the separator.
-            if bytes[end..comma].contains(&b'#') {
-                text.push_str(&self.doc.text()[end..comma]);
+            let gap = &self.doc.text()[end..comma];
+            if gap.contains('#') {
+                text.push_str(gap);
             }
             // The comma after it, and the blanks up to what follows.
             let mut until = comma + 1;
@@ -388,8 +386,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         } else if let Some(before) = self.value_end_before(table.id, start) {
             // The last written, with no comma after: the comma before it goes, and what
             // stood between the two (a comment, a newline) stays, less the entry's indent.
-            let comma = comma_after(bytes, before).unwrap_or_else(|| unreachable!("a comma parts two entries"));
-            let kept = self.doc.text()[comma + 1..start].trim_end_matches([' ', '\t']);
+            let invalid = || EditError::<B> { at: start, what: EditWhat::NotEditable { origin: Origin::Inline } };
+            let comma = comma_after(bytes.get(..start).ok_or_else(invalid)?, before).ok_or_else(invalid)?;
+            let kept = self.doc.text().get(comma + 1..start).ok_or_else(invalid)?.trim_end_matches([' ', '\t']);
             text.push_str(kept);
             self.splice(comma, end, text);
         } else {
@@ -410,6 +409,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Where the last value written inside the inline table `table` before byte `limit` ends:

@@ -151,11 +151,9 @@ pub(crate) fn decode(bytes: &[u8], width: u8, count: usize, mut each: impl FnMut
             if run > left.div_ceil(8) || i32::try_from(values).is_err() {
                 return Err(LevelError::Header);
             }
-            if end > bytes.len() {
-                return Err(LevelError::Truncated);
-            }
+            let data = bytes.get(at..).ok_or(LevelError::Truncated)?;
             let wanted = values.min(left);
-            unpack(&bytes[at..], len, width, wanted, &mut unpacked, |it| each(it.truncate_to::<u32>()));
+            unpack(data, len, width, wanted, &mut unpacked, |it| each(it.truncate_to::<u32>()))?;
             at = end;
             left -= wanted;
         }
@@ -166,26 +164,39 @@ pub(crate) fn decode(bytes: &[u8], width: u8, count: usize, mut each: impl FnMut
 /// The first `count` values of width `w` packed in the first `len` bytes of `data` (which may
 /// go on past them), given to `each`, a piece of [`PIECE`] at a time through `bits::unpack`:
 /// straight from `data` where its eight-byte loads stay inside it, else from a padded copy.
-pub(crate) fn unpack(data: &[u8], len: usize, w: u8, count: usize, scratch: &mut [u64; PIECE], mut each: impl FnMut(u64)) {
+pub(crate) fn unpack(
+    data: &[u8],
+    len: usize,
+    w: u8,
+    count: usize,
+    scratch: &mut [u64; PIECE],
+    mut each: impl FnMut(u64),
+) -> Result<(), LevelError> {
+    if w > 64 {
+        return Err(LevelError::Width);
+    }
+    let packed = data.get(..len).ok_or(LevelError::Truncated)?;
     let mut done = 0;
     while done < count {
         let take = (count - done).min(PIECE);
         // Pieces start on whole bytes: `PIECE * w` bits are.
         // Divide first so a byte offset that fits on 32-bit never needs a wider bit offset.
-        let from = (done / 8) * usize::from(w);
+        let from = (done / 8).checked_mul(usize::from(w)).ok_or(LevelError::Header)?;
         let bytes = bits::packed_len(take, w);
-        let out = &mut scratch[..take];
-        if from + bytes + bits::PAD + 1 <= data.len() {
-            bits::unpack(&data[from..], w, out);
+        let out = scratch.get_mut(..take).ok_or(LevelError::Header)?;
+        let tail = data.get(from..).ok_or(LevelError::Truncated)?;
+        let src = packed.get(from..).and_then(|rest| rest.get(..bytes)).ok_or(LevelError::Truncated)?;
+        if tail.len() >= bytes + bits::PAD + 1 {
+            bits::unpack(tail, w, out);
         } else {
             let mut copy = [0u8; PIECE * 8 + bits::PAD + 1];
-            let have = len.min(data.len()).saturating_sub(from).min(bytes);
-            copy[..have].copy_from_slice(&data[from..from + have]);
+            copy.get_mut(..bytes).ok_or(LevelError::Width)?.copy_from_slice(src);
             bits::unpack(&copy, w, out);
         }
         out.iter().copied().for_each(&mut each);
         done += take;
     }
+    Ok(())
 }
 
 /// A varint at `at` in `bytes`, at most five bytes (a run's header fits 32 bits).

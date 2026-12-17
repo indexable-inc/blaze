@@ -198,7 +198,7 @@ impl<'t> Cursor<'t> {
 
     /// The error for whatever stands at the cursor: the end, or the character there.
     fn unexpected(&self, part: Part) -> Error {
-        match self.text[self.at..].chars().next() {
+        match self.text.get(self.at..).and_then(|rest| rest.chars().next()) {
             None => self.err(part, What::End),
             Some(ch) => self.err(part, What::Unexpected(ch)),
         }
@@ -209,7 +209,7 @@ impl<'t> Cursor<'t> {
         let start = self.at;
         let mut value: u64 = 0;
         while let Some(b @ b'0'..=b'9') = self.peek() {
-            if self.at > start && self.text.as_bytes()[start] == b'0' {
+            if self.at > start && value == 0 {
                 return Err(Error { at: start, part, what: What::LeadingZero });
             }
             value = match value.checked_mul(10).and_then(|v| v.checked_add(u64::from(b - b'0'))) {
@@ -236,16 +236,15 @@ impl<'t> Cursor<'t> {
                 }
                 self.at += 1;
             }
-            let word = &self.text.as_bytes()[ident..self.at];
+            let word = self.text.as_bytes().get(ident..self.at).ok_or_else(|| self.err(part, What::End))?;
             if word.is_empty() {
                 return Err(Error { at: ident, part, what: What::EmptyIdentifier });
             }
-            let numeric = word.iter().all(u8::is_ascii_digit);
-            if part == Part::Pre && numeric && word.len() > 1 && word[0] == b'0' {
+            if part == Part::Pre && word.len() > 1 && word.starts_with(b"0") && word.iter().all(u8::is_ascii_digit) {
                 return Err(Error { at: ident, part, what: What::LeadingZero });
             }
             if !self.eat(b'.') {
-                return Ok(&self.text[start..self.at]);
+                return self.text.get(start..self.at).ok_or_else(|| self.err(part, What::End));
             }
         }
     }

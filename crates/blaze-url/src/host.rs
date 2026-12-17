@@ -2,7 +2,7 @@
 //! ([`refused`]) so bstd's `host!` runs it as the crate compiles ([`check_literal`]).
 
 use core::cmp::Ordering;
-use core::fmt;
+use core::fmt::{self, Write};
 use core::net::SocketAddr;
 
 use blaze_own::FixedString;
@@ -59,33 +59,18 @@ fn given_str(raw: &str) -> FixedString<GIVEN_MOST> {
 /// `host:port` as an error's given text, cut where it stops fitting.
 fn given_host_port(host: &str, port: u16) -> FixedString<GIVEN_MOST> {
     let mut given = FixedString::new();
-    if given.try_push_str(host).is_err() || given.try_push_str(":").is_err() {
-        return given;
-    }
-    let mut digits = [0u8; 5];
-    let mut n = port;
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        if let Some(slot) = digits.as_mut_slice().get_mut(at) {
-            *slot = b'0' + (n % 10) as u8;
-        }
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let text = core::str::from_utf8(&digits[at..]).expect("only decimal digits were written");
-    // FixedString records a cut for Display, as in given_str.
-    let _ = given.try_push_str(text);
+    // FixedString records the full needed length and cut mark across all writes.
+    let _ = given.try_push_str(host);
+    let _ = given.try_push_str(":");
+    let _ = write!(given, "{port}");
     given
 }
 
 /// `host`, which [`refused_host`] passed, inline: it is at most [`HOST_MOST`] bytes.
-fn inline_host(host: &str) -> FixedString<HOST_MOST> {
+fn inline_host(host: &str) -> Result<FixedString<HOST_MOST>, HostPortWhy> {
     let mut inline = FixedString::new();
-    inline.try_push_str(host).expect("a checked host is at most HOST_MOST bytes");
-    inline
+    inline.try_push_str(host).map_err(|_| HostPortWhy::HostTooLong)?;
+    Ok(inline)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -301,25 +286,37 @@ const fn port_of(digits: &[u8]) -> Result<u16, HostPortWhy> {
     Ok(port as u16)
 }
 
+/// Check the parts once for both literal and runtime parsing.
+#[blaze::pure(trusted = "slice::split_at_checked returns sub-slices without mutating state")]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+const fn checked_parts(raw: &str) -> Result<(&str, u16), HostPortWhy> {
+    let colon = match split(raw) {
+        Ok(colon) => colon,
+        Err(why) => return Err(why),
+    };
+    let Some((host, [b':', digits @ ..])) = raw.as_bytes().split_at_checked(colon) else {
+        return Err(HostPortWhy::NoPort);
+    };
+    let host = match core::str::from_utf8(host) {
+        Ok(host) => host,
+        Err(_) => return Err(HostPortWhy::BadByte),
+    };
+    if let Some(why) = refused_host(host) {
+        return Err(why);
+    }
+    match port_of(digits) {
+        Ok(port) => Ok((host, port)),
+        Err(why) => Err(why),
+    }
+}
+
 /// Why `raw` (`host:port`) is none, if it is not: [`HostPort::parse`]'s rule, as a `const fn`.
-#[blaze::pure(trusted = "slice::split_at returns sub-slices without mutating state")]
+#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn refused(raw: &str) -> Option<HostPortWhy> {
-    let colon = match split(raw) {
-        Ok(colon) => colon,
-        Err(why) => return Some(why),
-    };
-    let (host, port) = raw.as_bytes().split_at(colon);
-    let host = match core::str::from_utf8(host) {
-        Ok(host) => host,
-        Err(_) => return Some(HostPortWhy::BadByte),
-    };
-    if let Some(why) = refused_host(host) {
-        return Some(why);
-    }
-    let (_, digits) = port.split_at(1);
-    match port_of(digits) {
+    match checked_parts(raw) {
         Ok(_) => None,
         Err(why) => Some(why),
     }
@@ -348,7 +345,8 @@ impl HostPort {
         if let Some(why) = why {
             return Err(HostPortError { given: given_host_port(host, port), why });
         }
-        Ok(HostPort { host: inline_host(host), port })
+        let host = inline_host(host).map_err(|why| HostPortError { given: given_host_port(host, port), why })?;
+        Ok(HostPort { host, port })
     }
 
     /// `host:port`, checked: `api.stripe.com:443`, `127.0.0.1:8080`, `[::1]:443`.
@@ -356,12 +354,8 @@ impl HostPort {
     #[blaze::nonblocking]
     pub fn parse(raw: &str) -> Result<HostPort, HostPortError> {
         let refuse = |why| HostPortError { given: given_str(raw), why };
-        if let Some(why) = refused(raw) {
-            return Err(refuse(why));
-        }
-        let colon = split(raw).map_err(refuse)?;
-        let port = port_of(&raw.as_bytes()[colon + 1..]).map_err(refuse)?;
-        Ok(HostPort { host: inline_host(&raw[..colon]), port })
+        let (host, port) = checked_parts(raw).map_err(refuse)?;
+        Ok(HostPort { host: inline_host(host).map_err(refuse)?, port })
     }
 
     /// The host, an IPv6 address with its brackets.

@@ -454,7 +454,7 @@ impl fmt::Display for Refused {
                     why @ (EncodeError::TooLong { .. }
                     | EncodeError::TextHasNul { .. }
                     | EncodeError::ElementStorage { .. }),
-            } => write!(f, "parameter ${}: {why}", index + 1),
+            } => write!(f, "parameter ${}: {why}", index.saturating_add(1)),
             Refused::StatementExists { statement } => {
                 write!(f, "{statement} is held already: close it before preparing it again")
             }
@@ -473,7 +473,7 @@ impl fmt::Display for Refused {
             Refused::ValueType { index, expected, got } => write!(
                 f,
                 "value ${} is {}, and its statement's parameter is {}",
-                index + 1,
+                index.saturating_add(1),
                 Oid(got),
                 Oid(expected)
             ),

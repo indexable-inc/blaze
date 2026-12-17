@@ -3,11 +3,11 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
-use core::{cmp::Ordering, fmt};
+use core::{cmp::Ordering, fmt, ops::ControlFlow};
 
 use blaze_own::{String, Vec};
 
-use crate::{Map, Order, Visit, Walk, map::MapCopy};
+use crate::{Map, map::MapCopy};
 
 /// An integer as written: any `u64` or any `i64`, one representation per number (a
 /// non-negative one is always held as `u64`), so equality is the numbers' equality.
@@ -150,8 +150,8 @@ pub enum Value<A: Allocator> {
 }
 
 enum CopyFrame<'v, A: Allocator, B: Allocator> {
-    List(Vec<Value<B>, B>),
-    Map(MapCopy<'v, A, B>),
+    List(&'v [Value<A>], Vec<Value<B>, B>),
+    Map(MapCopy<'v, A, B>, &'v str),
 }
 
 /// Walk back up through the slots vacated by the children. This needs neither recursion
@@ -172,20 +172,17 @@ impl<A: Allocator> Drop for Value<A> {
                     core::mem::swap(self, &mut parent);
                     continue;
                 }
-            } else if matches!(parent, Value::Null) {
-                return;
-            } else {
+            } else if let Some(slot) = parent.last_for_drop() {
+                core::mem::swap(slot, self);
                 core::mem::swap(self, &mut parent);
-                let Some(slot) = self.last_for_drop() else {
-                    unreachable!("the parent retains its child's slot")
-                };
-                core::mem::swap(slot, &mut parent);
+            } else {
+                return;
             }
             match self {
                 Value::List(list) => drop(list.pop()),
                 Value::Map(map) => drop(map.pop_for_drop()),
                 Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                | Value::Text(_) | Value::Bytes(_) => unreachable!("only containers have child slots"),
+                | Value::Text(_) | Value::Bytes(_) => return,
             }
         }
     }
@@ -358,48 +355,63 @@ impl<A: Allocator> Value<A> {
     /// A deep copy into `alloc`, walked without recursion (its stack in `alloc` too).
     pub fn copy_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
         let mut open = Vec::new_in(alloc.clone());
-        for visit in Walk::new_in(self, Order::Insertion, alloc.clone()) {
-            let value = match visit {
-                Visit::Leaf(leaf) => leaf.copy_leaf_in(alloc.clone()),
-                Visit::StartList(list) => {
-                    open.push(CopyFrame::List(Vec::with_capacity_in(list.len(), alloc.clone())));
-                    continue;
+        let mut next = self;
+        // Each frame owns the copied prefix and the continuation for its pending child.
+        'descend: loop {
+            let mut value = match next {
+                Value::Null => Value::Null,
+                Value::Bool(b) => Value::Bool(*b),
+                Value::Int(n) => Value::Int(*n),
+                Value::Float(f) => Value::Float(*f),
+                Value::Text(text) => Value::Text(String::from_str_in(text.as_str(), alloc.clone())),
+                Value::Bytes(bytes) => {
+                    let mut out = Vec::with_capacity_in(bytes.len(), alloc.clone());
+                    out.extend_from_slice(bytes.as_slice());
+                    Value::Bytes(out)
                 }
-                Visit::StartMap(map) => {
-                    open.push(CopyFrame::Map(MapCopy::new_in(map, alloc.clone())));
-                    continue;
+                Value::List(list) => {
+                    let out = Vec::with_capacity_in(list.len(), alloc.clone());
+                    if let Some((first, rest)) = list.as_slice().split_first() {
+                        open.push(CopyFrame::List(rest, out));
+                        next = first;
+                        continue;
+                    }
+                    Value::List(out)
                 }
-                // Each completed child takes the next insertion slot, including its key.
-                Visit::Item(_) | Visit::Key(_, _) => continue,
-                Visit::EndList(_) | Visit::EndMap(_) => match open.pop() {
-                    Some(CopyFrame::List(list)) => Value::List(list),
-                    Some(CopyFrame::Map(map)) => Value::Map(map.finish()),
-                    None => unreachable!("a walk opens each container before closing it"),
+                Value::Map(map) => match MapCopy::new_in(map, alloc.clone()).next_entry() {
+                    ControlFlow::Continue((prefix, key, child)) => {
+                        open.push(CopyFrame::Map(prefix, key));
+                        next = child;
+                        continue;
+                    }
+                    ControlFlow::Break(out) => Value::Map(out),
                 },
             };
-            match open.last_mut() {
-                Some(CopyFrame::List(list)) => list.push(value),
-                Some(CopyFrame::Map(map)) => map.push(value),
-                None => return value,
+            loop {
+                value = match open.pop() {
+                    None => return value,
+                    Some(CopyFrame::List(rest, mut list)) => {
+                        list.push(value);
+                        if let Some((child, tail)) = rest.split_first() {
+                            open.push(CopyFrame::List(tail, list));
+                            next = child;
+                            continue 'descend;
+                        }
+                        Value::List(list)
+                    }
+                    Some(CopyFrame::Map(mut prefix, key)) => {
+                        prefix.push(key, value);
+                        match prefix.next_entry() {
+                            ControlFlow::Continue((prefix, key, child)) => {
+                                open.push(CopyFrame::Map(prefix, key));
+                                next = child;
+                                continue 'descend;
+                            }
+                            ControlFlow::Break(out) => Value::Map(out),
+                        }
+                    }
+                };
             }
-        }
-        unreachable!("a walk yields a complete root")
-    }
-
-    /// A copy of a value that is no list or map.
-    fn copy_leaf_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        match self {
-            Value::Null => Value::Null,
-            Value::Bool(b) => Value::Bool(*b),
-            Value::Int(n) => Value::Int(*n),
-            Value::Float(f) => Value::Float(*f),
-            Value::Text(text) => Value::Text(String::from_str_in(text.as_str(), alloc)),
-            Value::Bytes(bytes) => {
-                let mut out = Vec::with_capacity_in(bytes.len(), alloc);
-                out.extend_from_slice(bytes.as_slice());
-                Value::Bytes(out)
-            }
-            Value::List(_) | Value::Map(_) => unreachable!("a walk visits containers as starts"),
         }
     }
 }

@@ -99,7 +99,8 @@ pub enum AlgebraError {
     InvalidExpr { expr: ExprId, node_count: usize },
     /// Fixed-capacity `ConstGraph` exceeded its node budget (`bounded-progress`).
     ConstCapacityExceeded { capacity: usize },
-    /// E-graph hit its configured node or iteration bound.
+    /// E-graph reached its node or iteration bound, or a derivative computation
+    /// exceeded the element limit for a single allocation.
     SaturationBoundHit { limit: usize },
 }
 

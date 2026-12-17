@@ -46,47 +46,17 @@ impl<'t> Str<'t> {
             out.push_str(self.raw);
             return;
         }
-        let bytes = self.raw.as_bytes();
-        let mut run = 0;
-        while let Some(offset) = bytes.get(run..).and_then(|rest| find_byte(rest, b'\\')) {
-            let i = run + offset;
-            out.push_str(&self.raw[run..i]);
-            let (ch, len) = match bytes.get(i + 1) {
-                Some(b'"') => ('"', 2),
-                Some(b'\\') => ('\\', 2),
-                Some(b'/') => ('/', 2),
-                Some(b'b') => ('\u{8}', 2),
-                Some(b'f') => ('\u{c}', 2),
-                Some(b'n') => ('\n', 2),
-                Some(b'r') => ('\r', 2),
-                Some(b't') => ('\t', 2),
-                Some(b'u') => {
-                    let high =
-                        hex4(bytes, i + 2).unwrap_or_else(|| unreachable!("checked when read"));
-                    match high {
-                        0xD800..=0xDBFF => {
-                            let low = hex4(bytes, i + 8)
-                                .unwrap_or_else(|| unreachable!("checked when read"));
-                            let cp = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
-                            (
-                                char::from_u32(cp)
-                                    .unwrap_or_else(|| unreachable!("a pair is a scalar")),
-                                12,
-                            )
-                        }
-                        _ => (
-                            char::from_u32(high)
-                                .unwrap_or_else(|| unreachable!("checked when read")),
-                            6,
-                        ),
-                    }
-                }
-                None | Some(_) => unreachable!("escape was checked when read"),
-            };
+        let mut rest = self.raw;
+        while let Some(i) = find_byte(rest.as_bytes(), b'\\') {
+            // The reader accepted this exact escape. Keep the remaining text intact
+            // if that invariant ever changes.
+            let Ok((ch, end)) = escape(rest, i) else { break };
+            let (Some(prefix), Some(tail)) = (rest.get(..i), rest.get(end..)) else { break };
+            out.push_str(prefix);
             out.push(ch);
-            run = i + len;
+            rest = tail;
         }
-        out.push_str(&self.raw[run..]);
+        out.push_str(rest);
     }
 
     /// The decoded text in `alloc`.
@@ -95,6 +65,57 @@ impl<'t> Str<'t> {
         self.decode_into(&mut out);
         out
     }
+}
+
+/// The scalar and next byte offset for an escape starting at a backslash.
+/// Both validation and decoding use the same surrogate and width checks.
+fn escape(text: &str, i: usize) -> Result<(char, usize), Error> {
+    let bytes = text.as_bytes();
+    let ch = match bytes.get(i + 1) {
+        Some(b'"') => '"',
+        Some(b'\\') => '\\',
+        Some(b'/') => '/',
+        Some(b'b') => '\u{8}',
+        Some(b'f') => '\u{c}',
+        Some(b'n') => '\n',
+        Some(b'r') => '\r',
+        Some(b't') => '\t',
+        Some(b'u') => {
+            let Some(unit) = hex4(bytes, i + 2) else {
+                return Err(unexpected(text, i + 2, Expected::Hex));
+            };
+            let lone = Error { at: i, what: What::LoneSurrogate };
+            let (scalar, end) = match unit {
+                0xD800..=0xDBFF => {
+                    let low = match bytes.get(i + 6..i + 8) {
+                        Some(b"\\u") => hex4(bytes, i + 8),
+                        None | Some(_) => None,
+                    };
+                    let Some(low @ 0xDC00..=0xDFFF) = low else { return Err(lone) };
+                    (0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00), i + 12)
+                }
+                0xDC00..=0xDFFF => return Err(lone),
+                _ => (unit, i + 6),
+            };
+            return Ok((char::from_u32(scalar).ok_or(lone)?, end));
+        }
+        None | Some(_) => {
+            let what = match text.get(i + 1..).and_then(|rest| rest.chars().next()) {
+                Some(found) => What::BadEscape { found },
+                None => What::End { expected: Expected::Quote },
+            };
+            return Err(Error { at: i + 1, what });
+        }
+    };
+    Ok((ch, i + 2))
+}
+
+fn unexpected(text: &str, at: usize, expected: Expected) -> Error {
+    let what = match text.get(at..).and_then(|rest| rest.chars().next()) {
+        None => What::End { expected },
+        Some(found) => What::Unexpected { found, expected },
+    };
+    Error { at, what }
 }
 
 /// The value of four hex digits at `at`, if there are four.
@@ -201,10 +222,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
 
     /// The error for what stands at `at`, where `expected` was wanted.
     fn unexpected(&self, at: usize, expected: Expected) -> Error {
-        match self.text[at..].chars().next() {
-            None => self.err(at, What::End { expected }),
-            Some(found) => self.err(at, What::Unexpected { found, expected }),
-        }
+        unexpected(self.text, at, expected)
     }
 
     fn spaces(&mut self) {
@@ -323,10 +341,10 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     fn literal(&mut self, word: &'static str, event: Event<'t>) -> Result<Event<'t>, Error> {
-        let rest = &self.text.as_bytes()[self.at..];
         for (i, &b) in word.as_bytes().iter().enumerate() {
-            if rest.get(i) != Some(&b) {
-                return Err(self.unexpected(self.at + i, Expected::Literal(word)));
+            let at = self.at + i;
+            if self.text.as_bytes().get(at) != Some(&b) {
+                return Err(self.unexpected(at, Expected::Literal(word)));
             }
         }
         self.at += word.len();
@@ -348,49 +366,15 @@ impl<'t, S: Allocator> Reader<'t, S> {
                 Some(b'"') => break,
                 Some(b'\\') => {
                     escaped = true;
-                    i = self.escape(i)?;
+                    i = escape(self.text, i)?.1;
                 }
                 // Apart from quotes and escapes, the scan stops at control bytes.
                 Some(&byte) => return Err(self.err(i, What::Control { byte })),
             }
         }
         self.at = i + 1;
-        Ok(Str { raw: &self.text[start..i], escaped })
-    }
-
-    /// The escape whose `\` is at `i`, checked; the offset past it.
-    fn escape(&self, i: usize) -> Result<usize, Error> {
-        let bytes = self.text.as_bytes();
-        match bytes.get(i + 1) {
-            None => Err(self.err(i + 1, What::End { expected: Expected::Quote })),
-            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => Ok(i + 2),
-            Some(b'u') => {
-                let Some(unit) = hex4(bytes, i + 2) else {
-                    return Err(self.unexpected(i + 2, Expected::Hex));
-                };
-                match unit {
-                    0xD800..=0xDBFF => {
-                        let low = match bytes.get(i + 6..i + 8) {
-                            Some(b"\\u") => hex4(bytes, i + 8),
-                            None | Some(_) => None,
-                        };
-                        match low {
-                            Some(0xDC00..=0xDFFF) => Ok(i + 12),
-                            None | Some(_) => Err(self.err(i, What::LoneSurrogate)),
-                        }
-                    }
-                    0xDC00..=0xDFFF => Err(self.err(i, What::LoneSurrogate)),
-                    _ => Ok(i + 6),
-                }
-            }
-            Some(_) => {
-                let found = self.text[i + 1..]
-                    .chars()
-                    .next()
-                    .unwrap_or_else(|| unreachable!("a byte is there"));
-                Err(self.err(i + 1, What::BadEscape { found }))
-            }
-        }
+        let raw = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
+        Ok(Str { raw, escaped })
     }
 
     /// The number at the cursor: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
@@ -398,15 +382,17 @@ impl<'t, S: Allocator> Reader<'t, S> {
         let bytes = self.text.as_bytes();
         let start = self.at;
         let mut i = start;
-        let negative = bytes[i] == b'-';
+        let negative = bytes.get(i) == Some(&b'-');
         if negative {
             i += 1;
         }
         let most = self.limits.most_number_len;
         let digits = |i: usize| {
-            let remaining = most.saturating_sub(i - start);
-            let n = bytes[i..].iter().take(remaining.saturating_add(1)).take_while(|b| b.is_ascii_digit()).count();
-            if i - start > most || n > remaining {
+            let consumed = i.checked_sub(start).ok_or_else(|| self.unexpected(i, Expected::Digit))?;
+            let remaining = most.saturating_sub(consumed);
+            let rest = bytes.get(i..).ok_or_else(|| self.unexpected(i, Expected::Digit))?;
+            let n = rest.iter().take(remaining.saturating_add(1)).take_while(|b| b.is_ascii_digit()).count();
+            if consumed > most || n > remaining {
                 return Err(Error { at: start, what: What::NumberTooLong { most } });
             }
             Ok(n)
@@ -415,7 +401,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         if int_digits == 0 {
             return Err(self.unexpected(i, Expected::Digit));
         }
-        if bytes[i] == b'0' && int_digits > 1 {
+        if bytes.get(i) == Some(&b'0') && int_digits > 1 {
             return Err(self.err(i, What::LeadingZero));
         }
         let int_start = i;
@@ -444,15 +430,16 @@ impl<'t, S: Allocator> Reader<'t, S> {
             i += n;
         }
         self.at = i;
-        let written = &self.text[start..i];
         if float {
+            let written = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
             return match written.parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok(Event::Float(f)),
                 Ok(_) | Err(_) => Err(self.err(start, What::FloatOutOfRange)),
             };
         }
         let mut magnitude: u64 = 0;
-        for &d in &bytes[int_start..int_end] {
+        let integer = bytes.get(int_start..int_end).ok_or_else(|| self.unexpected(int_start, Expected::Digit))?;
+        for &d in integer {
             magnitude =
                 match magnitude.checked_mul(10).and_then(|m| m.checked_add(u64::from(d - b'0'))) {
                     Some(m) => m,

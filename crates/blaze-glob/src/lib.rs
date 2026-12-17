@@ -111,14 +111,14 @@ impl Class {
     /// `[ab-z]`'s inside: a `-` between two characters makes a range, anywhere else it is one.
     fn parse<A: Allocator>(inside: &[char], alloc: A) -> OwnVec<Class, A> {
         let mut out = OwnVec::new_in(alloc);
-        let mut at = 0;
-        while at < inside.len() {
-            if at + 3 <= inside.len() && inside[at + 1] == '-' {
-                out.push(Class::Range(inside[at], inside[at + 2]));
-                at += 3;
+        let mut remaining = inside;
+        while let Some((&first, tail)) = remaining.split_first() {
+            if let Some((&last, rest)) = tail.strip_prefix(&['-']).and_then(|more| more.split_first()) {
+                out.push(Class::Range(first, last));
+                remaining = rest;
             } else {
-                out.push(Class::One(inside[at]));
-                at += 1;
+                out.push(Class::One(first));
+                remaining = tail;
             }
         }
         out
@@ -381,10 +381,7 @@ fn file_name(path: &str) -> Option<&str> {
     if trimmed.is_empty() {
         return None;
     }
-    let name = match trimmed.rfind(is_separator) {
-        Some(at) => &trimmed[at + 1..],
-        None => trimmed,
-    };
+    let name = trimmed.rsplit(is_separator).next()?;
     (!name.is_empty()).then_some(name)
 }
 

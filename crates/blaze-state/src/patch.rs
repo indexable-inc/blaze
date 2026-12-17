@@ -870,7 +870,7 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
 
         // 1. Validate EVERY edited function's slot & `FnSigHash` ABI match.
         for (i, patch) in delta.fn_patches.as_slice().iter().enumerate() {
-            if delta.fn_patches.as_slice()[..i].iter().any(|p| p.slot_id == patch.slot_id) {
+            if delta.fn_patches.as_slice().iter().take(i).any(|p| p.slot_id == patch.slot_id) {
                 return Err(HotReloadRefused::bound_exceeded("duplicate slot update", 1));
             }
             let patch_callees = delta.fn_callees.as_slice()
@@ -954,7 +954,7 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
         let mut planned_migrations =
             OwnVec::try_with_capacity_in(delta.state_updates.len(), alloc)?;
         for (i, upd) in delta.state_updates.as_slice().iter().enumerate() {
-            if delta.state_updates.as_slice()[..i].iter().any(|u| u.state_id == upd.state_id) {
+            if delta.state_updates.as_slice().iter().take(i).any(|u| u.state_id == upd.state_id) {
                 return Err(HotReloadRefused::bound_exceeded("duplicate state update", 1));
             }
             let Some(live_state) = self.state(upd.state_id) else {
@@ -981,7 +981,7 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
         // 4. Validate EVERY `ShaderAsset` / `ComptimeBlob` update.
         let mut planned_blobs = OwnVec::try_with_capacity_in(delta.blob_updates.len(), alloc)?;
         for (i, upd) in delta.blob_updates.as_slice().iter().enumerate() {
-            if delta.blob_updates.as_slice()[..i].iter().any(|u| u.asset_id == upd.asset_id) {
+            if delta.blob_updates.as_slice().iter().take(i).any(|u| u.asset_id == upd.asset_id) {
                 return Err(HotReloadRefused::bound_exceeded("duplicate asset update", 1));
             }
             let Some(live_asset) = self.asset(upd.asset_id) else {

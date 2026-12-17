@@ -162,9 +162,7 @@ impl<A: Allocator> Builder<A> {
 fn take<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], IpcError> {
     let end = at.checked_add(N).ok_or(IpcError::Flatbuffer { what: "an offset past the buffer", at })?;
     let got = bytes.get(at..end).ok_or(IpcError::Flatbuffer { what: "a field past the buffer", at })?;
-    let mut out = [0; N];
-    out.copy_from_slice(got);
-    Ok(out)
+    got.try_into().map_err(|_| IpcError::Flatbuffer { what: "a field past the buffer", at })
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Result<usize, IpcError> {
@@ -238,7 +236,7 @@ impl<'a> Tab<'a> {
 
     pub(crate) fn u8(&self, slot: usize, default: u8) -> Result<u8, IpcError> {
         Ok(match self.slot(slot, 1)? {
-            Some(at) => take::<1>(self.bytes, at)?[0],
+            Some(at) => u8::from_le_bytes(take(self.bytes, at)?),
             None => default,
         })
     }
@@ -276,38 +274,38 @@ impl<'a> Tab<'a> {
     }
 
     pub(crate) fn string(&self, slot: usize) -> Result<Option<&'a str>, IpcError> {
-        let Some((start, len)) = self.vector(slot, 1)? else { return Ok(None) };
-        let end = start + len; // vector checked the entire range.
+        let Some((start, text)) = self.vector(slot, 1)? else { return Ok(None) };
+        let end = start + text.len(); // vector checked the entire range.
         if self.bytes.get(end) != Some(&0) {
             return Err(IpcError::Flatbuffer { what: "a string without a NUL terminator", at: end });
         }
-        let text = &self.bytes[start..end];
         core::str::from_utf8(text).map(Some).map_err(|_| IpcError::Flatbuffer { what: "a string that is not UTF-8", at: start })
     }
 
-    /// Slot `slot`'s vector of elements of `size` bytes: where its elements start and how many.
-    fn vector(&self, slot: usize, size: usize) -> Result<Option<(usize, usize)>, IpcError> {
+    /// Slot `slot`'s vector of elements of `size` bytes, with its starting offset.
+    fn vector(&self, slot: usize, size: usize) -> Result<Option<(usize, &'a [u8])>, IpcError> {
         let Some(at) = self.slot(slot, 4)? else { return Ok(None) };
         let at = follow(self.bytes, at)?;
         let len = u32_at(self.bytes, at)?;
         let start = at + 4;
-        let end = len.checked_mul(size).and_then(|it| it.checked_add(start));
-        if size == 0 || end.is_none_or(|it| it > self.bytes.len()) {
-            return Err(IpcError::Flatbuffer { what: "a vector past the buffer", at });
-        }
-        Ok(Some((start, len)))
+        let data = len.checked_mul(size)
+            .filter(|_| size != 0)
+            .and_then(|n| self.bytes.get(start..)?.get(..n))
+            .ok_or(IpcError::Flatbuffer { what: "a vector past the buffer", at })?;
+        Ok(Some((start, data)))
     }
 
     /// Slot `slot`'s vector of tables: how many, each read by [`Tab::nth`].
     pub(crate) fn tables(&self, slot: usize) -> Result<Tables<'a>, IpcError> {
-        let (start, len) = self.vector(slot, 4)?.unwrap_or((0, 0));
+        let (start, data) = self.vector(slot, 4)?.unwrap_or((0, &[]));
+        let len = data.len() / 4;
         Ok(Tables { bytes: self.bytes, start, len, depth: self.depth })
     }
 
     /// Slot `slot`'s vector of structs of `size` bytes, as their bytes.
     pub(crate) fn structs(&self, slot: usize, size: usize) -> Result<&'a [u8], IpcError> {
         Ok(match self.vector(slot, size)? {
-            Some((start, len)) => &self.bytes[start..start + len * size],
+            Some((_, data)) => data,
             None => &[],
         })
     }

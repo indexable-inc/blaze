@@ -96,7 +96,8 @@ impl Bytes {
         let made = Arc::<[u8], Kept>::new_zeroed_slice_in(len, Kept(tag));
         // SAFETY: every element is already initialized to zero, a valid u8.
         let mut shared = unsafe { made.assume_init() };
-        write(Arc::get_mut(&mut shared).expect("a new `Arc` is its only count"))?;
+        // This fresh allocation has no other counts, so make_mut writes in place.
+        write(Arc::make_mut(&mut shared))?;
         Ok(Bytes { bytes: Arc::as_ptr(&shared), owner: Owner::Kept { _owner: shared } })
     }
 
@@ -243,14 +244,13 @@ impl Text {
     /// `Arc<str>` can be without a copy, and for a `'static` text.
     pub fn shared(&self) -> Option<Arc<str>> {
         let shared = self.bytes.shared()?;
-        assert!(
-            shared.as_ptr() == self.bytes.as_ptr() && shared.len() == self.bytes.len(),
-            "heap `Bytes` are their whole `Arc`"
-        );
+        if !core::ptr::eq(Arc::as_ptr(shared), self.bytes.bytes) {
+            return None;
+        }
         let raw: *const [u8] = Arc::into_raw(Arc::clone(shared));
         // SAFETY: `raw` is from `Arc::<[u8]>::into_raw`, and `str` has `[u8]`'s layout (size,
         // alignment and length metadata), which is what `Arc::from_raw` asks of a pointer of
-        // another type. The `Arc`'s bytes are this text's (asserted just above), which are
+        // another type. The pointer and length check above identifies this text's bytes, which are
         // UTF-8 (`Text`'s invariant), and while it is shared nothing can get them mutably, so
         // they stay UTF-8 for as long as the new `Arc` lives.
         Some(unsafe { Arc::from_raw(raw as *const str) })

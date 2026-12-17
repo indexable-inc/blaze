@@ -50,7 +50,8 @@ pub fn write_into_planted<A: Allocator, B: Allocator, S: Allocator + Clone>(
             Visit::Leaf(Value::Float(x)) => write::float(out, *x),
             Visit::Leaf(Value::Text(text)) => write::text(out, text.as_str()),
             Visit::Leaf(Value::Bytes(bytes)) => write::bytes(out, bytes.as_slice()),
-            Visit::Leaf(Value::List(_) | Value::Map(_)) => unreachable!("a walk visits containers as starts"),
+            Visit::Leaf(Value::List(list)) => write::array(out, wide(list.len())),
+            Visit::Leaf(Value::Map(map)) => write::map(out, wide(map.len())),
             Visit::StartList(list) => write::array(out, wide(list.len())),
             Visit::StartMap(map) => write::map(out, wide(map.len())),
             Visit::Key(_, key) => write::text(out, key),
@@ -67,7 +68,9 @@ pub fn read_in<A: Allocator + Copy>(bytes: &[u8], limits: Limits, alloc: A) -> R
     let mut decoder = Decoder::new_in(bytes, limits, alloc)?;
     let mut build = Build::new_in(alloc, alloc);
     while !build.is_whole() {
-        let Some(item) = decoder.next()? else { unreachable!("the decoder ends only after a whole value") };
+        let Some(item) = decoder.next()? else {
+            return Err(Error { at: decoder.at(), why: why::END_IN_VALUE });
+        };
         let allocation = |_| Error { at: item.at, why: why::ALLOCATION };
         match item.event {
             Event::Null => build.value(Value::Null),
@@ -85,17 +88,19 @@ pub fn read_in<A: Allocator + Copy>(bytes: &[u8], limits: Limits, alloc: A) -> R
             Event::Key(key) => {
                 let key = String::try_from_str_in(key, alloc).map_err(allocation)?;
                 if build.key(key).is_err() {
-                    unreachable!("the decoder refuses a key twice by the key order");
+                    let why = if build.alloc_failed() { why::ALLOCATION } else { why::KEY_TWICE };
+                    return Err(Error { at: item.at, why });
                 }
             }
             Event::EndList | Event::EndMap => build.end(),
+        }
+        if build.alloc_failed() {
+            return Err(Error { at: item.at, why: why::ALLOCATION });
         }
     }
     if let Some(item) = decoder.next()? {
         return Err(Error { at: item.at, why: why::BYTES_AFTER });
     }
-    match build.finish() {
-        Some(value) => Ok(value),
-        None => unreachable!("the build is whole"),
-    }
+    let why = if build.alloc_failed() { why::ALLOCATION } else { why::END_IN_VALUE };
+    build.finish().ok_or(Error { at: decoder.at(), why })
 }

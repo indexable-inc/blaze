@@ -3,7 +3,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::Int;
-use blaze_own::Vec;
+use blaze_own::{Int as _, Vec};
 
 use crate::{major, wide};
 
@@ -73,13 +73,12 @@ pub fn negative<A: Allocator>(out: &mut Vec<u8, A>, n: u64) {
 
 /// An integer of either sign.
 pub fn int<A: Allocator>(out: &mut Vec<u8, A>, n: Int) {
-    match n.as_u64() {
-        Some(n) => uint(out, n),
-        None => match n.as_i64() {
-            // -1 - (!v) == v, and !v >= 0 for a negative v.
-            Some(v) => negative(out, (!v).cast_unsigned()),
-            None => unreachable!("an Int is a u64 or a negative i64"),
-        },
+    // Int ranges from i64::MIN to u64::MAX. For negatives, !v = -1 - v.
+    let v = n.as_i128();
+    if v < 0 {
+        negative(out, (!v).truncate_to::<u64>());
+    } else {
+        uint(out, v.truncate_to::<u64>());
     }
 }
 
@@ -155,24 +154,23 @@ pub(crate) fn to_half(x: f64) -> Option<u16> {
         // Zero, or a double's subnormal, far below a half's least.
         return (mantissa == 0).then_some(sign);
     }
-    let e = i64::try_from(exp).unwrap_or_else(|_| unreachable!("eleven bits")) - 1023;
-    let low = |n: u32| -> u16 { u16::try_from(n).unwrap_or_else(|_| unreachable!("fits a half")) };
+    let e = exp.cast_signed() - 1023;
     if (-14..=15).contains(&e) {
         if mantissa & ((1 << 42) - 1) != 0 {
             return None;
         }
-        let biased = u32::try_from(e + 15).unwrap_or_else(|_| unreachable!("1..=30"));
-        let top = u32::try_from(mantissa >> 42).unwrap_or_else(|_| unreachable!("ten bits"));
-        return Some(sign | low(biased << 10) | low(top));
+        let Ok(biased) = u16::try_from(e + 15) else { return None };
+        let Ok(top) = u16::try_from(mantissa >> 42) else { return None };
+        return Some(sign | (biased << 10) | top);
     }
     if (-24..-14).contains(&e) {
         let full = (1u64 << 52) | mantissa;
-        let shift = u32::try_from(28 - e).unwrap_or_else(|_| unreachable!("43..=52"));
-        if full & ((1 << shift) - 1) != 0 {
+        let Ok(shift) = u32::try_from(28 - e) else { return None };
+        if full.trailing_zeros() < shift {
             return None;
         }
-        let m = u32::try_from(full >> shift).unwrap_or_else(|_| unreachable!("under 1024"));
-        return Some(sign | low(m));
+        let Ok(m) = u16::try_from(full.checked_shr(shift)?) else { return None };
+        return Some(sign | m);
     }
     None
 }

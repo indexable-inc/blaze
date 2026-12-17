@@ -114,9 +114,7 @@ impl<T, A: Allocator> Decoded<T, A> {
                 *idx += 1;
                 let before_len = path.len();
                 let has_prefix = before_len > 0;
-                if write_step(&mut path, Step::Key(key), has_prefix).is_err() {
-                    unreachable!("writing into a `String` does not fail");
-                }
+                let _ = write_step(&mut path, Step::Key(key), has_prefix);
                 if let Value::Map(sub) = val {
                     if !sub.is_empty() {
                         stack.push((sub, 0, before_len));
@@ -272,9 +270,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
                 .map(|(k, _)| k)
                 .find(|k| closest(k, core::iter::once(key)).is_some());
             if let Some(near) = near {
-                if write!(error.note, "found unknown field {near:?}").is_err() {
-                    unreachable!("writing into a `String` does not fail");
-                }
+                let _ = write!(error.note, "found unknown field {near:?}");
             }
             error
         })
@@ -508,9 +504,7 @@ pub fn decode_versioned_str<'v, A: Allocator + Clone>(
             .map(|(k, _)| k)
             .find(|k| closest(k, core::iter::once(key)).is_some());
         if let Some(near) = near {
-            if write!(error.note, "found unknown field {near:?}").is_err() {
-                unreachable!("writing into a `String` does not fail");
-            }
+            let _ = write!(error.note, "found unknown field {near:?}");
         }
         error
     })?;

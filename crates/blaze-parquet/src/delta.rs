@@ -124,7 +124,9 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
     if bits_per_value == 32 && i32::try_from(value).is_err() {
         return Err(DeltaError::Corrupt("first value past INT32"));
     }
-    if block == 0 || block % 128 != 0 || minis == 0 || block % minis != 0 || (block / minis) % 32 != 0 || block > 1 << 16 {
+    let mini = block.checked_div(minis)
+        .ok_or(DeltaError::Corrupt("a block not of miniblocks of a multiple of 32 values"))?;
+    if block == 0 || block % 128 != 0 || block.checked_rem(minis) != Some(0) || mini % 32 != 0 || block > 1 << 16 {
         return Err(DeltaError::Corrupt("a block not of miniblocks of a multiple of 32 values"));
     }
     if total > most || i32::try_from(total).is_err() {
@@ -134,7 +136,6 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
         return Ok((0, at));
     }
     each(value);
-    let mini = block / minis;
     let mut left = total - 1;
     let mut scratch = [0u64; 512];
     while left > 0 {
@@ -153,12 +154,16 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
                 return Err(DeltaError::Corrupt("a miniblock wider than its physical type"));
             }
             let len = bits::packed_len(mini, width);
-            let end = at.checked_add(len).filter(|&it| it <= bytes.len()).ok_or(DeltaError::Truncated)?;
+            let end = at.checked_add(len).ok_or(DeltaError::Truncated)?;
+            let data = bytes.get(at..).ok_or(DeltaError::Truncated)?;
             let take = mini.min(left);
-            levels::unpack(&bytes[at..], len, width, take, &mut scratch, |packed| {
+            levels::unpack(data, len, width, take, &mut scratch, |packed| {
                 value = value.wrapping_add(least).wrapping_add(packed.cast_signed());
                 each(value);
-            });
+            }).map_err(|err| match err {
+                levels::LevelError::Truncated => DeltaError::Truncated,
+                levels::LevelError::Width | levels::LevelError::Header => DeltaError::Corrupt("invalid miniblock layout"),
+            })?;
             at = end;
             left -= take;
         }

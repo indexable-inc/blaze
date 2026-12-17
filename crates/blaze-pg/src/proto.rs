@@ -31,10 +31,7 @@ pub(crate) const INT32_BYTES: usize = size_of::<i32>();
 pub(crate) const NONCE_BYTES: usize = 18;
 
 /// The characters of the client nonce as base64.
-pub(crate) const NONCE_CHARS: usize = match blaze_base64::STANDARD.encoded_len(NONCE_BYTES) {
-    Some(chars) => chars,
-    None => panic!("18 bytes have a base64 length"),
-};
+pub(crate) const NONCE_CHARS: usize = NONCE_BYTES.div_ceil(3) * 4;
 
 /// The base 10 that counts are written and read in.
 pub(crate) const DECIMAL: u64 = 10;
@@ -234,9 +231,11 @@ pub(crate) fn finish<A: Allocator>(out: &mut Vec<u8, A>, at: usize) -> Result<()
     let Ok(field) = u32::try_from(len) else {
         return Err(len);
     };
-    if let Some(slot) = out.get_mut(at..at.saturating_add(INT32_BYTES)) {
-        slot.copy_from_slice(&field.to_be_bytes());
-    }
+    let slot = out
+        .get_mut(at..)
+        .and_then(|tail| tail.first_chunk_mut::<INT32_BYTES>())
+        .ok_or(len)?;
+    *slot = field.to_be_bytes();
     Ok(())
 }
 
@@ -268,17 +267,4 @@ pub(crate) fn put_i32<A: Allocator>(out: &mut Vec<u8, A>, value: i32) {
 pub(crate) fn put_cstr<A: Allocator>(out: &mut Vec<u8, A>, text: &[u8]) {
     out.extend_from_slice(text);
     out.push(0);
-}
-
-/// The client nonce's [`NONCE_BYTES`] as their [`NONCE_CHARS`] base64 characters (standard,
-/// with no padding: they are a whole number of groups).
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub(crate) fn nonce_chars(bytes: &[u8; NONCE_BYTES]) -> [u8; NONCE_CHARS] {
-    let mut out = [0u8; NONCE_CHARS];
-    match blaze_base64::STANDARD.encode_into(bytes, &mut out) {
-        Ok(_) => out,
-        Err(small) => unreachable!("NONCE_CHARS is the nonce's base64 length: {small}"),
-    }
 }

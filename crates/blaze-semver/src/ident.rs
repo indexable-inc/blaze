@@ -10,7 +10,7 @@ use core::{
 };
 
 use blaze_own::{
-    String,
+    FixedString, String,
     planted::{NoPlant, Planted},
 };
 
@@ -26,33 +26,27 @@ pub struct Ident<A: Allocator> {
 }
 
 enum Repr<A: Allocator> {
-    Inline { len: u8, bytes: [u8; INLINE] },
+    Inline(FixedString<INLINE>),
     Heap(String<A>),
 }
 
 impl<A: Allocator> Ident<A> {
     /// No identifiers; allocates nothing.
-    pub const EMPTY: Ident<A> = Ident { repr: Repr::Inline { len: 0, bytes: [0; INLINE] } };
+    pub const EMPTY: Ident<A> = Ident { repr: Repr::Inline(FixedString::new()) };
 
     /// `text`, already validated: in place when it fits, else copied into `alloc`.
     pub(crate) fn from_valid(text: &str, alloc: A) -> Ident<A> {
-        match u8::try_from(text.len()) {
-            Ok(len) if text.len() <= INLINE => {
-                let mut bytes = [0; INLINE];
-                bytes[..text.len()].copy_from_slice(text.as_bytes());
-                Ident { repr: Repr::Inline { len, bytes } }
-            }
-            Ok(_) | Err(_) => Ident { repr: Repr::Heap(String::from_str_in(text, alloc)) },
+        let mut inline = FixedString::new();
+        match inline.try_push_str(text) {
+            Ok(()) => Ident { repr: Repr::Inline(inline) },
+            Err(full) => Ident { repr: Repr::Heap(String::from_str_in(full.value, alloc)) },
         }
     }
 
     /// The identifiers as written, dots included.
     pub fn as_str(&self) -> &str {
         match &self.repr {
-            Repr::Inline { len, bytes } => match core::str::from_utf8(&bytes[..usize::from(*len)]) {
-                Ok(text) => text,
-                Err(error) => unreachable!("an inline identifier is copied from a `str`: {error}"),
-            },
+            Repr::Inline(text) => text.as_str(),
             Repr::Heap(text) => text.as_str(),
         }
     }
@@ -70,7 +64,7 @@ impl<A: Allocator> Ident<A> {
 impl<A: Allocator + Clone> Clone for Ident<A> {
     fn clone(&self) -> Ident<A> {
         match &self.repr {
-            Repr::Inline { len, bytes } => Ident { repr: Repr::Inline { len: *len, bytes: *bytes } },
+            Repr::Inline(text) => Ident { repr: Repr::Inline(*text) },
             Repr::Heap(text) => Ident { repr: Repr::Heap(text.clone()) },
         }
     }

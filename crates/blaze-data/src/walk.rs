@@ -82,7 +82,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
                 Frame::List { next, .. } => Step::Index(*next - 1),
                 Frame::Map { map, next, perm } => match self.entry(*map, perm, *next - 1) {
                     Some((key, _)) => Step::Key(key),
-                    None => unreachable!("a map frame's entries before `next` are there"),
+                    None => return Err(fmt::Error),
                 },
             };
             before = write_step(out, step, before)?;
@@ -111,12 +111,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
                     for i in 0..map.len() {
                         perm.push(i);
                     }
-                    perm.sort_unstable_by(|&a, &b| {
-                        let (Some((a, _)), Some((b, _))) = (map.entry_at(a), map.entry_at(b)) else {
-                            unreachable!("the permutation holds the map's indices")
-                        };
-                        a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
-                    });
+                    perm.sort_unstable_by_key(|&i| map.entry_at(i).map(|(key, _)| (key.len(), key)));
                 }
                 self.stack.push(Frame::Map { map, next: 0, perm });
                 Visit::StartMap(map)
@@ -178,19 +173,25 @@ enum Open<A: Allocator> {
     Map(Map<A>, Option<String<A>>),
 }
 
-/// A value made from events, its open containers on a stack in `S`; see the module
-/// documentation. The caller (a format's reader) has checked the events' shape: a misuse is a
-/// bug in it and stops with a message naming the call.
+enum Root<A: Allocator> {
+    Pending,
+    Whole(Value<A>),
+    AllocFailed,
+    Invalid,
+}
+
+/// A value made from events, its open containers on a stack in `S`. Malformed events or
+/// refused allocations invalidate the build. Its `finish` then returns None.
 pub struct Build<A: Allocator + Clone, S: Allocator> {
     open: Vec<Open<A>, S>,
-    done: Option<Value<A>>,
+    root: Root<A>,
     alloc: A,
 }
 
 impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
     /// A build of a value in `alloc`, its stack in `scratch`.
     pub fn new_in(alloc: A, scratch: S) -> Build<A, S> {
-        Build { open: Vec::new_in(scratch), done: None, alloc }
+        Build { open: Vec::new_in(scratch), root: Root::Pending, alloc }
     }
 
     /// The allocator the value is made in.
@@ -203,43 +204,73 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
         self.open.len()
     }
 
+    /// Whether an allocation failed while building this value.
+    pub fn alloc_failed(&self) -> bool {
+        matches!(self.root, Root::AllocFailed)
+    }
+
     /// A whole value (a scalar, or a container made elsewhere) where one is due.
     pub fn value(&mut self, value: Value<A>) {
+        if !self.value_due() {
+            return;
+        }
         match self.open.last_mut() {
-            None if self.done.is_none() => self.done = Some(value),
-            None => unreachable!("`Build::value` after the top value was whole"),
-            Some(Open::List(list)) => list.push(value),
+            None => self.root = Root::Whole(value),
+            Some(Open::List(list)) => {
+                if list.try_push(value).is_err() {
+                    self.root = Root::AllocFailed;
+                }
+            }
             Some(Open::Map(map, key)) => match key.take() {
                 // `key` checked the key is new, or the caller asked the later value to win.
                 Some(key) => {
-                    map.insert(key, value);
+                    if map.try_insert(key, value).is_err() {
+                        self.root = Root::AllocFailed;
+                    }
                 }
-                None => unreachable!("`Build::value` in a map before its key"),
+                None => self.root = Root::Invalid,
             },
         }
     }
 
     pub fn start_list(&mut self, capacity: usize) {
-        self.due_check("start_list");
-        self.open.push(Open::List(Vec::with_capacity_in(capacity, self.alloc.clone())));
-    }
-
-    pub fn start_map(&mut self, capacity: usize) {
-        self.due_check("start_map");
-        self.open.push(Open::Map(Map::with_capacity_in(capacity, self.alloc.clone()), None));
-    }
-
-    fn due_check(&self, call: &str) {
-        match self.open.last() {
-            None if self.done.is_some() => unreachable!("`Build::{call}` after the top value was whole"),
-            Some(Open::Map(_, None)) => unreachable!("`Build::{call}` in a map before its key"),
-            None | Some(Open::List(_)) | Some(Open::Map(_, Some(_))) => {}
+        if self.value_due() {
+            let list = Vec::try_with_capacity_in(capacity, self.alloc.clone());
+            self.start(list.map(Open::List));
         }
     }
 
+    pub fn start_map(&mut self, capacity: usize) {
+        if self.value_due() {
+            let map = Map::try_with_capacity_in(capacity, self.alloc.clone());
+            self.start(map.map(|map| Open::Map(map, None)));
+        }
+    }
+
+    fn start(&mut self, frame: Result<Open<A>, blaze_own::AllocFailure>) {
+        if frame.and_then(|frame| self.open.try_push(frame).map_err(|r| r.why)).is_err() {
+            self.root = Root::AllocFailed;
+        }
+    }
+
+    fn value_due(&mut self) -> bool {
+        if matches!(self.root, Root::AllocFailed | Root::Invalid) {
+            return false;
+        }
+        if !matches!(self.root, Root::Pending) || matches!(self.open.last(), Some(Open::Map(_, None))) {
+            self.root = Root::Invalid;
+            return false;
+        }
+        true
+    }
+
     /// The next key of the open map; refused, with the insertion index of the first, when the
-    /// map has it.
+    /// map has it. An out-of-sequence key or failed build returns `Err(usize::MAX)`,
+    /// which cannot be an insertion index.
     pub fn key(&mut self, key: String<A>) -> Result<(), usize> {
+        if matches!(self.root, Root::AllocFailed | Root::Invalid) {
+            return Err(usize::MAX);
+        }
         match self.open.last_mut() {
             Some(Open::Map(map, due @ None)) => {
                 if let Some(first) = map.position(key.as_str()) {
@@ -249,42 +280,51 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
                 Ok(())
             }
             None | Some(Open::List(_)) | Some(Open::Map(_, Some(_))) => {
-                unreachable!("`Build::key` outside a map, or with a key due")
+                self.root = Root::Invalid;
+                Err(usize::MAX)
             }
         }
     }
 
     /// The next key of the open map, its value to replace an earlier one's under that key.
     pub fn key_last_wins(&mut self, key: String<A>) {
+        if matches!(self.root, Root::AllocFailed | Root::Invalid) {
+            return;
+        }
         match self.open.last_mut() {
             Some(Open::Map(_, due @ None)) => *due = Some(key),
             None | Some(Open::List(_)) | Some(Open::Map(_, Some(_))) => {
-                unreachable!("`Build::key_last_wins` outside a map, or with a key due")
+                self.root = Root::Invalid;
             }
         }
     }
 
     /// The open list or map closes and takes its place in its parent.
     pub fn end(&mut self) {
+        if matches!(self.root, Root::AllocFailed | Root::Invalid) {
+            return;
+        }
         let value = match self.open.pop() {
             Some(Open::List(list)) => Value::List(list),
             Some(Open::Map(map, None)) => Value::Map(map),
-            Some(Open::Map(_, Some(_))) => unreachable!("`Build::end` of a map with a key's value due"),
-            None => unreachable!("`Build::end` with nothing open"),
+            Some(Open::Map(_, Some(_))) | None => {
+                self.root = Root::Invalid;
+                return;
+            }
         };
         self.value(value);
     }
 
     /// Whether the top value is whole.
     pub fn is_whole(&self) -> bool {
-        self.open.is_empty() && self.done.is_some()
+        self.open.is_empty() && matches!(self.root, Root::Whole(_))
     }
 
     /// The value, once whole.
     pub fn finish(self) -> Option<Value<A>> {
-        match self.open.is_empty() {
-            true => self.done,
-            false => None,
+        match self.root {
+            Root::Whole(value) => Some(value),
+            Root::Pending | Root::AllocFailed | Root::Invalid => None,
         }
     }
 }

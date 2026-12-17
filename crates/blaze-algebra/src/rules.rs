@@ -461,6 +461,10 @@ fn fmt_pat_lean<A: Allocator + Copy>(
 /// Export a self-contained Lean 4 proof-obligation module from `rules` and `derivs` (matching
 /// `lean/analysis/BlazeDiff/Rewrites.lean`'s `AllSound` structure so adding an unproven rule
 /// fails to compile in Lean).
+///
+/// # Panics
+/// Panics if a pattern references its own node or a later node. Both sides must be in
+/// postorder so formatting terminates without dropping a proof obligation.
 pub fn export_lean_theorems<A: Allocator + Copy>(
     rules: &[AlgebraicRule<'_>],
     derivs: &[DerivRule],

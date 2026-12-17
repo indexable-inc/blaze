@@ -157,13 +157,7 @@ impl<T, const N: usize> FixedVec<T, N> {
     /// When `index >= len`.
     #[track_caller]
     pub fn remove_shift(&mut self, index: usize) -> T {
-        assert!(
-            index < self.len,
-            "blaze_fixed::FixedVec::remove_shift: index {index} is out of bounds of the length {}",
-            self.len
-        );
-        self.as_mut_slice()[index..].rotate_left(1);
-        self.pop().expect("index < len implies a nonempty vector")
+        self.remove_at(index, "remove_shift", |tail| tail.rotate_left(1))
     }
 
     /// Removes and returns the value at `index`, moving the last value into its slot.
@@ -173,14 +167,21 @@ impl<T, const N: usize> FixedVec<T, N> {
     /// When `index >= len`.
     #[track_caller]
     pub fn remove_swap(&mut self, index: usize) -> T {
-        assert!(
-            index < self.len,
-            "blaze_fixed::FixedVec::remove_swap: index {index} is out of bounds of the length {}",
+        self.remove_at(index, "remove_swap", |tail| tail.swap(0, tail.len() - 1))
+    }
+
+    #[track_caller]
+    fn remove_at(&mut self, index: usize, method: &str, move_to_end: impl FnOnce(&mut [T])) -> T {
+        if let Some(tail) = self.as_mut_slice().get_mut(index..).filter(|tail| !tail.is_empty()) {
+            move_to_end(tail);
+            if let Some(value) = self.pop() {
+                return value;
+            }
+        }
+        panic!(
+            "blaze_fixed::FixedVec::{method}: index {index} is out of bounds of the length {}",
             self.len
-        );
-        let last = self.len - 1;
-        self.as_mut_slice().swap(index, last);
-        self.pop().expect("index < len implies a nonempty vector")
+        )
     }
 
     /// Drops the values from `new_len` on; does nothing when `new_len >= len`. A drop that panics
@@ -278,9 +279,10 @@ impl<T, const N: usize> DerefMut for FixedVec<T, N> {
 impl<T: Clone, const N: usize> Clone for FixedVec<T, N> {
     fn clone(&self) -> FixedVec<T, N> {
         let mut out = FixedVec::new();
-        for value in self.as_slice() {
-            // The same length fits the same capacity `N`.
-            assert!(out.push(T::clone(value)).is_ok());
+        for (slot, value) in out.slots.iter_mut().zip(self.as_slice()) {
+            slot.write(T::clone(value));
+            // Count each initialized slot immediately in case the next clone unwinds.
+            out.len += 1;
         }
         out
     }

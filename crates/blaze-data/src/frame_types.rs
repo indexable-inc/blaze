@@ -59,12 +59,8 @@ impl<A: Allocator + Clone, K: AsRef<str>, V: ToValue<A>> ToValue<A> for FrameSor
     fn to_value(&self, alloc: A) -> Value<A> {
         let mut map = Map::with_capacity_in(self.len(), alloc.clone());
         for (key, value) in self.iter() {
-            let replaced = map.insert(String::from_str_in(key.as_ref(), alloc.clone()), value.to_value(alloc.clone()));
-            assert!(
-                replaced.is_none(),
-                "ToValue for FrameSortedMap: two keys spell the text {:?} (the key type's order is not its text's)",
-                key.as_ref()
-            );
+            // Distinct keys can spell the same text. As in value! maps, the last value wins.
+            map.insert(String::from_str_in(key.as_ref(), alloc.clone()), value.to_value(alloc.clone()));
         }
         Value::Map(map)
     }
