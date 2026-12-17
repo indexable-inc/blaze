@@ -315,6 +315,7 @@ mod routines;
 mod scalar;
 /// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
+pub mod lower_shared;
 pub mod opt;
 pub mod tpde_a64;
 mod tpde_x64;

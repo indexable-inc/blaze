@@ -368,6 +368,16 @@
         "crates/blaze-lir/src/simplify/vectorize.rs",
         "crates/blaze-lir/src/verify/stream.rs"
       ]
+    },
+    {
+      "lane": "H553",
+      "severity": "P1",
+      "summary": "Give CPU backends an exhaustive instruction vocabulary and one typed conversion family.",
+      "mechanism": "Op::legal_op classifies all 159 wire opcodes. The instruction metadata table checks the inverse mapping at compile time.",
+      "files": [
+        "crates/blaze-lir/src/op.rs",
+        "crates/blaze-lir/src/lib.rs"
+      ]
     }
   ],
   "open": [

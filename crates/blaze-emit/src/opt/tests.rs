@@ -70,7 +70,7 @@ fn conversion_ops_have_one_scalar_plan_in_both_selectors() {
         let plan = must_ok(ConversionPlan::plan(conversion, src, dst));
         assert_eq!(plan.shape, ConversionShape::Scalar);
         assert_eq!(plan.action, action);
-        assert_eq!(ConversionPlan::for_misel(op, src, dst), Ok(plan));
+        assert_eq!(ConversionPlan::plan_op(op, src, dst), Ok(plan));
         assert_eq!(direct_op_admission(op, dst, 0, &[], |_| src, false), Ok(()));
     }
 }
@@ -85,7 +85,7 @@ fn conversion_input_cleaning_and_i128_helpers() {
             let bits = src.bits(64);
             let expected = if signed { InputClean::Sign { bits, wide: true } } else { InputClean::Zero { bits } };
             for dst in [Ty::I64, Ty::I128] {
-                assert_eq!(must_ok(ConversionPlan::for_misel(extend, src, dst)).clean, expected);
+                assert_eq!(must_ok(ConversionPlan::plan_op(extend, src, dst)).clean, expected);
             }
             let expected = if bits == 32 {
                 InputClean::None
@@ -94,14 +94,14 @@ fn conversion_input_cleaning_and_i128_helpers() {
             } else {
                 InputClean::Zero { bits }
             };
-            let native = must_ok(ConversionPlan::for_misel(to_fp, src, Ty::F64));
+            let native = must_ok(ConversionPlan::plan_op(to_fp, src, Ty::F64));
             assert_eq!(native.clean, expected);
             let op = if signed { FpAluOp::Scvtf { int_wide: false } } else { FpAluOp::Ucvtf { int_wide: false } };
             assert_eq!(native.action, ConversionAction::Float(op));
         }
         for fp in [Ty::F32, Ty::F64] {
-            let to = must_ok(ConversionPlan::for_misel(to_fp, Ty::I128, fp));
-            let from = must_ok(ConversionPlan::for_misel(from_fp, fp, Ty::I128));
+            let to = must_ok(ConversionPlan::plan_op(to_fp, Ty::I128, fp));
+            let from = must_ok(ConversionPlan::plan_op(from_fp, fp, Ty::I128));
             assert_eq!(to.action, ConversionAction::I128ToFloat { signed });
             assert_eq!(from.action, ConversionAction::FloatToI128 { signed });
             assert_eq!((to.clean, from.clean), (InputClean::None, InputClean::None));
@@ -117,25 +117,23 @@ fn conversion_vector_shapes_distinguish_neon_and_scalarized_lanes() {
     let bytes = v(Ty::I8, 4);
     let words = v(Ty::I32, 4);
     let floats = v(Ty::F32, 4);
-    for (op, src, dst, shape, whole_vector) in [
-        (Op::Bitcast, words, floats, S::VectorBits, true),
-        (Op::Sext, mask, words, S::Mask { from: 2, to: 2 }, true),
-        (Op::Zext, mask, bytes, S::Mask { from: 2, to: 0 }, false),
-        (Op::Sext, bytes, words, S::Shuffle { from: 0, to: 2 }, true),
-        (Op::Trunc, words, bytes, S::Shuffle { from: 2, to: 0 }, true),
-        (Op::Trunc, words, mask, S::Lanes, false),
-        (Op::SitoFp, words, floats, S::Lanes, false),
-        (Op::UitoFp, mask, floats, S::Lanes, false),
-        (Op::FptoSi, floats, words, S::Lanes, false),
-        (Op::FptoUi, floats, bytes, S::Lanes, false),
-        (Op::Fpext, v(Ty::F32, 2), v(Ty::F64, 2), S::Lanes, false),
-        (Op::Fptrunc, v(Ty::F64, 2), v(Ty::F32, 2), S::Lanes, false),
+    for (op, src, dst, shape) in [
+        (Op::Bitcast, words, floats, S::VectorBits),
+        (Op::Sext, mask, words, S::Mask { from: 2, to: 2 }),
+        (Op::Zext, mask, bytes, S::Mask { from: 2, to: 0 }),
+        (Op::Sext, bytes, words, S::Shuffle { from: 0, to: 2 }),
+        (Op::Trunc, words, bytes, S::Shuffle { from: 2, to: 0 }),
+        (Op::Trunc, words, mask, S::Lanes),
+        (Op::SitoFp, words, floats, S::Lanes),
+        (Op::UitoFp, mask, floats, S::Lanes),
+        (Op::FptoSi, floats, words, S::Lanes),
+        (Op::FptoUi, floats, bytes, S::Lanes),
+        (Op::Fpext, v(Ty::F32, 2), v(Ty::F64, 2), S::Lanes),
+        (Op::Fptrunc, v(Ty::F64, 2), v(Ty::F32, 2), S::Lanes),
     ] {
         let plan = must_ok(ConversionPlan::plan_op(op, src, dst));
         assert_eq!(plan.shape, shape);
         assert_eq!(direct_op_admission(op, dst, 0, &[], |_| src, false), Ok(()));
-        let expected = if whole_vector { Ok(plan) } else { Err(ConversionReject::Shape) };
-        assert_eq!(ConversionPlan::for_misel(op, src, dst), expected);
     }
 }
 
@@ -150,7 +148,6 @@ fn conversion_bitcast_transfers_and_single_lane_helpers() {
     ] {
         let plan = must_ok(ConversionPlan::plan_op(Op::Bitcast, src, dst));
         assert_eq!(plan.action, ConversionAction::Bitcast(transfer));
-        assert_eq!(ConversionPlan::for_misel(Op::Bitcast, src, dst).is_ok(), plan.shape != ConversionShape::Lanes);
     }
     let wide = must_some(Ty::vector(Ty::I128.elem(), 1));
     let fp = must_some(Ty::vector(Ty::F64.elem(), 1));
@@ -160,7 +157,6 @@ fn conversion_bitcast_transfers_and_single_lane_helpers() {
     ] {
         let plan = must_ok(ConversionPlan::plan_op(op, src, dst));
         assert_eq!((plan.shape, plan.action), (ConversionShape::Lanes, action));
-        assert_eq!(ConversionPlan::for_misel(op, src, dst), Err(ConversionReject::Shape));
     }
 }
 
@@ -178,14 +174,13 @@ fn conversion_rejects_wrong_width_kind_or_shape_before_selection() {
         (Op::Trunc, Ty::I8, Ty::I16, R::Width),
         (Op::Trunc, Ty::F64, Ty::I16, R::Operand),
         (Op::SitoFp, v4, v2, R::Shape),
-        (Op::UitoFp, Ty::PTR, Ty::F32, R::Operand),
-        (Op::FptoSi, Ty::F32, Ty::PTR, R::Operand),
+        (Op::UitoFp, Ty::PTR, Ty::F32, R::UnsupportedType),
+        (Op::FptoSi, Ty::F32, Ty::PTR, R::UnsupportedType),
         (Op::FptoUi, v2, Ty::I32, R::Shape),
         (Op::Fpext, Ty::F64, Ty::F32, R::Operand),
         (Op::Fptrunc, Ty::F32, Ty::F64, R::Operand),
     ] {
         assert_eq!(must_err(ConversionPlan::plan_op(op, src, dst)), why);
-        assert_eq!(must_err(ConversionPlan::for_misel(op, src, dst)), why);
         assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_err());
     }
     for ty in [Ty::NONE, Ty::F16, Ty::F128, must_some(Ty::compound(0)), must_some(Ty::scalable(Ty::I32.elem(), 4))] {
@@ -227,6 +222,422 @@ const MAC_ARM64: Machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features:
 
 fn test_alloc() -> Alloc<'static> {
     Alloc::global()
+}
+
+pub(super) fn conversion_leaf<S: blaze_lir::builder::Sink<Alloc<'static>>>(
+    b: &mut Builder<Alloc<'static>, S>, conv: Conv, op: Op, src: Ty, dst: Ty, flags: Flags,
+) {
+    let sig = b.sig(conv, Variadic::No, &[Param::of(src)], &[Param::of(dst)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let input = b.param(src);
+    let result = b.convert(op, flags, dst, input);
+    b.ret(&[result]);
+}
+
+#[test]
+fn pointer_representations_require_dedicated_lir_ops() {
+    use blaze_lir::builder::BuildError;
+
+    for (op, a, b) in [
+        (Op::Bitcast, Ty::PTR, Ty::I64),
+        (Op::Bitcast, Ty::I64, Ty::PTR),
+        (Op::Bitcast, Ty::PTR, Ty::PTR),
+        (Op::Sext, Ty::I32, Ty::PTR),
+        (Op::Sext, Ty::PTR, Ty::I128),
+        (Op::Zext, Ty::I32, Ty::PTR),
+        (Op::Zext, Ty::PTR, Ty::I128),
+        (Op::Trunc, Ty::PTR, Ty::I32),
+        (Op::Trunc, Ty::I128, Ty::PTR),
+    ] {
+        let singleton = |ty: Ty| must_some(Ty::vector(ty.elem(), 1));
+        for (src, dst) in [(a, b), (singleton(a), singleton(b))] {
+            let mut full = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+            conversion_leaf(&mut full, Conv::C, op, src, dst, Flags::NONE);
+            assert!(matches!(full.finish_verified(), Err(BuildError::Verify(_))), "{op:?} {src} -> {dst}");
+            assert_eq!(ConversionPlan::plan_op(op, src, dst), Err(ConversionReject::UnsupportedType));
+            assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_err());
+        }
+    }
+}
+
+/// Feed the direct selector's width-derived matrix through both AArch64 pipelines.
+pub(super) fn check_a64_conversion(op: Op, src: Ty, dst: Ty, flags: Flags) {
+    use super::direct_isel::{DirectFastIselSink, DirectIselOpts};
+    use super::CallMode;
+
+    let vector_helper = src.is_vector()
+        && matches!(op, Op::SitoFp | Op::UitoFp | Op::FptoSi | Op::FptoUi)
+        && (src.lane() == Ty::I128 || dst.lane() == Ty::I128);
+    let preflight = direct_op_admission(op, dst, 0, &[], |_| src, false);
+    assert_eq!(preflight.is_ok(), !vector_helper, "{op:?} {src} -> {dst}");
+    let alloc = test_alloc();
+    let mut direct = DirectIselOpts::new(MAC_ARM64, CallMode::GotSlot);
+    direct.verify_intermediate = true;
+    let mut stream = Builder::with_sink(64, alloc, DirectFastIselSink::new(&NoNames, direct, alloc));
+    conversion_leaf(&mut stream, Conv::C, op, src, dst, flags);
+    let out = must_ok(must_ok(stream.finish_sink()));
+    assert!(out.stats.mverify_runs > 0 && !out.emitted.code.is_empty(), "{op:?} {src} -> {dst}");
+
+    let mut full = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+    conversion_leaf(&mut full, Conv::C, op, src, dst, flags);
+    check_a64_full(full);
+}
+
+fn check_a64_full(full: Builder<Alloc<'static>, Full>) -> blaze_tier::Emitted<'static> {
+    use super::misel::{MIseOpts, emit_mfunc_ssa_a64};
+    use super::CallMode;
+
+    let function = must_ok(full.finish_verified());
+    let opts = MIseOpts {
+        machine: MAC_ARM64,
+        call_mode: CallMode::GotSlot,
+        scratch_gpr_order: None,
+        preserve_all_cold: false,
+        call_clobbers: &[],
+        internal_fast: false,
+        internal_fast_calls: &[],
+        fast_mode: false,
+        sfi: None,
+    };
+    let result = emit_mfunc_ssa_a64(function.verified(), &NoNames, opts, test_alloc());
+    let (emitted, _, _) = must_ok(result);
+    assert!(!emitted.code.is_empty());
+    emitted
+}
+
+fn a64_selector_pair(
+    direct: impl FnOnce(&mut Builder<Alloc<'static>, super::direct_isel::DirectFastIselSink<'static>>),
+    ssa: impl FnOnce(&mut Builder<Alloc<'static>, Full>),
+) -> [blaze_tier::Emitted<'static>; 2] {
+    use super::direct_isel::{DirectFastIselSink, DirectIselOpts};
+    use super::CallMode;
+
+    let alloc = test_alloc();
+    let mut opts = DirectIselOpts::new(MAC_ARM64, CallMode::GotSlot);
+    opts.verify_intermediate = true;
+    let mut stream = Builder::with_sink(64, alloc, DirectFastIselSink::new(&NoNames, opts, alloc));
+    direct(&mut stream);
+    let out = must_ok(must_ok(stream.finish_sink()));
+    assert!(out.stats.mverify_runs > 0 && !out.emitted.code.is_empty());
+    let mut full = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+    ssa(&mut full);
+    [out.emitted, check_a64_full(full)]
+}
+
+#[test]
+fn a64_singleton_predicates_and_wide_lane_transfers() {
+    fn build<S: blaze_lir::builder::Sink<Alloc<'static>>>(b: &mut Builder<Alloc<'static>, S>) {
+        let ints = must_some(Ty::vector(Ty::I64.elem(), 1));
+        let wide = must_some(Ty::vector(Ty::I128.elem(), 1));
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I64)], &[Param::of(Ty::I128)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let value = b.param(Ty::I128);
+        let input = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let x = b.convert(Op::Splat, Flags::NONE, ints, input);
+        let z = b.convert(Op::Splat, Flags::NONE, ints, zero);
+        let equal = b.icmp(IntCond::Eq, x, z);
+        let negative = b.icmp(IntCond::Slt, x, z);
+        let nonzero = b.unary(Op::Not, Flags::NONE, equal);
+        let positive = b.binary(Op::Xor, Flags::NONE, nonzero, negative);
+        let bits = b.convert(Op::Bitmask, Flags::NONE, Ty::I128, positive);
+        let original = b.convert(Op::Splat, Flags::NONE, wide, value);
+        let replaced = b.insert(original, bits, 0);
+        let lane = b.extract(original, 0);
+        let restored = b.insert(replaced, lane, 0);
+        let selected = b.select(Flags::NONE, negative, restored, replaced);
+        let result = b.extract(selected, 0);
+        b.ret(&[result]);
+    }
+
+    let pair = a64_selector_pair(build, build);
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    for code in pair {
+        let (exec, _) = load_exec(code);
+        // SAFETY: both selectors implement the C signature built above.
+        let run: extern "C" fn(u128, i64) -> u128 = unsafe { exec.as_fn() };
+        let value = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210;
+        for (input, expected) in [(-1, value), (0, 0), (1, 1)] {
+            assert_eq!(run(value, input), expected);
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    drop(pair);
+}
+
+#[test]
+fn a64_partial_vectors_keep_predicate_width_across_conversions() {
+    const LIMIT: [u8; 4] = [17, 63, 127, 193];
+
+    fn build<S: blaze_lir::builder::Sink<Alloc<'static>>>(b: &mut Builder<Alloc<'static>, S>) {
+        let bytes = must_some(Ty::vector(Ty::I8.elem(), 4));
+        let floats = must_some(Ty::vector(Ty::F32.elem(), 4));
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR); 2], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let src = b.param(Ty::PTR);
+        let dst = b.param(Ty::PTR);
+        let mem = MemAttrs::aligned(0);
+        let input = b.load(bytes, Flags::NONE, src, 0, mem);
+        let threshold = b.vconst(bytes, &[u32::from_le_bytes(LIMIT)]);
+        let cmp = b.icmp(IntCond::Ult, input, threshold);
+        let chosen = b.select(Flags::NONE, cmp, input, threshold);
+        let magnitude = b.convert(Op::UitoFp, Flags::NONE, floats, chosen);
+        let sign = b.convert(Op::SitoFp, Flags::NONE, floats, input);
+        let signed = b.binary(Op::Fcopysign, Flags::NONE, magnitude, sign);
+        let changed = b.fcmp(blaze_lir::FloatCond::One, magnitude, signed);
+        let bits = b.convert(Op::Zext, Flags::NONE, bytes, changed);
+        let count = b.convert(Op::ReduceAdd, Flags::NONE, Ty::I8, bits);
+        // NOT makes zero padding visible to an incorrect full-Q reduction.
+        let inverted = b.unary(Op::Not, Flags::NONE, bits);
+        let checksum = b.convert(Op::ReduceAdd, Flags::NONE, Ty::I8, inverted);
+        let lt = b.convert(Op::Bitmask, Flags::NONE, Ty::I8, cmp);
+        let ne = b.convert(Op::Bitmask, Flags::NONE, Ty::I8, changed);
+        b.store(Flags::NONE, chosen, dst, 0, mem);
+        b.store(Flags::NONE, bits, dst, 4, mem);
+        b.store(Flags::NONE, lt, dst, 8, mem);
+        b.store(Flags::NONE, ne, dst, 9, mem);
+        b.store(Flags::NONE, count, dst, 10, mem);
+        b.store(Flags::NONE, checksum, dst, 11, mem);
+        b.ret(&[]);
+    }
+
+    let pair = a64_selector_pair(build, build);
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    for code in pair {
+        let (exec, _) = load_exec(code);
+        // SAFETY: build reads four bytes and writes twelve through separate C pointers.
+        let run: extern "C" fn(*const u8, *mut u8) = unsafe { exec.as_fn() };
+        let patterns = (0u8..16).map(|pattern| {
+            [(1u8, 3u8), (2, 9), (4, 27), (8, 81)].map(|(bit, low)| {
+                if pattern & bit == 0 { low } else { 255 - low / 2 }
+            })
+        });
+        for input in patterns.chain([LIMIT, [0, 64, 128, 129]]) {
+            let mut expected = [0xa5u8; 16];
+            let mut lt = 0;
+            let mut ne = 0;
+            let mut count = 0;
+            let mut checksum = 0u8;
+            for (lane, (x, limit)) in input.into_iter().zip(LIMIT).enumerate() {
+                let chosen = x.min(limit);
+                let changed = u8::from(x >= 128 && chosen != 0);
+                *must_some(expected.get_mut(lane)) = chosen;
+                *must_some(expected.get_mut(4 + lane)) = changed;
+                lt |= u8::from(x < limit) << lane;
+                ne |= changed << lane;
+                count += changed;
+                checksum = checksum.wrapping_add(!changed);
+            }
+            must_some(expected.get_mut(8..12)).copy_from_slice(&[lt, ne, count, checksum]);
+            let mut padded = [0xffu8; 16];
+            must_some(padded.get_mut(..4)).copy_from_slice(&input);
+            let mut output = [0xa5; 16];
+            run(padded.as_ptr(), output.as_mut_ptr());
+            assert_eq!(output, expected, "predicate input {input:?}");
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    drop(pair);
+}
+
+#[test]
+fn a64_partial_vector_arithmetic_between_conversions() {
+    fn build<S: blaze_lir::builder::Sink<Alloc<'static>>>(b: &mut Builder<Alloc<'static>, S>, madd: Op) {
+        let vec = |ty: Ty, lanes| must_some(Ty::vector(ty.elem(), lanes));
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR); 2], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let src = b.param(Ty::PTR);
+        let dst = b.param(Ty::PTR);
+        let mem = MemAttrs::aligned(0);
+        let halves = b.load(vec(Ty::I16, 8), Flags::NONE, src, 0, mem);
+        let bytes = b.convert(Op::Trunc, Flags::NONE, vec(Ty::I8, 8), halves);
+        let counts = b.unary(Op::Popcnt, Flags::NONE, bytes);
+        let pairs = b.convert(Op::Bitcast, Flags::NONE, vec(Ty::I16, 4), counts);
+        let doubled = b.binary(Op::Add, Flags::NONE, pairs, pairs);
+        let floats = b.convert(Op::SitoFp, Flags::NONE, vec(Ty::F32, 4), doubled);
+        let scaled = b.binary(Op::Fadd, Flags::NONE, floats, floats);
+        let result = b.convert(Op::FptoSi, Flags::NONE, vec(Ty::I16, 4), scaled);
+        b.store(Flags::NONE, result, dst, 0, mem);
+
+        let ints = vec(Ty::I16, 2);
+        let fp = vec(Ty::F32, 2);
+        let lhs = b.load(ints, Flags::NONE, src, 16, mem);
+        let rhs = b.load(ints, Flags::NONE, src, 20, mem);
+        let x = b.convert(Op::SitoFp, Flags::NONE, fp, lhs);
+        let y = b.convert(Op::UitoFp, Flags::NONE, fp, rhs);
+        let sum = b.binary(Op::Fadd, Flags::NONE, x, y);
+        let half = b.vconst(fp, &[0.5f32.to_bits(); 2]);
+        let two = b.vconst(fp, &[2f32.to_bits(); 2]);
+        let bias = b.vconst(fp, &[(-0.5f32).to_bits(); 2]);
+        let product = b.binary(Op::Fmul, Flags::NONE, sum, half);
+        let shifted = b.ternary(madd, Flags::NONE, product, two, bias);
+        for (offset, op) in [(8, Op::Floor), (12, Op::Ceil), (16, Op::Ftrunc), (20, Op::Nearest), (24, Op::Fround)] {
+            let rounded = b.unary(op, Flags::NONE, shifted);
+            let result = b.convert(Op::FptoSi, Flags::NONE, ints, rounded);
+            b.store(Flags::NONE, result, dst, offset, mem);
+        }
+        b.ret(&[]);
+    }
+
+    for madd in [Op::Fma, Op::Fmuladd] {
+        let pair = a64_selector_pair(|b| build(b, madd), |b| build(b, madd));
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        for code in pair {
+            let (exec, _) = load_exec(code);
+            // SAFETY: the C leaf reads 24 input bytes and writes 28 disjoint output bytes.
+            let run: extern "C" fn(*const i16, *mut i16) = unsafe { exec.as_fn() };
+            let input = [257, 259, 263, 271, 287, 319, 383, 511, i16::MIN, -7, -32765, 2, 1, 2, 3, 4, 5, 6];
+            let mut output = [-1i16; 20];
+            run(input.as_ptr(), output.as_mut_ptr());
+            // Low-byte popcounts 1..=8 packed in little-endian pairs, then quadrupled.
+            // The signed and unsigned sums are 3 and -5, giving ties 2.5 and -5.5.
+            assert_eq!(output, [
+                2052, 4108, 6164, 8220, 2, -6, 3, -5, 2, -5, 2, -6, 3, -6, -1, -1, -1, -1, -1, -1,
+            ], "{madd:?}");
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        drop(pair);
+    }
+}
+
+#[test]
+fn a64_vector_fma_rounds_only_after_cancellation() {
+    fn build<S: blaze_lir::builder::Sink<Alloc<'static>>>(b: &mut Builder<Alloc<'static>, S>) {
+        let fp = must_some(Ty::vector(Ty::F32.elem(), 2));
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR); 2], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let src = b.param(Ty::PTR);
+        let dst = b.param(Ty::PTR);
+        let mem = MemAttrs::aligned(0);
+        let x = b.load(fp, Flags::NONE, src, 0, mem);
+        let y = b.load(fp, Flags::NONE, src, 8, mem);
+        let z = b.load(fp, Flags::NONE, src, 16, mem);
+        let fused = b.ternary(Op::Fma, Flags::NONE, x, y, z);
+        b.store(Flags::NONE, fused, dst, 0, mem);
+        b.ret(&[]);
+    }
+
+    let pair = a64_selector_pair(build, build);
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    for code in pair {
+        let (exec, _) = load_exec(code);
+        // SAFETY: the C leaf reads six floats and writes two through disjoint pointers.
+        let run: extern "C" fn(*const f32, *mut f32) = unsafe { exec.as_fn() };
+        let input = [1.0 + f32::EPSILON, 2.0, 1.0 - f32::EPSILON, 3.0, -1.0, 4.0];
+        let mut output = [0.0f32; 2];
+        run(input.as_ptr(), output.as_mut_ptr());
+        // (1 + 2^-23)(1 - 2^-23) - 1 gives -2^-46. Rounding the product first gives zero.
+        assert_eq!(output.map(f32::to_bits), [0xa880_0000u32, 10.0f32.to_bits()]);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    drop(pair);
+}
+
+#[test]
+fn x64_emits_scalar_sse2_and_avx2_numeric_conversions() {
+    use super::{CallMode, x86_64::emit_opt_x64};
+    use crate::lower_shared::{X64VecConvKind, X64VecConvPlan};
+
+    let check = |op: Op, src: Ty, dst: Ty, flags: Flags| {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        if src.is_vector() {
+            // Pointer arguments keep the test independent of vector ABI restrictions.
+            let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let input = b.param(Ty::PTR);
+            let output = b.param(Ty::PTR);
+            let value = b.load(src, Flags::NONE, input, 0, MemAttrs::aligned(0));
+            let converted = b.convert(op, flags, dst, value);
+            b.store(Flags::NONE, converted, output, 0, MemAttrs::aligned(0));
+            b.ret(&[]);
+        } else {
+            conversion_leaf(&mut b, Conv::SysV64, op, src, dst, flags);
+        }
+        let function = must_ok(b.finish_verified());
+        let wide = src.bits(64).max(dst.bits(64)) > 128;
+        let features = if wide { Machine::AVX2 } else { 0 };
+        let result = emit_opt_x64(function.view(), &NoNames, CallMode::GotSlot, features, false, alloc);
+        let emitted = must_ok(result);
+        assert!(!emitted.code.is_empty(), "x86-64 {op:?} {src} -> {dst}");
+        if wide {
+            assert!(emitted.code.windows(3).any(|w| w == [0xc5, 0xf8, 0x77]), "missing vzeroupper");
+        }
+        if let Some(X64VecConvPlan::Packed(kind)) = X64VecConvPlan::plan_op(op, src, dst, flags, wide) {
+            let (prefix, opcode) = match kind {
+                X64VecConvKind::DqToPs => (None, 0x5b),
+                X64VecConvKind::PsToDq => (Some(0xf3), 0x5b),
+                X64VecConvKind::PsToPd => (None, 0x5a),
+                X64VecConvKind::PdToPs => (Some(0x66), 0x5a),
+                X64VecConvKind::DqToPd => (Some(0xf3), 0xe6),
+            };
+            // A high XMM register inserts REX between the mandatory prefix and 0F.
+            let found = emitted.code.windows(5).any(|w| {
+                let [a, b, 0x0f, byte, modrm] = w else { return false };
+                let prior = if (0x40..=0x4f).contains(b) { a } else { b };
+                let actual = matches!(*prior, 0x66 | 0xf2 | 0xf3).then_some(*prior);
+                actual == prefix && *byte == opcode && *modrm >= 0xc0
+            });
+            assert!(found, "missing packed conversion {kind:?}");
+        }
+    };
+    let int_fp = |int: Ty, fp: Ty| {
+        for op in [Op::SitoFp, Op::UitoFp] {
+            check(op, int, fp, Flags::NONE);
+        }
+        for op in [Op::FptoSi, Op::FptoUi] {
+            for flags in [Flags::NONE, Flags::IN_RANGE] {
+                check(op, fp, int, flags);
+            }
+        }
+    };
+    let ints = [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128];
+    for int in ints {
+        check(Op::Bitcast, int, int, Flags::NONE);
+        for wider in ints {
+            if wider.bits(64) > int.bits(64) {
+                check(Op::Sext, int, wider, Flags::NONE);
+                check(Op::Zext, int, wider, Flags::NONE);
+                check(Op::Trunc, wider, int, Flags::NONE);
+            }
+        }
+    }
+    for fp in [Ty::F32, Ty::F64] {
+        check(Op::Bitcast, fp, fp, Flags::NONE);
+        for int in ints {
+            int_fp(int, fp);
+            if int.bits(64) == fp.bits(64) {
+                check(Op::Bitcast, fp, int, Flags::NONE);
+                check(Op::Bitcast, int, fp, Flags::NONE);
+            }
+        }
+        for lanes in [1, 2, 4, 8] {
+            for int in [Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
+                if lanes * int.bits(64).max(fp.bits(64)) <= 256 {
+                    int_fp(must_some(Ty::vector(int.elem(), lanes)), must_some(Ty::vector(fp.elem(), lanes)));
+                }
+            }
+        }
+    }
+    let v = |ty: Ty, lanes| must_some(Ty::vector(ty.elem(), lanes));
+    check(Op::Fpext, Ty::F32, Ty::F64, Flags::NONE);
+    check(Op::Fptrunc, Ty::F64, Ty::F32, Flags::NONE);
+    for lanes in [1, 2, 4] {
+        check(Op::Fpext, v(Ty::F32, lanes), v(Ty::F64, lanes), Flags::NONE);
+        check(Op::Fptrunc, v(Ty::F64, lanes), v(Ty::F32, lanes), Flags::NONE);
+    }
 }
 
 mod split_cold_variant {
@@ -5959,4 +6370,369 @@ mod argument_tests {
             assert_eq!(walk.next_param(&wide, &[]), Ok(ArgumentPlan::Value(AbiLoc::GprPair(low, low + 1))));
         }
     }
+}
+
+#[cfg(any(
+    all(target_arch = "aarch64", target_os = "macos"),
+    all(target_arch = "x86_64", target_os = "linux"),
+))]
+pub(super) mod conversion_runs {
+    use super::{Alloc, BlockKind, Builder, Conv, Flags, MemAttrs, Op, Param, Ty, Variadic, must_ok, must_some};
+    use blaze_launch_rt::exec::Executable;
+    use blaze_lir::builder::Sink;
+
+    const LIVE: usize = 36;
+    const SAMPLES: usize = 16;
+    const GUARD: usize = 32;
+    // At most eight two-lane groups, each followed by a full YMM canary.
+    const SPILLS: usize = GUARD + SAMPLES * 8 + (SAMPLES / 2) * GUARD;
+    const BYTES: usize = SPILLS + LIVE * 32 + GUARD;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::opt) struct Probe {
+        pub(in crate::opt) op: Op,
+        pub(in crate::opt) src: Ty,
+        pub(in crate::opt) dst: Ty,
+        pub(in crate::opt) flags: Flags,
+    }
+
+    pub(in crate::opt) fn probes(wide: bool) -> impl Iterator<Item = Probe> {
+        let vector = |ty: Ty, lanes| must_some(Ty::vector(ty.elem(), lanes));
+        let integers = [
+            (Ty::I32, Ty::F32, 4),
+            (Ty::I32, Ty::F64, 2),
+            (Ty::I64, Ty::F64, 2),
+            (Ty::I8, Ty::F32, 4),
+            (Ty::I16, Ty::F32, 4),
+            (Ty::I32, Ty::F32, 8),
+            (Ty::I8, Ty::F32, 8),
+            (Ty::I32, Ty::F64, 4),
+        ].into_iter().filter(move |&(int, fp, lanes)| {
+            (int.bits(64).max(fp.bits(64)) * lanes > 128) == wide
+        }).flat_map(move |(int, fp, lanes)| {
+            let i = vector(int, lanes);
+            let f = vector(fp, lanes);
+            [
+                Probe { op: Op::FptoSi, flags: Flags::NONE, src: f, dst: i },
+                Probe { op: Op::FptoUi, flags: Flags::NONE, src: f, dst: i },
+                Probe { op: Op::FptoSi, flags: Flags::IN_RANGE, src: f, dst: i },
+                Probe { op: Op::SitoFp, flags: Flags::NONE, src: i, dst: f },
+                Probe { op: Op::UitoFp, flags: Flags::NONE, src: i, dst: f },
+            ]
+        });
+        let lanes = if wide { 4 } else { 2 };
+        let single = vector(Ty::F32, lanes);
+        let double = vector(Ty::F64, lanes);
+        integers.chain([
+            Probe { op: Op::Fpext, flags: Flags::NONE, src: single, dst: double },
+            Probe { op: Op::Fptrunc, flags: Flags::NONE, src: double, dst: single },
+        ])
+    }
+
+    impl Probe {
+        // Scalar reference pairs in little-endian lane bits. The ordinary samples
+        // are exact even for signed bytes. Keep exceptional inputs out of IN_RANGE.
+        fn pairs(self) -> [(u64, u64); SAMPLES] {
+            let single = |x: f32| u64::from(x.to_bits());
+            let double = |x: f32| f64::from(x).to_bits();
+            if self.src.is_float() && self.dst.is_float() {
+                let values = [
+                    -0.0f32, 1.25, -31.5, 7.75, 4096.5, -23.0, 0.03125, 127.875,
+                    f32::INFINITY, f32::NEG_INFINITY, f32::MIN, f32::MAX,
+                    -0.125, 0.5, 83.0, 16_777_216.0,
+                ];
+                return values.map(|x| if self.op == Op::Fpext {
+                    (single(x), double(x))
+                } else if x == 16_777_216.0 {
+                    (16_777_217.0f64.to_bits(), single(x))
+                } else {
+                    (double(x), single(x))
+                });
+            }
+            let to_fp = self.src.is_int();
+            let (int, fp) = if to_fp { (self.src, self.dst) } else { (self.dst, self.src) };
+            let bits = int.lane().bits(64);
+            let encode = |x| if fp.lane() == Ty::F32 { single(x) } else { double(x) };
+            let mut pairs = [1u8, 3, 7, 15, 31, 63, 95, 127, 2, 4, 8, 16, 32, 64, 96, 119].map(|x| {
+                let i = u64::from(x);
+                let f = encode(f32::from(x));
+                if to_fp { (i, f) } else { (f, i) }
+            });
+            let sign = 1u64 << (bits - 1);
+            let mask = u64::MAX >> (64 - bits);
+            let tail = must_some(pairs.get_mut(8..));
+            if to_fp {
+                let signed = self.op == Op::SitoFp;
+                let power = f32::from_bits((127 + bits - 1) << 23);
+                let high = if signed { -power } else { power };
+                let all_ones = if signed {
+                    encode(-1.0)
+                } else if bits == 32 && fp.lane() == Ty::F64 {
+                    f64::from(u32::MAX).to_bits()
+                } else if bits <= 16 {
+                    encode(f32::from(must_ok(u16::try_from(mask))))
+                } else {
+                    encode(2.0 * power)
+                };
+                let rounded = if bits == 32 {
+                    let want = if fp.lane() == Ty::F64 { 16_777_219.0f64.to_bits() } else { single(16_777_220.0) };
+                    (16_777_219, want)
+                } else {
+                    (113, encode(113.0))
+                };
+                tail.copy_from_slice(&[
+                    (mask, all_ones), (sign, encode(high)), (sign + sign / 2, encode(high + power / 2.0)),
+                    (0, encode(0.0)), rounded, (42, encode(42.0)), (79, encode(79.0)), (101, encode(101.0)),
+                ]);
+            } else if self.flags.contains(Flags::IN_RANGE) {
+                // Both signs must truncate toward zero even when saturation is unnecessary.
+                must_some(tail.get_mut(..2)).copy_from_slice(&[
+                    (encode(42.75), 42), (encode(-42.75), (-42i64).cast_unsigned()),
+                ]);
+            } else {
+                let (min, max, neg) = if self.op == Op::FptoSi {
+                    (sign, sign - 1, (-42i64).cast_unsigned())
+                } else {
+                    (0, mask, 0)
+                };
+                // Values just below the bounds detect an accidental f32
+                // intermediate even when the final result is saturated.
+                let positive = if fp.lane() == Ty::F32 {
+                    let want = if bits == 32 && self.op == Op::FptoUi { 3_221_225_472 } else { max };
+                    (encode(3_221_225_472.0), want)
+                } else if bits == 32 {
+                    let want = max - 1;
+                    ((f64::from(must_ok(u32::try_from(want))) + 0.75).to_bits(), want)
+                } else if self.op == Op::FptoUi {
+                    (18_446_744_073_709_549_568.0f64.to_bits(), u64::MAX - 2047)
+                } else {
+                    (9_223_372_036_854_774_784.0f64.to_bits(), sign - 1024)
+                };
+                tail.copy_from_slice(&[
+                    (encode(f32::NAN), 0), (encode(f32::INFINITY), max), (encode(f32::NEG_INFINITY), min),
+                    (encode(-42.75), neg), (encode(f32::MAX), max), (encode(f32::MIN), min),
+                    (encode(42.75), 42), positive,
+                ]);
+            }
+            pairs
+        }
+
+        pub(in crate::opt) fn build<S: Sink<Alloc<'static>>>(
+            self, b: &mut Builder<Alloc<'static>, S>, conv: Conv,
+        ) {
+            let sig = b.sig(conv, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let input = b.param(Ty::PTR);
+            let output = b.param(Ty::PTR);
+            let attrs = MemAttrs::aligned(0);
+            // Keep all three register classes live across every conversion. On x64
+            // this fills XMM0..13 before the source load, forcing both the reload
+            // and spilled result through XMM14 (vd == vs).
+            let vector = must_some(Ty::vector(Ty::I32.elem(), 4));
+            let live: [_; LIVE] = core::array::from_fn(|i| {
+                let offset = must_ok(i32::try_from(SPILLS + 32 * i));
+                let gpr = b.load(Ty::I64, Flags::VOLATILE, input, offset, attrs);
+                let fp = b.load(Ty::F64, Flags::VOLATILE, input, offset + 8, attrs);
+                let vec = b.load(vector, Flags::VOLATILE, input, offset + 16, attrs);
+                (offset, gpr, fp, vec)
+            });
+            let groups = SAMPLES / must_ok(usize::try_from(self.src.lanes()));
+            for group in 0..groups {
+                let offset = |ty: Ty| {
+                    let stride = must_ok(usize::try_from(ty.bits(64) / 8)) + GUARD;
+                    must_ok(i32::try_from(GUARD + group * stride))
+                };
+                let value = b.load(self.src, Flags::VOLATILE, input, offset(self.src), attrs);
+                let result = b.convert(self.op, self.flags, self.dst, value);
+                b.store(Flags::VOLATILE, result, output, offset(self.dst), attrs);
+            }
+            for (offset, gpr, fp, vec) in live {
+                b.store(Flags::VOLATILE, gpr, output, offset, attrs);
+                b.store(Flags::VOLATILE, fp, output, offset + 8, attrs);
+                b.store(Flags::VOLATILE, vec, output, offset + 16, attrs);
+            }
+            b.ret(&[]);
+        }
+
+        /// # Safety
+        /// The mapping must be the native C ABI implementation of this probe.
+        pub(in crate::opt) unsafe fn check(self, exec: &Executable) {
+            // SAFETY: build emits a two-pointer leaf. Both buffers include all
+            // conversion groups, intervening canaries and the live spill region.
+            let run: extern "C" fn(*const u8, *mut u8) = unsafe { exec.as_fn() };
+            let mut input: [u8; BYTES] = core::array::from_fn(|i| {
+                let [byte, ..] = must_ok(u32::try_from(i)).wrapping_mul(0x9e37_79b9).to_be_bytes();
+                byte
+            });
+            let mut output = [0xa5u8; BYTES];
+            let mut expected = output;
+            let region = SPILLS..SPILLS + LIVE * 32;
+            must_some(expected.get_mut(region.clone())).copy_from_slice(must_some(input.get(region)));
+            for (i, (src, dst)) in self.pairs().into_iter().enumerate() {
+                for (buf, ty, bits) in [(&mut input, self.src, src), (&mut expected, self.dst, dst)] {
+                    let bytes = must_ok(usize::try_from(ty.lane().bits(64) / 8));
+                    let group = i / must_ok(usize::try_from(ty.lanes()));
+                    let start = (group + 1) * GUARD + i * bytes;
+                    must_some(buf.get_mut(start..start + bytes))
+                        .copy_from_slice(must_some(bits.to_le_bytes().get(..bytes)));
+                }
+            }
+            run(input.as_ptr(), output.as_mut_ptr());
+            for (byte, (actual, want)) in output.into_iter().zip(expected).enumerate() {
+                assert_eq!(actual, want, "{self:?} output byte {byte}");
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn a64_conversion_lanes_and_live_spills_run_in_both_selectors() {
+    use super::CallMode;
+    use super::direct_isel::{DirectFastIselSink, DirectIselOpts};
+    use super::misel::{MIseOpts, emit_mfunc_ssa_a64};
+
+    let alloc = test_alloc();
+    for probe in conversion_runs::probes(false) {
+        let mut full = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        probe.build(&mut full, Conv::C);
+        let function = must_ok(full.finish_verified());
+        let opts = MIseOpts {
+            machine: MAC_ARM64, call_mode: CallMode::GotSlot, scratch_gpr_order: None,
+            preserve_all_cold: false, call_clobbers: &[], internal_fast: false,
+            internal_fast_calls: &[], fast_mode: false, sfi: None,
+        };
+        let (emitted, _, stats) = must_ok(emit_mfunc_ssa_a64(function.verified(), &NoNames, opts, alloc));
+        assert!(stats.mra.spill_slots_used > 0);
+        // SAFETY: this mapping implements the verified two-pointer probe above.
+        unsafe { probe.check(&load_exec(emitted).0) };
+
+        let opts = DirectIselOpts::new(MAC_ARM64, CallMode::GotSlot);
+        let mut stream = Builder::with_sink(64, alloc, DirectFastIselSink::new(&NoNames, opts, alloc));
+        probe.build(&mut stream, Conv::C);
+        let out = must_ok(must_ok(stream.finish_sink()));
+        assert!(out.stats.spill_slots > 0);
+        // SAFETY: the direct selector received the identical C ABI probe.
+        unsafe { probe.check(&load_exec(out.emitted).0) };
+    }
+}
+
+#[test]
+fn a64_shuffle_skips_padding_before_the_second_vector() {
+    use crate::lower_shared::A64Shuffle;
+
+    let words = must_some(Ty::vector(Ty::I32.elem(), 2));
+    let predicate = must_some(Ty::vector(Ty::I1.elem(), 1));
+    for (ty, mask, low) in [
+        (words, &[2, 1][..], [16, 17, 18, 19, 4, 5, 6, 7]),
+        (predicate, &[1][..], [16; 8]),
+    ] {
+        let plan = must_some(A64Shuffle::plan(ty, ty, ty, mask));
+        let indices = must_some(plan.byte_indices());
+        assert_eq!(indices.get(..8), Some(low.as_slice()));
+    }
+
+    fn build<S: blaze_lir::builder::Sink<Alloc<'static>>>(b: &mut Builder<Alloc<'static>, S>) {
+        let words = must_some(Ty::vector(Ty::I32.elem(), 2));
+        let singleton = must_some(Ty::vector(Ty::I64.elem(), 1));
+        let predicate = must_some(Ty::vector(Ty::I1.elem(), 1));
+        let sig = b.sig(Conv::C, Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let input = b.param(Ty::PTR);
+        let output = b.param(Ty::PTR);
+        let value = b.param(Ty::I64);
+        let a = b.load(words, Flags::NONE, input, 0, MemAttrs::aligned(2));
+        let rhs = b.load(words, Flags::NONE, input, 8, MemAttrs::aligned(2));
+        let mixed = b.shuffle(words, a, rhs, &[2, 1]);
+        b.store(Flags::NONE, mixed, output, 0, MemAttrs::aligned(2));
+        let zero = b.iconst(Ty::I64, 0);
+        let x = b.convert(Op::Splat, Flags::NONE, singleton, value);
+        let z = b.convert(Op::Splat, Flags::NONE, singleton, zero);
+        let eq = b.icmp(IntCond::Eq, x, z);
+        let lt = b.icmp(IntCond::Slt, x, z);
+        let selected = b.shuffle(predicate, eq, lt, &[1]);
+        let bits = b.convert(Op::Bitmask, Flags::NONE, Ty::I64, selected);
+        b.ret(&[bits]);
+    }
+
+    let pair = a64_selector_pair(build, build);
+    for code in pair {
+        assert!(!code.code.is_empty());
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let (exec, _) = load_exec(code);
+            // SAFETY: both C implementations read four words and write two.
+            let run: extern "C" fn(*const u32, *mut u32, i64) -> u64 = unsafe { exec.as_fn() };
+            let input = [0x1234_5678, 0xabcd_1234, 0xfedc_ba98, 0x5566_7788];
+            for value in [-1, 0, 1] {
+                let mut output = [0xdead_beef; 4];
+                assert_eq!(run(input.as_ptr(), output.as_mut_ptr(), value), u64::from(value < 0));
+                assert_eq!(output, [0xfedc_ba98, 0xabcd_1234, 0xdead_beef, 0xdead_beef]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a64_predicate_shuffles_change_lane_count_in_both_selectors() {
+    use crate::lower_shared::A64Shuffle;
+
+    const INTERLEAVE: [u32; 4] = [0, 2, 1, 3];
+    const PICK: [u32; 2] = [1, 6];
+    let two = must_some(Ty::vector(Ty::I1.elem(), 2));
+    let four = must_some(Ty::vector(Ty::I1.elem(), 4));
+    let expand = must_some(A64Shuffle::plan(two, two, four, &INTERLEAVE));
+    let shrink = must_some(A64Shuffle::plan(four, four, two, &PICK));
+    assert_eq!(must_some(expand.byte_indices()), [0, 0, 0, 0, 16, 16, 16, 16, 8, 8, 8, 8, 24, 24, 24, 24]);
+    assert_eq!(must_some(shrink.byte_indices()), [4, 4, 4, 4, 4, 4, 4, 4, 24, 24, 24, 24, 24, 24, 24, 24]);
+
+    fn build<S: blaze_lir::builder::Sink<Alloc<'static>>>(b: &mut Builder<Alloc<'static>, S>) {
+        let ints = must_some(Ty::vector(Ty::I64.elem(), 2));
+        let two = must_some(Ty::vector(Ty::I1.elem(), 2));
+        let four = must_some(Ty::vector(Ty::I1.elem(), 4));
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR); 2], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let src = b.param(Ty::PTR);
+        let dst = b.param(Ty::PTR);
+        let input = b.load(ints, Flags::NONE, src, 0, MemAttrs::aligned(3));
+        let zero = b.vconst(ints, &[0; 4]);
+        let negative = b.icmp(IntCond::Slt, input, zero);
+        let equal = b.icmp(IntCond::Eq, input, zero);
+        let expanded = b.shuffle(four, negative, equal, &INTERLEAVE);
+        let inverted = b.unary(Op::Not, Flags::NONE, expanded);
+        let reduced = b.shuffle(two, expanded, inverted, &PICK);
+        let all = b.convert(Op::Bitmask, Flags::NONE, Ty::I8, expanded);
+        let subset = b.convert(Op::Bitmask, Flags::NONE, Ty::I8, reduced);
+        b.store(Flags::NONE, all, dst, 0, MemAttrs::aligned(0));
+        b.store(Flags::NONE, subset, dst, 1, MemAttrs::aligned(0));
+        b.ret(&[]);
+    }
+
+    let pair = a64_selector_pair(build, build);
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    for code in pair {
+        let (exec, _) = load_exec(code);
+        // SAFETY: both C implementations read two i64 lanes and write two bytes.
+        let run: extern "C" fn(*const i64, *mut u8) = unsafe { exec.as_fn() };
+        for a in [-1i64, 0, 1] {
+            for b in [-1i64, 0, 1] {
+                let all = u8::from(a < 0) | (u8::from(a == 0) << 1)
+                    | (u8::from(b < 0) << 2) | (u8::from(b == 0) << 3);
+                let subset = u8::from(a == 0) | (u8::from(b >= 0) << 1);
+                let input = [a, b];
+                let mut output = [0xff; 2];
+                run(input.as_ptr(), output.as_mut_ptr());
+                assert_eq!(output, [all, subset], "input [{a}, {b}]");
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    drop(pair);
 }

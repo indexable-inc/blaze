@@ -26,15 +26,15 @@ use blaze_code::record::{
     Target, TrapKind, TrapRow, Word,
 };
 use blaze_lir::{
-    AtomicRmw, Block, BlockKind, Flags, FloatCond, IntCond, Op, Ordering, Ty, Value, Verified, View,
+    AtomicRmw, Block, BlockKind, Flags, FloatCond, IntCond, LegalOp, Op, Ordering, Ty, Value, Verified, View,
     func::{Conv, DataId, Ext, ParamRec, RefId, RefKind, SigId, SigRec},
-    ty::{Form, Scalar},
+    ty::Form,
 };
 use crate::{ScratchVecGuard, guard_scratch, scratch_vec};
 use blaze_own::{Alloc, LinearGuard, cap};
 use blaze_tier::{
     Arch, CallClobbers, Emitted, Live, LoopHeader, Machine, Named, Names, Os, Outside, Place,
-    Poll, RegSet, Reloc, RelocKind, TierError, TierName,
+    Poll, Reg, RegSet, Reloc, RelocKind, TierError, TierName,
 };
 
 use crate::enc::{self, Barrier};
@@ -98,7 +98,7 @@ const NONE_U32: u32 = u32::MAX;
 // Wide and floating constants already live in the LIR data/extra columns.
 // Decode them only when a consumer actually needs their bits.
 #[inline]
-pub(super) fn extract_const_i128(view: &View<'_>, inst: usize) -> Option<(u64, u64)> {
+pub(crate) fn extract_const_i128(view: &View<'_>, inst: usize) -> Option<(u64, u64)> {
     if ty_at(view, inst) != Ty::I128 {
         return None;
     }
@@ -717,7 +717,7 @@ pub fn emit_tpde_stream_a64<'a>(
 
                 Op::Sext | Op::Zext | Op::Trunc | Op::Bitcast => {
                     let a = o.value();
-                    let plan = ConversionPlan::for_misel(op, view.ty(a), res_ty)
+                    let plan = ConversionPlan::plan_op(op, view.ty(a), res_ty)
                         .map_err(|reason| refuse_fast(inst, reason.why()))?;
                     let ar = get_val(&mut sink, a, false)?;
                     match plan.action {
@@ -1588,16 +1588,14 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     let mut metering = None;
     let mut clobbers = frame_info.final_clobbers;
     if let Some(sfi) = opts.sfi {
-        let fuel_write = lower_sfi_mfunc(
+        let sfi_writes = lower_sfi_mfunc(
             &mut sel.mfunc,
             sfi,
             #[cfg(feature = "sfi")]
             &mut metering,
             alloc,
         )?;
-        if let Some(reg) = fuel_write {
-            clobbers.clobbered = clobbers.clobbered.with(reg);
-        }
+        clobbers.clobbered = clobbers.clobbered.union(sfi_writes);
     }
 
     // 10. Mandatory final post-RA structural verification & 1-pass binary encoding with >32KB
@@ -1895,53 +1893,15 @@ pub(super) const fn is_supported_scalar(ty: Ty) -> bool {
     is_scalar_int_or_ptr(ty) || is_scalar_fp(ty)
 }
 
-/// Element size (`0:B8, 1:H16, 2:S32, 3:D64`) for a 128-bit NEON lane mask `<N x i1>`
-/// (`N = 16, 8, 4, 2`), stored as all-1s / all-0s per lane in a `Vec128` register.
-#[inline]
-pub(super) const fn vec_mask_elem_size(ty: Ty) -> Option<u8> {
-    if !matches!(ty.form(), Form::Vector) || !matches!(ty.elem(), Scalar::I1) {
-        return None;
-    }
-    match ty.lanes() {
-        16 => Some(0),
-        8 => Some(1),
-        4 => Some(2),
-        2 => Some(3),
-        _ => None,
-    }
-}
-
-#[inline]
-const fn is_vec_mask(ty: Ty) -> bool {
-    vec_mask_elem_size(ty).is_some()
-}
-
-/// Element size (`0:B8, 1:H16, 2:S32, 3:D64`) for a fixed integer vector whose total bit width
-/// is `16`, `32`, `64`, or `128` bits (`lanes` in `{2, 4, 8, 16}`, lane in `{I8, I16, I32, I64}`).
-#[inline]
-pub(super) const fn int_vec_elem_size(ty: Ty) -> Option<u8> {
-    if !matches!(ty.form(), Form::Vector) {
-        return None;
-    }
-    let elem = ty.elem();
-    let elem_size = if matches!(elem, Scalar::I8) {
-        0
-    } else if matches!(elem, Scalar::I16) {
-        1
-    } else if matches!(elem, Scalar::I32) {
-        2
-    } else if matches!(elem, Scalar::I64) {
-        3
-    } else {
-        return None;
-    };
-    let bits = ty.bits(64);
-    if matches!(bits, 16 | 32 | 64 | 128) && matches!(ty.lanes(), 2 | 4 | 8 | 16) {
-        Some(elem_size)
-    } else {
-        None
-    }
-}
+use crate::lower_shared::{A64Shuffle, VectorAlu, vector_alu};
+pub(super) use crate::lower_shared::{
+    BitcastMove, ConversionAction, ConversionPlan, ConversionShape, InputClean,
+    emit_vec_bitmask_raw, int_vec_elem_size, mask_size, supports_bitmask,
+};
+#[cfg(test)]
+pub(super) use blaze_lir::ConversionOp;
+#[cfg(test)]
+pub(super) use crate::lower_shared::ConversionReject;
 
 /// True for sub-128-bit fixed integer vectors (`16`/`32`/`64` bits: `<2 x i8>`, `<4 x i8>`,
 /// `<8 x i8>`, `<2 x i16>`, `<4 x i16>`, `<2 x i32>`) used by widening loads and narrowing stores.
@@ -1983,287 +1943,13 @@ pub(super) const fn is_q128_ty(ty: Ty) -> bool {
 }
 
 #[inline]
-pub(super) const fn is_supported_value_ty(ty: Ty) -> bool {
-    is_supported_scalar(ty) || is_q128_ty(ty)
-}
-
-/// A single predicate lane uses a D register. Larger masks fill Q.
-pub(super) fn mask_size(ty: Ty) -> Option<u8> {
-    if ty.form() == Form::Vector && ty.lane() == Ty::I1 && ty.lanes() == 1 {
-        Some(3)
-    } else {
-        vec_mask_elem_size(ty)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConversionOp {
-    Bitcast, Sext, Zext, Trunc, SitoFp, UitoFp, FptoSi, FptoUi, Fpext, Fptrunc,
-}
-
-impl ConversionOp {
-    pub(super) fn from_op(op: Op) -> Option<Self> {
-        match op {
-            Op::Bitcast => Some(Self::Bitcast),
-            Op::Sext => Some(Self::Sext),
-            Op::Zext => Some(Self::Zext),
-            Op::Trunc => Some(Self::Trunc),
-            Op::SitoFp => Some(Self::SitoFp),
-            Op::UitoFp => Some(Self::UitoFp),
-            Op::FptoSi => Some(Self::FptoSi),
-            Op::FptoUi => Some(Self::FptoUi),
-            Op::Fpext => Some(Self::Fpext),
-            Op::Fptrunc => Some(Self::Fptrunc),
-            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
-            | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-            | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-            | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
-            | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-            | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-            | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
-            | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select | Op::Fadd | Op::Fsub | Op::Fmul
-            | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
-            | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume
-            | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
-            | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive
-            | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
-            | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
-            | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
-            | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-            | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
-            | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad
-            | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
-            | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
-            | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable
-            | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
-            | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
-            | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
-            | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => None,
-        }
-    }
-}
-
-/// A mask occupies the whole Q register even when its logical width is tiny.
-/// Lanes without a whole-vector implementation are scalarized by direct isel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConversionShape {
-    Scalar,
-    VectorBits,
-    Mask { from: u8, to: u8 },
-    Shuffle { from: u8, to: u8 },
-    Lanes,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InputClean {
-    None,
-    Sign { bits: u32, wide: bool },
-    Zero { bits: u32 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BitcastMove {
-    Alias,
-    Scalar(FpAluOp),
-    Vector { from_gpr: bool, elem_size: u8 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConversionAction {
-    Bitcast(BitcastMove),
-    Extend { signed: bool, to: u32 },
-    Truncate { to: u32 },
-    Float(FpAluOp),
-    FloatToInt { op: FpAluOp, bits: u32 },
-    I128ToFloat { signed: bool },
-    FloatToI128 { signed: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ConversionPlan {
-    pub(super) shape: ConversionShape,
-    pub(super) clean: InputClean,
-    pub(super) action: ConversionAction,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConversionReject {
-    NotConversion,
-    UnsupportedType,
-    Shape,
-    Width,
-    Operand,
-}
-
-impl ConversionReject {
-    pub(super) const fn why(self) -> &'static str {
-        match self {
-            Self::NotConversion => "opcode is not a conversion",
-            Self::UnsupportedType => "unsupported conversion type",
-            Self::Shape => "unsupported scalar or vector conversion shape",
-            Self::Width => "invalid conversion width",
-            Self::Operand => "invalid conversion operand",
-        }
-    }
-}
-
-impl ConversionPlan {
-    fn supported(ty: Ty) -> bool {
-        if !ty.is_valid() {
-            return false;
-        }
-        match ty.form() {
-            Form::Scalar => {}
-            Form::Vector if ty.bits(64) <= 128 && ty.lanes() <= 16 => {}
-            Form::Vector | Form::Compound | Form::Scalable => return false,
-        }
-        match ty.elem() {
-            Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128
-            | Scalar::F32 | Scalar::F64 => true,
-            Scalar::Ptr => ty.lane() == Ty::PTR,
-            Scalar::None | Scalar::F16 | Scalar::F128 | Scalar::Tex2d | Scalar::Sampler
-            | Scalar::Tlas => false,
-        }
-    }
-
-    pub(super) fn plan_op(op: Op, src: Ty, dst: Ty) -> Result<Self, ConversionReject> {
-        Self::plan(ConversionOp::from_op(op).ok_or(ConversionReject::NotConversion)?, src, dst)
-    }
-
-    pub(super) fn plan(op: ConversionOp, src: Ty, dst: Ty) -> Result<Self, ConversionReject> {
-        use ConversionAction as Action;
-        use ConversionReject as Reject;
-        if !Self::supported(src) || !Self::supported(dst) {
-            return Err(Reject::UnsupportedType);
-        }
-        let (a, b) = (src.lane(), dst.lane());
-        let (from, to) = (a.bits(64), b.bits(64));
-        let mut shape = if src.is_vector() || dst.is_vector() {
-            ConversionShape::Lanes
-        } else {
-            ConversionShape::Scalar
-        };
-        if op != ConversionOp::Bitcast && (src.form() != dst.form() || src.lanes() != dst.lanes()) {
-            return Err(Reject::Shape);
-        }
-        let mut clean = InputClean::None;
-        let action = match op {
-            ConversionOp::Bitcast => {
-                if src.bits(64) != dst.bits(64) {
-                    return Err(Reject::Width);
-                }
-                if src != dst && ((src.is_vector() && a == Ty::I1) || (dst.is_vector() && b == Ty::I1)) {
-                    return Err(Reject::Shape);
-                }
-                if shape == ConversionShape::Lanes && is_supported_value_ty(src) && is_supported_value_ty(dst) {
-                    shape = ConversionShape::VectorBits;
-                }
-                let from_gpr = is_scalar_int_or_ptr(src);
-                let transfer = if from_gpr == is_scalar_int_or_ptr(dst) {
-                    BitcastMove::Alias
-                } else if shape == ConversionShape::Scalar {
-                    BitcastMove::Scalar(if from_gpr { FpAluOp::MovFromGpr } else { FpAluOp::MovToGpr })
-                } else {
-                    let elem_size = u8_of(dst.bits(64).trailing_zeros().checked_sub(3).ok_or(Reject::Width)?)
-                        .ok_or(Reject::Width)?;
-                    BitcastMove::Vector { from_gpr, elem_size }
-                };
-                Action::Bitcast(transfer)
-            }
-            ConversionOp::Sext | ConversionOp::Zext | ConversionOp::Trunc => {
-                if !(a.is_int() || a == Ty::PTR) || !(b.is_int() || b == Ty::PTR) {
-                    return Err(Reject::Operand);
-                }
-                if let (Some(x), Some(y)) = (int_vec_elem_size(src), int_vec_elem_size(dst)) {
-                    shape = ConversionShape::Shuffle { from: x, to: y };
-                } else if src.is_vector() && a == Ty::I1 && (8..=64).contains(&to) {
-                    let x = mask_size(src).ok_or(Reject::Shape)?;
-                    let y = u8_of(to.trailing_zeros().checked_sub(3).ok_or(Reject::Width)?)
-                        .ok_or(Reject::Width)?;
-                    shape = ConversionShape::Mask { from: x, to: y };
-                }
-                if op == ConversionOp::Trunc {
-                    if from <= to {
-                        return Err(Reject::Width);
-                    }
-                    Action::Truncate { to }
-                } else {
-                    if from >= to {
-                        return Err(Reject::Width);
-                    }
-                    let signed = op == ConversionOp::Sext;
-                    clean = if signed && from < 64 {
-                        InputClean::Sign { bits: from, wide: to >= 64 }
-                    } else if !signed && from <= 32 {
-                        InputClean::Zero { bits: from }
-                    } else {
-                        InputClean::None
-                    };
-                    Action::Extend { signed, to }
-                }
-            }
-            ConversionOp::SitoFp | ConversionOp::UitoFp => {
-                if !a.is_int() || !b.is_float() {
-                    return Err(Reject::Operand);
-                }
-                let signed = op == ConversionOp::SitoFp;
-                if from == 128 {
-                    Action::I128ToFloat { signed }
-                } else {
-                    if from < 32 {
-                        clean = if signed {
-                            InputClean::Sign { bits: from, wide: false }
-                        } else {
-                            InputClean::Zero { bits: from }
-                        };
-                    }
-                    let int_wide = from == 64;
-                    Action::Float(if signed { FpAluOp::Scvtf { int_wide } } else { FpAluOp::Ucvtf { int_wide } })
-                }
-            }
-            ConversionOp::FptoSi | ConversionOp::FptoUi => {
-                if !a.is_float() || !b.is_int() {
-                    return Err(Reject::Operand);
-                }
-                let signed = op == ConversionOp::FptoSi;
-                if to == 128 {
-                    Action::FloatToI128 { signed }
-                } else {
-                    let int_wide = to == 64;
-                    let op = if signed { FpAluOp::Fcvtzs { int_wide } } else { FpAluOp::Fcvtzu { int_wide } };
-                    Action::FloatToInt { op, bits: to }
-                }
-            }
-            ConversionOp::Fpext => {
-                if (a, b) != (Ty::F32, Ty::F64) {
-                    return Err(Reject::Operand);
-                }
-                Action::Float(FpAluOp::CvtS2D)
-            }
-            ConversionOp::Fptrunc => {
-                if (a, b) != (Ty::F64, Ty::F32) {
-                    return Err(Reject::Operand);
-                }
-                Action::Float(FpAluOp::CvtD2S)
-            }
-        };
-        Ok(Self { shape, clean, action })
-    }
-
-    pub(super) fn for_misel(op: Op, src: Ty, dst: Ty) -> Result<Self, ConversionReject> {
-        let plan = Self::plan_op(op, src, dst)?;
-        match plan.shape {
-            ConversionShape::Scalar | ConversionShape::VectorBits | ConversionShape::Shuffle { .. } => Ok(plan),
-            ConversionShape::Mask { from, to } if from == to && src.lanes() > 1 => Ok(plan),
-            ConversionShape::Mask { .. } | ConversionShape::Lanes => Err(ConversionReject::Shape),
-        }
-    }
+pub(super) fn is_supported_value_ty(ty: Ty) -> bool {
+    vreg_class_for_ty(ty).is_some()
 }
 
 /// Classifies a supported 128-bit `Op::Splat` target vector type.
 #[derive(Clone, Copy)]
-pub(super) enum SplatKind {
+pub(crate) enum SplatKind {
     /// Integer or pointer lane (`I8`/`I16`/`I32`/`I64`/`PTR`) -> `VecAluOp::DupGen`.
     Int { elem_size: u8 },
     /// Scalar float lane (`F32`/`F64`) -> `VecAluOp::DupElem0`.
@@ -2291,75 +1977,6 @@ pub(super) const fn splat_kind_for_ty(ty: Ty) -> Option<SplatKind> {
     }
 }
 
-/// Maps a 128-bit vector LIR ALU op and vector result type to its typed NEON `(VecAluOp, elem_size)`
-/// encoding (`elem_size`: `0=B8, 1=H16, 2=S32/F32, 3=D64/F64`), or `None` if unsupported.
-#[inline]
-pub(super) fn vec128_alu_op(op: Op, res_ty: Ty) -> Option<(VecAluOp, u8)> {
-    // Logical operations also accept masks and always encode byte lanes.
-    let (int, float, logic) = if is_vec_mask(res_ty) {
-        (None, None, Some(0))
-    } else {
-        match splat_kind_for_ty(res_ty)? {
-            SplatKind::Int { elem_size } => (Some(elem_size), None, Some(0)),
-            SplatKind::Float { elem_size } => (None, Some(elem_size), None),
-            SplatKind::Identity128 => return None,
-        }
-    };
-    let small = int.filter(|&size| size <= 2);
-    Some(match op {
-        Op::And => (VecAluOp::And, logic?),
-        Op::Or => (VecAluOp::Orr, logic?),
-        Op::Xor => (VecAluOp::Eor, logic?),
-        Op::Not => (VecAluOp::Not, logic?),
-        Op::Add => (VecAluOp::Add, int?),
-        Op::Sub => (VecAluOp::Sub, int?),
-        Op::UaddSat => (VecAluOp::Uqadd, int?),
-        Op::UsubSat => (VecAluOp::Uqsub, int?),
-        Op::SaddSat => (VecAluOp::Sqadd, int?),
-        Op::SsubSat => (VecAluOp::Sqsub, int?),
-        Op::Mul => (VecAluOp::Mul, small?),
-        Op::Smin => (VecAluOp::Smin, small?),
-        Op::Smax => (VecAluOp::Smax, small?),
-        Op::Umin => (VecAluOp::Umin, small?),
-        Op::Umax => (VecAluOp::Umax, small?),
-        Op::Neg => (VecAluOp::Neg, int?),
-        Op::Shl | Op::Lshr => (VecAluOp::Ushl, int?),
-        Op::Ashr => (VecAluOp::Sshl, int?),
-        Op::Fadd => (VecAluOp::Fadd, float?),
-        Op::Fsub => (VecAluOp::Fsub, float?),
-        Op::Fmul => (VecAluOp::Fmul, float?),
-        Op::Fdiv => (VecAluOp::Fdiv, float?),
-        Op::Fneg => (VecAluOp::Fneg, float?),
-        Op::Fabs => (VecAluOp::Fabs, float?),
-        Op::Sqrt => (VecAluOp::Fsqrt, float?),
-        Op::FminNum => (VecAluOp::FminNm, float?),
-        Op::FmaxNum => (VecAluOp::FmaxNm, float?),
-        Op::Fminimum => (VecAluOp::Fmin, float?),
-        Op::Fmaximum => (VecAluOp::Fmax, float?),
-        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Null | Op::Uninit
-        | Op::Freeze | Op::Assume | Op::SlotLive | Op::SlotDead | Op::Jump | Op::Unreachable | Op::Trap
-        | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::Umulhi | Op::Smulhi | Op::Rotl | Op::Rotr
-        | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::UaddOverflow | Op::UsubOverflow
-        | Op::SaddOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Project
-        | Op::DataAddr | Op::FuncAddr | Op::TlsAddr | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw
-        | Op::Cmpxchg | Op::Fence | Op::TargetIntrinsic | Op::Switch | Op::Icmp | Op::Fcmp | Op::Select
-        | Op::Splat | Op::Bitmask | Op::ReduceAdd | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-        | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::Extract
-        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast
-        | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::PtrAdd | Op::SlotAddr
-        | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::Frem | Op::Floor
-        | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Fpext
-        | Op::Fptrunc | Op::UitoFp | Op::SitoFp | Op::FptoUi | Op::FptoSi | Op::Br | Op::Return | Op::Call
-        | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
-        | Op::Resume | Op::DynAlloca | Op::StackSave | Op::StackRestore | Op::Asm | Op::AsmBr
-        | Op::Fcopysign | Op::Vconst | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
-        | Op::Suspend | Op::Cancelled | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
-        | Op::ReduceMul | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::AddrSpaceCast
-        | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
-        | Op::RayQuery => return None,
-    })
-}
-
 /// True when two SSA `VRegClass`es can safely share one zero-instruction aliased `VReg`
 /// (`Gpr32`/`Gpr64` share the GPR bank and 64-bit spill slots; FP/Vec classes match strictly).
 #[inline]
@@ -2373,8 +1990,8 @@ const fn vreg_classes_alias_compat(a: VRegClass, b: VRegClass) -> bool {
         )
 }
 
-/// The register bank and memory encoding are coupled except for masks, which
-/// live in a full Q register but have no standalone memory encoding.
+/// Scalar and full-Q values can load directly into their register bank.
+/// Short vectors transfer exactly their payload through a GPR.
 #[inline]
 const fn value_storage(ty: Ty) -> Option<(VRegClass, MemSize)> {
     if matches!(ty, Ty::I1 | Ty::I8) {
@@ -2389,13 +2006,6 @@ const fn value_storage(ty: Ty) -> Option<(VRegClass, MemSize)> {
         Some((VRegClass::Fp32, MemSize::S32))
     } else if matches!(ty, Ty::F64) {
         Some((VRegClass::Fp64, MemSize::D64))
-    } else if is_narrow_int_vec(ty) {
-        match ty.bits(64) {
-            16 => Some((VRegClass::Fp32, MemSize::H16)),
-            32 => Some((VRegClass::Fp32, MemSize::S32)),
-            64 => Some((VRegClass::Fp64, MemSize::D64)),
-            _ => None,
-        }
     } else if is_q128_ty(ty) {
         Some((VRegClass::Vec128, MemSize::Q128))
     } else {
@@ -2404,11 +2014,11 @@ const fn value_storage(ty: Ty) -> Option<(VRegClass, MemSize)> {
 }
 
 #[inline]
-pub(super) const fn vreg_class_for_ty(ty: Ty) -> Option<VRegClass> {
-    match value_storage(ty) {
-        Some((class, _)) => Some(class),
-        None if is_vec_mask(ty) => Some(VRegClass::Vec128),
-        None => None,
+pub(super) fn vreg_class_for_ty(ty: Ty) -> Option<VRegClass> {
+    if ty.is_vector() {
+        conversion_vector_kind(ty).map(|_| VRegClass::Vec128)
+    } else {
+        value_storage(ty).map(|(class, _)| class)
     }
 }
 
@@ -2466,7 +2076,7 @@ fn plan_variadic_args(
         let plan = plan_argument(&mut named, view, p, Some(inst))?;
         if !matches!(plan, ArgumentPlan::Sret) {
             let ty = Ty(p.ty);
-            let _ = regs.next(if is_vec128(ty) { Ty::F128 } else { ty });
+            let _ = regs.next(if ty.is_vector() { Ty::F128 } else { ty });
         }
     }
     let named_end = named.stack.raw_end();
@@ -2492,6 +2102,21 @@ fn refuse(inst: Option<usize>, what: &'static str) -> TierError {
         inst: inst.and_then(u32_of),
         what,
     }
+}
+
+/// The ABI leaf check recognizes scalar i128 conversions only. A singleton
+/// vector uses the same compiler-rt call, so reject it before either selector
+/// can commit to a preserve-all frame.
+pub(super) fn plan_a64_conversion(
+    op: Op, src: Ty, dst: Ty, preserve_all_cold: bool,
+) -> Result<ConversionPlan, &'static str> {
+    let plan = ConversionPlan::plan_op(op, src, dst).map_err(|reason| reason.why())?;
+    if preserve_all_cold && src.is_vector()
+        && matches!(plan.action, ConversionAction::I128ToFloat { .. } | ConversionAction::FloatToI128 { .. })
+    {
+        return Err("vector i128 conversion requires a C ABI call under ColdPreserveAll");
+    }
+    Ok(plan)
 }
 
 fn emit_parallel_copy(mfunc: &mut MFunc<'_>, pairs: &[(MReg, MReg)]) -> Result<(), TierError> {
@@ -2525,7 +2150,7 @@ fn check_sig_c_abi(
     let mut walk = AbiWalk::new(os, internal_fast);
     for p in params {
         let plan = plan_argument(&mut walk, view, p, inst)?;
-        if Ty(p.ty).is_vector() && !is_vec128(Ty(p.ty)) {
+        if !is_supported_value_ty(Ty(p.ty)) {
             return Err(refuse(inst, "unsupported parameter type"));
         }
         if site == SigSite::TailCall {
@@ -2551,7 +2176,7 @@ fn check_sig_c_abi(
                 return Err(refuse(inst, "more than 8 GPR return values"));
             }
             gpr_rets += 1;
-        } else if is_scalar_fp(ty) || is_vec128(ty) {
+        } else if is_scalar_fp(ty) || conversion_vector_kind(ty).is_some() {
             if fp_rets >= 8 {
                 return Err(refuse(inst, "more than 8 FP return values"));
             }
@@ -2675,8 +2300,17 @@ fn is_misel_int(ty: Ty) -> bool {
     is_gpr_int(ty) || ty == Ty::I128
 }
 
-fn is_mem_value(ty: Ty) -> bool {
-    is_supported_value_ty(ty) || is_narrow_int_vec(ty)
+/// Sub-Q loads and stores must touch only the payload bytes. Predicate
+/// registers have expanded lanes and no standalone memory representation.
+pub(super) fn memory_access_ty(ty: Ty) -> Option<Ty> {
+    vreg_class_for_ty(ty)?;
+    if !ty.is_vector() || is_vec128(ty) {
+        Some(ty)
+    } else if ty.lane() == Ty::I1 {
+        None
+    } else {
+        Ty::int(ty.bits(64))
+    }
 }
 
 /// Validates that every op, type, signature, slot, and external reference in `view` is within
@@ -2771,90 +2405,75 @@ pub(crate) fn check_misel_subset(
         require(op.info().flags.meanings_only(flags).0 & !honoured == 0, "unhonoured meaning flag")?;
         let mut o = view.operands(inst);
 
-        match op {
-            Op::Param => require(is_mem_value(res_ty), "unsupported param type")?,
-            Op::Iconst => require(is_misel_int(res_ty), "unsupported iconst type")?,
-            Op::IconstWide => {
+        match op.legal_op() {
+            LegalOp::Param => require(is_supported_value_ty(res_ty), "unsupported param type")?,
+            LegalOp::Iconst => require(is_misel_int(res_ty), "unsupported iconst type")?,
+            LegalOp::IconstWide => {
                 if res_ty == Ty::I128 {
                     require(o.constant().len() == 4, "non-4-word i128 iconst_wide")?;
                 } else {
                     require(res_ty == Ty::I64, "unsupported iconst_wide type")?;
                 }
             }
-            Op::Fconst => require(res_ty == Ty::F32, "unsupported fconst type (e.g. f16)")?,
-            Op::FconstWide => require(res_ty == Ty::F64, "unsupported fconst_wide type (e.g. f128)")?,
-            Op::Null => require(res_ty == Ty::PTR, "non-ptr null")?,
-            Op::Uninit | Op::Freeze => require(
-                is_supported_value_ty(res_ty) || is_vec_mask(res_ty) || is_narrow_int_vec(res_ty),
+            LegalOp::Fconst => require(res_ty == Ty::F32, "unsupported fconst type (e.g. f16)")?,
+            LegalOp::FconstWide => require(res_ty == Ty::F64, "unsupported fconst_wide type (e.g. f128)")?,
+            LegalOp::Null => require(res_ty == Ty::PTR, "non-ptr null")?,
+            LegalOp::Uninit | LegalOp::Freeze => require(
+                is_supported_value_ty(res_ty),
                 "unsupported uninit/freeze type",
             )?,
-            Op::Assume | Op::SlotLive | Op::SlotDead | Op::Jump | Op::Unreachable => {}
-            Op::Trap => require(o.imm() < BRK_DIV_ZERO, "trap code in reserved range")?,
-            Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Neg
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Udiv
-            | Op::Sdiv
-            | Op::Urem
-            | Op::Srem
-            | Op::UaddSat
-            | Op::UsubSat
-            | Op::SaddSat
-            | Op::SsubSat => {
-                let vec_mul_i64 = op == Op::Mul
-                    && matches!(splat_kind_for_ty(res_ty), Some(SplatKind::Int { elem_size: 3 }));
-                if !is_misel_int(res_ty)
-                    && vec128_alu_op(op, res_ty).is_none()
-                    && !vec_mul_i64
-                {
+            LegalOp::Assume | LegalOp::SlotLive | LegalOp::SlotDead | LegalOp::Jump | LegalOp::Unreachable => {}
+            LegalOp::Trap => require(o.imm() < BRK_DIV_ZERO, "trap code in reserved range")?,
+            LegalOp::Add
+            | LegalOp::Sub
+            | LegalOp::Mul
+            | LegalOp::Neg
+            | LegalOp::And
+            | LegalOp::Or
+            | LegalOp::Xor
+            | LegalOp::Not
+            | LegalOp::Shl
+            | LegalOp::Lshr
+            | LegalOp::Ashr
+            | LegalOp::Udiv
+            | LegalOp::Sdiv
+            | LegalOp::Urem
+            | LegalOp::Srem
+            | LegalOp::UaddSat
+            | LegalOp::UsubSat
+            | LegalOp::SaddSat
+            | LegalOp::SsubSat => {
+                if !is_misel_int(res_ty) && vector_alu(op, res_ty).is_none() {
                     return Err(refuse(Some(inst), "integer op on unsupported type"));
                 }
             }
-            Op::Umulhi
-            | Op::Smulhi
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Clz
-            | Op::Ctz
-            | Op::Popcnt
-            | Op::Bswap
-            | Op::Bitrev
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax => {
-                let extra_vec_ok = match splat_kind_for_ty(res_ty) {
-                    Some(SplatKind::Int { elem_size }) => {
-                        op == Op::Popcnt
-                            || (op == Op::Umulhi && elem_size == 2)
-                            || (op == Op::Rotl && elem_size == 3)
-                            || (matches!(op, Op::Umin | Op::Umax | Op::Smin | Op::Smax) && elem_size == 3)
-                    }
-                    Some(SplatKind::Float { .. } | SplatKind::Identity128) | None => false,
-                };
+            LegalOp::Umulhi
+            | LegalOp::Smulhi
+            | LegalOp::Rotl
+            | LegalOp::Rotr
+            | LegalOp::Clz
+            | LegalOp::Ctz
+            | LegalOp::Popcnt
+            | LegalOp::Bswap
+            | LegalOp::Bitrev
+            | LegalOp::Umin
+            | LegalOp::Umax
+            | LegalOp::Smin
+            | LegalOp::Smax => {
                 if !is_gpr_int(res_ty)
-                    && vec128_alu_op(op, res_ty).is_none()
-                    && !extra_vec_ok
+                    && vector_alu(op, res_ty).is_none()
                     && !(res_ty == Ty::I128
                         && matches!(op, Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Rotl | Op::Rotr))
                 {
                     return Err(refuse(Some(inst), "integer op on unsupported type"));
                 }
             }
-            Op::UaddOverflow
-            | Op::UsubOverflow
-            | Op::SaddOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow => {
+            LegalOp::UaddOverflow
+            | LegalOp::UsubOverflow
+            | LegalOp::SaddOverflow
+            | LegalOp::SsubOverflow
+            | LegalOp::UmulOverflow
+            | LegalOp::SmulOverflow => {
                 let a = o.value();
                 let b = o.value();
                 let op_ty = view.ty(a);
@@ -2865,7 +2484,7 @@ pub(crate) fn check_misel_subset(
                     return Err(refuse(Some(inst), "overflow op on unsupported type"));
                 }
             }
-            Op::Project => {
+            LegalOp::Project => {
                 let src = o.value();
                 let field = o.imm();
                 let src_op = view.op(src.index());
@@ -2890,11 +2509,11 @@ pub(crate) fn check_misel_subset(
                 } else {
                     false
                 };
-                if !field_ok || !(is_supported_scalar(res_ty) || (is_call && is_vec128(res_ty))) {
+                if !field_ok || !(is_supported_scalar(res_ty) || (is_call && conversion_vector_kind(res_ty).is_some())) {
                     return Err(refuse(Some(inst), "project of unsupported source or field"));
                 }
             }
-            Op::DataAddr => {
+            LegalOp::DataAddr => {
                 require(res_ty == Ty::PTR, "non-ptr data_addr")?;
                 let Some(ref_rec) = view.refs.get(o.reference().index()) else {
                     return Err(refuse(Some(inst), "data_addr ref out of bounds"));
@@ -2946,7 +2565,7 @@ pub(crate) fn check_misel_subset(
                     }
                 }
             }
-            Op::FuncAddr | Op::TlsAddr => {
+            LegalOp::FuncAddr | LegalOp::TlsAddr => {
                 let tls = op == Op::TlsAddr;
                 let (bad_ty, bad_ref) = if tls {
                     ("non-ptr tls_addr", "tls_addr ref out of bounds")
@@ -2969,20 +2588,20 @@ pub(crate) fn check_misel_subset(
                     check_name(Outside::Func(target.place), None)?;
                 }
             }
-            Op::AtomicLoad => {
+            LegalOp::AtomicLoad => {
                 let ptr = o.value();
                 if view.ty(ptr) != Ty::PTR || !is_scalar_int_or_ptr(res_ty) {
                     return Err(refuse(Some(inst), "unsupported atomic_load type"));
                 }
             }
-            Op::AtomicStore => {
+            LegalOp::AtomicStore => {
                 let val = o.value();
                 let ptr = o.value();
                 if view.ty(ptr) != Ty::PTR || !is_scalar_int_or_ptr(view.ty(val)) {
                     return Err(refuse(Some(inst), "unsupported atomic_store type"));
                 }
             }
-            Op::AtomicRmw => {
+            LegalOp::AtomicRmw => {
                 let _kind = o.rmw();
                 let ptr = o.value();
                 let val = o.value();
@@ -2990,7 +2609,7 @@ pub(crate) fn check_misel_subset(
                     return Err(refuse(Some(inst), "unsupported atomic_rmw type"));
                 }
             }
-            Op::Cmpxchg => {
+            LegalOp::Cmpxchg => {
                 let ptr = o.value();
                 let exp = o.value();
                 let new_v = o.value();
@@ -3003,8 +2622,8 @@ pub(crate) fn check_misel_subset(
                     return Err(refuse(Some(inst), "unsupported cmpxchg"));
                 }
             }
-            Op::Fence => {}
-            Op::TargetIntrinsic => {
+            LegalOp::Fence => {}
+            LegalOp::TargetIntrinsic => {
                 let intr_id = o.intrinsic();
                 let args = o.values();
                 let name = view.intrinsic_name(intr_id);
@@ -3081,116 +2700,100 @@ pub(crate) fn check_misel_subset(
                     || neon_ok;
                 require(ok, "unsupported target_intrinsic")?;
             }
-            Op::Switch => require(is_misel_int(view.ty(o.value())), "switch on unsupported scrutinee type")?,
-            Op::Icmp => {
+            LegalOp::Switch => require(is_misel_int(view.ty(o.value())), "switch on unsupported scrutinee type")?,
+            LegalOp::Icmp => {
                 let _cond = o.int_cond();
                 let a = o.value();
                 let a_ty = view.ty(a);
                 let scalar_ok = res_ty == Ty::I1 && (is_scalar_int_or_ptr(a_ty) || a_ty == Ty::I128);
-                let vec_ok = vec_mask_elem_size(res_ty).is_some()
-                    && matches!(splat_kind_for_ty(a_ty), Some(SplatKind::Int { .. }))
+                let vec_ok = mask_size(res_ty).is_some()
+                    && matches!(conversion_vector_kind(a_ty), Some(SplatKind::Int { .. }))
                     && res_ty.lanes() == a_ty.lanes();
                 require(scalar_ok || vec_ok, "icmp on unsupported type")?;
             }
-            Op::Fcmp => {
+            LegalOp::Fcmp => {
                 let _cond = o.float_cond();
                 let a = o.value();
-                if res_ty != Ty::I1 || !is_scalar_fp(view.ty(a)) {
-                    return Err(refuse(Some(inst), "fcmp on unsupported type"));
-                }
+                let ty = view.ty(a);
+                let scalar = res_ty == Ty::I1 && is_scalar_fp(ty);
+                let vector = mask_size(res_ty).is_some() && res_ty.lanes() == ty.lanes()
+                    && matches!(conversion_vector_kind(ty), Some(SplatKind::Float { .. }));
+                require(scalar || vector, "fcmp on unsupported type")?;
             }
-            Op::Select => {
+            LegalOp::Select => {
                 let cond = o.value();
                 let cond_ty = view.ty(cond);
                 let scalar_ok = cond_ty == Ty::I1 && is_supported_value_ty(res_ty);
-                let vec_ok = is_vec_mask(cond_ty)
-                    && (is_vec128(res_ty) || is_vec_mask(res_ty))
+                let vec_ok = mask_size(cond_ty).is_some()
+                    && conversion_vector_kind(res_ty).is_some()
                     && cond_ty.lanes() == res_ty.lanes();
                 require(scalar_ok || vec_ok, "select on unsupported type")?;
             }
-            Op::Splat => {
+            LegalOp::Splat => {
                 let a = o.value();
-                if splat_kind_for_ty(res_ty).is_none() || view.ty(a) != res_ty.lane() {
+                if conversion_vector_kind(res_ty).is_none() || view.ty(a) != res_ty.lane() {
                     return Err(refuse(Some(inst), "splat on unsupported vector type"));
                 }
             }
-            Op::Bitmask => {
+            LegalOp::Bitmask => {
                 let a = o.value();
                 let src_ty = view.ty(a);
-                let ok = vec_mask_elem_size(src_ty).is_some()
-                    && is_gpr_int(res_ty)
-                    && int_bits(res_ty) >= src_ty.lanes();
+                let ok = supports_bitmask(src_ty, res_ty);
                 require(ok, "bitmask on unsupported vector mask or result type")?;
             }
-            Op::ReduceAdd
-            | Op::ReduceAnd
-            | Op::ReduceOr
-            | Op::ReduceXor
-            | Op::ReduceUmin
-            | Op::ReduceUmax
-            | Op::ReduceSmin
-            | Op::ReduceSmax => {
-                let a = o.value();
-                let src_ty = view.ty(a);
-                let ok = match splat_kind_for_ty(src_ty) {
-                    Some(SplatKind::Int { elem_size }) => {
-                        let min_max_ok = !matches!(
-                            op,
-                            Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
-                        ) || elem_size <= 2;
-                        res_ty == src_ty.lane() && res_ty != Ty::PTR && min_max_ok
-                    }
-                    Some(SplatKind::Float { .. } | SplatKind::Identity128) | None => false,
-                };
-                require(ok, "vector reduce on unsupported type")?;
+            LegalOp::Vconst => require(
+                vec_constant_bytes(res_ty, o.constant()).is_some(), "invalid vector constant",
+            )?,
+            LegalOp::Fcopysign => require(
+                is_scalar_fp(res_ty) || matches!(conversion_vector_kind(res_ty), Some(SplatKind::Float { .. })),
+                "invalid copysign type",
+            )?,
+            LegalOp::ReduceAdd | LegalOp::ReduceMul | LegalOp::ReduceAnd | LegalOp::ReduceOr | LegalOp::ReduceXor
+            | LegalOp::ReduceUmin | LegalOp::ReduceUmax | LegalOp::ReduceSmin | LegalOp::ReduceSmax => {
+                let ty = view.ty(o.value());
+                require(
+                    matches!(conversion_vector_kind(ty), Some(SplatKind::Int { .. }))
+                        && res_ty == ty.lane() && is_gpr_int(res_ty) && res_ty != Ty::I1,
+                    "invalid integer reduction lanes",
+                )?;
             }
-            Op::ReduceFadd => {
-                let init = o.value();
-                let v = o.value();
-                let src_ty = view.ty(v);
-                let ok = matches!(splat_kind_for_ty(src_ty), Some(SplatKind::Float { .. }))
-                    && res_ty == src_ty.lane()
-                    && view.ty(init) == res_ty;
-                require(ok, "reduce_fadd on unsupported type")?;
+            LegalOp::ReduceFadd | LegalOp::ReduceFmul | LegalOp::ReduceFmin | LegalOp::ReduceFmax => {
+                if matches!(op, Op::ReduceFadd | Op::ReduceFmul) {
+                    require(view.ty(o.value()) == res_ty, "invalid reduction initializer")?;
+                }
+                let ty = view.ty(o.value());
+                require(
+                    matches!(conversion_vector_kind(ty), Some(SplatKind::Float { .. })) && res_ty == ty.lane(),
+                    "invalid floating-point reduction lanes",
+                )?;
             }
-            Op::Extract => {
+            LegalOp::Extract => {
                 let a = o.value();
                 let lane = o.imm();
                 let src_ty = view.ty(a);
-                let ok = matches!(
-                    splat_kind_for_ty(src_ty),
-                    Some(SplatKind::Int { .. } | SplatKind::Float { .. })
-                ) && res_ty == src_ty.lane()
+                let ok = conversion_vector_kind(src_ty).is_some()
+                    && res_ty == src_ty.lane()
                     && lane < src_ty.lanes();
                 require(ok, "vector extract on unsupported type or lane")?;
             }
-            Op::Insert => {
+            LegalOp::Insert => {
                 let vec_v = o.value();
                 let val_v = o.value();
                 let lane = o.imm();
-                let ok = matches!(
-                    splat_kind_for_ty(res_ty),
-                    Some(SplatKind::Int { .. } | SplatKind::Float { .. })
-                ) && view.ty(vec_v) == res_ty
+                let ok = conversion_vector_kind(res_ty).is_some()
+                    && view.ty(vec_v) == res_ty
                     && view.ty(val_v) == res_ty.lane()
                     && lane < res_ty.lanes();
                 require(ok, "vector insert on unsupported type or lane")?;
             }
-            Op::Shuffle => {
+            LegalOp::Shuffle => {
                 let a = o.value();
                 let b = o.value();
                 let mask = o.mask();
-                let src = view.ty(a);
-                let half = is_narrow_int_vec(res_ty) && res_ty.bits(64) == 64 && res_ty.lane() == src.lane();
-                let ok = is_vec128(src)
-                    && view.ty(b) == src
-                    && (src == res_ty || half)
-                    && matches!(src.lanes(), 2 | 4 | 8 | 16)
-                    && usize::try_from(res_ty.lanes()).is_ok_and(|n| mask.len() == n)
-                    && mask.iter().all(|&m| m < 2 * src.lanes());
-                require(ok, "shuffle on unsupported vector type")?;
+                require(A64Shuffle::plan(view.ty(a), view.ty(b), res_ty, mask).is_some(),
+                    "shuffle on unsupported vector type or mask")?;
             }
-            Op::Swizzle => {
+            LegalOp::Swizzle => {
                 let a = o.value();
                 let idx = o.value();
                 let ok = is_vec128(res_ty)
@@ -3199,20 +2802,19 @@ pub(crate) fn check_misel_subset(
                     && view.ty(idx) == res_ty;
                 require(ok, "swizzle on unsupported vector type")?;
             }
-            Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast | Op::Fpext | Op::Fptrunc
-            | Op::UitoFp | Op::SitoFp | Op::FptoUi | Op::FptoSi => {
-                ConversionPlan::for_misel(op, view.ty(o.value()), res_ty)
-                    .map_err(|reason| refuse(Some(inst), reason.why()))?;
+            LegalOp::Conversion(_) => {
+                plan_a64_conversion(op, view.ty(o.value()), res_ty, opts.preserve_all_cold)
+                    .map_err(|why| refuse(Some(inst), why))?;
             }
-            Op::PtrAddr | Op::Expose => require(
+            LegalOp::PtrAddr | LegalOp::Expose => require(
                 view.ty(o.value()) == Ty::PTR && res_ty == Ty::I64,
                 "ptr_addr/expose on unsupported type",
             )?,
-            Op::FromExposed => require(
+            LegalOp::FromExposed => require(
                 view.ty(o.value()) == Ty::I64 && res_ty == Ty::PTR,
                 "from_exposed on unsupported type",
             )?,
-            Op::PtrWithAddr => {
+            LegalOp::PtrWithAddr => {
                 let p = o.value();
                 let a = o.value();
                 require(
@@ -3220,23 +2822,23 @@ pub(crate) fn check_misel_subset(
                     "ptr_with_addr on unsupported type",
                 )?;
             }
-            Op::PtrAdd => {
+            LegalOp::PtrAdd => {
                 let p = o.value();
                 let off = o.value();
                 require(view.ty(p) == Ty::PTR && is_gpr_int(view.ty(off)), "ptr_add on unsupported type")?;
             }
-            Op::SlotAddr => require(o.slot().index() < view.slots.len(), "slot_addr out of bounds")?,
-            Op::Load => require(
-                view.ty(o.value()) == Ty::PTR && is_mem_value(res_ty),
+            LegalOp::SlotAddr => require(o.slot().index() < view.slots.len(), "slot_addr out of bounds")?,
+            LegalOp::Load => require(
+                view.ty(o.value()) == Ty::PTR && memory_access_ty(res_ty).is_some(),
                 "load of unsupported type",
             )?,
-            Op::Store => {
+            LegalOp::Store => {
                 let val = o.value();
                 let ptr = o.value();
                 let val_ty = view.ty(val);
-                require(view.ty(ptr) == Ty::PTR && is_mem_value(val_ty), "store of unsupported type")?;
+                require(view.ty(ptr) == Ty::PTR && memory_access_ty(val_ty).is_some(), "store of unsupported type")?;
             }
-            Op::Memcpy | Op::Memmove | Op::Memset => {
+            LegalOp::Memcpy | LegalOp::Memmove | LegalOp::Memset => {
                 let dst = o.value();
                 let src_or_byte = o.value();
                 let len = o.value();
@@ -3251,7 +2853,7 @@ pub(crate) fn check_misel_subset(
                     return Err(refuse(Some(inst), "memcpy/memmove src is not ptr"));
                 }
             }
-            Op::Memcmp => {
+            LegalOp::Memcmp => {
                 let a = o.value();
                 let b = o.value();
                 let len = o.value();
@@ -3263,35 +2865,33 @@ pub(crate) fn check_misel_subset(
                     return Err(refuse(Some(inst), "memcmp on unsupported type"));
                 }
             }
-            Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fma
-            | Op::Fmuladd => {
-                let vec_fma_ok = matches!(op, Op::Fma | Op::Fmuladd)
-                    && matches!(splat_kind_for_ty(res_ty), Some(SplatKind::Float { .. }));
-                if !is_scalar_fp(res_ty) && vec128_alu_op(op, res_ty).is_none() && !vec_fma_ok {
+            LegalOp::Fadd
+            | LegalOp::Fsub
+            | LegalOp::Fmul
+            | LegalOp::Fdiv
+            | LegalOp::Frem
+            | LegalOp::Fneg
+            | LegalOp::Fabs
+            | LegalOp::Sqrt
+            | LegalOp::Floor
+            | LegalOp::Ceil
+            | LegalOp::Ftrunc
+            | LegalOp::Nearest
+            | LegalOp::Fround
+            | LegalOp::FminNum
+            | LegalOp::FmaxNum
+            | LegalOp::Fminimum
+            | LegalOp::Fmaximum
+            | LegalOp::Fma
+            | LegalOp::Fmuladd => {
+                if !is_scalar_fp(res_ty) && vector_alu(op, res_ty).is_none() {
                     return Err(refuse(Some(inst), "float op on unsupported type"));
                 }
             }
-            Op::Br => require(view.ty(o.value()) == Ty::I1, "br condition is not i1")?,
-            Op::Return => require(o.values().len() == fn_sig.rets.len(), "return arity mismatch")?,
-            Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect
-            | Op::TailCall | Op::TailCallIndirect => {
+            LegalOp::Br => require(view.ty(o.value()) == Ty::I1, "br condition is not i1")?,
+            LegalOp::Return => require(o.values().len() == fn_sig.rets.len(), "return arity mismatch")?,
+            LegalOp::Call | LegalOp::CallIndirect | LegalOp::Invoke | LegalOp::InvokeIndirect
+            | LegalOp::TailCall | LegalOp::TailCallIndirect => {
                 let indirect = matches!(op, Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect);
                 let invoke = matches!(op, Op::Invoke | Op::InvokeIndirect);
                 let tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
@@ -3395,8 +2995,8 @@ pub(crate) fn check_misel_subset(
                     require(rets_match, bad_ret)?;
                 }
             }
-            Op::Resume => require(view.ty(o.value()) == Ty::PTR, "resume operand is not ptr")?,
-            Op::DynAlloca => {
+            LegalOp::Resume => require(view.ty(o.value()) == Ty::PTR, "resume operand is not ptr")?,
+            LegalOp::DynAlloca => {
                 let size = o.value();
                 let align = o.value();
                 require(
@@ -3404,33 +3004,10 @@ pub(crate) fn check_misel_subset(
                     "dyn_alloca operand/result type",
                 )?;
             }
-            Op::StackSave => require(res_ty == Ty::PTR, "stack_save result is not ptr")?,
-            Op::StackRestore => require(view.ty(o.value()) == Ty::PTR, "stack_restore operand is not ptr")?,
-            Op::Asm
-            | Op::AsmBr
-            | Op::Fcopysign
-            | Op::Vconst
-            | Op::FrameAddress
-            | Op::ReturnAddress
-            | Op::StackPointer
-            | Op::Suspend
-            | Op::Cancelled
-            | Op::MaskedLoad
-            | Op::MaskedStore
-            | Op::Gather
-            | Op::Scatter
-            | Op::ReduceMul
-            | Op::ReduceFmul
-            | Op::ReduceFmin
-            | Op::ReduceFmax
-            | Op::AddrSpaceCast
-            | Op::GpuBarrier
-            | Op::SubgroupOp
-            | Op::GpuBuiltin
-            | Op::GpuDiscard
-            | Op::GpuDeriv
-            | Op::TexSample
-            | Op::RayQuery => {
+            LegalOp::StackSave => require(res_ty == Ty::PTR, "stack_save result is not ptr")?,
+            LegalOp::StackRestore => require(view.ty(o.value()) == Ty::PTR, "stack_restore operand is not ptr")?,
+            LegalOp::Asm | LegalOp::AsmBr | LegalOp::FrameAddress | LegalOp::ReturnAddress
+            | LegalOp::StackPointer | LegalOp::NonCpu(_) => {
                 return Err(refuse(Some(inst), op.name()));
             }
         }
@@ -3613,7 +3190,7 @@ fn load_store_off_size(view: &View<'_>, inst: usize) -> Option<(i32, MemSize)> {
     } else {
         return None;
     };
-    let size = mem_size_for_ty(mem_ty)?;
+    let size = mem_size_for_ty(memory_access_ty(mem_ty)?)?;
     Some((off, size))
 }
 
@@ -3692,8 +3269,9 @@ fn peel_shift_mask_step(
     }
     if matches!(op, Op::Trunc | Op::Zext) {
         let src = view.operands(idx).value();
-        let plan = ConversionPlan::for_misel(op, view.ty(src), ty_at(view, idx)).ok()?;
-        return (plan.shape == ConversionShape::Scalar && int_bits(view.ty(src)) >= 8).then_some(src.index());
+        let Ok(ConversionPlan { shape: ConversionShape::Scalar, .. }) =
+            ConversionPlan::plan_op(op, view.ty(src), ty_at(view, idx)) else { return None };
+        return (int_bits(view.ty(src)) >= 8).then_some(src.index());
     }
     None
 }
@@ -3763,10 +3341,9 @@ fn peel_bool_cond_step(
     }
     if view.op(ai) == Op::Zext && inst_block.get(ai).copied() == Some(cur_b) {
         let inner = view.operands(ai).value();
-        let plan = ConversionPlan::for_misel(Op::Zext, view.ty(inner), view.ty(a)).ok()?;
-        if matches!(plan.clean, InputClean::Zero { bits: 1 })
-            && const_u64.get(inner.index()).copied().flatten().is_none()
-        {
+        let Ok(ConversionPlan { shape: ConversionShape::Scalar, clean: InputClean::Zero { bits: 1 }, .. }) =
+            ConversionPlan::plan_op(Op::Zext, view.ty(inner), view.ty(a)) else { return None };
+        if const_u64.get(inner.index()).copied().flatten().is_none() {
             return Some((inner.index(), inv, Some(ai)));
         }
     }
@@ -4057,7 +3634,7 @@ fn emit_materialize_int_const_sink<'a, S: MInstSink<'a>>(
 }
 
 /// Emits a fresh `VReg` holding integer constant `imm` (`wide` = 64-bit) with `REMATERIALIZABLE`.
-pub(super) fn emit_materialize_int_const(mfunc: &mut MFunc<'_>, imm: u64, wide: bool) -> VReg {
+pub(crate) fn emit_materialize_int_const(mfunc: &mut MFunc<'_>, imm: u64, wide: bool) -> VReg {
     let Ok(v) = emit_materialize_int_const_sink(&mut MFuncRefSink::new(mfunc), imm, wide, 1);
     v
 }
@@ -4165,7 +3742,7 @@ fn emit_narrow_mask_sink<'a, S: MInstSink<'a>>(
 }
 
 /// Masks `src` to low `bits` (`1`, `8`, or `16`), writing into `dst` (32-bit zero-extended).
-pub(super) fn emit_narrow_mask_raw(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, bits: u32) {
+pub(crate) fn emit_narrow_mask_raw(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, bits: u32) {
     let Ok(()) = emit_narrow_mask_sink(&mut MFuncRefSink::new(mfunc), dst, src, bits);
 }
 
@@ -4862,7 +4439,7 @@ pub(super) fn emit_scalar_rotate_const_raw(
 }
 
 /// Shared variable scalar rotate (`Rotl`/`Rotr`).
-pub(super) fn emit_scalar_rotate_var_raw(
+pub(crate) fn emit_scalar_rotate_var_raw(
     mfunc: &mut MFunc<'_>,
     dst: VReg,
     op: Op,
@@ -5343,6 +4920,127 @@ pub(super) fn emit_cset_raw(mfunc: &mut MFunc<'_>, dst: VReg, vflag: u32, cond: 
     let Ok(()) = emit_cset_sink(&mut MFuncRefSink::new(mfunc), dst, vflag, cond);
 }
 
+// Partial vectors still need Q registers for lane inserts and table lookups.
+pub(crate) fn conversion_vector_kind(ty: Ty) -> Option<SplatKind> {
+    if ty.form() != Form::Vector || ty.bits(64) > 128 || ty.lanes() > 16 {
+        return None;
+    }
+    let lane = ty.lane();
+    if lane == Ty::I1 {
+        let elem_size = mask_size(ty)?;
+        Some(SplatKind::Int { elem_size })
+    } else if lane == Ty::I128 {
+        Some(SplatKind::Identity128)
+    } else if is_scalar_fp(lane) {
+        Some(SplatKind::Float { elem_size: if lane == Ty::F64 { 3 } else { 2 } })
+    } else if is_scalar_int_or_ptr(lane) {
+        Some(SplatKind::Int { elem_size: u8_of(int_bits(lane).trailing_zeros().checked_sub(3)?)? })
+    } else {
+        None
+    }
+}
+
+pub(super) fn canonical_mask_lane(mfunc: &mut MFunc<'_>, src: MReg, elem_size: u8) -> MReg {
+    emit_sign_extend_raw(mfunc, src, 1, elem_size == 3)
+}
+
+// Every byte of a predicate lane is identical. Replicate its first byte
+// when changing between packed arithmetic and full-width predicate lanes.
+pub(super) fn resize_mask(mfunc: &mut MFunc<'_>, src: MReg, lanes: u32, from_size: u8, to_size: u8) -> Option<MReg> {
+    if lanes == 0 || from_size > 4 || to_size > 4 || lanes > (16 >> from_size.max(to_size)) {
+        return None;
+    }
+    if from_size == to_size {
+        return Some(src);
+    }
+    // Both byte offsets are below 16 by the checked vector widths above.
+    let mut indices = [0xff; 16];
+    for lane in 0..lanes {
+        indices.get_mut(to_idx(lane << to_size)..to_idx((lane + 1) << to_size))?
+            .fill(u8_of(lane << from_size)?);
+    }
+    let idx = materialize_vec16_bytes_raw(mfunc, indices);
+    let dst = MReg::V(mfunc.alloc_vreg(VRegClass::Vec128));
+    mfunc.push_inst(
+        MOp::VecAlu { op: VecAluOp::Tbl1, dst, rn: src, rm: Some(MReg::V(idx)), elem_size: 0 },
+        MInstFlags::NONE,
+    );
+    Some(dst)
+}
+
+/// Both selectors keep partial vectors in the low lanes of Q. Bitcasts and
+/// compiler-rt pair conversions are handled before entering this emitter.
+pub(super) fn emit_vec_conversion_lanes_raw(
+    mfunc: &mut MFunc<'_>, next_vflag: &mut u32, plan: ConversionPlan,
+    src_ty: Ty, dst_ty: Ty, source: MReg,
+) -> Result<MReg, &'static str> {
+    let signed = matches!(plan.action, ConversionAction::Extend { signed: true, .. });
+    match plan.shape {
+        ConversionShape::Mask { from, to } => {
+            let mask = resize_mask(mfunc, source, dst_ty.lanes(), from, to)
+                .ok_or("invalid mask dimensions")?;
+            if signed {
+                return Ok(mask);
+            }
+            let one = emit_materialize_int_const(mfunc, 1, to == 3);
+            let ones = mfunc.alloc_vreg(VRegClass::Vec128);
+            emit_vec_splat_raw(mfunc, ones, MReg::V(one), SplatKind::Int { elem_size: to });
+            let dst = mfunc.alloc_vreg(VRegClass::Vec128);
+            push_vec_alu(mfunc, dst, VecAluOp::And, mask, Some(MReg::V(ones)), 0);
+            return Ok(MReg::V(dst));
+        }
+        ConversionShape::Shuffle { from, to } => {
+            let bytes = vec_resize_tbl_idx(dst_ty.lanes(), from, to, signed);
+            let idx = materialize_vec16_bytes_raw(mfunc, bytes);
+            let shuffled = mfunc.alloc_vreg(VRegClass::Vec128);
+            push_vec_alu(mfunc, shuffled, VecAluOp::Tbl1, source, Some(MReg::V(idx)), 0);
+            if !signed {
+                return Ok(MReg::V(shuffled));
+            }
+            let shift = (8u8 << to).checked_sub(8u8 << from).ok_or("invalid sign extension")?;
+            let dst = mfunc.alloc_vreg(VRegClass::Vec128);
+            push_vec_alu(mfunc, dst, VecAluOp::SshrImm { shift }, MReg::V(shuffled), None, to);
+            return Ok(MReg::V(dst));
+        }
+        ConversionShape::Lanes => {}
+        ConversionShape::Scalar | ConversionShape::VectorBits => return Err("expected lane conversion"),
+    }
+    let (src, dst) = (src_ty.lane(), dst_ty.lane());
+    let from = conversion_vector_kind(src_ty).ok_or("invalid conversion source vector")?;
+    let to = conversion_vector_kind(dst_ty).ok_or("invalid conversion result vector")?;
+    // Only truncation reaches this path with a wide source. Read the low word.
+    let (class, extract) = match from {
+        SplatKind::Identity128 => (VRegClass::Gpr64, SplatKind::Int { elem_size: 3 }),
+        SplatKind::Int { .. } | SplatKind::Float { .. } => (
+            vreg_class_for_ty(src).ok_or("invalid scalar lane")?, from,
+        ),
+    };
+    let result = mfunc.alloc_vreg(VRegClass::Vec128);
+    let lanes = u8_of(dst_ty.lanes()).ok_or("invalid fixed NEON lanes")?;
+    for lane in 0..lanes {
+        let tmp = mfunc.alloc_vreg(class);
+        emit_vec_extract_raw(mfunc, tmp, source, extract, lane);
+        let mut value = emit_conversion_lane(mfunc, next_vflag, plan, src, dst, MReg::V(tmp))
+            .ok_or("invalid lane conversion")?;
+        let (insert, elem_size) = match to {
+            SplatKind::Int { elem_size } => {
+                if dst == Ty::I1 {
+                    value = canonical_mask_lane(mfunc, value, elem_size);
+                }
+                (VecAluOp::InsGpr { lane }, elem_size)
+            }
+            SplatKind::Float { elem_size } => (VecAluOp::InsElem0 { lane }, elem_size),
+            SplatKind::Identity128 => return Err("unexpected wide conversion result"),
+        };
+        if lane == 0 {
+            emit_vec_splat_raw(mfunc, result, value, to);
+        } else {
+            push_vec_alu(mfunc, result, insert, value, None, elem_size);
+        }
+    }
+    Ok(MReg::V(result))
+}
+
 /// Shared native conversion of one scalar or extracted lane. The low word of
 /// an i128 extension is cleaned here too, before its sign is replicated.
 pub(super) fn emit_conversion_lane(
@@ -5668,23 +5366,7 @@ pub(super) fn i128_div_rem_name(op: Op) -> Option<&'static str> {
     }
 }
 
-pub(super) fn i128_to_fp_name(signed: bool, double: bool) -> &'static str {
-    match (signed, double) {
-        (true, true) => "__floattidf",
-        (false, true) => "__floatuntidf",
-        (true, false) => "__floattisf",
-        (false, false) => "__floatuntisf",
-    }
-}
-
-pub(super) fn fp_to_i128_name(signed: bool, double: bool) -> &'static str {
-    match (signed, double) {
-        (true, true) => "__fixdfti",
-        (false, true) => "__fixunsdfti",
-        (true, false) => "__fixsfti",
-        (false, false) => "__fixunssfti",
-    }
-}
+pub(super) use crate::lower_shared::{fp_to_i128_name, i128_to_fp_name};
 
 /// Shared `SitoFp`/`UitoFp` from `i128` (`x0:x1`) to `f32`/`f64` (`s0`/`d0`) via compiler-rt.
 pub(super) fn emit_i128_to_fp_raw<'a>(
@@ -6173,55 +5855,141 @@ fn push_vec_zero(mfunc: &mut MFunc<'_>, dst: VReg) {
     );
 }
 
-fn push_vec_alu(
+pub(crate) fn push_vec_alu(
     mfunc: &mut MFunc<'_>, dst: VReg, op: VecAluOp, rn: MReg, rm: Option<MReg>, elem_size: u8,
 ) {
     mfunc.push_inst(MOp::VecAlu { op, dst: MReg::V(dst), rn, rm, elem_size }, MInstFlags::NONE);
 }
 
-pub(super) fn emit_vec_mul64_raw(mfunc: &mut MFunc<'_>, dst: VReg, va: MReg, vb: MReg, both_fit_u32: bool) {
-    if both_fit_u32 {
-        let na = mfunc.alloc_vreg(VRegClass::Vec128);
-        let nb = mfunc.alloc_vreg(VRegClass::Vec128);
-        push_vec_alu(mfunc, na, VecAluOp::Xtn2s, va, None, 2);
-        push_vec_alu(mfunc, nb, VecAluOp::Xtn2s, vb, None, 2);
-        let product = VecAluOp::Mull { signed: false, high: false, accumulate: false };
-        push_vec_alu(mfunc, dst, product, MReg::V(na), Some(MReg::V(nb)), 2);
-    } else {
-        push_vec_alu(mfunc, dst, VecAluOp::Zero, MReg::vec(0), None, 0);
-        for lane in 0..2u8 {
-            let ga = mfunc.alloc_vreg(VRegClass::Gpr64);
-            let gb = mfunc.alloc_vreg(VRegClass::Gpr64);
-            let gp = mfunc.alloc_vreg(VRegClass::Gpr64);
-            push_vec_alu(mfunc, ga, VecAluOp::UmovLane { lane }, va, None, 3);
-            push_vec_alu(mfunc, gb, VecAluOp::UmovLane { lane }, vb, None, 3);
-            mfunc.push_inst(
-                MOp::Mul { dst: MReg::V(gp), rn: MReg::V(ga), rm: MReg::V(gb), wide: true },
-                MInstFlags::NONE,
-            );
-            push_vec_alu(mfunc, dst, VecAluOp::InsGpr { lane }, MReg::V(gp), None, 3);
-        }
+/// Copy the sign bit without modifying NaN payloads or signed zero.
+pub(super) fn emit_fcopysign_raw(mfunc: &mut MFunc<'_>, dst: VReg, ty: Ty, lhs: MReg, rhs: MReg) {
+    let double = ty.lane() == Ty::F64;
+    let sign_bit = if double { 1u64 << 63 } else { 1u64 << 31 };
+    if ty.is_vector() {
+        let bits = emit_materialize_int_const(mfunc, sign_bit, double);
+        let kind = SplatKind::Int { elem_size: if double { 3 } else { 2 } };
+        emit_vec_splat_raw(mfunc, dst, MReg::V(bits), kind);
+        push_vec_alu(mfunc, dst, VecAluOp::Bsl, rhs, Some(lhs), 0);
+        return;
     }
+    let cls = if double { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+    let magnitude = MReg::V(mfunc.alloc_vreg(cls));
+    let sign = MReg::V(mfunc.alloc_vreg(cls));
+    for (dst, rn) in [(magnitude, lhs), (sign, rhs)] {
+        mfunc.push_inst(
+            MOp::FpAlu { op: FpAluOp::MovToGpr, dst, rn, rm: None, ra: None, double },
+            MInstFlags::NONE,
+        );
+    }
+    let magnitude_mask = sign_bit - 1;
+    let mag_bits = MReg::V(mfunc.alloc_vreg(cls));
+    let sign_bits = MReg::V(mfunc.alloc_vreg(cls));
+    for (dst, rn, imm) in [(mag_bits, magnitude, magnitude_mask), (sign_bits, sign, sign_bit)] {
+        mfunc.push_inst(
+            MOp::LogicalImm { dst, rn, imm, kind: LogicalKind::And, wide: double },
+            MInstFlags::NONE,
+        );
+    }
+    let merged = MReg::V(mfunc.alloc_vreg(cls));
+    mfunc.push_inst(
+        MOp::LogicalReg {
+            dst: merged, rn: mag_bits, rm: sign_bits, shift: None,
+            invert_rm: false, kind: LogicalKind::Orr, wide: double,
+        },
+        MInstFlags::NONE,
+    );
+    mfunc.push_inst(
+        MOp::FpAlu { op: FpAluOp::MovFromGpr, dst: MReg::V(dst), rn: merged, rm: None, ra: None, double },
+        MInstFlags::NONE,
+    );
 }
 
-pub(super) fn emit_vec_minmax64_raw(mfunc: &mut MFunc<'_>, dst: VReg, op: Op, va: MReg, vb: MReg) {
-    let cmp_op = if matches!(op, Op::Umin | Op::Umax) {
-        VecAluOp::Cmhi
-    } else {
-        VecAluOp::Cmgt
+/// Only whole-Q vectors may include all physical lanes in a horizontal operation.
+pub(super) fn emit_int_reduce_raw(
+    mfunc: &mut MFunc<'_>, dst: VReg, op: Op, vec_ty: Ty, src: MReg,
+) -> Result<(), &'static str> {
+    let binary = op.reduction_scalar_op().ok_or("invalid integer reduction")?;
+    let Some(kind @ SplatKind::Int { elem_size }) = conversion_vector_kind(vec_ty) else {
+        return Err("invalid integer reduction lanes");
     };
-    let (lhs_cmp, rhs_cmp) = if matches!(op, Op::Umin | Op::Smin) {
-        (vb, va)
+    let mut acc = src;
+    if is_vec128(vec_ty) && (binary == Op::Add || (binary == Op::Umin && elem_size == 0)) {
+        let red = if binary == Op::Umin {
+            VecAluOp::UminvB
+        } else if elem_size == 3 {
+            VecAluOp::AddpD
+        } else {
+            VecAluOp::Addv
+        };
+        let reduced = mfunc.alloc_vreg(VRegClass::Vec128);
+        push_vec_alu(mfunc, reduced, red, src, None, elem_size);
+        acc = MReg::V(reduced);
     } else {
-        (va, vb)
+        // At each step fold the upper half of the live lanes onto the lower half.
+        let alu = vector_alu(binary, vec_ty).ok_or("invalid integer reduction operation")?;
+        let mut lanes = vec_ty.lanes();
+        while lanes > 1 {
+            lanes /= 2;
+            let imm4 = u8_of(lanes << elem_size).ok_or("reduction offset exceeds EXT immediate")?;
+            let shifted = mfunc.alloc_vreg(VRegClass::Vec128);
+            push_vec_alu(mfunc, shifted, VecAluOp::Ext { imm4 }, acc, Some(acc), 0);
+            let next = mfunc.alloc_vreg(VRegClass::Vec128);
+            let rhs = MReg::V(shifted);
+            alu.emit(mfunc, next, binary, vec_ty, acc, Some(rhs), None, None, false)?;
+            acc = MReg::V(next);
+        }
+    }
+    emit_vec_extract_raw(mfunc, dst, acc, kind, 0);
+    Ok(())
+}
+
+pub(super) fn emit_fp_reduce_raw(
+    mfunc: &mut MFunc<'_>, fp: FpAluOp, vec_ty: Ty, vector: MReg, init: Option<MReg>, reassoc: bool,
+) -> Result<MReg, &'static str> {
+    let Some(kind @ SplatKind::Float { elem_size }) = conversion_vector_kind(vec_ty) else {
+        return Err("invalid floating-point reduction lanes");
     };
-    push_vec_alu(mfunc, dst, cmp_op, lhs_cmp, Some(rhs_cmp), 3);
-    push_vec_alu(mfunc, dst, VecAluOp::Bsl, va, Some(vb), 0);
+    let double = elem_size == 3;
+    let cls = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
+    let combine = |mf: &mut MFunc<'_>, rn, rm| {
+        let dst = MReg::V(mf.alloc_vreg(cls));
+        mf.push_inst(MOp::FpAlu { op: fp, dst, rn, rm: Some(rm), ra: None, double }, MInstFlags::NONE);
+        dst
+    };
+    if reassoc && fp == FpAluOp::Add && is_vec128(vec_ty) {
+        let init = init.ok_or("missing ordered reduction input")?;
+        let pair = if double {
+            vector
+        } else {
+            let tmp = mfunc.alloc_vreg(VRegClass::Vec128);
+            push_vec_alu(mfunc, tmp, VecAluOp::FaddpV, vector, Some(vector), 2);
+            MReg::V(tmp)
+        };
+        let sum = mfunc.alloc_vreg(cls);
+        push_vec_alu(mfunc, sum, VecAluOp::FaddpScalar, pair, None, elem_size);
+        return Ok(combine(mfunc, init, MReg::V(sum)));
+    }
+    let vector = if init.is_none() && vec_ty.lanes() > 1 {
+        quiet_numeric_operand(mfunc, vector, vec_ty)
+    } else {
+        vector
+    };
+    let mut acc = init;
+    for lane in 0..vec_ty.lanes() {
+        let value = mfunc.alloc_vreg(cls);
+        emit_vec_extract_raw(mfunc, value, vector, kind, u8_of(lane).ok_or("invalid float lane")?);
+        acc = Some(if let Some(rn) = acc {
+            combine(mfunc, rn, MReg::V(value))
+        } else {
+            MReg::V(value)
+        });
+    }
+    acc.ok_or("empty floating-point reduction")
 }
 
 /// FMINNM/FMAXNM propagate signaling NaNs opposite a number. FMIN(x, x)
 /// quiets them without changing numbers (including signed zero) or the source SSA value.
-pub(super) fn quiet_numeric_operand(mfunc: &mut MFunc<'_>, src: MReg, ty: Ty) -> MReg {
+pub(crate) fn quiet_numeric_operand(mfunc: &mut MFunc<'_>, src: MReg, ty: Ty) -> MReg {
     let double = ty.lane() == Ty::F64;
     if ty.is_vector() {
         let dst = mfunc.alloc_vreg(VRegClass::Vec128);
@@ -6235,62 +6003,6 @@ pub(super) fn quiet_numeric_operand(mfunc: &mut MFunc<'_>, src: MReg, ty: Ty) ->
         );
         dst
     }
-}
-
-pub(super) fn emit_vec_alu_raw(
-    mfunc: &mut MFunc<'_>,
-    dst: VReg,
-    op: Op,
-    vec_op: VecAluOp,
-    elem_size: u8,
-    rn: MReg,
-    mut rm: Option<MReg>,
-    const_shift: Option<u64>,
-) -> Result<(), &'static str> {
-    let selected = if let Some(k) = const_shift {
-        rm = None;
-        let Ok(shift) = u8::try_from(k) else {
-            return Err("constant vector shift exceeds u8");
-        };
-        if shift == 0 {
-            VecAluOp::Mov
-        } else if op == Op::Shl {
-            VecAluOp::ShlImm { shift }
-        } else if op == Op::Lshr {
-            VecAluOp::UshrImm { shift }
-        } else {
-            VecAluOp::SshrImm { shift }
-        }
-    } else {
-        if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) {
-            let count = rm.ok_or("missing vector shift count")?;
-            if elem_size > 3 {
-                return Err("invalid vector shift lane size");
-            }
-            // NEON reads a signed byte. LIR reduces counts modulo the lane width first.
-            let mut bytes = [0; 16];
-            for byte in bytes.iter_mut().step_by(1usize << elem_size) {
-                *byte = (8u8 << elem_size) - 1;
-            }
-            let mask = materialize_vec16_bytes_raw(mfunc, bytes);
-            let counts = mfunc.alloc_vreg(VRegClass::Vec128);
-            push_vec_alu(mfunc, counts, VecAluOp::And, count, Some(MReg::V(mask)), 0);
-            rm = Some(if matches!(op, Op::Lshr | Op::Ashr) {
-                let neg = mfunc.alloc_vreg(VRegClass::Vec128);
-                push_vec_alu(mfunc, neg, VecAluOp::Neg, MReg::V(counts), None, elem_size);
-                MReg::V(neg)
-            } else {
-                MReg::V(counts)
-            });
-        }
-        vec_op
-    };
-    push_vec_alu(mfunc, dst, selected, rn, rm, elem_size);
-    Ok(())
-}
-
-pub(super) fn vec_alu_is_unary(op: Op) -> bool {
-    matches!(op, Op::Not | Op::Neg | Op::Fneg | Op::Fabs | Op::Sqrt)
 }
 
 pub(super) fn emit_vec_splat_raw(mfunc: &mut MFunc<'_>, dst: VReg, source: MReg, kind: SplatKind) {
@@ -6322,7 +6034,29 @@ fn splat_u64_word(mfunc: &mut MFunc<'_>, word: u64) -> VReg {
     dst
 }
 
-pub(super) fn materialize_vec16_bytes_raw(mfunc: &mut MFunc<'_>, bytes: [u8; 16]) -> VReg {
+pub(super) fn vec_constant_bytes(ty: Ty, words: &[u32]) -> Option<[u8; 16]> {
+    conversion_vector_kind(ty)?;
+    if words.is_empty() || words.len() != to_idx(ty.const_words()) {
+        return None;
+    }
+    let mut bytes = [0; 16];
+    if ty.lane() == Ty::I1 {
+        let width = 1usize << mask_size(ty)?;
+        let bits = *words.first()?;
+        for (i, lane) in bytes.chunks_exact_mut(width).take(to_idx(ty.lanes())).enumerate() {
+            if bits & (1 << i) != 0 {
+                lane.fill(0xff);
+            }
+        }
+    } else {
+        for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    Some(bytes)
+}
+
+pub(crate) fn materialize_vec16_bytes_raw(mfunc: &mut MFunc<'_>, bytes: [u8; 16]) -> VReg {
     let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
     let lo = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
     let hi = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
@@ -6341,7 +6075,7 @@ pub(super) fn materialize_vec16_bytes_raw(mfunc: &mut MFunc<'_>, bytes: [u8; 16]
     dst
 }
 
-pub(super) fn emit_vec_extract_raw(mfunc: &mut MFunc<'_>, dst: VReg, src_r: MReg, kind: SplatKind, lane: u8) {
+pub(crate) fn emit_vec_extract_raw(mfunc: &mut MFunc<'_>, dst: VReg, src_r: MReg, kind: SplatKind, lane: u8) {
     let (op, rm, size) = match kind {
         SplatKind::Int { elem_size } => (VecAluOp::UmovLane { lane }, None, elem_size),
         SplatKind::Float { .. } if lane == 0 => (VecAluOp::Mov, None, 0),
@@ -6359,6 +6093,59 @@ pub(super) fn emit_vec_insert_raw(mfunc: &mut MFunc<'_>, dst: VReg, vs: MReg, la
     };
     push_vec_alu(mfunc, dst, VecAluOp::Mov, vs, None, 0);
     push_vec_alu(mfunc, dst, op, lane_value, None, size);
+}
+
+pub(super) fn emit_fcmp_bool(mfunc: &mut MFunc<'_>, next_vflag: &mut u32, dst: VReg, fc: FloatCond, rn: MReg, rm: MReg, double: bool) {
+    if matches!(fc, FloatCond::False | FloatCond::True) {
+        mfunc.push_inst(
+            MOp::MovImm { dst: MReg::V(dst), imm: u64::from(fc == FloatCond::True), wide: false },
+            MInstFlags::REMATERIALIZABLE,
+        );
+        return;
+    }
+    let (_, vf) = push_flag_writer_raw(mfunc, next_vflag, MOp::FpCmp { rn, rm, double }, MInstFlags::NONE);
+    if let Some(mc) = float_cond_to_mcond(fc) {
+        emit_cset_raw(mfunc, dst, vf, mc);
+        return;
+    }
+    // Ordered unequal = less or greater. Unordered equal = equal or NaN.
+    let (c1, c2) = if fc == FloatCond::One { (MCond::Mi, MCond::Gt) } else { (MCond::Eq, MCond::Vs) };
+    let t1 = mfunc.alloc_vreg(VRegClass::Gpr32);
+    emit_cset_raw(mfunc, t1, vf, c1);
+    let t2 = mfunc.alloc_vreg(VRegClass::Gpr32);
+    emit_cset_raw(mfunc, t2, vf, c2);
+    mfunc.push_inst(
+        MOp::LogicalReg {
+            dst: MReg::V(dst), rn: MReg::V(t1), rm: MReg::V(t2), shift: None,
+            invert_rm: false, kind: LogicalKind::Orr, wide: false,
+        },
+        MInstFlags::NONE,
+    );
+}
+
+pub(super) fn emit_vec_fcmp_raw(
+    mfunc: &mut MFunc<'_>, next_vflag: &mut u32, dst: VReg, fc: FloatCond,
+    ty: Ty, (ar, br): (MReg, MReg), mask: Ty,
+) -> Result<(), &'static str> {
+    let Some(kind @ SplatKind::Float { elem_size }) = conversion_vector_kind(ty) else {
+        return Err("invalid fcmp lanes");
+    };
+    let double = elem_size == 3;
+    let class = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
+    let size = mask_size(mask).ok_or("invalid fcmp mask")?;
+    let lanes = u8_of(ty.lanes()).ok_or("invalid fixed SIMD width")?;
+    for lane in 0..lanes {
+        let lhs = mfunc.alloc_vreg(class);
+        let rhs = mfunc.alloc_vreg(class);
+        emit_vec_extract_raw(mfunc, lhs, ar, kind, lane);
+        emit_vec_extract_raw(mfunc, rhs, br, kind, lane);
+        let bit = mfunc.alloc_vreg(VRegClass::Gpr32);
+        emit_fcmp_bool(mfunc, next_vflag, bit, fc, MReg::V(lhs), MReg::V(rhs), double);
+        let value = canonical_mask_lane(mfunc, MReg::V(bit), size);
+        let insert = if lane == 0 { VecAluOp::DupGen } else { VecAluOp::InsGpr { lane } };
+        push_vec_alu(mfunc, dst, insert, value, None, size);
+    }
+    Ok(())
 }
 
 pub(super) fn emit_vec_icmp_raw(mfunc: &mut MFunc<'_>, dst: VReg, ic: IntCond, ar: MReg, br: MReg, elem_size: u8) {
@@ -6379,57 +6166,6 @@ pub(super) fn emit_vec_icmp_raw(mfunc: &mut MFunc<'_>, dst: VReg, ic: IntCond, a
     if invert {
         push_vec_alu(mfunc, dst, VecAluOp::Not, MReg::V(cmp_dst), None, 0);
     }
-}
-
-pub(super) fn emit_vec_bitmask_raw(mfunc: &mut MFunc<'_>, dst: VReg, mask_r: MReg, elem_size: u8) -> Result<(), &'static str> {
-    // Each lane contributes its own bit. Byte lanes repeat the low weights in both
-    // halves, so three pairwise additions pack the two groups into adjacent bytes.
-    const WEIGHTS: [(u64, u64); 4] = [
-        (0x8040_2010_0804_0201, 0x8040_2010_0804_0201),
-        (0x0008_0004_0002_0001, 0x0080_0040_0020_0010),
-        (0x0000_0002_0000_0001, 0x0000_0008_0000_0004),
-        (1, 2),
-    ];
-    let Some(&(lo, hi)) = WEIGHTS.get(usize::from(elem_size)) else {
-        return Err("invalid vector mask lane size");
-    };
-    let lo_gpr = emit_materialize_int_const(mfunc, lo, true);
-    let weights = if elem_size == 0 {
-        let v = mfunc.alloc_vreg(VRegClass::Vec128);
-        push_vec_alu(mfunc, v, VecAluOp::DupGen, MReg::V(lo_gpr), None, 3);
-        v
-    } else {
-        let hi_gpr = emit_materialize_int_const(mfunc, hi, true);
-        let v_lo = mfunc.alloc_vreg(VRegClass::Vec128);
-        let v_hi = mfunc.alloc_vreg(VRegClass::Vec128);
-        let v = mfunc.alloc_vreg(VRegClass::Vec128);
-        push_vec_alu(mfunc, v_lo, VecAluOp::DupGen, MReg::V(lo_gpr), None, 3);
-        push_vec_alu(mfunc, v_hi, VecAluOp::DupGen, MReg::V(hi_gpr), None, 3);
-        push_vec_alu(mfunc, v, VecAluOp::Ext { imm4: 8 }, MReg::V(v_lo), Some(MReg::V(v_hi)), 0);
-        v
-    };
-    let masked = mfunc.alloc_vreg(VRegClass::Vec128);
-    push_vec_alu(mfunc, masked, VecAluOp::And, mask_r, Some(MReg::V(weights)), 0);
-    let (reduced, umov_size) = if elem_size == 0 {
-        let mut src = MReg::V(masked);
-        for _ in 0..3 {
-            let sum = mfunc.alloc_vreg(VRegClass::Vec128);
-            push_vec_alu(mfunc, sum, VecAluOp::Addp, src, Some(src), 0);
-            src = MReg::V(sum);
-        }
-        (src, 1)
-    } else {
-        let sum = mfunc.alloc_vreg(VRegClass::Vec128);
-        let (op, size) = if elem_size == 3 {
-            (VecAluOp::AddpD, 2)
-        } else {
-            (VecAluOp::Addv, elem_size)
-        };
-        push_vec_alu(mfunc, sum, op, MReg::V(masked), None, elem_size);
-        (MReg::V(sum), size)
-    };
-    push_vec_alu(mfunc, dst, VecAluOp::UmovLane { lane: 0 }, reduced, None, umov_size);
-    Ok(())
 }
 
 fn materialize_vec16_bytes_cached<'a>(
@@ -6460,26 +6196,9 @@ pub(super) fn emit_vec_shuffle_raw<'a>(
     mfunc: &mut MFunc<'a>,
     ar: MReg,
     br: MReg,
-    lanes: usize,
-    mask: &[u32],
+    byte_idx: [u8; 16],
     mut materialize: impl FnMut(&mut MFunc<'a>, [u8; 16]) -> VReg,
 ) -> MReg {
-    let stride = 16 / lanes;
-    let mut byte_idx = [0u8; 16];
-    for (li, &src_lane) in mask.iter().enumerate() {
-        let src_base = usize::try_from(src_lane).unwrap_or(0) * stride;
-        for k in 0..stride {
-            if let (Ok(v), Some(slot)) = (u8::try_from(src_base + k), byte_idx.get_mut(li * stride + k)) {
-                *slot = v;
-            }
-        }
-    }
-
-    // A narrowing shuffle defines just D. Mirror its lanes for the full-width TBL path.
-    if mask.len() * 2 == lanes {
-        byte_idx.copy_within(..8, 8);
-    }
-
     // A contiguous window into a || b (wrapping at 32) is an alias or one EXT.
     let [start, ..] = byte_idx;
     if byte_idx.iter().zip(0u8..16).all(|(&v, k)| v == (start + k) % 32) {
@@ -7536,13 +7255,12 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             return MReg::V(self.materialize_fp_const(bits, ty == Ty::F64));
         }
         if self.view.op(idx) == Op::Uninit {
-            if is_q128_ty(ty) || is_vec_mask(ty) {
+            if ty.is_vector() || ty == Ty::I128 {
                 let v = self.mfunc.alloc_vreg(VRegClass::Vec128);
                 push_vec_zero(&mut self.mfunc, v);
                 return MReg::V(v);
-            } else if is_scalar_fp(ty) || is_narrow_int_vec(ty) {
-                let double = ty == Ty::F64 || (is_narrow_int_vec(ty) && ty.bits(64) == 64);
-                return MReg::V(self.materialize_fp_const(0, double));
+            } else if is_scalar_fp(ty) {
+                return MReg::V(self.materialize_fp_const(0, ty == Ty::F64));
             } else if allow_xzr {
                 return MReg::XZR;
             } else {
@@ -7599,10 +7317,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     let inner = if op == Op::Bitcast {
                         let value = self.view.operands(idx).value();
                         let ty = self.view.ty(value);
-                        let plan = ConversionPlan::for_misel(op, ty, self.view.ty(val)).ok()?;
-                        if plan.shape != ConversionShape::VectorBits || !ty.is_vector()
-                            || u64::from(ty.elem().bits(64)) != elem_bits
-                        {
+                        let Ok(ConversionPlan { shape: ConversionShape::VectorBits, .. }) =
+                            ConversionPlan::plan_op(op, ty, self.view.ty(val)) else { return None };
+                        if !ty.is_vector() || u64::from(ty.elem().bits(64)) != elem_bits {
                             return None;
                         }
                         value
@@ -8186,7 +7903,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             let z = self.materialize_int_const(0, true);
             return (MReg::V(z), MReg::V(z));
         }
-        if self.i128_has_q128(val) {
+        if self.view.ty(val).is_vector() || self.i128_has_q128(val) {
             let q = self.get_val(val, false);
             let (lo, hi) = alloc_word_pair(&mut self.mfunc);
             emit_i128_unpack_raw(&mut self.mfunc, (lo, hi), q);
@@ -8417,19 +8134,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             return;
         }
 
-        // Vector lane-mask select (`<N x i1>` selecting two 128-bit vectors or masks) -> `mov` + `bsl.16b`.
-        if is_vec_mask(self.view.ty(cond_val)) {
-            let cond_r = self.get_val(cond_val, false);
-            let tr = self.get_val(t_val, false);
-            let fr = self.get_val(f_val, false);
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            push_vec_alu(&mut self.mfunc, dst, VecAluOp::Mov, cond_r, None, 0);
-            push_vec_alu(&mut self.mfunc, dst, VecAluOp::Bsl, tr, Some(fr), 0);
-            return;
-        }
-
-        // 128-bit vector / Q128 `I128` select -> `csetm` + `dup.2d` + `bsl.16b`.
-        if is_q128_ty(res_ty) {
+        // Scalar condition selecting a Q register.
+        if res_ty.is_vector() || res_ty == Ty::I128 {
             let tr = self.get_val(t_val, false);
             let fr = self.get_val(f_val, false);
             let (vf, mc) = self.ensure_cond_flags(cond_val);
@@ -8937,156 +8643,68 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             return Ok(());
         }
 
-        // Native 128-bit NEON SIMD ALU.
-        if let Some((vec_op, elem_size)) = vec128_alu_op(op, res_ty) {
+        if let Some(plan) = vector_alu(op, res_ty) {
             let dst = self.alloc_res_vreg(inst, res_ty);
-            let rn = self.get_val(o.value(), false);
-            let (rm, const_shift) = if vec_alu_is_unary(op) {
-                (None, None)
+            let a = o.value();
+            let rn = self.get_val(a, false);
+            let arity = op.info().layout.fields().len();
+            let (rm, const_shift, both_fit_u32) = if arity == 1 {
+                (None, None, false)
             } else {
                 let b = o.value();
                 let const_shift = if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) {
-                    let elem_bits = 8u64 << u32::from(elem_size);
+                    let elem_bits = u64::from(res_ty.lane().bits(64));
                     self.const_vec_splat_u64(b, elem_bits, 0).filter(|&k| k < elem_bits)
                 } else {
                     None
                 };
-                (const_shift.is_none().then(|| self.get_val(b, false)), const_shift)
+                let both_fit = matches!(plan, VectorAlu::Mul64)
+                    && self.vec_lanes_fit_u32(a) && self.vec_lanes_fit_u32(b);
+                (const_shift.is_none().then(|| self.get_val(b, false)), const_shift, both_fit)
             };
-            let (rn, rm) = if matches!(op, Op::FminNum | Op::FmaxNum) {
-                let lhs = quiet_numeric_operand(&mut self.mfunc, rn, res_ty);
-                let rhs = quiet_numeric_operand(&mut self.mfunc, rm.ok_or_else(|| refuse(Some(inst), "missing min/max operand"))?, res_ty);
-                (lhs, Some(rhs))
-            } else {
-                (rn, rm)
-            };
-            emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, rn, rm, const_shift)
+            let ra = (arity == 3).then(|| self.get_val(o.value(), false));
+            plan.emit(&mut self.mfunc, dst, op, res_ty, rn, rm, ra, const_shift, both_fit_u32)
                 .map_err(|why| refuse(Some(inst), why))?;
             return Ok(());
         }
 
-        // Extra SIMD and scalar-pair operations take priority over scalar selection.
-        let splat = splat_kind_for_ty(res_ty);
-        if let (Op::Popcnt, Some(SplatKind::Int { elem_size })) = (op, splat) {
-            let rn = self.get_val(o.value(), false);
-            let mut cur = self.mfunc.alloc_vreg(VRegClass::Vec128);
-            push_vec_alu(&mut self.mfunc, cur, VecAluOp::Cnt16b, rn, None, 0);
-            for step in 0..elem_size {
-                let next = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                let pair = VecAluOp::Addlp { signed: false, accumulate: false };
-                push_vec_alu(&mut self.mfunc, next, pair, MReg::V(cur), None, step);
-                cur = next;
-            }
-            self.bind_alias_vreg(inst, MReg::V(cur), res_ty);
-            return Ok(());
-        }
-        let vec64 = matches!(splat, Some(SplatKind::Int { elem_size: 3 }));
-        match op {
-            Op::Mul if vec64 => {
-                let a = o.value();
-                let b = o.value();
-                let va = self.get_val(a, false);
-                let vb = self.get_val(b, false);
-                let both_fit_u32 = self.vec_lanes_fit_u32(a) && self.vec_lanes_fit_u32(b);
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                emit_vec_mul64_raw(&mut self.mfunc, dst, va, vb, both_fit_u32);
-            }
-            Op::Umulhi if matches!(splat, Some(SplatKind::Int { elem_size: 2 })) => {
-                let a = o.value();
-                let b = o.value();
-                let va = self.get_val(a, false);
-                let vb = self.get_val(b, false);
-                let lo = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                let hi = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                let product = |high| VecAluOp::Mull { signed: false, high, accumulate: false };
-                push_vec_alu(&mut self.mfunc, lo, product(false), va, Some(vb), 2);
-                push_vec_alu(&mut self.mfunc, hi, product(true), va, Some(vb), 2);
-                push_vec_alu(&mut self.mfunc, dst, VecAluOp::Uzp2_4s, MReg::V(lo), Some(MReg::V(hi)), 2);
-            }
-            Op::Umin | Op::Umax | Op::Smin | Op::Smax if vec64 => {
-                let a = o.value();
-                let b = o.value();
-                let va = self.get_val(a, false);
-                let vb = self.get_val(b, false);
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                emit_vec_minmax64_raw(&mut self.mfunc, dst, op, va, vb);
-            }
-            Op::Rotl if vec64 => {
-                let a = o.value();
-                let b = o.value();
-                let va = self.get_val(a, false);
-                let vb = self.get_val(b, false);
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                push_vec_alu(&mut self.mfunc, dst, VecAluOp::Zero, MReg::vec(0), None, 0);
-                for lane in 0..2u8 {
-                    let gx = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    let gk = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    let gneg = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    let grot = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    push_vec_alu(&mut self.mfunc, gx, VecAluOp::UmovLane { lane }, va, None, 3);
-                    push_vec_alu(&mut self.mfunc, gk, VecAluOp::UmovLane { lane }, vb, None, 3);
-                    self.push_op(
-                        MOp::SubReg {
-                            dst: MReg::V(gneg),
-                            rn: MReg::XZR,
-                            rm: MReg::V(gk),
-                            shift: None,
-                            wide: true,
-                            sets_flags: false,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    self.push_op(
-                        MOp::ShiftVar {
-                            dst: MReg::V(grot),
-                            rn: MReg::V(gx),
-                            rm: MReg::V(gneg),
-                            kind: ShiftKind::Ror,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::InsGpr { lane }, MReg::V(grot), None, 3);
-                }
-            }
-
-            Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr if res_ty == Ty::I128 => {
+        match op.legal_op() {
+            LegalOp::Add
+            | LegalOp::Sub
+            | LegalOp::Mul
+            | LegalOp::And
+            | LegalOp::Or
+            | LegalOp::Xor
+            | LegalOp::Shl
+            | LegalOp::Lshr
+            | LegalOp::Ashr
+            | LegalOp::Rotl
+            | LegalOp::Rotr if res_ty == Ty::I128 => {
                 self.lower_i128_alu(inst, op, o.value(), Some(o.value()))?;
             }
-            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem if res_ty == Ty::I128 => {
+            LegalOp::Udiv | LegalOp::Sdiv | LegalOp::Urem | LegalOp::Srem if res_ty == Ty::I128 => {
                 self.lower_i128_div_rem(inst, op, o.value(), o.value())?;
             }
-            Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat if res_ty == Ty::I128 => {
+            LegalOp::UaddSat | LegalOp::UsubSat | LegalOp::SaddSat | LegalOp::SsubSat if res_ty == Ty::I128 => {
                 self.lower_i128_sat(inst, op, o.value(), o.value())?;
             }
-            Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
+            LegalOp::Neg | LegalOp::Not | LegalOp::Clz | LegalOp::Ctz | LegalOp::Popcnt | LegalOp::Bswap | LegalOp::Bitrev
                 if res_ty == Ty::I128 =>
             {
                 self.lower_i128_alu(inst, op, o.value(), None)?;
             }
-            Op::Param
-            | Op::Iconst
-            | Op::IconstWide
-            | Op::Fconst
-            | Op::FconstWide
-            | Op::Null
-            | Op::Uninit
-            | Op::Assume
-            | Op::SlotLive
-            | Op::SlotDead => {}
+            LegalOp::Param
+            | LegalOp::Iconst
+            | LegalOp::IconstWide
+            | LegalOp::Fconst
+            | LegalOp::FconstWide
+            | LegalOp::Null
+            | LegalOp::Uninit
+            | LegalOp::Assume
+            | LegalOp::SlotLive
+            | LegalOp::SlotDead => {}
 
-            Op::Freeze | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr => {
+            LegalOp::Freeze | LegalOp::PtrAddr | LegalOp::Expose | LegalOp::FromExposed | LegalOp::PtrWithAddr => {
                 if op == Op::PtrWithAddr {
                     let _ptr = o.value();
                 }
@@ -9100,19 +8718,19 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::SlotAddr => {
+            LegalOp::SlotAddr => {
                 let slot = o.slot();
                 let off = at(self.slot_off.as_slice(), slot.index(), 0);
                 let dst = self.alloc_res_vreg(inst, Ty::PTR);
                 self.emit_sp_plus_off(MReg::V(dst), off);
             }
 
-            Op::StackSave => {
+            LegalOp::StackSave => {
                 let dst = self.alloc_res_vreg(inst, Ty::PTR);
                 self.push_op(MOp::MovSp { dst: MReg::V(dst), src: MReg::SP }, MInstFlags::PINNED);
             }
 
-            Op::StackRestore => {
+            LegalOp::StackRestore => {
                 let saved = self.get_val(o.value(), false);
                 self.push_op(
                     MOp::MovSp { dst: MReg::SP, src: saved },
@@ -9120,14 +8738,14 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 );
             }
 
-            Op::DynAlloca => {
+            LegalOp::DynAlloca => {
                 let size_v = self.get_val(o.value(), false);
                 let align_v = self.get_val(o.value(), false);
                 let dst = self.alloc_res_vreg(inst, Ty::PTR);
                 self.lower_dyn_alloca(dst, size_v, align_v);
             }
 
-            Op::PtrAdd => {
+            LegalOp::PtrAdd => {
                 let p = o.value();
                 let by = o.value();
                 let base = self.get_val(p, false);
@@ -9159,9 +8777,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::Add | Op::Sub => self.lower_add_sub(inst, op, o.value(), o.value(), res_ty, pat),
+            LegalOp::Add | LegalOp::Sub => self.lower_add_sub(inst, op, o.value(), o.value(), res_ty, pat),
 
-            Op::Mul => {
+            LegalOp::Mul => {
                 let a = o.value();
                 let b = o.value();
                 let ar = self.get_val(a, true);
@@ -9170,7 +8788,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 emit_scalar_mul_raw(&mut self.mfunc, dst, ar, br, int_bits(res_ty));
             }
 
-            Op::Umulhi | Op::Smulhi => {
+            LegalOp::Umulhi | LegalOp::Smulhi => {
                 let a = o.value();
                 let b = o.value();
                 let bits = int_bits(res_ty);
@@ -9187,54 +8805,54 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 );
             }
 
-            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
+            LegalOp::Udiv | LegalOp::Sdiv | LegalOp::Urem | LegalOp::Srem => {
                 self.lower_div_rem(inst, op, flags, o.value(), o.value(), res_ty);
             }
 
-            Op::Neg => {
+            LegalOp::Neg => {
                 let a = o.value();
                 let ar = self.get_val(a, true);
                 let dst = self.alloc_res_vreg(inst, res_ty);
                 emit_scalar_neg_raw(&mut self.mfunc, dst, ar, int_bits(res_ty));
             }
 
-            Op::And | Op::Or | Op::Xor => {
+            LegalOp::And | LegalOp::Or | LegalOp::Xor => {
                 self.lower_logical(inst, op, o.value(), o.value(), res_ty, pat);
             }
 
-            Op::Not => {
+            LegalOp::Not => {
                 let a = o.value();
                 let ar = self.get_val(a, true);
                 let dst = self.alloc_res_vreg(inst, res_ty);
                 emit_scalar_not_raw(&mut self.mfunc, dst, ar, int_bits(res_ty));
             }
 
-            Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr => {
+            LegalOp::Shl | LegalOp::Lshr | LegalOp::Ashr | LegalOp::Rotl | LegalOp::Rotr => {
                 self.lower_shift_rotate(inst, op, o.value(), o.value(), res_ty);
             }
 
-            Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
+            LegalOp::Clz | LegalOp::Ctz | LegalOp::Popcnt | LegalOp::Bswap | LegalOp::Bitrev => {
                 self.lower_bitop(inst, op, o.value(), res_ty);
             }
 
-            Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
+            LegalOp::Umin | LegalOp::Umax | LegalOp::Smin | LegalOp::Smax => {
                 self.lower_minmax(inst, op, o.value(), o.value(), res_ty);
             }
 
-            Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
+            LegalOp::UaddSat | LegalOp::UsubSat | LegalOp::SaddSat | LegalOp::SsubSat => {
                 self.lower_sat_arith(inst, op, o.value(), o.value(), res_ty);
             }
 
-            Op::UaddOverflow
-            | Op::UsubOverflow
-            | Op::SaddOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow => {
+            LegalOp::UaddOverflow
+            | LegalOp::UsubOverflow
+            | LegalOp::SaddOverflow
+            | LegalOp::SsubOverflow
+            | LegalOp::UmulOverflow
+            | LegalOp::SmulOverflow => {
                 self.lower_overflow(inst, op, o.value(), o.value());
             }
 
-            Op::Project => {
+            LegalOp::Project => {
                 let src = o.value();
                 let field = o.imm();
                 let src_op = self.view.op(src.index());
@@ -9254,7 +8872,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::DataAddr => {
+            LegalOp::DataAddr => {
                 if at(self.inst_sel.use_counts(), inst, 0) == 0 {
                     return Ok(());
                 }
@@ -9278,7 +8896,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::FuncAddr => {
+            LegalOp::FuncAddr => {
                 if at(self.inst_sel.use_counts(), inst, 0) == 0 {
                     return Ok(());
                 }
@@ -9289,61 +8907,67 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 self.emit_got_load_addr(dst, target);
             }
 
-            Op::TlsAddr => {
+            LegalOp::TlsAddr => {
                 self.lower_tls_addr(inst, o.reference(), scratch_pairs)?;
             }
 
-            Op::AtomicLoad => {
+            LegalOp::AtomicLoad => {
                 let ptr = o.value();
                 self.lower_atomic_load(inst, ptr, res_ty, flags)?;
             }
 
-            Op::AtomicStore => {
+            LegalOp::AtomicStore => {
                 let val = o.value();
                 let ptr = o.value();
                 self.lower_atomic_store(inst, val, ptr, flags)?;
             }
 
-            Op::AtomicRmw => {
+            LegalOp::AtomicRmw => {
                 let kind = o.rmw();
                 let ptr = o.value();
                 let val = o.value();
                 self.lower_atomic_rmw(inst, kind, ptr, val, res_ty, flags)?;
             }
 
-            Op::Cmpxchg => {
+            LegalOp::Cmpxchg => {
                 let ptr = o.value();
                 let exp = o.value();
                 let new_v = o.value();
                 self.lower_cmpxchg(inst, ptr, exp, new_v, flags)?;
             }
 
-            Op::Fence => {
+            LegalOp::Fence => {
                 self.lower_fence(flags);
             }
 
-            Op::TargetIntrinsic => {
+            LegalOp::TargetIntrinsic => {
                 let intr_id = o.intrinsic();
                 let args = o.values();
                 self.lower_target_intrinsic(inst, intr_id, args, res_ty, scratch_pairs)?;
             }
 
-            Op::Insert => {
+            LegalOp::Insert => {
                 let vec_v = o.value();
                 let val_v = o.value();
                 let lane = o.imm();
-                self.lower_vec_insert(inst, vec_v, val_v, lane, res_ty);
+                self.lower_vec_insert(inst, vec_v, val_v, lane, res_ty)?;
             }
 
-            Op::Icmp => {
-                if let Some(elem_size) = vec_mask_elem_size(res_ty) {
+            LegalOp::Icmp => {
+                if let Some(mask) = mask_size(res_ty) {
                     let ic = o.int_cond();
                     let a = o.value();
                     let b = o.value();
                     let ar = self.get_val(a, false);
                     let br = self.get_val(b, false);
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    emit_vec_icmp_raw(&mut self.mfunc, dst, ic, ar, br, elem_size);
+                    let Some(SplatKind::Int { elem_size }) = conversion_vector_kind(self.view.ty(a)) else {
+                        return Err(refuse(Some(inst), "invalid compare lanes"));
+                    };
+                    let cmp = self.mfunc.alloc_vreg(VRegClass::Vec128);
+                    emit_vec_icmp_raw(&mut self.mfunc, cmp, ic, ar, br, elem_size);
+                    let result = resize_mask(&mut self.mfunc, MReg::V(cmp), res_ty.lanes(), elem_size, mask)
+                        .ok_or_else(|| refuse(Some(inst), "invalid compare mask"))?;
+                    self.bind_alias_vreg(inst, result, res_ty);
                     return Ok(());
                 }
                 if flag_at(self.inst_sel.flags(), inst, SelInstFlags::CMP_ALL_FUSED, false) {
@@ -9369,13 +8993,23 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 emit_cset_raw(&mut self.mfunc, dst, vf, mc);
             }
 
-            Op::Fcmp => {
+            LegalOp::Fcmp => {
                 if flag_at(self.inst_sel.flags(), inst, SelInstFlags::CMP_ALL_FUSED, false) {
                     return Ok(());
                 }
                 let fc = o.float_cond();
                 let a = o.value();
                 let b = o.value();
+                if res_ty.is_vector() {
+                    self.live_cmp = None;
+                    let ar = self.get_val(a, false);
+                    let br = self.get_val(b, false);
+                    let dst = self.alloc_res_vreg(inst, res_ty);
+                    emit_vec_fcmp_raw(
+                        &mut self.mfunc, &mut self.next_vflag, dst, fc, self.view.ty(a), (ar, br), res_ty,
+                    ).map_err(|why| refuse(Some(inst), why))?;
+                    return Ok(());
+                }
                 match fc {
                     FloatCond::False | FloatCond::True => {
                         let dst = self.alloc_res_vreg(inst, Ty::I1);
@@ -9433,52 +9067,36 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::Select => {
+            LegalOp::Select => {
                 let c = o.value();
                 let t = o.value();
                 let f = o.value();
-                self.lower_select(inst, c, t, f);
+                if let Some(from) = mask_size(self.view.ty(c)) {
+                    let to = match conversion_vector_kind(res_ty) {
+                        Some(SplatKind::Int { elem_size } | SplatKind::Float { elem_size }) => elem_size,
+                        Some(SplatKind::Identity128) => 4,
+                        None => return Err(refuse(Some(inst), "invalid vector select")),
+                    };
+                    let cr = self.get_val(c, false);
+                    let tr = self.get_val(t, false);
+                    let fr = self.get_val(f, false);
+                    let mask = resize_mask(&mut self.mfunc, cr, res_ty.lanes(), from, to)
+                        .ok_or_else(|| refuse(Some(inst), "invalid select mask"))?;
+                    let dst = self.alloc_res_vreg(inst, res_ty);
+                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Mov, mask, None, 0);
+                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Bsl, tr, Some(fr), 0);
+                } else {
+                    self.lower_select(inst, c, t, f);
+                }
             }
 
-            Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast | Op::Fpext | Op::Fptrunc
-            | Op::UitoFp | Op::SitoFp | Op::FptoUi | Op::FptoSi => {
+            LegalOp::Conversion(_) => {
                 let a = o.value();
                 let src_ty = self.view.ty(a);
-                let plan = ConversionPlan::for_misel(op, src_ty, res_ty)
-                    .map_err(|reason| refuse(Some(inst), reason.why()))?;
-                let signed = matches!(plan.action, ConversionAction::Extend { signed: true, .. });
-                if let ConversionShape::Mask { from: elem_size, .. } = plan.shape {
-                    let ar = self.get_val(a, false);
-                    if signed {
-                        // NEON masks already have all bits set or clear per lane.
-                        self.bind_alias_vreg(inst, ar, res_ty);
-                    } else {
-                        let one_gpr = self.materialize_int_const(1, elem_size == 3);
-                        let one_vec = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                        emit_vec_splat_raw(&mut self.mfunc, one_vec, MReg::V(one_gpr), SplatKind::Int { elem_size });
-                        let dst = self.alloc_res_vreg(inst, res_ty);
-                        push_vec_alu(&mut self.mfunc, dst, VecAluOp::And, ar, Some(MReg::V(one_vec)), 0);
-                    }
-                    return Ok(());
-                }
-                if let ConversionShape::Shuffle { from: src_sz, to: dst_sz } = plan.shape {
-                    let ar = self.get_val(a, false);
-                    let bytes = vec_resize_tbl_idx(res_ty.lanes(), src_sz, dst_sz, signed);
-                    let idx = self.materialize_vec16_bytes(bytes);
-                    let shuffled = if signed {
-                        self.mfunc.alloc_vreg(VRegClass::Vec128)
-                    } else {
-                        self.alloc_res_vreg(inst, res_ty)
-                    };
-                    push_vec_alu(&mut self.mfunc, shuffled, VecAluOp::Tbl1, ar, Some(MReg::V(idx)), 0);
-                    if signed {
-                        // The shuffle put the source in the high bits of each wider lane.
-                        let bits = (8u32 << u32::from(dst_sz)).saturating_sub(8u32 << u32::from(src_sz));
-                        let shift = VecAluOp::SshrImm { shift: u8_of(bits).unwrap_or(8) };
-                        let dst = self.alloc_res_vreg(inst, res_ty);
-                        push_vec_alu(&mut self.mfunc, dst, shift, MReg::V(shuffled), None, dst_sz);
-                    }
-                    return Ok(());
+                let plan = plan_a64_conversion(op, src_ty, res_ty, self.opts.preserve_all_cold)
+                    .map_err(|why| refuse(Some(inst), why))?;
+                if matches!(plan.action, ConversionAction::FloatToInt { bits: 1 | 8 | 16, .. }) {
+                    self.live_cmp = None;
                 }
                 match plan.action {
                     ConversionAction::Bitcast(transfer) => {
@@ -9492,12 +9110,24 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         } else {
                             let ar = self.get_val(a, false);
                             match transfer {
+                                BitcastMove::Alias if src_ty.is_vector() && is_scalar_fp(res_ty) => {
+                                    let dst = self.alloc_res_vreg(inst, res_ty);
+                                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Mov, ar, None, 0);
+                                }
                                 BitcastMove::Alias => self.bind_alias_vreg(inst, ar, res_ty),
                                 BitcastMove::Scalar(op) => {
                                     let dst = self.alloc_res_vreg(inst, res_ty);
                                     self.push_fp_alu(op, dst, ar, None, None, res_ty.bits(64) == 64);
                                 }
-                                BitcastMove::Vector { .. } => return Err(refuse(Some(inst), "sub-Q transfers require lane selection")),
+                                BitcastMove::Vector { from_gpr, elem_size } => {
+                                    let dst = self.alloc_res_vreg(inst, res_ty);
+                                    let kind = SplatKind::Int { elem_size };
+                                    if from_gpr {
+                                        emit_vec_splat_raw(&mut self.mfunc, dst, ar, kind);
+                                    } else {
+                                        emit_vec_extract_raw(&mut self.mfunc, dst, ar, kind, 0);
+                                    }
+                                }
                             }
                         }
                     }
@@ -9507,15 +9137,31 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     }
                     ConversionAction::Extend { .. } | ConversionAction::Truncate { .. }
                     | ConversionAction::Float(_) | ConversionAction::FloatToInt { .. } => {
+                        if src_ty.is_vector() {
+                            let ar = self.get_val(a, false);
+                            let result = if let ConversionAction::Extend { to: 128, signed } = plan.action {
+                                let lane = self.conversion_input_lane(inst, src_ty, ar)?;
+                                let lo = emit_conversion_lane(
+                                    &mut self.mfunc, &mut self.next_vflag, plan, src_ty.lane(), Ty::I128, lane,
+                                ).ok_or_else(|| refuse(Some(inst), "invalid wide extension"))?;
+                                let hi = extension_high_word(&mut self.mfunc, lo, signed);
+                                let dst = self.mfunc.alloc_vreg(VRegClass::Vec128);
+                                emit_i128_pack_raw(&mut self.mfunc, dst, (lo, hi));
+                                MReg::V(dst)
+                            } else {
+                                emit_vec_conversion_lanes_raw(
+                                    &mut self.mfunc, &mut self.next_vflag, plan, src_ty, res_ty, ar,
+                                ).map_err(|why| refuse(Some(inst), why))?
+                            };
+                            self.bind_alias_vreg(inst, result, res_ty);
+                            return Ok(());
+                        }
                         if let ConversionAction::Truncate { to } = plan.action {
                             if self.value_fits_zero_extended_bits(a, to) {
                                 let ar = self.get_val(a, false);
                                 self.bind_alias_vreg(inst, ar, res_ty);
                                 return Ok(());
                             }
-                        }
-                        if matches!(plan.action, ConversionAction::FloatToInt { bits: 1 | 8 | 16, .. }) {
-                            self.live_cmp = None;
                         }
                         let ar = if src_ty == Ty::I128 {
                             self.get_i128_pair(a, false).0
@@ -9535,9 +9181,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::Splat => {
+            LegalOp::Splat => {
                 let a = o.value();
-                let Some(kind) = splat else {
+                let Some(kind) = conversion_vector_kind(res_ty) else {
                     return Err(refuse(Some(inst), "splat on unsupported vector type"));
                 };
                 let (zero, allow_zero_reg) = match kind {
@@ -9550,12 +9196,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         false,
                     ),
                     SplatKind::Identity128 => {
-                        if self.view.ty(a) == Ty::I128 && !self.i128_has_q128(a) {
-                            self.pack_i128_vector(inst, res_ty, a);
-                        } else {
-                            let sr = self.get_val(a, false);
-                            self.bind_alias_vreg(inst, sr, res_ty);
-                        }
+                        self.bind_single_i128_lane(inst, res_ty, a);
                         return Ok(());
                     }
                 };
@@ -9572,158 +9213,110 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         MInstFlags::REMATERIALIZABLE,
                     );
                 } else {
-                    let sr = self.get_val(a, allow_zero_reg);
+                    let mut sr = self.get_val(a, allow_zero_reg);
+                    if let Some(size) = mask_size(res_ty) {
+                        sr = canonical_mask_lane(&mut self.mfunc, sr, size);
+                    }
                     emit_vec_splat_raw(&mut self.mfunc, dst, sr, kind);
                 }
             }
 
-            Op::Bitmask => {
+            LegalOp::Bitmask => {
                 let a = o.value();
                 let src_ty = self.view.ty(a);
-                let Some(elem_size) = vec_mask_elem_size(src_ty) else {
-                    return Err(refuse(Some(inst), "bitmask on unsupported vector mask"));
-                };
                 let mask_r = self.get_val(a, false);
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                emit_vec_bitmask_raw(&mut self.mfunc, dst, mask_r, elem_size)
+                let dst = if res_ty == Ty::I128 {
+                    let (lo, hi) = self.alloc_i128_pair(inst);
+                    (lo, Some(hi))
+                } else {
+                    (self.alloc_res_vreg(inst, res_ty), None)
+                };
+                emit_vec_bitmask_raw(&mut self.mfunc, dst, mask_r, src_ty)
                     .map_err(|why| refuse(Some(inst), why))?;
             }
 
-            Op::ReduceAdd
-            | Op::ReduceAnd
-            | Op::ReduceOr
-            | Op::ReduceXor
-            | Op::ReduceUmin
-            | Op::ReduceUmax
-            | Op::ReduceSmin
-            | Op::ReduceSmax => {
-                let a = o.value();
-                let src_ty = self.view.ty(a);
-                let Some(SplatKind::Int { elem_size }) = splat_kind_for_ty(src_ty) else {
-                    return Err(refuse(Some(inst), "vector reduce on unsupported type"));
-                };
-                let src_r = self.get_val(a, false);
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                let mut cur = src_r;
-                if op == Op::ReduceAdd || (op == Op::ReduceUmin && elem_size == 0) {
-                    let red_op = if op == Op::ReduceUmin {
-                        VecAluOp::UminvB
-                    } else if elem_size == 3 {
-                        VecAluOp::AddpD
-                    } else {
-                        VecAluOp::Addv
-                    };
-                    let reduced = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                    push_vec_alu(&mut self.mfunc, reduced, red_op, src_r, None, elem_size);
-                    cur = MReg::V(reduced);
-                } else {
-                    let (fold_op, size) = if op == Op::ReduceAnd {
-                        (VecAluOp::And, 0)
-                    } else if op == Op::ReduceOr {
-                        (VecAluOp::Orr, 0)
-                    } else if op == Op::ReduceXor {
-                        (VecAluOp::Eor, 0)
-                    } else if op == Op::ReduceUmin {
-                        (VecAluOp::Umin, elem_size)
-                    } else if op == Op::ReduceUmax {
-                        (VecAluOp::Umax, elem_size)
-                    } else if op == Op::ReduceSmin {
-                        (VecAluOp::Smin, elem_size)
-                    } else if op == Op::ReduceSmax {
-                        (VecAluOp::Smax, elem_size)
-                    } else {
-                        return Err(refuse(Some(inst), "vector reduce on unsupported op"));
-                    };
-                    // Halve the distance each step until adjacent lanes are folded.
-                    const SHIFTS: [u8; 4] = [8, 4, 2, 1];
-                    let steps = SHIFTS.len().saturating_sub(usize::from(elem_size));
-                    for &imm4 in SHIFTS.iter().take(steps) {
-                        let shifted = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                        push_vec_alu(&mut self.mfunc, shifted, VecAluOp::Ext { imm4 }, cur, Some(cur), 0);
-                        let next = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                        push_vec_alu(&mut self.mfunc, next, fold_op, cur, Some(MReg::V(shifted)), size);
-                        cur = MReg::V(next);
-                    }
-                }
-                push_vec_alu(&mut self.mfunc, dst, VecAluOp::UmovLane { lane: 0 }, cur, None, elem_size);
+            LegalOp::Vconst => {
+                let bytes = vec_constant_bytes(res_ty, o.constant())
+                    .ok_or_else(|| refuse(Some(inst), "invalid vector constant"))?;
+                let reg = self.materialize_vec16_bytes(bytes);
+                self.bind_alias_vreg(inst, MReg::V(reg), res_ty);
             }
-
-            Op::ReduceFadd => {
-                let init = o.value();
-                let v = o.value();
-                let src_ty = self.view.ty(v);
-                let Some(SplatKind::Float { elem_size }) = splat_kind_for_ty(src_ty) else {
-                    return Err(refuse(Some(inst), "reduce_fadd on unsupported type"));
-                };
-                let double = elem_size == 3;
-                let fp_cls = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
-                let init_r = self.get_val(init, false);
-                let vr = self.get_val(v, false);
+            LegalOp::Fcopysign => {
+                let lhs = self.get_val(o.value(), false);
+                let rhs = self.get_val(o.value(), false);
                 let dst = self.alloc_res_vreg(inst, res_ty);
-                if flags.contains(Flags::REASSOC) {
-                    let sum_v = self.mfunc.alloc_vreg(fp_cls);
-                    let pair = if double {
-                        vr
-                    } else {
-                        let p0 = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                        push_vec_alu(&mut self.mfunc, p0, VecAluOp::FaddpV, vr, Some(vr), 2);
-                        MReg::V(p0)
-                    };
-                    push_vec_alu(&mut self.mfunc, sum_v, VecAluOp::FaddpScalar, pair, None, elem_size);
-                    self.push_fp_alu(FpAluOp::Add, dst, init_r, Some(MReg::V(sum_v)), None, double);
-                } else {
-                    let lanes = src_ty.lanes();
-                    let elem_bytes = 1u32 << u32::from(elem_size);
-                    let mut cur = init_r;
-                    for lane in 0..lanes {
-                        let lv = self.mfunc.alloc_vreg(fp_cls);
-                        if lane == 0 {
-                            push_vec_alu(&mut self.mfunc, lv, VecAluOp::Mov, vr, None, 0);
-                        } else {
-                            let imm4 = u8_of(lane * elem_bytes).unwrap_or(0);
-                            push_vec_alu(&mut self.mfunc, lv, VecAluOp::Ext { imm4 }, vr, Some(vr), 0);
-                        }
-                        let out_v = if lane + 1 == lanes { dst } else { self.mfunc.alloc_vreg(fp_cls) };
-                        self.push_fp_alu(FpAluOp::Add, out_v, cur, Some(MReg::V(lv)), None, double);
-                        cur = MReg::V(out_v);
-                    }
-                }
+                emit_fcopysign_raw(&mut self.mfunc, dst, res_ty, lhs, rhs);
             }
-
-            Op::Extract => {
+            LegalOp::ReduceAdd | LegalOp::ReduceMul | LegalOp::ReduceAnd | LegalOp::ReduceOr | LegalOp::ReduceXor
+            | LegalOp::ReduceUmin | LegalOp::ReduceUmax | LegalOp::ReduceSmin | LegalOp::ReduceSmax => {
                 let a = o.value();
-                let lane = u8_of(o.imm()).unwrap_or(0);
-                let Some(kind @ (SplatKind::Int { .. } | SplatKind::Float { .. })) = splat_kind_for_ty(self.view.ty(a)) else {
+                let src = self.get_val(a, false);
+                let dst = self.alloc_res_vreg(inst, res_ty);
+                emit_int_reduce_raw(&mut self.mfunc, dst, op, self.view.ty(a), src)
+                    .map_err(|why| refuse(Some(inst), why))?;
+            }
+            LegalOp::ReduceFadd | LegalOp::ReduceFmul | LegalOp::ReduceFmin | LegalOp::ReduceFmax => {
+                let (fp, init) = if op == Op::ReduceFadd {
+                    (FpAluOp::Add, Some(self.get_val(o.value(), false)))
+                } else if op == Op::ReduceFmul {
+                    (FpAluOp::Mul, Some(self.get_val(o.value(), false)))
+                } else if op == Op::ReduceFmin {
+                    (FpAluOp::FminNm, None)
+                } else {
+                    (FpAluOp::FmaxNm, None)
+                };
+                let a = o.value();
+                let src = self.get_val(a, false);
+                let result = emit_fp_reduce_raw(
+                    &mut self.mfunc, fp, self.view.ty(a), src, init, flags.contains(Flags::REASSOC),
+                ).map_err(|why| refuse(Some(inst), why))?;
+                self.bind_alias_vreg(inst, result, res_ty);
+            }
+            LegalOp::Extract => {
+                let a = o.value();
+                let lane = u8_of(o.imm()).ok_or_else(|| refuse(Some(inst), "invalid extract lane"))?;
+                let Some(kind) = conversion_vector_kind(self.view.ty(a)) else {
                     return Err(refuse(Some(inst), "vector extract on unsupported type"));
                 };
                 let src = self.get_val(a, false);
+                if matches!(kind, SplatKind::Identity128) {
+                    // The selection walk marks this I128_IS_Q128. Pair consumers unpack lazily.
+                    self.bind_alias_vreg(inst, src, res_ty);
+                    return Ok(());
+                }
                 let dst = self.alloc_res_vreg(inst, res_ty);
-                emit_vec_extract_raw(&mut self.mfunc, dst, src, kind, lane);
+                if res_ty == Ty::I1 {
+                    let cls = if matches!(kind, SplatKind::Int { elem_size: 3 }) {
+                        VRegClass::Gpr64
+                    } else {
+                        VRegClass::Gpr32
+                    };
+                    let tmp = self.mfunc.alloc_vreg(cls);
+                    emit_vec_extract_raw(&mut self.mfunc, tmp, src, kind, lane);
+                    emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(tmp), 1);
+                } else {
+                    emit_vec_extract_raw(&mut self.mfunc, dst, src, kind, lane);
+                }
             }
 
-            Op::Shuffle => {
+            LegalOp::Shuffle => {
                 let a = o.value();
                 let b = o.value();
                 let mask = o.mask();
                 let ar = self.get_val(a, false);
                 let br = self.get_val(b, false);
-                let lanes = usize::try_from(self.view.ty(a).lanes()).unwrap_or(1);
+                let indices = A64Shuffle::plan(self.view.ty(a), self.view.ty(b), res_ty, mask)
+                    .and_then(A64Shuffle::byte_indices)
+                    .ok_or_else(|| refuse(Some(inst), "invalid shuffle operands"))?;
                 let cache = &mut self.block_vec16_consts;
                 let block = self.cur_blk;
-                let result = emit_vec_shuffle_raw(&mut self.mfunc, ar, br, lanes, mask, |mfunc, bytes| {
+                let result = emit_vec_shuffle_raw(&mut self.mfunc, ar, br, indices, |mfunc, bytes| {
                     materialize_vec16_bytes_cached(mfunc, cache, block, bytes)
                 });
-                if is_narrow_int_vec(res_ty) {
-                    // A D result can take the low half of Q. Scalar FMOV requires
-                    // a scalar source in MFunc, so use the vector-bank move here.
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Mov, result, None, 0);
-                } else {
-                    self.bind_alias_vreg(inst, result, res_ty);
-                }
+                self.bind_alias_vreg(inst, result, res_ty);
             }
 
-            Op::Swizzle => {
+            LegalOp::Swizzle => {
                 let a = o.value();
                 let idx = o.value();
                 let ar = self.get_val(a, false);
@@ -9732,7 +9325,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 push_vec_alu(&mut self.mfunc, dst, VecAluOp::Tbl1, ar, Some(ir), 0);
             }
 
-            Op::Load | Op::Store => {
+            LegalOp::Load | LegalOp::Store => {
                 if self.opts.sfi.is_some() {
                     self.live_cmp = None;
                 }
@@ -9756,26 +9349,22 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         return Ok(());
                     }
                 }
-                let size = mem_size_for_ty(ty).unwrap_or(MemSize::X64);
+                let access = memory_access_ty(ty).ok_or_else(|| refuse(Some(inst), "invalid memory type"))?;
+                let size = mem_size_for_ty(access).ok_or_else(|| refuse(Some(inst), "invalid memory width"))?;
                 let addr = self.select_mem_addr(ptr, off, size, pat);
-                if is_narrow_int_vec(ty) && ty.bits(64) == 16 {
-                    let access = if value.is_some() { MInstFlags::MEM_WRITE } else { MInstFlags::MEM_READ };
-                    let mflags = if is_vol { access.union(MInstFlags::VOLATILE) } else { access };
-                    let source = value.map(|val| self.get_val(val, false));
-                    let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                    let mem_op = if let Some(src_fp) = source {
-                        self.push_fp_alu(FpAluOp::MovToGpr, raw, src_fp, None, None, false);
-                        MOp::Str { src: MReg::V(raw), addr, size: MemSize::H16 }
+                if access != ty {
+                    let elem_size = u8_of(access.bits(64).trailing_zeros().saturating_sub(3))
+                        .ok_or_else(|| refuse(Some(inst), "invalid vector payload width"))?;
+                    let kind = SplatKind::Int { elem_size };
+                    let raw = self.mfunc.alloc_vreg(scalar_gpr(access == Ty::I64));
+                    if let Some(val) = value {
+                        let source = self.get_val(val, false);
+                        emit_vec_extract_raw(&mut self.mfunc, raw, source, kind, 0);
+                        emit_scalar_store_raw(&mut self.mfunc, MReg::V(raw), addr, access, is_vol);
                     } else {
-                        MOp::Ldr { dst: MReg::V(raw), addr, size: MemSize::H16, signed: false }
-                    };
-                    let mi = self.push_op(mem_op, mflags);
-                    if is_vol {
-                        self.mfunc.attach_note(mi, MNoteKind::Volatile);
-                    }
-                    if value.is_none() {
+                        emit_scalar_load_raw(&mut self.mfunc, raw, addr, access, is_vol);
                         let dst = self.alloc_res_vreg(inst, ty);
-                        self.push_fp_alu(FpAluOp::MovFromGpr, dst, MReg::V(raw), None, None, false);
+                        emit_vec_splat_raw(&mut self.mfunc, dst, MReg::V(raw), kind);
                     }
                 } else if let Some(val) = value {
                     let src = self.get_val(val, !size.is_fp_or_vec());
@@ -9786,11 +9375,11 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::Memcpy | Op::Memmove | Op::Memset => {
+            LegalOp::Memcpy | LegalOp::Memmove | LegalOp::Memset => {
                 self.lower_bulk(op, flags, o.value(), o.value(), o.value())?;
             }
 
-            Op::Memcmp => {
+            LegalOp::Memcmp => {
                 let a = o.value();
                 let b = o.value();
                 let len = o.value();
@@ -9809,31 +9398,31 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::Fadd => self.lower_fp_binary(inst, res_ty, FpAluOp::Add, pat, o.value(), o.value()),
-            Op::Fsub => self.lower_fp_binary(inst, res_ty, FpAluOp::Sub, pat, o.value(), o.value()),
-            Op::Fmul => self.lower_fp_binary(inst, res_ty, FpAluOp::Mul, pat, o.value(), o.value()),
-            Op::Fdiv => self.lower_fp_binary(inst, res_ty, FpAluOp::Div, pat, o.value(), o.value()),
-            Op::FminNum => self.lower_fp_binary(inst, res_ty, FpAluOp::FminNm, pat, o.value(), o.value()),
-            Op::FmaxNum => self.lower_fp_binary(inst, res_ty, FpAluOp::FmaxNm, pat, o.value(), o.value()),
-            Op::Fminimum => self.lower_fp_binary(inst, res_ty, FpAluOp::Fmin, pat, o.value(), o.value()),
-            Op::Fmaximum => self.lower_fp_binary(inst, res_ty, FpAluOp::Fmax, pat, o.value(), o.value()),
+            LegalOp::Fadd => self.lower_fp_binary(inst, res_ty, FpAluOp::Add, pat, o.value(), o.value()),
+            LegalOp::Fsub => self.lower_fp_binary(inst, res_ty, FpAluOp::Sub, pat, o.value(), o.value()),
+            LegalOp::Fmul => self.lower_fp_binary(inst, res_ty, FpAluOp::Mul, pat, o.value(), o.value()),
+            LegalOp::Fdiv => self.lower_fp_binary(inst, res_ty, FpAluOp::Div, pat, o.value(), o.value()),
+            LegalOp::FminNum => self.lower_fp_binary(inst, res_ty, FpAluOp::FminNm, pat, o.value(), o.value()),
+            LegalOp::FmaxNum => self.lower_fp_binary(inst, res_ty, FpAluOp::FmaxNm, pat, o.value(), o.value()),
+            LegalOp::Fminimum => self.lower_fp_binary(inst, res_ty, FpAluOp::Fmin, pat, o.value(), o.value()),
+            LegalOp::Fmaximum => self.lower_fp_binary(inst, res_ty, FpAluOp::Fmax, pat, o.value(), o.value()),
 
-            Op::Frem => {
+            LegalOp::Frem => {
                 let a = o.value();
                 let b = o.value();
                 self.lower_frem(inst, a, b, res_ty, scratch_pairs)?;
             }
 
-            Op::Fneg => self.lower_fp_unary(inst, res_ty, FpAluOp::Neg, o.value()),
-            Op::Fabs => self.lower_fp_unary(inst, res_ty, FpAluOp::Abs, o.value()),
-            Op::Sqrt => self.lower_fp_unary(inst, res_ty, FpAluOp::Sqrt, o.value()),
-            Op::Floor => self.lower_fp_unary(inst, res_ty, FpAluOp::RintM, o.value()),
-            Op::Ceil => self.lower_fp_unary(inst, res_ty, FpAluOp::RintP, o.value()),
-            Op::Ftrunc => self.lower_fp_unary(inst, res_ty, FpAluOp::RintZ, o.value()),
-            Op::Nearest => self.lower_fp_unary(inst, res_ty, FpAluOp::RintN, o.value()),
-            Op::Fround => self.lower_fp_unary(inst, res_ty, FpAluOp::RintA, o.value()),
+            LegalOp::Fneg => self.lower_fp_unary(inst, res_ty, FpAluOp::Neg, o.value()),
+            LegalOp::Fabs => self.lower_fp_unary(inst, res_ty, FpAluOp::Abs, o.value()),
+            LegalOp::Sqrt => self.lower_fp_unary(inst, res_ty, FpAluOp::Sqrt, o.value()),
+            LegalOp::Floor => self.lower_fp_unary(inst, res_ty, FpAluOp::RintM, o.value()),
+            LegalOp::Ceil => self.lower_fp_unary(inst, res_ty, FpAluOp::RintP, o.value()),
+            LegalOp::Ftrunc => self.lower_fp_unary(inst, res_ty, FpAluOp::RintZ, o.value()),
+            LegalOp::Nearest => self.lower_fp_unary(inst, res_ty, FpAluOp::RintN, o.value()),
+            LegalOp::Fround => self.lower_fp_unary(inst, res_ty, FpAluOp::RintA, o.value()),
 
-            Op::Fma | Op::Fmuladd => {
+            LegalOp::Fma | LegalOp::Fmuladd => {
                 let a = o.value();
                 let b = o.value();
                 let c = o.value();
@@ -9841,16 +9430,11 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let br = self.get_val(b, false);
                 let cr = self.get_val(c, false);
                 let dst = self.alloc_res_vreg(inst, res_ty);
-                if let Some(SplatKind::Float { elem_size }) = splat {
-                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Mov, cr, None, 0);
-                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Fmla, ar, Some(br), elem_size);
-                } else {
-                    self.push_fp_alu(FpAluOp::Madd, dst, ar, Some(br), Some(cr), res_ty == Ty::F64);
-                }
+                self.push_fp_alu(FpAluOp::Madd, dst, ar, Some(br), Some(cr), res_ty == Ty::F64);
             }
 
-            Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect
-            | Op::TailCall | Op::TailCallIndirect => {
+            LegalOp::Call | LegalOp::CallIndirect | LegalOp::Invoke | LegalOp::InvokeIndirect
+            | LegalOp::TailCall | LegalOp::TailCallIndirect => {
                 let callee = if matches!(op, Op::Call | Op::Invoke | Op::TailCall) {
                     CallCallee::Direct(o.reference())
                 } else {
@@ -9873,7 +9457,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
 
-            Op::Resume => {
+            LegalOp::Resume => {
                 let exc = o.value();
                 let exc_r = self.get_val(exc, true);
                 self.mfunc.push_parallel_copy(&[(MReg::gpr(0), exc_r)], MInstFlags::NONE);
@@ -9888,7 +9472,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 );
             }
 
-            Op::Jump => {
+            LegalOp::Jump => {
                 let tgt = o.target();
                 let dst_mblk = at(self.block_sel.mblocks(), tgt.block.index(), MBlock(0));
                 let is_poll = self.is_osr_back_edge(tgt.block);
@@ -9909,21 +9493,21 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 self.push_op(MOp::B { target: dst_mblk }, MInstFlags::TERMINATOR);
             }
 
-            Op::Br => {
+            LegalOp::Br => {
                 let cond_val = o.value();
                 let then_tgt = o.target();
                 let else_tgt = o.target();
                 self.lower_br(cond_val, then_tgt, else_tgt, next_lir_blk)?;
             }
 
-            Op::Switch => {
+            LegalOp::Switch => {
                 let scrut = o.value();
                 let default_tgt = o.target();
                 let cases = o.cases(scrut);
                 self.lower_switch(scrut, default_tgt, cases, scratch_pairs)?;
             }
 
-            Op::Return => {
+            LegalOp::Return => {
                 let vals = o.values();
                 scratch_pairs.0.clear();
                 let mut gpr_r: u8 = 0;
@@ -9955,7 +9539,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 self.push_op(MOp::Ret, MInstFlags::TERMINATOR);
             }
 
-            Op::Unreachable => {
+            LegalOp::Unreachable => {
                 let imm = u16_of(BRK_UNREACHABLE).ok_or_else(|| refuse(Some(inst), "trap code exceeds BRK immediate"))?;
                 let trap_idx = u32_of(self.trap_kinds.len())
                     .ok_or(TierError::TooLarge { tier: TIER, what: "trap table rows" })?;
@@ -9984,7 +9568,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 self.mfunc.attach_note(mi, MNoteKind::Trap { trap_idx });
             }
 
-            Op::Trap => {
+            LegalOp::Trap => {
                 let code = o.imm();
                 let imm = u16_of(code).ok_or_else(|| refuse(Some(inst), "trap code exceeds BRK immediate"))?;
                 self.push_op(
@@ -9993,31 +9577,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 );
             }
 
-            Op::Asm
-            | Op::AsmBr
-            | Op::Fcopysign
-            | Op::Vconst
-            | Op::FrameAddress
-            | Op::ReturnAddress
-            | Op::StackPointer
-            | Op::Suspend
-            | Op::Cancelled
-            | Op::MaskedLoad
-            | Op::MaskedStore
-            | Op::Gather
-            | Op::Scatter
-            | Op::ReduceMul
-            | Op::ReduceFmul
-            | Op::ReduceFmin
-            | Op::ReduceFmax
-            | Op::AddrSpaceCast
-            | Op::GpuBarrier
-            | Op::SubgroupOp
-            | Op::GpuBuiltin
-            | Op::GpuDiscard
-            | Op::GpuDeriv
-            | Op::TexSample
-            | Op::RayQuery => return Err(refuse(Some(inst), op.name())),
+            LegalOp::Asm | LegalOp::AsmBr | LegalOp::FrameAddress | LegalOp::ReturnAddress
+            | LegalOp::StackPointer | LegalOp::NonCpu(_) => return Err(refuse(Some(inst), op.name())),
         }
 
         Ok(())
@@ -10289,7 +9850,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             })
         } else if op == Op::Zext {
             let inner = self.view.operands(vi).value();
-            let plan = ConversionPlan::for_misel(op, self.view.ty(inner), self.view.ty(val));
+            let plan = ConversionPlan::plan_op(op, self.view.ty(inner), self.view.ty(val));
             matches!(plan, Ok(ConversionPlan { clean: InputClean::Zero { bits }, .. }) if bits <= to_bits)
         } else if op == Op::And {
             let mut o = self.view.operands(vi);
@@ -10804,11 +10365,27 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         Ok(())
     }
 
+    /// A conversion involving a 128-bit lane can have only one input lane.
+    fn conversion_input_lane(&mut self, inst: usize, ty: Ty, input: MReg) -> Result<MReg, TierError> {
+        if !ty.is_vector() {
+            return Ok(input);
+        }
+        let kind = conversion_vector_kind(ty).ok_or_else(|| refuse(Some(inst), "invalid wide input"))?;
+        let class = vreg_class_for_ty(ty.lane()).ok_or_else(|| refuse(Some(inst), "invalid input lane"))?;
+        let lane = self.mfunc.alloc_vreg(class);
+        emit_vec_extract_raw(&mut self.mfunc, lane, input, kind, 0);
+        Ok(MReg::V(lane))
+    }
+
     fn lower_i128_to_fp(&mut self, inst: usize, signed: bool, a: Value, res_ty: Ty) -> Result<(), TierError> {
-        let double = res_ty == Ty::F64;
+        let double = res_ty.lane() == Ty::F64;
         let target = self.targets.intern_c_name(i128_to_fp_name(signed, double))?;
         let src = self.get_i128_pair(a, true);
-        let dst = self.alloc_res_vreg(inst, res_ty);
+        let dst = if res_ty.is_vector() {
+            self.mfunc.alloc_vreg(if double { VRegClass::Fp64 } else { VRegClass::Fp32 })
+        } else {
+            self.alloc_res_vreg(inst, res_ty)
+        };
         self.live_cmp = None;
         self.has_calls = true;
         let opts = self.opts;
@@ -10819,14 +10396,19 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             src,
             double,
         );
+        if res_ty.is_vector() {
+            self.bind_alias_vreg(inst, MReg::V(dst), res_ty);
+        }
         Ok(())
     }
 
     fn lower_fp_to_i128(&mut self, inst: usize, signed: bool, flags: Flags, a: Value) -> Result<(), TierError> {
-        let double = self.view.ty(a) == Ty::F64;
+        let src_ty = self.view.ty(a);
+        let double = src_ty.lane() == Ty::F64;
         let target = self.targets.intern_c_name(fp_to_i128_name(signed, double))?;
         let ar = self.get_val(a, false);
-        let dst = self.alloc_i128_pair(inst);
+        let ar = self.conversion_input_lane(inst, src_ty, ar)?;
+        let dst = if src_ty.is_vector() { alloc_word_pair(&mut self.mfunc) } else { self.alloc_i128_pair(inst) };
         self.live_cmp = None;
         self.has_calls = true;
         let block_weights = &mut self.block_weights;
@@ -10844,6 +10426,10 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             ar,
             double,
         );
+        if src_ty.is_vector() {
+            let result = self.alloc_res_vreg(inst, ty_at(self.view, inst));
+            emit_i128_pack_raw(&mut self.mfunc, result, (MReg::V(dst.0), MReg::V(dst.1)));
+        }
         Ok(())
     }
 
@@ -11024,13 +10610,30 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         )
     }
 
-    /// Lowers `Op::Insert` into a 128-bit NEON vector lane (`ins vd.T[lane], rn` or `ins vd.T[lane], vn.T[0]`).
-    fn lower_vec_insert(&mut self, inst: usize, vec_v: Value, val_v: Value, lane: u32, res_ty: Ty) {
-        let Some(kind @ (SplatKind::Int { .. } | SplatKind::Float { .. })) = splat_kind_for_ty(res_ty) else { return };
+    fn bind_single_i128_lane(&mut self, inst: usize, res_ty: Ty, value: Value) {
+        if self.i128_has_q128(value) {
+            let src = self.get_val(value, false);
+            self.bind_alias_vreg(inst, src, res_ty);
+        } else {
+            self.pack_i128_vector(inst, res_ty, value);
+        }
+    }
+
+    fn lower_vec_insert(&mut self, inst: usize, vec_v: Value, val_v: Value, lane: u32, res_ty: Ty) -> Result<(), TierError> {
+        let kind = conversion_vector_kind(res_ty).ok_or_else(|| refuse(Some(inst), "invalid vector insert"))?;
+        let lane = u8_of(lane).ok_or_else(|| refuse(Some(inst), "invalid insert lane"))?;
+        if matches!(kind, SplatKind::Identity128) {
+            self.bind_single_i128_lane(inst, res_ty, val_v);
+            return Ok(());
+        }
         let vs = self.get_val(vec_v, false);
-        let lane_value = self.get_val(val_v, matches!(kind, SplatKind::Int { .. }));
+        let mut lane_value = self.get_val(val_v, matches!(kind, SplatKind::Int { .. }));
+        if let Some(size) = mask_size(res_ty) {
+            lane_value = canonical_mask_lane(&mut self.mfunc, lane_value, size);
+        }
         let dst = self.alloc_res_vreg(inst, res_ty);
-        emit_vec_insert_raw(&mut self.mfunc, dst, vs, lane_value, kind, u8_of(lane).unwrap_or(0));
+        emit_vec_insert_raw(&mut self.mfunc, dst, vs, lane_value, kind, lane);
+        Ok(())
     }
 
     fn push_c_abi_call(&mut self, op: MOp) -> MInst {
@@ -11298,6 +10901,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             AbiLoc::Stack { off, access } => {
                 let size = mem_size_for_ty(access).ok_or_else(|| refuse(None, "invalid ABI stack access width"))?;
                 let sr = scalar(self, !size.is_fp_or_vec());
+                let sr = if size == MemSize::D64 && self.view.ty(arg_val).is_vector() {
+                    let tmp = self.mfunc.alloc_vreg(VRegClass::Fp64);
+                    push_vec_alu(&mut self.mfunc, tmp, VecAluOp::Mov, sr, None, 0);
+                    MReg::V(tmp)
+                } else {
+                    sr
+                };
                 let addr = self.addr_sp_off(off, size);
                 self.push_op(MOp::Str { src: sr, addr, size }, MInstFlags::MEM_WRITE);
             }
@@ -11495,7 +11105,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     return Err(refuse(Some(inst), "multi-return call vreg allocation failed"));
                 };
                 let dst_v = VReg(dst_id);
-                if is_scalar_fp(ty) || is_vec128(ty) {
+                if is_scalar_fp(ty) || ty.is_vector() {
                     with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::V(dst_v), MReg::vec(fp_r))); }
                     fp_r += 1;
                 } else {
@@ -11534,7 +11144,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 scratch_pairs.0.push((MReg::V(dst_hi), MReg::gpr(1)));
             }
             emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
-        } else if is_vec128(res_ty) {
+        } else if res_ty.is_vector() {
             self.bind_alias_vreg(inst, MReg::vec(0), res_ty);
         } else if res_ty != Ty::NONE {
             let dst = self.alloc_res_vreg(inst, res_ty);
@@ -11666,10 +11276,8 @@ fn match_neon_long(
         return None;
     }
     let a = view.operands(x.index()).value();
-    let plan = ConversionPlan::for_misel(ext, view.ty(a), ty).ok()?;
-    let ConversionAction::Extend { signed, .. } = plan.action else {
-        return None;
-    };
+    let Ok(ConversionPlan { action: ConversionAction::Extend { signed, .. }, .. }) =
+        ConversionPlan::plan_op(ext, view.ty(a), ty) else { return None };
     let b = view.operands(y.index()).value();
     if !is_narrow_int_vec(view.ty(a)) || view.ty(a).bits(64) != 64 || view.ty(b) != view.ty(a) {
         return None;
@@ -11865,7 +11473,7 @@ fn match_patterns<'id>(
             let p = o.value();
             (p, o.offset(), view.ty(v))
         };
-        let Some(size) = mem_size_for_ty(mem_ty) else {
+        let Some(size) = memory_access_ty(mem_ty).and_then(mem_size_for_ty) else {
             continue;
         };
         let pi = ptr.index();
@@ -11998,7 +11606,7 @@ fn match_patterns<'id>(
                 && !flag_at(flags, ii, SelInstFlags::SKIP, true)
             {
                 let src = view.operands(ii).value();
-                let plan = ConversionPlan::for_misel(Op::Zext, view.ty(src), view.ty(idx));
+                let plan = ConversionPlan::plan_op(Op::Zext, view.ty(src), view.ty(idx));
                 if matches!(plan, Ok(ConversionPlan { clean: InputClean::Zero { bits: 32 }, .. }))
                     && src.index() < n
                     && !flag_at(flags, src.index(), SelInstFlags::SKIP, true)
@@ -12059,8 +11667,8 @@ fn match_patterns<'id>(
         let b = at(inst_block, inst, 0);
         let op = view.op(inst);
         let res_ty = ty_at(view, inst);
-        if is_q128_ty(res_ty) {
-            if matches!(op, Op::Add | Op::Mul) {
+        if res_ty.is_vector() || res_ty == Ty::I128 {
+            if is_vec128(res_ty) && matches!(op, Op::Add | Op::Mul) {
                 if let Some(long) = match_neon_long(view, inst, inst_block, use_count, flags, pattern, dotprod) {
                     set(pattern, inst, long);
                 }
@@ -12367,8 +11975,9 @@ fn match_ext_operand(view: &View<'_>, ci: usize, flags: &[SelInstFlags]) -> Opti
     if flag_at(flags, src.index(), SelInstFlags::SKIP, true) {
         return None;
     }
-    let plan = ConversionPlan::for_misel(op, view.ty(src), ty_at(view, ci)).ok()?;
-    let ext = match plan.clean {
+    let Ok(ConversionPlan { shape: ConversionShape::Scalar, clean, .. }) =
+        ConversionPlan::plan_op(op, view.ty(src), ty_at(view, ci)) else { return None };
+    let ext = match clean {
         InputClean::Sign { bits: 32, wide: true } => MExt::Sxtw,
         InputClean::Zero { bits: 32 } => MExt::Uxtw,
         InputClean::Zero { bits: 16 } => MExt::Uxth,
@@ -12723,7 +12332,7 @@ fn select_mfunc_ssa<'a>(
                 }
                 let op = view.op(inst);
                 let mut o = view.operands(inst);
-                let is_q = if matches!(op, Op::Freeze | Op::Bitcast) {
+                let is_q = if matches!(op, Op::Freeze | Op::Bitcast | Op::Extract) {
                     let src = o.value();
                     view.ty(src).is_vector() || flag_at(flags, src.index(), SelInstFlags::I128_IS_Q128, false)
                 } else if op == Op::Select {
@@ -13080,8 +12689,12 @@ fn select_mfunc_ssa<'a>(
             for &(dst_v, caller_off, size, bits) in stack_loads.iter() {
                 with alloc = alloc { sel.incoming_stack_params.0.push(IncomingStackParam { caller_off, size }); }
                 let needs_mask = !size.is_fp_or_vec() && bits < 64 && (bits < 32 || size == MemSize::X64);
+                let short = size == MemSize::D64
+                    && sel.mfunc.vreg_class().get(to_idx(dst_v.0)) == Some(&VRegClass::Vec128);
                 let load_dst = if needs_mask {
                     sel.mfunc.alloc_vreg(VRegClass::Gpr32)
+                } else if short {
+                    sel.mfunc.alloc_vreg(VRegClass::Fp64)
                 } else {
                     dst_v
                 };
@@ -13096,7 +12709,9 @@ fn select_mfunc_ssa<'a>(
                     },
                     MInstFlags::MEM_READ.union(MInstFlags::PINNED),
                 );
-                if needs_mask {
+                if short {
+                    push_vec_alu(&mut sel.mfunc, dst_v, VecAluOp::Mov, MReg::V(load_dst), None, 0);
+                } else if needs_mask {
                     let Ok(()) = emit_narrow_copy(
                         &mut MFuncRefSink::new(&mut sel.mfunc), dst_v, MReg::V(load_dst), bits,
                     );
@@ -14163,7 +13778,10 @@ fn push_sfi_raw_barrier(out: &mut MFunc<'_>, word: u32) {
 
 /// Emits 1..=4 strictly 64-bit `MOVZ`/`MOVK` raw words (never `MOVN` or `ORR #imm`) into `rd`,
 /// staying 100% inside Lean 4's verified `Armv8Isa.decode` subset.
-fn push_sfi_mov_imm64(out: &mut MFunc<'_>, rd: u8, imm: u64) {
+fn push_sfi_mov_imm64(out: &mut MFunc<'_>, writes: &mut RegSet, rd: u8, imm: u64) {
+    if matches!(rd, 16 | 17) {
+        *writes = writes.with(Reg(rd));
+    }
     let rd_u32 = u32::from(rd & 31);
     let defs_gpr = if rd < 31 { 1u32 << rd_u32 } else { 0 };
     let mut emitted_first = false;
@@ -14241,12 +13859,14 @@ fn push_sfi_add(out: &mut MFunc<'_>, dst: MReg, rn: MReg, rm: MReg) {
 ///   csdb`), returning `[x26, scratch]` (`shift: 0`).
 fn emit_sfi_tenant_addr(
     out: &mut MFunc<'_>,
+    writes: &mut RegSet,
     active_blk: &mut MBlock,
     sfi: super::SfiEmitConfig,
     addr: AddrMode,
     scratch: PReg,
     trap_blk: Option<MBlock>,
 ) -> AddrMode {
+    let start = out.ops.len();
     let sc = MReg::p(scratch);
     let mask_reg = MReg::gpr(sfi.slice_mask_reg);
     let base_reg = MReg::gpr(sfi.slice_base_reg);
@@ -14266,7 +13886,7 @@ fn emit_sfi_tenant_addr(
                 rn
             } else if rn == MReg::XZR {
                 // ADD/SUB immediate interpret register 31 as SP, never as zero.
-                push_sfi_mov_imm64(out, scratch_num, i64::from(off).cast_unsigned());
+                push_sfi_mov_imm64(out, writes, scratch_num, i64::from(off).cast_unsigned());
                 sc
             } else if matches!(off, 0..=4095) {
                 let imm12 = u16::try_from(off).unwrap_or(0);
@@ -14283,7 +13903,7 @@ fn emit_sfi_tenant_addr(
                 );
                 sc
             } else {
-                push_sfi_mov_imm64(out, scratch_num, i64::from(off).cast_unsigned());
+                push_sfi_mov_imm64(out, writes, scratch_num, i64::from(off).cast_unsigned());
                 push_sfi_add(out, sc, rn, sc);
                 sc
             }
@@ -14298,7 +13918,7 @@ fn emit_sfi_tenant_addr(
             }
         }
         AddrMode::ScaledIdx { base, idx, shift } => {
-            push_sfi_mov_imm64(out, scratch_num, u64::from(shift));
+            push_sfi_mov_imm64(out, writes, scratch_num, u64::from(shift));
             out.push_inst(
                 MOp::ShiftVar { dst: sc, rn: idx, rm: sc, kind: ShiftKind::Lsl, wide: true },
                 MInstFlags::PINNED,
@@ -14313,7 +13933,7 @@ fn emit_sfi_tenant_addr(
             if uxtw && shift == 0 && base == base_reg && direct_idx(idx) {
                 idx
             } else {
-                push_sfi_mov_imm64(out, scratch_num, 0xffff_ffff);
+                push_sfi_mov_imm64(out, writes, scratch_num, 0xffff_ffff);
                 out.push_inst(sfi_logical(sc, idx, sc, LogicalKind::And), MInstFlags::PINNED);
                 for _ in 0..shift {
                     push_sfi_add(out, sc, sc, sc);
@@ -14325,6 +13945,10 @@ fn emit_sfi_tenant_addr(
             }
         }
     };
+    // A direct UXTW index needs no scratch write.
+    if !uxtw || out.ops.len() != start {
+        *writes = writes.with(Reg(scratch_num));
+    }
     if uxtw {
         return AddrMode::UxtwIdx { base: base_reg, idx: index, shift: 0 };
     }
@@ -14376,7 +14000,7 @@ fn push_sfi_barriers(out: &mut MFunc<'_>, bytes: &[u8]) {
     }
 }
 
-fn sfi_shifted_operand(out: &mut MFunc<'_>, rm: MReg, shift: Option<MShift>) -> MReg {
+fn sfi_shifted_operand(out: &mut MFunc<'_>, writes: &mut RegSet, rm: MReg, shift: Option<MShift>) -> MReg {
     let Some(sh) = shift else { return rm };
     let kind = match sh {
         MShift::Lsl(_) => ShiftKind::Lsl,
@@ -14384,13 +14008,14 @@ fn sfi_shifted_operand(out: &mut MFunc<'_>, rm: MReg, shift: Option<MShift>) -> 
         MShift::Asr(_) => ShiftKind::Asr,
     };
     let tmp = MReg::p(PReg::X17);
-    push_sfi_mov_imm64(out, 17, u64::from(sh.amount()));
+    push_sfi_mov_imm64(out, writes, 17, u64::from(sh.amount()));
     out.push_inst(MOp::ShiftVar { dst: tmp, rn: rm, rm: tmp, kind, wide: true }, MInstFlags::PINNED);
     tmp
 }
 
 /// ANDS and TST both set flags by comparing the masked result against zero.
-fn push_sfi_test(out: &mut MFunc<'_>, dst: MReg, rn: MReg, rm: MReg) {
+fn push_sfi_test(out: &mut MFunc<'_>, writes: &mut RegSet, dst: MReg, rn: MReg, rm: MReg) {
+    *writes = writes.with(Reg(17));
     let tmp = MReg::p(PReg::X17);
     out.push_inst(sfi_logical(tmp, rn, rm, LogicalKind::And), MInstFlags::PINNED);
     if dst != MReg::XZR {
@@ -14423,13 +14048,13 @@ fn push_sfi_fuel_guard(out: &mut MFunc<'_>, fuel: MReg, weight: u16, trap: MBloc
 ///    backedge trampolines. Instruction-metered SFI adds unsigned guards after final encoding,
 ///    where each hardened block's actual instruction count is known.
 ///
-/// Return the fuel register when either mode writes it after register allocation.
+/// Return all scratch and fuel registers written by SFI after register allocation.
 fn lower_sfi_mfunc<'a>(
     func: &mut MFunc<'a>,
     sfi: super::SfiEmitConfig,
     #[cfg(feature = "sfi")] metering: &mut Option<super::sfi_meter::Metering>,
     alloc: Alloc<'a>,
-) -> Result<Option<blaze_tier::Reg>, TierError> {
+) -> Result<RegSet, TierError> {
     #[cfg(not(feature = "sfi"))]
     if sfi.instruction_metering {
         return Err(TierError::Refused {
@@ -14478,7 +14103,8 @@ fn lower_sfi_mfunc<'a>(
 
     // Pre-scan to determine whether the shared cold trap block is needed.
     let mut need_trap_blk = false;
-    let mut writes_fuel = sfi.instruction_metering;
+    let fuel = Reg(sfi.fuel_reg);
+    let mut writes = if sfi.instruction_metering { RegSet::EMPTY.with(fuel) } else { RegSet::EMPTY };
     let mut extra_sfi_insts = 64usize;
     let mut extra_sfi_blocks = 4usize;
     let mut pending_backedge_cap = 0usize;
@@ -14498,7 +14124,7 @@ fn lower_sfi_mfunc<'a>(
                 | MOp::Tbnz { target, .. } = op
             {
                 if is_backedge(target, cur_p) {
-                    writes_fuel = true;
+                    writes = writes.with(fuel);
                     need_trap_blk = true;
                     extra_sfi_insts = extra_sfi_insts.saturating_add(8);
                     if !matches!(op, MOp::B { .. }) {
@@ -14513,6 +14139,8 @@ fn lower_sfi_mfunc<'a>(
                 }
             } else if matches!(op, MOp::MovImm { .. } | MOp::Ret) {
                 extra_sfi_insts = extra_sfi_insts.saturating_add(8);
+            } else if matches!(op, MOp::Mov { wide: false, .. }) {
+                extra_sfi_insts = extra_sfi_insts.saturating_add(2);
             }
         }
     }
@@ -14582,10 +14210,16 @@ fn lower_sfi_mfunc<'a>(
                         MReg::P(p) => sfi_preg_gpr_num(p),
                         MReg::V(_) => 17,
                     };
-                    push_sfi_mov_imm64(&mut framed, rd, if wide { imm } else { imm & 0xffff_ffff });
+                    push_sfi_mov_imm64(&mut framed, &mut writes, rd, if wide { imm } else { imm & 0xffff_ffff });
                     continue;
                 }
-                MOp::Mov { dst, src, .. } => MOp::Mov { dst, src, wide: true },
+                MOp::Mov { wide: true, .. } => op,
+                MOp::Mov { dst, src, wide: false } => {
+                    // Preserve the W write's zero-extension using only verified 64-bit operations.
+                    let scratch = if src == tmp { PReg::X16 } else { PReg::X17 };
+                    push_sfi_mov_imm64(&mut framed, &mut writes, sfi_preg_gpr_num(scratch), u64::from(u32::MAX));
+                    sfi_logical(dst, src, MReg::p(scratch), LogicalKind::And)
+                }
                 MOp::AddImm { dst, rn, imm12, shift12, sets_flags, .. } => {
                     MOp::AddImm { dst, rn, imm12, shift12, wide: true, sets_flags }
                 }
@@ -14593,37 +14227,38 @@ fn lower_sfi_mfunc<'a>(
                     MOp::SubImm { dst, rn, imm12, shift12, wide: true, sets_flags }
                 }
                 MOp::AddReg { dst, rn, rm, shift, sets_flags, .. } => {
-                    let rhs = sfi_shifted_operand(&mut framed, rm, shift);
+                    let rhs = sfi_shifted_operand(&mut framed, &mut writes, rm, shift);
                     MOp::AddReg { dst, rn, rm: rhs, shift: None, wide: true, sets_flags }
                 }
                 MOp::SubReg { dst, rn, rm, shift, sets_flags, .. } => {
-                    let rhs = sfi_shifted_operand(&mut framed, rm, shift);
+                    let rhs = sfi_shifted_operand(&mut framed, &mut writes, rm, shift);
                     MOp::SubReg { dst, rn, rm: rhs, shift: None, wide: true, sets_flags }
                 }
                 MOp::LogicalImm { dst, rn, imm, kind, wide } => {
-                    push_sfi_mov_imm64(&mut framed, 17, if wide { imm } else { imm & 0xffff_ffff });
+                    push_sfi_mov_imm64(&mut framed, &mut writes, 17, if wide { imm } else { imm & 0xffff_ffff });
                     match kind {
                         LogicalKind::Ands => {
-                            push_sfi_test(&mut framed, dst, rn, tmp);
+                            push_sfi_test(&mut framed, &mut writes, dst, rn, tmp);
                             continue;
                         }
                         LogicalKind::And | LogicalKind::Orr | LogicalKind::Eor => sfi_logical(dst, rn, tmp, kind),
                     }
                 }
                 MOp::LogicalReg { dst, rn, rm, shift, invert_rm, kind, .. } => {
-                    let mut rhs = sfi_shifted_operand(&mut framed, rm, shift);
+                    let mut rhs = sfi_shifted_operand(&mut framed, &mut writes, rm, shift);
                     if invert_rm {
                         let scratch = if rhs == tmp { PReg::X16 } else { PReg::X17 };
-                        push_sfi_mov_imm64(&mut framed, sfi_preg_gpr_num(scratch), u64::MAX);
+                        push_sfi_mov_imm64(&mut framed, &mut writes, sfi_preg_gpr_num(scratch), u64::MAX);
                         framed.push_inst(
                             sfi_logical(tmp, rhs, MReg::p(scratch), LogicalKind::Eor),
                             MInstFlags::PINNED,
                         );
+                        writes = writes.with(Reg(17));
                         rhs = tmp;
                     }
                     match kind {
                         LogicalKind::Ands => {
-                            push_sfi_test(&mut framed, dst, rn, rhs);
+                            push_sfi_test(&mut framed, &mut writes, dst, rn, rhs);
                             continue;
                         }
                         LogicalKind::And | LogicalKind::Orr | LogicalKind::Eor => sfi_logical(dst, rn, rhs, kind),
@@ -14633,15 +14268,15 @@ fn lower_sfi_mfunc<'a>(
                 MOp::Ubfm { dst, rn, immr, imms, wide } => {
                     let bits = if wide { 64u8 } else { 32u8 };
                     if imms == bits - 1 {
-                        push_sfi_mov_imm64(&mut framed, 17, u64::from(immr));
+                        push_sfi_mov_imm64(&mut framed, &mut writes, 17, u64::from(immr));
                         MOp::ShiftVar { dst, rn, rm: tmp, kind: ShiftKind::Lsr, wide: true }
                     } else if imms.wrapping_add(1) == immr {
-                        push_sfi_mov_imm64(&mut framed, 17, u64::from(bits.saturating_sub(immr)));
+                        push_sfi_mov_imm64(&mut framed, &mut writes, 17, u64::from(bits.saturating_sub(immr)));
                         MOp::ShiftVar { dst, rn, rm: tmp, kind: ShiftKind::Lsl, wide: true }
                     } else if immr == 0 {
                         let width = u32::from(imms) + 1;
                         let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
-                        push_sfi_mov_imm64(&mut framed, 17, mask);
+                        push_sfi_mov_imm64(&mut framed, &mut writes, 17, mask);
                         sfi_logical(dst, rn, tmp, LogicalKind::And)
                     } else {
                         MOp::Ubfm { dst, rn, immr, imms, wide: true }
@@ -14653,23 +14288,24 @@ fn lower_sfi_mfunc<'a>(
                 MOp::Sdiv { dst, rn, rm, .. } => MOp::Sdiv { dst, rn, rm, wide: true },
                 MOp::CmpImm { rn, imm12, shift12, .. } => MOp::CmpImm { rn, imm12, shift12, wide: true },
                 MOp::CmpReg { rn, rm, shift, .. } => {
-                    let rhs = sfi_shifted_operand(&mut framed, rm, shift);
+                    let rhs = sfi_shifted_operand(&mut framed, &mut writes, rm, shift);
                     MOp::CmpReg { rn, rm: rhs, shift: None, wide: true }
                 }
                 MOp::TstImm { rn, imm, wide } => {
-                    push_sfi_mov_imm64(&mut framed, 17, if wide { imm } else { imm & 0xffff_ffff });
-                    push_sfi_test(&mut framed, MReg::XZR, rn, tmp);
+                    push_sfi_mov_imm64(&mut framed, &mut writes, 17, if wide { imm } else { imm & 0xffff_ffff });
+                    push_sfi_test(&mut framed, &mut writes, MReg::XZR, rn, tmp);
                     continue;
                 }
                 MOp::TstReg { rn, rm, .. } => {
-                    push_sfi_test(&mut framed, MReg::XZR, rn, rm);
+                    push_sfi_test(&mut framed, &mut writes, MReg::XZR, rn, rm);
                     continue;
                 }
                 MOp::Csel { dst, rn, rm, cond, .. } => MOp::Csel { dst, rn, rm, cond, wide: true },
                 MOp::Csinc { dst, rn, rm, cond, .. } => {
                     if rm == MReg::XZR {
-                        push_sfi_mov_imm64(&mut framed, 17, 1);
+                        push_sfi_mov_imm64(&mut framed, &mut writes, 17, 1);
                     } else {
+                        writes = writes.with(Reg(17));
                         framed.push_inst(
                             MOp::AddImm { dst: tmp, rn: rm, imm12: 1, shift12: false, wide: true, sets_flags: false },
                             MInstFlags::PINNED,
@@ -14678,13 +14314,14 @@ fn lower_sfi_mfunc<'a>(
                     MOp::Csel { dst, rn, rm: tmp, cond, wide: true }
                 }
                 MOp::Csinv { dst, rn, rm, cond, .. } => {
-                    push_sfi_mov_imm64(&mut framed, 17, u64::MAX);
+                    push_sfi_mov_imm64(&mut framed, &mut writes, 17, u64::MAX);
                     if rm != MReg::XZR {
                         framed.push_inst(sfi_logical(tmp, rm, tmp, LogicalKind::Eor), MInstFlags::PINNED);
                     }
                     MOp::Csel { dst, rn, rm: tmp, cond, wide: true }
                 }
                 MOp::Csneg { dst, rn, rm, cond, .. } => {
+                    writes = writes.with(Reg(17));
                     framed.push_inst(
                         MOp::SubReg { dst: tmp, rn: MReg::XZR, rm, shift: None, wide: true, sets_flags: false },
                         MInstFlags::PINNED,
@@ -14717,7 +14354,9 @@ fn lower_sfi_mfunc<'a>(
                         } else {
                             PReg::X17
                         };
-                        let safe_addr = emit_sfi_tenant_addr(&mut framed, &mut active_blk, sfi, addr, scratch, trap_blk);
+                        let safe_addr = emit_sfi_tenant_addr(
+                            &mut framed, &mut writes, &mut active_blk, sfi, addr, scratch, trap_blk,
+                        );
                         if store {
                             MOp::Str { src: reg, addr: safe_addr, size }
                         } else {
@@ -14735,7 +14374,7 @@ fn lower_sfi_mfunc<'a>(
                 MOp::Cbz { rt, target, .. } => MOp::Cbz { rt, target: branch_target(&mut framed, target), wide: true },
                 MOp::Cbnz { rt, target, .. } => MOp::Cbnz { rt, target: branch_target(&mut framed, target), wide: true },
                 MOp::Tbz { rt, bit, target } | MOp::Tbnz { rt, bit, target } => {
-                    push_sfi_mov_imm64(&mut framed, 17, 1u64 << (bit & 63));
+                    push_sfi_mov_imm64(&mut framed, &mut writes, 17, 1u64 << (bit & 63));
                     framed.push_inst(sfi_logical(tmp, rt, tmp, LogicalKind::And), MInstFlags::PINNED);
                     let eff_target = branch_target(&mut framed, target);
                     if matches!(op, MOp::Tbz { .. }) {
@@ -14819,7 +14458,7 @@ fn lower_sfi_mfunc<'a>(
             bounds_trap: trap_blk,
         });
     }
-    Ok(writes_fuel.then_some(blaze_tier::Reg(sfi.fuel_reg)))
+    Ok(writes)
 }
 
 // -----------------------------------------------------------------------------
@@ -15098,6 +14737,45 @@ mod tests {
             internal_fast_calls: &[],
             fast_mode: false,
             sfi: None,
+        }
+    }
+
+    #[test]
+    fn preserve_all_refuses_singleton_i128_runtime_conversions() {
+        use crate::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts, direct_op_admission};
+        use crate::opt::tests::conversion_leaf;
+
+        let alloc = test_alloc();
+        let wide = must_some(Ty::vector(Scalar::I128, 1));
+        let opts = MIseOpts { preserve_all_cold: true, ..default_opts() };
+        for elem in [Scalar::F32, Scalar::F64] {
+            let fp = must_some(Ty::vector(elem, 1));
+            for (op, src, dst) in [
+                (Op::SitoFp, wide, fp), (Op::UitoFp, wide, fp),
+                (Op::FptoSi, fp, wide), (Op::FptoUi, fp, wide),
+            ] {
+                let mut full = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                conversion_leaf(&mut full, Conv::C, op, src, dst, Flags::NONE);
+                let function = must_ok(full.finish_verified());
+                let view = function.verified().view();
+                must_ok(super::check_misel_subset(&view, &NoNames, default_opts()));
+                let reason = crate::test_support::must_err(super::plan_a64_conversion(op, src, dst, true));
+                for has_tls in [false, true] {
+                    assert_eq!(direct_op_admission(op, dst, 0, &[], |_| src, has_tls), Err(reason));
+                }
+                let refusal = super::check_misel_subset(&view, &NoNames, opts);
+                assert!(matches!(refusal, Err(TierError::Refused { inst: Some(1), .. })), "{refusal:?}");
+
+                let mut direct = DirectIselOpts::new(MAC_ARM64, CallMode::GotSlot);
+                direct.preserve_all_cold = true;
+                let sink = DirectFastIselSink::new(&NoNames, direct, alloc);
+                let mut stream = Builder::with_sink(64, alloc, sink);
+                conversion_leaf(&mut stream, Conv::C, op, src, dst, Flags::NONE);
+                assert!(matches!(
+                    must_ok(stream.finish_sink()),
+                    Err(DirectIselError::UnsupportedOp { op: rejected, inst: 1, what }) if rejected == op && what == reason
+                ));
+            }
         }
     }
 
@@ -15777,10 +15455,10 @@ mod tests {
     }
 
     #[test]
-    fn misel_refuses_unsupported_ops_cleanly_and_executes_fp_pipeline() {
+    fn misel_emits_copysign_fence_and_executes_fp_pipeline() {
         let alloc = test_alloc();
 
-        // 1. Subset checker refuses `Op::Fcopysign` with `TierError::Refused` (while `Op::Fence` now compiles!).
+        // Both selectors use the same bit-preserving copysign emitter.
         {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64), Param::of(Ty::F64)], &[Param::of(Ty::F64)]);
@@ -15793,9 +15471,10 @@ mod tests {
             b.ret(&[c]);
             let func = must_ok_msg(b.finish_checked(), "fcopysign LIR builds");
             let verified = must_ok_msg(verify(func.view()), "fcopysign LIR verifies");
-            let err = must_some_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .err(), "misel must refuse Op::Fcopysign");
-            assert!(matches!(err, TierError::Refused { .. }), "expected Refused, got {err:?}");
+            let (emitted, _, _) = must_ok_msg(
+                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit Op::Fcopysign",
+            );
+            assert!(!emitted.code.is_empty());
         }
         {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -20615,6 +20294,49 @@ mod tests {
                 verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::slh(), alloc,
             );
             assert!(matches!(emitted, Err(TierError::Refused { what, .. }) if what == reason), "{op:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "sfi")]
+    fn sfi_trunc_i32_then_zext_i64_clears_the_upper_word() {
+        use blaze_lir::tenant_cert::SpectrePolicy;
+        use blaze_sfi_verify::{SfiVerifyPolicy, verify_aarch64_blob};
+
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let input = b.param(Ty::I64);
+        let low = b.convert(Op::Trunc, Flags::NONE, Ty::I32, input);
+        let result = b.convert(Op::Zext, Flags::NONE, Ty::I64, low);
+        b.ret(&[result]);
+        let func = must_ok(b.finish_checked());
+        let verified = must_ok(verify(func.view()));
+        let cfg = crate::SfiEmitConfig::new(SpectrePolicy::Off);
+        let (emitted, clobbers, _) = must_ok(crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, cfg, alloc));
+        assert!(clobbers.clobbers_gpr(17));
+        let mut words = Vec::with_capacity_in(emitted.code.len() / 4, alloc);
+        for chunk in emitted.code.chunks_exact(4) {
+            words.push(u32::from_le_bytes(must_ok(chunk.try_into())));
+        }
+        let _proof = must_ok(verify_aarch64_blob(words.as_slice(), SfiVerifyPolicy::Basic)
+            .map_err(|err| (err.word_index(), err.word(), err.reason())));
+        // Check the mask even on hosts that cannot execute AArch64 code.
+        assert!(words.as_slice().windows(3).any(|window| matches!(window, [lo, hi, and]
+            if *lo == crate::enc::movz(17, 0xffff, 0)
+                && *hi == crate::enc::movk(17, 0xffff, 1)
+                && *and & 0xffff_fc00 == 0x8a11_0000)));
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let exec = must_ok(blaze_launch_rt::exec::Executable::new(&emitted.code, 0));
+            // SAFETY: this verified C leaf takes and returns one u64 and uses no tenant memory.
+            let run: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
+            assert_eq!(run(0x1_0000_0001), 1);
+            assert_eq!(run(u64::MAX), u64::from(u32::MAX));
         }
     }
 

@@ -494,6 +494,23 @@
         "crates/blaze-emit/src/pass/unwind.rs",
         "crates/blaze-emit/src/tpde_a64.rs"
       ]
+    },
+    {
+      "lane": "H553",
+      "severity": "P1",
+      "summary": "Align conversion admission and short-vector lowering across direct and optimizing selectors.",
+      "mechanism": "Dispatch on LegalOp and reject pointer conversions. Direct preflight defers singleton i128 conversion helpers when the ABI is unknown. Both AArch64 selectors reject those helpers under preserve-all and share lane, predicate, ALU, rounding, FMA and shuffle lowering. Use packed SSE2 or scalar lanes through AVX2 and clean unsigned inputs in TPDE. Native differential tests cover chained arithmetic, predicate padding, shuffle indices, guarded unequal-width transfers under spill pressure and SysV i128 conversions across parallel edges and saturation boundaries. Static review only.",
+      "files": [
+        "crates/blaze-emit/src/lib.rs",
+        "crates/blaze-emit/src/lower_shared.rs",
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/fallback_tests.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/tests.rs",
+        "crates/blaze-emit/src/opt/x64_run_tests.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-emit/src/tpde_x64.rs"
+      ]
     }
   ],
   "open": [],
