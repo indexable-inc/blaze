@@ -76,15 +76,23 @@ impl Drop for CreatedCf {
     }
 }
 
-/// Both dimensions must fit the SInt32 properties, and the packed texture must fit in memory.
+/// Metal's maximum 2D texture dimension in pixels on macOS.
+pub const MAX_TEXTURE_DIM: u32 = 16_384;
+
+/// Both dimensions must fit Metal's texture limits and SInt32 properties, and the packed texture must fit in memory.
 fn bgra_size<T: TryFrom<u32>>(w: u32, h: u32) -> Result<(T, T), GpuError> {
     if w == 0 || h == 0 {
         return Err(GpuError::Empty { w, h });
     }
+    if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
+        return Err(GpuError::BadSurface { w, h, at: 0 });
+    }
     let (Ok(width), Ok(height)) = (T::try_from(w), T::try_from(h)) else {
         return Err(GpuError::BadSurface { w, h, at: 0 });
     };
-    let pixels = u64::from(w) * u64::from(h);
+    let Some(pixels) = u64::from(w).checked_mul(u64::from(h)) else {
+        return Err(GpuError::BadSurface { w, h, at: 0 });
+    };
     if usize::try_from(pixels).map_or(true, |n| n > harness_mach::iosurface::MAX_FRAME_PIXELS)
         || i32::try_from(w).is_err() || i32::try_from(h).is_err() || !isize::try_from(pixels).is_ok_and(|n| n <= isize::MAX / 4)
     {
@@ -324,5 +332,26 @@ impl Frames {
         let (fx, tx) = if x < 0 { (x.unsigned_abs(), 0) } else { (0, x.unsigned_abs()) };
         let (fy, ty) = if y < 0 { (y.unsigned_abs(), 0) } else { (0, y.unsigned_abs()) };
         Some(Copy { src: tex, from: (fx, fy), size: (w.saturating_sub(fx), h.saturating_sub(fy)), dst, to: (tx, ty) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_size_bounds_dimensions_and_area() {
+        assert!(matches!(bgra_size::<usize>(0, 10), Err(GpuError::Empty { w: 0, h: 10 })));
+        assert!(matches!(bgra_size::<usize>(10, 0), Err(GpuError::Empty { w: 10, h: 0 })));
+        // Exceeds Metal 2D texture dimension cap even when pixel area is small.
+        assert!(matches!(bgra_size::<usize>(MAX_TEXTURE_DIM + 1, 1), Err(GpuError::BadSurface { .. })));
+        assert!(matches!(bgra_size::<usize>(1_000_000, 1), Err(GpuError::BadSurface { .. })));
+        assert!(matches!(bgra_size::<usize>(1, MAX_TEXTURE_DIM + 1), Err(GpuError::BadSurface { .. })));
+        // Exceeds MAX_FRAME_PIXELS (8192 * 4320) or overflows u32*u32.
+        assert!(matches!(bgra_size::<usize>(8193, 4320), Err(GpuError::BadSurface { .. })));
+        assert!(matches!(bgra_size::<usize>(u32::MAX, u32::MAX), Err(GpuError::BadSurface { .. })));
+        // Valid boundaries.
+        assert!(matches!(bgra_size::<usize>(8192, 4320), Ok((8192, 4320))));
+        assert!(matches!(bgra_size::<i32>(MAX_TEXTURE_DIM, 1), Ok((16_384, 1))));
     }
 }

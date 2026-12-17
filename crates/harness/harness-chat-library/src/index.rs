@@ -11,6 +11,7 @@ use core::time::Duration;
 
 use blaze_hash::{HashMap, HashSet};
 use blaze_own::{AllocFailure, DropWith, Erased, String, cap, replace_linear};
+use blaze_sys::Errno;
 use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
 use harness_proto::OwnedVec;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -276,23 +277,45 @@ impl<A: Allocator + Copy> Index<A> {
     /// The file cannot be made or opened, or holds another application's or schema's tables.
     pub fn open(path: &str, alloc: A) -> Result<Self, IndexError<A>> {
         let index = String::from_str_in(path, alloc);
-        let exists = match std::fs::metadata(path) {
-            Ok(m) if m.len() == 0 => return Err(fail(&index, IndexWhy::Empty)),
-            Ok(_) => true,
-            Err(e) if Os::of(&e).not_found() => false,
-            Err(e) => return Err(fail(&index, IndexWhy::Stat(Os::of(&e)))),
+        if path != ":memory:" && crate::source::has_parent_dir(std::path::Path::new(path)) {
+            return Err(fail(&index, IndexWhy::Stat(Os::Errno(Errno::Inval))));
+        }
+        let exists = if path == ":memory:" {
+            false
+        } else {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => return Err(fail(&index, IndexWhy::Stat(Os::Errno(Errno::Loop)))),
+                Ok(m) if !m.is_file() => {
+                    let err = if m.is_dir() { Errno::IsDir } else { Errno::Inval };
+                    return Err(fail(&index, IndexWhy::Stat(Os::Errno(err))));
+                }
+                Ok(m) if m.len() == 0 => return Err(fail(&index, IndexWhy::Empty)),
+                Ok(_) => true,
+                Err(e) if Os::of(&e).not_found() => false,
+                Err(e) => return Err(fail(&index, IndexWhy::Stat(Os::of(&e)))),
+            }
         };
         if let Some(parent) = crate::source::parent(path).filter(|p| !p.is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| fail(&index, IndexWhy::CreateDir { dir: String::from_str_in(parent, alloc), os: Os::of(&e) }))?;
         }
         if !exists && path != ":memory:" {
-            use std::os::unix::fs::OpenOptionsExt;
             let mut file = std::fs::OpenOptions::new();
-            file.read(true).write(true).create_new(true).mode(0o600);
+            file.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                file.mode(0o600);
+            }
             file.open(path).map_err(|e| fail(&index, IndexWhy::Create(Os::of(&e))))?;
         }
-        let db = Connection::open(path).map_err(|e| sql(&index, Doing::Open, e))?;
+        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if path != ":memory:" {
+            flags |= rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
+        let db = Connection::open_with_flags(path, flags).map_err(|e| sql(&index, Doing::Open, e))?;
         Self::from_connection(db, index, alloc)
     }
 

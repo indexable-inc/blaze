@@ -266,19 +266,44 @@ impl<'a> WorldRef<'a> {
         self,
         raw_http: &[u8],
     ) -> Result<cap::Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
-        let (w_alloc, cap) = {
-            let mut world = self.core.borrow_mut();
+        if let Err(reject) = validate_explorer_http(raw_http) {
+            return explorer_reject_response(reject);
+        }
+        let (w_alloc, cap, retired) = {
+            let Ok(mut world) = self.core.try_borrow_mut() else {
+                record_error(-1, "Explorer called while world is borrowed");
+                return explorer_http_error(409, "Conflict", "world is currently borrowed");
+            };
             // The generic Explorer can access any component outside the typed borrow tracker.
             if !world.active_borrows.is_empty() {
                 record_error(-1, "Explorer called during a component borrow");
-                return cap::Vec::try_from_slice(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
+                return explorer_http_error(409, "Conflict", "component borrow is active");
             }
+            if world.ecs().is_deferred() {
+                record_error(-1, "Explorer called during a deferred scope");
+                return explorer_http_error(409, "Conflict", "deferred scope is active");
+            }
+            let live_before = world.ecs().live_count();
             let w_alloc = world.alloc;
-            let cap = with alloc = w_alloc {
-                blaze_ecs_explorer::handle_http_request(world.ecs_mut(), raw_http)?
+            let response = with alloc = w_alloc {
+                blaze_ecs_explorer::handle_http_request(world.ecs_mut(), raw_http)
             };
-            (w_alloc, cap)
+            let retired = if world.ecs().live_count() < live_before {
+                world.reap_dead_metadata()
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let cap = match response {
+                Ok(cap) => cap,
+                Err(error) => {
+                    drop(world);
+                    drop(retired);
+                    return Err(error);
+                }
+            };
+            (w_alloc, cap, retired)
         };
+        drop(retired);
         let copied = cap::Vec::try_from_slice(cap.as_slice());
         cap.drop_with(w_alloc);
         copied
@@ -645,5 +670,478 @@ impl<R> Get<R> for &World {
 
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R {
         self.world_ref().get::<Q>(f)
+    }
+}
+
+const MAX_EXPLORER_HEADER_BYTES: usize = 16 * 1024;
+const MAX_EXPLORER_HEADERS: usize = 64;
+const MAX_EXPLORER_TARGET_BYTES: usize = 2048;
+const MAX_EXPLORER_QUERY_BYTES: usize = 1024;
+const MAX_EXPLORER_QUERY_TERMS: usize = 64;
+const MAX_EXPLORER_BODY_BYTES: usize = 256 * 1024;
+const MAX_EXPLORER_REQUEST_BYTES: usize = MAX_EXPLORER_HEADER_BYTES + 4 + MAX_EXPLORER_BODY_BYTES;
+const MAX_EXPLORER_JSON_DEPTH: usize = 32;
+
+enum ExplorerReject {
+    BadRequest(&'static str),
+    PayloadTooLarge(&'static str),
+    UriTooLong(&'static str),
+    HeadersTooLarge(&'static str),
+}
+
+fn explorer_http_error(
+    status: u16,
+    reason: &'static str,
+    message: &'static str,
+) -> Result<cap::Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
+    let body = format!("{{\"error\":\"{message}\"}}");
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len(),
+    );
+    cap::Vec::try_from_slice(response.as_bytes())
+}
+
+fn explorer_reject_response(reject: ExplorerReject) -> Result<cap::Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
+    match reject {
+        ExplorerReject::BadRequest(msg) => explorer_http_error(400, "Bad Request", msg),
+        ExplorerReject::PayloadTooLarge(msg) => explorer_http_error(413, "Payload Too Large", msg),
+        ExplorerReject::UriTooLong(msg) => explorer_http_error(414, "URI Too Long", msg),
+        ExplorerReject::HeadersTooLarge(msg) => explorer_http_error(431, "Request Header Fields Too Large", msg),
+    }
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn find_explorer_header_end(raw: &[u8]) -> Result<(usize, usize), ExplorerReject> {
+    if raw.is_empty() {
+        return Err(ExplorerReject::BadRequest("empty HTTP request"));
+    }
+    let scan_limit = raw.len().min(MAX_EXPLORER_HEADER_BYTES.saturating_add(1));
+    let mut i = 0usize;
+    while i < scan_limit {
+        if raw.get(i..i.saturating_add(4)) == Some(b"\r\n\r\n") {
+            return Ok((i, i.saturating_add(4)));
+        }
+        if raw.get(i..i.saturating_add(2)) == Some(b"\n\n") {
+            return Ok((i, i.saturating_add(2)));
+        }
+        i = i.saturating_add(1);
+    }
+    if raw.len() > MAX_EXPLORER_HEADER_BYTES {
+        let prefix = raw.get(..MAX_EXPLORER_HEADER_BYTES).unwrap_or(raw);
+        let first_line_end = prefix.iter().position(|&b| b == b'\n').unwrap_or(prefix.len());
+        if first_line_end > MAX_EXPLORER_TARGET_BYTES.saturating_add(32) {
+            if let Some(sp) = prefix.get(..17).and_then(|head| head.iter().position(|&b| b == b' ')) {
+                if sp > 0 && prefix.get(..sp).is_some_and(|m| m.iter().all(u8::is_ascii_uppercase)) {
+                    return Err(ExplorerReject::UriTooLong("request target too long"));
+                }
+            }
+        }
+        return Err(ExplorerReject::HeadersTooLarge("HTTP header section exceeds limit"));
+    }
+    Err(ExplorerReject::BadRequest("incomplete HTTP header section"))
+}
+
+fn validate_percent_encoded(
+    input: &str,
+    reject_slashes: bool,
+    reject_dot_segments: bool,
+) -> Result<(), ExplorerReject> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let (Some(&h), Some(&l)) = (bytes.get(i.saturating_add(1)), bytes.get(i.saturating_add(2))) else {
+                return Err(ExplorerReject::BadRequest("truncated percent escape in target"));
+            };
+            let (Some(hi), Some(lo)) = (hex_nibble(h), hex_nibble(l)) else {
+                return Err(ExplorerReject::BadRequest("invalid hex in percent escape"));
+            };
+            let byte = (hi << 4) | lo;
+            if byte < 0x20 || byte == 0x7f {
+                return Err(ExplorerReject::BadRequest("control character in percent escape"));
+            }
+            if reject_slashes && (byte == b'/' || byte == b'\\') {
+                return Err(ExplorerReject::BadRequest("path separator in percent escape"));
+            }
+            decoded.push(byte);
+            i = i.saturating_add(3);
+        } else {
+            decoded.push(b);
+            i = i.saturating_add(1);
+        }
+    }
+    let Ok(text) = core::str::from_utf8(&decoded) else {
+        return Err(ExplorerReject::BadRequest("invalid UTF-8 in percent-encoded target"));
+    };
+    if reject_dot_segments && (text == "." || text == "..") {
+        return Err(ExplorerReject::BadRequest("path traversal segment in target"));
+    }
+    Ok(())
+}
+
+fn json_value_contains_nul(value: &blaze_data::Value<Alloc<'_>>) -> bool {
+    match value {
+        blaze_data::Value::Text(s) => s.as_str().as_bytes().contains(&0),
+        blaze_data::Value::Bytes(b) => b.as_slice().contains(&0),
+        blaze_data::Value::List(items) => items.iter().any(json_value_contains_nul),
+        blaze_data::Value::Map(map) => map
+            .iter()
+            .any(|(k, v)| k.as_bytes().contains(&0) || json_value_contains_nul(v)),
+        blaze_data::Value::Null
+        | blaze_data::Value::Bool(_)
+        | blaze_data::Value::Int(_)
+        | blaze_data::Value::Float(_) => false,
+    }
+}
+
+fn validate_explorer_http(raw: &[u8]) -> Result<(), ExplorerReject> using alloc: Alloc<'_> {
+    let (header_end, body_start) = find_explorer_header_end(raw)?;
+    let header_bytes = raw
+        .get(..header_end)
+        .ok_or(ExplorerReject::BadRequest("malformed HTTP header bounds"))?;
+
+    for (idx, &b) in header_bytes.iter().enumerate() {
+        if b == 0 {
+            return Err(ExplorerReject::BadRequest("NUL byte in HTTP headers"));
+        }
+        if b == b'\r' {
+            if header_bytes.get(idx.saturating_add(1)) != Some(&b'\n') {
+                return Err(ExplorerReject::BadRequest("bare CR in HTTP headers"));
+            }
+        } else if (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f {
+            return Err(ExplorerReject::BadRequest("control character in HTTP headers"));
+        }
+    }
+
+    let Ok(header_str) = core::str::from_utf8(header_bytes) else {
+        return Err(ExplorerReject::BadRequest("non-UTF-8 HTTP headers"));
+    };
+
+    let mut lines = header_str.split('\n');
+    let Some(raw_req_line) = lines.next() else {
+        return Err(ExplorerReject::BadRequest("missing HTTP request line"));
+    };
+    let req_line = raw_req_line.strip_suffix('\r').unwrap_or(raw_req_line);
+    if req_line.as_bytes().contains(&b'\t') {
+        return Err(ExplorerReject::BadRequest("tab in HTTP request line"));
+    }
+
+    let mut parts = req_line.split(' ');
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(ExplorerReject::BadRequest("malformed HTTP request line"));
+    };
+    if parts.next().is_some() || method.is_empty() || target.is_empty() || version.is_empty() {
+        return Err(ExplorerReject::BadRequest("malformed HTTP request line"));
+    }
+    if method.len() > 16 || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(ExplorerReject::BadRequest("invalid HTTP method"));
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(ExplorerReject::BadRequest("unsupported HTTP version"));
+    }
+    if target.len() > MAX_EXPLORER_TARGET_BYTES {
+        return Err(ExplorerReject::UriTooLong("request target too long"));
+    }
+    if !target.starts_with('/') || target.starts_with("//") {
+        return Err(ExplorerReject::BadRequest("invalid request target"));
+    }
+    if !target.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'#' && b != b'\\') {
+        return Err(ExplorerReject::BadRequest("invalid character in request target"));
+    }
+
+    let (route_path, query_opt) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    if route_path != "/" {
+        let rest = route_path.strip_prefix('/').unwrap_or("");
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(ExplorerReject::BadRequest("invalid path segment"));
+            }
+            validate_percent_encoded(seg, true, true)?;
+        }
+    }
+    if let Some(query) = query_opt {
+        if query.len() > MAX_EXPLORER_QUERY_BYTES {
+            return Err(ExplorerReject::UriTooLong("query string too long"));
+        }
+        validate_percent_encoded(query, false, false)?;
+        let mut param_count = 0usize;
+        let mut filter_terms = 0usize;
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            param_count = param_count.saturating_add(1);
+            if param_count > MAX_EXPLORER_QUERY_TERMS {
+                return Err(ExplorerReject::BadRequest("too many query parameters"));
+            }
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "with" || k == "without" {
+                    for term in v.split(',') {
+                        if !term.is_empty() {
+                            filter_terms = filter_terms.saturating_add(1);
+                            if filter_terms > MAX_EXPLORER_QUERY_TERMS {
+                                return Err(ExplorerReject::BadRequest("too many query filter terms"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut header_count = 0usize;
+    let mut content_length: Option<usize> = None;
+    for raw_line in lines {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            return Err(ExplorerReject::BadRequest("empty HTTP header line"));
+        }
+        header_count = header_count.saturating_add(1);
+        if header_count > MAX_EXPLORER_HEADERS {
+            return Err(ExplorerReject::HeadersTooLarge("too many HTTP headers"));
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(ExplorerReject::BadRequest("malformed HTTP header"));
+        };
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(ExplorerReject::BadRequest("invalid HTTP header name"));
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(ExplorerReject::BadRequest("Transfer-Encoding is not supported"));
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(ExplorerReject::BadRequest("duplicate Content-Length header"));
+            }
+            let digits = val.trim_matches(|c| c == ' ' || c == '\t');
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ExplorerReject::BadRequest("invalid Content-Length header"));
+            }
+            let Ok(len) = digits.parse::<usize>() else {
+                return Err(ExplorerReject::PayloadTooLarge("Content-Length overflow"));
+            };
+            if len > MAX_EXPLORER_BODY_BYTES {
+                return Err(ExplorerReject::PayloadTooLarge("Content-Length exceeds limit"));
+            }
+            content_length = Some(len);
+        }
+    }
+
+    let actual_body = raw.get(body_start..).unwrap_or(&[]);
+    if actual_body.len() > MAX_EXPLORER_BODY_BYTES || raw.len() > MAX_EXPLORER_REQUEST_BYTES {
+        return Err(ExplorerReject::PayloadTooLarge("HTTP payload exceeds limit"));
+    }
+    if let Some(cl) = content_length {
+        if body_start.checked_add(cl).is_none() {
+            return Err(ExplorerReject::PayloadTooLarge("Content-Length overflow"));
+        }
+        if cl != actual_body.len() {
+            return Err(ExplorerReject::BadRequest("Content-Length does not match body length"));
+        }
+    }
+
+    if matches!(method, "POST" | "PUT" | "PATCH") {
+        if actual_body.contains(&0) {
+            return Err(ExplorerReject::BadRequest("request body contains NUL"));
+        }
+        let Ok(body_str) = core::str::from_utf8(actual_body) else {
+            return Err(ExplorerReject::BadRequest("request body is not valid UTF-8"));
+        };
+        let trimmed = body_str.trim();
+        if trimmed.is_empty() {
+            if matches!(method, "PUT" | "PATCH") {
+                return Err(ExplorerReject::BadRequest("PUT and PATCH require a JSON body"));
+            }
+        } else {
+            let limits = blaze_json::Limits {
+                most_bytes: MAX_EXPLORER_BODY_BYTES,
+                most_depth: MAX_EXPLORER_JSON_DEPTH,
+                most_number_len: 100,
+                duplicates: blaze_json::Duplicates::Refuse,
+            };
+            let Ok(parsed) = blaze_json::read_in(trimmed.as_bytes(), limits, alloc) else {
+                return Err(ExplorerReject::BadRequest("invalid JSON body"));
+            };
+            if json_value_contains_nul(&parsed) {
+                return Err(ExplorerReject::BadRequest("JSON body contains NUL"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::DeferScope;
+
+    fn run_explorer(world: &World, req: &[u8]) -> String {
+        let alloc = blaze_own::testing::heap().alloc();
+        let response = with alloc = alloc {
+            world.world_ref().handle_explorer_http(req)
+        };
+        match response {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(bytes.as_slice()).into_owned();
+                bytes.drop_with(alloc);
+                text
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    #[test]
+    fn explorer_http_accepts_valid_requests_and_rejects_oversized_limits() {
+        let world = World::init_host();
+
+        let ok = run_explorer(&world, b"GET /api/world HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        let created = run_explorer(
+            &world,
+            b"POST /api/entity HTTP/1.1\r\nContent-Length: 16\r\n\r\n{\"name\":\"Probe\"}",
+        );
+        assert!(created.starts_with("HTTP/1.1 201 Created\r\n"));
+
+        // 414 URI Too Long (target and query bounds).
+        let long_target = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_EXPLORER_TARGET_BYTES + 1));
+        let res_414_target = run_explorer(&world, long_target.as_bytes());
+        assert!(res_414_target.starts_with("HTTP/1.1 414 URI Too Long\r\n"));
+
+        let long_query = format!(
+            "GET /api/query?with={} HTTP/1.1\r\n\r\n",
+            "a".repeat(MAX_EXPLORER_QUERY_BYTES + 1)
+        );
+        let res_414_query = run_explorer(&world, long_query.as_bytes());
+        assert!(res_414_query.starts_with("HTTP/1.1 414 URI Too Long\r\n"));
+
+        // 431 Request Header Fields Too Large (header count and header section byte cap).
+        let mut many_headers = String::from("GET /api/world HTTP/1.1\r\n");
+        for i in 0..=MAX_EXPLORER_HEADERS {
+            many_headers.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        many_headers.push_str("\r\n");
+        let res_431_count = run_explorer(&world, many_headers.as_bytes());
+        assert!(res_431_count.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+
+        let huge_header = format!(
+            "GET /api/world HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(MAX_EXPLORER_HEADER_BYTES + 16)
+        );
+        let res_431_bytes = run_explorer(&world, huge_header.as_bytes());
+        assert!(res_431_bytes.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+
+        // 413 Payload Too Large (body cap and Content-Length overflow).
+        let cl_overflow = b"POST /api/entity HTTP/1.1\r\nContent-Length: 99999999999999999999999999999\r\n\r\n";
+        let res_413_overflow = run_explorer(&world, cl_overflow);
+        assert!(res_413_overflow.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+
+        let big_body = " ".repeat(MAX_EXPLORER_BODY_BYTES + 1);
+        let huge_payload = format!(
+            "POST /api/entity HTTP/1.1\r\nContent-Length: {}\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let res_413_body = run_explorer(&world, huge_payload.as_bytes());
+        assert!(res_413_body.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+    }
+
+    #[test]
+    fn explorer_http_rejects_smuggling_traversal_control_chars_and_bad_json() {
+        let world = World::init_host();
+        let bad_requests: &[&[u8]] = &[
+            b"",
+            b"GET /api/world HTTP/1.1\r\n",
+            b"GET\t/api/world HTTP/1.1\r\n\r\n",
+            b"get /api/world HTTP/1.1\r\n\r\n",
+            b"GET /api/world HTTP/1.9\r\n\r\n",
+            b"GET http://evil/api/world HTTP/1.1\r\n\r\n",
+            b"GET //api/world HTTP/1.1\r\n\r\n",
+            b"GET /api/../world HTTP/1.1\r\n\r\n",
+            b"GET /api/%2e%2e/world HTTP/1.1\r\n\r\n",
+            b"GET /api/entity/1/tag/a%2fb HTTP/1.1\r\n\r\n",
+            b"GET /api/entity/1/tag/bad%00tag HTTP/1.1\r\n\r\n",
+            b"GET /api/world HTTP/1.1\r\nX-Null: a\x00b\r\n\r\n",
+            b"GET /api/world HTTP/1.1\r\nX-Bare: a\rb\r\n\r\n",
+            b"GET /api/world HTTP/1.1\r\nContent-Length : 0\r\n\r\n",
+            b"GET /api/world HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST /api/entity HTTP/1.1\r\nContent-Length: 2\r\n\r\n{\"name\":\"extra\"}",
+            b"POST /api/entity HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}",
+            b"POST /api/entity HTTP/1.1\r\nContent-Length: 2\r\n\r\n\xff\xfe",
+            b"POST /api/entity HTTP/1.1\r\nContent-Length: 5\r\n\r\n{bad}",
+            b"POST /api/entity HTTP/1.1\r\nContent-Length: 18\r\n\r\n{\"name\":\"a\\u0000\"}",
+            b"PUT /api/entity/1/component/Pos HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+            b"PATCH /api/entity/1/component/Pos HTTP/1.1\r\nContent-Length: 13\r\n\r\n{\"x\":1,\"x\":2}",
+        ];
+        for &req in bad_requests {
+            let resp = run_explorer(&world, req);
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        }
+
+        let dup_resp = run_explorer(
+            &world,
+            b"PATCH /api/entity/1/component/Pos HTTP/1.1\r\nContent-Length: 13\r\n\r\n{\"x\":1,\"x\":2}",
+        );
+        assert!(dup_resp.contains("invalid JSON body"));
+
+        let nul_json_resp = run_explorer(
+            &world,
+            b"POST /api/entity HTTP/1.1\r\nContent-Length: 18\r\n\r\n{\"name\":\"a\\u0000\"}",
+        );
+        assert!(nul_json_resp.contains("JSON body contains NUL"));
+    }
+
+    #[test]
+    fn explorer_http_returns_409_during_borrow_or_defer_and_reaps_deleted_entities() {
+        let world = World::init_host();
+
+        // Active RefCell borrow returns 409 Conflict instead of panicking.
+        {
+            let _borrowed = world.world_ref().core.borrow();
+            let resp = run_explorer(&world, b"GET /api/world HTTP/1.1\r\n\r\n");
+            assert!(resp.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        }
+
+        // Active deferred scope returns 409 Conflict even with zero active component borrows.
+        {
+            let _defer = DeferScope::enter(world.world_ref().core);
+            let resp = run_explorer(&world, b"GET /api/world HTTP/1.1\r\n\r\n");
+            assert!(resp.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        }
+
+        // DELETE via Explorer reaps harness shadow metadata (names/systems/observers).
+        let target = world.entity_named("ExplorerTarget");
+        let slot = EcsEntity::from_raw(target.id().0).slot();
+        let req = format!("DELETE /api/entity/{slot} HTTP/1.1\r\n\r\n");
+        let resp = run_explorer(&world, req.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(world.try_lookup("ExplorerTarget").is_none());
+        assert!(!world.world_ref().core.borrow().names.contains_key(&EcsEntity::from_raw(target.id().0)));
     }
 }

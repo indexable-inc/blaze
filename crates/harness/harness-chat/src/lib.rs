@@ -620,8 +620,12 @@ impl<A: Allocator + Copy> Transcript<A> {
             Body::Note { text } => self.push("", Item::Note { text: text.clone_in(a) }),
             Body::Error { text } => self.push("", Item::Error { text: text.clone_in(a) }),
             Body::TurnEnd { ok, stop, duration_ms, cost_usd, .. } => {
+                let cost_usd = cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
                 if let Some(c) = cost_usd {
-                    self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+                    let sum = self.cost_usd.unwrap_or(0.0) + c;
+                    if sum.is_finite() {
+                        self.cost_usd = Some(sum);
+                    }
                 }
                 // A turn's partials that never came whole (the agent died mid-block) stop streaming.
                 // Earlier turns already closed their partials. Late whole blocks arrive done.
@@ -634,7 +638,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                 }
                 self.push(
                     "",
-                    Item::TurnEnd { ok: *ok, stop: stop.clone_in(a), duration_ms: *duration_ms, cost_usd: *cost_usd },
+                    Item::TurnEnd { ok: *ok, stop: stop.clone_in(a), duration_ms: *duration_ms, cost_usd },
                 );
                 // What waited is taken now: all of it by Claude, the next one by Codex (one a turn).
                 if self.agent == "codex" {
@@ -819,5 +823,33 @@ mod tests {
         assert!(t.queued.iter().copied().eq([3]) && t.is_queued(3) && !t.is_queued(2));
         let t = fed(&[&codex, &[r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#, r#"{"ev":"busy","busy":false}"#]]);
         assert!(t.queued.is_empty() && t.turn_since.is_none());
+    }
+
+    #[test]
+    fn non_finite_and_negative_turn_costs_do_not_poison_total() {
+        let mut t = Transcript::new_in(TestHeap);
+        let turn_end = |cost_usd| Event {
+            ts: 1,
+            body: Body::TurnEnd {
+                ok: true,
+                stop: s("end_turn"),
+                duration_ms: None,
+                cost_usd,
+                usage: Value::Null,
+                text: String::new_in(TestHeap),
+            },
+        };
+        t.apply(&turn_end(Some(0.25)));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            t.apply(&turn_end(Some(bad)));
+        }
+        assert_eq!(t.cost_usd, Some(0.25));
+        t.apply(&turn_end(Some(0.75)));
+        assert_eq!(t.cost_usd, Some(1.0));
+        assert!(t == t);
+        let mut overflow = Transcript::new_in(TestHeap);
+        overflow.apply(&turn_end(Some(f64::MAX)));
+        overflow.apply(&turn_end(Some(f64::MAX)));
+        assert_eq!(overflow.cost_usd, Some(f64::MAX));
     }
 }

@@ -170,6 +170,10 @@ unsafe fn text(obj: &AnyObject, sel: objc2::runtime::Sel, alloc: Al) -> Text {
     out
 }
 
+fn valid_coords(latitude: f64, longitude: f64) -> bool {
+    latitude.is_finite() && (-90.0..=90.0).contains(&latitude) && longitude.is_finite() && (-180.0..=180.0).contains(&longitude)
+}
+
 /// The kernel's request `req` on connection `conn`: the places Apple Maps finds for `query` within `radius_m` of the
 /// point, at most `limit` (and [`MAX_PLACES`]), as Maps ranks them.
 pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, radius_m: f64, limit: u32) {
@@ -180,7 +184,7 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
     if query.trim().is_empty() {
         return refuse_now(conn, req, &Refusal::EmptyQuery);
     }
-    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) || !radius_m.is_finite() || radius_m <= 0.0 {
+    if !valid_coords(latitude, longitude) || !radius_m.is_finite() || radius_m <= 0.0 {
         return refuse_now(conn, req, &Refusal::NoPlace { latitude, longitude, radius_m });
     }
     let (Some(request_cls), Some(search_cls)) = (AnyClass::get(c"MKLocalSearchRequest"), AnyClass::get(c"MKLocalSearch")) else {
@@ -224,17 +228,24 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
             };
             return refusal(alloc, req, &Refusal::Failed { query: query.as_str(), why });
         }
-        // SAFETY: an MKLocalSearchResponse; mapItems is an NSArray of MKMapItem, whose getters return NSStrings, an
+        // SAFETY: an MKLocalSearchResponse; mapItems is an NSArray of MKMapItem (or nil), whose getters return NSStrings, an
         // NSURL and an MKPlacemark (each possibly nil), and the placemark's coordinate a struct of two doubles.
         let places = unsafe {
-            let items: Retained<AnyObject> = msg_send![&*response, mapItems];
+            let items: Option<Retained<AnyObject>> = msg_send![&*response, mapItems];
+            let Some(items) = items else {
+                return KernelDown::Places { req, places: OwnedVec::new_in(alloc) };
+            };
             let n: usize = msg_send![&*items, count];
             let mut out = OwnedVec::with_capacity_in(n.min(limit), alloc);
             for i in 0..n.min(limit) {
-                let item: Retained<AnyObject> = msg_send![&*items, objectAtIndex: i];
+                let item: Option<Retained<AnyObject>> = msg_send![&*items, objectAtIndex: i];
+                let Some(item) = item else { continue };
                 let mark: Option<Retained<AnyObject>> = msg_send![&*item, placemark];
                 let Some(mark) = mark else { continue };
                 let at: Coordinate = msg_send![&*mark, coordinate];
+                if !valid_coords(at.latitude, at.longitude) {
+                    continue;
+                }
                 let url: Option<Retained<AnyObject>> = msg_send![&*item, url];
                 // MKMapItem.identifier (macOS 15): an MKMapItemIdentifier, or nil; its identifierString is the id's text
                 // (Swift's rawValue; Objective-C has no selector of that name).
@@ -284,4 +295,19 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
     let _: () = unsafe { msg_send![&*search, startWithCompletionHandler: &*done] };
     // The completion block now owns removal of the table entry.
     pending.disarm();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_coords_rejects_non_finite_and_out_of_range() {
+        assert!(valid_coords(0.0, 0.0));
+        assert!(valid_coords(90.0, -180.0));
+        assert!(!valid_coords(f64::NAN, 0.0));
+        assert!(!valid_coords(0.0, f64::INFINITY));
+        assert!(!valid_coords(90.1, 0.0));
+        assert!(!valid_coords(0.0, -180.1));
+    }
 }

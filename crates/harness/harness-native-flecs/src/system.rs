@@ -138,6 +138,10 @@ impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
     /// Run `f` for every matched row, with its [`TableIter`]. Failed
     /// registration records a checked error and returns the null entity ID.
     pub fn each_iter(self, mut f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> u64 {
+        if self.mode.name.as_bytes().contains(&0) {
+            crate::checked::record_error(-1, "system name contains NUL");
+            return EcsEntity::NULL.raw();
+        }
         let mut core_mut = self.core.borrow_mut();
         let fetched = match crate::checked(|| Q::terms(&mut core_mut)) {
             Ok(Some(t)) if !self.filters.missing => t,
@@ -252,6 +256,10 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
 
     /// As [`Self::each_entity`], with table and row information.
     pub fn each_iter(self, f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> u64 {
+        if self.mode.name.as_bytes().contains(&0) {
+            crate::checked::record_error(-1, "observer name contains NUL");
+            return EcsEntity::NULL.raw();
+        }
         let mut core_mut = self.core.borrow_mut();
         let fetched = match crate::checked(|| Q::terms(&mut core_mut)) {
             Ok(Some(t)) if !self.filters.missing => t,
@@ -468,5 +476,57 @@ mod tests {
         }
         assert!(world.try_lookup("Panel.Watch").is_none());
         assert!(held.upgrade().is_none());
+    }
+
+    #[derive(Clone, Default)]
+    struct CyclicPeer {
+        _value: u32,
+    }
+
+    impl hyperion_layout::layout::Layout for CyclicPeer {
+        const RECIPE: &'static hyperion_layout::layout::Recipe =
+            &hyperion_layout::layout::Recipe::Struct {
+                fields: &[], size: size_of::<Self>(), align: align_of::<Self>(),
+            };
+    }
+
+    impl hyperion_api_layouts::ApiComponent for CyclicPeer {
+        const NAME: &'static str = "CyclicPeer";
+        const API_CRATE: &'static str = "harness-native-flecs";
+    }
+
+    #[test]
+    fn nul_system_and_observer_names_and_separator_only_paths_are_rejected() {
+        let world = World::init_host();
+        let tag = world.entity().id();
+
+        let sys_res = crate::checked(|| world.system_named::<()>("bad\0sys").each_entity(|_, ()| {}));
+        assert!(sys_res.is_err());
+
+        let obs_res = crate::checked(|| {
+            world.observer_named::<()>("bad\0obs").with(tag).on_add().each_entity(|_, ()| {})
+        });
+        assert!(obs_res.is_err());
+
+        for sep_path in [".", "..", "...", "::", "::::", "a\0b"] {
+            assert!(world.try_lookup(sep_path).is_none());
+        }
+        let root = world.entity_named("Root");
+        assert!(root.lookup_child("bad\0child").is_none());
+    }
+
+    #[test]
+    fn cyclic_with_rules_in_deferred_scope_do_not_recurse_unboundedly() {
+        let world = World::init_host();
+        world.component::<Probe>().with(CyclicPeer::id());
+        world.component::<CyclicPeer>().with(Probe::id());
+
+        let entity = world.entity();
+        {
+            let _scope = DeferScope::enter(world.world_ref().core);
+            entity.add(Probe::id());
+        }
+        assert!(entity.has(Probe::id()));
+        assert!(entity.has(CyclicPeer::id()));
     }
 }

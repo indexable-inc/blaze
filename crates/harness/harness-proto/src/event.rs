@@ -483,7 +483,7 @@ impl<A: Allocator + Clone> Event<A> {
                 ok: o.bool("ok"),
                 stop: s("stop"),
                 duration_ms: o.u64("duration_ms"),
-                cost_usd: o.at("cost_usd").and_then(Value::as_f64),
+                cost_usd: o.at("cost_usd").and_then(Value::as_f64).filter(|x| x.is_finite()),
                 usage: o.value("usage", a()),
                 text: s("text"),
             },
@@ -960,5 +960,48 @@ impl<A: Allocator + Clone> FromValue<A> for Effect<A> {
                 value: value_or_null(f, "value")?,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cbor::{decode, encode};
+    use crate::frame;
+    use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn from_json_filters_non_finite_cost_so_frame_round_trips() -> Result<(), crate::cbor::Error<TestHeap>> {
+        let h = TestHeap;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let raw = blaze_data::value!(in h; {"ev": "turn_end", "ok": true, "stop": "end_turn", "cost_usd": bad, "ts": 5u64});
+            let ev = Event::from_json(&raw, h);
+            assert!(ev.is_some());
+            if let Some(ev) = ev {
+                assert!(matches!(ev.body, Body::TurnEnd { cost_usd: None, .. }));
+                let framed = ev.frame(h);
+                assert!(framed.is_ok());
+                if let Ok(framed) = framed {
+                    let split = frame::split(framed.as_slice());
+                    assert!(matches!(split, Ok(Some((frame::T_EVENT, _, _)))));
+                    if let Ok(Some((_, payload, _))) = split {
+                        let back: Event<TestHeap> = decode(payload, h)?;
+                        assert!(back == ev);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cbor_decode_rejects_non_finite_event_floats() {
+        let h = TestHeap;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let turn = blaze_data::value!(in h; {"ev": "turn_end", "ok": true, "stop": "end_turn", "cost_usd": bad, "ts": 1u64});
+            assert!(decode::<Event<TestHeap>, _>(encode(&turn, h).as_slice(), h).is_err());
+            let plan = blaze_data::value!(in h; {"ev": "plan", "ts": 1u64, "windows": [{"name": "5h", "used": bad}]});
+            assert!(decode::<Event<TestHeap>, _>(encode(&plan, h).as_slice(), h).is_err());
+        }
     }
 }

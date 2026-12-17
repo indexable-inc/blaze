@@ -150,7 +150,10 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, L
     let mut records = OwnedVec::new_in(alloc);
     let mut torn = None;
     while !rest.is_empty() {
-        let n = records.len() + 1;
+        let Some(n) = records.len().checked_add(1) else {
+            torn = Some((at, rest.len()));
+            break;
+        };
         // Recovery stops at the first incomplete or invalid event boundary.
         let Ok(Some((T_EVENT, payload, used))) = frame::split(rest) else {
             torn = Some((at, rest.len()));
@@ -160,9 +163,13 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, L
             torn = Some((at, rest.len()));
             break;
         };
+        let Some(next_at) = at.checked_add(used) else {
+            torn = Some((at, rest.len()));
+            break;
+        };
         let event = crate::cbor::decode::<Event<A>, A>(payload, alloc);
         records.try_push(Record { n, frame, event }).map_err(|refused| LogError::Allocation(refused.why))?;
-        at += used;
+        at = next_at;
         rest = remaining;
     }
     Ok(Log { records, torn, end: at })
@@ -199,6 +206,43 @@ mod tests {
         );
         assert_eq!(read(b"{\"ev\":\"user\"}\n", h).err(), Some(LogError::Ndjson));
         assert!(read(&MAGIC[..4], h)?.records.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_frame_types_oversized_tail_and_bad_cbor_are_contained() -> Result<(), LogError> {
+        let h = TestHeap;
+        let ok = Event::<TestHeap> { ts: 1, body: Body::Busy { busy: true } }.frame(h).map_err(LogError::Frame)?;
+        let bad_cbor = frame::frame(T_EVENT, &[0xff], h).map_err(LogError::Frame)?;
+        let wrong_type = frame::frame(frame::T_DATA, b"raw", h).map_err(LogError::Frame)?;
+
+        // Bad CBOR payload inside a valid T_EVENT frame is reported while the record after it stands.
+        let mut with_bad_cbor = OwnedVec::new_in(h);
+        with_bad_cbor.extend_from_slice(MAGIC);
+        with_bad_cbor.extend_from_slice(bad_cbor.as_slice());
+        with_bad_cbor.extend_from_slice(ok.as_slice());
+        let parsed = read(with_bad_cbor.as_slice(), h)?;
+        assert_eq!(parsed.records.len(), 2);
+        assert!(parsed.records.first().is_some_and(|r| r.event.is_err()));
+        assert!(parsed.records.get(1).is_some_and(|r| r.event.is_ok()));
+        assert_eq!(parsed.torn, None);
+
+        // Non-event frame type or oversized header stops recovery at that boundary as torn.
+        let mut with_wrong_type = OwnedVec::new_in(h);
+        with_wrong_type.extend_from_slice(MAGIC);
+        with_wrong_type.extend_from_slice(ok.as_slice());
+        with_wrong_type.extend_from_slice(wrong_type.as_slice());
+        let parsed = read(with_wrong_type.as_slice(), h)?;
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.torn, Some((MAGIC.len() + ok.len(), wrong_type.len())));
+
+        let mut with_oversized = OwnedVec::new_in(h);
+        with_oversized.extend_from_slice(MAGIC);
+        with_oversized.extend_from_slice(ok.as_slice());
+        with_oversized.extend_from_slice(&[T_EVENT, 0xff, 0xff, 0xff, 0xff]);
+        let parsed = read(with_oversized.as_slice(), h)?;
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.torn, Some((MAGIC.len() + ok.len(), frame::HEAD)));
         Ok(())
     }
 }

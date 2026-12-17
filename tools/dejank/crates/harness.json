@@ -1078,6 +1078,57 @@
         "test_std_paths_to_core": 1,
         "production_std_paths_to_core": 11
       }
+    },
+    {
+      "pr": null,
+      "lane": "H497",
+      "severity": "P1",
+      "summary": "Verify zero .unwrap()/.expect() across non-vendored crates/harness/**, clear remaining non-planted test panics, and complete deep security & crash-safety audit across harness-browser, harness-proto, harness-native-flecs, harness-chat, harness-chat-library, harness-video, harness-native, and harness.",
+      "mechanism": "Confirmed 0 .unwrap()/.expect()/.unwrap_err()/.expect_err()/.unwrap_unchecked() across non-vendored crates/harness/**/*.rs and replaced the 2 remaining non-planted test panic!() calls in harness-chat-library/src/index/tests.rs with blaze_sim::Broken::Oracle returns (leaving only 2 intentional catch_unwind recovery fixtures in daemon.rs and checked.rs). Hardened harness-browser (canonical root/manifest/locale containment, safe popup/ID validation, bounded O_NONBLOCK regular-file reads, strict origin/IPv6/file:// checks, early 5-byte CBOR header check & buffer shrink, bounded viewport/scale/IME/key/URL validation, ObjC nil safety, non-object CDP JSON refusal), harness-proto & frame_io & world_api (envelope tag smuggling protection, MAX_FRAME CBOR cap, allocation-free OOM errors, finite Event costs, checked length/offset math, EINTR retry & flush, symlink-safe O_NONBLOCK|O_NOFOLLOW bounded reads, peer UID getpeereid enforcement, bounded journal writes, iterative merge), harness-native-flecs (bounded/RFC-strict Explorer HTTP validation with 400/409/413/414/431 responses, DeferScope/try_borrow_mut guards, post-DELETE metadata reaping, iterative cycle-safe & unwind-safe apply_with_rules, non-recursive pair parser, interior-NUL & separator-only path rejection, checked reflection offsets), harness-chat & harness-chat-library (finite non-negative cost_usd, bounded UI/content recursion, URL authority splitting on /?#, UTF-8 char-boundary stem slicing, O_NOFOLLOW|O_NONBLOCK + SQLITE_OPEN_NOFOLLOW + traversal checks, chunked harness log reads), and harness-video (HDR10 shader NaN/Inf sanitization, dimension/pixel/fps/soundtrack bounds, offscreen fallback detection). Preserved edition_2026_11_ready: true on harness-learn, harness-native-ecs, harness-native-scroll-physics, and harness-native-ui-timeline. Static audit + adversarial diff review only; no local builds/tests.",
+      "files": [
+        "crates/harness/harness-browser/src/app_link.rs",
+        "crates/harness/harness-browser/src/cdp_ids.rs",
+        "crates/harness/harness-browser/src/disk.rs",
+        "crates/harness/harness-browser/src/extensions.rs",
+        "crates/harness/harness-browser/src/handlers.rs",
+        "crates/harness/harness-browser/src/host.rs",
+        "crates/harness/harness-browser/src/kernel.rs",
+        "crates/harness/harness-browser/src/location.rs",
+        "crates/harness/harness-browser/src/manage.rs",
+        "crates/harness/harness-browser/src/places.rs",
+        "crates/harness/harness-browser/src/ring.rs",
+        "crates/harness/harness-browser/src/ui.rs",
+        "crates/harness/harness-chat-library/src/index.rs",
+        "crates/harness/harness-chat-library/src/index/tests.rs",
+        "crates/harness/harness-chat-library/src/metadata.rs",
+        "crates/harness/harness-chat-library/src/source.rs",
+        "crates/harness/harness-chat-library/src/source/parser.rs",
+        "crates/harness/harness-chat-library/src/source/tests.rs",
+        "crates/harness/harness-chat/src/group.rs",
+        "crates/harness/harness-chat/src/lib.rs",
+        "crates/harness/harness-native-flecs/src/engine.rs",
+        "crates/harness/harness-native-flecs/src/reflect.rs",
+        "crates/harness/harness-native-flecs/src/system.rs",
+        "crates/harness/harness-native-flecs/src/world.rs",
+        "crates/harness/harness-native/src/frame_io.rs",
+        "crates/harness/harness-native/src/world_api.rs",
+        "crates/harness/harness-proto/src/cbor.rs",
+        "crates/harness/harness-proto/src/event.rs",
+        "crates/harness/harness-proto/src/frame.rs",
+        "crates/harness/harness-proto/src/log.rs",
+        "crates/harness/harness-proto/src/migrate.rs",
+        "crates/harness/harness-proto/src/msg.rs",
+        "crates/harness/harness-proto/src/wire.rs",
+        "crates/harness/harness-video/src/encode.rs",
+        "crates/harness/harness-video/src/hdr.rs",
+        "crates/harness/harness-video/src/main.rs",
+        "crates/harness/harness/src/frame_io.rs"
+      ],
+      "removed": {
+        "non_vendored_unwrap": 0,
+        "non_vendored_expect": 0,
+        "non_planted_test_panic": 2
+      }
     }
   ],
   "open": [],
@@ -1116,7 +1167,7 @@
     "H459 removed 613 explicit test unwrap, expect and panic! sites plus 26 error-side method calls. These are source counts. Test assertions can still panic, including 89 net new expect_ok and 12 new expect_err free-function calls. Two planted unwind cases and two blaze_sim failure reports retain panic!. No test-only std declaration was needed. Host tests still use real OS, timing and IO APIs.",
     "H459 readiness is a local source assessment across all targets. It includes user macro expansion, Rust std dependencies and build scripts alongside blaze-lint default denials. It excludes transitive dependency readiness. No manifest changes, builds, compiler checks, runtime tests or lint runs. The Flecs manifest already selects blaze-2026.11 despite outstanding source blockers."
   ],
-  "lane": "H459",
+  "lane": "H497",
   "edition_2026_11_summary": {
     "total": 40,
     "ready_count": 4,

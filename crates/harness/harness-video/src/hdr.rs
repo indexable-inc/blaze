@@ -14,7 +14,7 @@ use core::ptr::NonNull;
 use std::sync::Mutex;
 
 use blaze_text::{Put, PutDisplay, Show, Writes};
-use harness_native_render::gpu::{Dev, Tex, PIXEL_FORMAT};
+use harness_native_render::gpu::{Dev, MAX_FRAME_PIXELS, PIXEL_FORMAT, Tex};
 use harness_native_render::hdr::WHITE_NITS;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -86,6 +86,20 @@ impl Show for HdrError {
 pub const PEAK_NITS: f32 = 1000.0;
 /// The renderer grades frames for this target before the HDR or SDR readout.
 pub const HEADROOM: f32 = PEAK_NITS / WHITE_NITS;
+/// Maximum single Metal texture edge accepted by the HDR10 P010 pass.
+const MAX_EDGE: usize = 16_384;
+
+/// Whether `(w, h)` is a valid 4:2:0 P010 frame size: positive, even, within Metal's edge and pixel caps,
+/// and representable as `i32` for shader coordinates.
+pub(crate) fn valid_dimensions(w: usize, h: usize) -> bool {
+    (2..=MAX_EDGE).contains(&w)
+        && (2..=MAX_EDGE).contains(&h)
+        && w % 2 == 0
+        && h % 2 == 0
+        && i32::try_from(w).is_ok()
+        && i32::try_from(h).is_ok()
+        && w.checked_mul(h).is_some_and(|n| n <= MAX_FRAME_PIXELS)
+}
 
 const KERNEL: &str = r#"
 #include <metal_stdlib>
@@ -109,19 +123,25 @@ static float pq(float nits) {
 static float3 hdr(texture2d<half, access::read> t, int x, int y, constant Params& p, thread float& nits) {
     uint2 at = uint2(clamp(x, 0, int(p.w) - 1), clamp(y, 0, int(p.h) - 1));
     float3 s = float3(t.read(at).rgb);
+    // Sanitize NaN/Inf half-float pixels before matrix math so +Inf/-Inf cannot produce NaN or poison peak_nits.
+    s = clamp(select(float3(0.0f), s, !isnan(s)), -65504.0f, 65504.0f);
     float3 l = float3(srgb_linear(s.r), srgb_linear(s.g), srgb_linear(s.b));
     // BT.709 to BT.2020 primaries, linear light (ITU-R BT.2087).
     float3 r = float3(dot(float3(0.627404f, 0.329283f, 0.043313f), l),
                       dot(float3(0.069097f, 0.919540f, 0.011362f), l),
                       dot(float3(0.016391f, 0.088013f, 0.895595f), l));
     float3 n = min(max(r, 0.0f) * p.white, p.peak);
+    n = select(float3(0.0f), n, isfinite(n));
     nits = max(nits, max(n.r, max(n.g, n.b)));
     return float3(pq(n.r), pq(n.g), pq(n.b));
 }
 
 static float luma(float3 c) { return dot(float3(0.2627f, 0.6780f, 0.0593f), c); }
 // A 10-bit code, MSB-aligned in 16 bits, as the unorm value that stores those exact bits.
-static float code(float v) { return float(ushort(clamp(rint(v), 4.0f, 1019.0f)) << 6) / 65535.0f; }
+static float code(float v) {
+    float safe = isfinite(v) ? v : 4.0f;
+    return float(ushort(clamp(rint(safe), 4.0f, 1019.0f)) << 6) / 65535.0f;
+}
 
 // One thread per 2x2 block: four luma samples and one chroma pair, filtered [1 2 1] across (left sited) and averaged
 // down the two rows.
@@ -148,6 +168,7 @@ kernel void p010(texture2d<half, access::read> src [[texture(0)]],
     chroma_plane.write(float4(cb, cr, 0.0f, 0.0f), g);
     // Non-negative floats order as their bits do: one atomic per SIMD group for the frame's brightest pixel.
     float m = simd_max(nits);
+    m = isfinite(m) ? max(m, 0.0f) : 0.0f;
     if (simd_is_first()) atomic_fetch_max_explicit(top, as_type<uint>(m), memory_order_relaxed);
 }
 "#;
@@ -181,6 +202,11 @@ fn peak_word(buffer: &ProtocolObject<dyn MTLBuffer>) -> Option<NonNull<u32>> {
 
 impl P010 {
     pub fn new(dev: &Dev, w: u32, h: u32) -> Result<Self, HdrError> {
+        let wu = usize::try_from(w).unwrap_or(usize::MAX);
+        let hu = usize::try_from(h).unwrap_or(usize::MAX);
+        if !valid_dimensions(wu, hu) {
+            return Err(HdrError::InvalidDimensions { w: wu, h: hu });
+        }
         let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(KERNEL), None).map_err(HdrError::Kernel)?;
         let f = lib.newFunctionWithName(&NSString::from_str("p010")).ok_or(HdrError::NoFunction)?;
         let pso = dev.newComputePipelineStateWithFunction_error(&f).map_err(HdrError::Pipeline)?;
@@ -198,7 +224,7 @@ impl P010 {
         let sizes = [(luma.width(), luma.height()), (chroma.width(), chroma.height())];
         let w = usize::try_from(self.w).unwrap_or(usize::MAX);
         let h = usize::try_from(self.h).unwrap_or(usize::MAX);
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || i32::try_from(w).is_err() || i32::try_from(h).is_err() {
+        if !valid_dimensions(w, h) {
             return Err(HdrError::InvalidDimensions { w, h });
         }
         let actual = (src.width(), src.height());

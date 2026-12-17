@@ -252,9 +252,22 @@ pub struct CdpIds<A: Allocator + Clone> {
 fn head_id<S: Allocator + Clone>(message: &[u8], scratch: S) -> Result<Option<i64>, InWhy> {
     let mut r = Reader::new_in(message, LIMITS, scratch.clone()).map_err(InWhy::NotJson)?;
     let mut id = None;
+    let mut first = true;
     // The reader's depth after a top-level key is 1; its value is the next event.
     let mut at_id = false;
     while let Some(item) = r.next().map_err(InWhy::NotJson)? {
+        if core::mem::take(&mut first) {
+            match item.event {
+                Event::StartMap => continue,
+                Event::Null => return Err(InWhy::NotObject(Kind::Null)),
+                Event::Bool(_) => return Err(InWhy::NotObject(Kind::Bool)),
+                Event::Int(_) => return Err(InWhy::NotObject(Kind::Int)),
+                Event::Float(_) => return Err(InWhy::NotObject(Kind::Float)),
+                Event::Text(_) => return Err(InWhy::NotObject(Kind::Text)),
+                Event::StartList => return Err(InWhy::NotObject(Kind::List)),
+                Event::Key(_) | Event::EndList | Event::EndMap => return Err(InWhy::NotObject(Kind::Null)),
+            }
+        }
         if core::mem::take(&mut at_id) {
             id = match item.event {
                 Event::Null => None,
@@ -272,7 +285,8 @@ fn head_id<S: Allocator + Clone>(message: &[u8], scratch: S) -> Result<Option<i6
             if r.depth() == 1 {
                 at_id = match k.as_plain() {
                     Some(plain) => plain == "id",
-                    None => k.to_string_in(scratch.clone()).as_str() == "id",
+                    // `"id"` is 2 ASCII bytes; even with `\uXXXX` escapes it is at most 12 raw bytes.
+                    None => k.raw().len() <= 12 && k.to_string_in(scratch.clone()).as_str() == "id",
                 };
             }
         }
@@ -548,6 +562,25 @@ mod tests {
         c.next = c.max;
         let d = sent(c.outgoing(1, 1, r#"{"id":3,"method":"X"}"#))?;
         assert_eq!(sent_id(&d)?, 2, "skips MAX and 1, both pending");
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_refuses_non_object_json_and_handles_escaped_id() -> Result<(), String<TestHeap>> {
+        let mut c = Ids::new(TestHeap);
+        assert!(matches!(c.incoming(1, b"[]"), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::List) })));
+        assert!(matches!(c.incoming(1, b"42"), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::Int) })));
+        assert!(matches!(c.incoming(1, b"\"hi\""), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::Text) })));
+        assert!(matches!(c.incoming(1, b"null"), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::Null) })));
+        assert!(matches!(c.incoming(1, b"true"), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::Bool) })));
+
+        let a = sent(c.outgoing(1, 1, r#"{"id":9,"method":"X"}"#))?;
+        let hid = sent_id(&a)?;
+        let escaped = blaze_text::text_in(TestHeap, |out| out.str(r#"{"\u0069d":"#).int(hid).str(r#","result":{}}"#));
+        let Incoming::Answer { asker, .. } = c.incoming(1, escaped.as_bytes()).map_err(text_of)? else {
+            return Err(String::from_str_in("expected escaped id to match pending request", TestHeap));
+        };
+        assert_eq!(asker, Asker::Conn { conn: 1, id: ClientId::Int(Int::from_i64(9)) });
         Ok(())
     }
 }

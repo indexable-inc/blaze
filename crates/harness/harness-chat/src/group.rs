@@ -370,10 +370,17 @@ impl<A: Allocator> Call<A> {
     }
 }
 
+/// Deepest UI list nesting inspected for drawable nodes (matches JSON's shipped depth limit).
+const MAX_UI_DEPTH: usize = 128;
+
 /// Whether a shown value or genui tree has something to draw (not null, not an empty list of views).
 fn draws<A: Allocator>(ui: &Value<A>) -> bool {
+    draws_at(ui, MAX_UI_DEPTH)
+}
+
+fn draws_at<A: Allocator>(ui: &Value<A>, left: usize) -> bool {
     match ui {
-        Value::List(a) => a.iter().any(draws),
+        Value::List(a) => left > 0 && a.iter().any(|child| draws_at(child, left - 1)),
         Value::Map(o) => o.contains_key("type"),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => false,
     }
@@ -481,7 +488,12 @@ fn name_of<A: Allocator>(act: Act, target: &str, alloc: A) -> Option<String<A>> 
             }
             Some(s)
         }
-        Act::Fetch => t.split("://").nth(1).and_then(|r| r.split('/').next()).map(|host| String::from_str_in(host, alloc)),
+        Act::Fetch => t
+            .split("://")
+            .nth(1)
+            .and_then(|r| r.split(['/', '?', '#']).next())
+            .filter(|host| !host.is_empty())
+            .map(|host| String::from_str_in(host, alloc)),
         Act::Spawn => Some(cut(t, 32, alloc)),
         Act::Query | Act::Search | Act::Cell | Act::Other | Act::Skill | Act::Wait => None,
     }
@@ -726,5 +738,24 @@ mod tests {
         });
         assert_eq!(said, "ran cargo test");
         assert_eq!(Act::of_tool("MultiEdit"), Act::Edit, "any case");
+    }
+
+    #[test]
+    fn deep_ui_nesting_is_bounded_and_empty_fetch_host_is_counted() {
+        let mut ui = value!(in H; {"type": "Text"});
+        assert!(draws(&ui));
+        for _ in 0..=MAX_UI_DEPTH {
+            let mut list = blaze_own::Vec::new_in(H);
+            list.push(ui);
+            ui = Value::List(list);
+        }
+        assert!(!draws(&ui));
+        assert!(name_of(Act::Fetch, "https://", H).is_none());
+        assert!(name_of(Act::Fetch, "https:///path", H).is_none());
+        assert!(name_of(Act::Fetch, "https://?q=1", H).is_none());
+        assert!(name_of(Act::Fetch, "https://#frag", H).is_none());
+        assert_eq!(name_of(Act::Fetch, "https://example.com/a", H).as_ref().map(String::as_str), Some("example.com"));
+        assert_eq!(name_of(Act::Fetch, "https://example.com?q=1", H).as_ref().map(String::as_str), Some("example.com"));
+        assert_eq!(name_of(Act::Fetch, "https://example.com#sec", H).as_ref().map(String::as_str), Some("example.com"));
     }
 }

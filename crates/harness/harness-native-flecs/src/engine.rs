@@ -335,6 +335,7 @@ pub(crate) struct WorldCore {
     pub(crate) pending_pair_removals: Vec<(usize, RemovePairData, EcsEntity, EcsEntity)>,
     pending_despawns: HashMap<EcsEntity, EcsEntity>,
     pub(crate) active_borrows: Vec<(TypeId, bool)>,
+    active_with: HashSet<(EcsEntity, ResolvedId)>,
 }
 
 impl Drop for WorldCore {
@@ -379,6 +380,7 @@ impl WorldCore {
             pending_pair_removals: Vec::new(),
             pending_despawns: HashMap::new(),
             active_borrows: Vec::new(),
+            active_with: HashSet::new(),
         };
         let module_tag = core.ensure_named_path("flecs::core::Module");
         core.module_tag = module_tag;
@@ -454,6 +456,10 @@ impl WorldCore {
     }
 
     pub(crate) fn ensure_named_path(&mut self, path: &str) -> EcsEntity {
+        if path.as_bytes().contains(&0) {
+            record_error(-1, "entity path contains NUL");
+            return EcsEntity::NULL;
+        }
         let segs = Self::split_path(path);
         if segs.is_empty() {
             return self.spawn_entity();
@@ -493,10 +499,13 @@ impl WorldCore {
     }
 
     pub(crate) fn lookup_path(&self, path: &str) -> Option<EcsEntity> {
-        if path.is_empty() {
+        if path.is_empty() || path.as_bytes().contains(&0) {
             return None;
         }
         let segs = Self::split_path(path);
+        if segs.is_empty() {
+            return None;
+        }
         if let [name] = segs.as_slice() {
             let name = *name;
             if let Some(&e) = self.children_by_name.get(&(EcsEntity::NULL, name.to_owned())) {
@@ -523,7 +532,7 @@ impl WorldCore {
     }
 
     pub(crate) fn lookup_child(&self, parent: EcsEntity, name: &str) -> Option<EcsEntity> {
-        if !self.is_alive(parent) || name.is_empty() {
+        if !self.is_alive(parent) || name.is_empty() || name.as_bytes().contains(&0) {
             return None;
         }
         self.children_by_name
@@ -534,6 +543,10 @@ impl WorldCore {
 
     pub(crate) fn set_entity_name(&mut self, e: EcsEntity, name: &str) {
         if !self.is_alive(e) {
+            return;
+        }
+        if name.as_bytes().contains(&0) {
+            record_error(-1, "entity name contains NUL");
             return;
         }
         let parent = self.parent_of(e).unwrap_or(EcsEntity::NULL);
@@ -804,19 +817,35 @@ impl WorldCore {
         None
     }
 
-    pub(crate) fn add_id(ptr: &RefCell<WorldCore>, entity: EcsEntity, id: ResolvedId) {
+    fn normalize_id(&self, id: ResolvedId) -> ResolvedId {
         match id {
-            ResolvedId::Null => {}
+            ResolvedId::Entity(tag) => self
+                .comps_by_entity
+                .get(&tag)
+                .and_then(|&idx| self.comps.get(idx))
+                .map_or(id, |entry| ResolvedId::Component { cid: entry.cid, entity: tag }),
+            ResolvedId::Null | ResolvedId::Component { .. } | ResolvedId::Pair(_, _) => id,
+        }
+    }
+
+    /// Add one id without applying its `With` rules or firing `OnAdd` observers.
+    /// Returns `Some((resolved, pair_target))` when a non-`ChildOf` id was newly added.
+    fn add_id_only(
+        ptr: &RefCell<WorldCore>,
+        entity: EcsEntity,
+        id: ResolvedId,
+    ) -> Option<(ResolvedId, Option<EcsEntity>)> {
+        let id = ptr.borrow().normalize_id(id);
+        match id {
+            ResolvedId::Null => None,
             ResolvedId::Component { cid, entity: comp_entity } => {
                 let had = {
                     let core_mut = &mut *ptr.borrow_mut();
                     if !core_mut.is_alive(entity) {
-                        return;
+                        return None;
                     }
-                    let Some(&idx) = core_mut.comps_by_cid.get(&cid) else {
-                        return;
-                    };
-                    let Some(entry) = core_mut.comps.get(idx) else { return };
+                    let &idx = core_mut.comps_by_cid.get(&cid)?;
+                    let entry = core_mut.comps.get(idx)?;
                     let has_fn = entry.has_comp;
                     let had = has_fn(core_mut.ecs(), entity);
                     if !had {
@@ -824,34 +853,18 @@ impl WorldCore {
                         let alloc = core_mut.alloc;
                         if let Err(e) = set_default(core_mut.ecs_mut(), entity, alloc) {
                             record_error(-1, &format!("{e}"));
-                            return;
+                            return None;
                         }
                     }
                     had
                 };
-                if !had {
-                    let resolved = ResolvedId::Component { cid, entity: comp_entity };
-                    Self::apply_with_rules(ptr, entity, resolved);
-                    Self::fire_observers(ptr, entity, Event::OnAdd, resolved, None);
-                }
+                (!had).then_some((ResolvedId::Component { cid, entity: comp_entity }, None))
             }
             ResolvedId::Entity(tag) => {
-                // If `tag` is actually a registered component entity, delegate to Component path.
-                let as_comp = {
-                    let core = ptr.borrow();
-                    core.comps_by_entity.get(&tag).and_then(|&idx| core.comps.get(idx)).map(|entry| ResolvedId::Component {
-                        cid: entry.cid,
-                        entity: tag,
-                    })
-                };
-                if let Some(comp_id) = as_comp {
-                    Self::add_id(ptr, entity, comp_id);
-                    return;
-                }
                 let added = {
                     let core_mut = &mut *ptr.borrow_mut();
                     if !core_mut.is_alive(entity) || !core_mut.is_alive(tag) {
-                        return;
+                        return None;
                     }
                     let had = core_mut.ecs().has_tag(entity, tag).unwrap_or(false);
                     if had {
@@ -870,16 +883,13 @@ impl WorldCore {
                         }
                     }
                 };
-                if added {
-                    Self::apply_with_rules(ptr, entity, ResolvedId::Entity(tag));
-                    Self::fire_observers(ptr, entity, Event::OnAdd, ResolvedId::Entity(tag), None);
-                }
+                added.then_some((ResolvedId::Entity(tag), None))
             }
             ResolvedId::Pair(rel, target) => {
                 let (is_child_of, is_isa, added) = {
                     let core_mut = &mut *ptr.borrow_mut();
                     if !core_mut.is_alive(entity) || !core_mut.is_alive(rel) || !core_mut.is_alive(target) {
-                        return;
+                        return None;
                     }
                     let child_of = core_mut.ecs().child_of();
                     let is_a = core_mut.ecs().is_a();
@@ -909,21 +919,60 @@ impl WorldCore {
                 if is_isa && added {
                     Self::instantiate_from_prefab(ptr, entity, target);
                 }
-                if added && !is_child_of {
-                    Self::apply_with_rules(ptr, entity, ResolvedId::Pair(rel, target));
-                    Self::fire_observers(ptr, entity, Event::OnAdd, ResolvedId::Pair(rel, target), Some(target));
-                }
+                (added && !is_child_of).then_some((ResolvedId::Pair(rel, target), Some(target)))
             }
         }
     }
 
-    fn apply_with_rules(ptr: &RefCell<WorldCore>, entity: EcsEntity, trigger: ResolvedId) {
-        let required: Vec<ResolvedId> = {
-            let core = ptr.borrow();
-            core.with_rules.get(&trigger).cloned().unwrap_or_default()
+    pub(crate) fn add_id(ptr: &RefCell<WorldCore>, entity: EcsEntity, id: ResolvedId) {
+        let Some((resolved, pair_target)) = Self::add_id_only(ptr, entity, id) else {
+            return;
         };
-        for req in required {
-            Self::add_id(ptr, entity, req);
+        Self::apply_with_rules(ptr, entity, resolved);
+        Self::fire_observers(ptr, entity, Event::OnAdd, resolved, pair_target);
+    }
+
+    fn apply_with_rules(ptr: &RefCell<WorldCore>, entity: EcsEntity, trigger: ResolvedId) {
+        let mut queue: VecDeque<ResolvedId> = {
+            let core = &mut *ptr.borrow_mut();
+            let Some(rules) = core.with_rules.get(&trigger) else {
+                return;
+            };
+            if rules.is_empty() || !core.active_with.insert((entity, trigger)) {
+                return;
+            }
+            rules.iter().copied().collect()
+        };
+        let mut active = ScopeGuard::new(vec![(entity, trigger)], |keys| {
+            if let Ok(mut core) = ptr.try_borrow_mut() {
+                for key in keys {
+                    core.active_with.remove(&key);
+                }
+            }
+        });
+        let mut added_for_observers: Vec<(ResolvedId, Option<EcsEntity>)> = Vec::new();
+        while let Some(raw_req) = queue.pop_front() {
+            active.reserve(1);
+            let req = {
+                let mut core = ptr.borrow_mut();
+                let normalized = core.normalize_id(raw_req);
+                if normalized == ResolvedId::Null || !core.active_with.insert((entity, normalized)) {
+                    continue;
+                }
+                normalized
+            };
+            active.push((entity, req));
+            let Some((resolved, pair_target)) = Self::add_id_only(ptr, entity, req) else {
+                continue;
+            };
+            added_for_observers.push((resolved, pair_target));
+            let core = ptr.borrow();
+            if let Some(next_rules) = core.with_rules.get(&resolved) {
+                queue.extend(next_rules.iter().copied());
+            }
+        }
+        for (resolved, pair_target) in added_for_observers.into_iter().rev() {
+            Self::fire_observers(ptr, entity, Event::OnAdd, resolved, pair_target);
         }
     }
 
@@ -1410,7 +1459,7 @@ impl WorldCore {
                 }
             }
         }
-        let cascade = live_before_single_delete != Some(ecs.live_count() + removed);
+        let cascade = ecs.live_count().checked_add(removed) != live_before_single_delete;
         if cascade {
             self.names.retain(|&entity, _| ecs.is_alive(entity));
             self.templates.retain(|&entity, _| ecs.is_alive(entity));
@@ -1426,8 +1475,34 @@ impl WorldCore {
             pairs.retain(|&(_, target)| ecs.is_alive(target));
             ecs.is_alive(entity) && !pairs.is_empty()
         });
-        // Keep registration order in both lists. The caller drops retired captures
-        // after releasing the world borrow. Allocate only when removing entries.
+        Self::retire_dead_runners(ecs, &mut self.systems, &mut self.observers)
+    }
+
+    /// Prune all harness shadow tables after an external direct `blaze-ecs` mutation (e.g. Explorer DELETE).
+    pub(crate) fn reap_dead_metadata(&mut self) -> (Vec<SystemEntry>, Vec<ObserverEntry>) {
+        if self.ecs().is_deferred() {
+            return (Vec::new(), Vec::new());
+        }
+        let ecs = &self.ecs.0;
+        self.names.retain(|&entity, _| ecs.is_alive(entity));
+        self.templates.retain(|&entity, _| ecs.is_alive(entity));
+        self.children_by_name.retain(|_, entity| ecs.is_alive(*entity));
+        self.template_instances.retain(|&(ent, tmpl), _| ecs.is_alive(ent) && ecs.is_alive(tmpl));
+        self.aliases.retain(|_, entity| ecs.is_alive(*entity));
+        self.data_pairs.retain(|&entity, pairs| {
+            pairs.retain(|&(_, target)| ecs.is_alive(target));
+            ecs.is_alive(entity) && !pairs.is_empty()
+        });
+        Self::retire_dead_runners(ecs, &mut self.systems, &mut self.observers)
+    }
+
+    // Keep registration order in both lists. The caller drops retired captures
+    // after releasing the world borrow. Allocate only when removing entries.
+    fn retire_dead_runners(
+        ecs: &blaze_ecs::World<'static>,
+        systems: &mut Vec<SystemEntry>,
+        observers: &mut Vec<ObserverEntry>,
+    ) -> (Vec<SystemEntry>, Vec<ObserverEntry>) {
         fn retire<T>(entries: &mut Vec<T>, dead: impl Fn(&T) -> bool) -> Vec<T> {
             let Some(first) = entries.iter().position(&dead) else { return Vec::new() };
             let mut retired = Vec::new();
@@ -1441,8 +1516,8 @@ impl WorldCore {
             retired
         }
         (
-            retire(&mut self.systems, |s| !ecs.is_alive(s.entity)),
-            retire(&mut self.observers, |o| !ecs.is_alive(o.entity)),
+            retire(systems, |s| !ecs.is_alive(s.entity)),
+            retire(observers, |o| !ecs.is_alive(o.entity)),
         )
     }
 
@@ -1683,5 +1758,82 @@ impl WorldCore {
             Cleanup::Delete => OnDeletePolicy::Delete,
             Cleanup::Panic => OnDeletePolicy::Panic,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::DeferScope;
+
+    #[test]
+    fn apply_with_rules_handles_deep_chains_and_cycles() -> Result<(), crate::FlecsError> {
+        let core = WorldCore::try_new(blaze_own::testing::heap().alloc())?;
+
+        // Deep acyclic chain (> 32 steps) applies completely without stack overflow or error.
+        let mut chain = Vec::new();
+        {
+            let mut w = core.borrow_mut();
+            for _ in 0..48 {
+                chain.push(w.spawn_entity());
+            }
+            for pair in chain.windows(2) {
+                if let [from, to] = *pair {
+                    w.with_rules.entry(ResolvedId::Entity(from)).or_default().push(ResolvedId::Entity(to));
+                }
+            }
+        }
+        let target = core.borrow_mut().spawn_entity();
+        crate::checked::clear_error();
+        if let Some(&first) = chain.first() {
+            WorldCore::add_id(&core, target, ResolvedId::Entity(first));
+        }
+        assert!(crate::checked::take_error().is_none());
+        {
+            let w = core.borrow();
+            assert!(w.active_with.is_empty());
+            for &tag in &chain {
+                assert!(w.owns_id(target, ResolvedId::Entity(tag)));
+            }
+        }
+
+        // Cyclic With rules terminate cleanly both outside and inside DeferScope.
+        let (a, b, immediate, deferred) = {
+            let mut w = core.borrow_mut();
+            let a = w.spawn_entity();
+            let b = w.spawn_entity();
+            w.with_rules.entry(ResolvedId::Entity(a)).or_default().push(ResolvedId::Entity(b));
+            w.with_rules.entry(ResolvedId::Entity(b)).or_default().push(ResolvedId::Entity(a));
+            let immediate = w.spawn_entity();
+            let deferred = w.spawn_entity();
+            (a, b, immediate, deferred)
+        };
+
+        crate::checked::clear_error();
+        WorldCore::add_id(&core, immediate, ResolvedId::Entity(a));
+        assert!(crate::checked::take_error().is_none());
+        {
+            let w = core.borrow();
+            assert!(w.active_with.is_empty());
+            assert!(w.owns_id(immediate, ResolvedId::Entity(a)));
+            assert!(w.owns_id(immediate, ResolvedId::Entity(b)));
+        }
+
+        crate::checked::clear_error();
+        let scope = DeferScope::enter(&core);
+        assert!(scope.is_some());
+        if let Some(scope) = scope {
+            WorldCore::add_id(&core, deferred, ResolvedId::Entity(a));
+            scope.finish();
+        }
+        assert!(crate::checked::take_error().is_none());
+        {
+            let w = core.borrow();
+            assert!(w.active_with.is_empty());
+            assert!(w.owns_id(deferred, ResolvedId::Entity(a)));
+            assert!(w.owns_id(deferred, ResolvedId::Entity(b)));
+        }
+
+        Ok(())
     }
 }

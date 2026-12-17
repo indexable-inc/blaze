@@ -104,7 +104,8 @@ pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Result<Bytes<A>, 
         return Err(FrameError::TooLong { len: payload.len() });
     }
     check(&header)?;
-    let mut bytes = Bytes::try_with_capacity_in(HEAD + payload.len(), alloc).map_err(FrameError::Allocation)?;
+    let total = HEAD.checked_add(payload.len()).ok_or(FrameError::TooLong { len: payload.len() })?;
+    let mut bytes = Bytes::try_with_capacity_in(total, alloc).map_err(FrameError::Allocation)?;
     bytes.try_extend_from_slice(&header).map_err(FrameError::Allocation)?;
     bytes.try_extend_from_slice(payload).map_err(FrameError::Allocation)?;
     Ok(bytes)
@@ -145,7 +146,10 @@ pub fn split(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, FrameError> {
     let mut h = [0; HEAD];
     h.copy_from_slice(header);
     let (t, len) = check(&h)?;
-    Ok(buf.get(HEAD..HEAD + len).map(|p| (t, p, HEAD + len)))
+    let Some(end) = HEAD.checked_add(len) else {
+        return Err(FrameError::TooLong { len });
+    };
+    Ok(buf.get(HEAD..end).map(|p| (t, p, end)))
 }
 
 #[cfg(test)]
@@ -179,5 +183,17 @@ mod tests {
         assert_eq!(split(&[9, 0, 0, 0, 0]), Err(FrameError::UnknownType { t: 9 }));
         assert_eq!(split(&[2, 0xff, 0xff, 0xff, 0xff]), Err(FrameError::TooLong { len: 0xffff_ffff }));
         Ok(())
+    }
+
+    #[test]
+    fn boundary_lengths_are_checked_without_allocating() {
+        let max = head(T_CBOR, MAX_FRAME);
+        assert_eq!(check(&max), Ok((T_CBOR, MAX_FRAME)));
+        let over = head(T_CBOR, MAX_FRAME + 1);
+        assert_eq!(check(&over), Err(FrameError::TooLong { len: MAX_FRAME + 1 }));
+        assert_eq!(split(&over), Err(FrameError::TooLong { len: MAX_FRAME + 1 }));
+        let huge = head(T_EVENT, usize::MAX);
+        assert_eq!(check(&huge), Err(FrameError::TooLong { len: bstd::int::idx(u32::MAX) }));
+        assert_eq!(split(&huge), Err(FrameError::TooLong { len: bstd::int::idx(u32::MAX) }));
     }
 }

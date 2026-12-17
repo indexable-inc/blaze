@@ -494,7 +494,6 @@ fn object_number(name: &str) -> Option<u64> {
 }
 
 fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: &mut OwnedVec<Source<A>, A>, alloc: A) -> Result<(), SourceError<A>> {
-    use std::os::unix::ffi::OsStrExt;
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
         Err(e) if depth == 0 && Os::of(&e).not_found() => return Ok(()),
@@ -506,7 +505,7 @@ fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: 
     for entry in entries {
         let entry = entry.map_err(|e| fail(root, SourceWhy::List(Os::of(&e)), alloc))?;
         let name = entry.file_name();
-        let name_bytes = name.as_bytes();
+        let name_bytes = name.as_encoded_bytes();
         let ty = entry.file_type().map_err(|e| {
             let path = join_in(root, &lossy_in(name_bytes, alloc), alloc);
             fail(&path, SourceWhy::Stat(Os::of(&e)), alloc)
@@ -544,6 +543,48 @@ fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: 
     Ok(())
 }
 
+/// Whether `path` contains a `..` parent-directory traversal component.
+pub(crate) fn has_parent_dir(path: &std::path::Path) -> bool {
+    path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Open a regular file without following a trailing symlink or blocking on a FIFO/device,
+/// and reject `..` traversal components.
+pub(crate) fn open_regular_nofollow(path: &std::path::Path) -> Result<(std::fs::File, std::fs::Metadata), Os> {
+    if has_parent_dir(path) {
+        return Err(Os::Errno(Errno::Inval));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use blaze_sys::posix::io::OpenFlags;
+        let flags = OpenFlags::NO_FOLLOW.with(OpenFlags::NONBLOCK).bits();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(i32::from_ne_bytes(flags.to_ne_bytes()))
+            .open(path)
+            .map_err(|e| Os::of(&e))?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let lmeta = std::fs::symlink_metadata(path).map_err(|e| Os::of(&e))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(Os::Errno(Errno::Loop));
+        }
+        if !lmeta.is_file() {
+            let err = if lmeta.is_dir() { Errno::IsDir } else { Errno::Inval };
+            return Err(Os::Errno(err));
+        }
+        std::fs::File::open(path).map_err(|e| Os::of(&e))?
+    };
+    let meta = file.metadata().map_err(|e| Os::of(&e))?;
+    if !meta.is_file() {
+        let err = if meta.is_dir() { Errno::IsDir } else { Errno::Inval };
+        return Err(Os::Errno(err));
+    }
+    Ok((file, meta))
+}
+
 /// Read a selected source without changing or locking the provider's log.
 ///
 /// # Errors
@@ -551,8 +592,8 @@ fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: 
 pub fn read<A: Allocator + Copy>(source: &Source<A>, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
     use std::io::{BufReader, Read};
     let path = source.path.as_str();
-    let file = std::fs::File::open(path).map_err(|e| fail(path, SourceWhy::Open(Os::of(&e)), alloc))?;
-    let len = file.metadata().map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?.len();
+    let (file, meta) = open_regular_nofollow(std::path::Path::new(path)).map_err(|os| fail(path, SourceWhy::Open(os), alloc))?;
+    let len = meta.len();
     if len > MAX_SOURCE {
         return Err(fail(path, SourceWhy::TooLarge { len, most: MAX_SOURCE }, alloc));
     }
@@ -632,6 +673,7 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
     let mut at = u64::try_from(MAGIC.len()).unwrap_or(u64::MAX);
     let erased = Erased::new(alloc);
     let mut payload = Scratch::new(erased.handle()); // one CBOR frame, reused and bounded by frame::MAX_FRAME
+    let mut chunk = [0u8; 64 << 10];
     loop {
         let mut head = [0u8; harness_proto::frame::HEAD];
         match reader.read_exact(&mut head) {
@@ -646,11 +688,29 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
         if next > MAX_SOURCE {
             return Err(fail(path, SourceWhy::GrewPast { at: Place::Byte(at), most: MAX_SOURCE }, alloc));
         }
-        with alloc = erased.handle() { payload.values.resize(len, 0) }
-        match reader.read_exact(payload.as_mut_slice()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
+        // Read incrementally so a truncated frame header claiming MAX_FRAME cannot preallocate 64 MiB.
+        payload.values.clear();
+        let mut left = len;
+        while left > 0 {
+            let want = left.min(chunk.len());
+            let Some(dst) = chunk.get_mut(..want) else {
+                return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::Errno(Errno::Inval) }, alloc));
+            };
+            match reader.read(dst) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Some(got) = dst.get(..n) else {
+                        return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::Errno(Errno::Inval) }, alloc));
+                    };
+                    payload.extend_from_slice(got);
+                    left = left.saturating_sub(n);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
+            }
+        }
+        if left > 0 {
+            break;
         }
         state.harness_event(ty, payload.as_slice(), at)?;
         at = next;
@@ -665,7 +725,17 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
 /// As [`read`], and the provider's metadata failing to read.
 pub fn read_session<A: Allocator + Copy>(session: &Session<A>, roots: &Roots<A>, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
     let path = session.path.as_str();
-    let m = std::fs::metadata(path).map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?;
+    if has_parent_dir(std::path::Path::new(path)) {
+        return Err(fail(path, SourceWhy::Open(Os::Errno(Errno::Inval)), alloc));
+    }
+    let m = std::fs::symlink_metadata(path).map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?;
+    if m.file_type().is_symlink() {
+        return Err(fail(path, SourceWhy::Open(Os::Errno(Errno::Loop)), alloc));
+    }
+    if !m.is_file() {
+        let err = if m.is_dir() { Errno::IsDir } else { Errno::Inval };
+        return Err(fail(path, SourceWhy::Open(Os::Errno(err)), alloc));
+    }
     let provider = match (session.harness_id, session.agent.as_str()) {
         (Some(_), _) => Provider::Harness,
         (None, "claude") => Provider::Claude,
