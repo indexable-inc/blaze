@@ -794,16 +794,16 @@ fn entry_declarations_require_known_targets() {
         (Space::Func, synth_fn, DeclaredKind::Instance, 0),
         (Space::Vtable, synth_vt, DeclaredKind::Vtable, 0),
     ] {
-        let declaration = declares.declared(Target { space, symbol }).unwrap();
+        let declaration = crate::must_some(declares.declared(Target { space, symbol }), "target declaration");
         assert_eq!(declaration.kind, kind);
         assert_eq!(declaration.item, item);
     }
     assert_eq!(
-        declares.declared(Target { space: Space::Func, symbol: synth_fn }).unwrap().name,
+        crate::must_some(declares.declared(Target { space: Space::Func, symbol: synth_fn }), "target declaration").name,
         b"synthetic:fn"
     );
     assert_eq!(
-        declares.declared(Target { space: Space::Vtable, symbol: synth_vt }).unwrap().name,
+        crate::must_some(declares.declared(Target { space: Space::Vtable, symbol: synth_vt }), "target declaration").name,
         b"synthetic:vt"
     );
     let unknown = ItemKey(3);
@@ -2065,23 +2065,23 @@ mod entry_tests {
         builder.begin(entry);
         let lhs = builder.param(Ty::PTR);
         let rhs = builder.param(Ty::PTR);
-        let ty = Ty::vector(Scalar::I64, 2).expect("two i64 lanes");
+        let ty = crate::must_some(Ty::vector(Scalar::I64, 2), "two i64 lanes");
         let lhs = builder.load(ty, Flags::NONE, lhs, 0, MemAttrs::aligned(0));
         let rhs = builder.load(ty, Flags::NONE, rhs, 0, MemAttrs::aligned(0));
         let lanes = builder.icmp(IntCond::Sgt, lhs, rhs);
         let selected = builder.select(Flags::NONE, lanes, lhs, rhs);
         let result = builder.extract(selected, 1);
         builder.ret(&[result]);
-        let func = builder.finish_verified().expect("verified vector select");
+        let func = crate::must_ok(builder.finish_verified(), "verified vector select");
 
         let machine = Machine { arch: Arch::Arm64, os: blaze_tier::Os::MacOs, features: 0 };
         let names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
-        let (record, _, _, attempt) = emit_code_record_for_machine_with_profile_and_abi_tracked(
+        let (record, _, _, attempt) = crate::must_ok(emit_code_record_for_machine_with_profile_and_abi_tracked(
             func.verified(), &names, Routines::NONE, &[], EmitProfile::Fast,
             OptRecordAbiOpts::for_machine_fast(machine), alloc,
-        ).expect("general selector emits the vector-predicate function");
+        ), "general selector emits the vector-predicate function");
         assert_eq!(attempt, Some(DirectIselAttempt::Unsupported));
-        assert!(!read_record(&record).expect("sealed AArch64 record").code().is_empty());
+        assert!(!crate::must_ok(read_record(&record), "sealed AArch64 record").code().is_empty());
     }
 
     #[test]
@@ -2090,20 +2090,20 @@ mod entry_tests {
         let alloc = heap.alloc();
         let x64_isa = Isa { arch: Arch::X86_64, lse: false, os: Os::Linux };
 
-        let getter = make_getter_entry(x64_isa, alloc).expect("x86-64 TLS getter entry must emit");
-        let getter_view = EntryView::read(getter.as_slice()).expect("x86-64 TLS getter entry must decode");
+        let getter = crate::must_ok(make_getter_entry(x64_isa, alloc), "x86-64 TLS getter entry must emit");
+        let getter_view = crate::must_ok(EntryView::read(getter.as_slice()), "x86-64 TLS getter entry must decode");
         let proof = getter_view.record.verified_bytes();
-        let reopened = EntryView::read_pinned(getter.as_slice(), Some(proof)).expect("same record reopens");
+        let reopened = crate::must_ok(EntryView::read_pinned(getter.as_slice(), Some(proof)), "same record reopens");
         assert!(core::ptr::eq(reopened.record.bytes(), proof.bytes()));
         assert!(EntryView::read_pinned(&getter.as_slice()[..getter.len() - 1], Some(proof)).is_err(),
             "a nested proof cannot certify a truncated entry trailer");
         assert!(getter_view.record.bytes().starts_with(b"bzcode10"), "x86-64 entry must embed bzcode10");
         assert!(getter_view.record.is_x86_64(), "x86-64 bzcode10 record must set FLAG_X86_64");
         assert!(!getter_view.record.code().is_empty());
-        assert_eq!(statics::entry_record(getter.as_slice()).expect("entry_record"), getter_view.record.bytes());
+        assert_eq!(crate::must_ok(statics::entry_record(getter.as_slice()), "entry_record"), getter_view.record.bytes());
 
-        let ender = make_ender_entry(x64_isa, alloc).expect("x86-64 TLS ender entry must emit");
-        let ender_view = EntryView::read(ender.as_slice()).expect("x86-64 TLS ender entry must decode");
+        let ender = crate::must_ok(make_ender_entry(x64_isa, alloc), "x86-64 TLS ender entry must emit");
+        let ender_view = crate::must_ok(EntryView::read(ender.as_slice()), "x86-64 TLS ender entry must decode");
         assert!(matches!(
             EntryView::read_pinned(ender.as_slice(), Some(proof)),
             Err(super::EntryError::Record(super::FormError::Digest))

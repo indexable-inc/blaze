@@ -426,7 +426,7 @@ mod tests {
 
     fn check_fn(app: &'static str, name: &str) -> Result<std::vec::Vec<&'static str>, String> {
         let (names, _, frame) = world_of(app);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         let mut target = None;
         NamesSource::each_item(names, 0, &mut |key, _| {
             if NamesSource::name_of(names, key) == Some(name) {
@@ -559,18 +559,18 @@ pub fn local_const_repeat_sibling_const_ok() -> [u8; 4] {
             assert!(diags.is_empty(), "`{ok}` had unexpected diagnostics: {diags:?}");
         }
         // Negative type-check controls: verify the evaluated value (4), not a hole, was used.
-        let wrong_repeat = check_fn(APP, "repeat_use_wrong_len").expect("repeat_use_wrong_len should typecheck with E0308");
+        let wrong_repeat = crate::must_ok(check_fn(APP, "repeat_use_wrong_len"), "repeat_use_wrong_len should typecheck with E0308");
         assert!(wrong_repeat.contains(&"E0308"), "expected E0308, got {wrong_repeat:?}");
-        let wrong_arg = check_fn(APP, "turbofish_use_const_wrong_len").expect("turbofish_use_const_wrong_len should typecheck with E0308");
+        let wrong_arg = crate::must_ok(check_fn(APP, "turbofish_use_const_wrong_len"), "turbofish_use_const_wrong_len should typecheck with E0308");
         assert!(wrong_arg.contains(&"E0308"), "expected E0308, got {wrong_arg:?}");
-        let wrong_local_sig = check_fn(APP, "local_fn_sig_const_array_len_wrong").expect("local_fn_sig_const_array_len_wrong should typecheck with E0308");
+        let wrong_local_sig = crate::must_ok(check_fn(APP, "local_fn_sig_const_array_len_wrong"), "local_fn_sig_const_array_len_wrong should typecheck with E0308");
         assert!(wrong_local_sig.contains(&"E0308"), "expected E0308, got {wrong_local_sig:?}");
     }
 
     #[test]
     fn body_use_non_const_still_refuses_by_name() {
         for bad in ["repeat_use_fn_refused", "type_len_use_fn_refused", "turbofish_use_fn_refused"] {
-            let err = check_fn(APP, bad).expect_err(&format!("`{bad}` must be refused"));
+            let err = crate::must_err(check_fn(APP, bad), &format!("`{bad}` must be refused"));
             assert!(err.contains("is not a constant"), "`{bad}` refusal did not name non-const: {err}");
         }
     }
@@ -649,9 +649,9 @@ pub fn ptr_refused_check() -> [u8; 1] { [0u8; ptr_refused()] }
             let diags = check_fn(BYTESTR_APP, ok).unwrap_or_else(|e| panic!("`{ok}` was refused: {e}"));
             assert!(diags.is_empty(), "`{ok}` had unexpected diagnostics: {diags:?}");
         }
-        let wrong = check_fn(BYTESTR_APP, "slice_match_wrong").expect("slice_match_wrong should typecheck with E0308");
+        let wrong = crate::must_ok(check_fn(BYTESTR_APP, "slice_match_wrong"), "slice_match_wrong should typecheck with E0308");
         assert!(wrong.contains(&"E0308"), "expected E0308, got {wrong:?}");
-        let refused = check_fn(BYTESTR_APP, "ptr_refused_check").expect_err("non-byte-array `&u32` pattern must be refused");
+        let refused = crate::must_err(check_fn(BYTESTR_APP, "ptr_refused_check"), "non-byte-array `&u32` pattern must be refused");
         assert!(refused.contains("value of this shape"), "expected shape refusal, got: {refused}");
     }
 }

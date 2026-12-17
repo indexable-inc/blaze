@@ -32,6 +32,10 @@
 
 #![cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::must_ok;
+
 use std::sync::{Mutex, OnceLock, mpsc};
 
 use blaze_ladder::crates::library::Library;
@@ -141,7 +145,7 @@ fn run_std(overflow: OverflowChecks, source: &'static str) -> StdOutcome {
     static SENDER: OnceLock<Mutex<mpsc::Sender<StdJob>>> = OnceLock::new();
     let tx = SENDER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<StdJob>();
-        std::thread::Builder::new()
+        must_ok(std::thread::Builder::new()
             .name("canary-ladder-std".to_owned())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
@@ -153,16 +157,14 @@ fn run_std(overflow: OverflowChecks, source: &'static str) -> StdOutcome {
                     };
                     drop(job.reply.send(outcome));
                 }
-            })
-            .expect("spawn canary-ladder std worker thread");
+            }), "spawn canary-ladder std worker thread");
         Mutex::new(tx)
     });
     let (reply_tx, reply_rx) = mpsc::channel();
-    tx.lock()
-        .expect("canary-ladder std worker mutex")
-        .send(StdJob { source, overflow, reply: reply_tx })
-        .expect("send job to canary-ladder std worker");
-    reply_rx.recv().expect("receive verdict from canary-ladder std worker")
+    let sender = must_ok(tx.lock(), "canary-ladder std worker mutex");
+    must_ok(sender.send(StdJob { source, overflow, reply: reply_tx }), "send job to canary-ladder std worker");
+    drop(sender);
+    must_ok(reply_rx.recv(), "receive verdict from canary-ladder std worker")
 }
 
 fn assert_std_pass(rung: &str, source: &'static str) {

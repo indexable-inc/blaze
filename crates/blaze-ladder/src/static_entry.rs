@@ -543,12 +543,12 @@ mod tests {
     /// Prints "template: read-only, 26 bytes, one own word at +24; a thread-local as a static, a shared mutable, a self pointer and a plain static refused".
     #[test]
     fn a_thread_local_is_a_read_only_template_and_never_a_static() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let tls = StaticItem { thread_local: true, mutable: false, extern_weak: false };
-        let made = make_template_entry(&value(false, DataTarget::Local(1)), tls, alloc).expect("the template");
-        let view = StaticEntryView::read(&made).expect("the template's entry reads as a static's");
+        let made = crate::must_ok(make_template_entry(&value(false, DataTarget::Local(1)), tls, alloc), "the template");
+        let view = crate::must_ok(StaticEntryView::read(&made), "the template's entry reads as a static's");
         assert_eq!((view.datum.place(), view.datum.bytes().len(), view.datum.words()), (Place::ReadOnly, 26, 1));
         let word = view.datum.word(0);
         assert_eq!((word.at, word.target, word.addend), (0, OWN_DATUM, 24), "the pointer names the string inside the datum");
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_fn_word_names_its_slot_and_declares_its_instance() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let key = blaze_build::InstanceKey(blaze_ids::ContentId([7; 32]));
@@ -592,21 +592,21 @@ mod tests {
                 let name = with alloc = alloc { super::Covariant::new(CapVec::from_slice(&expected), alloc) };
                 Ok(Some(StaticFnTarget::Instance { tabled: item, name }))
             };
-            let made = if thread_local {
+            let made = crate::must_ok(if thread_local {
                 make_template_entry_with_targets(&value, kind, target, |_| Ok(None), |_| None, &[], &[], alloc)
             } else {
                 make_static_entry_with_targets(&value, kind, target, |_| Ok(None), |_| None, &[], &[], alloc)
-            }.expect("a fn word has a place in both kinds of datum");
-            let view = StaticEntryView::read(&made).expect("the entry reads");
+            }, "a fn word has a place in both kinds of datum");
+            let view = crate::must_ok(StaticEntryView::read(&made), "the entry reads");
             assert_eq!(view.datum.place(), Place::ReadOnly);
             assert_eq!((view.datum.words(), view.datum.targets()), (1, 1));
             assert_eq!(view.datum.word(0), Word { at: 0, target: 0, addend: 0 });
             assert_eq!(view.datum.target(0), Target { space: Space::Func, symbol: crate::symbols::fn_symbol_of_name(&expected) });
             let mut declared = std::vec::Vec::new();
-            view.each_declared(|row| {
+            crate::must_ok(view.each_declared(|row| {
                 declared.push((row.tabled, row.name));
                 Ok::<(), ()>(())
-            }, |_| ()).expect("the declared instance reads");
+            }, |_| ()), "the declared instance reads");
             assert_eq!(declared, [(item, expected.as_slice())]);
         }
         std::println!("a static fn word names Space::Func and declares its instance name");
@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_foreign_fn_word_names_outside_and_omits_declared() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let key = blaze_build::InstanceKey(blaze_ids::ContentId([9; 32]));
@@ -625,13 +625,12 @@ mod tests {
                 assert_eq!(asked, key);
                 Ok(Some(StaticFnTarget::Foreign { symbol: "ring_core_0_17_14__p384_elem_mul_mont", weak: false }))
             };
-            let made = if thread_local {
+            let made = crate::must_ok(if thread_local {
                 make_template_entry_with_targets(&value, kind, target, |_| Ok(None), |_| None, &[], &[], alloc)
             } else {
                 make_static_entry_with_targets(&value, kind, target, |_| Ok(None), |_| None, &[], &[], alloc)
-            }
-            .expect("a foreign fn word has a place in both kinds of datum");
-            let view = StaticEntryView::read(&made).expect("the entry reads");
+            }, "a foreign fn word has a place in both kinds of datum");
+            let view = crate::must_ok(StaticEntryView::read(&made), "the entry reads");
             assert_eq!(view.datum.place(), Place::ReadOnly);
             assert_eq!((view.datum.words(), view.datum.targets()), (1, 1));
             assert_eq!(view.datum.word(0), Word { at: 0, target: 0, addend: 0 });
@@ -640,21 +639,20 @@ mod tests {
                 Target { space: Space::Outside, symbol: blaze_code::record::Symbol::of_name("ring_core_0_17_14__p384_elem_mul_mont") }
             );
             let mut declared = 0usize;
-            view.each_declared(
+            crate::must_ok(view.each_declared(
                 |_| {
                     declared += 1;
                     Ok::<(), ()>(())
                 },
                 |_| (),
-            )
-            .expect("the declared list reads");
+            ), "the declared list reads");
             assert_eq!(declared, 0, "foreign fn words must not be declared as internal Rust bodies");
         }
     }
 
     #[test]
     fn a_vtable_word_names_its_table_and_carries_its_datum() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let vkey = blaze_build::vtable::VtableKey(blaze_ids::ContentId([9; 32]));
@@ -665,7 +663,7 @@ mod tests {
 
         let mut vd = blaze_code::datum::Datum::new_in(Place::ReadOnly, 3, alloc);
         with alloc = alloc { vd.bytes.extend_from_slice(&[0; 24]); }
-        let sealed = vd.seal().expect("vtable datum seals");
+        let sealed = crate::must_ok(vd.seal(), "vtable datum seals");
         let mut vbytes = crate::guarded::OwnedVec::new_in(alloc);
         sealed.encode(&mut (&mut *vbytes, alloc));
         let carried = [super::VtableDatum { symbol: vsym, datum: vbytes.as_slice() }];
@@ -674,18 +672,20 @@ mod tests {
         fn_name[..16].copy_from_slice(&item.0.to_le_bytes());
         let extra = [super::Declared { tabled: item, name: &fn_name }];
 
-        let made = make_static_entry_with_targets(&value, kind, |_| Ok(None), |asked| Ok((asked == vkey).then_some(vsym)), |_| None, &extra, &carried, alloc)
-            .expect("a vtable word builds into a static entry");
-        let view = StaticEntryView::read(&made).expect("static entry reads");
+        let made = crate::must_ok(
+            make_static_entry_with_targets(&value, kind, |_| Ok(None), |asked| Ok((asked == vkey).then_some(vsym)), |_| None, &extra, &carried, alloc),
+            "a vtable word builds into a static entry",
+        );
+        let view = crate::must_ok(StaticEntryView::read(&made), "static entry reads");
         assert_eq!(view.datum.target(0), Target { space: Space::Vtable, symbol: vsym });
         let mut got_vtables = guard(CapVec::new(), alloc);
         let mut named = guard(CapVec::new(), alloc);
         with alloc = alloc {
-            super::each_vtable_datum(&made, |sym, bytes| {
+            crate::must_ok(super::each_vtable_datum(&made, |sym, bytes| {
                 got_vtables.0.push((sym, bytes));
                 Ok::<(), ()>(())
-            }, |_| ()).expect("each_vtable_datum reads static entry");
-            super::each_static_named(&made, |sym| named.0.push(sym)).expect("each_static_named");
+            }, |_| ()), "each_vtable_datum reads static entry");
+            crate::must_ok(super::each_static_named(&made, |sym| named.0.push(sym)), "each_static_named");
         }
         assert_eq!(got_vtables.0.as_slice(), [(vsym, vbytes.as_slice())]);
         assert_eq!(named.0.as_slice(), [vsym]);
@@ -712,7 +712,7 @@ mod tests {
             }
         }
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let words = |values: &[u64]| values.iter().flat_map(|n| n.to_le_bytes()).collect();
         let fill = |second_offset: u64| {
@@ -726,14 +726,15 @@ mod tests {
                         DataReloc { offset: 16, target: DataTarget::Static(OTHER_ITEM) }] },
                 DataAlloc { align: 0, mutable: false, bytes: b"/ab".to_vec(), relocs: vec![] },
             ] };
-            let entry = make_static_entry(&value, StaticItem { mutable: false, thread_local: false, extern_weak: false }, erased.handle()).expect("the slice's entry");
-            let datum = StaticEntryView::read(&entry).expect("the slice's datum").datum;
+            let kind = StaticItem { mutable: false, thread_local: false, extern_weak: false };
+            let entry = crate::must_ok(make_static_entry(&value, kind, erased.handle()), "the slice's entry");
+            let datum = crate::must_ok(StaticEntryView::read(&entry), "the slice's datum").datum;
             let mut bytes = vec![0; datum.bytes().len()];
-            datum::fill(&datum, static_symbol(ItemKey(23)), OWN, &mut OtherStatic, &mut bytes).expect("place the slice");
+            crate::must_ok(datum::fill(&datum, static_symbol(ItemKey(23)), OWN, &mut OtherStatic, &mut bytes), "place the slice");
             bytes
         };
         let second_is_cdef = |bytes: &[u8]| {
-            let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let word = |at: usize| u64::from_le_bytes(crate::must_ok(bytes[at..at + 8].try_into(), "eight-byte word"));
             assert_eq!((word(0), word(8)), (OWN + 16, 2), "the outer slice names its two elements");
             assert_eq!((word(16), word(24)), (OWN + 48 + 1, 2), "the first string starts inside the local allocation");
             assert_eq!(&bytes[49..51], b"ab");
@@ -752,7 +753,7 @@ mod tests {
         use blaze_emit::{Named, Names, Outside};
         use crate::code_records::{ForeignStatic, InstanceNames};
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
 
@@ -785,14 +786,12 @@ mod tests {
             }],
         };
         let kind = StaticItem { thread_local: false, mutable: false, extern_weak: false };
-        let foreign = |k| match k {
-            k if k == weak_key => Some(("weak_ext", true)),
-            k if k == strong_key => Some(("strong_ext", false)),
-            _ => None,
-        };
-        let entry = make_static_entry_with_targets(&value, kind, |_| Ok(None), |_| Ok(None), foreign, &[], &[], alloc)
-            .expect("foreign static pointers in static initializer");
-        let view = StaticEntryView::read(&entry).expect("entry reads");
+        let foreign = |k| c_statics.iter().find(|s| s.item == k).map(|s| (s.name, s.weak));
+        let entry = crate::must_ok(
+            make_static_entry_with_targets(&value, kind, |_| Ok(None), |_| Ok(None), foreign, &[], &[], alloc),
+            "foreign static pointers in static initializer",
+        );
+        let view = crate::must_ok(StaticEntryView::read(&entry), "entry reads");
         assert_eq!(view.datum.targets(), 2);
         assert_eq!(view.datum.target(0), Target { space: Space::Outside, symbol: Symbol::of_name("strong_ext") });
         assert_eq!(view.datum.target(1), Target { space: Space::WeakOutside, symbol: Symbol::of_name("weak_ext") });

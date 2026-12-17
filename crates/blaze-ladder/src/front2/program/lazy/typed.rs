@@ -268,7 +268,7 @@ pub(super) struct Decoded(OnceLock<Result<Frozen, CheckedRecordError>>);
 fn malformed_world_row_is_decoded_only_once() {
     let heap = blaze_own::testing::heap();
     let row = Decoded::default();
-    let first = row.copy(|| &[], heap.shared(), heap.alloc()).err().expect("empty record");
+    let first = crate::must_some(row.copy(|| &[], heap.shared(), heap.alloc()).err(), "empty record");
     let second = row.copy(|| panic!("decoded the same row twice"), heap.shared(), heap.alloc());
     assert_eq!(second.err(), Some(first));
 }
@@ -285,7 +285,7 @@ fn prefetch_does_not_decode_or_count_a_staged_read() {
     assert_eq!(shared.stats(), before);
     let (slot, claimed) = shared.claim_slot(key);
     assert!(!claimed);
-    assert!(slot.expect("resident record").checked.0.get().is_none());
+    assert!(crate::must_some(slot, "resident record").checked.0.get().is_none());
 }
 
 impl Decoded {
@@ -368,11 +368,11 @@ fn failed_producer_releases_the_slot_before_a_sibling_retries() {
         assert_eq!(result.is_err(), unwind);
         // A retry on the same thread could succeed even with a leaked claim.
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            crate::must_ok(scope.spawn(|| {
                 let (hit, claimed) = shared.claim_slot(key);
                 assert!(claimed && hit.is_none());
                 shared.abandon_typed_claim(key);
-            }).join().expect("sibling retry");
+            }).join(), "sibling retry");
         });
     }
 }

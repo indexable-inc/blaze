@@ -31,7 +31,10 @@
 //! The lines are the test's own format strings, moved: one phrase of `REACHABLE:`, the test's
 //! `his main`, is the caller's [`Ask::label`], and the test passes exactly `his main`.
 
-use super::*;
+use super::{
+    Alloc, Body, BuildOrder, CheckFail, Checked, Consts, First, Front2, Front2Program, LibKey, Names,
+    Prepares, Reached, Records, SourceFile, Spelling, Start, Starts, Store, check_body, reach_all,
+};
 
 use crate::front2::body::lower_fn;
 

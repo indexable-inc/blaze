@@ -7,6 +7,7 @@
 //! concatenation constructs its identifier. The sibling slot and offset constants
 //! are read in the same body. A missing name remains an E0425 control.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
@@ -42,19 +43,19 @@ fn missing_bytes() -> usize {
 #[test]
 fn macro_generated_slots_bytes_are_values_in_front2() {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let root = "/eb5/src/main.rs";
     let files = [(root.to_string(), SOURCE.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "eb5", dir: "/eb5/", root, files: &files, edition, panic: blaze_build::Panic::Unwind };
-    let inputs = Inputs::new(&user, &tc).expect("fixture and standard library");
+    let inputs = Inputs::new(&user, &tc).must("fixture and standard library");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).must("front2");
     let bodies = world.bodies(alloc);
 
     let find = |name: &str| {

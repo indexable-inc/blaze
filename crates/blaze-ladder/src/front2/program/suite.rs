@@ -17,7 +17,10 @@
 //! named: what the builder calls on its own (reach.rs `AMBIENT`: the FnLang fns, drop glue's
 //! `Drop::drop` impls, overloaded index and `poll` impls) is in every test's reach.
 
-use super::*;
+use super::{
+    Alloc, Box, ContentId, EntryShape, Front2Program, Front2Refusal, Global, ItemKey, Names, SourceFile,
+    Starts, Tabled, TestEntryRefusal, Vec, checker_of,
+};
 
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Covariant, dedup_sorted};

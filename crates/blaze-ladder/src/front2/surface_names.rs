@@ -209,7 +209,7 @@ pub fn main() {}
     fn line_of(text: &str, start: &str) -> Range {
         let at = text.find(start).unwrap_or_else(|| panic!("`{start}` in the text"));
         let end = text[at..].find('\n').map_or(text.len(), |e| at + e);
-        Range::new(u32::try_from(at).expect("a short text"), u32::try_from(end).expect("a short text"))
+        Range::new(crate::must_ok(u32::try_from(at), "a short text"), crate::must_ok(u32::try_from(end), "a short text"))
     }
 
     /// D189's proof (2), on the real finished names of two crates: `use dep::emits_impl as
@@ -222,16 +222,16 @@ pub fn main() {}
     #[test]
     fn a_renamed_macro_makes_a_surface_body_on_real_names() {
         let alloc = blaze_own::testing::heap().alloc();
-        let home = std::env::var("HOME").expect("HOME is set");
+        let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
         let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-        let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
+        let edition = crate::must_ok(edition::PackageEdition::of_manifest("2021"), "a known edition");
         let user_files = [("/user/src/main.rs".to_string(), USER.to_string())];
         let dep_files = [("/dep/src/lib.rs".to_string(), DEP.to_string())];
         let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let mut crates: Vec<CrateInput<'_>> = inputs.crates();
-        let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+        let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "few crates")));
         let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
         let dep = crates.len();
         let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("dep", dep)].into_boxed_slice());
@@ -249,7 +249,7 @@ pub fn main() {}
             cfg,
             script: None,
         });
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let texts = WithDep { base: &inputs.texts, dep, files: &dep_files };
         let par = crate::crates::ScratchSerial::new();
@@ -257,7 +257,7 @@ pub fn main() {}
         let root = solved.root(0);
         // `g` and `h` are in the root module: their module is the root.
         let named = names::path(&solved, root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["g"] }, alloc).unwrap_or_else(|e| panic!("`g`: {e}"));
-        let early = named.whole(1).expect("`g` is named in the user crate").key;
+        let early = crate::must_some(named.whole(1), "`g` is named in the user crate").key;
         {
             use crate::front2::scoped::ScopedBy;
             use blaze_zir::body::by_name::{MacroNames, NoMacro, PathAt, Resolved};
@@ -274,12 +274,13 @@ pub fn main() {}
                 Err(NoMacro::Names(MacroLookupError::NotFound(_)))
             ));
         }
+        let h = crate::must_ok(
+            solved.path(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["h"] }, alloc),
+            "resolve h",
+        );
         let bodies = [
             BodyAt { range: line_of(USER, "pub fn g"), module: root }.with_owner(early),
-            BodyAt { range: line_of(USER, "pub fn h"), module: root }.with_owner(
-                solved.path(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["h"] }, alloc)
-                    .expect("resolve h").whole(1).expect("h in root").key,
-            ),
+            BodyAt { range: line_of(USER, "pub fn h"), module: root }.with_owner(crate::must_some(h.whole(1), "h in root").key),
             BodyAt { range: line_of(USER, "pub fn later"), module: root }.placed(),
         ];
 

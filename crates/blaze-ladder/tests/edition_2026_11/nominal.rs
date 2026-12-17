@@ -2,6 +2,7 @@
 //! to ZIR, while built-in type aliases already have a resolver. Both paths feed
 //! published nominal types to the same generic JIT body on native hosts.
 
+use super::assertions::{must_ok, must_some};
 use blaze_build::comptime_type::ComptimeTypes;
 use blaze_ids::ContentId;
 use blaze_ladder::{Covariant, front2::heads::CrateCfg};
@@ -28,61 +29,61 @@ fn comptime_fn_struct_from_binds_fields_to_type_arguments() {
         type::struct_from(.{ first: T, second: U })
     }";
     let file = with alloc = alloc {
-        Covariant::new(lower_file(source, BLAZE.rust(), BLAZE.default_extensions()).expect("Pair"), alloc)
+        Covariant::new(must_ok(lower_file(source, BLAZE.rust(), BLAZE.default_extensions()), "Pair"), alloc)
     };
     let mut cfg = CrateCfg::atoms_only(&[]);
-    let signature = file.lower_item_signature(0, &mut cfg, alloc).expect("Pair signature");
+    let signature = must_ok(file.lower_item_signature(0, &mut cfg, alloc), "Pair signature");
     let signature = signature.view();
     assert!(signature.diags.is_empty(), "{:?}", signature.diags);
-    assert_ne!(signature.head_opt(head::FLAGS).expect("flags") & sig::COMPTIME, 0);
-    let result = TypeId(signature.head_opt(head::TY).expect("return type"));
-    let span = signature.type_range(result).expect("return type span");
-    assert_eq!(signature.text_at(span).expect("return type spelling"), "type");
+    assert_ne!(must_some(signature.head_opt(head::FLAGS), "flags") & sig::COMPTIME, 0);
+    let result = TypeId(must_some(signature.head_opt(head::TY), "return type"));
+    let span = must_ok(signature.type_range(result), "return type span");
+    assert_eq!(must_ok(signature.text_at(span), "return type spelling"), "type");
 
-    let body = file.lower_item_body(0, &mut cfg, &mut NoModule, alloc).expect("Pair body");
+    let body = must_ok(file.lower_item_body(0, &mut cfg, &mut NoModule, alloc), "Pair body");
     let view = body.view();
     assert!(view.diags.is_empty(), "{:?}", view.diags);
     assert!(view.unhandled.is_empty());
-    let (root, params) = view.body().expect("function body");
+    let (root, params) = must_some(view.body(), "function body");
     assert_eq!(params.len(), 2);
-    let Expr::Block { tail: Some(tail), .. } = view.expr(root).expect("root") else {
+    let Expr::Block { tail: Some(tail), .. } = must_ok(view.expr(root), "root") else {
         panic!("missing function result");
     };
-    let Expr::Call { callee, args } = view.expr(tail).expect("tail") else {
+    let Expr::Call { callee, args } = must_ok(view.expr(tail), "tail") else {
         panic!("expected struct_from call");
     };
-    let callee = view.expr_range(callee).expect("callee span");
-    assert_eq!(view.text_at(callee).expect("callee"), "type::struct_from");
-    let &[arg] = view.ids(args).expect("arguments") else { panic!("expected one descriptor") };
-    let Expr::Record { fields, .. } = view.expr(ExprId(arg)).expect("descriptor") else {
+    let callee = must_ok(view.expr_range(callee), "callee span");
+    assert_eq!(must_ok(view.text_at(callee), "callee"), "type::struct_from");
+    let &[arg] = must_ok(view.ids(args), "arguments") else { panic!("expected one descriptor") };
+    let Expr::Record { fields, .. } = must_ok(view.expr(ExprId(arg)), "descriptor") else {
         panic!("expected structural record");
     };
     // The evaluator takes descriptors, not ZIR. Bind each projected local by
     // its pattern ID, so a reordered or duplicated argument changes the result.
-    let &[first, second] = view.rows(fields).expect("fields") else { panic!("expected two fields") };
+    let &[first, second] = must_ok(view.rows(fields), "fields") else { panic!("expected two fields") };
     let fields = [first, second].map(|row| {
-        let field = FieldInit::decode(row).expect("field");
-        let name = view.name_text(field.name).expect("field name");
-        let Expr::Local { pat, .. } = view.expr(field.expr).expect("field type") else {
+        let field = must_ok(FieldInit::decode(row), "field");
+        let name = must_ok(view.name_text(field.name), "field name");
+        let Expr::Local { pat, .. } = must_ok(view.expr(field.expr), "field type") else {
             panic!("expected a type parameter");
         };
-        let index = params.iter().position(|&id| id == pat.0).expect("parameter binding");
+        let index = must_some(params.iter().position(|&id| id == pat.0), "parameter binding");
         (name, FieldVis::Pub, ComptimeTypeExpr::Arg(index))
     });
     with alloc = alloc {
         let mut eval = Covariant::new(ComptimeTypeEvaluator::new(), alloc);
-        let byte = eval.arena.prim(PrimType::U8).expect("u8");
-        let word = eval.arena.prim(PrimType::U32).expect("u32");
+        let byte = must_ok(eval.arena.prim(PrimType::U8), "u8");
+        let word = must_ok(eval.arena.prim(PrimType::U32), "u32");
         let args = [ConstVal::Type(byte), ConstVal::Type(word)];
         let expr = ComptimeTypeExpr::BuildStruct { repr: StructRepr::Rust, fields: &fields };
         let function = TypeKey::of_named("app::Pair");
-        let value = eval.eval_type_fn(function, &args, expr, ComptimeTypeLimits::default())
-            .expect("evaluate Pair");
+        let value = must_ok(eval.eval_type_fn(function, &args, expr, ComptimeTypeLimits::default()),
+            "evaluate Pair");
         let ConstVal::Type(pair) = value else { panic!("expected a type result") };
         assert_eq!(eval.arena.field_type(pair, "first"), Ok(byte));
         assert_eq!(eval.arena.field_type(pair, "second"), Ok(word));
 
-        let entry = eval.arena.get_synthesized_by_ty(pair).expect("synthesized Pair");
+        let entry = must_some(eval.arena.get_synthesized_by_ty(pair), "synthesized Pair");
         // eval_type_fn specializes the descriptor's function key by the full argument list.
         let key = ComptimeTypeKey {
             def_id: ContentId(function.0),
@@ -99,15 +100,15 @@ fn comptime_fn_struct_from_binds_fields_to_type_arguments() {
         });
         let def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::Rust, fields: &descriptor });
         let mut portable = PortableTys::new_in(alloc);
-        let byte_ty = portable.intern(PNode::Uint(UintTy::U8)).expect("portable u8");
-        let word_ty = portable.intern(PNode::Uint(UintTy::U32)).expect("portable u32");
+        let byte_ty = must_ok(portable.intern(PNode::Uint(UintTy::U8)), "portable u8");
+        let word_ty = must_ok(portable.intern(PNode::Uint(UintTy::U32)), "portable u32");
         let mut types = Covariant::new(ComptimeTypes::new(portable.view(), &|_| false), alloc);
-        let mut resolver = Covariant::new(ComptimeTypeResolver::with_builtins().expect("resolver"), alloc);
-        let registered = types.intern_from_resolver(&mut resolver, Some(BLAZE), key, def, |id| {
+        let mut resolver = Covariant::new(must_ok(ComptimeTypeResolver::with_builtins(), "resolver"), alloc);
+        let registered = must_ok(types.intern_from_resolver(&mut resolver, Some(BLAZE), key, def, |id| {
             [(PrimType::U8, byte_ty), (PrimType::U32, word_ty)].into_iter()
                 .find_map(|(prim, ty)| (id == ContentId(prim.type_key().0)).then_some(ty))
-        }).expect("publish evaluated Pair");
-        let adt = types.adt(registered.item).expect("published Pair");
+        }), "publish evaluated Pair");
+        let adt = must_some(types.adt(registered.item), "published Pair");
         let [a, b] = adt.fields else { panic!("expected both published fields") };
         assert_eq!((a.ty, b.ty), (byte_ty, word_ty));
         #[cfg(all(target_arch = "aarch64", target_pointer_width = "64", any(target_os = "macos", target_os = "linux")))]
@@ -119,59 +120,59 @@ fn comptime_fn_struct_from_binds_fields_to_type_arguments() {
 fn required_and_key_of_publish_nominal_struct_and_enum() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut portable = PortableTys::new_in(alloc);
-    let word = portable.intern(PNode::Uint(UintTy::U32)).expect("portable u32");
+    let word = must_ok(portable.intern(PNode::Uint(UintTy::U32)), "portable u32");
     let mut types = Covariant::new(ComptimeTypes::new(portable.view(), &|_| false), alloc);
     with alloc = alloc {
         let src = b"type Pair = Required<Input>; type Tag = KeyOf<Pair>;";
         let file = Covariant::new(
-            lower_file(src, BLAZE.rust(), BLAZE.default_extensions()).expect("type aliases"), alloc,
+            must_ok(lower_file(src, BLAZE.rust(), BLAZE.default_extensions()), "type aliases"), alloc,
         );
-        let mut resolver = Covariant::new(ComptimeTypeResolver::with_builtins().expect("resolver"), alloc);
-        let scalar = resolver.arena.prim(PrimType::U32).expect("u32");
-        let optional = resolver.arena.option_of(scalar).expect("Option<u32>");
-        let input = resolver.arena.register_source_struct(
+        let mut resolver = Covariant::new(must_ok(ComptimeTypeResolver::with_builtins(), "resolver"), alloc);
+        let scalar = must_ok(resolver.arena.prim(PrimType::U32), "u32");
+        let optional = must_ok(resolver.arena.option_of(scalar), "Option<u32>");
+        let input = must_ok(resolver.arena.register_source_struct(
             "Input", TypeKey::of_named("app::Input"), StructRepr::Rust,
             &[FieldDesc::pub_field("first", optional), FieldDesc::pub_field("second", scalar)],
-        ).expect("reflected input");
+        ), "reflected input");
         let pair = Covariant::new(
-            resolver.resolve_type_expr_alias(file.view(), ItemIdx(0)).expect("Required<Input>"), alloc,
+            must_ok(resolver.resolve_type_expr_alias(file.view(), ItemIdx(0)), "Required<Input>"), alloc,
         );
         let ResolvedComptimeType::Struct(record) = &*pair else { panic!("expected a struct") };
         assert_eq!(record.slab.file.item_name_text(0), "Pair");
-        let input_args = comptime_args_digest(resolver.arena.key_of(input).expect("Input key"), &[]);
-        let scalar_key = ContentId(resolver.arena.key_of(scalar).expect("u32 key").0);
+        let input_args = comptime_args_digest(must_some(resolver.arena.key_of(input), "Input key"), &[]);
+        let scalar_key = ContentId(must_some(resolver.arena.key_of(scalar), "u32 key").0);
         // Build checks the supplied descriptor against the evaluator's digest.
         // Required unwraps the first field and preserves the second.
         let fields = ["first", "second"].map(|name| SynthField {
             name, ty: scalar_key, visibility: SynthVisibility::Pub,
         });
         let def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::Rust, fields: &fields });
-        let built = types.intern_resolved(
+        let built = must_ok(types.intern_resolved(
             &mut resolver, Some(BLAZE), &pair, input_args, def, |id| (id == scalar_key).then_some(word),
-        ).expect("build Pair");
-        let adt = types.adt(record.item_key).expect("Pair by typeck key");
+        ), "build Pair");
+        let adt = must_some(types.adt(record.item_key), "Pair by typeck key");
         assert_eq!(adt.kind, AdtKind::Struct);
-        assert_eq!(adt.fields, types.adt(built.item).expect("Pair by AIR key").fields);
+        assert_eq!(adt.fields, must_some(types.adt(built.item), "Pair by AIR key").fields);
         let [first, second] = adt.fields else { panic!("expected two fields") };
         assert_eq!((first.name, first.ty), (Name::of("first"), word));
         assert_eq!((second.name, second.ty), (Name::of("second"), word));
 
         let tag = Covariant::new(
-            resolver.resolve_type_expr_alias(file.view(), ItemIdx(1)).expect("KeyOf<Pair>"), alloc,
+            must_ok(resolver.resolve_type_expr_alias(file.view(), ItemIdx(1)), "KeyOf<Pair>"), alloc,
         );
         let ResolvedComptimeType::KeyOfEnum(keys) = &*tag else { panic!("expected an enum") };
-        let pair_args = comptime_args_digest(resolver.arena.key_of(record.ty).expect("Pair key"), &[]);
+        let pair_args = comptime_args_digest(must_some(resolver.arena.key_of(record.ty), "Pair key"), &[]);
         let variants = [("First", 0), ("Second", 1)].map(|(name, discriminant)| SynthVariant {
             name, discriminant, fields: SynthVariantFields::Unit,
         });
         let def = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::U8, variants: &variants });
-        let tag_built = types.intern_resolved(
+        let tag_built = must_ok(types.intern_resolved(
             &mut resolver, Some(BLAZE), &tag, pair_args, def, |_| None,
-        ).expect("build Tag");
+        ), "build Tag");
         assert_ne!(built.item, tag_built.item);
-        let tag_adt = types.adt(keys.item_key).expect("Tag by typeck key");
+        let tag_adt = must_some(types.adt(keys.item_key), "Tag by typeck key");
         assert_eq!(tag_adt.kind, AdtKind::Enum);
-        assert_eq!(tag_adt.variants, types.adt(tag_built.item).expect("Tag by AIR key").variants);
+        assert_eq!(tag_adt.variants, must_some(types.adt(tag_built.item), "Tag by AIR key").variants);
         let [first, second] = tag_adt.variants else { panic!("expected two keys") };
         assert_eq!((first.name, second.name), (Name::of("First"), Name::of("Second")));
 
@@ -212,24 +213,24 @@ pub extern "C" fn main() -> i32 { let _ = width::<u8>(); 0 }
     let files = [SourceFile { path: "src/main.rs", text }];
     let front = NewFront { package: "layouts", edition: BLAZE.manifest(), shelf: None, overflow: OverflowChecks::Off };
     let tc = Toolchain::none(alloc);
-    let texts = ProgramTexts::new(&files, "src/main.rs", front, &tc, Panic::Unwind).expect("texts");
+    let texts = must_ok(ProgramTexts::new(&files, "src/main.rs", front, &tc, Panic::Unwind), "texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = must_ok(Inputs::new(&user, &tc), "inputs");
     let crates = inputs.crates();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let erased = blaze_own::Erased::new(&frame);
-    let names = inputs.resolve(&crates, erased.bump()).expect("scope");
-    let mut program = Front2Program::new(&names, &frame, &files, alloc).expect("front2");
-    let row = (0..program.fn_count()).find(|&i| {
+    let names = must_ok(inputs.resolve(&crates, erased.bump()), "scope");
+    let mut program = must_ok(Front2Program::new(&names, &frame, &files, alloc), "front2");
+    let row = must_some((0..program.fn_count()).find(|&i| {
         program.function(i).is_some_and(|f| f.path.rsplit("::").next() == Some("width"))
-    }).expect("reachable width<T>");
+    }), "reachable width<T>");
     let clock = blaze_core::wait::Monotonic::new();
     for &(key, expected) in cases {
         let mut ground = PortableTys::new_in(alloc);
-        let ty = ground.intern(PNode::Adt(key, blaze_typeck::List::EMPTY)).expect("nominal type");
+        let ty = must_ok(ground.intern(PNode::Adt(key, blaze_typeck::List::EMPTY)), "nominal type");
         let mut subst = blaze_build::Subst { args: &[ty], ground: &mut ground, scratch: alloc };
-        let built = build_nominal_instance(&mut program, row, &mut subst, types, alloc).expect("lower width");
-        let compiled = CompiledComptime::compile(built.func.view(), &clock, alloc).expect("compile width");
-        assert_eq!(compiled.call0().expect("execute width"), expected);
+        let built = must_ok(build_nominal_instance(&mut program, row, &mut subst, types, alloc), "lower width");
+        let compiled = must_ok(CompiledComptime::compile(built.func.view(), &clock, alloc), "compile width");
+        assert_eq!(must_ok(compiled.call0(), "execute width"), expected);
     }
 }

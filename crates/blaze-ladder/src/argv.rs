@@ -210,14 +210,14 @@ impl<'a> Argv<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Argv, ArgvError};
 
     /// The C form holds the strings the hosted form gives, each ended by a NUL, the array ended
     /// by a null: C17 5.1.2.2.1 ("argv[argc] shall be a null pointer").
     #[test]
     fn the_c_form_holds_the_same_strings_and_ends_in_null() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let rest = ["one", "", "three"];
         let argv = Argv::new_in("ladder", &rest, erased.handle()).unwrap_or_else(|e| panic!("ARGV: {e}"));
@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn a_nul_in_an_argument_is_refused_by_index() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let rest = ["fine", "cut\0short"];
         match Argv::new_in("ladder", &rest, erased.handle()) {

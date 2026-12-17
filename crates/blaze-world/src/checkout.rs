@@ -116,7 +116,9 @@ impl Tree for Checkout {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Checkout;
+    use crate::Tree;
+    use blaze_own::found::{Found, Unread};
 
     #[test]
     fn checkout_pins_first_answer_and_rejects_absolute_paths() {

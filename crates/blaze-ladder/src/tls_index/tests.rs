@@ -38,7 +38,7 @@ fn record(bytes: &[u8], align: u8, relocs: &[DataReloc]) -> DataRecord<Global> {
 #[test]
 fn index_of_numbers_on_first_ask() {
     let mut vars = TlsVars::new();
-    let got = [vars.index_of(A).unwrap(), vars.index_of(B).unwrap(), vars.index_of(A).unwrap()];
+    let got = [A, B, A].map(|key| crate::must_ok(vars.index_of(key), "assign TLS index"));
     assert_eq!(got, [0, 1, 0]);
     assert_eq!(vars.len(), 2);
     println!("index_of: A {}, B {}, A {}", got[0], got[1], got[2]);
@@ -52,11 +52,11 @@ fn index_of_numbers_on_first_ask() {
 #[test]
 fn the_descriptor_has_a_32_byte_row_per_index() {
     let mut vars = TlsVars::new();
-    vars.index_of(A).unwrap();
-    vars.index_of(B).unwrap();
+    crate::must_ok(vars.index_of(A), "assign TLS index");
+    crate::must_ok(vars.index_of(B), "assign TLS index");
     let a = record(&40u64.to_le_bytes(), 3, &[]);
     let b = record(&[7], 0, &[]);
-    let (desc, templates) = vars.parts_of(&[(A, &a), (B, &b)]).unwrap();
+    let (desc, templates) = crate::must_ok(vars.parts_of(&[(A, &a), (B, &b)]), "build TLS descriptor and templates");
     let head = &desc.allocs[0];
     assert_eq!(head.bytes.len(), 40);
     assert!(head.mutable, "the key and root words are written at load");
@@ -90,13 +90,13 @@ fn the_descriptor_has_a_32_byte_row_per_index() {
 #[test]
 fn a_missing_record_and_a_self_pointer_are_refused_by_name() {
     let mut vars = TlsVars::new();
-    vars.index_of(A).unwrap();
-    vars.index_of(B).unwrap();
+    crate::must_ok(vars.index_of(A), "assign TLS index");
+    crate::must_ok(vars.index_of(B), "assign TLS index");
     let a = record(&40u64.to_le_bytes(), 3, &[]);
     let missing = vars.parts_of(&[(A, &a)]);
     assert!(matches!(missing, Err(RunError::Tls { error: TlsError::Data(DataError::NoStatic { static_: B }) })));
     let mut only_a = TlsVars::new();
-    only_a.index_of(A).unwrap();
+    crate::must_ok(only_a.index_of(A), "assign TLS index");
     let selfish = record(&0u64.to_le_bytes(), 3, &[DataReloc { offset: 0, target: DataTarget::Local(0) }]);
     let refused = only_a.parts_of(&[(A, &selfish)]);
     assert!(matches!(refused, Err(RunError::Tls { error: TlsError::SelfPointer(SelfPointer { static_: A }) })));
@@ -116,14 +116,15 @@ extern "C" fn no_op_ender(_table: *mut core::ffi::c_void) {}
 fn create_key_writes_the_key_and_the_root() {
     let mut desc = [0u64; 5];
     desc[0] = u64::MAX;
-    let at = desc.as_mut_ptr() as u64;
+    let at = blaze_own::Int::widen_to::<u64>(desc.as_mut_ptr().expose_provenance());
+    let ender = blaze_own::Int::widen_to::<u64>((no_op_ender as *const ()).expose_provenance());
     // SAFETY: desc is an exclusive, initialized five-word array. Zero is the
     // documented missing-ender sentinel and never gets registered.
     assert!(matches!(unsafe { create_key(at, 0) }, Err(crate::place::PlaceError::NoEnder)));
     assert_eq!(desc[0], u64::MAX);
     // SAFETY: the array remains live through key deletion, no thread uses it,
     // and no_op_ender is a process-lifetime C destructor with the pthread ABI.
-    unsafe { create_key(at, no_op_ender as *const () as u64) }.expect("the key is made");
+    crate::must_ok(unsafe { create_key(at, ender) }, "the key is made");
     let (key, root) = (desc[0], desc[1]);
     if cfg!(target_os = "macos") {
         assert_eq!(root, key * 8, "macOS: the key's TSD slot");
@@ -132,7 +133,7 @@ fn create_key_writes_the_key_and_the_root() {
         assert_ne!(root & index::ROOT_OWN, 0, "Linux: the getter stores the root itself");
     }
     println!("create_key: key {key}, root {root:#x}");
-    let native_key = blaze_sys::posix::thread::pthread_key_t::try_from(key).expect("the entire key word was initialized");
+    let native_key = crate::must_ok(blaze_sys::posix::thread::pthread_key_t::try_from(key), "the entire key word was initialized");
     assert_eq!(
         // SAFETY: the key was made above and no thread holds a value under it.
         unsafe { blaze_sys::posix::thread::pthread_key_delete(native_key) },

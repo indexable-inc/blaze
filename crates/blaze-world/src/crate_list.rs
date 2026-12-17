@@ -1336,7 +1336,8 @@ pub fn each_difference<'a>(world: &'a World<'_>, list: &CrateList<'a>, packs: Pa
 
 #[cfg(test)]
 mod record_tests {
-    use super::*;
+    use super::{CrateList, DEP, HEADER_LEN, ListError, MAGIC, MODULE, NONE, ROW, RUN, SUBJECT, TREE, VERSION, encode};
+    use crate::must_some;
 
     #[test]
     fn invalid_world_references_are_neither_absent_nor_indexed() {
@@ -1374,7 +1375,7 @@ mod record_tests {
         bytes[INDEX + 4..INDEX + 8].fill(0xff);
         let Ok(list) = CrateList::open(&bytes) else { panic!("rows 2, 0 in subject order") };
         assert_eq!(list.module_of(2), list.module([0; 32]));
-        let Some(second) = list.module_of(0) else { panic!("second module") };
+        let second = must_some(list.module_of(0));
         assert_eq!(second.subject[0], 1);
         assert_eq!(list.module_of(1), None);
         assert_eq!(list.module_of(usize::MAX), None);

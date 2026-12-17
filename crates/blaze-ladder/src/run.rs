@@ -2408,14 +2408,14 @@ fn reached_indexes_first_slots_across_growth_and_unresolved_stubs() {
     for n in 0..128u8 {
         let slot = 2 * u32::from(n);
         let called = instance(n);
-        assert_eq!(reached.slot(called, usize::from(n), key(n)).unwrap(), slot);
-        assert_eq!(reached.unresolved(called, 999, RunError::TooManyInstances).unwrap(), slot + 1);
+        assert_eq!(crate::must_ok(reached.slot(called, usize::from(n), key(n)), "first slot"), slot);
+        assert_eq!(crate::must_ok(reached.unresolved(called, 999, RunError::TooManyInstances), "unresolved slot"), slot + 1);
     }
     for n in 0..128u8 {
         let slot = 2 * usize::from(n);
         let expected = 2 * u32::from(n);
         assert_eq!(reached.by_key.get().0.get(&key(n)), Some(&expected));
-        assert_eq!(reached.slot(instance(255), 999, key(n)).unwrap(), expected);
+        assert_eq!(crate::must_ok(reached.slot(instance(255), 999, key(n)), "existing slot"), expected);
         assert_eq!(reached.instances[slot], instance(n));
         assert_eq!(reached.tabled[slot], usize::from(n));
         assert!(reached.refusal_of(slot).is_none());
@@ -4361,7 +4361,7 @@ fn static_fn_slots_sort_unique_keys_after_assigning_stubs_in_relocation_order() 
     with alloc = alloc { foreign.0.insert(key(2), name) };
     let mut stubs = Stubs { refused: Vec::new_in(Global), slot: 0, last: None };
     let mut bodies = Vec::new_in(Global);
-    let slots = static_fn_slots(&image, &reached.0, &foreign.0, &mut stubs, &mut bodies).unwrap();
+    let slots = crate::must_ok(static_fn_slots(&image, &reached.0, &foreign.0, &mut stubs, &mut bodies), "static function slots");
     assert_eq!(slots.as_slice(), &[(key(1), Slot(1)), (key(2), Symbol("external".into())), (key(3), Slot(0))]);
     assert_eq!(bodies.len(), 2);
     assert!(matches!(stubs.refused.as_slice(), [
@@ -4374,7 +4374,12 @@ fn static_fn_slots_sort_unique_keys_after_assigning_stubs_in_relocation_order() 
 mod missing_record_retry_tests {
     use core::cell::RefCell;
 
-    use super::*;
+    use super::{
+        Abi, Alloc, BuildError, CapVec, Checked, ContentId, Covariant, DataRecord, FnLang,
+        Front2Program, Global, Inputs, Instance, NewFront, OverflowChecks, ProgramTexts,
+        RunError, SourceFile, StaticItem, VtableKey, VtableRef, build_with, guard, infer_frame,
+        isa, make_one,
+    };
     use crate::seam::{CheckedBodies, FnFacts, FrontEnd, LangRefusal};
     use blaze_build::layout::{Missing, ReprAttrs, ValidRange};
     use blaze_typeck::{Adt, ExprId, FnSig, ItemKey, LangItem, List, PTy, PTys, PatId, PortableTys, ResolveError};
@@ -4635,7 +4640,7 @@ pub extern \"C\" fn main() -> i32 {
             lazy.withhold_valid_range = true;
             lazy.withhold_discriminant = true;
 
-            build_with(&mut lazy, OverflowChecks::Off, alloc).expect("build_with retries MissingRecord/NoAdt and succeeds");
+            crate::must_ok(build_with(&mut lazy, OverflowChecks::Off, alloc), "build_with retries MissingRecord/NoAdt and succeeds");
             assert!(lazy.make_asked_calls >= 3, "expected retries for repr, valid_range, and discriminant, got {}", lazy.make_asked_calls);
             assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::Repr));
             assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::ValidRange));
@@ -4651,7 +4656,7 @@ pub extern \"C\" fn main() -> i32 {
             lazy.withhold_discriminant = true;
             lazy.can_fill = false;
 
-            let err = build_with(&mut lazy, OverflowChecks::Off, alloc).err().expect("unfillable MissingRecord must fail");
+            let err = crate::must_some(build_with(&mut lazy, OverflowChecks::Off, alloc).err(), "unfillable MissingRecord must fail");
             assert_eq!(lazy.make_asked_calls, 1, "must stop after make_asked returns Ok(false) without looping");
             assert!(
                 matches!(err, RunError::ItemRefused { error: BuildError::MissingRecord { .. }, .. }),
@@ -4668,7 +4673,7 @@ pub extern \"C\" fn main() -> i32 {
             lazy.withhold_discriminant = true;
             lazy.left_out_why = Some("adt head refused during survey");
 
-            let err = build_with(&mut lazy, OverflowChecks::Off, alloc).err().expect("left_out ADT must report LeftOut");
+            let err = crate::must_some(build_with(&mut lazy, OverflowChecks::Off, alloc).err(), "left_out ADT must report LeftOut");
             assert_eq!(lazy.make_asked_calls, 0, "left_out ADT must not invoke make_asked");
             assert!(
                 matches!(err, RunError::LeftOut { ref why, .. } if why.as_ref() == "adt head refused during survey"),
@@ -4686,24 +4691,28 @@ pub extern \"C\" fn main() -> i32 {
     fn make_one_retries<'n>(names: &'n blaze_scope::resolve::Names<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'static>) {
         // Retry succeeds when make_asked fills withheld repr / valid_range / discriminant.
         let mut lazy = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
-        lazy.prechecked = Some(FrontEnd::check_all(&mut lazy.inner).expect("check_all"));
+        lazy.prechecked = Some(crate::must_ok(FrontEnd::check_all(&mut lazy.inner), "check_all"));
         lazy.withhold_repr = true;
         lazy.withhold_valid_range = true;
         lazy.withhold_discriminant = true;
-        let main_i = lazy.entry().expect("main entry");
-        let main_key = lazy.function(main_i).expect("main row").key;
+        let main_i = crate::must_some(lazy.entry(), "main entry");
+        let main_key = crate::must_some(lazy.function(main_i), "main row").key;
         let mut name = guard(CapVec::new(), alloc);
         let ground = PortableTys::new_in(alloc);
-        with alloc = alloc {
+        crate::must_ok(with alloc = alloc {
             crate::symbols::encode_instance_into(main_key, List::EMPTY, ground.view(), &mut name.0)
-        }.expect("encode main");
+        }, "encode main");
 
-        let mut state = make_one::MakerState::new(&lazy, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
-            .expect("MakerState::new");
+        let mut state = crate::must_ok(
+            make_one::MakerState::new(&lazy, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc),
+            "MakerState::new",
+        );
         let mut checks = make_one::CheckCount::default();
         let mut entry = crate::body_ids::EntryBuffer::new(CapVec::new(), alloc);
-        make_one::make_instance(&mut lazy, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry)
-            .expect("make_instance retries MissingRecord/NoAdt and succeeds");
+        crate::must_ok(
+            make_one::make_instance(&mut lazy, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry),
+            "make_instance retries MissingRecord/NoAdt and succeeds",
+        );
         assert!(lazy.make_asked_calls >= 3, "expected make_one retries for repr, valid_range, and discriminant, got {}", lazy.make_asked_calls);
         assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::Repr));
         assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::ValidRange));
@@ -4712,21 +4721,25 @@ pub extern \"C\" fn main() -> i32 {
 
         // Stops cleanly without looping when make_asked returns Ok(false).
         let mut unfillable = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
-        unfillable.prechecked = Some(FrontEnd::check_all(&mut unfillable.inner).expect("check_all"));
+        unfillable.prechecked = Some(crate::must_ok(FrontEnd::check_all(&mut unfillable.inner), "check_all"));
         unfillable.withhold_discriminant = true;
         unfillable.can_fill = false;
-        let main_i = unfillable.entry().expect("main entry");
-        let main_key = unfillable.function(main_i).expect("main row").key;
+        let main_i = crate::must_some(unfillable.entry(), "main entry");
+        let main_key = crate::must_some(unfillable.function(main_i), "main row").key;
         name.0.clear();
-        with alloc = alloc {
+        crate::must_ok(with alloc = alloc {
             crate::symbols::encode_instance_into(main_key, List::EMPTY, ground.view(), &mut name.0)
-        }.expect("encode main");
-        let mut state = make_one::MakerState::new(&unfillable, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
-            .expect("MakerState::new");
+        }, "encode main");
+        let mut state = crate::must_ok(
+            make_one::MakerState::new(&unfillable, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc),
+            "MakerState::new",
+        );
         let mut checks = make_one::CheckCount::default();
         entry.clear();
-        let err = make_one::make_instance(&mut unfillable, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry)
-            .expect_err("unfillable MissingRecord must fail cleanly");
+        let err = crate::must_err(
+            make_one::make_instance(&mut unfillable, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry),
+            "unfillable MissingRecord must fail cleanly",
+        );
         assert_eq!(unfillable.make_asked_calls, 1, "must stop after make_asked returns Ok(false)");
         assert!(
             matches!(err, RunError::ItemRefused { error: BuildError::MissingRecord { .. }, .. }),
@@ -4735,21 +4748,25 @@ pub extern \"C\" fn main() -> i32 {
 
         // Left-out ADT short-circuits to RunError::LeftOut without calling make_asked.
         let mut left = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
-        left.prechecked = Some(FrontEnd::check_all(&mut left.inner).expect("check_all"));
+        left.prechecked = Some(crate::must_ok(FrontEnd::check_all(&mut left.inner), "check_all"));
         left.withhold_discriminant = true;
         left.left_out_why = Some("adt head refused");
-        let main_i = left.entry().expect("main entry");
-        let main_key = left.function(main_i).expect("main row").key;
+        let main_i = crate::must_some(left.entry(), "main entry");
+        let main_key = crate::must_some(left.function(main_i), "main row").key;
         name.0.clear();
-        with alloc = alloc {
+        crate::must_ok(with alloc = alloc {
             crate::symbols::encode_instance_into(main_key, List::EMPTY, ground.view(), &mut name.0)
-        }.expect("encode main");
-        let mut state = make_one::MakerState::new(&left, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
-            .expect("MakerState::new");
+        }, "encode main");
+        let mut state = crate::must_ok(
+            make_one::MakerState::new(&left, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc),
+            "MakerState::new",
+        );
         let mut checks = make_one::CheckCount::default();
         entry.clear();
-        let err = make_one::make_instance(&mut left, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry)
-            .expect_err("left_out ADT must report LeftOut");
+        let err = crate::must_err(
+            make_one::make_instance(&mut left, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry),
+            "left_out ADT must report LeftOut",
+        );
         assert_eq!(left.make_asked_calls, 0, "left_out ADT must not invoke make_asked");
         assert!(
             matches!(err, RunError::LeftOut { ref why, .. } if why.as_ref() == "adt head refused"),

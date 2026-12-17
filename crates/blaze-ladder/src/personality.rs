@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn personality_of_fast_path_finds_skips_proc_macro_and_catches_duplicates() {
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
 
@@ -165,20 +165,20 @@ mod tests {
             mk("c", "/c/lib.rs", false),
         ];
         let sysroot = Sysroot::default();
-        let solved = resolve_crates(&inputs, sysroot, &texts, &Serial, bump).expect("resolve");
+        let solved = crate::must_ok(resolve_crates(&inputs, sysroot, &texts, &Serial, bump), "resolve");
 
         // Abort returns None without touching lang crates.
         assert_eq!(personality_of(&solved, &[0, 2], PanicStrategy::Abort), Ok(None));
 
         // Single eh_personality found; proc-macro crate 1 is skipped.
-        let found = personality_of(&solved, &[3, 1, 0], PanicStrategy::Unwind).expect("single eh_personality");
+        let found = crate::must_ok(personality_of(&solved, &[3, 1, 0], PanicStrategy::Unwind), "single eh_personality");
         assert!(found.is_some(), "eh_personality from crate 0 must be found");
 
         // None declared returns Ok(None).
         assert_eq!(personality_of(&solved, &[3, 1], PanicStrategy::Unwind), Ok(None));
 
         // Duplicate eh_personality across two non-proc-macro crates returns PersonalityError::Lang.
-        let err = personality_of(&solved, &[0, 2], PanicStrategy::Unwind).expect_err("duplicate eh_personality must fail");
+        let err = crate::must_err(personality_of(&solved, &[0, 2], PanicStrategy::Unwind), "duplicate eh_personality must fail");
         assert!(matches!(err, PersonalityError::Lang(ref t) if t.name == "eh_personality"), "unexpected error: {err:?}");
     }
 }

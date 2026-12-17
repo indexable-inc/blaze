@@ -619,15 +619,17 @@ fn literal_ranges_borrow_only_the_lowered_source() {
     let prepared = Prepares::new_in(frame.alloc(blaze_own::Erased::new(frame)).bump());
     let mut keys = Keys::new_in(a());
     let mut store = Store::new(sized, frame, a());
-    let body = lower_fn(names, prepared, &mut keys, &mut store, pair.expect("fixture constant")).expect("lower PAIR");
+    let item = crate::must_some(pair, "fixture constant");
+    let body = crate::must_ok(lower_fn(names, prepared, &mut keys, &mut store, item), "lower PAIR");
     let view = body.lowered.view();
-    let direct = LitTable::of(&view, &body.typeck, body.owner, view.item(), a()).expect("source literals");
-    let rewritten = LitTable::of(&view, &body.typeck, body.owner, "different source", a()).expect("rewritten literals");
+    let direct = crate::must_ok(LitTable::of(&view, &body.typeck, body.owner, view.item(), a()), "source literals");
+    let rewritten = crate::must_ok(LitTable::of(&view, &body.typeck, body.owner, "different source", a()), "rewritten literals");
     assert!(matches!(&direct.text, Cow::Borrowed(_)));
     assert!(matches!(&rewritten.text, Cow::Owned(_)));
     assert_eq!(direct.exprs.0.len(), 2);
     for &id in &direct.exprs.0 {
-        let expected = view.text_at(view.expr_range(id).unwrap()).unwrap();
+        let range = crate::must_ok(view.expr_range(id), "literal range");
+        let expected = crate::must_ok(view.text_at(range), "literal text");
         assert_eq!(direct.lend().expr(id), Some(expected));
         assert_eq!(rewritten.lend().expr(id), Some(expected));
     }
@@ -654,9 +656,9 @@ fn const_vtable_rebases_leaf_and_trait_arguments() {
     let alloc = Alloc::global();
     let mut unit = PortableTys::new_in(alloc);
     let leaf = tc::PNode::Adt(ItemKey(13), List::EMPTY);
-    let concrete = unit.intern(leaf).unwrap();
-    let arg = unit.intern(tc::PNode::Bool).unwrap();
-    let args = unit.intern_list(&[arg]).unwrap();
+    let concrete = crate::must_ok(unit.intern(leaf), "intern type");
+    let arg = crate::must_ok(unit.intern(tc::PNode::Bool), "intern type");
+    let args = crate::must_ok(unit.intern_list(&[arg]), "intern arguments");
     let key = VtableKey(ContentId([1; 32]));
     let table = VtableRef { concrete, principal: ItemKey(17), args, slot_mask: Some(5) };
     let mut consts = Consts::new_in(alloc);
@@ -665,13 +667,13 @@ fn const_vtable_rebases_leaf_and_trait_arguments() {
 
     let mut ground = PortableTys::new_in(alloc);
     // Shift both columns so reusing either source index fails this check.
-    let filler = ground.intern(tc::PNode::Char).unwrap();
-    let filler_args = ground.intern_list(&[filler]).unwrap();
+    let filler = crate::must_ok(ground.intern(tc::PNode::Char), "intern type");
+    let filler_args = crate::must_ok(ground.intern_list(&[filler]), "intern arguments");
     assert_eq!(filler_args, table.args);
-    let copied = consts.vtable_ref(key, &mut ground, alloc).unwrap();
-    let concrete = ground.intern(leaf).unwrap();
-    let arg = ground.intern(tc::PNode::Bool).unwrap();
-    let args = ground.intern_list(&[arg]).unwrap();
+    let copied = crate::must_some(consts.vtable_ref(key, &mut ground, alloc), "rebased vtable");
+    let concrete = crate::must_ok(ground.intern(leaf), "intern type");
+    let arg = crate::must_ok(ground.intern(tc::PNode::Bool), "intern type");
+    let args = crate::must_ok(ground.intern_list(&[arg]), "intern arguments");
     assert_eq!(copied, VtableRef { concrete, args, ..table });
 }
 

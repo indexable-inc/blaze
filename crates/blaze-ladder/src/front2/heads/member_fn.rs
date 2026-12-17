@@ -575,7 +575,7 @@ using alloc: Alloc<'a>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Edition, synthesize_delegated_method};
 
     fn assert_synth(trait_fn: &str, name: &str, delegate: &str, expected: &str) {
         let alloc = blaze_own::testing::heap().alloc();

@@ -3080,7 +3080,7 @@ mod legacy_const_read_tests {
              macro_rules! n { () => { 3usize } }\n\
              fn late(_: [u8; n!()]) { let _ = [0; n!()]; }",
         );
-        let module = names.root_module(0).expect("app module");
+        let module = crate::must_some(names.root_module(0), "app module");
         let edition = crate::front2::const_words::module_edition(names, module);
         let prepared = Prepares::new_in(frame.alloc(blaze_own::Erased::new(frame)).bump());
         let mut keys = Keys::new_in(a());
@@ -3092,21 +3092,21 @@ mod legacy_const_read_tests {
                     found = Some(key);
                 }
             });
-            let item = found.expect("fixture function");
-            let text = names.text_of(item).expect("function text").text;
-            let offset = u32::try_from(text.find("n!()").expect("length")).expect("short text");
+            let item = crate::must_some(found, "fixture function");
+            let text = crate::must_some(names.text_of(item), "function text").text;
+            let offset = crate::must_ok(u32::try_from(crate::must_some(text.find("n!()"), "length")), "short text");
             let owner = HeadOwner { item, offset, len: 4, expansion: None };
             let ty = PNode::Uint(UintTy::Usize);
-            let head = Ask::of(module, ty, edition, "n!()").expect("length")
+            let head = crate::must_some(Ask::of(module, ty, edition, "n!()"), "length")
                 .in_head_item(owner, None, None, Covariant::new(super::CapVec::new(), a()), a());
-            let body = Ask::in_body(module, ty, edition, "n!()", keys.item(item).expect("fn"), 0, None).expect("length");
+            let body = crate::must_some(Ask::in_body(module, ty, edition, "n!()", crate::must_ok(keys.item(item), "fn"), 0, None), "length");
             for ask in [head, body] {
                 let key = checker_of(ask.need);
                 store.maps.anon_asked.borrow_mut().push_in(ask);
-                file_asked(&mut store, &mut keys).expect("file constant");
+                crate::must_ok(file_asked(&mut store, &mut keys), "file constant");
                 let result = super::lower_member(names, &prepared, &mut keys, &mut store, key);
                 if name == "late" {
-                    result.expect("macro in scope");
+                    crate::must_ok(result, "macro in scope");
                 } else {
                     assert!(matches!(result, Err(super::BodyError::Lowered { findings, .. })
                         if findings.iter().any(|f| matches!(f, super::BodyFinding::Macro { path, cause, .. }
@@ -3137,7 +3137,7 @@ mod legacy_const_read_tests {
                 found = Some(key);
             }
         });
-        let item = found.expect("fixture function");
+        let item = crate::must_some(found, "fixture function");
         let prepared = Prepares::new_in(frame.alloc(blaze_own::Erased::new(frame)).bump());
         let mut keys = Keys::new_in(a());
         let mut store = Store::new(sized, frame, a());
@@ -3147,14 +3147,14 @@ mod legacy_const_read_tests {
                 panic!("expected a pending const argument");
             };
             let need = error.need_const().unwrap_or_else(|| panic!("expected a const argument: {error}"));
-            let (owner, scope) = store.maps.anon_asked.borrow().iter()
-                .find(|ask| ask.need == need).and_then(|ask| ask.body).expect("body constant");
-            let locals = store.locals.body(owner).expect("function scopes");
+            let (owner, scope) = crate::must_some(store.maps.anon_asked.borrow().iter()
+                .find(|ask| ask.need == need).and_then(|ask| ask.body), "body constant");
+            let locals = crate::must_some(store.locals.body(owner), "function scopes");
             let inner = locals.rows.iter().any(|row| row.scope == scope && row.name == "Marker");
             seen[usize::from(inner)] = true;
-            file_asked(&mut store, &mut keys).expect("file constant");
-            let body = super::lower_member(names, &prepared, &mut keys, &mut store, checker_of(need)).expect("expand n");
-            let expanded = body.lowered.view().expanded_text().expect("expansion text");
+            crate::must_ok(file_asked(&mut store, &mut keys), "file constant");
+            let body = crate::must_ok(super::lower_member(names, &prepared, &mut keys, &mut store, checker_of(need)), "expand n");
+            let expanded = crate::must_ok(body.lowered.view().expanded_text(), "expansion text");
             assert!(expanded.contains(if inner { "7usize" } else { "3usize" }), "{expanded}");
             // Resume lowering to reach the sibling argument.
             store.maps.file_bits(need, if inner { 7 } else { 3 });
@@ -3208,9 +3208,9 @@ pub fn caller_legacy(a: u32) -> u32 { legacy_callee(a, { 8 }) }
             let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[1], reads: &rec });
             let mut keys = Keys::new_in(a());
             let mut store = Store::new(sized, frame, a());
-            let body = lower_fn(tables, &prepared, &mut keys, &mut store, caller_plain).expect("lower caller_plain");
+            let body = crate::must_ok(lower_fn(tables, &prepared, &mut keys, &mut store, caller_plain), "lower caller_plain");
             assert!(body.typeck.legacy_args.is_empty());
-            let reads = rec.keys().expect("recorded reads");
+            let reads = crate::must_ok(rec.keys(), "recorded reads");
             assert!(
                 !reads.contains(&TableRead::Text { key: plain_callee }),
                 "normal call must not record coarse TableRead::Text on callee: {:?}",
@@ -3229,9 +3229,9 @@ pub fn caller_legacy(a: u32) -> u32 { legacy_callee(a, { 8 }) }
             let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[1], reads: &rec });
             let mut keys = Keys::new_in(a());
             let mut store = Store::new(sized, frame, a());
-            let body = lower_fn(tables, &prepared, &mut keys, &mut store, caller_legacy).expect("lower caller_legacy");
+            let body = crate::must_ok(lower_fn(tables, &prepared, &mut keys, &mut store, caller_legacy), "lower caller_legacy");
             assert_eq!(body.typeck.legacy_args.len(), 1, "expected 1 lowered legacy const arg");
-            let reads = rec.keys().expect("recorded reads");
+            let reads = crate::must_ok(rec.keys(), "recorded reads");
             assert!(
                 !reads.contains(&TableRead::Text { key: legacy_callee }),
                 "legacy const call must not record coarse TableRead::Text on callee: {:?}",
@@ -3326,7 +3326,7 @@ mod closure_param_regions_tests {
     }
 
     fn lower_regions<'a>(source: &str, fn_name: &str, alloc: blaze_own::Alloc<'a>) -> Covariant<'a, CapVec<RegionRow>> {
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let heap = blaze_own::testing::heap();
@@ -3343,22 +3343,21 @@ mod closure_param_regions_tests {
             cfg: &[],
             script: None,
         };
-        let names = resolve_crates(&[input], Sysroot::default(), &OneFile(source), &Serial, bump).expect("resolve");
-        let front_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("front frame");
+        let names = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &OneFile(source), &Serial, bump), "resolve");
+        let front_frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "front frame");
         let files = [SourceFile { path: "src/lib.rs", text: source }];
-        let mut front = Front2::new(&names, &front_frame, &files, store_alloc).expect("front2");
+        let mut front = crate::must_ok(Front2::new(&names, &front_frame, &files, store_alloc), "front2");
         let prepared = Prepares::new_in(bump);
         let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
-        let (item, _, _) = names
+        let (item, _, _) = crate::must_some(names
             .items(0)
-            .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some(fn_name))
-            .expect("target fn");
-        let body = lower_fn(&names, &prepared, &mut front.keys, &mut store, item).expect("lower_fn");
+            .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some(fn_name)), "target fn");
+        let body = crate::must_ok(lower_fn(&names, &prepared, &mut front.keys, &mut store, item), "lower_fn");
         with alloc = alloc { region_rows(&body.typeck) }
     }
 
     fn lower_member_regions<'a>(source: &str, method_name: &str, alloc: blaze_own::Alloc<'a>) -> Covariant<'a, CapVec<RegionRow>> {
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let heap = blaze_own::testing::heap();
@@ -3375,24 +3374,24 @@ mod closure_param_regions_tests {
             cfg: &[],
             script: None,
         };
-        let names = resolve_crates(&[input], Sysroot::default(), &OneFile(source), &Serial, bump).expect("resolve");
-        let front_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("front frame");
+        let names = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &OneFile(source), &Serial, bump), "resolve");
+        let front_frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "front frame");
         let files = [SourceFile { path: "src/lib.rs", text: source }];
-        let mut front = Front2::new(&names, &front_frame, &files, store_alloc).expect("front2");
+        let mut front = crate::must_ok(Front2::new(&names, &front_frame, &files, store_alloc), "front2");
         let prepared = Prepares::new_in(bump);
         let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
         let mut target = None;
         let needle = std::format!("fn {method_name}(");
         for (item, _, _) in names.items(0) {
             if names.item_text(item).is_some_and(|t| t.text.trim_start().starts_with("impl") && t.text.contains(&needle)) {
-                store.ensure(&names, &mut front.keys, super::Want::Impl(item)).expect("impl head");
+                crate::must_ok(store.ensure(&names, &mut front.keys, super::Want::Impl(item)), "impl head");
                 let container_ck = super::super::keys::checker_of(item);
-                target = Some(front.keys.member(container_ck, super::super::keys::MemberKind::Fn, method_name).expect("member key"));
+                target = Some(crate::must_ok(front.keys.member(container_ck, super::super::keys::MemberKind::Fn, method_name), "member key"));
                 break;
             }
         }
-        let key = target.expect("target member fn");
-        let body = lower_member(&names, &prepared, &mut front.keys, &mut store, key).expect("lower_member");
+        let key = crate::must_some(target, "target member fn");
+        let body = crate::must_ok(lower_member(&names, &prepared, &mut front.keys, &mut store, key), "lower_member");
         with alloc = alloc { region_rows(&body.typeck) }
     }
 
@@ -3418,7 +3417,7 @@ pub fn hrtb_alias_and_tuple<'a>() {
     };
 }
 "#;
-        let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
+        let step = |p: u64, c: u32| crate::must_some(ClosureParamRegion::push_step(p, c), "step");
         let root = ClosureParamRegion::ROOT;
 
         // Elided `fn(&mut Tx)` (Tempo `retired_root_error_order_and_access_gas` shape):
@@ -3482,7 +3481,7 @@ pub fn use_dyn<'a>() {
     let _ = |a: &(dyn Tr + 'a), b: &(dyn Tr + 'static), c: &dyn Tr| { let _ = (a, b, c); };
 }
 "#;
-        let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
+        let step = |p: u64, c: u32| crate::must_some(ClosureParamRegion::push_step(p, c), "step");
         let root = ClosureParamRegion::ROOT;
 
         // `|me: &Self, out: &'a u8|` in `impl<'a> Writer<'a>`:
@@ -3537,7 +3536,7 @@ pub fn use_pick() {
     };
 }
 "#;
-        let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
+        let step = |p: u64, c: u32| crate::must_some(ClosureParamRegion::push_step(p, c), "step");
         let root = ClosureParamRegion::ROOT;
         assert_eq!(
             &lower_regions(src, "use_pick", alloc)[..],
@@ -3589,7 +3588,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: Pool<'a>> Machine<'w, 'l, 'g, 't, 'wk, 'a, W> {
 }
 "#;
         let run_frozen = |method_name: &str| {
-            let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+            let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "frame");
             let erased = blaze_own::Erased::new(&frame);
             let bump = erased.bump();
             let store_heap = blaze_own::testing::heap();
@@ -3606,16 +3605,16 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: Pool<'a>> Machine<'w, 'l, 'g, 't, 'wk, 'a, W> {
                 cfg: &[],
                 script: None,
             };
-            let names = resolve_crates(&[input], Sysroot::default(), &OneFile(src), &Serial, bump).expect("resolve");
-            let front_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("front frame");
+            let names = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &OneFile(src), &Serial, bump), "resolve");
+            let front_frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "front frame");
             let files = [SourceFile { path: "src/lib.rs", text: src }];
-            let mut front = Front2::new(&names, &front_frame, &files, store_alloc).expect("front2");
+            let mut front = crate::must_ok(Front2::new(&names, &front_frame, &files, store_alloc), "front2");
             let prepared = Prepares::new_in(bump);
             let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
             let mut target = None;
             for (item, _, _) in names.items(0) {
                 if matches!(super::NamesSource::detail_of(&names, item), Some(blaze_surface::ItemDetail::Impl)) {
-                    store.ensure(&names, &mut front.keys, super::Want::Impl(item)).expect("impl head");
+                    crate::must_ok(store.ensure(&names, &mut front.keys, super::Want::Impl(item)), "impl head");
                     let ck = super::checker_of(item);
                     let found_mk = store.impls.get(&ck).and_then(|head| {
                         head.fns
@@ -3623,7 +3622,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: Pool<'a>> Machine<'w, 'l, 'g, 't, 'wk, 'a, W> {
                             .find_map(|&(nm, mk)| (nm == blaze_typeck::Name::of(method_name)).then_some(mk))
                     });
                     if let Some(mk) = found_mk {
-                        store.ensure(&names, &mut front.keys, super::Want::MemberFn(item, mk)).expect("member head");
+                        crate::must_ok(store.ensure(&names, &mut front.keys, super::Want::MemberFn(item, mk)), "member head");
                         // Simulate a seeded store where `Head::Impl` was restored with
                         // `life: None`: `store.container_regions` has no row for `ck`,
                         // while `store.regions.made(ck)` still holds `impl_header` + clauses.
@@ -3634,12 +3633,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: Pool<'a>> Machine<'w, 'l, 'g, 't, 'wk, 'a, W> {
                     }
                 }
             }
-            let key = target.expect("target member");
-            let body = lower_member(&names, &prepared, &mut front.keys, &mut store, key).expect("lower_member");
+            let key = crate::must_some(target, "target member");
+            let body = crate::must_ok(lower_member(&names, &prepared, &mut front.keys, &mut store, key), "lower_member");
             with alloc = alloc { region_rows(&body.typeck) }
         };
 
-        let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
+        let step = |p: u64, c: u32| crate::must_some(ClosureParamRegion::push_step(p, c), "step");
         let root = ClosureParamRegion::ROOT;
 
         // `Lay<'p, 'a>`: outer `&` stays elided (no `(0, root, ...)`), while `'p` and `'a` are `Named`.
@@ -3691,7 +3690,7 @@ pub fn make_from() {
     let _ = |r: &Records<'_, '_>| { let _ = r; };
 }
 "#;
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let store_heap = blaze_own::testing::heap();
@@ -3708,10 +3707,10 @@ pub fn make_from() {
             cfg: &[],
             script: None,
         };
-        let names = resolve_crates(&[input], Sysroot::default(), &OneFile(src), &Serial, bump).expect("resolve");
-        let front_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("front frame");
+        let names = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &OneFile(src), &Serial, bump), "resolve");
+        let front_frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "front frame");
         let files = [SourceFile { path: "src/lib.rs", text: src }];
-        let mut front = Front2::new(&names, &front_frame, &files, store_alloc).expect("front2");
+        let mut front = crate::must_ok(Front2::new(&names, &front_frame, &files, store_alloc), "front2");
         let prepared = Prepares::new_in(bump);
         let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
 
@@ -3723,27 +3722,27 @@ pub fn make_from() {
                 Some("Names") => names_key = Some(item),
                 Some("Records") => records_key = Some(item),
                 Some("make_from") => fn_key = Some(item),
-                _ => {}
+                Some(_) | None => {}
             }
         }
-        let names_key = names_key.expect("Names");
-        let records_key = records_key.expect("Records");
-        let fn_key = fn_key.expect("make_from");
+        let names_key = crate::must_some(names_key, "Names");
+        let records_key = crate::must_some(records_key, "Records");
+        let fn_key = crate::must_some(fn_key, "make_from");
 
         // Ensure `Records` and `make_from`'s head, then evict `Names` from `store.maps.generics`
         // and `store.adts` to match a seeded store whose frozen `Head::Adt(Records)` restored
         // `Records`'s pre-built default `PTy(&Names)` without loading `Names`'s head.
-        store.ensure(&names, &mut front.keys, super::Want::Adt(records_key)).expect("Records head");
-        store.ensure(&names, &mut front.keys, super::Want::Fn(fn_key)).expect("make_from head");
+        crate::must_ok(store.ensure(&names, &mut front.keys, super::Want::Adt(records_key)), "Records head");
+        crate::must_ok(store.ensure(&names, &mut front.keys, super::Want::Fn(fn_key)), "make_from head");
         store.maps.generics.remove(&names_key);
         store.adts.remove(&super::checker_of(names_key));
         assert!(!store.maps.generics.contains_key(&names_key));
 
-        let body = lower_fn(&names, &prepared, &mut front.keys, &mut store, fn_key).expect("lower_fn");
+        let body = crate::must_ok(lower_fn(&names, &prepared, &mut front.keys, &mut store, fn_key), "lower_fn");
         assert!(store.maps.generics.contains_key(&names_key), "lower_at must ensure Names for closure_param_regions");
         let out = with alloc = alloc { region_rows(&body.typeck) };
 
-        let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
+        let step = |p: u64, c: u32| crate::must_some(ClosureParamRegion::push_step(p, c), "step");
         let root = ClosureParamRegion::ROOT;
         let p_rec = step(root, 0);
         let p_s_ref = step(p_rec, 0);
@@ -3817,7 +3816,7 @@ pub fn hrtb_output<'a>() {
     let _f: &dyn for<'x> Fn(&'x T<'a>) -> X<'a> = &|t| X(t.x.0);
 }
 "#;
-        let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
+        let step = |p: u64, c: u32| crate::must_some(ClosureParamRegion::push_step(p, c), "step");
         let root = ClosureParamRegion::ROOT;
         let lets = |name: &str| -> std::vec::Vec<(u64, u32, WrittenRegion)> {
             lower_regions(src, name, alloc).iter().filter(|r| r.0 == u32::MAX).map(|r| (r.1, r.2, r.3)).collect()
@@ -3851,7 +3850,7 @@ pub fn f<'a>(a: Alloc<'a>) {
 "#;
         let heap = blaze_own::testing::heap();
         let got = lower_regions(src, "f", heap.alloc());
-        let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
+        let step = |p: u64, c: u32| crate::must_some(ClosureParamRegion::push_step(p, c), "step");
         let root = ClosureParamRegion::ROOT;
         assert_eq!(&got[..], &[(1, step(root, 0), 0, WrittenRegion::Inferred)]);
     }
@@ -3876,7 +3875,7 @@ pub fn use_bit_array() {
     let _b = BitArray::<2, u16>::EMPTY;
 }
 "#;
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let heap = blaze_own::testing::heap();
@@ -3893,18 +3892,17 @@ pub fn use_bit_array() {
             cfg: &[],
             script: None,
         };
-        let names = resolve_crates(&[input], Sysroot::default(), &OneFile(src), &Serial, bump).expect("resolve");
-        let front_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("front frame");
+        let names = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &OneFile(src), &Serial, bump), "resolve");
+        let front_frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "front frame");
         let files = [SourceFile { path: "src/lib.rs", text: src }];
-        let mut front = Front2::new(&names, &front_frame, &files, store_alloc).expect("front2");
+        let mut front = crate::must_ok(Front2::new(&names, &front_frame, &files, store_alloc), "front2");
         let prepared = Prepares::new_in(bump);
         let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
-        let (fn_key, _, _) = names
+        let (fn_key, _, _) = crate::must_some(names
             .items(0)
-            .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some("use_bit_array"))
-            .expect("use_bit_array");
-        let body = lower_fn(&names, &prepared, &mut front.keys, &mut store, fn_key).expect("lower_fn");
-        let tys = body.tys.view(&store.tys).expect("tys");
+            .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some("use_bit_array")), "use_bit_array");
+        let body = crate::must_ok(lower_fn(&names, &prepared, &mut front.keys, &mut store, fn_key), "lower_fn");
+        let tys = crate::must_ok(body.tys.view(&store.tys), "tys");
         let mut saw_expanded_array = false;
         for &arg in body.typeck.type_lists.iter() {
             if let Ok(blaze_typeck::PNode::Array(_, len)) = tys.node(arg) {
@@ -3972,18 +3970,16 @@ pub fn from_value<'a>(x: &'a [u32]) -> &'a S<'a> {
             }
             fn run_proc_macro<'b>(&self, _: usize, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'b>) -> Result<Produced<'b>, HostError> {
                 let refused = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused };
-                let text = match (call.kind, def.proc_name()) {
-                    (ProcKind::Attr, Some("my_attr")) => {
-                        "pub(crate) fn new(x: &'a [u32]) -> &'a S<'a> { unsafe { &*(x as *const [u32] as *const u32 as *const S<'a>) } }"
-                    }
-                    _ => return Err(refused),
+                let (ProcKind::Attr, Some("my_attr")) = (call.kind, def.proc_name()) else {
+                    return Err(refused);
                 };
+                let text = "pub(crate) fn new(x: &'a [u32]) -> &'a S<'a> { unsafe { &*(x as *const [u32] as *const u32 as *const S<'a>) } }";
                 let tokens = lex(text, Edition::E2024, alloc).map_err(|_| refused)?;
                 Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
             }
         }
 
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let heap = blaze_own::testing::heap();
@@ -4014,33 +4010,32 @@ pub fn from_value<'a>(x: &'a [u32]) -> &'a S<'a> {
                 script: None,
             },
         ];
-        let names = resolve_crates(&inputs, Sysroot::default(), &AssocAttrRunner, &Serial, bump).expect("resolve");
-        let front_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("front frame");
+        let names = crate::must_ok(resolve_crates(&inputs, Sysroot::default(), &AssocAttrRunner, &Serial, bump), "resolve");
+        let front_frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "front frame");
         let files = [SourceFile { path: "src/lib.rs", text: USER }];
-        let mut front = Front2::new(&names, &front_frame, &files, store_alloc).expect("front2");
+        let mut front = crate::must_ok(Front2::new(&names, &front_frame, &files, store_alloc), "front2");
         let prepared = Prepares::new_in(bump);
         let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
 
         // Locate `impl<'a> S<'a>` and ensure its head + `S::new` member fn head.
         let impl_lib = names.krate(0).tables.impls[0].key;
-        store.ensure(&names, &mut front.keys, super::Want::Impl(impl_lib)).expect("impl head");
-        let new_ck = front.keys.filed_member(checker_of(impl_lib), MemberKind::Fn, "new").expect("`S::new` filed on impl");
-        let new_body = lower_member(&names, &prepared, &mut front.keys, &mut store, new_ck).expect("lower_member `S::new`");
-        let new_head = store.fns.get(&new_ck).expect("`S::new` head in store");
+        crate::must_ok(store.ensure(&names, &mut front.keys, super::Want::Impl(impl_lib)), "impl head");
+        let new_ck = crate::must_some(front.keys.filed_member(checker_of(impl_lib), MemberKind::Fn, "new"), "`S::new` filed on impl");
+        let new_body = crate::must_ok(lower_member(&names, &prepared, &mut front.keys, &mut store, new_ck), "lower_member `S::new`");
+        let new_head = crate::must_some(store.fns.get(&new_ck), "`S::new` head in store");
         assert!(new_head.has_body, "`S::new` expanded by #[my_attr] must have has_body == true");
 
         // Locate and lower `from_value`.
-        let (from_value_lib, _, _) = names
+        let (from_value_lib, _, _) = crate::must_some(names
             .items(0)
-            .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some("from_value"))
-            .expect("from_value item");
-        let from_body = lower_fn(&names, &prepared, &mut front.keys, &mut store, from_value_lib).expect("lower_fn `from_value`");
+            .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some("from_value")), "from_value item");
+        let from_body = crate::must_ok(lower_fn(&names, &prepared, &mut front.keys, &mut store, from_value_lib), "lower_fn `from_value`");
 
         // Typecheck BOTH `S::new` and `from_value` cleanly.
         let (mut buckets, mut consts) = (None, Consts::default());
         for (label, body) in [("S::new", &new_body), ("from_value", &from_body)] {
             let view = body.lowered.view();
-            let spell = Spelling::of(&view).expect("spelling");
+            let spell = crate::must_ok(Spelling::of(&view), "spelling");
             let scope = body.scope(&spell);
             let mut records = Records {
                 names: &names,

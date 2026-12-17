@@ -14,6 +14,7 @@
 //! The helpers below are tests/d106_records.rs's (fixture, reader, builder, the every-item
 //! stand-in), copied: a test file is its own crate and that file is shared by many lanes.
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -87,7 +88,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OVERFLOW, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -161,7 +162,7 @@ struct Fixture {
 fn fixture(text: &str) -> Fixture {
     let files = [(String::from(ROOT), String::from(text))];
     let a = alloc();
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -183,7 +184,7 @@ fn fixture(text: &str) -> Fixture {
 /// A FRESH reader of `f`'s records, as one `blaze run` process makes it.
 fn reader(f: &Fixture) -> NamesRecords<'static> {
     let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
@@ -352,8 +353,8 @@ pub extern "C-unwind" fn main() -> i32 {
         let item = fn_named(&f, wrapper);
         let row = (0..walk.len()).find(|&i| walk.tabled(i) == item).unwrap_or_else(|| panic!("walk missed {wrapper}"));
         let key = walk.key(row).unwrap_or_else(|| panic!("missing key for {wrapper}"));
-        let bytes = entry_of(&store, key).expect("store read").unwrap_or_else(|| panic!("missing record for {wrapper}"));
-        let entry = EntryView::read(bytes).expect("wrapper entry");
+        let bytes = entry_of(&store, key).must("store read").unwrap_or_else(|| panic!("missing record for {wrapper}"));
+        let entry = EntryView::read(bytes).must("wrapper entry");
         let mut imports = (0..entry.record.targets()).map(|i| entry.record.target(i)).filter(|t| t.space.is_outside());
         let target = imports.next().unwrap_or_else(|| panic!("{wrapper} must import {name}"));
         assert_eq!(target.space, Space::Outside, "unexpected weak import in {wrapper}");

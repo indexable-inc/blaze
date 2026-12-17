@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn same_crate_fact_depends_on_the_callers_module() {
-        let fact = |module| super::fact_of(Question::SameCrate(F), module, &[], &[]).expect("item fact");
+        let fact = |module| crate::must_ok(super::fact_of(Question::SameCrate(F), module, &[], &[]), "item fact");
         assert_eq!(fact(MODULE).kind, FactKind::SameCrate);
         assert_eq!(fact(MODULE).key, F.0);
         assert_ne!(fact(MODULE).detail, fact(G).detail);
@@ -582,7 +582,7 @@ mod tests {
         let segments = [segment("a"), segment("f"), segment("g"), segment("a"), segment("f")];
         let paths = [path(0, 0, 2), path(0, 2, 1), path(0, 3, 2)];
         let questions = [Question::FnSig(G), Question::FnSig(F), Question::Path(ScopeId(0), PathIdx(0)), Question::Path(ScopeId(0), PathIdx(2))];
-        let rows = facts_of(&questions, Some(&[20, 10, 5, 5]), MODULE, &paths, &segments, blaze_own::testing::heap().alloc()).expect("every question names a fact");
+        let rows = crate::must_ok(facts_of(&questions, Some(&[20, 10, 5, 5]), MODULE, &paths, &segments, blaze_own::testing::heap().alloc()), "every question names a fact");
         assert_eq!(rows.len(), 3, "one path written twice is one fact: {rows:?}");
         assert!(rows.windows(2).all(|w| w[0].fact.bytes() < w[1].fact.bytes()), "sorted by the fact's bytes, no duplicate: {rows:?}");
         assert_eq!(rows[1].fact, Fact { kind: FactKind::Head, key: F.0, detail: 0 });

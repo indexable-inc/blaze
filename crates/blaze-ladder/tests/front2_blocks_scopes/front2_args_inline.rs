@@ -58,7 +58,7 @@ const FORWARDED: &str = "passed on whole";
 const RESULT: &str = "this body's result";
 
 fn toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -68,13 +68,13 @@ fn toolchain() -> Toolchain {
 fn findings() -> Vec<(String, Result<Vec<(String, String, String)>, String>)> {
     let tc = toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(Alloc::global());
     let mut out = Vec::new();
@@ -88,7 +88,7 @@ fn findings() -> Vec<(String, Result<Vec<(String, String, String)>, String>)> {
             Err(format!("{v:?}"))
         } else {
             let text = names.item_text(item).map(|t| t.text).unwrap_or("");
-            Ok(v.findings.iter().map(|f| (f.lint.to_string(), f.text.as_str().to_string(), text.get(usize::try_from(f.start).expect("source offset")..usize::try_from(f.end).expect("source offset")).unwrap_or("?").to_string())).collect())
+            Ok(v.findings.iter().map(|f| (f.lint.to_string(), f.text.as_str().to_string(), text.get(crate::must_ok(usize::try_from(f.start), "source offset")..crate::must_ok(usize::try_from(f.end), "source offset")).unwrap_or("?").to_string())).collect())
         };
         out.push((name, got));
     }
@@ -157,13 +157,13 @@ fn each_misuse_is_one_finding_naming_the_struct() {
 fn the_mark_survives_the_head_record() {
     let tc = toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
     let mut front = Front2::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, Alloc::global());
     for (n, marked) in [("MapOpts", true), ("Plain", false)] {

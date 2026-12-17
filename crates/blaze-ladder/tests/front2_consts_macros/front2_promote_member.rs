@@ -43,6 +43,7 @@
 //! It needs no toolchain: the program is `#![no_core]` (as tests/front2_fn_attrs.rs).
 //! NOT RUN by the writer (a write-only lane).
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::lower_fn;
@@ -122,7 +123,7 @@ fn a_borrowed_call_of_a_member_fn_checks_and_reads_its_attributes() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let hook = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["hook"] }, heap.alloc())
@@ -136,7 +137,7 @@ fn a_borrowed_call_of_a_member_fn_checks_and_reads_its_attributes() {
     let body = lower_fn(&names, prepared, &mut front.keys, &mut store, hook).unwrap_or_else(|e| panic!("hook lowers: {e}"));
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     let view = body.lowered.view();
-    let spell = Spelling::of(&view).expect("hook's spelling");
+    let spell = Spelling::of(&view).must("hook's spelling");
     let scope = body.scope(&spell);
     let checked = check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("hook did not check (STD-CENSUS-1 class 1 when it names Fill(UnknownKey(..))): {e:?}"));
     assert!(checked.diags.is_empty(), "hook checks with no diagnostic: {:?}", checked.diags);

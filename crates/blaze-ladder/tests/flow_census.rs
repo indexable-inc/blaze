@@ -17,6 +17,10 @@
 
 #![feature(allocator_api)]
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
 mod flow_census_shared;
 
 use std::time::Instant;
@@ -42,20 +46,20 @@ fn flow_census() {
     // The test's one allocator, made at its top: a frame kept for the process (the store and
     // the front end take `Alloc<'static>`), as tests/front2_core_from_prim.rs keeps it; 32 GiB of
     // address space, committed only as used.
-    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(must_ok(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer), "the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc_ = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc_).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let cname = if crates.iter().any(|c| c.name == "bstd") { "bstd" } else { "blaze_std" };
-    let krate = crates.iter().position(|c| c.name == cname).expect("bstd is a crate");
+    let krate = must_some(crates.iter().position(|c| c.name == cname), "bstd is a crate");
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let mut world = ProjectWorld::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
     let report = with alloc = a {

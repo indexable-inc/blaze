@@ -7,6 +7,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::lower_fn;
@@ -27,11 +28,11 @@ const EDITION: &str = "blaze-2026.11";
 /// are the program's, made before any check): its name and its outcome ("clean", the
 /// diagnostics, or the failure as printed).
 fn check_runs(text: &str, runs: &[&[&str]]) -> Vec<Vec<(String, String)>> {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/order/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "order", dir: "/order/", root: "/order/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -39,7 +40,7 @@ fn check_runs(text: &str, runs: &[&[&str]]) -> Vec<Vec<(String, String)>> {
     let sources = [SourceFile { path: "src/main.rs", text }];
     let mut out = Vec::new();
     for fns in runs {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
             let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
         let prepared = Prepares::new_in(blaze_own::testing::bump());
         let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
@@ -136,7 +137,7 @@ fn outcome_does_not_depend_on_order() {
     let mut differ = Vec::new();
     for (label, order) in ["forward", "backward", "evens first"].into_iter().zip(orders) {
         for (n, got) in order {
-            let want = &alone.iter().find(|(m, _)| *m == n).expect("each body checked alone").1;
+            let want = &alone.iter().find(|(m, _)| *m == n).must("each body checked alone").1;
             if &got != want {
                 differ.push(format!("{label}: `{n}`: alone {:?}, here {:?}", short(want), short(&got)));
             }
@@ -182,7 +183,7 @@ fn an_impl_in_a_block_does_not_depend_on_order() {
     let mut got = check_runs(NESTED, &runs);
     let orders = got.split_off(NESTED_BODIES.len());
     let alone: Vec<(String, String)> = got.into_iter().map(|mut r| r.remove(0)).collect();
-    let of = |n: &str| alone.iter().find(|(m, _)| m == n).expect("each body checked alone").1.clone();
+    let of = |n: &str| alone.iter().find(|(m, _)| m == n).must("each body checked alone").1.clone();
     let mut differ = Vec::new();
     for (label, order) in ["forward", "backward"].into_iter().zip(orders) {
         for (n, got) in order {

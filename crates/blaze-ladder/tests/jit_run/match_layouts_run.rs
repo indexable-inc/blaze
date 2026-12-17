@@ -52,6 +52,7 @@
 //! The helpers are tests/const_fn_pointers.rs's (fixture, reader, builder, the every-item
 //! stand-in), copied: a test file is its own crate.
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 use core::fmt::Write as _;
 
@@ -152,7 +153,7 @@ struct Cast {
 fn arms(l: &Layout) -> String {
     let mut s = String::new();
     for (v, (_, pattern)) in l.variants.iter().enumerate() {
-        writeln!(s, "        {pattern} => {},", v + 1).expect("a String takes the text");
+        writeln!(s, "        {pattern} => {},", v + 1).must("a String takes the text");
     }
     s.push_str(l.extra);
     s
@@ -171,7 +172,7 @@ fn program(l: &Layout) -> String {
             false => writeln!(s, "        {v} => {build},"),
             true => writeln!(s, "        _ => {build},"),
         }
-        .expect("a String takes the text");
+        .must("a String takes the text");
     }
     s.push_str("    }\n}\n");
     s.push_str(&format!(
@@ -228,7 +229,7 @@ pub extern \"C-unwind\" fn main() -> i32 {{
 "
     ));
     let check = |s: &mut String, call: &str, want: &str, code: usize| {
-        writeln!(s, "    match {call} {{\n        {want} => {{}}\n        _ => return {code},\n    }}").expect("a String takes the text");
+        writeln!(s, "    match {call} {{\n        {want} => {{}}\n        _ => return {code},\n    }}").must("a String takes the text");
     };
     for v in 0..l.variants.len() {
         let want = format!("{}", v + 1);
@@ -248,14 +249,14 @@ pub extern \"C-unwind\" fn main() -> i32 {{
             check(&mut s, &format!("as_int(make({v}, &seven))"), &format!("{}", cast.values[v]), 140 + v);
         }
     }
-    writeln!(s, "    {PASSED}\n}}").expect("a String takes the text");
+    writeln!(s, "    {PASSED}\n}}").must("a String takes the text");
     if l.consts {
         for (v, (build, _)) in l.variants.iter().enumerate() {
-            writeln!(s, "\nconst K{v}: {ty} = {build};").expect("a String takes the text");
+            writeln!(s, "\nconst K{v}: {ty} = {build};").must("a String takes the text");
         }
     }
     if let Some(cast) = &l.cast {
-        writeln!(s, "\n#[inline(never)]\nfn as_int<'a>(e: {ty}) -> {} {{\n    {}\n}}", cast.int, cast.expr).expect("a String takes the text");
+        writeln!(s, "\n#[inline(never)]\nfn as_int<'a>(e: {ty}) -> {} {{\n    {}\n}}", cast.int, cast.expr).must("a String takes the text");
     }
     s
 }
@@ -276,7 +277,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OverflowChecks::Off, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -350,7 +351,7 @@ struct Fixture {
 fn fixture(text: &str) -> Fixture {
     let files = [(String::from(ROOT), String::from(text))];
     let a = alloc();
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -372,7 +373,7 @@ fn fixture(text: &str) -> Fixture {
 /// A FRESH reader of `f`'s records, as one `blaze run` process makes it.
 fn reader(f: &Fixture) -> NamesRecords<'static> {
     let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
@@ -577,7 +578,7 @@ fn error_kind() {
     let names: Vec<String> = (0..41).map(|v| format!("ErrorKind::K{v}")).collect();
     let mut decls = String::from("\nenum ErrorKind {\n");
     for v in 0..41 {
-        writeln!(decls, "    K{v},").expect("a String takes the text");
+        writeln!(decls, "    K{v},").must("a String takes the text");
     }
     decls.push_str("}\n");
     row(Layout {
@@ -667,7 +668,7 @@ struct Raw {{
 fn shifts(name: &str, repr: &str, ns: &[u32]) -> (String, Vec<(String, String)>, Vec<u128>) {
     let mut decls = format!("\n#[repr({repr})]\nenum {name} {{\n");
     for n in ns {
-        writeln!(decls, "    S{n} = 1 << {n},").expect("a String takes the text");
+        writeln!(decls, "    S{n} = 1 << {n},").must("a String takes the text");
     }
     decls.push_str("}\n");
     let variants = ns.iter().map(|n| (format!("{name}::S{n}"), format!("{name}::S{n}"))).collect();

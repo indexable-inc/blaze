@@ -19,6 +19,7 @@
 //!   check); the control opens it per read, as heads.rs did, and counts N. Prints
 //!   `items record: reads N, opens 1 (an open per read: N)`.
 
+use crate::test_assert::Must;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_mem::Frame;
@@ -231,7 +232,7 @@ fn records_and_items<'n>(frame: &'n Frame, a: Alloc<'n>) -> (&'n Names<'n>, &'n 
 #[test]
 fn a_held_scratch_walks_every_path_as_a_fresh_one() {
     // The test's one allocator, made at its top: a frame, its memory from the OS.
-    let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let erased = Erased::new(&frame);
     let a: Alloc<'_> = erased.handle();
     let (names, records) = records(&frame, a);
@@ -255,7 +256,7 @@ fn a_held_scratch_walks_every_path_as_a_fresh_one() {
 
 #[test]
 fn a_scratch_not_cleared_is_caught() {
-    let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let erased = Erased::new(&frame);
     let a: Alloc<'_> = erased.handle();
     let (names, records) = records(&frame, a);
@@ -268,16 +269,16 @@ fn a_scratch_not_cleared_is_caught() {
 #[test]
 fn an_items_record_is_opened_once() {
     const READS: usize = 64;
-    let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let erased = Erased::new(&frame);
     let a: Alloc<'_> = erased.handle();
     let (names, records, items_bytes) = records_and_items(&frame, a);
-    let files = records.items_record(0).expect("app's items record").files();
+    let files = records.items_record(0).must("app's items record").files();
     assert!(files > 0, "app has a file row");
     let mut rows = 0usize;
     for read in 0..READS {
-        let items = records.items_record(0).expect("app's items record");
-        let index = u32::try_from(read % files).expect("file index");
+        let items = records.items_record(0).must("app's items record");
+        let index = u32::try_from(read % files).must("file index");
         assert!(matches!(items.file_surface(index), Ok(Some(_))), "file {index} of app reads");
         rows += 1;
         // Questions of the records between the reads: they share the one open.
@@ -291,8 +292,8 @@ fn an_items_record_is_opened_once() {
     // The control (rule 23): the read heads.rs made before, an open per read, counts an open each.
     let mut per_read = 0usize;
     for read in 0..READS {
-        let items = items_record::ItemsRecord::open(items_bytes, a).expect("app's items record opens");
-        assert!(matches!(items.file_surface(u32::try_from(read % files).expect("file index")), Ok(Some(_))));
+        let items = items_record::ItemsRecord::open(items_bytes, a).must("app's items record opens");
+        assert!(matches!(items.file_surface(u32::try_from(read % files).must("file index")), Ok(Some(_))));
         per_read += items.decoded().crates;
     }
     assert_eq!(per_read, READS, "an open per read is counted per read");

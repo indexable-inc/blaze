@@ -1538,7 +1538,8 @@ fn model_satisfies_lit(model: &[u8], lit: Lit) -> Result<bool, CfgMatrixError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CfgAtomSpec, CfgConstraints, CfgImplication, CfgMatrixError, CfgMatrixPlan, MAX_VARS, plan_cfg_matrix};
+    use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard};
 
     #[test]
     fn cfg_growth_preserves_the_allocator_refusal() {
@@ -1563,7 +1564,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let names = crate::Scratch::from_iter(
-                (0..MAX_VARS + 2).rev().map(|i| blaze_own::format_in!(alloc, "v{i}")),
+                (0..MAX_VARS + 2).rev().map(|i| crate::format_cap(alloc, format_args!("v{i}"))),
             );
             let atoms = crate::Scratch::from_iter(names.iter().map(|name| CfgAtomSpec::flag(name.as_str())));
             let constraints = CfgConstraints { branches: &["v0", "v1"], ..CfgConstraints::EMPTY };
@@ -1581,19 +1582,19 @@ mod tests {
     fn full_sized_decoded_value_leaves_room_for_branch_ops() {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let expr = blaze_own::format_in!(alloc, r#"key = "{:x<16383}\n""#, "");
-            let nested = blaze_own::format_in!(alloc, r#"all(true,not(false),any(false,key = "{:x<16384}\n"))"#, "");
-            let decoded = blaze_own::format_in!(alloc, "{:x<16384}\n", "");
+            let expr = crate::format_cap(alloc, format_args!(r#"key = "{:x<16383}\n""#, ""));
+            let nested = crate::format_cap(alloc, format_args!(r#"all(true,not(false),any(false,key = "{:x<16384}\n"))"#, ""));
+            let decoded = crate::format_cap(alloc, format_args!("{:x<16384}\n", ""));
             let key = CfgAtomSpec::pair("key", decoded.as_str());
             let constraints = CfgConstraints { branches: &[expr.as_str(), nested.as_str()], ..CfgConstraints::EMPTY };
             let plan = LinearGuard::new(
-                plan_cfg_matrix(&[], &constraints, 100_000).expect("decoded values at and above 16 KiB"),
+                crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "decoded values at and above 16 KiB"),
                 move |p: CfgMatrixPlan| p.drop_with(alloc),
             );
-            assert!(plan.slices.as_slice().iter().any(|slice| slice.satisfies(expr.as_str()).unwrap()));
+            assert!(plan.slices.as_slice().iter().any(|slice| crate::must_ok(slice.satisfies(expr.as_str()), "evaluate cfg branch")));
             assert!(plan.slices.as_slice().iter().any(|slice| slice.has_atom(key)));
             for slice in plan.slices.as_slice() {
-                assert_eq!(slice.satisfies(nested.as_str()).unwrap(), slice.has_atom(key));
+                assert_eq!(crate::must_ok(slice.satisfies(nested.as_str()), "evaluate cfg branch"), slice.has_atom(key));
             }
         }
     }
@@ -1614,16 +1615,16 @@ mod tests {
             let decoded = ["a\"b", "a\"b", "a\nb", "a\nb", "\tA☃", "ab"];
             let constraints = CfgConstraints { branches: &branches, ..CfgConstraints::EMPTY };
             let plan = LinearGuard::new(
-                plan_cfg_matrix(&[], &constraints, 100_000).expect("decoded branches"),
+                crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "decoded branches"),
                 move |p: CfgMatrixPlan| p.drop_with(alloc),
             );
             assert!(plan.unreachable_cfgs.is_empty());
             for (i, &expr) in branches.iter().enumerate() {
                 let spec = CfgAtomSpec::pair("key", decoded[i]);
-                assert!(plan.covers_branch(u32::try_from(i).expect("small branch index")));
+                assert!(plan.covers_branch(crate::must_ok(u32::try_from(i), "small branch index")));
                 assert!(plan.slices.as_slice().iter().any(|slice| slice.has_atom(spec)));
                 for slice in plan.slices.as_slice() {
-                    assert_eq!(slice.satisfies(expr).unwrap(), slice.has_atom(spec));
+                    assert_eq!(crate::must_ok(slice.satisfies(expr), "evaluate cfg branch"), slice.has_atom(spec));
                 }
             }
         }
@@ -1648,7 +1649,7 @@ mod tests {
                 ..CfgConstraints::EMPTY
             };
             let plan = LinearGuard::new(
-                plan_cfg_matrix(&[key], &constraints, 100_000).expect("escaped implication"),
+                crate::must_ok(plan_cfg_matrix(&[key], &constraints, 100_000), "escaped implication"),
                 move |p: CfgMatrixPlan| p.drop_with(alloc),
             );
             assert!(plan.covers_branch(0));
@@ -1657,7 +1658,7 @@ mod tests {
             assert_eq!(plan.unreachable_cfgs.as_slice()[1].expr.as_str(), branches[2]);
             assert!(plan.slices.as_slice().iter().any(|slice| !slice.has_atom(key)));
             for slice in plan.slices.as_slice() {
-                assert_eq!(slice.satisfies(branches[0]).unwrap(), slice.has_atom(key));
+                assert_eq!(crate::must_ok(slice.satisfies(branches[0]), "evaluate cfg branch"), slice.has_atom(key));
                 if slice.has_atom(key) {
                     assert!(slice.has_atom(required));
                     assert_eq!(slice.atoms.len(), 2);
@@ -1701,7 +1702,10 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let plan = LinearGuard::new(plan_cfg_matrix(&atoms, &constraints, 100_000).expect("plan succeeds"), move |p: CfgMatrixPlan| p.drop_with(alloc));
+            let plan = LinearGuard::new(
+                crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"),
+                move |p: CfgMatrixPlan| p.drop_with(alloc),
+            );
             // 2^7 = 128 raw combos collapse to <= 4 covering slices (pruning > 120 combos!).
             assert!(
                 plan.slices.len() <= 4,
@@ -1728,10 +1732,10 @@ mod tests {
 
             // (b) Every reachable branch and every reachable atom polarity must be covered!
             for (bi, &expr) in branches.iter().enumerate() {
-                let bi_u32 = u32::try_from(bi).expect("branch index fits in u32");
+                let bi_u32 = crate::must_ok(u32::try_from(bi), "branch index fits in u32");
                 assert!(plan.covers_branch(bi_u32), "branch {bi} (`{expr}`) not covered");
                 assert!(
-                    plan.slices.as_slice().iter().any(|s| s.satisfies(expr).unwrap()),
+                    plan.slices.as_slice().iter().any(|s| crate::must_ok(s.satisfies(expr), "evaluate cfg branch")),
                     "no concrete slice satisfies `{expr}`"
                 );
             }
@@ -1777,7 +1781,10 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let plan = LinearGuard::new(plan_cfg_matrix(&atoms, &constraints, 100_000).expect("plan succeeds"), move |p: CfgMatrixPlan| p.drop_with(alloc));
+            let plan = LinearGuard::new(
+                crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"),
+                move |p: CfgMatrixPlan| p.drop_with(alloc),
+            );
             assert_eq!(plan.unreachable_cfgs.len(), 2);
             assert_eq!(plan.unreachable_cfgs.as_slice()[0].branch_index, 0);
             assert_eq!(plan.unreachable_cfgs.as_slice()[0].expr.as_str(), "all(unix, windows)");
@@ -1801,7 +1808,10 @@ mod tests {
                 "all()",
             ];
             let constraints = CfgConstraints { branches: &branches, ..CfgConstraints::EMPTY };
-            let plan = LinearGuard::new(plan_cfg_matrix(&[], &constraints, 100_000).expect("default slice"), move |p: CfgMatrixPlan| p.drop_with(alloc));
+            let plan = LinearGuard::new(
+                crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "default slice"),
+                move |p: CfgMatrixPlan| p.drop_with(alloc),
+            );
             assert_eq!(plan.unreachable_cfgs.len(), 3);
             assert_eq!(plan.slices.as_slice()[0].covered_branches.as_slice(), &[3]);
         }
@@ -1844,8 +1854,8 @@ mod tests {
             };
 
             let release = move |p: CfgMatrixPlan| p.drop_with(alloc);
-            let plan1 = LinearGuard::new(plan_cfg_matrix(&a1, &constraints, 100_000).expect("plan1"), release);
-            let plan2 = LinearGuard::new(plan_cfg_matrix(&a2, &constraints, 100_000).expect("plan2"), release);
+            let plan1 = LinearGuard::new(crate::must_ok(plan_cfg_matrix(&a1, &constraints, 100_000), "plan1"), release);
+            let plan2 = LinearGuard::new(crate::must_ok(plan_cfg_matrix(&a2, &constraints, 100_000), "plan2"), release);
             assert_eq!(*plan1, *plan2, "plan_cfg_matrix must be 100% deterministic across input orders");
 
             match plan_cfg_matrix(&a1, &constraints, 1) {

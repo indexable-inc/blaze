@@ -14,6 +14,7 @@
 //! whose `{len}` captures the local `len` ("Format strings", RFC 2795 implicit named
 //! arguments): an argument expression written by the format string, not by the user.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::{lower_fn, lower_member};
@@ -61,18 +62,18 @@ const CLEAN: [(&str, &str); 6] = [
 
 #[test]
 fn panics_through_front2() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/pnc/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "pnc", dir: "/pnc/", root: "/pnc/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let core_ix = crates.iter().position(|c| c.name == "core").expect("core among the crates");
+    let core_ix = crates.iter().position(|c| c.name == "core").must("core among the crates");
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let find = |krate: usize, segments: &[&str]| {
@@ -92,7 +93,7 @@ fn panics_through_front2() {
     // The free fns of the fixture, then core's `panic_bounds_check` by its path.
     let mut targets: Vec<(String, blaze_id::ItemKey, &str)> = CLEAN.iter().map(|(n, p)| (n.to_string(), find(0, &[n]), *p)).collect();
     // Private to `core::panicking`: found by its `#[lang = "panic_bounds_check"]`, in core.
-    let pbc = front.index.lang("panic_bounds_check").expect("core declares `panic_bounds_check`");
+    let pbc = front.index.lang("panic_bounds_check").must("core declares `panic_bounds_check`");
     assert_eq!(names.crate_of(pbc), Some(core_ix), "`panic_bounds_check` is core's");
     targets.push(("core::panicking::panic_bounds_check".into(), pbc, "the library fn every program reaches"));
     let mut bodies = Vec::new();
@@ -129,7 +130,7 @@ fn panics_through_front2() {
     }
     for (name, body, proves) in &bodies {
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("spelling");
+        let spell = Spelling::of(&view).must("spelling");
         let scope = body.scope(&spell);
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
         match check_body(&mut records, body, &scope) {
@@ -159,7 +160,7 @@ fn panics_through_front2() {
         }
         if failed.last() == Some(name) && std::env::var("FRONT2_PANICS_DUMP").is_ok() {
             println!("{name}'s ZIR body {:?}", view.body());
-            for i in 0..u32::try_from(view.exprs.len()).expect("expression indices fit in u32") {
+            for i in 0..u32::try_from(view.exprs.len()).must("expression indices fit in u32") {
                 let id = blaze_zir::body::ExprId(i);
                 let kind = view.expr(id);
                 let range = view.expr_range(id).map_err(blaze_zir::body::TextAt::Row);

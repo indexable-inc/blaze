@@ -26,6 +26,10 @@
 
 #![feature(allocator_api)]
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
 #[path = "support/count.rs"]
 mod count;
 use count::len_f64;
@@ -170,11 +174,11 @@ fn table_kind(c: &blaze_scope::resolve::CrateNames<'_>, table: ItemKey) -> &'sta
 /// Solves `main`'s graph once with groups and prints the closure of what its root reads; the
 /// lines are also written to `<temp>/names_reach_shelf.<label>.out`.
 fn reach(label: &str, main: &str) {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/reach/src/main.rs".to_string(), main.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = must_ok(edition::PackageEdition::of_manifest("2024"), "a known edition");
     let user = UserCrate { name: "reach", dir: "/reach/", root: "/reach/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -183,7 +187,7 @@ fn reach(label: &str, main: &str) {
     let solve_s = t0.elapsed().as_secs_f64();
 
     let all = names.crates();
-    let root = all.iter().position(|c| c.name == "reach").expect("the root crate is in the graph");
+    let root = must_some(all.iter().position(|c| c.name == "reach"), "the root crate is in the graph");
     // Each written module's group.
     let mut at: HashMap<ItemKey, (usize, usize)> = HashMap::new();
     for (k, c) in all.iter().enumerate() {
@@ -370,13 +374,13 @@ fn reach(label: &str, main: &str) {
     assert!(rows[root].reached_groups == rows[root].groups, "the root's own groups are all in its closure");
     assert!(mismatched.is_empty(), "groups solved on demand that are not byte-equal to the whole solve's: {mismatched:?}");
     if let Some(lazy) = lazy.as_ref() {
-        let root_lazy = lazy.roots[root].expect("the root was solved");
+        let root_lazy = must_some(lazy.roots[root], "the root was solved");
         assert!(
             root_lazy.groups.len() == all[root].groups.len() && root_lazy.groups.iter().zip(all[root].groups.iter()).all(|(a, b)| a.bytes[..] == b.bytes[..]),
             "the root's groups on demand differ from the whole solve's"
         );
     }
-    let std_row = rows.iter().find(|r| r.name == "std").expect("std is in the graph");
+    let std_row = must_some(rows.iter().find(|r| r.name == "std"), "std is in the graph");
     assert!(std_row.reached_groups > 0, "`{label}`'s root reads nothing of std: the reads are not recorded");
 }
 

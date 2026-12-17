@@ -24,6 +24,7 @@
 //! the maker's: its reads are not counted). Every crate fact constant. So a body edit moves
 //! exactly that fn's key, as the command's does.
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -109,7 +110,7 @@ fn builder_with(panic: blaze_build::Panic) -> Builder {
         settings: Settings::baseline(OVERFLOW, panic),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -192,7 +193,7 @@ fn fixture(text: &str) -> Fixture {
 /// them), its crates made under `panic`.
 fn fixture_of(files: &[(String, String)], panic: blaze_build::Panic) -> Fixture {
     let a = alloc();
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files, edition, panic };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -215,7 +216,7 @@ fn fixture_of(files: &[(String, String)], panic: blaze_build::Panic) -> Fixture 
 /// and itself live for the test (leaked: a `Records` borrows itself for its whole life).
 fn reader(f: &Fixture) -> NamesRecords<'static> {
     let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
@@ -272,7 +273,7 @@ fn ids_of(f: &Fixture, recorded: bool) -> TextIds {
     }
     assert!(logged(records).is_empty(), "the stand-in's reads: {:?}", logged(records));
     rows.sort_by_key(|r| r.0);
-    TextIds { rows, recorded, entry: entry.expect("the program has a `main`") }
+    TextIds { rows, recorded, entry: entry.must("the program has a `main`") }
 }
 
 /// One walk of `f`'s program over `store`, with a fresh reader and a fresh `Maker`: its counts and
@@ -434,9 +435,9 @@ fn tracked_call(f: &Fixture, want: (u32, u32)) -> Tracked {
     let here = fn_named(f, "here");
     let main = fn_named(f, "main");
     let mut program = RecordsProgram::from_records(names.records, names.frame, names.lang_crates, Some(main), alloc()).unwrap_or_else(|e| panic!("the lazy program over records: {e}"));
-    program.check_one(main).unwrap_or_else(|e| panic!("`main`'s check: {e}")).expect("`main` is a fn of the program");
-    let i = program.fn_index(main).expect("`main` has a row once checked");
-    let exprs = u32::try_from(program.function(i).expect("indexed function row").body.expect("`main`'s body is live until `done`").0.exprs.len()).expect("expression count");
+    program.check_one(main).unwrap_or_else(|e| panic!("`main`'s check: {e}")).must("`main` is a fn of the program");
+    let i = program.fn_index(main).must("`main` has a row once checked");
+    let exprs = u32::try_from(program.function(i).must("indexed function row").body.must("`main`'s body is live until `done`").0.exprs.len()).must("expression count");
     let mut placed = Vec::new();
     for e in 0..exprs {
         if let Ok(site) = program.caller_site(main, ExprId(e)) {
@@ -451,8 +452,8 @@ fn tracked_call(f: &Fixture, want: (u32, u32)) -> Tracked {
 
 /// The line and column (from 1, the column in chars) of the first `here()` in `text`.
 fn call_place(text: &str) -> (u32, u32) {
-    let (n, line) = text.lines().enumerate().find(|(_, l)| l.contains("here() as i32")).expect("the call");
-    (u32::try_from(n + 1).expect("line number"), u32::try_from(line.find("here()").expect("the call") + 1).expect("column"))
+    let (n, line) = text.lines().enumerate().find(|(_, l)| l.contains("here() as i32")).must("the call");
+    (u32::try_from(n + 1).must("line number"), u32::try_from(line.find("here()").must("the call") + 1).must("column"))
 }
 
 /// A `#[track_caller]` fn's caller observed over NAMES RECORDS (the lazy program `Maker` makes,
@@ -531,7 +532,7 @@ fn an_async_program_is_walked_over_names_records() {
     let mut store = MemoryStore::new_in(alloc());
     let (counts, maker) = walk_keeping(&f, &EveryItem, entry, &mut store, &builder_with(blaze_build::Panic::Abort));
     assert!(counts.reached > 0 && counts.made == counts.reached && counts.found == 0, "every instance reached is made: {counts}");
-    let program = maker.program().expect("a first run constructs the program");
+    let program = maker.program().must("a first run constructs the program");
     match program.coroutine_recipe(fn_named(&f, "add_slowly"), 0) {
         Some(Ok(_)) => {}
         Some(Err(refusal)) => panic!("`add_slowly`'s async body: its recipe was refused: {refusal:?}"),
@@ -673,7 +674,7 @@ fn walk_async(items: &str, async_owners: &[&str]) -> (Counts, Counts) {
     let mut store = MemoryStore::new_in(alloc());
     let (first, maker) = walk_keeping(&f, &EveryItem, entry, &mut store, &b);
     assert!(first.reached > 0 && first.made == first.reached && first.found == 0, "every instance reached is made: {first}");
-    let program = maker.program().expect("a first run constructs the program");
+    let program = maker.program().must("a first run constructs the program");
     for &owner in async_owners {
         match program.coroutine_recipe(fn_named(&f, owner), 0) {
             Some(Ok(_)) => {}
@@ -757,7 +758,7 @@ fn trait_object_tables_are_made_over_names_records() {
         assert!(program.object_trait(k).is_none(), "control: `{t}`'s table before any body named it");
     }
     for owner in ["m_of", "b_of"] {
-        program.check_one(fn_named(&f, owner)).unwrap_or_else(|e| panic!("`{owner}`'s check: {e}")).expect("a fn of the program");
+        program.check_one(fn_named(&f, owner)).unwrap_or_else(|e| panic!("`{owner}`'s check: {e}")).must("a fn of the program");
     }
     for (t, k) in traits {
         assert!(program.object_trait(k).is_some(), "the trait `{t}`'s object table was made over records");
@@ -990,7 +991,7 @@ fn an_export_only_c_calls_is_a_root_and_an_unexported_fn_is_not() {
 
     let got = run_roots(names.records, names.lang_crates, PanicStrategy::Unwind, &[export], names.frame, alloc(), alloc()).unwrap_or_else(|e| panic!("the run's roots: {e}"));
     let at = tabled(&got, exported).unwrap_or_else(|| panic!("the export C calls is no root row"));
-    let word = blaze_ladder::symbols::fn_symbol(exported, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc()).expect("the word's symbol");
+    let word = blaze_ladder::symbols::fn_symbol(exported, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc()).must("the word's symbol");
     assert_eq!(got.root(at).symbol, word, "the export's row is not at the word's symbol");
     assert_eq!(got.head().personality, Some(got.root(got.len() - 1).symbol), "the personality's row is no longer last");
     assert_eq!(tabled(&got, unexported), None, "an unexported fn no word names is a root");
@@ -1030,8 +1031,8 @@ fn an_adt_no_body_named_is_a_need_the_lazy_program_fills() {
     let names = reader(&f);
     let main = fn_named(&f, "main");
     let mut program = RecordsProgram::from_records(names.records, names.frame, names.lang_crates, Some(main), alloc()).unwrap_or_else(|e| panic!("the lazy program over records: {e}"));
-    program.check_one(main).unwrap_or_else(|e| panic!("`main`'s check: {e}")).expect("a fn of the program");
-    let i = program.fn_index(main).expect("`main` has a row");
+    program.check_one(main).unwrap_or_else(|e| panic!("`main`'s check: {e}")).must("a fn of the program");
+    let i = program.fn_index(main).must("`main` has a row");
     let made = |program: &mut RecordsProgram<'static>| program.make_asked(i).unwrap_or_else(|e| panic!("`make_asked`: {e}"));
     // Whatever the check left noted, made; then nothing is.
     made(&mut program);
@@ -1117,7 +1118,7 @@ fn a_struct_met_through_a_projection_while_listing_coroutines_is_made_over_names
     let mut store = MemoryStore::new_in(alloc());
     let (first, maker) = walk_keeping(&f, &EveryItem, entry, &mut store, &b);
     assert!(first.reached > 0 && first.made == first.reached && first.found == 0, "every instance reached is made: {first}");
-    let program = maker.program().expect("a first run constructs the program");
+    let program = maker.program().must("a first run constructs the program");
     assert!(program.adt(item_named(&f, ItemKind::Struct, "Hidden")).is_some(), "`Hidden` has no row after the walk");
     assert!(program.adt(item_named(&f, ItemKind::Struct, "Unreached")).is_none(), "control: `Unreached` has a row");
     let (again, _) = walk_keeping(&f, &EveryItem, entry, &mut store, &b);
@@ -1432,25 +1433,25 @@ fn a_static_is_a_record_of_its_own_named_by_the_code() {
     assert_eq!((first.reached, first.made), (3, 3), "main, AT and GREETING: {first}");
     let statics: Vec<usize> = (0..walk.len()).filter(|&r| walk.kind(r) == RowKind::Static).collect();
     assert_eq!(statics.len(), 2, "two static rows");
-    let entry_of = |row: usize| store.get(walk.key(row).expect("keyed")).expect("the store reads").expect("put");
-    let main_entry = EntryView::read(entry_of(0)).expect("main's entry reads");
+    let entry_of = |row: usize| store.get(walk.key(row).must("keyed")).must("the store reads").must("put");
+    let main_entry = EntryView::read(entry_of(0)).must("main's entry reads");
     let mut declared = Vec::new();
     main_entry.each_static(|k| declared.push(k));
     let (at, greeting) = (walk.tabled(statics[0]), walk.tabled(statics[1]));
     assert_eq!(declared, [at], "main's record declares the static it reads");
-    let at_view = StaticEntryView::read(entry_of(statics[0])).expect("AT's entry reads");
+    let at_view = StaticEntryView::read(entry_of(statics[0])).must("AT's entry reads");
     assert_eq!((at_view.datum.place(), at_view.datum.bytes(), at_view.datum.words()), (Place::ReadOnly, &[0u8; 8][..], 1), "AT is one word, its bytes zero");
     let word = at_view.datum.word(0);
     assert_eq!((word.at, word.addend), (0, 0));
-    assert_eq!(at_view.datum.target(usize::try_from(word.target).expect("target index")), Target { space: Space::Static, symbol: static_symbol(greeting) }, "AT's word names GREETING");
+    assert_eq!(at_view.datum.target(usize::try_from(word.target).must("target index")), Target { space: Space::Static, symbol: static_symbol(greeting) }, "AT's word names GREETING");
     let mut at_statics = Vec::new();
     at_view.each_static(|k| at_statics.push(k));
     assert_eq!(at_statics, [greeting], "AT declares GREETING");
-    let g_view = StaticEntryView::read(entry_of(statics[1])).expect("GREETING's entry reads");
+    let g_view = StaticEntryView::read(entry_of(statics[1])).must("GREETING's entry reads");
     assert_eq!((g_view.datum.place(), g_view.datum.bytes(), g_view.datum.words()), (Place::ReadOnly, &b"hello\n"[..], 0));
     assert_eq!(walk.symbol(statics[1]), static_symbol(greeting), "a static's row is by its symbol");
 
-    let (_, second) = walk_records(main, &EveryItem, &mut store, &builder(), &producer(), &mut Maker::new(reader(&f), Some(main), &builder(), alloc()), alloc()).expect("the second walk");
+    let (_, second) = walk_records(main, &EveryItem, &mut store, &builder(), &producer(), &mut Maker::new(reader(&f), Some(main), &builder(), alloc()), alloc()).must("the second walk");
     assert_eq!((second.found, second.made), (3, 0), "second run {second}");
 
     // The edit: GREETING's text moves its key alone (the stand-in keys GREETING by its text).
@@ -1471,10 +1472,10 @@ fn a_static_is_a_record_of_its_own_named_by_the_code() {
         }
     }
     let edited = fixture(&STATICS.replace("[104, 101, 108, 108, 111, 10]", "[104, 105, 33, 33, 33, 10]"));
-    let (walk, third) = walk_records(main, &Edited(greeting), &mut store, &builder(), &producer(), &mut Maker::new(reader(&edited), Some(main), &builder(), alloc()), alloc()).expect("the edited walk");
+    let (walk, third) = walk_records(main, &Edited(greeting), &mut store, &builder(), &producer(), &mut Maker::new(reader(&edited), Some(main), &builder(), alloc()), alloc()).must("the edited walk");
     assert_eq!((third.found, third.made), (2, 1), "edit {third}");
-    let row = (0..walk.len()).find(|&r| walk.tabled(r) == greeting).expect("GREETING's row");
-    let g = StaticEntryView::read(store.get(walk.key(row).expect("keyed")).expect("reads").expect("put")).expect("reads");
+    let row = (0..walk.len()).find(|&r| walk.tabled(r) == greeting).must("GREETING's row");
+    let g = StaticEntryView::read(store.get(walk.key(row).must("keyed")).must("reads").must("put")).must("reads");
     assert_eq!(g.datum.bytes(), b"hi!!!\n", "the edited value");
     println!("d106 statics: first made 3; AT one word to GREETING; GREETING 6 bytes read-only; second found {}; edit made {}", second.found, third.made);
 }
@@ -1569,7 +1570,7 @@ fn format_args_constructors_are_found_over_names_records() {
     let mut store = MemoryStore::new_in(alloc());
     let (first, maker) = walk_keeping(&f, &EveryItem, main, &mut store, &b);
     assert_eq!((first.reached, first.found, first.made), (4, 0, 4), "`main` and `new_display`, `new_debug`, `new_lower_hex` at `u32` are made: {first}");
-    let program = maker.program().expect("a first run constructs the program");
+    let program = maker.program().must("a first run constructs the program");
     for t in [blaze_typeck::FmtTrait::Display, blaze_typeck::FmtTrait::Debug, blaze_typeck::FmtTrait::LowerHex] {
         assert!(program.fmt_argument_new(t).is_some(), "the constructor for {t:?} is answered");
     }
@@ -1673,15 +1674,15 @@ fn a_vtable_is_a_datum_its_namer_carries() {
         panic!("the record walk: {e}")
     });
     assert!(logged(names.records).is_empty(), "the records filed {:?}", logged(names.records));
-    let main_bytes = store.get(walk.key(0).expect("keyed")).expect("the store reads").expect("put").to_vec();
-    let entry = EntryView::read(&main_bytes).expect("main's entry reads");
+    let main_bytes = store.get(walk.key(0).must("keyed")).must("the store reads").must("put").to_vec();
+    let entry = EntryView::read(&main_bytes).must("main's entry reads");
     let named: Vec<_> = (0..entry.record.targets()).map(|i| entry.record.target(i)).filter(|t| t.space == Space::Vtable).map(|t| t.symbol).collect();
     assert_eq!(named.len(), 1, "main's record names one vtable");
     let mut carried = Vec::new();
     entry.each_vtable(|symbol, datum| -> Result<(), ()> {
-        carried.push((symbol, datum.place(), datum.bytes().to_vec(), (0..datum.words()).map(|i| (datum.word(i).at, datum.target(usize::try_from(datum.word(i).target).expect("target index")))).collect::<Vec<_>>()));
+        carried.push((symbol, datum.place(), datum.bytes().to_vec(), (0..datum.words()).map(|i| (datum.word(i).at, datum.target(usize::try_from(datum.word(i).target).must("target index")))).collect::<Vec<_>>()));
         Ok(())
-    }, |e| panic!("main's vtables: {e}")).expect("read");
+    }, |e| panic!("main's vtables: {e}")).must("read");
     assert_eq!(carried.len(), 1, "main's entry carries one vtable");
     let (symbol, place, bytes, words) = &carried[0];
     assert_eq!(*symbol, named[0], "the datum is the named vtable's");
@@ -1691,7 +1692,7 @@ fn a_vtable_is_a_datum_its_namer_carries() {
     let (at, target) = words[0];
     assert_eq!((at, target.space), (24, Space::Func));
     let mut declared = Vec::new();
-    entry.each_declared(|d| -> Result<(), ()> { declared.push(blaze_ladder::symbols::fn_symbol_of_name(d.name)); Ok(()) }, |e| panic!("declared: {e}")).expect("read");
+    entry.each_declared(|d| -> Result<(), ()> { declared.push(blaze_ladder::symbols::fn_symbol_of_name(d.name)); Ok(()) }, |e| panic!("declared: {e}")).must("read");
     assert!(declared.contains(&target.symbol), "the method word's instance is declared by main's entry");
 
     /// `get`'s key moved: a member's key is its impl's and its name's (front2/keys.rs
@@ -1721,9 +1722,9 @@ fn a_vtable_is_a_datum_its_namer_carries() {
         }));
         gets
     };
-    let (walk2, third) = walk_records(main, &Edited(gets),&mut store, &builder(), &producer(), &mut Maker::new(reader(&edited), Some(main), &builder(), alloc()), alloc()).expect("the edited walk");
+    let (walk2, third) = walk_records(main, &Edited(gets),&mut store, &builder(), &producer(), &mut Maker::new(reader(&edited), Some(main), &builder(), alloc()), alloc()).must("the edited walk");
     assert_eq!((third.reached, third.made), (first.reached, 1), "the edit made get alone: {third}");
-    let again = store.get(walk2.key(0).expect("keyed")).expect("the store reads").expect("put");
+    let again = store.get(walk2.key(0).must("keyed")).must("the store reads").must("put");
     assert_eq!(again, &main_bytes[..], "main's entry, its vtable's datum with it, is the same");
     println!("d106 vtable: main carries 1 datum of {} bytes, its method word a declared instance; edit made {}", bytes.len(), third.made);
 }
@@ -1824,7 +1825,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
                 found = Some(checker_of(key));
             }
         }));
-        found.expect("META item key")
+        found.must("META item key")
     };
     let mut store = MemoryStore::new_in(alloc());
     let names = reader(&f);
@@ -1835,9 +1836,9 @@ pub extern \"C-unwind\" fn main() -> i32 {
     assert!(logged(names.records).is_empty(), "the records filed {:?}", logged(names.records));
     assert!(summary.made > 0);
     // Find META's static entry in the walk.
-    let meta_row = (0..walk.len()).find(|&r| walk.tabled(r) == meta_key).expect("META reached in walk");
-    let meta_bytes = store.get(walk.key(meta_row).expect("META keyed")).expect("store reads").expect("META put");
-    let view = StaticEntryView::read(meta_bytes).expect("META static entry reads");
+    let meta_row = (0..walk.len()).find(|&r| walk.tabled(r) == meta_key).must("META reached in walk");
+    let meta_bytes = store.get(walk.key(meta_row).must("META keyed")).must("store reads").must("META put");
+    let view = StaticEntryView::read(meta_bytes).must("META static entry reads");
     let mut vtable_target = None;
     let mut vtable_count = 0usize;
     let mut static_target = None;
@@ -1858,16 +1859,16 @@ pub extern \"C-unwind\" fn main() -> i32 {
     }
     assert_eq!(vtable_count, 1, "META datum targets one vtable");
     assert_eq!(static_count, 1, "META datum targets CALLSITE");
-    let vtable_sym = vtable_target.expect("vtable symbol");
-    let static_sym = static_target.expect("static symbol");
+    let vtable_sym = vtable_target.must("vtable symbol");
+    let static_sym = static_target.must("static symbol");
     let mut carried_count = 0usize;
     each_vtable_datum(meta_bytes, |sym, bytes| -> Result<(), ()> {
-        let dv = blaze_code::datum::DatumView::read(bytes).expect("vtable datum reads");
+        let dv = blaze_code::datum::DatumView::read(bytes).must("vtable datum reads");
         assert_eq!(sym, vtable_sym, "carried vtable matches datum's Space::Vtable target");
         assert_eq!((dv.place(), dv.bytes().len(), dv.words()), (Place::ReadOnly, 32, 1));
         carried_count += 1;
         Ok(())
-    }, |e| panic!("META vtables: {e}")).expect("read META vtables");
+    }, |e| panic!("META vtables: {e}")).must("read META vtables");
     assert_eq!(carried_count, 1, "META static entry carries 1 vtable datum");
     let (mut saw_static, mut saw_vtable) = (false, false);
     each_static_named(meta_bytes, |sym| {
@@ -1877,11 +1878,11 @@ pub extern \"C-unwind\" fn main() -> i32 {
         if sym == vtable_sym {
             saw_vtable = true;
         }
-    }).expect("each_static_named on META");
+    }).must("each_static_named on META");
     assert!(saw_static, "each_static_named lists CALLSITE");
     assert!(saw_vtable, "each_static_named lists vtable symbol");
     let mut declared_count = 0usize;
-    view.each_declared(|_| -> Result<(), ()> { declared_count += 1; Ok(()) }, |e| panic!("declared: {e}")).expect("read declared");
+    view.each_declared(|_| -> Result<(), ()> { declared_count += 1; Ok(()) }, |e| panic!("declared: {e}")).must("read declared");
     assert_eq!(declared_count, 1, "META declares the vtable's Callsite::id method instance");
 }
 
@@ -1997,7 +1998,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
                 found = Some(checker_of(key));
             }
         }));
-        found.expect("META item key")
+        found.must("META item key")
     };
     let mut store = MemoryStore::new_in(alloc());
     let names = reader(&f);
@@ -2005,9 +2006,9 @@ pub extern \"C-unwind\" fn main() -> i32 {
     let (walk, _) = walk_records(main, &EveryItem, &mut store, &builder(), &producer(), &mut maker, alloc()).unwrap_or_else(|e| {
         panic!("walk_records with fresh static Maker failed: {e}");
     });
-    let meta_row = (0..walk.len()).find(|&r| walk.tabled(r) == meta_key).expect("META reached");
-    let meta_bytes = store.get(walk.key(meta_row).expect("META keyed")).expect("store reads").expect("META put");
-    let view = StaticEntryView::read(meta_bytes).expect("META static entry reads");
+    let meta_row = (0..walk.len()).find(|&r| walk.tabled(r) == meta_key).must("META reached");
+    let meta_bytes = store.get(walk.key(meta_row).must("META keyed")).must("store reads").must("META put");
+    let view = StaticEntryView::read(meta_bytes).must("META static entry reads");
     let mut vtable_sym = None;
     for i in 0..view.datum.targets() {
         let t = view.datum.target(i);
@@ -2015,12 +2016,12 @@ pub extern \"C-unwind\" fn main() -> i32 {
             vtable_sym = Some(t.symbol);
         }
     }
-    let vtable_sym = vtable_sym.expect("META datum targets a vtable");
+    let vtable_sym = vtable_sym.must("META datum targets a vtable");
     let mut carried = 0usize;
     each_vtable_datum(
         meta_bytes,
         |sym, bytes| -> Result<(), ()> {
-            let dv = blaze_code::datum::DatumView::read(bytes).expect("vtable datum reads");
+            let dv = blaze_code::datum::DatumView::read(bytes).must("vtable datum reads");
             assert_eq!(sym, vtable_sym);
             assert_eq!((dv.place(), dv.bytes().len(), dv.words()), (Place::ReadOnly, 32, 1));
             carried += 1;
@@ -2028,7 +2029,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
         },
         |e| panic!("META vtables: {e}"),
     )
-    .expect("read META vtables");
+    .must("read META vtables");
     assert_eq!(carried, 1, "META static entry carries its vtable datum even on a fresh Maker with fn_count == 0");
 }
 
@@ -2120,7 +2121,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
 fn local_types_of_a_body_are_found_over_names_records() {
     let twin = "#[cfg(any())]\nunsafe fn catch<R: Copy, F: Copy>(f: F) -> R {\n    f\n}\n";
     assert!(CATCH.contains(twin));
-    let head = &CATCH[..CATCH.find(twin).expect("twin")];
+    let head = &CATCH[..CATCH.find(twin).must("twin")];
     let main = "\n#[unsafe(no_mangle)]\npub extern \"C-unwind\" fn main() -> i32 {\n    g() as i32\n}\n";
     let variants = [
         ("plain struct", format!("{head}fn g() -> u32 {{\n    struct P {{ a: u32 }}\n    let p = P {{ a: 3 }};\n    p.a\n}}\n{main}")),
@@ -2137,8 +2138,8 @@ fn local_types_of_a_body_are_found_over_names_records() {
         assert!(records.each_item(0, &mut |key, _| if records.kind_of_item(key) == Some(ItemKind::Function) && records.name_of(key) == Some("g") {
             g = Some(key);
         }));
-        let g = g.expect("g");
-        let text = records.text_of(g).expect("text").text;
+        let g = g.must("g");
+        let text = records.text_of(g).must("text").text;
         let nested = blaze_zir::nested::scan(text, alloc());
         let modules = blaze_scope::blocks::block_modules(f.keys[0], g, &nested, alloc());
         let ms: Vec<_> = modules.iter().copied().flatten().collect();
@@ -2171,7 +2172,7 @@ fn local_types_of_a_body_are_found_over_names_records() {
 #[test]
 fn a_struct_in_a_local_fns_body_is_built() {
     let twin = "#[cfg(any())]";
-    let head = &CATCH[..CATCH.find(twin).expect("twin")];
+    let head = &CATCH[..CATCH.find(twin).must("twin")];
     let text = format!(
         "{head}fn g() -> u32 {{\n    fn h() -> u32 {{\n        struct P {{ a: u32 }}\n        let p = P {{ a: 3 }};\n        p.a\n    }}\n    h()\n}}\n\n#[unsafe(no_mangle)]\npub extern \"C-unwind\" fn main() -> i32 {{\n    g() as i32\n}}\n"
     );
@@ -2392,7 +2393,7 @@ pub extern \"C-unwind\" fn main() -> i32 {{
 }}
 "
     );
-    let line = text[..text.find("m::B").expect("the path")].lines().count();
+    let line = text[..text.find("m::B").must("the path")].lines().count();
     let f = fixture(&text);
     let main = fn_named(&f, "main");
     let mut store = MemoryStore::new_in(alloc());
@@ -2411,7 +2412,7 @@ pub extern \"C-unwind\" fn main() -> i32 {{
 /// A fixture whose local fn `h` reads a trait method in a block that also holds `{the_use}`.
 fn block_use(the_use: &str) -> String {
     let twin = "#[cfg(any())]";
-    let head = &CATCH[..CATCH.find(twin).expect("twin")];
+    let head = &CATCH[..CATCH.find(twin).must("twin")];
     format!(
         "{head}trait Get {{\n    fn get(&self) -> u32;\n}}\n\nimpl Get for u32 {{\n    fn get(&self) -> u32 {{\n        *self\n    }}\n}}\n\nfn g() -> u32 {{\n    fn h() -> u32 {{\n        {the_use}\n        3u32.get()\n    }}\n    h()\n}}\n\n#[unsafe(no_mangle)]\npub extern \"C-unwind\" fn main() -> i32 {{\n    g() as i32\n}}\n"
     )
@@ -2425,7 +2426,7 @@ fn block_use(the_use: &str) -> String {
 #[test]
 fn a_block_use_not_resolved_is_refused_at_its_file_and_line() {
     let text = block_use("#[allow(unused_imports)] use nowhere::Missing;");
-    let line = text[..text.find("#[allow(unused_imports)]").expect("the use")].lines().count();
+    let line = text[..text.find("#[allow(unused_imports)]").must("the use")].lines().count();
     let f = fixture(&text);
     let main = fn_named(&f, "main");
     let mut store = MemoryStore::new_in(alloc());
@@ -2858,7 +2859,7 @@ fn a_run_reads_a_chain_of_300_bodies_from_their_records_with_no_checker_round() 
     let f = fixture(&chain(LINKS));
     let b = builder();
     let entry = fn_named(&f, "main");
-    let bodies = u64::try_from(LINKS + 1).expect("body count");
+    let bodies = u64::try_from(LINKS + 1).must("body count");
     let (counts, equal, read_checked, typing) = kind_walk("chain", &f, entry, &b, |_| None, None).unwrap_or_else(|e| panic!("chain: the walk: {e}"));
     assert!(counts.made > 0, "chain: the walk makes: {counts}");
     assert_eq!(equal, counts.make_calls(), "chain: every make compared: {counts}");
@@ -3025,9 +3026,9 @@ fn foreign_static_run(text: &str) -> (usize, usize, u8) {
         panic!("the record walk: {e}")
     });
     assert!(logged(names.records).is_empty(), "the records filed {:?}", logged(names.records));
-    let entry = store.get(walk.key(0).expect("main is keyed")).expect("the store reads").expect("main's entry is put");
+    let entry = store.get(walk.key(0).must("main is keyed")).must("the store reads").must("main's entry is put");
     let mut declared = Vec::new();
-    EntryView::read(entry).expect("main's entry reads").each_static(|k| declared.push(k));
+    EntryView::read(entry).must("main's entry reads").each_static(|k| declared.push(k));
     (counts.reached, declared.len(), run_whole(text))
 }
 

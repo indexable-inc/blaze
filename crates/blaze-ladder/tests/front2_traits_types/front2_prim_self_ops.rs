@@ -12,6 +12,7 @@
 //! the control `missing`, `Rem::rem(3u32, Big)`, for which no impl is written: E0277.
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 use std::collections::HashMap;
 
@@ -202,7 +203,7 @@ fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, 
 
 fn names() -> &'static Names<'static> {
     let crates = [input("big", "/big/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
-    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("crate index"))), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).must("crate index"))), ..Sysroot::default() };
     let names = resolve_crates(&crates, sysroot, &Texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
 }
@@ -269,7 +270,7 @@ fn records() -> &'static Records<'static> {
         crate_names.push(c.name);
         keys.push(c.key);
     }
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(Vec::leak(crate_names), g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     Box::leak(Box::new(Records::new(Vec::leak(keys), load, log, frame, g)))
@@ -279,7 +280,7 @@ fn records() -> &'static Records<'static> {
 fn primitive_self_operator_impls_answer_their_goals() {
     let records = records();
     let g = a();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the world's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the world's frame")));
     let mut world = ProjectWorld::from_records(records, frame, &[BIG_AT, CORE_AT], g).unwrap_or_else(|e| panic!("the world did not start: {e}"));
     let bodies: Vec<_> = world.bodies(g).iter().map(|(b, _)| *b).collect();
     let mut wrong: Vec<String> = Vec::new();
@@ -317,7 +318,7 @@ fn primitive_self_operator_impls_answer_their_goals() {
     let members = checked.iter().filter(|c| c.contains(" of impl ")).count();
     assert_eq!(members, 6, "the impl members checked: {checked:?}");
     assert!(wrong.is_empty(), "bodies not clean: {wrong:#?}");
-    let control = control.expect("the control `missing` was checked");
+    let control = control.must("the control `missing` was checked");
     assert!(control.contains("E0277"), "`u32: Rem<Big>` has no impl and must stay E0277: {control}");
 }
 
@@ -360,7 +361,7 @@ fn survey_names() -> &'static Names<'static> {
         input("core", "/core/lib.rs", &[]),
         input("big", "/big/lib.rs", &[("core", S_CORE)]),
     ];
-    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(S_CORE).expect("crate index"))), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(S_CORE).must("crate index"))), ..Sysroot::default() };
     let names = resolve_crates(&crates, sysroot, &SurveyTexts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
 }
@@ -368,7 +369,7 @@ fn survey_names() -> &'static Names<'static> {
 #[test]
 fn primitive_self_operator_impls_answer_their_goals_in_a_dependency() {
     let names = survey_names();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame")));
     let mut roots = Vec::new();
     for name in ["go", "go_missing"] {
         let segments = [name];

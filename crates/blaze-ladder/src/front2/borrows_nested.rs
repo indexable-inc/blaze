@@ -1229,7 +1229,11 @@ pub fn propagate_nested_requirement<'a>(
 
 #[cfg(test)]
 mod env_tests {
-    use super::*;
+    use super::{
+        Alloc, BoundDirection, ClosureEnvUse, Covariant, External, Need, Origin, Requirement, Vec,
+        apply_closure_env, env_escapes_closure, guard, non_local_bound, order_nested,
+        propagate_nested_requirement, tc,
+    };
 
     #[test]
     fn nested_order_handles_overlaps_and_equal_macro_ranges() {

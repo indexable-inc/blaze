@@ -30,3 +30,7 @@ mod front2_linear;
 mod front2_needs_drop;
 mod front2_precise_capture_borrows;
 mod front2_region_rules;
+
+#[path = "../support/assertions.rs"]
+mod assertions;
+use assertions::{must_err, must_ok, must_some};

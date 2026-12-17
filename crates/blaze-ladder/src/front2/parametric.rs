@@ -354,7 +354,11 @@ fn classify(which: Which) -> Option<ParametricIntrinsic> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Args, ContentId, ItemKey, Name, NamesSource, NominalIntrinsicKind, PTy, ParametricAttr,
+        ParametricBodyUse, ParametricHeadFlags, ParametricIntrinsic, ParametricViolation, Range,
+        Store, TargetAbi, Which, classify,
+    };
     use crate::front2::heads::Want;
     use crate::front2::keys::{Keys, checker_of};
     use crate::front2::tables::head_tests::{a, world_of};
@@ -370,9 +374,9 @@ mod tests {
                 item = Some(key);
             }
         });
-        let lib = item.unwrap();
+        let lib = crate::must_some(item, name);
         let mut store = Store::new(sized, frame, a());
-        store.ensure(names, &mut Keys::new_in(a()), Want::Fn(lib)).unwrap();
+        crate::must_ok(store.ensure(names, &mut Keys::new_in(a()), Want::Fn(lib)), "file function head");
         (store, checker_of(lib))
     }
 
@@ -394,10 +398,10 @@ mod tests {
         assert!(ParametricAttr::recognizes("parametric"));
         assert!(!ParametricAttr::recognizes("other::parametric"));
         let mut attr = ParametricAttr::Unmarked;
-        attr.read(Args::Tokens("(T, U,)"), site).unwrap();
+        crate::must_ok(attr.read(Args::Tokens("(T, U,)"), site), "parse parametric attribute");
         let params = [(Name::of("T"), 0), (Name::of("N"), 1), (Name::of("U"), 2)];
         let consts = [(1, PTy(0))];
-        assert_eq!(attr.required(2, &params, &consts).unwrap().to_raw(), 3);
+        assert_eq!(crate::must_ok(attr.required(2, &params, &consts), "resolve type parameters").to_raw(), 3);
         assert!(attr.read(Args::None, site).is_err());
         for args in [Args::Tokens("()"), Args::Tokens("(T,,U)"), Args::Other] {
             let mut bad = ParametricAttr::Unmarked;
@@ -421,7 +425,7 @@ mod tests {
             pub fn swap_slice<'a, T>(a: &'a mut [T], b: &'a mut [T]) -> (&'a mut [T], &'a mut [T]) {
                 flip(a, b)
             }");
-        let mut front = Front2::from_records(names, frame, &[1], a()).unwrap();
+        let mut front = crate::must_ok(Front2::from_records(names, frame, &[1], a()), "construct front end");
         let mut store = Store::new(sized, frame, a());
         let prepared = blaze_scope::body_macros::Prepares::new_in(blaze_own::testing::bump());
         let mut checked_fn = |name: &str| {
@@ -431,38 +435,39 @@ mod tests {
                     lib = Some(key);
                 }
             });
-            let body = lower_fn(names, prepared, &mut front.keys, &mut store, lib.unwrap()).unwrap();
+            let lib = crate::must_some(lib, name);
+            let body = crate::must_ok(lower_fn(names, prepared, &mut front.keys, &mut store, lib), "lower fixture function");
             let checked = {
-                let spell = Spelling::of_in(&body.lowered.view(), a()).unwrap();
+                let spell = crate::must_ok(Spelling::of_in(&body.lowered.view(), a()), "read body spelling");
                 let mut buckets = None;
                 let mut records = Records {
                     names, keys: &mut front.keys, index: &front.index, store: &mut store,
                     buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None,
                 };
-                check_body(&mut records, &body, &body.scope(&spell)).unwrap()
+                crate::must_ok(check_body(&mut records, &body, &body.scope(&spell)), "check fixture body")
             };
             (body, checked)
         };
         let (flip, flip_checked) = checked_fn("flip");
         let (swap, swap_checked) = checked_fn("swap_slice");
         let key = swap.owner;
-        let swap_view = swap.typeck.view(swap.tys.view(&store.tys).unwrap());
-        let head = store.parametric_head(key).unwrap();
+        let swap_view = swap.typeck.view(crate::must_ok(swap.tys.view(&store.tys), "swap types"));
+        let head = crate::must_some(store.parametric_head(key), "swap head");
         assert_eq!(head.declaration().required.to_raw(), 1);
         let digest = ContentId::default();
         assert_eq!(head.checked_record(digest), None);
-        assert_eq!(store.fns.get(&key).expect("filed swap head").parametric_flags(&store).to_raw(), 0);
+        assert_eq!(crate::must_some(store.fns.get(&key), "filed swap head").parametric_flags(&store).to_raw(), 0);
         // U is a compound type containing T. A missing proof must block sharing.
         let check_swap = || store.check_parametric_calls(&swap_view, &swap_checked, &NoFacts, &front, Complete(&[]));
         assert!(matches!(check_swap(), Err(ParametricViolation::NonParametricCallee {
             param_index: 0, callee_param_index: 0, ..
         })));
-        let flip_view = flip.typeck.view(flip.tys.view(&store.tys).unwrap());
-        let flip_proof = store.check_parametric_calls(&flip_view, &flip_checked, &NoFacts, &front, Complete(&[])).unwrap();
+        let flip_view = flip.typeck.view(crate::must_ok(flip.tys.view(&store.tys), "flip types"));
+        let flip_proof = crate::must_ok(store.check_parametric_calls(&flip_view, &flip_checked, &NoFacts, &front, Complete(&[])), "check flip calls");
         assert_eq!(flip_proof.parametric.to_raw(), 1);
-        let proof = check_swap().unwrap();
-        assert_eq!(store.fns.get(&key).expect("filed swap head").parametric_flags(&store), proof.parametric);
-        let (checked, bytes) = head.checked_record(digest).unwrap();
+        let proof = crate::must_ok(check_swap(), "prove swap after flip");
+        assert_eq!(crate::must_some(store.fns.get(&key), "filed swap head").parametric_flags(&store), proof.parametric);
+        let (checked, bytes) = crate::must_some(head.checked_record(digest), "checked swap record");
         assert_ne!(checked, digest);
         assert_eq!(ParametricHeadFlags::from_le_bytes(bytes), proof.parametric);
         let oracle = head.oracle(TargetAbi::AppleArm64);
@@ -488,14 +493,14 @@ mod tests {
             "pub trait Nominal {} #[blaze::parametric(V)] pub fn map<K, V>() where K: Nominal {}",
         ] {
             let (store, key) = lower(app, "map");
-            let head = store.parametric_head(key).unwrap();
+            let head = crate::must_some(store.parametric_head(key), "map head");
             assert_eq!(head.declaration().required.to_raw(), 2);
             assert_eq!(head.declaration().nominal.to_raw(), 1);
-            assert_eq!(head.check(Complete(&[])).unwrap().parametric.to_raw(), 2);
+            assert_eq!(crate::must_ok(head.check(Complete(&[])), "check map").parametric.to_raw(), 2);
         }
         let (store, key) = lower("pub fn id<T>(x: T) -> T { x }", "id");
-        let head = store.parametric_head(key).unwrap();
+        let head = crate::must_some(store.parametric_head(key), "id head");
         assert_eq!(head.declaration().required.to_raw(), 0);
-        assert_eq!(head.check(Complete(&[])).unwrap().parametric.to_raw(), 1);
+        assert_eq!(crate::must_ok(head.check(Complete(&[])), "check id").parametric.to_raw(), 1);
     }
 }

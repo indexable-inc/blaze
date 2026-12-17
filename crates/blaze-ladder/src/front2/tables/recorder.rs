@@ -1583,7 +1583,7 @@ mod tests {
         for r in reads.iter().rev() {
             backward.read(*r);
         }
-        let (forward, backward) = (forward.finish().expect("within the cap"), backward.finish().expect("within the cap"));
+        let (forward, backward) = (crate::must_ok(forward.finish(), "within the cap"), crate::must_ok(backward.finish(), "within the cap"));
         assert_eq!(&forward[..], &backward[..]);
         assert_eq!(forward.len(), reads.len(), "each read once");
         assert!(forward.windows(2).all(|w| w[0] < w[1]), "sorted: {:?}", &forward[..]);
@@ -1602,7 +1602,7 @@ mod tests {
 
     #[test]
     fn repeated_items_do_not_allocate_or_place_the_same_questions_again() {
-        let frame = blaze_mem::Frame::with_reserve(1 << 20, blaze_mem::tag::Tag::Infer).expect("recorder frame");
+        let frame = crate::must_ok(blaze_mem::Frame::with_reserve(1 << 20, blaze_mem::tag::Tag::Infer), "recorder frame");
         let erased = blaze_own::Erased::new(&frame);
         let mut recorder = Recorder::new(RecorderOpts { alloc: erased.handle() });
         let mut placements = 0;
@@ -1612,12 +1612,12 @@ mod tests {
         for item in 0..100 {
             for n in 0..100u8 {
                 let read = TableRead::Names(NameCell::Item { key: key(n % 10) });
-                recorder.read_mapped(read, || {
+                crate::must_ok(recorder.read_mapped(read, || {
                     placements += 1;
                     Ok::<_, core::convert::Infallible>(Some(super::PlacedCell { kind: 1, subject: [1; 32], cell: [n % 2; 16] }))
-                }).unwrap();
+                }), "record mapped read");
             }
-            let (batch, tally) = recorder.take_item().expect("within the entry bound");
+            let (batch, tally) = crate::must_ok(recorder.take_item(), "within the entry bound");
             assert_eq!(batch.len(), if item == 0 { 2 } else { 0 });
             offers += tally.offered;
             kept += tally.kept;
@@ -1638,20 +1638,20 @@ mod tests {
         let mut recorder = Recorder::new(RecorderOpts { alloc });
         let cell = super::PlacedCell { kind: 1, subject: [2; 32], cell: [3; 16] };
         recorder.item(key(1));
-        let (first, _) = recorder.take_item().expect("first batch");
+        let (first, _) = crate::must_ok(recorder.take_item(), "first batch");
         recorder.reuse_item_buffer(first);
         recorder.read_cell(TableRead::Text { key: key(2) }, cell);
         assert!(recorder.transferred_placements().iter().eq([None]));
         assert!(recorder.placed_keys().iter().eq([Some(cell)]));
-        let (second, _) = recorder.take_item().expect("second batch");
+        let (second, _) = crate::must_ok(recorder.take_item(), "second batch");
         recorder.reuse_item_buffer(second);
         recorder.item(key(3));
         assert!(recorder.transferred_placements().iter().eq([Some(cell)]));
         assert!(recorder.placed_keys().iter().eq([None]));
-        let (third, _) = recorder.take_item().expect("third batch");
+        let (third, _) = crate::must_ok(recorder.take_item(), "third batch");
         recorder.reuse_item_buffer(third);
         recorder.item(key(3));
-        let (empty, _) = recorder.take_item().expect("duplicate-only batch");
+        let (empty, _) = crate::must_ok(recorder.take_item(), "duplicate-only batch");
         assert!(empty.is_empty());
         recorder.item(key(4));
         assert!(recorder.transferred_placements().is_empty());
@@ -1683,7 +1683,7 @@ mod tests {
             let r = Recorder::new(RecorderOpts { alloc });
             r.set_repeats(repeats);
             tape(&r, second);
-            r.finish_tallied().expect("within the cap")
+            crate::must_ok(r.finish_tallied(), "within the cap")
         };
         let (offer, offer_tally) = run(Repeats::Offer, &[a, b, a]);
         let (quiet, quiet_tally) = run(Repeats::Quiet, &[a, b, a]);
@@ -1709,7 +1709,7 @@ mod tests {
             r.read(m);
             r.read(p);
         }
-        let (list, tally) = r.finish_tallied().expect("within the cap");
+        let (list, tally) = crate::must_ok(r.finish_tallied(), "within the cap");
         assert_eq!(list.len(), 2);
         assert_eq!((tally.offered, tally.filtered), (20, 18), "two modules, every repeat met by the filter");
     }
@@ -1723,15 +1723,15 @@ mod tests {
         let err_read = TableRead::Names(NameCell::Root { krate: [2; 8] });
         let mut placements = 0u32;
         for _ in 0..8 {
-            r.read_mapped(ok_read, || {
+            crate::must_ok(r.read_mapped(ok_read, || {
                 placements += 1;
                 Ok::<_, ()>(Some(super::PlacedCell { kind: 1, subject: [1; 32], cell: [1; 16] }))
-            }).expect("ok placement");
+            }), "ok placement");
         }
         assert_eq!(placements, 1);
         assert_eq!(r.read_mapped(err_read, || Err(())), Err(()));
         assert_eq!(r.read_mapped(err_read, || Err(())), Err(()), "placement error must not be cached in placement memo");
-        let (list, tally) = r.finish_tallied().expect("within the cap");
+        let (list, tally) = crate::must_ok(r.finish_tallied(), "within the cap");
         assert_eq!(list.len(), 2);
         assert_eq!(tally.filtered, 8, "7 repeats of ok_read in placement memo + 1 repeat of err_read in keep");
     }
@@ -1744,7 +1744,7 @@ mod tests {
         r.plant_drop(NameCell::Item { key: key(3) });
         r.item(key(3));
         r.item(key(4));
-        let list = r.finish().expect("within the cap");
+        let list = crate::must_ok(r.finish(), "within the cap");
         assert_eq!(&list[..], &[TableRead::Names(NameCell::Item { key: key(4) })]);
     }
 
@@ -1788,25 +1788,25 @@ mod tests {
             for _ in 0..3 {
                 for &n in &names {
                     owned.binding(m, blaze_surface::Namespace::Types, n);
-                    pooled
+                    crate::must_ok(pooled
                         .binding_mapped(m, blaze_surface::Namespace::Types, n, |read| {
                             placements += 1;
-                            let cell = match read {
-                                TableRead::Names(NameCell::Binding { name, .. }) => name.0,
-                                _ => [0; 16],
+                            let cell = if let TableRead::Names(NameCell::Binding { name, .. }) = read {
+                                name.0
+                            } else {
+                                [0; 16]
                             };
                             Ok::<_, ()>(Some(super::PlacedCell { kind: 1, subject: m.0.0, cell }))
-                        })
-                        .expect("placement ok");
+                        }), "placement ok");
                 }
             }
-            let owned_reads = owned.finish().expect("within cap");
-            let pooled_reads = pooled.finish().expect("within cap");
+            let owned_reads = crate::must_ok(owned.finish(), "within cap");
+            let pooled_reads = crate::must_ok(pooled.finish(), "within cap");
             assert_eq!(&owned_reads[..], &pooled_reads[..], "identical read list for module {m:?}");
             assert_eq!(pooled_reads.len(), names.len());
         }
         assert_eq!(shared.derived(), blaze_own::Int::widen_to::<u64>(names.len()), "each (ns, name) hashed once across all 3 modules");
-        assert_eq!(placements, u32::try_from(mods.len() * names.len()).expect("placement count"), "each distinct (module, ns, name) placed once per recorder");
+        assert_eq!(placements, crate::must_ok(u32::try_from(mods.len() * names.len()), "placement count"), "each distinct (module, ns, name) placed once per recorder");
     }
 
     /// `seed_preplaced` inserts pre-placed cells directly without duplicate offers and warms
@@ -1823,13 +1823,12 @@ mod tests {
         r.mark_front_seeded();
         assert!(r.front_seeded());
         let mut placements = 0u32;
-        r.read_mapped(r1, || {
+        crate::must_ok(r.read_mapped(r1, || {
             placements += 1;
             Ok::<_, ()>(Some(c1))
-        })
-        .expect("ok");
+        }), "ok");
         assert_eq!(placements, 0, "seeded raw read hits placement memo without calling place");
-        let (list, tally) = r.finish_tallied().expect("within cap");
+        let (list, tally) = crate::must_ok(r.finish_tallied(), "within cap");
         assert_eq!(list.len(), 2);
         assert_eq!(tally.kept, 2);
         assert_eq!(tally.offered, 3, "2 seeded distinct cells + 1 read_mapped offer");
@@ -1887,20 +1886,17 @@ mod tests {
         // Shared binding cache + `binding_mapped` accumulates exact Bloom bits and survives clear.
         let shared = super::SharedBindingKeys::new(alloc);
         let pooled = Recorder::with_shared_bindings(RecorderOpts { alloc }, &shared);
-        pooled
-            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None))
-            .expect("ok");
-        pooled
-            .binding_mapped(m1, Namespace::Values, "ok_or", |_| Ok::<_, ()>(None))
-            .expect("ok");
+        crate::must_ok(pooled
+            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None)), "ok");
+        crate::must_ok(pooled
+            .binding_mapped(m1, Namespace::Values, "ok_or", |_| Ok::<_, ()>(None)), "ok");
         assert_eq!(
             &*pooled.mod_blooms(),
             &[(m1, name_bloom_bits(Namespace::Values, "ok_or")), (m2, name_bloom_bits(Namespace::Types, "Option"))]
         );
         pooled.clear_mod_blooms();
-        pooled
-            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None))
-            .expect("ok");
+        crate::must_ok(pooled
+            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None)), "ok");
         assert_eq!(&*pooled.mod_blooms(), &[(m2, name_bloom_bits(Namespace::Types, "Option"))]);
 
         // Direct/replayed `NameCell::Binding` without `&str` conservatively widens to `u128::MAX`.
@@ -1954,7 +1950,7 @@ mod tests {
         assert_eq!(&*r.mod_blooms(), &[(m, u128::MAX)]);
 
         r.seed_preplaced(&batch);
-        let list = r.finish().expect("within cap");
+        let list = crate::must_ok(r.finish(), "within cap");
         assert_eq!(list.len(), 8);
     }
 
@@ -1982,7 +1978,7 @@ mod tests {
         }
         oracle.sort_unstable();
         crate::guarded::dedup_sorted(&mut oracle);
-        let (got, tally) = r.finish_tallied().expect("within cap");
+        let (got, tally) = crate::must_ok(r.finish_tallied(), "within cap");
         assert_eq!(&got[..], &oracle[..]);
         assert_eq!(tally.offered, 640);
         assert_eq!(tally.filtered, 480, "all repeats answered by dense membership");

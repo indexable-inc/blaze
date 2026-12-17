@@ -36,6 +36,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_clone.rs
 //! does. NOT RUN by the writer (a write-only lane).
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::lower_fn;
@@ -201,19 +202,19 @@ struct Walked {
 
 /// Walks `src`'s `run` (crate `krate`), naming the impls of `trait_name` by the types `types`.
 fn walk(krate: &'static str, src: &'static str, trait_name: Option<&'static str>, types: &[&'static str], values: &[&'static str]) -> Walked {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let dir = format!("/{krate}/");
     let root = format!("/{krate}/src/main.rs");
     let files = [(root.clone(), src.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: krate, dir: &dir, root: &root, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: src }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let lib = |ns: Namespace, name: &'static str| {
@@ -233,7 +234,7 @@ fn walk(krate: &'static str, src: &'static str, trait_name: Option<&'static str>
     let body = lower_fn(&names, prepared, &mut front.keys, &mut store, run).unwrap_or_else(|e| panic!("run lowers: {e}"));
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     let view = body.lowered.view();
-    let spell = Spelling::of(&view).expect("run's spelling");
+    let spell = Spelling::of(&view).must("run's spelling");
     let scope = body.scope(&spell);
     let mut checked = check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("run checks: {e:?}"));
     let census = reach(&mut records, prepared, body.owner, First::CheckedBody(&body, &mut checked), &scope);

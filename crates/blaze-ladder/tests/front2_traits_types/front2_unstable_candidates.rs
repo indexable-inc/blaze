@@ -23,6 +23,7 @@
 //! stays clean. Control (rule 23: the cause removed): a STABLE inherent item beside a trait's of
 //! the same name still shadows it (`HashMap::insert`, `Vec::with_capacity`): E0308 in both.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, BodyVerdict, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
@@ -86,22 +87,22 @@ fn main() {}
 /// Checks each of `bodies` of the one-crate program `source`, handing each verdict to `see`.
 fn check_each(source: &str, bodies: &[&str], see: &mut dyn FnMut(&str, &BodyVerdict<'_>)) {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = std::env::var("HOME").must("HOME");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).must("installed toolchain");
     let root = "/unstable/src/main.rs";
     let files = [(root.to_owned(), source.to_owned())];
     let user = UserCrate {
         name: "unstable", dir: "/unstable/", root, files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+        edition: edition::PackageEdition::of_manifest("2024").must("Rust 2024"), panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+    let inputs = Inputs::new(&user, &tc).must("fixture crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: source }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).must("body checker");
     for &name in bodies {
-        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect(name);
+        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).must(name);
         let v = world.check(BodyRef::Free(key), alloc);
         see(name, &v);
     }

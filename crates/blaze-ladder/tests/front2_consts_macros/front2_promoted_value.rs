@@ -27,6 +27,7 @@
 //! It needs no toolchain: the program is `#![no_core]` (as tests/front2_promote_member.rs).
 //! NOT RUN by the writer (a write-only lane).
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::lower_fn;
@@ -81,7 +82,7 @@ fn a_promoted_borrow_evaluates_to_its_operand() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let pick = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["pick"] }, heap.alloc())
@@ -97,7 +98,7 @@ fn a_promoted_borrow_evaluates_to_its_operand() {
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     let promoted: Vec<blaze_typeck::ExprId> = {
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("pick's spelling");
+        let spell = Spelling::of(&view).must("pick's spelling");
         let scope = body.scope(&spell);
         let checked = check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("pick did not check: {e:?}"));
         assert!(checked.diags.is_empty(), "pick checks with no diagnostic: {:?}", checked.diags);
@@ -193,7 +194,7 @@ fn a_promoted_autoref_evaluates_to_its_unadjusted_value() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut front = Front2::new(&names, &frame, &files, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
     let pick = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["pick_autoref"] }, alloc)
@@ -209,7 +210,7 @@ fn a_promoted_autoref_evaluates_to_its_unadjusted_value() {
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     let borrow = {
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("spelling");
+        let spell = Spelling::of(&view).must("spelling");
         let scope = body.scope(&spell);
         let checked = check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("check: {e:?}"));
         assert!(checked.diags.is_empty(), "diags: {:?}", checked.diags);
@@ -402,7 +403,7 @@ pub extern "C" fn main() -> i32 {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut front = Front2::new(&names, &frame, &files, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
     let prepared = Prepares::new_in(blaze_own::testing::bump());
@@ -424,7 +425,7 @@ pub extern "C" fn main() -> i32 {
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
         let borrow = {
             let view = body.lowered.view();
-            let spell = Spelling::of(&view).expect("spelling");
+            let spell = Spelling::of(&view).must("spelling");
             let scope = body.scope(&spell);
             let checked = check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("{fn_name} check: {e:?}"));
             assert!(checked.diags.is_empty(), "{fn_name} diags: {:?}", checked.diags);

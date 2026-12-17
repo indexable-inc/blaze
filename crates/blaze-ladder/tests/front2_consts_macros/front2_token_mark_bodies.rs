@@ -40,6 +40,7 @@
 //! ```
 
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -183,7 +184,7 @@ fn kept_of(names: &Names<'_>) -> Kept {
 
 /// A reader over `kept` alone, leaked: a `Records` borrows itself for its whole life.
 fn reader(keys: &'static [CrateItemKey], crate_names: &'static [&'static str], kept: Kept) -> (&'static Records<'static>, &'static blaze_mem::Frame) {
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, Alloc::global())));
     let load: &'static Kept = Box::leak(Box::new(kept));
     (Box::leak(Box::new(Records::new(keys, load, log, frame, Alloc::global()))), frame)
@@ -219,7 +220,7 @@ fn checked<'n, S: NamesSource<'n> + Copy>(names: S, prepared: &'n Prepares<'n>, 
         Err(e) => return format!("does not lower: {e}"),
     };
     let view = body.lowered.view();
-    let spell = Spelling::of(&view).expect("the body's spelling");
+    let spell = Spelling::of(&view).must("the body's spelling");
     let scope = body.scope(&spell);
     let mut buckets = None;
     let mut check = Check { names, keys, index, store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
@@ -297,7 +298,7 @@ fn macro_written_bodies_resolve_by_their_marks() {
     let mut failed = Vec::new();
 
     let sources = [SourceFile { path: "src/main.rs", text: ROOT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let solved = {
         let mut front = Front2::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
         rows(&names, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed)
@@ -350,7 +351,7 @@ fn counted_reads(planted: bool) -> (Vec<((usize, ItemKey), u32)>, u64, String) {
     let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let fn_of = |name: &str| Paths { names: &names }.path(names.root(0), false, &[name], Ns::Value).unwrap_or_else(|e| panic!("`{name}` from the program's root: {e:?}")).key;
     let fns = [("by_item", Asked::Free(fn_of("by_item"))), ("by_item_stmt", Asked::Free(fn_of("by_item_stmt")))];
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, Alloc::global())));
     let load: &'static Counted = Box::leak(Box::new(Counted { kept: kept_of(&names), reads: std::cell::RefCell::new(HashMap::new()) }));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, Alloc::global())));
@@ -390,7 +391,7 @@ fn an_expansion_s_text_and_its_marks_are_one_read() {
     let (planted, planted_opened, planted_said) = counted_reads(true);
     assert_eq!(planted_said, said, "the plant changes no answer, only the reads");
     assert_eq!(planted_opened, opened);
-    let twice = u64::try_from(planted.iter().filter(|(_, n)| *n == 2).count()).expect("duplicate mark count");
+    let twice = u64::try_from(planted.iter().filter(|(_, n)| *n == 2).count()).must("duplicate mark count");
     // Every marks ask reads again under the plant, a text with no column too, and an opened
     // column is one marks ask: at least the opened ones are read twice.
     assert!(twice >= opened, "control: with the second read planted, each expansion whose marks were opened is read twice: {planted:?}");
@@ -443,7 +444,7 @@ fn width_diagnostics<'n, S: NamesSource<'n>>(front: &mut Front2<'n, S>, item: It
         match lower_fn(names, prepared, records.keys, records.store, item) {
             Ok(body) => {
                 let view = body.lowered.view();
-                let spell = Spelling::of(&view).expect("the widths body's spelling");
+                let spell = Spelling::of(&view).must("the widths body's spelling");
                 let scope = body.scope(&spell);
                 return match check_body(&mut records, &body, &scope) {
                     Ok(done) => done.diags.iter().map(|d| d.code.code()).collect(),
@@ -452,7 +453,7 @@ fn width_diagnostics<'n, S: NamesSource<'n>>(front: &mut Front2<'n, S>, item: It
                 };
             }
             Err(error) if error.need_const().is_some() => {
-                let c = error.need_const().expect("matched a missing constant");
+                let c = error.need_const().must("matched a missing constant");
                 eval_len(&mut records, c).unwrap_or_else(|error| panic!("evaluating the length {c:x}: {error}"));
             }
             Err(error) => panic!("lowering the two widths: {error}"),
@@ -466,10 +467,10 @@ fn check_widths(dep: &str, planted: bool) {
     let cfg = tc.program_cfg(blaze_build::Panic::Unwind);
     let crates = marks_crates(&cfg);
     let files = Files { root: WIDTH_ROOT, dep };
-    let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::testing::bump()).expect("resolve marks and dep");
-    let item = Paths { names: &names }.path(names.root(0), false, &["widths"], Ns::Value).expect("the widths function").key;
+    let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::testing::bump()).must("resolve marks and dep");
+    let item = Paths { names: &names }.path(names.root(0), false, &["widths"], Ns::Value).must("the widths function").key;
     let sources = [SourceFile { path: "src/main.rs", text: WIDTH_ROOT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the widths frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the widths frame");
     let mut front = Front2::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let from_names = width_diagnostics(&mut front, item);
     let keys = Vec::leak(crates.iter().map(|c| c.key).collect());
@@ -608,7 +609,7 @@ fn macro_written_local_items_resolve_by_their_marks() {
     let mut failed = Vec::new();
 
     let sources = [SourceFile { path: "src/main.rs", text: LOCAL_ROOT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let solved = {
         let mut front = Front2::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
         rows(&names, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed)
@@ -639,11 +640,11 @@ pub struct Overrides {
 
 fn main() {}
 ";
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/derived/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "derived", dir: "/derived/", root: "/derived/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -660,7 +661,7 @@ fn main() {}
     let mut failed = Vec::new();
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let solved = {
         let mut front = Front2::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
         rows(&names, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed)
@@ -853,7 +854,7 @@ pub fn local_semi_err() -> u8 {
     let mut failed = Vec::new();
 
     let sources = [SourceFile { path: "src/main.rs", text: BUILD_MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let (solved, local_names_err) = {
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
         let solved = rows(&names, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed);
@@ -1190,7 +1191,7 @@ dep::make_body_macro_fn!();
 
     let mut failed = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), test_alloc);
     let sources = [SourceFile { path: "src/main.rs", text: APP }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     {
         let mut front = Front2::new(&names, &frame, &sources, test_alloc).unwrap_or_else(|e| panic!("front2: {e}"));
         let prepared = Prepares::new_in(bump);
@@ -1349,7 +1350,7 @@ varint_same_arm!(i32, bad_int32);
     let mut failed = Vec::new();
     let sources = [SourceFile { path: "src/main.rs", text: VARINT_ROOT }];
     let test_alloc = blaze_own::testing::heap().alloc();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     {
         let mut front = Front2::new(&names, &frame, &sources, test_alloc).unwrap_or_else(|e| panic!("front2: {e}"));
         let solved = rows(&names, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &positive_fns, &mut failed);

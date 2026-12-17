@@ -89,7 +89,7 @@ mod tests {
     fn of(text: &str, shelf: Option<&str>) -> Library {
         let files = [SourceFile { path: "src/main.rs", text }];
         // The roots here write no `cfg(panic)`: the strategy is named, Rust's default.
-        library_of(&files, "src/main.rs", new(shelf), blaze_build::Panic::Unwind, blaze_own::testing::heap().alloc()).expect("decided")
+        crate::must_ok(library_of(&files, "src/main.rs", new(shelf), blaze_build::Panic::Unwind, blaze_own::testing::heap().alloc()), "decided")
     }
 
     /// A `#![no_core]` root that names no toolchain crate is given none, even with a shelf

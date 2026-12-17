@@ -423,24 +423,26 @@ mod tests {
     fn shown(lit: Lit<'_>) -> FixedString<256> {
         let mut out = FixedString::new();
         let fill = |name: &str| (name == "Self").then_some("Io");
-        write_value(lit, 0, &fill, &mut out).expect("256 bytes hold the words").expect("the literal reads");
+        let read = crate::must_ok(write_value(lit, 0, &fill, &mut out), "256 bytes hold the words");
+        crate::must_ok(read, "the literal reads");
         out
     }
 
     #[test]
     fn bstd_grants_words_are_read_and_filled() {
-        let options = find(GRANT).expect("it reads").expect("the attribute is found past the doc comments");
-        let words = Words::of(options).expect("its options read");
-        assert_eq!(shown(words.message.expect("a message")).as_str(), "`main` cannot take a `Io`");
-        assert_eq!(shown(words.label.expect("a label")).as_str(), "not a capability `main` may take");
+        let options = crate::must_some(crate::must_ok(find(GRANT), "it reads"), "the attribute is found past the doc comments");
+        let words = crate::must_ok(Words::of(options), "its options read");
+        assert_eq!(shown(crate::must_some(words.message, "a message")).as_str(), "`main` cannot take a `Io`");
+        assert_eq!(shown(crate::must_some(words.label, "a label")).as_str(), "not a capability `main` may take");
         let mut notes = 0;
-        words
-            .notes(|n| {
+        crate::must_ok(
+            words.notes(|n| {
                 notes += 1;
                 // A planted unescape that kept the line continuation's newline and indent fails here.
                 assert_eq!(shown(n).as_str(), "a whole world (`Io`) cannot be asked for. Write `out: Out`, `args: Args` ({as named})");
-            })
-            .expect("the notes read");
+            }),
+            "the notes read",
+        );
         assert_eq!(notes, 1);
     }
 
@@ -452,7 +454,8 @@ mod tests {
 
     #[test]
     fn a_malformed_option_is_named_not_passed_over() {
-        let options = find("#[diagnostic::on_unimplemented(message)] trait T {}").expect("the attribute closes").expect("found");
+        let options = crate::must_ok(find("#[diagnostic::on_unimplemented(message)] trait T {}"), "the attribute closes");
+        let options = crate::must_some(options, "found");
         assert!(matches!(Words::of(options), Err(ReadError::NotAnOption { .. })));
         assert!(matches!(find("#[diagnostic::on_unimplemented(message = \"open)] trait T {}"), Err(ReadError::Unclosed { .. })));
     }

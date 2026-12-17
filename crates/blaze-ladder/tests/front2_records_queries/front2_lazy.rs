@@ -15,6 +15,7 @@
 //!   "one body: checked 1, rows R, live 1; the whole program checked N"
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::program::Front2Program;
 use blaze_ladder::front2::program::lazy::LazyProgram;
@@ -85,7 +86,7 @@ fn ty_shown(types: PTys<'_>, t: PTy) -> String {
 /// line each. `wi`'s key is asked of both where a method takes a key.
 fn differences(whole: &Front2Program<'_>, wi: usize, lazy: &LazyProgram<'_>, li: usize) -> Vec<String> {
     let mut out = Vec::new();
-    let (w, l) = (whole.function(wi).expect("indexed function row"), lazy.function(li).expect("indexed function row"));
+    let (w, l) = (whole.function(wi).must("indexed function row"), lazy.function(li).must("indexed function row"));
     let key = w.key;
     let mut same = |what: &str, a: String, b: String| {
         if a != b {
@@ -101,12 +102,12 @@ fn differences(whole: &Front2Program<'_>, wi: usize, lazy: &LazyProgram<'_>, li:
     same("symbol", w.symbol.into(), l.symbol.into());
     same("export", format!("{:?}", w.export), format!("{:?}", l.export));
     same("const_fn", format!("{}", w.const_fn), format!("{}", l.const_fn));
-    same("code_of", format!("{:?}", whole.code_of(wi).expect("indexed function metadata")), format!("{:?}", lazy.code_of(li).expect("indexed function metadata")));
+    same("code_of", format!("{:?}", whole.code_of(wi).must("indexed function metadata")), format!("{:?}", lazy.code_of(li).must("indexed function metadata")));
     same("intrinsic", format!("{:?}", whole.intrinsic(key)), format!("{:?}", lazy.intrinsic(key)));
     same("c_variadic", format!("{:?}", whole.c_variadic(key)), format!("{:?}", lazy.c_variadic(key)));
     same("item_named", format!("{:?}", whole.item_named(key)), format!("{:?}", lazy.item_named(key)));
     same("ctor_of", format!("{:?}", whole.ctor_of(key)), format!("{:?}", lazy.ctor_of(key)));
-    let (ws, ls) = (whole.sig(wi).expect("indexed function metadata"), lazy.sig(li).expect("indexed function metadata"));
+    let (ws, ls) = (whole.sig(wi).must("indexed function metadata"), lazy.sig(li).must("indexed function metadata"));
     same("sig counts", format!("{} {} {} {}", ws.parent_count, ws.own_count, ws.declared_count, ws.self_param), format!("{} {} {} {}", ls.parent_count, ls.own_count, ls.declared_count, ls.self_param));
     same("sig header", format!("{:?}", ws.header), format!("{:?}", ls.header));
     let shown = |types: PTys<'_>, inputs: &[PTy], output: PTy| {
@@ -128,14 +129,14 @@ fn differences(whole: &Front2Program<'_>, wi: usize, lazy: &LazyProgram<'_>, li:
         (Some((wb, _)), Some((lb, _))) => {
             same("body exprs", format!("{}", wb.exprs.len()), format!("{}", lb.exprs.len()));
             same("body pats", format!("{}", wb.pats.len()), format!("{}", lb.pats.len()));
-            for e in 0..u32::try_from(wb.exprs.len()).expect("body length") {
+            for e in 0..u32::try_from(wb.exprs.len()).must("body length") {
                 let e = ExprId(e);
                 same("int_lit", format!("{:?}", whole.int_lit(key, e)), format!("{:?}", lazy.int_lit(key, e)));
                 same("string", format!("{:?}", whole.string(key, e)), format!("{:?}", lazy.string(key, e)));
                 same("float_lit", format!("{:?}", whole.float_lit(key, e)), format!("{:?}", lazy.float_lit(key, e)));
                 same("format_template", format!("{:?}", whole.format_template(key, e).map(<[_]>::len)), format!("{:?}", lazy.format_template(key, e).map(<[_]>::len)));
             }
-            for p in 0..u32::try_from(wb.pats.len()).expect("body length") {
+            for p in 0..u32::try_from(wb.pats.len()).must("body length") {
                 let p = PatId(p);
                 same("int_pat", format!("{:?}", whole.int_pat(key, p)), format!("{:?}", lazy.int_pat(key, p)));
                 same("float_pat", format!("{:?}", whole.float_pat(key, p)), format!("{:?}", lazy.float_pat(key, p)));
@@ -197,20 +198,20 @@ fn gather() {
 
         let alloc = blaze_own::testing::heap().alloc();
         let written = Written { kind: PathKind::Plain, segments: &["gather"] };
-        let found = path(names, names.root(0), Namespace::Values, written, alloc).expect("resolve gather");
-        let gather = checker_of(found.whole(1).expect("cfg-enabled gather").key);
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-        let mut lazy = LazyProgram::new(names, &frame, files, None, alloc).expect("lazy program");
-        assert!(lazy.check_one(gather).expect("gather checks with both block scopes").is_some());
+        let found = path(names, names.root(0), Namespace::Values, written, alloc).must("resolve gather");
+        let gather = checker_of(found.whole(1).must("cfg-enabled gather").key);
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
+        let mut lazy = LazyProgram::new(names, &frame, files, None, alloc).must("lazy program");
+        assert!(lazy.check_one(gather).must("gather checks with both block scopes").is_some());
     });
 }
 
 #[test]
 fn lazy_answers_as_the_whole_program() {
     with_program(|names, files| {
-        let (whole_frame, lazy_frame) = (blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame"), blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame"));
+        let (whole_frame, lazy_frame) = (blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame"), blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame"));
         let whole = Front2Program::new(names, &whole_frame, files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("the whole program: {e}"));
-        let entry = whole.function(whole.entry().expect("the whole program's entry")).expect("indexed function row").key;
+        let entry = whole.function(whole.entry().must("the whole program's entry")).must("indexed function row").key;
         let mut lazy = LazyProgram::new(names, &lazy_frame, files, Some(entry), blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the lazy program: {e}"));
         fn absent(front: &impl FrontEnd) {
             for i in [front.fn_count(), usize::MAX] {
@@ -238,8 +239,8 @@ fn lazy_answers_as_the_whole_program() {
         let mut planted = 0;
         let mut last: Option<usize> = None;
         for wi in 0..whole.fn_count() {
-            let key = whole.function(wi).expect("indexed function row").key;
-            if whole.function(wi).expect("indexed function row").body.is_none() {
+            let key = whole.function(wi).must("indexed function row").key;
+            if whole.function(wi).must("indexed function row").body.is_none() {
                 continue;
             }
             let (li, checked) = lazy.check_one(key).unwrap_or_else(|e| panic!("check_one({key:?}): {e}")).unwrap_or_else(|| panic!("check_one({key:?}): no such fn"));
@@ -259,7 +260,7 @@ fn lazy_answers_as_the_whole_program() {
             }
             last = Some(li);
         }
-        assert_eq!(lazy.entry().map(|i| lazy.function(i).expect("indexed function row").key), Some(entry), "the lazy entry is the whole program's");
+        assert_eq!(lazy.entry().map(|i| lazy.function(i).must("indexed function row").key), Some(entry), "the lazy entry is the whole program's");
         println!("lazy = whole: {bodies} bodies, {} differences", diffs.len());
         assert!(diffs.is_empty(), "the lazy program answered otherwise:\n{}", diffs.join("\n"));
         println!("planted (answers of another item): caught, {planted} differences");
@@ -308,11 +309,11 @@ fn main() {
 #[test]
 fn a_check_stopped_on_a_head_says_it_by_path() {
     with_text(REFUSED_HEAD, |names, files| {
-        let lazy_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame");
+        let lazy_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame");
         // By path through the names: the whole program refuses to be made over this program.
         let written = blaze_scope::names::Written { kind: blaze_surface::PathKind::Plain, segments: &["parse"] };
         let found = blaze_scope::names::path(names, names.root(0), blaze_surface::Namespace::Values, written, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("`parse` by path: {e:?}"));
-        let parse = blaze_ladder::front2::keys::checker_of(found.whole(1).expect("`parse` resolves whole").key);
+        let parse = blaze_ladder::front2::keys::checker_of(found.whole(1).must("`parse` resolves whole").key);
         let mut lazy = LazyProgram::new(names, &lazy_frame, files, None, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the lazy program: {e}"));
         use blaze_ladder::front2::check::CheckFail;
         use blaze_ladder::front2::program::Front2Refusal;
@@ -339,20 +340,20 @@ fn a_check_stopped_on_a_head_says_it_by_path() {
 #[test]
 fn one_body_checks_that_body_alone() {
     with_program(|names, files| {
-        let (whole_frame, lazy_frame) = (blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame"), blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame"));
+        let (whole_frame, lazy_frame) = (blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame"), blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame"));
         let whole = Front2Program::new(names, &whole_frame, files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("the whole program: {e}"));
-        let checked_whole = (0..whole.fn_count()).filter(|&i| whole.function(i).expect("indexed function row").body.is_some()).count();
-        let pick = (0..whole.fn_count()).map(|i| whole.function(i).expect("indexed function row")).find(|f| f.path.ends_with("pick")).expect("`pick` tabled").key;
+        let checked_whole = (0..whole.fn_count()).filter(|&i| whole.function(i).must("indexed function row").body.is_some()).count();
+        let pick = (0..whole.fn_count()).map(|i| whole.function(i).must("indexed function row")).find(|f| f.path.ends_with("pick")).must("`pick` tabled").key;
         let mut lazy = LazyProgram::new(names, &lazy_frame, files, None, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the lazy program: {e}"));
-        let (i, _) = lazy.check_one(pick).unwrap_or_else(|e| panic!("check_one(pick): {e}")).expect("pick is a fn");
+        let (i, _) = lazy.check_one(pick).unwrap_or_else(|e| panic!("check_one(pick): {e}")).must("pick is a fn");
         let c = lazy.counts();
         println!("one body: checked {}, rows {}, live {}; the whole program checked {checked_whole}", c.checked, c.rows, c.live);
         // `pick` and the one fn it calls (`leaf`): two rows, one body checked.
         assert_eq!((c.checked, c.rows, c.live), (1, 2, 1), "asking `pick` made more than its own body and its callee's head");
-        assert!(lazy.function(i).expect("indexed function row").body.is_some(), "the body asked for is live");
+        assert!(lazy.function(i).must("indexed function row").body.is_some(), "the body asked for is live");
         lazy.done(i);
         assert_eq!(lazy.counts().live, 0, "done dropped the body");
-        assert!(lazy.function(i).expect("indexed function row").body.is_none(), "a done row lends no body");
+        assert!(lazy.function(i).must("indexed function row").body.is_none(), "a done row lends no body");
         assert!(checked_whole > 1);
     });
 }

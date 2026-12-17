@@ -579,8 +579,8 @@ mod tests {
         let owner = ItemKey(7);
         let (sig, sized, copy) = (Question::FnSig(ItemKey(9)), Question::Lang(LangItem::Sized), Question::Lang(LangItem::Copy));
         let mut digests = Digests::new_in(blaze_own::testing::heap().alloc());
-        digests.file(owner, &list(&[(sig, 1), (sized, 2)], alloc), alloc).expect("first filing");
-        digests.file(owner, &list(&[(sig, 1), (sized, 2)], alloc), alloc).expect("the same list again is the same digest");
+        crate::must_ok(digests.file(owner, &list(&[(sig, 1), (sized, 2)], alloc), alloc), "first filing");
+        crate::must_ok(digests.file(owner, &list(&[(sig, 1), (sized, 2)], alloc), alloc), "the same list again is the same digest");
         let mut rows = [(sig, 1), (sized, 3), (copy, 4)];
         rows.sort_unstable();
         let Err(CheckFail::ReadsDiffer { diff, .. }) = digests.file(owner, &list(&rows, alloc), alloc) else { panic!("another list under one owner was filed") };

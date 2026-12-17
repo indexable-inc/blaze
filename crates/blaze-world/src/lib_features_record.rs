@@ -494,7 +494,11 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8]) -> Result<GuardedVec<'a, Pha
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Cursor, FeatureMemory, FeatureRecordWhy, FeatureRecords, HEADER, PHASE_ROW, PhaseListing, decode, encode};
+    use crate::{must_err, must_ok};
+    use blaze_build_script::guarded::GuardedVec;
+    use blaze_build_script::probe_ask::Needs;
+    use blaze_id::ContentId;
 
     #[test]
     fn malformed_name_keeps_its_record_offset_and_utf8_cause() {
@@ -512,19 +516,15 @@ mod tests {
             ContentId(id)
         };
         for i in (0..128u8).rev() {
-            if let Err(err) = records.put(key(i), &[i]) {
-                panic!("insert: {err:?}");
-            }
+            must_ok(records.put(key(i), &[i]));
         }
-        let Ok(missing) = records.get(key(128)) else { panic!("lookup") };
+        let missing = must_ok(records.get(key(128)));
         assert_eq!(missing, None);
         for i in 0..128u8 {
-            if let Err(err) = records.put(key(i), &[i]) {
-                panic!("identical put: {err:?}");
-            }
-            let Err(conflict) = records.put(key(i), &[]) else { panic!("conflict") };
+            must_ok(records.put(key(i), &[i]));
+            let conflict = must_err(records.put(key(i), &[]));
             assert_eq!(conflict.key, key(i));
-            let Ok(bytes) = records.get(key(i)) else { panic!("lookup") };
+            let bytes = must_ok(records.get(key(i)));
             assert_eq!(bytes, Some(&[i][..]));
         }
         assert_eq!(records.len(), 128);

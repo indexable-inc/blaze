@@ -48,17 +48,17 @@ fn generic_async_calls_return_the_call_future_for_the_receiver() {
 fn check_bodies(cases: &[&str]) {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME is set");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let files = [("/callables/src/main.rs".to_string(), SOURCE.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "a known edition");
     let user = UserCrate { name: "callables", dir: "/callables/", root: "/callables/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-    let inputs = Inputs::new(&user, &tc).expect("user crate and library");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "user crate and library");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve crates");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve crates");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("command frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("production body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "command frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "production body checker");
     let bodies = world.bodies(alloc);
     for &name in cases {
         let (body, item) = bodies.iter().find_map(|(b, _)| {
@@ -75,7 +75,7 @@ fn check_bodies(cases: &[&str]) {
             "shared" => Some("async_call"),
             _ => None,
         } {
-            let facts = types.facts.as_ref().expect("completed check's read list");
+            let facts = crate::must_some(types.facts.as_ref(), "completed check's read list");
             assert!(facts.rows.iter().any(|r| {
                 r.fact.kind == FactKind::AssocItem && r.fact.detail == blaze_typeck::Name::of(method).0 && r.answer.is_some()
             }), "{name} must select {method}: {facts:?}");
@@ -84,7 +84,7 @@ fn check_bodies(cases: &[&str]) {
             let [error] = &types.diagnostics[..] else { panic!("{name}: expected one mismatch: {types:?}") };
             assert_eq!(error.code, "E0308", "{types:?}");
             let expr = if name == "missing_await" { "f()" } else { "false" };
-            assert_eq!(item.get(usize::try_from(error.start).expect("source offset")..usize::try_from(error.end).expect("source offset")), Some(expr), "{types:?}");
+            assert_eq!(item.get(crate::must_ok(usize::try_from(error.start), "source offset")..crate::must_ok(usize::try_from(error.end), "source offset")), Some(expr), "{types:?}");
         } else if name == "needs_shared" {
             assert!(types.diagnostics.iter().any(|d| d.code == "E0277" && d.text.contains("AsyncFn")), "{name}: {types:?}");
         } else {

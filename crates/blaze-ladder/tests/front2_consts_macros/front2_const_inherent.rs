@@ -19,6 +19,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_items.rs.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::check::{BuildOrder, Records, check_body};
@@ -35,7 +36,7 @@ use blaze_surface::{Namespace, PathKind};
 const EDITION: &str = "blaze-2026.11";
 
 fn open_test_toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -46,13 +47,13 @@ fn open_test_toolchain() -> Toolchain {
 fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let tc = open_test_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
@@ -72,7 +73,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
                 match check_body(&mut records, &body, &scope) {
                     Ok(done) if done.diags.is_empty() => "clean".to_string(),
                     Ok(done) => {
-                        let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(usize::try_from(d.at.start).expect("source offset")..usize::try_from(d.at.end).expect("source offset")).unwrap_or("?"))).collect();
+                        let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(usize::try_from(d.at.start).must("source offset")..usize::try_from(d.at.end).must("source offset")).unwrap_or("?"))).collect();
                         format!("diags {d:?}")
                     }
                     Err(e) => format!("not checked: {e}"),
@@ -351,7 +352,7 @@ fn main() {}
 "#;
     let tc = open_test_toolchain();
     let files = [("/reuse-ts/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("known edition");
     let user = UserCrate {
         name: "reuse_ts",
         dir: "/reuse-ts/",
@@ -360,14 +361,14 @@ fn main() {}
         edition,
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = Inputs::new(&user, &tc).must("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve_crates");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("resolve_crates");
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let alloc = blaze_own::testing::heap().alloc();
 
-    let mut producer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("producer");
+    let mut producer = ProjectWorld::new(&names, &frame, &sources, alloc).must("producer");
     let bodies = producer.bodies(alloc);
     let find_member = |want: &str| {
         bodies
@@ -380,10 +381,10 @@ fn main() {}
 
     let (full, full_borrows) = producer.check_borrows(target_body, alloc);
     assert!(full.is_clean() && full_borrows.is_clean(), "producer must be clean: {full:?} {full_borrows:?}");
-    let bytes = full.typed.as_ref().expect("typed").as_ref().expect("clean bytes");
-    let checked = blaze_typeck::checked_record::decode(bytes, alloc).expect("decode checked");
+    let bytes = full.typed.as_ref().must("typed").as_ref().must("clean bytes");
+    let checked = blaze_typeck::checked_record::decode(bytes, alloc).must("decode checked");
 
-    let mut consumer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("consumer");
+    let mut consumer = ProjectWorld::new(&names, &frame, &sources, alloc).must("consumer");
     let (w_types, w_borrows) = consumer.check_borrows(warm_body, alloc);
     assert!(w_types.is_clean() && w_borrows.is_clean(), "warm_callees must be clean: {w_types:?} {w_borrows:?}");
 
@@ -400,6 +401,6 @@ fn main() {}
     // Once materialized by the full check, a second reuse succeeds directly on the fast path.
     let (types2, borrows2) = consumer
         .check_borrows_from_checked(target_body, &checked, alloc)
-        .expect("reuse succeeds once PoisonError::into_inner is materialized");
+        .must("reuse succeeds once PoisonError::into_inner is materialized");
     assert!(types2.is_clean() && borrows2.is_clean(), "warm reuse must be clean: {types2:?} {borrows2:?}");
 }

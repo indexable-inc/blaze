@@ -956,16 +956,16 @@ mod tests {
             r"S::N", r#"S::N"#, r##""# S::N"##, br"S::N", br#" "S::N"#, cr"S::N", cr#" "S::N"#,
             'a', '\'', b'x', '"', b'"', // S::N <S>::N
             /* S::N /* S::N */ S::N */"###;
-        assert!(substitute(&maps, &resolve, None, module, None, protected, a()).unwrap().is_none());
+        assert!(crate::must_ok(substitute(&maps, &resolve, None, module, None, protected, a()), "protect non-code text").is_none());
         let shift = "1 << S::N as usize + <T as Trait>::N";
-        let rewritten = substitute(&maps, &resolve, None, module, None, shift, a()).unwrap().expect("shift operand");
+        let rewritten = crate::must_some(crate::must_ok(substitute(&maps, &resolve, None, module, None, shift, a()), "substitute paths"), "shift operand");
         assert_eq!(rewritten.as_str(), "1 << 1usize as usize + <T as Trait>::N");
         let expr = "if <S>::N != 0 { X { n: S::N, r: 0..S::N } }";
-        let rewritten = substitute(&maps, &resolve, None, module, None, expr, a()).unwrap().expect("conditional paths");
+        let rewritten = crate::must_some(crate::must_ok(substitute(&maps, &resolve, None, module, None, expr, a()), "substitute paths"), "conditional paths");
         assert_eq!(rewritten.as_str(), "if 1usize != 0 { X { n: 1usize, r: 0..1usize } }");
         let text = r#""S::N".len() + S::N /* S::N */ + <S>::N // S::N
             + ('"' as usize) + S::N, &'a S::N, &'static S::N"#;
-        let rewritten = substitute(&maps, &resolve, None, module, None, text, a()).unwrap().expect("code paths");
+        let rewritten = crate::must_some(crate::must_ok(substitute(&maps, &resolve, None, module, None, text, a()), "substitute paths"), "code paths");
         assert_eq!(rewritten.as_str(), r#""S::N".len() + 1usize /* S::N */ + 1usize // S::N
             + ('"' as usize) + 1usize, &'a 1usize, &'static 1usize"#);
     }
@@ -997,7 +997,7 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
                 found = Some(key);
             }
         });
-        found.expect("impl in fixture")
+        crate::must_some(found, "impl in fixture")
     }
 
     fn find_impl_containing(names: crate::front2::tables::head_tests::Src, needle: &str) -> LibKey {
@@ -1029,7 +1029,7 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
         let impl_ck = checker_of(impl_lib);
 
         // 1. Direct body checks of all three associated constants + callers.
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         for name in ["COUNT", "ALL", "FROM_SOURCE"] {
             let v = world.check(BodyRef::Member { container: impl_lib, is_trait: false, kind: MemberKind::Const, name }, a());
             assert!(v.refused.is_none(), "`Row::{name}` was refused: {:?}", v.refused);
@@ -1046,7 +1046,7 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
         // 2. Seeded freeze + re-import round-trip (the Stage-2 path that hit `NoHead`):
         // freezing `Want::Impl` must remake `FROM_SOURCE` (`[Row; Row::COUNT - 1]`) and export its
         // `FnHead` so a fresh seeded store has it in `store.fns` and checks its body cleanly.
-        let index = Index::from_source_in(names, &[1], a()).expect("index");
+        let index = crate::must_ok(Index::from_source_in(names, &[1], a()), "index");
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         let mut store_consts = StoreConsts { names, index: &index, prepared: &prepared };
@@ -1061,10 +1061,10 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
             known: None,
             owners: None,
         });
-        let frozen = seeded.frozen(Want::Impl(impl_lib)).expect("freeze `impl Row`");
+        let frozen = crate::must_ok(seeded.frozen(Want::Impl(impl_lib)), "freeze `impl Row`");
         let fresh = Store::new(sized, frame, a());
         let keys = Keys::new_in(a());
-        file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()).expect("import frozen `impl Row`");
+        crate::must_ok(file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()), "import frozen `impl Row`");
         let from_source_key = member_key_of(impl_ck, MemberKind::Const, "FROM_SOURCE");
         assert!(fresh.fns.contains_key(&from_source_key), "`Row::FROM_SOURCE` head missing after freeze/import");
         assert!(fresh.fn_gaps.get(&from_source_key).is_none(), "`Row::FROM_SOURCE` unexpectedly in fn_gaps: {:?}", fresh.fn_gaps.get(&from_source_key));
@@ -1082,13 +1082,13 @@ impl Bad {
         let (names, sized, frame) = world_of(CYCLE_APP);
         let impl_lib = find_impl(names);
         let impl_ck = checker_of(impl_lib);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         let v = world.check(BodyRef::Member { container: impl_lib, is_trait: false, kind: MemberKind::Const, name: "A" }, a());
         assert!(v.refused.is_some(), "cyclic `Bad::A` must be refused, not clean");
 
         // Freezing `impl Bad` must either refuse the impl or export `Bad::A`'s `FnRefused` gap
         // so a seeded store never reports a silent `NoHead`.
-        let index = Index::from_source_in(names, &[1], a()).expect("index");
+        let index = crate::must_ok(Index::from_source_in(names, &[1], a()), "index");
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         let mut store_consts = StoreConsts { names, index: &index, prepared: &prepared };
@@ -1106,7 +1106,7 @@ impl Bad {
         if let Ok(frozen) = seeded.frozen(Want::Impl(impl_lib)) {
             let fresh = Store::new(sized, frame, a());
             let keys = Keys::new_in(a());
-            file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()).expect("import frozen `impl Bad`");
+            crate::must_ok(file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()), "import frozen `impl Bad`");
             let a_key = member_key_of(impl_ck, MemberKind::Const, "A");
             assert!(fresh.fn_gaps.contains_key(&a_key), "refused `Bad::A` must preserve its fn_gaps entry across freeze, not drop to NoHead");
         }
@@ -1123,7 +1123,7 @@ pub fn take(t: ExpShiftTable) -> [u8; 4] { t.0 }
 pub fn wrong(t: ExpShiftTable) -> [u8; 2] { t.0 }
 ";
         let (names, _sized, frame) = world_of(ZMIJ_LIKE);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         let take = world.check(BodyRef::Free(find_fn(names, "take")), a());
         assert!(
             take.refused.is_none() && take.gaps.is_empty() && take.diagnostics.is_empty(),
@@ -1154,7 +1154,7 @@ pub fn ok() -> [u8; 32] { *Digest::make().as_bytes() }
 pub fn wrong() -> [u8; 16] { *Digest::make().as_bytes() }
 ";
         let (names, _sized, frame) = world_of(APP);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         let ok = world.check(BodyRef::Free(find_fn(names, "ok")), a());
         assert!(
             ok.refused.is_none() && ok.gaps.is_empty() && ok.diagnostics.is_empty(),
@@ -1209,7 +1209,7 @@ pub fn e_ok(b: TagBuf) -> [u8; 6] { match b { TagBuf::Bytes(x) => x } }
 pub fn e_bad(b: TagBuf) -> [u8; 5] { match b { TagBuf::Bytes(x) => x } }
 ";
         let (names, _sized, frame) = world_of(MULTI);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         for name in ["m_ok", "q_ok", "g_ok", "e_ok"] {
             let v = world.check(BodyRef::Free(find_fn(names, name)), a());
             assert!(
@@ -1241,7 +1241,7 @@ pub fn use_mutual(x: [u8; A]) -> [u8; 1] { x }
 pub fn use_bad(b: Bad) -> [u8; 1] { b.0 }
 ";
         let (names2, _sized2, frame2) = world_of(CYCLIC);
-        let mut world2 = ProjectWorld::from_records(names2, frame2, &[1], a()).expect("project world");
+        let mut world2 = crate::must_ok(ProjectWorld::from_records(names2, frame2, &[1], a()), "project world");
         for name in ["use_mutual", "use_bad"] {
             let v = world2.check(BodyRef::Free(find_fn(names2, name)), a());
             assert!(v.refused.is_some(), "cyclic `{name}` must be refused cleanly, got: {:?}", (&v.refused, &v.gaps, &v.diagnostics));
@@ -1295,7 +1295,7 @@ pub fn ok(a: Accounts) -> [u32; 7] { a.jobs }
 pub fn wrong(a: Accounts) -> [u32; 6] { a.jobs }
 ";
         let (names, _sized, frame) = world_of(APP);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         let ok = world.check(BodyRef::Free(find_fn(names, "ok")), a());
         assert!(
             ok.refused.is_none() && ok.gaps.is_empty() && ok.diagnostics.is_empty(),

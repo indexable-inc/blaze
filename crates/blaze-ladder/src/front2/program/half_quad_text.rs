@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(hq("1e-5000").quad, 0);
         assert_eq!(hq("1e4933"), HalfQuad { half: 0x7c00, quad: 0x7fff << z(28) });
         // Not a decimal float literal: refused by the form.
-        let no = |t: &str| half_quad(t, blaze_own::testing::heap().alloc()).expect_err(t);
+        let no = |t: &str| crate::must_err(half_quad(t, blaze_own::testing::heap().alloc()), t);
         assert_eq!(no(".5"), HalfQuadRefusal::NoLeadingDigit);
         assert_eq!(no("1e"), HalfQuadRefusal::EmptyExponent);
         assert_eq!(no("1e+_f128"), HalfQuadRefusal::EmptyExponent);

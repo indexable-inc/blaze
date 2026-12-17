@@ -31,7 +31,12 @@
 use blaze_id::ContentId;
 use blaze_scope::items_record::buckets::{BucketKey, Head, NOT_FILED, NotFiled};
 
-use super::*;
+use super::{
+    AdmitError, BucketIndex, CapVec, Covariant, Filed, Global, HashMap, Home, Homes,
+    ImplQuestionError, ImplRow, IntTy, ItemKey, Keys, LibKey, Map, Mutbl, NamesSource,
+    OwnedVec, PathSelf, PrimShape, Shape, ShapeHead, TableOnlyShape, TablesReadError,
+    UintTy, Vec, arbitrary_widths, classify_shape_head, prim_shape,
+};
 
 /// The domain of a bucket key's 64-bit name in a [`BucketRead`].
 const KEY_DOMAIN: &str = "blaze-ladder front2 bucket key 1";

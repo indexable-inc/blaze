@@ -1915,8 +1915,12 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
         bin_exes: BinNames::NONE,
         meta: None,
     };
-    let crate_env = CrateEnv::of(facts, store_alloc).map_err(|why| InspectError::CrateEnv {
-        message: blaze_own::format_in!(store_alloc, "{why}"),
+    let crate_env = CrateEnv::of(facts, store_alloc).map_err(|why| {
+        let mut message = OwnString::new_in(store_alloc);
+        if write!(message, "{why}").is_err() {
+            message.push_str(" (failed to format crate environment error)");
+        }
+        InspectError::CrateEnv { message }
     })?;
     let one_source = OneSource { text: source, env: crate_env };
     let target_cfg = Cfg::of(&Target::AARCH64_APPLE_DARWIN, &[], bump.alloc());
@@ -2428,7 +2432,10 @@ pub(super) fn write_json_str<A: Allocator>(s: &str, out: &mut OwnString<A>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BLAZE_EDITION, HintKind, InspectOpts, OwnString, RUST_2024, inspect_source,
+        render_annotated, render_json,
+    };
 
     const BLAZE_PRELUDE: &str = "#![blaze::records]
 #![blaze::error_unions]
@@ -2559,22 +2566,24 @@ fn dispatch(mode: u32) -> u32 {
 ",
         );
 
-        let out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("load"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect load");
+        let out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("load"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect load",
+        );
         assert_eq!(out.items.len(), 1);
-        let load = out.items.first().expect("load item");
+        let load = crate::must_some(out.items.first(), "load item");
         assert_eq!(load.name.as_str(), "load");
         let sig = load.signature.as_str();
         assert!(sig.contains("pub fn load(mode: u32) -> Result<u32, "), "sig: {sig}");
         assert!(sig.contains("ErrA") && sig.contains("ErrB") && sig.contains("ErrC"), "sig: {sig}");
-        let err_set = load.inferred_error_set.as_ref().expect("inferred_error_set");
+        let err_set = crate::must_some(load.inferred_error_set.as_ref(), "inferred_error_set");
         assert!(
             err_set.as_str().contains("ErrA")
                 && err_set.as_str().contains("ErrB")
@@ -2609,16 +2618,18 @@ fn dispatch(mode: u32) -> u32 {
         assert!(json.as_str().contains("\"kind\": \"try_propagate\""));
 
         // Inspect `dispatch` to verify narrowed residual binding types (`rest` -> 2-member union, `c` -> `ErrC`).
-        let disp_out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("dispatch"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect dispatch");
-        let disp = disp_out.items.first().expect("dispatch item");
+        let disp_out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("dispatch"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect dispatch",
+        );
+        let disp = crate::must_some(disp_out.items.first(), "dispatch item");
         assert!(
             disp.hints.iter().any(|h| h.kind == HintKind::Binding && h.label.as_str().contains("ErrB") && h.label.as_str().contains("ErrC")),
             "expected narrowed residual 2-member union binding for `rest`: {:?}",
@@ -2659,16 +2670,18 @@ fn demo() -> u32 {
 ",
         );
 
-        let out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("demo"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect demo");
-        let demo = out.items.first().expect("demo item");
+        let out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("demo"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect demo",
+        );
+        let demo = crate::must_some(out.items.first(), "demo item");
         assert!(
             demo.hints.iter().any(|h| h.kind == HintKind::DefaultFields && h.label.as_str().contains("b: u32")),
             "expected DefaultFields b: u32 hint: {:?}",
@@ -2685,16 +2698,18 @@ fn demo() -> u32 {
             demo.hints
         );
 
-        let rec_out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("make_rec"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect make_rec");
-        let rec = rec_out.items.first().expect("make_rec item");
+        let rec_out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("make_rec"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect make_rec",
+        );
+        let rec = crate::must_some(rec_out.items.first(), "make_rec item");
         assert_eq!(
             rec.inferred_output.as_ref().map(OwnString::as_str),
             Some("{ a: u32, b: u32 }")
@@ -2712,10 +2727,12 @@ fn double(x: u32) -> _ {
     z
 }
 ";
-        let out = inspect_source(src, RUST_2024, None, InspectOpts::default(), alloc, alloc)
-            .expect("inspect plain rust");
+        let out = crate::must_ok(
+            inspect_source(src, RUST_2024, None, InspectOpts::default(), alloc, alloc),
+            "inspect plain rust",
+        );
         assert_eq!(out.items.len(), 1);
-        let f = out.items.first().expect("double");
+        let f = crate::must_some(out.items.first(), "double");
         assert_eq!(f.signature.as_str(), "fn double(x: u32) -> u32");
         assert!(
             f.hints.iter().any(|h| h.kind == HintKind::Binding && h.label.as_str() == ": u32"),

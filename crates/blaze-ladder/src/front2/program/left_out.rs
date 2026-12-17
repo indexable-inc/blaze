@@ -15,7 +15,7 @@
 //! `Display` prints the class alone, the text the row's second field was before, so every
 //! reader that printed `{class}` prints the same.
 
-use super::*;
+use super::{Box, CheckFail, Front2Refusal, ItemKey, LibKey, Records, String, format, tc};
 
 use crate::front2::row_path::gap_split;
 use crate::front2::source::NamesSource;

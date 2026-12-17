@@ -22,6 +22,7 @@
 //! whole. Needs `$HOME/.blaze/toolchain`. NEVER RUN by its writer (hello-e, 2026-11-16).
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::check::{BuildOrder, Records};
@@ -77,17 +78,17 @@ fn root_bytes(rec: &blaze_consteval::ConstRecord<Alloc<'_>>) -> Vec<u8> {
 
 #[test]
 fn trait_const_has_one_value_per_instance() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc_ = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/inst/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "inst", dir: "/inst/", root: "/inst/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc_).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let mut buckets = None;
@@ -110,7 +111,7 @@ fn trait_const_has_one_value_per_instance() {
 
     // The local half: one crate, two impls.
     let s_val = consts.value(&mut records, prepared, s).map(int_of).unwrap_or_else(|e| panic!("static S = <A as Tr>::K is evaluated: {e}"));
-    let k = records.keys.filed_member(tr, MemberKind::Const, "K").expect("Tr's head was made by S's evaluation, and K filed");
+    let k = records.keys.filed_member(tr, MemberKind::Const, "K").must("Tr's head was made by S's evaluation, and K filed");
     let at_a = consts.trait_const_value(&mut records, prepared, k, unit(a)).map(int_of).unwrap_or_else(|e| panic!("<A as Tr>::K: {e}"));
     let at_b = consts.trait_const_value(&mut records, prepared, k, unit(b)).map(int_of).unwrap_or_else(|e| panic!("<B as Tr>::K: {e}"));
     note(&format!("LOCAL: S = {}; K at A = {}; K at B = {}", s_val.unwrap_or(999), at_a.unwrap_or(999), at_b.unwrap_or(999)));
@@ -134,7 +135,7 @@ fn trait_const_has_one_value_per_instance() {
         }
     });
     assert!(refused.is_empty(), "every static has a value (the Reference, \"Static items\"); refused: {refused:#?}");
-    let kind = records.keys.filed_member(grant, MemberKind::Const, "KIND").expect("Grant's head was made, and KIND filed");
+    let kind = records.keys.filed_member(grant, MemberKind::Const, "KIND").must("Grant's head was made, and KIND filed");
     let at_out = consts.trait_const_value(&mut records, prepared, kind, unit(out)).map(root_bytes).unwrap_or_else(|e| panic!("<Out as Grant>::KIND: {e}"));
     let at_clock = consts.trait_const_value(&mut records, prepared, kind, unit(clock)).map(root_bytes).unwrap_or_else(|e| panic!("<Clock as Grant>::KIND: {e}"));
     assert_eq!(Some(&at_out), want_out.as_ref(), "<Out as Grant>::KIND is impl Grant for Out's Kind::Out");

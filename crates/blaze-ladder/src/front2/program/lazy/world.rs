@@ -381,7 +381,7 @@ fn sparse_function_ids_resolve_before_air_and_after_framing() -> Result<(), Worl
         let b = shared.bridge();
         verify(&a);
         verify(&b);
-        assert!(core::ptr::eq(a.rows(ItemKey(33)).unwrap(), b.rows(ItemKey(33)).unwrap()));
+        assert!(core::ptr::eq(crate::must_some(a.rows(ItemKey(33)), "world row"), crate::must_some(b.rows(ItemKey(33)), "world row")));
         assert!(live.fn_emit_view(ItemKey(33)).is_none());
     }
     builder.push_air(AirRow::default(), b"air", &[target])?;

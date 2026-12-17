@@ -33,7 +33,7 @@
 //!
 //! The last line counts each word; the exit status is 1 when any rung is WRONG, HUNG or CRASHED
 //! (REFUSED is the work list, PANICKED a reported bug: neither fails the run), 2 when the run
-//! could not start.
+//! could not start or finish.
 //!
 //! `fork`, `pipe`, `poll`, `waitpid` and `kill` are libc's, here only: bstd's process
 //! capability starts a program (spawn and exec), and a fork that keeps the parent's memory is
@@ -60,7 +60,7 @@ use blaze_scope::apart::ApartError;
 use blaze_sys::{Errno, Fd};
 use rungs::x;
 
-/// Why the run did not start.
+/// Why the run stopped.
 enum Stop {
     Usage,
     Seconds { written: String },
@@ -69,6 +69,8 @@ enum Stop {
     StandIn { edition: String, error: RunError },
     Library { edition: String, error: ApartError<'static> },
     Frame(blaze_mem::MemError),
+    System(&'static str, Errno),
+    Io(&'static str, std::io::Error),
     Threaded,
 }
 
@@ -82,6 +84,8 @@ impl fmt::Display for Stop {
             Stop::StandIn { edition, error } => write!(f, "the stand-in program of edition `{edition}`: {error}"),
             Stop::Library { edition, error } => write!(f, "the toolchain library's names for edition `{edition}`: {error}"),
             Stop::Frame(error) => write!(f, "the library's frame: {error}"),
+            Stop::System(operation, error) => write!(f, "{operation}: {error}"),
+            Stop::Io(operation, error) => write!(f, "{operation}: {error}"),
             Stop::Threaded => write!(
                 f,
                 "the process has started a thread before the first fork (pthread_is_threaded_np): a forked child could inherit a lock its holder never releases; the resolve must stay on one thread (`Serial`)"
@@ -123,15 +127,15 @@ fn write_all(fd: Fd, mut bytes: &[u8]) -> bool {
 }
 
 /// Reads what `fd` (non-blocking) holds now into `text`; true at end of file.
-fn drain(fd: Fd, text: &mut Vec<u8>) -> bool {
+fn drain(fd: Fd, text: &mut Vec<u8>) -> Result<bool, Stop> {
     let mut buf = [0u8; 4096];
     loop {
         match blaze_sys::posix::io::read(fd, &mut buf) {
-            Ok(0) => return true,
+            Ok(0) => return Ok(true),
             Ok(n) => text.extend_from_slice(&buf[..n]),
-            Err(Errno::Again) => return false,
+            Err(Errno::Again) => return Ok(false),
             Err(Errno::Intr) => {}
-            Err(error) => panic!("reading the rung's verdict: {error}"),
+            Err(error) => return Err(Stop::System("reading the rung's verdict", error)),
         }
     }
 }
@@ -155,17 +159,19 @@ unsafe extern "C" {
 /// parent. Between the fork and `rung` the child makes one `close`; after `rung` only `write`
 /// and `_exit`: all async-signal-safe, and no allocation, so the loop itself is sound even
 /// forked from a threaded process (the unit test's harness) when `rung` is.
-fn in_child(name: &str, deadline: Duration, rung: &mut dyn FnMut(&str) -> (&'static str, String)) -> Ended {
-    let (read_owned, write_owned) = blaze_sys::posix::io::pipe().expect("a pipe for the rung's verdict");
+fn in_child(name: &str, deadline: Duration, rung: &mut dyn FnMut(&str) -> (&'static str, String)) -> Result<Ended, Stop> {
+    let (read_owned, write_owned) = blaze_sys::posix::io::pipe().map_err(|e| Stop::System("creating the verdict pipe", e))?;
     let read_end = read_owned.fd();
-    blaze_sys::posix::io::set_nonblocking(read_end, true).expect("the pipe's non-blocking flag");
+    blaze_sys::posix::io::set_nonblocking(read_end, true).map_err(|e| Stop::System("setting the verdict pipe to non-blocking", e))?;
     // What the parent buffered for standard output is written before the fork (the child never
     // writes it again: it leaves by `_exit`, which flushes nothing).
-    std::io::stdout().flush().expect("flushing standard output");
+    std::io::stdout().flush().map_err(|e| Stop::Io("flushing standard output", e))?;
     // SAFETY: run checks for a single thread before forking. In the threaded harness
     // the child only runs the signal-safe fake rungs, writes its verdict and exits.
     let pid = unsafe { fork() };
-    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid < 0 {
+        return Err(Stop::Io("fork", std::io::Error::last_os_error()));
+    }
     if pid == 0 {
         // THE CHILD. It must never return into the caller's loop: every path ends in `_exit`,
         // a panic of `rung` included (caught here; where panics abort, the abort's signal is
@@ -188,38 +194,28 @@ fn in_child(name: &str, deadline: Duration, rung: &mut dyn FnMut(&str) -> (&'sta
     let started = Instant::now();
     let mut text = Vec::new();
     let mut eof = false;
-    loop {
+    let outcome = loop {
         let reaped = match blaze_sys::posix::proc::wait_pid(pid, blaze_sys::posix::proc::WaitFlags::NO_HANG) {
             Ok(result) => result,
             Err(Errno::Intr) => None,
-            Err(error) => panic!("waitpid for the rung's child: {error}"),
+            Err(error) => return Err(Stop::System("waitpid for the rung's child", error)),
         };
         if let Some((_, waited)) = reaped {
             // Everything it wrote is in the pipe: its write end closed when it ended.
-            drain(read_end, &mut text);
+            drain(read_end, &mut text)?;
             if let Some(signal) = waited.signal() {
-                break Ended::Signal(signal);
+                return Ok(Ended::Signal(signal));
             }
             if let Some(status) = waited.exit_code() {
-                break match text.iter().position(|&b| b == b'\n') {
+                return Ok(match text.iter().position(|&b| b == b'\n') {
                     Some(end) if status == 0 => Ended::Said(String::from_utf8_lossy(&text[..end]).into_owned()),
                     Some(_) | None => Ended::Silent(status),
-                };
+                });
             }
         }
         let left = deadline.saturating_sub(started.elapsed());
         if left.is_zero() {
-            // `pid` is this process's own unreaped child, so the id cannot have been
-            // reused; after SIGKILL the blocking `waitpid` returns once the kernel has ended it.
-            blaze_sys::posix::signal::kill(pid, blaze_sys::posix::signal::SIGKILL).expect("kill the rung's child");
-            loop {
-                match blaze_sys::posix::proc::wait_pid(pid, blaze_sys::posix::proc::WaitFlags::NONE) {
-                    Ok(Some(_)) => break,
-                    Ok(None) | Err(Errno::Intr) => {}
-                    Err(error) => panic!("waitpid after kill: {error}"),
-                }
-            }
-            break Ended::Hung;
+            break Ok(Ended::Hung);
         }
         // Wait for the pipe (or, once it is at its end, only for time), 50 ms at most, so the
         // child's end and the deadline are both seen promptly.
@@ -228,10 +224,26 @@ fn in_child(name: &str, deadline: Duration, rung: &mut dyn FnMut(&str) -> (&'sta
         let fds = if eof { &mut poll[..0] } else { &mut poll[..] };
         match blaze_sys::posix::io::poll(fds, Some(timeout)) {
             Ok(_) | Err(Errno::Intr) => {}
-            Err(error) => panic!("polling the rung's verdict: {error}"),
+            Err(error) => break Err(Stop::System("polling the rung's verdict", error)),
         }
         if !eof {
-            eof = drain(read_end, &mut text);
+            match drain(read_end, &mut text) {
+                Ok(done) => eof = done,
+                Err(error) => break Err(error),
+            }
+        }
+    };
+    // On timeout or pipe failure, `pid` is still our unreaped child and cannot be reused.
+    // It may have exited since the last waitpid, in which case we still need to reap it.
+    match blaze_sys::posix::signal::kill(pid, blaze_sys::posix::signal::SIGKILL) {
+        Ok(()) | Err(Errno::Srch) => {}
+        Err(error) => return Err(Stop::System("killing the rung's child", error)),
+    }
+    loop {
+        match blaze_sys::posix::proc::wait_pid(pid, blaze_sys::posix::proc::WaitFlags::NONE) {
+            Ok(Some(_)) => return outcome,
+            Ok(None) | Err(Errno::Intr) => {}
+            Err(error) => return Err(Stop::System("waitpid after kill", error)),
         }
     }
 }
@@ -240,10 +252,15 @@ fn in_child(name: &str, deadline: Duration, rung: &mut dyn FnMut(&str) -> (&'sta
 /// with `deadline`; each rung's line (tests/rungs/x.rs `table_line`) given to `line` the moment
 /// the rung ends, then the last line (the counts). One child at a time, so the lines are in
 /// the order of `names` whatever a child does.
-fn table(names: &[String], deadline: Duration, rung: &mut dyn FnMut(&str) -> (&'static str, String), line: &mut dyn FnMut(&str)) -> x::Counts {
+fn table(
+    names: &[String],
+    deadline: Duration,
+    rung: &mut dyn FnMut(&str) -> (&'static str, String),
+    line: &mut dyn FnMut(&str) -> Result<(), Stop>,
+) -> Result<x::Counts, Stop> {
     let mut counts = x::Counts::default();
     for name in names {
-        let (word, rest) = match in_child(name, deadline, rung) {
+        let (word, rest) = match in_child(name, deadline, rung)? {
             Ended::Said(said) => {
                 let (word, rest) = said.split_once(' ').unwrap_or((&said, ""));
                 match x::WORDS.iter().find(|w| **w == word) {
@@ -256,10 +273,10 @@ fn table(names: &[String], deadline: Duration, rung: &mut dyn FnMut(&str) -> (&'
             Ended::Silent(status) => ("CRASHED", format!("(exit status {status}, no verdict)")),
         };
         counts.add(word);
-        line(&x::table_line(name, word, &rest));
+        line(&x::table_line(name, word, &rest))?;
     }
-    line(&counts.last_line());
-    counts
+    line(&counts.last_line())?;
+    Ok(counts)
 }
 
 /// The run's exit status: 1 when any rung is WRONG, HUNG or CRASHED.
@@ -306,18 +323,20 @@ unsafe extern "C" {
 
 /// Whether this process has ever had a second thread.
 #[cfg(target_os = "macos")]
-fn threaded() -> bool {
+fn threaded() -> Result<bool, Stop> {
     // SAFETY: takes nothing, reads one flag of the threading library.
-    unsafe { pthread_is_threaded_np() != 0 }
+    Ok(unsafe { pthread_is_threaded_np() != 0 })
 }
 
 /// Whether this process has a second thread now. The ladder's one target is macOS
 /// (`crates::TRIPLE`); elsewhere the count is the kernel's: `Threads:` of /proc/self/status.
 #[cfg(not(target_os = "macos"))]
-fn threaded() -> bool {
-    let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
-    let threads = status.lines().find_map(|l| l.strip_prefix("Threads:")).expect("a Threads line");
-    threads.trim() != "1"
+fn threaded() -> Result<bool, Stop> {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| Stop::Io("reading /proc/self/status", e))?;
+    let Some(threads) = status.lines().find_map(|l| l.strip_prefix("Threads:")) else {
+        return Err(Stop::Io("/proc/self/status", std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Threads line")));
+    };
+    Ok(threads.trim() != "1")
 }
 
 fn run(heap: &'static blaze_own::Heap) -> Result<i32, Stop> {
@@ -338,13 +357,13 @@ fn run(heap: &'static blaze_own::Heap) -> Result<i32, Stop> {
     let names: Vec<String> = listed.into_iter().filter(|n| n.starts_with(&prefix)).collect();
     let out_error = |error| Stop::Out { path: out.clone(), error };
     let first = format!("FRONT2 X RUNGS: started, {} rungs, {secs} s each at most", names.len());
-    println!("{first}");
+    writeln!(std::io::stdout(), "{first}").map_err(|e| Stop::Io("writing standard output", e))?;
     std::fs::write(&out, format!("{first}\n")).map_err(out_error)?;
     let mut file = std::fs::OpenOptions::new().append(true).open(&out).map_err(out_error)?;
     let mut say = |line: &str| {
-        println!("{line}");
+        writeln!(std::io::stdout(), "{line}").map_err(|e| Stop::Io("writing standard output", e))?;
         // The table is the run's whole product: a line that cannot be kept stops it.
-        file.write_all(format!("{line}\n").as_bytes()).unwrap_or_else(|e| panic!("appending to {}: {e}", out.display()));
+        file.write_all(format!("{line}\n").as_bytes()).map_err(out_error)
     };
 
     // What the rungs share, once: the toolchain, and its library's names for each edition a
@@ -360,17 +379,17 @@ fn run(heap: &'static blaze_own::Heap) -> Result<i32, Stop> {
     if !editions.is_empty() {
         let started = Instant::now();
         let tc: &'static Toolchain = kept(Toolchain::open(&mut DirShelf::new(shelf.clone())).map_err(Stop::Toolchain)?);
-        say(&format!("FRONT2 X RUNGS: the toolchain's packs read in {:.1} s", started.elapsed().as_secs_f64()));
+        say(&format!("FRONT2 X RUNGS: the toolchain's packs read in {:.1} s", started.elapsed().as_secs_f64()))?;
         for edition in editions {
             let started = Instant::now();
             let library = library_of(tc, &edition)?;
-            say(&format!("FRONT2 X RUNGS: the toolchain library's names for edition {edition} resolved once in {:.1} s", started.elapsed().as_secs_f64()));
+            say(&format!("FRONT2 X RUNGS: the toolchain library's names for edition {edition} resolved once in {:.1} s", started.elapsed().as_secs_f64()))?;
             libraries.push((edition, library));
         }
     }
     // Every fork below rests on this (`in_child`): the resolve above ran on this thread
     // (`Serial`), and nothing else here starts one.
-    if threaded() {
+    if threaded()? {
         return Err(Stop::Threaded);
     }
 
@@ -386,7 +405,7 @@ fn run(heap: &'static blaze_own::Heap) -> Result<i32, Stop> {
         });
         x::verdict_line(&dir, verdict)
     };
-    let counts = table(&names, Duration::from_secs(secs), &mut rung, &mut say);
+    let counts = table(&names, Duration::from_secs(secs), &mut rung, &mut say)?;
     Ok(exit_status(&counts))
 }
 
@@ -394,9 +413,11 @@ fn main() {
     match run(blaze_own::Heap::process()) {
         Ok(status) => std::process::exit(status),
         Err(stop) => {
-            eprintln!("front2_rungs: {stop}");
+            let _ = writeln!(std::io::stderr(), "front2_rungs: {stop}");
             // Standard output too: the checker script shows it whole.
-            println!("FRONT2 X RUNGS: did not start: {stop}");
+            if let Err(error) = writeln!(std::io::stdout(), "FRONT2 X RUNGS: stopped: {stop}") {
+                let _ = writeln!(std::io::stderr(), "front2_rungs: writing standard output: {error}");
+            }
             std::process::exit(2);
         }
     }
@@ -404,7 +425,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Duration, Errno, Instant, exit_status, table};
 
     /// The parent's loop over three fake rungs: one says PASS, one sleeps past a 1 s deadline,
     /// one aborts. A hang and a crash each cost their own line, the lines are in rung order,
@@ -422,7 +443,7 @@ mod tests {
     /// these forks: the fake rungs allocate nothing and take no lock in the child (`in_child`'s
     /// doc), which is why they return a static word and an empty rest.
     #[test]
-    fn a_hang_and_a_crash_cost_one_line_each() {
+    fn a_hang_and_a_crash_cost_one_line_each() -> Result<(), String> {
         let names = ["x-1-passes", "x-2-sleeps", "x-3-aborts"].map(str::to_owned);
         let mut rung = |name: &str| -> (&'static str, String) {
             match name {
@@ -448,7 +469,9 @@ mod tests {
             with alloc = alloc {
                 lines.push(line.to_string());
             }
-        });
+            Ok(())
+        })
+        .map_err(|stop| stop.to_string())?;
         assert_eq!(
             lines.as_slice(),
             [
@@ -460,5 +483,6 @@ mod tests {
         );
         assert_ne!(exit_status(&counts), 0, "a HUNG or CRASHED rung fails the run");
         assert!(started.elapsed() < Duration::from_secs(10), "the sleeping child was killed at its deadline, not waited for");
+        Ok(())
     }
 }

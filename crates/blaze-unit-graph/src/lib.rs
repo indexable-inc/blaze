@@ -351,10 +351,44 @@ impl<T: PartialEq> PartialEq for Scratch<'_, T> {
 
 impl<T: Eq> Eq for Scratch<'_, T> {}
 
+/// Graph fixtures store the formatted string with its allocator grant.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn format_cap<'a>(alloc: Alloc<'a>, args: fmt::Arguments<'_>) -> Text<'a> {
+    blaze_own::text::format(alloc, args)
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success: {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 /// Index into the small test fixture world.
 #[cfg(test)]
 fn low_u32(value: usize) -> u32 {
-    u32::try_from(value).expect("fixture index fits in u32")
+    must_ok(u32::try_from(value), "fixture index fits in u32")
 }
 
 /// A unit: its position in [`UnitGraph::units`].

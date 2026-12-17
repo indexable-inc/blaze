@@ -10,6 +10,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (real core, alloc, std).
 
 
+use crate::test_assert::{Must, MustErr};
 use blaze_id::ContentId;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -25,17 +26,17 @@ use blaze_surface::{Namespace, PathKind};
 /// no evaluator, the refusal as printed.
 fn frozen_a(text: &str, evaluate: bool) -> Result<(ContentId, u128), String> {
     let alloc = Alloc::global();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/consts/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "consts", dir: "/consts/", root: "/consts/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let key_of = |ns: Namespace, n: &str| {
         let found = names::path(&names, names.root(0), ns, Written { kind: PathKind::Plain, segments: &[n] }, alloc).unwrap_or_else(|e| panic!("`{n}`: {e}"));
@@ -86,7 +87,7 @@ fn a_frozen_head_reads_its_constants_value() {
     assert_ne!(four, eight, "ORACLE (rule 21): `N` = 4 and 8 froze `A` alike");
     assert_ne!(const_value_digest(v4), const_value_digest(v8), "the value reads of 4 and 8 are alike");
     assert_eq!(four, commented, "a comment in `N`'s body that keeps its value moved `A`'s frozen head");
-    let refused = frozen_a(FOUR, false).expect_err("CONTROL: with no evaluator `A` froze");
+    let refused = frozen_a(FOUR, false).must_err("CONTROL: with no evaluator `A` froze");
     assert!(refused.contains("no constant evaluator"), "{refused}");
     println!("frozen consts: N = 4 and 8 move A; a comment keeps it; no evaluator: refused, and refused again unfrozen");
 }

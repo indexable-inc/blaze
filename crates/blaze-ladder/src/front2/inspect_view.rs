@@ -1834,7 +1834,10 @@ fn is_generic_method_name(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, ContextFile, InspectTarget, LineRange, OwnString, SemanticStatus, Vec, ViewOpts,
+        collect_import_hints, expand_use_tree, guard, inspect_file_view, render_llm_json, render_llm_view,
+    };
     use crate::front2::inspect::RUST_2024;
 
     fn test_alloc() -> Alloc<'static> {
@@ -1896,17 +1899,19 @@ pub fn step_once(limit: Deadline, now: u64) -> bool {
             crate_name: "my_core",
             text: dep_src,
         }];
-        let view = inspect_file_view(
-            "crates/app/src/sched.rs",
-            main_src,
-            RUST_2024,
-            InspectTarget::Lines(LineRange { start: 4, end: 8 }),
-            &ctx,
-            ViewOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect_file_view");
+        let view = crate::must_ok(
+            inspect_file_view(
+                "crates/app/src/sched.rs",
+                main_src,
+                RUST_2024,
+                InspectTarget::Lines(LineRange { start: 4, end: 8 }),
+                &ctx,
+                ViewOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect_file_view",
+        );
 
         assert_eq!(view.view_range, LineRange { start: 4, end: 8 });
         assert_eq!(view.module_doc.as_ref().map(OwnString::as_str), Some("Driver scheduler module."));
@@ -1943,17 +1948,19 @@ fn bump(v: u32) -> u32 {
     twice + 1
 }
 ";
-        let view = inspect_file_view(
-            "src/lib.rs",
-            src,
-            RUST_2024,
-            InspectTarget::Item("bump"),
-            &[],
-            ViewOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect bump");
+        let view = crate::must_ok(
+            inspect_file_view(
+                "src/lib.rs",
+                src,
+                RUST_2024,
+                InspectTarget::Item("bump"),
+                &[],
+                ViewOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect bump",
+        );
 
         assert!(matches!(view.semantic_status, SemanticStatus::Complete { checked: 1 }));
         assert!(view.hints.iter().any(|h| h.label.as_str() == ": u32"), "hints: {:?}", view.hints);

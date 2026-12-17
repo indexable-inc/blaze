@@ -32,6 +32,7 @@
 //! its writer (2026-11-21): written with the fix, compiled and run by the coordinator.
 
 
+use crate::test_assert::MustErr;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::NewFront;
 
@@ -350,7 +351,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ");
     println!("CONST CYCLE AT AN INSTANCE: {got:?}");
-    let why = got.expect_err("a constant that needs itself has no value (E0391)");
+    let why = got.must_err("a constant that needs itself has no value (E0391)");
     assert!(why.to_lowercase().contains("cycle"), "the refusal names a cycle: {why}");
     assert!(!why.contains("Nested"), "the cycle is the evaluator's, not today's missing evaluator: {why}");
 }

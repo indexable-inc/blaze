@@ -33,8 +33,6 @@ use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_scope::items_record::{ImplRow, SelfHead};
 use blaze_scope::resolve::Names;
 use blaze_surface::{FloatWidth, ImplFlags, IntWidth, UintWidth};
-#[cfg(test)]
-use blaze_ty::{ImplId, SelfShapeKey, TraitId};
 use blaze_typeck::{AssocItem, AssocKind, FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, Shape, UintTy};
 
 use super::heads::{CoherenceMarks, HeadError, Store, Want, with_lowered};
@@ -2579,7 +2577,7 @@ impl BucketIndex {
         if home.all == Home::Scoped {
             return out;
         }
-        let filed = self.negative.get().0.get(&trait_).map_or(&[] as &[_], |v| v.as_slice());
+        let filed: &[_] = self.negative.get().0.get(&trait_).map_or(&[], |v| v.as_slice());
         out.extend(filed.iter().filter(|(_, at)| fits(*at, shape)).map(|(k, _)| *k));
         self.keep_home(&mut out, home);
         out.sort_unstable();
@@ -2967,30 +2965,30 @@ mod trait_crates_tests {
         for shape in [Shape::Adt(k), Shape::Foreign(k), Shape::Dynamic(Some(k))] {
             assert_eq!(classify_shape_head(&shape), ShapeHead::Def(k), "{shape:?}");
 
-            let asked_heads = asked::heads_of_with_lib(shape, &lookup, alloc)
-                .expect("asked heads_of must resolve Def(k)");
+            let asked_heads = crate::must_ok(asked::heads_of_with_lib(shape, &lookup, alloc),
+                "asked heads_of must resolve Def(k)");
             assert_eq!(
                 asked_heads.as_slice(),
                 &[(Head::Named(lib_key), shape)],
                 "asked.rs must emit Head::Named(lib) for {shape:?}"
             );
 
-            let rec_shape = records::self_shape(shape, &lookup)
-                .expect("records self_shape must resolve Def(k)");
-            assert_eq!(rec_shape, SelfShape::new(S::Def(lib_key)).unwrap(), "{shape:?}");
+            let rec_shape = crate::must_ok(records::self_shape(shape, &lookup),
+                "records self_shape must resolve Def(k)");
+            assert_eq!(rec_shape, crate::must_ok(SelfShape::new(S::Def(lib_key)), "definition shape"), "{shape:?}");
 
-            let rec_asked = records::asked_shapes_with_lib(shape, &lookup, alloc)
-                .expect("records asked_shapes must resolve Def(k)");
+            let rec_asked = crate::must_ok(records::asked_shapes_with_lib(shape, &lookup, alloc),
+                "records asked_shapes must resolve Def(k)");
             assert_eq!(rec_asked.as_slice(), &[rec_shape], "{shape:?}");
         }
 
         // Marker-only `Dynamic(None)` classifies as `TableOnly(DynMarker)`: empty in `asked.rs`
         // (covered by `Head::Any` + unfiled), `S::DynMarker` in `records.rs`.
         assert_eq!(classify_shape_head(&Shape::Dynamic(None)), ShapeHead::TableOnly(TableOnlyShape::DynMarker));
-        let dyn_none_asked = asked::heads_of_with_lib(Shape::Dynamic(None), &lookup, alloc).unwrap();
+        let dyn_none_asked = crate::must_ok(asked::heads_of_with_lib(Shape::Dynamic(None), &lookup, alloc), "marker heads");
         assert!(dyn_none_asked.is_empty());
-        let dyn_none_rec = records::asked_shapes_with_lib(Shape::Dynamic(None), &lookup, alloc).unwrap();
-        assert_eq!(dyn_none_rec.as_slice(), &[SelfShape::new(S::DynMarker).unwrap()]);
+        let dyn_none_rec = crate::must_ok(records::asked_shapes_with_lib(Shape::Dynamic(None), &lookup, alloc), "marker shapes");
+        assert_eq!(dyn_none_rec.as_slice(), &[crate::must_ok(SelfShape::new(S::DynMarker), "marker shape")]);
 
         // Placeholder shapes (`OutRef`, `Union`, `Record`, `Param`, `FnDef`, `Opaque`) agree too.
         for placeholder in [
@@ -3002,9 +3000,9 @@ mod trait_crates_tests {
             Shape::Opaque(k),
         ] {
             assert_eq!(classify_shape_head(&placeholder), ShapeHead::Placeholder, "{placeholder:?}");
-            let a = asked::heads_of_with_lib(placeholder, &lookup, alloc).unwrap();
+            let a = crate::must_ok(asked::heads_of_with_lib(placeholder, &lookup, alloc), "placeholder heads");
             assert!(a.is_empty(), "{placeholder:?}");
-            let r = records::asked_shapes_with_lib(placeholder, &lookup, alloc).unwrap();
+            let r = crate::must_ok(records::asked_shapes_with_lib(placeholder, &lookup, alloc), "placeholder shapes");
             assert_eq!(r.as_slice(), &[SelfShape::PLACEHOLDER], "{placeholder:?}");
         }
     }
@@ -3012,7 +3010,11 @@ mod trait_crates_tests {
 
 #[cfg(test)]
 mod discipline_bucket_tests {
-    use super::*;
+    use super::{
+        Ask, BucketIndex, Buckets, Filed, HeadError, Home, Homes, Index, ItemKey, Keys,
+        LibKey, Local, Name, NamesSource, OwnedVec, Seen, Shape, Sight, Store, UintTy,
+        Unfilled, Want, checker_of, fits, prepare_home, shape_of, trait_crates, trait_home,
+    };
     use crate::front2::tables::head_tests::{Src, a, world_of};
     use blaze_id::ContentId;
 
@@ -3024,7 +3026,7 @@ mod discipline_bucket_tests {
                 found = Some(key);
             }
         });
-        found.expect("fixture declaration")
+        crate::must_some(found, "fixture declaration")
     }
 
     #[test]
@@ -3035,15 +3037,15 @@ mod discipline_bucket_tests {
         let (names, sized, frame) = world_of("#![no_std] pub trait Mark {} pub struct Data;");
         let mut store = Store::new(sized, frame, a());
         let mut keys = Keys::new_in(a());
-        let index = Index::from_source_in(names, &[0, 1], a()).unwrap();
+        let index = crate::must_ok(Index::from_source_in(names, &[0, 1], a()), "index fixture");
         let mark = item(names, "Mark");
         let data = item(names, "Data");
         let t = checker_of(mark);
         let s = Shape::Adt(checker_of(data));
         let n = Name::of("read");
         let b = Buckets::lazy_in(names, a());
-        b.answer_candidates(&store, t, s, Homes::ANY, Sight::PROGRAM, &[]).unwrap();
-        b.answer_inherent(&store, s, n, &[]).unwrap();
+        crate::must_ok(b.answer_candidates(&store, t, s, Homes::ANY, Sight::PROGRAM, &[]), "answer trait");
+        crate::must_ok(b.answer_inherent(&store, s, n, &[]), "answer inherent");
         assert!(b.impls_seen(t, s, Seen::From(0)).is_none());
         let mut buckets = Some(b);
         let mut r = Records {
@@ -3051,7 +3053,7 @@ mod discipline_bucket_tests {
             order: BuildOrder::AsAsked, consts: None,
         };
         for fill in [Fill::Impls(t, s, Seen::Program), Fill::Inherent(s, n)] {
-            make_for(&mut r, fill, t).unwrap();
+            crate::must_ok(make_for(&mut r, fill, t), "fill buckets");
         }
         assert!(!store.made(Want::Head(mark)));
         assert!(!store.made(Want::Head(data)));
@@ -3073,19 +3075,19 @@ mod discipline_bucket_tests {
         candidates.sort_unstable();
         assert_eq!(candidates.len(), 4);
         for &key in candidates.iter() {
-            store.ensure(names, &mut keys, Want::Impl(key)).unwrap();
+            crate::must_ok(store.ensure(names, &mut keys, Want::Impl(key)), "load impl");
         }
         let b = Buckets::lazy_in(names, a());
         for (shape, count) in [(Shape::Param, 1), (Shape::Uint(UintTy::U8), 2), (Shape::AnyInt, 3), (Shape::AnyFloat, 2)] {
-            b.answer_candidates(&store, t, shape, Homes::ANY, Sight::PROGRAM, &candidates).unwrap();
-            let ids = b.impls_of(t, shape).unwrap();
-            let fps = b.impl_fingerprints(t, shape).unwrap();
+            crate::must_ok(b.answer_candidates(&store, t, shape, Homes::ANY, Sight::PROGRAM, &candidates), "answer candidates");
+            let ids = crate::must_some(b.impls_of(t, shape), "candidate ids");
+            let fps = crate::must_some(b.impl_fingerprints(t, shape), "candidate fingerprints");
             assert_eq!(ids.len(), count);
             assert_eq!(fps.len(), count);
             assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
             let view = store.tys.view();
             for (id, fp) in ids.iter().zip(fps) {
-                let h = store.impls.get(id).unwrap();
+                let h = crate::must_some(store.impls.get(id), "impl head");
                 assert!(fits(shape_of(view, h.self_ty), shape));
                 assert_eq!(*fp, blaze_typeck::infer::fingerprint_portable_impl(view, h.self_ty, h.trait_args.list()));
             }
@@ -3112,35 +3114,35 @@ mod discipline_bucket_tests {
         let conflict = checker_of(item(names, "Conflict"));
         let ord = checker_of(item(names, "Ord"));
         let value = Shape::Adt(checker_of(item(names, "Value")));
-        let external = Shape::Dynamic(Some(checker_of(sized.expect("core Sized"))));
+        let external = Shape::Dynamic(Some(checker_of(crate::must_some(sized, "core Sized"))));
 
         assert!(matches!(prepare_home(names, &mut keys, &mut store, Ask::Trait(conflict, value)), Err(HeadError::Item(..))));
-        prepare_home(names, &mut keys, &mut store, Ask::Trait(ord, value)).unwrap();
-        let rust = trait_home(names, &keys, &store, ord, value).unwrap();
+        crate::must_ok(prepare_home(names, &mut keys, &mut store, Ask::Trait(ord, value)), "prepare Ord");
+        let rust = crate::must_ok(trait_home(names, &keys, &store, ord, value), "Ord home");
         assert_eq!(rust, Homes { local: Local::In(0), ..trait_crates(Some(0), value, Local::In(0), (1, false)) });
 
         let mut buckets = Buckets::lazy_in(names, a());
         let scoped = Ask::Trait(codec, external);
-        prepare_home(names, &mut keys, &mut store, scoped).unwrap();
-        let lexical = trait_home(names, &keys, &store, codec, external).unwrap();
+        crate::must_ok(prepare_home(names, &mut keys, &mut store, scoped), "prepare scoped trait");
+        let lexical = crate::must_ok(trait_home(names, &keys, &store, codec, external), "scoped home");
         assert_eq!(lexical, Homes::one(Home::Scoped));
-        assert_eq!(buckets.admit_shared(names, &keys, lexical, scoped, a()).unwrap(), 0);
+        assert_eq!(crate::must_ok(buckets.admit_shared(names, &keys, lexical, scoped, a()), "shared admission"), 0);
         assert_eq!(buckets.admit(names, lexical), 0);
-        assert_eq!(buckets.admit_asked(names, &keys, lexical, scoped).unwrap(), 0);
+        assert_eq!(crate::must_ok(buckets.admit_asked(names, &keys, lexical, scoped), "scoped admission"), 0);
         assert_eq!(buckets.crates_asked(), 0);
         assert_eq!(buckets.bucket_asks(), 0);
 
         let ask = Ask::Trait(law, external);
-        prepare_home(names, &mut keys, &mut store, ask).unwrap();
-        let home = trait_home(names, &keys, &store, law, external).unwrap();
+        crate::must_ok(prepare_home(names, &mut keys, &mut store, ask), "prepare Law");
+        let home = crate::must_ok(trait_home(names, &keys, &store, law, external), "Law home");
         assert_eq!(home, Homes { local: Local::Owned(1), ..Homes::one(Home::In(1, None)) });
-        buckets.admit_asked(names, &keys, home, ask).unwrap();
+        crate::must_ok(buckets.admit_asked(names, &keys, home, ask), "admit Law");
         assert_eq!(buckets.crates_asked_sorted().as_slice(), &[1]);
         assert!(trait_home(names, &keys, &store, law, Shape::Param).is_err());
 
-        let local = trait_home(names, &keys, &store, law, value).unwrap();
+        let local = crate::must_ok(trait_home(names, &keys, &store, law, value), "local Law home");
         assert_eq!(local.local, Local::Owned(0));
-        buckets.admit_shared(names, &keys, local, Ask::Trait(law, value), a()).unwrap();
+        crate::must_ok(buckets.admit_shared(names, &keys, local, Ask::Trait(law, value), a()), "admit local Law");
         assert_eq!(buckets.trait_candidates(law, value, local).len(), 1);
     }
 
@@ -3156,16 +3158,16 @@ mod discipline_bucket_tests {
         let s = Shape::Adt(checker_of(item(names, "Data")));
         let mut key = None;
         names.each_impl(0, &mut |at| key = Some(at.key));
-        let key = key.expect("Codec impl");
-        store.ensure(names, &mut keys, Want::Impl(key)).unwrap();
+        let key = crate::must_some(key, "Codec impl");
+        crate::must_ok(store.ensure(names, &mut keys, Want::Impl(key)), "load Codec impl");
         let mut b = Buckets::lazy_in(names, a());
-        let home = trait_home(names, &keys, &store, t, s).unwrap();
-        b.answer(&store, t, s, home, Sight::PROGRAM).unwrap();
-        assert!(b.impls_of(t, s).unwrap().is_empty());
+        let home = crate::must_ok(trait_home(names, &keys, &store, t, s), "Codec home");
+        crate::must_ok(b.answer(&store, t, s, home, Sight::PROGRAM), "answer without witness");
+        assert!(crate::must_some(b.impls_of(t, s), "empty impl list").is_empty());
         b.witnesses_mut().register(t, s, None, key);
-        b.answer(&store, t, s, home, Sight::PROGRAM).unwrap();
-        assert_eq!(b.impls_of(t, s).unwrap(), &[checker_of(key)]);
-        assert_eq!(b.impl_fingerprints(t, s).unwrap().len(), 1);
+        crate::must_ok(b.answer(&store, t, s, home, Sight::PROGRAM), "answer with witness");
+        assert_eq!(crate::must_some(b.impls_of(t, s), "witness impl"), &[checker_of(key)]);
+        assert_eq!(crate::must_some(b.impl_fingerprints(t, s), "witness fingerprint").len(), 1);
         assert_eq!(b.crates_asked(), 0);
     }
 
@@ -3200,15 +3202,15 @@ mod discipline_bucket_tests {
         b.witnesses_mut().register(t, s, None, local);
         let (_, sized, frame) = world_of("#![no_std]");
         let store = Store::new(sized, frame, a());
-        b.answer(&store, t, s, scoped, Sight::PROGRAM).unwrap();
-        assert!(b.trait_gap(t, s).unwrap().1.contains("ambiguous scoped witnesses"));
-        b.with_named_witness(t, s, json, |inner| {
+        crate::must_ok(b.answer(&store, t, s, scoped, Sight::PROGRAM), "answer scoped query");
+        assert!(crate::must_some(b.trait_gap(t, s), "ambiguous witness gap").1.contains("ambiguous scoped witnesses"));
+        crate::must_ok(b.with_named_witness(t, s, json, |inner| {
             assert!(inner.impls_of(t, s).is_none());
             assert!(inner.impl_fingerprints(t, s).is_none());
             assert_eq!(inner.trait_candidates(t, s, scoped).as_slice(), &[remote]);
             assert_eq!(inner.answer(&store, t, s, scoped, Sight::PROGRAM), Err(Unfilled::Impl(remote)));
             assert!(inner.scoped_answers.borrow().is_empty());
-        }).unwrap();
+        }), "resolve named witness");
         assert!(b.trait_candidates(t, s, scoped).is_empty());
     }
 }

@@ -14,6 +14,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (real core, alloc, std).
 
 
+use crate::test_assert::{Must, MustErr};
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::head_record::HeadAt;
@@ -36,17 +37,17 @@ struct Members {
 
 fn members_of(text: &str) -> Members {
     let alloc = Alloc::global();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/gaps/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "gaps", dir: "/gaps/", root: "/gaps/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let found = names::path(&names, names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Tr"] }, alloc).unwrap_or_else(|e| panic!("`Tr`: {e}"));
     let tr = found.whole(1).unwrap_or_else(|| panic!("`Tr` not named")).key;
@@ -90,7 +91,7 @@ fn one_members_constant_is_that_members_gap() {
     let [first, bad, third] = got.seeded;
     assert_eq!(first, Ok(()), "ORACLE: `first` (its signature holds no constant) was refused with `bad`");
     assert_eq!(third, Ok(()), "ORACLE: `third` (its signature holds no constant) was refused with `bad`");
-    let why = bad.expect_err("ORACLE: `bad`, whose type holds a constant that does not evaluate, is a head");
+    let why = bad.must_err("ORACLE: `bad`, whose type holds a constant that does not evaluate, is a head");
     // The reason a body calling `bad` is refused for: the constant by name and why.
     assert!(why.contains("BAD"), "`bad`'s gap does not name the constant: {why}");
 

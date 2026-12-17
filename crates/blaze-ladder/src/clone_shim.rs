@@ -656,7 +656,7 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         // 30 + 30 + 30 + 14 + 3 + 5 + 5 = 117
-        assert_eq!(got.unwrap(), 117);
+        assert_eq!(crate::must_ok(got, "run clone fixture"), 117);
     }
 
     #[test]
@@ -683,7 +683,7 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         // 10 + 7 + 10 + 12 = 39
-        assert_eq!(got.unwrap(), 39);
+        assert_eq!(crate::must_ok(got, "run clone fixture"), 39);
     }
 
     #[test]
@@ -704,7 +704,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(got.unwrap(), 107);
+        assert_eq!(crate::must_ok(got, "run clone fixture"), 107);
     }
 
     #[test]
@@ -739,7 +739,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(clone_res.unwrap(), 84);
+        assert_eq!(crate::must_ok(clone_res, "run clone fixture"), 84);
     }
 
     #[test]
@@ -851,7 +851,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(got.unwrap(), 147);
+        assert_eq!(crate::must_ok(got, "run clone fixture"), 147);
     }
 
     const STRUCTURAL_PRELUDE: &str = "
@@ -984,7 +984,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(got.unwrap(), 45);
+        assert_eq!(crate::must_ok(got, "run clone fixture"), 45);
     }
 
     #[test]
@@ -1021,7 +1021,7 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         // score = 7 + 7 = 14; finish = 7 + 7 = 14; total = 28
-        assert_eq!(ok.unwrap(), 28);
+        assert_eq!(crate::must_ok(ok, "run clone fixture"), 28);
 
         let no_clone = run_structural(
             BLAZE,
@@ -1072,7 +1072,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(crate::must_ok(ok, "run clone fixture"), 42);
     }
 
     #[test]
@@ -1095,7 +1095,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(ok.unwrap(), 15);
+        assert_eq!(crate::must_ok(ok, "run clone fixture"), 15);
 
         let no_copy = run_structural(
             BLAZE,
@@ -1150,34 +1150,35 @@ fn clone_plan_keys_the_solver_answer_and_grounded_captures() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut types = PortableTys::new_in(alloc);
-    let param = types.intern(PNode::Param(0)).unwrap();
-    let flag = types.intern(PNode::Bool).unwrap();
-    let fields = types.intern_list(&[flag, param]).unwrap();
-    let env = types.intern(PNode::Tuple(fields)).unwrap();
-    let io = types.intern_list(&[flag]).unwrap();
-    let sig = types.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
-    let empty = types.intern(PNode::Tuple(List::EMPTY)).unwrap();
-    let byte = types.intern(PNode::Uint(UintTy::U8)).unwrap();
-    let wide = types.intern(PNode::Uint(UintTy::U64)).unwrap();
-    let byte_fields = types.intern_list(&[byte]).unwrap();
-    let wide_fields = types.intern_list(&[wide]).unwrap();
-    let byte_env = types.intern(PNode::Tuple(byte_fields)).unwrap();
-    let wide_env = types.intern(PNode::Tuple(wide_fields)).unwrap();
+    let param = crate::must_ok(types.intern(PNode::Param(0)), "intern param");
+    let flag = crate::must_ok(types.intern(PNode::Bool), "intern flag");
+    let fields = crate::must_ok(types.intern_list(&[flag, param]), "intern fields");
+    let env = crate::must_ok(types.intern(PNode::Tuple(fields)), "intern env");
+    let io = crate::must_ok(types.intern_list(&[flag]), "intern io");
+    let sig = crate::must_ok(types.intern(PNode::FnPtr(io, FnPtrHeader::RUST)), "intern sig");
+    let empty = crate::must_ok(types.intern(PNode::Tuple(List::EMPTY)), "intern empty");
+    let byte = crate::must_ok(types.intern(PNode::Uint(UintTy::U8)), "intern byte");
+    let wide = crate::must_ok(types.intern(PNode::Uint(UintTy::U64)), "intern wide");
+    let byte_fields = crate::must_ok(types.intern_list(&[byte]), "intern byte fields");
+    let wide_fields = crate::must_ok(types.intern_list(&[wide]), "intern wide fields");
+    let byte_env = crate::must_ok(types.intern(PNode::Tuple(byte_fields)), "intern byte env");
+    let wide_env = crate::must_ok(types.intern(PNode::Tuple(wide_fields)), "intern wide env");
     let facts = Facts(ClosureFacts { types: types.view(), kind: blaze_build::FnTrait::Fn, sig, env });
     let mut ground = PortableTys::new_in(alloc);
-    let ch = ground.intern(PNode::Char).unwrap();
-    let args = ground.intern_list(&[ch]).unwrap();
+    let ch = crate::must_ok(ground.intern(PNode::Char), "intern ch");
+    let args = crate::must_ok(ground.intern_list(&[ch]), "intern args");
     let clone = ItemKey(1);
     let copy = ItemKey(2);
     let owner = ItemKey(3);
 
     // Same tuple, closure identity and Copy answer, different capture ABI.
-    let closure = ground.intern(PNode::Closure { owner, ordinal: 0, args }).unwrap();
-    let tuple = PNode::Tuple(ground.intern_list(&[closure]).unwrap());
-    let shim = CloneShim::of(clone, ground.intern(tuple).unwrap(), tuple).unwrap();
+    let closure = crate::must_ok(ground.intern(PNode::Closure { owner, ordinal: 0, args }), "intern closure");
+    let tuple = PNode::Tuple(crate::must_ok(ground.intern_list(&[closure]), "intern closure fields"));
+    let tuple_ty = crate::must_ok(ground.intern(tuple), "intern tuple");
+    let shim = crate::must_some(CloneShim::of(clone, tuple_ty, tuple), "tuple clone shim");
     let [small, large] = [byte_env, wide_env].map(|env| {
         let changed = Facts(ClosureFacts { env, ..facts.0 });
-        shim.plan(Some(copy), &changed, &mut ground, alloc, |_, _, _| Ok(true)).unwrap()
+        crate::must_ok(shim.plan(Some(copy), &changed, &mut ground, alloc, |_, _, _| Ok(true)), "plan changed captures")
     });
     assert!(small.bytes && large.bytes);
     assert_ne!(small.key_args, large.key_args);
@@ -1187,32 +1188,34 @@ fn clone_plan_keys_the_solver_answer_and_grounded_captures() {
         PNode::Adt(owner, args), PNode::Closure { owner, ordinal: 0, args },
         PNode::FnDef(owner, args), PNode::FnPtr(args, FnPtrHeader::RUST),
     ] {
-        let me = ground.intern(node).unwrap();
-        let called = Instance { item: clone, args: ground.intern_list(&[me]).unwrap() };
-        let shim = recognize(Some(clone), called, &ground, true).unwrap().unwrap();
-        assert_eq!(recognize(Some(clone), called, &ground, false).unwrap().is_none(), matches!(node, PNode::Adt(..)));
+        let me = crate::must_ok(ground.intern(node), "intern receiver");
+        let called = Instance { item: clone, args: crate::must_ok(ground.intern_list(&[me]), "receiver arguments") };
+        let recognized = crate::must_ok(recognize(Some(clone), called, &ground, true), "recognize with ADTs");
+        let shim = crate::must_some(recognized, "clone shim");
+        let without_adts = crate::must_ok(recognize(Some(clone), called, &ground, false), "recognize without ADTs");
+        assert_eq!(without_adts.is_none(), matches!(node, PNode::Adt(..)));
         let always = matches!(node, PNode::FnDef(..) | PNode::FnPtr(..));
-        let no_copy = shim.plan(None, &facts, &mut ground, alloc, |_, _, _| unreachable!()).unwrap();
+        let no_copy = crate::must_ok(shim.plan(None, &facts, &mut ground, alloc, |_, _, _| unreachable!()), "plan without Copy");
         assert_eq!(no_copy.bytes, always);
-        let yes = shim.plan(Some(copy), &facts, &mut ground, alloc, |_, _, _| Ok(true)).unwrap();
+        let yes = crate::must_ok(shim.plan(Some(copy), &facts, &mut ground, alloc, |_, _, _| Ok(true)), "plan with Copy");
         let mut count = 0;
-        let no = shim.plan(Some(copy), &facts, &mut ground, alloc, |trait_, ty, table| {
+        let no = crate::must_ok(shim.plan(Some(copy), &facts, &mut ground, alloc, |trait_, ty, table| {
             assert_eq!(trait_, copy);
             count += 1;
             if matches!(node, PNode::Closure { .. }) {
-                assert_eq!(table.view().node(ty).unwrap(), if count == 1 { PNode::Bool } else { PNode::Char });
+                assert_eq!(crate::must_ok(table.view().node(ty), "capture type"), if count == 1 { PNode::Bool } else { PNode::Char });
                 return Ok(ty != ch);
             }
             assert_eq!(ty, me);
             Ok(false)
-        }).unwrap();
+        }), "plan non-Copy receiver");
         assert_eq!(count, if always { 0 } else if matches!(node, PNode::Closure { .. }) { 2 } else { 1 });
         assert!(yes.bytes);
         assert_eq!(no.bytes, always);
         assert_eq!(yes.key_args == no.key_args, always);
         if matches!(node, PNode::Closure { .. }) {
             let uncaptured = Facts(ClosureFacts { env: empty, ..facts.0 });
-            let other = shim.plan(Some(copy), &uncaptured, &mut ground, alloc, |_, _, _| unreachable!()).unwrap();
+            let other = crate::must_ok(shim.plan(Some(copy), &uncaptured, &mut ground, alloc, |_, _, _| unreachable!()), "plan empty closure");
             assert!(other.bytes);
             assert_ne!(other.key_args, yes.key_args);
         }

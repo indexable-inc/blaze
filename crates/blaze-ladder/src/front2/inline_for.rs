@@ -4908,7 +4908,13 @@ pub fn specialize_generic_inline_fors<'n>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AggShape, Alloc, Covariant, FieldLayouts, FieldSpec, InlineForKind, InlineForSpellings,
+        ItemKey, Mutbl, PNode, PTy, PortableTys, ReflectionFacts, String, Vec, fields_meta_site,
+        format_into, parse_tag_attr_str, render_fields_unrolled, render_zip_unrolled,
+        retain_outermost_sites, synth_spec_key, tc, with_adt_spellings, write_ascii_lower,
+        write_kebab_case, write_screaming_case, write_snake_case, zip_fields_match,
+    };
     use crate::refusal::SourceFile;
     use crate::run::{NewFront, RunError, run};
     use blaze_typeck::zir::{Refused, Types, no_const_arg, to_typeck};
@@ -6061,9 +6067,11 @@ pub extern \"C\" fn main() -> i32 {
             assert!(false, "expected InlineForKind::Fields for site 0");
             return;
         };
-        let meta0 = fields_meta_site(&view, site0, alloc).expect("analyze descriptor");
-        let rendered_named = render_fields_unrolled(&view, &meta0, ty0, &named_fields, alloc)
-            .expect("render named fields_of");
+        let meta0 = crate::must_ok(fields_meta_site(&view, site0, alloc), "analyze descriptor");
+        let rendered_named = crate::must_ok(
+            render_fields_unrolled(&view, &meta0, ty0, &named_fields, alloc),
+            "render named fields_of",
+        );
         assert!(rendered_named.as_str().contains("ty_name: \"u32\""), "{}", rendered_named.as_str());
         assert!(rendered_named.as_str().contains("ty_name: \"i64\""), "{}", rendered_named.as_str());
         assert!(rendered_named.as_str().contains("&x.hp;"), "{}", rendered_named.as_str());
@@ -6075,8 +6083,10 @@ pub extern \"C\" fn main() -> i32 {
 
         // 2. Tuple struct fields: `p.0.[f]` -> `p.0 .1` (space prevents float-token merge!).
         let tuple_fields = [mk("0", "0", "u32"), mk("1", "1", "bool")];
-        let rendered_tuple = render_fields_unrolled(&view, &meta0, ty0, &tuple_fields, alloc)
-            .expect("render tuple fields_of");
+        let rendered_tuple = crate::must_ok(
+            render_fields_unrolled(&view, &meta0, ty0, &tuple_fields, alloc),
+            "render tuple fields_of",
+        );
         assert!(rendered_tuple.as_str().contains("offset_of(T, 0)"), "{}", rendered_tuple.as_str());
         assert!(rendered_tuple.as_str().contains("offset_of(T, 1)"), "{}", rendered_tuple.as_str());
         assert!(rendered_tuple.as_str().contains("x.0 = arr[0];"), "{}", rendered_tuple.as_str());
@@ -6088,9 +6098,11 @@ pub extern \"C\" fn main() -> i32 {
             assert!(false, "expected InlineForKind::Fields for site 1");
             return;
         };
-        let meta1 = fields_meta_site(&view, site1, alloc).expect("analyze record pattern");
-        let rendered_pat = render_fields_unrolled(&view, &meta1, ty1, &named_fields, alloc)
-            .expect("render destructured fields_of");
+        let meta1 = crate::must_ok(fields_meta_site(&view, site1, alloc), "analyze record pattern");
+        let rendered_pat = crate::must_ok(
+            render_fields_unrolled(&view, &meta1, ty1, &named_fields, alloc),
+            "render destructured fields_of",
+        );
         assert!(rendered_pat.as_str().contains("let ty_name: &'static str = \"u32\";"), "{}", rendered_pat.as_str());
         assert!(rendered_pat.as_str().contains("let ty_name: &'static str = \"i64\";"), "{}", rendered_pat.as_str());
     }
@@ -6363,22 +6375,22 @@ pub extern \"C\" fn main() -> i32 {
     #[test]
     fn reflection_array_requires_a_concrete_usize_length() {
         let alloc = Alloc::global();
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
         let store = super::super::heads::Store::new(None, &frame, alloc);
         let facts = ReflectionFacts(&store);
         let mut tys = PortableTys::new_in(alloc);
-        let byte = tys.intern(PNode::Uint(tc::UintTy::U8)).expect("u8");
-        let n = tys.intern(PNode::ConstParam(0)).expect("N");
-        let array = tys.intern(PNode::Array(byte, n)).expect("[u8; N]");
+        let byte = crate::must_ok(tys.intern(PNode::Uint(tc::UintTy::U8)), "u8");
+        let n = crate::must_ok(tys.intern(PNode::ConstParam(0)), "N");
+        let array = crate::must_ok(tys.intern(PNode::Array(byte, n)), "[u8; N]");
         let mut fields = FieldLayouts::new(alloc);
         assert!(fields.size_align(&facts, tys.view(), array).is_err());
 
-        let usize_ty = fields.ground.intern(PNode::Uint(tc::UintTy::Usize)).expect("usize");
-        let zero = fields.ground.intern(PNode::ConstValue { ty: usize_ty, bits: 0 }).expect("0");
+        let usize_ty = crate::must_ok(fields.ground.intern(PNode::Uint(tc::UintTy::Usize)), "usize");
+        let zero = crate::must_ok(fields.ground.intern(PNode::ConstValue { ty: usize_ty, bits: 0 }), "0");
         fields.args.push_in(zero);
         assert_eq!(fields.size_align(&facts, tys.view(), array), Ok((0, 1)));
-        let bad = tys.intern(PNode::ConstValue { ty: byte, bits: 3 }).expect("3u8");
-        let wrong = tys.intern(PNode::Array(byte, bad)).expect("[u8; 3u8]");
+        let bad = crate::must_ok(tys.intern(PNode::ConstValue { ty: byte, bits: 3 }), "3u8");
+        let wrong = crate::must_ok(tys.intern(PNode::Array(byte, bad)), "[u8; 3u8]");
         assert!(fields.size_align(&facts, tys.view(), wrong).is_err());
     }
 
@@ -6548,30 +6560,34 @@ pub extern \"C\" fn main() -> i32 {
     fn synth_spec_key_distinguishes_fn_ptr_headers_and_fails_closed_on_walk_cap() {
         let alloc = Alloc::global();
         let mut tys = tc::PortableTys::new_in(alloc);
-        let u8_ty = tys.intern(PNode::Uint(tc::UintTy::U8)).expect("u8");
-        let bool_ty = tys.intern(PNode::Bool).expect("bool");
-        let unit_list = tys.intern_list(&[]).expect("unit list");
-        let unit_ty = tys.intern(PNode::Tuple(unit_list)).expect("unit");
-        let io = tys.intern_list(&[u8_ty, unit_ty]).expect("io");
+        let u8_ty = crate::must_ok(tys.intern(PNode::Uint(tc::UintTy::U8)), "u8");
+        let bool_ty = crate::must_ok(tys.intern(PNode::Bool), "bool");
+        let unit_list = crate::must_ok(tys.intern_list(&[]), "unit list");
+        let unit_ty = crate::must_ok(tys.intern(PNode::Tuple(unit_list)), "unit");
+        let io = crate::must_ok(tys.intern_list(&[u8_ty, unit_ty]), "io");
 
-        let safe_rust = tys
-            .intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::Rust, safety: tc::Safety::Safe, c_variadic: false }))
-            .expect("fn(u8)");
-        let unsafe_rust = tys
-            .intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::Rust, safety: tc::Safety::Unsafe, c_variadic: false }))
-            .expect("unsafe fn(u8)");
-        let safe_c = tys
-            .intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::C, safety: tc::Safety::Safe, c_variadic: false }))
-            .expect("extern C fn(u8)");
-        let variadic_c = tys
-            .intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::C, safety: tc::Safety::Safe, c_variadic: true }))
-            .expect("extern C fn(u8, ...)");
+        let safe_rust = crate::must_ok(
+            tys.intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::Rust, safety: tc::Safety::Safe, c_variadic: false })),
+            "fn(u8)",
+        );
+        let unsafe_rust = crate::must_ok(
+            tys.intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::Rust, safety: tc::Safety::Unsafe, c_variadic: false })),
+            "unsafe fn(u8)",
+        );
+        let safe_c = crate::must_ok(
+            tys.intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::C, safety: tc::Safety::Safe, c_variadic: false })),
+            "extern C fn(u8)",
+        );
+        let variadic_c = crate::must_ok(
+            tys.intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::C, safety: tc::Safety::Safe, c_variadic: true })),
+            "extern C fn(u8, ...)",
+        );
 
         let orig = ItemKey(0x5555);
-        let k_safe_rust = synth_spec_key(orig, &[safe_rust], tys.view(), alloc).expect("safe rust key");
-        let k_unsafe_rust = synth_spec_key(orig, &[unsafe_rust], tys.view(), alloc).expect("unsafe rust key");
-        let k_safe_c = synth_spec_key(orig, &[safe_c], tys.view(), alloc).expect("safe C key");
-        let k_variadic_c = synth_spec_key(orig, &[variadic_c], tys.view(), alloc).expect("variadic C key");
+        let k_safe_rust = crate::must_ok(synth_spec_key(orig, &[safe_rust], tys.view(), alloc), "safe rust key");
+        let k_unsafe_rust = crate::must_ok(synth_spec_key(orig, &[unsafe_rust], tys.view(), alloc), "unsafe rust key");
+        let k_safe_c = crate::must_ok(synth_spec_key(orig, &[safe_c], tys.view(), alloc), "safe C key");
+        let k_variadic_c = crate::must_ok(synth_spec_key(orig, &[variadic_c], tys.view(), alloc), "variadic C key");
 
         assert_ne!(k_safe_rust, k_unsafe_rust);
         assert_ne!(k_safe_rust, k_safe_c);
@@ -6581,8 +6597,8 @@ pub extern \"C\" fn main() -> i32 {
         // Two 2047-element tuples consume 2048 visits each = 4096 = MAX_TY_WALK; adding a 3rd arg
         // exceeds MAX_TY_WALK and MUST refuse rather than colliding on a truncated hash.
         let elems = std::vec![u8_ty; 2047];
-        let big_list = tys.intern_list(&elems).expect("big tuple list");
-        let big_tuple = tys.intern(PNode::Tuple(big_list)).expect("big tuple");
+        let big_list = crate::must_ok(tys.intern_list(&elems), "big tuple list");
+        let big_tuple = crate::must_ok(tys.intern(PNode::Tuple(big_list)), "big tuple");
         assert!(synth_spec_key(orig, &[big_tuple, big_tuple], tys.view(), alloc).is_ok());
         assert!(
             synth_spec_key(orig, &[big_tuple, big_tuple, u8_ty], tys.view(), alloc).is_err(),

@@ -1164,8 +1164,8 @@ fn main() {}
 fn verdicts_in(source: &'static str, names_wanted: &[&str], clean_types: bool) -> Vec<(String, Verdict, String)> {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/linear/src/main.rs";
     let files = [(root.to_owned(), source.to_owned())];
     let user = UserCrate {
@@ -1173,14 +1173,14 @@ fn verdicts_in(source: &'static str, names_wanted: &[&str], clean_types: bool) -
         dir: "/linear/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: source }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
     let mut out = Vec::new();
     let mut world = match ProjectWorld::new(&names, &frame, &sources, alloc) {
         Ok(w) => w,
@@ -1195,7 +1195,7 @@ fn verdicts_in(source: &'static str, names_wanted: &[&str], clean_types: bool) -
         Err(e) => panic!("body checker: {e:?}"),
     };
     for &name in names_wanted {
-        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect("fixture body");
+        let key = crate::must_some(names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)), "fixture body");
         let (types, borrows) = world.check_borrows(BodyRef::Free(key), alloc);
         if clean_types {
             assert!(types.is_clean(), "{name}'s types: {types:?}");
@@ -1214,8 +1214,8 @@ fn verdicts_in(source: &'static str, names_wanted: &[&str], clean_types: bool) -
 fn shown_for(name: &str) -> String {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/linear/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
@@ -1223,16 +1223,16 @@ fn shown_for(name: &str) -> String {
         dir: "/linear/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
-    let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect("fixture body");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
+    let key = crate::must_some(names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)), "fixture body");
     let mut shown = String::new();
     let (types, _) = world.check_borrows_shown(BodyRef::Free(key), &mut shown, alloc);
     assert!(types.is_clean(), "{name}'s types: {types:?}");
@@ -1248,15 +1248,15 @@ fn the_marks_dump_names_marked_and_holding_types() {
     std::println!("{shown}");
     assert!(shown.contains("linear marks of the types the body reaches"), "the dump's head: {shown}");
     let line = |needle: &str| shown.lines().find(|l| l.contains("marked ") && l.contains(needle)).map(str::to_owned);
-    let txn = line("Txn:").expect("a line for `Txn`");
+    let txn = crate::must_some(line("Txn:"), "a line for `Txn`");
     assert!(txn.contains("mark linear"), "`Txn` is marked linear: {txn}");
-    let wrap = line("Wrap:").expect("a line for `Wrap`");
+    let wrap = crate::must_some(line("Wrap:"), "a line for `Wrap`");
     assert!(wrap.contains("mark -") && wrap.contains("holds L"), "`Wrap` holds a linear value: {wrap}");
     assert!(wrap.contains("via v0.f0 L") && wrap.contains("Txn"), "`Wrap` holds it through field 0, a `Txn`: {wrap}");
 }
 
 fn of<'r>(rows: &'r [(String, Verdict)], n: &str) -> &'r Verdict {
-    &rows.iter().find(|r| r.0 == n).expect("checked above").1
+    &crate::must_some(rows.iter().find(|r| r.0 == n), "checked above").1
 }
 
 fn accepted(rows: &[(String, Verdict)], n: &str) {
@@ -1513,7 +1513,7 @@ fn an_ungathered_adt_is_named_by_path() {
     use blaze_borrow::lower::linear::MetAt;
     use blaze_ladder::front2::borrows::Words;
     let mut path = Words::EMPTY;
-    write!(path, "linear::Store (key 0102030405)").expect("fits");
+    crate::must_ok(write!(path, "linear::Store (key 0102030405)"), "fits");
     let r = BorrowRefused::LinearUngathered { adt: blaze_typeck::ItemKey(7), path, at: MetAt::Range { lo: 3, hi: 9 } };
     let said = format!("{r}");
     assert!(said.starts_with("[LinearUngathered] `linear::Store (key 0102030405)` met at 3..9; "), "{said}");
@@ -1533,13 +1533,13 @@ fn an_ungathered_adt_is_named_by_path() {
 #[test]
 fn a_copy_impl_of_a_marked_type_is_refused_at_its_head() {
     let rows = verdicts_in(COPY_SOURCE, &["uses_copy_marked", "uses_moved_marked"], false);
-    let said = |n: &str| rows.iter().find(|r| r.0 == n).expect("checked above").2.clone();
+    let said = |n: &str| crate::must_some(rows.iter().find(|r| r.0 == n), "checked above").2.clone();
     let refusal = "`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type";
     let copy = said("uses_copy_marked");
     assert!(copy.contains(refusal), "`uses_copy_marked`: the head's refusal said: {copy}");
     let moved = said("uses_moved_marked");
     assert!(!moved.contains(refusal), "`uses_moved_marked`: nothing of the refusal: {moved}");
-    let (codes, refused, _) = &rows.iter().find(|r| r.0 == "uses_moved_marked").expect("checked above").1;
+    let (codes, refused, _) = &crate::must_some(rows.iter().find(|r| r.0 == "uses_moved_marked"), "checked above").1;
     assert!(!codes.contains(&"must_handle") && refused.is_none(), "`uses_moved_marked` accepted: {moved}");
 }
 
@@ -1816,8 +1816,8 @@ fn main() {}
 fn consumes_attribute_on_self_and_value_params() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/linear/src/main.rs";
     let files = [(root.to_owned(), CONSUMES_SELF_SOURCE.to_owned())];
     let user = UserCrate {
@@ -1825,23 +1825,23 @@ fn consumes_attribute_on_self_and_value_params() {
         dir: "/linear/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: CONSUMES_SELF_SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
 
-    let impl_key = names
+    let Some(impl_key) = names
         .items(0)
         .find_map(|(key, _, _)| {
             let item = names.item_text(key)?;
             (item.name.is_none() && item.text.contains("impl Handle")).then_some(key)
         })
-        .expect("impl Handle");
+    else { panic!("impl Handle") };
 
     let (close_types, close_borrows) = world.check_borrows(
         BodyRef::Member { container: impl_key, is_trait: false, kind: MemberKind::Fn, name: "close" },
@@ -1873,8 +1873,8 @@ fn consumes_attribute_on_self_and_value_params() {
 fn match_arm_rest_pattern_reports_exact_span() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/linear/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
@@ -1882,22 +1882,22 @@ fn match_arm_rest_pattern_reports_exact_span() {
         dir: "/linear/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
 
     for fn_name in ["or_moves_one_left", "or_moves_alt_left"] {
-        let key = names
+        let Some(key) = names
             .items(0)
             .find_map(|(k, _, _)| (names.item_text(k)?.name == Some(fn_name)).then_some(k))
-            .expect("fixture body");
-        let item_text = names.item_text(key).expect("item text").text;
+        else { panic!("fixture body") };
+        let item_text = crate::must_some(names.item_text(key), "item text").text;
         let (types, borrows) = world.check_borrows(BodyRef::Free(key), alloc);
         assert!(types.is_clean(), "{fn_name} types: {types:?}");
         let finding = borrows
@@ -1906,7 +1906,7 @@ fn match_arm_rest_pattern_reports_exact_span() {
             .find(|d| d.code == "linear")
             .unwrap_or_else(|| panic!("{fn_name}: expected linear finding, got {borrows:?}"));
         let slice = item_text
-            .get(usize::try_from(finding.start).expect("source offset")..usize::try_from(finding.end).expect("source offset"))
+            .get(crate::must_ok(usize::try_from(finding.start), "source offset")..crate::must_ok(usize::try_from(finding.end), "source offset"))
             .unwrap_or_else(|| panic!("{fn_name}: span {}..{} out of bounds for `{item_text}`", finding.start, finding.end));
         assert!(
             slice.contains("Slots::B") && slice.contains(".."),
@@ -2008,8 +2008,8 @@ fn main() {}
 fn pure_effects_and_coarse_key_item_query_end_to_end() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/linear/src/main.rs";
     let files = [(root.to_owned(), EFFECTS_AND_COARSE_KEY_SOURCE.to_owned())];
     let user = UserCrate {
@@ -2017,15 +2017,15 @@ fn pure_effects_and_coarse_key_item_query_end_to_end() {
         dir: "/linear/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: EFFECTS_AND_COARSE_KEY_SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
 
     let check = |world: &mut ProjectWorld<'_>, name: &str| {
         let key = names

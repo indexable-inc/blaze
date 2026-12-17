@@ -43,6 +43,7 @@
 //! arguments), so `fingerprint_impl` and `fingerprint_goal` (the goal's args, Self first) line
 //! up position by position.
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -159,7 +160,7 @@ fn a() -> Alloc<'static> {
 }
 
 fn sysroot() -> Sysroot {
-    Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("crate index"))), ..Sysroot::default() }
+    Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).must("crate index"))), ..Sysroot::default() }
 }
 
 fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, usize)]) -> CrateInput<'static> {
@@ -226,7 +227,7 @@ fn records() -> &'static Records<'static> {
         crate_names.push(c.name);
         keys.push(c.key);
     }
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(Vec::leak(crate_names), g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     Box::leak(Box::new(Records::new(Vec::leak(keys), load, log, frame, g)))
@@ -251,9 +252,9 @@ const CASES: [Case; 3] = [
 fn a_primitive_self_impl_outside_core_answers_its_goal() {
     let records = records();
     let g = a();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the world's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the world's frame")));
     let mut world = ProjectWorld::from_records(records, frame, &[APP_AT, CORE_AT], g).unwrap_or_else(|e| panic!("the world did not start: {e}"));
-    let mul = world.front.index.lang("mul").expect("the lang table has `mul`");
+    let mul = world.front.index.lang("mul").must("the lang table has `mul`");
     let mut wrong: Vec<String> = Vec::new();
     for case in CASES.iter() {
         // The impl's row: its key and module, from the crate's impl table.
@@ -271,11 +272,11 @@ fn a_primitive_self_impl_outside_core_answers_its_goal() {
         let walked = NamesSource::walk(records, row.module, Namespace::Types, Written { kind: PathKind::Plain, segments: &segments[..] });
         let (self_key, walk_line) = match (walked, case.prim) {
             (Ok(r), Some(_)) => {
-                let want = blaze_scope::builtin_type(case.self_path).expect("a builtin name").key;
+                let want = blaze_scope::builtin_type(case.self_path).must("a builtin name").key;
                 (want, if r.def.key == want && r.consumed == 1 { "key matches".to_string() } else { format!("key DIFFERS: walked {:?} consumed {}", r.def, r.consumed) })
             }
             (Ok(r), None) => (r.def.key, "key matches".to_string()),
-            (Err(e), Some(_)) => (blaze_scope::builtin_type(case.self_path).expect("a builtin name").key, format!("failed {e:?}")),
+            (Err(e), Some(_)) => (blaze_scope::builtin_type(case.self_path).must("a builtin name").key, format!("failed {e:?}")),
             (Err(e), None) => panic!("{}: the ADT `{}` did not walk: {e:?}", case.body, case.self_path),
         };
         println!("STAGE walk {}: {walk_line}", case.body);

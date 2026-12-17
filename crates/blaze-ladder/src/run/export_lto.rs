@@ -1937,7 +1937,13 @@ fn should_keep_non_seed(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Arch, BUILT_LIR_SECTIONS, BlockKind, BuiltCallee, BuiltForeignStatic, BuiltLir,
+        BuiltLirDecodeError, BuiltLirView, DeclaredRow, ExportLtoOpts, Flags, FnAttrs, Inline,
+        Isa, ItemKey, LoopHeat, Machine, Op, SharedAlloc, Subject, Symbol, TrapKind, TrapSource,
+        Ty, Vec, compute_loop_heat, decode_built_lir, encode_built_lir, hash_blzlir02_bytes_for_dedup,
+        hash_built_lir_for_dedup, prepare_built_lir_in_place, should_expand_non_seed, should_keep_non_seed,
+    };
     use blaze_emit::{ScratchOrder, OptRecordAbiOpts};
     use blaze_lir::{
         Builder, Full, verify,
@@ -1972,8 +1978,8 @@ mod tests {
         let mut funcs = Vec::with_capacity_in(c_names.len(), alloc);
         let mut c_text = Vec::new_in(alloc);
         for &name in c_names {
-            let start = u32::try_from(c_text.len()).expect("c_text fits u32");
-            let len = u32::try_from(name.len()).expect("c_name fits u32");
+            let start = crate::must_ok(u32::try_from(c_text.len()), "c_text fits u32");
+            let len = crate::must_ok(u32::try_from(name.len()), "c_name fits u32");
             c_text.extend_from_slice(name.as_bytes());
             funcs.push(BuiltCallee::C { start, len });
         }
@@ -2011,7 +2017,7 @@ mod tests {
         let res = b.call(Flags::NONE, callee_ref, callee_sig, &args);
         b.ret(&[res]);
 
-        let func = b.finish_checked().expect("valid initial LIR");
+        let func = crate::must_ok(b.finish_checked(), "valid initial LIR");
         make_built_with_c_callees(func, &[c_name], alloc)
     }
 
@@ -2021,7 +2027,7 @@ mod tests {
         let linux = Machine { os: TierOs::Linux, ..arm64_machine() };
         for (name, ty) in [("_sqrt", Ty::F64), ("_sqrtf", Ty::F32)] {
             let mut built = build_c_call_fn(name, &[ty], ty, Variadic::No, alloc);
-            assert!(!prepare_built_lir_in_place(&mut built, linux, alloc).expect("valid call"));
+            assert!(!crate::must_ok(prepare_built_lir_in_place(&mut built, linux, alloc), "valid call"));
             assert_eq!(built.func.view().op(1), Op::Call);
             assert_eq!(built.c_text.as_slice(), name.as_bytes());
         }
@@ -2032,10 +2038,10 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for name in ["sqrt", "_sqrt", "\x01_sqrt", "llvm.sqrt.f64", "user_sqrt"] {
             let mut built = build_c_call_fn(name, &[Ty::F64], Ty::F64, Variadic::No, alloc);
-            assert!(!prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid call"));
+            assert!(!crate::must_ok(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc), "valid call"));
             assert_eq!(built.func.view().op(1), Op::Call);
             built.funcs[0] = BuiltCallee::Symbol(Symbol::of_name(name));
-            assert!(!prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid override"));
+            assert!(!crate::must_ok(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc), "valid override"));
             assert_eq!(built.func.view().op(1), Op::Call);
         }
     }
@@ -2050,7 +2056,7 @@ mod tests {
         b.set_signature(ternary);
         let fma = if ty == Ty::F32 { "llvm.fma.f32" } else { "llvm.fma.f64" };
         let fma_id = b.intrinsic(fma, ternary);
-        let arity = float::named(first_name).expect("known float intrinsic").func.arity();
+        let arity = crate::must_some(float::named(first_name), "known float intrinsic").func.arity();
         let first_sig = if arity == 2 { b.sig(Conv::C, Variadic::No, &[p, p], &[p]) } else { unary };
         let first_id = b.intrinsic(first_name, first_sig);
         let foreign = b.reference(RefKind::Func, 0);
@@ -2064,7 +2070,7 @@ mod tests {
         let result = b.call(Flags::NONE, foreign, unary, &[product]);
         b.ret(&[result]);
         let name = if ty == Ty::F32 { "sqrtf" } else { "sqrt" };
-        make_built_with_c_callees(b.finish_checked().expect("valid intrinsic body"), &[name], alloc)
+        make_built_with_c_callees(crate::must_ok(b.finish_checked(), "valid intrinsic body"), &[name], alloc)
     }
 
     #[test]
@@ -2072,7 +2078,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for (ty, name) in [(Ty::F32, "llvm.sqrt.f32"), (Ty::F64, "llvm.sqrt.f64")] {
             let mut built = math_intrinsics(ty, name, alloc);
-            assert!(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid math"));
+            assert!(crate::must_ok(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc), "valid math"));
             let view = built.func.view();
             assert_eq!(view.op(3), Op::Sqrt);
             assert_eq!(view.operands(3).value().0, 0);
@@ -2081,7 +2087,7 @@ mod tests {
             assert_eq!([args.value().0, args.value().0, args.value().0], [3, 1, 2]);
             assert_eq!(view.op(5), Op::Call);
             assert_eq!(view.operands(6).values().get(0).0, 5);
-            assert!(!prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("idempotent"));
+            assert!(!crate::must_ok(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc), "idempotent"));
         }
     }
 
@@ -2090,7 +2096,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for name in ["llvm.rint.f32", "llvm.nearbyint.f32", "llvm.sqrt.f64"] {
             let mut built = math_intrinsics(Ty::F32, name, alloc);
-            assert!(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid FMA"));
+            assert!(crate::must_ok(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc), "valid FMA"));
             assert_eq!(built.func.view().op(3), Op::TargetIntrinsic);
             assert_eq!(built.func.view().op(4), Op::Fma);
         }
@@ -2142,11 +2148,11 @@ mod tests {
         let exc = b.param(Ty::PTR);
         b.resume(exc);
 
-        let func = b.finish_checked().expect("valid initial invoke LIR");
+        let func = crate::must_ok(b.finish_checked(), "valid initial invoke LIR");
         let mut built = make_built_with_c_callees(func, &["fmaf", "sqrtf"], alloc);
 
         let before = built.func.clone();
-        assert!(!prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid invokes"));
+        assert!(!crate::must_ok(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc), "valid invokes"));
         assert_eq!(built.func.view(), before.view());
     }
 
@@ -2169,12 +2175,12 @@ mod tests {
             ("fmaf", &[Ty::F32, Ty::F32, Ty::F32][..], Ty::F32, Variadic::Yes),
         ] {
             let mut built = build_c_call_fn(name, params, ret, variadic, alloc);
-            let lowered = prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid call");
+            let lowered = crate::must_ok(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc), "valid call");
             assert!(
                 !lowered,
                 "{name} ({params:?} -> {ret:?}, {variadic:?}) must not lower"
             );
-            verify(built.func.view()).expect("untouched LIR must verify");
+            crate::must_ok(verify(built.func.view()), "untouched LIR must verify");
             assert_eq!(
                 (0..built.func.view().len()).filter(|&i| built.func.view().op(i) == Op::Call).count(),
                 1
@@ -2199,7 +2205,7 @@ mod tests {
             (Ty::F32, "llvm.maxnum.f32", Op::FmaxNum),
         ] {
             let mut built = math_intrinsics(ty, name, alloc);
-            assert!(prepare_built_lir_in_place(&mut built, x64_machine(0), alloc).expect("valid math"));
+            assert!(crate::must_ok(prepare_built_lir_in_place(&mut built, x64_machine(0), alloc), "valid math"));
             let view = built.func.view();
             assert_eq!(view.op(3), op);
             let mut args = view.operands(3);
@@ -2208,7 +2214,7 @@ mod tests {
                 assert_eq!(args.value().0, 1);
             }
             assert_eq!(view.op(4), Op::TargetIntrinsic);
-            assert!(prepare_built_lir_in_place(&mut built, x64_machine(Machine::FMA), alloc).expect("valid FMA"));
+            assert!(crate::must_ok(prepare_built_lir_in_place(&mut built, x64_machine(Machine::FMA), alloc), "valid FMA"));
             assert_eq!(built.func.view().op(4), Op::Fma);
         }
     }
@@ -2226,7 +2232,7 @@ mod tests {
         let one = b.iconst(Ty::I64, 1);
         let sum = b.binary(Op::Add, Flags::NONE, x, one);
         b.ret(&[sum]);
-        b.finish_checked().expect("valid straight-line LIR")
+        crate::must_ok(b.finish_checked(), "valid straight-line LIR")
     }
 
     fn build_single_loop_leaf(alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {
@@ -2260,7 +2266,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        b.finish_checked().expect("valid single-loop leaf LIR")
+        crate::must_ok(b.finish_checked(), "valid single-loop leaf LIR")
     }
 
     fn build_nested_loop_leaf(alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {
@@ -2308,7 +2314,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        b.finish_checked().expect("valid nested-loop leaf LIR")
+        crate::must_ok(b.finish_checked(), "valid nested-loop leaf LIR")
     }
 
     #[test]
@@ -2331,14 +2337,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let leaf = build_straight_line_fn(false, alloc);
         let cold_leaf = build_straight_line_fn(true, alloc);
-        let verified_leaf = verify(leaf.view()).expect("leaf LIR must verify");
-        let verified_cold = verify(cold_leaf.view()).expect("cold leaf LIR must verify");
+        let verified_leaf = crate::must_ok(verify(leaf.view()), "leaf LIR must verify");
+        let verified_cold = crate::must_ok(verify(cold_leaf.view()), "cold leaf LIR must verify");
         let names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
         let machine = arm64_machine();
 
         // 1. 2-tier hot (`is_hot: true`) vs cold-fast (`is_hot: false`) both emit valid sealed
         //    `CodeRecord`s and produce strictly narrower `CallClobbers` than conservative C ABI.
-        let (cold_bytes, cold_decl, cold_clobbers) = emit_code_record_for_machine_with_abi(
+        let (cold_bytes, cold_decl, cold_clobbers) = crate::must_ok(emit_code_record_for_machine_with_abi(
             verified_leaf,
             &names,
             crate::front2::builtins_shim::Routines::NONE,
@@ -2353,9 +2359,8 @@ mod tests {
                 internal_fast_callees: &[],
             },
             alloc,
-        )
-        .expect("cold-fast leaf emission must succeed");
-        let (hot_bytes, hot_decl, hot_clobbers) = emit_code_record_for_machine_with_abi(
+        ), "cold-fast leaf emission must succeed");
+        let (hot_bytes, hot_decl, hot_clobbers) = crate::must_ok(emit_code_record_for_machine_with_abi(
             verified_leaf,
             &names,
             crate::front2::builtins_shim::Routines::NONE,
@@ -2370,15 +2375,12 @@ mod tests {
                 internal_fast_callees: &[],
             },
             alloc,
-        )
-        .expect("hot leaf emission must succeed");
+        ), "hot leaf emission must succeed");
 
         assert!(cold_decl.is_empty());
         assert!(hot_decl.is_empty());
-        let cold_view = blaze_tier::record::read(cold_bytes.as_slice())
-            .expect("cold-fast record must decode as valid sealed bzcode10 record");
-        let hot_view = blaze_tier::record::read(hot_bytes.as_slice())
-            .expect("hot record must decode as valid sealed bzcode10 record");
+        let cold_view = crate::must_ok(blaze_tier::record::read(cold_bytes.as_slice()), "cold-fast record must decode as valid sealed bzcode10 record");
+        let hot_view = crate::must_ok(blaze_tier::record::read(hot_bytes.as_slice()), "hot record must decode as valid sealed bzcode10 record");
         assert!(!cold_view.code().is_empty());
         assert!(!hot_view.code().is_empty());
 
@@ -2388,7 +2390,7 @@ mod tests {
         assert_ne!(saved_hot_regs, 0, "leaf helper must have strictly narrower clobbers than C ABI (hot tier)");
 
         // 2. `ColdPreserveAll` emission succeeds on a cold zero-call leaf.
-        let (preserve_bytes, _preserve_decl, preserve_clobbers) = emit_code_record_for_machine_with_abi(
+        let (preserve_bytes, _preserve_decl, preserve_clobbers) = crate::must_ok(emit_code_record_for_machine_with_abi(
             verified_cold,
             &names,
             crate::front2::builtins_shim::Routines::NONE,
@@ -2403,10 +2405,8 @@ mod tests {
                 internal_fast_callees: &[],
             },
             alloc,
-        )
-        .expect("ColdPreserveAll cold leaf emission must succeed");
-        let preserve_view = blaze_tier::record::read(preserve_bytes.as_slice())
-            .expect("ColdPreserveAll record must decode as valid sealed bzcode10 record");
+        ), "ColdPreserveAll cold leaf emission must succeed");
+        let preserve_view = crate::must_ok(blaze_tier::record::read(preserve_bytes.as_slice()), "ColdPreserveAll record must decode as valid sealed bzcode10 record");
         assert!(!preserve_view.code().is_empty());
         assert_ne!(
             CallClobbers::C_ABI_ARM64.clobbered.0 & !preserve_clobbers.clobbered.0,
@@ -2482,7 +2482,7 @@ mod tests {
             subject: Some(Subject { item: 0xCAFE_BABE, count: 3, discriminants: [0, 1, 2, 0, 0, 0, 0, 0] }),
         });
         for kind in TrapKind::ALL {
-            let ordinal = u32::try_from(traps.len()).expect("trap fixture fits in u32");
+            let ordinal = crate::must_ok(u32::try_from(traps.len()), "trap fixture fits in u32");
             traps.push(TrapSource { ordinal, kind, site: None, subject: None });
         }
 
@@ -2492,16 +2492,14 @@ mod tests {
         decl_name.extend_from_slice(&0u32.to_le_bytes());
         let mut declared: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
         declared.push((ItemKey(0x5566_7788), decl_name));
-        let encoded = encode_built_lir(&built, declared.as_slice(), shared).expect("encode_built_lir succeeds");
+        let encoded = crate::must_some(encode_built_lir(&built, declared.as_slice(), shared), "encode_built_lir succeeds");
         // Exercise every metadata section, including C names, weak statics and trap subjects.
         let symbol = Symbol::of_name("callee_a");
-        let memory = hash_built_lir_for_dedup(&built, symbol, true, false, &[], None, alloc)
-            .expect("hash in-memory body");
-        let wire = hash_blzlir02_bytes_for_dedup(encoded.as_slice(), symbol, true, false, &[], None, alloc)
-            .expect("hash BLZLIR03 body");
+        let memory = crate::must_some(hash_built_lir_for_dedup(&built, symbol, true, false, &[], None, alloc), "hash in-memory body");
+        let wire = crate::must_some(hash_blzlir02_bytes_for_dedup(encoded.as_slice(), symbol, true, false, &[], None, alloc), "hash BLZLIR03 body");
         assert!(memory.is_self_recursive);
         assert_eq!(memory, wire);
-        let (decoded, dec_declared) = decode_built_lir(encoded.as_slice(), shared).expect("decode_built_lir succeeds");
+        let (decoded, dec_declared) = crate::must_ok(decode_built_lir(encoded.as_slice(), shared), "decode_built_lir succeeds");
         assert_eq!(
             blaze_lir::persist::to_bytes_in(&built.func.view(), shared).as_slice(),
             blaze_lir::persist::to_bytes_in(&decoded.func.view(), shared).as_slice(),
@@ -2521,10 +2519,10 @@ mod tests {
         assert_eq!(dec_declared[0].1.as_slice(), declared[0].1.as_slice());
 
         // Verify zero-copy `BuiltLirView::open` directly over the 16-byte-aligned sections.
-        let view = BuiltLirView::open(encoded.as_slice()).expect("BuiltLirView::open succeeds");
+        let view = crate::must_ok(BuiltLirView::open(encoded.as_slice()), "BuiltLirView::open succeeds");
         assert_eq!(view.c_text_bytes(), built.c_text.as_slice());
         // The first tag follows the u32 count and the first u32 ordinal.
-        let first_tag = view.traps_bytes().as_ptr() as usize - encoded.as_ptr() as usize + 8;
+        let first_tag = view.traps_bytes().as_ptr().addr() - encoded.as_ptr().addr() + 8;
         assert_eq!(encoded[first_tag], TrapKind::Discriminant.wire_byte());
         let mut bad_tag = encoded.as_slice().to_vec();
         bad_tag[first_tag] = u8::MAX;

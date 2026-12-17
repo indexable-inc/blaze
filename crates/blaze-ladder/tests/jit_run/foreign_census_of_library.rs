@@ -114,7 +114,7 @@ fn code_of(line: &str, in_comment: &mut bool) -> String {
             b'\'' if b.get(i + 2) == Some(&b'\'') => i += 3,
             b'\'' if b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') => i += 4,
             c => {
-                out.push(c as char);
+                out.push(char::from(c));
                 i += 1;
             }
         }

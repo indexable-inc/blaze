@@ -295,7 +295,10 @@ mod tests {
     //! whose regions are unread files nothing (never an empty list); a region-facts row that
     //! names a clause the list does not hold is refused.
 
-    use super::*;
+    use super::{
+        Alloc, CallBoundsBuf, CallBoundsRefusal, Outlives, OutlivesType, Region, RegionFacts, UnreadWhy,
+        call_bounds_read, make, tc,
+    };
     use blaze_typeck::region_facts::{ClauseView, ColView, ParamsView, RegionsUnread, SigRegions};
 
     /// Region facts that answer `outlives` only.
@@ -337,7 +340,7 @@ mod tests {
     /// region facts `facts`.
     fn g(facts: &Facts<'_>) -> Result<CallBoundsBuf<'static>, CallBoundsRefusal> {
         let mut tys = tc::PortableTys::new_in(a());
-        let t = tys.intern(tc::PNode::Param(0)).unwrap();
+        let t = crate::must_ok(tys.intern(tc::PNode::Param(0)), "intern fixture type");
         let clauses = [tc::PClause::TypeOutlives { ty: t, region: Region::Static }];
         with alloc = a() {
             make(tc::ItemKey(G), &[], &clauses, tys.view(), facts, None, &[])
@@ -347,7 +350,7 @@ mod tests {
     #[test]
     fn static_bound_is_read_from_the_clause() {
         let rows = [Outlives::Type { clause: 0, region: Region::Static }];
-        let b = g(&Facts { outlives: Ok(&rows) }).expect("g's bounds are filed");
+        let b = crate::must_ok(g(&Facts { outlives: Ok(&rows) }), "g's bounds are filed");
         assert_eq!(&b.outlives[..], &[(OutlivesType::Param(0), Region::Static)]);
         assert_eq!(b.unread_below, 0);
     }
@@ -360,7 +363,7 @@ mod tests {
         let got = g(&Facts { outlives: Err(UnreadWhy::HeadRefused) });
         assert!(matches!(got, Err(CallBoundsRefusal::Regions(UnreadWhy::HeadRefused))));
         let rows = [Outlives::Type { clause: 0, region: Region::Static }];
-        let filed = g(&Facts { outlives: Ok(&rows) }).expect("filed");
+        let filed = crate::must_ok(g(&Facts { outlives: Ok(&rows) }), "filed");
         assert_ne!(call_bounds_read(G, Ok(&filed)).answer, call_bounds_read(G, Err(CallBoundsRefusal::Regions(UnreadWhy::HeadRefused))).answer);
     }
 
@@ -375,12 +378,12 @@ mod tests {
     #[test]
     fn a_non_param_subject_reads_every_parameter_unread() {
         let mut tys = tc::PortableTys::new_in(a());
-        let u = tys.intern(tc::PNode::Param(0)).unwrap();
-        let r = tys.intern(tc::PNode::Ref(tc::Mutbl::Not, u)).unwrap();
+        let u = crate::must_ok(tys.intern(tc::PNode::Param(0)), "intern fixture type");
+        let r = crate::must_ok(tys.intern(tc::PNode::Ref(tc::Mutbl::Not, u)), "intern fixture type");
         let clauses = [tc::PClause::TypeOutlives { ty: r, region: Region::Static }];
-        let b = with alloc = a() {
+        let b = crate::must_ok(with alloc = a() {
             make(tc::ItemKey(G), &[], &clauses, tys.view(), &Facts { outlives: Ok(&[]) }, None, &[])
-        }.expect("filed");
+        }, "filed");
         assert_eq!(b.unread_below, u32::MAX);
         assert!(b.outlives.is_empty());
     }

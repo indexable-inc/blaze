@@ -88,25 +88,25 @@ async fn clean_async_fn(t: Token) -> u8 {
 /// One body's verdict as the line the test prints: each finding's code and the text its range
 /// covers in the body's item text.
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("<out of range>"))).collect();
+    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(crate::must_ok(usize::try_from(d.start), "source offset")..crate::must_ok(usize::try_from(d.end), "source offset")).unwrap_or("<out of range>"))).collect();
     format!("{found:?} refused {:?}", v.refused)
 }
 
 #[test]
 fn closures_and_async_bodies_are_move_and_borrow_checked() {
     let heap = blaze_own::testing::heap();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let name_of = |b: &BodyRef<'_>| -> String {
@@ -121,7 +121,7 @@ fn closures_and_async_bodies_are_move_and_borrow_checked() {
             BodyRef::Free(k) => k,
             BodyRef::Member { container, .. } => container,
         };
-        names.item_text(k).expect("the body's item text").text
+        crate::must_some(names.item_text(k), "the body's item text").text
     };
 
     // The owner reads what its closure holds mutably borrowed: one E0502 at `&n`.
@@ -134,7 +134,7 @@ fn closures_and_async_bodies_are_move_and_borrow_checked() {
     assert_eq!(v.findings.len(), 1, "closure_conflict: {}", shown(item, &v));
     let d = v.findings[0];
     assert_eq!(d.code, "E0502", "closure_conflict: {}", shown(item, &v));
-    let covered = item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("");
+    let covered = item.get(crate::must_ok(usize::try_from(d.start), "source offset")..crate::must_ok(usize::try_from(d.end), "source offset")).unwrap_or("");
     assert!(covered.contains("&n"), "the range {}..{} of {item:?} is {covered:?}, not `&n`", d.start, d.end);
 
     // Clean bodies, each checked to its end: no finding, not refused.
@@ -156,6 +156,6 @@ fn closures_and_async_bodies_are_move_and_borrow_checked() {
     assert_eq!(v.findings.len(), 1, "moved_into_closure: {}", shown(item, &v));
     let d = v.findings[0];
     assert_eq!(d.code, "E0382", "moved_into_closure: {}", shown(item, &v));
-    let used = u32::try_from(item.find("let u = t").expect("the later use") + "let u = ".len()).expect("source offset");
+    let used = crate::must_ok(u32::try_from(crate::must_some(item.find("let u = t"), "the later use") + "let u = ".len()), "source offset");
     assert!(d.start <= used && d.end >= used + 1, "the range {}..{} of {item:?} is not the `t` of `let u = t` at {used}", d.start, d.end);
 }

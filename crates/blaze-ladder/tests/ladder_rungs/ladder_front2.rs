@@ -5,6 +5,7 @@
 //! for the switch; crates/blaze-cli/tests/ladder/README.md, "The seam"). The rungs in
 //! [`PASSING`] must stay passing.
 
+use crate::test_assert::Must;
 use super::rungs;
 
 use blaze_ladder::refusal::SourceFile;
@@ -27,8 +28,8 @@ const OWN: &[&str] = &["7b-dyn", "front2/f1-defaults", "front2/f2-generic-self",
 
 /// The edition line of a rung's `Cargo.toml`.
 fn edition_of(dir: &std::path::Path) -> String {
-    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).expect("a rung's Cargo.toml");
-    let line = manifest.lines().find_map(|l| l.trim().strip_prefix("edition")).expect("an edition line");
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).must("a rung's Cargo.toml");
+    let line = manifest.lines().find_map(|l| l.trim().strip_prefix("edition")).must("an edition line");
     line.trim().trim_start_matches('=').trim().trim_matches('"').to_string()
 }
 
@@ -42,7 +43,7 @@ fn every_rung_through_front2() {
         let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
         let edition = edition_of(&dir);
         // A blaze edition builds against the real libraries: the toolchain's shelf.
-        let shelf = edition.starts_with("blaze-").then(|| format!("{}/{}", std::env::var("HOME").expect("HOME"), blaze_paths::home::TOOLCHAIN));
+        let shelf = edition.starts_with("blaze-").then(|| format!("{}/{}", std::env::var("HOME").must("HOME"), blaze_paths::home::TOOLCHAIN));
         let new = NewFront { package: "ladder", edition: &edition, shelf: shelf.as_deref(), overflow: rungs::x::overflow_of(&dir) };
         let mut failed = None;
         let (status, out) = capture(|| match run(&views, "src/main.rs", None, new, blaze_own::testing::heap().shared()) {
@@ -67,7 +68,7 @@ fn every_rung_through_front2() {
     println!("{shown}");
     // The checker scripts keep no test output: `FRONT2_RUNGS_LIST` names a file for the lines.
     if let Some(path) = std::env::var_os("FRONT2_RUNGS_LIST") {
-        std::fs::write(&path, &shown).expect("writing FRONT2_RUNGS_LIST");
+        std::fs::write(&path, &shown).must("writing FRONT2_RUNGS_LIST");
     }
     assert!(regressed.is_empty(), "rungs that passed through front2 no longer do:\n{}", regressed.join("\n"));
 }

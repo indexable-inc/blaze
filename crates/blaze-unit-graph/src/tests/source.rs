@@ -1,6 +1,9 @@
 //! Rule 21. Hold the layout digest and lock fixed and change one package fact at a time.
 
-use super::*;
+use super::{
+    DepKind, DepSource, Edition, ExtraKind, FeatureValue, LockId, Package, PackageEdition, Platform,
+    Resolver, Vs, a, dep, pkg, record, scratch, t,
+};
 use crate::{ArtifactKind, ArtifactSpec, PackageMeta};
 
 fn key(package: Package<'static>) -> blaze_ids::ContentId {
@@ -8,7 +11,7 @@ fn key(package: Package<'static>) -> blaze_ids::ContentId {
 }
 
 fn artifact<'p>(package: &'p mut Package<'static>) -> &'p mut ArtifactSpec<'static> {
-    package.deps[0].artifact.as_mut().expect("fixture artifact")
+    crate::must_some(package.deps[0].artifact.as_mut(), "fixture artifact")
 }
 
 #[test]
@@ -55,9 +58,9 @@ fn package_facts_have_distinct_sources() {
     vary("blaze", |p| p.edition = PackageEdition::BLAZE_DEFAULT);
     vary("next edition", |p| p.edition = PackageEdition { syntax: Edition::Edition2024, blaze: Some(edition::BlazeEdition::NEXT) });
     vary("lib", |p| p.lib = None);
-    vary("lib.name", |p| p.lib.as_mut().expect("lib").crate_name = t("other"));
-    vary("lib.root", |p| p.lib.as_mut().expect("lib").root = t("other.rs"));
-    vary("lib.proc_macro", |p| p.lib.as_mut().expect("lib").proc_macro = true);
+    vary("lib.name", |p| crate::must_some(p.lib.as_mut(), "lib").crate_name = t("other"));
+    vary("lib.root", |p| crate::must_some(p.lib.as_mut(), "lib").root = t("other.rs"));
+    vary("lib.proc_macro", |p| crate::must_some(p.lib.as_mut(), "lib").proc_macro = true);
     vary("bins", |p| p.bins.clear());
     vary("bin.name", |p| p.bins[0].name = t("other"));
     vary("bin.root", |p| p.bins[0].root = t("other.rs"));

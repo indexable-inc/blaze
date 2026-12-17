@@ -292,7 +292,9 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use core::ffi::c_void;
 
-    use super::*;
+    use super::{LEN, STOPS_AT, STOP_AT, code};
+    #[cfg(target_arch = "aarch64")]
+    use super::{Stops, stopped};
 
     /// The words of `code`, decoded: the stub number is split over `movz`/`movk`, and each
     /// literal load points at its word.
@@ -326,8 +328,13 @@ mod tests {
         // SAFETY: both are C-convention functions of one pointer argument (the second word is
         // not read); `stops_at_41` is given this `Stops`, which it passes to `stopped` under
         // this `run`.
-        let (plain, stub) = unsafe { (stops.run(returns as *const () as usize, 0, 0), stops.run(stops_at_41 as *const () as usize, core::ptr::addr_of!(stops) as usize, 0)) };
-        let (plain, stub) = (plain.expect("an AArch64 host"), stub.expect("an AArch64 host"));
+        let (plain, stub) = unsafe {
+            (
+                stops.run((returns as *const ()).expose_provenance(), 0, 0),
+                stops.run((stops_at_41 as *const ()).expose_provenance(), core::ptr::addr_of!(stops).expose_provenance(), 0),
+            )
+        };
+        let (plain, stub) = (crate::must_some(plain, "an AArch64 host"), crate::must_some(stub, "an AArch64 host"));
         assert_eq!((blaze_own::Int::truncate_to::<i32>(plain.value), plain.stopped), (7, 0));
         assert_eq!((stub.value, stub.stopped), (41, 1));
         println!("STOPS: a returning entry gave 7; a stopped one gave stub 41");
@@ -345,7 +352,7 @@ mod tests {
         }
         let stops = Stops::new(Box::from([]));
         // SAFETY: a C-convention function of two integer-class parameters that calls no stub.
-        let left = unsafe { stops.run(tens_and_ones as *const () as usize, 4, 2) }.expect("an AArch64 host");
+        let left = crate::must_some(unsafe { stops.run((tens_and_ones as *const ()).expose_provenance(), 4, 2) }, "an AArch64 host");
         assert_eq!((blaze_own::Int::truncate_to::<i32>(left.value), left.stopped), (42, 0));
         println!("TWO WORDS: 4 and 2 reached the entry in order: 42");
     }

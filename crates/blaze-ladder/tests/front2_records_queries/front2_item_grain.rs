@@ -36,6 +36,7 @@
 //! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs.
 
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_id::{CrateItemKey, ItemKey};
@@ -154,7 +155,7 @@ impl Kept {
 
 /// A reader over `kept` alone (leaked: a `Records` borrows itself for its whole life).
 fn reader(keys: &'static [CrateItemKey], crate_names: &'static [&'static str], kept: Kept) -> (&'static Records<'static>, &'static blaze_mem::Frame) {
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, Alloc::global())));
     let load: &'static Kept = Box::leak(Box::new(kept));
     (Box::leak(Box::new(Records::new(keys, load, log, frame, Alloc::global()))), frame)
@@ -208,18 +209,18 @@ fn errors(records: &Records<'_>) -> Vec<String> {
 
 #[test]
 fn an_edited_body_is_checked_over_the_old_records() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), BEFORE.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let position = |name: &str| crate_names.iter().position(|n| *n == name);
-    let core = position("core").expect("a crate named core");
+    let core = position("core").must("a crate named core");
     let lang_crates: Vec<usize> = [Some(0), Some(core), position("alloc"), position("std"), position("bstd"), position("blaze_std")].into_iter().flatten().collect();
 
     // The solve and the records written from it; nothing of the solved names leaves the block.
@@ -252,11 +253,11 @@ fn an_edited_body_is_checked_over_the_old_records() {
     let now = check_all(edited, edited_frame, &lang_crates, &fns);
     assert!(errors(edited).is_empty(), "body edit: the records filed {:?}", errors(edited));
     assert_eq!(edited.log().stale_files(), 0, "body edit: no whole-file stale refusal");
-    let text = edited.text_of(first).expect("`first`'s text over the edited file");
+    let text = edited.text_of(first).must("`first`'s text over the edited file");
     assert!(text.text.contains("let wrong: bool = x;"), "body edit: `first` is read from TODAY's text, not the record's offsets: {:?}", text.text);
     let reported = now[0].diags.unwrap_or_else(|| panic!("body edit: `first`'s check finished: {}", now[0].text));
     assert!(reported >= 1, "body edit: the planted type error in `first` is reported: {}", now[0].text);
-    let second_text = edited.text_of(second).expect("`second`'s text over the edited file");
+    let second_text = edited.text_of(second).must("`second`'s text over the edited file");
     assert!(second_text.text.starts_with("fn second() -> u32"), "body edit: `second` is read at its new place: {:?}", second_text.text);
     assert_eq!(now[1].text, base[1].text, "body edit: `second` checks as before at its new place");
     println!("ITEM GRAIN: body edit: first reported with {reported} diagnostics, second clean and equal at its new place; whole-file stale refusals {}", edited.log().stale_files());
@@ -268,7 +269,7 @@ fn an_edited_body_is_checked_over_the_old_records() {
     let named = sig.errors().iter().any(|e| matches!(e, SourceError::ItemStale { .. }));
     assert!(!named, "signature edit: no item is refused as stale: {:?}", errors(sig));
     assert_eq!(sig.log().stale_items(), 0, "signature edit: no item refused: {:?}", errors(sig));
-    let first_text = sig.text_of(first).expect("signature edit: `first` still reads");
+    let first_text = sig.text_of(first).must("signature edit: `first` still reads");
     assert!(first_text.text.starts_with("fn first() -> u32"), "signature edit: `first` read: {:?}", first_text.text);
     assert_eq!(sig.log().stale_files(), 0, "signature edit: no whole-file stale refusal");
     println!(

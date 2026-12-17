@@ -31,7 +31,8 @@
 //! A key none of these finds is [`LazyRefusal::NotFound`], naming the crate and what was
 //! searched.
 
-use super::*;
+use super::super::{Alloc, Box, ItemKey, LibKey, MemberKind, Vec, checker_of, format};
+use super::{CapVec, Covariant, LazyProgram, LazyRefusal, Map, NamesSource, PositionSource, SharedLazyFront};
 
 use crate::front2::keys::{Keys, member_key_of, member_kind};
 use crate::front2::lower_made::{LowerTarget, lower_made};
@@ -865,7 +866,11 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
 #[cfg(test)]
 mod locate_tests {
-    use super::*;
+    use super::{
+        Box, ItemKind, Keys, LazyRefusal, LibKey, LowerTarget, Map, MemberCatalog, MemberKind, MemberRow,
+        checker_of, crate_containers, first_chain, lang_containers, local_member_text, member_index,
+        member_key_of, probe_container_member,
+    };
     use core::cell::Cell;
 
     #[test]
@@ -904,7 +909,7 @@ mod locate_tests {
         let container = LibKey(blaze_ids::ContentId([3; 32]));
         let row = MemberRow { container, kind: MemberKind::Fn, name: "method" };
         let key = member_key_of(checker_of(container), row.kind, row.name);
-        row.file(&keys, key).expect("file derived member");
+        crate::must_ok(row.file(&keys, key), "file derived member");
         assert_eq!(keys.filed_member(checker_of(container), row.kind, row.name), Some(key));
         assert_eq!(keys.origin(key), Some(&crate::front2::keys::Origin::Member {
             container: checker_of(container), kind: row.kind, name: Box::from(row.name),
@@ -914,7 +919,7 @@ mod locate_tests {
         let conflict = Keys::new_in(alloc);
         let mut other = container;
         other.0.0[..16].copy_from_slice(&key.0.to_be_bytes());
-        conflict.item(other).expect("file colliding item");
+        crate::must_ok(conflict.item(other), "file colliding item");
         assert!(matches!(row.file(&conflict, key), Err(LazyRefusal::Head { .. })));
     }
 

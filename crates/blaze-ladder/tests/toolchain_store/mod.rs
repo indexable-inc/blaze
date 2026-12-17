@@ -47,6 +47,10 @@
 //! `ProjectWorld::from_records`), whether this call made or read the world, and how many
 //! toolchain source files the construction read (0 when it read the world).
 
+#[path = "../support/assertions.rs"]
+pub mod assertions;
+use self::assertions::must_ok;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -94,7 +98,7 @@ static MADE: Lock<Option<ContentId>> = Lock::new("blaze-ladder::toolchain_store:
 /// The toolchain shelf this harness reads: `$HOME/.blaze/toolchain`, the installed one,
 /// read-only. The one place a test's shelf is named.
 pub fn shelf_dir() -> String {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     format!("{home}/{}", blaze_paths::home::TOOLCHAIN)
 }
 
@@ -273,20 +277,20 @@ impl TestStore {
 /// docs, THE KEY). `toolchain` is the crates as [`toolchain_only`] gives them.
 pub fn world_key(shelf: ToolchainId, build_id: &[u8], toolchain: &[CrateInput<'_>]) -> ContentId {
     let mut h = Hasher::new(KEY_DOMAIN);
-    h.part(&shelf.0).part(build_id).part(&u64::try_from(toolchain.len()).expect("toolchain index or length").to_le_bytes());
+    h.part(&shelf.0).part(build_id).part(&must_ok(u64::try_from(toolchain.len()), "toolchain index or length").to_le_bytes());
     for c in toolchain {
         h.part(c.name.as_bytes()).id(&c.key.0);
         h.part(format!("{:?}", c.edition).as_bytes()).part(format!("{:?}", c.implicit).as_bytes());
         h.part(c.root.as_bytes()).part(c.shown_from.as_bytes());
-        h.part(&u64::try_from(c.features.len()).expect("toolchain index or length").to_le_bytes());
+        h.part(&must_ok(u64::try_from(c.features.len()), "toolchain index or length").to_le_bytes());
         for f in c.features {
             h.part(f.as_bytes());
         }
-        h.part(&u64::try_from(c.deps.len()).expect("toolchain index or length").to_le_bytes());
+        h.part(&must_ok(u64::try_from(c.deps.len()), "toolchain index or length").to_le_bytes());
         for (name, at) in c.deps {
-            h.part(name.as_bytes()).part(&u64::try_from(*at).expect("toolchain index or length").to_le_bytes());
+            h.part(name.as_bytes()).part(&must_ok(u64::try_from(*at), "toolchain index or length").to_le_bytes());
         }
-        h.part(&u64::try_from(c.cfg.len()).expect("toolchain index or length").to_le_bytes());
+        h.part(&must_ok(u64::try_from(c.cfg.len()), "toolchain index or length").to_le_bytes());
         for (name, value) in c.cfg {
             h.part(name.as_bytes()).opt_part(*value);
         }
@@ -324,7 +328,7 @@ pub fn is_made(world: ContentId, alloc: Alloc<'static>) -> Result<bool, TestStor
 /// The sysroot as `Inputs` makes it (each role's crate at its unit's index plus one), found
 /// by the crates' names: `Inputs` keeps its own private (TS1.md: `Inputs::sysroot` wanted).
 fn sysroot_of(crates: &[CrateInput<'_>]) -> Sysroot {
-    let at = |name: &str| crates.iter().skip(1).position(|c| c.name == name).map(|i| CrateId(u32::try_from(i + 1).expect("crate index")));
+    let at = |name: &str| crates.iter().skip(1).position(|c| c.name == name).map(|i| CrateId(must_ok(u32::try_from(i + 1), "crate index")));
     Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd").or_else(|| at("blaze_std")) }
 }
 
@@ -412,7 +416,7 @@ fn write_toolchain(
             store.put(call_key(world, c.key, "origins", *call), origins_kept(krate, *call, &m.origins)?)?;
         }
     }
-    store.put(done_key(world), &u64::try_from(toolchain.len()).expect("toolchain index or length").to_le_bytes())?;
+    store.put(done_key(world), &must_ok(u64::try_from(toolchain.len()), "toolchain index or length").to_le_bytes())?;
     store.commit()?;
     Ok(toolchain.len())
 }

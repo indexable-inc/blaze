@@ -36,7 +36,11 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::BodyView;
 
 use super::make_one::{CachedFront, QueryCache};
-use super::*;
+use super::{
+    Adts, Alloc, BackLangs, Bodies, BuildError, BuiltParts, CheckedExecBody, ContentId,
+    DataRecord, FrontAdts, FrontEnd, Global, ItemKey, LayoutFacts, List, Mutbl, Named, PNode,
+    PTy, PTys, PortableTys, RunError, Set, Subst, missing_row, published_exec, with_name,
+};
 use crate::code_records::reads::{ReadLog, ReadPlant, Recorded, laid_answer};
 use crate::front2::coroutine_needs::{HOLDS_ITSELF, OrderError, held_coroutines, layout_order, referenced_coroutines};
 use crate::guarded::{Covariant, dedup_sorted};

@@ -48,6 +48,7 @@
 //! the other runtime fails `NoPanicRuntime`.
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_build::Panic;
@@ -189,7 +190,7 @@ fn with_program(libs: &[(&str, &str)], body: impl FnOnce(&Names<'_>, &[SourceFil
 /// The crate the definition `name` binds to under `panic`, by its name.
 fn bound_crate(names: &Names<'_>, panic: Panic) -> Result<String, InternalRefused> {
     let key = definition(names, START_PANIC, panic, Alloc::global())?;
-    let krate = names.crate_of(key).expect("a definition's crate");
+    let krate = names.crate_of(key).must("a definition's crate");
     Ok(names.krate(krate).name.to_string())
 }
 
@@ -208,7 +209,7 @@ fn unwind_binds_panic_unwind_abort_binds_panic_abort() {
         assert_eq!(bound_crate(names, Panic::Unwind).as_deref(), Ok("panic_unwind"), "unwind binds panic_unwind");
         assert_eq!(bound_crate(names, Panic::Abort).as_deref(), Ok("panic_abort"), "abort binds panic_abort");
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
         let mut left_out = Vec::new_in(Global);
         let mut program = Front2Program::survey(names, &frame, files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
         let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();
@@ -220,7 +221,7 @@ fn unwind_binds_panic_unwind_abort_binds_panic_abort() {
         };
         let rows: Vec<(String, bool, FnKind, String, Option<String>)> = (0..program.fn_count())
             .map(|i| {
-                let f = program.function(i).expect("indexed function row");
+                let f = program.function(i).must("indexed function row");
                 (f.path.to_string(), f.body.is_some(), f.kind, f.symbol.to_string(), crate_of_row(f.key))
             })
             .collect();
@@ -252,7 +253,7 @@ fn a_graph_without_the_runtime_is_refused_by_name() {
     with_program(&[], |names, files| {
         assert_eq!(bound_crate(names, Panic::Unwind), Err(InternalRefused::NoPanicRuntime { strategy: Panic::Unwind }));
         assert_eq!(bound_crate(names, Panic::Abort), Err(InternalRefused::NoPanicRuntime { strategy: Panic::Abort }));
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
         let mut left_out = Vec::new_in(Global);
         let made = Front2Program::survey(names, &frame, files, &mut left_out, blaze_own::Alloc::global());
         let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();

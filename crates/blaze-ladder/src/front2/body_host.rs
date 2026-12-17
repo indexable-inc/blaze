@@ -709,7 +709,7 @@ mod tests {
             includes: None,
             sources,
             krate: 0,
-            file: Lookup::new(|| Some(FilePaths { package: blaze_scope::package_path::PackagePath::new("src/lib.rs").unwrap(), shown: "src/lib.rs" })),
+            file: Lookup::new(|| Some(FilePaths { package: crate::must_ok(blaze_scope::package_path::PackagePath::new("src/lib.rs"), "package path"), shown: "src/lib.rs" })),
             placed: Lookup::new(placed),
             shown_file: OnceCell::new(),
             module_path: Some("tempo_node::rpc"),
@@ -738,7 +738,7 @@ mod tests {
             }
         }
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("caller frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "caller frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -750,7 +750,7 @@ mod tests {
             local_inner: LocalInner::No,
             transparency: None,
         };
-        let def = MacroDefinition::rules(lex("() => { 7 }", site.edition, alloc).expect("rules"), at);
+        let def = MacroDefinition::rules(crate::must_ok(lex("() => { 7 }", site.edition, alloc), "rules"), at);
         let args = TokenStream::new_in(alloc);
         let call = Call::fn_like(&args, site);
         for (manifest, expected) in [
@@ -758,7 +758,7 @@ mod tests {
             ("blaze-2026.11", Some(BlazeEdition::Blaze2026_11)),
             ("blaze-2027", Some(BlazeEdition::Blaze2027)),
         ] {
-            let package = edition::PackageEdition::of_manifest(manifest).expect("edition");
+            let package = crate::must_ok(edition::PackageEdition::of_manifest(manifest), "edition");
             let input = CrateInput {
                 name: "caller",
                 key: CrateItemKey(ContentId::of("caller", manifest.as_bytes())),
@@ -768,11 +768,9 @@ mod tests {
                 implicit: blaze_unit_graph::implicit(package, &blaze_unit_graph::UnitKind::Lib),
                 features: &[], deps: &[], cfg: &[], script: None,
             };
-            let names = resolve_crates(&[input], Sysroot::default(), &Caller, &Serial, bump)
-                .expect("resolve caller");
-            let (item, module, _) = names.items(0)
-                .find(|(key, _, _)| names.item_text(*key).and_then(|row| row.name) == Some("f"))
-                .expect("caller function");
+            let names = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &Caller, &Serial, bump), "resolve caller");
+            let (item, module, _) = crate::must_some(names.items(0)
+                .find(|(key, _, _)| names.item_text(*key).and_then(|row| row.name) == Some("f")), "caller function");
             let host = BodyHost::of(&names, None, 0, item, module, alloc);
             assert_eq!(host.blaze_edition(), expected);
             let result = expand(&def, &call, &host, alloc);

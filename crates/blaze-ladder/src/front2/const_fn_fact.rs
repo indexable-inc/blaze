@@ -326,7 +326,7 @@ pub const fn allowed_unstable_call() -> u32 { unstable_helper() }
 pub const fn unchecked_const_fn() -> u32 { non_const() }
 "#;
         let (names, _, frame) = world_of(SRC);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
 
         for bad in ["bad_call", "bad_method", "BAD_CONST", "BAD_STATIC", "bad_const_block"] {
             let v = world.check(BodyRef::Free(find_item(names, bad)), a());
@@ -367,7 +367,7 @@ pub const fn unstable_helper() -> u32 { 3 }
 pub const fn caller_with_feature() -> u32 { unstable_helper() }
 "#;
         let (names, _, frame) = world_of(SRC);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         let v = world.check(BodyRef::Free(find_item(names, "caller_with_feature")), a());
         assert!(
             v.refused.is_none() && v.gaps.is_empty() && v.diagnostics.is_empty(),
@@ -389,7 +389,7 @@ pub fn type_id_generics_stub() -> u32;
 pub fn caller() -> u32 { type_id_generics_stub() }
 "#;
         let (names, _, frame) = world_of(SRC);
-        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(names, frame, &[1], a()), "project world");
         let v = world.check(BodyRef::Free(find_item(names, "caller")), a());
         assert!(
             v.refused.is_none() && v.gaps.is_empty() && v.diagnostics.is_empty(),

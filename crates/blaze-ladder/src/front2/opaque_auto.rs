@@ -940,8 +940,8 @@ mod tests {
     use crate::refusal::SourceFile;
 
     fn fixture_toolchain() -> Toolchain {
-        let home = std::env::var("HOME").expect("HOME");
-        Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("fixture toolchain")
+        let home = crate::must_ok(std::env::var("HOME"), "HOME");
+        crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "fixture toolchain")
     }
 
     /// A defining body checked FOR a caller's auto trait takes the command's own check
@@ -996,20 +996,20 @@ fn main() {}
         let files = [("/spawned/src/main.rs".to_owned(), SOURCE.to_owned())];
         let user = UserCrate {
             name: "spawned", dir: "/spawned/", root: "/spawned/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "fixture world");
         let bodies = world.bodies(alloc);
         let body = |name: &str| {
             bodies.iter().find_map(|&(body, _)| match body {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some(name) => Some(body),
-                _ => None,
+                BodyRef::Free(_) | BodyRef::Member { .. } => None,
             }).unwrap_or_else(|| panic!("missing fixture function `{name}`"))
         };
 
@@ -1084,20 +1084,20 @@ fn main() {}
         let files = [("/witness/src/main.rs".to_owned(), EXACT_INTERIOR_SOURCE.to_owned())];
         let user = UserCrate {
             name: "witness", dir: "/witness/", root: "/witness/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: EXACT_INTERIOR_SOURCE }];
-        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "fixture world");
         let bodies = world.bodies(alloc);
         let body = |name: &str| {
             bodies.iter().find_map(|&(body, _)| match body {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some(name) => Some(body),
-                _ => None,
+                BodyRef::Free(_) | BodyRef::Member { .. } => None,
             }).unwrap_or_else(|| panic!("missing fixture function `{name}`"))
         };
 
@@ -1108,27 +1108,27 @@ fn main() {}
         let mut root_coroutine = None;
         let producer = world.check_then(body("dropped_before"), Stalls::Gap, alloc, |r, lowered, done| {
             let view = lowered.typeck.view(blaze_typeck::PTys::EMPTY);
-            let head = r.store.fns.get(&view.owner).expect("the defining fn's signature");
+            let head = crate::must_some(r.store.fns.get(&view.owner), "the defining fn's signature");
             with alloc = provisional.alloc {
-                provisional.file_row(&view, head, done, None).expect("file without flow facts");
+                crate::must_ok(provisional.file_row(&view, head, done, None), "file without flow facts");
             }
-            let (ordinal, ..) = done.coroutine_at(&view, view.root).expect("the root block's facts").expect("an async fn");
+            let (ordinal, ..) = crate::must_some(crate::must_ok(done.coroutine_at(&view, view.root), "the root block's facts"), "an async fn");
             root_coroutine = Some((view.owner, ordinal));
         });
         assert!(producer.is_clean() && producer.reads.is_some(), "{producer:?}");
-        let (owner, ordinal) = root_coroutine.expect("the defining check ran");
+        let (owner, ordinal) = crate::must_some(root_coroutine, "the defining check ran");
         let mut bytes_coroutine = None;
         let bytes = world.check_then(body("bytes_only"), Stalls::Gap, alloc, |r, lowered, done| {
             let view = lowered.typeck.view(blaze_typeck::PTys::EMPTY);
-            let head = r.store.fns.get(&view.owner).expect("the defining fn's signature");
+            let head = crate::must_some(r.store.fns.get(&view.owner), "the defining fn's signature");
             with alloc = provisional.alloc {
-                provisional.file_row(&view, head, done, None).expect("file without flow facts");
+                crate::must_ok(provisional.file_row(&view, head, done, None), "file without flow facts");
             }
-            let (ordinal, ..) = done.coroutine_at(&view, view.root).expect("the root block's facts").expect("an async fn");
+            let (ordinal, ..) = crate::must_some(crate::must_ok(done.coroutine_at(&view, view.root), "the root block's facts"), "an async fn");
             bytes_coroutine = Some((view.owner, ordinal));
         });
         assert!(bytes.is_clean(), "{bytes:?}");
-        let bytes_root = bytes_coroutine.expect("the defining check ran");
+        let bytes_root = crate::must_some(bytes_coroutine, "the defining check ran");
         world.store.hidden = provisional;
         // Both rows are supersets now.
         assert!(matches!(world.store.hidden.coroutine(owner, ordinal),
@@ -1209,32 +1209,25 @@ fn main() {}
         let files = [("/prepared_const_at/src/main.rs".into(), SOURCE.into())];
         let user = UserCrate {
             name: "prepared_const_at", dir: "/prepared_const_at/", root: "/prepared_const_at/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
-        let make_val_lib = world
-            .bodies(alloc)
-            .iter()
-            .find_map(|&(body, _)| match body {
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "fixture world");
+        let make_val_lib = crate::must_some(
+            world.bodies(alloc).iter().find_map(|&(body, _)| match body {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some("make_val") => Some(k),
-                _ => None,
-            })
-            .expect("make_val body");
+                BodyRef::Free(_) | BodyRef::Member { .. } => None,
+            }),
+            "make_val body",
+        );
         let want = super::super::heads::Want::Fn(make_val_lib);
-        world.store.ensure(world.front.names, &mut world.front.keys, want).expect("make_val head");
-        let opaque = world
-            .store
-            .opaques
-            .keys()
-            .copied()
-            .next()
-            .expect("make_val async opaque");
+        crate::must_ok(world.store.ensure(world.front.names, &mut world.front.keys, want), "make_val head");
+        let opaque = crate::must_some(world.store.opaques.keys().copied().next(), "make_val async opaque");
         let mut buckets = None;
         // Control: with both `consts: None` and `store.prepared: None`, returns `NoPrepares`.
         let saved_prepared = world.store.prepared.take();
@@ -1248,7 +1241,7 @@ fn main() {}
                 order: BuildOrder::AsAsked,
                 consts: None,
             };
-            let err = super::define_for_reveal(&mut r, opaque).expect_err("without prepared macros, must fail");
+            let err = crate::must_err(super::define_for_reveal(&mut r, opaque), "without prepared macros, must fail");
             assert!(matches!(err, super::HiddenFail::NoPrepares { .. }), "expected NoPrepares, got {err:?}");
         }
         // With `store.prepared: Some(...)` restored and `consts: None` (simulating `const_at`),
@@ -1264,7 +1257,7 @@ fn main() {}
                 order: BuildOrder::AsAsked,
                 consts: None,
             };
-            super::define_for_reveal(&mut r, opaque).expect("define_for_reveal must succeed with store.prepared");
+            crate::must_ok(super::define_for_reveal(&mut r, opaque), "define_for_reveal must succeed with store.prepared");
         }
     }
 
@@ -1290,32 +1283,25 @@ fn main() {}
         let files = [("/nested_const_opaque/src/main.rs".into(), SOURCE.into())];
         let user = UserCrate {
             name: "nested_const_opaque", dir: "/nested_const_opaque/", root: "/nested_const_opaque/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
-        let make_val_lib = world
-            .bodies(alloc)
-            .iter()
-            .find_map(|&(body, _)| match body {
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "fixture world");
+        let make_val_lib = crate::must_some(
+            world.bodies(alloc).iter().find_map(|&(body, _)| match body {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some("make_val") => Some(k),
-                _ => None,
-            })
-            .expect("make_val body");
+                BodyRef::Free(_) | BodyRef::Member { .. } => None,
+            }),
+            "make_val body",
+        );
         let want = super::super::heads::Want::Fn(make_val_lib);
-        world.store.ensure(world.front.names, &mut world.front.keys, want).expect("make_val head");
-        let opaque = world
-            .store
-            .opaques
-            .keys()
-            .copied()
-            .next()
-            .expect("make_val async opaque");
+        crate::must_ok(world.store.ensure(world.front.names, &mut world.front.keys, want), "make_val head");
+        let opaque = crate::must_some(world.store.opaques.keys().copied().next(), "make_val async opaque");
         let mut buckets = None;
         // Simulate an active outer constant evaluation (`r.consts: None`, `evaluating: 1`).
         world.store.maps.evaluating.set(1);
@@ -1329,7 +1315,7 @@ fn main() {}
                 order: BuildOrder::AsAsked,
                 consts: None,
             };
-            super::define_for_reveal(&mut r, opaque).expect_err("must surface NeedConst when evaluating > 0")
+            crate::must_err(super::define_for_reveal(&mut r, opaque), "must surface NeedConst when evaluating > 0")
         };
         world.store.maps.evaluating.set(0);
         assert!(matches!(err, super::HiddenFail::NeedConst { .. }), "expected HiddenFail::NeedConst, got {err:?}");

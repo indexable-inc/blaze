@@ -653,7 +653,7 @@ fn manifest_encoding_keeps_the_failure_offset_and_path() {
 #[test]
 fn sha256_lock_is_resolvable_but_not_a_sha1_pack_key() {
     let alloc = blaze_own::testing::heap().alloc();
-    let lock = Lock::read(br#"
+    let lock = crate::must_ok(Lock::read(br#"
 [[package]]
 name = "sha1"
 version = "1.0.0"
@@ -662,7 +662,7 @@ source = "git+https://host/repo#0123456789abcdef0123456789abcdef01234567"
 name = "sha256"
 version = "1.0.0"
 source = "git+https://host/repo#0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-"#, alloc).expect("both Git object formats are valid lock sources");
+"#, alloc), "both Git object formats are valid lock sources");
     let sources = StoreSources::new(&lock, ExternalRecords, PackView::open_source, alloc);
     assert!(matches!(sources, Err(SourceError::Plan { why }) if why.contains("SHA-256") && why.contains("sha256")));
 }
@@ -670,7 +670,7 @@ source = "git+https://host/repo#0123456789abcdef0123456789abcdef0123456789abcdef
 #[test]
 fn skipped_git_source_cannot_borrow_a_planned_commit() {
     let alloc = blaze_own::testing::heap().alloc();
-    let lock = Lock::read(br#"
+    let lock = crate::must_ok(Lock::read(br#"
 version = 3
 [[package]]
 name = "shared"
@@ -684,8 +684,8 @@ source = "git+http://host/repo#0123456789abcdef0123456789abcdef01234567"
 name = "shared"
 version = "1.0.0"
 source = "git+https://host/repo#0123456789abcdef0123456789abcdef01234567"
-"#, alloc).expect("lock");
-    let mut sources = StoreSources::new(&lock, ExternalRecords, PackView::open_source, alloc).expect("plan");
+"#, alloc), "lock");
+    let mut sources = crate::must_ok(StoreSources::new(&lock, ExternalRecords, PackView::open_source, alloc), "plan");
     assert!(matches!(sources.package(LockId(0)), Err(SourceError::NotFetchable { why, .. }) if why.contains("checksum")));
     assert!(matches!(sources.files(LockId(1)), Err(SourceError::NotFetchable { why, .. }) if why.contains("http://host/repo")));
     assert!(matches!(sources.package(LockId(2)), Err(SourceError::NotFetched { .. })));
@@ -697,21 +697,21 @@ fn git_versions_resume_after_an_ambiguous_directory_pair() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let limits = Limits { most_files: 16, most_bytes: 1 << 16, most_path: 128 };
-    let mut pack = Builder::new(Kind::Git, [0; 32], limits, 0, alloc).expect("git pack");
+    let mut pack = crate::must_ok(Builder::new(Kind::Git, [0; 32], limits, 0, alloc), "git pack");
     for (prefix, major) in [("", 1), ("z/", 3), ("b/", 2), ("a/", 2), ("c/", 1)] {
-        let manifest = blaze_own::format_in!(alloc, "[package]\nname = \"shared\"\nversion = \"{major}.0.0\"\n");
-        pack.file(&blaze_own::format_in!(alloc, "{prefix}Cargo.toml"), Mode::File, manifest.as_bytes()).expect("manifest");
-        pack.file(&blaze_own::format_in!(alloc, "{prefix}src/lib.rs"), Mode::File, b"").expect("library");
+        let manifest = crate::format_cap(alloc, format_args!("[package]\nname = \"shared\"\nversion = \"{major}.0.0\"\n"));
+        crate::must_ok(pack.file(&crate::format_cap(alloc, format_args!("{prefix}Cargo.toml")), Mode::File, manifest.as_bytes()), "manifest");
+        crate::must_ok(pack.file(&crate::format_cap(alloc, format_args!("{prefix}src/lib.rs")), Mode::File, b""), "library");
     }
-    let bytes = pack.finish().expect("record");
-    let view = PackView::open(&bytes).expect("verified record");
+    let bytes = crate::must_ok(pack.finish(), "record");
+    let view = crate::must_ok(PackView::open(&bytes), "verified record");
     let mut commit = Commit::new(Oid([0; 20]), alloc);
     for _ in 0..2 {
         let duplicate = git_package(&mut commit, &view, "shared", &own("2.0.0", alloc), alloc);
         assert!(matches!(duplicate, Err(SourceError::TwoInCommit { first, second, .. }) if first.as_str() == "a" && second.as_str() == "b"));
-        let (_, dir) = git_package(&mut commit, &view, "shared", &own("3.0.0", alloc), alloc).expect("unique nested package");
+        let (_, dir) = crate::must_ok(git_package(&mut commit, &view, "shared", &own("3.0.0", alloc), alloc), "unique nested package");
         assert_eq!(dir.as_str(), "z");
-        let (_, root) = git_package(&mut commit, &view, "shared", &own("1.0.0", alloc), alloc).expect("root wins");
+        let (_, root) = crate::must_ok(git_package(&mut commit, &view, "shared", &own("1.0.0", alloc), alloc), "root wins");
         assert!(root.is_empty());
     }
 }

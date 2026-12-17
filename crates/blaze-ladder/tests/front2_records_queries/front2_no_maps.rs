@@ -11,6 +11,7 @@
 //! at the drop), so the same loop counted at least 1,000 reservations per kind of table.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::front2::head_record::RegionTable;
 use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::rows::{Rows, stable_tys};
@@ -43,12 +44,12 @@ fn tables(alloc: Alloc<'_>) {
         }
         assert_eq!(rows.get(&3), Some(&(i + 3)));
         drop(rows);
-        let tys = stable_tys(alloc).expect("a type table over fresh columns");
-        let unit = tys.intern_shared(PNode::Tuple(List::EMPTY)).expect("interned");
+        let tys = stable_tys(alloc).must("a type table over fresh columns");
+        let unit = tys.intern_shared(PNode::Tuple(List::EMPTY)).must("interned");
         let mut last = unit;
         for _ in 0..100 {
-            let list = tys.intern_list_shared(&[last, unit]).expect("a list");
-            last = tys.intern_shared(PNode::Tuple(list)).expect("interned");
+            let list = tys.intern_list_shared(&[last, unit]).must("a list");
+            last = tys.intern_shared(PNode::Tuple(list)).must("interned");
         }
         drop(tys);
     }
@@ -57,8 +58,8 @@ fn tables(alloc: Alloc<'_>) {
 #[test]
 fn heads_stores_map_nothing_and_leave_the_frame_at_its_mark() {
     // The frames first: their own reservations are not what is measured.
-    let mut frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
-    let kept: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the stores' frame")));
+    let mut frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
+    let kept: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the stores' frame")));
     let kept_erased: &'static blaze_own::Erased<&'static blaze_mem::Frame> = Box::leak(Box::new(blaze_own::Erased::new(kept)));
     let kept_alloc: Alloc<'static> = kept_erased.handle();
     let before = maps();
@@ -80,11 +81,11 @@ fn heads_stores_map_nothing_and_leave_the_frame_at_its_mark() {
         let store = Store::new(None, kept, kept_alloc);
         // A row in the store's region table (D148: the head records' regions; a refused head
         // is a row as a made one is).
-        store.regions.file_refused(blaze_typeck::ItemKey(u128::from(i))).expect("file refused region");
-        let unit = store.tys.intern_shared(PNode::Tuple(List::EMPTY)).expect("interned");
+        store.regions.file_refused(blaze_typeck::ItemKey(u128::from(i))).must("file refused region");
+        let unit = store.tys.intern_shared(PNode::Tuple(List::EMPTY)).must("interned");
         assert_eq!(store.maps.fieldless_enums.insert(blaze_typeck::ItemKey(u128::from(i)), 3), Ok(None));
-        let list = store.tys.intern_list_shared(&[unit, unit]).expect("a list");
-        store.tys.intern_shared(PNode::Tuple(list)).expect("interned");
+        let list = store.tys.intern_list_shared(&[unit, unit]).must("a list");
+        store.tys.intern_shared(PNode::Tuple(list)).must("interned");
         drop(store);
     }
 

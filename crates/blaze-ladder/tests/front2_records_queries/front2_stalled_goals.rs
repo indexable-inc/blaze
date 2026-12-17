@@ -27,6 +27,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::check::CheckFail;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld, Refused};
@@ -84,18 +85,18 @@ fn dropped_before() {
 #[test]
 fn an_rc_across_an_await_is_not_send() {
     let heap = blaze_own::testing::heap();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let name_of = |b: &BodyRef<'_>| -> String {
@@ -110,7 +111,7 @@ fn an_rc_across_an_await_is_not_send() {
             BodyRef::Free(k) => k,
             BodyRef::Member { container, .. } => container,
         };
-        names.item_text(k).expect("the body's item text").text
+        names.item_text(k).must("the body's item text").text
     };
 
     // Held across the `.await`: one E0277 among the body's type diagnostics, inside the call.
@@ -121,9 +122,9 @@ fn an_rc_across_an_await_is_not_send() {
     assert_eq!(types.diagnostics.len(), 1, "held_across: one diagnostic: {types:?}");
     let d = &types.diagnostics[0];
     assert_eq!(d.code, "E0277", "held_across: {types:?}");
-    let call = u32::try_from(item.find("spawn(").expect("the call")).expect("source offset");
-    let call_end = u32::try_from(item.rfind(");").expect("the call's end")).expect("source offset") + 1;
-    let covered = item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("<out of range>");
+    let call = u32::try_from(item.find("spawn(").must("the call")).must("source offset");
+    let call_end = u32::try_from(item.rfind(");").must("the call's end")).must("source offset") + 1;
+    let covered = item.get(usize::try_from(d.start).must("source offset")..usize::try_from(d.end).must("source offset")).unwrap_or("<out of range>");
     assert!(d.start >= call && d.end <= call_end && d.end > d.start, "the E0277 at {}..{} ({covered:?}) is not inside the `spawn(..)` call {call}..{call_end} of {item:?}", d.start, d.end);
     assert!(d.text.contains("Send"), "the E0277 names the unmet `Send` goal: {:?}", d.text);
     // The why-chain's held-slot step (src/front2/stalled_goals.rs `held_slots`): "`r`
@@ -182,24 +183,24 @@ fn control() { need_send(outer_rc()); }
 fn main() {}
 "#;
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("open the installed toolchain");
+    let home = std::env::var("HOME").must("HOME");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).must("open the installed toolchain");
     let files = [("/nested/src/main.rs".to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
         name: "nested", dir: "/nested/", root: "/nested/src/main.rs", files: &files,
-        edition: edition::PackageEdition::of_manifest(EDITION).expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+        edition: edition::PackageEdition::of_manifest(EDITION).must("Rust 2024"), panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("toolchain and test crate");
+    let inputs = Inputs::new(&user, &tc).must("toolchain and test crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("resolve names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("test frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front end");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("test frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).must("front end");
     let bodies = world.bodies(alloc);
     for name in ["pass", "control"] {
         let (body, _) = bodies.iter().find(|(b, _)| {
             matches!(b, BodyRef::Free(k) if names.item_text(*k).and_then(|t| t.name) == Some(name))
-        }).expect("fixture function");
+        }).must("fixture function");
         let (types, _) = world.check_borrows(*body, alloc);
         assert!(types.refused.is_none() && types.gaps.is_empty() && types.undecided.is_empty(), "{name}: {types:?}");
         if name == "pass" {

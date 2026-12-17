@@ -24,6 +24,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_consts.rs
 //! does. NOT RUN by the writer (a write-only lane).
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::check::{BuildOrder, Records};
@@ -67,17 +68,17 @@ fn note(s: &str) {
 #[test]
 fn type_name_prints_item_paths_from_the_records() {
     let heap = blaze_own::testing::heap();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/type_names/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "type_names", dir: "/type_names/", root: "/type_names/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let mut buckets = None;
@@ -112,8 +113,8 @@ fn type_name_prints_item_paths_from_the_records() {
                 // A `&str` record: its root is the (address, length) pair, the text another
                 // allocation of the same record the address points to.
                 let root = rec.data.allocs.first().map(|a| a.bytes.as_slice()).unwrap_or(&[]);
-                let len = root.get(8..16).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
-                let text = rec.data.allocs.iter().skip(1).find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).expect("byte length")) == len));
+                let len = root.get(8..16).map(|b| u64::from_le_bytes(b.try_into().must("eight bytes")));
+                let text = rec.data.allocs.iter().skip(1).find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).must("byte length")) == len));
                 match text {
                     Some(t) => format!("{name}: {t}"),
                     None => format!("{name}: a record that is no `&str`: {rec:?}"),
@@ -451,7 +452,7 @@ fn real_core_any_type_name_and_type_name_of_val_for_local_and_impl_items() {
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let main = r#"
 #![feature(const_type_name)]
@@ -555,7 +556,7 @@ pub extern "C" fn main() -> i32 {
 "#;
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/antithesis_trie_shapes/src/main.rs".to_string(), main.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 edition");
     let user = UserCrate {
         name: "antithesis_trie_shapes",
         dir: "/antithesis_trie_shapes/",
@@ -572,7 +573,7 @@ pub extern "C" fn main() -> i32 {
     // 1. Evaluate `const` items using real `core::any::type_name` and `core::any::type_name_of_val`
     //    via `ConstsWorld`.
     {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
         let mut buckets = None;
@@ -598,13 +599,13 @@ pub extern "C" fn main() -> i32 {
         for ((name, want), &key) in cases.iter().zip(keys.iter()) {
             let rec = consts.value(&mut records, prepared, key).unwrap_or_else(|e| panic!("{name}: refused: {e}"));
             let root = rec.data.allocs.first().map(|a| a.bytes.as_slice()).unwrap_or(&[]);
-            let len = root.get(8..16).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
+            let len = root.get(8..16).map(|b| u64::from_le_bytes(b.try_into().must("eight bytes")));
             let text = rec
                 .data
                 .allocs
                 .iter()
                 .skip(1)
-                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).expect("byte length")) == len))
+                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).must("byte length")) == len))
                 .unwrap_or_else(|| panic!("{name}: record is not a &str: {rec:?}"));
             assert_eq!(text, *want, "{name}");
         }
@@ -613,12 +614,12 @@ pub extern "C" fn main() -> i32 {
     // 2. Verify `Front2Program::type_names()` (used by `FrontAdts` and `code_reads::Recorded`)
     //    returns the same paths and builds + runs the full program with real `core::any`.
     {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let mut program = Front2Program::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("Front2Program: {e}"));
-        let tn = program.type_names().expect("Front2Program implements TypeNames");
+        let tn = program.type_names().must("Front2Program implements TypeNames");
         let mut main_path = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), alloc);
-        let entry = program.entry().expect("entry");
-        let main_key = program.function(entry).expect("indexed function row").key;
+        let entry = program.entry().must("entry");
+        let main_key = program.function(entry).must("indexed function row").key;
         assert!(tn.item_path(main_key, &mut |s| {
             with alloc = alloc {
                 main_path.push_str(s);
@@ -639,7 +640,7 @@ fn dyn_associated_type_names_consteval_and_runtime() {
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let main = r#"
 #![feature(const_type_name)]
@@ -703,7 +704,7 @@ pub extern "C" fn main() -> i32 {
 "#;
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/dyn_assoc_names/src/main.rs".to_string(), main.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 edition");
     let user = UserCrate {
         name: "dyn_assoc_names",
         dir: "/dyn_assoc_names/",
@@ -719,7 +720,7 @@ pub extern "C" fn main() -> i32 {
 
     // 1. Consteval via `ConstsWorld`.
     {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
         let mut buckets = None;
@@ -744,13 +745,13 @@ pub extern "C" fn main() -> i32 {
         for ((name, want), &key) in cases.iter().zip(keys.iter()) {
             let rec = consts.value(&mut records, prepared, key).unwrap_or_else(|e| panic!("{name}: refused: {e}"));
             let root = rec.data.allocs.first().map(|a| a.bytes.as_slice()).unwrap_or(&[]);
-            let len = root.get(8..16).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
+            let len = root.get(8..16).map(|b| u64::from_le_bytes(b.try_into().must("eight bytes")));
             let text = rec
                 .data
                 .allocs
                 .iter()
                 .skip(1)
-                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).expect("byte length")) == len))
+                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).must("byte length")) == len))
                 .unwrap_or_else(|| panic!("{name}: record is not a &str: {rec:?}"));
             note(&format!("{name}: {text}"));
             assert_eq!(text, *want, "{name}");
@@ -759,7 +760,7 @@ pub extern "C" fn main() -> i32 {
 
     // 2. Runtime via `Front2Program` + `build_with` + `run_built`.
     {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let mut program = Front2Program::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("Front2Program: {e}"));
         let built = blaze_ladder::run::build_with(&mut program, blaze_build::OverflowChecks::On, alloc)
             .unwrap_or_else(|e| panic!("build_with failed: {e}"));

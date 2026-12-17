@@ -108,18 +108,18 @@ fn run() -> i32 {
 #[test]
 fn every_slot_of_a_made_table_is_reached() {
     let heap = blaze_own::testing::heap();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let (dir, root) = ("/slots/", "/slots/src/main.rs");
     let files = [(String::from(root), String::from(SLOTS))];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("blaze-2026.11"), "a known edition");
     let user = UserCrate { name: "slots", dir, root, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: SLOTS }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let lib = |ns: Namespace, name: &'static str| {
@@ -139,7 +139,7 @@ fn every_slot_of_a_made_table_is_reached() {
     let body = lower_fn(&names, prepared, &mut front.keys, &mut store, run).unwrap_or_else(|e| panic!("run lowers: {e}"));
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     let view = body.lowered.view();
-    let spell = Spelling::of(&view).expect("run's spelling");
+    let spell = crate::must_ok(Spelling::of(&view), "run's spelling");
     let scope = body.scope(&spell);
     let mut checked = check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("run checks: {e:?}"));
     let census = reach(&mut records, prepared, body.owner, First::CheckedBody(&body, &mut checked), &scope);

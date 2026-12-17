@@ -1911,7 +1911,15 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ANSWER, Abi, Adt, Adts, Answers, Beyond, BuildError, ByHash, ContentId, DataRecord,
+        ExprId, Global, Hash, Instance, IntRepr, ItemKey, KIND, LayoutFacts, List, Mutbl,
+        Name, PNode, PTy, PTys, PortableTys, Read, ReadKind, ReadLog, ReadPlant, ReadsError,
+        Refusal, Refused, ReprAttrs, ResolveError, StaticItem, Stop, TERM_DAG_V1, TERM_EDGES,
+        TERM_END, TERM_NODES, TermOut, VALUE, Verdict, Verified, abi_answer, adt_answer,
+        answer, data_answer, drop_answer, fmt, question_head, repr_answer, resolve_answer,
+        static_answer, term, term_tag, track_caller_answer, ty_answer, verify_today,
+    };
 
     #[test]
     fn read_kind_wire_bytes_round_trip() {
@@ -1928,7 +1936,7 @@ mod tests {
         for len in 0..9 {
             assert!(matches!(question_head(&bytes[..len]), Err(ReadsError::Question)));
         }
-        let (kind, scalar, name) = question_head(&bytes).expect("complete question head");
+        let (kind, scalar, name) = crate::must_ok(question_head(&bytes), "complete question head");
         assert_eq!(kind, ReadKind::Adt);
         assert_eq!(scalar, 0x0807_0605_0403_0201);
         assert_eq!(name, &[9, 10]);
@@ -2044,14 +2052,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let encode = |root, types: PTys<'_>| {
             let mut tape = TermTape::default();
-            term(&mut tape, root, types, alloc).expect("depth 30 fits the DAG budget");
+            crate::must_ok(term(&mut tape, root, types, alloc), "depth 30 fits the DAG budget");
             tape
         };
         let mut table = PortableTys::new_in(alloc);
-        let mut root = table.intern(PNode::Bool).expect("leaf");
+        let mut root = crate::must_ok(table.intern(PNode::Bool), "leaf");
         for level in 1..=30 {
-            let pair = table.intern_list(&[root, root]).expect("shared children");
-            root = table.intern(PNode::Tuple(pair)).expect("tuple");
+            let pair = crate::must_ok(table.intern_list(&[root, root]), "shared children");
+            root = crate::must_ok(table.intern(PNode::Tuple(pair)), "tuple");
             if level == 16 {
                 // Fully expand the diamond into 131071 handles, but only 17 definitions.
                 let leaves = 1u32 << 16;
@@ -2101,7 +2109,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let depth = 1024u32;
         let arity = TERM_EDGES / blaze_own::blaze_int::idx(depth);
-        let ranges = List { start: 0, len: u32::try_from(arity - 1).unwrap() };
+        let ranges = List { start: 0, len: crate::must_ok(u32::try_from(arity - 1), "pattern arity fits u32") };
         let lists = std::vec![PTy(0); arity - 1];
         let mut nodes = std::vec![PNode::Bool];
         for i in 0..=depth {
@@ -2114,14 +2122,14 @@ mod tests {
 
         let small = 32u32;
         let mut count = TermCount(0);
-        term(&mut count, PTy(small), types, alloc).expect("shared lists fit");
+        crate::must_ok(term(&mut count, PTy(small), types, alloc), "shared lists fit");
         assert_eq!(count.0, 3 + blaze_own::blaze_int::idx(small) * (2 + arity));
     }
 
     #[test]
     fn shallow_tuple_charges_each_fresh_definition() {
         let alloc = blaze_own::testing::heap().alloc();
-        let len = u32::try_from(TERM_NODES).unwrap();
+        let len = crate::must_ok(u32::try_from(TERM_NODES), "node limit fits u32");
         let mut nodes: Vec<_> = (0..len).map(PNode::Param).collect();
         let lists: Vec<_> = (0..len).map(PTy).collect();
         nodes.push(PNode::Tuple(List { start: 0, len }));
@@ -2178,29 +2186,39 @@ mod tests {
         let log = ReadLog::new(ReadPlant::None, alloc);
         log.ask_foreign_fn(ItemKey(1), Some("malloc"));
         log.ask_foreign_fn(ItemKey(2), Some("free"));
-        let reads = log.seal(&mut ground, alloc).expect("seal reads");
-        let stub = crate::body_ids::make_lir_stub_entry(&mut [], &[], &[], &mut [], &mut [], &reads, alloc)
-            .expect("encode stub");
-        let view = crate::body_ids::LirStubView::read(stub.as_slice()).expect("read stub");
+        let reads = crate::must_ok(log.seal(&mut ground, alloc), "seal reads");
+        let stub = crate::must_ok(
+            crate::body_ids::make_lir_stub_entry(&mut [], &[], &[], &mut [], &mut [], &reads, alloc),
+            "encode stub",
+        );
+        let view = crate::must_ok(crate::body_ids::LirStubView::read(stub.as_slice()), "read stub");
         let mut rows = view.reads();
-        let (warm_question, warm_answer) = rows.next().expect("warm row").expect("valid row");
-        let cold_row = rows.next().expect("cold row").expect("valid row");
+        let (warm_question, warm_answer) = crate::must_ok(crate::must_some(rows.next(), "warm row"), "valid row");
+        let cold_row = crate::must_ok(crate::must_some(rows.next(), "cold row"), "valid row");
         let mut known = Answers::new_in(alloc);
         known.keep(warm_question, warm_answer);
 
         let mut newly_kept = None;
-        let first = verify_today(view.reads(), &ForeignFns, &mut ForeignFns, &mut known, true, &mut ground, alloc, |kind, question, answer| {
-            assert_eq!(kind, ReadKind::ForeignFn);
-            assert!(newly_kept.replace((question, answer)).is_none());
-        })
-        .expect("verify mixed reads");
+        let first = crate::must_ok(
+            verify_today(
+                view.reads(), &ForeignFns, &mut ForeignFns, &mut known, true, &mut ground, alloc,
+                |kind, question, answer| {
+                    assert_eq!(kind, ReadKind::ForeignFn);
+                    assert!(newly_kept.replace((question, answer)).is_none());
+                },
+            ),
+            "verify mixed reads",
+        );
         assert_eq!(first, Verified { verdict: Verdict::Holds, asked: 1, known: 1 });
         assert_eq!(newly_kept, Some(cold_row));
 
-        let second = verify_today(view.reads(), &ForeignFns, &mut ForeignFns, &mut known, true, &mut ground, alloc, |_, _, _| {
-            panic!("known answers must not be published again");
-        })
-        .expect("verify warm reads");
+        let second = crate::must_ok(
+            verify_today(
+                view.reads(), &ForeignFns, &mut ForeignFns, &mut known, true, &mut ground, alloc,
+                |_, _, _| panic!("known answers must not be published again"),
+            ),
+            "verify warm reads",
+        );
         assert_eq!(second, Verified { verdict: Verdict::Holds, asked: 0, known: 2 });
     }
 
@@ -2217,9 +2235,9 @@ mod tests {
             log.ask_resolve(called, resolved, ground.view(), alloc);
             log.only_answer(ReadKind::Resolve, called.item)
         };
-        let no_impl = answer_of(Err(ResolveError::NoImpl { trait_: ItemKey(9), item: called.item })).expect("no impl is an answer");
-        let overlap = answer_of(Err(ResolveError::Overlap { trait_: ItemKey(9), first: ItemKey(10), second: ItemKey(11) })).expect("a refusal is logged");
-        let not_ground = answer_of(Err(ResolveError::NotGround { item: called.item })).expect("a refusal is logged");
+        let no_impl = crate::must_ok(answer_of(Err(ResolveError::NoImpl { trait_: ItemKey(9), item: called.item })), "no impl is an answer");
+        let overlap = crate::must_ok(answer_of(Err(ResolveError::Overlap { trait_: ItemKey(9), first: ItemKey(10), second: ItemKey(11) })), "a refusal is logged");
+        let not_ground = crate::must_ok(answer_of(Err(ResolveError::NotGround { item: called.item })), "a refusal is logged");
         assert_ne!(no_impl, overlap, "an overlap must not verify against a row that read 'no impl'");
         assert_ne!(no_impl, not_ground, "an undecided resolve must not verify against a row that read 'no impl'");
         assert_ne!(overlap, not_ground, "each refusal is its own");
@@ -2230,9 +2248,9 @@ mod tests {
             Err(ReadsError::Unmade { kind: ReadKind::Resolve, .. })
         ));
 
-        let refused = track_caller_answer(&Err(BuildError::Malformed { what: "test" }), ItemKey(5)).expect("a refusal is an answer");
+        let refused = crate::must_ok(track_caller_answer(&Err(BuildError::Malformed { what: "test" }), ItemKey(5)), "a refusal is an answer");
         for value in [None, Some(false), Some(true)] {
-            let read = track_caller_answer(&Ok(value), ItemKey(5)).expect("a value is an answer");
+            let read = crate::must_ok(track_caller_answer(&Ok(value), ItemKey(5)), "a value is an answer");
             assert_ne!(refused, read, "a refused track_caller must not read as {value:?}");
         }
         assert_ne!(refused, resolve_answer(Read::Refused(Refused::Build)), "each kind's refusal is its own");
@@ -2278,8 +2296,8 @@ mod tests {
         assert!(blaze_ids::key::refusal_tags_distinct::<Refused>().is_ok(), "each refusal kind has its own tag");
         let alloc = blaze_own::testing::heap().alloc();
         let mut ground = PortableTys::new_in(alloc);
-        let bool_ty = ground.intern(PNode::Bool).expect("a table takes bool");
-        let char_ty = ground.intern(PNode::Char).expect("a table takes char");
+        let bool_ty = crate::must_ok(ground.intern(PNode::Bool), "a table takes bool");
+        let char_ty = crate::must_ok(ground.intern(PNode::Char), "a table takes char");
         let mut by_kind: Vec<(ReadKind, Vec<(String, ContentId)>)> = Vec::new();
 
         let mut resolve = std::vec![(label("resolve", "absent"), resolve_answer(Read::Absent))];
@@ -2293,12 +2311,12 @@ mod tests {
 
         let mut track = Vec::new();
         for value in [None, Some(false), Some(true)] {
-            track.push((label("track_caller", value), track_caller_answer(&Ok(value), ItemKey(5)).expect("an answer")));
+            track.push((label("track_caller", value), crate::must_ok(track_caller_answer(&Ok(value), ItemKey(5)), "an answer")));
         }
         for (i, (why, error)) in build_refusals().into_iter().enumerate() {
             // A `Missing` is a need of track_caller, no answer (the first test).
             if why != Refused::Missing {
-                track.push((label("track_caller refused", i), track_caller_answer(&Err(error), ItemKey(5)).expect("an answer")));
+                track.push((label("track_caller refused", i), crate::must_ok(track_caller_answer(&Err(error), ItemKey(5)), "an answer")));
             }
         }
         by_kind.push((ReadKind::TrackCaller, track));
@@ -2313,11 +2331,11 @@ mod tests {
         by_kind.push((ReadKind::DropImpl, drop));
 
         let mut ty = std::vec![
-            (label("normalize", "bool"), ty_answer(ReadKind::Normalize, &Ok(bool_ty), ground.view(), alloc).expect("bool digests")),
-            (label("normalize", "char"), ty_answer(ReadKind::Normalize, &Ok(char_ty), ground.view(), alloc).expect("char digests")),
+            (label("normalize", "bool"), crate::must_ok(ty_answer(ReadKind::Normalize, &Ok(bool_ty), ground.view(), alloc), "bool digests")),
+            (label("normalize", "char"), crate::must_ok(ty_answer(ReadKind::Normalize, &Ok(char_ty), ground.view(), alloc), "char digests")),
         ];
         for (i, (_, error)) in build_refusals().into_iter().enumerate() {
-            ty.push((label("normalize refused", i), ty_answer(ReadKind::Normalize, &Err(error), ground.view(), alloc).expect("a refusal digests")));
+            ty.push((label("normalize refused", i), crate::must_ok(ty_answer(ReadKind::Normalize, &Err(error), ground.view(), alloc), "a refusal digests")));
         }
         by_kind.push((ReadKind::Normalize, ty));
 
@@ -2363,10 +2381,10 @@ mod tests {
 
         let empty = Adt { kind: blaze_typeck::AdtKind::Struct, generics: 0, variants: &[], fields: &[], types: PTys::EMPTY };
         let adt = std::vec![
-            (label("adt", "none"), adt_answer(None, alloc).expect("none digests")),
-            (label("adt", "struct"), adt_answer(Some(empty), alloc).expect("an adt digests")),
-            (label("adt", "enum"), adt_answer(Some(Adt { kind: blaze_typeck::AdtKind::Enum, ..empty }), alloc).expect("an adt digests")),
-            (label("adt", "generic"), adt_answer(Some(Adt { generics: 1, ..empty }), alloc).expect("an adt digests")),
+            (label("adt", "none"), crate::must_ok(adt_answer(None, alloc), "none digests")),
+            (label("adt", "struct"), crate::must_ok(adt_answer(Some(empty), alloc), "an adt digests")),
+            (label("adt", "enum"), crate::must_ok(adt_answer(Some(Adt { kind: blaze_typeck::AdtKind::Enum, ..empty }), alloc), "an adt digests")),
+            (label("adt", "generic"), crate::must_ok(adt_answer(Some(Adt { generics: 1, ..empty }), alloc), "an adt digests")),
         ];
         by_kind.push((ReadKind::Adt, adt));
 
@@ -2400,8 +2418,8 @@ mod tests {
             Err(_) => track_caller_answer(&Ok(None), ItemKey(5)),
             Ok(_) => track_caller_answer(answer, ItemKey(5)),
         };
-        let mut caught = std::vec![(label("planted", "none"), planted(&Ok(None)).expect("an answer"))];
-        caught.push((label("planted", "refused"), planted(&Err(BuildError::Malformed { what: "test" })).expect("an answer")));
+        let mut caught = std::vec![(label("planted", "none"), crate::must_ok(planted(&Ok(None)), "an answer"))];
+        caught.push((label("planted", "refused"), crate::must_ok(planted(&Err(BuildError::Malformed { what: "test" })), "an answer")));
         assert!(twins(&caught).is_some(), "the oracle must catch a refusal read as none");
         let rows: usize = by_kind.iter().map(|(_, a)| a.len()).sum();
         std::println!("code reads: {rows} answers over {} kinds apart; the planted conflation caught", by_kind.len());
@@ -2418,6 +2436,6 @@ mod tests {
         // Field 1: kind 15 as a u8 part; field 2: refused, tag 6.
         assert_eq!(bytes.as_deref(), Some(&[0x01, 0x00, 0x02, 15, 0x02, 0x00, 0x3A, 6][..]));
         let want = bytes.map(|b| ContentId::of_domain(&ANSWER, &b));
-        assert_eq!(Some(track_caller_answer(&Err(BuildError::Malformed { what: "test" }), ItemKey(5)).expect("an answer")), want);
+        assert_eq!(Some(crate::must_ok(track_caller_answer(&Err(BuildError::Malformed { what: "test" }), ItemKey(5)), "an answer")), want);
     }
 }

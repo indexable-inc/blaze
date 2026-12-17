@@ -1697,10 +1697,10 @@ impl<'w> BodyReads<'w> {
             (Some(a), Some(o)) if a != o => {
                 let _ = writeln!(s, "typed record: {} against {} bytes, first apart at {}", a.len(), o.len(), first_apart(a, o));
             }
-            (a, o) if a.is_some() != o.is_some() => {
+            (a @ Some(_), o @ None) | (a @ None, o @ Some(_)) => {
                 let _ = writeln!(s, "typed record: kept {} against {}", a.is_some(), o.is_some());
             }
-            _ => {}
+            (Some(_), Some(_)) | (None, None) => {}
         }
         s
     }
@@ -2791,7 +2791,16 @@ pub fn keep_frontend_body<'a, P: crate::seam::FrontEnd>(
 
 #[cfg(test)]
 mod read_id_tests {
-    use super::*;
+    use super::{
+        ABSENT, Alloc, BodyFrame, BodyRef, BulkKeyer, CapString, CapVec, Cell, CellId, CoarseRead,
+        ContentId, Cost, Covariant, FactKind, Front2, HeadSeed, Index, ItemKey, ItemKind, Keys,
+        Kind, Made, Make, MakeRefused, Name, NameCell, NamesSource, NeedsMet, ObservedReads,
+        PlacedCell, ProjectWorld, ReadIds, ReadKeyer, ReadSink, Recorder, RecorderOpts, Records,
+        STRETCH_FRONT_MAGIC, SVec, SaidWhat, StretchFront, StretchFrontError, StretchStore,
+        StretchStoreOpts, TableRead, Tables, Task, TaskError, Texts, UNKNOWN_POINTER_REASONS,
+        cell_id, check_body_item, check_body_reads, check_body_split, encode_pointer,
+        encode_table_read, oracle_heads, oracle_seed, record_body_met, release_oracle_seed,
+    };
     use crate::guarded::OwnedVec;
     use super::super::head_tests::{CORE_AT, a, world_of};
     use super::super::view::TablesOpts;
@@ -2811,10 +2820,10 @@ mod read_id_tests {
         let mut encoding = Covariant::new(CapString::new(), a());
         let mut union = std::collections::BTreeSet::new();
         for label in ["left", "right"] {
-            let key = heads.iter().map(|want| want.key()).find(|&key| records.name_of(key) == Some(label)).expect("fixture function");
+            let key = crate::must_some(heads.iter().map(|want| want.key()).find(|&key| records.name_of(key) == Some(label)), "fixture function");
             let task = Task { planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) }, key: Key(ABSENT) };
-            let alone = check_body_reads(tables, &task, &frame, a()).expect("item checked alone");
-            let together = check_body_item(tables, &task, &frame, a(), &mut entry, None, &mut encoding, None).expect("item checked in the entry");
+            let alone = crate::must_ok(check_body_reads(tables, &task, &frame, a()), "item checked alone");
+            let together = crate::must_ok(check_body_item(tables, &task, &frame, a(), &mut entry, None, &mut encoding, None), "item checked in the entry");
             let fresh: std::collections::BTreeSet<_> = alone.reads.iter().copied().filter(|key| union.insert(*key)).collect();
             assert_eq!(together.reads.iter().copied().collect::<std::collections::BTreeSet<_>>(), fresh);
             assert_eq!(together.reads.len(), fresh.len());
@@ -2847,17 +2856,17 @@ mod read_id_tests {
         let (records, _, _) = world_of("#![no_std]\npub fn f() {}");
         let recorder = Recorder::new(RecorderOpts { alloc: a() });
         let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &recorder });
-        let read = TableRead::Names(NameCell::Lang { krate: records.crate_key(CORE_AT).expect("fixture core").prefix() });
-        let expected = cell_id(tables, read).expect("core belongs to this scope").expect("core's lang cell");
+        let read = TableRead::Names(NameCell::Lang { krate: crate::must_some(records.crate_key(CORE_AT), "fixture core").prefix() });
+        let expected = crate::must_some(crate::must_ok(cell_id(tables, read), "core belongs to this scope"), "core's lang cell");
         let mut memo = ReadIds::new(tables, a());
-        assert_eq!(memo.id(read).unwrap(), Some(expected));
-        assert_eq!(memo.id(read).unwrap(), Some(expected));
+        assert_eq!(crate::must_ok(memo.id(read), "place lang read"), Some(expected));
+        assert_eq!(crate::must_ok(memo.id(read), "place lang read"), Some(expected));
         assert_eq!(memo.counts(), (1, 1));
         for at in 1..=ReadIds::LIMIT {
-            memo.id(TableRead::Head { item: blaze_own::Int::widen_to::<u128>(at).to_be_bytes(), part: 0 }).unwrap();
+            let _ = crate::must_ok(memo.id(TableRead::Head { item: blaze_own::Int::widen_to::<u128>(at).to_be_bytes(), part: 0 }), "place read ID");
         }
         assert_eq!(memo.ids.len(), 1, "the first miss at capacity resets the table");
-        assert_eq!(memo.id(read).unwrap(), Some(expected));
+        assert_eq!(crate::must_ok(memo.id(read), "place lang read"), Some(expected));
         assert_eq!(memo.counts(), (blaze_own::Int::widen_to::<u64>(ReadIds::LIMIT) + 2, 1));
         std::println!("read ID unchanged after 65,536 entries and a reset");
     }
@@ -3265,19 +3274,21 @@ pub fn body_diag() -> u16 {
             let mut got_incoherent: OwnedVec<'static, TableRead> = OwnedVec::new_in(a());
             let mut exp_incoherent: OwnedVec<'static, TableRead> = OwnedVec::new_in(a());
             for &r in got {
-                match r {
-                    TableRead::Impls { .. } => got_impls.push_in(r),
-                    TableRead::Names(NameCell::Root { .. }) => got_roots.push_in(r),
-                    TableRead::Names(NameCell::Incoherent { .. }) => got_incoherent.push_in(r),
-                    _ => {}
+                if matches!(r, TableRead::Impls { .. }) {
+                    got_impls.push_in(r);
+                } else if matches!(r, TableRead::Names(NameCell::Root { .. })) {
+                    got_roots.push_in(r);
+                } else if matches!(r, TableRead::Names(NameCell::Incoherent { .. })) {
+                    got_incoherent.push_in(r);
                 }
             }
             for &r in expected {
-                match r {
-                    TableRead::Impls { .. } => exp_impls.push_in(r),
-                    TableRead::Names(NameCell::Root { .. }) => exp_roots.push_in(r),
-                    TableRead::Names(NameCell::Incoherent { .. }) => exp_incoherent.push_in(r),
-                    _ => {}
+                if matches!(r, TableRead::Impls { .. }) {
+                    exp_impls.push_in(r);
+                } else if matches!(r, TableRead::Names(NameCell::Root { .. })) {
+                    exp_roots.push_in(r);
+                } else if matches!(r, TableRead::Names(NameCell::Incoherent { .. })) {
+                    exp_incoherent.push_in(r);
                 }
             }
             assert_eq!(got_impls, exp_impls, "{context}: TableRead::Impls set mismatch under StretchStore reuse");
@@ -3300,14 +3311,13 @@ pub fn body_diag() -> u16 {
                 if got.binary_search(r).is_ok() {
                     continue;
                 }
-                let covered_by_head = match r {
-                    TableRead::Names(NameCell::Item { key })
+                let covered_by_head = if let TableRead::Names(NameCell::Item { key })
                     | TableRead::Names(NameCell::Members { owner: key })
-                    | TableRead::Text { key } => {
-                        let bytes = crate::front2::keys::checker_of(*key).0.to_be_bytes();
-                        got.binary_search(&TableRead::Head { item: bytes, part: 0 }).is_ok()
-                    }
-                    _ => false,
+                    | TableRead::Text { key } = r {
+                    let bytes = crate::front2::keys::checker_of(*key).0.to_be_bytes();
+                    got.binary_search(&TableRead::Head { item: bytes, part: 0 }).is_ok()
+                } else {
+                    false
                 };
                 assert!(
                     covered_by_head,
@@ -3445,11 +3455,12 @@ pub fn body_inherent_and_all(b: Boxed) -> u8 {
             let mut roots = OwnedVec::new_in(a());
             let mut incoherent = OwnedVec::new_in(a());
             for &r in reads {
-                match r {
-                    TableRead::Impls { .. } => impls.push_in(r),
-                    TableRead::Names(NameCell::Root { .. }) => roots.push_in(r),
-                    TableRead::Names(NameCell::Incoherent { .. }) => incoherent.push_in(r),
-                    _ => {}
+                if matches!(r, TableRead::Impls { .. }) {
+                    impls.push_in(r);
+                } else if matches!(r, TableRead::Names(NameCell::Root { .. })) {
+                    roots.push_in(r);
+                } else if matches!(r, TableRead::Names(NameCell::Incoherent { .. })) {
+                    incoherent.push_in(r);
                 }
             }
             (impls, roots, incoherent)
@@ -3653,12 +3664,12 @@ pub fn entry(x: u8) -> u8 {
         let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[0, CORE_AT], reads: &unused });
         let shared = blaze_own::testing::heap().shared();
 
-        let fresh = StretchFront::new(tables, a(), shared).expect("fresh StretchFront");
+        let fresh = crate::must_ok(StretchFront::new(tables, a(), shared), "fresh StretchFront");
         let mut encoded = OwnedVec::new_in(a());
-        fresh.encode_into(&mut encoded).expect("encode BSF1");
+        crate::must_ok(fresh.encode_into(&mut encoded), "encode BSF1");
         assert!(encoded.starts_with(STRETCH_FRONT_MAGIC));
 
-        let decoded = StretchFront::decode(&encoded, shared).expect("decode BSF1");
+        let decoded = crate::must_ok(StretchFront::decode(&encoded, shared), "decode BSF1");
         assert_eq!(decoded.borrow_index().scope(), fresh.borrow_index().scope());
         assert_eq!(decoded.borrow_index().lang_count(), fresh.borrow_index().lang_count());
         assert_eq!(decoded.langs().len(), fresh.langs().len());
@@ -3670,12 +3681,12 @@ pub fn entry(x: u8) -> u8 {
         assert_eq!(decoded.reads(), fresh.reads());
 
         let mut reencoded = OwnedVec::new_in(a());
-        decoded.encode_into(&mut reencoded).expect("re-encode BSF1");
+        crate::must_ok(decoded.encode_into(&mut reencoded), "re-encode BSF1");
         assert_eq!(reencoded.as_slice(), encoded.as_slice(), "BSF1 encoding must be deterministic");
 
         // Verify live body checking produces identical verdict and reads across None / fresh / decoded.
         let heads = cells(records);
-        let key = heads.iter().map(|want| want.key()).find(|&k| records.name_of(k) == Some("entry")).expect("entry fn");
+        let key = crate::must_some(heads.iter().map(|want| want.key()).find(|&k| records.name_of(k) == Some("entry")), "entry fn");
         let task = Task {
             planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) },
             key: Key(ABSENT),
@@ -3687,7 +3698,7 @@ pub fn entry(x: u8) -> u8 {
             let bf = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front, body_scopes: None };
             let mut rec = Recorder::new(RecorderOpts { alloc: a() });
             let mut enc = Covariant::new(CapString::new(), a());
-            let got = check_body_item(tables, &task, &bf, a(), &mut rec, None, &mut enc, None).expect("check entry");
+            let got = crate::must_ok(check_body_item(tables, &task, &bf, a(), &mut rec, None, &mut enc, None), "check entry");
             let mut reads = OwnedVec::from_slice_in(got.reads.as_slice(), a());
             reads.sort_unstable();
             results.push_in((got.out, got.failed, got.findings, reads));
@@ -3707,7 +3718,7 @@ pub fn entry(x: u8) -> u8 {
         bytes.extend_from_slice_in(&0u32.to_le_bytes());
         bytes.extend_from_slice_in(&[0u8; 4]);
         bytes.extend_from_slice_in(&0u32.to_le_bytes());
-        let err = StretchFront::decode(&bytes, shared).err().expect("BSF0 must be rejected");
+        let err = crate::must_some(StretchFront::decode(&bytes, shared).err(), "BSF0 must be rejected");
         assert_eq!(err, StretchFrontError::Magic { found: *b"BSF0" });
     }
 
@@ -3766,7 +3777,7 @@ pub fn entry(x: u8) -> u8 {
         raw.extend_from_slice_in(&3u32.to_le_bytes());
         raw.extend_from_slice_in(&2u32.to_le_bytes()); // langs = [("owned_box", k(30)), ("sized", k(31))]
         for (name, key) in [("owned_box", k(30)), ("sized", k(31))] {
-            let name_len = u32::try_from(name.len()).expect("lang name len fits u32");
+            let name_len = crate::must_ok(u32::try_from(name.len()), "lang name len fits u32");
             raw.extend_from_slice_in(&name_len.to_le_bytes());
             raw.extend_from_slice_in(name.as_bytes());
             raw.extend_from_slice_in(&key.0.0);
@@ -3778,17 +3789,17 @@ pub fn entry(x: u8) -> u8 {
             arc: Pointer::Unknown(UNKNOWN_POINTER_REASONS[1]),
             pin: Pointer::Unknown(UNKNOWN_POINTER_REASONS[3]),
         };
-        encode_pointer(pointers.boxed, &mut raw).expect("encode boxed");
-        encode_pointer(pointers.rc, &mut raw).expect("encode rc");
-        encode_pointer(pointers.arc, &mut raw).expect("encode arc");
-        encode_pointer(pointers.pin, &mut raw).expect("encode pin");
-        let reads_len = u32::try_from(all_reads.len()).expect("reads len fits u32");
+        crate::must_ok(encode_pointer(pointers.boxed, &mut raw), "encode boxed");
+        crate::must_ok(encode_pointer(pointers.rc, &mut raw), "encode rc");
+        crate::must_ok(encode_pointer(pointers.arc, &mut raw), "encode arc");
+        crate::must_ok(encode_pointer(pointers.pin, &mut raw), "encode pin");
+        let reads_len = crate::must_ok(u32::try_from(all_reads.len()), "reads len fits u32");
         raw.extend_from_slice_in(&reads_len.to_le_bytes());
         for &read in all_reads.iter() {
             encode_table_read(read, &mut raw);
         }
 
-        let decoded = StretchFront::decode(&raw, shared).expect("decode synthetic BSF1");
+        let decoded = crate::must_ok(StretchFront::decode(&raw, shared), "decode synthetic BSF1");
         assert_eq!(decoded.borrow_index().scope(), &[0, 3]);
         assert_eq!(decoded.borrow_index().lang("owned_box"), Some(k(30)));
         assert_eq!(decoded.borrow_index().lang("sized"), Some(k(31)));
@@ -3796,7 +3807,7 @@ pub fn entry(x: u8) -> u8 {
         assert_eq!(decoded.reads(), all_reads.as_slice());
 
         let mut reencoded = OwnedVec::new_in(a());
-        decoded.encode_into(&mut reencoded).expect("re-encode synthetic BSF1");
+        crate::must_ok(decoded.encode_into(&mut reencoded), "re-encode synthetic BSF1");
         assert_eq!(reencoded.as_slice(), raw.as_slice());
 
         // Truncated input rejected.
@@ -3850,24 +3861,24 @@ pub fn entry(x: u8) -> u8 {
         let (records, _, frame) = world_of("#![no_std]\n#[rustc_builtin_macro]\nmacro_rules! line { () => {} }\npub fn line_user() -> u32 { line!() }");
         let unused = Recorder::new(RecorderOpts { alloc: a() });
         let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
-        let user_key = records.crate_key(0).expect("user crate key");
+        let user_key = crate::must_some(records.crate_key(0), "user crate key");
         let user_prefix = user_key.prefix();
         let file_read = TableRead::File { krate: user_prefix, file: 0 };
-        let placed = cell_id(tables, file_read).expect("file read placed").expect("user file cell");
-        let expected_path = records.file_paths(0, 0).expect("user file paths").shown;
+        let placed = crate::must_some(crate::must_ok(cell_id(tables, file_read), "file read placed"), "user file cell");
+        let expected_path = crate::must_some(records.file_paths(0, 0), "user file paths").shown;
         let expected_path = expected_path.strip_prefix("/0/").unwrap_or(expected_path);
         assert_eq!(placed.of, Name::file(expected_path.as_bytes()), "TableRead::File must place on the file's FileItems subject");
         assert_eq!(placed.of.kind, Kind::FileItems, "TableRead::File must not place on CrateScope");
         assert_eq!(placed.cell, Cell([0; 16]), "TableRead::File must use the WHOLE cell");
 
         let heads = cells(records);
-        let key = heads.iter().map(|want| want.key()).find(|&k| records.name_of(k) == Some("line_user")).expect("line_user");
+        let key = crate::must_some(heads.iter().map(|want| want.key()).find(|&k| records.name_of(k) == Some("line_user")), "line_user");
         let task = Task {
             planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) },
             key: Key(ABSENT),
         };
         let body_frame = BodyFrame { frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
-        let checked = check_body_split(tables, &task, &body_frame, &StubMake, a(), blaze_own::testing::heap().shared()).expect("check_body_split");
+        let checked = crate::must_ok(check_body_split(tables, &task, &body_frame, &StubMake, a(), blaze_own::testing::heap().shared()), "check_body_split");
         assert!(
             checked.reads.iter().any(|r| matches!(r, TableRead::File { krate, file: 0 } if *krate == user_prefix)),
             "line_user must record TableRead::File: {:?}",
@@ -3943,19 +3954,22 @@ pub mod inner {
         let (rec_pub, sized_pub, frame_pub) = world_of(SRC_PUB);
 
         let find_impl = |records: &'static Records<'static>| -> ItemKey {
-            cells(records)
+            crate::must_some(cells(records)
                 .iter()
-                .find_map(|w| if let Want::Impl(k) = *w { Some(k) } else { None })
-                .expect("fixture impl")
+                .find_map(|w| if let Want::Impl(k) = *w { Some(k) } else { None }),
+                "fixture impl")
         };
         let find_trait = |records: &'static Records<'static>| -> ItemKey {
-            cells(records)
+            crate::must_some(cells(records)
                 .iter()
-                .find_map(|w| match *w {
-                    Want::Members(k) | Want::Head(k) if records.name_of(k) == Some("T") => Some(k),
-                    _ => None,
-                })
-                .expect("fixture trait T")
+                .find_map(|w| {
+                    if let Want::Members(k) | Want::Head(k) = *w {
+                        (records.name_of(k) == Some("T")).then_some(k)
+                    } else {
+                        None
+                    }
+                }),
+                "fixture trait T")
         };
 
         let impl_priv = find_impl(rec_priv);
@@ -3973,9 +3987,9 @@ pub mod inner {
                 macro_fn_priv = Some((m.key, m.written_by));
             }
         });
-        let (helper_key_priv, helper_text_priv, helper_written_priv) = helper_priv.expect("helper member");
+        let (helper_key_priv, helper_text_priv, helper_written_priv) = crate::must_some(helper_priv, "helper member");
         assert!(helper_written_priv.is_none(), "hand-written helper has no written_by");
-        let (macro_fn_key, macro_call_key) = match macro_fn_priv.expect("from_macro member") {
+        let (macro_fn_key, macro_call_key) = match crate::must_some(macro_fn_priv, "from_macro member") {
             (k, Some(call)) => (k, call),
             other => panic!("expected macro-written method with written_by = Some(call), got {other:?}"),
         };
@@ -3986,7 +4000,7 @@ pub mod inner {
                 helper_pub = Some((m.key, m.text));
             }
         });
-        let (helper_key_pub, helper_text_pub) = helper_pub.expect("pub helper member");
+        let (helper_key_pub, helper_text_pub) = crate::must_some(helper_pub, "pub helper member");
         assert_eq!(helper_key_priv, helper_key_pub, "visibility edit keeps member key stable");
         assert_ne!(helper_text_priv, helper_text_pub, "member signature text changed");
 
@@ -3995,11 +4009,11 @@ pub mod inner {
         // between `SRC_PRIV` and `SRC_PUB` — proving `NameCell::Members` alone CANNOT catch the
         // `fn` -> `pub(super) fn` visibility edit.
         let fn_member_digest_inputs = |records: &'static Records<'static>, owner: ItemKey| {
-            let items = records.items_record(0).expect("app items record");
-            let members = items.members(owner).expect("members ok").expect("impl has members");
+            let items = crate::must_some(records.items_record(0), "app items record");
+            let members = crate::must_some(crate::must_ok(items.members(owner), "members ok"), "impl has members");
             let mut out = OwnedVec::new_in(a());
             for row in members.iter() {
-                let row = row.expect("member row");
+                let row = crate::must_ok(row, "member row");
                 if row.kind == ItemKind::Function {
                     out.push_in((row.key, row.name, row.kind, row.body_holds_items, row.written_by, row.text.map(|s| s.at)));
                 }
@@ -4026,8 +4040,8 @@ pub mod inner {
                 cfg_out_m_key = Some(m.key);
             }
         });
-        let live_m_key = live_m_key.expect("trait live_m");
-        let default_m_key = default_m_key.expect("trait default_m");
+        let live_m_key = crate::must_some(live_m_key, "trait live_m");
+        let default_m_key = crate::must_some(default_m_key, "trait default_m");
         // `blaze-scope` strips `#[cfg(any())]` associated items during lowering, so `cfg_out_m`
         // is already omitted from `each_member` (and flipping its cfg invalidates `NameCell::Members`).
         assert!(cfg_out_m_key.is_none(), "cfg(any()) trait member is stripped by blaze-scope");
@@ -4044,7 +4058,7 @@ pub mod inner {
                 let vis = OwnedVec::from_slice_in(&h.fn_vis, a());
                 vis
             });
-            let reads = rec.finish().expect("within cap");
+            let reads = crate::must_ok(rec.finish(), "within cap");
             (reads, frozen, impl_vis)
         };
 
@@ -4083,8 +4097,8 @@ pub mod inner {
             let tables = Tables::new(TablesOpts { records: rec_priv, impls: None, lang_crates: &[CORE_AT], reads: &rec });
             let mut store = Store::new(sized_priv, frame_priv, a());
             let mut keys = Keys::new_in(a());
-            store.ensure(tables, &mut keys, Want::Head(trait_key)).expect("ensure trait_head");
-            rec.finish().expect("within cap")
+            crate::must_ok(store.ensure(tables, &mut keys, Want::Head(trait_key)), "ensure trait_head");
+            crate::must_ok(rec.finish(), "within cap")
         };
         assert!(
             trait_head_reads.binary_search(&TableRead::Signature { key: live_m_key }).is_ok(),
@@ -4100,11 +4114,11 @@ pub mod inner {
         let trait_members_reads = {
             let mut store = Store::new(sized_priv, frame_priv, a());
             let mut keys = Keys::new_in(a());
-            store.ensure(rec_priv, &mut keys, Want::Head(trait_key)).expect("pre-make trait_head");
+            crate::must_ok(store.ensure(rec_priv, &mut keys, Want::Head(trait_key)), "pre-make trait_head");
             let rec = Recorder::new(RecorderOpts { alloc: a() });
             let tables = Tables::new(TablesOpts { records: rec_priv, impls: None, lang_crates: &[CORE_AT], reads: &rec });
-            store.ensure(tables, &mut keys, Want::Members(trait_key)).expect("ensure trait_members");
-            rec.finish().expect("within cap")
+            crate::must_ok(store.ensure(tables, &mut keys, Want::Members(trait_key)), "ensure trait_members");
+            crate::must_ok(rec.finish(), "within cap")
         };
         assert!(
             trait_members_reads.binary_search(&TableRead::Signature { key: live_m_key }).is_ok(),
@@ -4176,7 +4190,7 @@ pub fn body_4(x: u8) -> u8 {
         let labels = ["body_1", "body_2", "body_3", "body_4"];
         let mut tasks: OwnedVec<'static, (&str, Task)> = OwnedVec::new_in(a());
         for label in labels {
-            let key = heads.iter().map(|w| w.key()).find(|&k| records.name_of(k) == Some(label)).expect("fixture body");
+            let key = crate::must_some(heads.iter().map(|w| w.key()).find(|&k| records.name_of(k) == Some(label)), "fixture body");
             tasks.push_in((
                 label,
                 Task { planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) }, key: Key(ABSENT) },
@@ -4194,7 +4208,7 @@ pub fn body_4(x: u8) -> u8 {
             let w = erased.handle();
             let mut rec = Recorder::new(RecorderOpts { alloc: w });
             let mut enc = Covariant::new(CapString::new(), w);
-            let got = check_body_item(tables, task, &frame, w, &mut rec, None, &mut enc, reuse).expect("body check");
+            let got = crate::must_ok(check_body_item(tables, task, &frame, w, &mut rec, None, &mut enc, reuse), "body check");
             let mut reads = OwnedVec::from_slice_in(got.reads.as_slice(), a());
             reads.sort_unstable();
             let locals = OwnedVec::from_slice_in(got.locals.as_slice(), a());
@@ -4235,7 +4249,7 @@ pub fn body_4(x: u8) -> u8 {
         let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
         let mut rec = Recorder::new(RecorderOpts { alloc: a() });
         let mut enc = Covariant::new(CapString::new(), a());
-        let heap_got = check_body_item(tables, &tasks[0].1, &frame, a(), &mut rec, None, &mut enc, None).expect("heap body check");
+        let heap_got = crate::must_ok(check_body_item(tables, &tasks[0].1, &frame, a(), &mut rec, None, &mut enc, None), "heap body check");
         assert_eq!(heap_got.out, fresh[0].1.0);
     }
 
@@ -4296,7 +4310,7 @@ pub fn body_4(x: u8) -> u8 {
         assert!(!filters.impls.contains(([4; 16], [9; 16]), 13));
         assert!(!filters.item.contains(module, 68));
         assert!(!filters.binding_contains(module, ns, "kept"));
-        assert_eq!(BulkKeyer(&keyer).key(tables, probe).expect("immutable placement"), Some(keyer.0));
+        assert_eq!(crate::must_ok(BulkKeyer(&keyer).key(tables, probe), "immutable placement"), Some(keyer.0));
     }
 
     /// Rule 16 & Rule 21: `ObservedReads` per-body `SeenFilter` caches for `NameCell::Item`,
@@ -4347,7 +4361,14 @@ pub fn body_4(x: u8) -> u8 {
                     TableRead::Names(NameCell::MemberOf { member }) => (8, member.0.0, [8; 16]),
                     TableRead::Names(NameCell::Variants { owner }) => (10, owner.0.0, [10; 16]),
                     TableRead::Names(NameCell::Binding { module, name }) => (11, module.0.0, name.0),
-                    _ => (9, [9; 32], [9; 16]),
+                    TableRead::Signature { .. } | TableRead::Text { .. } | TableRead::File { .. }
+                    | TableRead::Names(
+                        NameCell::Expansion { .. } | NameCell::VariantOf { .. } | NameCell::Beginning { .. }
+                        | NameCell::Lang { .. } | NameCell::Incoherent { .. } | NameCell::InternalSymbols { .. }
+                        | NameCell::Links { .. } | NameCell::ImplRows { .. } | NameCell::Files { .. }
+                        | NameCell::Extensions { .. } | NameCell::CfgAtoms { .. } | NameCell::Exports { .. }
+                        | NameCell::Whole { .. }
+                    ) => (9, [9; 32], [9; 16]),
                 };
                 Ok(Some(PlacedCell { kind, subject, cell }))
             }
@@ -4399,8 +4420,8 @@ pub fn body_4(x: u8) -> u8 {
             }
         }
         assert!(obs.error.borrow().is_none(), "no placement error expected");
-        let (cached_reads, cached_tally) = rec_cached.finish_tallied().expect("cached finish");
-        let (plain_reads, plain_tally) = rec_plain.finish_tallied().expect("plain finish");
+        let (cached_reads, cached_tally) = crate::must_ok(rec_cached.finish_tallied(), "cached finish");
+        let (plain_reads, plain_tally) = crate::must_ok(rec_plain.finish_tallied(), "plain finish");
         assert_eq!(cached_reads.as_slice(), plain_reads.as_slice(), "exact sorted read-set parity");
         assert_eq!(cached_reads.len(), 80);
         assert_eq!(keyer.placements.get(), 60, "one placement per distinct Item/Impls/Root");
@@ -4432,7 +4453,7 @@ pub fn body_4(x: u8) -> u8 {
             // Second offer outside repeat ask: now cached on both sides!
             o.read(r_item);
             o.read_once_hint(r_impl);
-            rec.finish_tallied().expect("repeat finish")
+            crate::must_ok(rec.finish_tallied(), "repeat finish")
         };
         let (offer_reads, offer_tally) = run_repeat(Repeats::Offer);
         let (quiet_reads, quiet_tally) = run_repeat(Repeats::Quiet);
@@ -4449,7 +4470,7 @@ pub fn body_4(x: u8) -> u8 {
         obs_drop.read(TableRead::Names(NameCell::Item { key: k_drop }));
         obs_drop.read(TableRead::Names(NameCell::Item { key: k_keep }));
         obs_drop.read(TableRead::Names(NameCell::Item { key: k_keep }));
-        let dropped_reads = rec_drop.finish().expect("drop finish");
+        let dropped_reads = crate::must_ok(rec_drop.finish(), "drop finish");
         assert_eq!(dropped_reads.as_slice(), &[TableRead::Names(NameCell::Item { key: k_keep })]);
 
         // 4. Placement errors are never cached in `ObservedReads`.
@@ -4494,7 +4515,7 @@ pub fn body_4(x: u8) -> u8 {
                 rec_ref.binding(k1, blaze_surface::Namespace::Values, "push");
             }
             assert!(obs_ext.error.borrow().is_none());
-            let (batch, tally) = rec_ext.take_item().expect("take_item");
+            let (batch, tally) = crate::must_ok(rec_ext.take_item(), "take_item");
             total_ext_offers += tally.offered;
             with alloc = all_ext_reads.get().1 { all_ext_reads.extend_from_slice(&batch) };
             if item_idx == 0 {
@@ -4506,7 +4527,7 @@ pub fn body_4(x: u8) -> u8 {
         assert_eq!(total_ext_offers, 7);
         assert_eq!(keyer_ext.placements.get(), 7, "each distinct cell/binding placed once across both items");
         all_ext_reads.sort_unstable();
-        let ref_reads = rec_ref.finish().expect("ref finish");
+        let ref_reads = crate::must_ok(rec_ref.finish(), "ref finish");
         assert_eq!(all_ext_reads.as_slice(), ref_reads.as_slice(), "bit-identical TableRead set");
         let want_bloom = blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Types, "Vec")
             | blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Values, "push");
@@ -4570,7 +4591,7 @@ pub fn body_4(x: u8) -> u8 {
         let impls = Some(fixture_impl_tables(records, frame));
         let tables = Tables::new(TablesOpts { records, impls, lang_crates: &[CORE_AT], reads: &unused });
         let front = || -> &'static StretchFront {
-            frame.alloc(StretchFront::new(tables, a(), blaze_own::testing::heap().shared()).expect("group front"))
+            frame.alloc(crate::must_ok(StretchFront::new(tables, a(), blaze_own::testing::heap().shared()), "group front"))
         };
         let group_goals = || -> &'static dyn GoalShare {
             frame.alloc(GoalTable::new_in(
@@ -4580,7 +4601,7 @@ pub fn body_4(x: u8) -> u8 {
         };
         let heads = cells(records);
         let check = |label: &str, shared: &'static StretchFront, goals: &'static dyn GoalShare| {
-            let key = heads.iter().map(|want| want.key()).find(|&k| records.name_of(k) == Some(label)).expect("fixture function");
+            let key = crate::must_some(heads.iter().map(|want| want.key()).find(|&k| records.name_of(k) == Some(label)), "fixture function");
             let task = Task {
                 planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) },
                 key: Key(ABSENT),
@@ -4592,7 +4613,7 @@ pub fn body_4(x: u8) -> u8 {
             };
             let seed = oracle_seed(tables, &body);
             body.heads = Some(seed);
-            let got = record_body_met(tables, &task, &body, a(), AsksMet::Once(AsksPlant::Clean)).expect("check sibling");
+            let got = crate::must_ok(record_body_met(tables, &task, &body, a(), AsksMet::Once(AsksPlant::Clean)), "check sibling");
             release_oracle_seed(tables, &body, seed);
             assert!(!got.failed && got.typed.is_some(), "{label} must check cleanly");
             let stats = cost.spent().solve.stats;
@@ -4603,8 +4624,8 @@ pub fn body_4(x: u8) -> u8 {
         // Snapshot construction must not charge the body that wins the race.
         let index = shared.borrow_index();
         assert!(index.obligations(tables, 0).is_some());
-        assert!(unused.keys().expect("snapshot recorder").is_empty());
-        assert!(impls.expect("fixture tables").take_notes().is_empty());
+        assert!(crate::must_ok(unused.keys(), "snapshot recorder").is_empty());
+        assert!(crate::must_some(impls, "fixture tables").take_notes().is_empty());
         let goals = group_goals();
         let (_, first) = check("first", shared, goals);
         let (warm, second) = check("second", shared, goals);
@@ -4615,13 +4636,13 @@ pub fn body_4(x: u8) -> u8 {
         // can remove the root evaluation while leaving its reads present.
         assert!(first > 0, "the first sibling must publish from a cold solve");
         assert_eq!(first, baseline, "both cold siblings must do identical solver work");
-        let hits = baseline.checked_sub(second).expect("warming added solver work");
+        let hits = crate::must_some(baseline.checked_sub(second), "warming added solver work");
         assert!(hits > 0, "the second sibling must reuse the first sibling's proof");
         assert_eq!(warm.out, cold.out);
         assert_eq!(warm.findings, cold.findings);
         assert_eq!(warm.verdict_bytes(), cold.verdict_bytes());
         assert_eq!(warm.typed.as_deref(), cold.typed.as_deref());
-        let item = crate::front2::keys::checker_of(sized.expect("fixture Sized")).0.to_be_bytes();
+        let item = crate::front2::keys::checker_of(crate::must_some(sized, "fixture Sized")).0.to_be_bytes();
         assert!(warm.reads.contains(&TableRead::Head { item, part: 0 }), "the proof must read Sized");
         assert_eq!(warm.reads.as_slice(), cold.reads.as_slice());
         assert_eq!(warm.held_heads(), cold.held_heads());
@@ -4680,18 +4701,18 @@ fn main() {}
     fn a_body_whose_borrows_were_refused_keeps_its_typed_record() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+        let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
+        let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
         let files = [("/kt/src/main.rs".to_string(), SOURCE.to_string())];
-        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024");
         let user = UserCrate { name: "kt", dir: "/kt/", root: "/kt/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "front2");
         let bodies = world.bodies(alloc);
         let body = |name: &str| {
             bodies

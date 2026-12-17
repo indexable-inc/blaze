@@ -6533,7 +6533,17 @@ mod region_tests {
     //! the regions digest and not the erased one; an old form, a refused head and no head are
     //! each named by the reader.
 
-    use super::*;
+    use super::{
+        AdtHeadInput, AdtRow, Arity, AssocSides, CapVec, ClauseRegions, CoherenceMarks, ContentId,
+        Count, Covariant, CtorSig, DefOrigin, E, EncodeScratch, ExtendedHeadInput, FiledRegions,
+        FnHead, FnRowFacts, Head, HeadRecordError, HeadRef, HeadRegions, HeadView, HeadViewKind,
+        ItemKey, LibKey, LifetimeParams, List, Mem, Name, NotLaidWhy, OwnedVec, PNode, PTy,
+        PortableTys, ROutlives, RRegion, RecordBytes, RegionCol, RegionError, RegionFacts,
+        RegionTable, RegionsUnread, ReprAttrs, SelfTy, SigPart, SuperLifetime, SuperLifetimes,
+        TraitHead, UintTy, Unlaid, UnreadWhy, VERSION, checker_of, decode, decode_adt_head_view,
+        encode, encode_adt_head_input, encode_extended_head, encode_with_digests_into, form_of,
+        missing_origin, reader_digest, regions_digest, same, tc,
+    };
     use blaze_typeck::{Abi, FnPtrHeader, Mutbl, Safety};
 
     const RUST: FnPtrHeader = FnPtrHeader { abi: Abi::Rust, safety: Safety::Safe, c_variadic: false };
@@ -6560,7 +6570,7 @@ mod region_tests {
                 assert_ne!(w.name(), u.name(), "ORACLE: {w:?} and {u:?} share a name");
             }
         }
-        assert_eq!(Unlaid::of_bytes(u8::try_from(Unlaid::ALL.len()).expect("unlaid tag count"), [0; Unlaid::DETAIL]), None, "CONTROL: a byte past the kinds read as one");
+        assert_eq!(Unlaid::of_bytes(crate::must_ok(u8::try_from(Unlaid::ALL.len()), "unlaid tag count"), [0; Unlaid::DETAIL]), None, "CONTROL: a byte past the kinds read as one");
     }
 
     /// `NotLaid` carries its cause and its signature part through its detail bytes, every cause
@@ -6579,7 +6589,7 @@ mod region_tests {
                 let u = Unlaid::NotLaid { why, part };
                 assert_eq!(Unlaid::of_bytes(u.byte(), u.detail()), Some(u), "ORACLE: {u:?} does not read back from its bytes");
                 let mut class = std::string::String::new();
-                u.class(&mut class).unwrap();
+                crate::must_ok(u.class(&mut class), "class");
                 assert!(class.starts_with("NotLaid/") && class.len() < 100 && !class.contains("] "), "ORACLE: {u:?}'s class {class:?}");
                 assert!(class.contains(why.name()) && class.ends_with(part.name()), "ORACLE: {u:?}'s class {class:?} does not name its cause and part");
                 classes.push(class);
@@ -6591,7 +6601,7 @@ mod region_tests {
         assert_eq!(classes.len(), NotLaidWhy::ALL.len() * 4, "ORACLE: two causes or parts share a class");
         let good = Unlaid::NotLaid { why: NotLaidWhy::ProjectionBoundElsewhere, part: SigPart::Output }.detail();
         let mut bad = good;
-        bad[0] = u8::try_from(NotLaidWhy::ALL.len()).expect("reason count");
+        bad[0] = crate::must_ok(u8::try_from(NotLaidWhy::ALL.len()), "reason count");
         assert_eq!(Unlaid::of_bytes(0, bad), None, "CONTROL: a cause byte past the causes read as one");
         let mut bad = good;
         bad[1] = 4;
@@ -6629,12 +6639,12 @@ mod region_tests {
     }
 
     fn tys() -> Tys {
-        let tys = super::super::rows::stable_tys(a()).expect("a stable table");
-        let u = tys.intern_shared(PNode::Uint(UintTy::U8)).unwrap();
-        let r = tys.intern_shared(PNode::Ref(Mutbl::Not, u)).unwrap();
-        let s = tys.intern_shared(PNode::Adt(S, List::EMPTY)).unwrap();
-        let io = tys.intern_list_shared(&[r, s]).unwrap();
-        let f = tys.intern_shared(PNode::FnPtr(io, RUST)).unwrap();
+        let tys = crate::must_ok(super::super::rows::stable_tys(a()), "a stable table");
+        let u = crate::must_ok(tys.intern_shared(PNode::Uint(UintTy::U8)), "intern shared type");
+        let r = crate::must_ok(tys.intern_shared(PNode::Ref(Mutbl::Not, u)), "intern shared type");
+        let s = crate::must_ok(tys.intern_shared(PNode::Adt(S, List::EMPTY)), "intern shared type");
+        let io = crate::must_ok(tys.intern_list_shared(&[r, s]), "intern shared type list");
+        let f = crate::must_ok(tys.intern_shared(PNode::FnPtr(io, RUST)), "intern shared type");
         Tys { tys, r, s, f }
     }
 
@@ -6649,8 +6659,8 @@ mod region_tests {
     fn every_part(t: &Tys, out: RRegion) -> FiledRegions {
         let (p0, p1) = (RRegion::Param(0), RRegion::Param(1));
         let mut params = LifetimeParams::new_in(2, a());
-        params.set_late(1).unwrap();
-        params.add_outlives(p0, RRegion::Static).unwrap();
+        crate::must_ok(params.set_late(1), "set late");
+        crate::must_ok(params.add_outlives(p0, RRegion::Static), "add outlives");
         let mut r = HeadRegions::new_in(params, a());
         r.sig = Some(lay(t, t.f, &[p0, out]));
         r.written_output = Some(lay(t, t.s, &[p1]));
@@ -6705,7 +6715,7 @@ mod region_tests {
     }
 
     fn tys_empty() -> PortableTys<'static> {
-        super::super::rows::stable_tys(a()).expect("a stable table")
+        crate::must_ok(super::super::rows::stable_tys(a()), "a stable table")
     }
 
     #[test]
@@ -6741,10 +6751,10 @@ mod region_tests {
         assert!(back.parts.arity == filed.parts.arity);
 
         let table = RegionTable::new_in(a());
-        table.file(CTOR, back).unwrap();
+        crate::must_ok(table.file(CTOR, back), "file constructor regions");
         let read = table.reader(a());
         let (p0, p1) = (RRegion::Param(0), RRegion::Param(1));
-        let s = read.sig(CTOR).expect("the signature");
+        let s = crate::must_ok(read.sig(CTOR), "the signature");
         assert_eq!(s.params.count(), 2);
         assert_eq!(s.params.is_late(1), Ok(true));
         assert_eq!(s.params.is_late(0), Ok(false));
@@ -6753,22 +6763,22 @@ mod region_tests {
         assert_eq!(s.col.child(0), Some(&[p0][..]));
         assert_eq!(s.col.child(1), Some(&[p0][..]));
         assert_eq!(s.written_output.map(|c| c.ty()), Some(t.s));
-        let clauses = read.clauses(CTOR).expect("the clauses");
+        let clauses = crate::must_ok(read.clauses(CTOR), "the clauses");
         assert_eq!(clauses.len(), 2);
         assert_eq!((clauses[0].nth, clauses[0].binders), (0, 1));
         assert_eq!(clauses[0].col.as_slice(), [RRegion::Late { binder: 0, var: 0 }]);
         assert_eq!((clauses[1].nth, clauses[1].col.ty()), (2, t.s));
         // Asked again: the same views, kept.
-        assert_eq!(read.clauses(CTOR).expect("again").len(), 2);
-        assert_eq!(read.outlives(CTOR).expect("outlives"), [ROutlives::Type { clause: 0, region: RRegion::Static }, ROutlives::Region { long: p0, short: p1 }]);
-        assert_eq!(read.field(CTOR, 0, 0).expect("the field").as_slice(), [p0]);
+        assert_eq!(crate::must_ok(read.clauses(CTOR), "again").len(), 2);
+        assert_eq!(crate::must_ok(read.outlives(CTOR), "outlives"), [ROutlives::Type { clause: 0, region: RRegion::Static }, ROutlives::Region { long: p0, short: p1 }]);
+        assert_eq!(crate::must_ok(read.field(CTOR, 0, 0), "the field").as_slice(), [p0]);
         assert_eq!(read.field(CTOR, 0, 1).map(|_| ()), Err(RegionsUnread { item: CTOR, why: UnreadWhy::NoHead }));
-        let (self_, trait_) = read.impl_header(CTOR).expect("the impl header");
+        let (self_, trait_) = crate::must_ok(read.impl_header(CTOR), "the impl header");
         assert_eq!((self_.ty(), self_.as_slice()), (t.s, &[p0][..]));
         assert_eq!(trait_.map(|c| c.ty()), Some(t.r));
-        let a_ = read.impl_assoc(CTOR, ASSOC_A).expect("the first associated type");
+        let a_ = crate::must_ok(read.impl_assoc(CTOR, ASSOC_A), "the first associated type");
         assert_eq!((a_.ty(), a_.as_slice()), (t.r, &[p0][..]));
-        let b_ = read.impl_assoc(CTOR, ASSOC_B).expect("the second associated type");
+        let b_ = crate::must_ok(read.impl_assoc(CTOR, ASSOC_B), "the second associated type");
         assert_eq!((b_.ty(), b_.as_slice()), (t.s, &[RRegion::Static][..]));
         // CONTROL: a name not filed is `NoHead`, never another name's column.
         assert_eq!(read.impl_assoc(CTOR, Name(3)).map(|_| ()), Err(RegionsUnread { item: CTOR, why: UnreadWhy::NoHead }));
@@ -6788,7 +6798,7 @@ mod region_tests {
         // clauses (4), outlives (4), fields (4), impl header (1), associated types (4),
         // captures (1).
         let mut params = LifetimeParams::new_in(1, a());
-        params.add_outlives(p0, RRegion::Static).unwrap();
+        crate::must_ok(params.add_outlives(p0, RRegion::Static), "add outlives");
         let mut r = HeadRegions::new_in(params, a());
         r.sig = Some(lay(&t, t.f, &[p0, p0]));
         let filed = FiledRegions::new(r, &Toy, t.tys.view(), a()).unwrap_or_else(|e| panic!("filed: {e}"));
@@ -6837,8 +6847,8 @@ mod region_tests {
         assert_eq!(regions(hx), regions(hx), "one head, two digests");
 
         // CONTROL: an erased edit, `fn(&u8) -> &u8` in place of `fn(&u8) -> S`, moves both.
-        let io = t.tys.intern_list_shared(&[t.r, t.r]).unwrap();
-        let f2 = t.tys.intern_shared(PNode::FnPtr(io, RUST)).unwrap();
+        let io = crate::must_ok(t.tys.intern_list_shared(&[t.r, t.r]), "intern shared type list");
+        let f2 = crate::must_ok(t.tys.intern_shared(PNode::FnPtr(io, RUST)), "intern shared type");
         let mut sig2_inputs = OwnedVec::with_capacity_in(1, a());
         sig2_inputs.push_in(t.r);
         let sig2 = CtorSig { adt: S, generics: 0, inputs: sig2_inputs, output: t.r };
@@ -6865,14 +6875,14 @@ mod region_tests {
         };
         assert_eq!(form_of(&e), Some(VERSION - 1));
         let table = RegionTable::new_in(a());
-        table.file_form(CTOR, VERSION - 1).unwrap();
-        table.file_refused(ItemKey(0xbad)).unwrap();
+        crate::must_ok(table.file_form(CTOR, VERSION - 1), "file form");
+        crate::must_ok(table.file_refused(ItemKey(0xbad)), "file refused");
         let read = table.reader(a());
         assert_eq!(read.sig(CTOR).map(|_| ()), Err(RegionsUnread { item: CTOR, why: UnreadWhy::RecordForm { found: VERSION - 1 } }));
         assert_eq!(read.clauses(ItemKey(0xbad)).map(|_| ()), Err(RegionsUnread { item: ItemKey(0xbad), why: UnreadWhy::HeadRefused }));
         assert_eq!(read.lifetime_params(ItemKey(0x404)).map(|_| ()), Err(RegionsUnread { item: ItemKey(0x404), why: UnreadWhy::NoHead }));
         // CONTROL: rebuilt and filed, the same item reads.
-        table.file(CTOR, filed).unwrap();
+        crate::must_ok(table.file(CTOR, filed), "file constructor regions");
         assert!(table.reader(a()).sig(CTOR).is_ok(), "CONTROL: a rebuilt head's regions do not read");
     }
 
@@ -6925,7 +6935,7 @@ mod region_tests {
         let mut old = record(&t, &sig, Some(&filed));
         for version in [VERSION - 1, 62, 61, 50, 49, 34] {
             old[4..8].copy_from_slice(&version.to_le_bytes());
-            let err = decode(&old, None, &tys_empty(), a()).err().expect("old version must be rejected");
+            let err = crate::must_err(decode(&old, None, &tys_empty(), a()).map(|_| ()), "old version must be rejected");
             assert_eq!(form_of(&err), Some(version));
         }
     }
@@ -6971,9 +6981,9 @@ mod region_tests {
             key, row, defaults: &[], const_params: &[], field_defaults: &[],
             preds: None, life: None, fieldless: Some(2), regions: None,
         }, tys.view(), a());
-        let mut bytes = write(&row).unwrap();
+        let mut bytes = crate::must_ok(write(&row), "write");
         assert!(decode(&bytes, None, &tys_empty(), a()).is_ok());
-        let at = bytes.windows(16).position(|k| k == hot.key.0.to_le_bytes()).unwrap();
+        let at = crate::must_some(bytes.windows(16).position(|k| k == hot.key.0.to_le_bytes()), "offset of hot variant key");
         let rejected = |row: &AdtRow| {
             assert!(matches!(write(row), Err(E::Shape { .. })));
             let mut out = RecordBytes::new_in(a());
@@ -7002,7 +7012,7 @@ mod region_tests {
     fn extended_adt_preserves_and_validates_variant_markers() {
         let [cold, hot] = unit_variants();
         let mut bytes = RecordBytes::new_in(a());
-        encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
+        crate::must_ok(encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
             kind: tc::AdtKind::Enum,
             generics: 0,
             repr: ReprAttrs::RUST,
@@ -7012,8 +7022,8 @@ mod region_tests {
             fields: &[],
             discrs: &[0, 1],
             tys: tys_empty().view(),
-        }).unwrap();
-        let (view, rest) = decode_adt_head_view(&bytes, S).unwrap();
+        }), "encode adt head input");
+        let (view, rest) = crate::must_ok(decode_adt_head_view(&bytes, S), "decode adt head view");
         assert!(rest.is_empty());
         assert_eq!(view.variant_at(0), Some(cold));
         assert_eq!(view.variant_at(1), Some(hot));
@@ -7052,13 +7062,13 @@ mod region_tests {
             variant.key = ItemKey(cold.key.0 + (i << 112));
         }
         let mut bytes = RecordBytes::new_in(a());
-        encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
+        crate::must_ok(encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
             kind: tc::AdtKind::Enum, generics: 0, repr: ReprAttrs::RUST,
             valid: blaze_build::layout::ValidRange::default(),
             variants: &variants, variant_non_exhaustive: &[false; 64],
             fields: &[], discrs: &[], tys: tys_empty().view(),
-        }).unwrap();
-        let (view, _) = decode_adt_head_view(&bytes, S).unwrap();
+        }), "encode adt head input");
+        let (view, _) = crate::must_ok(decode_adt_head_view(&bytes, S), "decode adt head view");
         assert_eq!(view.variant_at(63), Some(variants[63]));
         bytes[0] = 2;
         bytes[68 + 24] = 1;
@@ -7073,7 +7083,7 @@ mod region_tests {
     #[test]
     fn extended_adt_rejects_out_of_range_repr_facts() {
         let mut bytes = RecordBytes::new_in(a());
-        encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
+        crate::must_ok(encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
             kind: tc::AdtKind::Struct,
             generics: 0,
             repr: ReprAttrs { align: Some(29), wire_version: Some(1), ..ReprAttrs::RUST },
@@ -7083,8 +7093,8 @@ mod region_tests {
             fields: &[],
             discrs: &[],
             tys: tys_empty().view(),
-        }).unwrap();
-        let (view, _) = decode_adt_head_view(&bytes, S).unwrap();
+        }), "encode adt head input");
+        let (view, _) = crate::must_ok(decode_adt_head_view(&bytes, S), "decode adt head view");
         assert_eq!(view.repr.align, Some(29));
         assert_eq!(view.repr.wire_version, Some(1));
         bytes[7] = 30;
@@ -7116,7 +7126,7 @@ mod region_tests {
             self_param: false,
             header: RUST,
             c_variadic: false,
-            qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            qualifiers: crate::must_some(super::super::heads::FnQualifiers::from_bits(0), "empty function qualifiers"),
             const_unstable: None,
             allow_const_fn_unstable: OwnedVec::new_in(a()),
             cost: tc::CostContract::NONE,
@@ -7298,7 +7308,7 @@ mod region_tests {
             self_param: false,
             header: RUST,
             c_variadic: false,
-            qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            qualifiers: crate::must_some(super::super::heads::FnQualifiers::from_bits(0), "empty function qualifiers"),
             const_unstable: None,
             allow_const_fn_unstable: OwnedVec::new_in(a()),
             cost: tc::CostContract::NONE,
@@ -7335,7 +7345,7 @@ mod region_tests {
         // Also verify `LinearMarks` bit 3 (`#[blaze::bump_alloc]`) survives byte encoding.
         let mut lm = super::super::heads::LinearMarks::default();
         assert!(!lm.bump_alloc());
-        let bumped = super::super::heads::LinearMarks::from_byte(1 << 3).expect("bump_alloc bit valid");
+        let bumped = crate::must_some(super::super::heads::LinearMarks::from_byte(1 << 3), "bump_alloc bit valid");
         assert!(bumped.bump_alloc());
         assert!(!bumped.linear());
         lm = bumped;

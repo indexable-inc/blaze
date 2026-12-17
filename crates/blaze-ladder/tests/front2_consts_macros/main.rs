@@ -44,3 +44,6 @@ mod front2_token_mark_heads;
 mod front2_tracing_edition;
 mod front2_w8_dollar_crate_select;
 mod front2_w9_variant_defaults;
+
+#[path = "../ladder_rungs/test_assert.rs"]
+mod test_assert;

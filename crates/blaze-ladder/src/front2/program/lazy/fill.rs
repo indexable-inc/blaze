@@ -6,7 +6,15 @@
 //! each constant it reads by value (`const_values`). The build reads the same body and
 //! type overlay that the checker used.
 
-use super::*;
+use super::super::{
+    Alloc, At, Body, BodyError, Box, CheckFail, Checked, DataRecord, FnKind, Front2Refusal, Global, HashMap,
+    Intrinsic, ItemKey, LibKey, MemberKind, PTy, PTys, PortableTys, Spelling, StartOf,
+    String, Vec, body_references, check_body, checker_of, eval_const, format, literals, lower_again,
+    object_tables, start_of, symbols_of, tc,
+};
+use super::{
+    FnRow, LazyProgram, LazyRefusal, Live, Map, PositionSource, ROW_CHECKED, Rows, SeedError, Span, seam_rules,
+};
 
 use crate::front2::program::head_abi::{BuildAbi, head_abi};
 use crate::front2::heads::Want;
@@ -1844,7 +1852,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BodyNeeds, ItemKey, LazyProgram, LazyRefusal, MemberKind, Vec, Want, binding_order, checker_of, tc,
+    };
+    use super::super::{SharedLazyFront, SharedLazyFrontHandle, want_bytes};
 
     #[test]
     fn expression_needs_distinguish_async_closures_and_indexing() {
@@ -1887,11 +1898,11 @@ mod tests {
         use crate::front2::tables::head_tests::{a, cells, world_of};
         let (names, _, frame) = world_of("#![no_std]\npub type Output = u32; pub trait Show { fn show(&self) -> Output; }");
         let wants = cells(names);
-        let alias = wants.iter().copied().find(|w| matches!(w, Want::Head(_))).expect("Output");
-        let members = wants.iter().copied().find(|w| matches!(w, Want::Members(_))).expect("Show");
+        let alias = crate::must_some(wants.iter().copied().find(|w| matches!(w, Want::Head(_))), "Output");
+        let members = crate::must_some(wants.iter().copied().find(|w| matches!(w, Want::Members(_))), "Show");
         let alloc = blaze_own::testing::heap().shared();
         let worker = |shared: &SharedLazyFrontHandle| {
-            let p = LazyProgram::from_records(names, frame, &[0, 1], None, a()).expect("lazy worker");
+            let p = crate::must_ok(LazyProgram::from_records(names, frame, &[0, 1], None, a()), "lazy worker");
             p.attach_shared(shared);
             p
         };
@@ -1900,24 +1911,24 @@ mod tests {
         assert!(corrupt.put_head(want_bytes(alias), b"truncated"));
         for root in [alias, members] {
             let mut reader = worker(&corrupt);
-            let failure = reader.make_want(root, checker_of(root.key()), "bad alias").expect_err("corrupt frozen alias");
+            let failure = crate::must_err(reader.make_want(root, checker_of(root.key()), "bad alias"), "corrupt frozen alias");
             assert!(matches!(failure, LazyRefusal::Head { why, .. } if why.contains("importing") && why.contains("header")));
             assert!(!reader.store.made(root));
         }
         let shared = SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(alloc), alloc);
         let mut producer = worker(&shared);
-        producer.make_want(alias, checker_of(alias.key()), "test alias").expect("publish alias");
+        crate::must_ok(producer.make_want(alias, checker_of(alias.key()), "test alias"), "publish alias");
         let before = shared.stats();
         let mut cold = worker(&shared);
         let key = checker_of(members.key());
-        cold.make_want(members, key, "test trait").expect("lower trait");
+        crate::must_ok(cold.make_want(members, key, "test trait"), "lower trait");
         assert!(cold.store.made(alias));
         assert!(cold.store.made(Want::Head(members.key())) && cold.store.made(members));
         let after = shared.stats();
         assert_eq!(after.head_misses - before.head_misses, 1);
         assert!(after.head_hits > before.head_hits);
         let mut warm = worker(&shared);
-        warm.make_want(members, key, "test trait").expect("import trait");
+        crate::must_ok(warm.make_want(members, key, "test trait"), "import trait");
         assert!(warm.store.made(Want::Head(members.key())) && warm.store.made(members));
         assert_eq!(warm.store.lowered, 0);
         assert!(warm.front.keys.filed_member(key, MemberKind::Fn, "show").is_some());

@@ -3650,10 +3650,10 @@ mod freeze_scratch {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
+        use super::{Acquire, Allocator, Box, FreezeScratch, Layout};
 
         fn scratch() -> FreezeScratch {
-            FreezeScratch::new(8 << 20, 0, blaze_mem::Tag::Infer).expect("reserve scratch")
+            crate::must_ok(FreezeScratch::new(8 << 20, 0, blaze_mem::Tag::Infer), "reserve scratch")
         }
 
         #[test]
@@ -3667,7 +3667,7 @@ mod freeze_scratch {
             let mut scratch = scratch();
             let value = scratch.with_batch_alloc(|alloc, _| Box::new_in(73u64, alloc));
             scratch.with_resettable_alloc(|alloc, reset| {
-                assert_eq!(reset.cell.borrow().as_ref().expect("replacement frame").used(), 0);
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "replacement frame").used(), 0);
                 let _ = reset.reset_and_trim();
                 let other = Box::new_in(29u64, alloc);
                 assert!(!core::ptr::eq(&*value, &*other));
@@ -3698,18 +3698,18 @@ mod freeze_scratch {
         fn reset_waits_for_last_live_block() {
             scratch().with_resettable_alloc(|alloc, reset| {
                 let value = Box::new_in(73u64, alloc);
-                let used = reset.cell.borrow().as_ref().expect("active scratch frame").used();
+                let used = crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used();
                 assert!(used > 0);
                 assert_eq!(reset.reset_and_trim(), None);
-                assert_eq!(reset.cell.borrow().as_ref().expect("active scratch frame").used(), used);
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used(), used);
                 let other = Box::new_in(29u64, alloc);
                 assert_eq!(*value, 73);
                 // Drop out of order so the bump cursor cannot rewind to zero on its own.
                 drop(value);
                 drop(other);
-                assert!(reset.cell.borrow().as_ref().expect("active scratch frame").used() > 0);
+                assert!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used() > 0);
                 let _ = reset.reset_and_trim();
-                assert_eq!(reset.cell.borrow().as_ref().expect("active scratch frame").used(), 0);
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used(), 0);
             });
         }
 
@@ -3718,22 +3718,22 @@ mod freeze_scratch {
             scratch().with_resettable_alloc(|alloc, reset| {
                 let empty = Layout::new::<[u64; 0]>();
                 let word = Layout::new::<u64>();
-                let block = alloc.allocate(empty).expect("empty allocation");
+                let block = crate::must_ok(alloc.allocate(empty), "empty allocation");
                 assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
                 // SAFETY: block is live with layout empty, and word is larger.
-                let grown = unsafe { alloc.grow_zeroed(block.cast(), empty, word) }.expect("grow");
+                let grown = crate::must_ok(unsafe { alloc.grow_zeroed(block.cast(), empty, word) }, "grow");
                 assert_eq!(reset.slot.live_allocs.load(Acquire), 1);
-                let used = reset.cell.borrow().as_ref().expect("active scratch frame").used();
+                let used = crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used();
                 assert!(used > 0);
                 assert_eq!(reset.reset_and_trim(), None);
-                assert_eq!(reset.cell.borrow().as_ref().expect("active scratch frame").used(), used);
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used(), used);
                 // SAFETY: grown holds one aligned, zero-initialized u64.
                 assert_eq!(unsafe { grown.cast::<u64>().as_ptr().read() }, 0);
                 // SAFETY: grown is live with layout word, and empty is smaller.
-                let shrunk = unsafe { alloc.shrink(grown.cast(), word, empty) }.expect("shrink");
+                let shrunk = crate::must_ok(unsafe { alloc.shrink(grown.cast(), word, empty) }, "shrink");
                 assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
                 let _ = reset.reset_and_trim();
-                assert_eq!(reset.cell.borrow().as_ref().expect("active scratch frame").used(), 0);
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used(), 0);
                 // SAFETY: the zero-sized grant is independent of the frame.
                 unsafe { alloc.deallocate(shrunk.cast(), empty) };
                 assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
@@ -3755,7 +3755,7 @@ mod freeze_scratch {
             assert!(scratch.frame.is_none());
             scratch.with_batch_alloc(|_, frame| assert_eq!(frame.used(), 0));
             drop(scratch);
-            let value = value.expect("escaped block");
+            let value = crate::must_some(value, "escaped block");
             assert_eq!(*value, 73);
             assert!(Box::allocator(&value).allocate(Layout::new::<u64>()).is_err());
         }
@@ -3793,12 +3793,12 @@ fn cached_imports_replay_each_distinct_read_once_per_owner() {
         assert_eq!(reads.offered() - before, 4, "two prefixes and two containers, each offered once");
         let alloc = a();
         let mut kept = Covariant::new(CapVec::new(), alloc);
-        reads.reads_of(owner, &mut |read| with alloc = alloc { kept.push(read); }).expect("owner reads");
+        crate::must_ok(reads.reads_of(owner, &mut |read| with alloc = alloc { kept.push(read); }), "owner reads");
         assert_eq!(kept.len(), 4);
         kept
     };
-    let cold = import(owners.next().expect("first ADT"));
-    let warm = import(owners.next().expect("second ADT"));
+    let cold = import(crate::must_some(owners.next(), "first ADT"));
+    let warm = import(crate::must_some(owners.next(), "second ADT"));
     assert_eq!(cold.as_slice(), warm.as_slice());
 }
 
@@ -3811,7 +3811,7 @@ fn cached_imports_replay_absence_and_empty_members_into_each_sink() {
     use blaze_scope::names_cells::NameCell;
 
     let (records, _, _) = world_of("#![no_std]\npub trait Empty {}");
-    let owner = cells(records).iter().copied().find(|w| matches!(w, Want::Members(_))).expect("trait").key();
+    let owner = crate::must_some(cells(records).iter().copied().find(|w| matches!(w, Want::Members(_))), "trait").key();
     let cache = FrozenImportCacheIn::new_in(a());
     let first = [0; 16];
     for _ in 0..2 {
@@ -3819,7 +3819,7 @@ fn cached_imports_replay_absence_and_empty_members_into_each_sink() {
         let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &reads });
         assert_eq!(cache.key_beginning(names, None, first), None);
         cache.with_members(names, Want::Head(owner), None, None, |members| assert!(members.is_empty()));
-        let kept = reads.finish().expect("import reads");
+        let kept = crate::must_ok(reads.finish(), "import reads");
         assert_eq!(kept.len(), 3);
         assert!(kept.contains(&TableRead::Names(NameCell::Beginning { first })));
         assert!(kept.contains(&TableRead::Names(NameCell::Item { key: owner })));
@@ -3837,7 +3837,7 @@ fn frozen_member_keys_are_derived_once_across_body_caches() {
     let (records, sized, frame) = world_of("#![no_std]
         pub struct Row;
         impl Row { pub fn read() {} }");
-    let cell = cells(records).iter().copied().find(|w| matches!(w, Want::Impl(_))).expect("Row impl");
+    let cell = crate::must_some(cells(records).iter().copied().find(|w| matches!(w, Want::Impl(_))), "Row impl");
     let container = checker_of(cell.key());
     let expected = member_key_of(container, MemberKind::Fn, "read");
     let plans = FrozenImportPlans::new(blaze_own::testing::heap().shared());
@@ -3855,13 +3855,13 @@ fn frozen_member_keys_are_derived_once_across_body_caches() {
         }
     });
     assert_eq!(hashes.load(Ordering::Relaxed), 1);
-    let frozen = freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()).expect("freeze impl");
-    let head = FrozenHead::read(&frozen.bytes).expect("read impl").with_imports(plans);
+    let frozen = crate::must_ok(freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()), "freeze impl");
+    let head = crate::must_ok(FrozenHead::read(&frozen.bytes), "read impl").with_imports(plans);
     let before = MEMBER_HASHES.with(|n| n.get());
     for _ in 0..3 {
         let keys = Keys::new_in(a());
         let store = Store::new(sized, frame, a());
-        file_frozen_cached(records, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()).expect("import impl");
+        crate::must_ok(file_frozen_cached(records, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()), "import impl");
         assert_eq!(keys.origin(expected), Some(&Origin::Member { container, kind: MemberKind::Fn, name: Box::from("read") }));
     }
     // An unrelated library item can share the member's truncated checker key.
@@ -3869,7 +3869,7 @@ fn frozen_member_keys_are_derived_once_across_body_caches() {
     bytes[..16].copy_from_slice(&expected.0.to_be_bytes());
     let other = LibKey(ContentId(bytes));
     let keys = Keys::new_in(a());
-    keys.item(other).expect("prefile colliding item");
+    crate::must_ok(keys.item(other), "prefile colliding item");
     let store = Store::new(sized, frame, a());
     let result = file_frozen_cached(records, cell, head, &store, &keys, &FrozenImportCache::new(a()), a());
     assert!(matches!(result.as_ref().err().and_then(FreezeError::failure), Some(FreezeFailure::Head { error: HeadError::Key(c), .. })
@@ -3885,7 +3885,7 @@ fn verified_text_hit_still_checks_the_recorded_extent() {
     let cache = FrozenImportCacheIn::new_in(super::head_tests::a());
     let text = "fn f() {}";
     let digest = ContentId::of("blaze.head-record.text.v1", text.as_bytes()).0;
-    let len = u32::try_from(text.len()).expect("short text");
+    let len = crate::must_ok(u32::try_from(text.len()), "short text");
     assert!(cache.verify_text(ItemKey(1), len, None, digest, text));
     assert!(!cache.verify_text(ItemKey(1), len - 1, None, digest, text));
     assert!(!cache.verify_text(ItemKey(1), len, None, digest, "fn fX) {}"));
@@ -3893,7 +3893,12 @@ fn verified_text_hit_still_checks_the_recorded_extent() {
 
 #[cfg(test)]
 mod singleflight_hook_tests {
-    use super::*;
+    use super::{
+        ConstFail, ConstValues, ContentId, FrozenHead, FrozenImportCache, FrozenImportPlans,
+        HeadCells, Index, Keys, Known, KnownClaim, KnownHeads, LibKey, NamesSource, Pointers,
+        Prepares, SeededHeads, SeededHeadsOpts, Store, StoreConsts, Want, checker_of,
+        file_frozen_cached, freeze,
+    };
 
     #[test]
     fn primitive_lengths_freeze_without_an_evaluator() {
@@ -3907,7 +3912,7 @@ mod singleflight_hook_tests {
         });
         let mut count = 0;
         for want in cells(names).iter().copied().filter(|w| matches!(w, Want::Adt(_))) {
-            let (_, reads) = source.cell(want).expect("a primitive length needs no evaluator");
+            let (_, reads) = crate::must_ok(source.cell(want), "a primitive length needs no evaluator");
             assert_eq!(reads.consts.len(), 1, "32 is already a literal in the type builder");
             assert_eq!(reads.consts[0].1, 1024);
             count += 1;
@@ -3952,9 +3957,9 @@ mod singleflight_hook_tests {
         use crate::front2::{anon::Ask, consts::literal_cast};
         use blaze_typeck::{PNode, UintTy};
         let (names, _, _) = world_of("#![no_std]\npub struct A;");
-        let module = names.root_module(0).expect("app root");
+        let module = crate::must_some(names.root_module(0), "app root");
         let cast = |text: &str, ty| {
-            let ask = Ask::of(module, PNode::Uint(ty), parser::Edition::Edition2021, text).expect("typed expression");
+            let ask = crate::must_some(Ask::of(module, PNode::Uint(ty), parser::Edition::Edition2021, text), "typed expression");
             literal_cast(names, &ask)
         };
         assert_eq!(cast("-1i8 as u16", UintTy::U16), Some(65535));
@@ -3983,7 +3988,7 @@ mod singleflight_hook_tests {
             pub const N: usize = 16;
             pub struct Pair { pub left: [u8; N], pub right: [u8; N] }");
         let wants = cells(records);
-        let pair = wants.iter().copied().find(|w| matches!(w, Want::Adt(_))).expect("Pair");
+        let pair = crate::must_some(wants.iter().copied().find(|w| matches!(w, Want::Adt(_))), "Pair");
         let reads = Recorder::new(RecorderOpts { alloc: a() });
         let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &reads });
         let index = Index::from_source_in(records, &[CORE_AT], a()).unwrap_or_else(|_| panic!("lang index"));
@@ -3993,14 +3998,14 @@ mod singleflight_hook_tests {
             names: records, sized, pointers: Pointers::NOT_LOOKED_UP, frame, scratch: a(), alloc: a(),
             consts: Some(&mut values), known: None, owners: None,
         });
-        let (_, first) = source.cell(pair).expect("freeze Pair");
+        let (_, first) = crate::must_ok(source.cell(pair), "freeze Pair");
         let &[(key, 16)] = first.consts else { panic!("both fields must share N") };
         let attempts = source.attempts;
-        assert_eq!(source.cell(pair).expect("cached Pair").1.consts, &[(key, 16)]);
+        assert_eq!(crate::must_ok(source.cell(pair), "cached Pair").1.consts, &[(key, 16)]);
         assert_eq!(source.attempts, attempts);
         drop(source);
         assert_eq!(values.calls, 1);
-        assert!(reads.finish().expect("evaluation reads").contains(&TableRead::Text { key }));
+        assert!(crate::must_ok(reads.finish(), "evaluation reads").contains(&TableRead::Text { key }));
     }
 
     #[test]
@@ -4015,11 +4020,11 @@ mod singleflight_hook_tests {
             pub struct Row<T: Bound> { pub value: T }";
         let (records, sized, frame) = world_of(APP);
         let wants = cells(records);
-        let cell = wants.iter().copied().find(|w| matches!(w, Want::Adt(_))).expect("Row");
-        let bound = wants.iter().copied().find(|w| matches!(w, Want::Members(_))).expect("Bound").key();
-        let frozen = freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()).expect("freeze Row");
+        let cell = crate::must_some(wants.iter().copied().find(|w| matches!(w, Want::Adt(_))), "Row");
+        let bound = crate::must_some(wants.iter().copied().find(|w| matches!(w, Want::Members(_))), "Bound").key();
+        let frozen = crate::must_ok(freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()), "freeze Row");
         let plans = FrozenImportPlans::new(blaze_own::testing::heap().shared());
-        let head = FrozenHead::read(&frozen.bytes).expect("read Row");
+        let head = crate::must_ok(FrozenHead::read(&frozen.bytes), "read Row");
         let import = |head: FrozenHead<'_>, prefile: bool| {
             let (records, sized, frame) = world_of(APP);
             let reads = Recorder::new(RecorderOpts { alloc: a() });
@@ -4027,11 +4032,11 @@ mod singleflight_hook_tests {
             let store = Store::new(sized, frame, a());
             let keys = Keys::new_in(a());
             if prefile {
-                keys.item(bound).expect("prefile Bound");
+                crate::must_ok(keys.item(bound), "prefile Bound");
             }
-            file_frozen_cached(names, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()).expect("import Row");
+            crate::must_ok(file_frozen_cached(names, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()), "import Row");
             assert!(keys.origin(checker_of(bound)).is_some());
-            reads.finish().expect("import reads")
+            crate::must_ok(reads.finish(), "import reads")
         };
         let baseline = import(head, false);
         assert!(baseline.contains(&TableRead::Names(NameCell::Beginning { first: checker_of(bound).0.to_be_bytes() })));

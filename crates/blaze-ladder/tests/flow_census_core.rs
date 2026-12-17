@@ -17,6 +17,10 @@
 
 #![feature(allocator_api)]
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::must_ok;
+
 mod flow_census_shared;
 
 use std::time::Instant;
@@ -37,14 +41,14 @@ fn flow_census_core() {
     let out_path = std::env::var("FLOW_CENSUS_OUT").ok();
     // The test's one allocator, made at its top: a frame kept for the process (the store and
     // the front end take `Alloc<'static>`), as tests/front2_core_from_prim.rs keeps it.
-    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(must_ok(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer), "the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/probe/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = must_ok(edition::PackageEdition::of_manifest("2024"), "2024 is an edition");
     let user = UserCrate { name: "probe", dir: "/probe/", root: "/probe/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();

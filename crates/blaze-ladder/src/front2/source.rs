@@ -1776,7 +1776,11 @@ impl SharedLocalStarts {
                 let first = errors.iter().find(|e| e.stale_file().is_some()).or_else(|| errors.first());
                 let cause = first.map(|e| match e {
                     SourceError::Items { krate, error, .. } => ScanCause::Items(*krate, error.clone()),
-                    other => ScanCause::Diagnostic(blaze_own::format_in!(self.alloc, "{other}")),
+                    other => {
+                        let mut message = blaze_own::String::new_in(self.alloc);
+                        blaze_own::text::format_into(&mut message, format_args!("{other}"));
+                        ScanCause::Diagnostic(message)
+                    }
                 });
                 (gap, cause)
             })?;
@@ -3395,7 +3399,11 @@ mod tests {
     use blaze_unit_graph::{Implicit, Prelude, StdIs};
     use bstd::mem::Frame;
 
-    use super::*;
+    use super::{
+        Decoded, Erased, ItemKey, ItemsRecordError, Load, LoadedExpansion, Log, MOST_ERRORS,
+        ModuleOrigin, NamesSource, Namespace, PackagePath, PathError, PositionLines, Records,
+        SourceError, Why, World, Written,
+    };
 
     const LIB_SRC: &str = "#![no_core]\npub struct Alpha;\n";
     const PM_SRC: &str = "#![no_core]\npub struct Beta;\n";
@@ -3473,7 +3481,7 @@ mod tests {
                 )
             }
         }
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("source test");
+        let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "source test");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -3490,9 +3498,9 @@ mod tests {
             cfg: &[],
             script: None,
         }];
-        let solved = resolve_crates(&inputs, Sysroot::default(), &Source, &blaze_scope::task::Serial, bump).expect("solve");
+        let solved = crate::must_ok(resolve_crates(&inputs, Sysroot::default(), &Source, &blaze_scope::task::Serial, bump), "solve");
         let root = solved.root(0);
-        let names = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]).expect("names"), bump);
+        let names = aligned(&crate::must_ok(names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]), "names"), bump);
         let load = FastLoad {
             names_bytes: &[names], proofs: &[], items_bytes: &[], proc_macros: &[], use_fast: false,
             names_calls: Cell::new(0), items_calls: Cell::new(0),
@@ -3503,12 +3511,13 @@ mod tests {
             let lookup = |ns, name| {
                 let segments = [name];
                 let path = Written { kind: blaze_surface::PathKind::SelfMod, segments: &segments };
-                source.walk(root, ns, path).expect("direct binding").whole(1).expect("complete").key
+                let binding = crate::must_ok(source.walk(root, ns, path), "direct binding");
+                crate::must_some(binding.whole(1), "complete").key
             };
             let child = lookup(Namespace::Types, "__blaze_block_0");
             assert_eq!(source.module_origin(child), Some(ModuleOrigin::Named));
-            assert_eq!(source.traits_exported_for(child, root, alloc).expect("caller").len(), 1);
-            assert_eq!(source.traits_exported_for(child, child, alloc).expect("local").len(), 2);
+            assert_eq!(crate::must_ok(source.traits_exported_for(child, root, alloc), "caller").len(), 1);
+            assert_eq!(crate::must_ok(source.traits_exported_for(child, child, alloc), "local").len(), 2);
             let cut = source.body_cut(root, lookup(Namespace::Values, "early"));
             assert_eq!(cut, Some(0));
             let path = Written { kind: blaze_surface::PathKind::Plain, segments: &["late"] };
@@ -3522,7 +3531,7 @@ mod tests {
 
     #[test]
     fn trait_headers_memoize_nested_scans_including_absence() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("reader");
+        let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "reader");
         let erased = Erased::new(&frame);
         let alloc = erased.bump().alloc();
         let load = FastLoad {
@@ -3550,8 +3559,8 @@ mod tests {
         let g = blaze_own::testing::heap().alloc();
         let keys = [CrateItemKey(ContentId::of("solver test", b"lib"))];
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
-        let tables = finish_impl_tables::<Alloc<'_>>(keys[0], &[], g).expect("empty impls");
-        shelf.put(keys[0], &tables.records).expect("shelf");
+        let tables = crate::must_ok(finish_impl_tables::<Alloc<'_>>(keys[0], &[], g), "empty impls");
+        crate::must_ok(shelf.put(keys[0], &tables.records), "shelf");
         let mut previous = None;
         for items in [b"before".as_slice(), b"after".as_slice()] {
             // Same crate key and shelf across edits, fresh group each time.
@@ -3562,7 +3571,7 @@ mod tests {
                 names_calls: Cell::new(0), items_calls: Cell::new(0),
             };
             for stretch in 0..3 {
-                let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("stretch");
+                let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "stretch");
                 let view = &*frame.alloc(TableSet::lent(&shelf, g));
                 let log = frame.alloc(Log::new(&["lib"], g));
                 let records = frame.alloc(Records::new(&keys, &load, log, &frame, g));
@@ -3573,9 +3582,9 @@ mod tests {
                     assert!(group.get().is_none());
                     continue;
                 }
-                let digest = records.solver_snapshot(Some(view)).expect("complete snapshot");
+                let digest = crate::must_some(records.solver_snapshot(Some(view)), "complete snapshot");
                 if stretch == 1 {
-                    let id = records.content_id(0).expect("memoized record identity");
+                    let id = crate::must_some(records.content_id(0), "memoized record identity");
                     assert_eq!(records.content_id(0), Some(id));
                 }
                 assert_eq!(group.get(), Some(&Some(digest)));
@@ -3583,7 +3592,7 @@ mod tests {
                 records.plant_no_impls(0);
                 assert_eq!(records.solver_snapshot(Some(view)), None);
             }
-            let current = group.into_inner().expect("initialized").expect("complete snapshot");
+            let current = crate::must_some(crate::must_some(group.into_inner(), "initialized"), "complete snapshot");
             assert_ne!(previous, Some(current));
             previous = Some(current);
         }
@@ -3603,7 +3612,7 @@ mod tests {
         }
 
         let g = blaze_own::testing::heap().alloc();
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "test frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let inputs = [CrateInput {
@@ -3618,8 +3627,8 @@ mod tests {
             cfg: &[],
             script: None,
         }];
-        let solved = resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump).expect("outline Alpha");
-        let bytes = aligned(&items_record::encode(&solved.crates()[0], g).expect("encode Alpha"), bump);
+        let solved = crate::must_ok(resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump), "outline Alpha");
+        let bytes = aligned(&crate::must_ok(items_record::encode(&solved.crates()[0], g), "encode Alpha"), bump);
         let changed = Changed(bytes);
         let keys = [inputs[0].key];
         let log = frame.alloc(Log::new(&["lib"], bump.alloc()));
@@ -3629,27 +3638,27 @@ mod tests {
             log.put(SourceError::Gap { question: "earlier lookup", key: None });
         }
         {
-            let first = records.first_failure().expect("earliest lookup before a stale file");
+            let first = crate::must_some(records.first_failure(), "earliest lookup before a stale file");
             // A retained diagnostic must not keep the log borrowed. This
             // lookup replaces the last row of the full log with a stale file.
             assert!(records.current_file(0, 0).is_none());
-            assert!(blaze_own::format_in!(g, "{first}").contains("earlier lookup"));
+            assert!(crate::format_covariant(g, format_args!("{first}")).contains("earlier lookup"));
         }
         let Err(ItemsRecordError::Stale { file: Some(0), saw, found, .. }) = records.try_file_now(0, 0) else {
             panic!("Alpha's file now declares Beta");
         };
         assert_ne!(saw, found);
         assert_eq!(log.stale_files(), 1);
-        let why = records.first_failure().expect("the changed file outlives the log bound");
-        let message = blaze_own::format_in!(g, "{why}");
+        let why = crate::must_some(records.first_failure(), "the changed file outlives the log bound");
+        let message = crate::format_covariant(g, format_args!("{why}"));
         assert!(message.contains("0/lib/lib.rs"));
-        assert!(message.contains(blaze_own::format_in!(g, "expected {saw:x}, observed {found:x}").as_str()));
+        assert!(message.contains(crate::format_covariant(g, format_args!("expected {saw:x}, observed {found:x}")).as_str()));
     }
 
     #[test]
     fn names_verified_and_proc_macro_fast_paths_skip_recheck_and_items_open() {
         let g = blaze_own::testing::heap().alloc();
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "test frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let plain = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false };
@@ -3680,14 +3689,16 @@ mod tests {
                 script: None,
             },
         ];
-        let solved = resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump)
-            .expect("solve test crates");
-        let n0 = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]).expect("encode n0"), bump);
-        let n1 = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[1]).expect("encode n1"), bump);
-        let i0 = aligned(&items_record::encode(&solved.crates()[0], g).expect("encode i0"), bump);
-        let i1 = aligned(&items_record::encode(&solved.crates()[1], g).expect("encode i1"), bump);
-        let p0 = Verified::check(n0).expect("verify n0");
-        let p1 = Verified::check(n1).expect("verify n1");
+        let solved = crate::must_ok(
+            resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump),
+            "solve test crates",
+        );
+        let n0 = aligned(&crate::must_ok(names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]), "encode n0"), bump);
+        let n1 = aligned(&crate::must_ok(names_record::encode(blaze_own::testing::arena(), &solved.crates()[1]), "encode n1"), bump);
+        let i0 = aligned(&crate::must_ok(items_record::encode(&solved.crates()[0], g), "encode i0"), bump);
+        let i1 = aligned(&crate::must_ok(items_record::encode(&solved.crates()[1], g), "encode i1"), bump);
+        let p0 = crate::must_ok(Verified::check(n0), "verify n0");
+        let p1 = crate::must_ok(Verified::check(n1), "verify n1");
         let keys = [inputs[0].key, inputs[1].key];
         let names_bytes = [n0, n1];
         let proofs = [p0, p1];
@@ -3698,7 +3709,7 @@ mod tests {
         let root0 = solved.crates()[0].root;
         // Fast path: `names_verified` and `proc_macro` provided.
         let fast_pm = {
-            let fast_frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("fast frame");
+            let fast_frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "fast frame");
             let swapped = [keys[1], keys[0]];
             let fast_load = FastLoad { names_bytes: &names_bytes, proofs: &proofs, items_bytes: &items_bytes, proc_macros: &proc_macros, use_fast: true, names_calls: Cell::new(0), items_calls: Cell::new(0) };
             let fast_log = fast_frame.alloc(Log::new(&crate_names, g));
@@ -3710,10 +3721,10 @@ mod tests {
             assert_eq!(fast_load.items_calls.get(), 0, "proc_macro fast-path must not open ItemsRecord");
             assert_eq!(fast.opened().items.crates, 0, "no ItemsRecord decoded for proc_macro");
             assert!(NamesSource::binds(&*fast, root0, Namespace::Types, "Alpha"));
-            let names = fast.names_of(0).expect("first names view");
-            assert!(core::ptr::eq(names, fast.names_for_key(root0).expect("same names view")));
-            let scope = fast.scope_of(root0).expect("first module view");
-            assert!(core::ptr::eq(scope, fast.scope_of(root0).expect("same module view")));
+            let names = crate::must_some(fast.names_of(0), "first names view");
+            assert!(core::ptr::eq(names, crate::must_some(fast.names_for_key(root0), "same names view")));
+            let scope = crate::must_some(fast.scope_of(root0), "first module view");
+            assert!(core::ptr::eq(scope, crate::must_some(fast.scope_of(root0), "same module view")));
             assert_eq!(fast.opened().names, Decoded { crates: 1, bytes: n0.len() });
             assert_eq!(fast_load.names_calls.get(), 0, "names_verified fast-path must not call Load::names");
             assert!(fast_log.errors().is_empty(), "zero source errors on fast path");
@@ -3731,7 +3742,7 @@ mod tests {
 
         // Fallback path: default `None` for both hooks matches byte-for-byte.
         {
-            let slow_frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("slow frame");
+            let slow_frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "slow frame");
             let slow_load = FastLoad { names_bytes: &names_bytes, proofs: &proofs, items_bytes: &items_bytes, proc_macros: &proc_macros, use_fast: false, names_calls: Cell::new(0), items_calls: Cell::new(0) };
             let slow_log = slow_frame.alloc(Log::new(&crate_names, g));
             let slow = slow_frame.alloc(Records::new(&keys, &slow_load, slow_log, &slow_frame, g));

@@ -55,7 +55,12 @@ pub use shared::{
     SharedVerifiedTexts,
 };
 
-use super::*;
+use super::{
+    Abi, Alloc, At, Body, BodyError, Box, Buckets, BuildOrder, CheckFail, Consts, DataRecord, FnKind,
+    Front2, Front2Refusal, Global, HashMap, Intrinsic, ItemKey, LangItem, LibKey, Literals, Names,
+    ObjectTable, PortableTys, Prepares, Records, RefCell, SEAM_LANGS, SourceFile, Spelling, Store, Vec,
+    checker_of, tc,
+};
 
 use blaze_hash::{HashMap as Map, cap::{Map as CapMap, Set as CapSet}};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
@@ -1259,7 +1264,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
 #[cfg(test)]
 mod verified_bridge_tests {
-    use super::*;
+    use super::{ItemKey, SharedLazyFrontHandle, VerifiedTextsBridge, shared};
     use crate::front2::tables::head::{VerifiedTextCache, VerifiedTextKey};
 
     #[test]

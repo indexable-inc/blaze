@@ -19,7 +19,11 @@
 //! An item is found by `Keys::library_in` (never `Keys::library`): over records the keys map
 //! files no item (keys.rs), the names source finds it; over solved names both answer alike.
 
-use super::*;
+use super::super::{
+    Abi, Alloc, Body, Box, ExprId, FnKind, Front2Refusal, Intrinsic, ItemKey, LibKey, MemberKind, Store,
+    checker_of, symbols_of,
+};
+use super::{CapVec, Covariant, Map};
 
 use crate::front2::keys::Keys;
 use crate::front2::program::head_abi::BuildAbi;
@@ -1438,16 +1442,16 @@ fn main() {}
         let files = [("/rounding/src/main.rs".into(), SOURCE.into())];
         let user = UserCrate {
             name: "rounding", dir: "/rounding/", root: "/rounding/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2021").expect("Rust 2021"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2021"), "Rust 2021"),
             panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &toolchain).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &toolchain), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-        let mut lazy = LazyProgram::new(&names, &frame, &sources, None, alloc).expect("lazy program");
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, None, alloc), "lazy program");
         let key = |name: &str| {
             names.items(0)
                 .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item)))
@@ -1462,15 +1466,15 @@ fn main() {}
             ("c_llvm_name", "llvm.roundeven.f64"),
         ] {
             let item = key(name);
-            let row = lazy.head_row(item).expect("C declaration").expect("C row");
-            let facts = lazy.function(row).expect("filed declaration");
+            let row = crate::must_some(crate::must_ok(lazy.head_row(item), "C declaration"), "C row");
+            let facts = crate::must_some(lazy.function(row), "filed declaration");
             assert_eq!(facts.kind, FnKind::Foreign, "{name}");
             assert_eq!(facts.symbol, symbol, "{name}");
             assert!(lazy.intrinsic(item).is_none(), "{name}");
         }
         let llvm = key("llvm_roundeven");
-        let row = lazy.head_row(llvm).expect("LLVM declaration").expect("LLVM row");
-        assert_eq!(lazy.function(row).expect("filed declaration").kind, FnKind::Free);
+        let row = crate::must_some(crate::must_ok(lazy.head_row(llvm), "LLVM declaration"), "LLVM row");
+        assert_eq!(crate::must_some(lazy.function(row), "filed declaration").kind, FnKind::Free);
         assert!(matches!(
             lazy.intrinsic(llvm),
             Some(Intrinsic::Target(Target::Float(FloatCall { func: FloatFn::Roundeven, shape: Shape::F64 })))

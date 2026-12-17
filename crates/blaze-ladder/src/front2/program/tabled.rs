@@ -13,7 +13,11 @@
 //! at two (`literals(..)?` and `symbols_of(..)?`), so one float literal core's `f16::default`
 //! holds ended the walk's whole builds survey.
 
-use super::*;
+use super::{
+    Body, Box, CheckFail, Checked, FnKind, Front2Refusal, Global, HashMap, Intrinsic, ItemKey, LeftOut,
+    Literals, Names, PortableTys, Prepares, Store, Tabled, Vec, format, head_abi, lazy, literals,
+    lower_again, symbols_of, tc,
+};
 
 /// What making one fn's row came to.
 pub(super) enum Verdict<'n> {
@@ -246,7 +250,8 @@ pub(super) fn lowered_row<'n>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Box, Front2Refusal, Global, HashMap, ItemKey, Store, Vec, class, format, left_out_or_stop, tc};
+    use super::super::{SourceFile, String};
 
     fn literal() -> Front2Refusal {
         Front2Refusal::Literal { function: Box::from("core::default::default"), what: "this float literal", range: tc::Range { start: 94, end: 100 } }
@@ -296,13 +301,13 @@ mod tests {
     #[test]
     fn a_survey_files_an_item_with_no_row_path_and_goes_on() {
         const HELLO: &str = "fn main() {}\n";
-        let home = std::env::var("HOME").expect("HOME is set");
+        let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
         let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = crate::crates::Toolchain::open(&mut crate::crates::DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [(String::from("/hello-world/src/main.rs"), String::from(HELLO))];
-        let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+        let edition = crate::must_ok(edition::PackageEdition::of_manifest("blaze-2026.11"), "a known edition");
         let user = crate::crates::UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
         let erased = blaze_own::Erased::new(&frame);
         let inputs = crate::crates::Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
@@ -315,7 +320,7 @@ mod tests {
         let store = Store::new(front.index.lang("sized"), front.frame, alloc);
         let ghost = ItemKey(0x2980e808e42ac8c9057e8231da5614fc);
         let made = crate::front2::row_path::RowPath::of(&names, &front.keys, &store, ghost);
-        let no = made.clone().expect_err("no names source here holds the census's key");
+        let no = crate::must_err(made.clone(), "no names source here holds the census's key");
         assert_eq!(no.why, "the key map and the names source hold no item under its key");
         // A survey: one row, by the item's whole key, under the class; `left` holds the cause.
         let mut left = HashMap::new_in(Global);

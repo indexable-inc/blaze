@@ -35,6 +35,7 @@
 //! Prints: `make order: <case>: <n> instances, reversed/two makers/alone equal; walk checks <c>,
 //! alone checks <min>..<max>; warm: <counts>`
 
+use crate::test_assert::Must;
 use super::toolchain_store;
 
 use std::collections::HashMap;
@@ -109,7 +110,7 @@ fn builder(panic: blaze_build::Panic) -> Builder {
         settings: Settings::baseline(OverflowChecks::Off, panic),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -251,7 +252,7 @@ impl Program for StdWorld {
 
 fn std_world(text: &str) -> StdWorld {
     let files: &'static [(String, String)] = Vec::leak(vec![(ROOT.to_string(), text.to_string())]);
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user: &'static UserCrate<'static> =
         Box::leak(Box::new(UserCrate { name: "make_order", dir: DIR, root: ROOT, files, edition, panic: blaze_build::Panic::Unwind }));
     StdWorld { user, shelf: shelf_dir() }
@@ -270,7 +271,7 @@ const LANG_CRATES: [usize; 1] = [0];
 impl Program for Alone {
     fn reader(&self) -> NamesRecords<'static> {
         let a = alloc();
-        let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+        let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
         let log: &'static blaze_ladder::front2::source::Log<'static> = Box::leak(Box::new(blaze_ladder::front2::source::Log::new(self.crate_names, a)));
         let load: &'static Kept = Box::leak(Box::new(self.kept.clone()));
         let records: &'static Records<'static> = Box::leak(Box::new(Records::new(self.keys, load, log, frame, a)));
@@ -341,7 +342,7 @@ fn alone(files: &[(String, String)]) -> Alone {
     use blaze_scope::resolve::aligned;
     use blaze_scope::{items_record, names_record};
     let a = alloc();
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "make_order", dir: DIR, root: ROOT, files, edition, panic: blaze_build::Panic::Abort };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -590,7 +591,7 @@ fn test_b() -> u32 {
         let ids = EveryItemBut { left_out: None };
         let prod = producer();
         let mut rec = Recording { inner: maker, made: Default::default(), grant: None };
-        let (_, counts) = walk_records(test_key, &ids, &mut store, &b, &prod, &mut rec, alloc()).expect("walk direct test");
+        let (_, counts) = walk_records(test_key, &ids, &mut store, &b, &prod, &mut rec, alloc()).must("walk direct test");
         assert!(counts.made > 0 && counts.found == 0, "cold walk builds every reached instance: {counts}");
         (rec.inner, rec.made)
     };

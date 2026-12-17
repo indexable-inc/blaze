@@ -66,7 +66,7 @@ fn an_or_pattern_in_a_let_is_a_named_refusal() {
     let at = blaze_own::blaze_int::idx(r.place + r.start);
     // The or-pattern inside its grouping parentheses (line 2, column 7).
     assert!(text[at..].starts_with("E::A(x) | E::B(x))"), "{r:?}: at `{}`", &text[at..]);
-    let column = at - text.find('\n').expect("two lines");
+    let column = at - crate::must_some(text.find('\n'), "two lines");
     let shown = crate::run::plain(&files, &all);
     let lines: Vec<&str> = shown.lines().collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -139,7 +139,7 @@ fn every_node_kind_has_a_plain_name() {
     let missing: Vec<SyntaxKind> = nodes.filter(|&k| syntax_name(k).is_none()).collect();
     assert!(missing.is_empty(), "node kinds with no plain name: {missing:?}");
     for k in [SyntaxKind::TRY_EXPR, SyntaxKind::CLOSURE_EXPR, SyntaxKind::FOR_EXPR, SyntaxKind::MACRO_CALL, SyntaxKind::ENUM] {
-        let words = syntax_name(k).expect("named");
+        let words = crate::must_some(syntax_name(k), "named");
         assert!(!words.contains('_') || words.contains('`'), "{k:?}: {words}");
     }
     assert_eq!(syntax_name(SyntaxKind::TRY_EXPR), Some("the `?` operator"));

@@ -48,7 +48,7 @@ struct Bodies {
 
 impl Bodies {
     fn new() -> Self {
-        Self { scratch: RefCell::new(Frame::new(Tag::Expand).expect("a call scratch frame")) }
+        Self { scratch: RefCell::new(crate::must_ok(Frame::new(Tag::Expand), "a call scratch frame")) }
     }
 }
 
@@ -87,7 +87,7 @@ fn text(modules: usize) -> String {
 
 /// A home frame for one pass, kept for the test (its handle outlives the pass).
 fn home() -> (&'static Frame, blaze_own::Bump<'static>) {
-    let frame: &'static Frame = Box::leak(Box::new(Frame::new(Tag::Nameres).expect("a home frame")));
+    let frame: &'static Frame = Box::leak(Box::new(crate::must_ok(Frame::new(Tag::Nameres), "a home frame")));
     let erased: &'static Erased<&'static Frame> = Box::leak(Box::new(Erased::new(frame)));
     (frame, erased.bump())
 }
@@ -119,10 +119,10 @@ fn up(modules: usize) -> Up {
 /// (`mod f{i};`, `/up/src/f{i}.rs`).
 fn up_with(modules: usize, file_mods: usize) -> Up {
     let alloc = blaze_own::testing::heap().alloc();
-    let home_dir = std::env::var("HOME").expect("HOME is set");
+    let home_dir = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home_dir}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
-    let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2021"), "a known edition");
     let mut root = text(modules);
     let mut list = Vec::new();
     for i in 0..file_mods {
@@ -134,7 +134,7 @@ fn up_with(modules: usize, file_mods: usize) -> Up {
     let up: &'static UserCrate<'static> = Box::leak(Box::new(UserCrate { name: "up", dir: "/up/", root: "/up/src/main.rs", files, edition, panic: blaze_build::Panic::Unwind }));
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(up, tc).unwrap_or_else(|e| panic!("the crates: {e}"))));
     let crates: &'static [CrateInput<'static>] = Vec::leak(inputs.crates());
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let (_, bump) = home();
     let bodies = Bodies::new();
@@ -167,7 +167,7 @@ fn passes(modules: usize) -> (Pass, Pass) {
     };
     let kept = pass(&Scratch::kept, &|| 0);
 
-    let scratch = RefCell::new(Frame::with_reserve(1 << 30, Tag::Expand).expect("a scratch frame"));
+    let scratch = RefCell::new(crate::must_ok(Frame::with_reserve(1 << 30, Tag::Expand), "a scratch frame"));
     let hook = |work: &mut dyn FnMut(blaze_own::Arena<'_>)| {
         let mut frame = scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside its own use"));
         frame.scope(|f| {
@@ -257,7 +257,7 @@ const FILES: usize = 128;
 fn home_growth(up: &Up, whole: bool) -> (usize, Vec<Vec<u8>>) {
     let alloc = blaze_own::testing::heap().alloc();
     let whole_tree = WholeTree(&up.inputs.texts);
-    let scratch = RefCell::new(Frame::with_reserve(1 << 30, Tag::Expand).expect("a scratch frame"));
+    let scratch = RefCell::new(crate::must_ok(Frame::with_reserve(1 << 30, Tag::Expand), "a scratch frame"));
     let hook = |work: &mut dyn FnMut(blaze_own::Arena<'_>)| {
         let mut frame = scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside its own use"));
         frame.scope(|f| {

@@ -2972,52 +2972,50 @@ fn main() {
         let files = [("/verify/src/main.rs".to_owned(), SOURCE.to_owned())];
         let user = UserCrate {
             name: "verify", dir: "/verify/", root: "/verify/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
             panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &toolchain).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &toolchain), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
         let key = |name: &str| -> blaze_typeck::ItemKey {
-            names.items(0)
-                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item)))
-                .expect("fixture item")
+            crate::must_some(names.items(0)
+                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item))), "fixture item")
         };
-        let mut lazy = LazyProgram::new(&names, &frame, &sources, None, alloc).expect("lazy program");
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, None, alloc), "lazy program");
         let main = key("main");
-        let (row, checked) = lazy.check_one(main).expect("check main").expect("runtime body");
+        let (row, checked) = crate::must_some(crate::must_ok(lazy.check_one(main), "check main"), "runtime body");
         let absent = lazy.fn_count();
         assert!(lazy.function(absent).is_none());
         assert!(lazy.sig(absent).is_none());
         assert!(lazy.code_of(absent).is_none());
-        let (body, _) = lazy.function(row).and_then(|facts| facts.body).expect("published body");
+        let (body, _) = crate::must_some(lazy.function(row).and_then(|facts| facts.body), "published body");
         let view = body.view(blaze_typeck::PTys::EMPTY);
         assert!(blaze_typeck::CheckedExecBody::from_published(&view, &checked).is_some());
         assert!(checked.callees.is_empty());
-        let literal = view.exprs.iter().position(|e| matches!(e, blaze_typeck::Expr::Lit(_)))
-            .expect("runtime literal");
-        let literal = u32::try_from(literal).expect("fixture literal index");
+        let literal = crate::must_some(view.exprs.iter().position(|e| matches!(e, blaze_typeck::Expr::Lit(_))), "runtime literal");
+        let literal = crate::must_ok(u32::try_from(literal), "fixture literal index");
         let source = view.source_expr(blaze_typeck::ExprId(literal));
         assert!(source.0 > literal);
         assert_eq!(lazy.int_lit(main, source), Some(42));
 
         // A cache hit reconstructs the same runtime nodes from the original syntax.
-        let mut replay = LazyProgram::new(&names, &frame, &sources, None, alloc).expect("replay program");
-        let bytes = blaze_typeck::checked_record::encode(&checked, alloc).expect("encode runtime check");
+        let mut replay = crate::must_ok(LazyProgram::new(&names, &frame, &sources, None, alloc), "replay program");
+        let bytes = crate::must_ok(blaze_typeck::checked_record::encode(&checked, alloc), "encode runtime check");
         let mut records = super::lazy::typed::Given {
             key: main,
-            got: Some(Ok(blaze_typeck::checked_record::decode(&bytes, alloc).expect("decode runtime check"))),
+            got: Some(Ok(crate::must_ok(blaze_typeck::checked_record::decode(&bytes, alloc), "decode runtime check"))),
         };
-        let (restored, columns) = replay.check_one_typed(main, &mut records).expect("replay").expect("runtime body");
-        let (rebuilt, _) = replay.function(restored).and_then(|facts| facts.body).expect("rebuilt body");
+        let (restored, columns) = crate::must_some(crate::must_ok(replay.check_one_typed(main, &mut records), "replay"), "runtime body");
+        let (rebuilt, _) = crate::must_some(replay.function(restored).and_then(|facts| facts.body), "rebuilt body");
         assert_eq!(rebuilt.source_exprs.as_slice(), view.source_exprs);
         assert_eq!(columns.expr_ty.as_slice(), checked.expr_ty.as_slice());
         assert_eq!(replay.int_lit(main, source), Some(42));
         for name in ["model", "lemma"] {
-            assert!(lazy.check_one(key(name)).expect("check verification body").is_none());
+            assert!(crate::must_ok(lazy.check_one(key(name)), "check verification body").is_none());
         }
     }
 
@@ -3059,10 +3057,10 @@ fn main() {
     fn object_shape_hashes_supertrait_arguments_in_the_dag_domain() {
         let source = "pub trait Parent<T> {} pub trait Child: Parent<bool> { type Value; } fn main() {}";
         with_object_table(source, "Child", |lazy, key| {
-            let child = lazy.object_trait(key).expect("Child table");
+            let child = crate::must_some(lazy.object_trait(key), "Child table");
             assert!(child.methods.is_empty(), "an associated type occupies no method slot");
             let [edge] = child.supers else { panic!("expected one supertrait") };
-            let parent = lazy.object_trait(edge.trait_).expect("Parent table");
+            let parent = crate::must_some(lazy.object_trait(edge.trait_), "Parent table");
             let mut expected = blaze_ids::Hasher::new("blaze-ladder front2 object trait 5");
             expected.update(&key.0.to_le_bytes()).update(&edge.trait_.0.to_le_bytes())
                 .update(&parent.shape.0).update(&1u32.to_le_bytes());
@@ -3078,20 +3076,19 @@ fn main() {
         let files = [("/obj_const/src/main.rs".to_owned(), source.to_owned())];
         let user = UserCrate {
             name: "obj_const", dir: "/obj_const/", root: "/obj_const/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: source }];
-        let trait_key = names
+        let trait_key = crate::must_some(names
             .items(0)
-            .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item)))
-            .expect("fixture trait");
-        let mut lazy = LazyProgram::new(&names, &frame, &sources, None, alloc).expect("lazy program");
-        assert!(lazy.object_table(trait_key).expect("build trait object table"), "object_table must build and cache {name}");
+            .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item))), "fixture trait");
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, None, alloc), "lazy program");
+        assert!(crate::must_ok(lazy.object_table(trait_key), "build trait object table"), "object_table must build and cache {name}");
         verify(&lazy, trait_key);
     }
 
@@ -3106,7 +3103,7 @@ fn main() {
             match lazy.resolve(anchor_row, item, args, ground) {
                 Ok((resolved, _)) => return resolved,
                 Err(blaze_typeck::ResolveError::Missing(_)) => {
-                    assert!(lazy.make_asked(anchor_row).expect("make_asked"), "expected fills for {item:?}");
+                    assert!(crate::must_ok(lazy.make_asked(anchor_row), "make_asked"), "expected fills for {item:?}");
                 }
                 Err(other) => panic!("unexpected resolve error for {item:?}: {other:?}"),
             }
@@ -3216,9 +3213,9 @@ pub fn anchor() {}
         let crates = [mk("app", "/app/lib.rs", &[("core", 1)]), mk("core", "/core/lib.rs", &[])];
         let sysroot = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
         let alloc = blaze_own::testing::heap().alloc();
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let names = resolve_crates(&crates, sysroot, &MiniTexts, &Serial, erased.bump()).expect("resolve mini crates");
+        let names = crate::must_ok(resolve_crates(&crates, sysroot, &MiniTexts, &Serial, erased.bump()), "resolve mini crates");
         let sources = [SourceFile { path: "lib.rs", text: APP }];
 
         let find_item = |target: &str| {
@@ -3231,13 +3228,13 @@ pub fn anchor() {}
         let defaulted_key = find_item("Defaulted");
         let anchor_key = find_item("anchor");
 
-        let mut lazy = LazyProgram::new(&names, &frame, &sources, Some(anchor_key), alloc).expect("lazy program");
-        let _checked = lazy.check_one(anchor_key).expect("check anchor");
-        let anchor_row = lazy.fn_index(anchor_key).expect("anchor row");
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, Some(anchor_key), alloc), "lazy program");
+        let _checked = crate::must_ok(lazy.check_one(anchor_key), "check anchor");
+        let anchor_row = crate::must_some(lazy.fn_index(anchor_key), "anchor row");
 
         // 1. `drop_trait()` -> `lang_trait_fn(LangItem::Drop, "drop")` must file `Origin::Member`.
-        let (drop_tr, drop_fn) = lazy.drop_trait().expect("core Drop lang trait");
-        let drop_fn = drop_fn.expect("Drop::drop method key");
+        let (drop_tr, drop_fn) = crate::must_some(lazy.drop_trait(), "core Drop lang trait");
+        let drop_fn = crate::must_some(drop_fn, "Drop::drop method key");
         assert!(
             matches!(
                 lazy.debug_origin(drop_fn),
@@ -3248,8 +3245,8 @@ pub fn anchor() {}
         );
 
         let mut ground = PortableTys::new_in(alloc);
-        let guard_ty = ground.intern(PNode::Adt(guard_key, blaze_typeck::List::EMPTY)).expect("Guard PTy");
-        let guard_args = ground.intern_list(&[guard_ty]).expect("Guard args");
+        let guard_ty = crate::must_ok(ground.intern(PNode::Adt(guard_key, blaze_typeck::List::EMPTY)), "Guard PTy");
+        let guard_args = crate::must_ok(ground.intern_list(&[guard_ty]), "Guard args");
 
         // 2. Resolving `Drop::drop` for `Guard` must select `impl<'a> Drop for Guard<'a>::drop`,
         //    NEVER `Drop::drop`'s default no-op body.

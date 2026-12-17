@@ -37,6 +37,7 @@ use blaze_build_script::guarded::GuardedVec;
 use blaze_fetch::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Bump};
 use blaze_scope::resolve::{CrateInput, CrateNames, SourceTexts};
 use blaze_scope::task::Loc;
@@ -46,6 +47,42 @@ use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Records, Resolution, Resolve
 use blaze_world::{Checkout, Fetched, Script, World};
 
 type N = &'static str;
+
+#[track_caller]
+fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn must_some<T>(value: Option<T>, context: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{context}"),
+    }
+}
+
+fn count64(value: usize) -> u64 {
+    must_ok(u64::try_from(value), "counter exceeds u64")
+}
+
+fn nanos(elapsed: Duration) -> u64 {
+    must_ok(u64::try_from(elapsed.as_nanos()), "elapsed time exceeds u64 nanoseconds")
+}
+
+/// Round once for display by converting each 32-bit half exactly.
+fn metric(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+fn slot<T: Eq>(all: &[T], value: T) -> usize {
+    must_some(all.iter().position(|item| *item == value), "missing profiling counter")
+}
 
 /// The one allocator of the run: the global heap's, named at the program's top.
 fn g() -> Alloc<'static> {
@@ -311,7 +348,7 @@ fn rusage_info() -> [u64; 40] {
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut *mut std::ffi::c_void) -> i32;
     }
     let mut info = [0u64; 40];
-    let pid = i32::try_from(std::process::id()).expect("Darwin pid_t fits i32");
+    let pid = must_ok(i32::try_from(std::process::id()), "Darwin pid_t fits i32");
     // SAFETY: flavor 4 writes one rusage_info_v4 into this larger, u64-aligned buffer.
     let ok = unsafe { proc_pid_rusage(pid, 4, info.as_mut_ptr().cast()) };
     if ok != 0 {
@@ -354,7 +391,8 @@ fn max_footprint() -> u64 {
     if unsafe { getrusage(0, &mut usage) } != 0 {
         panic!("getrusage of this process: {}", std::io::Error::last_os_error());
     }
-    u64::try_from(usage.maxrss).expect("negative maximum RSS").checked_mul(1024).expect("maximum RSS exceeds u64 bytes")
+    let kib = must_ok(u64::try_from(usage.maxrss), "negative maximum RSS");
+    must_some(kib.checked_mul(1024), "maximum RSS exceeds u64 bytes")
 }
 
 /// The resident set now, in bytes: `/proc/self/status`'s `VmRSS`, in kibibytes.
@@ -364,7 +402,7 @@ fn now_footprint() -> u64 {
     let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap_or_else(|| panic!("/proc/self/status has no VmRSS line"));
     let amount = line.trim().strip_suffix("kB").unwrap_or_else(|| panic!("VmRSS missing kB unit: {line:?}"));
     let kib = amount.trim().parse::<u64>().unwrap_or_else(|e| panic!("invalid VmRSS {line:?}: {e}"));
-    kib.checked_mul(1024).expect("RSS exceeds u64 bytes")
+    must_some(kib.checked_mul(1024), "RSS exceeds u64 bytes")
 }
 
 /// blaze-fetch's store folder: one file a record, `records/<hex of the key>`.
@@ -432,7 +470,10 @@ fn par_map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> 
                 })
             })
             .collect();
-        handles.into_iter().map(|it| it.join().expect("a worker thread panicked")).collect()
+        handles.into_iter().map(|it| match it.join() {
+            Ok(part) => part,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }).collect()
     });
     let mut all: Vec<Option<T>> = (0..n).map(|_| None).collect();
     for part in parts {
@@ -440,7 +481,7 @@ fn par_map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> 
             all[at] = Some(value);
         }
     }
-    all.into_iter().map(|it| it.expect("every index is taken once")).collect()
+    all.into_iter().map(|it| must_some(it, "every index is taken once")).collect()
 }
 
 struct Threads(usize);
@@ -451,6 +492,7 @@ struct Threads(usize);
 /// footprint's growth between marks goes to the stage too (a fill with its expansions is one
 /// stretch): it says where bytes went only when one thread solves.
 mod stages {
+    use super::{metric, must_ok, nanos, slot};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
     use std::time::Instant;
@@ -475,15 +517,16 @@ mod stages {
     pub fn mark(stage: Stage) {
         let now = Instant::now();
         let before = AT.replace(Some((stage, now)));
-        MARKS[stage as usize].fetch_add(1, Ordering::Relaxed);
+        MARKS[slot(&Stage::ALL, stage)].fetch_add(1, Ordering::Relaxed);
         let mut spent = 0;
         if let Some((prev, since)) = before.filter(|(stage, _)| *stage != Stage::Done) {
-            spent = u64::try_from(now.duration_since(since).as_nanos()).expect("elapsed time exceeds u64 nanoseconds");
-            NS[prev as usize].fetch_add(spent, Ordering::Relaxed);
+            spent = nanos(now.duration_since(since));
+            let at = slot(&Stage::ALL, prev);
+            NS[at].fetch_add(spent, Ordering::Relaxed);
             let in_fill = stage == Stage::Expand || (stage == Stage::Solve && prev == Stage::Expand);
             if !in_fill {
                 let foot = super::now_footprint();
-                BYTES[prev as usize].fetch_add(i64::try_from(foot).expect("footprint exceeds i64") - i64::try_from(FOOT.get()).expect("footprint exceeds i64"), Ordering::Relaxed);
+                BYTES[at].fetch_add(must_ok(i64::try_from(foot), "footprint exceeds i64") - must_ok(i64::try_from(FOOT.get()), "footprint exceeds i64"), Ordering::Relaxed);
                 FOOT.set(foot);
             }
         } else {
@@ -509,23 +552,23 @@ mod stages {
     /// The rows, then every counter back to zero for the next thread count.
     pub fn print(threads: usize) {
         let total: u64 = NS.iter().map(|n| n.load(Ordering::Relaxed)).sum();
-        for s in Stage::ALL {
-            let (ns, bytes, marks) = (NS[s as usize].swap(0, Ordering::Relaxed), BYTES[s as usize].swap(0, Ordering::Relaxed), MARKS[s as usize].swap(0, Ordering::Relaxed));
+        for (at, s) in Stage::ALL.into_iter().enumerate() {
+            let (ns, bytes, marks) = (NS[at].swap(0, Ordering::Relaxed), BYTES[at].swap(0, Ordering::Relaxed), MARKS[at].swap(0, Ordering::Relaxed));
             if s != Stage::Done {
                 println!(
                     "threads {threads}: stage {:<12} {:>10.1} ms {:>5.1}%  footprint {:>+9.1} MB  entered {marks}",
                     format!("{s:?}"),
-                    ns as f64 / 1e6,
-                    100.0 * ns as f64 / total.max(1) as f64,
-                    bytes as f64 / 1e6
+                    metric(ns) / 1e6,
+                    100.0 * metric(ns) / metric(total.max(1)),
+                    (if bytes < 0 { -1.0 } else { 1.0 }) * metric(bytes.unsigned_abs()) / 1e6
                 );
             }
         }
         println!(
             "threads {threads}: stages in all {:.1} ms; of it thrown away by {} tries that ended in a Need: {:.1} ms",
-            total as f64 / 1e6,
+            metric(total) / 1e6,
             THROWN_TRIES.swap(0, Ordering::Relaxed),
-            THROWN_NS.swap(0, Ordering::Relaxed) as f64 / 1e6
+            metric(THROWN_NS.swap(0, Ordering::Relaxed)) / 1e6
         );
     }
 }
@@ -534,6 +577,7 @@ mod stages {
 /// last part mark goes to the part that mark named and to the macro the call named (by name
 /// and kind of run), with the part's size (bytes or tokens). `End` closes a call.
 mod parts {
+    use super::{count64, metric, nanos, slot};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -580,12 +624,14 @@ mod parts {
     pub fn mark(part: ExpandPart, macro_name: &str, size: usize) {
         let now = Instant::now();
         let before = AT.replace((part != ExpandPart::End).then_some((part, now)));
-        MARKS[part as usize].fetch_add(1, Ordering::Relaxed);
-        SIZE[part as usize].fetch_add(size as u64, Ordering::Relaxed);
+        let at = slot(&ExpandPart::ALL, part);
+        let size = count64(size);
+        MARKS[at].fetch_add(1, Ordering::Relaxed);
+        SIZE[at].fetch_add(size, Ordering::Relaxed);
         CALL.with_borrow_mut(|call| {
             if let Some((prev, since)) = before {
-                let spent = u64::try_from(now.duration_since(since).as_nanos()).expect("elapsed time exceeds u64 nanoseconds");
-                NS[prev as usize].fetch_add(spent, Ordering::Relaxed);
+                let spent = nanos(now.duration_since(since));
+                NS[slot(&ExpandPart::ALL, prev)].fetch_add(spent, Ordering::Relaxed);
                 call.2 += spent;
                 if run_kind(prev).is_some() {
                     call.3 += spent;
@@ -599,7 +645,7 @@ mod parts {
                 call.1 = kind;
             }
             if part == ExpandPart::Outline {
-                call.4 = size as u64;
+                call.4 = size;
             }
             if part == ExpandPart::End {
                 let mut macros = MACROS.lock().unwrap_or_else(|p| panic!("the macro rows' lock was poisoned: {p}"));
@@ -620,7 +666,7 @@ mod parts {
         let start = Instant::now();
         let digest = blaze_id::ContentId::of("names example macro input", input.as_bytes()).0;
         let mut seen = SEEN.lock().unwrap_or_else(|p| panic!("the seen calls' lock was poisoned: {p}"));
-        let row = seen.get_or_insert_with(HashMap::new).entry((def, digest)).or_insert((0, input.len() as u64));
+        let row = seen.get_or_insert_with(HashMap::new).entry((def, digest)).or_insert((0, count64(input.len())));
         row.0 += 1;
         drop(seen);
         // The count's own time is no part's: the open part started that much later.
@@ -634,41 +680,42 @@ mod parts {
         let (all, bytes): (u64, u64) = seen.values().fold((0, 0), |a, r| (a.0 + r.0, a.1 + r.0 * r.1));
         let distinct_bytes: u64 = seen.values().map(|r| r.1).sum();
         let once = seen.values().filter(|r| r.0 == 1).count();
+        let repeats = all - count64(seen.len());
         println!(
             "threads {threads}: expand calls with a definition {all} ({bytes} input bytes): distinct (definition, input text) {} ({distinct_bytes} input bytes), of them called once {once}; calls that repeat an earlier one {} ({:.1}%)",
             seen.len(),
-            all - seen.len() as u64,
-            100.0 * (all - seen.len() as u64) as f64 / all.max(1) as f64
+            repeats,
+            100.0 * metric(repeats) / metric(all.max(1))
         );
         let total: u64 = NS.iter().map(|n| n.load(Ordering::Relaxed)).sum();
-        let calls = MARKS[ExpandPart::End as usize].load(Ordering::Relaxed).max(1);
-        for p in ExpandPart::ALL {
-            let (ns, size, marks) = (NS[p as usize].swap(0, Ordering::Relaxed), SIZE[p as usize].swap(0, Ordering::Relaxed), MARKS[p as usize].swap(0, Ordering::Relaxed));
+        let calls = MARKS[slot(&ExpandPart::ALL, ExpandPart::End)].load(Ordering::Relaxed).max(1);
+        for (at, p) in ExpandPart::ALL.into_iter().enumerate() {
+            let (ns, size, marks) = (NS[at].swap(0, Ordering::Relaxed), SIZE[at].swap(0, Ordering::Relaxed), MARKS[at].swap(0, Ordering::Relaxed));
             if p != ExpandPart::End {
                 println!(
                     "threads {threads}: expand part {:<10} {:>9.1} ms {:>5.1}%  {:>6.2} us/call over all calls  entered {marks:>7} ({:>7.2} us each)  size {size} ({:.1} ns/unit)",
                     format!("{p:?}"),
-                    ns as f64 / 1e6,
-                    100.0 * ns as f64 / total.max(1) as f64,
-                    ns as f64 / 1e3 / calls as f64,
-                    ns as f64 / 1e3 / marks.max(1) as f64,
-                    ns as f64 / size.max(1) as f64
+                    metric(ns) / 1e6,
+                    100.0 * metric(ns) / metric(total.max(1)),
+                    metric(ns) / 1e3 / metric(calls),
+                    metric(ns) / 1e3 / metric(marks.max(1)),
+                    metric(ns) / metric(size.max(1))
                 );
             }
         }
-        println!("threads {threads}: expand parts in all {:.1} ms over {calls} calls ({:.1} us a call)", total as f64 / 1e6, total as f64 / 1e3 / calls as f64);
+        println!("threads {threads}: expand parts in all {:.1} ms over {calls} calls ({:.1} us a call)", metric(total) / 1e6, metric(total) / 1e3 / metric(calls));
         let macros = MACROS.lock().unwrap_or_else(|p| panic!("the macro rows' lock was poisoned: {p}")).take().unwrap_or_default();
         let mut rows: Vec<(&(String, &'static str), &Row)> = macros.iter().collect();
         let row = |what: &str, ((name, kind), r): &(&(String, &'static str), &Row)| {
             println!(
                 "threads {threads}: expand macro by {what}: {name}! ({kind}): {} calls, {:.1} ms ({:.1}% of expand), {:.1} us a call (run {:.1} us), {} output bytes ({:.0} a call)",
                 r.calls,
-                r.ns as f64 / 1e6,
-                100.0 * r.ns as f64 / total.max(1) as f64,
-                r.ns as f64 / 1e3 / r.calls.max(1) as f64,
-                r.run_ns as f64 / 1e3 / r.calls.max(1) as f64,
+                metric(r.ns) / 1e6,
+                100.0 * metric(r.ns) / metric(total.max(1)),
+                metric(r.ns) / 1e3 / metric(r.calls.max(1)),
+                metric(r.run_ns) / 1e3 / metric(r.calls.max(1)),
                 r.out_bytes,
-                r.out_bytes as f64 / r.calls.max(1) as f64
+                metric(r.out_bytes) / metric(r.calls.max(1))
             );
         };
         rows.sort_by(|a, b| b.1.ns.cmp(&a.1.ns).then_with(|| a.0.cmp(b.0)));
@@ -688,9 +735,9 @@ mod parts {
                 "threads {threads}: expand kind {kind}: {} macros' {} calls, {:.1} ms, {:.1} us a call (run {:.1} us), {} output bytes",
                 macros.keys().filter(|k| k.1 == kind).count(),
                 r.calls,
-                r.ns as f64 / 1e6,
-                r.ns as f64 / 1e3 / r.calls.max(1) as f64,
-                r.run_ns as f64 / 1e3 / r.calls.max(1) as f64,
+                metric(r.ns) / 1e6,
+                metric(r.ns) / 1e3 / metric(r.calls.max(1)),
+                metric(r.run_ns) / 1e3 / metric(r.calls.max(1)),
                 r.out_bytes
             );
         }
@@ -713,11 +760,11 @@ struct Clock {
 impl blaze_scope::crate_scope::ReadyHooks for Clock {
     fn began(&self, krate: usize, _worker: usize) {
         owners::set(owners::SOLVE);
-        self.spans[krate].0.store(u64::try_from(self.start.elapsed().as_nanos()).expect("elapsed time exceeds u64 nanoseconds"), Ordering::Relaxed);
+        self.spans[krate].0.store(nanos(self.start.elapsed()), Ordering::Relaxed);
     }
 
     fn ended(&self, krate: usize, _worker: usize) {
-        self.spans[krate].1.store(u64::try_from(self.start.elapsed().as_nanos()).expect("elapsed time exceeds u64 nanoseconds"), Ordering::Relaxed);
+        self.spans[krate].1.store(nanos(self.start.elapsed()), Ordering::Relaxed);
         owners::set(0);
     }
 
@@ -727,7 +774,7 @@ impl blaze_scope::crate_scope::ReadyHooks for Clock {
 
     fn decoded(&self, krate: usize, bytes: usize) {
         self.decodes[krate].fetch_add(1, Ordering::Relaxed);
-        self.decoded_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.decoded_bytes.fetch_add(count64(bytes), Ordering::Relaxed);
     }
 
     fn handed(&self, krate: usize) {
@@ -878,7 +925,7 @@ impl KeptDir<'_> {
         for part in parts {
             let id = blaze_id::ContentId::of("names example record digest", part).0;
             let id = u64::from_le_bytes([id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]]);
-            mixed = (mixed.rotate_left(17) ^ id ^ part.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            mixed = (mixed.rotate_left(17) ^ id ^ count64(part.len())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
         mixed
     }
@@ -898,7 +945,7 @@ impl KeptDir<'_> {
         match std::fs::metadata(self.root.join(inner)) {
             Ok(m) => {
                 out[..8].copy_from_slice(&m.len().to_le_bytes());
-                out[8..16].copy_from_slice(&(m.ctime() as u64 ^ ((m.ctime_nsec() as u64) << 34)).to_le_bytes());
+                out[8..16].copy_from_slice(&(m.ctime() ^ (m.ctime_nsec() << 34)).to_le_bytes());
                 out[16..].copy_from_slice(&m.ino().to_le_bytes());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -917,10 +964,10 @@ impl KeptDir<'_> {
                 let alloc = g();
                 let edition = blaze_zir::parser_edition(self.inputs[krate].edition);
                 let file = blaze_zir::outline_auto_extensions(text, edition, blaze_zir::Bodies::Skipped, alloc)
-                    .expect("checkout file outline");
+                    .unwrap_or_else(|error| panic!("checkout file outline {path}: {error:?}"));
                 let surface = file.view().outline().surface();
                 blaze_zir::DropWith::drop_with(file, alloc);
-                surface.expect("source file surface").0
+                must_some(surface, "source file surface").0
             }
             None => [0; 32],
         }
@@ -949,16 +996,16 @@ impl<'b> KeptRead<'b> {
     }
 
     fn u32(&mut self, what: &str) -> usize {
-        u32::from_le_bytes(self.take(4, what).try_into().expect("four bytes")) as usize
+        idx(u32::from_le_bytes(must_ok(self.take(4, what).try_into(), "four bytes")))
     }
 
     fn u64(&mut self, what: &str) -> usize {
-        let len = u64::from_le_bytes(self.take(8, what).try_into().expect("eight bytes"));
+        let len = u64::from_le_bytes(must_ok(self.take(8, what).try_into(), "eight bytes"));
         usize::try_from(len).unwrap_or_else(|_| panic!("kept record {}: {what} exceeds address space", self.file.display()))
     }
 
     fn id(&mut self, what: &str) -> [u8; 32] {
-        self.take(32, what).try_into().expect("32 bytes")
+        must_ok(self.take(32, what).try_into(), "32 bytes")
     }
 }
 
@@ -1016,7 +1063,7 @@ impl blaze_scope::crate_scope::Kept for KeptDir<'_> {
         let record = r.take(len, "the exports record");
         let len = r.u64("the inner length");
         let inner = r.take(len, "the inner record");
-        self.find_ns.fetch_add(u64::try_from(start.elapsed().as_nanos()).expect("elapsed time exceeds u64 nanoseconds"), Ordering::Relaxed);
+        self.find_ns.fetch_add(nanos(start.elapsed()), Ordering::Relaxed);
         if let Some(why) = why {
             return self.miss(krate, why);
         }
@@ -1042,27 +1089,27 @@ impl blaze_scope::crate_scope::Kept for KeptDir<'_> {
         let files = self.read[krate].lock().unwrap_or_else(|p| panic!("crate {krate}'s read list lock was poisoned: {p}")).clone();
         let mut out = Vec::with_capacity(record.len());
         out.extend_from_slice(KEPT_MAGIC);
-        out.extend_from_slice(&u32::try_from(files.sources.len()).expect("too many files for a kept record").to_le_bytes());
+        out.extend_from_slice(&must_ok(u32::try_from(files.sources.len()), "too many files for a kept record").to_le_bytes());
         for path in &files.sources {
-            out.extend_from_slice(&u32::try_from(path.len()).expect("path too long for a kept record").to_le_bytes());
+            out.extend_from_slice(&must_ok(u32::try_from(path.len()), "path too long for a kept record").to_le_bytes());
             out.extend_from_slice(path.as_bytes());
             // The stamp before the text is read: a write between the two leaves an old stamp,
             // so the next run outlines the file again rather than trust it.
             out.extend_from_slice(&self.stamp(path));
             out.extend_from_slice(&self.surface(krate, path));
         }
-        out.extend_from_slice(&u32::try_from(files.data.len()).expect("too many data files for a kept record").to_le_bytes());
+        out.extend_from_slice(&must_ok(u32::try_from(files.data.len()), "too many data files for a kept record").to_le_bytes());
         for (path, digest) in &files.data {
-            out.extend_from_slice(&u32::try_from(path.len()).expect("data path too long for a kept record").to_le_bytes());
+            out.extend_from_slice(&must_ok(u32::try_from(path.len()), "data path too long for a kept record").to_le_bytes());
             out.extend_from_slice(path.as_bytes());
             out.push(u8::from(digest.is_some()));
             if let Some(id) = digest {
                 out.extend_from_slice(id);
             }
         }
-        out.extend_from_slice(&(read.len() as u64).to_le_bytes());
+        out.extend_from_slice(&count64(read.len()).to_le_bytes());
         out.extend_from_slice(read);
-        self.read_bytes.fetch_add(read.len() as u64, Ordering::Relaxed);
+        self.read_bytes.fetch_add(count64(read.len()), Ordering::Relaxed);
         self.read_digest.fetch_add(self.record_digest(krate, &[read]), Ordering::Relaxed);
         self.made_digest.fetch_add(self.record_digest(krate, &[record, inner]), Ordering::Relaxed);
         // One line per crate, for a table of which crates' records two runs differ in.
@@ -1073,9 +1120,9 @@ impl blaze_scope::crate_scope::Kept for KeptDir<'_> {
             self.record_digest(krate, &[inner]),
             self.record_digest(krate, &[read])
         );
-        out.extend_from_slice(&(record.len() as u64).to_le_bytes());
+        out.extend_from_slice(&count64(record.len()).to_le_bytes());
         out.extend_from_slice(record);
-        out.extend_from_slice(&(inner.len() as u64).to_le_bytes());
+        out.extend_from_slice(&count64(inner.len()).to_le_bytes());
         out.extend_from_slice(inner);
         let path = self.path(krate);
         let part = path.with_extension("part");
@@ -1094,7 +1141,7 @@ impl blaze_scope::crate_scope::Kept for KeptDir<'_> {
         let part = self.path(krate).with_extension("names-part");
         std::fs::write(&part, names).unwrap_or_else(|e| panic!("names record {}: {e}", part.display()));
         std::fs::rename(&part, &path).unwrap_or_else(|e| panic!("names record {}: {e}", path.display()));
-        self.names_bytes.fetch_add(names.len() as u64, Ordering::Relaxed);
+        self.names_bytes.fetch_add(count64(names.len()), Ordering::Relaxed);
         self.names_digest.fetch_add(self.record_digest(krate, &[names]), Ordering::Relaxed);
         eprintln!("crate digest: {krate} {} names {:016x}", self.inputs[krate].name, self.record_digest(krate, &[names]));
     }
@@ -1120,7 +1167,7 @@ impl blaze_scope::crate_scope::Kept for KeptDir<'_> {
         let part = self.path(krate).with_extension("x-part");
         std::fs::write(&part, set).unwrap_or_else(|e| panic!("expansions set {}: {e}", part.display()));
         std::fs::rename(&part, &path).unwrap_or_else(|e| panic!("expansions set {}: {e}", path.display()));
-        self.x_bytes.fetch_add(set.len() as u64, Ordering::Relaxed);
+        self.x_bytes.fetch_add(count64(set.len()), Ordering::Relaxed);
         self.x_digest.fetch_add(self.record_digest(krate, &[set]), Ordering::Relaxed);
     }
 }
@@ -1142,7 +1189,7 @@ impl SourceTexts<'static> for Timed<'_> {
     }
 
     fn read(&self, krate: usize, path: &str) -> Option<&'static str> {
-        let ns = u64::try_from(self.start.elapsed().as_nanos()).expect("elapsed time exceeds u64 nanoseconds").max(1);
+        let ns = nanos(self.start.elapsed()).max(1);
         let _ = self.first[krate].compare_exchange(0, ns, Ordering::Relaxed, Ordering::Relaxed);
         if path.starts_with("/0/") {
             let mut read = self.read[krate].lock().unwrap_or_else(|p| panic!("crate {krate}'s read list lock was poisoned: {p}"));
@@ -1155,8 +1202,8 @@ impl SourceTexts<'static> for Timed<'_> {
         owners::set(before);
         let text = text?;
         self.files.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(text.len() as u64, Ordering::Relaxed);
-        self.lines.fetch_add(text.bytes().filter(|b| *b == b'\n').count() as u64, Ordering::Relaxed);
+        self.bytes.fetch_add(count64(text.len()), Ordering::Relaxed);
+        self.lines.fetch_add(count64(text.bytes().filter(|b| *b == b'\n').count()), Ordering::Relaxed);
         Some(text)
     }
 
@@ -1187,7 +1234,7 @@ impl SourceTexts<'static> for Timed<'_> {
 /// The profile's clock for blaze-proc-macro's parts: nanoseconds since its first call.
 fn proc_clock() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).expect("elapsed time exceeds u64 nanoseconds")
+    nanos(START.get_or_init(Instant::now).elapsed())
 }
 
 /// Each crate's proc-macro results written as its one table (the rows this run ran), then the
@@ -1199,8 +1246,8 @@ fn print_procs(t: usize, p: &Procs) {
         Err(e) => println!("threads {t}: proc results NOT kept: {e}"),
     }
     for row in p.procs.parts().rows() {
-        let each = if row.entered == 0 { 0.0 } else { row.nanos as f64 / 1e3 / row.entered as f64 };
-        println!("threads {t}: proc part {:<12} {:>9.1} ms  entered {:>8} ({each:>8.2} us each)", row.part.name(), row.nanos as f64 / 1e6, row.entered);
+        let each = if row.entered == 0 { 0.0 } else { metric(row.nanos) / 1e3 / metric(row.entered) };
+        println!("threads {t}: proc part {:<12} {:>9.1} ms  entered {:>8} ({each:>8.2} us each)", row.part.name(), metric(row.nanos) / 1e6, row.entered);
     }
 }
 
@@ -1211,7 +1258,7 @@ fn print_procs(t: usize, p: &Procs) {
 fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, root: &FsPath, world: &World<'static>, graph: &UnitGraph<'static>, lock: &Lock<'static>, paths: &[blaze_world::CheckoutPath<'static>], places: &mut P, heap: &'static blaze_own::Heap, fs_root: &blaze_proc_macro::bstd::fs::Dir<blaze_proc_macro::bstd::fs::ReadWrite>) -> Result<Procs, blaze_proc_macro::bstd::fs::HomeError> {
     use blaze_proc_macro::hook::ProcMacros;
     let runtime: &'static blaze_proc_macro::host::Runtime = Box::leak(Box::new(blaze_proc_macro::host::Runtime::timed(proc_clock, heap).unwrap_or_else(|e| panic!("the proc-macro runtime: {e}"))));
-    let records: &'static blaze_proc_macro::record::DirStore = Box::leak(Box::new(blaze_proc_macro::record::DirStore::expansions_under(fs_root, out.to_str().expect("--procs-out came from a UTF-8 argument"))?));
+    let records: &'static blaze_proc_macro::record::DirStore = Box::leak(Box::new(blaze_proc_macro::record::DirStore::expansions_under(fs_root, must_some(out.to_str(), "--procs-out came from a UTF-8 argument"))?));
     let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
         runtime,
         store: records,
@@ -1233,7 +1280,7 @@ fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, roo
         ];
         let files = match c.origin {
             blaze_world::Origin::Unit(uid) => {
-                let files = match places.place(graph.units[uid.0 as usize].package).unwrap_or_else(|e| panic!("{} {}: {e}", c.package, c.version)) {
+                let files = match places.place(graph.units[uid.index()].package).unwrap_or_else(|e| panic!("{} {}: {e}", c.package, c.version)) {
                     // A member (D96 (3)): its workspace, the member at its dir in it.
                     blaze_world::Place::Checkout { dir } => blaze_proc_macro::sandbox::Files::Member {
                         workspace: root.to_path_buf(),
@@ -1257,7 +1304,7 @@ fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, roo
         packages.push(std::sync::Arc::new(package));
         let blaze_world::Origin::Unit(uid) = c.origin else { continue };
         if c.proc_macro {
-            macro_units.push((i, &graph.units[uid.0 as usize]));
+            macro_units.push((i, &graph.units[uid.index()]));
         }
     }
     let path_dir = |id: LockId| paths.iter().find(|p| p.id == id).map(|p| root.join(p.dir));
@@ -1489,7 +1536,7 @@ fn count(names: &blaze_scope::resolve::Names<'static>, inners: Option<&[blaze_sc
         n.imports += m.decls.uses.len();
         n.macro_paths += m.decls.calls.len();
     }
-    let use_loc = |fragment, index: u32| c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(index as usize).copied());
+    let use_loc = |fragment, index: u32| c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(idx(index)).copied());
     for r in c.done.values() {
         let mpath = c.path_of(r.scope.module).unwrap_or_default().to_string();
         for error in r.scope.errors.iter() {
@@ -1498,12 +1545,13 @@ fn count(names: &blaze_scope::resolve::Names<'static>, inners: Option<&[blaze_sc
                     n.unresolved += 1;
                     let fragment = site.expansion.unwrap_or(r.scope.module);
                     let place = use_loc(fragment, site.index).map_or_else(|| mpath.clone(), |loc| at(c, loc));
-                    let seg = path.segments.get(*segment as usize).copied().unwrap_or("");
+                    let segment_index = idx(*segment);
+                    let seg = path.segments.get(segment_index).copied().unwrap_or("");
                     // The crate the missing name is looked for in: the crate of what the path
                     // before it names, followed through every alias (`extern crate
                     // librocksdb_sys as ffi`: `ffi::x` is looked for in librocksdb-sys); a first
                     // segment is looked for here.
-                    let before = &path.segments[..(*segment as usize).min(path.segments.len())];
+                    let before = &path.segments[..segment_index.min(path.segments.len())];
                     let at_owner = match before.is_empty() {
                         true => None,
                         false => match names.item_at(r.scope.module, blaze_surface::Namespace::Types, blaze_scope::names::Written { kind: path.kind, segments: before }, g()) {
@@ -1534,7 +1582,7 @@ fn count(names: &blaze_scope::resolve::Names<'static>, inners: Option<&[blaze_sc
                         format!("{} [{whose}]: `{seg}` of `{}` ({why:?})", def_cause(def), show_path(path))
                     };
                     if !f.proc_macro {
-                        let end = (*segment as usize).saturating_add(1).min(path.segments.len());
+                        let end = segment_index.saturating_add(1).min(path.segments.len());
                         misses.push(Miss {
                             krate: here,
                             module: mpath.clone(),
@@ -1618,10 +1666,10 @@ fn subset(graph: &UnitGraph<'static>, roots: &[String]) -> &'static UnitGraph<'s
     let mut at = vec![None; units.len()];
     let mut kept = with alloc = g() { Scratch::from_iter([]) };
     for (i, u) in units.iter().enumerate().filter(|(i, _)| keep[*i]) {
-        at[i] = Some(UnitId(u32::try_from(kept.len()).expect("too many retained units")));
+        at[i] = Some(UnitId(must_ok(u32::try_from(kept.len()), "too many retained units")));
         kept.push(u.clone());
     }
-    let remap = |id: UnitId| at[id.index()].expect("dependency closure includes every referenced unit");
+    let remap = |id: UnitId| must_some(at[id.index()], "dependency closure includes every referenced unit");
     for u in kept.iter_mut() {
         for d in u.deps.iter_mut() {
             d.unit = remap(d.unit);
@@ -1641,10 +1689,10 @@ fn print_owners() {
     println!("  heap by owner (MB in use now / at the owner's peak / blocks now):");
     for (at, s) in owners::stats().iter().enumerate() {
         if let Some(s) = s {
-            println!("    {:>9.1} / {:>9.1} / {:>10}  {}", s.size_in_use as f64 / 1e6, s.max_size_in_use as f64 / 1e6, s.blocks_in_use, owners::NAMES[at]);
+            println!("    {:>9.1} / {:>9.1} / {:>10}  {}", metric(count64(s.size_in_use)) / 1e6, metric(count64(s.max_size_in_use)) / 1e6, s.blocks_in_use, owners::NAMES[at]);
         }
     }
-    println!("    footprint now {:.1} MB (the rest: the default zone's untagged blocks, written mappings, the macro runtime's mappings)", now_footprint() as f64 / 1e6);
+    println!("    footprint now {:.1} MB (the rest: the default zone's untagged blocks, written mappings, the macro runtime's mappings)", metric(now_footprint()) / 1e6);
 }
 
 fn ms(d: Duration) -> f64 {
@@ -1659,7 +1707,7 @@ pub(super) fn run() -> blaze_proc_macro::bstd::entry::Exit {
 fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io::Io, heap: &'static blaze_own::Heap) -> Result<(), blaze_proc_macro::bstd::fs::HomeError> {
     let args: Vec<String> = std::env::args().collect();
     // The example's build identity (D105), even when invoked via PATH.
-    let executable = std::env::current_exe().expect("locate names executable");
+    let executable = must_ok(std::env::current_exe(), "locate names executable");
     let own_bytes = std::fs::read(&executable).unwrap_or_else(|e| panic!("{}: {e}", executable.display()));
     let (Some(root), Some(store)) = (args.get(1).map(PathBuf::from), args.get(2).map(PathBuf::from)) else {
         eprintln!("usage: names <workspace dir> <blaze-fetch store folder> [--threads 1,18] [--roots a,b] [--crates] [--tests: each member's library also as a test unit, `test` on, dev-dependencies in scope]");
@@ -1685,7 +1733,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
     eprintln!("--threads controls file outlining and proc loading. The crate queue runs serially.");
     // The graph.
     let t0 = Instant::now();
-    let lock_bytes: &'static [u8] = Box::leak(std::fs::read(root.join("Cargo.lock")).expect("Cargo.lock").into_boxed_slice());
+    let lock_bytes: &'static [u8] = Box::leak(must_ok(std::fs::read(root.join("Cargo.lock")), "Cargo.lock").into_boxed_slice());
     let lock: &'static Lock<'static> = Box::leak(Box::new(Lock::read(lock_bytes, g()).unwrap_or_else(|e| panic!("Cargo.lock: {e}"))));
     let ws = layout(&root);
     let written = ws.resolver.as_ref().map(|(r, _)| r.as_str());
@@ -1732,7 +1780,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
 
     // The toolchain and the world.
     let t1 = Instant::now();
-    let home = std::env::var("HOME").expect("HOME");
+    let home = must_ok(std::env::var("HOME"), "HOME");
     let bump: Bump<'static> = blaze_own::testing::bump();
     let checkout: &'static Checkout = Box::leak(Box::new(Checkout::new(root.clone())));
     let mut packages = Fetched { store: sources, paths: &paths, lock, alloc: bump };
@@ -1758,7 +1806,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
             let side = if unit.for_host { "host" } else { "target" };
             let path = PathBuf::from(&dir).join(format!("{}@{}@{side}.outputs", unit.name.as_str(), unit.version.as_str()));
             match std::fs::read(&path) {
-                Ok(bytes) => given.push((UnitId(u32::try_from(at).expect("unit index exceeds u32")), Box::leak(bytes.into_boxed_slice()))),
+                Ok(bytes) => given.push((UnitId(must_ok(u32::try_from(at), "unit index exceeds u32")), Box::leak(bytes.into_boxed_slice()))),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => panic!("{}: {e}", path.display()),
             }
@@ -1856,7 +1904,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         inputs.extend_from_iter(world.crates.iter().map(|c| given(c).map_or(c.input, |outputs| blaze_world::joined(&c.input, outputs, bump))));
         let inputs = inputs.as_slice();
         if by_owner {
-            println!("threads {t}: before the resolve: footprint {:.1} MB, its peak so far {:.1} MB", now_footprint() as f64 / 1e6, max_footprint() as f64 / 1e6);
+            println!("threads {t}: before the resolve: footprint {:.1} MB, its peak so far {:.1} MB", metric(now_footprint()) / 1e6, metric(max_footprint()) / 1e6);
             print_owners();
         }
         let start = Instant::now();
@@ -1873,13 +1921,13 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         // `--shuffle`: after the first thread count, ready crates are taken in a shuffled order
         // (a fixed permutation per run): the records must not change.
         let rank: Option<Vec<u32>> = (shuffle && run > 0).then(|| {
-            let mut r: Vec<u32> = (0..u32::try_from(world.crates.len()).expect("too many crates to shuffle")).collect();
-            let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ run as u64;
+            let mut r: Vec<u32> = (0..must_ok(u32::try_from(world.crates.len()), "too many crates to shuffle")).collect();
+            let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ count64(run);
             for i in (1..r.len()).rev() {
                 s ^= s << 13;
                 s ^= s >> 7;
                 s ^= s << 17;
-                r.swap(i, (s % (i as u64 + 1)) as usize);
+                r.swap(i, must_ok(usize::try_from(s % (count64(i) + 1)), "shuffle index exceeds usize"));
             }
             r
         });
@@ -1929,12 +1977,12 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
                 ms(elapsed),
                 kept.found.load(Ordering::Relaxed),
                 solved.len(),
-                work as f64 / 1e6,
-                solve_work as f64 / 1e6,
-                kept.find_ns.load(Ordering::Relaxed) as f64 / 1e6,
+                metric(work) / 1e6,
+                metric(solve_work) / 1e6,
+                metric(kept.find_ns.load(Ordering::Relaxed)) / 1e6,
                 kept.outlined.load(Ordering::Relaxed),
                 texts.files.load(Ordering::Relaxed),
-                max_footprint() as f64 / 1e6
+                metric(max_footprint()) / 1e6
             );
             println!("threads {t}: read lists written this run: {} bytes", kept.read_bytes.load(Ordering::Relaxed));
             println!("threads {t}: names records written this run: {} bytes", kept.names_bytes.load(Ordering::Relaxed));
@@ -1960,7 +2008,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
                 solved.iter().map(|&i| (clock.spans[i].1.load(Ordering::Relaxed).saturating_sub(clock.spans[i].0.load(Ordering::Relaxed)), i)).collect();
             slowest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             for (ns, i) in slowest.iter().take(10) {
-                println!("threads {t}: crate {:<28} {:>9.1} ms ({:.1}% of solving)", inputs[*i].name, *ns as f64 / 1e6, 100.0 * *ns as f64 / solve_work.max(1) as f64);
+                println!("threads {t}: crate {:<28} {:>9.1} ms ({:.1}% of solving)", inputs[*i].name, metric(*ns) / 1e6, 100.0 * metric(*ns) / metric(solve_work.max(1)));
             }
             // `--question`: ten crates, evenly spaced by index; each solved this run prints its
             // solve's span; then one path in each is resolved through its names record alone,
@@ -1971,7 +2019,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
                 for &i in &ten {
                     if matches!(all[i], blaze_scope::crate_scope::Solved::Solved(_)) {
                         let span = clock.spans[i].1.load(Ordering::Relaxed).saturating_sub(clock.spans[i].0.load(Ordering::Relaxed));
-                        println!("question: `{}` solved from scratch in {:.3} ms", inputs[i].name, span as f64 / 1e6);
+                        println!("question: `{}` solved from scratch in {:.3} ms", inputs[i].name, metric(span) / 1e6);
                     }
                 }
                 struct Snapshot<'k>(&'k KeptDir<'k>);
@@ -2111,7 +2159,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
                 }
             }
         }
-        let end_ns = u64::try_from(texts.start.elapsed().as_nanos()).expect("elapsed time exceeds u64 nanoseconds");
+        let end_ns = nanos(texts.start.elapsed());
         // Each crate's time: from its first read to the next first read after it.
         let mut firsts: Vec<(u64, usize)> = texts.first.iter().enumerate().map(|(i, f)| (f.load(Ordering::Relaxed), i)).filter(|(f, _)| *f != 0).collect();
         firsts.sort();
@@ -2143,7 +2191,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
                 facts.cfg_if |= call.name == "cfg_if";
             }
             facts.deps = c.input.deps.iter().map(|(n, d)| (*n, world.crates[*d].proc_macro, *d)).collect();
-            let tag = if i < world.toolchain_crates as usize { format!("toolchain {}", c.package) } else { c.package.to_string() };
+            let tag = if i < idx(world.toolchain_crates) { format!("toolchain {}", c.package) } else { c.package.to_string() };
             waits.push(facts.out_dir && facts.script_missing);
             let n = count(&names, by_records.as_ref().map(|(all, _)| &all[..]), i, &mut defs, &facts, &tag, &mut causes, &mut misses);
             let into = if c.proc_macro { &mut in_macro_crates } else { &mut total };
@@ -2154,7 +2202,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
             into.macro_unresolved += n.macro_unresolved;
             rows.push((took[i], c.package, c.version, n));
         }
-        println!("\nthreads {t}: {} crates resolved in {:.1} ms; files read {}, {} lines, {:.1} MB; peak footprint so far {:.1} MB", world.crates.len(), ms(elapsed), texts.files.load(Ordering::Relaxed), texts.lines.load(Ordering::Relaxed), texts.bytes.load(Ordering::Relaxed) as f64 / 1e6, max_footprint() as f64 / 1e6);
+        println!("\nthreads {t}: {} crates resolved in {:.1} ms; files read {}, {} lines, {:.1} MB; peak footprint so far {:.1} MB", world.crates.len(), ms(elapsed), texts.files.load(Ordering::Relaxed), texts.lines.load(Ordering::Relaxed), metric(texts.bytes.load(Ordering::Relaxed)) / 1e6, metric(max_footprint()) / 1e6);
         if by_owner {
             print_owners();
         }
@@ -2187,11 +2235,11 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
             let mut chain = Vec::new();
             let mut at = end;
             while at != usize::MAX {
-                chain.push(format!("{} {:.0}", world.crates[at].package, took[at] as f64 / 1e6));
+                chain.push(format!("{} {:.0}", world.crates[at].package, metric(took[at]) / 1e6));
                 at = via[at];
             }
             chain.reverse();
-            println!("  ready queue (1 worker, up to {t} outline threads): wall {:.1} ms; work (sum of per-crate times) {:.1} ms; critical path {:.1} ms over {} crates; Need re-entries {needs}", ms(elapsed), sum as f64 / 1e6, path[end] as f64 / 1e6, chain.len());
+            println!("  ready queue (1 worker, up to {t} outline threads): wall {:.1} ms; work (sum of per-crate times) {:.1} ms; critical path {:.1} ms over {} crates; Need re-entries {needs}", ms(elapsed), metric(sum) / 1e6, metric(path[end]) / 1e6, chain.len());
             println!("  critical path (crate ms): {}", chain.join(" > "));
             let decodes: u64 = clock.decodes.iter().map(|d| d.load(Ordering::Relaxed)).sum();
             let core = world.sysroot.core.map_or(0, |c| clock.decodes[c.index()].load(Ordering::Relaxed));
@@ -2201,7 +2249,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
             println!(
                 "  record decodes: {decodes} over {} records, {:.1} MB decoded; core's {core}; most: {} {}; records handed to readers {handed} (core's {core_handed})",
                 clock.decodes.len(),
-                clock.decoded_bytes.load(Ordering::Relaxed) as f64 / 1e6,
+                metric(clock.decoded_bytes.load(Ordering::Relaxed)) / 1e6,
                 world.crates[most].package,
                 clock.decodes[most].load(Ordering::Relaxed)
             );
@@ -2211,7 +2259,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
             sizes.sort_by(|a, b| b.cmp(a));
             println!("  ten largest (exports + inner): {}", sizes.iter().take(10).map(|(_, e, i)| format!("{} {}+{}", world.crates[*i].package, e, all[*i].inner.len())).collect::<Vec<_>>().join(", "));
             // Busy workers over time: the mean of in-flight crates (work / wall).
-            println!("  mean busy queue workers {:.2} of 1", sum as f64 / elapsed.as_nanos().max(1) as f64);
+            println!("  mean busy queue workers {:.2} of 1", metric(sum) / metric(nanos(elapsed).max(1)));
             let bytes: Vec<(Vec<u8>, Vec<u8>)> = all.iter().map(|c| (c.record.to_vec(), c.inner.to_vec())).collect();
             match &first_records {
                 None => first_records = Some(bytes),
@@ -2231,12 +2279,12 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         by_time.sort_by(|a, b| b.0.cmp(&a.0));
         println!("  slowest crates:");
         for (ns, pkg, ver, n) in by_time.iter().take(15) {
-            println!("    {:>9.1} ms  {pkg} {ver}: modules {}, imports {}, unresolved {}, macro paths {}, unresolved {}", *ns as f64 / 1e6, n.modules, n.imports, n.unresolved, n.macro_paths, n.macro_unresolved);
+            println!("    {:>9.1} ms  {pkg} {ver}: modules {}, imports {}, unresolved {}, macro paths {}, unresolved {}", metric(*ns) / 1e6, n.modules, n.imports, n.unresolved, n.macro_paths, n.macro_unresolved);
         }
         if per_crate {
             println!("  per crate:");
             for (ns, pkg, ver, n) in &rows {
-                println!("    {pkg} {ver}: {:.1} ms, modules {}, imports {}, unresolved {}, macro paths {}, unresolved {}", *ns as f64 / 1e6, n.modules, n.imports, n.unresolved, n.macro_paths, n.macro_unresolved);
+                println!("    {pkg} {ver}: {:.1} ms, modules {}, imports {}, unresolved {}, macro paths {}, unresolved {}", metric(*ns) / 1e6, n.modules, n.imports, n.unresolved, n.macro_paths, n.macro_unresolved);
             }
         }
         let mut kinds: BTreeMap<String, (usize, String)> = BTreeMap::new();
@@ -2312,7 +2360,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         }
     }
     let (files, bytes) = checkout.read_so_far();
-    println!("\ncheckout read {files} files, {:.1} MB; peak footprint {:.1} MB; total {:.1} ms", bytes as f64 / 1e6, max_footprint() as f64 / 1e6, ms(t0.elapsed()));
+    println!("\ncheckout read {files} files, {:.1} MB; peak footprint {:.1} MB; total {:.1} ms", metric(count64(bytes)) / 1e6, metric(max_footprint()) / 1e6, ms(t0.elapsed()));
     Ok(())
 }
 }

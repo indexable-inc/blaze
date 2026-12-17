@@ -527,7 +527,7 @@ fn by_chain_of<'n>(mut rows: Covariant<'n, Vec<(u32, ContentId, u32, BodyRef<'n>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BodyRef, ChainError, ContentId, Covariant, LibKey, Vec, by_chain_of};
 
     fn key(byte: u8) -> LibKey {
         LibKey(ContentId([byte; 32]))
@@ -549,7 +549,7 @@ mod tests {
             rows.push((0, chain, 5, body_a));
             rows
         };
-        let by = by_chain_of(multi, 0, alloc).expect("multi-mounted same entry must succeed");
+        let by = crate::must_ok(by_chain_of(multi, 0, alloc), "multi-mounted same entry must succeed");
         let got = with alloc = alloc {
             let mut out = Covariant::new(Vec::new(), alloc);
             out.extend_from_iter(by.all(0, chain));
@@ -566,7 +566,7 @@ mod tests {
             rows.push((0, unique_chain, 2, body_a));
             rows
         };
-        let by_single = by_chain_of(single, 0, alloc).expect("unique entry must succeed");
+        let by_single = crate::must_ok(by_chain_of(single, 0, alloc), "unique entry must succeed");
         assert_eq!(by_single.get(0, unique_chain), Ok(Some(body_a)));
         assert_eq!(by_single.get(0, chain), Ok(None));
 

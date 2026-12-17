@@ -13,6 +13,7 @@
 //! Both the literal and the anonymous const take the declared type `u32`. The impl
 //! substitutes their values into `Rot<N>`, so changing either count changes the type.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body};
@@ -61,18 +62,18 @@ enum Outcome {
 }
 
 fn run(cases: &[&'static str]) -> Vec<(&'static str, Outcome)> {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/w8gat/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "w8gat", dir: "/w8gat/", root: "/w8gat/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     // A test fixture's allocator, as tests/front2_macro_block_mods.rs takes it.
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let heap = blaze_own::testing::heap();
@@ -95,7 +96,7 @@ fn run(cases: &[&'static str]) -> Vec<(&'static str, Outcome)> {
             }
         };
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("body spelling");
+        let spell = Spelling::of(&view).must("body spelling");
         let scope = body.scope(&spell);
         let outcome = match check_body(&mut records, &body, &scope) {
             Ok(done) if done.diags.is_empty() => Outcome::Clean,

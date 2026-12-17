@@ -30,6 +30,7 @@
 //! write-only lane, 2026-11-28).
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::BorrowVerdict;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
@@ -113,25 +114,25 @@ pub fn dangles() -> &'static u32 {
 ";
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}: {}", d.code, item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("<out of range>"), d.text)).collect();
+    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}: {}", d.code, item.get(usize::try_from(d.start).must("source offset")..usize::try_from(d.end).must("source offset")).unwrap_or("<out of range>"), d.text)).collect();
     format!("{found:?} refused {:?} within {:?}", v.refused, v.within)
 }
 
 #[test]
 fn inline_const_blocks_are_checked_as_their_own_bodies() {
     let heap = blaze_own::testing::heap();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/consts/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = edition::PackageEdition::of_manifest("2024").must("Rust 2024");
     let user = UserCrate { name: "consts", dir: "/consts/", root: "/consts/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let name_of = |b: &BodyRef<'_>| -> String {
@@ -146,7 +147,7 @@ fn inline_const_blocks_are_checked_as_their_own_bodies() {
             BodyRef::Free(k) => k,
             BodyRef::Member { container, .. } => container,
         };
-        names.item_text(k).expect("the body's item text").text
+        names.item_text(k).must("the body's item text").text
     };
 
     let clean = ["pow2", "nonzero", "locals", "promoted", "closure_inside", "pick", "atomics", "LOCAL_CACHE"];
@@ -161,7 +162,7 @@ fn inline_const_blocks_are_checked_as_their_own_bodies() {
         let codes: Vec<&'static str> = v.findings.iter().map(|d| d.code).collect();
         verdicts.push((n, types.is_clean(), v.refused.is_none(), codes, line));
     }
-    let of = |n: &str| verdicts.iter().find(|row| row.0 == n).expect("checked above");
+    let of = |n: &str| verdicts.iter().find(|row| row.0 == n).must("checked above");
 
     for n in clean {
         let (_, types, checked, codes, line) = of(n);

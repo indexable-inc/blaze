@@ -4,6 +4,7 @@
 //! source takes from the merged type (arrays, `break`); and unsizing of an unresolved source
 //! toward a `dyn` (`faces_dyn`, rules/coerce.rs).
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
@@ -158,9 +159,9 @@ fn main() {}
 fn coerce_many_unconstrained_expected_positive_and_negative_controls() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
+    let home = std::env::var("HOME").must("HOME");
     let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN)))
-        .expect("installed toolchain");
+        .must("installed toolchain");
     let root = "/coerce_many_lub/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
@@ -168,15 +169,15 @@ fn coerce_many_unconstrained_expected_positive_and_negative_controls() {
         dir: "/coerce_many_lub/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: edition::PackageEdition::of_manifest("2024").must("Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture and standard library");
+    let inputs = Inputs::new(&user, &tc).must("fixture and standard library");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).must("body checker");
     let bodies = world.bodies(alloc);
     let named = |body: BodyRef<'_>| -> Option<String> {
         match body {

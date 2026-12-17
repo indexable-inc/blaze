@@ -137,7 +137,7 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{NamesSource, Range, expand_type_text};
     use crate::front2::tables::head_tests::{a, world_of};
     use crate::resolve::{Ns, Paths};
 
@@ -152,22 +152,22 @@ mod tests {
             macro_rules! ty { () => { u32 } }
             pub fn late() -> ty!() { 0 }
         "#);
-        let module = names.root_module(0).expect("app module");
+        let module = crate::must_some(names.root_module(0), "app module");
         let paths = Paths { names };
-        let early = paths.path(module, false, &["early"], Ns::Value).expect("early").key;
-        let late = paths.path(module, false, &["late"], Ns::Value).expect("late").key;
-        let trait_key = paths.path(module, false, &["T"], Ns::Type).expect("trait").key;
+        let early = crate::must_ok(paths.path(module, false, &["early"], Ns::Value), "early").key;
+        let late = crate::must_ok(paths.path(module, false, &["late"], Ns::Value), "late").key;
+        let trait_key = crate::must_ok(paths.path(module, false, &["T"], Ns::Type), "trait").key;
         let mut member = None;
         assert!(names.each_member(trait_key, &mut |m| {
             if m.name == Some("member") {
                 member = Some(m.key);
             }
         }));
-        for (owner, expected) in [(early, "u8"), (member.expect("member"), "u16"), (late, "u32")] {
-            let x = expand_type_text(names, module, owner, "ty!()", None, Range::new(0, 5), a()).expect("type expansion");
+        for (owner, expected) in [(early, "u8"), (crate::must_some(member, "member"), "u16"), (late, "u32")] {
+            let x = crate::must_ok(expand_type_text(names, module, owner, "ty!()", None, Range::new(0, 5), a()), "type expansion");
             let v = x.view();
-            let range = v.type_range(x.root).expect("root type range");
-            assert_eq!(v.text_at(range).expect("expanded type").trim(), expected);
+            let range = crate::must_ok(v.type_range(x.root), "root type range");
+            assert_eq!(crate::must_ok(v.text_at(range), "expanded type").trim(), expected);
         }
     }
 }

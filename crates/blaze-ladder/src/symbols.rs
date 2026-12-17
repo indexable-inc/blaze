@@ -823,7 +823,11 @@ mod tests {
     //! The shared forest (form 2): a name is linear in its DISTINCT types, canonical across
     //! ground tables, and decodes back to equal bytes. Each claim with its control.
 
-    use super::*;
+    use super::{
+        Alloc, CapVec, Covariant, ExtendScratch, IntTy, ItemKey, List, Mutbl, NAME_MOST_NODES,
+        PNode, PTy, PTys, PortableTys, Symbol, SymbolError, UintTy, decode_instance,
+        encode_instance_into, fn_symbol_of_name, guard,
+    };
 
     const F: ItemKey = ItemKey(0xF001);
     const OWNER: ItemKey = ItemKey(0xF0AA);
@@ -834,9 +838,9 @@ mod tests {
         if let Some(n) = memo[blaze_own::blaze_int::idx(t.0)] {
             return n;
         }
-        let node = ground.node(t).expect("a ground type");
+        let node = crate::must_ok(ground.node(t), "a ground type");
         let mut kids = guard(CapVec::new(), scratch);
-        ground.children_of(node, &mut ExtendScratch(&mut kids.0, scratch)).expect("its children");
+        crate::must_ok(ground.children_of(node, &mut ExtendScratch(&mut kids.0, scratch)), "its children");
         let n = 1 + kids.0.iter().map(|&k| tree_nodes(ground, k, memo, scratch)).sum::<u128>();
         memo[blaze_own::blaze_int::idx(t.0)] = Some(n);
         n
@@ -855,12 +859,12 @@ mod tests {
     fn doubling(ground: &mut PortableTys<'_>, depth: u32, noise: usize) -> PTy {
         let others = [PNode::Bool, PNode::Char, PNode::Str, PNode::Never, PNode::Uint(UintTy::U16), PNode::Uint(UintTy::U32), PNode::Int(IntTy::I8)];
         for &other in others.iter().take(noise) {
-            ground.intern(other).expect("an unrelated type");
+            crate::must_ok(ground.intern(other), "an unrelated type");
         }
-        let mut t = ground.intern(PNode::Uint(UintTy::U8)).expect("u8");
+        let mut t = crate::must_ok(ground.intern(PNode::Uint(UintTy::U8)), "u8");
         for _ in 0..depth {
-            let pair = ground.intern_list(&[t, t]).expect("a pair");
-            t = ground.intern(PNode::Tuple(pair)).expect("a tuple");
+            let pair = crate::must_ok(ground.intern_list(&[t, t]), "a pair");
+            t = crate::must_ok(ground.intern(PNode::Tuple(pair)), "a tuple");
         }
         t
     }
@@ -871,7 +875,7 @@ mod tests {
     /// tree (form 1) holds 2^41 - 1 nodes, past [`NAME_MOST_NODES`] 130 thousand times.
     #[test]
     fn a_doubling_chain_is_linear_and_its_tree_is_past_the_cap() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let mut a = PortableTys::new_in(alloc);
@@ -880,10 +884,10 @@ mod tests {
         let mut name_a = guard(CapVec::new(), alloc);
         for (len, depth) in lens.iter_mut().zip([10, 20, 40]) {
             let t = doubling(&mut a, depth, 0);
-            let args = a.intern_list(&[t]).expect("args");
+            let args = crate::must_ok(a.intern_list(&[t]), "args");
             name_a.0.clear();
             with alloc = alloc {
-                encode_instance_into(F, args, a.view(), &mut name_a.0).expect("a linear name");
+                crate::must_ok(encode_instance_into(F, args, a.view(), &mut name_a.0), "a linear name");
             }
             assert_eq!(nodes_of(&name_a.0), depth + 1, "one node a level and the u8");
             *len = name_a.0.len();
@@ -892,10 +896,10 @@ mod tests {
         assert_eq!(lens[2] - lens[1], 20 * 13, "{lens:?}");
         assert_eq!(lens[1] - lens[0], 10 * 13, "{lens:?}");
         let t = doubling(&mut b, 40, 7);
-        let args = b.intern_list(&[t]).expect("args");
+        let args = crate::must_ok(b.intern_list(&[t]), "args");
         let mut name_b = guard(CapVec::new(), alloc);
         with alloc = alloc {
-            encode_instance_into(F, args, b.view(), &mut name_b.0).expect("a linear name");
+            crate::must_ok(encode_instance_into(F, args, b.view(), &mut name_b.0), "a linear name");
         }
         assert_eq!(name_a.0.as_slice(), name_b.0.as_slice(), "canonical: the bytes are the structure's, not the table's ids");
         assert_eq!(fn_symbol_of_name(&name_a.0), fn_symbol_of_name(&name_b.0));
@@ -913,26 +917,26 @@ mod tests {
     /// a closure nested in a closure of the same owner arguments adds one node, not a copy.
     #[test]
     fn a_closure_at_three_types_names_each_once() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let mut g = PortableTys::new_in(alloc);
-        let u8_ = g.intern(PNode::Uint(UintTy::U8)).expect("u8");
-        let u16_ = g.intern(PNode::Uint(UintTy::U16)).expect("u16");
-        let pair_l = g.intern_list(&[u8_, u16_]).expect("list");
-        let pair = g.intern(PNode::Tuple(pair_l)).expect("tuple");
+        let u8_ = crate::must_ok(g.intern(PNode::Uint(UintTy::U8)), "u8");
+        let u16_ = crate::must_ok(g.intern(PNode::Uint(UintTy::U16)), "u16");
+        let pair_l = crate::must_ok(g.intern_list(&[u8_, u16_]), "list");
+        let pair = crate::must_ok(g.intern(PNode::Tuple(pair_l)), "tuple");
         let mut symbols = [Symbol([0; 32]); 3];
         let mut name = guard(CapVec::new(), alloc);
         for (symbol, (t, distinct)) in symbols.iter_mut().zip([(u8_, 2), (u16_, 2), (pair, 4)]) {
-            let owner_args = g.intern_list(&[t]).expect("owner args");
-            let closure = g.intern(PNode::Closure { owner: OWNER, ordinal: 0, args: owner_args }).expect("closure");
+            let owner_args = crate::must_ok(g.intern_list(&[t]), "owner args");
+            let closure = crate::must_ok(g.intern(PNode::Closure { owner: OWNER, ordinal: 0, args: owner_args }), "closure");
             // The call's arguments: the closure, and T again (shared, not copied).
-            let args = g.intern_list(&[closure, t]).expect("args");
+            let args = crate::must_ok(g.intern_list(&[closure, t]), "args");
             name.0.clear();
             let mut items = guard(CapVec::new(), alloc);
             with alloc = alloc {
-                encode_instance_into(F, args, g.view(), &mut name.0).expect("a name");
-                crate::body_ids::each_item(&name.0, |k| items.0.push(k)).expect("it lists");
+                crate::must_ok(encode_instance_into(F, args, g.view(), &mut name.0), "a name");
+                crate::must_ok(crate::body_ids::each_item(&name.0, |k| items.0.push(k)), "it lists");
             }
             assert_eq!(nodes_of(&name.0), distinct, "T once, the closure once");
             assert_eq!(items.0.as_slice(), [F, OWNER], "the fn, then the closure's owner, once");
@@ -940,14 +944,14 @@ mod tests {
         }
         assert!(symbols[0] != symbols[1] && symbols[1] != symbols[2] && symbols[0] != symbols[2], "three instances, three symbols");
         // Nested: a closure whose owner arguments hold the first closure and T.
-        let owner_args = g.intern_list(&[pair]).expect("owner args");
-        let inner = g.intern(PNode::Closure { owner: OWNER, ordinal: 0, args: owner_args }).expect("inner");
-        let outer_args = g.intern_list(&[inner, pair]).expect("outer args");
-        let outer = g.intern(PNode::Closure { owner: OWNER, ordinal: 1, args: outer_args }).expect("outer");
-        let args = g.intern_list(&[outer, inner, pair]).expect("args");
+        let owner_args = crate::must_ok(g.intern_list(&[pair]), "owner args");
+        let inner = crate::must_ok(g.intern(PNode::Closure { owner: OWNER, ordinal: 0, args: owner_args }), "inner");
+        let outer_args = crate::must_ok(g.intern_list(&[inner, pair]), "outer args");
+        let outer = crate::must_ok(g.intern(PNode::Closure { owner: OWNER, ordinal: 1, args: outer_args }), "outer");
+        let args = crate::must_ok(g.intern_list(&[outer, inner, pair]), "args");
         name.0.clear();
         with alloc = alloc {
-            encode_instance_into(F, args, g.view(), &mut name.0).expect("a name");
+            crate::must_ok(encode_instance_into(F, args, g.view(), &mut name.0), "a name");
         }
         assert_eq!(nodes_of(&name.0), 5, "u8, u16, the pair, inner, outer: each once (and nothing else)");
     }
@@ -957,34 +961,34 @@ mod tests {
     /// count past the bytes, are typed refusals, never a read past the end.
     #[test]
     fn a_name_round_trips_and_a_bad_reference_is_refused() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let mut g = PortableTys::new_in(alloc);
         let t = doubling(&mut g, 30, 0);
-        let u8_ = g.intern(PNode::Uint(UintTy::U8)).expect("u8");
-        let owner_args = g.intern_list(&[t, u8_]).expect("owner args");
-        let closure = g.intern(PNode::Closure { owner: OWNER, ordinal: 2, args: owner_args }).expect("closure");
-        let r = g.intern(PNode::Ref(Mutbl::Mut, closure)).expect("ref");
-        let args = g.intern_list(&[r, t, u8_]).expect("args");
+        let u8_ = crate::must_ok(g.intern(PNode::Uint(UintTy::U8)), "u8");
+        let owner_args = crate::must_ok(g.intern_list(&[t, u8_]), "owner args");
+        let closure = crate::must_ok(g.intern(PNode::Closure { owner: OWNER, ordinal: 2, args: owner_args }), "closure");
+        let r = crate::must_ok(g.intern(PNode::Ref(Mutbl::Mut, closure)), "ref");
+        let args = crate::must_ok(g.intern_list(&[r, t, u8_]), "args");
         let mut name = Covariant::new(CapVec::new(), alloc);
         with alloc = alloc {
-            encode_instance_into(F, args, g.view(), &mut name).expect("a name");
+            crate::must_ok(encode_instance_into(F, args, g.view(), &mut name), "a name");
         }
         let mut fresh = PortableTys::new_in(alloc);
-        let _ = fresh.intern(PNode::Bool).expect("noise first, so ids differ");
-        let (item, back) = decode_instance(&name, &mut fresh, alloc).expect("it decodes");
+        let _ = crate::must_ok(fresh.intern(PNode::Bool), "noise first, so ids differ");
+        let (item, back) = crate::must_ok(decode_instance(&name, &mut fresh, alloc), "it decodes");
         assert_eq!(item, F);
         let mut again = guard(CapVec::new(), alloc);
         with alloc = alloc {
-            encode_instance_into(item, back, fresh.view(), &mut again.0).expect("it encodes again");
+            crate::must_ok(encode_instance_into(item, back, fresh.view(), &mut again.0), "it encodes again");
         }
         assert_eq!(name.as_slice(), again.0.as_slice(), "equal bytes");
         assert_eq!(fn_symbol_of_name(&name), fn_symbol_of_name(&again.0));
         // At no argument: 20 bytes, and back.
         let mut bare = guard(CapVec::new(), alloc);
         with alloc = alloc {
-            encode_instance_into(F, List::EMPTY, g.view(), &mut bare.0).expect("a bare name");
+            crate::must_ok(encode_instance_into(F, List::EMPTY, g.view(), &mut bare.0), "a bare name");
         }
         assert_eq!(bare.0.len(), 20);
         assert_eq!(decode_instance(&bare.0, &mut fresh, alloc).map(|(k, _)| k), Ok(F));

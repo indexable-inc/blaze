@@ -3025,16 +3025,16 @@ fn holds_param_visits_each_shared_tuple_once() {
     let alloc = blaze_own::testing::heap().alloc();
     for (leaf, expected) in [(tc::PNode::Bool, false), (tc::PNode::Param(0), true)] {
         let mut tys = tc::PortableTys::new_in(alloc);
-        let mut root = tys.intern(leaf).unwrap();
+        let mut root = crate::must_ok(tys.intern(leaf), "intern fixture type");
         for depth in 1..=40 {
-            let pair = tys.intern_list(&[root, root]).unwrap();
-            root = tys.intern(tc::PNode::Tuple(pair)).unwrap();
+            let pair = crate::must_ok(tys.intern_list(&[root, root]), "intern fixture type");
+            root = crate::must_ok(tys.intern(tc::PNode::Tuple(pair)), "intern fixture type");
             if depth == 11 || depth == 12 {
                 assert_eq!(names_no_param(tys.view(), root, alloc), !expected && depth == 11);
             }
         }
-        let args = tys.intern_list(&[root]).unwrap();
-        assert_eq!(holds_param(tys.view(), args, alloc).unwrap(), expected);
+        let args = crate::must_ok(tys.intern_list(&[root]), "intern fixture type");
+        assert_eq!(crate::must_ok(holds_param(tys.view(), args, alloc), "walk fixture types"), expected);
         assert!(!names_no_param(tys.view(), root, alloc));
         let mut visits = 0;
         let found = any_type_node(tys.view(), &[root], alloc, |node| {
@@ -3042,7 +3042,7 @@ fn holds_param_visits_each_shared_tuple_once() {
             assert!(visits <= 41);
             node == tc::PNode::Param(0)
         });
-        assert_eq!(found.unwrap(), expected);
+        assert_eq!(crate::must_ok(found, "walk fixture types"), expected);
         assert_eq!(visits, 41);
     }
 }
@@ -3052,20 +3052,20 @@ fn holds_param_visits_each_shared_tuple_once() {
 fn holds_param_spills_wide_roots_and_deduplicates_distant_ids() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut tys = tc::PortableTys::new_in(alloc);
-    let mut ty = tys.intern(tc::PNode::Param(0)).unwrap();
+    let mut ty = crate::must_ok(tys.intern(tc::PNode::Param(0)), "intern fixture type");
     let mut roots = [ty; 81];
     for slot in &mut roots[1..] {
-        ty = tys.intern(tc::PNode::Slice(ty)).unwrap();
+        ty = crate::must_ok(tys.intern(tc::PNode::Slice(ty)), "intern fixture type");
         *slot = ty;
     }
-    let args = tys.intern_list(&roots).unwrap();
-    assert!(holds_param(tys.view(), args, alloc).unwrap());
+    let args = crate::must_ok(tys.intern_list(&roots), "intern fixture type");
+    assert!(crate::must_ok(holds_param(tys.view(), args, alloc), "walk fixture types"));
     let mut visits = 0;
     let found = any_type_node(tys.view(), &roots, alloc, |_| {
         visits += 1;
         false
     });
-    assert!(!found.unwrap());
+    assert!(!crate::must_ok(found, "walk fixture types"));
     assert_eq!(visits, roots.len());
 }
 
@@ -3793,8 +3793,8 @@ mod replay_read_tests {
         let before = actual.rows.column::<0>().as_ptr();
         let alloc = heap().alloc();
         let replayed = OwnedVec::from_slice_in(&[(q, replayed_hash)], alloc);
-        merge_read_rows(&mut actual, replayed, alloc, |_, _| panic!("overlap must not replay side effects"))
-            .expect("overlap merge");
+        crate::must_ok(merge_read_rows(&mut actual, replayed, alloc, |_, _| panic!("overlap must not replay side effects")),
+            "overlap merge");
         assert_eq!(before, actual.rows.column::<0>().as_ptr());
         assert_eq!(actual.rows.column::<1>(), &[direct_hash]);
     }
@@ -3815,17 +3815,16 @@ mod replay_read_tests {
             alloc,
         );
         let mut events = OwnedVec::new_in(alloc);
-        merge_read_rows(&mut actual, replayed, alloc, |q, sight| {
+        crate::must_ok(merge_read_rows(&mut actual, replayed, alloc, |q, sight| {
             events.push_in((q, sight));
             Ok(())
-        })
-        .expect("partial-overlap merge");
+        }), "partial-overlap merge");
         assert_eq!(events.as_slice(), &[(first, false), (second_trait, true), (inherent, false), (second_inherent, false)]);
         assert_eq!(actual, reads(&[(first, 10), (trait_read, direct_hash), (second_trait, 30), (inherent, 40), (second_inherent, 50)]));
 
         let mut disjoint = reads(&[(trait_read, 20)]);
         let replayed = OwnedVec::from_slice_in(&[(inherent, 40), (first, 10)], alloc);
-        merge_read_rows(&mut disjoint, replayed, alloc, |_, _| Ok(())).expect("disjoint merge");
+        crate::must_ok(merge_read_rows(&mut disjoint, replayed, alloc, |_, _| Ok(())), "disjoint merge");
         assert_eq!(disjoint, reads(&[(first, 10), (trait_read, 20), (inherent, 40)]));
     }
 }

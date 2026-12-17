@@ -13,6 +13,7 @@
 //! held at `None` the build refuses `here()`'s own `caller_location` ("not said").
 
 
+use crate::test_assert::Must;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, build_new, run};
 
@@ -56,8 +57,8 @@ const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", sh
 
 /// The line (from 1) of `here()`'s call in `text`.
 fn call_line(text: &str) -> u8 {
-    let n = text.lines().position(|l| l.contains("here() as i32")).expect("the call") + 1;
-    u8::try_from(n).expect("the call is on a line below 256")
+    let n = text.lines().position(|l| l.contains("here() as i32")).must("the call") + 1;
+    u8::try_from(n).must("the call is on a line below 256")
 }
 
 /// `main`'s status and its code record (slot 0, the entry's) when the file is `text`.
@@ -67,7 +68,7 @@ fn run_and_record(text: &str) -> (u8, blaze_launch::wire::RecordId, Vec<u8>) {
         .unwrap_or_else(|e| panic!("TRACK CALLER: refused: {e}"));
     let built = build_new(&files, "src/main.rs", NEW, blaze_own::testing::heap().shared().local())
         .unwrap_or_else(|e| panic!("TRACK CALLER: not built: {e}"));
-    let (id, bytes) = built.code_record(0).expect("the entry's slot");
+    let (id, bytes) = built.code_record(0).must("the entry's slot");
     (status, id, bytes.to_vec())
 }
 
@@ -94,7 +95,7 @@ fn a_tracked_callers_line_is_placed_and_its_record_does_not_move() {
 fn line_col_of(text: &str, needle: &str) -> (u32, u32) {
     for (idx, line) in text.lines().enumerate() {
         if let Some(col) = line.find(needle) {
-            return (u32::try_from(idx + 1).expect("line"), u32::try_from(col + 1).expect("column"));
+            return (u32::try_from(idx + 1).must("line"), u32::try_from(col + 1).must("column"));
         }
     }
     panic!("needle `{needle}` not found in fixture");
@@ -168,7 +169,7 @@ fn walk_lazy_twice(text: &str) {
     }
 
     let alloc = blaze_own::testing::heap().alloc();
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 edition");
     let files = [("/ladder/src/main.rs".into(), text.into())];
     let user = UserCrate { name: "ladder", dir: "/ladder/", root: "/ladder/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(alloc);
@@ -176,8 +177,8 @@ fn walk_lazy_twice(text: &str) {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
     let c = &names.crates()[0];
-    let names_bytes = aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump());
-    let items_bytes = aligned(&items_record::encode_with(c, &names, alloc).expect("items record"), blaze_own::testing::bump());
+    let names_bytes = aligned(&names_record::encode(blaze_own::testing::arena(), c).must("names record"), blaze_own::testing::bump());
+    let items_bytes = aligned(&items_record::encode_with(c, &names, alloc).must("items record"), blaze_own::testing::bump());
     let keys_slice: [CrateItemKey; 1] = [c.key];
     let crate_names: [&str; 1] = ["ladder"];
     let lang_crates: [usize; 1] = [0];
@@ -193,7 +194,7 @@ fn walk_lazy_twice(text: &str) {
     let mut store = MemoryStore::new_in(alloc);
 
     // First walk: compiles everything including ReifyShims on demand.
-    let frame1 = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame1");
+    let frame1 = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame1");
     let log1 = frame1.alloc(Log::new(&crate_names, alloc));
     let load1 = frame1.alloc(SingleCrate { names: names_bytes, items: items_bytes, text });
     let rec1 = frame1.alloc(Records::new(&keys_slice, load1, log1, &frame1, alloc));
@@ -201,7 +202,7 @@ fn walk_lazy_twice(text: &str) {
     assert!(rec1.each_item(0, &mut |key, _| if main_key.is_none() && rec1.kind_of_item(key) == Some(ItemKind::Function) && rec1.name_of(key) == Some("main") {
         main_key = Some(checker_of(key));
     }));
-    let main = main_key.expect("main fn");
+    let main = main_key.must("main fn");
     let nr1 = NamesRecords { records: rec1, frame: &frame1, lang_crates: &lang_crates, body_sources: None, impl_shelf: None };
     let mut maker1 = Maker::new(nr1, Some(main), &builder, alloc);
     let (_, counts1) = walk_records(main, &StrictBodyIds, &mut store, &builder, &producer, &mut maker1, alloc)
@@ -209,7 +210,7 @@ fn walk_lazy_twice(text: &str) {
     assert!(counts1.made > 0, "first walk must build entries");
 
     // Second walk over the same store: every entry (including ReifyShims) is found and verified.
-    let frame2 = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame2");
+    let frame2 = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame2");
     let log2 = frame2.alloc(Log::new(&crate_names, alloc));
     let load2 = frame2.alloc(SingleCrate { names: names_bytes, items: items_bytes, text });
     let rec2 = frame2.alloc(Records::new(&keys_slice, load2, log2, &frame2, alloc));

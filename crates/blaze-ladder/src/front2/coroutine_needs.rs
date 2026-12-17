@@ -462,7 +462,7 @@ mod tests {
     use blaze_mem::Frame as MemFrame;
     use blaze_typeck::{Adt, ItemKey, Mutbl, Name, PNode, PTy, PTys, PortableTys};
 
-    use super::*;
+    use super::{BuildError, CoroutineOf, OwnedVec, held_coroutines, referenced_coroutines};
 
     struct EmptyFacts;
 
@@ -491,12 +491,12 @@ mod tests {
         let alloc = erased.handle();
         let mut ground = PortableTys::new_in(alloc);
         let owner = ItemKey(42);
-        let empty = ground.intern_list(&[]).ok().unwrap_or_else(|| unreachable!());
-        let coro = ground.intern(PNode::Coroutine { owner, ordinal: 0, args: empty }).ok().unwrap_or_else(|| unreachable!());
-        let raw_ptr = ground.intern(PNode::Ptr(Mutbl::Not, coro)).ok().unwrap_or_else(|| unreachable!());
-        let mut_ref = ground.intern(PNode::Ref(Mutbl::Mut, coro)).ok().unwrap_or_else(|| unreachable!());
-        let fn_args = ground.intern_list(&[coro]).ok().unwrap_or_else(|| unreachable!());
-        let fn_def = ground.intern(PNode::FnDef(ItemKey(7), fn_args)).ok().unwrap_or_else(|| unreachable!());
+        let empty = crate::must_ok(ground.intern_list(&[]), "intern coroutine fixture type");
+        let coro = crate::must_ok(ground.intern(PNode::Coroutine { owner, ordinal: 0, args: empty }), "intern coroutine fixture type");
+        let raw_ptr = crate::must_ok(ground.intern(PNode::Ptr(Mutbl::Not, coro)), "intern coroutine fixture type");
+        let mut_ref = crate::must_ok(ground.intern(PNode::Ref(Mutbl::Mut, coro)), "intern coroutine fixture type");
+        let fn_args = crate::must_ok(ground.intern_list(&[coro]), "intern coroutine fixture type");
+        let fn_def = crate::must_ok(ground.intern(PNode::FnDef(ItemKey(7), fn_args)), "intern coroutine fixture type");
 
         let expected = CoroutineOf { owner, ordinal: 0, owner_args: empty };
         let held = held_coroutines(&mut ground, &[raw_ptr, mut_ref, fn_def], &EmptyFacts, alloc).ok();
@@ -515,8 +515,8 @@ mod tests {
         let alloc = erased.handle();
         let mut ground = PortableTys::new_in(alloc);
         let owner = ItemKey(99);
-        let empty = ground.intern_list(&[]).ok().unwrap_or_else(|| unreachable!());
-        let closure = ground.intern(PNode::Closure { owner, ordinal: 2, args: empty }).ok().unwrap_or_else(|| unreachable!());
+        let empty = crate::must_ok(ground.intern_list(&[]), "intern coroutine fixture type");
+        let closure = crate::must_ok(ground.intern(PNode::Closure { owner, ordinal: 2, args: empty }), "intern coroutine fixture type");
         let err = held_coroutines(&mut ground, &[closure], &EmptyFacts, alloc);
         assert!(
             matches!(err, Err(BuildError::ClosureOwnerUnchecked { owner: o, ordinal: 2 }) if o == owner),
@@ -557,12 +557,12 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let mut ground = PortableTys::new_in(alloc);
-        let empty = ground.intern_list(&[]).ok().unwrap_or_else(|| unreachable!());
-        let a = ground.intern(PNode::Adt(ItemKey(101), empty)).ok().unwrap_or_else(|| unreachable!());
-        let b = ground.intern(PNode::Adt(ItemKey(102), empty)).ok().unwrap_or_else(|| unreachable!());
-        let c = ground.intern(PNode::Adt(ItemKey(103), empty)).ok().unwrap_or_else(|| unreachable!());
-        let tup_list = ground.intern_list(&[a, b, c]).ok().unwrap_or_else(|| unreachable!());
-        let tup = ground.intern(PNode::Tuple(tup_list)).ok().unwrap_or_else(|| unreachable!());
+        let empty = crate::must_ok(ground.intern_list(&[]), "intern coroutine fixture type");
+        let a = crate::must_ok(ground.intern(PNode::Adt(ItemKey(101), empty)), "intern coroutine fixture type");
+        let b = crate::must_ok(ground.intern(PNode::Adt(ItemKey(102), empty)), "intern coroutine fixture type");
+        let c = crate::must_ok(ground.intern(PNode::Adt(ItemKey(103), empty)), "intern coroutine fixture type");
+        let tup_list = crate::must_ok(ground.intern_list(&[a, b, c]), "intern coroutine fixture type");
+        let tup = crate::must_ok(ground.intern(PNode::Tuple(tup_list)), "intern coroutine fixture type");
 
         let facts = RecordingEmptyFacts { asked: RefCell::new(OwnedVec::new_in(alloc)) };
         let err = referenced_coroutines(&mut ground, &[tup], &facts, alloc);
