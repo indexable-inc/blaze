@@ -1,5 +1,6 @@
 use std::mem::offset_of;
 
+use blaze_format_core::derive_record::usize_to_u64;
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, SharedAlloc};
 
@@ -23,7 +24,7 @@ fn shared() -> SharedAlloc<'static> {
 type Spans = crate::Spans<SharedAlloc<'static>>;
 
 /// A buffer this file writes: in blaze's own vector, on the test's heap.
-type Bytes = blaze_own::Vec<u8, Alloc<'static>>;
+type Bytes = <Own<Alloc<'static>> as crate::WriterIn>::Buffer;
 type Aligned = AlignedIn<Alloc<'static>>;
 
 /// `bytes` at the format's alignment, on the test's heap.
@@ -115,11 +116,11 @@ fn written_by(mut out: Writer<Own<Alloc<'static>>>, flag: u8) -> Bytes {
         Leaf { value: 2, flag: true, pad: [0; 7] },
     ]);
     if flag != 1 {
-        let at = leaf as usize + offset_of!(Leaf, flag);
+        let at = usize::try_from(leaf).expect("leaf fits in buffer") + offset_of!(Leaf, flag);
         out.bytes[at] = flag;
     }
     let at = out.next::<Root>();
-    let field = |offset: usize| at + offset as u64;
+    let field = |offset: usize| at + usize_to_u64(offset);
     let root = Root {
         leaf: Rel::between(field(offset_of!(Root, leaf)), leaf),
         numbers: Slice::between(field(offset_of!(Root, numbers)), numbers, 3),
@@ -139,8 +140,8 @@ fn a_buffer_reads_in_place() {
     assert_eq!(root.numbers.get(&buffer), &[1, 2, 3]);
     assert_eq!(root.name.as_str(&buffer), Ok("blaze"));
     assert_eq!(root.none.get(&buffer), None);
-    assert_eq!(root.leaves.get(&buffer).iter().map(|it| it.value).collect::<Vec<_>>(), [1, 2]);
-    assert_eq!(header(&buffer).unwrap().len, buffer.len() as u64);
+    assert!(root.leaves.get(&buffer).iter().map(|it| it.value).eq([1, 2]));
+    assert_eq!(header(&buffer).unwrap().len, usize_to_u64(buffer.len()));
     assert_eq!(buffer.len() % crate::ALIGN, 0);
 }
 
@@ -152,11 +153,11 @@ fn equal_values_are_equal_bytes() {
 #[test]
 fn a_slice_of_records_is_its_little_endian_bytes() {
     let words = [1u32, 0x0102_0304, u32::MAX];
-    let le: Vec<u8> = words.iter().flat_map(|it| it.to_le_bytes()).collect();
-    assert_eq!(crate::bytes_of_slice(&words), &le[..]);
+    let le = words.into_iter().flat_map(u32::to_le_bytes);
+    assert!(crate::bytes_of_slice(&words).iter().copied().eq(le));
     let spans = [crate::RelSpan { start: 3, len: 4 }];
     assert_eq!(crate::bytes_of_slice(&spans), &[3, 0, 0, 0, 4, 0, 0, 0]);
-    assert_eq!(crate::bytes_of_slice::<u64>(&[]), &[] as &[u8]);
+    assert!(crate::bytes_of_slice::<u64>(&[]).is_empty());
 }
 
 std::thread_local! {
@@ -211,30 +212,26 @@ record! {
 fn a_get_after_open_checks_only_what_it_reaches_directly() {
     const NODES: usize = 50;
     let mut out = Writer::new(WriterOpts { schema: Nodes::SCHEMA, alloc: Own(heap()), capacity: None });
-    let parts: Vec<(u64, u64)> = (0..NODES as u32)
-        .map(|n| {
-            (
-                out.push(&Counted(n)),
-                out.push_slice(&[Counted(10 * n), Counted(10 * n + 1), Counted(10 * n + 2)]),
-            )
-        })
-        .collect();
+    let parts: [(u64, u64); NODES] = core::array::from_fn(|n| {
+        let n = u32::try_from(n).expect("node index fits in u32");
+        (
+            out.push(&Counted(n)),
+            out.push_slice(&[Counted(10 * n), Counted(10 * n + 1), Counted(10 * n + 2)]),
+        )
+    });
     let at = out.next::<Node>();
-    let nodes: Vec<Node> = parts
-        .iter()
-        .enumerate()
-        .map(|(n, &(leaf, more))| {
-            let node = at + (n * size_of::<Node>()) as u64;
-            Node {
-                leaf: Rel::between(node + offset_of!(Node, leaf) as u64, leaf),
-                more: Slice::between(node + offset_of!(Node, more) as u64, more, 3),
-            }
-        })
-        .collect();
+    let nodes: [Node; NODES] = core::array::from_fn(|n| {
+        let (leaf, more) = parts[n];
+        let node = at + usize_to_u64(n * size_of::<Node>());
+        Node {
+            leaf: Rel::between(node + usize_to_u64(offset_of!(Node, leaf)), leaf),
+            more: Slice::between(node + usize_to_u64(offset_of!(Node, more)), more, 3),
+        }
+    });
     assert_eq!(out.push_slice(&nodes), at);
     let root_at = out.next::<Nodes>();
-    let root =
-        Nodes { nodes: Slice::between(root_at + offset_of!(Nodes, nodes) as u64, at, NODES) };
+    let field = root_at + usize_to_u64(offset_of!(Nodes, nodes));
+    let root = Nodes { nodes: Slice::between(field, at, NODES) };
     assert_eq!(out.push(&root), root_at);
     let buffer = aligned(&out.finish(root_at));
 
@@ -244,7 +241,7 @@ fn a_get_after_open_checks_only_what_it_reaches_directly() {
     let nodes = root.nodes.get(&buffer);
     assert_eq!(checks(), 0, "a slice of records holding only references is followed in O(1)");
     for (n, node) in nodes.iter().enumerate() {
-        let n = n as u32;
+        let n = u32::try_from(n).expect("node index fits in u32");
         assert_eq!(node.leaf.get(&buffer), Some(&Counted(n)));
         assert_eq!(
             node.more.get(&buffer),
@@ -310,7 +307,7 @@ fn an_invalid_value_is_refused() {
 
 fn with_root(edit: impl FnOnce(&mut Bytes, usize)) -> Aligned {
     let mut bytes = written(1);
-    let root = header(&aligned(&bytes)).unwrap().root as usize;
+    let root = usize::try_from(header(&aligned(&bytes)).unwrap().root).expect("root fits in buffer");
     edit(&mut bytes, root);
     aligned(&bytes)
 }
@@ -323,8 +320,10 @@ fn set_i32(bytes: &mut [u8], at: usize, value: i32) {
 fn a_reference_that_leaves_is_refused() {
     let forward = with_root(|bytes, root| set_i32(bytes, root + offset_of!(Root, leaf), 8));
     assert!(matches!(open::<Root>(&forward), Err(FormatError::OutOfBounds { .. })));
-    let into_header =
-        with_root(|bytes, root| set_i32(bytes, root + offset_of!(Root, leaf), -(root as i32) + 8));
+    let into_header = with_root(|bytes, root| {
+        let offset = 8 - i32::try_from(root).expect("test root fits in i32");
+        set_i32(bytes, root + offset_of!(Root, leaf), offset)
+    });
     assert!(matches!(open::<Root>(&into_header), Err(FormatError::OutOfBounds { .. })));
     let misaligned = with_root(|bytes, root| {
         let at = root + offset_of!(Root, numbers);
@@ -339,7 +338,7 @@ fn a_reference_that_leaves_is_refused() {
     assert!(matches!(open::<Root>(&too_long), Err(FormatError::OutOfBounds { .. })));
     let root_out = with_root(|bytes, _| {
         let at = offset_of!(crate::Header, root);
-        bytes[at..at + 8].copy_from_slice(&(HEADER_LEN as u64 - 8).to_le_bytes());
+        bytes[at..at + 8].copy_from_slice(&(usize_to_u64(HEADER_LEN) - 8).to_le_bytes());
     });
     assert!(matches!(open::<Root>(&root_out), Err(FormatError::OutOfBounds { .. })));
 }
@@ -349,7 +348,9 @@ fn text_that_is_not_utf8_is_refused() {
     let buffer = with_root(|bytes, root| {
         let at = root + offset_of!(Root, name);
         let offset = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        bytes[(at as i64 + offset as i64) as usize] = 0xff;
+        let offset = isize::try_from(offset).expect("name offset fits in isize");
+        let name = at.checked_add_signed(offset).expect("name is inside the test buffer");
+        bytes[name] = 0xff;
     });
     let root = open::<Root>(&buffer).unwrap();
     assert!(matches!(root.name.as_str(&buffer), Err(FormatError::Invalid { .. })));
@@ -373,6 +374,7 @@ fn spans_round_trip() {
     let bytes = aligned(&to_bytes(&spans, Own(heap())));
     let read = Spans::read(&bytes).unwrap();
     assert_eq!(read.anchor, anchor);
+    assert_eq!(read.spans, spans.as_slice());
     assert_eq!(read.get(a), spans.get(a));
     assert_eq!(read.get(b).map(|it| (it.start, it.len)), Some((3, 2)));
     let other = SpanRef { anchor: ContentId::of("blaze v2 test 1", b"fn other"), index: 0 };

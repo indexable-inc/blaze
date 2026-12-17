@@ -208,8 +208,10 @@ struct Access<'a>(&'a AtomicBool);
 
 impl<'a> Access<'a> {
     fn acquire(flag: &'a AtomicBool) -> Result<Self, ChildFault> {
-        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Self(flag)).map_err(|_| ChildFault::Reentered)
+        match flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => Ok(Self(flag)),
+            Err(_) => Err(ChildFault::Reentered),
+        }
     }
 }
 
@@ -223,7 +225,7 @@ impl Drop for Access<'_> {
 /// allocation with the required access and initialization.
 pub(crate) fn valid_range<T>(p: *const T, len: usize) -> bool {
     let Some(bytes) = len.checked_mul(core::mem::size_of::<T>()) else { return false };
-    !p.is_null() && p.is_aligned() && bytes <= isize::MAX as usize && (p as usize).checked_add(bytes).is_some()
+    !p.is_null() && p.is_aligned() && bytes <= isize::MAX.cast_unsigned() && p.addr().checked_add(bytes).is_some()
 }
 
 #[cfg(test)]
@@ -235,9 +237,9 @@ fn access_rejects_nested_borrows_and_releases_on_return() {
     drop(access);
     assert!(Access::acquire(&flag).is_ok());
     assert!(!valid_range(core::ptr::null::<u8>(), 0));
-    assert!(!valid_range(1 as *const u64, 1));
-    assert!(!valid_range(8 as *const u64, usize::MAX));
-    assert!(!valid_range(usize::MAX as *const u8, 1));
+    assert!(!valid_range(core::ptr::without_provenance::<u64>(1), 1));
+    assert!(!valid_range(core::ptr::without_provenance::<u64>(8), usize::MAX));
+    assert!(!valid_range(core::ptr::without_provenance::<u8>(usize::MAX), 1));
 }
 
 /// Installs the layer: `Hello`, the working directory and the arguments cross now.
@@ -297,7 +299,7 @@ pub(crate) fn install_layer(
         sys: Sys::new(SysOpts { os, limits, alloc, .. }),
         transport,
         real,
-        buffers: LinearGuard::new((buffers, alloc), LayerBuffers::release as fn(_)),
+        buffers: LinearGuard::new((buffers, alloc), LayerBuffers::release),
     };
     start(&mut layer).map_err(InstallError::Fault)?;
     if let Err(fault) = layer.sys.args() {
@@ -430,42 +432,19 @@ fn set_errno_code(layer: &Layer, code: c_int) {
     unsafe { slot.write(code) };
 }
 
-/// `-1` with `errno`, or the value.
-/// `int!(layer, result)`: the result is computed first (it may borrow the layer mutably),
-/// then the layer is read to set `errno`; a plain call would borrow it twice at once.
-macro_rules! int {
-    ($layer:expr, $result:expr) => {{
-        let result: Result<i64, Errno> = $result;
-        int($layer, result)
-    }};
-}
-
-/// `long!(layer, result)`: as `int!`, for an `ssize_t` answer.
-macro_rules! long {
-    ($layer:expr, $result:expr) => {{
-        let result: Result<i64, Errno> = $result;
-        long($layer, result)
-    }};
-}
-
-fn int(layer: &Layer, result: Result<i64, Errno>) -> c_int {
-    match result {
-        Ok(value) => value as c_int,
-        Err(errno) => {
-            set_errno(layer, errno);
-            -1
-        }
-    }
-}
-
-fn long(layer: &Layer, result: Result<i64, Errno>) -> isize {
-    match result {
-        Ok(value) => value as isize,
-        Err(errno) => {
-            set_errno(layer, errno);
-            -1
-        }
-    }
+/// Evaluate the result before borrowing the layer to set errno. The caller's
+/// return type selects int, ssize_t or long. Sys bounds descriptors and PIDs
+/// to i32, and buffer ranges to isize::MAX.
+fn answer<T: TryFrom<i64> + From<i8>>(result: Result<i64, Errno>, layer: &Layer) -> T {
+    let errno = match result {
+        Ok(value) => match T::try_from(value) {
+            Ok(n) => return n,
+            Err(_) => Errno::Range,
+        },
+        Err(errno) => errno,
+    };
+    set_errno(layer, errno);
+    T::from(-1i8)
 }
 
 /// Drives a call already started on the machine (for a start that borrows the layer's own
@@ -579,7 +558,7 @@ pub enum Binding {
 pub fn binding(name: &str, os: Os) -> Result<Binding, BindRefused<'_>> {
     Ok(match binding_ptr(name, os)? {
         None => Binding::Own,
-        Some(ptr) => Binding::Here(ptr as usize),
+        Some(ptr) => Binding::Here(ptr.expose_provenance()),
     })
 }
 
@@ -613,7 +592,7 @@ macro_rules! table_fns {
     ($($c:literal => $f:ident),* $(,)?) => {
         /// The function bound for each `Local`, `Asks`, `Refused` and `OwnChecked` row.
         pub fn function(name: &str) -> Option<usize> {
-            function_ptr(name).map(|address| address as usize)
+            function_ptr(name).map(|address| address.expose_provenance())
         }
 
         pub(crate) fn function_ptr(name: &str) -> Option<*const ()> {
@@ -632,101 +611,66 @@ type GroupCount = c_int;
 #[cfg(not(target_os = "macos"))]
 type GroupCount = usize;
 
-macro_rules! refused {
-    ($($name:ident($($ty:ty),*) => $errno:ident;)*) => {
-        $(
-            // SAFETY: child ABI only. Denial reads no caller memory and never forks or execs.
-            unsafe extern "C" fn $name($(_: $ty),*) -> c_int {
-                c(|layer| {
-                    let ret = ask(layer, |sys| sys.denied(stringify!($name).as_bytes(), Errno::$errno));
-                    int!(layer, as_int(layer, ret))
-                })
-            }
-        )*
-    };
+fn deny_call(name: &[u8], errno: Errno) -> c_int {
+    c(|layer| {
+        let ret = ask(layer, |sys| sys.denied(name, errno));
+        answer(as_int(layer, ret), layer)
+    })
 }
 
-refused! {
-    chmod(*const c_char, Mode) => Perm;
-    chown(*const c_char, c_uint, c_uint) => Perm;
-    chroot(*const c_char) => Perm;
-    execve(*const c_char, *const *const c_char, *const *const c_char) => NoSys;
-    execvp(*const c_char, *const *const c_char) => NoSys;
-    fchmod(c_int, Mode) => Perm;
-    fchmodat(c_int, *const c_char, Mode, c_int) => Perm;
-    fchown(c_int, c_uint, c_uint) => Perm;
-    fork() => NoSys;
-    fsetattrlist(c_int, *mut c_void, *mut c_void, usize, c_uint) => Perm;
-    futimens(c_int, *const c_void) => Perm;
-    lchown(*const c_char, c_uint, c_uint) => Perm;
-    link(*const c_char, *const c_char) => Perm;
-    linkat(c_int, *const c_char, c_int, *const c_char, c_int) => Perm;
-    mkfifo(*const c_char, Mode) => Perm;
-    pause() => Intr;
-    setattrlist(*const c_char, *mut c_void, *mut c_void, usize, c_uint) => Perm;
-    setgid(c_uint) => Perm;
-    setgroups(GroupCount, *const c_uint) => Perm;
-    setpgid(c_int, c_int) => Perm;
-    setsid() => Perm;
-    setuid(c_uint) => Perm;
-    symlink(*const c_char, *const c_char) => Perm;
-    utimensat(c_int, *const c_char, *const c_void, c_int) => Perm;
-}
+// SAFETY: child ABI only. Denial reads no caller memory and never forks or execs.
+unsafe extern "C" fn chmod(_: *const c_char, _: Mode) -> c_int { deny_call(b"chmod", Errno::Perm) }
+unsafe extern "C" fn chown(_: *const c_char, _: c_uint, _: c_uint) -> c_int { deny_call(b"chown", Errno::Perm) }
+unsafe extern "C" fn chroot(_: *const c_char) -> c_int { deny_call(b"chroot", Errno::Perm) }
+unsafe extern "C" fn execve(_: *const c_char, _: *const *const c_char, _: *const *const c_char) -> c_int { deny_call(b"execve", Errno::NoSys) }
+unsafe extern "C" fn execvp(_: *const c_char, _: *const *const c_char) -> c_int { deny_call(b"execvp", Errno::NoSys) }
+unsafe extern "C" fn fchmod(_: c_int, _: Mode) -> c_int { deny_call(b"fchmod", Errno::Perm) }
+unsafe extern "C" fn fchmodat(_: c_int, _: *const c_char, _: Mode, _: c_int) -> c_int { deny_call(b"fchmodat", Errno::Perm) }
+unsafe extern "C" fn fchown(_: c_int, _: c_uint, _: c_uint) -> c_int { deny_call(b"fchown", Errno::Perm) }
+unsafe extern "C" fn fork() -> c_int { deny_call(b"fork", Errno::NoSys) }
+unsafe extern "C" fn fsetattrlist(_: c_int, _: *mut c_void, _: *mut c_void, _: usize, _: c_uint) -> c_int { deny_call(b"fsetattrlist", Errno::Perm) }
+unsafe extern "C" fn futimens(_: c_int, _: *const c_void) -> c_int { deny_call(b"futimens", Errno::Perm) }
+unsafe extern "C" fn lchown(_: *const c_char, _: c_uint, _: c_uint) -> c_int { deny_call(b"lchown", Errno::Perm) }
+unsafe extern "C" fn link(_: *const c_char, _: *const c_char) -> c_int { deny_call(b"link", Errno::Perm) }
+unsafe extern "C" fn linkat(_: c_int, _: *const c_char, _: c_int, _: *const c_char, _: c_int) -> c_int { deny_call(b"linkat", Errno::Perm) }
+unsafe extern "C" fn mkfifo(_: *const c_char, _: Mode) -> c_int { deny_call(b"mkfifo", Errno::Perm) }
+unsafe extern "C" fn pause() -> c_int { deny_call(b"pause", Errno::Intr) }
+unsafe extern "C" fn setattrlist(_: *const c_char, _: *mut c_void, _: *mut c_void, _: usize, _: c_uint) -> c_int { deny_call(b"setattrlist", Errno::Perm) }
+unsafe extern "C" fn setgid(_: c_uint) -> c_int { deny_call(b"setgid", Errno::Perm) }
+unsafe extern "C" fn setgroups(_: GroupCount, _: *const c_uint) -> c_int { deny_call(b"setgroups", Errno::Perm) }
+unsafe extern "C" fn setpgid(_: c_int, _: c_int) -> c_int { deny_call(b"setpgid", Errno::Perm) }
+unsafe extern "C" fn setsid() -> c_int { deny_call(b"setsid", Errno::Perm) }
+unsafe extern "C" fn setuid(_: c_uint) -> c_int { deny_call(b"setuid", Errno::Perm) }
+unsafe extern "C" fn symlink(_: *const c_char, _: *const c_char) -> c_int { deny_call(b"symlink", Errno::Perm) }
+unsafe extern "C" fn utimensat(_: c_int, _: *const c_char, _: *const c_void, _: c_int) -> c_int { deny_call(b"utimensat", Errno::Perm) }
 
-macro_rules! socket_calls {
-    ($handler:ident -> $ret:ty; $($name:ident($($ty:ty),*);)*) => {
-        $(
-            // SAFETY: child ABI only. All socket buffer and address arguments are ignored.
-            unsafe extern "C" fn $name(fd: c_int, $(_: $ty),*) -> $ret {
-                // SAFETY: the handler only examines the descriptor.
-                unsafe { $handler(fd) }
-            }
-        )*
-    };
-}
+// SAFETY: child ABI only. Only the descriptor is inspected. No pointer is followed.
+unsafe extern "C" fn accept(fd: c_int, _: *mut c_void, _: *mut c_uint) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn accept4(fd: c_int, _: *mut c_void, _: *mut c_uint, _: c_int) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn bind(fd: c_int, _: *const c_void, _: c_uint) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn connect(fd: c_int, _: *const c_void, _: c_uint) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn getpeereid(fd: c_int, _: *mut c_uint, _: *mut c_uint) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn getpeername(fd: c_int, _: *mut c_void, _: *mut c_uint) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn getsockname(fd: c_int, _: *mut c_void, _: *mut c_uint) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn getsockopt(fd: c_int, _: c_int, _: c_int, _: *mut c_void, _: *mut c_uint) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn listen(fd: c_int, _: c_int) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn setsockopt(fd: c_int, _: c_int, _: c_int, _: *const c_void, _: c_uint) -> c_int { sock_fd(fd) }
+unsafe extern "C" fn shutdown(fd: c_int, _: c_int) -> c_int { sock_fd(fd) }
 
-socket_calls! {
-    sock_fd -> c_int;
-    accept(*mut c_void, *mut c_uint);
-    accept4(*mut c_void, *mut c_uint, c_int);
-    bind(*const c_void, c_uint);
-    connect(*const c_void, c_uint);
-    getpeereid(*mut c_uint, *mut c_uint);
-    getpeername(*mut c_void, *mut c_uint);
-    getsockname(*mut c_void, *mut c_uint);
-    getsockopt(c_int, c_int, *mut c_void, *mut c_uint);
-    listen(c_int);
-    setsockopt(c_int, c_int, *const c_void, c_uint);
-    shutdown(c_int);
-}
+unsafe extern "C" fn recv(fd: c_int, _: *mut c_void, _: usize, _: c_int) -> isize { sock_fd(fd) }
+unsafe extern "C" fn recvfrom(fd: c_int, _: *mut c_void, _: usize, _: c_int, _: *mut c_void, _: *mut c_uint) -> isize { sock_fd(fd) }
+unsafe extern "C" fn recvmsg(fd: c_int, _: *mut c_void, _: c_int) -> isize { sock_fd(fd) }
+unsafe extern "C" fn send(fd: c_int, _: *const c_void, _: usize, _: c_int) -> isize { sock_fd(fd) }
+unsafe extern "C" fn sendmsg(fd: c_int, _: *const c_void, _: c_int) -> isize { sock_fd(fd) }
+unsafe extern "C" fn sendto(fd: c_int, _: *const c_void, _: usize, _: c_int, _: *const c_void, _: c_uint) -> isize { sock_fd(fd) }
 
-socket_calls! {
-    sock_fd_l -> isize;
-    recv(*mut c_void, usize, c_int);
-    recvfrom(*mut c_void, usize, c_int, *mut c_void, *mut c_uint);
-    recvmsg(*mut c_void, c_int);
-    send(*const c_void, usize, c_int);
-    sendmsg(*const c_void, c_int);
-    sendto(*const c_void, usize, c_int, *const c_void, c_uint);
-}
-
-macro_rules! fixed_zero {
-    ($($name:ident($($ty:ty),*);)*) => {
-        $(
-            // SAFETY: no pointers are followed or retained. The child ignores spawn attributes.
-            unsafe extern "C" fn $name($(_: $ty),*) -> c_int { 0 }
-        )*
-    };
-}
-
-fixed_zero! {
-    dl_iterate_phdr(*const c_void, *mut c_void);
-    dlclose(*mut c_void);
-    posix_spawnattr_destroy(*mut c_void);
-    posix_spawnattr_setflags(*mut c_void, i16);
-    posix_spawnattr_setpgroup(*mut c_void, c_int);
-    posix_spawnattr_setsigdefault(*mut c_void, *const c_void);
-}
+// SAFETY: no pointers are followed or retained. The child ignores spawn attributes.
+unsafe extern "C" fn dl_iterate_phdr(_: *const c_void, _: *mut c_void) -> c_int { 0 }
+unsafe extern "C" fn dlclose(_: *mut c_void) -> c_int { 0 }
+unsafe extern "C" fn posix_spawnattr_destroy(_: *mut c_void) -> c_int { 0 }
+unsafe extern "C" fn posix_spawnattr_setflags(_: *mut c_void, _: i16) -> c_int { 0 }
+unsafe extern "C" fn posix_spawnattr_setpgroup(_: *mut c_void, _: c_int) -> c_int { 0 }
+unsafe extern "C" fn posix_spawnattr_setsigdefault(_: *mut c_void, _: *const c_void) -> c_int { 0 }
 
 /// # Safety
 /// The caller supplies writable storage for one native posix_spawnattr_t.
@@ -799,23 +743,28 @@ unsafe extern "C" fn pthread_join(thread: usize, _: *mut *mut c_void) -> c_int {
 #[cfg(test)]
 #[test]
 fn direct_bindings_preserve_native_prototypes() {
-    macro_rules! prototype {
-        ($name:ident: $ty:ty) => {{
-            let target: $ty = $name;
-            assert_eq!(function(stringify!($name)), Some(target as usize));
-        }};
-    }
-    prototype!(chmod: unsafe extern "C" fn(*const c_char, Mode) -> c_int);
-    prototype!(execve: unsafe extern "C" fn(*const c_char, *const *const c_char, *const *const c_char) -> c_int);
-    prototype!(accept: unsafe extern "C" fn(c_int, *mut c_void, *mut c_uint) -> c_int);
-    prototype!(send: unsafe extern "C" fn(c_int, *const c_void, usize, c_int) -> isize);
-    prototype!(socketpair: unsafe extern "C" fn(c_int, c_int, c_int, *mut c_int) -> c_int);
-    prototype!(getpgid: unsafe extern "C" fn(c_int) -> c_int);
-    prototype!(pthread_detach: unsafe extern "C" fn(usize) -> c_int);
-    prototype!(pthread_join: unsafe extern "C" fn(usize, *mut *mut c_void) -> c_int);
-    prototype!(posix_spawnattr_setflags: unsafe extern "C" fn(*mut c_void, i16) -> c_int);
-    prototype!(sysdir_start_search_path_enumeration: unsafe extern "C" fn(c_uint, c_uint) -> c_uint);
-    prototype!(freeaddrinfo: unsafe extern "C" fn(*mut c_void));
+    let target: unsafe extern "C" fn(*const c_char, Mode) -> c_int = chmod;
+    assert_eq!(function_ptr("chmod"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(*const c_char, *const *const c_char, *const *const c_char) -> c_int = execve;
+    assert_eq!(function_ptr("execve"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(c_int, *mut c_void, *mut c_uint) -> c_int = accept;
+    assert_eq!(function_ptr("accept"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(c_int, *const c_void, usize, c_int) -> isize = send;
+    assert_eq!(function_ptr("send"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(c_int, c_int, c_int, *mut c_int) -> c_int = socketpair;
+    assert_eq!(function_ptr("socketpair"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(c_int) -> c_int = getpgid;
+    assert_eq!(function_ptr("getpgid"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(usize) -> c_int = pthread_detach;
+    assert_eq!(function_ptr("pthread_detach"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(usize, *mut *mut c_void) -> c_int = pthread_join;
+    assert_eq!(function_ptr("pthread_join"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(*mut c_void, i16) -> c_int = posix_spawnattr_setflags;
+    assert_eq!(function_ptr("posix_spawnattr_setflags"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(c_uint, c_uint) -> c_uint = sysdir_start_search_path_enumeration;
+    assert_eq!(function_ptr("sysdir_start_search_path_enumeration"), Some(target as *const ()));
+    let target: unsafe extern "C" fn(*mut c_void) = freeaddrinfo;
+    assert_eq!(function_ptr("freeaddrinfo"), Some(target as *const ()));
 }
 
 table_fns! {
@@ -990,18 +939,18 @@ unsafe extern "C" fn c_open(path: *const c_char, flags: c_int, _args: ...) -> c_
 /// A non-null path must remain a readable, immutable C string for this call.
 unsafe extern "C" fn openat(at: c_int, path: *const c_char, flags: c_int, _args: ...) -> c_int {
     if path.is_null() {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: a C string.
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.open(at, path, flags));
-        int!(layer, as_int(layer, ret))
+        answer(as_int(layer, ret), layer)
     })
 }
 // SAFETY: child ABI only. The virtual descriptor table validates fd.
 unsafe extern "C" fn c_close(fd: c_int) -> c_int {
-    c(|layer| int!(layer,layer.sys.close(Fd(fd)).map(|()| 0)))
+    c(|layer| answer(layer.sys.close(Fd(fd)).map(|()| 0), layer))
 }
 #[repr(C)]
 struct IoVec {
@@ -1010,7 +959,7 @@ struct IoVec {
 }
 
 fn buffer_range(buf: *const c_void, len: usize) -> Result<(), Errno> {
-    if len > isize::MAX as usize {
+    if len > isize::MAX.cast_unsigned() {
         return Err(Errno::Inval);
     }
     if len != 0 && !valid_range(buf.cast::<u8>(), len) {
@@ -1029,21 +978,22 @@ unsafe fn vectors<'a>(iov: *const IoVec, count: c_int, output: bool) -> Result<(
     if count == 0 {
         return Ok((&[], 0));
     }
-    if !(1..=1024).contains(&count) || !valid_range(iov, count as usize) {
+    let Ok(count) = usize::try_from(count) else { return Err(Errno::Inval) };
+    if count > 1024 || !valid_range(iov, count) {
         return Err(Errno::Inval);
     }
     // SAFETY: caller supplies count initialized records, range and alignment checked above.
-    let entries = unsafe { core::slice::from_raw_parts(iov, count as usize) };
-    let end = iov as usize + core::mem::size_of_val(entries);
+    let entries = unsafe { core::slice::from_raw_parts(iov, count) };
+    let end = iov.addr() + core::mem::size_of_val(entries);
     let mut total = 0usize;
     for one in entries {
         buffer_range(one.base, one.len)?;
-        if one.len > isize::MAX as usize - total {
+        if one.len > isize::MAX.cast_unsigned() - total {
             return Err(Errno::Inval);
         }
         total += one.len;
-        let start = one.base as usize;
-        if output && one.len != 0 && start < end && start + one.len > iov as usize {
+        let start = one.base.addr();
+        if output && one.len != 0 && start < end && start + one.len > iov.addr() {
             return Err(Errno::Inval);
         }
     }
@@ -1051,7 +1001,18 @@ unsafe fn vectors<'a>(iov: *const IoVec, count: c_int, output: bool) -> Result<(
 }
 
 fn position(at: Option<i64>) -> Result<Option<u64>, Errno> {
-    at.map(u64::try_from).transpose().map_err(|_| Errno::Inval)
+    match at {
+        Some(offset) if offset < 0 => Err(Errno::Inval),
+        Some(offset) => Ok(Some(offset.cast_unsigned())),
+        None => Ok(None),
+    }
+}
+
+fn byte_count(n: usize) -> Result<i64, Errno> {
+    match i64::try_from(n) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(Errno::FBig),
+    }
 }
 
 /// Copy the initialized prefix only, without forming a reference to uninitialized storage.
@@ -1064,14 +1025,14 @@ unsafe fn read_many(sys: &mut Sys<'_>, fd: Fd, iov: *const IoVec, count: c_int, 
     // SAFETY: the caller supplies the records, including a local record for scalar read.
     let (entries, len) = unsafe { vectors(iov, count, true)? };
     if len == 0 {
-        return sys.read(fd, &mut [], place).map(|n| n as i64);
+        return sys.read(fd, &mut [], place).and_then(byte_count);
     }
     let mut total = 0i64;
     for one in entries {
         if one.len == 0 {
             continue;
         }
-        let offset = place.map(|start| start + total as u64);
+        let offset = place.map(|start| start + total.cast_unsigned());
         let result = sys.read_into(fd, one.len, offset, |start, bytes| {
             // SAFETY: read_into emits only subranges of one.len. No &[u8] to the
             // destination survives a copy, so successive outputs may overlap.
@@ -1079,7 +1040,7 @@ unsafe fn read_many(sys: &mut Sys<'_>, fd: Fd, iov: *const IoVec, count: c_int, 
         });
         match result {
             Ok(n) => {
-                total += n as i64;
+                total += byte_count(n)?;
                 if n < one.len {
                     break;
                 }
@@ -1094,22 +1055,22 @@ unsafe fn read_many(sys: &mut Sys<'_>, fd: Fd, iov: *const IoVec, count: c_int, 
 // SAFETY: for nonzero len, provide len writable bytes in one allocation outside the layer.
 unsafe extern "C" fn c_read(fd: c_int, buf: *mut c_void, len: usize) -> isize {
     // SAFETY: caller supplies writable output.
-    c(|layer| long!(layer, unsafe { read_many(&mut layer.sys, Fd(fd), &IoVec { base: buf, len }, 1, None) }))
+    c(|layer| answer(unsafe { read_many(&mut layer.sys, Fd(fd), &IoVec { base: buf, len }, 1, None) }, layer))
 }
 // SAFETY: same writable buffer contract as c_read. The offset never addresses memory.
 unsafe extern "C" fn c_pread(fd: c_int, buf: *mut c_void, len: usize, at: i64) -> isize {
     // SAFETY: as c_read.
-    c(|layer| long!(layer, unsafe { read_many(&mut layer.sys, Fd(fd), &IoVec { base: buf, len }, 1, Some(at)) }))
+    c(|layer| answer(unsafe { read_many(&mut layer.sys, Fd(fd), &IoVec { base: buf, len }, 1, Some(at)) }, layer))
 }
 // SAFETY: provide count initialized, immutable records with writable ranges as in read_many.
 unsafe extern "C" fn c_readv(fd: c_int, iov: *const IoVec, count: c_int) -> isize {
     // SAFETY: caller supplies count records with writable buffers.
-    c(|layer| long!(layer, unsafe { read_many(&mut layer.sys, Fd(fd), iov, count, None) }))
+    c(|layer| answer(unsafe { read_many(&mut layer.sys, Fd(fd), iov, count, None) }, layer))
 }
 // SAFETY: same record and buffer contract as c_readv, independent of file offset.
 unsafe extern "C" fn c_preadv(fd: c_int, iov: *const IoVec, count: c_int, at: i64) -> isize {
     // SAFETY: as c_readv.
-    c(|layer| long!(layer, unsafe { read_many(&mut layer.sys, Fd(fd), iov, count, Some(at)) }))
+    c(|layer| answer(unsafe { read_many(&mut layer.sys, Fd(fd), iov, count, Some(at)) }, layer))
 }
 
 /// # Safety
@@ -1126,7 +1087,7 @@ unsafe fn write_many(layer: &mut Layer, fd: Fd, iov: *const IoVec, count: c_int,
         // SAFETY: vectors validated the nonempty range and the caller supplies initialized bytes.
         unsafe { core::slice::from_raw_parts(one.base.cast::<u8>(), one.len) }
     } else {
-        if len as u64 > layer.sys.limits().most_held {
+        if byte_count(len)?.cast_unsigned() > layer.sys.limits().most_held {
             return Err(Errno::FBig);
         }
         layer.buffers.0.gather.clear();
@@ -1149,22 +1110,22 @@ unsafe fn write_many(layer: &mut Layer, fd: Fd, iov: *const IoVec, count: c_int,
 // SAFETY: nonempty input must meet write_many's initialized, immutable range contract.
 unsafe extern "C" fn c_write(fd: c_int, buf: *const c_void, len: usize) -> isize {
     // SAFETY: caller supplies initialized input.
-    c(|layer| long!(layer, unsafe { write_many(layer, Fd(fd), &IoVec { base: buf.cast_mut(), len }, 1, None) }))
+    c(|layer| answer(unsafe { write_many(layer, Fd(fd), &IoVec { base: buf.cast_mut(), len }, 1, None) }, layer))
 }
 // SAFETY: same initialized buffer contract as c_write, independent of file offset.
 unsafe extern "C" fn c_pwrite(fd: c_int, buf: *const c_void, len: usize, at: i64) -> isize {
     // SAFETY: as c_write.
-    c(|layer| long!(layer, unsafe { write_many(layer, Fd(fd), &IoVec { base: buf.cast_mut(), len }, 1, Some(at)) }))
+    c(|layer| answer(unsafe { write_many(layer, Fd(fd), &IoVec { base: buf.cast_mut(), len }, 1, Some(at)) }, layer))
 }
 // SAFETY: provide count initialized, immutable records with inputs as in write_many.
 unsafe extern "C" fn c_writev(fd: c_int, iov: *const IoVec, count: c_int) -> isize {
     // SAFETY: caller supplies count records with initialized input.
-    c(|layer| long!(layer, unsafe { write_many(layer, Fd(fd), iov, count, None) }))
+    c(|layer| answer(unsafe { write_many(layer, Fd(fd), iov, count, None) }, layer))
 }
 // SAFETY: same record and buffer contract as c_writev, independent of file offset.
 unsafe extern "C" fn c_pwritev(fd: c_int, iov: *const IoVec, count: c_int, at: i64) -> isize {
     // SAFETY: as c_writev.
-    c(|layer| long!(layer, unsafe { write_many(layer, Fd(fd), iov, count, Some(at)) }))
+    c(|layer| answer(unsafe { write_many(layer, Fd(fd), iov, count, Some(at)) }, layer))
 }
 #[cfg(test)]
 mod descriptor_tests {
@@ -1186,8 +1147,8 @@ mod descriptor_tests {
         let bad = IoVec { base: null, len: 1 };
         let mut alias = IoVec { base: null, len: 1 };
         alias.base = core::ptr::addr_of_mut!(alias).cast();
-        let huge = [IoVec { base: 1usize as *mut c_void, len: isize::MAX as usize },
-                    IoVec { base: 1usize as *mut c_void, len: 1 }];
+        let huge = [IoVec { base: core::ptr::without_provenance_mut(1), len: isize::MAX.cast_unsigned() },
+                    IoVec { base: core::ptr::without_provenance_mut(1), len: 1 }];
         // SAFETY: vectors only reads the supplied records. Invalid array ranges
         // are rejected before dereference and no data buffer is accessed.
         unsafe {
@@ -1202,7 +1163,7 @@ mod descriptor_tests {
         }
         assert!(buffer_range(null, 0).is_ok());
         assert!(buffer_range(null, 1).is_err());
-        assert!(buffer_range(usize::MAX as *const c_void, 2).is_err());
+        assert!(buffer_range(core::ptr::without_provenance(usize::MAX), 2).is_err());
     }
 
     #[test]
@@ -1224,7 +1185,7 @@ mod descriptor_tests {
 // SAFETY: child ABI only. The virtual file offset is never used as a pointer.
 unsafe extern "C" fn c_lseek(fd: c_int, by: i64, whence: c_int) -> i64 {
     c(|layer| match layer.sys.lseek(Fd(fd), by, whence) {
-        Ok(at) => at as i64,
+        Ok(at) => at.cast_signed(),
         Err(errno) => {
             set_errno(layer, errno);
             -1
@@ -1233,30 +1194,30 @@ unsafe extern "C" fn c_lseek(fd: c_int, by: i64, whence: c_int) -> i64 {
 }
 // SAFETY: child ABI only. The virtual descriptor table checks the source.
 unsafe extern "C" fn c_dup(fd: c_int) -> c_int {
-    c(|layer| int!(layer,layer.sys.dup(Fd(fd), 0).map(|fd| fd.0 as i64)))
+    c(|layer| answer(layer.sys.dup(Fd(fd), 0).map(|fd| i64::from(fd.0)), layer))
 }
 // SAFETY: child ABI only. Both descriptors are virtual table indices.
 unsafe extern "C" fn c_dup2(fd: c_int, to: c_int) -> c_int {
-    c(|layer| int!(layer,layer.sys.dup2(Fd(fd), Fd(to)).map(|fd| fd.0 as i64)))
+    c(|layer| answer(layer.sys.dup2(Fd(fd), Fd(to)).map(|fd| i64::from(fd.0)), layer))
 }
 // SAFETY: child ABI only. Checks a virtual descriptor without taking a host lock.
 unsafe extern "C" fn flock(fd: c_int, _: c_int) -> c_int {
     // One process: every lock is free.
-    c(|layer| int!(layer,if layer.sys.is_open(Fd(fd)) { Ok(0) } else { Err(Errno::BadF) }))
+    c(|layer| answer(if layer.sys.is_open(Fd(fd)) { Ok(0) } else { Err(Errno::BadF) }, layer))
 }
 // SAFETY: child ABI only. Checks a virtual descriptor without accessing host storage.
 unsafe extern "C" fn fsync(fd: c_int) -> c_int {
     // Each write crossed when made: nothing is held back to sync.
-    c(|layer| int!(layer,if layer.sys.is_open(Fd(fd)) { Ok(0) } else { Err(Errno::BadF) }))
+    c(|layer| answer(if layer.sys.is_open(Fd(fd)) { Ok(0) } else { Err(Errno::BadF) }, layer))
 }
 // SAFETY: child ABI only. The length is a file size and describes no caller memory.
 unsafe extern "C" fn ftruncate(fd: c_int, len: i64) -> c_int {
     c(|layer| {
         if len < 0 {
-            return int!(layer,Err(Errno::Inval));
+            return answer(Err(Errno::Inval), layer);
         }
-        let ret = ask(layer, |sys| sys.ftruncate(Fd(fd), len as u64));
-        int!(layer, as_int(layer, ret))
+        let ret = ask(layer, |sys| sys.ftruncate(Fd(fd), len.cast_unsigned()));
+        answer(as_int(layer, ret), layer)
     })
 }
 
@@ -1272,7 +1233,7 @@ unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
             _ if cmd == 0 || cmd == consts(os).f_dupfd_cloexec => {
                 // SAFETY: F_DUPFD and F_DUPFD_CLOEXEC both require a promoted int.
                 let minimum = unsafe { args.next_arg::<c_int>() };
-                layer.sys.dup(Fd(fd), minimum).map(|fd| fd.0 as i64)
+                layer.sys.dup(Fd(fd), minimum).map(|fd| i64::from(fd.0))
             }
             // All descriptors are local to the child. F_SETFL changes the
             // open description, so aliases see the same append policy.
@@ -1293,7 +1254,7 @@ unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
                 match layer.sys.path_of(Fd(fd)) {
                     Ok(path) if path.len() < 1024 => {
                         if !valid_range(buf, path.len() + 1) {
-                            return int!(layer, Err(Errno::Inval));
+                            return answer(Err(Errno::Inval), layer);
                         }
                         // SAFETY: a MAXPATHLEN buffer, as F_GETPATH's contract says.
                         unsafe {
@@ -1308,7 +1269,7 @@ unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
             }
             _ => Err(Errno::Inval),
         };
-        int!(layer,if layer.sys.is_open(Fd(fd)) { result } else { Err(Errno::BadF) })
+        answer(if layer.sys.is_open(Fd(fd)) { result } else { Err(Errno::BadF) }, layer)
     })
 }
 
@@ -1325,7 +1286,7 @@ unsafe extern "C" fn ioctl(fd: c_int, request: u64, _args: ...) -> c_int {
             // TIOCGWINSZ and the rest: nothing here is a terminal.
             Err(Errno::NotTy)
         };
-        int!(layer,result)
+        answer(result, layer)
     })
 }
 
@@ -1341,21 +1302,21 @@ unsafe fn write_stat(os: Os, st: *mut u8, out: StatOut) -> Result<(), Errno> {
     if !valid_range(st.cast::<u64>(), words) {
         return Err(Errno::Inval);
     }
-    let size = i64::try_from(out.len).map_err(|_| Errno::FBig)?;
-    let mode: u32 = match out.kind {
+    let Ok(size) = i64::try_from(out.len) else { return Err(Errno::FBig) };
+    let mode: u16 = match out.kind {
         Kind::File => 0o100_444,
         Kind::Dir => 0o040_555,
         Kind::Char => 0o020_666,
         Kind::Fifo => 0o010_600,
     };
-    let blocks = out.len.div_ceil(512) as i64;
+    let blocks = out.len.div_ceil(512).cast_signed();
     // SAFETY: the native stat has 144 bytes on Darwin and Linux x86-64, 128 on Linux
     // arm64. All field stores fit the zeroed extent (last end 116 and 72 respectively).
     unsafe {
         match os {
             Os::Mac => {
                 core::ptr::write_bytes(st, 0, 144);
-                st.add(4).cast::<u16>().write_unaligned(mode as u16);
+                st.add(4).cast::<u16>().write_unaligned(mode);
                 st.add(6).cast::<u16>().write_unaligned(1);
                 st.add(8).cast::<u64>().write_unaligned(out.ino);
                 st.add(16).cast::<u32>().write_unaligned(1000);
@@ -1369,17 +1330,18 @@ unsafe fn write_stat(os: Os, st: *mut u8, out: StatOut) -> Result<(), Errno> {
                 st.add(8).cast::<u64>().write_unaligned(out.ino);
                 if cfg!(target_arch = "x86_64") {
                     st.add(16).cast::<u64>().write_unaligned(1);
-                    st.add(24).cast::<u32>().write_unaligned(mode);
+                    st.add(24).cast::<u32>().write_unaligned(u32::from(mode));
                     st.add(28).cast::<u32>().write_unaligned(1000);
                     st.add(32).cast::<u32>().write_unaligned(1000);
+                    st.add(56).cast::<i64>().write_unaligned(4096);
                 } else {
-                    st.add(16).cast::<u32>().write_unaligned(mode);
+                    st.add(16).cast::<u32>().write_unaligned(u32::from(mode));
                     st.add(20).cast::<u32>().write_unaligned(1);
                     st.add(24).cast::<u32>().write_unaligned(1000);
                     st.add(28).cast::<u32>().write_unaligned(1000);
+                    st.add(56).cast::<i32>().write_unaligned(4096);
                 }
                 st.add(48).cast::<i64>().write_unaligned(size);
-                st.add(56).cast::<i32>().write_unaligned(4096);
                 st.add(64).cast::<i64>().write_unaligned(blocks);
             }
         }
@@ -1392,9 +1354,9 @@ unsafe fn write_stat(os: Os, st: *mut u8, out: StatOut) -> Result<(), Errno> {
 unsafe extern "C" fn c_fstat(fd: c_int, st: *mut c_void) -> c_int {
     c(|layer| {
         // SAFETY: fstat supplies the caller's writable struct stat.
-        int!(layer, layer.sys.fstat(Fd(fd)).and_then(|stat| unsafe {
+        answer(layer.sys.fstat(Fd(fd)).and_then(|stat| unsafe {
             write_stat(os(layer), st.cast(), stat).map(|()| 0)
-        }))
+        }), layer)
     })
 }
 /// # Safety
@@ -1417,7 +1379,7 @@ unsafe extern "C" fn fstatat(at: c_int, path: *const c_char, st: *mut c_void, fl
         };
         let empty = os == Os::Linux && flags & LINUX_AT_EMPTY_PATH != 0;
         if flags & !allowed != 0 || (path.is_null() && !empty) {
-            return int!(layer, Err(Errno::Inval));
+            return answer(Err(Errno::Inval), layer);
         }
         // SAFETY: only the non-null branch reads the caller's terminated path.
         let path = if path.is_null() { &[][..] } else { unsafe { bytes(path) } };
@@ -1432,7 +1394,7 @@ unsafe extern "C" fn fstatat(at: c_int, path: *const c_char, st: *mut c_void, fl
             }
         };
         // SAFETY: fstatat supplies the caller's writable struct stat.
-        int!(layer, stat.and_then(|stat| unsafe { write_stat(os, st.cast(), stat).map(|()| 0) }))
+        answer(stat.and_then(|stat| unsafe { write_stat(os, st.cast(), stat).map(|()| 0) }), layer)
     })
 }
 /// `statx`: `ENOSYS`, as a kernel before 4.11 answers; std then calls `fstatat64`.
@@ -1440,19 +1402,19 @@ unsafe extern "C" fn fstatat(at: c_int, path: *const c_char, st: *mut c_void, fl
 /// # Safety
 /// Use the statx ABI. The unsupported call never touches either pointer.
 unsafe extern "C" fn statx(_: c_int, _: *const c_char, _: c_int, _: c_uint, _: *mut c_void) -> c_int {
-    c(|layer| int!(layer,Err(Errno::NoSys)))
+    c(|layer| answer(Err(Errno::NoSys), layer))
 }
 /// # Safety
 /// Keep the NUL-terminated path readable and unchanged through the call.
 unsafe extern "C" fn c_chdir(path: *const c_char) -> c_int {
     if path.is_null() {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.chdir(path));
-        int!(layer, as_int(layer, ret))
+        answer(as_int(layer, ret), layer)
     })
 }
 /// # Safety
@@ -1480,14 +1442,14 @@ unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
 /// Keep the path readable through its NUL. Sys has no links and never returns link bytes.
 unsafe extern "C" fn c_readlink(path: *const c_char, _: *mut c_char, _: usize) -> isize {
     if path.is_null() {
-        return c(|layer| long!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         let at = consts(os(layer)).at_fdcwd;
         let ret = ask(layer, |sys| sys.readlink(at, path));
-        long!(layer, as_int(layer, ret))
+        answer(as_int(layer, ret), layer)
     })
 }
 fn path_capacity(os: Os) -> usize {
@@ -1584,14 +1546,14 @@ fn realpath_returns_c_owned_or_caller_storage() {
             free(owned.cast());
         }
 
-        let mut buf = [1 as c_char; 4096];
+        let mut buf = [c_char::from_ne_bytes([1]); 4096];
         let capacity = path_capacity(os);
         let full = [b'x'; 4096];
         let ptr = buf.as_mut_ptr();
         // SAFETY: buf holds PATH_MAX bytes for either system and is disjoint from full.
         unsafe {
             assert_eq!(realpath_output(os, &full[..capacity - 1], ptr), Ok(ptr));
-            assert_eq!(buf[capacity - 2], b'x' as c_char);
+            assert_eq!(buf[capacity - 2], c_char::from_ne_bytes([b'x']));
             assert_eq!(buf[capacity - 1], 0);
             assert_eq!(realpath_output(os, &full[..capacity], ptr), Err(Errno::NameTooLong));
         }
@@ -1599,8 +1561,9 @@ fn realpath_returns_c_owned_or_caller_storage() {
 }
 
 /// A `DIR *` is the descriptor plus one: never dereferenced by a caller (it is opaque).
-fn dir_ptr(fd: i64) -> *mut c_void {
-    core::ptr::without_provenance_mut(fd as usize + 1)
+fn dir_ptr(fd: i64) -> Result<*mut c_void, Errno> {
+    let Ok(index) = usize::try_from(fd) else { return Err(Errno::BadF) };
+    Ok(core::ptr::without_provenance_mut(index.checked_add(1).ok_or(Errno::BadF)?))
 }
 fn dir_fd(dir: *mut c_void) -> Fd {
     Fd(i32::try_from(dir.addr().wrapping_sub(1)).unwrap_or(-1))
@@ -1632,8 +1595,8 @@ unsafe extern "C" fn fdopendir(fd: c_int) -> *mut c_void {
 }
 /// A directory stream from an `opendir`/`fdopendir` answer, or NULL with `errno`.
 fn dir_answer(layer: &mut Layer, ret: Result<Ret, Errno>) -> *mut c_void {
-    match as_int(layer, ret) {
-        Ok(fd) => dir_ptr(fd),
+    match as_int(layer, ret).and_then(dir_ptr) {
+        Ok(dir) => dir,
         Err(errno) => {
             set_errno(layer, errno);
             core::ptr::null_mut()
@@ -1643,7 +1606,7 @@ fn dir_answer(layer: &mut Layer, ret: Result<Ret, Errno>) -> *mut c_void {
 /// # Safety
 /// Consume a live child stream and stop using its borrowed directory entries.
 unsafe extern "C" fn closedir(dir: *mut c_void) -> c_int {
-    c(|layer| int!(layer,layer.sys.close(dir_fd(dir)).map(|()| 0)))
+    c(|layer| answer(layer.sys.close(dir_fd(dir)).map(|()| 0), layer))
 }
 /// # Safety
 /// Pass a live child stream. Its descriptor remains owned by the stream.
@@ -1694,15 +1657,17 @@ unsafe fn write_dirent(os: Os, to: *mut u8, name_bytes: usize, entry: DirEnt<'_>
     if !to.cast::<u64>().is_aligned() || !valid_range(to, record_len) {
         return Err(Errno::Inval);
     }
+    let Ok(reclen) = u16::try_from(record_len) else { return Err(Errno::Range) };
+    let Ok(namlen) = u16::try_from(name.len()) else { return Err(Errno::NameTooLong) };
     // SAFETY: every field store fits the aligned header. Both the terminated name
     // and any padding advertised by d_reclen fit in the caller's name_bytes.
     unsafe {
         to.cast::<u64>().write(entry.ino);
         to.add(8).cast::<u64>().write(next);
-        to.add(16).cast::<u16>().write(record_len as u16);
+        to.add(16).cast::<u16>().write(reclen);
         match os {
             Os::Mac => {
-                to.add(18).cast::<u16>().write(name.len() as u16);
+                to.add(18).cast::<u16>().write(namlen);
                 to.add(20).write(0);
             }
             Os::Linux => to.add(18).write(0),
@@ -1729,10 +1694,14 @@ unsafe extern "C" fn c_readdir(dir: *mut c_void) -> *mut c_void {
     c(|layer| {
         let os = os(layer);
         let fd = dir_fd(dir);
+        let Ok(index) = usize::try_from(fd.0) else {
+            set_errno(layer, Errno::BadF);
+            return core::ptr::null_mut();
+        };
         let result = match layer.sys.readdir(fd) {
             Ok(Some(entry)) => {
                 let to = with alloc = layer.buffers.1 {
-                    entry_buffer(&mut layer.buffers.0.dirents, fd.0 as usize)
+                    entry_buffer(&mut layer.buffers.0.dirents, index)
                 };
                 // SAFETY: entry_buffer holds 1048 aligned bytes for this descriptor.
                 unsafe { write_dirent(os, to, 1048 - 21, entry) }.map(|()| to.cast())
@@ -1896,13 +1865,13 @@ unsafe extern "C" fn c_mkdir(path: *const c_char, mode: Mode) -> c_int {
 /// Keep the path readable and NUL-terminated for the call.
 unsafe extern "C" fn mkdirat(at: c_int, path: *const c_char, _: Mode) -> c_int {
     if path.is_null() {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.create_dir(at, path));
-        int!(layer, as_int(layer, ret))
+        answer(as_int(layer, ret), layer)
     })
 }
 /// # Safety
@@ -1932,27 +1901,27 @@ fn remove_kind(kind: Kind, directory: bool) -> Result<(), Errno> {
 /// Keep the NUL-terminated path readable and unchanged across both operations.
 unsafe extern "C" fn unlinkat(at: c_int, path: *const c_char, flags: c_int) -> c_int {
     if path.is_null() {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         if flags & !consts(os(layer)).at_removedir != 0 {
-            return int!(layer, Err(Errno::Inval));
+            return answer(Err(Errno::Inval), layer);
         }
         match ask(layer, |sys| sys.stat(at, path)) {
             Ok(Ret::Stat(stat)) => {
                 if let Err(errno) = remove_kind(stat.kind, flags != 0) {
-                    return int!(layer, Err(errno));
+                    return answer(Err(errno), layer);
                 }
             }
             Ok(Ret::Env(_) | Ret::Int(_) | Ret::Nanos(_) | Ret::Scratch | Ret::State) => {
-                return int!(layer, Err(Errno::Io));
+                return answer(Err(Errno::Io), layer);
             }
-            Err(errno) => return int!(layer, Err(errno)),
+            Err(errno) => return answer(Err(errno), layer),
         }
         let ret = ask(layer, |sys| sys.remove(at, path));
-        int!(layer, as_int(layer, ret))
+        answer(as_int(layer, ret), layer)
     })
 }
 /// # Safety
@@ -1967,7 +1936,7 @@ unsafe extern "C" fn c_rename(from: *const c_char, to: *const c_char) -> c_int {
 unsafe extern "C" fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int {
     // The wire has no atomic exclusive/swap rename. Never silently overwrite.
     if flags != 0 {
-        return c(|layer| int!(layer, Err(Errno::NotSup)));
+        return c(|layer| answer(Err(Errno::NotSup), layer));
     }
     // SAFETY: the plain rename case forwards both live paths unchanged.
     unsafe { c_rename(from, to) }
@@ -1976,13 +1945,13 @@ unsafe extern "C" fn renamex_np(from: *const c_char, to: *const c_char, flags: c
 /// Both paths must remain readable C strings throughout the call.
 unsafe extern "C" fn renameat(from_at: c_int, from: *const c_char, to_at: c_int, to: *const c_char) -> c_int {
     if from.is_null() || to.is_null() {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: both C strings stay live and immutable through the rename request.
     let (from, to) = unsafe { (bytes(from), bytes(to)) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.rename(from_at, from, to_at, to));
-        int!(layer, as_int(layer, ret))
+        answer(as_int(layer, ret), layer)
     })
 }
 
@@ -1991,7 +1960,7 @@ unsafe extern "C" fn renameat(from_at: c_int, from: *const c_char, to_at: c_int,
 /// # Safety
 /// Use the native fclonefileat ABI. The refusal never reads the path.
 unsafe extern "C" fn fclonefileat(_: c_int, _: c_int, _: *const c_char, _: c_uint) -> c_int {
-    c(|layer| int!(layer,Err(Errno::NotSup)))
+    c(|layer| answer(Err(Errno::NotSup), layer))
 }
 /// Handles are one-based slot numbers, never dereferenced.
 fn copy_slot(copies: &[Option<u64>], state: *mut c_void) -> Result<usize, Errno> {
@@ -2034,7 +2003,7 @@ unsafe extern "C" fn copyfile_state_free(state: *mut c_void) -> c_int {
             with alloc = alloc { buffers.free_copies.push(index); }
             0
         });
-        int!(layer, result)
+        answer(result, layer)
     })
 }
 
@@ -2058,7 +2027,7 @@ unsafe fn copy_count(copies: &[Option<u64>], state: *mut c_void, flag: c_uint, t
 /// Supply a live child token and writable storage for the selected field (off_t for COPIED).
 unsafe extern "C" fn copyfile_state_get(state: *mut c_void, flag: c_uint, to: *mut c_void) -> c_int {
     // SAFETY: the C caller supplies the output for this selector.
-    c(|layer| int!(layer, unsafe { copy_count(&layer.buffers.0.copies, state, flag, to) }))
+    c(|layer| answer(unsafe { copy_count(&layer.buffers.0.copies, state, flag, to) }, layer))
 }
 /// `fcopyfile(from, to, state, flags)`: the source's held bytes written to the target, one
 /// `WriteFile`.
@@ -2072,13 +2041,15 @@ unsafe extern "C" fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, _: c_
         } else {
             match copy_slot(&layer.buffers.0.copies, state) {
                 Ok(index) => Some(index),
-                Err(errno) => return int!(layer, Err(errno)),
+                Err(errno) => return answer(Err(errno), layer),
             }
         };
         let len = match layer.sys.fstat(Fd(from)) {
-            Ok(stat) if stat.len <= isize::MAX as u64 => stat.len as usize,
-            Ok(_) => return int!(layer, Err(Errno::FBig)),
-            Err(errno) => return int!(layer,Err(errno)),
+            Ok(stat) => match isize::try_from(stat.len) {
+                Ok(len) => len.cast_unsigned(),
+                Err(_) => return answer(Err(Errno::FBig), layer),
+            },
+            Err(errno) => return answer(Err(errno), layer),
         };
         layer.buffers.0.gather.clear();
         with alloc = layer.buffers.1 { layer.buffers.0.gather.resize(len, 0); }
@@ -2093,9 +2064,9 @@ unsafe extern "C" fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, _: c_
             Err(errno) => Err(errno),
         };
         if let (Ok(n), Some(index)) = (ret, slot) {
-            layer.buffers.0.copies[index] = Some(n as u64);
+            layer.buffers.0.copies[index] = Some(n.cast_unsigned());
         }
-        int!(layer,ret.map(|_| 0))
+        answer(ret.map(|_| 0), layer)
     })
 }
 
@@ -2126,7 +2097,7 @@ unsafe extern "C" fn c_getenv(name: *const c_char) -> *const c_char {
 /// Both non-null inputs must be readable through their first NUL until copied.
 unsafe extern "C" fn c_setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int {
     if value.is_null() {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: the caller supplies NUL-terminated strings.
     unsafe { change_env(name, Some(value), overwrite != 0) }
@@ -2144,7 +2115,7 @@ unsafe extern "C" fn c_unsetenv(name: *const c_char) -> c_int {
 unsafe fn change_env(name: *const c_char, value: Option<*const c_char>, overwrite: bool) -> c_int {
     c(|layer| {
         if name.is_null() {
-            return int!(layer, Err(Errno::Inval));
+            return answer(Err(Errno::Inval), layer);
         }
         // Both inputs may point into the very entry being replaced. Copy before
         // touching the overlay or invalidating an already published environ.
@@ -2163,7 +2134,7 @@ unsafe fn change_env(name: *const c_char, value: Option<*const c_char>, overwrit
         if !overwrite && layer.sys.env_needs_host_check(&buffers.words) {
             let start = layer.sys.getenv(&buffers.words);
             if let Err(errno) = started(layer, start) {
-                return int!(layer, Err(errno));
+                return answer(Err(errno), layer);
             }
         }
         let buffers = &layer.buffers.0;
@@ -2171,7 +2142,7 @@ unsafe fn change_env(name: *const c_char, value: Option<*const c_char>, overwrit
         if result.is_ok() && !buffers.environ.is_empty() {
             build_environ(layer);
         }
-        int!(layer, result.map(|()| 0))
+        answer(result.map(|()| 0), layer)
     })
 }
 // SAFETY: owner-thread access only. Keep the count initialized between calls.
@@ -2201,11 +2172,12 @@ unsafe extern "C" fn ns_exe(buf: *mut c_char, size: *mut u32) -> c_int {
     if !valid_range(size, 1) {
         return -1;
     }
+    let Ok(required) = u32::try_from(EXE.len()) else { return -1 };
     // SAFETY: the checked size word is output-only for a null probe. Otherwise
     // the caller supplies the capacity, and the copy includes the trailing NUL.
     unsafe {
-        if !valid_range(buf, EXE.len()) || (*size as usize) < EXE.len() {
-            *size = EXE.len() as u32;
+        if !valid_range(buf, EXE.len()) || *size < required {
+            *size = required;
             return -1;
         }
         core::ptr::copy_nonoverlapping(EXE.as_ptr(), buf.cast::<u8>(), EXE.len());
@@ -2218,10 +2190,10 @@ unsafe extern "C" fn gethostname(buf: *mut c_char, len: usize) -> c_int {
     const NAME: &[u8] = b"blaze\0";
     c(|layer| {
         if !valid_range(buf, len) {
-            return int!(layer, Err(Errno::Inval));
+            return answer(Err(Errno::Inval), layer);
         }
         if len < NAME.len() {
-            return int!(layer,Err(Errno::NameTooLong));
+            return answer(Err(Errno::NameTooLong), layer);
         }
         // SAFETY: the caller's writable range fits NAME including its NUL
         // and cannot overlap the read-only literal.
@@ -2273,15 +2245,15 @@ fn nanos(layer: &mut Layer, id: c_int) -> Result<u64, Errno> {
 /// Supply writable storage for one target timespec (two 64-bit words).
 unsafe extern "C" fn clock_gettime(id: c_int, ts: *mut Timespec) -> c_int {
     if !valid_range(ts, 1) {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     c(|layer| match nanos(layer, id) {
         Ok(ns) => {
             // SAFETY: the caller's timespec.
-            unsafe { ts.write(Timespec { sec: (ns / 1_000_000_000) as i64, nsec: (ns % 1_000_000_000) as i64 }) };
+            unsafe { ts.write(Timespec { sec: (ns / 1_000_000_000).cast_signed(), nsec: (ns % 1_000_000_000).cast_signed() }) };
             0
         }
-        Err(errno) => int!(layer,Err(errno)),
+        Err(errno) => answer(Err(errno), layer),
     })
 }
 /// # Safety
@@ -2291,7 +2263,7 @@ unsafe extern "C" fn clock_getres(id: c_int, ts: *mut Timespec) -> c_int {
     let k = consts(system);
     let valid_id = id == k.clock_realtime || (system == Os::Linux && id == 5) || k.clocks_monotonic.contains(&id);
     if !valid_id || (!ts.is_null() && !valid_range(ts, 1)) {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     if !ts.is_null() {
         // SAFETY: the caller's timespec.
@@ -2305,7 +2277,7 @@ unsafe extern "C" fn clock_getres(id: c_int, ts: *mut Timespec) -> c_int {
 unsafe extern "C" fn gettimeofday(tv: *mut c_void, tz: *mut c_void) -> c_int {
     if !tz.is_null() {
         if !valid_range(tz.cast::<i32>(), 2) {
-            return c(|layer| int!(layer, Err(Errno::Inval)));
+            return c(|layer| answer(Err(Errno::Inval), layer));
         }
         // SAFETY: caller provided timezone (minutes west and DST), report UTC.
         unsafe { tz.cast::<i32>().write_bytes(0, 2) };
@@ -2314,24 +2286,26 @@ unsafe extern "C" fn gettimeofday(tv: *mut c_void, tz: *mut c_void) -> c_int {
         return 0;
     }
     if !valid_range(tv.cast::<u8>(), 16) {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     c(|layer| {
         let realtime = consts(os(layer)).clock_realtime;
         match nanos(layer, realtime) {
             Ok(ns) => {
-                let (sec, usec) = ((ns / 1_000_000_000) as i64, ((ns % 1_000_000_000) / 1000) as i64);
+                let elapsed = core::time::Duration::from_nanos(ns);
+                let sec = elapsed.as_secs().cast_signed();
+                let usec = elapsed.subsec_micros().cast_signed();
                 // SAFETY: the caller's timeval: `tv_usec` is an i32 on macOS, an i64 on Linux.
                 unsafe {
                     tv.cast::<i64>().write_unaligned(sec);
                     match os(layer) {
-                        Os::Mac => tv.cast::<u8>().add(8).cast::<i32>().write_unaligned(usec as i32),
-                        Os::Linux => tv.cast::<u8>().add(8).cast::<i64>().write_unaligned(usec),
+                        Os::Mac => tv.cast::<u8>().add(8).cast::<i32>().write_unaligned(usec),
+                        Os::Linux => tv.cast::<u8>().add(8).cast::<i64>().write_unaligned(i64::from(usec)),
                     }
                 }
                 0
             }
-            Err(errno) => int!(layer,Err(errno)),
+            Err(errno) => answer(Err(errno), layer),
         }
     })
 }
@@ -2372,8 +2346,8 @@ impl Timespec {
         if self.sec < 0 || !(0..1_000_000_000).contains(&self.nsec) {
             return Err(Errno::Inval);
         }
-        (self.sec as u64).checked_mul(1_000_000_000)
-            .and_then(|ns| ns.checked_add(self.nsec as u64))
+        self.sec.cast_unsigned().checked_mul(1_000_000_000)
+            .and_then(|ns| ns.checked_add(self.nsec.cast_unsigned()))
             .ok_or(Errno::Inval)
     }
 }
@@ -2383,16 +2357,16 @@ impl Timespec {
 unsafe extern "C" fn nanosleep(req: *const Timespec, _: *mut Timespec) -> c_int {
     c(|layer| {
         if !valid_range(req, 1) {
-            return int!(layer, Err(Errno::Inval));
+            return answer(Err(Errno::Inval), layer);
         }
         // SAFETY: caller supplies a timespec. This layer never interrupts a sleep,
         // so the optional remaining-time output is never written.
         let ns = match unsafe { req.read() }.nanos() {
             Ok(ns) => ns,
-            Err(errno) => return int!(layer, Err(errno)),
+            Err(errno) => return answer(Err(errno), layer),
         };
         let ret = ask(layer, |sys| sys.sleep(ns));
-        int!(layer, as_int(layer, ret))
+        answer(as_int(layer, ret), layer)
     })
 }
 
@@ -2430,10 +2404,12 @@ fn random_chunks(len: usize, most: u32, mut fill: impl FnMut(usize, u32) -> Resu
     if most == 0 && len != 0 {
         return Err((0, Errno::FBig));
     }
+    let Ok(limit) = usize::try_from(most) else { return Err((0, Errno::FBig)) };
     let mut offset = 0;
     while offset < len {
-        let size = (len - offset).min(most as usize);
-        fill(offset, size as u32).map_err(|errno| (offset, errno))?;
+        let size = (len - offset).min(limit);
+        let Ok(chunk) = u32::try_from(size) else { return Err((offset, Errno::FBig)) };
+        fill(offset, chunk).map_err(|errno| (offset, errno))?;
         offset += size;
     }
     Ok(())
@@ -2447,7 +2423,7 @@ unsafe fn random_into(layer: &mut Layer, buf: *mut c_void, len: usize) -> Result
     random_chunks(len, layer.sys.most_random(), |offset, size| {
         ask(layer, |sys| sys.random(size))?;
         let got = layer.sys.scratch();
-        if got.len() != size as usize {
+        if u32::try_from(got.len()) != Ok(size) {
             return Err(Errno::Io);
         }
         // SAFETY: offset + size <= len, scratch contains exactly size bytes,
@@ -2480,12 +2456,12 @@ fn random_chunks_cover_the_buffer_and_stop_on_failure() {
 /// # Safety
 /// Keep `len` output bytes writable in one allocation separate from child state.
 unsafe extern "C" fn getentropy(buf: *mut c_void, len: usize) -> c_int {
-    c(|layer| int!(layer, if len > 256 {
+    c(|layer| answer(if len > 256 {
         Err(Errno::Io)
     } else {
         // SAFETY: forward the caller's writable range unchanged for all chunks.
         unsafe { random_into(layer, buf, len) }.map(|()| 0).map_err(|(_, errno)| errno)
-    }))
+    }, layer))
 }
 /// # Safety
 /// Keep `len` output bytes writable in one allocation separate from child state.
@@ -2493,14 +2469,14 @@ unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> i
     // Linux permits NONBLOCK (1), RANDOM (2) and INSECURE (4), but not
     // RANDOM and INSECURE together.
     if flags & !7 != 0 || flags & 6 == 6 {
-        return c(|layer| long!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: getrandom supplies the output buffer.
-    c(|layer| long!(layer, match unsafe { random_into(layer, buf, len) } {
-        Ok(()) => Ok(len as i64),
+    c(|layer| answer(match unsafe { random_into(layer, buf, len) } {
+        Ok(()) => byte_count(len),
         Err((0, errno)) => Err(errno),
-        Err((written, _)) => Ok(written as i64),
-    }))
+        Err((written, _)) => byte_count(written),
+    }, layer))
 }
 /// # Safety
 /// Keep `len` output bytes writable in one allocation separate from child state.
@@ -2527,7 +2503,7 @@ unsafe extern "C" fn cc_random(buf: *mut c_void, len: usize) -> c_int {
 /// Supply one writable array of two C ints, separate from child state.
 unsafe extern "C" fn c_pipe(fds: *mut c_int) -> c_int {
     if !valid_range(fds, 2) {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     c(|layer| match layer.sys.pipe() {
         Ok((read, write)) => {
@@ -2538,7 +2514,7 @@ unsafe extern "C" fn c_pipe(fds: *mut c_int) -> c_int {
             }
             0
         }
-        Err(errno) => int!(layer,Err(errno)),
+        Err(errno) => answer(Err(errno), layer),
     })
 }
 /// # Safety
@@ -2546,7 +2522,7 @@ unsafe extern "C" fn c_pipe(fds: *mut c_int) -> c_int {
 unsafe extern "C" fn c_pipe2(fds: *mut c_int, flags: c_int) -> c_int {
     // Linux O_CLOEXEC and O_NONBLOCK. No packet or notification pipes.
     if flags & !(0x80000 | 0x800) != 0 {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     // SAFETY: as c_pipe.
     unsafe { c_pipe(fds) }
@@ -2565,8 +2541,11 @@ pub(crate) type Nfds = usize;
 pub(crate) type Nfds = u32;
 
 fn poll_count(fds: *mut PollFd, count: Nfds) -> Result<usize, Errno> {
-    let len = count as usize;
-    if len > c_int::MAX as usize || (len != 0 && !valid_range(fds, len)) {
+    #[cfg(target_os = "linux")]
+    let len = count;
+    #[cfg(not(target_os = "linux"))]
+    let Ok(len) = usize::try_from(count) else { return Err(Errno::Inval) };
+    if c_int::try_from(len).is_err() || (len != 0 && !valid_range(fds, len)) {
         return Err(Errno::Inval);
     }
     Ok(len)
@@ -2580,7 +2559,7 @@ unsafe extern "C" fn c_poll(fds: *mut PollFd, count: Nfds, timeout: c_int) -> c_
     c(|layer| {
         let len = match poll_count(fds, count) {
             Ok(len) => len,
-            Err(errno) => return int!(layer, Err(errno)),
+            Err(errno) => return answer(Err(errno), layer),
         };
         let mut ready = 0;
         for i in 0..len {
@@ -2592,7 +2571,7 @@ unsafe extern "C" fn c_poll(fds: *mut PollFd, count: Nfds, timeout: c_int) -> c_
                 let fd = (*one).fd;
                 let events = if fd < 0 { 0 } else { layer.sys.poll_one(Fd(fd), (*one).events) };
                 (*one).revents = events;
-                ready += (events != 0) as c_int;
+                ready += c_int::from(events != 0);
             }
         }
         if ready > 0 || timeout == 0 {
@@ -2603,9 +2582,9 @@ unsafe extern "C" fn c_poll(fds: *mut PollFd, count: Nfds, timeout: c_int) -> c_
             layer.transport.get().fault(ChildFault::Sys(Fault::Deadlock));
         }
         // A timeout that elapsed is `0`; a sleep the host did not perform is the call's error.
-        match ask(layer, |sys| sys.sleep((timeout as u64).saturating_mul(1_000_000))) {
+        match ask(layer, |sys| sys.sleep(u64::from(timeout.cast_unsigned()).saturating_mul(1_000_000))) {
             Ok(_) => 0,
-            Err(errno) => int!(layer, Err(errno)),
+            Err(errno) => answer(Err(errno), layer),
         }
     })
 }
@@ -2627,11 +2606,14 @@ unsafe extern "C" fn fa_init(actions: *mut u64) -> c_int {
             return Errno::Inval.code(os(layer));
         }
         let handle = layer.sys.actions_new();
+        if handle == u32::MAX {
+            return Errno::NoMem.code(os(layer));
+        }
         // SAFETY: the caller supplies the full object. Initialize every field
         // before reporting success so Rust callers may assume initialization.
         unsafe {
             actions.write_bytes(0, words);
-            actions.write(handle as u64 + 1);
+            actions.write(u64::from(handle) + 1);
         }
         0
     })
@@ -2646,7 +2628,10 @@ unsafe fn handle(actions: *const u64) -> Option<u32> {
     // SAFETY: the first word is initialized per the caller contract.
     let word = unsafe { actions.read_unaligned() };
     let h = word.checked_sub(1)?;
-    if h > u32::MAX as u64 { None } else { Some(h as u32) }
+    match u32::try_from(h) {
+        Ok(handle) => Some(handle),
+        Err(_) => None,
+    }
 }
 /// # Safety
 /// Pass null or a live file actions object initialized by fa_init.
@@ -2764,8 +2749,9 @@ unsafe extern "C" fn posix_spawn(
         match ret {
             Ok(child) => {
                 if !pid.is_null() {
+                    let Ok(child) = c_int::try_from(child) else { return Errno::Range.code(os(layer)) };
                     // SAFETY: the caller's out pointer.
-                    unsafe { pid.write(child as c_int) };
+                    unsafe { pid.write(child) };
                 }
                 0
             }
@@ -2777,7 +2763,7 @@ unsafe extern "C" fn posix_spawn(
 /// A non-null status must be writable for one int for the duration of the call.
 unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, _: c_int) -> c_int {
     if !status.is_null() && !valid_range(status, 1) {
-        return c(|layer| int!(layer, Err(Errno::Inval)));
+        return c(|layer| answer(Err(Errno::Inval), layer));
     }
     c(|layer| match layer.sys.waitpid(pid) {
         Ok((child, encoded)) => {
@@ -2787,7 +2773,7 @@ unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, _: c_int) -> c_int 
             }
             child
         }
-        Err(errno) => int!(layer,Err(errno)),
+        Err(errno) => answer(Err(errno), layer),
     })
 }
 /// `waitid`: std uses it with pidfds only, which this layer has none of.
@@ -2795,14 +2781,14 @@ unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, _: c_int) -> c_int 
 /// # Safety
 /// Call on the installed child thread. The siginfo pointer is never accessed.
 unsafe extern "C" fn waitid(_: c_int, _: c_uint, _: *mut c_void, _: c_int) -> c_int {
-    c(|layer| int!(layer,Err(Errno::Inval)))
+    c(|layer| answer(Err(Errno::Inval), layer))
 }
 /// `kill`: signal 0 to the run itself exists; every command already ended (`ESRCH`).
 ///
 /// # Safety
 /// Call on the installed child thread. No host signal is raised.
 unsafe extern "C" fn kill(pid: c_int, signal: c_int) -> c_int {
-    c(|layer| int!(layer,if pid == 2 && signal == 0 { Ok(0) } else { Err(Errno::Srch) }))
+    c(|layer| answer(if pid == 2 && signal == 0 { Ok(0) } else { Err(Errno::Srch) }, layer))
 }
 
 // ---- threads, signals, sockets ------------------------------------------------------------
@@ -2827,7 +2813,7 @@ unsafe extern "C" fn sigaction(_: c_int, _: *const c_void, old: *mut u8) -> c_in
         if !old.is_null() {
             let size = if os(layer) == Os::Mac { 16 } else { 152 };
             if !valid_range(old, size) {
-                return int!(layer, Err(Errno::Inval));
+                return answer(Err(Errno::Inval), layer);
             }
             // SAFETY: the caller's `struct sigaction` of this system.
             unsafe { core::ptr::write_bytes(old, 0, size) };
@@ -2865,7 +2851,7 @@ unsafe extern "C" fn sigaltstack(_: *const c_void, old: *mut u8) -> c_int {
     c(|layer| {
         if !old.is_null() {
             if !valid_range(old, 24) {
-                return int!(layer, Err(Errno::Inval));
+                return answer(Err(Errno::Inval), layer);
             }
             // SAFETY: the caller's `stack_t` (24 bytes on both).
             unsafe { write_sigaltstack_old(os(layer), old) };
@@ -2878,7 +2864,7 @@ unsafe extern "C" fn sigaltstack(_: *const c_void, old: *mut u8) -> c_int {
 unsafe extern "C" fn c_socket(_: c_int, _: c_int, _: c_int) -> c_int {
     c(|layer| {
         let ret = ask(layer, |sys| sys.socket());
-        int!(layer,ret.and(Err(Errno::Perm)))
+        answer(ret.and(Err(Errno::Perm)), layer)
     })
 }
 /// # Safety
@@ -2894,17 +2880,12 @@ unsafe extern "C" fn getaddrinfo(_: *const c_char, _: *const c_char, _: *const c
         if os(layer) == Os::Mac { 4 } else { -4 }
     })
 }
-/// A socket call on a descriptor: none of the run's is a socket.
-///
-/// # Safety
-/// Call on the installed child thread with the int-returning socket adapter.
-unsafe extern "C" fn sock_fd(fd: c_int) -> c_int {
-    c(|layer| int!(layer,Err(if layer.sys.is_open(Fd(fd)) { Errno::NotSock } else { Errno::BadF })))
-}
-/// # Safety
-/// Call on the installed child thread with the ssize_t-returning socket adapter.
-unsafe extern "C" fn sock_fd_l(fd: c_int) -> isize {
-    c(|layer| long!(layer,Err(if layer.sys.is_open(Fd(fd)) { Errno::NotSock } else { Errno::BadF })))
+// None of the run's descriptors is a socket.
+fn sock_fd<T: TryFrom<i64> + From<i8>>(fd: c_int) -> T {
+    c(|layer| {
+        let errno = if layer.sys.is_open(Fd(fd)) { Errno::NotSock } else { Errno::BadF };
+        answer(Err(errno), layer)
+    })
 }
 
 // ---- memory -------------------------------------------------------------------------------
@@ -2917,7 +2898,7 @@ unsafe extern "C" fn c_mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c
     c(|layer| match mmap_allowed(os(layer), prot, flags, fd).and_then(|()| {
         // The Darwin backend allocates anonymous VM directly and cannot
         // delegate invalid lengths or file offsets to libc.
-        if len == 0 || len > isize::MAX as usize || off != 0 { Err(Errno::Inval) } else { Ok(()) }
+        if len == 0 || len > isize::MAX.cast_unsigned() || off != 0 { Err(Errno::Inval) } else { Ok(()) }
     }) {
         // SAFETY: the real `mmap`, with arguments the check admitted (anonymous, private, no
         // fixed address, no execution).
@@ -2925,7 +2906,7 @@ unsafe extern "C" fn c_mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c
         Err(errno) => {
             if errno == Errno::Perm { let _ = ask(layer, |sys| sys.denied(b"mmap", errno)); }
             set_errno(layer, errno);
-            usize::MAX as *mut c_void
+            core::ptr::without_provenance_mut(usize::MAX)
         }
     })
 }
@@ -2935,8 +2916,8 @@ unsafe extern "C" fn c_mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c
 /// affect the layer, its stack, or the installed protection hook.
 unsafe extern "C" fn c_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
     c(|layer| match mprotect_allowed(prot).and_then(|()| {
-        let page = layer_page(layer) as usize;
-        if !page.is_power_of_two() || addr as usize % page != 0 {
+        let Ok(page) = usize::try_from(layer_page(layer)) else { return Err(Errno::Inval) };
+        if !page.is_power_of_two() || addr.addr() % page != 0 {
             return Err(Errno::Inval);
         }
         let rounded = len.checked_add(page - 1).ok_or(Errno::Inval)? & !(page - 1);
@@ -2951,7 +2932,7 @@ unsafe extern "C" fn c_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c
         Ok(()) => unsafe { (layer.real.mprotect)(addr, len, prot) },
         Err(errno) => {
             if errno == Errno::Perm { let _ = ask(layer, |sys| sys.denied(b"mprotect", errno)); }
-            int!(layer,Err(errno))
+            answer(Err(errno), layer)
         }
     })
 }
@@ -2966,7 +2947,7 @@ unsafe extern "C" fn sysconf(name: c_int) -> c_long {
     c(|layer| {
         let k = consts(os(layer));
         if name == k.sc_pagesize {
-            layer_page(layer) as c_long
+            answer(Ok(layer_page(layer).cast_signed()), layer)
         } else if name == k.sc_nprocessors_conf || name == k.sc_nprocessors_onln {
             1
         } else {
@@ -2985,7 +2966,7 @@ fn layer_page(layer: &Layer) -> u64 {
 unsafe extern "C" fn sched_getaffinity(_: c_int, size: usize, mask: *mut u8) -> c_int {
     c(|layer| {
         if size == 0 || !valid_range(mask, size) {
-            return int!(layer,Err(Errno::Inval));
+            return answer(Err(Errno::Inval), layer);
         }
         // SAFETY: the caller's `size`-byte mask.
         unsafe {
@@ -3001,7 +2982,7 @@ unsafe extern "C" fn sched_getaffinity(_: c_int, size: usize, mask: *mut u8) -> 
 /// # Safety
 /// Call on the installed child thread. No input or output pointer is accessed.
 unsafe extern "C" fn sysctlbyname(_: *const c_char, _: *mut c_void, _: *mut usize, _: *mut c_void, _: usize) -> c_int {
-    c(|layer| int!(layer,Err(Errno::NoEnt)))
+    c(|layer| answer(Err(Errno::NoEnt), layer))
 }
 /// `getauxval`: the page size; the hardware capabilities 0 (the baseline, as above).
 ///
@@ -3037,7 +3018,7 @@ pub(crate) mod linux_calls {
     /// Caller follows the Linux prctl ABI.
     #[cfg_attr(all(feature = "export-c-abi", target_os = "linux", not(test)), unsafe(no_mangle))]
     pub unsafe extern "C" fn prctl(option: c_int, _args: ...) -> c_int {
-        c(|layer| int!(layer, if option == 15 { Ok(0) } else { Err(Errno::Inval) }))
+        c(|layer| answer(if option == 15 { Ok(0) } else { Err(Errno::Inval) }, layer))
     }
 
     /// # Safety
@@ -3053,8 +3034,12 @@ pub(crate) mod linux_calls {
             GETTID => 2,
             GETRANDOM => {
                 // SAFETY: Linux getrandom(buf, size, flags).
-                unsafe {
-                    getrandom(args.next_arg::<*mut c_void>(), args.next_arg::<usize>(), args.next_arg::<c_uint>()) as c_long
+                let count = unsafe {
+                    getrandom(args.next_arg::<*mut c_void>(), args.next_arg::<usize>(), args.next_arg::<c_uint>())
+                };
+                match c_long::try_from(count) {
+                    Ok(n) => n,
+                    Err(_) => c(|layer| answer(Err(Errno::Range), layer)),
                 }
             }
             FUTEX => {
@@ -3067,19 +3052,19 @@ pub(crate) mod linux_calls {
                         let (expected, timeout) = unsafe { (args.next_arg::<u32>(), args.next_arg::<*const Timespec>()) };
                         c(|layer| {
                             if !valid_range(word.cast::<AtomicU32>(), 1) {
-                                return long!(layer, Err(Errno::Inval)) as c_long;
+                                return answer(Err(Errno::Inval), layer);
                             }
                             // SAFETY: alignment checked above. The caller supplies
                             // a live atomic word through this single comparison.
                             let observed = unsafe { AtomicU32::from_ptr(word.cast_mut()) }.load(Ordering::Relaxed);
                             if observed != expected {
-                                return long!(layer, Err(Errno::Again)) as c_long;
+                                return answer(Err(Errno::Again), layer);
                             }
                             if timeout.is_null() {
                                 layer.transport.get().fault(ChildFault::Sys(Fault::Deadlock));
                             }
                             if !valid_range(timeout, 1) {
-                                return long!(layer, Err(Errno::Inval)) as c_long;
+                                return answer(Err(Errno::Inval), layer);
                             }
                             // WAIT is relative. WAIT_BITSET is absolute, with
                             // FUTEX_CLOCK_REALTIME (256) selecting the wall clock.
@@ -3087,16 +3072,16 @@ pub(crate) mod linux_calls {
                             // SAFETY: the caller supplies a readable timespec.
                             let ts = unsafe { timeout.read() };
                             if let Err(errno) = sleep_on(layer, id, op & !128 != 0, ts) {
-                                return long!(layer, Err(errno)) as c_long;
+                                return answer(Err(errno), layer);
                             }
                             set_errno_code(layer, 110); // Linux ETIMEDOUT
                             -1
                         })
                     }
-                    _ => c(|layer| long!(layer, Err(Errno::NoSys)) as c_long),
+                    _ => c(|layer| answer(Err(Errno::NoSys), layer)),
                 }
             }
-            _ => c(|layer| long!(layer, Err(Errno::NoSys)) as c_long),
+            _ => c(|layer| answer(Err(Errno::NoSys), layer)),
         }
     }
 }
@@ -3154,7 +3139,7 @@ mod tests {
 
     #[test]
     fn no_truncation_of_actions_or_reads_past_short_variadic_calls() {
-        let malformed = u32::MAX as u64 + 2;
+        let malformed = u64::from(u32::MAX) + 2;
         // SAFETY: initialized handle word and valid Linux gettid (no arguments).
         unsafe {
             assert_eq!(super::handle(&malformed), None);
@@ -3168,7 +3153,7 @@ mod tests {
         // SAFETY: length word is writable. Null destinations are rejected before writes.
         unsafe {
             assert_eq!(super::ns_exe(core::ptr::null_mut(), &mut len), -1);
-            assert_eq!(len as usize, b"/comptime/program\0".len());
+            assert_eq!(usize::try_from(len), Ok(b"/comptime/program\0".len()));
             assert_eq!(super::mach_timebase_info(core::ptr::null_mut()), 4);
         }
     }

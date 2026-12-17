@@ -14,6 +14,7 @@ use blaze_cbor::{Reader, major, write::{Head, head_len as cbor_uint_len}};
 use blaze_own::{Alloc, cap::Vec};
 
 use crate::call::{Answer, Call, ClockKind, FileKind, Stream, SysError, Want, Words};
+use crate::{len64, wide};
 
 /// The caps of the wire (D165: a field each, drawn down by the simulation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,21 +107,8 @@ pub(crate) fn byte_reply_fits(len: u32, limits: WireLimits) -> bool {
     frame_size(2 + len64(cbor_uint_len(n)) + n, 0, limits).is_ok()
 }
 
-fn wide(n: u32) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX)
-}
-
-fn len64(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
-}
-
 fn int_bits(n: i32) -> u64 {
-    u64::from(u32::from_be_bytes(n.to_be_bytes()))
-}
-
-fn bits_int(n: u64) -> Result<i32, WireError> {
-    let n = u32::try_from(n).map_err(|_| WireError::Cbor(blaze_cbor::Error { at: 0, why: "an i32's bits past u32" }))?;
-    Ok(i32::from_be_bytes(n.to_be_bytes()))
+    u64::from(n.cast_unsigned())
 }
 
 /// Opens a frame: its length is patched by [`close`].
@@ -541,7 +529,7 @@ pub fn read_call(body: &[u8], limits: WireLimits) -> Result<Call<'_>, WireError>
         }
         22 => {
             f.expect(1)?;
-            Call::Exit { code: bits_int(f.uint(u64::from(u32::MAX), "exit code")?)? }
+            Call::Exit { code: f.narrow::<u32>(u64::from(u32::MAX), "exit code")?.cast_signed() }
         }
         23 => {
             f.expect(1)?;
@@ -682,7 +670,7 @@ pub fn read_answer(body: &[u8], limits: WireLimits) -> Result<Answer<'_>, WireEr
         }
         9 => {
             f.expect(3)?;
-            let status = bits_int(f.uint(u64::from(u32::MAX), "status")?)?;
+            let status = f.narrow::<u32>(u64::from(u32::MAX), "status")?.cast_signed();
             let stdout = f.data()?;
             Answer::Spawned { status, stdout, stderr: f.data()? }
         }

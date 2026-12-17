@@ -11,6 +11,8 @@
 
 use core::fmt;
 
+use crate::{len64, wide};
+
 use blaze_blake3::Hasher;
 use blaze_own::cap::{BTreeMap, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, TextHead};
@@ -77,6 +79,14 @@ pub enum AssocItemKind {
 }
 
 impl AssocItemKind {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Fn => 0,
+            Self::Const => 1,
+            Self::Type => 2,
+        }
+    }
+
     /// Returns `true` when both kinds share the same Rust item namespace (value namespace:
     /// `Fn` and `Const`; type namespace: `Type`).
     #[inline]
@@ -332,7 +342,7 @@ fn append_ident(
                 push_separated_case(raw_name, b'_', true, out_bytes)?;
             }
             IdentSegment::FieldProp(FieldInterpProp::Index) => {
-                push_usize_decimal(field_index, out_bytes)?;
+                crate::types::push_u64_decimal(len64(field_index), out_bytes)?;
             }
         }
     }
@@ -441,8 +451,8 @@ impl ExpandedAssocList {
     /// Borrows a UTF-8 string stored at `span`.
     #[inline]
     pub fn str_at(&self, span: TextSpan) -> &str {
-        let lo = span.start as usize;
-        let hi = lo.saturating_add(span.len as usize);
+        let lo = wide(span.start);
+        let hi = lo.saturating_add(wide(span.len));
         match self.text.as_slice().get(lo..hi) {
             Some(bytes) => core::str::from_utf8(bytes).unwrap_or(""),
             None => "",
@@ -563,7 +573,7 @@ fn append_block(
     );
     for item in existing_items {
         explicit.try_push((item.kind == AssocItemKind::Type, strip_raw_ident(item.name)))
-            .map_err(|_| ImplForError::AllocFailed)?;
+            .map_err(|r| r.why)?;
     }
     explicit.as_mut_slice().sort_unstable();
     out.items.try_reserve(added)?;
@@ -585,7 +595,7 @@ fn append_block(
         out.text.try_extend_from_slice(tmpl.body_snippet.as_bytes())?;
         let body_key = blaze_blake3::hash(tmpl.body_snippet.as_bytes());
         parsed_templates.try_push((segments, len, body, body_key))
-            .map_err(|_| ImplForError::AllocFailed)?;
+            .map_err(|r| r.why)?;
     }
 
     for (field_idx, field) in fields.iter().enumerate() {
@@ -635,7 +645,7 @@ fn append_block(
                 body_snippet: *body,
             };
             let index = out.len();
-            let old = out.names.try_insert(slot, index).map_err(|_| ImplForError::AllocFailed)?;
+            let old = out.names.try_insert(slot, index).map_err(|r| r.why)?;
             debug_assert_eq!(old, None);
             // All slots were reserved before the first insertion.
             out.items.push(item);
@@ -654,7 +664,7 @@ impl ExpandedAssocList {
             let item = &self.items()[index];
             let mut hasher = Hasher::new_derive_key(IMPL_FOR_EXPANSION_DOMAIN);
             hasher.update(&digest);
-            hasher.update(&[item.kind as u8, item.vis as u8]);
+            hasher.update(&[item.kind.as_u8(), item.vis.as_u8()]);
             hasher.update(&item.source_field_index.to_le_bytes());
             hasher.update(&item.source_field_ty_key.0);
             hasher.update(&self.body_keys.as_slice()[index]);
@@ -716,22 +726,6 @@ fn push_separated_case(
         }
     }
     Ok(())
-}
-
-fn push_usize_decimal(mut n: usize, out: &mut CapVec<u8>) -> Result<(), AllocFailure>
-using alloc: Alloc<'_>
-{
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    if n == 0 {
-        return out.try_extend_from_slice(b"0");
-    }
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    out.try_extend_from_slice(&buf[i..])
 }
 
 #[cfg(test)]

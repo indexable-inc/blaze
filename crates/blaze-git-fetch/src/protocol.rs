@@ -207,7 +207,7 @@ fn decimal(mut value: u32, buf: &mut [u8; 10]) -> &[u8] {
     let mut at = buf.len();
     loop {
         at -= 1;
-        buf[at] = b'0' + (value % 10) as u8;
+        buf[at] = b'0' + (value % 10).to_le_bytes()[0];
         value /= 10;
         if value == 0 {
             return &buf[at..];

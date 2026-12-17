@@ -366,7 +366,7 @@ impl fmt::Display for WxPerm {
 pub enum SafetyPredicate {
     /// `0 <= idx < len`: index `idx` is strictly within the container's symbolic length `len`.
     InBounds { idx: SafetyPlace, len: SymLen },
-    /// `ptr as usize % align == 0`: raw pointer `ptr` is aligned to `align` bytes (power of two).
+    /// `ptr.addr() % align == 0`: raw pointer `ptr` is aligned to `align` bytes (power of two).
     Aligned { ptr: SafetyPlace, align: u32 },
     /// `!ptr.is_null()`: raw pointer `ptr` is non-null.
     NonNull { ptr: SafetyPlace },

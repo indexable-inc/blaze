@@ -19,7 +19,7 @@
 
 use core::convert::Infallible;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
 
@@ -400,7 +400,7 @@ impl<'a> TypeSet<'a> {
     pub fn canonical_layout(
         fields: &[(Ty, Ty, u32, u32)],
         alloc: Alloc<'a>,
-    ) -> (Vec<FieldLayout, Alloc<'a>>, SetLayout) {
+    ) -> (GuardedVec<'a, FieldLayout>, SetLayout) {
         let mut order = GuardedVec::with_capacity_in(fields.len(), alloc);
         for &(key, ty, size, align) in fields {
             assert!(align.is_power_of_two(), "invalid type-set field alignment");
@@ -412,7 +412,7 @@ impl<'a> TypeSet<'a> {
         // independent of member declaration order.
         order.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
 
-        let mut out = Vec::with_capacity_in(order.len(), alloc);
+        let mut out = GuardedVec::with_capacity_in(order.len(), alloc);
         let mut offset = 0u32;
         let mut max_align = 1u32;
         for (key, ty, size, align) in order.iter().copied() {

@@ -1,6 +1,7 @@
 {
   "crate": "blaze-code",
   "status": "clean",
+  "edition_2026_11_ready": false,
   "wave": 3,
   "last_pr": 3944,
   "fixed": [
@@ -32,9 +33,39 @@
         "crates/blaze-code/src/record.rs",
         "crates/blaze-code/src/trap.rs"
       ]
+    },
+    {
+      "lane": "H489",
+      "severity": "P2",
+      "summary": "Scoped #[expect(blaze::legacy_vec_in_blaze_edition, ...)] to the legacy ByteSink impl for nine datum encoders in blaze-cli, blaze-ladder and blaze-launcher listed below.",
+      "mechanism": "The manifest already selects blaze-2026.11. The expectation covers the impl header and methods only. Replaced the quoted isize cast in eh.rs with the one-based LSDA byte offset rule. No executable numeric cast existed. Coerced the datum cleanup function to its higher-ranked pointer type without a cast.",
+      "files": [
+        "crates/blaze-code/src/lib.rs",
+        "crates/blaze-code/src/eh.rs",
+        "crates/blaze-code/src/datum.rs"
+      ]
     }
   ],
   "open": [
+    {
+      "severity": "P2",
+      "summary": "Migrate these datum encoders to (&mut cap::Vec<u8>, Alloc<'_>), then remove the blaze_own::Vec ByteSink impl and its expectation.",
+      "files": [
+        "crates/blaze-code/src/lib.rs"
+      ],
+      "blocked_by": "Legacy datum buffers in blaze-cli, blaze-ladder and blaze-launcher",
+      "call_sites": [
+        "crates/blaze-cli/src/test_bins.rs:4644",
+        "crates/blaze-cli/src/native_module_compile.rs:8481",
+        "crates/blaze-cli/src/test_cache.rs:4262",
+        "crates/blaze-cli/src/test_cache.rs:4586",
+        "crates/blaze-cli/src/test_cache.rs:4621",
+        "crates/blaze-ladder/src/static_entry.rs:330",
+        "crates/blaze-ladder/src/run/make_one.rs:9285",
+        "crates/blaze-ladder/src/run/export_lto_all.rs:9326",
+        "crates/blaze-launcher/tests/run_mode.rs:1033"
+      ]
+    },
     {
       "severity": "P3",
       "summary": "Switch downstream duplicate Space/TrapKind wire tag tables (blaze-export, blaze-tier, blaze-ladder) and trap code table (blaze-core) onto blaze-code canonical APIs (architecture.json dedup #4/#5, tuple #10)",

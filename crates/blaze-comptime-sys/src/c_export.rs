@@ -137,7 +137,7 @@ mod raw_os {
     const CLOCK_MONOTONIC: c_int = 6;
     const KERN_SUCCESS: c_int = 0;
     const VM_FLAGS_ANYWHERE: c_int = 1;
-    const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+    const RTLD_DEFAULT: *mut c_void = core::ptr::without_provenance_mut((-2isize).cast_unsigned());
 
     #[repr(C)]
     struct RawPollFd {
@@ -189,18 +189,18 @@ mod raw_os {
     pub(super) fn read(fd: c_int, buf: &mut [u8]) -> Result<usize, c_int> {
         // SAFETY: `buf` is valid for `buf.len()` writable bytes; `read$NOCANCEL` bypasses our `read`.
         let n = unsafe { raw_read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 { Err(last_errno()) } else { Ok(n as usize) }
+        if n < 0 { Err(last_errno()) } else { Ok(n.cast_unsigned()) }
     }
 
     pub(super) fn write(fd: c_int, buf: &[u8]) -> Result<usize, c_int> {
         // SAFETY: `buf` is valid for `buf.len()` readable bytes; `write$NOCANCEL` bypasses our `write`.
         let n = unsafe { raw_write(fd, buf.as_ptr().cast(), buf.len()) };
-        if n < 0 { Err(last_errno()) } else { Ok(n as usize) }
+        if n < 0 { Err(last_errno()) } else { Ok(n.cast_unsigned()) }
     }
 
     pub(super) fn poll_in(fd: c_int, timeout_ns: u64) -> Result<c_int, c_int> {
         let mut pfd = RawPollFd { fd, events: POLLIN, revents: 0 };
-        let timeout_ms = timeout_ns.div_ceil(1_000_000).min(c_int::MAX as u64) as c_int;
+        let timeout_ms = c_int::try_from(timeout_ns.div_ceil(1_000_000)).unwrap_or(c_int::MAX);
         // SAFETY: `pfd` is a valid 1-element `struct pollfd`; `poll$NOCANCEL` bypasses our `poll`.
         let rc = unsafe { raw_poll(&mut pfd, 1, timeout_ms) };
         if rc < 0 { Err(last_errno()) } else { Ok(rc) }
@@ -227,7 +227,7 @@ mod raw_os {
     pub(super) fn page_size() -> u64 {
         // SAFETY: `getpagesize` is a pure libSystem query returning the host page size in bytes.
         let p = unsafe { getpagesize() };
-        if p > 0 { p as u64 } else { 16384 }
+        if p > 0 { u64::from(p.cast_unsigned()) } else { 16384 }
     }
 
     /// # Safety
@@ -243,18 +243,18 @@ mod raw_os {
     ) -> *mut c_void {
         if len == 0 {
             set_errno(Errno::Inval.code(Os::Mac));
-            return usize::MAX as *mut c_void;
+            return core::ptr::without_provenance_mut(usize::MAX);
         }
         // SAFETY: `mach_task_self_` is libSystem's immutable process-lifetime task port global.
         let task = unsafe { mach_task_self_ };
         let mut address: u64 = 0;
-        let size = len as u64;
+        let size = u64::from_ne_bytes(len.to_ne_bytes());
         // SAFETY: `child::c_mmap` already verified `MAP_PRIVATE | MAP_ANON` without `MAP_FIXED` or
         // `PROT_EXEC`; `VM_FLAGS_ANYWHERE` allocates fresh anonymous private memory freed by `munmap`.
         let kr = unsafe { mach_vm_allocate(task, &mut address, size, VM_FLAGS_ANYWHERE) };
         if kr != KERN_SUCCESS {
             set_errno(Errno::NoMem.code(Os::Mac));
-            return usize::MAX as *mut c_void;
+            return core::ptr::without_provenance_mut(usize::MAX);
         }
         if prot != (PROT_READ | PROT_WRITE) {
             // SAFETY: `[address, address + size)` was freshly allocated by `mach_vm_allocate`.
@@ -263,10 +263,10 @@ mod raw_os {
                 // SAFETY: reclaim the fresh allocation before reporting failure.
                 let _ = unsafe { mach_vm_deallocate(task, address, size) };
                 set_errno(Errno::Acces.code(Os::Mac));
-                return usize::MAX as *mut c_void;
+                return core::ptr::without_provenance_mut(usize::MAX);
             }
         }
-        core::ptr::with_exposed_provenance_mut(address as usize)
+        core::ptr::with_exposed_provenance_mut(usize::from_ne_bytes(address.to_ne_bytes()))
     }
 
     /// # Safety
@@ -276,7 +276,9 @@ mod raw_os {
         // SAFETY: `mach_task_self_` is libSystem's immutable process-lifetime task port global.
         let task = unsafe { mach_task_self_ };
         // SAFETY: caller upholds POSIX `mprotect`; `child::c_mprotect` already rejected `PROT_EXEC`.
-        let kr = unsafe { mach_vm_protect(task, addr as usize as u64, len as u64, 0, prot) };
+        let kr = unsafe {
+            mach_vm_protect(task, u64::from_ne_bytes(addr.addr().to_ne_bytes()), u64::from_ne_bytes(len.to_ne_bytes()), 0, prot)
+        };
         if kr == KERN_SUCCESS {
             0
         } else {
@@ -310,6 +312,7 @@ mod raw_os {
     use core::ffi::{c_char, c_int, c_void};
 
     use crate::child::Real;
+    use crate::errno::{Errno, Os};
 
     const LAST_OK: usize = usize::MAX - 4095;
     const POLLIN: i16 = 0x0001;
@@ -378,7 +381,18 @@ mod raw_os {
     }
 
     fn check(ret: usize) -> Result<usize, c_int> {
-        if ret > LAST_OK { Err(ret.wrapping_neg() as c_int) } else { Ok(ret) }
+        if ret > LAST_OK {
+            // Linux reserves the final 4095 register values for negated errno.
+            let [lo, hi, ..] = ret.wrapping_neg().to_le_bytes();
+            Err(c_int::from(u16::from_le_bytes([lo, hi])))
+        } else {
+            Ok(ret)
+        }
+    }
+
+    // Sign-extend int arguments into LP64 syscall registers (including fd = -1).
+    fn int_arg(value: c_int) -> usize {
+        usize::from_ne_bytes(i64::from(value).to_ne_bytes())
     }
 
     /// # Safety
@@ -569,61 +583,65 @@ mod raw_os {
 
     pub(super) fn fd_is_open(fd: c_int) -> bool {
         // SAFETY: `SYS_fcntl(fd, F_GETFD, 0)` queries descriptor flags with no side effects.
-        let ret = unsafe { syscall3(SYS_FCNTL, fd as usize, F_GETFD, 0) };
+        let ret = unsafe { syscall3(SYS_FCNTL, int_arg(fd), F_GETFD, 0) };
         check(ret).is_ok()
     }
 
     pub(super) fn read(fd: c_int, buf: &mut [u8]) -> Result<usize, c_int> {
         // SAFETY: `buf` is valid for `buf.len()` writable bytes.
-        let ret = unsafe { syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
+        let ret = unsafe { syscall3(SYS_READ, int_arg(fd), buf.as_mut_ptr().expose_provenance(), buf.len()) };
         check(ret)
     }
 
     pub(super) fn write(fd: c_int, buf: &[u8]) -> Result<usize, c_int> {
         // SAFETY: `buf` is valid for `buf.len()` readable bytes.
-        let ret = unsafe { syscall3(SYS_WRITE, fd as usize, buf.as_ptr() as usize, buf.len()) };
+        let ret = unsafe { syscall3(SYS_WRITE, int_arg(fd), buf.as_ptr().expose_provenance(), buf.len()) };
         check(ret)
     }
 
     pub(super) fn poll_in(fd: c_int, timeout_ns: u64) -> Result<c_int, c_int> {
         let mut pfd = RawPollFd { fd, events: POLLIN, revents: 0 };
+        // The quotient and remainder both fit in signed 64-bit timespec fields.
         let mut ts = RawTimespec {
-            sec: (timeout_ns / 1_000_000_000) as i64,
-            nsec: (timeout_ns % 1_000_000_000) as i64,
+            sec: (timeout_ns / 1_000_000_000).cast_signed(),
+            nsec: (timeout_ns % 1_000_000_000).cast_signed(),
         };
         // SAFETY: `pfd` is a valid 1-element `pollfd` and raw ppoll writes the remaining time to `ts`.
         let ret = unsafe {
             syscall5(
                 SYS_PPOLL,
-                (&mut pfd as *mut RawPollFd) as usize,
+                core::ptr::from_mut(&mut pfd).expose_provenance(),
                 1,
-                (&mut ts as *mut RawTimespec) as usize,
+                core::ptr::from_mut(&mut ts).expose_provenance(),
                 0,
                 8,
             )
         };
-        check(ret).map(|n| n as c_int)
+        match c_int::try_from(check(ret)?) {
+            Ok(count) => Ok(count),
+            Err(_) => Err(Errno::Range.code(Os::Linux)),
+        }
     }
 
     pub(super) fn mono_ns() -> Result<u64, c_int> {
         let mut ts = RawTimespec { sec: 0, nsec: 0 };
         // SAFETY: `ts` is a valid writable `timespec` for `CLOCK_MONOTONIC`.
-        let ret = unsafe { syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (&mut ts as *mut RawTimespec) as usize) };
+        let ret = unsafe { syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, core::ptr::from_mut(&mut ts).expose_provenance()) };
         check(ret)?;
-        Ok((ts.sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(ts.nsec.max(0) as u64))
+        Ok(ts.sec.max(0).cast_unsigned().saturating_mul(1_000_000_000).saturating_add(ts.nsec.max(0).cast_unsigned()))
     }
 
     pub(super) fn exit_now(code: c_int) -> ! {
         loop {
             // SAFETY: `SYS_exit_group` terminates all threads in the process.
-            let _ = unsafe { syscall1(SYS_EXIT_GROUP, code as usize) };
+            let _ = unsafe { syscall1(SYS_EXIT_GROUP, int_arg(code)) };
         }
     }
 
     pub(super) fn page_size() -> u64 {
         // SAFETY: `getpagesize` is a pure libc query not overridden by this module.
         let p = unsafe { getpagesize() };
-        if p > 0 { p as u64 } else { 4096 }
+        if p > 0 { u64::from(p.cast_unsigned()) } else { 4096 }
     }
 
     /// # Safety
@@ -638,12 +656,14 @@ mod raw_os {
         off: i64,
     ) -> *mut c_void {
         // SAFETY: `child::c_mmap` already validated anonymous private non-exec arguments.
-        let ret = unsafe { syscall6(SYS_MMAP, addr as usize, len, prot as usize, flags as usize, fd as usize, off as usize) };
+        let ret = unsafe {
+            syscall6(SYS_MMAP, addr.addr(), len, int_arg(prot), int_arg(flags), int_arg(fd), usize::from_ne_bytes(off.to_ne_bytes()))
+        };
         match check(ret) {
             Ok(ptr) => core::ptr::with_exposed_provenance_mut(ptr),
             Err(errno) => {
                 set_errno(errno);
-                usize::MAX as *mut c_void
+                core::ptr::without_provenance_mut(usize::MAX)
             }
         }
     }
@@ -653,7 +673,7 @@ mod raw_os {
     /// change cannot invalidate live accesses, including those of the layer.
     unsafe extern "C" fn real_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
         // SAFETY: caller upholds POSIX `mprotect`; `child::c_mprotect` already rejected `PROT_EXEC`.
-        let ret = unsafe { syscall3(SYS_MPROTECT, addr as usize, len, prot as usize) };
+        let ret = unsafe { syscall3(SYS_MPROTECT, addr.addr(), len, int_arg(prot)) };
         match check(ret) {
             Ok(_) => 0,
             Err(errno) => {
@@ -743,7 +763,7 @@ fn release_bytes(bytes: Vec<u8>) {
 
 impl Pending {
     fn new() -> Self {
-        Self { bytes: LinearGuard::new(Vec::new(), release_bytes as fn(_)) }
+        Self { bytes: LinearGuard::new(Vec::new(), release_bytes) }
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -883,7 +903,7 @@ impl Pending {
         if len == 0 {
             return Ok(());
         }
-        if len > WireLimits::SHIPPED.most_frame as usize + 4 || !child::valid_range(ptr, len) {
+        if u64::from_ne_bytes(len.to_ne_bytes()) > u64::from(WireLimits::SHIPPED.most_frame) + 4 || !child::valid_range(ptr, len) {
             return Err(TransportError::Frame);
         }
         // SAFETY: the frame cap fits isize and the callback keeps this allocation live.
@@ -960,7 +980,7 @@ pub unsafe extern "C" fn __blaze_comptime_early_init() {
     let pipe = Pipe {
         fd: HOST_FD,
         pending: Pending::new(),
-        chunk: LinearGuard::new(chunk, release_bytes as fn(_)),
+        chunk: LinearGuard::new(chunk, release_bytes),
     };
     let limits = Limits { page: raw_os::page_size(), .. };
     match child::install_layer(HOST_OS, limits, alloc, TransportSlot::Pipe(pipe), raw_os::host_real()) {
@@ -1178,15 +1198,19 @@ mod native_widths {
 /// # Safety
 /// Invoke on the installing thread. The refusal never reads the group array.
 pub unsafe extern "C" fn setgroups(size: c_int, list: *const c_uint) -> c_int {
+    #[cfg(target_os = "linux")]
+    let size = usize::from_ne_bytes(i64::from(size).to_ne_bytes());
     // SAFETY: the refusal target never reads the list.
-    unsafe { native_widths::setgroups(size as _, list) }
+    unsafe { native_widths::setgroups(size, list) }
 }
 
 /// # Safety
 /// Invoke on the installing thread with a live spawn attribute object.
 pub unsafe extern "C" fn posix_spawnattr_setflags(attr: *mut c_void, flags: c_int) -> c_int {
+    // The C conversion to short retains the low 16 bits.
+    let [lo, hi, ..] = flags.to_le_bytes();
     // SAFETY: caller supplies the attribute pointer, flags are passed as POSIX short.
-    unsafe { native_widths::posix_spawnattr_setflags(attr, flags as i16) }
+    unsafe { native_widths::posix_spawnattr_setflags(attr, i16::from_le_bytes([lo, hi])) }
 }
 
 // Linux nfds_t is unsigned long. Preserve the existing u32 Rust API.
@@ -1194,8 +1218,10 @@ pub unsafe extern "C" fn posix_spawnattr_setflags(attr: *mut c_void, flags: c_in
 /// On the installing thread provide `count` writable native pollfd records
 /// with initialized fd and events fields. Zero count permits a null pointer.
 pub unsafe extern "C" fn poll(fds: *mut c_void, count: u32, timeout: c_int) -> c_int {
+    #[cfg(target_os = "linux")]
+    let count = usize::from_ne_bytes(u64::from(count).to_ne_bytes());
     // SAFETY: same caller-provided array, widened count without truncation.
-    unsafe { native_widths::poll(fds, count as child::Nfds, timeout) }
+    unsafe { native_widths::poll(fds, count, timeout) }
 }
 
 // Preserve the Rust-facing c_uint API while exporting Darwin's 16-bit mode_t.
@@ -1212,27 +1238,64 @@ mod native_mode {
     }
 }
 
-macro_rules! mode_api {
-    ($($name:ident($($arg:ident: $ty:ty),* $(,)? ; mode $(, $flags:ident)?);)*) => {
-        $(
-            /// # Safety
-            /// Call on the installing thread with any path readable through its
-            /// terminating NUL and mode representable in the native mode_t.
-            pub unsafe extern "C" fn $name($($arg: $ty,)* mode: c_uint $(, $flags: c_int)?) -> c_int {
-                // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
-                unsafe { native_mode::$name($($arg,)* mode as child::Mode $(, $flags)?) }
-            }
-        )*
-    };
+fn native_mode_bits(mode: c_uint) -> child::Mode {
+    #[cfg(target_os = "macos")]
+    {
+        let [lo, hi, ..] = mode.to_le_bytes();
+        u16::from_le_bytes([lo, hi])
+    }
+    #[cfg(target_os = "linux")]
+    {
+        mode
+    }
 }
 
-mode_api! {
-    mkdir(path: *const c_char; mode);
-    mkdirat(at: c_int, path: *const c_char; mode);
-    chmod(path: *const c_char; mode);
-    fchmod(fd: c_int; mode);
-    fchmodat(dirfd: c_int, path: *const c_char; mode, flags);
-    mkfifo(path: *const c_char; mode);
+/// # Safety
+/// Call on the installing thread with any path readable through its
+/// terminating NUL and mode representable in the native mode_t.
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_uint) -> c_int {
+    // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
+    unsafe { native_mode::mkdir(path, native_mode_bits(mode)) }
+}
+
+/// # Safety
+/// Call on the installing thread with any path readable through its
+/// terminating NUL and mode representable in the native mode_t.
+pub unsafe extern "C" fn mkdirat(at: c_int, path: *const c_char, mode: c_uint) -> c_int {
+    // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
+    unsafe { native_mode::mkdirat(at, path, native_mode_bits(mode)) }
+}
+
+/// # Safety
+/// Call on the installing thread with any path readable through its
+/// terminating NUL and mode representable in the native mode_t.
+pub unsafe extern "C" fn chmod(path: *const c_char, mode: c_uint) -> c_int {
+    // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
+    unsafe { native_mode::chmod(path, native_mode_bits(mode)) }
+}
+
+/// # Safety
+/// Call on the installing thread with any path readable through its
+/// terminating NUL and mode representable in the native mode_t.
+pub unsafe extern "C" fn fchmod(fd: c_int, mode: c_uint) -> c_int {
+    // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
+    unsafe { native_mode::fchmod(fd, native_mode_bits(mode)) }
+}
+
+/// # Safety
+/// Call on the installing thread with any path readable through its
+/// terminating NUL and mode representable in the native mode_t.
+pub unsafe extern "C" fn fchmodat(dirfd: c_int, path: *const c_char, mode: c_uint, flags: c_int) -> c_int {
+    // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
+    unsafe { native_mode::fchmodat(dirfd, path, native_mode_bits(mode), flags) }
+}
+
+/// # Safety
+/// Call on the installing thread with any path readable through its
+/// terminating NUL and mode representable in the native mode_t.
+pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: c_uint) -> c_int {
+    // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
+    unsafe { native_mode::mkfifo(path, native_mode_bits(mode)) }
 }
 
 export_direct! {
@@ -1391,14 +1454,14 @@ pub mod macos_exports {
     /// Call on the installing thread with the SDK's writable path buffer.
     pub unsafe extern "C" fn sysdir_get_next_search_path_enumeration(state: u32, path: *mut c_char) -> c_int {
         // SAFETY: forward the caller's writable path and preserve the unsigned state bits.
-        unsafe { native_sysdir::sysdir_get_next_search_path_enumeration(state, path) as c_int }
+        unsafe { native_sysdir::sysdir_get_next_search_path_enumeration(state, path).cast_signed() }
     }
 
     /// # Safety
     /// Call on the installing thread. Both SDK arguments are passed by value.
     pub unsafe extern "C" fn sysdir_start_search_path_enumeration(dir: c_int, domain: c_int) -> c_int {
         // SAFETY: preserve all bits of the two unsigned SDK enums.
-        unsafe { native_sysdir::sysdir_start_search_path_enumeration(dir as c_uint, domain as c_uint) as c_int }
+        unsafe { native_sysdir::sysdir_start_search_path_enumeration(dir.cast_unsigned(), domain.cast_unsigned()).cast_signed() }
     }
 
     export_direct! {
@@ -1533,9 +1596,9 @@ mod tests {
             let mut pipe = Pipe {
                 fd: local.as_raw_fd(),
                 pending: Pending::new(),
-                chunk: LinearGuard::new(chunk, release_bytes as fn(_)),
+                chunk: LinearGuard::new(chunk, release_bytes),
             };
-            let mut out = LinearGuard::new(Vec::new(), release_bytes as fn(_));
+            let mut out = LinearGuard::new(Vec::new(), release_bytes);
             pipe.send(&reply[..6]).unwrap();
             let mut request = [0; 6];
             std::io::Read::read_exact(&mut host, &mut request).unwrap();
@@ -1559,7 +1622,7 @@ mod tests {
     fn pipe_accepts_fragments_but_never_queues_a_second_reply() {
         let bytes = [0, 0, 0, 2, 7, 8, 0, 0, 0, 1, 9];
         let mut pending = Pending::new();
-        let mut out = LinearGuard::new(Vec::new(), release_bytes as fn(_));
+        let mut out = LinearGuard::new(Vec::new(), release_bytes);
         with alloc = layer_alloc() {
             for byte in &bytes[..5] {
                 pending.append(core::slice::from_ref(byte));

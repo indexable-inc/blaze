@@ -19,12 +19,12 @@
 //!   inline parameters, struct storage, `fn`-pointer / `dyn Fn` coercion, non-local jumps from
 //!   non-inline closures, and effect mismatches.
 
-use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{Refused, Vec};
+use blaze_own::{Alloc, Refused};
 
 use crate::effect_ty::{EffectPolyError, EffectSet, LoweringMode};
+use crate::guarded::GuardedVec;
 use crate::ids::Ty;
 
 /// Metadata for a closure parameter of an `inline fn`.
@@ -228,22 +228,22 @@ pub struct InlineSigParam {
 }
 
 /// Type signature of a guaranteed-inlined function (`inline fn`), carrying its base effects,
-/// return type, and per-parameter inline closure specifications in an explicit allocator `A`.
-pub struct InlineFnSig<A: Allocator> {
+/// return type, and per-parameter inline closure specifications in the caller's allocator.
+pub struct InlineFnSig<'a> {
     /// Effects performed by the `inline fn` body itself before instantiating closure parameters.
     pub base_effects: EffectSet,
     /// Return type of the `inline fn` when it completes normally.
     pub ret: Ty,
     /// Ordered parameter list (ordinary value parameters and inline closure parameters).
-    pub params: Vec<InlineSigParam, A>,
+    pub params: GuardedVec<'a, InlineSigParam>,
 }
 
-impl<A: Allocator> InlineFnSig<A> {
+impl<'a> InlineFnSig<'a> {
     /// Creates an empty `inline fn` signature in `alloc` (zero heap allocation until params are
     /// pushed).
     #[inline]
-    pub const fn new_in(base_effects: EffectSet, ret: Ty, alloc: A) -> Self {
-        Self { base_effects, ret, params: Vec::new_in(alloc) }
+    pub const fn new_in(base_effects: EffectSet, ret: Ty, alloc: Alloc<'a>) -> Self {
+        Self { base_effects, ret, params: GuardedVec::new_in(alloc) }
     }
 
     /// Appends a regular non-inline value parameter.
@@ -277,13 +277,13 @@ impl<A: Allocator> InlineFnSig<A> {
     /// Returns the inline closure specification for `param_index`, if that parameter is inline.
     #[inline]
     pub fn inline_param_at(&self, param_index: usize) -> Option<InlineClosureParam> {
-        self.params.get(param_index).and_then(|p| p.inline_closure)
+        self.params.as_slice().get(param_index).and_then(|p| p.inline_closure)
     }
 
     /// Number of parameters in this signature.
     #[inline]
     pub fn param_count(&self) -> usize {
-        self.params.len()
+        self.params.as_slice().len()
     }
 
     /// Validates a parameter use inside the `inline fn` body against its escape contract.
@@ -293,7 +293,7 @@ impl<A: Allocator> InlineFnSig<A> {
         param_index: u16,
         use_kind: InlineParamUse,
     ) -> Result<(), InlineClosureError> {
-        let Some(param) = self.params.get(usize::from(param_index)) else {
+        let Some(param) = self.params.as_slice().get(usize::from(param_index)) else {
             return Err(InlineClosureError::UnknownParam { param_index });
         };
         match param.inline_closure {
@@ -356,7 +356,7 @@ impl<A: Allocator> InlineFnSig<A> {
     }
 }
 
-impl<A: Allocator> fmt::Debug for InlineFnSig<A> {
+impl fmt::Debug for InlineFnSig<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InlineFnSig")
             .field("base_effects", &self.base_effects)
@@ -366,15 +366,15 @@ impl<A: Allocator> fmt::Debug for InlineFnSig<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator> PartialEq<InlineFnSig<B>> for InlineFnSig<A> {
-    fn eq(&self, other: &InlineFnSig<B>) -> bool {
+impl<'a, 'b> PartialEq<InlineFnSig<'b>> for InlineFnSig<'a> {
+    fn eq(&self, other: &InlineFnSig<'b>) -> bool {
         self.base_effects == other.base_effects
             && self.ret == other.ret
             && self.params.as_slice() == other.params.as_slice()
     }
 }
 
-impl<A: Allocator> Eq for InlineFnSig<A> {}
+impl Eq for InlineFnSig<'_> {}
 
 /// Errors produced when an `inline fn` closure violates non-escape, non-local, or effect rules.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

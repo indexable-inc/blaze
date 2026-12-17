@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
 
@@ -27,6 +27,27 @@ pub const MAX_DESC_NODES: usize = 4096;
 /// Index into a [`TypeDescArena`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct DescId(pub u32);
+
+impl DescId {
+    fn index<'s>(self) -> Result<usize, TypeDescError<'s>> {
+        match usize::try_from(self.0) {
+            Ok(index) => Ok(index),
+            Err(_) => Err(TypeDescError::InvalidNode(self)),
+        }
+    }
+
+    fn resolved<'s>(self, results: &[Option<Ty>]) -> Result<Ty, TypeDescError<'s>> {
+        results.get(self.index()?).copied().flatten().ok_or(TypeDescError::InvalidNode(self))
+    }
+
+    fn range<'s>(self, start: u32, len: u32) -> Result<core::ops::Range<usize>, TypeDescError<'s>> {
+        let (Ok(start), Ok(len)) = (usize::try_from(start), usize::try_from(len)) else {
+            return Err(TypeDescError::InvalidNode(self));
+        };
+        let end = start.checked_add(len).ok_or(TypeDescError::InvalidNode(self))?;
+        Ok(start..end)
+    }
+}
 
 /// One named field inside a [`TypeDescNode::Record`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,6 +165,12 @@ pub enum TypeDescError<'s> {
     Union(UnionError),
     /// Pattern-type construction failed (inverted or out-of-domain bounds).
     Pat(PatTyError),
+}
+
+impl TypeDescError<'_> {
+    fn node_limit(_: core::num::TryFromIntError) -> Self {
+        Self::NodeLimitExceeded
+    }
 }
 
 impl fmt::Display for TypeDescError<'_> {
@@ -269,22 +296,16 @@ impl<'a, 's> TypeDescArena<'a, 's> {
     }
 
     fn node(&self, id: DescId) -> Result<TypeDescNode<'s>, TypeDescError<'s>> {
-        let idx = usize::try_from(id.0).map_err(|_| TypeDescError::InvalidNode(id))?;
+        let idx = id.index()?;
         self.nodes.get(idx).copied().ok_or(TypeDescError::InvalidNode(id))
     }
 
     fn child_slice(&self, start: u32, len: u32, owner: DescId) -> Result<&[DescId], TypeDescError<'s>> {
-        let s = usize::try_from(start).map_err(|_| TypeDescError::InvalidNode(owner))?;
-        let l = usize::try_from(len).map_err(|_| TypeDescError::InvalidNode(owner))?;
-        let e = s.checked_add(l).ok_or(TypeDescError::InvalidNode(owner))?;
-        self.children.get(s..e).ok_or(TypeDescError::InvalidNode(owner))
+        self.children.get(owner.range(start, len)?).ok_or(TypeDescError::InvalidNode(owner))
     }
 
     fn field_slice(&self, start: u32, len: u32, owner: DescId) -> Result<&[FieldDesc<'s>], TypeDescError<'s>> {
-        let s = usize::try_from(start).map_err(|_| TypeDescError::InvalidNode(owner))?;
-        let l = usize::try_from(len).map_err(|_| TypeDescError::InvalidNode(owner))?;
-        let e = s.checked_add(l).ok_or(TypeDescError::InvalidNode(owner))?;
-        self.fields.get(s..e).ok_or(TypeDescError::InvalidNode(owner))
+        self.fields.get(owner.range(start, len)?).ok_or(TypeDescError::InvalidNode(owner))
     }
 
     fn const_member_slice(
@@ -293,10 +314,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
         len: u32,
         owner: DescId,
     ) -> Result<&[ConstPatMember<'s>], TypeDescError<'s>> {
-        let s = usize::try_from(start).map_err(|_| TypeDescError::InvalidNode(owner))?;
-        let l = usize::try_from(len).map_err(|_| TypeDescError::InvalidNode(owner))?;
-        let e = s.checked_add(l).ok_or(TypeDescError::InvalidNode(owner))?;
-        self.const_members.get(s..e).ok_or(TypeDescError::InvalidNode(owner))
+        self.const_members.get(owner.range(start, len)?).ok_or(TypeDescError::InvalidNode(owner))
     }
 
     /// Evaluates `root` into a rich [`EvaluatedDesc`] (preserving full [`RecordTy`], [`UnionTy`],
@@ -325,7 +343,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
             if visits > MAX_DESC_NODES {
                 return Err(TypeDescError::NodeLimitExceeded);
             }
-            let idx = usize::try_from(id.0).map_err(|_| TypeDescError::InvalidNode(id))?;
+            let idx = id.index()?;
             if results.get(idx).copied().flatten().is_some() {
                 continue;
             }
@@ -336,7 +354,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                     TypeDescNode::Of(_) => 0,
                     TypeDescNode::Record { len, .. } | TypeDescNode::Tuple { len, .. }
                     | TypeDescNode::Union { len, .. } => usize::try_from(len)
-                        .map_err(|_| TypeDescError::NodeLimitExceeded)?,
+                        .map_err(TypeDescError::node_limit)?,
                     TypeDescNode::FieldByName { .. } | TypeDescNode::FieldByIndex { .. }
                     | TypeDescNode::Slice(_) | TypeDescNode::Ref { .. }
                     | TypeDescNode::ConstSetPat { .. } | TypeDescNode::IntPat { .. } => 1,
@@ -378,23 +396,20 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                         let Some(found) = fields.iter().find(|f| f.name == name) else {
                             return Err(TypeDescError::FieldNotFound { field: name });
                         };
-                        let fidx = usize::try_from(found.ty.0).map_err(|_| TypeDescError::InvalidNode(found.ty))?;
-                        results.get(fidx).copied().flatten().ok_or(TypeDescError::InvalidNode(found.ty))?
+                        found.ty.resolved(results.as_slice())?
                     } else {
-                        let bidx = usize::try_from(base.0).map_err(|_| TypeDescError::InvalidNode(base))?;
-                        let base_ty = results.get(bidx).copied().flatten().ok_or(TypeDescError::InvalidNode(base))?;
+                        let base_ty = base.resolved(results.as_slice())?;
                         lookup_struct_field(base_ty, name).ok_or(TypeDescError::FieldNotFound { field: name })?
                     }
                 }
                 TypeDescNode::FieldByIndex { base, index } => {
-                    let bidx = usize::try_from(base.0).map_err(|_| TypeDescError::InvalidNode(base))?;
-                    let base_ty =
-                        results.get(bidx).copied().flatten().ok_or(TypeDescError::InvalidNode(base))?;
+                    let base_ty = base.resolved(results.as_slice())?;
                     if let crate::tys::TyKind::Tuple(list) | crate::tys::TyKind::Record(_, list) =
                         cx.tys.ty_kind(base_ty) {
                         let args = cx.tys.list(list);
-                        let ix = usize::try_from(index)
-                            .map_err(|_| TypeDescError::FieldIndexOutOfBounds { index })?;
+                        let Ok(ix) = usize::try_from(index) else {
+                            return Err(TypeDescError::FieldIndexOutOfBounds { index });
+                        };
                         let arg = args.get(ix).copied().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
                         arg.ty().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?
                     } else {
@@ -410,13 +425,11 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                     {
                         return Err(TypeDescError::InvalidNode(id));
                     }
-                    let iidx = usize::try_from(inner.0).map_err(|_| TypeDescError::InvalidNode(inner))?;
-                    let inner_ty = results.get(iidx).copied().flatten().ok_or(TypeDescError::InvalidNode(inner))?;
+                    let inner_ty = inner.resolved(results.as_slice())?;
                     cx.tys.reference(ref_region, inner_ty, mutbl)
                 }
                 TypeDescNode::Slice(inner) => {
-                    let iidx = usize::try_from(inner.0).map_err(|_| TypeDescError::InvalidNode(inner))?;
-                    let inner_ty = results.get(iidx).copied().flatten().ok_or(TypeDescError::InvalidNode(inner))?;
+                    let inner_ty = inner.resolved(results.as_slice())?;
                     if is_unsized(cx.tys.ty_kind(inner_ty)) {
                         return Err(TypeDescError::BareUnsized(inner));
                     }
@@ -426,8 +439,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                     let cs = self.child_slice(start, len, id)?;
                     let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(cs.len(), scratch);
                     for &c in cs {
-                        let cidx = usize::try_from(c.0).map_err(|_| TypeDescError::InvalidNode(c))?;
-                        let ty = results.get(cidx).copied().flatten().ok_or(TypeDescError::InvalidNode(c))?;
+                        let ty = c.resolved(results.as_slice())?;
                         if is_unsized(cx.tys.ty_kind(ty)) {
                             return Err(TypeDescError::BareUnsized(c));
                         }
@@ -440,8 +452,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                     let fs = self.field_slice(start, len, id)?;
                     let mut pairs: GuardedVec<'_, (&'s str, Ty)> = GuardedVec::with_capacity_in(fs.len(), scratch);
                     for f in fs {
-                        let fidx = usize::try_from(f.ty.0).map_err(|_| TypeDescError::InvalidNode(f.ty))?;
-                        let ty = results.get(fidx).copied().flatten().ok_or(TypeDescError::InvalidNode(f.ty))?;
+                        let ty = f.ty.resolved(results.as_slice())?;
                         if is_unsized(cx.tys.ty_kind(ty)) {
                             return Err(TypeDescError::BareUnsized(f.ty));
                         }
@@ -475,8 +486,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                     let cs = self.child_slice(start, len, id)?;
                     let mut mems: GuardedVec<'_, Ty> = GuardedVec::with_capacity_in(cs.len(), scratch);
                     for &c in cs {
-                        let cidx = usize::try_from(c.0).map_err(|_| TypeDescError::InvalidNode(c))?;
-                        let ty = results.get(cidx).copied().flatten().ok_or(TypeDescError::InvalidNode(c))?;
+                        let ty = c.resolved(results.as_slice())?;
                         if is_unsized(cx.tys.ty_kind(ty)) {
                             return Err(TypeDescError::BareUnsized(c));
                         }
@@ -489,8 +499,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                     u.to_ty(cx)
                 }
                 TypeDescNode::IntPat { base, bit_width, signed, lo, hi } => {
-                    let bidx = usize::try_from(base.0).map_err(|_| TypeDescError::InvalidNode(base))?;
-                    let base_ty = results.get(bidx).copied().flatten().ok_or(TypeDescError::InvalidNode(base))?;
+                    let base_ty = base.resolved(results.as_slice())?;
                     if is_unsized(cx.tys.ty_kind(base_ty)) {
                         return Err(TypeDescError::BareUnsized(base));
                     }
@@ -504,8 +513,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                     ty
                 }
                 TypeDescNode::ConstSetPat { base, structural_eq, start, len } => {
-                    let bidx = usize::try_from(base.0).map_err(|_| TypeDescError::InvalidNode(base))?;
-                    let base_ty = results.get(bidx).copied().flatten().ok_or(TypeDescError::InvalidNode(base))?;
+                    let base_ty = base.resolved(results.as_slice())?;
                     if is_unsized(cx.tys.ty_kind(base_ty)) {
                         return Err(TypeDescError::BareUnsized(base));
                     }
@@ -527,8 +535,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
             *results.get_mut(idx).ok_or(TypeDescError::InvalidNode(id))? = Some(resolved);
         }
 
-        let ridx = usize::try_from(root.0).map_err(|_| TypeDescError::InvalidNode(root))?;
-        let out = results.get(ridx).copied().flatten().ok_or(TypeDescError::InvalidNode(root))?;
+        let out = root.resolved(results.as_slice())?;
         if is_unsized(cx.tys.ty_kind(out)) {
             return Err(TypeDescError::BareUnsized(root));
         }
@@ -544,44 +551,46 @@ impl<'a, 's> TypeDescArena<'a, 's> {
         root: DescId,
         ref_region: Region,
         lookup_struct_field: impl Fn(Ty, &str) -> Option<Ty>,
-        lookup_struct_fields: impl Fn(Ty, &mut Vec<(&'s str, Ty), Alloc<'b>>),
+        lookup_struct_fields: impl Fn(Ty, &mut GuardedVec<'b, (&'s str, Ty)>),
         alloc: Alloc<'b>,
-    ) -> Result<Vec<ReflectedFieldMeta<'s>, Alloc<'b>>, TypeDescError<'s>>
+    ) -> Result<GuardedVec<'b, ReflectedFieldMeta<'s>>, TypeDescError<'s>>
     where
         's: 'b,
     {
         let evaluated = self.eval(cx, root, ref_region, lookup_struct_field, alloc)?;
-        let mut out: Vec<ReflectedFieldMeta<'s>, Alloc<'b>> = Vec::new_in(alloc);
+        let mut out;
         match evaluated {
             EvaluatedDesc::Record(rec) => {
-                out.reserve(rec.len());
+                out = GuardedVec::with_capacity_in(rec.len(), alloc);
                 for (idx, field) in rec.fields().iter().enumerate() {
-                    let index = u32::try_from(idx).map_err(|_| TypeDescError::NodeLimitExceeded)?;
+                    let index = u32::try_from(idx).map_err(TypeDescError::node_limit)?;
                     out.push(ReflectedFieldMeta { name: field.name, index, ty: field.ty });
                 }
             }
             EvaluatedDesc::Ty(ty) => {
                 if let crate::tys::TyKind::Tuple(list) = cx.tys.ty_kind(ty) {
                     let args = cx.tys.list(list);
-                    out.reserve(args.len());
+                    out = GuardedVec::with_capacity_in(args.len(), alloc);
                     for (idx, arg) in args.iter().enumerate() {
-                        let index = u32::try_from(idx).map_err(|_| TypeDescError::NodeLimitExceeded)?;
+                        let index = u32::try_from(idx).map_err(TypeDescError::node_limit)?;
                         let name = tuple_field_name(index)
                             .ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
                         let fty = arg.ty().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
                         out.push(ReflectedFieldMeta { name, index, ty: fty });
                     }
                 } else {
-                    let mut raw: Vec<(&'s str, Ty), Alloc<'b>> = Vec::new_in(alloc);
+                    let mut raw = GuardedVec::new_in(alloc);
                     lookup_struct_fields(ty, &mut raw);
-                    out.reserve(raw.len());
+                    out = GuardedVec::with_capacity_in(raw.len(), alloc);
                     for (idx, &(name, fty)) in raw.iter().enumerate() {
-                        let index = u32::try_from(idx).map_err(|_| TypeDescError::NodeLimitExceeded)?;
+                        let index = u32::try_from(idx).map_err(TypeDescError::node_limit)?;
                         out.push(ReflectedFieldMeta { name, index, ty: fty });
                     }
                 }
             },
-            EvaluatedDesc::Union(_) | EvaluatedDesc::IntPat { .. } | EvaluatedDesc::ConstSetPat { .. } => {}
+            EvaluatedDesc::Union(_) | EvaluatedDesc::IntPat { .. } | EvaluatedDesc::ConstSetPat { .. } => {
+                out = GuardedVec::new_in(alloc);
+            }
         }
         Ok(out)
     }
@@ -595,10 +604,10 @@ impl<'a, 's> TypeDescArena<'a, 's> {
         root: DescId,
         ref_region: Region,
         lookup_struct_field: impl Fn(Ty, &str) -> Option<Ty>,
-        lookup_struct_fields: impl Fn(Ty, &mut Vec<(&'s str, Ty), Alloc<'b>>),
+        lookup_struct_fields: impl Fn(Ty, &mut GuardedVec<'b, (&'s str, Ty)>),
         lookup_field_layout: impl Fn(&ReflectedFieldMeta<'s>) -> HotFieldLayout,
         alloc: Alloc<'b>,
-    ) -> Result<Vec<HotReflectedField<'s>, Alloc<'b>>, TypeDescError<'s>>
+    ) -> Result<GuardedVec<'b, HotReflectedField<'s>>, TypeDescError<'s>>
     where
         's: 'b,
     {
@@ -610,7 +619,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
             lookup_struct_fields,
             alloc,
         )?;
-        let mut out: Vec<HotReflectedField<'s>, Alloc<'b>> = Vec::with_capacity_in(fields.len(), alloc);
+        let mut out = GuardedVec::with_capacity_in(fields.len(), alloc);
         let mut spans = GuardedVec::with_capacity_in(fields.len(), alloc);
         for f in fields.as_slice() {
             let layout = lookup_field_layout(f);
@@ -922,7 +931,7 @@ mod tests {
                 None
             }
         };
-        let lookup_fields = |ty: Ty, out: &mut Vec<(&'static str, Ty), Alloc<'_>>| {
+        let lookup_fields = |ty: Ty, out: &mut GuardedVec<'_, (&'static str, Ty)>| {
             if ty == point {
                 out.push(("x", u32_ty));
                 out.push(("y", i64_ty));

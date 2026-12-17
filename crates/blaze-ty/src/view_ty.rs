@@ -219,17 +219,17 @@ impl<'a> ViewSpec<'a> {
     ) -> Self {
         // Each exclusion clears one bit, including duplicate or unsorted exclusions.
         let mut included = guard(with alloc = alloc {
-            blaze_own::cap::BitCol::from_elem(true, total_fields as usize)
+            blaze_own::cap::BitCol::from_elem(true, blaze_int::idx(total_fields))
         }, alloc);
         for &FieldId(idx) in excluded {
             if idx < total_fields {
-                included.0.set(idx as usize, false);
+                included.0.set(blaze_int::idx(idx), false);
             }
         }
         let mut out = GuardedVec::with_capacity_in(included.0.count_ones(), alloc);
         for idx in included.0.ones() {
             // Every set bit is strictly below the u32 field count.
-            out.push(ViewEntry { field: FieldId(idx as u32), perm });
+            out.push(ViewEntry { field: FieldId(Cast::<usize, u32>::truncate(idx)), perm });
         }
         if out.is_empty() { Self::Empty } else { Self::Fields(out) }
     }
@@ -849,7 +849,7 @@ impl FieldSet {
             return Self::ALL;
         }
         let mut words = [0u64; 4];
-        let full_words = (n_fields >> 6) as usize;
+        let full_words = Cast::<u16, usize>::widen(n_fields >> 6);
         let rem_bits = Cast::<u16, u32>::widen(n_fields & 63);
         let mut i = 0;
         while i < full_words {
@@ -867,16 +867,16 @@ impl FieldSet {
     pub const fn first_set(&self) -> Option<u16> {
         let Self([w0, w1, w2, w3]) = *self;
         if w0 != 0 {
-            return Some(w0.trailing_zeros() as u16);
+            return Some(Cast::<u32, u16>::truncate(w0.trailing_zeros()));
         }
         if w1 != 0 {
-            return Some(64 + w1.trailing_zeros() as u16);
+            return Some(64 + Cast::<u32, u16>::truncate(w1.trailing_zeros()));
         }
         if w2 != 0 {
-            return Some(128 + w2.trailing_zeros() as u16);
+            return Some(128 + Cast::<u32, u16>::truncate(w2.trailing_zeros()));
         }
         if w3 != 0 {
-            return Some(192 + w3.trailing_zeros() as u16);
+            return Some(192 + Cast::<u32, u16>::truncate(w3.trailing_zeros()));
         }
         None
     }

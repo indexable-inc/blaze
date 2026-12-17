@@ -807,13 +807,19 @@ impl<'a> UnionTy<'a> {
                 .all(|(a, b)| a.key == b.key)
     }
 
+    fn member_index(&self, key: Ty) -> Result<usize, UnionError> {
+        match self.members.binary_search_by_key(&key, |m| m.key) {
+            Ok(index) => Ok(index),
+            Err(_) => Err(UnionError::UnknownMember { key }),
+        }
+    }
+
     /// O(log N) lookup of a member's local tag index by its lifetime-erased key.
     #[inline]
     pub fn tag_of_key(&self, erased_key: Ty) -> Option<u16> {
-        match self.members.binary_search_by_key(&erased_key, |m| m.key) {
-            Ok(idx) => Some(u16::try_from(idx).expect("union constructor bounds every tag")),
-            Err(_) => None,
-        }
+        let Ok(idx) = self.member_index(erased_key) else { return None };
+        let Ok(tag) = u16::try_from(idx) else { return None };
+        Some(tag)
     }
 
     /// O(log N) lookup of a member's local tag index by [`Ty`] (erasing lifetimes automatically).
@@ -922,10 +928,7 @@ impl<'a> UnionTy<'a> {
         erased_key: Ty,
         alloc: Alloc<'a>,
     ) -> Result<NarrowResult<'a>, UnionError> {
-        let pos = self
-            .members
-            .binary_search_by_key(&erased_key, |m| m.key)
-            .map_err(|_| UnionError::UnknownMember { key: erased_key })?;
+        let pos = self.member_index(erased_key)?;
 
         let rem_len = self.members.len() - 1;
         match rem_len {
@@ -981,10 +984,7 @@ impl<'a> UnionTy<'a> {
 
         for &ty in matched {
             let key = erase_regions(cx, ty, alloc);
-            let pos = self
-                .members
-                .binary_search_by_key(&key, |m| m.key)
-                .map_err(|_| UnionError::UnknownMember { key })?;
+            let pos = self.member_index(key)?;
             if !keep[pos] {
                 return Err(UnionError::RedundantArm { key });
             }
@@ -1392,10 +1392,7 @@ pub fn check_match_exhaustiveness<A: Allocator>(
         match arm.kind {
             MatchArmKind::Member(ty) => {
                 let key = erase_regions(cx, ty, scratch);
-                let pos = union_ty
-                    .members
-                    .binary_search_by_key(&key, |m| m.key)
-                    .map_err(|_| UnionError::UnknownMember { key })?;
+                let pos = union_ty.member_index(key)?;
                 if covered[pos] {
                     dead_scratch.push(arm_idx);
                 } else if !arm.guarded {

@@ -31,7 +31,7 @@ impl<T> Drop for GuardedVec<'_, T> {
 
 impl<'a, T> GuardedVec<'a, T> {
     #[inline]
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
+    pub(crate) const fn new_in(alloc: Alloc<'a>) -> Self {
         Self(Vec::new(), alloc)
     }
 

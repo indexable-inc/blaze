@@ -42,19 +42,19 @@ impl Locality {
     /// Least upper bound in the submoding lattice (`Global ⊔ Local = Local`).
     #[inline]
     pub const fn join(self, other: Self) -> Self {
-        if (self as u8) >= (other as u8) { self } else { other }
+        if self.submode(other) { other } else { self }
     }
 
     /// Greatest lower bound in the submoding lattice (`Global ⊓ Local = Global`).
     #[inline]
     pub const fn meet(self, other: Self) -> Self {
-        if (self as u8) <= (other as u8) { self } else { other }
+        if self.submode(other) { self } else { other }
     }
 
     /// Submoding check (`self <: target`): `Global <: Local`, never `Local <: Global`.
     #[inline]
     pub const fn submode(self, target: Self) -> bool {
-        (self as u8) <= (target as u8)
+        matches!(self, Self::Global) || matches!(target, Self::Local)
     }
 
     /// Canonical label for diagnostics.
@@ -89,19 +89,19 @@ impl Aliasing {
     /// Least upper bound (`Unique ⊔ Aliased = Aliased`).
     #[inline]
     pub const fn join(self, other: Self) -> Self {
-        if (self as u8) >= (other as u8) { self } else { other }
+        if self.submode(other) { other } else { self }
     }
 
     /// Greatest lower bound (`Unique ⊓ Aliased = Unique`).
     #[inline]
     pub const fn meet(self, other: Self) -> Self {
-        if (self as u8) <= (other as u8) { self } else { other }
+        if self.submode(other) { self } else { other }
     }
 
     /// Submoding check (`self <: target`): `Unique <: Aliased`.
     #[inline]
     pub const fn submode(self, target: Self) -> bool {
-        (self as u8) <= (target as u8)
+        matches!(self, Self::Unique) || matches!(target, Self::Aliased)
     }
 
     /// Canonical label for diagnostics.
@@ -137,19 +137,19 @@ impl Linearity {
     /// Least upper bound (`Many ⊔ Once = Once`).
     #[inline]
     pub const fn join(self, other: Self) -> Self {
-        if (self as u8) >= (other as u8) { self } else { other }
+        if self.submode(other) { other } else { self }
     }
 
     /// Greatest lower bound (`Many ⊓ Once = Many`).
     #[inline]
     pub const fn meet(self, other: Self) -> Self {
-        if (self as u8) <= (other as u8) { self } else { other }
+        if self.submode(other) { self } else { other }
     }
 
     /// Submoding check (`self <: target`): `Many <: Once`.
     #[inline]
     pub const fn submode(self, target: Self) -> bool {
-        (self as u8) <= (target as u8)
+        matches!(self, Self::Many) || matches!(target, Self::Once)
     }
 
     /// Canonical label for diagnostics.
@@ -185,19 +185,19 @@ impl Portability {
     /// Least upper bound (`Portable ⊔ NonPortable = NonPortable`).
     #[inline]
     pub const fn join(self, other: Self) -> Self {
-        if (self as u8) >= (other as u8) { self } else { other }
+        if self.submode(other) { other } else { self }
     }
 
     /// Greatest lower bound (`Portable ⊓ NonPortable = Portable`).
     #[inline]
     pub const fn meet(self, other: Self) -> Self {
-        if (self as u8) <= (other as u8) { self } else { other }
+        if self.submode(other) { self } else { other }
     }
 
     /// Submoding check (`self <: target`): `Portable <: NonPortable`.
     #[inline]
     pub const fn submode(self, target: Self) -> bool {
-        (self as u8) <= (target as u8)
+        matches!(self, Self::Portable) || matches!(target, Self::NonPortable)
     }
 
     /// Canonical label for diagnostics.
@@ -235,19 +235,23 @@ impl Contention {
     /// Least upper bound (`Uncontended ⊔ Shared = Shared`, `Shared ⊔ Contended = Contended`).
     #[inline]
     pub const fn join(self, other: Self) -> Self {
-        if (self as u8) >= (other as u8) { self } else { other }
+        if self.submode(other) { other } else { self }
     }
 
     /// Greatest lower bound (`Uncontended ⊓ Shared = Uncontended`, `Shared ⊓ Contended = Shared`).
     #[inline]
     pub const fn meet(self, other: Self) -> Self {
-        if (self as u8) <= (other as u8) { self } else { other }
+        if self.submode(other) { self } else { other }
     }
 
     /// Submoding check (`self <: target`): `Uncontended <: Shared <: Contended`.
     #[inline]
     pub const fn submode(self, target: Self) -> bool {
-        (self as u8) <= (target as u8)
+        match self {
+            Self::Uncontended => true,
+            Self::Shared => matches!(target, Self::Shared | Self::Contended),
+            Self::Contended => matches!(target, Self::Contended),
+        }
     }
 
     /// Canonical label for diagnostics.

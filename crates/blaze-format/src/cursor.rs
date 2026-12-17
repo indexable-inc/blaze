@@ -21,6 +21,7 @@
 
 use core::{fmt, mem::size_of};
 
+use blaze_format_core::derive_record::usize_to_u64;
 use blaze_leb128::LebError;
 
 /// Reads fields front to back out of `bytes`, every read bounds-checked.
@@ -231,7 +232,7 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub fn i8(&mut self) -> Result<i8, Error> {
-        self.u8().map(|it| it as i8)
+        self.u8().map(u8::cast_signed)
     }
 
     #[inline]
@@ -286,7 +287,7 @@ impl<'a> Reader<'a> {
     pub fn bytes_u32(&mut self) -> Result<&'a [u8], Error> {
         let start = *self;
         let len = self.u32()?;
-        self.prefixed(start, len as u64)
+        self.prefixed(start, u64::from(len))
     }
 
     /// A `u64` length, then that many bytes.
@@ -349,7 +350,7 @@ impl<'a> Reader<'a> {
     pub fn count_u32(&mut self, each: usize) -> Result<usize, Error> {
         let start = *self;
         let count = self.u32()?;
-        self.counted(start, count as u64, each)
+        self.counted(start, u64::from(count), each)
     }
 
     /// A `u64` count, as [`Reader::count_u32`].
@@ -409,9 +410,10 @@ impl<'a> Reader<'a> {
 
     #[inline]
     fn counted(&mut self, start: Reader<'a>, count: u64, each: usize) -> Result<usize, Error> {
-        let need = count.checked_mul(each.max(1) as u64);
-        if need.is_some_and(|need| need <= self.rest.len() as u64) {
-            return Ok(count as usize);
+        if let Ok(n) = usize::try_from(count) {
+            if n.checked_mul(each.max(1)).is_some_and(|need| need <= self.rest.len()) {
+                return Ok(n);
+            }
         }
         Err(self.reset(start, Wanted::Count { count, left: self.rest.len() }))
     }
@@ -446,6 +448,9 @@ impl<'a> Reader<'a> {
 }
 
 /// Appends little-endian fields: what a [`Reader`] reads, written.
+///
+/// Prefer `(&mut cap::Vec<u8>, Alloc<'_>)` to lend the buffer and its allocation
+/// capability for the duration of a write.
 pub trait Put {
     fn put_u8(&mut self, value: u8);
     fn put_u16(&mut self, value: u16);
@@ -479,9 +484,8 @@ pub trait Put {
     fn patch_u64(&mut self, at: usize, value: u64);
 }
 
-/// DEPRECATED (the `std` feature): [`Put`] for `std`'s `Vec<u8>`, on the global heap, until its
-/// callers hold a `blaze_own::Vec<u8, A>` (below, the same bytes).
-// Unit tests compare both sinks even when the library's std feature is off.
+/// DEPRECATED (the `std` feature): [`Put`] for `std`'s `Vec<u8>` on the global heap.
+// Unit tests compare all three sinks even when the library's std feature is off.
 #[cfg(any(test, feature = "std"))]
 impl Put for std::vec::Vec<u8> {
     #[inline]
@@ -511,7 +515,7 @@ impl Put for std::vec::Vec<u8> {
 
     #[inline]
     fn put_i8(&mut self, value: i8) {
-        self.push(value as u8);
+        self.push(value.cast_unsigned());
     }
 
     #[inline]
@@ -555,13 +559,13 @@ impl Put for std::vec::Vec<u8> {
 
     #[inline]
     fn put_bytes_u64(&mut self, bytes: &[u8]) {
-        self.put_u64(bytes.len() as u64);
+        self.put_u64(usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
     }
 
     #[inline]
     fn put_bytes_uleb(&mut self, bytes: &[u8]) {
-        self.put_uleb(bytes.len() as u64);
+        self.put_uleb(usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
     }
 
@@ -588,13 +592,11 @@ impl Put for std::vec::Vec<u8> {
     }
 }
 
-/// [`Put`] for blaze's own `blaze_own::Vec<u8, A>`, the buffer in the caller's allocator that
-/// replaces `alloc`'s `Vec<u8>` (the bstd move): the same bytes as the impl for `std::vec::Vec<u8>`,
-/// field for field, so a writer moves by changing its buffer's type alone.
+/// [`Put`] for existing buffers that store their allocator.
 mod own {
     use core::alloc::Allocator;
 
-    use super::Put;
+    use super::{Put, usize_to_u64};
 
     impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
         #[inline]
@@ -624,7 +626,7 @@ mod own {
 
         #[inline]
         fn put_i8(&mut self, value: i8) {
-            self.push(value as u8);
+            self.push(value.cast_unsigned());
         }
 
         #[inline]
@@ -667,13 +669,13 @@ mod own {
 
         #[inline]
         fn put_bytes_u64(&mut self, bytes: &[u8]) {
-            self.put_u64(bytes.len() as u64);
+            self.put_u64(usize_to_u64(bytes.len()));
             self.extend_from_slice(bytes);
         }
 
         #[inline]
         fn put_bytes_uleb(&mut self, bytes: &[u8]) {
-            blaze_leb128::write_u64_in(self, bytes.len() as u64);
+            blaze_leb128::write_u64_in(self, usize_to_u64(bytes.len()));
             self.extend_from_slice(bytes);
         }
 

@@ -24,7 +24,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
 use crate::union_ty::{NicheKind, UnionLayout};
@@ -326,7 +326,7 @@ pub enum LiteralWidenPlan<'a> {
     /// Source is a 1-atom singleton ZST widened to a constant tag in target (zero memory read).
     ConstantTag(u16),
     /// Source is a 2+ atom subset widened via `remap[src_tag] = dst_tag`.
-    RemapTags(Vec<u16, Alloc<'a>>),
+    RemapTags(GuardedVec<'a, u16>),
     /// Source is uninhabited (`0` atoms): unreachable coercion.
     Uninhabited,
 }
@@ -625,7 +625,7 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
             };
             return Ok(LiteralWidenPlan::ConstantTag(dst_tag));
         }
-        let mut remap = Vec::with_capacity_in(sub.len(), alloc);
+        let mut remap = GuardedVec::with_capacity_in(sub.len(), alloc);
         let (mut i, mut j) = (0usize, 0usize);
         while i < sub.len() && j < sup.len() {
             match sub[i].cmp(&sup[j]) {
@@ -634,8 +634,9 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
                 }
                 core::cmp::Ordering::Greater => j += 1,
                 core::cmp::Ordering::Equal => {
-                    let dst_tag = u16::try_from(j)
-                        .map_err(|_| LiteralUnionError::TooManyMembers { count: sup.len() })?;
+                    let Ok(dst_tag) = u16::try_from(j) else {
+                        return Err(LiteralUnionError::TooManyMembers { count: sup.len() });
+                    };
                     remap.push(dst_tag);
                     i += 1;
                     j += 1;
@@ -735,18 +736,7 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
         let Some(atom) = self.tag_to_atom(tag) else {
             return Err(LiteralUnionError::InvalidTag { tag, count: self.atoms.len() });
         };
-        match atom {
-            LiteralAtom::Bool(b) => {
-                out.write_str(if b { "true" } else { "false" })
-                    .map_err(|_| LiteralUnionError::FormatFailed)
-            }
-            LiteralAtom::Int(v) => {
-                write!(out, "{v}").map_err(|_| LiteralUnionError::FormatFailed)
-            }
-            LiteralAtom::Str(s) => {
-                write_json_str(s, out).map_err(|_| LiteralUnionError::FormatFailed)
-            }
-        }
+        write!(out, "{atom}").map_err(|fmt::Error| LiteralUnionError::FormatFailed)
     }
 
     /// Decodes a trimmed JSON literal (`"POST"`, `404`, `true`) into its canonical tag.
@@ -821,8 +811,9 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
                 }
                 i += 1;
             }
-            let s = core::str::from_utf8(decoded.as_slice())
-                .map_err(|_| LiteralUnionError::InvalidWireValue)?;
+            let Ok(s) = core::str::from_utf8(decoded.as_slice()) else {
+                return Err(LiteralUnionError::InvalidWireValue);
+            };
             return self
                 .str_to_tag_u16(s)
                 .ok_or(LiteralUnionError::InvalidWireValue);
@@ -830,9 +821,9 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
         if !is_rfc8259_json_int(trimmed) {
             return Err(LiteralUnionError::InvalidWireValue);
         }
-        let parsed = trimmed
-            .parse::<i128>()
-            .map_err(|_| LiteralUnionError::InvalidWireValue)?;
+        let Ok(parsed) = trimmed.parse::<i128>() else {
+            return Err(LiteralUnionError::InvalidWireValue);
+        };
         self.int_to_tag_u16(parsed)
             .ok_or(LiteralUnionError::InvalidWireValue)
     }

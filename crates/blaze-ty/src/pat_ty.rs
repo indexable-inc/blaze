@@ -31,7 +31,7 @@
 use core::fmt;
 
 use blaze_int::Cast;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
 
@@ -524,14 +524,15 @@ impl<'s> ConstPatMember<'s> {
     /// [`ConstSetPatTy`] into `cx.tys` as `TyKind::Pat(base, list)`.
     pub const fn digest128(self) -> u128 {
         // Two independent FNV-1a 64-bit lanes mixed with SplitMix64 finalizers over length + bytes.
-        let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (self.bytes.len() as u64);
-        let mut h2: u64 = 0xaf63_dc4c_8601_ec8c ^ ((self.bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let len = Cast::<usize, u64>::widen(self.bytes.len());
+        let mut h1 = 0xcbf2_9ce4_8422_2325 ^ len;
+        let mut h2 = 0xaf63_dc4c_8601_ec8c ^ len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut i = 0usize;
         while i < self.bytes.len() {
-            let b = self.bytes[i] as u64;
+            let b = Cast::<u8, u64>::widen(self.bytes[i]);
             h1 ^= b;
             h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-            h2 ^= b.wrapping_add(i as u64);
+            h2 ^= b.wrapping_add(Cast::<usize, u64>::widen(i));
             h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
             i += 1;
         }
@@ -547,7 +548,7 @@ impl<'s> ConstPatMember<'s> {
         h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
         h2 ^= h2 >> 31;
 
-        ((h1 as u128) << 64) | (h2 as u128)
+        (Cast::<u64, u128>::widen(h1) << 64) | Cast::<u64, u128>::widen(h2)
     }
 }
 
@@ -733,13 +734,13 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
         &self,
         covered: &[ConstPatMember<'_>],
         alloc: Alloc<'b>,
-    ) -> Vec<ConstPatMember<'s>, Alloc<'b>> {
+    ) -> GuardedVec<'b, ConstPatMember<'s>> {
         let mut ordered = GuardedVec::with_capacity_in(covered.len(), alloc);
         for c in covered {
             ordered.push(c.bytes);
         }
         ordered.sort_unstable();
-        let mut missing = Vec::new_in(alloc);
+        let mut missing = GuardedVec::new_in(alloc);
         for &m in self.values.iter() {
             if ordered.binary_search(&m.bytes).is_err() {
                 missing.push(m);

@@ -3,7 +3,7 @@
 //!
 //! The format itself (records, their views, [`Writer`], [`record!`]) is blaze-format-core's,
 //! on `core` alone so a `#![no_std]` crate defines and reads records; this crate re-exports all
-//! of it at the paths it always had, and adds what needs `std`: the [`cursor`] codec and the
+//! of it at the paths it always had, and adds the [`cursor`] codec and the
 //! span side table ([`Spans`]). LEB128 is blaze-leb128's and hex blaze-hex's, the one homes. It
 //! brings no third-party package. See blaze-format-core's crate docs for the format.
 //!
@@ -12,11 +12,10 @@
 //!
 //! # `core` only, and the `std` feature
 //!
-//! The crate is `#![no_std]`. What it writes it writes into a buffer in the caller's allocator
-//! (`blaze_own::Vec<u8, A>`: [`Writer`]`<`[`Own`]`<A>>`, [`cursor::Put`] on `blaze_own::Vec`),
-//! and [`Persist`] takes its writer explicitly. The `std` feature, on by default until every
-//! caller is ported (D170), keeps the deprecated forms on the global heap: `Aligned`,
-//! `Writer::on_the_global_heap_until_ported` and `Put` for `std`'s `Vec<u8>`. [`Spans`] holds its spans in the caller's allocator.
+//! The crate is `#![no_std]`. Use [`cursor::Put`] with `(&mut cap::Vec<u8>, Alloc<'_>)`.
+//! [`Persist`] takes its writer explicitly. [`Spans`] owns the allocator used to grow and
+//! free its capability vector. The default `std` feature keeps the deprecated global heap
+//! forms available until their callers migrate (D170), including `Put` for `std`'s `Vec<u8>`.
 // Tests use std's collections and printing; the crate itself sees `std` only under its feature.
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), forbid(unsafe_code))]
@@ -35,7 +34,9 @@ pub mod zero_copy;
 use core::alloc::Allocator;
 use core::mem::offset_of;
 
+use blaze_format_core::derive_record::usize_to_u64;
 use blaze_ids::ContentId;
+use blaze_own::{Erased, cap};
 
 // Every public item of blaze-format-core, named one by one: a path of this crate is a promise
 // to the hundred crates that use it, so none appears or goes by a glob.
@@ -65,12 +66,21 @@ record! {
 /// (`blaze_own::SharedAlloc`). Reading needs none of it ([`SpansRef`]).
 pub struct Spans<A: Allocator> {
     pub anchor: ContentId,
-    pub spans: blaze_own::Vec<RelSpan, A>,
+    spans: cap::Vec<RelSpan>,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for Spans<A> {
+    fn drop(&mut self) {
+        // Keep the vector paired with the allocator that grew it through teardown.
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.spans.clear_and_free() }
+    }
 }
 
 impl<A: Allocator> PartialEq for Spans<A> {
     fn eq(&self, other: &Spans<A>) -> bool {
-        self.anchor == other.anchor && self.spans.as_slice() == other.spans.as_slice()
+        self.anchor == other.anchor && self.as_slice() == other.as_slice()
     }
 }
 
@@ -78,29 +88,32 @@ impl<A: Allocator> Eq for Spans<A> {}
 
 impl<A: Allocator> core::fmt::Debug for Spans<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Spans").field("anchor", &self.anchor).field("spans", &self.spans.as_slice()).finish()
+        f.debug_struct("Spans").field("anchor", &self.anchor).field("spans", &self.as_slice()).finish()
     }
 }
 
 impl<A: Allocator> Spans<A> {
     /// An empty table of `anchor`'s spans in `alloc` (nothing allocated until a span is pushed).
     pub fn new_in(anchor: ContentId, alloc: A) -> Spans<A> {
-        Spans { anchor, spans: blaze_own::Vec::new_in(alloc) }
+        Spans { anchor, spans: cap::Vec::new(), alloc }
+    }
+
+    /// All spans in index order.
+    pub fn as_slice(&self) -> &[RelSpan] {
+        self.spans.as_slice()
     }
 
     /// Adds a span `len` bytes long, `start` bytes from the anchor's start.
     pub fn push(&mut self, start: u32, len: u32) -> SpanRef {
         let index = u32::try_from(self.spans.len()).expect("an anchor of 2^32 spans");
-        self.spans.push(RelSpan { start, len });
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.spans.push(RelSpan { start, len }) };
         SpanRef { anchor: self.anchor, index }
     }
 
     /// The span `span` names, `None` for a span of another anchor or past this table.
     pub fn get(&self, span: SpanRef) -> Option<RelSpan> {
-        match span.anchor == self.anchor {
-            true => self.spans.get(span.index as usize).copied(),
-            false => None,
-        }
+        SpansRef { anchor: self.anchor, spans: self.as_slice() }.get(span)
     }
 }
 
@@ -113,17 +126,18 @@ pub struct SpansRef<'a> {
 
 impl SpansRef<'_> {
     pub fn get(&self, span: SpanRef) -> Option<RelSpan> {
-        match span.anchor == self.anchor {
-            true => self.spans.get(span.index as usize).copied(),
-            false => None,
+        if span.anchor != self.anchor {
+            return None;
         }
+        let Ok(index) = usize::try_from(span.index) else { return None };
+        self.spans.get(index).copied()
     }
 
     /// An owned copy in `alloc`, asked for by name.
     pub fn to_spans_in<A: Allocator>(&self, alloc: A) -> Spans<A> {
-        let mut spans = blaze_own::Vec::with_capacity_in(self.spans.len(), alloc);
-        spans.extend_from_slice(self.spans);
-        Spans { anchor: self.anchor, spans }
+        let erased = Erased::new(&alloc);
+        let spans = with alloc = erased.handle() { cap::Vec::from_slice(self.spans) };
+        Spans { anchor: self.anchor, spans, alloc }
     }
 }
 
@@ -142,9 +156,9 @@ impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
     type Ref<'a> = SpansRef<'a>;
 
     fn write<P: WriterIn>(&self, out: &mut Writer<P>) -> u64 {
-        let spans = out.push_slice(self.spans.as_slice());
+        let spans = out.push_slice(self.as_slice());
         let at = out.next::<SpansRoot>();
-        let field = at + offset_of!(SpansRoot, spans) as u64;
+        let field = at + usize_to_u64(offset_of!(SpansRoot, spans));
         let root = SpansRoot {
             anchor: self.anchor,
             spans: Slice::between(field, spans, self.spans.len()),

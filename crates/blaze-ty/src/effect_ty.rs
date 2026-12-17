@@ -965,17 +965,29 @@ impl CapClassId {
     /// Single-bit mask identifying this class within a 16-bit classifier mask.
     #[inline]
     pub const fn bit(self) -> u16 {
-        1u16 << (self as u8)
+        match self {
+            Self::Root => 1,
+            Self::Io => 1 << 1,
+            Self::IoFs => 1 << 2,
+            Self::IoNet => 1 << 3,
+            Self::Alloc => 1 << 4,
+            Self::LocalRegion => 1 << 5,
+            Self::ThreadLocal => 1 << 6,
+            Self::NonPortable => 1 << 7,
+            Self::Control => 1 << 8,
+            Self::Clock => 1 << 9,
+            Self::Rng => 1 << 10,
+        }
     }
 
     /// Returns `true` iff `self` is equal to `ancestor` or strictly nested below `ancestor` in
     /// the capability classifier tree (`self <: ancestor`).
     #[inline]
     pub const fn is_sub_class(self, ancestor: Self) -> bool {
-        let target = ancestor as u8;
+        let target = ancestor.bit();
         let mut cur = Some(self);
         while let Some(node) = cur {
-            if (node as u8) == target {
+            if node.bit() == target {
                 return true;
             }
             cur = node.parent();

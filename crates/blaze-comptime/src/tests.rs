@@ -1027,7 +1027,7 @@ fn stderr_cap_and_facts_findings_caps_and_sorted_output_root() {
     exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
 
     // Stream::Err large write slices down to `most_log = 8` without allocating oversized buffer.
-    let big: StdVec<u8> = (0..1024u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let big: StdVec<u8> = (b'a'..=b'z').cycle().take(1024).collect();
     assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::Write { stream: Stream::Err, bytes: &big }).unwrap(), Some(Ans::Done));
     assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &Call::Write { stream: Stream::Err, bytes: b"1234" }).unwrap(), Some(Ans::Done));
 

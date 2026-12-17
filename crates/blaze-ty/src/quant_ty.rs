@@ -15,6 +15,8 @@
 
 use core::fmt;
 
+use blaze_int::Cast;
+
 use crate::ids::{FloatTy, IntTy, UintTy};
 
 /// An arbitrary-width integer primitive outside the standard byte widths (`8, 16, 32, 64, 128`).
@@ -160,7 +162,7 @@ impl SubByteInt {
     /// Standalone ABI storage size in bytes (smallest power-of-two byte container: `1, 2, 4, 8, 16`).
     #[inline]
     pub const fn storage_bytes(self) -> u32 {
-        (self.storage_bits() / 8) as u32
+        Cast::<u8, u32>::widen(self.storage_bits() / 8)
     }
 
     /// Standalone ABI alignment in bytes on 64-bit targets (equals [`Self::storage_bytes`]).
@@ -184,7 +186,8 @@ impl SubByteInt {
     #[inline]
     pub const fn max_value(self) -> i128 {
         // Form the mask unsigned so u127 never evaluates i128::MIN - 1.
-        (self.bit_mask() >> (self.signed as u8)) as i128
+        let mask = self.bit_mask();
+        (if self.signed { mask >> 1 } else { mask }).cast_signed()
     }
 
     /// Low `bits`-wide mask `(1 << bits) - 1`.
@@ -212,7 +215,7 @@ impl SubByteInt {
     /// Compact payload code stored in `blaze-ty::Tys` column `a`.
     #[inline]
     pub const fn code(self) -> u32 {
-        ((self.signed as u32) << 8) | (self.bit_width() as u32)
+        u32::from_le_bytes([self.bit_width(), if self.signed { 1 } else { 0 }, 0, 0])
     }
 
     /// Decodes a [`Self::code`] payload back into a validated [`SubByteInt`].
@@ -222,7 +225,7 @@ impl SubByteInt {
             return None;
         }
         let signed = (code >> 8) != 0;
-        let bits = (code & 0xff) as u8;
+        let [bits, ..] = code.to_le_bytes();
         Self::new(bits, signed)
     }
 }
@@ -612,7 +615,7 @@ impl NumericTy {
         match self {
             Self::SubByteInt(sb) => sb.storage_bytes(),
             Self::SmallFloat(sf) => sf.storage_bytes(),
-            Self::Int(_) | Self::Uint(_) | Self::Float(_) => (self.bit_width(ptr_bits) as u32) / 8,
+            Self::Int(_) | Self::Uint(_) | Self::Float(_) => Cast::<u8, u32>::widen(self.bit_width(ptr_bits)) / 8,
         }
     }
 
@@ -706,7 +709,7 @@ pub const fn classify_cast(src: NumericTy, dst: NumericTy, ptr_bits: u8) -> Cast
                 // `2^(sb-1) - 1` needs `sb - 1 <= p`.
                 let sig_bits = df.frac_bits + 1;
                 let needed_sig = if s_signed { sb - 1 } else { sb };
-                let needed_exp = (sb - 1) as i32;
+                let needed_exp = Cast::<u8, i32>::widen(sb - 1);
                 if needed_sig <= sig_bits && needed_exp <= df.max_exp {
                     CastKind::LosslessWiden
                 } else {

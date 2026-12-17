@@ -9,7 +9,6 @@ use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 
 use crate::ALIGN;
-use crate::cursor::Reader;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZeroCopyError {
@@ -49,42 +48,85 @@ pub trait FlatPod: private::Sealed + Copy + 'static {
     fn encode_le(self) -> Self::Bytes;
 }
 
-macro_rules! integer {
-    ($ty:ty, $n:literal, $tag:literal) => {
-        const _: () = assert!(size_of::<$ty>() == $n);
-        impl private::Sealed for $ty {}
-        impl FlatPod for $ty {
-            type Bytes = [u8; $n];
-            const TAG: u16 = $tag;
-            fn decode_le(bytes: Self::Bytes) -> Self { Self::from_le_bytes(bytes) }
-            fn encode_le(self) -> Self::Bytes { self.to_le_bytes() }
-        }
-    };
+impl private::Sealed for u8 {}
+impl FlatPod for u8 {
+    type Bytes = [u8; 1];
+    const TAG: u16 = 1;
+    fn decode_le(bytes: Self::Bytes) -> Self { Self::from_le_bytes(bytes) }
+    fn encode_le(self) -> Self::Bytes { self.to_le_bytes() }
 }
 
-integer!(u8, 1, 1);
-integer!(u16, 2, 2);
-integer!(u32, 4, 3);
-integer!(u64, 8, 4);
-integer!(i32, 4, 5);
-integer!(i64, 8, 6);
-
-macro_rules! octets {
-    ($n:literal, $tag:literal) => {
-        impl private::Sealed for [u8; $n] {}
-        impl FlatPod for [u8; $n] {
-            type Bytes = [u8; $n];
-            const TAG: u16 = $tag;
-            fn decode_le(bytes: Self::Bytes) -> Self { bytes }
-            fn encode_le(self) -> Self::Bytes { self }
-        }
-    };
+impl private::Sealed for u16 {}
+impl FlatPod for u16 {
+    type Bytes = [u8; 2];
+    const TAG: u16 = 2;
+    fn decode_le(bytes: Self::Bytes) -> Self { Self::from_le_bytes(bytes) }
+    fn encode_le(self) -> Self::Bytes { self.to_le_bytes() }
 }
 
-octets!(4, 7);
-octets!(8, 8);
-octets!(16, 9);
-octets!(32, 10);
+impl private::Sealed for u32 {}
+impl FlatPod for u32 {
+    type Bytes = [u8; 4];
+    const TAG: u16 = 3;
+    fn decode_le(bytes: Self::Bytes) -> Self { Self::from_le_bytes(bytes) }
+    fn encode_le(self) -> Self::Bytes { self.to_le_bytes() }
+}
+
+impl private::Sealed for u64 {}
+impl FlatPod for u64 {
+    type Bytes = [u8; 8];
+    const TAG: u16 = 4;
+    fn decode_le(bytes: Self::Bytes) -> Self { Self::from_le_bytes(bytes) }
+    fn encode_le(self) -> Self::Bytes { self.to_le_bytes() }
+}
+
+impl private::Sealed for i32 {}
+impl FlatPod for i32 {
+    type Bytes = [u8; 4];
+    const TAG: u16 = 5;
+    fn decode_le(bytes: Self::Bytes) -> Self { Self::from_le_bytes(bytes) }
+    fn encode_le(self) -> Self::Bytes { self.to_le_bytes() }
+}
+
+impl private::Sealed for i64 {}
+impl FlatPod for i64 {
+    type Bytes = [u8; 8];
+    const TAG: u16 = 6;
+    fn decode_le(bytes: Self::Bytes) -> Self { Self::from_le_bytes(bytes) }
+    fn encode_le(self) -> Self::Bytes { self.to_le_bytes() }
+}
+
+impl private::Sealed for [u8; 4] {}
+impl FlatPod for [u8; 4] {
+    type Bytes = Self;
+    const TAG: u16 = 7;
+    fn decode_le(bytes: Self::Bytes) -> Self { bytes }
+    fn encode_le(self) -> Self::Bytes { self }
+}
+
+impl private::Sealed for [u8; 8] {}
+impl FlatPod for [u8; 8] {
+    type Bytes = Self;
+    const TAG: u16 = 8;
+    fn decode_le(bytes: Self::Bytes) -> Self { bytes }
+    fn encode_le(self) -> Self::Bytes { self }
+}
+
+impl private::Sealed for [u8; 16] {}
+impl FlatPod for [u8; 16] {
+    type Bytes = Self;
+    const TAG: u16 = 9;
+    fn decode_le(bytes: Self::Bytes) -> Self { bytes }
+    fn encode_le(self) -> Self::Bytes { self }
+}
+
+impl private::Sealed for [u8; 32] {}
+impl FlatPod for [u8; 32] {
+    type Bytes = Self;
+    const TAG: u16 = 10;
+    fn decode_le(bytes: Self::Bytes) -> Self { bytes }
+    fn encode_le(self) -> Self::Bytes { self }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -268,28 +310,36 @@ pub struct FlatSectionDir<'a> {
     entries: &'a [[u8; ENTRY]],
 }
 
+fn length_overflow(_: core::num::TryFromIntError) -> ZeroCopyError {
+    LengthOverflow
+}
+
 fn entry(bytes: &[u8; ENTRY]) -> Result<(usize, usize, usize, u16), ZeroCopyError> {
-    let mut r = Reader::new(bytes);
-    let offset = usize::try_from(r.u64().map_err(|_| Truncated)?).map_err(|_| LengthOverflow)?;
-    let count = r.u32().map_err(|_| Truncated)? as usize;
-    let width = usize::from(r.u16().map_err(|_| Truncated)?);
-    let tag = r.u16().map_err(|_| Truncated)?;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *bytes;
+    let offset = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let offset = usize::try_from(offset).map_err(length_overflow)?;
+    let count = usize::try_from(u32::from_le_bytes([i, j, k, l])).map_err(length_overflow)?;
+    let width = usize::from(u16::from_le_bytes([m, n]));
+    let tag = u16::from_le_bytes([o, p]);
     Ok((offset, count, width, tag))
 }
 
 impl<'a> FlatSectionDir<'a> {
     pub fn from_bytes(bytes: &'a [u8], magic: [u8; 8]) -> Result<Self, ZeroCopyError> {
-        let mut r = Reader::new(bytes);
-        if r.array::<8>().map_err(|_| Truncated)? != &magic {
+        let (prefix, rest) = bytes.split_first_chunk::<8>().ok_or(Truncated)?;
+        if prefix != &magic {
             return Err(BadMagic);
         }
-        if r.u16().map_err(|_| Truncated)? != VERSION {
+        let (version, rest) = rest.split_first_chunk().ok_or(Truncated)?;
+        if u16::from_le_bytes(*version) != VERSION {
             return Err(UnsupportedVersion);
         }
-        if r.u16().map_err(|_| Truncated)? != ENDIAN {
+        let (endian, rest) = rest.split_first_chunk().ok_or(Truncated)?;
+        if u16::from_le_bytes(*endian) != ENDIAN {
             return Err(UnsupportedEndian);
         }
-        let count = r.u32().map_err(|_| Truncated)? as usize;
+        let count = rest.first_chunk().ok_or(Truncated)?;
+        let count = usize::try_from(u32::from_le_bytes(*count)).map_err(length_overflow)?;
         let mut next = end_of(HEADER, count, ENTRY)?;
         let entries = bytes.get(HEADER..next).ok_or(Truncated)?.as_chunks::<ENTRY>().0;
         for record in entries {
@@ -339,7 +389,7 @@ pub struct FlatSectionWriter<'a> {
 impl<'a> FlatSectionWriter<'a> {
     pub fn new(bytes: &'a mut [u8], magic: [u8; 8], count: usize) -> Result<Self, ZeroCopyError> {
         let header_end = end_of(HEADER, count, ENTRY)?;
-        let n = u32::try_from(count).map_err(|_| LengthOverflow)?;
+        let n = u32::try_from(count).map_err(length_overflow)?;
         if header_end > bytes.len() {
             return Err(Truncated);
         }
@@ -354,16 +404,18 @@ impl<'a> FlatSectionWriter<'a> {
         if self.index == self.header_end {
             return Err(SectionCount);
         }
-        let count = u32::try_from(column.len()).map_err(|_| LengthOverflow)?;
+        let count = u32::try_from(column.len()).map_err(length_overflow)?;
+        let offset = u64::try_from(self.next).map_err(length_overflow)?;
+        let width = u16::try_from(T::SIZE).map_err(length_overflow)?;
         let end = end_of(self.next, column.len(), T::SIZE)?;
         let next = align_up(end, ALIGN)?;
         if next > self.bytes.len() {
             return Err(Truncated);
         }
         let row = &mut self.bytes[self.index..self.index + ENTRY];
-        row[..8].copy_from_slice(&(self.next as u64).to_le_bytes());
+        row[..8].copy_from_slice(&offset.to_le_bytes());
         row[8..12].copy_from_slice(&count.to_le_bytes());
-        row[12..14].copy_from_slice(&(T::SIZE as u16).to_le_bytes());
+        row[12..14].copy_from_slice(&width.to_le_bytes());
         row[14..].copy_from_slice(&T::TAG.to_le_bytes());
         for (chunk, value) in self.bytes[self.next..end].chunks_exact_mut(T::SIZE).zip(column) {
             chunk.copy_from_slice(value.encode_le().as_ref());

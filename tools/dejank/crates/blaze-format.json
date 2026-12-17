@@ -1,6 +1,7 @@
 {
   "crate": "blaze-format",
   "status": "clean",
+  "edition_2026_11_ready": false,
   "wave": 2,
   "last_pr": 3906,
   "fixed": [
@@ -24,9 +25,61 @@
         "crates/blaze-format/src/lib.rs",
         "crates/blaze-format/src/wire_codec.rs"
       ]
+    },
+    {
+      "lane": "H489",
+      "severity": "P2",
+      "summary": "Removed FrameBytes and the private Bytes trait, implemented Put directly for the capability tuple, replaced numeric casts and expanded both FlatPod macros.",
+      "mechanism": "Preserved const wire tags, modular positions and low-bit encodings. Fixed-width directory reads report truncation directly. Integer range failures retain LengthOverflow or TooLarge. Spans now owns a private capability vector with as_slice() access and allocator-backed teardown. No workspace callers used the old field. Migrated dictionary, architecture transform and LZ77 scratch to guarded capability buffers, reused decoded dictionary bytes and replaced fixed-size test buffers with arrays. LZ77 run length errors now include the inline bytes in the reported maximum.",
+      "files": [
+        "crates/blaze-format/src/cursor/frame.rs",
+        "crates/blaze-format/src/cursor.rs",
+        "crates/blaze-format/src/cursor/tests.rs",
+        "crates/blaze-format/src/lib.rs",
+        "crates/blaze-format/src/tests.rs",
+        "crates/blaze-format/src/wire_codec.rs",
+        "crates/blaze-format/src/zero_copy.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Move std::vec::Vec<u8> Put callers to the capability tuple before removing the std adapter.",
+      "files": [
+        "crates/blaze-format/src/cursor.rs"
+      ],
+      "blocked_by": "blaze-proc-macro writes sandbox replies and test requests into standard vectors.",
+      "call_sites": [
+        "crates/blaze-proc-macro/src/spawn_route.rs:618-620",
+        "crates/blaze-proc-macro/src/comptime_script_tests.rs:1163-1176"
+      ]
+    },
+    {
+      "severity": "P2",
+      "summary": "Migrate wire codec output buffers, associated scratch paths and round-trip tests together.",
+      "files": [
+        "crates/blaze-format/src/wire_codec.rs"
+      ],
+      "blocked_by": "blaze-remote passes blaze_own::Vec<u8, A> to encode_payload and decode_payload.",
+      "call_sites": [
+        "crates/blaze-remote/src/wire_segment.rs:215",
+        "crates/blaze-remote/src/wire_segment.rs:250",
+        "crates/blaze-remote/src/wire_segment.rs:539",
+        "crates/blaze-remote/src/wire_segment.rs:802"
+      ]
+    },
+    {
+      "severity": "P3",
+      "summary": "Retained the public blaze_own::Vec<u8, A> Put adapter and its differential tests. No external workspace call site was found.",
+      "files": [
+        "crates/blaze-format/src/cursor.rs",
+        "crates/blaze-format/src/cursor/tests.rs",
+        "crates/blaze-format/src/own_tests.rs"
+      ],
+      "blocked_by": "Retiring the adapter requires replacing its stored-allocator LEB128 comparisons. Separately, WriterIn for Own<A> still returns this vector in crates/blaze-format-core/src/writer.rs:58."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],

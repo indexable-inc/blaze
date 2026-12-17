@@ -52,7 +52,8 @@ mod reference {
         }
 
         pub fn bytes(&mut self) -> Option<&'a [u8]> {
-            let len = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(self.take(4)?.try_into().unwrap());
+            let Ok(len) = usize::try_from(len) else { return None };
             self.take(len)
         }
 

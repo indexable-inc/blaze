@@ -14,7 +14,7 @@
 //!
 //! The LSDA is the Itanium C++ ABI's exception table in exactly the form the pinned library's
 //! personality routine parses (library/std/src/sys/personality/dwarf/eh.rs, `find_eh_action`,
-//! nightly-2026-10-27). Its steps, quoted, and what is written for each:
+//! nightly-2026-10-27). Its steps and what is written for each:
 //!
 //! - `let start_encoding = reader.read::<u8>(); if start_encoding != DW_EH_PE_omit {..} else
 //!   { func_start }`: `DW_EH_PE_omit`, so landings are offsets from the function's start.
@@ -28,7 +28,7 @@
 //!   by cs_start, so if we've passed the ip, we may stop searching").
 //! - `if cs_lpad == 0 { return Ok(EHAction::None) }`: [`Action::Continue`].
 //! - `if cs_action_entry == 0 { EHAction::Cleanup(lpad) }`: [`Action::Cleanup`].
-//! - `let action_record = action_table.offset(cs_action_entry as isize - 1)`, then
+//! - A nonzero `cs_action_entry` is a one-based byte offset into the action table. Read
 //!   `ttype_index = read_sleb128(); next_action = read_sleb128();` with `ttype_index > 0`
 //!   `EHAction::Catch` and negative `EHAction::Filter`: [`Action::Catch`] is the record
 //!   `(1, 0)` (type 1: the catch-all, a null entry in the type table), [`Action::Terminate`]
