@@ -115,6 +115,15 @@
         "crates/blaze-ids/src/producer.rs",
         "crates/blaze-ids/src/std_hash.rs"
       ]
+    },
+    {
+      "lane": "H484",
+      "severity": "P1",
+      "summary": "Prevent a stale Merkle root after a refused node allocation in Keyed::set.",
+      "mechanism": "Count new branches along the insertion path and reserve their storage before changing the leaf. A FailAt regression checks the entries, node count and root after unwind, then compares a retry with a full rebuild.",
+      "files": [
+        "crates/blaze-ids/src/keyed.rs"
+      ]
     }
   ],
   "open": [],
@@ -133,6 +142,7 @@
     "H254 static audit found no #4086 source changes or broken callers. Replaced four div_ceil calls, one is_none_or and twelve as_chunks calls. Other requested Stage-0 patterns clear. Checked BLAKE3 lane bounds, CRC byte order and tails, and slot publication. No new ordering issue or D180/libSystem change.",
     "H269 static audit. Replaced split_first_chunk and pointer addr for Stage-0. Interning advances the index after slot publication. Fuse encoding reserves the full record, bit ranges check capacity and batch hashing reserves scratch before output changes. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked.",
     "H313 static six-rule audit. Reworked BLAKE3 batches, CRC32C, bitsets, producer rows and key and extent framing with bounded access and explicit byte order. Retained bounded const table indexing and SIMD permutation indices where Stage-0 lacks const slice getters. Fuse8 sizing retains bounded floating-point rounding. Kept guards for bit capacity, Fuse8 slot space, key-field completion, manifest validation, BLAKE3 batch grouping and invalid or exhausted interner identities to prevent incorrect IDs or out-of-bounds access. Zero production #[allow( attributes remain. No compilation or tests run.",
-    "H437 static audit. RegionVec 0→0, macro_rules! 4→0, as casts 0→0, production expect calls 16→0. Edition blockers include 33 const index expressions (BLAKE3 3, bits 10, CRC 15, producer 5), 14 all-public structs with explicit Rust derives and 5 unsafe blocks (BLAKE3 1, CRC 4) whose cfg_attr expectations are conditional. Builds, tests and lint execution excluded in Horde mode."
+    "H437 static audit. RegionVec 0→0, macro_rules! 4→0, as casts 0→0, production expect calls 16→0. Edition blockers include 33 const index expressions (BLAKE3 3, bits 10, CRC 15, producer 5), 14 all-public structs with explicit Rust derives and 5 unsafe blocks (BLAKE3 1, CRC 4) whose cfg_attr expectations are conditional. Builds, tests and lint execution excluded in Horde mode.",
+    "H484 static audit. The four #4316 expansions preserve bit indices, scalar and tuple encodings and producer rows. Checked ordinal sentinels, interner block exhaustion, extent bounds and SIMD dispatch. Fixed a pre-existing failure during Merkle updates. Compilation and tests unchecked in Horde mode."
   ]
 }

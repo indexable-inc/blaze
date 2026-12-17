@@ -515,8 +515,8 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
             return;
         }
         let tick = ring.seen();
-        // Off the recorded stack, report the PC alone. Bound local reads to
-        // the interrupted thread's live frames if the kernel denies copies.
+        // Off the recorded stack, report the PC alone. Bound kernel copies
+        // to the interrupted thread's live frames.
         let fp = if alternate || at.sp < low || at.sp >= top { 0 } else { at.fp };
         let regs = Regs { pc: at.pc, fp, sp: at.sp };
         let stack = Stack { low: at.sp, high: top };

@@ -879,8 +879,9 @@ impl Region {
     /// region counted by ranges back to the kernel, and says how many bytes went: the store's
     /// pool evicting a batch of pages no one pins. The region's tag falls by those bytes now, as the system's own count does:
     ///
-    /// - Linux: `MADV_DONTNEED`, every 256 ranges one `process_madvise` of this process, so a
-    ///   batch costs one TLB flush. The pages read zeros when next touched.
+    /// - Linux: `MADV_DONTNEED`, up to 256 complete ranges per `process_madvise` within the
+    ///   kernel's iovec byte limit. Larger single runs use `madvise` directly. The pages
+    ///   read zeros when next touched.
     /// - macOS: `MADV_FREE_REUSABLE` per range, out of `phys_footprint` at once; their bytes are
     ///   unspecified until [`Region::reuse`] and a write.
     /// - Windows: `MEM_DECOMMIT` per range. A decommitted page faults when read, so there an
@@ -890,8 +891,8 @@ impl Region {
     /// Never plain `MADV_FREE`, which the kernel goes on counting (rule `one-memory-measure`).
     ///
     /// The ranges go in order, and the kernel's refusal stops the call: the bytes given back are
-    /// those of the ranges of a prefix of `ranges`, each whole, and the rest stay resident and
-    /// counted. That costs memory, not correctness, and the owner finds which went by summing
+    /// those of the ranges of a prefix of `ranges`, each whole. A partially advised range
+    /// stays fully counted and may be retried. The owner finds which went by summing
     /// lengths. Adjacent ranges are best merged by the owner first: a range is an `iovec`.
     ///
     /// # Errors

@@ -583,10 +583,14 @@ fn region_column_drops_each_value_once() {
     assert_eq!(column.last().expect("one").value, 59);
     column.truncate(59);
     assert_eq!(drops.get(), 41);
+    assert_eq!(column.len(), 59);
+    column.push(Counted { value: 100, drops: Rc::clone(&drops) });
+    assert_eq!(column.last().expect("reused slot").value, 100);
     drop(column);
-    assert_eq!(drops.get(), 100);
+    assert_eq!(drops.get(), 101);
 }
 
+#[cfg(panic = "unwind")]
 #[test]
 fn region_column_truncate_drops_the_tail_once_on_unwind() {
     struct Item<'a>(&'a Cell<u32>, bool);
@@ -2869,6 +2873,29 @@ fn slab_matches_a_model_and_detects_stale_handles() {
     model.sort_unstable_by_key(|&(h, _)| h);
     assert_eq!(listed, model);
     assert!(slab.slots() <= 1 << 16);
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn slab_never_reissues_a_handle_exposed_by_a_panicking_constructor() {
+    let mut slab = Slab::<u32>::new(1, Tag::Io).expect("reserve");
+    // First a new slot, then one returned by remove.
+    for value in [11, 22] {
+        let mut escaped = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slab.insert_with(|handle| {
+                escaped = Some(handle);
+                panic!("constructor failed after publishing its handle");
+            })
+        }));
+        assert!(result.is_err());
+        assert!(slab.is_empty());
+        let stale = escaped.expect("constructor saw the handle");
+        let live = slab.insert(value);
+        assert_eq!(live.index(), stale.index());
+        assert_eq!(slab.remove(stale), None);
+        assert_eq!(slab.remove(live), Some(value));
+    }
 }
 
 #[test]

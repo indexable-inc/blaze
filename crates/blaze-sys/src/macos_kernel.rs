@@ -250,6 +250,11 @@ impl Calls for Public {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: MachTime) -> Result<(), Errno> {
+        // The absolute clock's origin is already expired. libSystem instead
+        // treats zero as an invalid argument (os/os_sync_wait_on_address.h).
+        if deadline.0 == 0 {
+            return Err(Errno::TimedOut);
+        }
         // SAFETY: `word` is a live aligned 4-byte word the kernel only reads; the call blocks
         // until a wake of its address, a signal or `deadline`, and keeps no pointer after.
         let got = unsafe {
@@ -970,6 +975,14 @@ mod tests {
             let e = trap.now_ns().unwrap();
             assert!(e >= d && e.abs_diff(Public.now_ns().unwrap()) < 1_000_000);
         }
+    }
+
+    #[test]
+    fn zero_deadline_is_already_expired() {
+        let word = AtomicU32::new(7);
+        assert_eq!(Public.wait(&word, 7, MachTime(0)), Err(Errno::TimedOut));
+        let kernel = Kernel::new(&facts()).unwrap();
+        assert_eq!(kernel.wait(&word, 7, MachTime(0)), Err(Errno::TimedOut));
     }
 
     /// Errors agree too: each strategy reports a closed descriptor as `EBADF`, by `errno` for

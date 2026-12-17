@@ -156,6 +156,15 @@
         "crates/blaze-hash/src/shared.rs",
         "crates/blaze-hash/src/unmanaged_map.rs"
       ]
+    },
+    {
+      "lane": "H484",
+      "severity": "P2",
+      "summary": "Correct the adaptive key test under blaze_check.",
+      "mechanism": "Split the assertions by configuration. Two distinct draws must pass through unchanged in ordinary builds and both must return MODEL_KEY under the model checker. Production key selection is unchanged.",
+      "files": [
+        "crates/blaze-hash/src/adaptive/drawn.rs"
+      ]
     }
   ],
   "open": [
@@ -185,6 +194,7 @@
     "H254 static audit found no broken callers of #4086, which preserved hash signatures. Replaced eight div_ceil calls and one is_none_or. Other requested Stage-0 patterns clear. Reviewed shard bounds, acquire/release publication and locking. No new ordering issue or D180/libSystem change.",
     "H269 static audit. Replaced slice chunk splits for Stage-0. Ordered maps defer index replacement until dense growth succeeds. Shared constructors guard shards through reservation. Shared writes reserve retirement storage before unlinking entries or publishing replacement tables. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked.",
     "H313 static six-rule audit. Fold and SipHash use checked splits and array patterns. Map cleanup uses a private Stage-0 unwind guard, and shared tables use explicit pointers. Kept Index failures for absent keys or entries, capacity and allocation failures in infallible operations, and the shared shard lock stall guard. The internal_features allowance applies only to tests. No compilation or tests run.",
-    "H437 static source audit including tests. RegionVec 0→0, macro_rules! 17→0, as casts 0→0. RedundantAutoDerive covers 29 trait entries on 9 structs, including the two unit states, six option types and OccupiedError. Keep explicit Rust derives until the edition switch. Compilation, tests, lint execution and linked parity unchecked."
+    "H437 static source audit including tests. RegionVec 0→0, macro_rules! 17→0, as casts 0→0. RedundantAutoDerive covers 29 trait entries on 9 structs, including the two unit states, six option types and OccupiedError. Keep explicit Rust derives until the edition switch. Compilation, tests, lint execution and linked parity unchecked.",
+    "H484 static audit. No #4316 expansion defect found. Reviewed probe termination, tombstone accounting, table layouts and unwind paths. Corrected a pre-existing model test assumption. Compilation and tests unchecked in Horde mode."
   ]
 }

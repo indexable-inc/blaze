@@ -1119,11 +1119,12 @@ pub(crate) const EVICT_BATCH: usize = 256;
 /// Advance `given` before each trailing timing hook so unwind retains the completed prefix.
 /// The ranges go in order and a
 /// refusal stops the call, so the bytes given back are those of a prefix of `ranges`, each range
-/// whole; a refused range leaves its pages resident, which costs memory and not correctness.
+/// whole. Any partially advised range remains charged until a complete retry.
 ///
 /// - Linux: `MADV_DONTNEED`, so the pages leave the resident set and the cgroup's charge now and
-///   read zeros when next touched. Each [`EVICT_BATCH`] ranges are one `process_madvise` of this
-///   process (`PIDFD_SELF_THREAD_GROUP`, no descriptor to open or leak into a child), which
+///   read zeros when next touched. Up to [`EVICT_BATCH`] ranges fitting Linux's iovec byte
+///   limit are one `process_madvise` of this process (`PIDFD_SELF_THREAD_GROUP`, no
+///   descriptor to open or leak into a child), which
 ///   gathers the TLB once for the whole call (`vector_madvise` in `mm/madvise.c`) rather than
 ///   flushing every core running the process once per range, and takes the `mmap_lock` for
 ///   reading. It returns the bytes of the leading ranges it finished, which is this function's
@@ -1145,16 +1146,35 @@ pub(crate) const EVICT_BATCH: usize = 256;
 /// meanwhile (only [`crate::racy`]'s atomic copies, which may see any bytes).
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>], given: &mut usize) {
-    for batch in ranges.chunks(EVICT_BATCH) {
-        let mut iov = [[0usize; 2]; EVICT_BATCH];
-        let Some(entries) = iov.get_mut(..batch.len()) else { break };
-        let mut want = 0usize;
-        for (slot, range) in entries.iter_mut().zip(batch) {
-            let Some(addr) = base.as_ptr().addr().checked_add(range.start) else { return };
-            *slot = [addr, range.len()];
-            let Some(total) = want.checked_add(range.len()) else { return };
-            want = total;
+    // Linux caps the aggregate iovec length at MAX_RW_COUNT. Crossing that
+    // boundary can cut the last range in two, but our caller releases only
+    // whole ranges. Use plain madvise for a run too large even on its own.
+    let max_bytes = crate::align::align_down(crate::index(0x7fff_ffff), page_size());
+    let mut remaining = ranges;
+    while let Some((first, tail)) = remaining.split_first() {
+        // Empty ranges need no advice, even at the one-past-end address.
+        if first.is_empty() {
+            remaining = tail;
+            continue;
         }
+        let mut iov = [[0usize; 2]; EVICT_BATCH];
+        let mut count = 0;
+        let mut want = 0usize;
+        for (slot, range) in iov.iter_mut().zip(remaining) {
+            if range.is_empty() || (count != 0 && range.len() > max_bytes - want) {
+                break;
+            }
+            let Some(addr) = base.as_ptr().expose_provenance().checked_add(range.start) else { return };
+            *slot = [addr, range.len()];
+            count += 1;
+            want += range.len();
+            if want >= max_bytes {
+                break;
+            }
+        }
+        let (batch, rest) = remaining.split_at(count);
+        remaining = rest;
+        let Some(entries) = iov.get(..count) else { crate::sync::abort() };
         if given.checked_add(want).is_none() {
             break;
         }
@@ -1165,18 +1185,38 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
         // inside a live reservation of ours that nothing references, so dropping its pages
         // loses only bytes no one reads through a reference.
         let got = timed(Kind::Purge, || unsafe {
-            let result = blaze_sys::linux::process_madvise(
-                blaze_sys::linux::PIDFD_SELF_THREAD_GROUP,
-                entries,
-                Advice::DontNeed,
-            );
+            let result = if want > max_bytes {
+                let Some(ptr) = NonNull::new(base.as_ptr().wrapping_add(first.start)) else {
+                    crate::sync::abort();
+                };
+                madvise(ptr, want, Advice::DontNeed).map(|()| want)
+            } else {
+                blaze_sys::linux::process_madvise(
+                    blaze_sys::linux::PIDFD_SELF_THREAD_GROUP,
+                    entries,
+                    Advice::DontNeed,
+                )
+            };
             if let Ok(bytes) = result {
                 // The preflight above covers at most the requested bytes. A
                 // larger count cannot identify a released prefix.
                 if bytes > want {
                     crate::sync::abort();
                 }
-                *given += bytes;
+                // Keep a partially advised range charged so the caller can
+                // retry it in full without losing the suffix from accounting.
+                if bytes == want {
+                    *given += bytes;
+                } else {
+                    let mut complete = 0;
+                    for range in batch {
+                        if range.len() > bytes - complete {
+                            break;
+                        }
+                        complete += range.len();
+                    }
+                    *given += complete;
+                }
             }
             result
         });
@@ -1193,7 +1233,7 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
 /// all access, including atomic copies, until reuse and reinitialization.
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>], given: &mut usize) {
-    for range in ranges {
+    for range in ranges.iter().filter(|range| !range.is_empty()) {
         let Some(ptr) = NonNull::new(base.as_ptr().wrapping_add(range.start)) else { break };
         let Some(total) = given.checked_add(range.len()) else { break };
         // SAFETY: the caller retires all accesses to these whole pages,

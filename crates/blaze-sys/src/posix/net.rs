@@ -1234,6 +1234,11 @@ fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::Soc
             Ok(SockAddr::v6(v6.sin6_addr.s6_addr, u16::from_be(v6.sin6_port), v6.sin6_scope_id))
         }
         AF_UNIX => {
+            // The kernel rejects an oversized sockaddr_un even when its first
+            // bytes contain a valid pathname. Do not normalize it into a bind.
+            if len > size_of::<sockaddr_un>() {
+                return Err(Errno::Inval);
+            }
             // Linux's sun_path starts directly after ss_family, in storage's byte array.
             let given = len.saturating_sub(SUN_PATH_OFFSET);
             let mut path = [0u8; 108];
@@ -1367,6 +1372,10 @@ pub fn connect_unix(path: &[u8]) -> Result<super::io::OwnedFd, Errno> {
 #[blaze::nopanic]
 pub fn listen_unix(path: &[u8], backlog: c_int) -> Result<super::io::OwnedFd, Errno> {
     let (storage, socklen) = unix_sockaddr(path)?;
+    // Closing a bound Unix socket does not remove its filesystem entry.
+    if backlog < 0 {
+        return Err(Errno::Inval);
+    }
     #[cfg(target_os = "linux")]
     let raw = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)?;
     #[cfg(target_os = "macos")]
@@ -1875,6 +1884,21 @@ mod tests {
         let [a, b] = socketpair(AF_UNIX, kind, 0).expect("a socket pair");
         // SAFETY: socketpair transferred two distinct open descriptors to this test.
         unsafe { [OwnedFd::from_raw(a.raw()), OwnedFd::from_raw(b.raw())] }
+    }
+
+    #[test]
+    fn invalid_backlog_is_rejected_before_binding_the_path() {
+        // "." already exists, so an attempted bind would fail with an address error.
+        assert!(matches!(listen_unix(b".", -1), Err(Errno::Inval)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_address_length_must_fit_its_family() {
+        let (storage, _) = unix_sockaddr(b"socket").expect("short pathname");
+        let full = socklen_t::try_from(size_of::<sockaddr_un>()).expect("Unix address length");
+        assert!(linux_addr(&storage, full).is_ok());
+        assert!(matches!(linux_addr(&storage, full + 1), Err(Errno::Inval)));
     }
 
     #[cfg(target_os = "linux")]
