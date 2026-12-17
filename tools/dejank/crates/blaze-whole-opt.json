@@ -1,8 +1,8 @@
 {
   "crate": "blaze-whole-opt",
   "status": "dirty",
-  "wave": 3,
-  "last_pr": 3944,
+  "wave": 4,
+  "last_pr": 4078,
   "fixed": [
     {
       "pr": 3922,
@@ -19,7 +19,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4078,
       "lane": "H225",
       "severity": "P1",
       "summary": "Prevent panics from oversized public plan counts and remove unchecked access from ABI, layout and specialization passes.",

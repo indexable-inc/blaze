@@ -1,8 +1,8 @@
 {
   "crate": "blaze-new",
   "status": "dirty",
-  "wave": 3,
-  "last_pr": 4055,
+  "wave": 4,
+  "last_pr": 4078,
   "fixed": [
     {
       "pr": 3914,
@@ -21,7 +21,8 @@
       "mechanism": "Validate the explicit edition once for new and init and carry its spelling and PackageEdition into mk. Share validation with inherited and default editions. Add regression assertions for invalid Rust editions and missing bstd.",
       "files": [
         "crates/blaze-new/src/lib.rs"
-      ]
+      ],
+      "pr": 4078
     },
     {
       "lane": "H225",
@@ -30,7 +31,8 @@
       "mechanism": "Enumerate both flag combinations selecting a binary and both settings variants inside an existing repository. Track the first binary path by reference as for libraries, preserving duplicate diagnostics.",
       "files": [
         "crates/blaze-new/src/lib.rs"
-      ]
+      ],
+      "pr": 4078
     }
   ],
   "open": [

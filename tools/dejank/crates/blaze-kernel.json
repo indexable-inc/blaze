@@ -1,8 +1,8 @@
 {
   "crate": "blaze-kernel",
   "status": "dirty",
-  "wave": 4,
-  "last_pr": 4055,
+  "wave": 5,
+  "last_pr": 4078,
   "fixed": [
     {
       "pr": 3914,
@@ -52,7 +52,8 @@
         "crates/blaze-kernel/src/kernel.rs",
         "crates/blaze-kernel/src/egglog.rs",
         "crates/blaze-kernel/src/tests.rs"
-      ]
+      ],
+      "pr": 4078
     },
     {
       "lane": "H225",
@@ -67,7 +68,8 @@
         "crates/blaze-kernel/src/resource.rs",
         "crates/blaze-kernel/src/games.rs",
         "crates/blaze-kernel/src/egglog.rs"
-      ]
+      ],
+      "pr": 4078
     }
   ],
   "open": [

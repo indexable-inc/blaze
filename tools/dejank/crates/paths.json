@@ -1,8 +1,8 @@
 {
   "crate": "paths",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3935,
+  "wave": 3,
+  "last_pr": 4078,
   "fixed": [
     {
       "pr": 3909,
@@ -15,7 +15,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4078,
       "lane": "H225",
       "severity": "P2",
       "summary": "Remove the unused borrowed path API, the Windows prefix panic and the overflowing capacity constructor.",
