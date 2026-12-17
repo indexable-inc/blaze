@@ -1140,7 +1140,7 @@ fn cse_global_multi_inst_mov_imm<'a>(
                 continue;
             };
             // One logical immediate or at most four 16-bit move-wide chunks.
-            let cost = u8::try_from(mov_imm_inst_cost(imm, wide)).expect("AArch64 MovImm cost exceeds u8");
+            let cost = mov_imm_inst_cost(imm, wide) as u8;
             if cost < 2 {
                 continue;
             }

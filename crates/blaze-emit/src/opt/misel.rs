@@ -2136,7 +2136,8 @@ impl ConversionPlan {
                 } else if shape == ConversionShape::Scalar {
                     BitcastMove::Scalar(if from_gpr { FpAluOp::MovFromGpr } else { FpAluOp::MovToGpr })
                 } else {
-                    let elem_size = u8::try_from(dst.bits(64).trailing_zeros() - 3).expect("byte lane");
+                    let elem_size = u8_of(dst.bits(64).trailing_zeros().checked_sub(3).ok_or(Reject::Width)?)
+                        .ok_or(Reject::Width)?;
                     BitcastMove::Vector { from_gpr, elem_size }
                 };
                 Action::Bitcast(transfer)
@@ -2149,7 +2150,8 @@ impl ConversionPlan {
                     shape = ConversionShape::Shuffle { from: x, to: y };
                 } else if src.is_vector() && a == Ty::I1 && (8..=64).contains(&to) {
                     let x = mask_size(src).ok_or(Reject::Shape)?;
-                    let y = u8::try_from(to.trailing_zeros() - 3).expect("NEON lane size");
+                    let y = u8_of(to.trailing_zeros().checked_sub(3).ok_or(Reject::Width)?)
+                        .ok_or(Reject::Width)?;
                     shape = ConversionShape::Mask { from: x, to: y };
                 }
                 if op == ConversionOp::Trunc {
@@ -2461,6 +2463,12 @@ fn refuse(inst: Option<usize>, what: &'static str) -> TierError {
         inst: inst.and_then(u32_of),
         what,
     }
+}
+
+fn emit_parallel_copy(mfunc: &mut MFunc<'_>, pairs: &[(MReg, MReg)]) -> Result<(), TierError> {
+    mfunc.try_push_parallel_copy(pairs, MInstFlags::NONE)
+        .ok_or(TierError::TooLarge { tier: TIER, what: "misel: parallel copy exceeds encoding limits" })?;
+    Ok(())
 }
 
 fn check_sig_c_abi(
@@ -5311,7 +5319,7 @@ pub(super) fn emit_cset_raw(mfunc: &mut MFunc<'_>, dst: VReg, vflag: u32, cond: 
 pub(super) fn emit_conversion_lane(
     mfunc: &mut MFunc<'_>, next_vflag: &mut u32, plan: ConversionPlan,
     src: Ty, dst: Ty, input: MReg,
-) -> MReg {
+) -> Option<MReg> {
     let rn = match plan.clean {
         InputClean::None => input,
         InputClean::Sign { bits, wide } => emit_sign_extend_raw(mfunc, input, bits, wide),
@@ -5321,7 +5329,7 @@ pub(super) fn emit_conversion_lane(
             MReg::V(dst)
         }
     };
-    match plan.action {
+    Some(match plan.action {
         ConversionAction::Extend { to, .. } if to >= 32 => rn,
         ConversionAction::Truncate { to: 64 } => rn,
         ConversionAction::Extend { to, .. } | ConversionAction::Truncate { to } => {
@@ -5330,7 +5338,7 @@ pub(super) fn emit_conversion_lane(
             MReg::V(result)
         }
         ConversionAction::Float(op) => {
-            let result = MReg::V(mfunc.alloc_vreg(vreg_class_for_ty(dst).expect("float lane")));
+            let result = MReg::V(mfunc.alloc_vreg(vreg_class_for_ty(dst)?));
             mfunc.push_inst(
                 MOp::FpAlu { op, dst: result, rn, rm: None, ra: None, double: dst == Ty::F64 },
                 MInstFlags::NONE,
@@ -5343,8 +5351,8 @@ pub(super) fn emit_conversion_lane(
             MReg::V(result)
         }
         ConversionAction::Bitcast(_) | ConversionAction::I128ToFloat { .. }
-        | ConversionAction::FloatToI128 { .. } => unreachable!("non-native conversion"),
-    }
+        | ConversionAction::FloatToI128 { .. } => return None,
+    })
 }
 
 pub(super) fn extension_high_word(mfunc: &mut MFunc<'_>, lo: MReg, signed: bool) -> MReg {
@@ -5434,7 +5442,7 @@ pub(super) fn emit_i128_alu_raw(
     (a_lo, a_hi): (MReg, MReg),
     (b_lo, b_hi): (MReg, MReg),
     const_k: Option<u64>,
-) {
+) -> Result<(), &'static str> {
     let dst = (dst_lo, dst_hi);
     let a = (a_lo, a_hi);
     let b = (b_lo, b_hi);
@@ -5476,7 +5484,7 @@ pub(super) fn emit_i128_alu_raw(
         }
     } else if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) {
         if let Some(k) = const_k {
-            emit_i128_shift_const(mfunc, dst, op, a, u8::try_from(k).unwrap_or(0));
+            emit_i128_shift_const(mfunc, dst, op, a, (k & 127) as u8);
         } else {
             emit_i128_shift_var(mfunc, next_vflag, dst, op, a, b_lo);
         }
@@ -5517,15 +5525,16 @@ pub(super) fn emit_i128_alu_raw(
         // Both shifts are modulo 128. At count zero their OR is the original input.
         let fst = alloc_word_pair(mfunc);
         let snd = alloc_word_pair(mfunc);
-        emit_i128_alu_raw(mfunc, next_vflag, fst, forward, a, b, const_k);
-        emit_i128_alu_raw(mfunc, next_vflag, snd, reverse, a, (neg_reg, MReg::XZR), neg_k);
+        emit_i128_alu_raw(mfunc, next_vflag, fst, forward, a, b, const_k)?;
+        emit_i128_alu_raw(mfunc, next_vflag, snd, reverse, a, (neg_reg, MReg::XZR), neg_k)?;
         emit_i128_alu_raw(
             mfunc, next_vflag, dst, Op::Or,
             (MReg::V(fst.0), MReg::V(fst.1)), (MReg::V(snd.0), MReg::V(snd.1)), None,
-        );
+        )?;
     } else {
-        unreachable!("shared I128 ALU receives a supported operation");
+        return Err("unsupported I128 ALU operation");
     }
+    Ok(())
 }
 
 fn emit_i128_shift_const(
@@ -5616,17 +5625,17 @@ fn emit_i128_shift_var(
     select_word(mf, hi, big.1, small.1, MCond::Ne, vf);
 }
 
-pub(super) fn i128_div_rem_name(op: Op) -> &'static str {
+pub(super) fn i128_div_rem_name(op: Op) -> Option<&'static str> {
     if op == Op::Udiv {
-        "__udivti3"
+        Some("__udivti3")
     } else if op == Op::Urem {
-        "__umodti3"
+        Some("__umodti3")
     } else if op == Op::Sdiv {
-        "__divti3"
+        Some("__divti3")
     } else if op == Op::Srem {
-        "__modti3"
+        Some("__modti3")
     } else {
-        unreachable!("expected an I128 division or remainder")
+        None
     }
 }
 
@@ -5873,7 +5882,7 @@ pub(super) fn emit_i128_sat_raw(
     op: Op,
     (a_lo, a_hi): (MReg, MReg),
     (b_lo, b_hi): (MReg, MReg),
-) {
+) -> Result<(), &'static str> {
     let is_add = matches!(op, Op::UaddSat | Op::SaddSat);
 
     // Precompute clamping bounds BEFORE the flag-setting carry chain so NZCV stays contiguous.
@@ -5893,7 +5902,7 @@ pub(super) fn emit_i128_sat_raw(
         let bound_hi = word_logical(mfunc, LogicalKind::Eor, bound_lo, MReg::V(sign_bit));
         (bound_lo, bound_hi, MCond::Vs)
     } else {
-        unreachable!("expected an I128 saturating add or subtract")
+        return Err("expected an I128 saturating add or subtract");
     };
 
     let (raw_lo, raw_hi) = alloc_word_pair(mfunc);
@@ -5903,6 +5912,7 @@ pub(super) fn emit_i128_sat_raw(
     for (dst, clamp, raw) in [(dst_lo, clamp_lo, raw_lo), (dst_hi, clamp_hi, raw_hi)] {
         select_word(mfunc, dst, clamp, MReg::V(raw), clamp_cond, vf);
     }
+    Ok(())
 }
 
 fn alloc_word_pair(mf: &mut MFunc<'_>) -> (VReg, VReg) {
@@ -5990,7 +6000,7 @@ pub(super) fn emit_i128_overflow_raw(
     op: Op,
     a: (MReg, MReg),
     b: (MReg, MReg),
-) {
+) -> Result<(), &'static str> {
     let (lo, hi, flag) = dst;
     let cond = if op == Op::UaddOverflow {
         MCond::Hs
@@ -6000,13 +6010,14 @@ pub(super) fn emit_i128_overflow_raw(
         MCond::Vs
     } else if matches!(op, Op::UmulOverflow | Op::SmulOverflow) {
         emit_i128_mul_overflow(mfunc, next_vflag, dst, a, b, op == Op::SmulOverflow);
-        return;
+        return Ok(());
     } else {
-        unreachable!("expected an I128 overflow operation")
+        return Err("expected an I128 overflow operation");
     };
     let sub = matches!(op, Op::UsubOverflow | Op::SsubOverflow);
     let vf = emit_i128_carry_chain(mfunc, next_vflag, (lo, hi), a, b, sub);
     emit_cset_raw(mfunc, flag, vf, cond);
+    Ok(())
 }
 
 fn emit_i128_mul_overflow(
@@ -6206,10 +6217,10 @@ pub(super) fn emit_vec_alu_raw(
     rn: MReg,
     mut rm: Option<MReg>,
     const_shift: Option<u64>,
-) {
+) -> Result<(), &'static str> {
     let selected = if let Some(k) = const_shift {
         rm = None;
-        let shift = u8::try_from(k).unwrap_or(0);
+        let shift = u8::try_from(k).map_err(|_| "invalid constant vector shift")?;
         if shift == 0 {
             VecAluOp::Mov
         } else if op == Op::Shl {
@@ -6221,6 +6232,10 @@ pub(super) fn emit_vec_alu_raw(
         }
     } else {
         if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) {
+            let count = rm.ok_or("missing vector shift count")?;
+            if elem_size > 3 {
+                return Err("invalid vector shift lane size");
+            }
             // NEON reads a signed byte. LIR reduces counts modulo the lane width first.
             let mut bytes = [0; 16];
             for lane in bytes.chunks_exact_mut(1usize << elem_size) {
@@ -6228,17 +6243,19 @@ pub(super) fn emit_vec_alu_raw(
             }
             let mask = materialize_vec16_bytes_raw(mfunc, bytes);
             let counts = mfunc.alloc_vreg(VRegClass::Vec128);
-            push_vec_alu(mfunc, counts, VecAluOp::And, rm.expect("shift count"), Some(MReg::V(mask)), 0);
-            rm = Some(MReg::V(counts));
-        }
-        if matches!(op, Op::Lshr | Op::Ashr) {
-            let neg = mfunc.alloc_vreg(VRegClass::Vec128);
-            push_vec_alu(mfunc, neg, VecAluOp::Neg, rm.expect("shift count"), None, elem_size);
-            rm = Some(MReg::V(neg));
+            push_vec_alu(mfunc, counts, VecAluOp::And, count, Some(MReg::V(mask)), 0);
+            rm = Some(if matches!(op, Op::Lshr | Op::Ashr) {
+                let neg = mfunc.alloc_vreg(VRegClass::Vec128);
+                push_vec_alu(mfunc, neg, VecAluOp::Neg, MReg::V(counts), None, elem_size);
+                MReg::V(neg)
+            } else {
+                MReg::V(counts)
+            });
         }
         vec_op
     };
     push_vec_alu(mfunc, dst, selected, rn, rm, elem_size);
+    Ok(())
 }
 
 pub(super) fn vec_alu_is_unary(op: Op) -> bool {
@@ -6249,7 +6266,7 @@ pub(super) fn emit_vec_splat_raw(mfunc: &mut MFunc<'_>, dst: VReg, source: MReg,
     let (op, elem_size) = match kind {
         SplatKind::Int { elem_size } => (VecAluOp::DupGen, elem_size),
         SplatKind::Float { elem_size } => (VecAluOp::DupElem0, elem_size),
-        SplatKind::Identity128 => unreachable!("128-bit lane splats are aliases"),
+        SplatKind::Identity128 => (VecAluOp::Mov, 0),
     };
     push_vec_alu(mfunc, dst, op, source, None, elem_size);
 }
@@ -6301,18 +6318,18 @@ pub(super) fn emit_vec_extract_raw(mfunc: &mut MFunc<'_>, dst: VReg, src_r: MReg
         SplatKind::Int { elem_size } => (VecAluOp::UmovLane { lane }, None, elem_size),
         SplatKind::Float { .. } if lane == 0 => (VecAluOp::Mov, None, 0),
         SplatKind::Float { elem_size } => (VecAluOp::Ext { imm4: lane << elem_size }, Some(src_r), 0),
-        SplatKind::Identity128 => unreachable!("128-bit lane extracts are aliases"),
+        SplatKind::Identity128 => (VecAluOp::Mov, None, 0),
     };
     push_vec_alu(mfunc, dst, op, src_r, rm, size);
 }
 
 pub(super) fn emit_vec_insert_raw(mfunc: &mut MFunc<'_>, dst: VReg, vs: MReg, lane_value: MReg, kind: SplatKind, lane_u8: u8) {
-    push_vec_alu(mfunc, dst, VecAluOp::Mov, vs, None, 0);
     let (op, size) = match kind {
         SplatKind::Int { elem_size } => (VecAluOp::InsGpr { lane: lane_u8 }, elem_size),
         SplatKind::Float { elem_size } => (VecAluOp::InsElem0 { lane: lane_u8 }, elem_size),
-        SplatKind::Identity128 => unreachable!("128-bit lane inserts are aliases"),
+        SplatKind::Identity128 => return push_vec_alu(mfunc, dst, VecAluOp::Mov, lane_value, None, 0),
     };
+    push_vec_alu(mfunc, dst, VecAluOp::Mov, vs, None, 0);
     push_vec_alu(mfunc, dst, op, lane_value, None, size);
 }
 
@@ -6336,7 +6353,7 @@ pub(super) fn emit_vec_icmp_raw(mfunc: &mut MFunc<'_>, dst: VReg, ic: IntCond, a
     }
 }
 
-pub(super) fn emit_vec_bitmask_raw(mfunc: &mut MFunc<'_>, dst: VReg, mask_r: MReg, elem_size: u8) {
+pub(super) fn emit_vec_bitmask_raw(mfunc: &mut MFunc<'_>, dst: VReg, mask_r: MReg, elem_size: u8) -> Result<(), &'static str> {
     // Each lane contributes its own bit. Byte lanes repeat the low weights in both
     // halves, so three pairwise additions pack the two groups into adjacent bytes.
     const WEIGHTS: [(u64, u64); 4] = [
@@ -6346,7 +6363,7 @@ pub(super) fn emit_vec_bitmask_raw(mfunc: &mut MFunc<'_>, dst: VReg, mask_r: MRe
         (1, 2),
     ];
     let Some(&(lo, hi)) = WEIGHTS.get(usize::from(elem_size)) else {
-        unreachable!("checked vector mask lane size");
+        return Err("invalid vector mask lane size");
     };
     let lo_gpr = emit_materialize_int_const(mfunc, lo, true);
     let weights = if elem_size == 0 {
@@ -6384,6 +6401,7 @@ pub(super) fn emit_vec_bitmask_raw(mfunc: &mut MFunc<'_>, dst: VReg, mask_r: MRe
         (MReg::V(sum), size)
     };
     push_vec_alu(mfunc, dst, VecAluOp::UmovLane { lane: 0 }, reduced, None, umov_size);
+    Ok(())
 }
 
 fn materialize_vec16_bytes_cached<'a>(
@@ -6634,18 +6652,22 @@ pub(super) fn emit_const_memcpy_inline_raw(mfunc: &mut MFunc<'_>, dst: MReg, src
 }
 
 /// Overlap-safe `Memmove` (`len <= INLINE_MEMMOVE_MAX`) loads all pieces before storing any.
-pub(super) fn emit_const_memmove_inline_raw(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, len: u64) {
-    // At most seven Q loads and four scalar loads for 127 bytes, or eight Qs for 128.
-    let mut pieces = [(0i32, MemSize::B8, VReg(0)); 11];
+pub(super) fn emit_const_memmove_inline_raw(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, len: u64) -> Result<(), &'static str> {
+    if len > INLINE_MEMMOVE_MAX {
+        return Err("inline memmove exceeds its register buffer");
+    }
+    // Each full Q consumes 16 bytes. The tail uses at most one of each smaller size.
+    const MAX_PIECES: usize = INLINE_MEMMOVE_MAX as usize / 16 + BULK_PIECES.len() - 1;
+    let mut pieces = [(0i32, MemSize::B8, VReg(0)); MAX_PIECES];
     let mut count = 0usize;
     load_bulk_pieces(mfunc, src, len, |_, off, size, tmp| {
-        let slot = pieces.get_mut(count).expect("inline memmove exceeds its register buffer");
-        *slot = (off, size, tmp);
+        pieces[count] = (off, size, tmp);
         count += 1;
     });
     for &(off, size, tmp) in pieces.iter().take(count) {
         push_bulk_store(mfunc, dst, off, size, MReg::V(tmp));
     }
+    Ok(())
 }
 
 fn memset_byte(mfunc: &mut MFunc<'_>, byte_reg: MReg, byte_const: Option<u64>) -> MReg {
@@ -6977,29 +6999,33 @@ pub(super) fn emit_atomic_rmw_raw(
     let cls = if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
     let old = MReg::V(dst);
 
-    if has_lse && bits != 1 && kind != AtomicRmw::Nand {
-        let (lse_op, eff_val) = match kind {
-            AtomicRmw::Xchg => (MLseOp::Swp, val_r),
-            AtomicRmw::Add => (MLseOp::Add, val_r),
+    let lse = if has_lse && bits != 1 {
+        match kind {
+            AtomicRmw::Xchg => Some((MLseOp::Swp, val_r)),
+            AtomicRmw::Add => Some((MLseOp::Add, val_r)),
             AtomicRmw::Sub => {
                 let neg = MReg::V(mfunc.alloc_vreg(cls));
                 let sub = scalar_add_sub_op(neg, (MReg::XZR, val_r), None, is_64, true, false);
                 mfunc.push_inst(sub, MInstFlags::NONE);
-                (MLseOp::Add, neg)
+                Some((MLseOp::Add, neg))
             }
             AtomicRmw::And => {
                 let inv = MReg::V(mfunc.alloc_vreg(cls));
                 mfunc.push_inst(MOp::Mvn { dst: inv, rm: val_r, shift: None, wide: is_64 }, MInstFlags::NONE);
-                (MLseOp::Clr, inv)
+                Some((MLseOp::Clr, inv))
             }
-            AtomicRmw::Or => (MLseOp::Set, val_r),
-            AtomicRmw::Xor => (MLseOp::Eor, val_r),
-            AtomicRmw::Max => (MLseOp::Smax, val_r),
-            AtomicRmw::Min => (MLseOp::Smin, val_r),
-            AtomicRmw::Umax => (MLseOp::Umax, val_r),
-            AtomicRmw::Umin => (MLseOp::Umin, val_r),
-            AtomicRmw::Nand => unreachable!("checked kind != AtomicRmw::Nand above"),
-        };
+            AtomicRmw::Or => Some((MLseOp::Set, val_r)),
+            AtomicRmw::Xor => Some((MLseOp::Eor, val_r)),
+            AtomicRmw::Max => Some((MLseOp::Smax, val_r)),
+            AtomicRmw::Min => Some((MLseOp::Smin, val_r)),
+            AtomicRmw::Umax => Some((MLseOp::Umax, val_r)),
+            AtomicRmw::Umin => Some((MLseOp::Umin, val_r)),
+            AtomicRmw::Nand => None,
+        }
+    } else {
+        None
+    };
+    if let Some((lse_op, eff_val)) = lse {
         push_lse(mfunc, MOp::LseRmw { op: lse_op, dst: old, val: eff_val, base: ptr_r, size, acq, rel });
         return;
     }
@@ -8027,7 +8053,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             (MReg::p(PReg::X1), r1),
             (MReg::p(PReg::X2), r2),
         ];
-        self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+        emit_parallel_copy(&mut self.mfunc, &pairs)?;
         let _ = self.emit_direct_call_site(target_id, CallClobbers::C_ABI_ARM64);
         Ok(())
     }
@@ -8134,7 +8160,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     }
 
     /// Lowers a `Ty::I128` scalar-pair ALU or shift instruction.
-    fn lower_i128_alu(&mut self, inst: usize, op: Op, a: Value, b_opt: Option<Value>) {
+    fn lower_i128_alu(&mut self, inst: usize, op: Op, a: Value, b_opt: Option<Value>) -> Result<(), TierError> {
         let ar = self.get_i128_pair(a, true);
         let b = b_opt.unwrap_or(a);
         let const_k = if self.view.ty(b) == Ty::I128 {
@@ -8153,7 +8179,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         };
         let dst = self.alloc_i128_pair(inst);
         self.live_cmp = None;
-        emit_i128_alu_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, ar, br, const_k);
+        emit_i128_alu_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, ar, br, const_k)
+            .map_err(|why| refuse(Some(inst), why))
     }
 
     /// Lowers a `Ty::I128` scalar-pair store as two adjacent 64-bit `Str`s (paired into `Stp` by Pass 3).
@@ -8221,7 +8248,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         }
         self.build_edge_copy_pairs(tgt.block, tgt.args, scratch_pairs)?;
         if !scratch_pairs.is_empty() {
-            self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+            emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
         }
         if is_poll {
             self.emit_osr_poll()?;
@@ -8618,7 +8645,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
             }
             if !pairs.is_empty() {
-                self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+                emit_parallel_copy(&mut self.mfunc, &pairs)?;
             }
             if do_poll {
                 self.emit_osr_poll()?;
@@ -8847,7 +8874,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             let rm = self.get_val(Value(b), false);
             let dst = self.vec_accumulator(inst, res_ty, acc);
             let long = VecAluOp::Mull { signed, high, accumulate: acc != NONE_U32 };
-            let size = int_vec_elem_size(res_ty).expect("widening product") - 1;
+            let size = int_vec_elem_size(res_ty).and_then(|size| size.checked_sub(1))
+                .ok_or_else(|| refuse(Some(inst), "invalid widening result width"))?;
             push_vec_alu(&mut self.mfunc, dst, long, rn, Some(rm), size);
             return Ok(());
         }
@@ -8855,7 +8883,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             let rn = self.get_val(Value(src), false);
             let dst = self.vec_accumulator(inst, res_ty, acc);
             let pair = VecAluOp::Addlp { signed, accumulate: acc != NONE_U32 };
-            let size = int_vec_elem_size(res_ty).expect("widening pair") - 1;
+            let size = int_vec_elem_size(res_ty).and_then(|size| size.checked_sub(1))
+                .ok_or_else(|| refuse(Some(inst), "invalid widening result width"))?;
             push_vec_alu(&mut self.mfunc, dst, pair, rn, None, size);
             return Ok(());
         }
@@ -8893,12 +8922,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             };
             let (rn, rm) = if matches!(op, Op::FminNum | Op::FmaxNum) {
                 let lhs = quiet_numeric_operand(&mut self.mfunc, rn, res_ty);
-                let rhs = quiet_numeric_operand(&mut self.mfunc, rm.expect("binary min/max"), res_ty);
+                let rhs = quiet_numeric_operand(&mut self.mfunc, rm.ok_or_else(|| refuse(Some(inst), "missing min/max operand"))?, res_ty);
                 (lhs, Some(rhs))
             } else {
                 (rn, rm)
             };
-            emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, rn, rm, const_shift);
+            emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, rn, rm, const_shift)
+                .map_err(|why| refuse(Some(inst), why))?;
             return Ok(());
         }
 
@@ -8999,18 +9029,18 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             | Op::Ashr
             | Op::Rotl
             | Op::Rotr if res_ty == Ty::I128 => {
-                self.lower_i128_alu(inst, op, o.value(), Some(o.value()));
+                self.lower_i128_alu(inst, op, o.value(), Some(o.value()))?;
             }
             Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem if res_ty == Ty::I128 => {
                 self.lower_i128_div_rem(inst, op, o.value(), o.value())?;
             }
             Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat if res_ty == Ty::I128 => {
-                self.lower_i128_sat(inst, op, o.value(), o.value());
+                self.lower_i128_sat(inst, op, o.value(), o.value())?;
             }
             Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
                 if res_ty == Ty::I128 =>
             {
-                self.lower_i128_alu(inst, op, o.value(), None);
+                self.lower_i128_alu(inst, op, o.value(), None)?;
             }
             Op::Param
             | Op::Iconst
@@ -9434,7 +9464,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                                     let dst = self.alloc_res_vreg(inst, res_ty);
                                     self.push_fp_alu(op, dst, ar, None, None, res_ty.bits(64) == 64);
                                 }
-                                BitcastMove::Vector { .. } => unreachable!("sub-Q transfers require lane selection"),
+                                BitcastMove::Vector { .. } => return Err(refuse(Some(inst), "sub-Q transfers require lane selection")),
                             }
                         }
                     }
@@ -9461,7 +9491,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         };
                         let result = emit_conversion_lane(
                             &mut self.mfunc, &mut self.next_vflag, plan, src_ty, res_ty, ar,
-                        );
+                        ).ok_or_else(|| refuse(Some(inst), "unsupported native lane conversion"))?;
                         if let ConversionAction::Extend { to: 128, signed } = plan.action {
                             let hi = extension_high_word(&mut self.mfunc, result, signed);
                             self.bind_i128_pair(inst, result, hi);
@@ -9522,7 +9552,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 };
                 let mask_r = self.get_val(a, false);
                 let dst = self.alloc_res_vreg(inst, res_ty);
-                emit_vec_bitmask_raw(&mut self.mfunc, dst, mask_r, elem_size);
+                emit_vec_bitmask_raw(&mut self.mfunc, dst, mask_r, elem_size)
+                    .map_err(|why| refuse(Some(inst), why))?;
             }
 
             Op::ReduceAdd
@@ -9817,7 +9848,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let call_mi = self.emit_direct_call_site(target_id, CallClobbers::C_ABI_ARM64);
                 // `_Unwind_Resume` ALWAYS gets a `Continue` row (libunwind phase 2 queries this site!).
                 self.attach_unwind_row(call_mi, None)?;
-                let imm = u16_of(BRK_UNREACHABLE).expect("unreachable code fits BRK imm16");
+                let imm = u16_of(BRK_UNREACHABLE).ok_or_else(|| refuse(Some(inst), "trap code exceeds BRK immediate"))?;
                 self.push_op(
                     MOp::Brk { imm },
                     MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP).union(MInstFlags::COLD),
@@ -9837,7 +9868,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
                 self.build_edge_copy_pairs(tgt.block, tgt.args, scratch_pairs)?;
                 if !scratch_pairs.is_empty() {
-                    self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+                    emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
                 }
                 if is_poll {
                     self.emit_osr_poll()?;
@@ -9884,13 +9915,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     }
                 }
                 if !scratch_pairs.is_empty() {
-                    self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+                    emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
                 }
                 self.push_op(MOp::Ret, MInstFlags::TERMINATOR);
             }
 
             Op::Unreachable => {
-                let imm = u16_of(BRK_UNREACHABLE).expect("unreachable code fits BRK imm16");
+                let imm = u16_of(BRK_UNREACHABLE).ok_or_else(|| refuse(Some(inst), "trap code exceeds BRK immediate"))?;
                 let trap_idx = u32_of(self.trap_kinds.len())
                     .ok_or(TierError::TooLarge { tier: TIER, what: "trap table rows" })?;
                 let ord = self.inst_lower.site_indices().get(inst).copied()
@@ -9905,7 +9936,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         let sr = self.get_val(scrut, false);
                         scratch_pairs.clear();
                         scratch_pairs.push((MReg::gpr(9), sr));
-                        self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+                        emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
                         held = Held::Reg(9);
                     }
                 }
@@ -10691,7 +10722,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             if op == Op::Memcpy {
                 return self.emit_const_memcpy_regs(dst_r, src_r, n);
             }
-            emit_const_memmove_inline_raw(&mut self.mfunc, dst_r, src_r, n);
+            emit_const_memmove_inline_raw(&mut self.mfunc, dst_r, src_r, n)
+                .map_err(|why| refuse(None, why))?;
         } else {
             let byte_const = self.const_u64(src_val);
             let byte_reg = if byte_const.is_some() { MReg::XZR } else { self.get_val(src_val, true) };
@@ -10713,7 +10745,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     }
 
     fn lower_i128_div_rem(&mut self, inst: usize, op: Op, a: Value, b: Value) -> Result<(), TierError> {
-        let target = self.targets.intern_c_name(i128_div_rem_name(op))?;
+        let name = i128_div_rem_name(op).ok_or_else(|| refuse(Some(inst), "invalid i128 division operation"))?;
+        let target = self.targets.intern_c_name(name)?;
         let lhs = self.get_i128_pair(a, true);
         let rhs = self.get_i128_pair(b, true);
         let dst = self.alloc_i128_pair(inst);
@@ -10776,12 +10809,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         Ok(())
     }
 
-    fn lower_i128_sat(&mut self, inst: usize, op: Op, a: Value, b: Value) {
+    fn lower_i128_sat(&mut self, inst: usize, op: Op, a: Value, b: Value) -> Result<(), TierError> {
         let lhs = self.get_i128_pair(a, true);
         let rhs = self.get_i128_pair(b, true);
         let dst = self.alloc_i128_pair(inst);
         self.live_cmp = None;
-        emit_i128_sat_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, lhs, rhs);
+        emit_i128_sat_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, lhs, rhs)
+            .map_err(|why| refuse(Some(inst), why))
     }
 
     /// Lowers `Op::Frem` (`f32` -> `fmodf`, `f64` -> `fmod`).
@@ -10800,7 +10834,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         scratch_pairs.clear();
         scratch_pairs.push((MReg::vec(0), ar));
         scratch_pairs.push((MReg::vec(1), br));
-        self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+        emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
         let _ = self.emit_direct_call_site(target_id, CallClobbers::C_ABI_ARM64);
         let dst = self.alloc_res_vreg(inst, res_ty);
         self.push_fp_alu(FpAluOp::Mov, dst, MReg::vec(0), None, None, double);
@@ -10970,10 +11004,11 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         call
     }
 
-    fn call_local_stub(&mut self, pairs: &[(MReg, MReg)], kind: LocalStubKind) {
-        self.mfunc.push_parallel_copy(pairs, MInstFlags::NONE);
+    fn call_local_stub(&mut self, pairs: &[(MReg, MReg)], kind: LocalStubKind) -> Result<(), TierError> {
+        emit_parallel_copy(&mut self.mfunc, pairs)?;
         let call = self.push_c_abi_call(MOp::Bl);
         self.mfunc.attach_note(call, MNoteKind::LocalStub { kind });
+        Ok(())
     }
 
     /// Lowers `Op::TargetIntrinsic` (prefetch, CRC32, SME2 GEMM micro-kernels, and NEON intrinsics).
@@ -11048,7 +11083,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let sr = self.get_val(arg_val, true);
                 scratch_pairs.push((MReg::gpr(k), sr));
             }
-            self.call_local_stub(scratch_pairs, stub_kind);
+            self.call_local_stub(scratch_pairs, stub_kind)?;
             return Ok(());
         }
         if matches!(name, b"blaze.sme2.epilogue_f32" | b"blaze.sme2.epilogue_f32_relu") {
@@ -11086,7 +11121,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             scratch_pairs.push((MReg::gpr(2), self.get_val(bias_v, true)));
             scratch_pairs.push((MReg::gpr(3), self.get_val(len_v, true)));
             scratch_pairs.push((MReg::gpr(4), scale_reg));
-            self.call_local_stub(scratch_pairs, stub_kind);
+            self.call_local_stub(scratch_pairs, stub_kind)?;
             return Ok(());
         }
 
@@ -11118,7 +11153,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 scratch_pairs.push((MReg::vec(18), r2));
                 scratch_pairs.push((MReg::vec(19), r3));
                 scratch_pairs.push((MReg::vec(20), ri));
-                self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+                emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
                 self.push_op(
                     MOp::RawWord {
                         word: super::sme2::tbl4_16b(21, 16, 20),
@@ -11189,7 +11224,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         param: Option<&ParamRec>,
         byval_reg: Option<MReg>,
         scratch_pairs: &mut Vec<(MReg, MReg), Alloc<'a>>,
-    ) {
+    ) -> Result<(), TierError> {
         let scalar = |sel: &mut Self, allow_xzr| {
             if let Some(ptr) = byval_reg {
                 return ptr;
@@ -11215,7 +11250,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 scratch_pairs.push((MReg::vec(v), sr));
             }
             AbiLoc::Stack { off, access } => {
-                let size = mem_size_for_ty(access).expect("ABI stack access width");
+                let size = mem_size_for_ty(access).ok_or_else(|| refuse(None, "invalid ABI stack access width"))?;
                 let sr = scalar(self, !size.is_fp_or_vec());
                 let addr = self.addr_sp_off(off, size);
                 self.push_op(MOp::Str { src: sr, addr, size }, MInstFlags::MEM_WRITE);
@@ -11228,6 +11263,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 self.push_op(MOp::Str { src: hi, addr: addr1, size: MemSize::X64 }, MInstFlags::MEM_WRITE);
             }
         }
+        Ok(())
     }
 
     fn call_clobbers_at(&self, inst: usize) -> CallClobbers {
@@ -11252,7 +11288,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         for (param, arg_val) in sig.params.iter().zip(args.iter()) {
             let loc = plan_argument(&mut walk, self.view, param, Some(inst))?
                 .tail_loc().map_err(|err| refuse(Some(inst), err.why()))?;
-            self.place_call_arg(loc, arg_val, Some(param), None, scratch_pairs);
+            self.place_call_arg(loc, arg_val, Some(param), None, scratch_pairs)?;
         }
         let (direct_target, clobbers) = match callee {
             CallCallee::Indirect(callee_val) => {
@@ -11267,7 +11303,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
         };
         if !scratch_pairs.is_empty() {
-            self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+            emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
         }
         self.live_cmp = None;
         emit_tail_call_site_raw(&mut self.mfunc, self.opts.call_mode, direct_target, clobbers);
@@ -11330,7 +11366,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             } else {
                 None
             };
-            self.place_call_arg(plan.loc(), arg_val, Some(param), byval_reg, scratch_pairs);
+            self.place_call_arg(plan.loc(), arg_val, Some(param), byval_reg, scratch_pairs)?;
         }
 
         // 1b. Place C-variadic `...` arguments (past `sig.params`) using `pass::variadic::place_of`.
@@ -11355,13 +11391,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         AbiLoc::Stack { off: base.saturating_add(offset), access }
                     }
                 };
-                self.place_call_arg(loc, arg_val, None, None, scratch_pairs);
+                self.place_call_arg(loc, arg_val, None, None, scratch_pairs)?;
             }
         }
 
         // 2. Simultaneous register argument setup via `ParallelCopy`.
         if !scratch_pairs.is_empty() {
-            self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+            emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
         }
 
         // 3. Emit `Bl` / `GotSlot` / indirect `Blr` with exact `CallClobbers`.
@@ -11432,7 +11468,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
             if !scratch_pairs.is_empty() {
-                self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+                emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
             }
             for &(dst_v, raw_v, bits) in post_narrow.iter().take(n_narrow) {
                 if bits == 32 {
@@ -11449,7 +11485,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             scratch_pairs.clear();
             scratch_pairs.push((MReg::V(dst_lo), MReg::gpr(0)));
             scratch_pairs.push((MReg::V(dst_hi), MReg::gpr(1)));
-            self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+            emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
         } else if is_vec128(res_ty) {
             self.bind_alias_vreg(inst, MReg::vec(0), res_ty);
         } else if res_ty != Ty::NONE {
@@ -12774,7 +12810,7 @@ fn select_mfunc_ssa<'a>(
     );
     let has_landing_blocks = mark_cleanup_blocks(
         view, block_sel.is_cleanups_mut(), |b| at(&reachable_blk, b, false), alloc,
-    );
+    )?;
 
     // Implicit Tail-Call Optimization (`r = call f(args); return r` -> `b f` / `br x9`):
     // enabled under standard C ABI when local stack slots provably do not escape, including
@@ -12953,7 +12989,7 @@ fn select_mfunc_ssa<'a>(
                         reg_param_copies.push((MReg::V(dst_v), MReg::vec(v)));
                     }
                     AbiLoc::Stack { off, access } => {
-                        let size = mem_size_for_ty(access).expect("ABI stack access width");
+                        let size = mem_size_for_ty(access).ok_or_else(|| refuse(Some(p_inst), "invalid ABI stack access width"))?;
                         let bits = if is_scalar_fp(ty) { 64 } else { int_bits(ty) };
                         stack_loads.push((dst_v, off, size, bits));
                     }
@@ -12964,7 +13000,7 @@ fn select_mfunc_ssa<'a>(
             }
 
             if !reg_param_copies.is_empty() {
-                sel.mfunc.push_parallel_copy(&reg_param_copies, MInstFlags::NONE);
+                emit_parallel_copy(&mut sel.mfunc, &reg_param_copies)?;
             }
             for &(dst_v, raw_v, bits) in post_narrow.iter() {
                 let Ok(()) = emit_narrow_copy(
@@ -13083,10 +13119,7 @@ fn select_mfunc_ssa<'a>(
             let pairs = ps.checked_add(usize::from(sp.copy_len))
                 .and_then(|end| sel.deferred_pairs.get(ps..end))
                 .ok_or_else(|| refuse(None, "invalid deferred parallel copy range"))?;
-            u32_of(sel.mfunc.copy_pairs.len())
-                .and_then(|start| start.checked_add(u32::from(sp.copy_len)))
-                .ok_or(TierError::TooLarge { tier: TIER, what: "misel: parallel copy table exceeds u32" })?;
-            sel.mfunc.push_parallel_copy(pairs, MInstFlags::NONE);
+            emit_parallel_copy(&mut sel.mfunc, pairs)?;
         }
         if sp.emit_osr_poll {
             sel.emit_osr_poll()?;
@@ -13154,12 +13187,12 @@ pub(super) fn mark_cleanup_blocks(
     marked: &mut [bool],
     reachable: impl Fn(usize) -> bool,
     alloc: Alloc<'_>,
-) -> bool {
+) -> Result<bool, TierError> {
     let mut has_landing = false;
     let mut work = Vec::new_in(alloc);
     for (b, mark) in marked.iter_mut().enumerate() {
         if reachable(b) {
-            let block = Block(u32_of(b).expect("LIR block index fits u32"));
+            let block = Block(u32_of(b).ok_or(TierError::TooLarge { tier: TIER, what: "LIR block index exceeds u32" })?);
             let kind = view.block_kind(block);
             has_landing |= kind.is_landing();
             if matches!(kind, BlockKind::Cleanup | BlockKind::Terminate) {
@@ -13169,7 +13202,7 @@ pub(super) fn mark_cleanup_blocks(
         }
     }
     mark_selection_blocks(view, marked, &mut work, SelectionWalk::Cleanup, |_| {});
-    has_landing
+    Ok(has_landing)
 }
 
 fn mark_selection_blocks(
@@ -13936,10 +13969,8 @@ pub(super) fn insert_prologue_epilogue<'a>(
 
         let range = func.block_inst_range(blk);
         for i in range {
-            let Some(&op) = func.ops.get(i) else {
-                continue;
-            };
-            let fl = at(&func.flags, i, MInstFlags::NONE);
+            let &op = func.ops.get(i).ok_or_else(|| refuse(None, "missing frame instruction"))?;
+            let &fl = func.flags.get(i).ok_or_else(|| refuse(None, "missing frame instruction flags"))?;
 
             // Patch incoming stacked-parameter placeholder loads in entry block.
             if let MOp::Ldr {
@@ -13996,7 +14027,13 @@ pub(super) fn insert_prologue_epilogue<'a>(
                 }
             }
 
-            let _ = framed.copy_inst_from(func, i);
+            framed.copy_inst_from(func, i).ok_or_else(|| {
+                if framed.ops.len() >= to_idx(NONE_U32) {
+                    TierError::TooLarge { tier: TIER, what: "framed instruction ID exceeds encoding limits" }
+                } else {
+                    refuse(None, "missing frame instruction metadata")
+                }
+            })?;
         }
 
         framed.end_block(active_blk);
@@ -14642,7 +14679,7 @@ fn lower_sfi_mfunc<'a>(
             blaze_code::trap::OUT_OF_FUEL
         };
         framed.push_inst(
-            MOp::Brk { imm: u16::try_from(trap).expect("SFI trap fits BRK imm16") },
+            MOp::Brk { imm: u16_of(trap).ok_or_else(|| refuse(None, "SFI trap exceeds BRK immediate"))? },
             MInstFlags::PINNED,
         );
         framed.end_block(tblk);

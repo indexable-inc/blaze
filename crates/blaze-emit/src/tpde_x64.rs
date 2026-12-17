@@ -28,7 +28,9 @@ type Bail = TpdeX64Bail;
 type Code<'a> = Vec<u8, Alloc<'a>>;
 
 fn home(v: u32) -> i32 {
-    -8 * (i32::try_from(v).expect("bounded SSA index") + 1)
+    // Verified SSA references satisfy v < view.len(). The MAX_FRAME gate in
+    // emit bounds every eight-byte home, including its negative displacement.
+    -8 * (v.cast_signed() + 1)
 }
 
 fn scalar_ty(ty: Ty) -> bool {
@@ -326,7 +328,7 @@ pub(crate) fn emit<'a>(
                 let otherwise = x64::jcc_rel32(&mut code, Cc::E);
                 edge(&mut code, view, at + 1, &mut patches, &mut outgoing, None)?;
                 let here = code.len();
-                patch_rel32(&mut code, otherwise, here);
+                patch_rel32(&mut code, otherwise, here).map_err(Bail::Error)?;
                 let else_at = at + 3 + to_idx(view.extra[at + 2]);
                 edge(&mut code, view, else_at, &mut patches, &mut outgoing, next_block)?;
             } else if op == Op::Switch {
@@ -350,7 +352,7 @@ pub(crate) fn emit<'a>(
                     let miss = x64::jcc_rel32(&mut code, Cc::Ne);
                     edge(&mut code, view, pos, &mut patches, &mut outgoing, None)?;
                     let next = code.len();
-                    patch_rel32(&mut code, miss, next);
+                    patch_rel32(&mut code, miss, next).map_err(Bail::Error)?;
                     pos += 2 + to_idx(view.extra[pos + 1]);
                 }
                 edge(&mut code, view, at + 1, &mut patches, &mut outgoing, next_block)?;
@@ -386,7 +388,7 @@ pub(crate) fn emit<'a>(
     }
     code[frame_at..frame_at + 4].copy_from_slice(&frame.to_le_bytes());
     for &(at, target) in patches.iter() {
-        patch_rel32(&mut code, at, offsets[to_idx(target)].0);
+        patch_rel32(&mut code, at, offsets[to_idx(target)].0).map_err(Bail::Error)?;
     }
     out.frame = frame;
     out.unwind_frame = Some(Frame::PLAIN);
@@ -397,7 +399,7 @@ pub(crate) fn emit<'a>(
 
 /// Convert xmm0 to R10. The common store masks the result to the destination
 /// width. Compare against exact powers of two, since MAX may round up in FP.
-fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, in_range: bool) {
+fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, in_range: bool) -> Result<(), Bail> {
     let load_limit = |code: &mut Code<'_>, exponent: u32| {
         let limit = if double {
             u64::from(1023 + exponent) << 52
@@ -424,7 +426,7 @@ fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, 
         }
         let done = x64::jmp_rel32(code);
         let start = code.len();
-        patch_rel32(code, low, start);
+        patch_rel32(code, low, start).map_err(Bail::Error)?;
         Some(done)
     } else {
         None
@@ -450,7 +452,7 @@ fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, 
     }
     if let Some(done) = high_done {
         let end = code.len();
-        patch_rel32(code, done, end);
+        patch_rel32(code, done, end).map_err(Bail::Error)?;
     } else if !in_range {
         let exponent = if signed { bits - 1 } else { bits };
         load_limit(code, exponent);
@@ -458,6 +460,7 @@ fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, 
         x64::ucomis(code, double, 0, 1);
         x64::cmovcc(code, true, Cc::Ae, R10, R11);
     }
+    Ok(())
 }
 
 /// Inputs are zero-extended bit patterns, including sub-word ints and f32.
@@ -469,7 +472,10 @@ fn scalar<'a>(
     let op = view.op(i);
     let ty = Ty(view.tys[i]);
     let bits = ty.bits(64);
-    let wide = bits == 64;
+    let Some(width @ 0..=64) = crate::scalar::u8_of(bits) else {
+        return Err(Bail::Unsupported(op));
+    };
+    let wide = width == 64;
     let data = view.data[i];
     let arg = |k: usize| view.extra[to_idx(data) + k];
     let ty_of = |v: u32| Ty(view.tys[to_idx(v)]);
@@ -610,7 +616,7 @@ fn scalar<'a>(
                     sign_extend(code, R11, bits);
                 }
                 x64::imul_rr(code, true, RAX, R11);
-                x64::shift_ri(code, true, 5, RAX, u8::try_from(bits).expect("scalar width"));
+                x64::shift_ri(code, true, 5, RAX, width);
                 x64::mov_rr(code, false, R10, RAX);
             }
         }
@@ -635,7 +641,7 @@ fn scalar<'a>(
             let signed = matches!(op, Op::SaddSat | Op::SsubSat);
             let add = matches!(op, Op::UaddSat | Op::SaddSat);
             // Align the high bit so OF/CF describe overflow at the LIR width.
-            let shift = u8::try_from(64 - bits).expect("scalar width");
+            let shift = 64 - width;
             if !wide {
                 x64::shift_ri(code, true, 4, R10, shift);
                 x64::shift_ri(code, true, 4, R11, shift);
@@ -723,7 +729,7 @@ fn scalar<'a>(
             if bits > 8 || op == Op::Bitrev {
                 x64::bswap(code, true, R10);
                 if bits < 64 {
-                    x64::shift_ri(code, true, 5, R10, u8::try_from(64 - bits).expect("scalar width"));
+                    x64::shift_ri(code, true, 5, R10, 64 - width);
                 }
             }
         }
@@ -734,7 +740,7 @@ fn scalar<'a>(
         Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum => {
             x64::load_fp_disp(code, wide, 0, RBP, home(arg(0)));
             x64::load_fp_disp(code, wide, 1, RBP, home(arg(1)));
-            emit_scalar_minmax(code, op, wide, 0, 0, 1);
+            emit_scalar_minmax(code, op, wide, 0, 0, 1).map_err(Bail::Error)?;
             x64::mov_xmm_to_gpr(code, wide, R10, 0);
         }
         Op::Fma | Op::Fmuladd => {
@@ -775,7 +781,7 @@ fn scalar<'a>(
                 x64::sqrts(code, wide, 0, 0);
             } else {
                 let has_sse41 = features & (Machine::AVX2 | Machine::AVX512) != 0;
-                emit_scalar_round(code, op, wide, has_sse41, 0, 0, [1, 2]);
+                emit_scalar_round(code, op, wide, has_sse41, 0, 0, [1, 2]).map_err(Bail::Error)?;
             }
             x64::mov_xmm_to_gpr(code, wide, R10, 0);
         }
@@ -797,7 +803,7 @@ fn scalar<'a>(
                 x64::cvtsi2s(code, wide, true, 0, R10);
                 let done = x64::jmp_rel32(code);
                 let start = code.len();
-                patch_rel32(code, high, start);
+                patch_rel32(code, high, start).map_err(Bail::Error)?;
                 // Preserve the sticky bit when halving to fit a signed i64.
                 // The final doubling is exact in both precisions.
                 x64::mov_rr(code, false, R11, R10);
@@ -807,7 +813,7 @@ fn scalar<'a>(
                 x64::cvtsi2s(code, wide, true, 0, R10);
                 x64::fp_bin(code, wide, 0x58, 0, 0);
                 let end = code.len();
-                patch_rel32(code, done, end);
+                patch_rel32(code, done, end).map_err(Bail::Error)?;
             } else {
                 // Every unsigned frame home <= 32 bits already fits in i64.
                 if op == Op::SitoFp {
@@ -821,7 +827,7 @@ fn scalar<'a>(
             let double = ty_of(data) == Ty::F64;
             x64::load_fp_disp(code, double, 0, RBP, home(data));
             let in_range = view.flags(i).contains(blaze_lir::Flags::IN_RANGE);
-            float_to_integer(code, double, op == Op::FptoSi, bits, in_range);
+            float_to_integer(code, double, op == Op::FptoSi, bits, in_range)?;
         }
         Op::Param | Op::Vconst | Op::UaddOverflow | Op::SaddOverflow
         | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Frem

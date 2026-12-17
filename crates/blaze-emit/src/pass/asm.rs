@@ -132,10 +132,10 @@ fn render(p: Placed, modifier: u32) -> Result<([u8; 3], usize), &'static str> {
     let letter = match (p.bank, char::from_u32(modifier)) {
         (Bank::X, Some('\0' | 'x')) => b'x',
         (Bank::X, Some('w')) => b'w',
-        (Bank::X, _) => return Err("a template modifier the `reg` class has not (`x`, `w`)"),
+        (Bank::X, Some(_) | None) => return Err("a template modifier the `reg` class has not (`x`, `w`)"),
         (Bank::V, Some('\0' | 'v')) => b'v',
         (Bank::V, Some(m @ ('b' | 'h' | 's' | 'd' | 'q'))) => m as u8,
-        (Bank::V, _) => return Err("a template modifier the `vreg` class has not (`v`, `b`, `h`, `s`, `d`, `q`)"),
+        (Bank::V, Some(_) | None) => return Err("a template modifier the `vreg` class has not (`v`, `b`, `h`, `s`, `d`, `q`)"),
     };
     let mut out = [letter, 0, 0];
     // `reg` is below 32.
@@ -188,11 +188,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let pair = match outputs {
             0 | 1 => None,
             2 => {
-                let members = view.members(result);
-                match (members.first(), members.get(1)) {
-                    (Some(&a), Some(&b)) => Some([Ty(a), Ty(b)]),
-                    _ => return Err(unsupported(inst, op, "an `asm!` block of two outputs whose result is not a pair")),
-                }
+                let [a, b] = view.members(result) else {
+                    return Err(unsupported(inst, op, "an `asm!` block of two outputs whose result is not a pair"));
+                };
+                Some([Ty(*a), Ty(*b)])
             }
             _ => return Err(unsupported(inst, op, "an `asm!` block of more than two outputs (a cell holds a pair at most)")),
         };
@@ -297,7 +296,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             match (p.bank, bits) {
                 (Bank::X, Some(_)) => self.asm_word(true, p.reg, off, far),
                 (Bank::X, None) => return Err(unsupported(inst, op, "an `i128` or `f128` `asm!` operand in a general register")),
-                (Bank::V, _) => self.asm_q(true, p.reg, off, far),
+                (Bank::V, Some(_) | None) => self.asm_q(true, p.reg, off, far),
             }
         }
 

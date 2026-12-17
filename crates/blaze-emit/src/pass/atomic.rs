@@ -6,7 +6,7 @@ use core::alloc::Allocator;
 
 use blaze_lir::{AtomicRmw, Op, Ordering, Value, func::NONE};
 
-use super::{EmitError, Pass, size_of_width, unsupported};
+use super::{AtomicOp, EmitError, Pass, size_of_width, unsupported};
 use crate::enc::{self, Barrier, Cond, Lse, Reg, Size, X0, X1, X2, X9, X10, X11, X12, X13};
 
 const X3: Reg = 3;
@@ -35,16 +35,17 @@ pub(crate) const fn sides(ordering: Ordering) -> (bool, bool) {
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
-    pub(super) fn atomic(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    pub(super) fn atomic(&mut self, inst: usize, kind: AtomicOp) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
         let flags = self.view.flags(inst);
         let ordering = flags.ordering().ok_or(unsupported(inst, op, "an ordering that is none of the five"))?;
         let (acq, rel) = sides(ordering);
-        if self.atomic_is_wide(inst, op)? {
-            return self.atomic_wide(inst, op, acq, rel);
+        if self.atomic_is_wide(inst, kind) {
+            return self.atomic_wide(inst, kind, acq, rel);
         }
         let mut o = self.view.operands(inst);
-        match op {
-            Op::Fence => {
+        match kind {
+            AtomicOp::Fence => {
                 // A single-thread fence (`compiler_fence`) needs no instruction: this tier
                 // keeps every access in program order, one instruction each.
                 if !flags.contains(blaze_lir::Flags::SINGLE_THREAD) {
@@ -54,7 +55,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     }));
                 }
             }
-            Op::AtomicLoad => {
+            AtomicOp::Load => {
                 let size = self.atomic_size(inst, op, Value(inst as u32))?;
                 self.ld(X9, o.value());
                 self.put(match acq {
@@ -66,7 +67,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.st(X9, inst);
             }
-            Op::AtomicStore => {
+            AtomicOp::Store => {
                 let (value, ptr) = (o.value(), o.value());
                 let size = self.atomic_size(inst, op, value)?;
                 self.ld(X9, value);
@@ -79,7 +80,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     false => enc::str(size, X9, X10, 0),
                 });
             }
-            Op::AtomicRmw => {
+            AtomicOp::Rmw => {
                 let (rmw, ptr, value) = (o.rmw(), o.value(), o.value());
                 let size = self.atomic_size(inst, op, value)?;
                 let width = self.width_of(inst, op, value)?;
@@ -102,7 +103,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.st(X11, inst);
             }
-            Op::Cmpxchg => {
+            AtomicOp::Cmpxchg => {
                 let (ptr, expected, new) = (o.value(), o.value(), o.value());
                 let size = self.atomic_size(inst, op, expected)?;
                 if !self.is_pair(self.view.ty(Value(inst as u32))) {
@@ -148,30 +149,28 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st(X12, inst);
                 self.st_sp(X13, self.cell_of(inst) + 8);
             }
-            other => return Err(unsupported(inst, other, "a non-atomic operation in atomic lowering")),
         }
         Ok(())
     }
 
     /// Whether the atomic at `inst` is of an `i128` (its loaded, stored, combined or compared
     /// value): [`Self::atomic_wide`]'s.
-    fn atomic_is_wide(&self, inst: usize, op: Op) -> Result<bool, EmitError> {
+    fn atomic_is_wide(&self, inst: usize, kind: AtomicOp) -> bool {
         #[cfg(test)]
         if WIDE_OFF.with(core::cell::Cell::get) {
-            return Ok(false);
+            return false;
         }
         let mut o = self.view.operands(inst);
-        let value = match op {
-            Op::AtomicLoad | Op::AtomicRmw => Value(inst as u32),
-            Op::AtomicStore => o.value(),
-            Op::Cmpxchg => {
+        let value = match kind {
+            AtomicOp::Load | AtomicOp::Rmw => Value(inst as u32),
+            AtomicOp::Store => o.value(),
+            AtomicOp::Cmpxchg => {
                 let _ = o.value();
                 o.value()
             }
-            Op::Fence => return Ok(false),
-            other => return Err(unsupported(inst, other, "a non-atomic operation in atomic width selection")),
+            AtomicOp::Fence => return false,
         };
-        Ok(Self::is_wide(self.view.ty(value)))
+        Self::is_wide(self.view.ty(value))
     }
 
     /// An atomic of an `i128` (lib.rs, "Atomics"; the value's low word at 0 of its cell, the
@@ -189,10 +188,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Registers: `x9` the pointer, `x0:x1` the operand (`value`, or `expected`), `x2:x3` the
     /// old pair, `x4:x5` the pair stored, `w13` the store's status. A body's registers hold
     /// nothing across an instruction (every value lives in its cell), so all are free here.
-    fn atomic_wide(&mut self, inst: usize, op: Op, acq: bool, rel: bool) -> Result<(), EmitError> {
+    fn atomic_wide(&mut self, inst: usize, kind: AtomicOp, acq: bool, rel: bool) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
         let mut o = self.view.operands(inst);
-        match op {
-            Op::AtomicLoad => {
+        match kind {
+            AtomicOp::Load => {
                 // 0: ld{a}xp x2, x3, [x9]; st{l}xp w13, x2, x3, [x9]; cbnz w13, 0
                 self.ld(X9, o.value());
                 let top = self.here();
@@ -201,7 +201,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.back(enc::cbnz(X13, 0), top)?;
                 self.st2(X2, X3, inst);
             }
-            Op::AtomicStore => {
+            AtomicOp::Store => {
                 // 0: ld{a}xp x2, x3, [x9]; st{l}xp w13, x0, x1, [x9]; cbnz w13, 0
                 let (value, ptr) = (o.value(), o.value());
                 self.ld2(X0, X1, value);
@@ -211,7 +211,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::stxp(rel, X13, X0, X1, X9));
                 self.back(enc::cbnz(X13, 0), top)?;
             }
-            Op::AtomicRmw => {
+            AtomicOp::Rmw => {
                 let (rmw, ptr, value) = (o.rmw(), o.value(), o.value());
                 self.ld(X9, ptr);
                 self.ld2(X0, X1, value);
@@ -224,7 +224,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.back(enc::cbnz(X13, 0), top)?;
                 self.st2(X2, X3, inst);
             }
-            Op::Cmpxchg => {
+            AtomicOp::Cmpxchg => {
                 let side = self.wide_pair_at[inst];
                 if side == NONE {
                     return Err(unsupported(inst, op, "a 128-bit cmpxchg whose result is not `{i128, i1}`"));
@@ -273,7 +273,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st2(X2, X3, inst);
                 self.st_sp(X13, side);
             }
-            other => return Err(unsupported(inst, other, "an operation without a 128-bit atomic form")),
+            AtomicOp::Fence => return Err(unsupported(inst, op, "an operation without a 128-bit atomic form")),
         }
         Ok(())
     }

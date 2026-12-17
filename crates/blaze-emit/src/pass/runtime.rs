@@ -30,7 +30,7 @@ use core::alloc::Allocator;
 
 use blaze_lir::{Op, Value};
 
-use super::{BRK_DIV_OVERFLOW, EmitError, Pass, unsupported};
+use super::{BRK_DIV_OVERFLOW, Div128Op, EmitError, Pass, unsupported};
 use crate::Routine;
 use crate::enc::{self, Cond, Field, Reg, X0, X1, X2, X9};
 
@@ -68,7 +68,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// `udiv`, `urem`, `sdiv`, `srem` at `i128`: the checks, then the runtime's routine with
     /// the dividend in `x0:x1` and the divisor in `x2:x3`; the result comes back in `x0:x1`.
-    pub(super) fn wide_div(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    pub(super) fn wide_div(&mut self, inst: usize, op: Div128Op) -> Result<(), EmitError> {
         let mut o = self.view.operands(inst);
         let (a, b) = (o.value(), o.value());
         self.ld2(X0, X1, a);
@@ -76,7 +76,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // Zero is both words zero.
         self.put(enc::orr(X9, X2, X3));
         self.trap_if_zero(X9);
-        if op == Op::Sdiv {
+        if matches!(op, Div128Op::Sdiv) {
             // `-1` is both words all ones; `MIN` is a low word of 0 and a high word of 1 << 63.
             self.put(enc::and(X9, X2, X3));
             self.put(enc::cmn_imm(X9, 1));
@@ -90,11 +90,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.land(not_minus_one)?;
         }
         self.call_routine(match op {
-            Op::Udiv => Routine::Udivti3,
-            Op::Urem => Routine::Umodti3,
-            Op::Sdiv => Routine::Divti3,
-            Op::Srem => Routine::Modti3,
-            _ => return Err(unsupported(inst, op, "a 128-bit division routine for other than `udiv`, `urem`, `sdiv`, `srem`")),
+            Div128Op::Udiv => Routine::Udivti3,
+            Div128Op::Urem => Routine::Umodti3,
+            Div128Op::Sdiv => Routine::Divti3,
+            Div128Op::Srem => Routine::Modti3,
         });
         self.st2(X0, X1, inst);
         Ok(())

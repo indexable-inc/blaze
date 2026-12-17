@@ -83,7 +83,7 @@ const CALLEE_SAVED_GPRS: [u8; 10] = a64_abi::CALLEE_SAVED_GPRS;
 /// `Sha256Su1`, `FpAlu` FMA `Fmadd`/`Fmsub`/`Fnmadd`/`Fnmsub`, and RMW `VecAlu` ops such as
 /// `Bsl`/`Mla`/`Mls`/`Sdot`/`Udot`) can reload 3 distinct spilled FP operands without exhausting
 /// scratches. `V30`/`V31` stay first so 1-2 operand ops preserve their existing scratch order.
-const FP_SCRATCHES: [PReg; 3] = [PReg::V(30), PReg::V(31), PReg::V(29)];
+const FP_SCRATCHES: [u8; 3] = [30, 31, 29];
 
 /// Caller-saved FP/NEON allocation order (`V16..=V28, V0..=V7`; `V29`/`V30`/`V31` reserved).
 const FP_SCRATCH_POOL: [u8; 21] = [
@@ -100,17 +100,11 @@ const _: () = {
     assert!(MOp::MAX_FP_USES <= FP_SCRATCHES.len());
     let mut i = 0;
     while i < FP_SCRATCHES.len() {
-        let hw = match FP_SCRATCHES[i] {
-            PReg::V(r) => r,
-            PReg::Sp | PReg::Xzr | PReg::Nzcv | PReg::Gpr(_) => panic!("FP_SCRATCHES must contain only PReg::V"),
-        };
-        assert!(hw > 28, "reserved FP scratch must be outside allocatable V0..=V28");
+        let hw = FP_SCRATCHES[i];
+        assert!(hw > 28 && hw < 32, "reserved FP scratch must be outside allocatable V0..=V28");
         let mut j = i + 1;
         while j < FP_SCRATCHES.len() {
-            let other = match FP_SCRATCHES[j] {
-                PReg::V(r) => r,
-                PReg::Sp | PReg::Xzr | PReg::Nzcv | PReg::Gpr(_) => panic!("FP_SCRATCHES must contain only PReg::V"),
-            };
+            let other = FP_SCRATCHES[j];
             assert!(hw != other, "FP_SCRATCHES entries must be distinct");
             j += 1;
         }
@@ -415,11 +409,6 @@ impl<'t, 'a> BoundCallClobbers<'t, 'a> {
     #[inline]
     fn checked(&self, orig: u32, block: MBlock) -> Result<CallClobbers, MRaError> {
         self.lookup(orig).ok_or(MRaError::MissingCallClobbers { inst: MInst(orig), block })
-    }
-
-    #[inline]
-    fn of(&self, orig: u32) -> CallClobbers {
-        self.lookup(orig).expect("first pass validated every call in block_order")
     }
 }
 
@@ -943,9 +932,8 @@ fn exclude_physical(
     for (i, (&mask, &head)) in busy.iter().zip(heads.iter()).enumerate() {
         let point = u32_of(i).ok_or(MRaError::FunctionTooLarge)?;
         let mut clobbers = 0;
-        if sites.peek().is_some_and(|site| site.def_pt == point) {
+        if let Some(site) = sites.next_if(|site| site.def_pt == point) {
             last_call = point;
-            let site = sites.next().expect("peeked call");
             clobbers = site.clobbers.clobbered.0;
             if site.cold {
                 // Separate only X0..X15 call clobbers. Argument setup, live results,
@@ -1360,6 +1348,33 @@ fn is_rematerializable_def(
         | MOp::SubImm { dst, rn: MReg::P(PReg::Sp), sets_flags: false, .. }
         | MOp::MovSp { dst, src: MReg::P(PReg::Sp) } if dst == target
     )
+}
+
+/// Discard the entire rewrite if either visitor encounters a missing assignment.
+fn assign_virtuals(
+    op: MOp,
+    mut read: impl FnMut(VReg) -> Option<PReg>,
+    mut write: impl FnMut(VReg) -> Option<PReg>,
+) -> Result<MOp, MRaError> {
+    let missing = core::cell::Cell::new(None);
+    let assign = |v, reg| match reg {
+        Some(p) => MReg::P(p),
+        None => {
+            missing.set(Some(v));
+            MReg::V(v)
+        }
+    };
+    let rewritten = remap_op_regs(op, |r| match r {
+        MReg::P(_) => r,
+        MReg::V(v) => assign(v, read(v)),
+    }, |r, _| match r {
+        MReg::P(_) => r,
+        MReg::V(v) => assign(v, write(v)),
+    });
+    match missing.get() {
+        Some(vreg) => Err(MRaError::UndefinedVReg { vreg }),
+        None => Ok(rewritten),
+    }
 }
 
 /// Rewrites every register operand of `op` using `map_use` (for read operands) and
@@ -2208,8 +2223,8 @@ impl RegWrites {
         }
         Ok(MRaOut {
             clobbers: CallClobbers { clobbered },
-            used_callee_saved_gprs: u32::try_from(clobbered.0 & u64::from(callee)).expect("masked GPR bits"),
-            used_callee_saved_fps: u32::try_from(clobbered.0 >> 32).expect("FP bits") & CALLEE_SAVED_FP_MASK,
+            used_callee_saved_gprs: (clobbered.0 & u64::from(callee)) as u32,
+            used_callee_saved_fps: (clobbered.0 >> 32) as u32 & CALLEE_SAVED_FP_MASK,
             spill_bytes,
             stats,
         })
@@ -2238,7 +2253,8 @@ const fn spill_fits_direct(off: u32, size: MemSize) -> bool {
 
 /// A far spill swap can need a cycle value, data and a parked address at once.
 fn copy_fp_scratch(inst: MInst, live: u64) -> Result<PReg, MRaError> {
-    for reg in FP_SCRATCHES {
+    for hw in FP_SCRATCHES {
+        let reg = PReg::V(hw);
         if live & preg_mask(reg) == 0 {
             return Ok(reg);
         }
@@ -2267,10 +2283,11 @@ impl<'a> RewriteOut<'a> {
     }
 
     #[inline]
-    fn mark_spill(&mut self, off: u32, flag: u8) {
-        let rel = off.checked_sub(self.spill_base_off).expect("spill lies below its frame");
-        let slot = self.spill_flags.get_mut(to_idx(rel / 8)).expect("spill lies beyond its frame");
+    fn mark_spill(&mut self, off: u32, flag: u8) -> Result<(), MRaError> {
+        let rel = off.checked_sub(self.spill_base_off).ok_or(MRaError::InvalidSpillOffset { off })?;
+        let slot = self.spill_flags.get_mut(to_idx(rel / 8)).ok_or(MRaError::InvalidSpillOffset { off })?;
         slot.set(flag);
+        Ok(())
     }
 
     #[inline]
@@ -2290,8 +2307,8 @@ impl<'a> RewriteOut<'a> {
 trait SpillEmitter {
     fn spill_base(&self) -> PReg;
     fn spill_op(&mut self, op: MOp, flags: MInstFlags);
-    fn record_load(&mut self, off: u32);
-    fn record_store(&mut self, off: u32);
+    fn record_load(&mut self, off: u32) -> Result<(), MRaError>;
+    fn record_store(&mut self, off: u32) -> Result<(), MRaError>;
 
     fn emit_park_gpr_in_fp(&mut self, fp: PReg, gpr: PReg) {
         self.spill_op(MOp::FpAlu {
@@ -2327,22 +2344,22 @@ trait SpillEmitter {
     }
 
     fn emit_spill_load(&mut self, dst: PReg, off: u32, size: MemSize, addr_scratch: PReg) -> Result<(), MRaError> {
-        self.record_load(off);
+        self.record_load(off)?;
         let addr = self.spill_addr(off, size, addr_scratch)?;
         self.spill_op(MOp::Ldr { dst: MReg::P(dst), addr, size, signed: false }, MInstFlags::MEM_READ);
         Ok(())
     }
 
     fn emit_spill_store(&mut self, src: PReg, off: u32, size: MemSize, addr_scratch: PReg) -> Result<(), MRaError> {
-        self.record_store(off);
+        self.record_store(off)?;
         let addr = self.spill_addr(off, size, addr_scratch)?;
         self.spill_op(MOp::Str { src: MReg::P(src), addr, size }, MInstFlags::MEM_WRITE);
         Ok(())
     }
 
-    fn emit_reg_copy(&mut self, dst: PReg, src: PReg) {
+    fn emit_reg_copy(&mut self, inst: MInst, dst: PReg, src: PReg) -> Result<(), MRaError> {
         if dst == src {
-            return;
+            return Ok(());
         }
         let op = match (dst, src) {
             (PReg::V(_), PReg::V(_)) => MOp::VecAlu {
@@ -2356,10 +2373,11 @@ trait SpillEmitter {
             }
             (PReg::V(_) | PReg::Nzcv, _) | (_, PReg::V(_) | PReg::Nzcv)
             | (PReg::Sp, PReg::Sp | PReg::Xzr) | (PReg::Xzr, PReg::Sp) => {
-                unreachable!("invalid physical copy {dst:?} <- {src:?}")
+                return Err(MRaError::InvalidParallelCopy { inst });
             }
         };
         self.spill_op(op, MInstFlags::NONE);
+        Ok(())
     }
 }
 
@@ -2372,12 +2390,12 @@ impl SpillEmitter for RewriteOut<'_> {
         self.push(op, flags, NO_VFLAG, NO_VFLAG, NO_NOTE);
     }
 
-    fn record_load(&mut self, off: u32) {
-        self.mark_spill(off, SpillFlags::READ);
+    fn record_load(&mut self, off: u32) -> Result<(), MRaError> {
+        self.mark_spill(off, SpillFlags::READ)
     }
 
-    fn record_store(&mut self, off: u32) {
-        self.mark_spill(off, SpillFlags::WRITTEN);
+    fn record_store(&mut self, off: u32) -> Result<(), MRaError> {
+        self.mark_spill(off, SpillFlags::WRITTEN)
     }
 }
 
@@ -2389,16 +2407,17 @@ impl RewriteOut<'_> {
         def_inst: u32,
         orig_ops: &[MOp],
         orig_note_idx: &[u32],
-    ) {
+    ) -> Result<(), MRaError> {
         let di = to_idx(def_inst);
         // is_rematerializable_def admitted a single pure definition with
         // invariant physical inputs. Use the same exhaustive opcode mapping as
         // the normal rewrite so a newly admitted opcode cannot disappear.
-        let def_op = *orig_ops.get(di).expect("missing rematerializable definition");
+        let def_op = *orig_ops.get(di).ok_or(MRaError::InputMalformed(MVerifyError::ColumnLengthMismatch))?;
         let rewritten = remap_op_regs(def_op, |reg| reg, |_, _| MReg::P(dst));
         // Eligibility requires a note-free definition.
-        let head = *orig_note_idx.get(di).expect("missing note index for rematerializable definition");
+        let head = *orig_note_idx.get(di).ok_or(MRaError::InputMalformed(MVerifyError::ColumnLengthMismatch))?;
         self.push(rewritten, MInstFlags::REMATERIALIZABLE, NO_VFLAG, NO_VFLAG, head);
+        Ok(())
     }
 }
 
@@ -2416,8 +2435,7 @@ fn emit_copy_loc<E: SpillEmitter>(
     // load/store data. Bridge those encodings with an actual GPR.
     if let (CopyLoc::Reg(d), CopyLoc::Reg(s)) = (dst, src) {
         if d != PReg::Sp || s != PReg::Xzr {
-            out.emit_reg_copy(d, s);
-            return Ok(());
+            return out.emit_reg_copy(inst, d, s);
         }
     }
     let mut saved_data = None;
@@ -2461,7 +2479,7 @@ fn emit_copy_loc<E: SpillEmitter>(
         out.emit_park_gpr_in_fp(fp, addr);
     }
     match src {
-        CopyLoc::Reg(s) => out.emit_reg_copy(data, s),
+        CopyLoc::Reg(s) => out.emit_reg_copy(inst, data, s)?,
         CopyLoc::Spill { off, size } => {
             let base = if matches!(data, PReg::Gpr(_)) { data } else { addr };
             out.emit_spill_load(data, off, size, base)?;
@@ -2471,7 +2489,7 @@ fn emit_copy_loc<E: SpillEmitter>(
     if let CopyLoc::Spill { off, size } = dst {
         out.emit_spill_store(data, off, size, addr)?;
     } else if dst == CopyLoc::Reg(PReg::Sp) {
-        out.emit_reg_copy(PReg::Sp, data);
+        out.emit_reg_copy(inst, PReg::Sp, data)?;
     }
     if let Some(fp) = saved_addr {
         out.emit_unpark_gpr_from_fp(addr, fp);
@@ -2558,8 +2576,7 @@ fn lower_parallel_copy(
 
     mra_fast::lower_parallel_copy_locs(inst, pending, workspace, protected, |dst, src, live| {
         emit_copy_loc(out, inst, dst, src, live, |out, reg, def| {
-            out.emit_remat(reg, def, orig_ops, orig_note_idx);
-            Ok(())
+            out.emit_remat(reg, def, orig_ops, orig_note_idx)
         })
     })
 }
@@ -2729,7 +2746,7 @@ fn rewrite_single_inst(
             }
         }
     }
-    let bound = |id| find_binding(&binds, len, id).expect("every spilled operand is bound");
+    let bound = |id| find_binding(&binds, len, id);
     if let Some((gpr, fp)) = parked {
         out.emit_park_gpr_in_fp(fp, gpr);
     }
@@ -2740,24 +2757,20 @@ fn rewrite_single_inst(
             if vreg_meta[to_idx(id)].bank != bank {
                 continue;
             }
-            let sc = bound(id);
+            let sc = bound(id).ok_or(exhausted)?;
             let src = resolve_copy_loc(MReg::V(VReg(id)), alloc_loc, vreg_meta, inst)?;
             emit_copy_loc(out, inst, CopyLoc::Reg(sc), src, live, |out, dst, def| {
-                out.emit_remat(dst, def, orig_ops, orig_note_idx);
-                Ok(())
+                out.emit_remat(dst, def, orig_ops, orig_note_idx)
             })?;
             live |= preg_mask(sc);
         }
     }
-    let physical = |r: MReg| match r {
-        MReg::P(_) => r,
-        MReg::V(v) => match alloc_loc[to_idx(v.0)] {
-            AllocLoc::Reg(p) => MReg::P(p),
-            AllocLoc::Spill { .. } | AllocLoc::Remat { .. } => MReg::P(bound(v.0)),
-            AllocLoc::Unassigned => unreachable!("unassigned operand rejected before binding"),
-        },
+    let physical = |v: VReg| match *alloc_loc.get(to_idx(v.0))? {
+        AllocLoc::Reg(p) => Some(p),
+        AllocLoc::Spill { .. } | AllocLoc::Remat { .. } => bound(v.0),
+        AllocLoc::Unassigned => None,
     };
-    let rewritten = remap_op_regs(op, physical, |r, _| physical(r));
+    let rewritten = assign_virtuals(op, physical, physical)?;
     let identity = note_head == NO_NOTE
         && !flags.contains(MInstFlags::PINNED)
         && writes.is_empty()
@@ -2773,12 +2786,12 @@ fn rewrite_single_inst(
             if vreg_meta[to_idx(id)].bank != bank {
                 continue;
             }
-            let sc = bound(id);
+            let sc = bound(id).ok_or(exhausted)?;
             let AllocLoc::Spill { off, size } = alloc_loc[to_idx(id)] else {
                 return Err(MRaError::UndefinedVReg { vreg: VReg(id) });
             };
             emit_copy_loc(out, inst, CopyLoc::Spill { off, size }, CopyLoc::Reg(sc), live,
-                |_, _, _| unreachable!("physical spill store has no rematerialized source"))?;
+                |_, _, _| Err(MRaError::InvalidParallelCopy { inst }))?;
             live &= !preg_mask(sc);
         }
     }
@@ -3189,6 +3202,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 continue;
             };
             let fl = slice_at(&func.flags, orig, MInstFlags::NONE);
+            let use_point = u32_of(p).and_then(|p| p.checked_mul(2)).ok_or(MRaError::FunctionTooLarge)?;
             let mut invalid = None;
             visit_op_uses(op, &func.copy_pairs, |r| {
                 if let MReg::V(v) = r {
@@ -3197,7 +3211,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                         invalid = Some(v);
                         return;
                     }
-                    uses.push((v.0, u32_of(p).expect("checked half-point bound") * 2));
+                    uses.push((v.0, use_point));
                     if def_stamp[vi] != stamp && use_stamp[vi] != stamp {
                         slice_set(use_stamp, vi, stamp);
                         let g = match slice_at(vreg_to_global, vi, NONE_U32) {
@@ -3221,7 +3235,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 let args = reach & ALL_CALL_ARG_PHYS_MASK;
                 implicit_uses.push(args);
                 op_pu |= args;
-                let clob = call_clobbers_bound.of(orig_u32).clobbered.0;
+                let clob = call_clobbers_bound.checked(orig_u32, blk)?.clobbered.0;
                 reach &= !clob;
                 defs |= clob | (1u64 << 30); // Calls write LR.
             } else if matches!(*op, MOp::Ret) {
@@ -3381,12 +3395,12 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             let (op_pu, op_pd) = explicit_phys_masks(op, &func.copy_pairs);
             let call = is_call_op(op, fl);
             let implicit = if call || matches!(*op, MOp::Ret) {
-                implicit_uses.pop().expect("one implicit-use mask per call or return")
+                implicit_uses.pop().ok_or(MRaError::InputMalformed(MVerifyError::ColumnLengthMismatch))?
             } else {
                 0
             };
             let call_clob = if call {
-                call_clobbers_bound.of(orig_u32).clobbered.0 | (1u64 << 30)
+                call_clobbers_bound.checked(orig_u32, blk)?.clobbered.0 | (1u64 << 30)
             } else {
                 0
             };
@@ -3569,7 +3583,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             live_len = live_len.saturating_add(u64::from(re.saturating_sub(rs)).saturating_add(1));
         }
         meta.last_end = last_e;
-        meta.length_penalty = u8::try_from((live_len / 8).min(48)).expect("spill penalty capped at 48");
+        meta.length_penalty = (live_len / 8).min(48) as u8;
 
         if meta.def_count == 1 && meta.def_inst != NONE_U32 {
             let di = to_idx(meta.def_inst);
@@ -3793,7 +3807,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             } else {
                 let mut bits = slice_at(&cold_saves, orig, 0);
                 let saved = save_slots.iter().take(to_idx(bits.count_ones())).map(move |&off| {
-                    let reg = PReg::Gpr(u8::try_from(bits.trailing_zeros()).expect("caller GPR"));
+                    let reg = PReg::Gpr(bits.trailing_zeros() as u8);
                     bits &= bits - 1;
                     (reg, off)
                 });
@@ -8704,7 +8718,7 @@ pub(super) mod tests {
             for sc in FP_SCRATCHES {
                 assert!(
                     out.ops.iter().any(|o| matches!(*o,
-                        MOp::Ldr { dst: MReg::P(r), size: width, .. } if r == sc && width == size
+                        MOp::Ldr { dst: MReg::P(r), size: width, .. } if r == PReg::V(sc) && width == size
                     )),
                     "expected reload into {sc:?} for {op:?}, ops={:?}",
                     out.ops
@@ -8712,7 +8726,7 @@ pub(super) mod tests {
             }
             assert!(
                 out.ops.iter().any(|o| matches!(*o,
-                    MOp::Str { src: MReg::P(r), size: width, .. } if FP_SCRATCHES.contains(&r) && width == size
+                    MOp::Str { src: MReg::P(PReg::V(r)), size: width, .. } if FP_SCRATCHES.contains(&r) && width == size
                 )),
                 "expected post-store from reserved FP scratch for {op:?}, ops={:?}",
                 out.ops

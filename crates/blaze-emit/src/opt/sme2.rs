@@ -4,6 +4,8 @@
 //!
 //! Encoders panic on unrepresentable operands. In particular, grouped register
 //! fields with omitted low bits require an aligned start register.
+//! Standalone kernel emitters return an empty vector if an internal branch
+//! cannot be encoded. Callers must reject empty kernels before execution.
 //!
 //! Every 32-bit instruction word in this module is pinned bit-for-bit against Apple's
 //! `arm64` assembler and upstream LLVM MC (`-march=armv9-a+sme2+sme-f64f64+dotprod+i8mm`).
@@ -1320,14 +1322,22 @@ pub const fn zip2_16b(vd: u32, vn: u32, vm: u32) -> u32 {
 // 5. Standalone SVL-Agnostic SME2 GEMM Micro-Kernel Emitters
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchError {
+    MissingSlot,
+    MissingTarget,
+    OutOfRange,
+}
+
 #[blaze::linear]
 struct SmeBuf {
     words: blaze_own::cap::Vec<u32>,
+    branches: Result<(), BranchError>,
 }
 
 impl SmeBuf {
     fn new(cap: usize) -> Self using alloc: Alloc<'_> {
-        Self { words: blaze_own::cap::Vec::with_capacity(cap) }
+        Self { words: blaze_own::cap::Vec::with_capacity(cap), branches: Ok(()) }
     }
 
     #[inline]
@@ -1341,70 +1351,83 @@ impl SmeBuf {
     }
 
     #[inline]
-    fn rel_words(&self, at: usize, target: usize, bits: u32) -> i32 {
-        assert!(target <= self.pos(), "SME branch target past emitted code");
-        let a = i32::try_from(at).expect("SME branch position overflow");
-        let t = i32::try_from(target).expect("SME branch target overflow");
-        let delta = t - a;
+    fn patch_branch(&mut self, at: usize, target: usize, bits: u32, encode: impl FnOnce(i32) -> u32) {
+        // Keep the first failure until the linear buffer is consumed.
+        if self.branches.is_err() {
+            return;
+        }
+        if target > self.pos() {
+            self.branches = Err(BranchError::MissingTarget);
+            return;
+        }
+        let Some(slot) = self.words.get_mut(at) else {
+            self.branches = Err(BranchError::MissingSlot);
+            return;
+        };
+        let Ok(distance) = i32::try_from(target.abs_diff(at)) else {
+            self.branches = Err(BranchError::OutOfRange);
+            return;
+        };
+        let delta = if target < at { -distance } else { distance };
         let limit = 1_i32 << (bits - 1);
-        assert!(-limit <= delta && delta < limit, "SME branch out of range");
-        delta
+        if !(-limit..limit).contains(&delta) {
+            self.branches = Err(BranchError::OutOfRange);
+            return;
+        }
+        *slot = encode(delta);
     }
 
     #[inline]
     fn emit_b_to(&mut self, target: usize) using alloc: Alloc<'_> {
         let at = self.pos();
-        let delta = self.rel_words(at, target, 26);
-        self.emit(enc::b(delta));
+        self.emit(enc::b(0));
+        self.patch_b(at, target);
     }
 
     #[inline]
     fn emit_b_cond_to(&mut self, cond: Cond, target: usize) using alloc: Alloc<'_> {
         let at = self.pos();
-        let delta = self.rel_words(at, target, 19);
-        self.emit(enc::b_cond(cond, delta));
+        self.emit(enc::b_cond(cond, 0));
+        self.patch_b_cond(at, cond, target);
     }
 
     #[inline]
     fn patch_b(&mut self, at: usize, target: usize) {
-        let delta = self.rel_words(at, target, 26);
-        *self.words.get_mut(at).expect("missing SME branch slot") = enc::b(delta);
+        self.patch_branch(at, target, 26, enc::b);
     }
 
     #[inline]
     fn patch_b_cond(&mut self, at: usize, cond: Cond, target: usize) {
-        let delta = self.rel_words(at, target, 19);
-        *self.words.get_mut(at).expect("missing SME branch slot") = enc::b_cond(cond, delta);
+        self.patch_branch(at, target, 19, |delta| enc::b_cond(cond, delta));
     }
 
     #[inline]
     fn patch_cbz(&mut self, at: usize, rt: u32, target: usize) {
-        let delta = self.rel_words(at, target, 19);
-        *self.words.get_mut(at).expect("missing SME branch slot") = enc::cbz(rt, delta);
+        self.patch_branch(at, target, 19, |delta| enc::cbz(rt, delta));
     }
 
     #[inline]
     fn patch_cbnz(&mut self, at: usize, rt: u32, target: usize) {
-        let delta = self.rel_words(at, target, 19);
-        *self.words.get_mut(at).expect("missing SME branch slot") = enc::cbnz(rt, delta);
+        self.patch_branch(at, target, 19, |delta| enc::cbnz(rt, delta));
     }
 
     #[inline]
     fn patch_tbz(&mut self, at: usize, rt: u32, bit: u32, target: usize) {
-        let delta = self.rel_words(at, target, 14);
-        *self.words.get_mut(at).expect("missing SME branch slot") = enc::tbz(rt, bit, delta);
+        self.patch_branch(at, target, 14, |delta| enc::tbz(rt, bit, delta));
     }
 
     #[inline]
     fn patch_tbnz(&mut self, at: usize, rt: u32, bit: u32, target: usize) {
-        let delta = self.rel_words(at, target, 14);
-        *self.words.get_mut(at).expect("missing SME branch slot") = enc::tbnz(rt, bit, delta);
+        self.patch_branch(at, target, 14, |delta| enc::tbnz(rt, bit, delta));
     }
 
     #[blaze::consumes]
     fn into_words<'a>(self, output_alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> using alloc: Alloc<'_> {
-        let Self { words } = self;
+        let Self { words, branches } = self;
         let words = LinearGuard::new(words, |words| words.free());
+        if branches.is_err() {
+            return Vec::new_in(output_alloc);
+        }
         let mut out = Vec::with_capacity_in(words.len(), output_alloc);
         out.extend_from_slice(words.as_slice());
         out
@@ -1412,7 +1435,7 @@ impl SmeBuf {
 
     #[blaze::consumes]
     fn free(self) using alloc: Alloc<'_> {
-        let Self { words } = self;
+        let Self { words, .. } = self;
         words.free();
     }
 }

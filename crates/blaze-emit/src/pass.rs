@@ -45,6 +45,95 @@ pub(crate) use reach::Reach;
 #[cfg(test)]
 pub(crate) use atomic::WIDE_OFF;
 
+// The exhaustive router narrows each operation before handing it to a lowering helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatOp {
+    Fconst,
+    FconstWide,
+    Fneg,
+    Fcmp,
+    Fpext,
+    Fptrunc,
+    FptoUi,
+    FptoSi,
+    UitoFp,
+    SitoFp,
+    Bitcast,
+    Load,
+    Store,
+    Frem,
+    Math(FloatMathOp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatMathOp {
+    Fabs,
+    Sqrt,
+    Nearest,
+    Ceil,
+    Floor,
+    Ftrunc,
+    Fround,
+    Fmul,
+    Fdiv,
+    Fadd,
+    Fsub,
+    Fmaximum,
+    Fminimum,
+    FmaxNum,
+    FminNum,
+    Fma,
+    Fmuladd,
+    Fcopysign,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideOp {
+    Load,
+    Iconst,
+    IconstWide,
+    Neg,
+    Not,
+    Zext,
+    Sext,
+    Freeze,
+    Select,
+    Store,
+    Trunc,
+    Icmp,
+    Alu(WideAlu),
+    Shift(WideShift),
+    Sat(WideSat),
+    Div(Div128Op),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideAlu { Add, Sub, Mul, And, Or, Xor }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideShift { Shl, Lshr, Ashr }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideSat { Uadd, Usub, Sadd, Ssub }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Div128Op { Udiv, Sdiv, Urem, Srem }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntBinary { Rotl, Rotr, Umulhi, Smulhi, UaddSat, SaddSat, UsubSat, SsubSat, MinMax(Cond) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverflowOp { Uadd, Sadd, Usub, Ssub, Umul, Smul }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BitOp { Clz, Ctz, Popcnt, Bswap, Bitrev }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtomicOp { Load, Store, Rmw, Cmpxchg, Fence }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkOp { Memcpy, Memmove, Memset }
+
 /// `brk` immediates of the traps the pass makes itself; a LIR `trap`'s code is its own `brk`
 /// immediate, so codes from here up are refused. Their one home is blaze-code trap.rs, which
 /// says what each means when a run stops on it.
@@ -1207,6 +1296,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Instruction `inst`, not a parameter. `next` is the block placed after this one.
     fn lower(&mut self, inst: usize, next: Option<u32>) -> Result<(), EmitError> {
+        let value = Value(u32::try_from(inst).map_err(|_| EmitError::TooLarge { what: "an instruction index" })?);
         let view = self.view;
         let op = view.op(inst);
         let flags = view.flags(inst);
@@ -1233,82 +1323,81 @@ impl<A: Allocator> Pass<'_, '_, A> {
             return Err(unsupported(inst, op, "a flag that is a meaning it does not honour (`volatile` on a bulk operation)"));
         }
         // `f16` and `f128` values, only moved after legalize (pass/float_width.rs).
-        if let Some(w) = float_width::moved_of(view, inst, op) {
-            return self.moved(inst, op, w);
+        if let Some((kind, w)) = float_width::moved_of(view, inst, op) {
+            return self.moved(inst, kind, w);
         }
         // Floats (pass/float.rs) and `i128` (pass/wide.rs), by the type they compute in.
-        let result = view.ty(Value(inst as u32));
+        let result = view.ty(value);
         let first = |view: View<'_>| view.operands(inst).value();
         let mut o = view.operands(inst);
         // Keep routing and lowering exhaustive together. A new LIR op needs an emit
         // or a named refusal here.
         match op {
-            Op::Fconst
-            | Op::FconstWide
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fma
-            | Op::Fmuladd
-            | Op::Fcmp
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::FptoUi
-            | Op::FptoSi
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Bitcast => return self.float(inst, op),
-            Op::Load if Self::float_ty(result).is_some() => return self.float(inst, op),
-            Op::Store if Self::float_ty(view.ty(first(view))).is_some() => return self.float(inst, op),
-            Op::Load
-            | Op::Iconst
-            | Op::IconstWide
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Neg
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Udiv
-            | Op::Sdiv
-            | Op::Urem
-            | Op::Srem
-            | Op::Zext
-            | Op::Sext
-            | Op::Freeze
-            | Op::Select
-            | Op::UaddSat
-            | Op::UsubSat
-            | Op::SaddSat
-            | Op::SsubSat
-                if Self::is_wide(result) =>
-            {
-                return self.wide(inst, op);
-            }
-            Op::Store | Op::Trunc if Self::is_wide(view.ty(first(view))) => return self.wide(inst, op),
-            Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev if Self::is_wide(view.ty(first(view))) => {
-                return self.wide_bits(inst, op);
-            }
+            Op::Fconst => return self.float(inst, FloatOp::Fconst),
+            Op::FconstWide => return self.float(inst, FloatOp::FconstWide),
+            Op::Fadd => return self.float(inst, FloatOp::Math(FloatMathOp::Fadd)),
+            Op::Fsub => return self.float(inst, FloatOp::Math(FloatMathOp::Fsub)),
+            Op::Fmul => return self.float(inst, FloatOp::Math(FloatMathOp::Fmul)),
+            Op::Fdiv => return self.float(inst, FloatOp::Math(FloatMathOp::Fdiv)),
+            Op::Frem => return self.float(inst, FloatOp::Frem),
+            Op::Fneg => return self.float(inst, FloatOp::Fneg),
+            Op::Fabs => return self.float(inst, FloatOp::Math(FloatMathOp::Fabs)),
+            Op::Sqrt => return self.float(inst, FloatOp::Math(FloatMathOp::Sqrt)),
+            Op::Floor => return self.float(inst, FloatOp::Math(FloatMathOp::Floor)),
+            Op::Ceil => return self.float(inst, FloatOp::Math(FloatMathOp::Ceil)),
+            Op::Ftrunc => return self.float(inst, FloatOp::Math(FloatMathOp::Ftrunc)),
+            Op::Nearest => return self.float(inst, FloatOp::Math(FloatMathOp::Nearest)),
+            Op::Fround => return self.float(inst, FloatOp::Math(FloatMathOp::Fround)),
+            Op::FminNum => return self.float(inst, FloatOp::Math(FloatMathOp::FminNum)),
+            Op::FmaxNum => return self.float(inst, FloatOp::Math(FloatMathOp::FmaxNum)),
+            Op::Fminimum => return self.float(inst, FloatOp::Math(FloatMathOp::Fminimum)),
+            Op::Fmaximum => return self.float(inst, FloatOp::Math(FloatMathOp::Fmaximum)),
+            Op::Fcopysign => return self.float(inst, FloatOp::Math(FloatMathOp::Fcopysign)),
+            Op::Fma => return self.float(inst, FloatOp::Math(FloatMathOp::Fma)),
+            Op::Fmuladd => return self.float(inst, FloatOp::Math(FloatMathOp::Fmuladd)),
+            Op::Fcmp => return self.float(inst, FloatOp::Fcmp),
+            Op::Fpext => return self.float(inst, FloatOp::Fpext),
+            Op::Fptrunc => return self.float(inst, FloatOp::Fptrunc),
+            Op::FptoUi => return self.float(inst, FloatOp::FptoUi),
+            Op::FptoSi => return self.float(inst, FloatOp::FptoSi),
+            Op::UitoFp => return self.float(inst, FloatOp::UitoFp),
+            Op::SitoFp => return self.float(inst, FloatOp::SitoFp),
+            Op::Bitcast => return self.float(inst, FloatOp::Bitcast),
+            Op::Load if Self::float_ty(result).is_some() => return self.float(inst, FloatOp::Load),
+            Op::Store if Self::float_ty(view.ty(first(view))).is_some() => return self.float(inst, FloatOp::Store),
+            Op::Load if Self::is_wide(result) => return self.wide(inst, WideOp::Load),
+            Op::Iconst if Self::is_wide(result) => return self.wide(inst, WideOp::Iconst),
+            Op::IconstWide if Self::is_wide(result) => return self.wide(inst, WideOp::IconstWide),
+            Op::Add if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Add)),
+            Op::Sub if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Sub)),
+            Op::Mul if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Mul)),
+            Op::And if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::And)),
+            Op::Or if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Or)),
+            Op::Xor if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Xor)),
+            Op::Neg if Self::is_wide(result) => return self.wide(inst, WideOp::Neg),
+            Op::Not if Self::is_wide(result) => return self.wide(inst, WideOp::Not),
+            Op::Shl if Self::is_wide(result) => return self.wide(inst, WideOp::Shift(WideShift::Shl)),
+            Op::Lshr if Self::is_wide(result) => return self.wide(inst, WideOp::Shift(WideShift::Lshr)),
+            Op::Ashr if Self::is_wide(result) => return self.wide(inst, WideOp::Shift(WideShift::Ashr)),
+            Op::Udiv if Self::is_wide(result) => return self.wide(inst, WideOp::Div(Div128Op::Udiv)),
+            Op::Sdiv if Self::is_wide(result) => return self.wide(inst, WideOp::Div(Div128Op::Sdiv)),
+            Op::Urem if Self::is_wide(result) => return self.wide(inst, WideOp::Div(Div128Op::Urem)),
+            Op::Srem if Self::is_wide(result) => return self.wide(inst, WideOp::Div(Div128Op::Srem)),
+            Op::Zext if Self::is_wide(result) => return self.wide(inst, WideOp::Zext),
+            Op::Sext if Self::is_wide(result) => return self.wide(inst, WideOp::Sext),
+            Op::Freeze if Self::is_wide(result) => return self.wide(inst, WideOp::Freeze),
+            Op::Select if Self::is_wide(result) => return self.wide(inst, WideOp::Select),
+            Op::UaddSat if Self::is_wide(result) => return self.wide(inst, WideOp::Sat(WideSat::Uadd)),
+            Op::UsubSat if Self::is_wide(result) => return self.wide(inst, WideOp::Sat(WideSat::Usub)),
+            Op::SaddSat if Self::is_wide(result) => return self.wide(inst, WideOp::Sat(WideSat::Sadd)),
+            Op::SsubSat if Self::is_wide(result) => return self.wide(inst, WideOp::Sat(WideSat::Ssub)),
+            Op::Store if Self::is_wide(view.ty(first(view))) => return self.wide(inst, WideOp::Store),
+            Op::Trunc if Self::is_wide(view.ty(first(view))) => return self.wide(inst, WideOp::Trunc),
+            Op::Clz if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Clz),
+            Op::Ctz if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Ctz),
+            Op::Popcnt if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Popcnt),
+            Op::Bswap if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Bswap),
+            Op::Bitrev if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Bitrev),
             // Unspecified bits: the value's cell is left as it is. No code, and correct
             // whatever the type is: any bits are a valid `uninit`.
             Op::Uninit => {}
@@ -1457,7 +1546,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let cond = o.int_cond();
                 let (a, b) = (o.value(), o.value());
                 if Self::is_wide(view.ty(a)) {
-                    return self.wide(inst, op);
+                    return self.wide(inst, WideOp::Icmp);
                 }
                 self.result_width(inst, op)?;
                 let width = self.width_of(inst, op, a)?;
@@ -1529,27 +1618,37 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.ld_sp(X9, self.cell_of(pair.index()) + 8 * k);
                 self.st(X9, inst);
             }
-            Op::Rotl
-            | Op::Rotr
-            | Op::Umulhi
-            | Op::Smulhi
-            | Op::UaddSat
-            | Op::SaddSat
-            | Op::UsubSat
-            | Op::SsubSat
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax => self.int_binary(inst, op)?,
-            Op::UaddOverflow
-            | Op::SaddOverflow
-            | Op::UsubOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow => self.overflow(inst, op)?,
-            Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => self.bits(inst, op)?,
-            Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence => self.atomic(inst, op)?,
-            Op::Memcpy | Op::Memmove | Op::Memset => self.bulk(inst, op)?,
+            Op::Rotl => self.int_binary(inst, IntBinary::Rotl)?,
+            Op::Rotr => self.int_binary(inst, IntBinary::Rotr)?,
+            Op::Umulhi => self.int_binary(inst, IntBinary::Umulhi)?,
+            Op::Smulhi => self.int_binary(inst, IntBinary::Smulhi)?,
+            Op::UaddSat => self.int_binary(inst, IntBinary::UaddSat)?,
+            Op::SaddSat => self.int_binary(inst, IntBinary::SaddSat)?,
+            Op::UsubSat => self.int_binary(inst, IntBinary::UsubSat)?,
+            Op::SsubSat => self.int_binary(inst, IntBinary::SsubSat)?,
+            Op::Umin => self.int_binary(inst, IntBinary::MinMax(Cond::Lo))?,
+            Op::Umax => self.int_binary(inst, IntBinary::MinMax(Cond::Hi))?,
+            Op::Smin => self.int_binary(inst, IntBinary::MinMax(Cond::Lt))?,
+            Op::Smax => self.int_binary(inst, IntBinary::MinMax(Cond::Gt))?,
+            Op::UaddOverflow => self.overflow(inst, OverflowOp::Uadd)?,
+            Op::SaddOverflow => self.overflow(inst, OverflowOp::Sadd)?,
+            Op::UsubOverflow => self.overflow(inst, OverflowOp::Usub)?,
+            Op::SsubOverflow => self.overflow(inst, OverflowOp::Ssub)?,
+            Op::UmulOverflow => self.overflow(inst, OverflowOp::Umul)?,
+            Op::SmulOverflow => self.overflow(inst, OverflowOp::Smul)?,
+            Op::Clz => self.bits(inst, BitOp::Clz)?,
+            Op::Ctz => self.bits(inst, BitOp::Ctz)?,
+            Op::Popcnt => self.bits(inst, BitOp::Popcnt)?,
+            Op::Bswap => self.bits(inst, BitOp::Bswap)?,
+            Op::Bitrev => self.bits(inst, BitOp::Bitrev)?,
+            Op::AtomicLoad => self.atomic(inst, AtomicOp::Load)?,
+            Op::AtomicStore => self.atomic(inst, AtomicOp::Store)?,
+            Op::AtomicRmw => self.atomic(inst, AtomicOp::Rmw)?,
+            Op::Cmpxchg => self.atomic(inst, AtomicOp::Cmpxchg)?,
+            Op::Fence => self.atomic(inst, AtomicOp::Fence)?,
+            Op::Memcpy => self.bulk(inst, BulkOp::Memcpy)?,
+            Op::Memmove => self.bulk(inst, BulkOp::Memmove)?,
+            Op::Memset => self.bulk(inst, BulkOp::Memset)?,
             Op::TlsAddr => self.tls_addr_indexed(inst, op)?,
             Op::Sext | Op::Trunc => {
                 let width = self.result_width(inst, op)?;
@@ -1649,7 +1748,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.st(X9, inst);
             }
-            Op::Call | Op::CallIndirect => self.call(inst, op)?,
+            Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => self.call(inst, op, result, next)?,
             Op::Jump => self.edge(o.target(), next)?,
             Op::Br => {
                 let cond = o.value();
@@ -1815,7 +1914,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
             | Op::MaskedStore
             | Op::Gather
             | Op::Scatter => return Err(unsupported(inst, op, "a vector operation")),
-            Op::Invoke | Op::InvokeIndirect => self.call(inst, op).map(|()| self.invoke_normal(inst, op, next))?,
             Op::Resume => self.resume(inst),
             Op::TailCall | Op::TailCallIndirect => self.tail_call(inst, op)?,
             Op::Asm => self.asm(inst, op)?,
@@ -1889,7 +1987,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// zero-extended to 64 bits). An `sret` argument goes in x8; a `byval` one is copied into
     /// the frame first (a copy may itself call `memcpy`, so every copy is made before any
     /// argument register is loaded) and its copy's address passed.
-    fn call(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    fn call(&mut self, inst: usize, op: Op, result: Ty, next: Option<u32>) -> Result<(), EmitError> {
         let view = self.view;
         let mut o = view.operands(inst);
         let callee = self.callee(inst, op, &mut o)?;
@@ -1992,7 +2090,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             let ty = Ty(ret.ty);
             match regs.next(ty).ok_or(unsupported(inst, op, "a return past the registers"))? {
                 Loc::X(reg) => {
-                    if sig.rets.len() > 1 && !self.is_pair(view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))) {
+                    if sig.rets.len() > 1 && !self.is_pair(result) {
                         return Err(unsupported(inst, op, "an integer return mixed with a non-integer return"));
                     }
                     let width = self.width(ty).ok_or(unsupported(inst, op, "a return wider than 64 bits"))?;
@@ -2005,9 +2103,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     off += 16;
                 }
                 Loc::V(v, w) => {
-                    if sig.rets.len() > 1
-                        && frame::float_compound_bytes(view, view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))).is_none()
-                    {
+                    if sig.rets.len() > 1 && frame::float_compound_bytes(view, result).is_none() {
                         return Err(unsupported(inst, op, "a float return outside a homogeneous float aggregate"));
                     }
                     self.v_in_at(v, self.cell_of(inst) + off, w);
@@ -2015,6 +2111,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 Loc::Pair(_) => return Err(unsupported(inst, op, "an `i128` return beside another return")),
             }
+        }
+        if let Some((normal, _)) = blocks {
+            self.invoke_normal(normal, next);
         }
         Ok(())
     }

@@ -38,7 +38,7 @@ use core::alloc::Allocator;
 
 use blaze_lir::{Op, Ty, Value, View};
 
-use super::{EmitError, Pass, unsupported};
+use super::{EmitError, Pass, WideOp, unsupported};
 use crate::enc::{self, Cond, SP, Size, X0, X1, X9, X10, X11};
 use crate::opt::soft_fp_abi::{RegWidth, fp_width};
 
@@ -103,20 +103,44 @@ impl FloatWidth {
     }
 }
 
-/// The width of the `f16` or `f128` value instruction `inst` (`op`) moves or converts, if it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MoveOp { Load, Store, Select, Freeze, Fconst, FconstWide, Bitcast, Fpext, Fptrunc }
+
+/// The operation and width of the `f16` or `f128` value instruction `inst` (`op`) moves or converts, if it
 /// moves one; `None` sends it on to the integer, `i128` and `f32`/`f64` routes (pass.rs
 /// `lower`), which refuse an `f16` or `f128` operand by name.
-pub(super) fn moved_of(view: View<'_>, inst: usize, op: Op) -> Option<FloatWidth> {
+pub(super) fn moved_of(view: View<'_>, inst: usize, op: Op) -> Option<(MoveOp, FloatWidth)> {
     let only_moved = |ty: Ty| FloatWidth::of(ty).filter(|w| w.computed().is_none());
     let result = view.ty(Value(inst as u32));
-    match op {
-        Op::Load | Op::Select | Op::Freeze | Op::Fconst | Op::FconstWide => only_moved(result),
-        Op::Store => only_moved(view.ty(view.operands(inst).value())),
-        Op::Bitcast | Op::Fpext | Op::Fptrunc => {
+    let kind = if op == Op::Load {
+        MoveOp::Load
+    } else if op == Op::Store {
+        MoveOp::Store
+    } else if op == Op::Select {
+        MoveOp::Select
+    } else if op == Op::Freeze {
+        MoveOp::Freeze
+    } else if op == Op::Fconst {
+        MoveOp::Fconst
+    } else if op == Op::FconstWide {
+        MoveOp::FconstWide
+    } else if op == Op::Bitcast {
+        MoveOp::Bitcast
+    } else if op == Op::Fpext {
+        MoveOp::Fpext
+    } else if op == Op::Fptrunc {
+        MoveOp::Fptrunc
+    } else {
+        return None;
+    };
+    let width = match kind {
+        MoveOp::Load | MoveOp::Select | MoveOp::Freeze | MoveOp::Fconst | MoveOp::FconstWide => only_moved(result),
+        MoveOp::Store => only_moved(view.ty(view.operands(inst).value())),
+        MoveOp::Bitcast | MoveOp::Fpext | MoveOp::Fptrunc => {
             only_moved(result).or_else(|| only_moved(view.ty(view.operands(inst).value())))
         }
-        _ => None,
-    }
+    }?;
+    Some((kind, width))
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
@@ -151,11 +175,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
     }
 
-    /// `ldr q<v>` (`load`) or `str q<v>` of the 16 bytes at `sp + off` (a cell: a multiple of
-    /// 16); past the scaled immediate's reach through [`super::FAR`], as `ld_sp` does.
+    /// Access 16 bytes at `sp + off`. Materialize the address in [`super::FAR`] when
+    /// the offset cannot be encoded as a scaled immediate.
     fn q_cell(&mut self, load: bool, v: u32, off: u32) {
-        assert_eq!(off % 16, 0, "unaligned quad cell at sp + {off}");
-        let (base, imm) = match off / 16 < 4096 {
+        let (base, imm) = match off & 15 == 0 && off / 16 < 4096 {
             true => (SP, off / 16),
             false => {
                 self.sp_addr(super::FAR, off);
@@ -170,18 +193,21 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// `op` at `inst`, which moves or converts an `f16` or `f128` value of width `w`
     /// ([`moved_of`]).
-    pub(super) fn moved(&mut self, inst: usize, op: Op, w: FloatWidth) -> Result<(), EmitError> {
+    pub(super) fn moved(&mut self, inst: usize, kind: MoveOp, w: FloatWidth) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
         let view = self.view;
         let mut o = view.operands(inst);
-        match (w, op) {
+        match (w, kind) {
             // Two words, as an `i128`'s (pass/wide.rs moves them whatever the type).
-            (FloatWidth::Quad, Op::Load | Op::Store | Op::Select) => return self.wide(inst, op),
-            (FloatWidth::Quad, Op::Freeze) => {
+            (FloatWidth::Quad, MoveOp::Load) => return self.wide(inst, WideOp::Load),
+            (FloatWidth::Quad, MoveOp::Store) => return self.wide(inst, WideOp::Store),
+            (FloatWidth::Quad, MoveOp::Select) => return self.wide(inst, WideOp::Select),
+            (FloatWidth::Quad, MoveOp::Freeze) => {
                 let a = o.value();
                 self.ld2(X0, X1, a);
                 self.st2(X0, X1, inst);
             }
-            (FloatWidth::Quad, Op::FconstWide) => {
+            (FloatWidth::Quad, MoveOp::FconstWide) => {
                 let words = o.constant();
                 if words.len() != 4 {
                     return Err(unsupported(inst, op, "an `f128` constant of other than four words"));
@@ -190,7 +216,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.mov_imm(X1, u64::from(words[2]) | (u64::from(words[3]) << 32));
                 self.st2(X0, X1, inst);
             }
-            (FloatWidth::Quad, Op::Bitcast) => {
+            (FloatWidth::Quad, MoveOp::Bitcast) => {
                 let a = o.value();
                 let (from, to) = (view.ty(a), view.ty(Value(inst as u32)));
                 let fits = |t: Ty| t == Ty::I128 || FloatWidth::of(t) == Some(FloatWidth::Quad);
@@ -200,19 +226,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.ld2(X0, X1, a);
                 self.st2(X0, X1, inst);
             }
-            (FloatWidth::Half, Op::Load) => {
+            (FloatWidth::Half, MoveOp::Load) => {
                 let (ptr, off) = (o.value(), o.offset());
                 self.ld(X9, ptr);
                 self.mem(true, Size::H, X9, X9, off);
                 self.st(X9, inst);
             }
-            (FloatWidth::Half, Op::Store) => {
+            (FloatWidth::Half, MoveOp::Store) => {
                 let (value, ptr, off) = (o.value(), o.value(), o.offset());
                 self.ld(X9, value);
                 self.ld(X10, ptr);
                 self.mem(false, Size::H, X9, X10, off);
             }
-            (FloatWidth::Half, Op::Select) => {
+            (FloatWidth::Half, MoveOp::Select) => {
                 let (cond, a, b) = (o.value(), o.value(), o.value());
                 self.ld(X9, cond);
                 self.ld(X10, a);
@@ -221,16 +247,16 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::csel(X9, X10, X11, Cond::Ne));
                 self.st(X9, inst);
             }
-            (FloatWidth::Half, Op::Freeze) => {
+            (FloatWidth::Half, MoveOp::Freeze) => {
                 let a = o.value();
                 self.ld(X9, a);
                 self.st(X9, inst);
             }
-            (FloatWidth::Half, Op::Fconst) => {
+            (FloatWidth::Half, MoveOp::Fconst) => {
                 self.mov_imm(X9, u64::from(o.imm() & 0xffff));
                 self.st(X9, inst);
             }
-            (FloatWidth::Half, Op::Bitcast) => {
+            (FloatWidth::Half, MoveOp::Bitcast) => {
                 let a = o.value();
                 let (from, to) = (view.ty(a), view.ty(Value(inst as u32)));
                 let fits = |t: Ty| t == Ty::I16 || FloatWidth::of(t) == Some(FloatWidth::Half);
@@ -241,7 +267,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st(X9, inst);
             }
             // `f16` to `f32` or `f64`: exact.
-            (FloatWidth::Half, Op::Fpext) => {
+            (FloatWidth::Half, MoveOp::Fpext) => {
                 let a = o.value();
                 let to = FloatWidth::of(view.ty(Value(inst as u32))).and_then(FloatWidth::computed);
                 let (Some(double), Some(FloatWidth::Half)) = (to, FloatWidth::of(view.ty(a))) else {
@@ -253,7 +279,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.float_in(V0, inst, double);
             }
             // `f32` or `f64` to `f16`: rounded to nearest, ties to even.
-            (FloatWidth::Half, Op::Fptrunc) => {
+            (FloatWidth::Half, MoveOp::Fptrunc) => {
                 let a = o.value();
                 let from = FloatWidth::of(view.ty(a)).and_then(FloatWidth::computed);
                 let (Some(double), Some(FloatWidth::Half)) = (from, FloatWidth::of(view.ty(Value(inst as u32)))) else {
@@ -264,7 +290,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::umov_h0(X9, V0));
                 self.st(X9, inst);
             }
-            _ => return Err(unsupported(inst, op, w.refused())),
+            (FloatWidth::Single | FloatWidth::Double,
+                MoveOp::Load | MoveOp::Store | MoveOp::Select | MoveOp::Freeze | MoveOp::Bitcast
+                | MoveOp::Fconst | MoveOp::FconstWide | MoveOp::Fpext | MoveOp::Fptrunc)
+            | (FloatWidth::Quad, MoveOp::Fconst | MoveOp::Fpext | MoveOp::Fptrunc)
+            | (FloatWidth::Half, MoveOp::FconstWide) => return Err(unsupported(inst, op, w.refused())),
         }
         Ok(())
     }

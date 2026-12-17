@@ -171,17 +171,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     /// After an `invoke`'s call and its results: the edge to the block it returns to.
-    pub(super) fn invoke_normal(&mut self, inst: usize, op: Op, next: Option<u32>) {
-        let mut o = self.view.operands(inst);
-        if op == Op::Invoke {
-            let _ = o.reference();
-        } else if op == Op::InvokeIndirect {
-            let _ = o.value();
-        } else {
-            unreachable!("only invoke instructions have a normal return edge");
-        }
-        o.sig();
-        let normal = o.block();
+    pub(super) fn invoke_normal(&mut self, normal: Block, next: Option<u32>) {
         if next != Some(normal.0) {
             self.put_to(enc::b(0), Field::Imm26, Label::Block(normal.0));
         }

@@ -8,6 +8,7 @@
 //! mode changes. Typed vectors supply natural alignment and initialized storage.
 //! Empty outputs return before any access, and k == 0 skips A and B loads.
 
+use blaze_launch_rt::exec::Executable;
 use blaze_own::Vec;
 
 use crate::opt::sme2::{
@@ -15,6 +16,12 @@ use crate::opt::sme2::{
     emit_sme2_gemm_f16_f32, emit_sme2_gemm_f32, emit_sme2_gemm_f64, emit_sme2_gemm_i8_i32,
     emit_sme2_gemm_u8_u32,
 };
+
+#[track_caller]
+fn map_kernel(code: &[u8], name: &str) -> Executable {
+    assert!(!code.is_empty(), "SME2 {name} branch encoding failed");
+    Executable::new(code, 0).unwrap_or_else(|error| panic!("cannot map SME2 {name} for execution: {error:?}"))
+}
 
 fn has_macos_feature(name: &core::ffi::CStr) -> bool {
     match blaze_sys::macos::sysctl_u32(name) {
@@ -82,8 +89,7 @@ fn sme2_gemm_f32_executes_correctly_on_hardware() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let code = emit_sme2_gemm_f32(alloc);
-    let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
-        .expect("W^X executable mapping for SME2 f32 kernel must succeed");
+    let exec = map_kernel(&code, "f32 kernel");
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmF32Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmF32Fn = unsafe { exec.as_fn() };
@@ -163,8 +169,7 @@ fn sme2_gemm_f64_executes_correctly_on_hardware() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let code = emit_sme2_gemm_f64(alloc);
-    let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
-        .expect("W^X executable mapping for SME2 f64 kernel must succeed");
+    let exec = map_kernel(&code, "f64 kernel");
     // SAFETY: `code` is valid AArch64 SME2+F64F64 machine code matching `GemmF64Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmF64Fn = unsafe { exec.as_fn() };
@@ -239,8 +244,7 @@ fn sme2_gemm_i8_i32_executes_correctly_on_hardware() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let code = emit_sme2_gemm_i8_i32(alloc);
-    let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
-        .expect("W^X executable mapping for SME2 i8->i32 SMOPA kernel must succeed");
+    let exec = map_kernel(&code, "i8->i32 SMOPA kernel");
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmI8Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmI8Fn = unsafe { exec.as_fn() };
@@ -312,8 +316,7 @@ fn sme2_gemm_u8_u32_executes_correctly_on_hardware() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let code = emit_sme2_gemm_u8_u32(alloc);
-    let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
-        .expect("W^X executable mapping for SME2 u8->u32 UMOPA kernel must succeed");
+    let exec = map_kernel(&code, "u8->u32 UMOPA kernel");
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmU8Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmU8Fn = unsafe { exec.as_fn() };
@@ -420,8 +423,7 @@ fn sme2_gemm_bf16_f32_executes_correctly_on_hardware() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let code = emit_sme2_gemm_bf16_f32(alloc);
-    let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
-        .expect("W^X executable mapping for SME2 bf16->f32 BFMOPA kernel must succeed");
+    let exec = map_kernel(&code, "bf16->f32 BFMOPA kernel");
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmBf16Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmBf16Fn = unsafe { exec.as_fn() };
@@ -502,8 +504,7 @@ fn sme2_gemm_f16_f32_executes_correctly_on_hardware() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let code = emit_sme2_gemm_f16_f32(alloc);
-    let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
-        .expect("W^X executable mapping for SME2 f16->f32 FMOPA kernel must succeed");
+    let exec = map_kernel(&code, "f16->f32 FMOPA kernel");
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmF16Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmF16Fn = unsafe { exec.as_fn() };
@@ -585,8 +586,7 @@ fn sme2_multivec_4v_epilogue_executes_correctly_on_hardware() {
     let alloc = blaze_own::testing::heap().alloc();
     for apply_relu in [false, true] {
         let code = emit_sme2_epilogue_f32_kernel(apply_relu, alloc);
-        let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
-            .expect("W^X executable mapping for SME2 4V epilogue kernel must succeed");
+        let exec = map_kernel(&code, "4V epilogue kernel");
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `EpilogueFn`'s C ABI,
         // and `exec` stays alive for all calls below.
         let kernel: EpilogueFn = unsafe { exec.as_fn() };

@@ -245,26 +245,34 @@ pub(crate) fn alu_rr(buf: &mut impl ByteSink, w64: bool, op: u8, dst: XReg, src:
     buf.push(modrm(3, src, dst));
 }
 
-/// Width-exact binary ALU reg-reg (`bytes`: 1, 2, 4, or 8) setting exact width `CF`/`OF`/`SF`/`ZF`.
+/// Integer operand widths shared by the ALU, CRC32 and AVX2 broadcasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperandWidth {
+    B8,
+    B16,
+    B32,
+    B64,
+}
+
+/// Width-exact binary ALU reg-reg setting exact width `CF`/`OF`/`SF`/`ZF`.
 /// `op_word`: `add=0x01, sub=0x29, cmp=0x39` (byte form is `op_word - 1`).
-pub(crate) fn alu_rr_sized<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, op_word: u8, dst: XReg, src: XReg) {
-    match bytes {
-        1 => {
+pub(crate) fn alu_rr_sized<A: Allocator>(buf: &mut Vec<u8, A>, width: OperandWidth, op_word: u8, dst: XReg, src: XReg) {
+    match width {
+        OperandWidth::B8 => {
             if dst >= 4 || src >= 4 {
                 buf.push(rex(false, src, 0, dst));
             }
             buf.push(op_word - 1);
             buf.push(modrm(3, src, dst));
         }
-        2 => {
+        OperandWidth::B16 => {
             buf.push(0x66);
             emit_rex(buf, false, src, 0, dst);
             buf.push(op_word);
             buf.push(modrm(3, src, dst));
         }
-        4 => alu_rr(buf, false, op_word, dst, src),
-        8 => alu_rr(buf, true, op_word, dst, src),
-        _ => panic!("invalid x86 ALU operand width"),
+        OperandWidth::B32 => alu_rr(buf, false, op_word, dst, src),
+        OperandWidth::B64 => alu_rr(buf, true, op_word, dst, src),
     }
 }
 
@@ -933,15 +941,22 @@ pub(crate) fn vec_fp_bin<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, opc: 
     buf.extend_from_slice(&[0x0f, opc, modrm(3, dst, src)]);
 }
 
+/// MOVMSK has no 16-bit form. Pack those lanes to bytes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MovmskWidth {
+    B8,
+    B32,
+    B64,
+}
+
 /// A lane's top bit into `dst`'s bit per lane, the rest zero: `pmovmskb` (`66 0F D7`, byte lanes),
-/// `movmskps` (`0F 50`, 32-bit lanes) or `movmskpd` (`66 0F 50`, 64-bit lanes) by `lane_bits`;
+/// `movmskps` (`0F 50`, 32-bit lanes) or `movmskpd` (`66 0F 50`, 64-bit lanes);
 /// the VEX.256 form of each (`vpmovmskb ymm` and kin) when `l256`.
-pub(crate) fn movmsk<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, lane_bits: u32, dst: XReg, src: XReg) {
-    let (prefix66, opc) = match lane_bits {
-        8 => (true, 0xd7),
-        32 => (false, 0x50),
-        64 => (true, 0x50),
-        _ => panic!("unsupported MOVMSK lane width"),
+pub(crate) fn movmsk<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, width: MovmskWidth, dst: XReg, src: XReg) {
+    let (prefix66, opc) = match width {
+        MovmskWidth::B8 => (true, 0xd7),
+        MovmskWidth::B32 => (false, 0x50),
+        MovmskWidth::B64 => (true, 0x50),
     };
     if l256 {
         emit_vex3(buf, false, dst, 0, src, 1, 0, true, u8::from(prefix66));
@@ -1175,14 +1190,13 @@ pub(crate) fn vmovdqa_rr<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, dst: XR
     buf.extend_from_slice(&[0x6f, modrm(3, dst, src)]);
 }
 
-/// AVX2 `vpbroadcast{b,w,d,q} dst, src_xmm` (`vsize`: `0:b, 1:w, 2:d, 3:q`).
-pub(crate) fn avx2_vpbroadcast<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, vsize: u32, dst: XReg, src_xmm: XReg) {
-    let opc = match vsize {
-        0 => 0x78u8,
-        1 => 0x79,
-        2 => 0x58,
-        3 => 0x59,
-        _ => panic!("invalid VPBROADCAST lane size"),
+/// AVX2 `vpbroadcast{b,w,d,q} dst, src_xmm`.
+pub(crate) fn avx2_vpbroadcast<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, width: OperandWidth, dst: XReg, src_xmm: XReg) {
+    let opc = match width {
+        OperandWidth::B8 => 0x78u8,
+        OperandWidth::B16 => 0x79,
+        OperandWidth::B32 => 0x58,
+        OperandWidth::B64 => 0x59,
     };
     emit_vex3(buf, false, dst, 0, src_xmm, 2, 0, l256, 1); // VEX.{128,256}.66.0F38.W0 <opc> /r
     buf.extend_from_slice(&[opc, modrm(3, dst, src_xmm)]);
@@ -1282,36 +1296,35 @@ pub(crate) fn pshufb_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, idx: XRe
     buf.extend_from_slice(&[0x0f, 0x38, 0x00, modrm(3, dst, idx)]);
 }
 
-/// SSE4.2 `crc32 dst, src` (Castagnoli polynomial `0x82F6_3B78`) for `data_bytes` in `{1, 2, 4, 8}`.
+/// SSE4.2 `crc32 dst, src` (Castagnoli polynomial `0x82F6_3B78`).
 /// - `1`: `F2 [REX] 0F 38 F0 /r` (`crc32 r32, r8`; forces REX when `src >= 4` for `spl/bpl/sil/dil`).
 /// - `2`: `66 F2 [REX] 0F 38 F1 /r` (`crc32 r32, r16`).
 /// - `4`: `F2 [REX] 0F 38 F1 /r` (`crc32 r32, r32`).
 /// - `8`: `F2 REX.W 0F 38 F1 /r` (`crc32 r64, r64`; zero-extends 32-bit CRC result to 64 bits).
-pub(crate) fn crc32_rr<A: Allocator>(buf: &mut Vec<u8, A>, data_bytes: u8, dst: XReg, src: XReg) {
-    match data_bytes {
-        1 => {
+pub(crate) fn crc32_rr<A: Allocator>(buf: &mut Vec<u8, A>, width: OperandWidth, dst: XReg, src: XReg) {
+    match width {
+        OperandWidth::B8 => {
             buf.push(0xf2);
             if dst >= 8 || src >= 4 {
                 buf.push(rex(false, dst, 0, src));
             }
             buf.extend_from_slice(&[0x0f, 0x38, 0xf0, modrm(3, dst, src)]);
         }
-        2 => {
+        OperandWidth::B16 => {
             buf.extend_from_slice(&[0x66, 0xf2]);
             emit_rex(buf, false, dst, 0, src);
             buf.extend_from_slice(&[0x0f, 0x38, 0xf1, modrm(3, dst, src)]);
         }
-        4 => {
+        OperandWidth::B32 => {
             buf.push(0xf2);
             emit_rex(buf, false, dst, 0, src);
             buf.extend_from_slice(&[0x0f, 0x38, 0xf1, modrm(3, dst, src)]);
         }
-        8 => {
+        OperandWidth::B64 => {
             buf.push(0xf2);
             buf.push(rex(true, dst, 0, src));
             buf.extend_from_slice(&[0x0f, 0x38, 0xf1, modrm(3, dst, src)]);
         }
-        _ => panic!("invalid CRC32 operand width"),
     }
 }
 
@@ -1691,31 +1704,31 @@ mod tests {
         let alloc = test_alloc();
         let mut buf: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
 
-        crc32_rr(&mut buf, 1, RAX, RCX);
+        crc32_rr(&mut buf, super::OperandWidth::B8, RAX, RCX);
         assert_eq!(buf.as_slice(), &[0xf2, 0x0f, 0x38, 0xf0, 0xc1]);
 
         buf.clear();
-        crc32_rr(&mut buf, 1, RAX, RSI);
+        crc32_rr(&mut buf, super::OperandWidth::B8, RAX, RSI);
         assert_eq!(buf.as_slice(), &[0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc6]);
 
         buf.clear();
-        crc32_rr(&mut buf, 1, R10, R11);
+        crc32_rr(&mut buf, super::OperandWidth::B8, R10, R11);
         assert_eq!(buf.as_slice(), &[0xf2, 0x45, 0x0f, 0x38, 0xf0, 0xd3]);
 
         buf.clear();
-        crc32_rr(&mut buf, 2, RAX, RCX);
+        crc32_rr(&mut buf, super::OperandWidth::B16, RAX, RCX);
         assert_eq!(buf.as_slice(), &[0x66, 0xf2, 0x0f, 0x38, 0xf1, 0xc1]);
 
         buf.clear();
-        crc32_rr(&mut buf, 4, RAX, RCX);
+        crc32_rr(&mut buf, super::OperandWidth::B32, RAX, RCX);
         assert_eq!(buf.as_slice(), &[0xf2, 0x0f, 0x38, 0xf1, 0xc1]);
 
         buf.clear();
-        crc32_rr(&mut buf, 8, RAX, RCX);
+        crc32_rr(&mut buf, super::OperandWidth::B64, RAX, RCX);
         assert_eq!(buf.as_slice(), &[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc1]);
 
         buf.clear();
-        crc32_rr(&mut buf, 8, R10, R11);
+        crc32_rr(&mut buf, super::OperandWidth::B64, R10, R11);
         assert_eq!(buf.as_slice(), &[0xf2, 0x4d, 0x0f, 0x38, 0xf1, 0xd3]);
     }
 
@@ -1899,10 +1912,10 @@ mod tests {
 
         // add sil, dil => 40 00 FE; add ax, cx => 66 01 C8
         buf.clear();
-        alu_rr_sized(&mut buf, 1, 0x01, RSI, RDI);
+        alu_rr_sized(&mut buf, super::OperandWidth::B8, 0x01, RSI, RDI);
         assert_eq!(buf.as_slice(), &[0x40, 0x00, 0xfe]);
         buf.clear();
-        alu_rr_sized(&mut buf, 2, 0x01, RAX, RCX);
+        alu_rr_sized(&mut buf, super::OperandWidth::B16, 0x01, RAX, RCX);
         assert_eq!(buf.as_slice(), &[0x66, 0x01, 0xc8]);
 
         // lock cmpxchg byte/word/dword/qword [rdi], rcx/sil

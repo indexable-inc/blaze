@@ -3817,7 +3817,7 @@ pub(super) mod std_readiness_tests {
             sfi: None,
         };
         let (emitted, _, _) = crate::opt::misel::emit_mfunc_ssa_a64(
-            late.verified(),
+            late.verified().expect("verified mid-end output"),
             &NoNames,
             misel_opts,
             alloc,

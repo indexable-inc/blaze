@@ -1427,6 +1427,11 @@ pub struct MFuncOpts<'a> {
 }
 
 /// Flat Structure-of-Arrays (SoA) AArch64 Machine IR function.
+///
+/// The infallible builders reserve `u32::MAX` for missing IDs. They panic if
+/// a new register, block, instruction or note would exhaust that ID space,
+/// or if a block cursor exceeds `u32` after direct edits to `ops`.
+/// A parallel copy must fit a `u16` pair count and a `u32` end offset.
 pub struct MFunc<'a> {
     /// Typed machine operations (index = [`MInst`]).
     pub ops: Vec<MOp, Alloc<'a>>,
@@ -1542,17 +1547,17 @@ impl<'a> MFunc<'a> {
     #[inline]
     pub(super) fn copy_inst_from(&mut self, src: &MFunc<'_>, idx: usize) -> Option<MInst> {
         let &op = src.ops.get(idx)?;
-        let fl = src.flags.get(idx).copied().unwrap_or(MInstFlags::NONE);
-        let inst = self.push_inst(op, fl);
-        let vdef = src.vflag_def.get(idx).copied().unwrap_or(NO_VFLAG);
+        let &fl = src.flags.get(idx)?;
+        let &vdef = src.vflag_def.get(idx)?;
+        let &vuse = src.vflag_use.get(idx)?;
+        let &note = src.note_idx.get(idx)?;
+        let inst = self.try_push_inst(op, fl)?;
         if vdef != NO_VFLAG {
             self.set_vflag_def(inst, vdef);
         }
-        let vuse = src.vflag_use.get(idx).copied().unwrap_or(NO_VFLAG);
         if vuse != NO_VFLAG {
             self.set_vflag_use(inst, vuse);
         }
-        let note = src.note_idx.get(idx).copied().unwrap_or(NO_NOTE);
         if note != NO_NOTE {
             if let Some(slot) = self.note_idx.get_mut(to_idx(inst.0)) {
                 *slot = note;
@@ -1604,15 +1609,18 @@ impl<'a> MFunc<'a> {
     /// Appends one machine instruction to all SoA columns in lockstep.
     #[inline]
     pub fn push_inst(&mut self, op: MOp, flags: MInstFlags) -> MInst {
-        let idx = u32_of(self.ops.len())
-            .filter(|&idx| idx != u32::MAX)
-            .expect("MFunc instruction IDs exhausted");
+        self.try_push_inst(op, flags).expect("MFunc instruction IDs exhausted")
+    }
+
+    #[inline]
+    pub(super) fn try_push_inst(&mut self, op: MOp, flags: MInstFlags) -> Option<MInst> {
+        let idx = u32_of(self.ops.len()).filter(|&idx| idx != u32::MAX)?;
         self.ops.push(op);
         self.flags.push(flags);
         self.vflag_def.push(NO_VFLAG);
         self.vflag_use.push(NO_VFLAG);
         self.note_idx.push(NO_NOTE);
-        MInst(idx)
+        Some(MInst(idx))
     }
 
     /// Records the virtual flag ID defined by `inst`.
@@ -1647,13 +1655,24 @@ impl<'a> MFunc<'a> {
 
     /// Appends a [`MOp::ParallelCopy`] instruction with `pairs` copied into `copy_pairs`.
     pub fn push_parallel_copy(&mut self, pairs: &[(MReg, MReg)], flags: MInstFlags) -> MInst {
-        let start = u32_of(self.copy_pairs.len()).expect("MFunc copy offset exceeds u32");
-        let len = u16::try_from(pairs.len()).expect("MFunc parallel copy exceeds u16 pairs");
-        start.checked_add(u32::from(len)).expect("MFunc copy range exceeds u32");
+        self.try_push_parallel_copy(pairs, flags)
+            .expect("MFunc parallel copy exceeds instruction, offset or pair count limits")
+    }
+
+    /// Check the complete range and instruction ID before extending either column.
+    pub(crate) fn try_push_parallel_copy(
+        &mut self,
+        pairs: &[(MReg, MReg)],
+        flags: MInstFlags,
+    ) -> Option<MInst> {
+        let start = u32_of(self.copy_pairs.len())?;
+        let Ok(len) = u16::try_from(pairs.len()) else { return None };
+        start.checked_add(u32::from(len))?;
+        let inst = self.try_push_inst(MOp::ParallelCopy { start, len }, flags)?;
         for &pair in pairs {
             self.copy_pairs.push(pair);
         }
-        self.push_inst(MOp::ParallelCopy { start, len }, flags)
+        Some(inst)
     }
 
     /// Returns the instruction range of `block`, or `0..0` if out of bounds.
@@ -3348,6 +3367,9 @@ pub(super) fn mencode_preverified_with_metering<'a>(
                     super::sme2::emit_sme2_epilogue_f32_kernel_words(true, alloc)
                 }
             };
+            if stub_words.is_empty() {
+                return Err(MEncodeError::CodeTooLarge);
+            }
             words.extend_from_slice(&stub_words);
             for &(site_kind, bl_w) in local_stub_sites.iter() {
                 if site_kind == kind {
@@ -5654,7 +5676,7 @@ mod tests {
         for &blk in src.block_order.iter() {
             leaked.begin_block(blk);
             for i in src.block_inst_range(blk) {
-                leaked.copy_inst_from(&src, i);
+                assert!(leaked.copy_inst_from(&src, i).is_some());
             }
             leaked.end_block(blk);
         }
@@ -5685,7 +5707,7 @@ mod tests {
         for &blk in src.block_order.iter() {
             rebuilt.begin_block(blk);
             for i in src.block_inst_range(blk) {
-                rebuilt.copy_inst_from(&src, i);
+                assert!(rebuilt.copy_inst_from(&src, i).is_some());
             }
             rebuilt.end_block(blk);
         }

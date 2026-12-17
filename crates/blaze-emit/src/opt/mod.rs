@@ -866,21 +866,13 @@ impl<'i, 'a> Staged<'i, 'a> {
         }
     }
 
-    /// Finalizes any deferred verification and returns the genuine [`Verified`] proof.
-    pub(crate) fn finalize_verified(&mut self) -> Result<Verified<'_>, MidendError> {
-        self.finalize()?;
-        Ok(self.verified())
-    }
-
-    /// The function as it stands, with its proof. Caller must have finalized (guaranteed by
-    /// [`optimize_opt_midend`] and [`Staged::finalize_verified`]).
-    pub(crate) fn verified(&self) -> Verified<'_> {
+    /// Borrow an existing proof or verify a deferred output at its last consumer.
+    pub(crate) fn verified(&self) -> Result<Verified<'_>, MidendError> {
         match &self.cur {
-            StagedCur::AtInput => self.input,
-            StagedCur::Verified(f) => f.verified(),
-            StagedCur::Pending { .. } => {
-                unreachable!("Staged::verified called before Staged::finalize")
-            }
+            StagedCur::AtInput => Ok(self.input),
+            StagedCur::Verified(f) => Ok(f.verified()),
+            StagedCur::Pending { pass, func } => blaze_lir::verify_in(func.view(), func.allocator())
+                .map_err(|why| MidendError::BrokeVerify { pass: *pass, why }),
         }
     }
 
@@ -2197,7 +2189,7 @@ impl Optimizer {
             .map_err(MidendError::into_tier)?,
         };
         let counters = staged.counters;
-        let opt_verified = staged.verified();
+        let opt_verified = staged.verified().map_err(MidendError::into_tier)?;
 
         // Stage 2 + 3: Register allocation + AArch64 or x86-64 emission using all enabled
         // target-CPU hardware intrinsics (`LSE`/`CSSC` on AArch64; `BMI2`/`FMA`/`AVX2` on x86-64).
@@ -2896,7 +2888,7 @@ fn try_emit_opt_a64_core<'a>(
         st.take(MidendPass::DeadStripAssumes, f).map_err(MidendError::into_record)?;
     }
 
-    let emit_v = st.finalize_verified().map_err(MidendError::into_record)?;
+    let emit_v = st.verified().map_err(MidendError::into_record)?;
     let mut restored = TrapColumns::new(alloc);
     let mut ordinals = blaze_own::Vec::new_in(alloc);
     let emit_v = restored.restore(emit_v, origins, &mut ordinals, machine.arch, alloc)?;
@@ -3181,7 +3173,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
                 .map_err(MidendError::into_record)?;
             st.take(MidendPass::DeadStripAssumes, f).map_err(MidendError::into_record)?;
         }
-        let emit_v = st.finalize_verified().map_err(MidendError::into_record)?;
+        let emit_v = st.verified().map_err(MidendError::into_record)?;
         if plant == Plant::SelectorFails(Selector::X64) {
             return Err(selector_refused(Selector::X64, None, PLANTED_SELECTOR));
         }
@@ -3274,7 +3266,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     };
     let work_v = match legal.as_ref() {
         Some(vf) => vf.verified(),
-        None => pruned.finalize_verified().map_err(MidendError::into_record)?,
+        None => pruned.verified().map_err(MidendError::into_record)?,
     };
     match try_emit_opt_a64_core(work_v, names, opts, profile, (traps, &origins), plant, bpg2, alloc)? {
         CoreOut::Made { record, insts, clobbers, choice } => {
@@ -3402,7 +3394,7 @@ fn loop_free_crc_byte_requires_arm64_crc32() {
         for features in [0, Machine::CRC32] {
             let machine = Machine { arch: Arch::Arm64, os: blaze_tier::Os::MacOs, features };
             let staged = optimize_opt_midend(input.verified(), None, machine, 3, true, None, Plant::None, alloc).unwrap();
-            let view = staged.verified().view();
+            let view = staged.view();
             let mut calls = (0..view.len()).filter(|&i| view.op(i) == Op::TargetIntrinsic);
             if features != 0 {
                 let call = calls.next().expect("reflected CRC byte");

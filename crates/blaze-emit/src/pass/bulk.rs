@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 
 use blaze_lir::{Op, Value};
 
-use super::{EmitError, Pass, mask, unsupported};
+use super::{BulkOp, EmitError, Pass, mask, unsupported};
 use crate::{
     MOVE_INLINE_MOST, Routine,
     enc::{self, Cond, Reg, Size, X0, X1, X2, X9, X10, X11, X13},
@@ -32,24 +32,24 @@ fn pieces(len: u64) -> impl Iterator<Item = (u64, Size)> {
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
-    pub(super) fn bulk(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    pub(super) fn bulk(&mut self, inst: usize, kind: BulkOp) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
         let mut o = self.view.operands(inst);
         let (dst, src, len) = (o.value(), o.value(), o.value());
         self.width_of(inst, op, len)?;
         let known = self.constant_of(len);
-        let (routine, most) = match op {
-            Op::Memcpy => (Routine::Memcpy, self.inline_most),
-            Op::Memmove => (Routine::Memmove, self.inline_most.min(MOVE_INLINE_MOST)),
-            Op::Memset => (Routine::Memset, self.inline_most),
-            other => return Err(unsupported(inst, other, "a non-bulk operation in bulk lowering")),
+        let (routine, most) = match kind {
+            BulkOp::Memcpy => (Routine::Memcpy, self.inline_most),
+            BulkOp::Memmove => (Routine::Memmove, self.inline_most.min(MOVE_INLINE_MOST)),
+            BulkOp::Memset => (Routine::Memset, self.inline_most),
         };
         match known {
             Some(n) if n <= most && i32::try_from(n).is_ok() => {
                 self.ld(X9, dst);
                 self.ld(X10, src);
-                match op {
-                    Op::Memcpy => self.copy_inline(X9, X10, n),
-                    Op::Memmove => {
+                match kind {
+                    BulkOp::Memcpy => self.copy_inline(X9, X10, n),
+                    BulkOp::Memmove => {
                         if n > 8 * MOVE_REGS.len() as u64 {
                             return Err(unsupported(inst, op, "an inline memmove past its registers"));
                         }
@@ -68,7 +68,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                             self.mem(false, size, reg, X9, off as i32);
                         }
                     }
-                    Op::Memset => {
+                    BulkOp::Memset => {
                         // The byte in every byte of a register.
                         self.mov_imm(X11, 0x0101_0101_0101_0101);
                         self.put(enc::mul(X13, X10, X11));
@@ -76,7 +76,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
                             self.mem(false, size, X13, X9, off as i32);
                         }
                     }
-                    other => return Err(unsupported(inst, other, "a non-bulk operation in inline bulk lowering")),
                 }
             }
             Some(_) | None => {

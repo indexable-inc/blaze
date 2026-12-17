@@ -59,7 +59,6 @@ const fn mix(h: u64, x: u64) -> u64 {
 
 /// What the emitted callee computes, in Rust: every stacked value and a register value of
 /// each class, each bit of each one.
-#[allow(clippy::too_many_arguments)]
 extern "C" fn rust_many(
     a0: i64,
     _a1: i64,
@@ -236,7 +235,6 @@ fn emitted_caller_and_callee_agree() {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Four([u64; 4]);
 
-#[allow(clippy::too_many_arguments)]
 extern "C" fn rust_nine(a0: u64, a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, a7: u64, a8: u64) -> Four {
     Four([a8, a0, a7.wrapping_mul(3), a1 ^ a8])
 }

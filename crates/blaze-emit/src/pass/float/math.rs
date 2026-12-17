@@ -22,9 +22,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::Op;
-
-use super::super::{EmitError, Pass, unsupported};
+use super::super::{EmitError, FloatMathOp, Pass};
 use crate::enc::{self, Reg, X9, X10};
 
 #[cfg(test)]
@@ -57,65 +55,61 @@ pub(crate) const fn bfi1(rd: Reg, rn: Reg, lsb: u32) -> u32 {
     0xb340_0000 | (((64 - lsb) % 64) << 16) | (rn << 5) | rd
 }
 
-/// The one-source opcode of `op`, if it is one.
-const fn one_source(op: Op) -> Option<u32> {
-    Some(match op {
-        Op::Fabs => 0b000001,
-        Op::Sqrt => 0b000011,
-        Op::Nearest => 0b001000,
-        Op::Ceil => 0b001001,
-        Op::Floor => 0b001010,
-        Op::Ftrunc => 0b001011,
-        Op::Fround => 0b001100,
-        _ => return None,
-    })
-}
-
-/// The two-source opcode (`enc::fbin`'s) of `op`, if it is one.
-const fn two_source(op: Op) -> Option<u32> {
-    Some(match op {
-        Op::Fmul => 0b0000,
-        Op::Fdiv => 0b0001,
-        Op::Fadd => 0b0010,
-        Op::Fsub => 0b0011,
-        Op::Fmaximum => 0b0100,
-        Op::Fminimum => 0b0101,
-        Op::FmaxNum => 0b0110,
-        Op::FminNum => 0b0111,
-        _ => return None,
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    Unary(u32),
+    Binary(u32),
+    Fused,
+    CopySign,
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
-    /// Emits float function `inst` of `op` (the module doc's list).
-    pub(super) fn float_math(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    /// Emits a float function from the module doc's list.
+    pub(super) fn float_math(&mut self, inst: usize, kind: FloatMathOp) -> Result<(), EmitError> {
         let view = self.view;
         let mut o = view.operands(inst);
         let a = o.value();
-        let double = self.float_of(inst, op, a)?;
-        if let Some(opcode) = one_source(op) {
-            self.fld(V0, a, double);
-            self.put(fone(opcode, double, V0, V0));
-            self.fst(V0, inst, double);
-            return Ok(());
-        }
-        if let Some(opcode) = two_source(op) {
-            let b = o.value();
-            self.fld(V0, a, double);
-            self.fld(V1, b, double);
-            if matches!(op, Op::FminNum | Op::FmaxNum) {
-                // FMINNM/FMAXNM propagate a signaling NaN even opposite a number.
-                // Applying the same operation to each operand paired with itself
-                // quiets NaNs and preserves every number, including signed zero.
-                self.put(enc::fbin(opcode, double, V0, V0, V0));
-                self.put(enc::fbin(opcode, double, V1, V1, V1));
+        let double = self.float_of(inst, view.op(inst), a)?;
+        let encoding = match kind {
+            FloatMathOp::Fabs => Encoding::Unary(0b000001),
+            FloatMathOp::Sqrt => Encoding::Unary(0b000011),
+            FloatMathOp::Nearest => Encoding::Unary(0b001000),
+            FloatMathOp::Ceil => Encoding::Unary(0b001001),
+            FloatMathOp::Floor => Encoding::Unary(0b001010),
+            FloatMathOp::Ftrunc => Encoding::Unary(0b001011),
+            FloatMathOp::Fround => Encoding::Unary(0b001100),
+            FloatMathOp::Fmul => Encoding::Binary(0b0000),
+            FloatMathOp::Fdiv => Encoding::Binary(0b0001),
+            FloatMathOp::Fadd => Encoding::Binary(0b0010),
+            FloatMathOp::Fsub => Encoding::Binary(0b0011),
+            FloatMathOp::Fmaximum => Encoding::Binary(0b0100),
+            FloatMathOp::Fminimum => Encoding::Binary(0b0101),
+            FloatMathOp::FmaxNum => Encoding::Binary(0b0110),
+            FloatMathOp::FminNum => Encoding::Binary(0b0111),
+            FloatMathOp::Fma | FloatMathOp::Fmuladd => Encoding::Fused,
+            FloatMathOp::Fcopysign => Encoding::CopySign,
+        };
+        match encoding {
+            Encoding::Unary(opcode) => {
+                self.fld(V0, a, double);
+                self.put(fone(opcode, double, V0, V0));
+                self.fst(V0, inst, double);
             }
-            self.put(enc::fbin(opcode, double, V0, V0, V1));
-            self.fst(V0, inst, double);
-            return Ok(());
-        }
-        match op {
-            Op::Fma | Op::Fmuladd => {
+            Encoding::Binary(opcode) => {
+                let b = o.value();
+                self.fld(V0, a, double);
+                self.fld(V1, b, double);
+                if matches!(kind, FloatMathOp::FminNum | FloatMathOp::FmaxNum) {
+                    // FMINNM/FMAXNM propagate a signaling NaN even opposite a number.
+                    // Applying the same operation to each operand paired with itself
+                    // quiets NaNs and preserves every number, including signed zero.
+                    self.put(enc::fbin(opcode, double, V0, V0, V0));
+                    self.put(enc::fbin(opcode, double, V1, V1, V1));
+                }
+                self.put(enc::fbin(opcode, double, V0, V0, V1));
+                self.fst(V0, inst, double);
+            }
+            Encoding::Fused => {
                 let (b, c) = (o.value(), o.value());
                 self.fld(V0, a, double);
                 self.fld(V1, b, double);
@@ -123,7 +117,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(fmadd(double, V0, V0, V1, V2));
                 self.fst(V0, inst, double);
             }
-            Op::Fcopysign => {
+            Encoding::CopySign => {
                 let b = o.value();
                 let sign = if double { 63 } else { 31 };
                 self.ld(X9, a);
@@ -132,7 +126,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(bfi1(X9, X10, sign));
                 self.st(X9, inst);
             }
-            _ => return Err(unsupported(inst, op, "an operation routed to the float functions that is not one (a router bug)")),
         }
         Ok(())
     }
