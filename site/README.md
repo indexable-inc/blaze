@@ -99,3 +99,19 @@ curl -fsSL https://ix.dev/blaze/ | cmp - site/dist/install.sh
 The last command checks the installer without running it. The production Worker
 serves an installer to curl and a page to browsers. A static preview cannot test
 that routing. Preserve the Worker and its bindings when publishing asset changes.
+
+## Preserve the production Worker
+
+The tracked Wrangler configuration describes static assets only. The live Worker
+also handles browser and installer routing, version selection, release metadata
+and events. Deploying the static configuration alone can replace those handlers.
+Before publishing, compare the candidate with the active Worker version and
+preserve its entry point, routes, asset binding, V1 service binding, R2 bindings,
+rate limit and secrets. Keep a rollback version. The local staging files under
+`site/.gen/` are ignored and may be absent or stale.
+
+The legacy homepage and installer use the V1 service. The active Worker filters
+retired links from that homepage and serves current docs, search and sitemap
+for both versions. Verify the default and `bz_site=v1` cookie variants after
+publishing. Check browser navigation, installer responses, `latest.json` and
+the HTTP status of retired routes. Leave the legacy service intact.
