@@ -143,7 +143,9 @@ fn fsst_estimate(strs: &[&[u8]]) -> Result<(Table, usize), EncError> using alloc
     // Repeated references can make the product overflow even when the
     // estimated size after division fits. Preserve the chooser's exact ratio.
     let coded = if raw == 0 {
-        0
+        // The stride can hit only empty rows. An empty table emits one
+        // escape and one literal for every byte in the unsampled rows.
+        total.saturating_mul(2)
     } else {
         let estimate = total.widen_to::<u128>() * codes.len().widen_to::<u128>() / raw.widen_to::<u128>();
         usize::try_from(estimate).unwrap_or(usize::MAX)
@@ -443,6 +445,19 @@ mod tests {
         let limit = blaze_int::idx(u32::MAX);
         assert_eq!(super::offset_count(limit - 1), Ok(limit));
         assert!(matches!(super::offset_count(limit), Err(EncError::TooLong { .. })));
+    }
+
+    #[test]
+    fn an_empty_sample_counts_escapes_for_unsampled_rows() {
+        // A stride of two visits only the empty first row.
+        let bytes = alloc::vec![b'x'; 2 * fsst::SAMPLE];
+        let rows: [&[u8]; 2] = [b"", &bytes];
+        let (table, estimate) = with alloc = global() { fsst_estimate(&rows) }.unwrap();
+        assert!(table.is_empty());
+        assert!(estimate >= 2 * bytes.len());
+        let mut out = buffer();
+        let choice = with alloc = global() { super::encode_strs(&rows, super::StrPolicy::RECORD, &mut *out) }.unwrap();
+        assert_eq!(choice.scheme, super::StrScheme::Plain);
     }
 
     #[test]

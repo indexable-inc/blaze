@@ -578,9 +578,8 @@ impl ActiveWorkerSlots {
                 break;
             }
         }
-        if found {
-            self.active_count = self.active_count.saturating_sub(1);
-        } else if self.active_count > 0 {
+        // An unmatched end can retire an evicted worker, but never a visible one.
+        if found || usize::from(self.active_count) > self.slots.iter().flatten().count() {
             self.active_count = self.active_count.saturating_sub(1);
         }
         if compiled {
@@ -1546,22 +1545,11 @@ fn encode_worker_row(
         if room > 0 {
             out.write_char(' ')?;
             left_used += 1;
-            let label = slot.label();
             let ellipsis = if ctx.unicode { "…" } else { "..." };
             let styled = ctx
                 .theme
                 .write_fg(out, ctx.terminal, ctx.theme.text, Token::Code, false)?;
-            if slot.is_cut() && room > columns(ellipsis) {
-                out.write_str(ellipsis)?;
-                left_used += columns(ellipsis);
-                left_used += fitting(
-                    out,
-                    label.trim_start_matches(':'),
-                    room.saturating_sub(columns(ellipsis)),
-                )?;
-            } else {
-                left_used += fit_symbol_tail(out, label, room, ellipsis)?;
-            }
+            left_used += fit_symbol_tail(out, slot, room, ellipsis)?;
             if styled {
                 out.write_str("\x1b[0m")?;
             }
@@ -2061,11 +2049,12 @@ fn write_rate_compact(out: &mut dyn fmt::Write, bps: u64) -> fmt::Result {
 
 fn fit_symbol_tail(
     out: &mut dyn fmt::Write,
-    symbol: &str,
+    slot: &WorkerSlot,
     max_cols: usize,
     ellipsis: &str,
 ) -> Result<usize, fmt::Error> {
-    if columns(symbol) <= max_cols {
+    let symbol = slot.label();
+    if !slot.is_cut() && columns(symbol) <= max_cols {
         return fitting(out, symbol, max_cols);
     }
     let ell_w = columns(ellipsis);
@@ -2643,6 +2632,37 @@ mod tests {
     }
 
     #[test]
+    fn unmatched_worker_end_never_retires_a_visible_slot() {
+        let mut workers = ActiveWorkerSlots::EMPTY;
+        let limit = u16::try_from(MAX_DOCK_WORKERS).unwrap();
+        for id in 0..=limit {
+            workers.begin_worker(id, JitTier::Jit, "task", 0);
+        }
+        assert_eq!(workers.active_count(), limit + 1);
+        workers.end_worker(limit - 1, JitTier::Jit, false);
+        assert_eq!(workers.active_count(), limit);
+        workers.end_worker(limit - 1, JitTier::Jit, false);
+        assert_eq!(workers.active_count(), limit);
+        workers.end_worker(limit, JitTier::Jit, false);
+        assert_eq!(workers.active_count(), limit - 1);
+    }
+
+    #[test]
+    fn narrow_dock_keeps_the_tail_of_a_preclipped_symbol() -> fmt::Result {
+        let mut symbol = String::new();
+        for _ in 0..WORKER_SYM_BYTES {
+            symbol.push('a');
+        }
+        symbol.push_str("::界main");
+        let slot = WorkerSlot::new(0, JitTier::Jit, &symbol, 0);
+        assert!(slot.is_cut());
+        let mut out = String::new();
+        assert_eq!(fit_symbol_tail(&mut out, &slot, 7, "…")?, 7);
+        assert_eq!(out, "…界main");
+        Ok(())
+    }
+
+    #[test]
     fn narrow_terminals_never_exceed_term_cols_budget() {
         let term = rich_terminal();
         let mut telem = RunTelemetry::EMPTY;
@@ -2720,6 +2740,25 @@ mod tests {
             let _ = pane.on_exit(&mut sink).unwrap();
             assert_eq!(sink.0.as_slice(), b"raw stdout\n", "passthrough must never inject escapes");
         }
+    }
+
+    #[test]
+    fn zero_size_resize_defers_teardown_until_utf8_is_complete() -> fmt::Result {
+        let mut pane = SplitPane::<0>::new(SplitPaneOpts::new(rich_caps(20, 6), false), 0);
+        let workers = ActiveWorkerSlots::EMPTY;
+        let term = rich_terminal();
+        let mut sink = VecSink::new();
+        pane.on_child_output(1, b"\xe7", &workers, &term, &mut sink)?;
+        assert_eq!(pane.mode(), SplitMode::Active);
+        let step = pane.on_resize(2, 0, 0, &workers, &term, &mut sink)?;
+        assert_eq!(step.child_winsize, Some(PaneSize { rows: 0, cols: 0 }));
+        assert!(!step.emitted);
+        pane.on_child_output(3, b"\x95\x8c", &workers, &term, &mut sink)?;
+        assert_eq!(pane.mode(), SplitMode::PassThrough);
+        assert!(sink.as_str().contains('界'));
+        assert!(sink.as_str().contains("\x1b[r"));
+        assert!(!sink.as_str().contains("\x1b[J"));
+        Ok(())
     }
 
     #[test]

@@ -87,13 +87,15 @@ impl Rgb {
         let cube_dist = dist_sq(self, cube_rgb);
 
         // Grayscale ramp: indices 232..=255 represent gray levels 8, 18, ..., 238.
-        let avg = (widen_channel(self.r) + widen_channel(self.g) + widen_channel(self.b) + 1) / 3;
-        let gray_step = if avg < 8 {
+        // Round once in channel-sum units. Rounding the mean first moves
+        // colors just below the midpoint onto the brighter step.
+        let sum = widen_channel(self.r) + widen_channel(self.g) + widen_channel(self.b);
+        let gray_step = if sum < 3 * 8 {
             0
-        } else if avg > 238 {
+        } else if sum > 3 * 238 {
             23
         } else {
-            (avg - 8 + 5) / 10
+            (sum - 3 * 8 + 15) / 30
         };
         let [gray_step, _] = gray_step.to_le_bytes();
         let gray_val = 8 + gray_step * 10;
@@ -785,6 +787,14 @@ mod tests {
             .write_styled(&mut buf_mono, &term(Depth::True, Ground::Dark), Theme::MONO.accent, Token::Running, true, "blaze")
             .unwrap();
         assert_eq!(buf_mono.as_str(), "\x1b[1mblaze\x1b[0m");
+    }
+
+    #[test]
+    fn ansi256_gray_rounds_once_at_the_true_midpoint() {
+        // The midpoint between gray levels 8 and 18 is 13.
+        assert_eq!(Rgb::new(12, 13, 13).to_ansi256(), 232);
+        assert_eq!(Rgb::new(13, 13, 13).to_ansi256(), 233);
+        assert_eq!(Rgb::new(13, 13, 14).to_ansi256(), 233);
     }
 
     #[test]

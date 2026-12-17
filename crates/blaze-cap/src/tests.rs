@@ -485,6 +485,36 @@ fn actionable_zero_fmt_denial_formatter() {
 }
 
 #[test]
+fn landlock_combines_full_sections_and_builtin_masks() {
+    use blaze_text::Writes;
+    use crate::policy::MAX_POLICY_RULES_PER_SECTION;
+
+    run_leak_checked(|alloc| {
+        let mut policy = LinearGuard::new(
+            CapabilityPolicy::remote_run_default(),
+            |p: CapabilityPolicy<'_>| p.free(alloc),
+        );
+        for i in 0..MAX_POLICY_RULES_PER_SECTION {
+            let mut path = FixedString::<32>::new();
+            let _ = path.str("/data/").int(i);
+            ok(policy.allow_fs(ok(FsRule::new(FsAccess::Read, path.as_str())), alloc));
+            ok(policy.deny_fs(ok(FsRule::new(FsAccess::Write, path.as_str())), alloc));
+        }
+        let extra = ok(FsRule::new(FsAccess::Read, "/extra"));
+        assert!(policy.allow_fs(extra, alloc) == Err(crate::CapError::RuleLimitExceeded));
+        ok(policy.allow_proc(ok(ProcRule::new("/bin/tool")), alloc));
+        ok(policy.deny_proc(ok(ProcRule::new("/bin/other")), alloc));
+
+        let plan = LinearGuard::new(ok(synthesize_linux_landlock(&policy, alloc)), |p| p.free(alloc));
+        assert!(plan.path_rules().len() == MAX_POLICY_RULES_PER_SECTION + 1);
+        assert!(plan.strict_deny_paths().len() == MAX_POLICY_RULES_PER_SECTION + 2);
+        assert!(plan.path_rules().iter().any(|r| r.path.as_str() == "/bin/tool"));
+        assert!(plan.strict_deny_paths().iter().any(|p| p.as_str() == "/etc/shadow"));
+        assert!(plan.strict_deny_paths().iter().any(|p| p.as_str() == "/bin/other"));
+    });
+}
+
+#[test]
 fn seatbelt_sbpl_and_linux_landlock_synthesis() {
     run_leak_checked(|alloc| {
         let mut policy = LinearGuard::new(

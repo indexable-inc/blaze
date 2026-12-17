@@ -1482,6 +1482,37 @@ mod tests {
         RunStatus::new(RunStatusOpts { caps: Caps { live: true, cols, rows, unicode: true }, command: Command::Check })
     }
 
+    #[test]
+    fn zero_width_draws_are_silent_and_resize_still_clears_progress() {
+        let mut line = status(80);
+        line.at(500);
+        assert!(is_draw(line.frame()));
+        line.resize_size(0, 0);
+        let terminal = Terminal { progress: true, ..Terminal::PIPE };
+        let mut out = LineBuf::<256>::new();
+        for frame in [
+            StatusFrame::Remote { label: "界", cols: 0, unicode: true },
+            StatusFrame::Draw(line.line()),
+            StatusFrame::DrawBlock(line.block(0)),
+        ] {
+            encode_status(&frame, &terminal, &mut out).expect("empty draw");
+            assert!(out.as_bytes().is_empty());
+        }
+        let clear = line.frame().expect("pending progress clear");
+        encode_status(&clear, &terminal, &mut out).expect("clear fits");
+        assert_eq!(out.as_bytes(), crate::OSC_PROGRESS_CLEAR);
+        assert!(still(&mut line));
+        line.resize_size(10, 1);
+        line.at(500 + RUN_EVERY_MS);
+        assert!(is_draw(line.frame()));
+    }
+
+    #[test]
+    fn clipped_symbol_skips_only_whole_separator_clusters() {
+        assert_eq!(crate::encode::fitting_tail("界::a", 2), "a");
+        assert_eq!(crate::encode::fitting_tail("界:\u{301}a", 2), ":\u{301}a");
+    }
+
     /// Strips SGR color escapes from `raw` into a plain stack buffer.
     fn strip_sgr(raw: &str) -> LineBuf<2048> {
         let mut text = LineBuf::<2048>::new();

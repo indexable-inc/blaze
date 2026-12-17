@@ -1291,6 +1291,42 @@ mod tests {
         }
     }
 
+    #[cfg(all(not(blaze_check), panic = "unwind"))]
+    #[test]
+    fn panicking_log_replay_keeps_wrapped_cluster_and_releases_growth() {
+        // Home is the last group at both levels. The append-only tag is 0x80.
+        const HASH: u64 = 7;
+        let index = Index::new_in(heap().shared());
+        for value in 0..18u32 {
+            index.insert(blaze_int::idx(value), HASH, value, |_| HASH);
+        }
+        let grow = index.vacancy(18).expect("room").fill(HASH, 18).expect("growth");
+        let built = grow.build(|_| HASH);
+        for value in 19..21u32 {
+            let vacancy = index.vacancy(blaze_int::idx(value)).expect("log space");
+            assert!(vacancy.fill(HASH, value).is_none());
+        }
+        // Fail after the first late insert has already entered the unpublished level.
+        let replayed = core::cell::Cell::new((0u32, 0u32));
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            built.publish(|value| {
+                replayed.set((replayed.get().1, value));
+                assert_ne!(value, 20, "second logged hash failed");
+                HASH
+            });
+        }));
+        assert!(caught.is_err());
+        assert_eq!(replayed.get(), (19, 20));
+        assert_eq!(index.level(), 3);
+        let full = index.vacancy(21).expect_err("seven eighths full");
+        let retry = full.grow.expect("growth claim released");
+        retry.build(|_| HASH).publish(|_| HASH);
+        assert_eq!(index.level(), 4);
+        for value in 0..21u32 {
+            assert_eq!(index.find(HASH, |it| it == value), Some(value));
+        }
+    }
+
     #[cfg(not(blaze_check))]
     #[test]
     fn refused_growth_releases_both_storage_and_claim() {

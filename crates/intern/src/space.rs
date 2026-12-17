@@ -3,7 +3,7 @@
 //! reserved on first use, committed as it fills, never moved, reused or freed, its pages
 //! counted under [`Tag::Intern`] and backed by huge pages where the kernel offers them.
 //!
-//! Space is claimed with a bounded cursor update and one [`Region::ensure`]: a shard's bump
+//! Space is claimed with [`Region::ensure`] before each bounded cursor update: a shard's bump
 //! allocator claims a chunk at a time (2 MiB once warm), a probe table all its groups at once.
 //! The kernel hands out committed pages zeroed and no byte is claimed twice, so claimed space
 //! reads as zeroes: a probe table needs no initializing.
@@ -67,7 +67,7 @@ struct PaddedCursor(AtomicUsize);
 
 impl PaddedCursor {
     /// Reserve a disjoint range. A failed claim must never wrap the cursor back into live data.
-    fn try_claim(&self, base: usize, layout: Layout) -> Option<(usize, usize)> {
+    fn try_claim(&self, base: usize, layout: Layout, ensure: impl Fn(usize)) -> Option<usize> {
         // Both alignments are powers of two. Round the absolute address because
         // the requested alignment can exceed the region's base alignment.
         let size = layout.size().max(1).checked_add(LINE - 1)? & !(LINE - 1);
@@ -80,9 +80,12 @@ impl PaddedCursor {
             if end > RESERVED {
                 return None;
             }
+            // Region permits overlapping commits. A failed commit must not consume
+            // the range, and a lost CAS must ensure the new end before retrying.
+            ensure(end);
             // Only uniqueness is needed here. The tables publish initialized values separately.
             match self.0.compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return Some((at, end)),
+                Ok(_) => return Some(at),
                 Err(actual) => start = actual,
             }
         }
@@ -110,12 +113,14 @@ fn space() -> &'static Space {
 pub(crate) fn claim_offset(layout: Layout) -> usize {
     let space = space();
     let base = space.region.base().as_ptr().addr();
-    let Some((at, end)) = space.cursor.try_claim(base, layout) else {
+    let ensure = |end| {
+        if let Err(error) = space.region.ensure(end) {
+            capacity_exhausted(error);
+        }
+    };
+    let Some(at) = space.cursor.try_claim(base, layout, ensure) else {
         capacity_exhausted(format_args!("{layout:?} exceeds remaining space in {RESERVED} bytes"));
     };
-    if let Err(error) = space.region.ensure(end) {
-        capacity_exhausted(error);
-    }
     at
 }
 
@@ -344,11 +349,33 @@ mod tests {
             Layout::from_size_align(0, 4096).unwrap(),
             Layout::from_size_align(usize::try_from(isize::MAX).unwrap(), 1).unwrap(),
         ] {
-            assert_eq!(cursor.try_claim(base, layout), None);
+            assert_eq!(cursor.try_claim(base, layout, |_| panic!("invalid claim")), None);
         }
-        assert_eq!(cursor.try_claim(base, Layout::new::<()>()), Some((RESERVED - LINE, RESERVED)));
-        assert_eq!(cursor.try_claim(base, Layout::new::<u8>()), None);
+        assert_eq!(cursor.try_claim(base, Layout::new::<()>(), |_| {}), Some(RESERVED - LINE));
+        assert_eq!(cursor.try_claim(base, Layout::new::<u8>(), |_| {}), None);
         assert_eq!(cursor.0.load(Ordering::Relaxed), RESERVED);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn failed_commit_preserves_the_claim_and_retries_cover_the_new_end() {
+        let cursor = PaddedCursor(AtomicUsize::new(0));
+        let layout = Layout::new::<u8>();
+        let failed = std::panic::catch_unwind(|| {
+            cursor.try_claim(4096, layout, |_| panic!("commit failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(cursor.0.load(Ordering::Relaxed), 0);
+
+        // Another shard wins the first range while this shard is committing it.
+        let committed = core::cell::Cell::new(0);
+        let at = cursor.try_claim(4096, layout, |end| {
+            if committed.replace(end) == 0 {
+                assert_eq!(cursor.try_claim(4096, layout, |_| {}), Some(0));
+            }
+        });
+        assert_eq!(at, Some(LINE));
+        assert_eq!(committed.get(), 2 * LINE);
     }
 
     #[test]

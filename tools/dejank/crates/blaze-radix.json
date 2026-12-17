@@ -99,6 +99,28 @@
         "crates/blaze-radix/src/csr.rs",
         "crates/blaze-radix/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P1",
+      "summary": "A panicking destructor during a failed CSR placement leaked the remaining initialized items.",
+      "mechanism": "Compact the disjoint initialized prefixes in spare capacity, clear the row boundaries and hand all placed items to Vec::clear for unwind-safe destruction.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/csr/tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Fresh and rebuilt zero-row CSRs compared unequal despite having identical rows.",
+      "mechanism": "Treat both empty boundary representations as equal while distinguishing nonzero counts of empty rows.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/csr/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -120,6 +142,7 @@
     "H407 made Csr::build_in, from_parts, graph_in, rebuild_graph and csr::group_into return Result with CsrError. Csr::range returns Option and now serves get directly. Updated local callers and regression cases for invalid parts, endpoints, bounds, allocation, changed walks and worker failures.",
     "H407 retained Csr::rebuild and row for blaze-ids/src/many.rs and the ambient free functions sort_by_key for blaze-ids, sort_copy_by_key for blaze-core and sort_copy_by_key_in for syntax-tree. blaze-ids re-exports the crate and blaze-std re-exports Csr and Radix. Vectors here are std vectors. This dependency leaf has no blaze-own or blaze-std dependency.",
     "H428 source review replaced key! with six explicit Key implementations, made Count fallible, and disarmed Pending with ManuallyDrop only after publication. Unsafe sites have documented opt-ins. This is a std crate using OnceLock, unwinding and standard Vec storage. Tests use scoped threads and System. Kept the five externally called panicking APIs. Stage-0 bootstrap.c includes blaze_radix. Surveys use OnceLock::get().copied() and the copy failure flag uses AtomicBool with relaxed access across the Workers::run join. No builds or tests run.",
-    "H456 reviewed every #4286 hunk in the radix and CSR sources and tests. Checked six Key impls, digit bounds, Count propagation, parallel publication and rollback, CSR compaction and prefix cleanup. Public signatures and workspace callers remain compatible. Stage-0 uses MB_RT_ITER_RPOSITION for plain slice iterators, so insertion searches from the end and stops on a match. The generic combinator scan does not apply here. No regression found. Static inspection only, no builds or tests."
+    "H456 reviewed every #4286 hunk in the radix and CSR sources and tests. Checked six Key impls, digit bounds, Count propagation, parallel publication and rollback, CSR compaction and prefix cleanup. Public signatures and workspace callers remain compatible. Stage-0 uses MB_RT_ITER_RPOSITION for plain slice iterators, so insertion searches from the end and stops on a match. The generic combinator scan does not apply here. No regression found. Static inspection only, no builds or tests.",
+    "H479 source review covered all four files, including integer digit plans, chunk and prefix bounds, joined scatter publication, ZSTs and CSR rollback. Added signed-extreme and ZST coverage, corrected empty CSR equality and closed the destructor leak on failed placement. No builds or tests run."
   ]
 }

@@ -1639,7 +1639,8 @@ fn render_crate_row(
     }
 
     // Active crate: ` <name>  <8-cell mini bar> <pct%> <elapsed>`.
-    let pct = progress_pct(item.done, item.total, 100, false);
+    let active = item.active_workers > 0;
+    let pct = progress_pct(item.done, item.total, 100, active);
     let mut pct_buf = LineBuf::<8>::new();
     write!(pct_buf, "{pct:3}%")?;
     let timer = format_timer(eff_ms)?;
@@ -1655,7 +1656,7 @@ fn render_crate_row(
     let bar_start = pane_w.saturating_sub(right_w);
     if bar_start > row.used {
         row.pad_to(bar_start)?;
-        let eighths = bar_eighths(item.done, item.total, 100, item.active_workers > 0, mini_cells);
+        let eighths = bar_eighths(item.done, item.total, 100, active, mini_cells);
         write_progress_bar(row, terminal, frame.unicode, eighths, mini_cells, false)?;
         row.write_plain(" ")?;
         row.write_painted(terminal, Token::Number, pct_buf.as_str())?;

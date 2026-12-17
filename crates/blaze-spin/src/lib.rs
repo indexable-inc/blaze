@@ -229,6 +229,17 @@ pub fn busy(long: Duration) {
 
 #[cfg(all(test, not(blaze_check)))]
 #[test]
+fn relax_saturates_without_restarting_the_spin_budget() {
+    let mut wait = SpinWait { round: u32::MAX - 1 };
+    wait.relax();
+    wait.relax();
+    assert_eq!(wait.round, u32::MAX);
+    assert!(!wait.pause());
+    assert!(!wait.spin());
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
 fn spin_yields_only_until_the_park_boundary() {
     let mut wait = SpinWait::new();
     for _ in 0..SPINS {

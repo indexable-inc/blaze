@@ -124,6 +124,17 @@
         "crates/intern/src/symbol.rs",
         "crates/intern/src/symbol/symbols.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P1",
+      "summary": "A failed region commit consumed arena capacity and increased the next shard allocation request.",
+      "mechanism": "Ensure the candidate end before each cursor CAS, including after competing claims. Advance the shard growth schedule only after the claim succeeds. Inject failures at both boundaries.",
+      "files": [
+        "crates/intern/src/space.rs",
+        "crates/intern/src/arena.rs"
+      ]
     }
   ],
   "open": [],
@@ -153,6 +164,7 @@
     "H407 source review. Symbol::intern_concat returns None for oversized joins or failed scratch reservation. Symbol::intern_hashed and find_hashed reject oversized names and stale hashes on compiled misses with None before accessing the overlay. The parser mentions intern_hashed only in documentation. Symbol::from_held_id is private so public raw IDs go through from_id. KnownNames::new returns Option and accepts all 65535 representable member positions. Updated local cases for stale hashes, oversized joins and the sentinel boundary.",
     "H407 found no stored blaze-own containers. blaze-fmt uses Symbol::intern and InternedSlice::from_header_and_slice, so their signatures and the shared arena exhaustion contract remain unchanged.",
     "H428 source audit found one external handle caller. ByteSymbol::intern in crates/blaze-fmt/src/ast/stubs.rs:30-32 calls InternedSlice::<Self>::from_header_and_slice and reads the returned InternedSliceRef through value.get().slice. It implements SliceInternable directly at lines 19-27. No external use of implicit Deref or either helper macro was found. Retained all four public Deref implementations and both macro exports because blaze-fmt uses the handle API. Removed the private Locked wrapper, restricted stored header metadata and used slice patterns for KnownNames. No builds or tests run.",
-    "H456 reviewed every #4286 hunk statically. Both the native and blaze_check guards support mutable access to State. Dense Declared ordinals bound the const slice splits and the 65,535-member limit keeps indices below the sentinel. The typed store still initializes the restricted length field, and blaze-fmt reads only get().slice. No caller mismatch or regression found in the production, test or model paths. No builds or tests run."
+    "H456 reviewed every #4286 hunk statically. Both the native and blaze_check guards support mutable access to State. Dense Declared ordinals bound the const slice splits and the 65,535-member limit keeps indices below the sentinel. The typed store still initializes the restricted length field, and blaze-fmt reads only get().slice. No caller mismatch or regression found in the production, test or model paths. No builds or tests run.",
+    "H479 reviewed all 13 sources. Release/acquire pairs publish tables, tags and ID slots. Append-only half-full probes need no tombstones. Added commit-failure, retry, shard growth and colliding over-aligned ZST slice cases. An ID reserved before a failed insert can remain unused and is never recycled. Static review only."
   ]
 }

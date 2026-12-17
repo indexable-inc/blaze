@@ -1452,7 +1452,8 @@ fn render_wide_body(
     let show_jit = should_show_jit_slot(frame.snapshot);
     let active_rows = usize::from(show_jit)
         .saturating_add(exec_order.len())
-        .saturating_add(usize::from(frame.snapshot.extra_executing))
+        // All untracked tests share one overflow row.
+        .saturating_add(usize::from(frame.snapshot.extra_executing > 0))
         .max(1);
     // Reserve space for recent nextest-style completed rows below active executing rows when
     // vertical room permits, never crowding out live executing tests.
@@ -1636,9 +1637,9 @@ fn render_suite_slot(
         return Ok(());
     }
     let total_suites = order.len().saturating_add(usize::from(frame.snapshot.extra_suites));
-    let overflow = total_suites > data_rows;
-    if overflow && item_row + 1 == data_rows {
-        let omitted = total_suites.saturating_sub(data_rows.saturating_sub(1));
+    let overflow = total_suites > data_rows || frame.snapshot.extra_suites > 0;
+    if overflow && item_row == order.len().min(data_rows.saturating_sub(1)) {
+        let omitted = total_suites.saturating_sub(item_row);
         let mut msg = LineBuf::<32>::new();
         let dots = if frame.unicode { "…" } else { "..." };
         write!(msg, " {dots} +{omitted} more suites")?;
@@ -1712,7 +1713,8 @@ fn render_executing_slot(
     terminal: &Terminal,
 ) -> fmt::Result {
     let jit_rows = usize::from(show_jit);
-    let total_items = jit_rows.saturating_add(order.len()).saturating_add(usize::from(frame.snapshot.extra_executing));
+    let tracked = jit_rows.saturating_add(order.len());
+    let total_items = tracked.saturating_add(usize::from(frame.snapshot.extra_executing));
     if total_items == 0 {
         if item_row == 0 {
             row.write_plain(" ")?;
@@ -1723,10 +1725,9 @@ fn render_executing_slot(
     if show_jit && item_row == 0 {
         return render_jit_row(row, frame, terminal);
     }
-    let overflow = total_items > data_rows;
-    if overflow && item_row + 1 == data_rows {
-        let shown_before = data_rows.saturating_sub(1);
-        let omitted = total_items.saturating_sub(shown_before);
+    let overflow = total_items > data_rows || frame.snapshot.extra_executing > 0;
+    if overflow && item_row == tracked.min(data_rows.saturating_sub(1)) {
+        let omitted = total_items.saturating_sub(item_row);
         let mut msg = LineBuf::<36>::new();
         let dots = if frame.unicode { "…" } else { "..." };
         write!(msg, " {dots} +{omitted} more executing")?;
@@ -2095,6 +2096,35 @@ mod tests {
             encode_test_tui_action(&exit, &term, &mut exit_raw).expect("exit encode");
             assert_eq!(exit_raw.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07");
         }
+    }
+
+    #[test]
+    fn tall_panes_count_untracked_rows_once_and_keep_recent_results() {
+        let mut snap = TestTuiSnapshot::EMPTY;
+        for _ in 0..=MAX_SUITES {
+            snap.push_suite(SuiteRow::new("suite", 1));
+        }
+        for _ in 0..MAX_RUNNING_TESTS + 25 {
+            snap.push_executing(RunningTestSlot::test(0, "suite", "界", 0, 0));
+        }
+        snap.running_count = 89;
+        snap.push_recent(RecentTestRow::new(CompletedTestKind::Pass, "suite", "done", 1));
+        let frame = TestTuiFrame {
+            snapshot: &snap,
+            elapsed_ms: 500,
+            drift_ms: 0,
+            prev_inline_rows: 0,
+            cols: 140,
+            rows: 80,
+            unicode: true,
+        };
+        let mut raw = LineBuf::<ENCODED_CAP>::new();
+        encode_test_tui_frame(&frame, &Terminal::PIPE, &mut raw).expect("fits");
+        let text = raw.as_str();
+        assert_eq!(text.matches("+1 more suites").count(), 1);
+        assert_eq!(text.matches("+25 more executing").count(), 1);
+        assert!(text.contains("RECENT (1)"));
+        assert!(text.contains("done"));
     }
 
     #[test]

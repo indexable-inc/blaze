@@ -50,7 +50,9 @@ impl<T, A: Allocator + Clone + Default> Default for Csr<T, A> {
 /// Equal when the rows are, wherever either is allocated.
 impl<T: PartialEq, A: Allocator, B: Allocator> PartialEq<Csr<T, B>> for Csr<T, A> {
     fn eq(&self, other: &Csr<T, B>) -> bool {
-        self.starts == other.starts && self.items == other.items
+        // A fresh CSR has no boundaries, while building zero rows emits [0].
+        (self.rows() == 0 && other.rows() == 0)
+            || (self.starts == other.starts && self.items == other.items)
     }
 }
 
@@ -365,15 +367,22 @@ impl<T, S: Allocator, V: Allocator> Drop for Pending<'_, T, S, V> {
     fn drop(&mut self) {
         if core::mem::needs_drop::<T>() {
             let room = self.items.spare_capacity_mut();
-            // Drain before dropping values so even a panicking destructor leaves no rows.
-            for (start, &end) in self.starts.drain(..).zip(self.cursors.iter()) {
-                // Only successful writes advance end, so start <= end <= room.len().
-                for slot in room.iter_mut().skip(start.get()).take((end - start).get()) {
-                    // SAFETY: each cursor advances only after a write. Row ranges are disjoint
-                    // and the vector's length is still zero, so this is the only drop.
-                    unsafe { slot.assume_init_drop() };
+            // Compact the initialized prefixes before invoking any destructor.
+            // Vec::clear then drops the rest even if one destructor unwinds.
+            let mut filled = 0;
+            for (&start, &end) in self.starts.iter().zip(self.cursors.iter()) {
+                for at in start.get()..end.get() {
+                    room.swap(filled, at);
+                    filled += 1;
                 }
             }
+            self.starts.clear();
+            // SAFETY: cursors advance only after successful writes. The disjoint
+            // prefixes are visited in increasing order, so filled <= at and each
+            // swap moves one initialized value into the next slot without
+            // disturbing any unread value. The vector previously had length zero.
+            unsafe { self.items.set_len(filled) };
+            self.items.clear();
         } else {
             self.starts.clear();
         }

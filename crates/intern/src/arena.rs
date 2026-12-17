@@ -407,21 +407,25 @@ impl Bump {
         // size are bounded by LAST_CHUNK, and the claimed chunk bounds cursor.
         let mut pad = (align - (self.cursor & (align - 1))) & (align - 1);
         if pad + size > self.left {
-            // The small-allocation bound above leaves room to round up.
-            let rounded = (size + (CHUNK_ALIGN - 1)) & !(CHUNK_ALIGN - 1);
-            let bytes = self.next.max(rounded);
-            self.next = self.next.saturating_mul(2).min(LAST_CHUNK);
-            self.cursor = space::claim_offset(
-                Layout::from_size_align(bytes, CHUNK_ALIGN)
-                    .unwrap_or_else(|error| space::capacity_exhausted(error)),
-            );
-            self.left = bytes;
+            self.refill(size, space::claim_offset);
             pad = 0;
         }
         let at = self.cursor + pad;
         self.cursor = at + size;
         self.left -= pad + size;
         space::at(at)
+    }
+
+    fn refill(&mut self, size: usize, claim: impl FnOnce(Layout) -> usize) {
+        // The small-allocation bound in alloc leaves room to round up.
+        let rounded = (size + (CHUNK_ALIGN - 1)) & !(CHUNK_ALIGN - 1);
+        let bytes = self.next.max(rounded);
+        let layout = Layout::from_size_align(bytes, CHUNK_ALIGN)
+            .unwrap_or_else(|error| space::capacity_exhausted(error));
+        // A failed claim keeps both the old tail and the next request size.
+        self.cursor = claim(layout);
+        self.left = bytes;
+        self.next = self.next.saturating_mul(2).min(LAST_CHUNK);
     }
 }
 
@@ -792,6 +796,19 @@ mod tests {
         assert_eq!(store.find(42, |it| read(it) == 1), Some(at));
         assert_eq!(store.find(42, |it| read(it) == 2), None);
         assert_eq!(store.find(43, |_| true), None);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn failed_refill_keeps_tail_and_growth_size() {
+        let mut bump = Bump::new();
+        let _ = bump.alloc(Layout::new::<u8>());
+        let before = (bump.cursor, bump.left, bump.next);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bump.refill(FIRST_CHUNK, |_| panic!("chunk unavailable"));
+        }));
+        assert!(failed.is_err());
+        assert_eq!((bump.cursor, bump.left, bump.next), before);
     }
 
     #[test]

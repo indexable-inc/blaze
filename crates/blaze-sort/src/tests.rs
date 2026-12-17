@@ -826,6 +826,40 @@ fn the_oracle_catches_a_skipped_mismatch_vector() {
 }
 
 #[test]
+fn key_sort_oom_keeps_owned_values_and_releases_pairs() {
+    use blaze_own::{Erased, testing::{Counting, FailAt}};
+
+    // String needs separate gather storage after the key/index pairs.
+    for fail in [0usize, 1] {
+        let alloc = Erased::new(FailAt::at(Counting::new(std::alloc::System), fail));
+        let mut values = ["long".to_string(), "a".to_string(), "bb".to_string()];
+        let original = values.clone();
+        assert!(crate::sort_by_key_in(alloc.handle(), &mut values, |s| s.len()).is_err());
+        assert_eq!(values, original);
+        assert_eq!(alloc.inner().seen(), fail + 1);
+        assert_eq!(alloc.inner().inner().live(), 0);
+    }
+}
+
+#[test]
+fn float_scatter_preserves_nan_payloads_and_signed_zeros() {
+    let mut values = [
+        f64::from_bits(0x7ff8_0000_0000_0002),
+        f64::from_bits(0xfff8_0000_0000_0001),
+        0.0,
+        f64::NEG_INFINITY,
+        -0.0,
+        f64::INFINITY,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        f64::from_bits(0xfff8_0000_0000_0002),
+    ];
+    let mut expected = values;
+    expected.sort_by(f64::total_cmp);
+    crate::kernels::lsd(blaze_own::testing::heap().alloc(), &mut values).unwrap();
+    assert_eq!(values.map(f64::to_bits), expected.map(f64::to_bits));
+}
+
+#[test]
 fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() {
     use blaze_own::{Erased, testing::Counting};
     let counting = Erased::new(Counting::new(std::alloc::System));

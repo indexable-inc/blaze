@@ -140,6 +140,16 @@
         "crates/blaze-columns/src/enc/mod.rs",
         "crates/blaze-columns/src/enc/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Prevent an empty FSST sample from pricing a nonempty payload at zero bytes.",
+      "mechanism": "When the stride visits only empty strings, count both the escape and literal for each input byte with saturating multiplication. Cover the size estimate and encoding choice.",
+      "files": [
+        "crates/blaze-columns/src/enc/strs.rs"
+      ]
     }
   ],
   "open": [],
@@ -163,6 +173,7 @@
     "H407 retained stored Vec and String contracts in Name, Texts, Values, Native, Column and Batch for blaze-arrow-ipc, blaze-parquet and blaze-causal. Existing callers also require infallible Texts construction and push, slice and value constructors and Batch::column. Parquet passes stored vectors to enc::bits::pack. Source review only.",
     "H407 review corrected the benchmark's wide skip byte count by measuring both stored slices and asserting that the breakdown sums to the payload.",
     "H428 source audit replaced native! with seven sealed Native implementations. No as casts, macro_rules!, Deref implementations, mem::forget, allow attributes, production unwrap/expect or wildcard map_err closures remain. FrontView::find now returns Result<Result<usize, usize>, EncError> to separate decode failures from misses. Only local tests used it. Added a malformed-bucket regression case and retained table cast causes and oversized address values in EncError. No build or test run.",
-    "H456 reviewed all ten source files changed by #4286 statically. The seven Native mappings match their scalar variants. Elias-Fano sizes, sample comparisons, table cast errors and reflected tags retain their bounds and types. FrontView::find has only local callers, all using the nested result. blaze-scope stores EncError without matching variants. No builds or tests run."
+    "H456 reviewed all ten source files changed by #4286 statically. The seven Native mappings match their scalar variants. Elias-Fano sizes, sample comparisons, table cast errors and reflected tags retain their bounds and types. FrontView::find has only local callers, all using the nested result. blaze-scope stores EncError without matching variants. No builds or tests run.",
+    "H479 reviewed all 16 source files statically, including both Elias-Fano layouts, block and front-coded offsets, zero-width ids and tree cleanup. Corrected empty-sample FSST sizing and added packed tail and overflow cases. No builds or tests run."
   ]
 }

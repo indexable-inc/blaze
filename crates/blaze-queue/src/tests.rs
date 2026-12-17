@@ -104,6 +104,52 @@ mod threads {
         }
     }
 
+    #[test]
+    fn over_aligned_zsts_reuse_a_single_slot_and_cross_single_slot_blocks()
+        -> Result<(), blaze_own::AllocFailure>
+    {
+        #[repr(align(256))]
+        struct Token;
+
+        let ring = ArrayQueue::try_new_in(1, heap().shared())?;
+        let segments = SegQueue::<Token, _, 1>::new_in(heap().shared());
+        for count in 1..=4 {
+            assert!(ring.push(Token).is_ok());
+            assert!(ring.push(Token).is_err());
+            segments.push(ring.pop().expect("one token"));
+            assert!(ring.is_empty());
+            assert_eq!(segments.len(), count);
+        }
+        let mut tokens = segments.into_iter();
+        for left in (0..4).rev() {
+            assert!(tokens.next().is_some());
+            assert_eq!(tokens.len(), left);
+        }
+        assert!(tokens.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn refused_successor_leaves_the_last_slot_available_for_retry() {
+        use blaze_own::testing::FailAt;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        // The first allocation installs the head. Refuse only its successor.
+        let queue = SegQueue::<_, _, 2>::new_in(FailAt::at(heap().shared(), 1));
+        let kept = Arc::new(2);
+        queue.push(Arc::new(1));
+        let result = catch_unwind(AssertUnwindSafe(|| queue.push(Arc::clone(&kept))));
+        assert!(result.is_err());
+        assert_eq!(Arc::strong_count(&kept), 1);
+        assert_eq!(queue.len(), 1);
+        queue.push(Arc::clone(&kept));
+        assert_eq!(queue.pop().as_deref(), Some(&1));
+        assert_eq!(queue.pop().as_deref(), Some(&2));
+        assert!(queue.pop().is_none());
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
     /// A full ring hands the value back, its length counts what it holds, and a drop drops
     /// what is left.
     #[test]
