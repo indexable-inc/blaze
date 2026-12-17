@@ -56,6 +56,19 @@
         "crates/blaze-pqc/src/slh_dsa.rs",
         "crates/blaze-pqc/src/x25519.rs"
       ]
+    },
+    {
+      "lane": "H240",
+      "severity": "P1",
+      "summary": "Make length rounding, channel decoding and error-path zeroization compatible with Stage-0.",
+      "mechanism": "Replaced six RSA ceiling divisions with quotient-plus-remainder rounding, computed McEliece row words from the last column, and decoded the channel header with checked slicing and array conversion. Replaced five inspect_err calls with explicit branches preserving buffer and entropy wipes. Reviewed the manifest and all 21 source files against origin/main. BLAKE3, SHA-256, SHA-384, SHA-512 and Ed25519 calls match the workspace APIs. No other requested Stage-0 patterns remained. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-pqc/src/aes_gcm.rs",
+        "crates/blaze-pqc/src/channel.rs",
+        "crates/blaze-pqc/src/hybrid.rs",
+        "crates/blaze-pqc/src/mceliece.rs",
+        "crates/blaze-pqc/src/rsa.rs"
+      ]
     }
   ],
   "open": [],

@@ -111,21 +111,15 @@ const SPECIAL_F32: [f32; 12] = [
 ];
 
 /// 0, -1, 1, -2, 2, ..: small canonical values are small magnitudes of either sign.
-#[expect(
-    blaze::truncating_cast,
-    reason = "`u >> 1` is at most `i64::MAX` and `u & 1` is 0 or 1, so neither cast changes a value"
-)]
 fn zigzag_64(u: u64) -> i64 {
-    (u >> 1).cast_signed() ^ -(u & 1).cast_signed()
+    let magnitude = i64::from_ne_bytes((u >> 1).to_ne_bytes());
+    magnitude ^ -i64::from(u & 1 != 0)
 }
 
 /// [`zigzag_64`] over 128 bits.
-#[expect(
-    blaze::truncating_cast,
-    reason = "`u >> 1` is at most `i128::MAX` and `u & 1` is 0 or 1, so neither cast changes a value"
-)]
 fn zigzag_128(u: u128) -> i128 {
-    (u >> 1).cast_signed() ^ -(u & 1).cast_signed()
+    let magnitude = i128::from_ne_bytes((u >> 1).to_ne_bytes());
+    magnitude ^ -i128::from(u & 1 != 0)
 }
 
 /// A zigzag whole number of magnitude at most 2^53, as the `f64` of that value: the first float

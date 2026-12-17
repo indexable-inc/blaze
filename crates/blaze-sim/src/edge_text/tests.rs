@@ -105,12 +105,26 @@ fn every_table_entry_is_produced() {
             f32_finite[float_entry(x, f32::to_bits).expect("an edge f32 is in the table")] += 1;
         }
         if let Some(x) = super::float_in::<f64>(&tape, -3.0, 5.0, "f64_in") {
-            let edges = [-3.0f64, 5.0, (-3.0f64).next_up(), 5.0f64.next_down(), 0.0, -0.0];
+            let edges = [
+                -3.0,
+                5.0,
+                f64::from_bits(0xC007_FFFF_FFFF_FFFF),
+                f64::from_bits(0x4013_FFFF_FFFF_FFFF),
+                0.0,
+                -0.0,
+            ];
             let at = edges.iter().position(|e| e.to_bits() == x.to_bits());
             f64_in[at.expect("a range edge is one of the six")] += 1;
         }
         if let Some(x) = super::float_in::<f32>(&tape, -3.0, 5.0, "f32_in") {
-            let edges = [-3.0f32, 5.0, (-3.0f32).next_up(), 5.0f32.next_down(), 0.0, -0.0];
+            let edges = [
+                -3.0,
+                5.0,
+                f32::from_bits(0xC03F_FFFF),
+                f32::from_bits(0x409F_FFFF),
+                0.0,
+                -0.0,
+            ];
             let at = edges.iter().position(|e| e.to_bits() == x.to_bits());
             f32_in[at.expect("a range edge is one of the six")] += 1;
         }

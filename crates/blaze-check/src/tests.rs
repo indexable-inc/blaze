@@ -1198,9 +1198,9 @@ fn interleavings() -> Vec<Vec<u8>> {
 #[test]
 fn threads_switching_to_each_other_explore_what_the_explorer_does() {
     let direct = interleavings();
-    crate::coro::DIRECT.set(false);
+    crate::coro::DIRECT.with(|cell| cell.set(false));
     let through = interleavings();
-    crate::coro::DIRECT.set(true);
+    crate::coro::DIRECT.with(|cell| cell.set(true));
     assert!(direct.len() > 1, "the model has more than one execution");
     assert_eq!(direct, through);
 }

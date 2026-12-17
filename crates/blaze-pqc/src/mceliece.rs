@@ -58,7 +58,7 @@ const MT: usize = GF_BITS * MCELIECE_348864_T;
 /// Bytes per row of `T` (`(n - mt) / 8 = 2720 / 8 = 340`).
 const PK_ROW_BYTES: usize = (MCELIECE_348864_N - MT) / 8;
 /// Number of `u64` words per row of the `768 x 3488` binary parity-check matrix (`ceil(3488 / 64)`).
-const ROW_WORDS: usize = MCELIECE_348864_N.div_ceil(64); // 55
+const ROW_WORDS: usize = 1 + (MCELIECE_348864_N - 1) / 64; // 55
 /// Number of `u64` words in the left `768`-column identity block (`768 / 64 = 12`, exact).
 const LEFT_WORDS: usize = MT / 64; // 12
 /// Number of full `u64` words in each row of `T` (`floor(2720 / 64) = 42`, plus 4 trailing bytes).

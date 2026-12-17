@@ -45,6 +45,22 @@
         "crates/blaze-sim/src/shrink.rs",
         "crates/blaze-sim/src/tape.rs"
       ]
+    },
+    {
+      "lane": "H240",
+      "severity": "P1",
+      "summary": "Remove Stage-0 method dependencies from panic capture, draws, replay snapshots, edge generation, DPOR, corpus loading and scaling.",
+      "mechanism": "Use native-endian bit conversions for zigzag decoding and snapshot encoding. Round up from the quotient and remainder without adding to the numerator, retaining the checked DPOR product and zero-sample guard. Mask low bits for corpus alignment. Step through IEEE float encodings and compare range neighbors against literal bits. Read string panic payloads by downcast and access thread-local cells through with. Static review of blaze-own, blaze-rng and blaze-text against origin/main found no signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-sim/src/check.rs",
+        "crates/blaze-sim/src/draw.rs",
+        "crates/blaze-sim/src/draw/tests.rs",
+        "crates/blaze-sim/src/edge_text.rs",
+        "crates/blaze-sim/src/edge_text/tests.rs",
+        "crates/blaze-sim/src/formal/dpor.rs",
+        "crates/blaze-sim/src/guided.rs",
+        "crates/blaze-sim/src/scaling.rs"
+      ]
     }
   ],
   "open": [

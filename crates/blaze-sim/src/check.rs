@@ -192,7 +192,12 @@ fn keep(info: &PanicHookInfo<'_>) {
         Some(at) => format!("{}:{}:{}", at.file(), at.line(), at.column()),
         None => "a place the panic did not give".to_owned(),
     };
-    let message = match info.payload_as_str() {
+    let payload = info.payload();
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    let message = match text {
         Some(text) => text.to_owned(),
         None => "a panic whose payload is not text".to_owned(),
     };
@@ -213,8 +218,8 @@ impl Inside {
         reason = "the depth is the thread's, so the process-wide hook can tell a panic inside a search from one outside"
     )]
     fn enter() -> Inside {
-        let outer = DEPTH.get();
-        DEPTH.set(outer + 1);
+        let outer = DEPTH.with(Cell::get);
+        DEPTH.with(|depth| depth.set(outer + 1));
         Inside { outer }
     }
 }
@@ -227,7 +232,7 @@ impl Drop for Inside {
         reason = "the depth is the thread's, so the process-wide hook can tell a panic inside a search from one outside"
     )]
     fn drop(&mut self) {
-        DEPTH.set(self.outer);
+        DEPTH.with(|depth| depth.set(self.outer));
     }
 }
 
@@ -327,9 +332,9 @@ fn drive_observing<O: Outcome>(
             Next::Run(proposal) => proposal,
         };
         tape.reset(proposal.prefix, proposal.tail);
-        KEPT.take();
+        KEPT.with(|kept| kept.set(None));
         let result = panic::catch_unwind(AssertUnwindSafe(|| body(&tape)));
-        let kept = KEPT.take();
+        let kept = KEPT.with(Cell::take);
         tape.finish(&mut record);
         let ended = decide(&record, result, kept);
         search.ran(&record, ended);
@@ -1254,11 +1259,11 @@ fn ended(ended: &Ended) -> String {
 /// How many searches this thread is inside.
 #[cfg(test)]
 pub(crate) fn depth() -> u32 {
-    DEPTH.get()
+    DEPTH.with(Cell::get)
 }
 
 /// The panic the hook kept on this thread, taken.
 #[cfg(test)]
 pub(crate) fn take_kept() -> Option<(String, String)> {
-    KEPT.take().map(|kept| (kept.at, kept.message))
+    KEPT.with(Cell::take).map(|kept| (kept.at, kept.message))
 }

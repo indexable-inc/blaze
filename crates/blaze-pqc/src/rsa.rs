@@ -21,6 +21,11 @@ pub const MIN_RSA_BITS: usize = 2048;
 pub const MAX_RSA_BYTES: usize = MAX_RSA_BITS / 8;
 const MAX_LIMBS: usize = MAX_RSA_BITS / 64;
 
+// Count partial bytes or limbs without adding seven to a potentially full-width length.
+fn groups_of_eight(len: usize) -> usize {
+    (len / 8).saturating_add(usize::from((len & 7) != 0))
+}
+
 // ---------------------------------------------------------------------------
 // Stack-allocated BigUint (up to 8192 bits) + CIOS Montgomery Exponentiation
 // ---------------------------------------------------------------------------
@@ -47,7 +52,7 @@ impl BigUint {
         if bytes.is_empty() || bytes.len() > MAX_RSA_BYTES {
             return None;
         }
-        let len = bytes.len().div_ceil(8);
+        let len = groups_of_eight(bytes.len());
         let mut num = Self::zero(len);
         let mut idx = 0usize;
         let mut end = bytes.len();
@@ -101,7 +106,7 @@ impl BigUint {
     /// Encode into `out` big-endian; returns `false` if value exceeds `out.len()` bytes.
     fn to_be_bytes_padded(&self, out: &mut [u8]) -> bool {
         let bl = self.bit_len();
-        if bl.div_ceil(8) > out.len() {
+        if groups_of_eight(bl) > out.len() {
             return false;
         }
         out.fill(0);
@@ -506,7 +511,7 @@ impl RsaPublicKey {
             return Err(InvalidRsaKey);
         }
         let mont = MontCtx::new(&n).ok_or(InvalidRsaKey)?;
-        let mod_bytes = mod_bits.div_ceil(8);
+        let mod_bytes = groups_of_eight(mod_bits);
         Ok(Self { mont, e, mod_bits, mod_bytes })
     }
 
@@ -566,7 +571,7 @@ impl RsaPublicKey {
         let m = self.mont.pow_mod_public(&sig_int, &self.e);
 
         let em_bits = self.mod_bits - 1;
-        let em_len = em_bits.div_ceil(8);
+        let em_len = groups_of_eight(em_bits);
         let h_len = hash.digest_len();
         let s_len = h_len; // TLS 1.3 & RFC 4055 RSA-PSS use saltLen == hashLen.
         if em_len < h_len + s_len + 2 {
@@ -739,7 +744,7 @@ impl RsaSigningKey {
         let pub_mont = MontCtx::new(&n).ok_or(InvalidRsaKey)?;
         let p_mont = MontCtx::new(&p).ok_or(InvalidRsaKey)?;
         let q_mont = MontCtx::new(&q).ok_or(InvalidRsaKey)?;
-        let mod_bytes = mod_bits.div_ceil(8);
+        let mod_bytes = groups_of_eight(mod_bits);
 
         let mut pub_key_der_buf = [0u8; MAX_RSA_BYTES + 32];
         let pub_key_der_len = encode_rsa_pub_der(n_bytes, e_bytes, &mut pub_key_der_buf)
@@ -858,7 +863,7 @@ impl RsaSigningKey {
             return Err(InvalidRsaKey);
         }
         let em_bits = self.mod_bits - 1;
-        let em_len = em_bits.div_ceil(8);
+        let em_len = groups_of_eight(em_bits);
         if em_len < h_len + salt.len() + 2 {
             return Err(InvalidRsaKey);
         }

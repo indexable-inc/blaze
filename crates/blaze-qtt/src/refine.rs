@@ -1183,9 +1183,13 @@ impl SolverContext {
     // |c| * (to - from) + k <= 0. Divide unsigned magnitudes so MIN is legal.
     fn add_scaled_edge(&mut self, from: u8, to: u8, c: i128, k: i128) {
         let divisor = c.unsigned_abs();
+        if divisor == 0 {
+            self.overflowed.set(true);
+            return;
+        }
         let weight = if k > 0 {
-            // floor(-k / |c|) = -ceil(k / |c|).
-            i128::try_from(k.unsigned_abs().div_ceil(divisor)).map(|v| -v)
+            // For positive k, 1 + floor((k - 1) / |c|) lies in 1..=k.
+            i128::try_from(1 + (k.unsigned_abs() - 1) / divisor).map(|v| -v)
         } else {
             i128::try_from(k.unsigned_abs() / divisor)
         };
@@ -1364,7 +1368,7 @@ impl SolverContext {
                         return (false, [None; MAX_DIFF_NODES]);
                     };
                     let dst = &mut dist[usize::from(v)];
-                    if dst.is_none_or(|prev| candidate < prev) {
+                    if dst.map_or(true, |prev| candidate < prev) {
                         *dst = Some(candidate);
                         changed = true;
                     }
@@ -1489,11 +1493,11 @@ impl SolverContext {
                 if let Some(node) = self.find_var_node(v) {
                     let slot = usize::from(node) - 1;
                     let (e_lo, e_hi) = self.eval_interval(expr, &lo, &hi);
-                    if let Some(new_lo) = e_lo.filter(|&new_lo| lo[slot].is_none_or(|cur| new_lo > cur)) {
+                    if let Some(new_lo) = e_lo.filter(|&new_lo| lo[slot].map_or(true, |cur| new_lo > cur)) {
                         lo[slot] = Some(new_lo);
                         changed = true;
                     }
-                    if let Some(new_hi) = e_hi.filter(|&new_hi| hi[slot].is_none_or(|cur| new_hi < cur)) {
+                    if let Some(new_hi) = e_hi.filter(|&new_hi| hi[slot].map_or(true, |cur| new_hi < cur)) {
                         hi[slot] = Some(new_hi);
                         changed = true;
                     }

@@ -257,8 +257,12 @@ fn decode_length(frame: &[u8], overhead: usize) -> Result<(u32, usize), ChannelE
     if frame.len() < expected {
         return Err(ChannelError::TruncatedFrame { expected, got: frame.len() });
     }
-    let header = frame.first_chunk::<4>().ok_or(ChannelError::MalformedFrame)?;
-    let wire_len = u32::from_be_bytes(*header);
+    let header: [u8; 4] = frame
+        .get(..4)
+        .ok_or(ChannelError::MalformedFrame)?
+        .try_into()
+        .map_err(|_| ChannelError::MalformedFrame)?;
+    let wire_len = u32::from_be_bytes(header);
     let len = usize::try_from(wire_len).map_err(|_| ChannelError::MalformedFrame)?;
     let body_len = len.checked_sub(overhead).ok_or(ChannelError::MalformedFrame)?;
     check_length(body_len)?;
@@ -502,7 +506,10 @@ impl MaxSkepticHandshake {
         mut client_entropy: [u8; 64],
         out: &mut [u8],
     ) -> Result<(ClientHandshakeState, usize), ChannelError> {
-        check_output(out, CLIENT_INIT_FRAME_LEN).inspect_err(|_| zeroize_bytes(&mut client_entropy))?;
+        if let Err(error) = check_output(out, CLIENT_INIT_FRAME_LEN) {
+            zeroize_bytes(&mut client_entropy);
+            return Err(error);
+        }
 
         // Expand 512-bit explicit caller entropy into independent per-primitive seeds via SHAKE256.
         let mut xof = Shake256::new();

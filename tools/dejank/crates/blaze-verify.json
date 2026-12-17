@@ -51,6 +51,16 @@
         "crates/blaze-verify/src/unsafe_prove.rs",
         "crates/blaze-verify/src/vc.rs"
       ]
+    },
+    {
+      "lane": "H240",
+      "severity": "P1",
+      "summary": "Remove Stage-0 incompatibilities in interval propagation and the hash-law fixture.",
+      "mechanism": "Use map_or(true, ...) for four optional bound comparisons and reinterpret the signed hash input through little-endian bytes to preserve every bit. Reviewed all source files against blaze-own, blaze-blake3 and blaze-sim on origin/main. No external signature mismatches or allow attributes found. Static review only, without compilation or tests.",
+      "files": [
+        "crates/blaze-verify/src/laws.rs",
+        "crates/blaze-verify/src/solver.rs"
+      ]
     }
   ],
   "open": [],

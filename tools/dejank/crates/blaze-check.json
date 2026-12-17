@@ -62,6 +62,18 @@
         "crates/blaze-check/src/sync/atomic.rs",
         "crates/blaze-check/src/thread.rs"
       ]
+    },
+    {
+      "lane": "H240",
+      "severity": "P1",
+      "summary": "Make priority search budget rounding and thread-local runtime access compatible with Stage-0.",
+      "mechanism": "Subtract one with saturation before division and add one afterward, preserving the minimum of one and the u64 overflow sentinel. Use LocalKey::with for the runtime slot, coroutine and Windows fiber pointers, and direct-switch control. All borrows end before switching stacks. Outside a model, thread.rs still requires std LocalKey::set to skip a user initializer on first assignment. Stage-0 support for that operation remains unverified. Reviewed blaze-rng, blaze-sys and blaze-alloc-count signatures against origin/main. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-check/src/coro.rs",
+        "crates/blaze-check/src/explore/search.rs",
+        "crates/blaze-check/src/rt.rs",
+        "crates/blaze-check/src/tests.rs"
+      ]
     }
   ],
   "open": [],

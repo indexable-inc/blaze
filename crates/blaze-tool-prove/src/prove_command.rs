@@ -607,15 +607,12 @@ const fn sign_extend_u64(val: u64, width: u8) -> i64 {
     }
     let mask = bv_mask_u64(width);
     let masked = val & mask;
-    if width >= 64 {
-        return masked.cast_signed();
-    }
-    let sign_bit = 1u64 << (width - 1);
-    if (masked & sign_bit) != 0 {
-        (masked | !mask).cast_signed()
+    let extended = if width < 64 && masked & (1u64 << (width - 1)) != 0 {
+        masked | !mask
     } else {
-        masked.cast_signed()
-    }
+        masked
+    };
+    i64::from_le_bytes(extended.to_le_bytes())
 }
 
 /// Formats an exact bit-level `BvCounterexample` into a concise human/JSON counterexample string.
@@ -5756,7 +5753,7 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
                     None
                 };
                 return site.and_then(|block| tree.first_child_of_kind(block, SyntaxKind::UNSAFE_KW)).is_none()
-                    || extract_blaze_proof_pred(&tree, id, alloc).is_none_or(str::is_empty);
+                    || extract_blaze_proof_pred(&tree, id, alloc).map_or(true, str::is_empty);
             }
             if text.starts_with("#[blaze::secret") {
                 return n.kind != SyntaxKind::PARAM || text != "#[blaze::secret]";
@@ -7362,7 +7359,7 @@ impl<'a> TcbAudit<'_, 'a> {
         };
         let (kind, reason) = if let Some(reason) = trust {
             (trusted, reason)
-        } else if !covered && proof.is_none_or(is_vacuous_proof_pred) {
+        } else if !covered && proof.map_or(true, is_vacuous_proof_pred) {
             let missing = "missing #[blaze::proof(..)] or #[blaze::trust(unsafe, reason = \"..\")]";
             (unproven, copy_text(missing, self.alloc))
         } else {

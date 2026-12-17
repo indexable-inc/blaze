@@ -23,6 +23,15 @@
       "files": [
         "crates/blaze-sfi-verify/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H240",
+      "severity": "P1",
+      "summary": "Make signedness conversions and checkpoint stride rounding compatible with Stage-0.",
+      "mechanism": "Replaced seven signedness casts with bit-preserving byte conversions and computed the checkpoint stride from the last index of each nonempty window. Reviewed Cargo.toml, lib.rs and constants_gen.rs against origin/main. The verifier has no workspace dependencies or external signatures to reconcile. No other requested Stage-0 constructs found. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-sfi-verify/src/lib.rs"
+      ]
     }
   ],
   "open": [],

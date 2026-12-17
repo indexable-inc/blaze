@@ -37,10 +37,9 @@ impl Plants for CausalPlant {}
 /// Returns `Some(parent_usize)` if `parent_idx` is a valid non-self index in `0..len`.
 #[inline]
 fn valid_parent(parent_idx: i32, node: usize, len: usize) -> Option<usize> {
-    if parent_idx < 0 {
+    let Ok(parent) = parent_idx.narrow::<usize>() else {
         return None;
-    }
-    let parent = parent_idx.cast_unsigned().widen_to::<usize>();
+    };
     if parent >= len || parent == node {
         return None;
     }
@@ -545,9 +544,10 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
             break;
         }
 
-        // Every non-root enters order once, after its parent has been resolved.
+        // Only edges accepted by valid_parent enter path and order. Their parent
+        // indices stay unchanged, so both passes can recover the validated index.
         while let Some(node) = path.pop() {
-            let parent = parents[node].cast_unsigned().widen_to::<usize>();
+            let parent = parents[node].narrow_or_stop::<usize>();
             root_idx[node] = root_idx[parent];
             depth[node] = depth[parent].saturating_add(1);
             state[node] = Visit::Resolved;
@@ -568,7 +568,7 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
     let ignore_identical = plant.has(CausalPlant::IgnoreIdentical);
 
     while let Some(node) = order.pop() {
-        let parent = parents[node].cast_unsigned().widen_to::<usize>();
+        let parent = parents[node].narrow_or_stop::<usize>();
         fanout_direct[parent] = fanout_direct[parent].saturating_add(1);
         if !skip_parent {
             fanout_total[parent] = fanout_total[parent]

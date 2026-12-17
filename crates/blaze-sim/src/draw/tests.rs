@@ -91,10 +91,6 @@ fn the_oracle_catches_an_option_that_is_some_when_calm() {
     blaze::as_cast,
     reason = "the casts are the operation: each 128-bit draw is written as its high and low 64 bits"
 )]
-#[expect(
-    blaze::truncating_cast,
-    reason = "the bits are what is mixed: a negative value's two's complement is its 64 or 128 bits"
-)]
 fn mix(t: &Tape) -> Vec<u64> {
     let mut out = Vec::new();
     out.push(u64::from(t.bool("bool")));
@@ -113,7 +109,7 @@ fn mix(t: &Tape) -> Vec<u64> {
     out.push(u64::from(t.f32_in(0.5..=2.0, "f32_in").to_bits()));
     let unsigned = t.u128("u128");
     out.extend([(unsigned >> 64) as u64, unsigned as u64]);
-    let signed = t.i128("i128").cast_unsigned();
+    let signed = u128::from_ne_bytes(t.i128("i128").to_ne_bytes());
     out.extend([(signed >> 64) as u64, signed as u64]);
     out.push(
         u64::try_from(t.weighted(&[3, 0, 1, 7], "weighted"))
@@ -121,7 +117,7 @@ fn mix(t: &Tape) -> Vec<u64> {
     );
     let map = t.btree_map(0..=5, "map", |t| t.int::<u16>("key"), |t| t.int::<i8>("value"));
     for (key, value) in map {
-        out.extend([u64::from(key), i64::from(value).cast_unsigned()]);
+        out.extend([u64::from(key), u64::from_ne_bytes(i64::from(value).to_ne_bytes())]);
     }
     let any = t.any::<(u8, Option<Vec<i16>>, String, [bool; 2], f32)>("any");
     out.extend(format!("{any:?}").bytes().map(u64::from));

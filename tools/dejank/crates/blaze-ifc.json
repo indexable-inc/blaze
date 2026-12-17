@@ -40,6 +40,7 @@
   "conclusions": [
     "Taint sanitizers, generation-stamped zeroizing compartment handles, tenant tail zeroization, constant-time revocation scans, nonce-length domain separation, and PQC policy flags are enforced fail-closed (#3910).",
     "Cross-crate tuple audit in H76 (#3932) confirmed clean crate boundaries with zero P0/P1 mismatches and zero BrandedAlloc::new usage.",
-    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932)."
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932).",
+    "H240 static audit of all six source files found no signature mismatches against origin/main in blaze-blake3 hashing and XOF, blaze-pqc constant-time operations, AEAD and X-Wing, or blaze-sfi-verify policies, proof tokens and constants. No listed Stage-0 methods, let-chains, precise captures or allow attributes were present. No source changes, builds or tests."
   ]
 }

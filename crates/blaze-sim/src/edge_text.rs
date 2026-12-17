@@ -215,7 +215,7 @@ fn write_bytes(
             out.extend([*tape.one_of(&BREAKING_BYTES, label)]);
         }
         ByteShape::LongRun => {
-            let run = len.div_ceil(2);
+            let run = len / 2 + len % 2;
             let start = tape.index(len - run + 1, label);
             let value = *tape.one_of(&RUN_BYTES, label);
             for at in 0..len {
@@ -467,7 +467,7 @@ impl NameShape {
             NameShape::Leading(_) | NameShape::Trailing(_) => (2, usize::MAX),
             NameShape::Inside(_) => (3, usize::MAX),
             // A character is one to four bytes.
-            NameShape::Bytes(bytes) => (bytes.div_ceil(4), bytes),
+            NameShape::Bytes(bytes) => (bytes / 4 + usize::from(bytes & 3 != 0), bytes),
         }
     }
 }
@@ -533,7 +533,7 @@ fn write_plain(tape: &Tape, count: usize, label: &'static str, out: &mut impl Fn
     }
 }
 
-/// `chars` characters in exactly `bytes` UTF-8 bytes, for `bytes.div_ceil(4) <= chars <=
+/// `chars` characters in exactly `bytes` UTF-8 bytes, for `ceil(bytes / 4) <= chars <=
 /// bytes`: plain ASCII, then four-byte characters, then one of two or three bytes for the rest.
 /// With `extra = bytes - chars` (at most `3 * chars`), `extra / 3` four-byte characters and one
 /// more when `extra % 3` is not 0 are never more than `chars`, and the total is
@@ -673,11 +673,21 @@ impl Width for f64 {
     }
 
     fn up(self) -> f64 {
-        self.next_up()
+        let bits = self.to_bits();
+        let magnitude = bits & (u64::MAX >> 1);
+        if magnitude > f64::INFINITY.to_bits() || bits == f64::INFINITY.to_bits() {
+            self
+        } else if magnitude == 0 {
+            f64::from_bits(1)
+        } else if bits == magnitude {
+            f64::from_bits(bits + 1)
+        } else {
+            f64::from_bits(bits - 1)
+        }
     }
 
     fn down(self) -> f64 {
-        self.next_down()
+        -(-self).up()
     }
 
     fn finite(self) -> bool {
@@ -709,11 +719,21 @@ impl Width for f32 {
     }
 
     fn up(self) -> f32 {
-        self.next_up()
+        let bits = self.to_bits();
+        let magnitude = bits & (u32::MAX >> 1);
+        if magnitude > f32::INFINITY.to_bits() || bits == f32::INFINITY.to_bits() {
+            self
+        } else if magnitude == 0 {
+            f32::from_bits(1)
+        } else if bits == magnitude {
+            f32::from_bits(bits + 1)
+        } else {
+            f32::from_bits(bits - 1)
+        }
     }
 
     fn down(self) -> f32 {
-        self.next_down()
+        -(-self).up()
     }
 
     fn finite(self) -> bool {

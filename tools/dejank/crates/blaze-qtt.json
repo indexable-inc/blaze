@@ -26,6 +26,14 @@
         "crates/blaze-qtt/src/refine.rs",
         "crates/blaze-qtt/src/termination.rs"
       ]
+    },
+    {
+      "lane": "H240",
+      "summary": "Audit Stage-0 compatibility and workspace signatures across all five QTT source files.",
+      "mechanism": "The origin/main manifest has no dependencies and QTT uses only local and core APIs. Replace one div_ceil with bounded positive ceiling division, reject zero divisors through the solver's overflow flag, and replace three is_none_or calls with map_or(true, ...) in path and interval updates. No other listed syntax or allow attributes found. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-qtt/src/refine.rs"
+      ]
     }
   ],
   "open": [],

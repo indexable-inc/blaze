@@ -124,12 +124,12 @@ impl Coroutine {
         // SAFETY: called by the explorer, so no coroutine runs; `shared` is alive.
         assert!(unsafe { (*shared).busy }, "blaze-check: a coroutine resumed with no job");
         assert!(!inside(), "blaze-check: a coroutine resumed from inside another");
-        RUNNING.set(shared);
+        RUNNING.with(|cell| cell.set(shared));
         // SAFETY: `shared` is this coroutine's, alive as long as it is (`self` holds it);
         // `ctx` holds the context it saved when it last switched out (or its first frame, made
         // by `prepare` on `self.stack`), which is still mapped: `self` owns the stack.
         unsafe { arch::resume(shared) };
-        let last = RUNNING.replace(ptr::null_mut());
+        let last = RUNNING.with(|cell| cell.replace(ptr::null_mut()));
         // SAFETY: `last` is the coroutine that switched back to the explorer: `RUNNING` names
         // the running coroutine, set by `resume` and by `switch_to`, which only switch to
         // registered coroutines, alive while registered. It is switched out now.
@@ -167,7 +167,7 @@ impl Drop for Coroutine {
 
 /// Switches from the running coroutine back to the explorer; returns when it runs again.
 pub(crate) fn suspend() {
-    let shared = RUNNING.get();
+    let shared = RUNNING.with(Cell::get);
     assert!(!shared.is_null(), "blaze-check: suspend outside a coroutine");
     // SAFETY: `RUNNING` is the coroutine running on this stack, set by `resume` or `switch_to`;
     // the explorer's frame waits in `arch::resume` for a switch to its saved context.
@@ -180,10 +180,10 @@ pub(crate) fn suspend() {
 /// [`suspend`] reaches it as if the explorer had resumed `to` itself.
 pub(crate) fn switch_to(to: usize) -> bool {
     #[cfg(test)]
-    if !DIRECT.get() {
+    if !DIRECT.with(Cell::get) {
         return false;
     }
-    let from = RUNNING.get();
+    let from = RUNNING.with(Cell::get);
     assert!(!from.is_null(), "blaze-check: a switch outside a coroutine");
     let target = ALL.with(|all| all.get(to).map_or(ptr::null_mut(), Cell::get));
     // SAFETY: a registered coroutine is alive (`Coroutine::drop` removes it first), and the
@@ -191,7 +191,7 @@ pub(crate) fn switch_to(to: usize) -> bool {
     if target.is_null() || target == from || !unsafe { (*target).busy } {
         return false;
     }
-    RUNNING.set(target);
+    RUNNING.with(|cell| cell.set(target));
     // SAFETY: `from` runs on this stack; `target` is a live coroutine with a job, switched out,
     // whose context is the one it saved or its first frame.
     unsafe { arch::hand_over(from, target) };
@@ -200,7 +200,7 @@ pub(crate) fn switch_to(to: usize) -> bool {
 
 /// Whether the caller runs on a coroutine.
 pub(crate) fn inside() -> bool {
-    !RUNNING.get().is_null()
+    !RUNNING.with(Cell::get).is_null()
 }
 
 /// The loop every coroutine runs: a job, then back to the explorer, then the next job.
@@ -210,7 +210,7 @@ pub(crate) fn inside() -> bool {
 /// Enter only on a fresh stack after publishing its live `Shared` in `RUNNING`.
 unsafe fn run_jobs() -> ! {
     // Keep the original pointer across suspensions, never a borrow of the allocation.
-    let shared = RUNNING.get();
+    let shared = RUNNING.with(Cell::get);
     loop {
         // SAFETY: this coroutine runs, so it may touch its own `Shared` (`Shared`'s rule).
         let job = unsafe { (*shared).job.take() };
@@ -543,7 +543,7 @@ mod arch {
     /// `shared` is a live coroutine's, switched out, and a [`super::Host`] is alive on this
     /// thread.
     pub(super) unsafe fn resume(shared: *mut Shared) {
-        assert!(!HOST.get().is_null(), "blaze-check: a coroutine resumed outside a model");
+        assert!(!HOST.with(Cell::get).is_null(), "blaze-check: a coroutine resumed outside a model");
         // SAFETY: the caller's contract: the fiber is live and not running.
         unsafe { SwitchToFiber((*shared).ctx.fiber) }
     }
@@ -553,7 +553,7 @@ mod arch {
     /// Called on the coroutine's fiber.
     pub(super) unsafe fn suspend(_: *mut Shared) {
         // SAFETY: the host fiber is live while a model runs (`Host`).
-        unsafe { SwitchToFiber(HOST.get()) }
+        unsafe { SwitchToFiber(HOST.with(Cell::get)) }
     }
 
     /// # Safety
@@ -623,14 +623,14 @@ mod arch {
                 "blaze-check: making the model's thread a fiber: {}",
                 WinError::last()
             );
-            HOST.set(fiber);
+            HOST.with(|cell| cell.set(fiber));
             Host { _thread_bound: core::marker::PhantomData }
         }
     }
 
     impl Drop for Host {
         fn drop(&mut self) {
-            HOST.set(ptr::null_mut());
+            HOST.with(|cell| cell.set(ptr::null_mut()));
             // SAFETY: this non-Send guard owns the conversion and outlives all resumes.
             if !unsafe { ConvertFiberToThread() }.is_true() {
                 let error = WinError::last();

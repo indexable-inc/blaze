@@ -2472,7 +2472,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                 let cur = intervals[tj.index()];
                                 if cj > 0 {
                                     let new_hi = rem.div_euclid(cj);
-                                    if cur.hi.is_none_or(|h| new_hi < h) {
+                                    if cur.hi.map_or(true, |h| new_hi < h) {
                                         state
                                             .edges
                                             .try_push(DiffEdge {
@@ -2488,7 +2488,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                         cj.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
                                     let q = rem.div_euclid(neg_cj);
                                     if let Some(new_lo) = q.checked_neg() {
-                                        if cur.lo.is_none_or(|l| new_lo > l) {
+                                        if cur.lo.map_or(true, |l| new_lo > l) {
                                             let w = new_lo
                                                 .checked_neg()
                                                 .ok_or(UnknownReason::WeightOverflow)?;
@@ -2571,7 +2571,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 if let Some(du) = hi[e.from.index()] {
                     if let Some(cand) = du.checked_add(e.weight) {
                         let dst = &mut hi[e.to.index()];
-                        if dst.is_none_or(|cur| cand < cur) {
+                        if dst.map_or(true, |cur| cand < cur) {
                             *dst = Some(cand);
                             changed = true;
                         }
@@ -2596,7 +2596,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 if let Some(dv) = neg_lo[e.to.index()] {
                     if let Some(cand) = dv.checked_add(e.weight) {
                         let dst = &mut neg_lo[e.from.index()];
-                        if dst.is_none_or(|cur| cand < cur) {
+                        if dst.map_or(true, |cur| cand < cur) {
                             *dst = Some(cand);
                             changed = true;
                         }

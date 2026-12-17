@@ -682,7 +682,7 @@ impl<'m> Guided<'m> {
     /// Reads a corpus's bytes into the slots, each choice's bound unknown (`u64::MAX`) until its
     /// replay records it.
     fn load(&mut self, bytes: &[u8]) -> Result<(), CorpusError> {
-        if !bytes.len().is_multiple_of(8) {
+        if bytes.len() & 7 != 0 {
             return Err(CorpusError::NotWords { len: bytes.len() });
         }
         let mut reader = Words { bytes, at: 0 };

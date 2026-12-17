@@ -719,10 +719,9 @@ fn check_causal_forest(
         let mut steps = 0u32;
         loop {
             let p = rows[cur].parent_idx;
-            if p < 0 {
+            let Ok(pu) = p.narrow::<usize>() else {
                 break;
-            }
-            let pu = p.cast_unsigned().widen_to::<usize>();
+            };
             if pu >= n || pu == cur {
                 return Err(Broken::Oracle(CausalBroken::InvalidParent {
                     task_idx: row.task_idx,
@@ -773,7 +772,7 @@ fn check_causal_forest(
         let mut want_wasted = 0u32;
 
         for v in 0..n {
-            if rows[v].parent_idx >= 0 && rows[v].parent_idx.cast_unsigned().widen_to::<usize>() == u {
+            if rows[v].parent_idx.narrow::<usize>() == Ok(u) {
                 want_fanout_direct = want_fanout_direct.saturating_add(1);
             }
             // Walk up from `v` to check if `u` is an ancestor of `v` (including `u == v`).
@@ -784,11 +783,10 @@ fn check_causal_forest(
                     is_in_subtree = true;
                     break;
                 }
-                let p = rows[cur].parent_idx;
-                if p < 0 {
+                let Ok(parent) = rows[cur].parent_idx.narrow::<usize>() else {
                     break;
-                }
-                cur = p.cast_unsigned().widen_to::<usize>();
+                };
+                cur = parent;
             }
             if is_in_subtree {
                 want_subtree_dur = want_subtree_dur.saturating_add(rows[v].dur_ns);
