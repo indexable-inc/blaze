@@ -355,11 +355,10 @@ fn json_rpc_all_ops_and_error_paths() {
 
         // symbol.register (font_glyph with 0xE201 + base64 font)
         let font_b64 = blaze_base64::STANDARD.encode_in(b"TTF-DATA", alloc);
-        let font_req = blaze_own::format_in!(
-            alloc,
+        let font_req = blaze_own::text::format(alloc, format_args!(
             r##"{{"op":"symbol.register","name":"glyph","codepoint":"0xE201","kind":"font_glyph","font_name":"Mono","font_data_b64":"{}","glyph_codepoint":"U+F120","tint":"#aabbcc80"}}"##,
             font_b64.as_str()
-        );
+        ));
         let (resp, mutated) = reg.apply_json(font_req.as_bytes(), TEST_META, alloc);
         assert!(mutated);
         let v = parse_response(resp);
@@ -368,11 +367,10 @@ fn json_rpc_all_ops_and_error_paths() {
 
         // symbol.register (png)
         let png_b64 = blaze_base64::STANDARD.encode_in(b"PNG-DATA", alloc);
-        let png_req = blaze_own::format_in!(
-            alloc,
+        let png_req = blaze_own::text::format(alloc, format_args!(
             r#"{{"op":"symbol.register","name":"pic","kind":"png","data_b64":"{}"}}"#,
             png_b64.as_str()
-        );
+        ));
         let (resp, mutated) = reg.apply_json(png_req.as_bytes(), TEST_META, alloc);
         assert!(mutated);
         assert_eq!(parse_response(resp).get("ok").unwrap().as_bool(), Some(true));

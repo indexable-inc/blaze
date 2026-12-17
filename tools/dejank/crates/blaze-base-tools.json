@@ -1,9 +1,21 @@
 {
   "crate": "blaze-base-tools",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 4177,
   "fixed": [
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Preserve hex errors and make environment formatting fallible.",
+      "mechanism": "PinsWhy::Digest carries DecodeError. Report the rejected platform on row overflow. Return formatting errors from step_env and update its tests.",
+      "files": [
+        "crates/blaze-base-tools/src/pins.rs",
+        "crates/blaze-base-tools/src/sandbox.rs",
+        "crates/blaze-base-tools/src/tests.rs"
+      ]
+    },
     {
       "pr": 3914,
       "lane": "H52",
@@ -41,6 +53,7 @@
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no remaining production `as` casts. Private buffers already use capability vectors. PinsFile.rows, Row.groups and Group.programs retain blaze_own::Vec throughout parsing to preserve their public field types.",
     "H382 static review only. No source changes, compilation or tests. The digest decoder reports the offending input through PinsWhy::Digest. Kept the existing diagnostic.",
-    "H405 static review. PinsFile.rows is now inline FixedVec bounded by Platform::ALL. Parsing, sorted programs, paths, profiles and answers propagate allocation failures. Updated tests and kept guards on capability outputs. Row.groups and Group.programs retain their public Vec types for blaze-proc-macro/src/spawn_route.rs. Replaced is_some_and in pin and sandbox validation for Stage-0."
+    "H405 static review. PinsFile.rows is now inline FixedVec bounded by Platform::ALL. Parsing, sorted programs, paths, profiles and answers propagate allocation failures. Updated tests and kept guards on capability outputs. Row.groups and Group.programs retain their public Vec types for blaze-proc-macro/src/spawn_route.rs. Replaced is_some_and in pin and sandbox validation for Stage-0.",
+    "H442 static audit. Proc-macro reads PinsFile through parse, row and group iteration. No external step_env or PinsWhy::Digest consumer was found."
   ]
 }

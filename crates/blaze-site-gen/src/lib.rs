@@ -12,9 +12,6 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod css;
 pub mod highlight;
 mod href;

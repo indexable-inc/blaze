@@ -248,7 +248,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     ) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         if let Some(last) = pool_size.checked_sub(1) {
-            let index = u32::try_from(last).map_err(|_| UiError::CapacityExceeded)?;
+            let index = u32::try_from(last)?;
             action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
         }
         // Keep the previous bindings intact until both buffers can hold the new pool.
@@ -266,7 +266,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         for i in 0..pool_size {
             name_buf.clear();
             core::fmt::write(&mut name_buf, format_args!("{prefix}_{i}"))?;
-            let index = u32::try_from(i).map_err(|_| UiError::CapacityExceeded)?;
+            let index = u32::try_from(i)?;
             let act = action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
             let row = ui.spawn_tree_row(
                 parent,
@@ -307,7 +307,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             let Some(&row_ent) = self.pool.get(slot_i) else { continue };
             if slot_i < visible_n {
                 let item_idx = range.first_row + slot_i;
-                let index = u32::try_from(item_idx).map_err(|_| UiError::CapacityExceeded)?;
+                let index = u32::try_from(item_idx)?;
                 let action = self.action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
                 if ui.world.has_tag_typed::<Hidden>(row_ent)? {
                     let _ = ui.world.remove_tag_typed::<Hidden>(row_ent)?;

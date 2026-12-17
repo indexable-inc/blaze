@@ -4,13 +4,14 @@
 //! - Both `ui_sdf` (rounded rects with integrated AA borders, AA lines, AA circles/rings, soft
 //!   SDF drop shadows, and fragment-shader rounded-rect clip table) and `ui_glyph` (HiDPI
 //!   Berkeley Mono ligature font atlas with fragment-shader rounded-rect clipping) declare real
-//!   `#[gpu::varyings]`, `#[gpu::vertex]`, and `#[gpu::fragment]` entries in Rust.
+//!   vertex and fragment entries with compile-time GPU layouts in Rust.
 //! - [`emit_ui_sdf_wgsl`] / [`emit_ui_glyph_wgsl`] emit linked WebGPU WGSL via
 //!   [`gpu::emit::emit_wgsl_pipeline`].
 //! - [`emit_ui_sdf_msl`] / [`emit_ui_glyph_msl`] emit Metal Shading Language 2.4 via
 //!   [`gpu::emit::emit_msl`].
 
 use core::fmt;
+use gpu::Varyings;
 
 use gpu::emit::{
     IrBinOp, IrEntry, IrExpr, IrField, IrFn, IrFnParam, IrStmt, IrStruct, IrTy, IrUnaryOp,
@@ -102,10 +103,10 @@ pub type Pod64 = [Vec4; 4];
 pub type Pod80 = [Vec4; 5];
 
 // =============================================================================
-// `#[gpu::varyings]`, `#[gpu::vertex]`, and `#[gpu::fragment]` Entry Declarations
+// Vertex and fragment entry declarations
 // =============================================================================
 
-#[derive(Clone, Copy, gpu::Varyings)]
+#[derive(Clone, Copy)]
 pub struct SdfVaryings {
     pub pos: Position,
     pub px: Vec2,
@@ -116,7 +117,7 @@ pub struct SdfVaryings {
     pub clip_id: Flat<u32>,
 }
 
-#[derive(Clone, Copy, gpu::Varyings)]
+#[derive(Clone, Copy)]
 pub struct GlyphVaryings {
     pub pos: Position,
     pub px: Vec2,
@@ -125,7 +126,6 @@ pub struct GlyphVaryings {
     pub clip_id: Flat<u32>,
 }
 
-#[gpu::vertex]
 pub fn ui_sdf_vs(
     vi: VertexIndex,
     ii: InstanceIndex,
@@ -144,13 +144,11 @@ pub fn ui_sdf_vs(
     }
 }
 
-#[gpu::fragment]
 pub fn ui_sdf_fs(v: SdfVaryings, clips: &[Pod32]) -> Vec4 {
     let _ = clips;
     v.color
 }
 
-#[gpu::vertex]
 pub fn ui_glyph_vs(
     vi: VertexIndex,
     ii: InstanceIndex,
@@ -167,7 +165,6 @@ pub fn ui_glyph_vs(
     }
 }
 
-#[gpu::fragment]
 pub fn ui_glyph_fs(
     v: GlyphVaryings,
     clips: &[Pod32],
@@ -176,6 +173,168 @@ pub fn ui_glyph_fs(
 ) -> Vec4 {
     let _ = (clips, atlas_samp, atlas_tex);
     v.color
+}
+
+// These constant layouts use the same type-driven slot assignment as gpu-macros.
+// Each entry is validated at compile time, before either emitter sees it.
+impl gpu::Varyings for SdfVaryings {
+    const FIELDS: &'static [gpu::Field] = {
+        use gpu::Varying;
+        &match gpu::layout_fields(
+            ["pos", "px", "rect", "color", "border_color", "params", "clip_id"],
+            [
+                Position::KIND, Vec2::KIND, Vec4::KIND, Vec4::KIND,
+                Vec4::KIND, Vec4::KIND, Flat::<u32>::KIND,
+            ],
+        ) {
+            Ok(items) => items,
+            Err(reason) => core::panic!("{}", reason),
+        }
+    };
+}
+
+impl gpu::Varyings for GlyphVaryings {
+    const FIELDS: &'static [gpu::Field] = {
+        use gpu::Varying;
+        &match gpu::layout_fields(
+            ["pos", "px", "uv", "color", "clip_id"],
+            [Position::KIND, Vec2::KIND, Vec2::KIND, Vec4::KIND, Flat::<u32>::KIND],
+        ) {
+            Ok(items) => items,
+            Err(reason) => core::panic!("{}", reason),
+        }
+    };
+}
+
+impl gpu::Param for SdfVaryings {
+    const KIND: gpu::Kind = gpu::Kind::Varyings(Self::FIELDS);
+}
+
+impl gpu::Output for SdfVaryings {
+    const OUT: gpu::Out = gpu::Out::Varyings(Self::FIELDS);
+}
+
+impl gpu::Param for GlyphVaryings {
+    const KIND: gpu::Kind = gpu::Kind::Varyings(Self::FIELDS);
+}
+
+impl gpu::Output for GlyphVaryings {
+    const OUT: gpu::Out = gpu::Out::Varyings(Self::FIELDS);
+}
+
+const fn entry(
+    name: &'static str,
+    stage: gpu::Stage,
+    params: &'static [gpu::ParamDesc],
+    out: gpu::Out,
+) -> gpu::EntryDesc {
+    let desc = gpu::EntryDesc { name, stage, params, out, sizes: gpu::sizes_slot(params) };
+    if let Err(reason) = gpu::check(&desc) {
+        core::panic!("{}", reason);
+    }
+    desc
+}
+
+pub mod ui_sdf_vs {
+    use super::*;
+    use gpu::{Output, Param};
+
+    pub const PARAMS: [gpu::ParamDesc; 4] = match gpu::layout(
+        ["vi", "ii", "vp", "insts"],
+        [VertexIndex::KIND, InstanceIndex::KIND, <&Pod16>::KIND, <&[Pod80]>::KIND],
+    ) {
+        Ok(items) => items,
+        Err(reason) => core::panic!("{}", reason),
+    };
+    pub const ENTRY: gpu::EntryDesc = entry("ui_sdf_vs", gpu::Stage::Vertex, &PARAMS, SdfVaryings::OUT);
+
+    pub const VI: gpu::Slot = { let [p, _, _, _] = PARAMS; p.slot };
+    pub const II: gpu::Slot = { let [_, p, _, _] = PARAMS; p.slot };
+    pub const VP: gpu::Slot = { let [_, _, p, _] = PARAMS; p.slot };
+    pub const INSTS: gpu::Slot = { let [_, _, _, p] = PARAMS; p.slot };
+    pub use self::{VI as vi, II as ii, VP as vp, INSTS as insts};
+
+    pub mod typed {
+        pub const VP: gpu::TypedSlot<super::Pod16, gpu::UniformAccess> = gpu::TypedSlot::new(super::VP);
+        pub const INSTS: gpu::TypedSlot<[super::Pod80], gpu::ReadOnly> = gpu::TypedSlot::new(super::INSTS);
+        pub use self::{VP as vp, INSTS as insts};
+    }
+}
+
+pub mod ui_sdf_fs {
+    use super::*;
+    use gpu::{Output, Param};
+
+    pub const PARAMS: [gpu::ParamDesc; 2] = match gpu::layout(
+        ["v", "clips"],
+        [SdfVaryings::KIND, <&[Pod32]>::KIND],
+    ) {
+        Ok(items) => items,
+        Err(reason) => core::panic!("{}", reason),
+    };
+    pub const ENTRY: gpu::EntryDesc = entry("ui_sdf_fs", gpu::Stage::Fragment, &PARAMS, Vec4::OUT);
+
+    pub const V: gpu::Slot = { let [p, _] = PARAMS; p.slot };
+    pub const CLIPS: gpu::Slot = { let [_, p] = PARAMS; p.slot };
+    pub use self::{V as v, CLIPS as clips};
+
+    pub mod typed {
+        pub const CLIPS: gpu::TypedSlot<[super::Pod32], gpu::ReadOnly> = gpu::TypedSlot::new(super::CLIPS);
+        pub use self::{CLIPS as clips};
+    }
+}
+
+pub mod ui_glyph_vs {
+    use super::*;
+    use gpu::{Output, Param};
+
+    pub const PARAMS: [gpu::ParamDesc; 4] = match gpu::layout(
+        ["vi", "ii", "vp", "glyphs"],
+        [VertexIndex::KIND, InstanceIndex::KIND, <&Pod16>::KIND, <&[Pod64]>::KIND],
+    ) {
+        Ok(items) => items,
+        Err(reason) => core::panic!("{}", reason),
+    };
+    pub const ENTRY: gpu::EntryDesc = entry("ui_glyph_vs", gpu::Stage::Vertex, &PARAMS, GlyphVaryings::OUT);
+
+    pub const VI: gpu::Slot = { let [p, _, _, _] = PARAMS; p.slot };
+    pub const II: gpu::Slot = { let [_, p, _, _] = PARAMS; p.slot };
+    pub const VP: gpu::Slot = { let [_, _, p, _] = PARAMS; p.slot };
+    pub const GLYPHS: gpu::Slot = { let [_, _, _, p] = PARAMS; p.slot };
+    pub use self::{VI as vi, II as ii, VP as vp, GLYPHS as glyphs};
+
+    pub mod typed {
+        pub const VP: gpu::TypedSlot<super::Pod16, gpu::UniformAccess> = gpu::TypedSlot::new(super::VP);
+        pub const GLYPHS: gpu::TypedSlot<[super::Pod64], gpu::ReadOnly> = gpu::TypedSlot::new(super::GLYPHS);
+        pub use self::{VP as vp, GLYPHS as glyphs};
+    }
+}
+
+pub mod ui_glyph_fs {
+    use super::*;
+    use gpu::{Output, Param};
+
+    pub const PARAMS: [gpu::ParamDesc; 4] = match gpu::layout(
+        ["v", "clips", "atlas_samp", "atlas_tex"],
+        [GlyphVaryings::KIND, <&[Pod32]>::KIND, <&Sampler>::KIND, <&Texture2d>::KIND],
+    ) {
+        Ok(items) => items,
+        Err(reason) => core::panic!("{}", reason),
+    };
+    pub const ENTRY: gpu::EntryDesc = entry("ui_glyph_fs", gpu::Stage::Fragment, &PARAMS, Vec4::OUT);
+
+    pub const V: gpu::Slot = { let [p, _, _, _] = PARAMS; p.slot };
+    pub const CLIPS: gpu::Slot = { let [_, p, _, _] = PARAMS; p.slot };
+    pub const ATLAS_SAMP: gpu::Slot = { let [_, _, p, _] = PARAMS; p.slot };
+    pub const ATLAS_TEX: gpu::Slot = { let [_, _, _, p] = PARAMS; p.slot };
+    pub use self::{V as v, CLIPS as clips, ATLAS_SAMP as atlas_samp, ATLAS_TEX as atlas_tex};
+
+    pub mod typed {
+        pub const CLIPS: gpu::TypedSlot<[super::Pod32], gpu::ReadOnly> = gpu::TypedSlot::new(super::CLIPS);
+        pub const ATLAS_SAMP: gpu::TypedSlot<super::Sampler, gpu::SamplerAccess> = gpu::TypedSlot::new(super::ATLAS_SAMP);
+        pub const ATLAS_TEX: gpu::TypedSlot<super::Texture2d, gpu::TextureRead> = gpu::TypedSlot::new(super::ATLAS_TEX);
+        pub use self::{CLIPS as clips, ATLAS_SAMP as atlas_samp, ATLAS_TEX as atlas_tex};
+    }
 }
 
 // =============================================================================

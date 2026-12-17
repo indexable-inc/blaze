@@ -1,5 +1,6 @@
 {
   "crate": "blaze-phf",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 5,
   "last_pr": 4177,
@@ -42,15 +43,31 @@
       "files": [
         "crates/blaze-phf/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove test casts, Rust std and leaked name buffers.",
+      "mechanism": "Use 3,000 static substring keys, stack buffers for probes and simulation draws, and core conversions.",
+      "files": ["crates/blaze-phf/src/lib.rs"]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Exported macro_rules! phf_table! and name_phf_table! block blaze-2026.11.",
+      "files": ["crates/blaze-phf/src/lib.rs"],
+      "blocked_by": "Migrate phf_table! callers in blaze-lint-defs and syntax, and name_phf_table! in intern."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
     "notes": "Clean minimal #![no_std] PHF builder/lookup crate with live consumers in parser, syntax, intern, blaze-std, blaze-lint-defs, and target-features."
   },
   "conclusions": [
+    "H442 static audit. PR #4274 changed only this ledger for blaze-phf. Both exported table macros retain live callers.",
     "Static audit confirmed bounded seed/pilot searches, displacement occupancy checks, deterministic hashing, and exact candidate-byte comparison with zero remaining P0/P1 defects (#3914).",
     "H221 static audit. The builder checks sizing, rejects duplicates, and limits placement to 64 seeds and 4096 pilots per bucket. Empty and singleton tables use the same bounded lookup and byte comparison. Added regressions for distinct names with equal name_hash and identical static and runtime placement in both hash modes.",
     "H249 (#4127) replaced Stage-0-incompatible split_first_chunk calls in lib.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-env",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 8,
   "last_pr": 4177,
@@ -82,6 +83,21 @@
         "crates/blaze-env/src/tests.rs",
         "crates/blaze-env/src/types.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Expose the six switch actions directly and reject modified actions before verification.",
+      "mechanism": "Replace SwitchChanges and Deref with public fields and a private action digest. Cover action swaps and flag changes, preserve UTF-8 failures, handle lookup and conversion bounds directly, and replace broke! with Broke::oracle.",
+      "files": [
+        "crates/blaze-env/src/dsl/parse.rs",
+        "crates/blaze-env/src/generation.rs",
+        "crates/blaze-env/src/lib.rs",
+        "crates/blaze-env/src/lock.rs",
+        "crates/blaze-env/src/tests.rs",
+        "crates/blaze-env/src/types.rs",
+        "crates/blaze-env/src/update.rs"
+      ]
     }
   ],
   "open": [],
@@ -91,6 +107,7 @@
     "notes": "Live sans-IO #![no_std] environment crate consumed by blaze-tool-env and blaze-cli; dsl.rs decomposed into cohesive submodules in H122 (#3971)."
   },
   "conclusions": [
+    "H442 removed SwitchPlan's Deref to SwitchChanges and added EnvError::InvalidWireText. Workspace callers read SwitchPlan fields directly and do not exhaustively match EnvError. The std::fs example is a rejected DSL input.",
     "All source files audited and cleared of in-crate P0/P1 defects; #![no_std] and #![forbid(unsafe_code)] preserved and Stage-0 incompatibilities removed (#3914, #3955, #3971).",
     "External blaze-tool-env provenance seam closed in #3924 and #3948 (blaze-tool-env.json is clean); dsl.rs split into models/digest/parse/eval submodules (#3971).",
     "H202 static audit replaced split_at_checked in crates/blaze-env/src/freshness.rs with checked prefix and suffix access for Stage-0. DSL scopes remain iterative and bounded by token and step budgets. No unchecked wire-length preallocation or finite-enum wildcard found.",

@@ -130,10 +130,7 @@ impl<'a> Encoded<'a> {
         if sink.bytes.remaining() != 0 {
             return Err(EnvError::BoundsExceeded { what: "encoded seal size changed", limit: len });
         }
-        let text = core::str::from_utf8(bytes).map_err(|_| EnvError::MalformedWireLine {
-            line: 0,
-            what: "invalid UTF-8 in encoded wire text",
-        })?;
+        let text = core::str::from_utf8(bytes).map_err(EnvError::InvalidWireText)?;
         Ok(Self(text))
     }
 

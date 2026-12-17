@@ -1,5 +1,6 @@
 {
   "crate": "blaze-preview",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 6,
   "last_pr": 4177,
@@ -60,6 +61,13 @@
         "crates/blaze-preview/src/highlight.rs",
         "crates/blaze-preview/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove test-only Rust std, numeric casts and the opaque Deref return.",
+      "mechanism": "Use guarded cap::String and fixed buffers, checked lengths, typed tape draws and a concrete LinearGuard.",
+      "files": ["crates/blaze-preview/src/tests.rs"]
     }
   ],
   "open": [],
@@ -69,6 +77,7 @@
     "notes": "Clean live file-preview crate consumed by blaze-shell."
   },
   "conclusions": [
+    "H442 static audit of #4274 found no external callers of the four newly fallible parsers or highlight_code. Both blaze-shell consumers still use build_preview returning PreviewDoc. No builds or tests ran.",
     "All 4 source files audited and cleared of P0/P1 defects; Stage-0 let-chains and finite-enum wildcards removed (#3914).",
     "H202 static review only. Markdown processing is iterative. Standalone and embedded HTML use HtmlLimits::SHIPPED. Added URL policy assertions without running them.",
     "H221 applied a common 8 KiB destination limit and URL checks in markdown.rs to Markdown and HTML links and images. Reject whitespace, parent path segments, path entities, malformed percent escapes, encoded controls and encoded path delimiters. Preserve labels, query separators and quoted image titles. Added regression cases in tests.rs.",

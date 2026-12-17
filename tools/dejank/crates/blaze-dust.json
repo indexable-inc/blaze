@@ -1,5 +1,6 @@
 {
   "crate": "blaze-dust",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 4177,
@@ -23,6 +24,15 @@
       "files": [
         "crates/blaze-dust/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove the test-only Rust std import.",
+      "mechanism": "Dust tests use core assertions and explicit allocation.",
+      "files": [
+        "crates/blaze-dust/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -37,6 +47,7 @@
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review replaced the production `as` cast in unit_fraction with explicit binary32 rounding to nearest, ties to even. The directory queue already uses cap::Vec.",
     "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
-    "H405 made child path appends fallible. Refusal frees the partial path and marks traversal capped. The cap::Vec queue and LinearGuard retain the blaze-shell API. Static review only."
+    "H405 made child path appends fallible. Refusal frees the partial path and marks traversal capped. The cap::Vec queue and LinearGuard retain the blaze-shell API. Static review only.",
+    "H442 static audit only. Directory scanning changed internally in #4274. The shell driver uses unchanged public APIs."
   ]
 }

@@ -523,7 +523,7 @@ impl BorrowGame {
                         break;
                     }
                     let facts = u32::try_from(engine.facts().len())
-                        .map_err(|_| EgglogError::AllocFailed)?;
+                        .map_err(EgglogError::IndexOverflow)?;
                     if facts >= FuelBudget::DEFAULT.max_facts {
                         return Err(EgglogError::FuelExhausted {
                             iterations: 0,
@@ -585,10 +585,10 @@ impl BorrowGame {
             id: 0,
             qty: Qty::Zero,
             node: prog.fn_hash,
-        }).map_err(|_| ResourceError::CapacityExceeded)?;
+        }).map_err(ResourceError::from)?;
         qtt.ops
             .push(QttCheckOp::EraseGhost { binding: 0 })
-            .map_err(|_| ResourceError::CapacityExceeded)?;
+            .map_err(ResourceError::from)?;
 
         for &slot in prog.boundary_slots {
             let lo = stride;
@@ -603,23 +603,23 @@ impl BorrowGame {
                 lo,
                 hi,
             )?;
-            boundary.slots.push(slot).map_err(|_| ResourceError::CapacityExceeded)?;
-            let bid = u16::try_from(boundary.slots.len()).map_err(|_| ResourceError::CapacityExceeded)?;
+            boundary.slots.push(slot).map_err(ResourceError::from)?;
+            let bid = u16::try_from(boundary.slots.len()).map_err(ResourceError::BindingOverflow)?;
             qtt.bindings.push(QttBindingDecl {
                 id: bid,
                 qty: slot.qty,
                 node: prog.fn_hash,
-            }).map_err(|_| ResourceError::CapacityExceeded)?;
+            }).map_err(ResourceError::from)?;
             if slot.qty == Qty::One {
                 qtt.ops.push(QttCheckOp::Use {
                     binding: bid,
                     ctx_qty: Qty::One,
                     sink_is_runtime: true,
-                }).map_err(|_| ResourceError::CapacityExceeded)?;
+                }).map_err(ResourceError::from)?;
             } else if slot.qty == Qty::Zero {
                 qtt.ops
                     .push(QttCheckOp::EraseGhost { binding: bid })
-                    .map_err(|_| ResourceError::CapacityExceeded)?;
+                    .map_err(ResourceError::from)?;
             }
         }
 
@@ -935,10 +935,10 @@ impl RegionGame {
             id: 0,
             qty: Qty::Zero,
             node: prog.fn_hash,
-        }).map_err(|_| ResourceError::CapacityExceeded)?;
+        }).map_err(ResourceError::from)?;
         qtt.ops
             .push(QttCheckOp::EraseGhost { binding: 0 })
-            .map_err(|_| ResourceError::CapacityExceeded)?;
+            .map_err(ResourceError::from)?;
 
         for &slot in prog.boundary_slots {
             if !engine.contains_fact(&Fact::new1(REGION_DECL, slot.scope.0))
@@ -959,23 +959,23 @@ impl RegionGame {
                 lo,
                 hi,
             )?;
-            boundary.slots.push(slot).map_err(|_| ResourceError::CapacityExceeded)?;
-            let bid = u16::try_from(boundary.slots.len()).map_err(|_| ResourceError::CapacityExceeded)?;
+            boundary.slots.push(slot).map_err(ResourceError::from)?;
+            let bid = u16::try_from(boundary.slots.len()).map_err(ResourceError::BindingOverflow)?;
             qtt.bindings.push(QttBindingDecl {
                 id: bid,
                 qty: slot.qty,
                 node: prog.fn_hash,
-            }).map_err(|_| ResourceError::CapacityExceeded)?;
+            }).map_err(ResourceError::from)?;
             if slot.qty == Qty::One {
                 qtt.ops.push(QttCheckOp::Use {
                     binding: bid,
                     ctx_qty: Qty::One,
                     sink_is_runtime: true,
-                }).map_err(|_| ResourceError::CapacityExceeded)?;
+                }).map_err(ResourceError::from)?;
             } else if slot.qty == Qty::Zero {
                 qtt.ops
                     .push(QttCheckOp::EraseGhost { binding: bid })
-                    .map_err(|_| ResourceError::CapacityExceeded)?;
+                    .map_err(ResourceError::from)?;
             }
         }
 
@@ -1192,10 +1192,10 @@ impl SepLogicGame {
             id: 0,
             qty: Qty::Zero,
             node: prog.fn_hash,
-        }).map_err(|_| ResourceError::CapacityExceeded)?;
+        }).map_err(ResourceError::from)?;
         qtt.ops
             .push(QttCheckOp::EraseGhost { binding: 0 })
-            .map_err(|_| ResourceError::CapacityExceeded)?;
+            .map_err(ResourceError::from)?;
 
         let mut arith_proof: Option<ArithProof> = None;
         let mut stride: i128 = 0;
@@ -1244,23 +1244,23 @@ impl SepLogicGame {
                     hi,
                 )?;
             }
-            boundary.slots.push(slot).map_err(|_| ResourceError::CapacityExceeded)?;
-            let bid = u16::try_from(boundary.slots.len()).map_err(|_| ResourceError::CapacityExceeded)?;
+            boundary.slots.push(slot).map_err(ResourceError::from)?;
+            let bid = u16::try_from(boundary.slots.len()).map_err(ResourceError::BindingOverflow)?;
             qtt.bindings.push(QttBindingDecl {
                 id: bid,
                 qty: slot.qty,
                 node: prog.fn_hash,
-            }).map_err(|_| ResourceError::CapacityExceeded)?;
+            }).map_err(ResourceError::from)?;
             if slot.qty == Qty::One {
                 qtt.ops.push(QttCheckOp::Use {
                     binding: bid,
                     ctx_qty: Qty::One,
                     sink_is_runtime: true,
-                }).map_err(|_| ResourceError::CapacityExceeded)?;
+                }).map_err(ResourceError::from)?;
             } else if slot.qty == Qty::Zero {
                 qtt.ops
                     .push(QttCheckOp::EraseGhost { binding: bid })
-                    .map_err(|_| ResourceError::CapacityExceeded)?;
+                    .map_err(ResourceError::from)?;
             }
         }
 

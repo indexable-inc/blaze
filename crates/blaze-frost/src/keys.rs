@@ -342,11 +342,10 @@ impl PublicKeyPackage {
     #[must_use]
     pub fn verifying_share(&self, id: ParticipantId) -> Option<VerifyingShare> {
         let slice = self.verifying_shares();
-        slice
-            .binary_search_by_key(&id, |entry| entry.identifier)
-            .ok()
-            .and_then(|idx| slice.get(idx))
-            .map(|entry| entry.verifying_share)
+        let Ok(idx) = slice.binary_search_by_key(&id, |entry| entry.identifier) else {
+            return None;
+        };
+        slice.get(idx).map(|entry| entry.verifying_share)
     }
 }
 

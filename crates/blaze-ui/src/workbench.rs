@@ -109,7 +109,7 @@ pub struct WorkbenchApp<'a, A: Allocator + Copy + 'static> {
 }
 
 fn bind_lab_row<A: Allocator>(idx: usize, label: &mut OwnString<A>, sub: &mut OwnString<A>) {
-    blaze_own::format_into!(label, "Row #{idx:06} · ECS Signal Entity");
+    blaze_own::text::format_into(label, format_args!("Row #{idx:06} · ECS Signal Entity"));
     sub.push_str(if idx % 3 == 0 { "unread" } else { "read" });
 }
 
@@ -283,13 +283,13 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         // Run-once reactive hole: badge updates ONLY when `IncrementalCount`'s signal changes!
         ui.bind_label(lab_unread_badge, move |cx, out| {
             let n = cx.val(unread_sig);
-            blaze_own::format_into!(out, "{n} unread");
+            blaze_own::text::format_into(out, format_args!("{n} unread"));
         })?;
         // Run-once reactive hole for edit counter row
         let lab_edit_row = ui.spawn_property_row(lab_metrics, "LabEditRow", "Reactive Signal", "edits: 0")?;
         ui.bind_sub_text(lab_edit_row, move |cx, out| {
             let n = cx.val(lab_edit_count);
-            blaze_own::format_into!(out, "edits: {n} (run-once reactive hole)");
+            blaze_own::text::format_into(out, format_args!("edits: {n} (run-once reactive hole)"));
         })?;
 
         let lab_vlist_box = ui.spawn_container(

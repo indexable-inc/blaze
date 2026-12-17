@@ -1,6 +1,4 @@
-extern crate std;
-
-use std::string::String;
+use blaze_own::FixedString;
 
 use crate::{DirMarkers, FileCategory, is_dir_label, sniff_dir, sniff_file};
 
@@ -16,9 +14,9 @@ fn sniffs_magic_headers_images_binaries_and_git_worktree() {
     assert_eq!(r.category, FileCategory::Image);
     assert_eq!(r.label, "PNG");
     assert_eq!(r.dims, Some((1920, 1080)));
-    let mut s = String::new();
-    r.format_label(&mut s).unwrap();
-    assert_eq!(s, "PNG 1920×1080");
+    let mut s = FixedString::<32>::new();
+    assert_eq!(r.format_label(&mut s), Ok(()));
+    assert_eq!(s.as_str(), "PNG 1920×1080");
 
     // 2. Mach-O arm64 binary
     let mut macho = [0u8; 16];
@@ -103,24 +101,25 @@ fn file_labels_select_the_right_renderer() {
 
 #[test]
 fn sim_fuzz_arbitrary_headers_never_panics_and_is_deterministic() {
-    use blaze_sim::{Config, check};
+    use blaze_sim::{Broken, Config, check};
 
     check(Config::cases(160), |tape| {
-        let n = tape.int_in(0..=64, "len") as usize;
-        let mut buf = std::vec::Vec::with_capacity(n);
-        for _ in 0..n {
-            buf.push(tape.int_in(0..=255, "b") as u8);
+        let mut buf = [0u8; 64];
+        let n = tape.int_in(0..=buf.len(), "len");
+        let head = &mut buf[..n];
+        for byte in head.iter_mut() {
+            *byte = tape.int_in(0..=u8::MAX, "b");
         }
         let names = ["", ".git", "foo.rs", "x.png", "Makefile", "noext", "a/b/c.toml"];
-        let name = names[tape.below(names.len() as u64, "name") as usize];
-        let a = sniff_file(name, &buf);
-        let b = sniff_file(name, &buf);
+        let name = names[tape.index(names.len(), "name")];
+        let a = sniff_file(name, head);
+        let b = sniff_file(name, head);
         if a != b {
-            return Err(std::format!("non-deterministic sniff for `{name}`"));
+            return Err(Broken::Oracle("non-deterministic sniff"));
         }
         if a.label.is_empty() {
-            return Err(std::string::String::from("empty sniff label"));
+            return Err(Broken::Oracle("empty sniff label"));
         }
-        Ok::<(), std::string::String>(())
+        Ok(())
     });
 }

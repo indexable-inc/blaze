@@ -44,7 +44,7 @@ impl VarKey {
     pub fn of_parts(parts: &[&[u8]]) -> VarKey {
         let mut h = blaze_blake3::Hasher::new_derive_key(KEY_CONTEXT);
         for p in parts {
-            h.update(p);
+            let _hasher = h.update(p);
         }
         let [a, b, c, d, e, f, g, h, ..] = h.finalize();
         VarKey(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
@@ -183,15 +183,16 @@ impl<'a> SpaceBuilder<'a> {
             append(&mut self.pool, p)?;
         }
         let end = self.pool.len();
-        let start32 = u32::try_from(start).map_err(|_| SpaceError::NameTooLong { len: end - start })?;
-        let end32 = u32::try_from(end).map_err(|_| SpaceError::NameTooLong { len: end - start })?;
-        Ok(Span { start: start32, end: end32 })
+        let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
+            return Err(SpaceError::NameTooLong { len: end - start });
+        };
+        Ok(Span { start, end })
     }
 
     fn entry(&mut self, parts: NameParts<'_>, kind: VarKind) -> Result<u32, SpaceError> using alloc: Alloc<'_> {
         let name = self.text(&parts.parts)?;
         let at = self.entries.len();
-        let original = u32::try_from(at).map_err(|_| SpaceError::TooManyVars { vars: at })?;
+        let Ok(original) = u32::try_from(at) else { return Err(SpaceError::TooManyVars { vars: at }) };
         append(&mut self.entries, &[Entry { name, kind, original }])?;
         Ok(original)
     }

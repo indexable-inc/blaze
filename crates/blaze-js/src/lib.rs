@@ -218,6 +218,8 @@ pub enum JsEmitError {
     DepthExceeded { depth: u32, limit: u32 },
     OutputLimitExceeded { limit: usize },
     ParseError { byte_offset: u32 },
+    InvalidChar { byte_offset: u32, cause: parser::unescape::EscapeError },
+    IntegerOverflow { byte_offset: u32, radix: u32 },
     UnsupportedUnsafe { byte_offset: u32 },
     RawPointerNotAllowedInJs { byte_offset: u32 },
     InlineAsmNotAllowedInJs { byte_offset: u32 },
@@ -268,6 +270,14 @@ impl Show for JsEmitError {
                 let _ = out
                     .str("blaze-js: syntax error at byte offset ")
                     .int(byte_offset);
+            }
+            JsEmitError::InvalidChar { byte_offset, cause } => {
+                let _ = out.str("blaze-js: invalid character at byte offset ")
+                    .int(byte_offset).str(": ").debug(&cause);
+            }
+            JsEmitError::IntegerOverflow { byte_offset, radix } => {
+                let _ = out.str("blaze-js: base ").int(radix)
+                    .str(" integer exceeds u128 at byte offset ").int(byte_offset);
             }
             JsEmitError::UnsupportedUnsafe { byte_offset } => {
                 let _ = out

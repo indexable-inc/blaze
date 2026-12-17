@@ -1,9 +1,19 @@
 {
   "crate": "blaze-js",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4177,
   "fixed": [
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Keep character escape errors and distinguish integer overflow from invalid syntax in literal diagnostics.",
+      "files": [
+        "crates/blaze-js/src/emit_js.rs",
+        "crates/blaze-js/src/lib.rs"
+      ]
+    },
     {
       "pr": 3894,
       "lane": "H50",
@@ -73,6 +83,7 @@
     "notes": "Appropriate ES2024/DTS backend crate boundary; internal module extraction of emit_js.rs can be done in a separate maintenance pass."
   },
   "conclusions": [
+    "H442 PR #4274 added JsEmitError::Allocation. No workspace callers outside this crate were found. The pointer cast in the rejection test is parser input.",
     "H111 source review. Strings and templates escape angle-open, control and line-separator characters. Numeric emission normalizes Rust separators and leading zeros, rejects invalid float suffixes, nonfinite floats and inexact integer Number literals and emits explicit 128-bit integers as BigInt. No URL rendering sink.",
     "Deterministic declaration ordering and indexed symbol lookup verified clean (#3894).",
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, zero as casts, and Stage-0 compatibility (#3894).",

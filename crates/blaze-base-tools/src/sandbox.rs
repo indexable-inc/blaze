@@ -152,16 +152,15 @@ pub struct SourceDateEpoch(pub u64);
 /// runner sets them over the step's captured environment (base-tools.md, "Rules"); `PATH` is
 /// spelled at the guest folder (the runner's guest/host pairs make it the host's at the start).
 /// All four values fit inline, including the 20 decimal digits of `u64::MAX`.
-pub fn step_env(epoch: SourceDateEpoch) -> [(&'static str, FixedString<20>); 4] {
-    const _: () = assert!(GUEST_BIN.len() <= 20);
-    let text = |value: &str| {
+pub fn step_env(epoch: SourceDateEpoch) -> Result<[(&'static str, FixedString<20>); 4], fmt::Error> {
+    let text = |value: &str| -> Result<FixedString<20>, fmt::Error> {
         let mut out = FixedString::<20>::new();
-        blaze_own::format_into!(&mut out, "{}", value);
-        out
+        fmt::Write::write_str(&mut out, value)?;
+        Ok(out)
     };
     let mut seconds = FixedString::<20>::new();
-    blaze_own::format_into!(&mut seconds, "{}", epoch.0);
-    [("LC_ALL", text("C")), ("PATH", text(GUEST_BIN)), ("SOURCE_DATE_EPOCH", seconds), ("TZ", text("UTC"))]
+    fmt::write(&mut seconds, format_args!("{}", epoch.0))?;
+    Ok([("LC_ALL", text("C")?), ("PATH", text(GUEST_BIN)?), ("SOURCE_DATE_EPOCH", seconds), ("TZ", text("UTC")?)])
 }
 
 fn line(out: &mut String, op: &str, filter: &str, path: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {

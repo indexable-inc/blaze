@@ -205,6 +205,14 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         unsafe { slice::from_raw_parts_mut(first, len) }
     }
 
+    /// Describe a layout overflow with the full requested spill capacity.
+    fn spill_layout(len: usize, capacity: usize) -> Result<Layout, AllocFailure> {
+        match Layout::array::<T>(capacity) {
+            Ok(layout) => Ok(layout),
+            Err(_) => Err(overflow(type_name::<Self>(), len, capacity.saturating_sub(len))),
+        }
+    }
+
     /// Resize a live spill, preserving the old block on refusal.
     fn try_resize_block(&mut self, new_cap: usize) -> Result<(), AllocFailure> {
         if !self.spilled() || new_cap <= N || new_cap < self.len() {
@@ -213,8 +221,8 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         // SAFETY: spilled, so the heap pair describes our unique live block.
         let (block, len) = unsafe { self.data.heap };
         let what = type_name::<Self>();
-        let old = Layout::array::<T>(self.capacity).map_err(|_| overflow(what, len, 0))?;
-        let new = Layout::array::<T>(new_cap).map_err(|_| overflow(what, len, new_cap - len))?;
+        let old = Self::spill_layout(len, self.capacity)?;
+        let new = Self::spill_layout(len, new_cap)?;
         // Allocator forbids unwinding. Defensively detach in case a broken
         // allocator unwinds after releasing the block. This can leak values
         // or storage on that contract violation. Any bytes are valid for
@@ -254,9 +262,11 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         if new_cap <= Self::INLINE_CAPACITY {
             return Ok(());
         }
-        let new_layout = Layout::array::<T>(new_cap).map_err(|_| overflow(what, len, new_cap - len))?;
+        let new_layout = Self::spill_layout(len, new_cap)?;
         let kept = if plant::on(Plant::SpillDropsLast) && len > 0 { len - 1 } else { len };
-        let block = self.alloc.allocate(new_layout).map_err(|_| refused(what, new_layout))?;
+        let Ok(block) = self.alloc.allocate(new_layout) else {
+            return Err(refused(what, new_layout));
+        };
         let to = block.cast::<T>();
         // SAFETY: the first `len <= N` inline slots hold values. The fresh,
         // disjoint block holds more than N slots. Overwriting the union
@@ -308,8 +318,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         if len <= N {
             // SAFETY: spilled, so heap holds our live allocation.
             let block = unsafe { self.data.heap.0 };
-            let old_layout = Layout::array::<T>(self.capacity)
-                .map_err(|_| overflow(type_name::<Self>(), len, 0))?;
+            let old_layout = Self::spill_layout(len, self.capacity)?;
             self.data.inline = ManuallyDrop::new([const { MaybeUninit::uninit() }; N]);
             // SAFETY: the block's first `len` slots hold values; `inline` (now the field in
             // use) has `N >= len` slots and lives in `self`, not in the block. The values move.
@@ -555,9 +564,9 @@ impl<T, const N: usize, A: Allocator> Drop for InlineVec<T, N, A> {
         }
         // SAFETY: spilled, so heap owns a live, non-null allocation.
         let (block, len) = unsafe { self.data.heap };
-        let layout = match Layout::array::<T>(self.capacity) {
+        let layout = match Self::spill_layout(len, self.capacity) {
             Ok(layout) => layout,
-            Err(_) => fail(overflow(type_name::<Self>(), 0, self.capacity)),
+            Err(failure) => fail(failure),
         };
         let _free = FreeBlock { alloc: &self.alloc, block: block.cast(), layout };
         self.capacity = 0;

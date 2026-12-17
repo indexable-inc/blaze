@@ -50,7 +50,7 @@ impl<'a> PureBlazeEval<'a> {
         }
         for tok in tokenize(source, FrontmatterAllowed::No, Cpu::BASELINE) {
             let bad_span = EnvError::PureEvalSyntax { line, what: "invalid token byte range" };
-            let tok_len = usize::try_from(tok.len).map_err(|_| bad_span)?;
+            let Ok(tok_len) = usize::try_from(tok.len) else { return Err(bad_span) };
             let end = offset.checked_add(tok_len).ok_or(bad_span)?;
             let slice = source.get(offset..end).ok_or(bad_span)?;
             let tok_line = line;

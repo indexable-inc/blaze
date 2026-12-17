@@ -1,9 +1,23 @@
 {
   "crate": "blaze-kernel",
+  "edition_2026_11_ready": true,
   "status": "dirty",
   "wave": 6,
   "last_pr": 4177,
   "fixed": [
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Preserve conversion failures, identify fixed buffer limits and propagate failed equality term lookups.",
+      "files": [
+        "crates/blaze-kernel/src/arith.rs",
+        "crates/blaze-kernel/src/egglog.rs",
+        "crates/blaze-kernel/src/games.rs",
+        "crates/blaze-kernel/src/graph.rs",
+        "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/resource.rs"
+      ]
+    },
     {
       "pr": 3914,
       "lane": "H52",
@@ -124,6 +138,7 @@
     "notes": "H225 verified 0 Cargo.toml crate dependencies on blaze-kernel and 0 Rust source callers. The only external references in this inventory are Cargo.toml:430 (workspace dependency), tools/ratchets/orphans.txt:18 (orphan entry) and doc comments in scripts/src/bin/layouts.rs:17 and crates/blaze-std/src/eval.rs:88.\n\nKeep kernel.rs + graph.rs in blaze-kernel as the trusted narrow-waist verifier core. Move egglog.rs + arith.rs + resource.rs + games.rs into an untrusted proof producer and solver library that depends on the core. Retain graph identity, certificate formats, digests, ProofProducer and proof replay in the core. Make verified token construction private to the verifier. Expose only the shared checks needed by producers (Fact::is_canonical, unify_atom, instantiate_atom, conflicting_slot and spans_overlap). Divide lib.rs exports and tests.rs by ownership. Keep verifier rejection tests in the core and producer round trips in the producer library.\n\nFor integration, bind each certificate to the actual body, goal and compiler-owned rules, facts, edges and axioms. Independently establish each *_WELL_FORMED premise. In blaze-verify, replay arithmetic and equality certificates in solver::prove_pred_with_specs before issuing VerifiedProof. In blaze-borrow, combine call::call_in constraints with CFG and loan provenance, replay borrow, region and frame traces through certify_mem_safety and check call bindings with verify_composition. In blaze-typeck, check Horn derivations for instance::holds and equality proofs for instance::normalize_projection. Reject invalid evidence and propagate incomplete results. Exercise valid and forged certificates end to end through all three callers before retiring duplicate checks and removing the orphan entry.\n\nAlternatively, archive the source in version history and retire crates/blaze-kernel from the crates/* workspace. Remove Cargo.toml:430 and tools/ratchets/orphans.txt:18, update the doc references in scripts/src/bin/layouts.rs:17 and crates/blaze-std/src/eval.rs:88, refresh the lockfile and architecture inventory, then recheck workspace membership, dependencies, orphans and stale references."
   },
   "conclusions": [
+    "H442 No external caller uses the six-column NodeColumns tuple added by PR #4274. Soa supports all six columns. Source review only.",
     "H202 static audit: replaced split_at_mut_checked in resource.rs with a bounded prefix and split_last_mut, preserving join validation before mutation. Reservations follow materialized inputs or bounded arities. Rule joins, equality explanations and QTT nesting have explicit limits. Only P2 remains open.",
     "All 8 source files audited and cleared of in-crate P0/P1 soundness, overflow, and complexity defects while preserving #![no_std] (#3914).",
     "H225 static audit covered all eight source files. The crate retains #![no_std] and #![forbid(unsafe_code)]. No build or test execution was performed.",

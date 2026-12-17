@@ -25,6 +25,8 @@ use crate::kernel::{
 pub enum ResourceError {
     AllocFailed,
     CapacityExceeded,
+    TableFull { capacity: usize },
+    BindingOverflow(core::num::TryFromIntError),
     DuplicateResource(ResourceId),
     UnknownResource(ResourceId),
     AlreadyConsumed(ResourceId),
@@ -41,6 +43,12 @@ pub enum ResourceError {
     LinearResourceLeaked { res: ResourceId, scope: ScopeId },
     UnclosedLoan(LoanId),
     BoundaryMismatch(ResourceId),
+}
+
+impl<T: Copy> From<blaze_own::Full<T>> for ResourceError {
+    fn from(full: blaze_own::Full<T>) -> Self {
+        Self::TableFull { capacity: full.cap }
+    }
 }
 
 impl From<AllocFailure> for ResourceError {
@@ -161,7 +169,7 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        }).map_err(|_| ResourceError::CapacityExceeded)?;
+        })?;
         Ok(())
     }
 
@@ -199,8 +207,7 @@ impl ResourceSolver {
             .try_push(ResourceOp::BorrowShared { src, loan, scope })
             .map_err(|refused| refused.why)?;
         self.loans
-            .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: false, active: true })
-            .map_err(|_| ResourceError::CapacityExceeded)?;
+            .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: false, active: true })?;
         r.active_shared = shared;
         Ok(())
     }
@@ -240,8 +247,7 @@ impl ResourceSolver {
             .try_push(ResourceOp::BorrowMut { src, loan, scope })
             .map_err(|refused| refused.why)?;
         self.loans
-            .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: true, active: true })
-            .map_err(|_| ResourceError::CapacityExceeded)?;
+            .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: true, active: true })?;
         r.active_mut = true;
         Ok(())
     }
@@ -332,7 +338,7 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        }).map_err(|_| ResourceError::CapacityExceeded)?;
+        })?;
         self.resources.push(TrackedResource {
             id: right,
             mode: w.mode,
@@ -345,7 +351,7 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        }).map_err(|_| ResourceError::CapacityExceeded)?;
+        })?;
 
         Ok(())
     }
@@ -417,7 +423,7 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        }).map_err(|_| ResourceError::CapacityExceeded)?;
+        })?;
         Ok(())
     }
 
@@ -473,7 +479,7 @@ impl ResourceSolver {
             }
         }
         if !self.closed_scopes.as_slice().contains(&scope) {
-            self.closed_scopes.push(scope).map_err(|_| ResourceError::CapacityExceeded)?;
+            self.closed_scopes.push(scope)?;
         }
         Ok(())
     }
@@ -491,8 +497,7 @@ impl ResourceSolver {
                         qty: r.qty,
                         scope: r.scope,
                         disjoint_group: r.group,
-                    })
-                    .map_err(|_| ResourceError::CapacityExceeded)?;
+                    })?;
             }
         }
         if let Some(id) = conflicting_slot(&contract) {

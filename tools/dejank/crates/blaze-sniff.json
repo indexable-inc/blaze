@@ -1,9 +1,15 @@
 {
   "crate": "blaze-sniff",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 4177,
   "fixed": [
+    {
+      "lane": "H442",
+      "summary": "Replaced test std and casts with FixedString, a bounded header array, typed tape draws and Broken::Oracle errors.",
+      "files": ["crates/blaze-sniff/src/tests.rs"]
+    },
     {
       "pr": 3914,
       "lane": "H52",
@@ -23,6 +29,7 @@
     "notes": "Clean shared file-type sniffer consumed by blaze-preview, blaze-shell, and blaze-sh."
   },
   "conclusions": [
+    "H442 static audit found no source blockers. PR #4274 changed only the ledger here. Workspace callers still match the sniffing API.",
     "All 2 source files audited with zero remaining P0/P1 defects; header inspection is bounded and filename matching operates on byte slices without UTF-8 slicing panics (#3914).",
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive).",

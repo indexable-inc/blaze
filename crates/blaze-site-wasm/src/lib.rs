@@ -37,9 +37,6 @@
     reason = "C-ABI raw pointer exports and freestanding wasm32 linear-memory allocator"
 )]
 
-#[cfg(test)]
-extern crate std;
-
 mod href;
 pub mod state;
 

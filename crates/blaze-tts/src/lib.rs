@@ -28,9 +28,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::as_conversions)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod frontend;
 pub mod gpu_vocoder;
 pub mod num;
@@ -83,6 +80,10 @@ pub enum TtsError {
     MissingTensor { name: &'static str },
     /// Safe GPU kernel LIR construction or `blaze-gpu-emit` verification failed.
     KernelVerificationFailed { stage: &'static str },
+    /// GPU AIR verification rejected a stage.
+    InvalidKernelAir { stage: &'static str, cause: blaze_gpu_emit::GpuAirVerifyError },
+    /// Shader lowering rejected a verified stage.
+    ShaderEmissionFailed { stage: &'static str, cause: blaze_gpu_emit::LowerGpuError },
     /// A submitted vocoder stage stopped before producing its output.
     VocoderDispatchFailed { stage: &'static str, status: bstd::gpu::GpuDispatchStatus },
     /// Underlying `bstd::gpu` error.
@@ -103,6 +104,8 @@ impl TtsError {
             Self::InvalidVocoderConfig => "invalid_vocoder_config",
             Self::MissingTensor { .. } => "missing_tensor",
             Self::KernelVerificationFailed { .. } => "kernel_verification_failed",
+            Self::InvalidKernelAir { .. } => "invalid_kernel_air",
+            Self::ShaderEmissionFailed { .. } => "shader_emission_failed",
             Self::VocoderDispatchFailed { .. } => "vocoder_dispatch_failed",
             Self::Gpu(_) => "gpu_error",
         }

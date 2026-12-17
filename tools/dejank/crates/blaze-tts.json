@@ -1,5 +1,6 @@
 {
   "crate": "blaze-tts",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 5,
   "last_pr": 4177,
@@ -57,6 +58,17 @@
         "crates/blaze-tts/src/gpu_vocoder.rs",
         "crates/blaze-tts/src/wav.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Remove the test std import and five impl_pod! calls. Preserve GPU verification and shader emission errors.",
+      "mechanism": "Convert named uniforms to and from Pod [u32; 4] arrays in schema order. Verify function zero was inserted and check numeric bounds explicitly.",
+      "files": [
+        "crates/blaze-tts/src/gpu_vocoder.rs",
+        "crates/blaze-tts/src/lib.rs",
+        "crates/blaze-tts/src/wav.rs"
+      ]
     }
   ],
   "open": [
@@ -78,6 +90,7 @@
     "notes": "Speech frontend, Klatt synth, vocoder DSP, and WAV codec belong together; gpu_vocoder.rs can split internally into tensor validation, DSP kernels, and dispatch submodules."
   },
   "conclusions": [
+    "H442 static review found no external workspace callers. The five public uniform structs lose their Pod implementations and convert through [u32; 4] in schema order. TtsError gains InvalidKernelAir and ShaderEmissionFailed, which affect exhaustive matches. TestHeap and Counting use blaze-own testing, which already enables std.",
     "UTF-8 slicing follows ASCII boundaries; phoneme/frame expansion and WAV header/payload arithmetic are checked before allocation (#3916).",
     "Vocoder inverse FFT is O(N log N) per frame with CPU reference and dispatch backend sharing validated kernels (#3916).",
     "Preserves #![no_std] and top-level vocoder signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",

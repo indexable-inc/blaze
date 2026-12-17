@@ -76,10 +76,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// Tests compare against truth tables on std's vectors.
-#[cfg(test)]
-extern crate std;
-
 mod bdd;
 pub mod cfg;
 mod error;

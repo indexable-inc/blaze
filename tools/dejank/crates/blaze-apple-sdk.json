@@ -1,5 +1,6 @@
 {
   "crate": "blaze-apple-sdk",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4177,
@@ -39,6 +40,7 @@
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production blaze_own::Vec or `as` casts. The SDK resolver needs no vector migration.",
     "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
-    "H405 static review found no legacy containers or production panic sites. SDK parsing uses bounded recursion, checked slices and fixed-size identity storage."
+    "H405 static review found no legacy containers or production panic sites. SDK parsing uses bounded recursion, checked slices and fixed-size identity storage.",
+    "H442 static audit. No source API changed in #4274. The CLI and proc-macro callers use the existing SDK identity and resolution APIs."
   ]
 }

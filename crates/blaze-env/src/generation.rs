@@ -10,6 +10,7 @@
 
 use blaze_own::{Alloc, Arena};
 use blaze_text::Writes;
+use core::hash::Hash;
 
 use crate::{ArenaGuard, Encoded};
 use crate::dsl::{
@@ -39,14 +40,14 @@ pub struct GenerationRecord {
 }
 
 /// Minimal declarative dotfile delta.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DotfileChange<'a> {
     Write { rel_path: &'a str, content_blake3: Digest32, mode: FileMode },
     Remove { rel_path: &'a str },
 }
 
 /// Minimal declarative service delta (unchanged services are NEVER restarted!).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ServiceChange<'a> {
     Start { name: &'a str, exec_path: &'a str },
     Reload { name: &'a str, exec_path: &'a str },
@@ -54,20 +55,20 @@ pub enum ServiceChange<'a> {
 }
 
 /// Minimal macOS `defaults` delta (`HostPlatform::DarwinAarch64`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DefaultChange<'a> {
     Set { domain: &'a str, key: &'a str, value: &'a str },
     Delete { domain: &'a str, key: &'a str },
 }
 
 /// Minimal Linux `sysctl` delta (`HostPlatform::LinuxAarch64`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SysctlChange<'a> {
     Set { key: &'a str, value: &'a str },
 }
 
 /// Minimal firewall / `IXTP01` port delta.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FirewallChange {
     Allow(FirewallPortSpec),
     Revoke(FirewallPortSpec),
@@ -91,32 +92,18 @@ struct SwitchIdentity<'a> {
 #[derive(PartialEq, Eq, Debug)]
 pub struct SwitchPlan<'a> {
     identity: SwitchIdentity<'a>,
-    changes: SwitchChanges<'a>,
+    action_seal: Digest32,
     pub layer: LayerKind,
     pub platform: HostPlatform,
     pub target_system_blake3: SystemDigest,
     pub target_services_hash: Digest32,
     pub target_dotfiles_hash: Digest32,
-}
-
-/// Read-only view of the actions computed for a target. Callers may inspect
-/// these fields but cannot swap in actions from a different plan before verification.
-#[derive(PartialEq, Eq, Debug)]
-pub struct SwitchChanges<'a> {
     pub dotfiles: ArenaGuard<'a, DotfileChange<'a>>,
     pub services: ArenaGuard<'a, ServiceChange<'a>>,
     pub darwin_defaults: ArenaGuard<'a, DefaultChange<'a>>,
     pub linux_sysctls: ArenaGuard<'a, SysctlChange<'a>>,
     pub firewall: ArenaGuard<'a, FirewallChange>,
     pub bare_metal_changed: bool,
-}
-
-impl<'a> core::ops::Deref for SwitchPlan<'a> {
-    type Target = SwitchChanges<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.changes
-    }
 }
 
 impl<'a> SwitchPlan<'a> {
@@ -130,15 +117,39 @@ impl<'a> SwitchPlan<'a> {
             target_services_hash: identity.target_services_hash,
             target_dotfiles_hash: identity.target_dotfiles_hash,
             identity,
-            changes: SwitchChanges {
-                dotfiles: ArenaGuard::new(),
-                services: ArenaGuard::new(),
-                darwin_defaults: ArenaGuard::new(),
-                linux_sysctls: ArenaGuard::new(),
-                firewall: ArenaGuard::new(),
-                bare_metal_changed: false,
-            },
+            action_seal: Digest32::ZERO,
+            dotfiles: ArenaGuard::new(),
+            services: ArenaGuard::new(),
+            darwin_defaults: ArenaGuard::new(),
+            linux_sysctls: ArenaGuard::new(),
+            firewall: ArenaGuard::new(),
+            bare_metal_changed: false,
         }
+    }
+
+    // Direct public fields can be swapped between plans. Bind the complete
+    // action sequence to this plan before exposing it to the caller. This
+    // digest is only compared in-process, never persisted as a wire format.
+    fn seal_actions(&self) -> Digest32 {
+        struct Actions(blaze_blake3::Hasher);
+        impl core::hash::Hasher for Actions {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.update(bytes);
+            }
+
+            fn finish(&self) -> u64 {
+                let [a, b, c, d, e, f, g, h, ..] = self.0.finalize();
+                u64::from_le_bytes([a, b, c, d, e, f, g, h])
+            }
+        }
+        let mut seal = Actions(blaze_blake3::Hasher::new_derive_key("blaze-env switch actions v1"));
+        self.dotfiles.as_slice().hash(&mut seal);
+        self.services.as_slice().hash(&mut seal);
+        self.darwin_defaults.as_slice().hash(&mut seal);
+        self.linux_sysctls.as_slice().hash(&mut seal);
+        self.firewall.as_slice().hash(&mut seal);
+        self.bare_metal_changed.hash(&mut seal);
+        Digest32::from_bytes(seal.0.finalize())
     }
 
     /// Returns `true` when zero state mutations are needed.
@@ -256,9 +267,10 @@ pub fn diff_home_specs<'a>(
     });
     let prev_dots = prev.map(|h| h.dotfiles.as_slice()).unwrap_or(&[]);
     let prev_svcs = prev.map(|h| h.services.as_slice()).unwrap_or(&[]);
-    with alloc = arena.alloc() { diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.changes.dotfiles) }?;
-    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.changes.services) }?;
+    with alloc = arena.alloc() { diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.dotfiles) }?;
+    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.services) }?;
 
+    plan.action_seal = plan.seal_actions();
     Ok(plan)
 }
 
@@ -313,7 +325,7 @@ pub fn diff_system_specs<'a>(
 
     // 1. System services.
     let prev_svcs = prev.map(|s| s.services.as_slice()).unwrap_or(&[]);
-    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.changes.services) }?;
+    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.services) }?;
 
     // 2. Composable embedded `HomeSpec` dotfiles + user services.
     let prev_home_dots = prev
@@ -325,7 +337,7 @@ pub fn diff_system_specs<'a>(
         .as_ref()
         .map(|h| h.dotfiles.as_slice())
         .unwrap_or(&[]);
-    with alloc = arena.alloc() { diff_dotfiles(prev_home_dots, next_home_dots, &mut plan.changes.dotfiles) }?;
+    with alloc = arena.alloc() { diff_dotfiles(prev_home_dots, next_home_dots, &mut plan.dotfiles) }?;
 
     let prev_home_svcs = prev
         .and_then(|s| s.embedded_home.as_ref())
@@ -336,7 +348,7 @@ pub fn diff_system_specs<'a>(
         .as_ref()
         .map(|h| h.services.as_slice())
         .unwrap_or(&[]);
-    with alloc = arena.alloc() { diff_services(prev_home_svcs, next_home_svcs, &mut plan.changes.services) }?;
+    with alloc = arena.alloc() { diff_services(prev_home_svcs, next_home_svcs, &mut plan.services) }?;
 
     // 3. macOS `defaults` (DarwinAarch64).
     let prev_defaults = prev.map(|s| s.darwin_defaults.as_slice()).unwrap_or(&[]);
@@ -346,7 +358,7 @@ pub fn diff_system_specs<'a>(
         let same = old_defaults.as_slice().binary_search(&entry).is_ok();
         if !same {
             with alloc = arena.alloc() {
-                plan.changes.darwin_defaults.append(DefaultChange::Set {
+                plan.darwin_defaults.append(DefaultChange::Set {
                     domain: entry.domain,
                     key: entry.key,
                     value: entry.value,
@@ -359,7 +371,7 @@ pub fn diff_system_specs<'a>(
             .binary_search_by_key(&(old.domain, old.key), |e| (e.domain, e.key)).is_ok();
         if !kept {
             with alloc = arena.alloc() {
-                plan.changes.darwin_defaults.append(DefaultChange::Delete { domain: old.domain, key: old.key })
+                plan.darwin_defaults.append(DefaultChange::Delete { domain: old.domain, key: old.key })
             }?;
         }
     }
@@ -379,7 +391,7 @@ pub fn diff_system_specs<'a>(
         let same = old_sysctls.as_slice().binary_search(&entry).is_ok();
         if !same {
             with alloc = arena.alloc() {
-                plan.changes.linux_sysctls.append(SysctlChange::Set { key: entry.key, value: entry.value })
+                plan.linux_sysctls.append(SysctlChange::Set { key: entry.key, value: entry.value })
             }?;
         }
     }
@@ -391,21 +403,22 @@ pub fn diff_system_specs<'a>(
     for &entry in next.firewall_ports.as_slice() {
         if old_fw.as_slice().binary_search(&entry).is_err() {
             with alloc = arena.alloc() {
-                plan.changes.firewall.append(FirewallChange::Allow(entry))
+                plan.firewall.append(FirewallChange::Allow(entry))
             }?;
         }
     }
     for &old in prev_fw {
         if new_fw.as_slice().binary_search(&old).is_err() {
             with alloc = arena.alloc() {
-                plan.changes.firewall.append(FirewallChange::Revoke(old))
+                plan.firewall.append(FirewallChange::Revoke(old))
             }?;
         }
     }
 
     // 6. Bare-metal `blazeOS` hardware/root policy diff.
-    plan.changes.bare_metal_changed = prev.and_then(|s| s.bare_metal) != next.bare_metal;
+    plan.bare_metal_changed = prev.and_then(|s| s.bare_metal) != next.bare_metal;
 
+    plan.action_seal = plan.seal_actions();
     Ok(plan)
 }
 
@@ -431,6 +444,7 @@ impl<'a> VerifiedSwitch<'a> {
             || plan.target_system_blake3 != identity.target_system_blake3
             || plan.target_services_hash != identity.target_services_hash
             || plan.target_dotfiles_hash != identity.target_dotfiles_hash
+            || plan.action_seal != plan.seal_actions()
         {
             return Err(EnvError::InvalidLedger { what: "switch identity changed after diff" });
         }
@@ -587,10 +601,9 @@ impl Default for GenerationLedger<'_> {
 }
 
 fn next_generation_id(len: usize) -> Result<GenerationId, EnvError> {
-    let count = u64::try_from(len).map_err(|_| EnvError::BoundsExceeded {
-        what: "generation count",
-        limit: MAX_GENERATIONS,
-    })?;
+    let Ok(count) = u64::try_from(len) else {
+        return Err(EnvError::BoundsExceeded { what: "generation count", limit: MAX_GENERATIONS });
+    };
     GenerationId(count).next().ok_or(EnvError::BoundsExceeded {
         what: "generation id overflow",
         limit: MAX_GENERATIONS,

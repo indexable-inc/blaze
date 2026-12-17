@@ -340,8 +340,8 @@ impl<A: Allocator + Copy> DrawList<A> {
         new_rects: &[RectInst],
         new_glyphs: &[GlyphInst],
     ) -> Result<bool, UiError> {
-        let new_r_len = u32::try_from(new_rects.len()).map_err(|_| UiError::CapacityExceeded)?;
-        let new_g_len = u32::try_from(new_glyphs.len()).map_err(|_| UiError::CapacityExceeded)?;
+        let new_r_len = u32::try_from(new_rects.len())?;
+        let new_g_len = u32::try_from(new_glyphs.len())?;
         if new_r_len > slot.rect_cap || new_g_len > slot.glyph_cap {
             return Ok(false);
         }
@@ -460,7 +460,7 @@ impl<A: Allocator + Copy> DrawList<A> {
                 return Ok(id);
             }
         }
-        let id = u32::try_from(self.clips.len()).map_err(|_| UiError::CapacityExceeded)?;
+        let id = u32::try_from(self.clips.len())?;
         let storage = Erased::new(self.clip_stack.alloc);
         with alloc = storage.handle() { self.clips.try_push(clip) }.map_err(|r| UiError::Alloc(r.why))?;
         Ok(id)

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-site-wasm",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4177,
@@ -65,6 +66,15 @@
       "files": [
         "crates/blaze-site-wasm/src/state.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove the unused test import of Rust std.",
+      "mechanism": "The tests use core assertions and inline storage. Preserve the wasm32 ABI trust declaration.",
+      "files": [
+        "crates/blaze-site-wasm/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -91,6 +101,7 @@
     "H249 (#4127) aligned blaze-ecs error propagation across WASM dispatch/tick and removed Stage-0-incompatible div_ceil (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no remaining stored-allocator vectors or production as casts. Public Rust and C signatures are unchanged.",
-    "H405 static audit found cap vectors guarded or explicitly freed. SiteClient retains the world guard through drop. Dispatch and tick propagate PatchError from bounded formatting and fallible writes, preserving the C ABI and committing replay state only on success."
+    "H405 static audit found cap vectors guarded or explicitly freed. SiteClient retains the world guard through drop. Dispatch and tick propagate PatchError from bounded formatting and fallible writes, preserving the C ABI and committing replay state only on success.",
+    "H442 static review only. PR #4274 changed dispatch and tick to return PatchError. Both C exports handle it and no outside Rust callers of the changed client API were found."
   ]
 }
