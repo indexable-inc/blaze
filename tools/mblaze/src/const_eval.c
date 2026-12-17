@@ -3461,6 +3461,8 @@ static bool eval_int_binop(
  * Primitive associated constants (u32::MAX, u64::BITS, i64::MIN, etc.)
  * ========================================================================= */
 
+static bool eval_integer_assoc_const(const MbConstEnv *env, MbPrimKind pk, MbStr const_name, MbConstVal *out);
+
 static bool eval_prim_assoc_const(
     const MbConstEnv *env,
     MbStr type_name,
@@ -3486,7 +3488,10 @@ static bool eval_prim_assoc_const(
     else if (mb_str_eq_cstr(type_name, "isize")) { pk = MB_PRIM_ISIZE; }
     else if (mb_str_eq_cstr(type_name, "i128"))  { pk = MB_PRIM_I128; }
     else { return false; }
+    return eval_integer_assoc_const(env, pk, const_name, out);
+}
 
+static bool eval_integer_assoc_const(const MbConstEnv *env, MbPrimKind pk, MbStr const_name, MbConstVal *out) {
     {
         unsigned bits = prim_bit_width(pk, env->ptr_size);
         if (mb_str_eq_cstr(const_name, "BITS")) {
@@ -4996,6 +5001,29 @@ static bool eval_builtin_method(
     size_t arg_count = expr->arg_count;
     MbSpan span = expr->span;
     bool integer_handled = false;
+    MbStr nonzero = mb_str_empty();
+    if (expr->rt_method == MB_RT_NONZERO_CHECKED_ADD) {
+        /* Resolution already projected the receiver to its integer field. */
+        if (env->resolved_program == NULL || expr->resolved_struct_idx < 0 ||
+            (size_t)expr->resolved_struct_idx >= env->resolved_program->struct_count) {
+            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "missing NonZero checked_add type");
+            return false;
+        }
+        nonzero = env->resolved_program->structs[expr->resolved_struct_idx]->name;
+    } else if (recv->kind == MB_CVAL_STRUCT &&
+               (mb_str_eq_cstr(method, "checked_add") || (arg_count == 0u && mb_str_eq_cstr(method, "get"))) &&
+               recv->v.st.type_name.len >= 7u && memcmp(recv->v.st.type_name.ptr, "NonZero", 7u) == 0 &&
+               recv->v.st.field_count == 1u && mb_str_eq_cstr(recv->v.st.fields[0].name, "value")) {
+        const MbItem *td = find_scoped_type_def(env, recv->v.st.type_name);
+        if (expr->rt_method == MB_RT_CELL_GET || (td != NULL && td->format_as_field)) {
+            nonzero = recv->v.st.type_name;
+            recv = recv->v.st.fields[0].val;
+            if (mb_str_eq_cstr(method, "get")) {
+                *out = *recv;
+                return true;
+            }
+        }
+    }
     if (cval_is_int(recv) && !int_storage_matches_prim(recv)) {
         ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "integer storage does not match primitive width");
         return false;
@@ -5004,6 +5032,10 @@ static bool eval_builtin_method(
         return false;
     }
     if (integer_handled) {
+        /* Preserve None on overflow. The checked constructor rejects zero. */
+        if (nonzero.len != 0u && out->kind == MB_CVAL_ENUM && out->v.en.tuple_count == 1u) {
+            return eval_nonzero_ctor(env, nonzero, true, out->v.en.tuple_vals[0], span, out);
+        }
         return true;
     }
     if ((recv->kind == MB_CVAL_STR || cval_is_slice(recv)) &&
@@ -6254,6 +6286,23 @@ static bool eval_expr_flow(
                 if (expr->path_seg_count == 2u && eval_prim_assoc_const(env, head, tail, out)) {
                     return true;
                 }
+                if (mb_str_eq_cstr(tail, "MIN") || mb_str_eq_cstr(tail, "MAX")) {
+                    MbStr owner = expr->resolved_ty != NULL && expr->resolved_ty->name.len != 0u
+                        ? expr->resolved_ty->name : head;
+                    const MbItem *td = owner.len > 7u && memcmp(owner.ptr, "NonZero", 7u) == 0
+                        ? find_scoped_type_def(env, owner) : NULL;
+                    if (td != NULL && td->format_as_field && td->field_count == 1u &&
+                        td->fields[0].ty != NULL && td->fields[0].ty->kind == MB_TY_PRIM) {
+                        MbPrimKind pk = td->fields[0].ty->prim;
+                        MbConstVal bound;
+                        if (prim_is_unsigned_int(pk) && mb_str_eq_cstr(tail, "MIN")) {
+                            bound = integer_builtin_value(mb_u128_from_u64(1u), pk, prim_bit_width(pk, env->ptr_size), false);
+                        } else if (!eval_integer_assoc_const(env, pk, tail, &bound)) {
+                            return false;
+                        }
+                        return eval_nonzero_ctor(env, owner, false, bound, expr->span, out);
+                    }
+                }
                 if (rec != NULL) {
                     return eval_const_item_internal(env, rec->name, out);
                 }
@@ -6979,16 +7028,6 @@ static bool eval_expr_flow(
                 return false;
             }
             recv = *target;
-            if (recv.kind == MB_CVAL_STRUCT && recv.v.st.type_name.len >= 7u &&
-                memcmp(recv.v.st.type_name.ptr, "NonZero", 7u) == 0 &&
-                recv.v.st.field_count == 1u && mb_str_eq_cstr(recv.v.st.fields[0].name, "value") &&
-                expr->arg_count == 0u && mb_str_eq_cstr(expr->name, "get")) {
-                const MbItem *td = find_scoped_type_def(env, recv.v.st.type_name);
-                if (expr->rt_method == MB_RT_CELL_GET || (td != NULL && td->format_as_field)) {
-                    *out = *recv.v.st.fields[0].val;
-                    return true;
-                }
-            }
             if (recv.kind == MB_CVAL_ARRAY && is_mut_slice_method(expr->name) &&
                 (live || (expr->lhs != NULL && expr->lhs->kind != MB_EXPR_IDENT))) {
                 recv = mb_cval_mut_slice(recv.v.arr.elems, recv.v.arr.len);

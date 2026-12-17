@@ -198,7 +198,38 @@ impl Holder {
     }
 }
 
+struct Slot<T>(Option<T>);
+
+impl<T> Slot<T> {
+    fn reserve(n: usize) -> Result<Self, usize> {
+        if n > 1 { return Err(n); }
+        Ok(Slot(None))
+    }
+}
+
+struct Capture<'a> { drops: &'a mut u32 }
+impl<'a> Drop for Capture<'a> {
+    fn drop(&mut self) { *self.drops += 1; }
+}
+
+fn fail(x: &mut u32) -> Result<u32, u16> {
+    *x = 42;
+    Err(1)
+}
+
+fn nested_array() -> [u8; 1] {
+    let tmp = { let a = [1, 2i32]; a };
+    assert_eq!(tmp[1], 2i32);
+    [0u8]
+}
+
 fn main() {
+    assert_eq!(nested_array()[0], 0u8);
+    let reserve = |n: usize, limit: usize| {
+        Slot::<u8>::reserve(n).or_else(|_| Slot::reserve(n.min(limit)))
+    };
+    assert!(reserve(2, 1).is_ok());
+    assert!(reserve(2, 2).is_err());
     // 1. GATs & blanket specificity
     let b: &[u8] = &[1, 2, 3];
     assert!(Bytes::input_len(&b) == 3);
@@ -252,6 +283,37 @@ fn main() {
         Ok(v + n)
     });
     assert!(r.unwrap() == 20);
+    let mut x = 0u32;
+    let observed: Result<u32, u8> = fail(&mut x).or_else(move |_: u16| Ok(x));
+    assert_eq!(observed.unwrap(), 42);
+    let mut drops = 0u32;
+    let capture = Capture { drops: &mut drops };
+    let saved: Result<u32, i32> = Ok(13);
+    let unchanged: Result<u32, u8> = saved.or_else(move |_| {
+        drop(capture);
+        panic!("recovery ran for Ok");
+        Err(1u8)
+    });
+    assert_eq!(drops, 1u32);
+    assert_eq!(unchanged.unwrap(), 13);
+    let mut err_drops = 0u32;
+    let err_capture = Capture { drops: &mut err_drops };
+    let missing: Result<u32, u16> = Err(7);
+    let read: Result<u32, u8> = missing.or_else(move |err| Ok((err as u32) + *err_capture.drops));
+    assert_eq!(read.unwrap(), 7u32);
+    assert_eq!(err_drops, 1u32);
+    let mut explicit_drops = 0u32;
+    let owned_capture = Capture { drops: &mut explicit_drops };
+    let rejected: Result<u32, u16> = Err(9);
+    let consumed: Result<u32, u8> = rejected.or_else(move |err| {
+        drop(owned_capture);
+        Ok(err as u32)
+    });
+    assert_eq!(consumed.unwrap(), 9u32);
+    assert_eq!(explicit_drops, 1u32);
+    let failed: Result<u32, i32> = Err(7);
+    let recovered: Result<u32, u8> = failed.or_else(|err| Ok((err as u32) + 1));
+    assert_eq!(recovered.unwrap(), 8);
     assert!(check_map_or(None).is_ok());
     match check_map_or(Some(7)) {
         Err(7) => {}

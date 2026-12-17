@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run from tools/mblaze via make test-shards.
 set -efu
-mb=$1 cc=$2
+mb=$1 cc=$2 shim_libs=$3
 work=$(mktemp -d "${TMPDIR:-/tmp}/mblaze-shards.XXXXXX")
 trap 'rm -rf "$work"' 0
 trap 'exit 1' HUP INT TERM
@@ -227,8 +227,8 @@ done
 "$mb" tests/64_exit_code.rs --emit-shards "$second" --shards 4
 set --
 while IFS= read -r file; do set -- "$@" "$second/$file"; done < "$second/shards.list"
-compiler -std=c99 -I runtime -DMBLAZE_SHARDED=1 -DMBLAZE_PTHREADS -pthread \
-    "$@" runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -lm -o "$work/host"
+compiler -std=c99 -I runtime -DMBLAZE_SHARDED=1 -DMBLAZE_PTHREADS \
+    "$@" runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c $shim_libs -o "$work/host"
 status=0
 "$work/host" || status=$?
 test "$status" -eq 17

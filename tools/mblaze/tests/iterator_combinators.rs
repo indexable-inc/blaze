@@ -1,3 +1,21 @@
+#[derive(Copy)]
+struct Stamp(u8);
+impl Clone for Stamp {
+    fn clone(&self) -> Self { Stamp(self.0 + 1) }
+}
+
+static mut TOKEN_DROPS: u8 = 0;
+struct Token(u8);
+impl Clone for Token {
+    fn clone(&self) -> Self { Token(self.0 + 1) }
+}
+impl Drop for Token {
+    fn drop(&mut self) {
+        assert!(self.0 != 0);
+        unsafe { TOKEN_DROPS += 1; }
+    }
+}
+
 struct Counter {
     front: u8,
     end: u8,
@@ -44,6 +62,10 @@ impl<'a> Iterator for Refs<'a> {
     }
 }
 
+fn subtract(acc: u8, value: u8) -> u8 {
+    acc - value
+}
+
 fn some_sum(acc: u8, value: u8) -> Option<u8> {
     if value == 3 { None } else { Some(acc + value) }
 }
@@ -61,6 +83,14 @@ fn ranges() {
     assert!((0..5u8).count() == 5);
     assert!((0..5u8).sum::<u8>() == 10);
     assert!((0..5u8).fold(1u8, |acc, x| acc + x) == 11);
+    let values = [9u8, 3, 2];
+    assert!(matches!(values.iter().copied().reduce(subtract), Some(4)));
+    let reduced = [[1u8], [2u8]].into_iter().reduce(|_, b| b);
+    assert!(matches!(reduced, Some(row) if row[0] == 2));
+    assert!((0..0u8).reduce(|a, b| a + b).is_none());
+    assert!(matches!((7..8u8).reduce(|a, b| a + b), Some(7)));
+    assert!(matches!([..3usize].iter().copied().next(), Some(r) if r.end == 3));
+    assert!(matches!([..=3usize].iter().copied().next(), Some(r) if r.end == 3));
     assert!((0..=5u8).count() == 6);
     assert!((253..=255u8).count() == 3);
     assert!((255..=255u8).rev().next().unwrap() == 255);
@@ -79,6 +109,9 @@ fn custom() {
     assert!(counter().filter_map(|x| if x < 2 { Some(x + 1) } else { None }).sum::<u8>() == 3);
     assert!(counter().skip(1).take(2).sum::<u8>() == 3);
     assert!(counter().flat_map(|x| 0..x).count() == 10);
+    assert!((0..0u8).flat_map(|_| core::iter::once(Token(1))).count() == 0);
+    assert!((0u8..2u8).flat_map(|_| core::iter::once(Token(1)).take(0)).count() == 0);
+    unsafe { assert!(TOKEN_DROPS == 2); }
     let mut peekable = counter().peekable();
     assert!(*peekable.peek().unwrap() == 0);
     assert!(*peekable.peek().unwrap() == 0);
@@ -94,6 +127,18 @@ fn custom() {
     let value = 42u8;
     assert!((Refs { item: Some(&value) }).copied().next().unwrap() == 42);
     assert!((Refs { item: Some(&value) }).cloned().next().unwrap() == 42);
+    let stamps = [Stamp(41)];
+    assert!(stamps.iter().copied().next().unwrap().0 == 41);
+    assert!(stamps.iter().cloned().next().unwrap().0 == 42);
+    let nested: Result<Option<([Stamp; 2], u8)>, u8> = Ok(Some(([Stamp(40), Stamp(41)], 3)));
+    match core::iter::once(&nested).cloned().next() {
+        Some(Ok(Some((pair, tag)))) => assert!(pair[0].0 == 41 && pair[1].0 == 42 && tag == 3),
+        _ => assert!(false),
+    }
+    let tokens = [Token(41)];
+    assert!(tokens.iter().cloned().next().unwrap().0 == 42);
+    assert!(core::iter::once(&tokens[0]).cloned().next().unwrap().0 == 42);
+    assert!(tokens[0].0 == 41);
     let mut total = 0u8;
     counter().for_each(|x| total += x);
     assert!(total == 10);
@@ -180,6 +225,11 @@ fn built_in_sources() {
     assert!(chunks == 2);
     let seq = core::iter::successors(Some(1u8), |x| if *x < 3 { Some(*x + 1) } else { None });
     assert!(seq.sum::<u8>() == 6);
+    let mut links = [1usize, 2usize, 3usize];
+    let next = links.as_mut_slice();
+    let chain = core::iter::successors(Some(0usize), |i| next.get(*i).copied());
+    assert!(chain.clone().sum::<usize>() == 6);
+    assert!(chain.count() == 4);
 }
 
 struct Byte(u8);
@@ -259,6 +309,11 @@ fn adapters() {
         if i == 2 { *x = 4; }
     }
     assert!(bytes.iter().cycle().take(5).copied().sum::<u8>() == 10);
+    assert!("ab".chars().cycle().take(3).eq("aba".chars()));
+    assert!(core::iter::once(0u8..2u8).cycle().take(2).flat_map(|range| range)
+        .eq([0u8, 1, 0, 1].into_iter()));
+    assert!((0u8..3u8).cycle().take(4).eq([0u8, 1, 2, 0].into_iter()));
+    assert!((0u8..4u8).take(2).cycle().take(5).sum::<u8>() == 2);
     let mut stack = bytes.iter().rev();
     assert!(stack.by_ref().take(2).copied().sum::<u8>() == 6);
     assert!(stack.next() == Some(&1u8));
@@ -291,7 +346,7 @@ fn callables() {
     }
 }
 
-fn split_unquoted(text: &str) -> impl Iterator<Item = &str> {
+fn split_unquoted(text: &str) -> impl DoubleEndedIterator<Item = &str> {
     let mut quoted = false;
     text.split(move |ch: char| {
         if ch == '"' { quoted = !quoted; }
@@ -309,6 +364,7 @@ fn main() {
     assert!(pieces.next() == Some("\"b|c\""));
     assert!(pieces.next() == Some("d"));
     assert!(pieces.next().is_none());
+    assert!(split_unquoted("a|\"b|c\"").next_back() == Some("\"b|c\""));
     let input = [1u8, 2, 3];
     assert!(input.get(1..).and_then(first_n::<2>).is_some());
     let bytes = [200u8, 50u8, 30u8];

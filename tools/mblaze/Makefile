@@ -5,6 +5,7 @@ CC ?= cc
 CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion
 SANFLAGS ?= -fsanitize=address,undefined
 MATH_LIB := $(if $(filter Windows_NT,$(OS)),,-lm)
+SHIM_LIBS = -pthread $(MATH_LIB) $(if $(filter Linux,$(shell uname -s)),-ldl)
 
 SRCS := \
 	src/arena.c \
@@ -111,7 +112,7 @@ test-engines:
 	    $(CC) $(CFLAGS) $(SANFLAGS) -I runtime tests/test_runtime_core.c $(MATH_LIB) -o "$$dir/runtime_core"; \
 	    (cd "$$dir"; ./mono; ./drop_match; ./core_prelude; ./runtime_core)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
-	$(CC) $(CFLAGS) $(SANFLAGS) -D_POSIX_C_SOURCE=200809L -DMBLAZE_PTHREADS -pthread -I runtime runtime/mblaze_std_shim.c tests/test_std_shim.c -o "$(OUT)_test_std_shim" && "$(abspath $(OUT))_test_std_shim"
+	$(CC) $(CFLAGS) $(SANFLAGS) -D_POSIX_C_SOURCE=200809L -DMBLAZE_PTHREADS -I runtime runtime/mblaze_std_shim.c tests/test_std_shim.c $(SHIM_LIBS) -o "$(OUT)_test_std_shim" && "$(abspath $(OUT))_test_std_shim"
 	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" "$(OUT)_test_std_shim"
 
 .PHONY: test-process-pool
@@ -122,27 +123,39 @@ test-process-pool: tests/test_process_pool.c src/process_pool.c src/process_pool
 
 test: test-engines test-diag test-abi-contract test-ladder test-process-pool test-shards
 
-.PHONY: test-ladder
-test-ladder: mblaze
-	$(CC) $(CFLAGS) $(SANFLAGS) -I src src/workspace.c tests/test_workspace.c -o "$(abspath $(OUT))_workspace"
-	cd ../.. && "$(abspath $(OUT))_workspace" --stage1
-	rm -f "$(abspath $(OUT))_workspace"
+.PHONY: test-ladder test-stage1-graph test-stage1-main test-shards
+# The aggregate test already builds mblaze. Don't race a second writer to OUT.
+test-stage1-graph test-stage1-main test-shards: $(if $(filter test mblaze all test-diag test-abi-contract test-ladder,$(MAKECMDGOALS)),mblaze,$(OUT))
+
+test-stage1-main:
+	@set -eu; cd ../..; \
+	set -- "$(abspath $(OUT))" --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs; \
+	"$$@" --check; \
+	dir=$$(mktemp -d "$(abspath $(OUT)).shards.XXXXXX"); trap 'rm -rf "$$dir"' EXIT; \
+	"$$@" --emit-shards "$$dir" --shards 4
+
+test-stage1-graph:
 	@set -eu; cd ../..; \
 	graph=$$(mktemp "$(abspath $(OUT)).graph.XXXXXX"); trap 'rm -f "$$graph"' EXIT; \
 	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph-deps > "$$graph"; \
 	awk -f tools/mblaze/tests/stage1_graph.awk tools/mblaze/tests/stage1_graph.txt "$$graph"
+
+test-ladder: test-stage1-graph
+	$(CC) $(CFLAGS) $(SANFLAGS) -I src src/workspace.c tests/test_workspace.c -o "$(abspath $(OUT))_workspace"
+	cd ../.. && "$(abspath $(OUT))_workspace" --stage1
+	rm -f "$(abspath $(OUT))_workspace"
 	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) tests/verify_stage0.c -o "$(abspath $(OUT))_verify_stage0"
 	cd ../.. && "$(abspath $(OUT))_verify_stage0" --ladder "$(abspath $(OUT))" tools/mblaze "$(CC)" "$(SANFLAGS)"
 	rm -f "$(abspath $(OUT))_verify_stage0"
 
 # Match raw CASE against in-tree filenames before Make can build the compiler.
 ifneq ($(filter test-stage0-case,$(MAKECMDGOALS)),)
-ifneq ($(words $(value CASE)),1)
-$(error test-stage0-case requires one CASE, e.g. CASE=31_emit_c99_slices)
+ifeq ($(strip $(value CASE)),)
+$(error test-stage0-case requires at least one CASE, e.g. CASE=31_emit_c99_slices)
 endif
 CASE_FILES := $(filter-out tests/15_rung2_extern_crates.rs tests/64_exit_code.rs tests/65_host.rs \
     tests/ext_fmt_core.rs $(wildcard tests/*_live_*.rs tests/m[0-9][0-9]_*.rs),$(wildcard tests/*.rs))
-ifeq ($(filter $(basename $(notdir $(CASE_FILES))),$(value CASE)),)
+ifneq ($(filter-out $(basename $(notdir $(CASE_FILES))),$(value CASE)),)
 $(error unknown standalone CASE '$(value CASE)' in tools/mblaze/tests)
 endif
 .SILENT: $(OUT)
@@ -151,14 +164,17 @@ test-stage0-case: $(OUT)
 	@set -eu; cd ../..; \
 	dir=$$(mktemp -d "$(abspath $(dir $(OUT)))/mblaze-case.XXXXXX"); \
 	step=emit; trap 'rc=$$?; if test "$$rc" -ne 0; then printf "FAIL %s %s (exit %s)\n" "$$CASE" "$$step" "$$rc" >&2; fi; rm -r "$$dir"' EXIT; \
-	"$(abspath $(OUT))" "tools/mblaze/tests/$$CASE.rs" -o "$$dir/test.c"; \
-	for opt in -O0 -O1; do \
-	    step="compile $$opt"; \
-	    $(CC) $(filter-out -O%,$(CFLAGS)) "$$opt" -I tools/mblaze/runtime "$$dir/test.c" $(MATH_LIB) -o "$$dir/test"; \
-	    step="run $$opt"; "$$dir/test" > "$$dir/$$opt.stdout"; \
-	done; \
-	step="compare stdout"; cmp "$$dir/-O0.stdout" "$$dir/-O1.stdout"; \
-	printf 'PASS %s (-O0, -O1)\n' "$$CASE"
+	for CASE in $$CASE; do \
+	    step=emit; "$(abspath $(OUT))" "tools/mblaze/tests/$$CASE.rs" -o "$$dir/test.c"; \
+	    for opt in -O0 -O1; do \
+	        step="compile $$opt"; \
+	        $(CC) $(filter-out -O%,$(CFLAGS)) $(SANFLAGS) "$$opt" -I tools/mblaze/runtime "$$dir/test.c" \
+	            tools/mblaze/runtime/mblaze_std_shim.c $(SHIM_LIBS) -o "$$dir/test"; \
+	        step="run $$opt"; "$$dir/test" > "$$dir/$$opt.stdout"; \
+	    done; \
+	    step="compare stdout"; cmp "$$dir/-O0.stdout" "$$dir/-O1.stdout"; \
+	    printf 'PASS %s (-O0, -O1)\n' "$$CASE"; \
+	done
 endif
 
 verify-chain:
@@ -192,11 +208,10 @@ mblaze-stage0: $(SRCS)
 bootstrap: bootstrap.c bootstrap_cache.inc bootstrap_sources.inc src/hop_chain.h src/hop_chain.c src/process_pool.h src/process_pool.c
 	$(CC) $(STAGE1_CFLAGS) bootstrap.c -o "$(BOOTSTRAP_OUT)"
 
-.PHONY: test-cache test-stage1-cache test-shards
-# The aggregate test already builds mblaze. Don't race a second writer to OUT.
-test-shards: $(if $(filter test mblaze all test-diag test-abi-contract test-ladder,$(MAKECMDGOALS)),mblaze,$(OUT))
-	@sh tests/test_shards.sh "$(abspath $(OUT))" $(call parallel_quote,$(CC))
+test-shards:
+	@sh tests/test_shards.sh "$(abspath $(OUT))" $(call parallel_quote,$(CC)) $(call parallel_quote,$(SHIM_LIBS))
 
+.PHONY: test-cache test-stage1-cache
 test-cache: $(OUT) bootstrap
 	cd ../.. && sh tools/mblaze/tests/test_parallel.sh "$(abspath $(OUT))" "$(abspath $(BOOTSTRAP_OUT))"
 
@@ -230,8 +245,8 @@ test-host:
 	for fixture in 64_exit_code 65_host; do \
 	    prefix="$$work/$$fixture"; \
 	    "$(abspath $(OUT))" "tools/mblaze/tests/$$fixture.rs" -o "$$prefix.c"; \
-	    $(CC) $(CFLAGS) $(SANFLAGS) -DMBLAZE_PTHREADS -pthread -I tools/mblaze/runtime "$$prefix.c" \
-	        tools/mblaze/runtime/mblaze_std_shim.c $(MATH_LIB) -o "$$prefix"; \
+	    $(CC) $(CFLAGS) $(SANFLAGS) -DMBLAZE_PTHREADS -I tools/mblaze/runtime "$$prefix.c" \
+	        tools/mblaze/runtime/mblaze_std_shim.c $(SHIM_LIBS) -o "$$prefix"; \
 	done; \
 	mv "$$work/64_exit_code" "$$work/replacement"; \
 	ln "$$work/65_host" "$$work/app"; \
@@ -265,7 +280,7 @@ STAGE1_MAIN_C ?= $(abspath $(OUT))_stage1_main.c
 .PHONY: stage1-debug-link
 stage1-debug-link:
 	$(CC) -std=c99 -O0 -I runtime "$(STAGE1_MAIN_C)" \
-		-DMBLAZE_PTHREADS -pthread runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c $(MATH_LIB) -o "$(abspath $(OUT))_stage1_debug"
+		-DMBLAZE_PTHREADS runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c $(SHIM_LIBS) -o "$(abspath $(OUT))_stage1_debug"
 
 STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
 STAGE1_CACHE_DIR ?= $(if $(strip $(HOME)),$(HOME)/.cache/mblaze/stage1)

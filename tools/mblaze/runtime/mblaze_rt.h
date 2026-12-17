@@ -365,25 +365,21 @@ static inline bool mb_str_matches_next(MbMatches *it, MbStrSlice *out) {
     return mb_str_pattern_next(it, &at, out);
 }
 
-static inline bool mb_str_whitespace_next(MbSplitWhitespace *it, MbStrSlice *out) {
-    size_t start = it->cursor;
-    size_t end;
+static inline bool mb_str_whitespace_next(MbSplitWhitespace *it, MbStrSlice *out, bool back) {
+    MbChars text = { it->text.ptr, it->text.len };
+    MbChars remaining;
     uint32_t ch;
-    while (start < it->text.len) {
-        end = mb_str_advance_char(it->text, start, &ch);
-        if (!mb_char_is_whitespace(ch)) { break; }
-        start = end;
+    text = mb_chars_trim_matches(text, mb_char_is_whitespace, NULL, 0u, !back, back);
+    remaining = text;
+    for (;;) {
+        MbChars before = remaining;
+        bool more = back ? mb_chars_next_back(&remaining, &ch) : mb_chars_next(&remaining, &ch);
+        if (more && !mb_char_is_whitespace(ch)) { continue; }
+        it->text = (MbStrSlice){ remaining.ptr, remaining.len };
+        if (text.len == 0u) { return false; }
+        *out = (MbStrSlice){ back ? text.ptr + before.len : text.ptr, text.len - before.len };
+        return true;
     }
-    if (start == it->text.len) { return false; }
-    end = start;
-    while (end < it->text.len) {
-        size_t next = mb_str_advance_char(it->text, end, &ch);
-        if (mb_char_is_whitespace(ch)) { break; }
-        end = next;
-    }
-    it->cursor = end;
-    *out = mb_str_slice_substr(it->text, start, end);
-    return true;
 }
 
 static inline MbStrSlice MbLocation__file_slice(const MbLocation *self) {

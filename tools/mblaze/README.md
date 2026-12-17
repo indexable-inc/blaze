@@ -21,17 +21,19 @@ and runs serially on Windows.
 
 ## Build & Verify
 
-For a quick Stage-0 regression check, select one standalone fixture from
-`tools/mblaze/tests` by its filename without `.rs`.
+For a quick Stage-0 regression check, pass one or more standalone fixture
+names from `tools/mblaze/tests` without `.rs`. Make validates the entire list
+before building, then runs the fixtures in order.
 
 ```sh
-make -j2 -C tools/mblaze test-stage0-case CASE=31_emit_c99_slices OUT=/tmp/blaze-stage-out/gated
+make -j2 -C tools/mblaze test-stage0-case CASE="31_emit_c99_slices 85_core_views" OUT=/tmp/blaze-stage-out/gated
 ```
 
 Make reuses the Stage-0 compiler at `OUT` while its sources, headers and
 Makefile are current. Use a separate `OUT` when changing compiler flags.
-Each run emits fresh C in a private directory, compiles and runs it at
-`-O0` and `-O1`, and checks for zero exits and identical stdout. The first
+Each run emits fresh C in a private directory, compiles and runs it with
+the runtime shim and `SANFLAGS` at `-O0` and `-O1`, and checks for zero
+exits and identical stdout. The first
 failure stops the check. This skips the workspace graph and Stage-1 build.
 Use `test-ladder` for external crates and expected stdout, and `test-host`
 for host and exit-code fixtures.
@@ -58,10 +60,19 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion 
   tools/mblaze/src/parser.c \
   tools/mblaze/src/resolve.c tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run full suite (27/27 tests incl. 37 real crates live + 16 leaf .o + 39 full real crates .o + 5-mod harness)
+# 2. Run the Stage-0 fixtures and real-crate ladder at all three optimization levels.
+# The final argument supplies flags for generated C and the runtime shim.
+# Each run compiles runtime/mblaze_std_shim.c once and links its object into
+# every Stage-0 fixture. At -O0, 39_generic_inference retains calls to
+# mb_global_allocate and mb_global_deallocate in unused Allocator methods.
+# The verifier links with -pthread -lm and adds -ldl on Linux for dlsym.
+mblaze_bin=${OUT:-/tmp/mblaze}
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
-/tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
+for opt in -O0 -O1 -O2; do
+  UBSAN_OPTIONS=halt_on_error=1 /tmp/verify_stage0 --ladder "$mblaze_bin" tools/mblaze cc \
+    "$opt -fsanitize=address,undefined" || exit 1
+done
 
 # 3. Run zero-dep DDC SHA-256 chain verifier across all 82 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
@@ -126,8 +137,9 @@ lists a package followed by its direct dependencies with the bootstrap features
 enabled. Use package names even for renamed imports. When manifests change,
 review the affected rows against the manifests and update the active
 `package/feature` entries in [stage1_graph.awk](tests/stage1_graph.awk).
-`test-ladder` runs the workspace driver's `--stage1` cases and compares
-packages, edges and features with `--print-graph-deps` in any dependency order.
+Run `make -C tools/mblaze test-stage1-graph OUT=/tmp/mblaze-fast` after a rebase
+to compare packages, edges and features with `--print-graph-deps` in any dependency
+order. `test-ladder` runs this check before the workspace driver's `--stage1` cases.
 
 From the repository root, summarize the fixture before updating the package
 counts in the Makefile and `tests/test_workspace.c`. Each row contributes
@@ -137,6 +149,10 @@ one package and one edge per remaining field.
 awk '{ edges += NF - 1 } $1 == "blaze-bootstrap" { direct = NF - 1 }
      END { print NR, "packages,", edges, "edges,", direct, "direct bootstrap dependencies" }' tools/mblaze/tests/stage1_graph.txt
 ```
+
+Run `make -C tools/mblaze test-stage1-main OUT=/tmp/mblaze-fast SANFLAGS=`
+to check the bootstrap executable and emit four C shards with its workspace
+dependencies. The target removes the temporary shards beside `OUT` on exit.
 
 To time an older compiler against a new build, run this from the repository root.
 
@@ -324,6 +340,32 @@ compiler at `OUT` and leaves `<OUT>_<crate>.c` and `<OUT>_<crate>.o` for inspect
   `or_else`/`unwrap_or_default`/`is_some_and`/`is_none_or`), `Iterator` (`map`/`find`/`all`/
   `position`/`rposition`/`eq`/`from_fn`), `memchr`, and C99 `core` prelude (`runtime/mblaze_core.h`
   + `runtime/mblaze_rt.h`).
+
+### Check Stage-1 resolution and shard emission
+
+From the repository root, finish source edits before starting the incremental
+build. Run it again if files changed during compilation. Use a dedicated
+absolute `OUT` per worktree. Each run writes fresh C shards beside the compiler
+and stops before compiling or linking them.
+
+```sh
+(
+  set -eu
+  OUT=${OUT:-/tmp/mblaze-fast}
+  make -C tools/mblaze -j4 mblaze-parallel OUT="$OUT" SANFLAGS=
+  crate=crates/blaze-bootstrap
+  "$OUT" --workspace "$crate" --check "$crate/src/main.rs"
+  shards=$(mktemp -d "$OUT.shards.XXXXXX")
+  "$OUT" --workspace "$crate" --emit-shards "$shards" "$crate/src/main.rs"
+  test -s "$shards/shards.list"
+)
+```
+
+If `--check` passes but `--emit-shards` rejects a move through `*ptr`, look
+for `dereferenced type` in the diagnostic. For a named type, check whether
+the parser preserved a block-local `#[derive(Copy)]`. For a generic method,
+verify that the concrete type satisfies `T: Copy` before the resolver selects
+a blanket impl. A non-Copy type may have its own implementation.
 
 ### Check individual Stage-1 objects
 
