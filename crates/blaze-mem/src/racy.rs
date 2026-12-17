@@ -1,7 +1,9 @@
 //! Copies over memory that another thread, or the kernel, may change while the copy runs: the
 //! store's buffer pool reads a page optimistically
-//! while the evictor may give it back (`MADV_DONTNEED`, `MADV_FREE_REUSABLE`) and a loader
-//! may read a file into it again. A plain `&[u8]` read there would be a data race, which Rust
+//! while Linux may discard it with `MADV_DONTNEED` and a loader may refill it.
+//! On macOS, `MADV_FREE_REUSABLE` requires all users to retire first, even
+//! atomic readers. As with Windows decommit, exclude copies until reuse and
+//! initialize the bytes before admitting readers. A plain `&[u8]` read there would be a data race, which Rust
 //! leaves undefined. Every access here uses the same atomic width. An unaligned subrange can
 //! overlap the middle of another copy, where mixing byte and word atomics would be undefined.
 //! The caller says whether the bytes are good, as a seqlock does: it reads its page's state
@@ -10,8 +12,8 @@
 //!
 //! What writes such memory in Rust while a reader may copy it writes through [`zero`] and
 //! [`copy_in`], so both sides are atomic: the loader's zeroing of what a short read left of a run.
-//! Writes by the kernel (a read completing into the pages, a `madvise` dropping them) are outside
-//! the program, and atomic loads observe them as some value.
+//! Kernel updates require a separate platform guarantee that concurrent byte loads
+//! remain valid. A seqlock retry cannot repair an invalid memory access.
 //!
 //! The store's optimistic reads are 16 to 96 bytes.
 
@@ -22,14 +24,15 @@ use core::sync::atomic::{AtomicU8, Ordering};
 ///
 /// # Safety
 ///
-/// `[from, from + out.len())` is initialized, disjoint from `out`, and mapped readable
-/// and writable for the whole call. This excludes evicted pages on Windows. Every write
-/// that may race the copy is byte-atomic ([`zero`], [`copy_in`]) or the kernel's.
+/// For a nonempty copy, `from` must have read/write provenance for the entire
+/// initialized range in one live allocation disjoint from `out`. Keep it mapped
+/// throughout (no Windows decommit or macOS reusable advice). Racing Rust writes must use `AtomicU8`.
+/// Kernel updates must permit concurrent atomic byte loads on this platform.
 #[inline]
 pub unsafe fn copy_out(from: *const u8, out: &mut [u8]) {
     for (at, byte) in out.iter_mut().enumerate() {
-        // SAFETY: `from + at` is inside the range the caller says is mapped readable and
-        // writable; every racing write to it is atomic or the kernel's.
+        // SAFETY: at < out.len() within the caller's initialized read/write
+        // range. AtomicU8 has byte alignment and the caller permits atomic loads.
         *byte = unsafe { AtomicU8::from_ptr(from.add(at).cast_mut()) }.load(Ordering::Relaxed);
     }
 }
@@ -39,12 +42,15 @@ pub unsafe fn copy_out(from: *const u8, out: &mut [u8]) {
 ///
 /// # Safety
 ///
-/// `[to, to + bytes.len())` is mapped readable and writable for the whole call, and nothing holds
-/// a plain reference to it (a pinned `&[u8]`) meanwhile. Concurrent Rust accesses use `AtomicU8`.
+/// For nonempty writes, `to` must have read/write provenance for the entire
+/// destination in one live allocation, disjoint from `bytes`. Keep the range
+/// mapped, reclaimed for use and free of plain references throughout. Concurrent accesses must use
+/// `AtomicU8`, and readers may load only initialized bytes.
 #[inline]
 pub unsafe fn copy_in(to: *mut u8, bytes: &[u8]) {
     for (at, &byte) in bytes.iter().enumerate() {
-        // SAFETY: `to + at` is inside the range the caller says is mapped and unreferenced.
+        // SAFETY: at < bytes.len() within the caller's writable atomic-only
+        // range. AtomicU8 has byte alignment.
         unsafe { AtomicU8::from_ptr(to.add(at)) }.store(byte, Ordering::Relaxed);
     }
 }
@@ -54,11 +60,12 @@ pub unsafe fn copy_in(to: *mut u8, bytes: &[u8]) {
 ///
 /// # Safety
 ///
-/// As for [`copy_in`].
+/// As for [`copy_in`] with a destination of `len` bytes, at most `isize::MAX`.
 #[inline]
 pub unsafe fn zero(to: *mut u8, len: usize) {
     for at in 0..len {
-        // SAFETY: `to + at` is inside the range the caller says is mapped and unreferenced.
+        // SAFETY: at < len <= isize::MAX within the caller's writable
+        // atomic-only range. AtomicU8 has byte alignment.
         unsafe { AtomicU8::from_ptr(to.add(at)) }.store(0, Ordering::Relaxed);
     }
 }
@@ -86,13 +93,13 @@ mod tests {
         // test reaches, through `at` alone until the copies end.
         unsafe { copy_in(at, &bytes) };
         let mut out = vec![0u8; bytes.len()]; // alloc: a test's copy
-        // SAFETY: as above.
+        // SAFETY: copy_in initialized this range and out is a separate vector.
         unsafe { copy_out(at, &mut out) };
         assert_eq!(out, bytes);
         let end = offset + bytes.len();
         assert!(buffer[..offset].iter().chain(&buffer[end..]).all(|&it| it == 0xEE), "outside moved");
         let at = buffer.as_mut_ptr().wrapping_add(offset);
-        // SAFETY: as above.
+        // SAFETY: fresh exclusive pointer into buffer, offset + length <= 95.
         unsafe { zero(at, bytes.len()) };
         assert!(buffer[offset..end].iter().all(|&it| it == 0), "zeroed");
         assert!(buffer[..offset].iter().chain(&buffer[end..]).all(|&it| it == 0xEE), "outside moved");

@@ -5,8 +5,6 @@
 //! (`openat`, `getdents64`, `read`) to classify bare-metal ConnectX (`mlx5`), AWS EFA, and
 //! Azure `mlx5` SR-IOV VFs without spawning processes or allocating heap memory.
 
-use core::sync::atomic::{Ordering, fence};
-
 use super::fs::{CWD, Entries, OpenFlags, getdents64, openat, read};
 use crate::{Errno, Path};
 
@@ -201,6 +199,22 @@ pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
     best
 }
 
+// Order normal and write-combining stores across the device boundary. Rust atomic
+// fences alone do not specify PCIe ordering (in particular, the Arm shareability domain).
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn order_device_stores() {
+    // SAFETY: these unprivileged store barriers touch no stack, registers or flags.
+    // Leave the compiler memory clobber in place on both architectures.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("dsb st", options(nostack, preserves_flags));
+    }
+}
+
 /// Writes an `mlx5` BlueFlame inline WQE/doorbell burst directly into a write-combining PCIe
 /// MMIO BlueFlame register (`bf_reg`) in 64-bit little-endian words.
 ///
@@ -213,8 +227,11 @@ pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
 /// `bf_reg` must point to a valid, exclusively-owned write-combining MMIO BlueFlame register
 /// mapped for the target `mlx5` UAR page with at least `wqe_bytes.len()` writable bytes, and
 /// `wqe_bytes` must encode a valid `mlx5` WQE control + data segment for the active QP.
+/// The device must accept aligned 64-bit stores without trapping, and the caller must
+/// keep all DMA buffers registered and synchronized through completion.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller provides an exclusive MMIO aperture and owns the WQE's DMA lifetime.
 pub unsafe fn write_blueflame_doorbell(bf_reg: *mut u8, wqe_bytes: &[u8]) -> Result<(), Errno> {
     if bf_reg.is_null()
         || (bf_reg as usize) & (MLX5_BF_ALIGNMENT - 1) != 0
@@ -227,7 +244,7 @@ pub unsafe fn write_blueflame_doorbell(bf_reg: *mut u8, wqe_bytes: &[u8]) -> Res
 
     // Ensure all prior host-memory WQE / SGE stores are globally visible to the ConnectX HCA
     // before ringing the PCIe MMIO BlueFlame doorbell.
-    fence(Ordering::Release);
+    order_device_stores();
 
     let words = wqe_bytes.len() >> 3;
     let mut i = 0usize;
@@ -242,17 +259,16 @@ pub unsafe fn write_blueflame_doorbell(bf_reg: *mut u8, wqe_bytes: &[u8]) -> Res
         let b6 = wqe_bytes.get(base.wrapping_add(6)).copied().unwrap_or(0);
         let b7 = wqe_bytes.get(base.wrapping_add(7)).copied().unwrap_or(0);
         let word = u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-        // SAFETY: `bf_reg` is non-null, 64-byte aligned (hence 8-byte aligned), and the caller
-        // guarantees `bf_reg..bf_reg + wqe_bytes.len()` is a valid exclusive write-combining MMIO
-        // BlueFlame register; `i < words` keeps `dst` strictly within bounds.
+        // SAFETY: i < words selects an aligned, nontrapping 8-byte store in the caller's
+        // exclusive MMIO range. Wrapping arithmetic needs no Rust allocation provenance.
         unsafe {
-            let dst = bf_reg.cast::<u64>().add(i);
+            let dst = bf_reg.cast::<u64>().wrapping_add(i);
             core::ptr::write_volatile(dst, word);
         }
         i = i.wrapping_add(1);
     }
 
-    // Drain write-combining store buffer in program order before returning to caller.
-    fence(Ordering::SeqCst);
+    // Order the burst before subsequent stores, including a lock handoff.
+    order_device_stores();
     Ok(())
 }

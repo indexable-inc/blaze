@@ -63,7 +63,7 @@ pub enum Stop {
     /// The room taken ([`FRAMES`] for a sample, the slice's length for
     /// `crate::backtrace::capture`): truncated, its deepest callers dropped.
     Depth,
-    /// The next record is not wholly inside the stack.
+    /// The next record is outside the stack or could not be read in full.
     Bounds,
     /// The next record is not [`ALIGN`]-aligned.
     Unaligned,
@@ -117,11 +117,23 @@ pub struct Walked {
 pub fn walk<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
     fp: u64,
     stack: Stack,
+    mut read: R,
+    plant: SamplePlant,
+) -> Walked {
+    walk_records(fp, stack, |at| Some((read(at), read(at.wrapping_add(8)))), plant)
+}
+
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn walk_records<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> Option<(u64, u64)>>(
+    fp: u64,
+    stack: Stack,
     read: R,
     plant: SamplePlant,
 ) -> Walked {
     let mut frames = [0u64; FRAMES];
-    let (depth, stop) = walk_with(fp, stack, read, plant, FRAMES, |at, ret| {
+    let (depth, stop) = walk_with_records(fp, stack, read, plant, FRAMES, |at, ret| {
         if let Some(slot) = frames.get_mut(at) {
             *slot = ret;
         }
@@ -132,7 +144,7 @@ pub fn walk<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
 /// [`walk`] into a room of `room` frames the caller holds: `put(index, return_address)` for
 /// each frame, nearest caller first, `index` below `room`; the frames put and why the walk
 /// stopped ([`Stop::Depth`] once `room` are taken). The one walk: [`walk`] is this into
-/// [`FRAMES`], and `crate::backtrace::capture` is this into the caller's slice. The same
+/// [`FRAMES`], and `crate::backtrace::capture` uses the same core with a fallible record read. The same
 /// contract on `read`: it is asked only for `at` and `at + 8` of a record with
 /// [`Stack::holds_record`] (unless `plant` is [`SamplePlant::WalkUnbounded`]).
 #[inline]
@@ -140,6 +152,25 @@ pub fn walk<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
 #[blaze::nopanic]
 pub fn walk_with<
     #[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64,
+    #[blaze::noalloc] #[blaze::nopanic] P: FnMut(usize, u64),
+>(
+    fp: u64,
+    stack: Stack,
+    mut read: R,
+    plant: SamplePlant,
+    room: usize,
+    put: P,
+) -> (usize, Stop) {
+    walk_with_records(fp, stack, |at| Some((read(at), read(at.wrapping_add(8)))), plant, room, put)
+}
+
+/// Read the two words together. A rejected or partial kernel copy ends the walk
+/// before the corresponding return address can be emitted.
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn walk_with_records<
+    #[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> Option<(u64, u64)>,
     #[blaze::noalloc] #[blaze::nopanic] P: FnMut(usize, u64),
 >(
     fp: u64,
@@ -166,8 +197,10 @@ pub fn walk_with<
         if (at & (ALIGN - 1)) != 0 {
             break Stop::Unaligned;
         }
-        let next = read(at);
-        let ret = read(at.wrapping_add(8)) & ADDRESS;
+        let Some((next, ret)) = read(at) else {
+            break Stop::Bounds;
+        };
+        let ret = ret & ADDRESS;
         if ret == 0 {
             break Stop::Ended;
         }
@@ -329,6 +362,22 @@ pub fn take<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
     top: u64,
     span: u64,
     tick: u64,
+    mut read: R,
+    plant: SamplePlant,
+) {
+    take_records(ring, parked, regs, top, span, tick, |at| Some((read(at), read(at.wrapping_add(8)))), plant);
+}
+
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn take_records<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> Option<(u64, u64)>>(
+    ring: &mut Ring,
+    parked: bool,
+    regs: Regs,
+    top: u64,
+    span: u64,
+    tick: u64,
     read: R,
     plant: SamplePlant,
 ) {
@@ -336,7 +385,7 @@ pub fn take<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
         ring.parked_tick();
         return;
     }
-    let walked = walk(regs.fp, Stack { low: regs.sp, high: top }, read, plant);
+    let walked = walk_records(regs.fp, Stack { low: regs.sp, high: top }, read, plant);
     ring.offer(Sample { pc: regs.pc & ADDRESS, frames: walked.frames, depth: walked.depth, stop: walked.stop, span, tick });
 }
 
@@ -555,6 +604,14 @@ mod tests {
     }
 
     const BASE: u64 = 0x1000;
+
+    #[test]
+    fn an_unreadable_record_cannot_publish_a_partial_frame() {
+        let stack = Stack { low: BASE, high: BASE + 32 };
+        let read = |at| if at == BASE { Some((BASE + 16, 42)) } else { None };
+        let walked = super::walk_records(BASE, stack, read, SamplePlant::None);
+        assert_eq!((walked.depth, walked.frames[0], walked.frames[1], walked.stop), (1, 42, 0, Stop::Bounds));
+    }
 
     #[test]
     fn a_chain_ends_at_zero() {

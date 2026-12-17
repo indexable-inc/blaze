@@ -38,9 +38,52 @@
         "crates/blaze-sys/src/sample.rs",
         "crates/blaze-sys/src/windows/fs.rs"
       ]
+    },
+    {
+      "lane": "H135",
+      "severity": "P0",
+      "summary": "Miri-grade line-by-line unsafe audit across all 105 files (1408 -> 1330 unsafe sites, -78 net eliminated)",
+      "mechanism": "Audited all 1,408 unsafe sites across Linux, POSIX, macOS, Windows, bulk_io, and hypervisor modules; eliminated 78 unnecessary sites and hardened 170+ FFI/ABI/lifetime sites: corrected Linux SENDMSG_ZC/RECV_ZC opcodes, mount-ID/mincore/fanotify/io_uring/XDP/RDMA/KVM/confine/seccomp bounds, confined Linux pt_tls/backtrace fallbacks, bulk_io cleanup loops and slab identity; fixed Darwin variadic ioctl via dlsym variadic fn-ptr, Intel $INODE64 stat ABI, Mach port/register-count/timebase/signal-union/CMSG checks, libSystem-pinned dlclose, and TCP_ENABLE_ECN allowlist while preserving exact tools/ratchets/blaze-sys-libsystem.txt parity; hardened Windows OVERLAPPED/HANDLE/INVALID_HANDLE_VALUE/VirtualFree-0/16-byte-context/PE-read/module-pinning and WHPX ABI/GVA validation.",
+      "files": [
+        "crates/blaze-sys/src/backtrace.rs",
+        "crates/blaze-sys/src/bulk_io/linux.rs",
+        "crates/blaze-sys/src/bulk_io/slab.rs",
+        "crates/blaze-sys/src/bulk_io/windows.rs",
+        "crates/blaze-sys/src/facts.rs",
+        "crates/blaze-sys/src/hv_linux_kvm.rs",
+        "crates/blaze-sys/src/hv_macos.rs",
+        "crates/blaze-sys/src/hv_windows_whpx.rs",
+        "crates/blaze-sys/src/linux_net_abi.rs",
+        "crates/blaze-sys/src/macos.rs",
+        "crates/blaze-sys/src/macos_proc.rs",
+        "crates/blaze-sys/src/macos_sample.rs",
+        "crates/blaze-sys/src/posix/io/fd.rs",
+        "crates/blaze-sys/src/posix/io/mem.rs",
+        "crates/blaze-sys/src/posix/net.rs",
+        "crates/blaze-sys/src/posix/signal.rs",
+        "crates/blaze-sys/src/posix/thread/mach.rs",
+        "crates/blaze-sys/src/posix/thread/pthread.rs",
+        "crates/blaze-sys/src/power.rs",
+        "crates/blaze-sys/src/windows.rs",
+        "crates/blaze-sys/src/windows/fs.rs",
+        "crates/blaze-sys/src/windows/io.rs",
+        "crates/blaze-sys/src/windows/memory.rs",
+        "crates/blaze-sys/src/windows/system.rs",
+        "crates/blaze-sys/src/windows/threading.rs",
+        "crates/blaze-sys/src/windows/whpx.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "WhpxGuestMemoryVm::ram(&self) and create_vcpu(&self) allow host immutable RAM slice to coexist with guest vCPU execution",
+      "files": [
+        "crates/blaze-sys/src/hv_windows_whpx.rs"
+      ],
+      "blocked_by": "Requires changing receiver to &mut self in blaze-sys together with out-of-scope blaze-spawn/src/hv_windows_whpx.rs callers."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -49,6 +92,7 @@
   "conclusions": [
     "validate_write_ranges runs in O(N) on sorted non-overlapping slices (#3877).",
     "Linux sampler slot rollback/generation checks, RDMA probe_uverbs_present getdents64 loop/bounds, unaligned CMSG reads, Linux process/uring ownership, macOS Mach send refs, and Windows pending file-lock lifetimes are fixed (#3893).",
-    "Cross-crate seam verification (H74): Linux raw negative-to-positive errno conversion (linux/raw.rs), platform errno discrimination (errno.rs), Win32/Winsock and NTSTATUS conversion (win_pure.rs, windows.rs), single-close FD ownership (linux/fs.rs, posix/io/fd.rs), and Linux fdctl CLOEXEC are source-verified clean; blaze-core Effect::TruncateExisting/SyncExisting closed the prior TOCTOU note using existing blaze-sys primitives."
+    "Cross-crate seam verification (H74): Linux raw negative-to-positive errno conversion (linux/raw.rs), platform errno discrimination (errno.rs), Win32/Winsock and NTSTATUS conversion (win_pure.rs, windows.rs), single-close FD ownership (linux/fs.rs, posix/io/fd.rs), and Linux fdctl CLOEXEC are source-verified clean; blaze-core Effect::TruncateExisting/SyncExisting closed the prior TOCTOU note using existing blaze-sys primitives.",
+    "Miri-grade unsafe audit (H135): 1,408 unsafe sites audited across 105 files, 78 net eliminated (1,408 -> 1,330), Linux/POSIX/macOS/Windows/HV/bulk_io ABI, alignment, lifetime, and FD/HANDLE ownership hardened while preserving exact macOS libSystem ratchet parity and Linux confinement compatibility."
   ]
 }

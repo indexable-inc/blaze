@@ -55,10 +55,11 @@ pub fn socket_xdp(flags: SockFlags) -> Result<OwnedFd, Errno> {
 /// # Safety
 ///
 /// For [`XdpSockOpt::UmemReg`], `reg.addr..reg.addr + reg.len` must name a live, page-aligned
-/// readable/writable mapping that remains valid until the `AF_XDP` socket is closed and all
-/// associated rings are unmapped.
+/// readable/writable mapping until all sharing sockets, mappings and outstanding DMA are
+/// released. Access frames only while user-owned, initializing TX data before publication.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: callers retain UMEM and transfer frame ownership through the rings.
 pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errno> {
     let count_word: u32;
     let (name, ptr, len): (i32, usize, usize) = match opt {
@@ -86,9 +87,9 @@ pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errn
             )
         }
     };
-    // SAFETY: `ptr` points to `len` live initialized bytes (`u32` or `XdpUmemReg`) for the
+    // SAFETY: `ptr` names exactly `len` initialized bytes (u32 or padding-free XdpUmemReg) for the
     // duration of the syscall; for `UmemReg`, the caller guarantees the registered UMEM slab
-    // stays mapped while the socket owns it.
+    // remains live and synchronized through the last kernel or device access.
     raw::check(unsafe {
         raw::syscall5(nr::SETSOCKOPT, arg(socket), SOL_XDP as usize, name as usize, ptr, len)
     })
@@ -114,6 +115,10 @@ pub fn getsockopt_xdp_mmap_offsets(socket: Fd) -> Result<XdpMmapOffsets, Errno> 
             core::ptr::from_mut(&mut len) as usize,
         )
     })?;
+    // The legacy layout omits each ring's flags word, shifting all later offsets.
+    if len as usize != size_of::<XdpMmapOffsets>() {
+        return Err(Errno::Inval);
+    }
     Ok(offsets)
 }
 
@@ -144,10 +149,13 @@ pub fn bind_xdp(socket: Fd, addr: &SockaddrXdp) -> Result<(), Errno> {
 /// [`setsockopt_xdp`]. The returned mapping is shared with the kernel and must only be accessed
 /// using the SPSC atomic producer/consumer protocol at offsets reported by
 /// [`getsockopt_xdp_mmap_offsets`], and must be unmapped with `munmap` before releasing ownership.
+/// Check every offset, alignment and descriptor extent against `len` before access. Never
+/// borrow the whole ring exclusively while the kernel can access it.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller owns the configured ring's mapping, synchronization and teardown.
 pub unsafe fn mmap_xdp_ring(socket: Fd, len: usize, pgoff: u64) -> Result<NonNull<u8>, Errno> {
-    if len == 0 {
+    if len == 0 || len > isize::MAX as usize {
         return Err(Errno::Inval);
     }
     // SAFETY: `hint` is `None` so the kernel chooses a fresh non-overlapping mapping of `socket`

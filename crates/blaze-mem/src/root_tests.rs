@@ -27,11 +27,10 @@ fn root() -> Root {
 
 /// Writes `len` bytes of a pattern seeded by `seed` at `at`.
 fn fill(at: core::ptr::NonNull<u8>, len: usize, seed: u8) {
-    // SAFETY: the caller's block has at least `len` bytes, live, its own and reached by nothing
-    // else while this runs.
-    let bytes = unsafe { core::slice::from_raw_parts_mut(at.as_ptr(), len) };
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = seed.wrapping_add(i as u8);
+    for i in 0..len {
+        // SAFETY: each test owns this live layout-sized prefix exclusively. Raw writes
+        // initialize fresh allocation bytes without forming references to uninitialized u8s.
+        unsafe { at.as_ptr().add(i).write(seed.wrapping_add(i as u8)) };
     }
 }
 
@@ -97,7 +96,7 @@ fn alloc_grow_shrink_dealloc_keep_bytes_at_every_alignment() {
             unsafe {
                 alloc.deallocate(shrunk, small);
             }
-            // SAFETY: as above.
+            // SAFETY: `other` remains live with its original 48-byte, 16-aligned layout.
             unsafe { alloc.deallocate(other.cast(), Layout::from_size_align(48, 16).expect("a layout")) };
         }
     }
@@ -527,7 +526,7 @@ fn large_vec_doubling_churn_coalesces_and_purges_bounded_resident_bytes() {
     for i in 0..24usize {
         let b = r.alloc().allocate(big_layout).expect("4 MiB").cast::<u8>();
         // Touch first and last page so physical pages are faulted in before purge.
-        fill(b, page, i as u8);
+        fill(b, page.min(big_layout.size()), i as u8);
         // SAFETY: `b` is 4 MiB long, live.
         unsafe { b.as_ptr().add((4 << 20) - 1).write(i as u8) };
         let p = r.alloc().allocate(pin_layout).expect("pin").cast::<u8>();
@@ -636,17 +635,15 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
         // Stamp head, middle, and tail windows (bounded work even for 1 MiB blocks).
         let head = len.min(64);
         fill(ptr, head, seed);
-        if len > 128 {
+        if len >= 192 {
             let mid = len / 2;
-            // SAFETY: `mid + 32 <= len` inside the live block.
-            let mid_ptr = unsafe { core::ptr::NonNull::new_unchecked(ptr.as_ptr().add(mid)) };
+            let mid_ptr = core::ptr::NonNull::new(ptr.as_ptr().wrapping_add(mid)).expect("inside block");
             fill(mid_ptr, 32, seed.wrapping_add(17));
         }
         if len > 64 {
             let tail = (len - 64).min(64);
             let tail_off = len - tail;
-            // SAFETY: `tail_off + tail == len` inside the live block.
-            let tail_ptr = unsafe { core::ptr::NonNull::new_unchecked(ptr.as_ptr().add(tail_off)) };
+            let tail_ptr = core::ptr::NonNull::new(ptr.as_ptr().wrapping_add(tail_off)).expect("inside block");
             fill(tail_ptr, tail, seed.wrapping_add(31));
         }
     }
@@ -657,17 +654,15 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
         }
         let head = len.min(64);
         assert!(holds(ptr, head, seed), "head corrupted for len={len}");
-        if len > 128 {
+        if len >= 192 {
             let mid = len / 2;
-            // SAFETY: `mid + 32 <= len` inside the live block.
-            let mid_ptr = unsafe { core::ptr::NonNull::new_unchecked(ptr.as_ptr().add(mid)) };
+            let mid_ptr = core::ptr::NonNull::new(ptr.as_ptr().wrapping_add(mid)).expect("inside block");
             assert!(holds(mid_ptr, 32, seed.wrapping_add(17)), "mid corrupted for len={len}");
         }
         if len > 64 {
             let tail = (len - 64).min(64);
             let tail_off = len - tail;
-            // SAFETY: `tail_off + tail == len` inside the live block.
-            let tail_ptr = unsafe { core::ptr::NonNull::new_unchecked(ptr.as_ptr().add(tail_off)) };
+            let tail_ptr = core::ptr::NonNull::new(ptr.as_ptr().wrapping_add(tail_off)).expect("inside block");
             assert!(holds(tail_ptr, tail, seed.wrapping_add(31)), "tail corrupted for len={len}");
         }
     }
@@ -790,7 +785,7 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
             if step == steps / 2 {
                 for entry in live.drain(..) {
                     verify_stamp(entry.ptr, entry.layout.size(), entry.seed);
-                    // SAFETY: live entry.
+                    // SAFETY: draining returns each live block once with its current layout.
                     unsafe { r.alloc().deallocate(entry.ptr, entry.layout) };
                 }
                 live_bytes_oracle = 0;
@@ -805,7 +800,7 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
 
         for entry in live.drain(..) {
             verify_stamp(entry.ptr, entry.layout.size(), entry.seed);
-            // SAFETY: live entry.
+            // SAFETY: draining returns each live block once with its current layout.
             unsafe { r.alloc().deallocate(entry.ptr, entry.layout) };
         }
         r.verify_large_invariants();
@@ -842,7 +837,7 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
     thread::scope(|scope| {
         for tid in 0..WORKERS {
             scope.spawn(move || {
-                let mut state = 0xA076_1D64_78BD_642Fu64 ^ ((tid as u64 + 1) * 0xE703_7ED1_A0B4_28DBu64);
+                let mut state = 0xA076_1D64_78BD_642Fu64 ^ (tid as u64 + 1).wrapping_mul(0xE703_7ED1_A0B4_28DBu64);
                 let mut next = || {
                     state ^= state << 13;
                     state ^= state >> 7;
@@ -864,7 +859,8 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
                         let ptr = shared.allocate(layout).expect("alloc").cast::<u8>();
                         assert_eq!(ptr.addr().get() % align, 0);
                         let seed = ((tid ^ step) & 0xff) as u8;
-                        let head = size.min(64);
+                        // Reserve a separate last byte even for the 16-byte class.
+                        let head = (size - 1).min(64);
                         fill(ptr, head, seed);
                         // SAFETY: last byte is inside live block of `size` bytes.
                         unsafe { ptr.as_ptr().add(size - 1).write(seed.wrapping_add(0x7F)) };
@@ -872,11 +868,11 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
                     } else if op < 8 {
                         let idx = (next() as usize) % held.len();
                         let (ptr, old_layout, seed) = held[idx];
-                        let old_head = old_layout.size().min(64);
+                        let old_head = (old_layout.size() - 1).min(64);
                         assert!(holds(ptr, old_head, seed));
                         let new_size = sizes[(next() as usize) % sizes.len()];
                         let new_layout = Layout::from_size_align(new_size, old_layout.align()).expect("layout");
-                        let keep = old_layout.size().min(new_size).min(64);
+                        let keep = old_head.min(new_size);
                         let new_ptr = if new_size >= old_layout.size() {
                             // SAFETY: live block, `new_size >= old_size`.
                             unsafe { shared.grow(ptr, old_layout, new_layout) }.expect("grow").cast::<u8>()
@@ -886,15 +882,15 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
                         };
                         assert!(holds(new_ptr, keep, seed));
                         let new_seed = seed.wrapping_add(3);
-                        fill(new_ptr, new_size.min(64), new_seed);
+                        fill(new_ptr, (new_size - 1).min(64), new_seed);
                         // SAFETY: last byte is inside live block of `new_size` bytes.
                         unsafe { new_ptr.as_ptr().add(new_size - 1).write(new_seed.wrapping_add(0x7F)) };
                         held[idx] = (new_ptr, new_layout, new_seed);
                     } else {
                         let idx = (next() as usize) % held.len();
                         let (ptr, layout, seed) = held.remove_swap(idx);
-                        assert!(holds(ptr, layout.size().min(64), seed));
-                        // SAFETY: last byte is inside live block.
+                        assert!(holds(ptr, (layout.size() - 1).min(64), seed));
+                        // SAFETY: allocation and every resize stamp the live final byte before insertion.
                         let last = unsafe { ptr.as_ptr().add(layout.size() - 1).read() };
                         assert_eq!(last, seed.wrapping_add(0x7F));
                         // SAFETY: live block from `shared`.
@@ -902,7 +898,7 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
                     }
                 }
                 for (ptr, layout, seed) in held.drain(..) {
-                    assert!(holds(ptr, layout.size().min(64), seed));
+                    assert!(holds(ptr, (layout.size() - 1).min(64), seed));
                     // SAFETY: live block from `shared`.
                     unsafe { shared.deallocate(ptr, layout) };
                 }

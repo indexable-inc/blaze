@@ -7,103 +7,19 @@
 //!   [`BBox`], and typed frame allocations that cannot escape the closure.
 //! - [`with_region`]: runs a `for<'r>` closure over a [`Frame`], resetting and trimming committed
 //!   memory down to `keep_committed` on exit or panic unwind via [`Frame::reset_guard`].
-//! - [`with_nested_region`] & [`LexicalRegion::nested`]: zero-cost nested sub-regions using
-//!   [`Frame::mark`] and [`Frame::reset_to`], rolling back only inner allocations on exit or unwind.
+//! - [`with_nested_region`] & [`LexicalRegion::nested`]: exclusive sub-regions that roll back
+//!   only inner allocations on exit or unwind.
 //! - [`region!`]: bind `with alloc = r.alloc() { ... }` inside the region to grow
 //!   [`blaze_own::cap::Vec`] and [`blaze_own::cap::String`] in its frame.
 
-use core::alloc::{AllocError, Allocator, Layout};
-use core::{
-    fmt,
-    marker::PhantomData,
-    ptr::NonNull,
-};
+use core::{fmt, marker::PhantomData};
 
-use blaze_own::{Alloc, BBox, Box as OwnBox, Bump, BumpAlloc, Headed, Header};
+use blaze_own::{Alloc, BBox, Box as OwnBox, Bump};
 
 use crate::frame::{Frame, Marker};
 
-/// `#[repr(C)]` wrapper placing a [`Header`] ahead of `&'f mut Frame` so [`LexicalRegion`] can
-/// hand out one-word [`Alloc`] and [`Bump`] handles while retaining exclusive frame ownership
-/// for nested [`Frame::mark`] / [`Frame::reset_to`] sub-regions.
-#[repr(C)]
-struct ErasedMutFrame<'f> {
-    /// First field so `ErasedMutFrame` satisfies [`Headed`] invariant 1.
-    header: Header,
-    frame: &'f mut Frame,
-}
-
-impl<'f> ErasedMutFrame<'f> {
-    #[inline]
-    fn new(frame: &'f mut Frame) -> Self {
-        Self { header: Header::of::<Self>(), frame }
-    }
-}
-
-// SAFETY: every method forwards directly to `self.frame`, whose `Allocator` implementation
-// upholds all layout, alignment, and memory validity guarantees.
-unsafe impl Allocator for ErasedMutFrame<'_> {
-    #[inline]
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.frame.allocate(layout)
-    }
-
-    #[inline]
-    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.frame.allocate_zeroed(layout)
-    }
-
-    #[inline]
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: caller upholds `Allocator::deallocate`'s contract for `ptr` and `layout`
-        // allocated from this frame.
-        unsafe { self.frame.deallocate(ptr, layout) }
-    }
-
-    #[inline]
-    unsafe fn grow(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: caller upholds `Allocator::grow`'s contract for `ptr`, `old`, and `new`.
-        unsafe { self.frame.grow(ptr, old, new) }
-    }
-
-    #[inline]
-    unsafe fn grow_zeroed(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: caller upholds `Allocator::grow_zeroed`'s contract for `ptr`, `old`, and `new`.
-        unsafe { self.frame.grow_zeroed(ptr, old, new) }
-    }
-
-    #[inline]
-    unsafe fn shrink(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: caller upholds `Allocator::shrink`'s contract for `ptr`, `old`, and `new`.
-        unsafe { self.frame.shrink(ptr, old, new) }
-    }
-}
-
-// SAFETY: `ErasedMutFrame` is `#[repr(C)]` with private first field `header: Header::of::<Self>()`,
-// never mutated after construction; every `Alloc`/`Bump` borrows `&self`, keeping it pinned.
-unsafe impl Headed for ErasedMutFrame<'_> {}
-
-// SAFETY: all allocations go directly to `Frame`, which implements `BumpAlloc` and reclaims
-// everything in bulk on reset, marker rollback, or drop.
-unsafe impl BumpAlloc for ErasedMutFrame<'_> {}
-
 /// Unwind-safe guard that resets and trims `frame` via [`Frame::reset_guard`] on drop while
-/// exposing `&mut Frame` for [`ErasedMutFrame`] and nested marker rollbacks during the region body.
+/// retaining exclusive access for nested marker rollbacks.
 struct RegionResetGuard<'f> {
     frame: &'f mut Frame,
     keep_committed: usize,
@@ -116,18 +32,6 @@ impl Drop for RegionResetGuard<'_> {
     }
 }
 
-/// Unwind-safe guard that rolls a [`Frame`] back to `marker` via [`Frame::reset_to`] on drop.
-struct MarkerGuard<'f> {
-    frame: &'f mut Frame,
-    marker: Marker,
-}
-
-impl Drop for MarkerGuard<'_> {
-    fn drop(&mut self) {
-        self.frame.reset_to(self.marker);
-    }
-}
-
 /// A lexically scoped bump region with invariant lifetime `'r`.
 ///
 /// Created only inside higher-ranked closures ([`with_region`], [`with_nested_region`],
@@ -135,7 +39,8 @@ impl Drop for MarkerGuard<'_> {
 /// prove at compile time that nothing allocated through [`LexicalRegion::alloc`],
 /// [`LexicalRegion::bump`], or any container helper can escape the lexical region.
 pub struct LexicalRegion<'r> {
-    erased: ErasedMutFrame<'r>,
+    // Frame already carries its allocator header. Reborrow it only for the handle lifetime.
+    frame: &'r mut Frame,
     _invariant: PhantomData<fn(&'r ()) -> &'r ()>,
 }
 
@@ -143,27 +48,27 @@ impl LexicalRegion<'_> {
     /// One-word erased [`Alloc`] handle bound to this lexical region.
     #[inline]
     pub fn alloc(&self) -> Alloc<'_> {
-        Alloc::of(&self.erased)
+        Alloc::of(self.frame())
     }
 
     /// One-word [`Bump`] handle bound to this lexical region, supporting `into_bump_slice` /
     /// `into_bump_str` / `into_bump_ref`.
     #[inline]
     pub fn bump(&self) -> Bump<'_> {
-        Bump::of(&self.erased)
+        Bump::of(self.frame())
     }
 
     /// One-word branded [`blaze_own::Arena`] bound to this region. Its `alloc()` supplies
     /// the frame's allocation capability, and the arena itself supports bump teardown.
     #[inline]
     pub fn arena(&self) -> blaze_own::Arena<'_> {
-        self.erased.frame.arena()
+        self.frame.arena()
     }
 
     /// Shared view of the underlying [`Frame`].
     #[inline]
     pub fn frame(&self) -> &Frame {
-        self.erased.frame
+        self.frame
     }
 
     /// Places `value` in this region; its storage is reclaimed in bulk when the region exits.
@@ -174,7 +79,7 @@ impl LexicalRegion<'_> {
         reason = "each bump allocation returns fresh, disjoint memory in the frame"
     )]
     pub fn alloc_val<T>(&self, value: T) -> &mut T {
-        self.erased.frame.alloc(value)
+        self.frame.alloc(value)
     }
 
     /// Copies `values` into this region.
@@ -185,7 +90,7 @@ impl LexicalRegion<'_> {
         reason = "each bump allocation returns fresh, disjoint memory in the frame"
     )]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &mut [T] {
-        self.erased.frame.alloc_slice_copy(values)
+        self.frame.alloc_slice_copy(values)
     }
 
     /// Allocates `len` values initialized by `f(0)`, `f(1)`, ..., in this region.
@@ -196,7 +101,7 @@ impl LexicalRegion<'_> {
         reason = "each bump allocation returns fresh, disjoint memory in the frame"
     )]
     pub fn alloc_slice_fill_with<T>(&self, len: usize, f: impl FnMut(usize) -> T) -> &mut [T] {
-        self.erased.frame.alloc_slice_fill_with(len, f)
+        self.frame.alloc_slice_fill_with(len, f)
     }
 
     /// Copies `text` into this region.
@@ -207,7 +112,7 @@ impl LexicalRegion<'_> {
         reason = "each bump allocation returns fresh, disjoint memory in the frame"
     )]
     pub fn alloc_str(&self, text: &str) -> &mut str {
-        self.erased.frame.alloc_str(text)
+        self.frame.alloc_str(text)
     }
 
     /// Boxes `value` in this region as a [`BBox`].
@@ -219,34 +124,34 @@ impl LexicalRegion<'_> {
     /// Bytes currently in use in the underlying frame.
     #[inline]
     pub fn used(&self) -> usize {
-        self.erased.frame.used()
+        self.frame.used()
     }
 
     /// Committed bytes currently held by the underlying frame.
     #[inline]
     pub fn committed(&self) -> usize {
-        self.erased.frame.committed()
+        self.frame.committed()
     }
 
     /// Peak bytes used in the underlying frame since its last reset.
     #[inline]
     pub fn peak(&self) -> usize {
-        self.erased.frame.peak()
+        self.frame.peak()
     }
 
     /// Captures a [`Marker`] at the frame's current cursor.
     #[inline]
     pub fn mark(&self) -> Marker {
-        self.erased.frame.mark()
+        self.frame.mark()
     }
 
-    /// Opens a zero-cost nested sub-region using [`Frame::mark`] and [`Frame::reset_to`].
+    /// Opens a nested sub-region with an exclusive rollback guard.
     ///
     /// Every allocation made inside `f` is rolled back on return or unwind while preserving all
     /// outer allocations made before this call.
     #[inline]
     pub fn nested<R>(&mut self, f: impl for<'inner> FnOnce(LexicalRegion<'inner>) -> R) -> R {
-        with_nested_region(self.erased.frame, f)
+        with_nested_region(self.frame, f)
     }
 }
 
@@ -272,18 +177,14 @@ pub fn with_region<R>(
     f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
 ) -> R {
     let guard = RegionResetGuard { frame, keep_committed };
-    let region = LexicalRegion {
-        erased: ErasedMutFrame::new(&mut *guard.frame),
-        _invariant: PhantomData,
-    };
+    let region = LexicalRegion { frame: &mut *guard.frame, _invariant: PhantomData };
     f(region)
 }
 
-/// Runs `f` inside a zero-cost nested sub-region of `outer` using [`Frame::mark`] and
-/// [`Frame::reset_to`].
+/// Runs `f` inside a nested sub-region of `outer` with an exclusive rollback guard.
 ///
-/// Exclusive `&mut Frame` access is required both by [`Frame::reset_to`] and for borrow soundness
-/// so the closure cannot capture `outer` and leak post-marker allocations across the rollback.
+/// Exclusive `&mut Frame` access prevents the closure from capturing `outer` and leaking
+/// post-marker allocations across the rollback.
 /// On return or panic unwind, the cursor rolls back to the entry marker while preserving every
 /// outer allocation made before this call.
 #[inline]
@@ -291,12 +192,8 @@ pub fn with_nested_region<R>(
     outer: &mut Frame,
     f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
 ) -> R {
-    let marker = outer.mark();
-    let guard = MarkerGuard { frame: outer, marker };
-    let region = LexicalRegion {
-        erased: ErasedMutFrame::new(&mut *guard.frame),
-        _invariant: PhantomData,
-    };
+    let guard = outer.marker_guard();
+    let region = LexicalRegion { frame: &mut *guard.frame, _invariant: PhantomData };
     f(region)
 }
 
@@ -435,7 +332,7 @@ mod tests {
             let used_after_outer = outer.used();
             assert!(used_after_outer > 0);
 
-            // Inner `region!` over `outer` uses marker rollback (`Frame::mark` + `Frame::reset_to`).
+            // Inner `region!` over `outer` uses the exclusive rollback guard.
             let inner_sum = region!(outer => inner {
                 with alloc = inner.alloc() {
                     let bump = inner.bump();
@@ -467,6 +364,26 @@ mod tests {
         assert_eq!(total, 60 + (63 * 64 / 2) + 7);
         assert_eq!(frame.used(), 0);
         assert!(frame.committed() <= CHUNK);
+    }
+
+    #[test]
+    fn nested_rollback_survives_public_cut_history_compaction() {
+        let mut frame = Frame::new(Tag::Other).expect("reserve test frame");
+        let start = frame.mark();
+        frame.alloc(0u8);
+        frame.reset_to(start);
+        frame.alloc(1u8);
+        let before = frame.used();
+        with_nested_region(&mut frame, |mut outer| {
+            for _ in 0..20 {
+                outer.alloc_val(2u8);
+                outer.nested(|inner| {
+                    inner.alloc_val(3u8);
+                    let _ = inner.mark();
+                });
+            }
+        });
+        assert_eq!(frame.used(), before);
     }
 
     #[test]

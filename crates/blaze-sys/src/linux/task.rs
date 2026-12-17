@@ -384,8 +384,34 @@ impl Stat {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn zeroed() -> Stat {
-        // SAFETY: every field is an integer or an array of them, for which zero bytes are valid.
-        unsafe { core::mem::zeroed() }
+        Stat {
+            st_dev: 0,
+            st_ino: 0,
+            st_nlink: 0,
+            st_mode: 0,
+            st_uid: 0,
+            st_gid: 0,
+            #[cfg(target_arch = "x86_64")]
+            __pad0: 0,
+            st_rdev: 0,
+            #[cfg(target_arch = "aarch64")]
+            __pad1: 0,
+            st_size: 0,
+            st_blksize: 0,
+            #[cfg(target_arch = "aarch64")]
+            __pad2: 0,
+            st_blocks: 0,
+            st_atime: 0,
+            st_atime_nsec: 0,
+            st_mtime: 0,
+            st_mtime_nsec: 0,
+            st_ctime: 0,
+            st_ctime_nsec: 0,
+            #[cfg(target_arch = "x86_64")]
+            __unused: [0; 3],
+            #[cfg(target_arch = "aarch64")]
+            __unused: [0; 2],
+        }
     }
 }
 
@@ -703,6 +729,8 @@ flag_set! {
 /// `mount(source, target, fstype, flags, data)`: a file system mounted on `target` (`None`
 /// for a source, kind or data the request does not use: a bind or a remount). Needs
 /// `CAP_SYS_ADMIN` in the mount namespace's user namespace: [`Errno::Perm`].
+/// Options must fit a base page including the NUL. Budget 4 KiB of stack on x86-64
+/// and 64 KiB on AArch64 for the kernel's page-sized options copy.
 /// replaces libc::mount
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -715,9 +743,27 @@ pub fn mount(
 ) -> Result<(), Errno> {
     let source = source.map_or(0, |it| it.as_ptr() as usize);
     let fstype = fstype.map_or(0, |it| it.as_ptr() as usize);
-    let data = data.map_or(0, |it| it.as_ptr() as usize);
-    // SAFETY: each string given is live and NUL-terminated (null for none), read by the
-    // kernel and not kept.
+    // copy_mount_options can read PAGE_SIZE bytes even past the first NUL. AArch64
+    // kernels support up to 64 KiB pages. Reject strings that could lose their NUL
+    // on the smallest supported kernel rather than silently mounting with fewer options.
+    const MAX_PAGE: usize = if cfg!(target_arch = "aarch64") { 65536 } else { 4096 };
+    let mut options: [u8; MAX_PAGE];
+    let data = match data {
+        None => 0,
+        Some(value) => {
+            let bytes = value.to_bytes_with_nul();
+            if bytes.len() > 4096 {
+                return Err(Errno::TooBig);
+            }
+            options = [0; MAX_PAGE];
+            for (dst, src) in options.iter_mut().zip(bytes.iter()) {
+                *dst = *src;
+            }
+            options.as_ptr() as usize
+        }
+    };
+    // SAFETY: all non-null names are live NUL-terminated strings. Non-null data
+    // points to a full initialized page or more. The kernel copies these inputs.
     raw::check(unsafe {
         raw::syscall5(nr::MOUNT, source, target.as_ptr() as usize, fstype, flags.bits() as usize, data)
     })

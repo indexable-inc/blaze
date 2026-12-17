@@ -17,6 +17,9 @@ use super::{returned, said};
 use crate::{Errno, Path, posix::types::pid_t};
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin unistd.h uses int pids and C pointers. Callers keep paths and argument
+// strings NUL-terminated, vectors null-ended and execv's environment stable.
+// The child must obey the post-fork restrictions below.
 unsafe extern "C" {
     /// `pid_t fork(void)` (unistd.h): a child with a copy of this process and only the calling
     /// thread; 0 in the child, its pid in the parent, -1 and `errno`. Until it execs or exits
@@ -78,6 +81,8 @@ pub use crate::macos::cold::getenv;
 pub use crate::macos::cold::unsetenv;
 
 #[cfg(target_os = "linux")]
+// SAFETY: stdlib.h accepts NUL-terminated names. Callers exclude environment mutation
+// while using borrowed results and all concurrent access during unsetenv.
 unsafe extern "C" {
     /// `char *getenv(const char *name)` (stdlib.h): returns a pointer to the environment value
     /// for `name` or null if unset, without allocating. Declaration only (never called from
@@ -158,14 +163,14 @@ pub use crate::linux::task::unshare as unshare_namespaces;
 /// `posix_spawnattr_t` (spawn.h, macOS): an opaque pointer `posix_spawnattr_init` fills.
 /// replaces libc::posix_spawnattr_t
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type posix_spawnattr_t = *mut core::ffi::c_void;
 
 /// `posix_spawn_file_actions_t` (spawn.h, macOS): an opaque pointer
 /// `posix_spawn_file_actions_init` fills.
 /// replaces libc::posix_spawn_file_actions_t
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type posix_spawn_file_actions_t = *mut core::ffi::c_void;
 
 /// `POSIX_SPAWN_SETSIGDEF` (spawn.h, macOS): the signals of `posix_spawnattr_setsigdefault`
@@ -181,6 +186,9 @@ pub const POSIX_SPAWN_SETSIGDEF: c_int = 0x0004;
 pub const POSIX_SPAWN_SETSIGMASK: c_int = 0x0008;
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin spawn.h uses pointer-sized handles. Callers pass exclusive init,
+// update and destroy slots, live initialized handles or null to spawn, a writable
+// optional pid, NUL-terminated strings and null-ended argv and envp.
 unsafe extern "C" {
     /// `int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *,
     /// const posix_spawnattr_t *, char *const argv[], char *const envp[])` (spawn.h): the
@@ -303,7 +311,7 @@ impl SpawnAttr {
     #[blaze::nopanic]
     pub fn new() -> Result<SpawnAttr, Errno> {
         let mut attr: posix_spawnattr_t = core::ptr::null_mut();
-        // SAFETY: as `SpawnActions::new`, for an attribute object.
+        // SAFETY: init writes one exclusive handle slot. Only success transfers ownership to Drop.
         returned(unsafe { posix_spawnattr_init(&raw mut attr) })?;
         Ok(SpawnAttr(attr))
     }
@@ -321,7 +329,7 @@ impl SpawnAttr {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn set_signal_defaults(&mut self, signals: &crate::posix::signal::sigset_t) -> Result<(), Errno> {
-        // SAFETY: as `set_flags`; `signals` is a live set the call copies.
+        // SAFETY: the initialized handle is exclusive and the call copies the borrowed signal set.
         returned(unsafe { posix_spawnattr_setsigdefault(&raw mut self.0, signals) })
     }
 
@@ -329,7 +337,7 @@ impl SpawnAttr {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn set_signal_mask(&mut self, mask: &crate::posix::signal::sigset_t) -> Result<(), Errno> {
-        // SAFETY: as `set_signal_defaults`.
+        // SAFETY: the initialized handle is exclusive and the call copies the borrowed mask.
         returned(unsafe { posix_spawnattr_setsigmask(&raw mut self.0, mask) })
     }
 
@@ -344,7 +352,7 @@ impl SpawnAttr {
 #[cfg(target_os = "macos")]
 impl Drop for SpawnAttr {
     fn drop(&mut self) {
-        // SAFETY: as `SpawnActions`' drop, for the attribute object.
+        // SAFETY: only successful init constructs this owner. Drop destroys its handle once.
         _ = unsafe { posix_spawnattr_destroy(&raw mut self.0) };
     }
 }
@@ -371,7 +379,7 @@ pub use crate::macos::cold::_NSGetEnviron;
 /// prior and post values), writes both `usize` words to a pipe, and terminates immediately
 /// via `SIGKILL` without allocating or taking locks.
 ///
-/// Pre-warms every function executed in the child before `fork()` so this works cleanly under
+/// Pre-warms the normal child path before `fork()` so this works cleanly under
 /// lazy slot JIT as well as AOT.
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -387,7 +395,7 @@ pub fn fork_atomic_swap(
 
     let (rd, wr) = sys_io::pipe()?;
     let wr_fd = wr.fd();
-    // Pre-warm every function executed in the child before `fork()` (lazy slot JIT) using a
+    // Pre-warm the normal child path before `fork()` (lazy slot JIT) using a
     // local atomic so `target` is never written in the parent.
     let _ = sys_io::write(wr_fd, &[]);
     let _ = sys_sig::raise_signal(0);
@@ -397,8 +405,8 @@ pub fn fork_atomic_swap(
 
     #[cfg(target_os = "macos")]
     let pid = {
-        // SAFETY: the child executes only pre-warmed lock-free atomics and async-signal-safe
-        // syscalls (`write` and `raise_signal(SIGKILL)`), never allocating or taking locks.
+        // SAFETY: the child uses lock-free atomics on the inherited target and async-signal-safe
+        // calls (write, raise_signal and, on failure, exit_now). No destructor runs.
         let pid = unsafe { fork() };
         if pid < 0 {
             return Err(sys_sig::errno());
@@ -407,8 +415,8 @@ pub fn fork_atomic_swap(
     };
     #[cfg(target_os = "linux")]
     let pid = {
-        // SAFETY: the child executes only pre-warmed lock-free atomics and async-signal-safe
-        // syscalls (`write` and `raise_signal(SIGKILL)`), never allocating or taking locks.
+        // SAFETY: the child uses lock-free atomics on the inherited target and async-signal-safe
+        // calls (write, raise_signal and, on failure, exit_now). No destructor runs.
         match unsafe { fork() }? {
             crate::linux::Cloned::Child => 0,
             crate::linux::Cloned::Parent(pid) => pid,
@@ -442,7 +450,8 @@ pub fn fork_atomic_swap(
             }
         }
         let _ = sys_sig::raise_signal(sys_sig::SIGKILL);
-        loop {}
+        // A denied signal must not strand the parent waiting for the pipe or child.
+        sys_sig::exit_now(1);
     }
 
     drop(wr);

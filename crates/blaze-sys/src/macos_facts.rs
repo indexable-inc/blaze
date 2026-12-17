@@ -131,8 +131,8 @@ impl MacFacts {
     pub fn probe() -> Result<MacFacts, FactsError> {
         let mut text = [0u8; 32];
         let mut len = text.len();
-        // SAFETY: the name is a live NUL-terminated string; `text` is live memory of `len`
-        // bytes the call writes at most `len` of, and writes the length back; nothing is set.
+        // SAFETY: static NUL-terminated key, disjoint live buffer and length pointer.
+        // The initial length is the buffer capacity and null newp requests a read.
         let said = unsafe {
             cold::sysctlbyname(
                 c"kern.osproductversion".as_ptr(),
@@ -147,14 +147,8 @@ impl MacFacts {
         }
         // The string's bytes, without the NUL the kernel counts.
         let written = text.get(..len).ok_or(FactsError::Version)?;
-        let mut end = 0usize;
-        while let Some(&byte) = written.get(end) {
-            if byte == 0 {
-                break;
-            }
-            end = end.wrapping_add(1);
-        }
-        let os = OsVersion::parse(written.get(..end).ok_or(FactsError::Version)?).ok_or(FactsError::Version)?;
+        let version = core::ffi::CStr::from_bytes_with_nul(written).map_err(|_| FactsError::Version)?;
+        let os = OsVersion::parse(version.to_bytes()).ok_or(FactsError::Version)?;
 
         let (numer, denom) = crate::macos::timebase();
         let (Some(numer), Some(denom)) = (NonZeroU32::new(numer), NonZeroU32::new(denom)) else {

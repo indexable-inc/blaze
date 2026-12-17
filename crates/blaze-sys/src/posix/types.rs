@@ -10,7 +10,7 @@
 //! Sources: glibc's `bits/types.h` and `bits/typesizes.h`; macOS's `sys/_types.h`,
 //! `sys/_types/*.h`, `arm/_types.h` and `i386/_types.h`.
 
-#![allow(non_camel_case_types, reason = "the C library's own names, so a port from `libc::` changes only the path")]
+#![expect(non_camel_case_types, reason = "the C library's own names, so a port from `libc::` changes only the path")]
 
 /// C's `int` (32 bits on every target): core's own.
 /// replaces libc::c_int (blaze_sys::posix::types::c_int, which is core::ffi::c_int)

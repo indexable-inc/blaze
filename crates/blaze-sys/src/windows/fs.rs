@@ -515,6 +515,8 @@ const _: () = {
 
 // ---- Functions -------------------------------------------------------------------------------
 
+// SAFETY: fileapi.h and winbase.h use WINAPI, 32-bit DWORD/BOOL, pointer-sized
+// handles and pointers to the C records above. Raw buffer lifetimes are the caller's.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `CreateDirectoryW` (fileapi.h).
@@ -743,8 +745,18 @@ unsafe impl FileInformation for FILE_DISPOSITION_INFO_EX {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileDispositionInfoEx;
 }
 
+// SAFETY: NTAPI uses the system ABI with 32-bit ULONG/NTSTATUS, HANDLE and
+// pointers to the winternl.h records. Callers supply the storage for each request.
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn NtQueryInformationFile(
+        filehandle: Handle,
+        iostatusblock: *mut super::foundation::IO_STATUS_BLOCK,
+        fileinformation: *mut c_void,
+        length: u32,
+        fileinformationclass: i32,
+    ) -> super::NTSTATUS;
+
     /// `NtCreateFile` (winternl.h): handle-relative file/directory open via `OBJECT_ATTRIBUTES::RootDirectory`.
     pub fn NtCreateFile(
         filehandle: *mut Handle,
@@ -850,26 +862,27 @@ pub fn get_file_size(file: Handle) -> Result<u64, WinError> {
 ///
 /// # Safety
 ///
-/// `CLASS` is the class whose documented structure is `Self`, with `Self`'s exact layout, and
-/// every bit pattern the call writes is a valid `Self` (plain integers).
+/// `Self` must have the exact fixed layout for `CLASS`, with all bit patterns valid
+/// (including zero). No variable tails or embedded pointers are permitted. The setter
+/// must never modify its input or require preconditions beyond valid field values.
 pub unsafe trait FileInformation: Copy {
     /// The class the structure goes with.
     const CLASS: FILE_INFO_BY_HANDLE_CLASS;
 }
 
-// SAFETY: winbase.h pairs each class with this structure; all four are plain integers.
+// SAFETY: FileBasicInfo uses four LARGE_INTEGERs and a DWORD in this C layout.
 unsafe impl FileInformation for FILE_BASIC_INFO {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileBasicInfo;
 }
-// SAFETY: as above.
+// SAFETY: FileEndOfFileInfo uses one LARGE_INTEGER, represented by i64.
 unsafe impl FileInformation for FILE_END_OF_FILE_INFO {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileEndOfFileInfo;
 }
-// SAFETY: as above.
+// SAFETY: FileAttributeTagInfo contains exactly two DWORDs, both unrestricted u32.
 unsafe impl FileInformation for FILE_ATTRIBUTE_TAG_INFO {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileAttributeTagInfo;
 }
-// SAFETY: as above.
+// SAFETY: FileIdInfo contains a u64 serial and 16 identifier bytes, with no pointers.
 unsafe impl FileInformation for FILE_ID_INFO {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileIdInfo;
 }
@@ -878,15 +891,17 @@ unsafe impl FileInformation for FILE_ID_INFO {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn get_file_information<T: FileInformation>(file: Handle) -> Result<T, WinError> {
-    let mut info = MaybeUninit::<T>::uninit();
-    // SAFETY: the buffer is `size_of::<T>()` bytes the call may write; `T::CLASS` is `T`'s
-    // class (the trait's contract), so the call writes exactly one `T`.
+    let size = u32::try_from(size_of::<T>())
+        .map_err(|_| WinError(super::foundation::ERROR_INVALID_PARAMETER))?;
+    let mut info = MaybeUninit::<T>::zeroed();
+    // SAFETY: FileInformation pairs the class with this aligned fixed-size record.
+    // The synchronous query has exclusive access to its full checked byte size.
     unsafe {
-        GetFileInformationByHandleEx(file, T::CLASS, info.as_mut_ptr().cast(), size_of::<T>() as u32)
+        GetFileInformationByHandleEx(file, T::CLASS, info.as_mut_ptr().cast(), size)
     }
     .ok()?;
-    // SAFETY: the call succeeded, so it wrote the whole `T`, and any bits it writes are a
-    // valid `T` (the trait's contract).
+    // SAFETY: the call succeeded. All fields started zeroed, including any left
+    // untouched by the filesystem, and FileInformation permits every bit pattern.
     Ok(unsafe { info.assume_init() })
 }
 
@@ -894,14 +909,16 @@ pub fn get_file_information<T: FileInformation>(file: Handle) -> Result<T, WinEr
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_file_information<T: FileInformation>(file: Handle, info: &T) -> Result<(), WinError> {
-    // SAFETY: `info` is a live `T` of `size_of::<T>()` bytes the call only reads, under `T`'s
-    // own class.
+    let size = u32::try_from(size_of::<T>())
+        .map_err(|_| WinError(super::foundation::ERROR_INVALID_PARAMETER))?;
+    // SAFETY: FileInformation matches the class to this fixed, pointer-free record.
+    // The setter only reads it during the call, within the checked byte count.
     unsafe {
         SetFileInformationByHandle(
             file,
             T::CLASS,
             core::ptr::from_ref(info).cast(),
-            size_of::<T>() as u32,
+            size,
         )
     }
     .ok()
@@ -954,18 +971,28 @@ pub fn lock_file_range(
     if nonblocking {
         flags |= LOCKFILE_FAIL_IMMEDIATELY;
     }
-    // Even an immediate completion on an overlapped file can post the stack
-    // pointer to a completion port. Suppress those packets in both lock modes
-    // and use a private event so only this operation can wake the wait.
+    change_lock(file, offset, len, Some(flags))
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn change_lock(file: Handle, offset: u64, len: u64, lock: Option<LOCK_FILE_FLAGS>) -> Result<(), WinError> {
+    // Duplicate the same file object so the handle cannot be recycled during a wait.
+    let owned = super::foundation::duplicate_handle(file, false)?;
+    let file = owned.handle();
     let event = private_event()?;
-    let mut ov = OVERLAPPED::default();
-    ov.hEvent = Handle::from_raw(event.handle().raw().map_addr(|addr| addr | 1));
-    ov.Anonymous.Anonymous.Offset = offset as u32;
-    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    let mut ov = private_operation(&event, offset);
     let operation = &raw mut ov;
-    // SAFETY: the operation and its event stay live through completion below.
-    let result = unsafe { LockFileEx(file, flags, 0, len as u32, (len >> 32) as u32, operation) }.ok();
-    finish_lock(result, || {
+    let (lo, hi) = split_u64(len);
+    let result = match lock {
+        // SAFETY: reserved is zero. The tagged private event suppresses IOCP
+        // packets and the operation stays at this address through the wait.
+        Some(flags) => unsafe { LockFileEx(file, flags, 0, lo, hi, operation) },
+        // SAFETY: the same initialized offset and tagged event stay live until
+        // any pending unlock completes. The reserved argument is zero.
+        None => unsafe { UnlockFileEx(file, 0, lo, hi, operation) },
+    };
+    finish_lock(result.ok(), || {
         let mut bytes = 0;
         // SAFETY: wait on the exact operation submitted above before its stack frame ends.
         unsafe { super::io::GetOverlappedResult(file, operation, &raw mut bytes, Bool::TRUE) }.ok()
@@ -1000,22 +1027,50 @@ fn pending_lock_waits_for_the_final_result_only() {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn unlock_file_range(file: Handle, offset: u64, len: u64) -> Result<(), WinError> {
-    let mut ov = OVERLAPPED::default();
-    ov.Anonymous.Anonymous.Offset = offset as u32;
-    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-    // SAFETY: `ov` is a live `OVERLAPPED` whose offset fields specify the unlocked range start.
-    unsafe { UnlockFileEx(file, 0, len as u32, (len >> 32) as u32, &raw mut ov) }.ok()
+    change_lock(file, offset, len, None)
+}
+
+/// A raw handle may be asynchronous or be closed and recycled between the mode
+/// check and I/O. Keep a private duplicate of the same file object for both.
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn synchronous_file(file: Handle) -> Result<super::OwnedHandle, WinError> {
+    const FILE_MODE_INFORMATION: i32 = 16;
+    const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x10;
+    let owned = super::foundation::duplicate_handle(file, false)?;
+    let mut mode = 0u32;
+    let mut iosb = super::foundation::IO_STATUS_BLOCK {
+        Anonymous: super::foundation::IO_STATUS_BLOCK_0 { Status: super::foundation::STATUS_SUCCESS },
+        Information: 0,
+    };
+    // SAFETY: FileModeInformation is one ULONG. NT query-information requests
+    // complete synchronously even on asynchronous files, so neither output escapes.
+    let status = unsafe {
+        NtQueryInformationFile(
+            owned.handle(),
+            &raw mut iosb,
+            core::ptr::from_mut(&mut mode).cast(),
+            4,
+            FILE_MODE_INFORMATION,
+        )
+    };
+    super::foundation::check_ntstatus(status)?;
+    if mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) == 0 {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    }
+    Ok(owned)
 }
 
 /// Synchronous `ReadFile` into `dst` (at most `u32::MAX` bytes per call).
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
+    let owned = synchronous_file(file)?;
     let want = dst.len().min(u32::MAX as usize) as u32;
     let mut got = 0u32;
-    // SAFETY: `dst` has at least `want` writable bytes and `got` is a live `u32`; null overlapped
-    // is valid for synchronous file handles.
-    unsafe { ReadFile(file, dst.as_mut_ptr(), want, &raw mut got, core::ptr::null_mut()) }.ok()?;
+    // SAFETY: the checked synchronous duplicate cannot retain the writable prefix
+    // of dst or the separate count output after this call with null OVERLAPPED.
+    unsafe { ReadFile(owned.handle(), dst.as_mut_ptr(), want, &raw mut got, core::ptr::null_mut()) }.ok()?;
     Ok(got as usize)
 }
 
@@ -1023,11 +1078,12 @@ pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn write_file_sync(file: Handle, src: &[u8]) -> Result<usize, WinError> {
+    let owned = synchronous_file(file)?;
     let want = src.len().min(u32::MAX as usize) as u32;
     let mut wrote = 0u32;
-    // SAFETY: `src` has at least `want` readable bytes and `wrote` is a live `u32`; null overlapped
-    // is valid for synchronous file handles.
-    unsafe { WriteFile(file, src.as_ptr(), want, &raw mut wrote, core::ptr::null_mut()) }.ok()?;
+    // SAFETY: the checked synchronous duplicate cannot retain the readable prefix
+    // of src or the separate count output after this call with null OVERLAPPED.
+    unsafe { WriteFile(owned.handle(), src.as_ptr(), want, &raw mut wrote, core::ptr::null_mut()) }.ok()?;
     Ok(wrote as usize)
 }
 
@@ -1092,9 +1148,8 @@ const fn split_u64(v: u64) -> (u32, u32) {
 /// Strictly opens `rel_utf16` beneath directory handle `dir` via `ntdll::NtCreateFile`.
 ///
 /// Rejects empty paths, embedded NULs, leading `\`/`/`, drive/stream colons (`:`), `..` parent
-/// traversals, and `.` or empty segments BEFORE calling the kernel. Always includes
-/// `FILE_OPEN_REPARSE_POINT` unless the caller explicitly clears it so symlinks/junctions
-/// cannot escape `dir`.
+/// traversals, and `.` or empty segments before calling the kernel. Forbid file-ID
+/// lookup and reparsing during traversal, and open the final link itself.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn open_beneath(
@@ -1105,10 +1160,15 @@ pub fn open_beneath(
     disposition: u32,
     create_options: u32,
 ) -> Result<Handle, WinError> {
+    const FILE_OPEN_BY_FILE_ID: u32 = 0x0000_2000;
+    const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
+    if create_options & FILE_OPEN_BY_FILE_ID != 0 {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    }
     if crate::win_pure::validate_beneath_relative_utf16(rel_utf16).is_err() {
         return Err(WinError(super::foundation::ERROR_BAD_PATHNAME));
     }
-    let byte_len = match u16::try_from(rel_utf16.len().wrapping_mul(2)) {
+    let byte_len = match u16::try_from(core::mem::size_of_val(rel_utf16)) {
         Ok(n) => n,
         Err(_) => return Err(WinError(super::foundation::ERROR_FILENAME_EXCED_RANGE)),
     };
@@ -1125,7 +1185,7 @@ pub fn open_beneath(
         Length: obj_len,
         RootDirectory: dir,
         ObjectName: &raw const name,
-        Attributes: super::foundation::OBJ_CASE_INSENSITIVE,
+        Attributes: super::foundation::OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
@@ -1134,8 +1194,9 @@ pub fn open_beneath(
         Information: 0,
     };
     let mut out = Handle::NULL;
-    // SAFETY: `oa` points to the live `UNICODE_STRING` whose `Buffer` holds `byte_len` readable
-    // bytes of UTF-16 for the duration of `NtCreateFile`; `out` and `iosb` are live stack outputs.
+    // SAFETY: oa borrows the counted name, whose Buffer NT only reads for byte_len
+    // bytes. Create completes before returning, with separate handle and status
+    // outputs and no optional allocation-size or EA buffers.
     let status = unsafe {
         NtCreateFile(
             &raw mut out,
@@ -1165,24 +1226,8 @@ pub fn read_at(file: Handle, offset: u64, dst: &mut [u8]) -> Result<usize, WinEr
     if dst.is_empty() {
         return Ok(0);
     }
-    let want = clamp_usize_to_u32(dst.len());
-    let (lo, hi) = split_u64(offset);
-    let mut ov = OVERLAPPED::default();
-    ov.Anonymous.Anonymous.Offset = lo;
-    ov.Anonymous.Anonymous.OffsetHigh = hi;
-    let mut got = 0u32;
-    // SAFETY: `dst` has at least `want` writable bytes, `got` and `ov` are live stack values,
-    // and on a synchronous file handle `ReadFile` completes before returning without retaining `ov`.
-    let ok = unsafe { ReadFile(file, dst.as_mut_ptr(), want, &raw mut got, &raw mut ov) };
-    if ok.is_true() {
-        return Ok(u32_to_usize(got));
-    }
-    let err = WinError::last();
-    if err.code() == super::foundation::ERROR_HANDLE_EOF {
-        Ok(0)
-    } else {
-        Err(err)
-    }
+    let owned = super::foundation::duplicate_handle(file, false)?;
+    PositionedIo::new(&owned)?.read_at(offset, dst)
 }
 
 /// Positioned synchronous write (`WriteFile` with `OVERLAPPED` offset).
@@ -1192,25 +1237,20 @@ pub fn write_at(file: Handle, offset: u64, src: &[u8]) -> Result<usize, WinError
     if src.is_empty() {
         return Ok(0);
     }
-    let want = clamp_usize_to_u32(src.len());
-    let (lo, hi) = split_u64(offset);
-    let mut ov = OVERLAPPED::default();
-    ov.Anonymous.Anonymous.Offset = lo;
-    ov.Anonymous.Anonymous.OffsetHigh = hi;
-    let mut wrote = 0u32;
-    // SAFETY: `src` has at least `want` readable bytes, `wrote` and `ov` are live stack values,
-    // and on a synchronous file handle `WriteFile` completes before returning without retaining `ov`.
-    super::foundation::check_bool(unsafe {
-        WriteFile(file, src.as_ptr(), want, &raw mut wrote, &raw mut ov)
-    })?;
-    Ok(u32_to_usize(wrote))
+    let owned = super::foundation::duplicate_handle(file, false)?;
+    PositionedIo::new(&owned)?.write_at(offset, src)
 }
 
-/// One worker's positioned I/O on an overlapped file. Its event is private to the worker,
+/// One worker's positioned I/O on a synchronous or overlapped file. Its event is private to the worker,
 /// so simultaneous operations never wait on another worker's completion.
 pub(crate) struct PositionedIo<'a> {
     file: &'a super::OwnedHandle,
     event: super::OwnedHandle,
+}
+
+enum Transfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
 }
 
 #[blaze::noalloc]
@@ -1227,20 +1267,46 @@ fn private_event() -> Result<super::OwnedHandle, WinError> {
     Ok(unsafe { super::OwnedHandle::from_raw(event) })
 }
 
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn private_operation(event: &super::OwnedHandle, offset: u64) -> OVERLAPPED {
+    let (lo, hi) = split_u64(offset);
+    // The low bit suppresses IOCP packets carrying the address of a stack request,
+    // including on immediate completion. Only the untagged owner closes the event.
+    let tagged = Handle::from_raw(event.handle().raw().map_addr(|addr| addr | 1));
+    let mut operation = OVERLAPPED { hEvent: tagged, ..OVERLAPPED::default() };
+    operation.Anonymous.Anonymous.Offset = lo;
+    operation.Anonymous.Anonymous.OffsetHigh = hi;
+    operation
+}
+
 impl<'a> PositionedIo<'a> {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
     pub(crate) fn new(file: &'a super::OwnedHandle) -> Result<Self, WinError> {
         Ok(Self { file, event: private_event()? })
     }
 
-    fn operation(&self, offset: u64) -> OVERLAPPED {
-        let (lo, hi) = split_u64(offset);
-        let mut operation = OVERLAPPED { hEvent: self.event.handle(), ..OVERLAPPED::default() };
-        operation.Anonymous.Anonymous.Offset = lo;
-        operation.Anonymous.Anonymous.OffsetHigh = hi;
-        operation
-    }
-
-    fn complete(&self, call: Bool, operation: *const OVERLAPPED) -> Result<usize, WinError> {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn transfer(&mut self, offset: u64, buffer: Transfer<'_>) -> Result<usize, WinError> {
+        let mut operation = private_operation(&self.event, offset);
+        let operation = &raw mut operation;
+        let file = self.file.handle();
+        let call = match buffer {
+            Transfer::Read(dst) => {
+                let want = clamp_usize_to_u32(dst.len());
+                // SAFETY: dst is exclusive for want bytes through completion below.
+                // The fixed, tagged OVERLAPPED permits a null count pointer.
+                unsafe { ReadFile(file, dst.as_mut_ptr(), want, core::ptr::null_mut(), operation) }
+            }
+            Transfer::Write(src) => {
+                let want = clamp_usize_to_u32(src.len());
+                // SAFETY: src remains readable for want bytes through completion
+                // below. The fixed, tagged OVERLAPPED permits a null count pointer.
+                unsafe { WriteFile(file, src.as_ptr(), want, core::ptr::null_mut(), operation) }
+            }
+        };
         if !call.is_true() {
             let error = WinError::last();
             if error.code() != super::foundation::ERROR_IO_PENDING {
@@ -1248,39 +1314,25 @@ impl<'a> PositionedIo<'a> {
             }
         }
         let mut done = 0u32;
-        // SAFETY: the originating I/O passed this same operation on this file, and the invocation
-        // keeps the operation, event, and data buffer live until the wait completes.
-        unsafe {
-            super::io::GetOverlappedResult(self.file.handle(), operation, &raw mut done, Bool::TRUE)
-        }.ok()?;
+        // SAFETY: this exact request succeeded or is pending. The file, exclusive
+        // event, buffer and unmoved operation outlive the wait and done is writable.
+        unsafe { super::io::GetOverlappedResult(file, operation, &raw mut done, Bool::TRUE) }.ok()?;
         Ok(u32_to_usize(done))
     }
 
+    #[blaze::noalloc]
+    #[blaze::nopanic]
     pub(crate) fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, WinError> {
-        let mut operation = self.operation(offset);
-        let operation = &raw mut operation;
-        // SAFETY: the slice holds the clamped byte count; it and `operation` stay live until
-        // `complete` observes the result. The event belongs solely to this worker.
-        let call = unsafe {
-            ReadFile(self.file.handle(), dst.as_mut_ptr(), clamp_usize_to_u32(dst.len()),
-                core::ptr::null_mut(), operation)
-        };
-        match self.complete(call, operation) {
+        match self.transfer(offset, Transfer::Read(dst)) {
             Err(error) if error.code() == super::foundation::ERROR_HANDLE_EOF => Ok(0),
             result => result,
         }
     }
 
+    #[blaze::noalloc]
+    #[blaze::nopanic]
     pub(crate) fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<usize, WinError> {
-        let mut operation = self.operation(offset);
-        let operation = &raw mut operation;
-        // SAFETY: the slice holds the clamped byte count; it and `operation` stay live until
-        // `complete` observes the result. The event belongs solely to this worker.
-        let call = unsafe {
-            WriteFile(self.file.handle(), src.as_ptr(), clamp_usize_to_u32(src.len()),
-                core::ptr::null_mut(), operation)
-        };
-        self.complete(call, operation)
+        self.transfer(offset, Transfer::Write(src))
     }
 }
 
@@ -1293,7 +1345,8 @@ pub fn flush_data_sync(file: Handle) -> Result<(), WinError> {
         Anonymous: super::foundation::IO_STATUS_BLOCK_0 { Status: super::foundation::STATUS_SUCCESS },
         Information: 0,
     };
-    // SAFETY: `file` is a handle and `iosb` is a live stack `IO_STATUS_BLOCK`; no extra params.
+    // SAFETY: NtFlushBuffersFileEx is synchronous even for overlapped files.
+    // iosb is a live exclusive output and the reserved parameters are null/zero.
     let status = unsafe {
         NtFlushBuffersFileEx(
             file,
@@ -1315,14 +1368,7 @@ pub fn set_end_of_file(file: Handle, len: u64) -> Result<(), WinError> {
         Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
     };
     let info = FILE_END_OF_FILE_INFO { EndOfFile: eof };
-    let size = match u32::try_from(size_of::<FILE_END_OF_FILE_INFO>()) {
-        Ok(n) => n,
-        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
-    };
-    // SAFETY: `info` is a live `FILE_END_OF_FILE_INFO` matching `FileEndOfFileInfo`.
-    super::foundation::check_bool(unsafe {
-        SetFileInformationByHandle(file, FileEndOfFileInfo, core::ptr::from_ref(&info).cast(), size)
-    })
+    set_file_information(file, &info)
 }
 
 /// `CreateDirectoryW`: creates a directory at `path` with default security attributes.
@@ -1349,19 +1395,7 @@ pub fn dispose_posix(file: Handle) -> Result<(), WinError> {
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
-    let size = match u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>()) {
-        Ok(n) => n,
-        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
-    };
-    // SAFETY: `info` is a live `FILE_DISPOSITION_INFO_EX` matching `FileDispositionInfoEx`.
-    super::foundation::check_bool(unsafe {
-        SetFileInformationByHandle(
-            file,
-            FileDispositionInfoEx,
-            core::ptr::from_ref(&info).cast(),
-            size,
-        )
-    })
+    set_file_information(file, &info)
 }
 
 /// `DeviceIoControl(FSCTL_DUPLICATE_EXTENTS_TO_FILE)`: zero-copy ReFS/Dev Drive block clone.
@@ -1399,12 +1433,13 @@ pub fn duplicate_extents(
         Ok(n) => n,
         Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
     };
+    let owned = synchronous_file(target)?;
     let mut returned = 0u32;
-    // SAFETY: `req` is a live `DUPLICATE_EXTENTS_DATA` read by `FSCTL_DUPLICATE_EXTENTS_TO_FILE`;
-    // `returned` is a live `u32`; no output buffer or overlapped state is passed.
+    // SAFETY: the checked synchronous target permits null OVERLAPPED. The FSCTL
+    // reads the matching record of in_size bytes and writes only the count.
     super::foundation::check_bool(unsafe {
         super::io::DeviceIoControl(
-            target,
+            owned.handle(),
             super::io::FSCTL_DUPLICATE_EXTENTS_TO_FILE,
             core::ptr::from_ref(&req).cast(),
             in_size,

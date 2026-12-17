@@ -229,6 +229,8 @@ pub(in crate::posix::io) mod sys_time {
 
     use crate::Timespec;
 
+    // SAFETY: Darwin time.h uses signed 64-bit time_t, a pair of longs for
+    // timespec, and the repr(C) tm layout checked below.
     unsafe extern "C" {
         /// time.h: `int nanosleep(const struct timespec *rqtp, struct timespec *rmtp)`.
         #[blaze::noalloc(trusted = "POSIX nanosleep C syscall")]
@@ -296,7 +298,7 @@ pub struct Tm {
     pub isdst: i32,
     /// Seconds east of UTC.
     pub gmtoff: i64,
-    /// The zone's abbreviation, the C library's static string (or null).
+    /// Borrowed zone abbreviation or null. A timezone change may invalidate it.
     pub zone: *const core::ffi::c_char,
 }
 

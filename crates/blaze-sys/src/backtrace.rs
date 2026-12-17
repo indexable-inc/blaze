@@ -1,6 +1,6 @@
 //! The calling thread's return addresses, by its frame-pointer chain: what a fault report, a
 //! panic's report or an allocation profile records, without the C library's `backtrace` and
-//! without an unwinder. The walk is the sampler's ([`crate::sample::walk_with`]), so a frame
+//! without an unwinder. The walk is the sampler's, so a frame
 //! here and a frame in a sample are found by the same rules; this file adds only reading the
 //! calling thread's own registers and its own stack.
 //!
@@ -11,10 +11,69 @@
 //! tried (no unwind tables, no guess): that is the "best effort" and the only one.
 //!
 //! aarch64 and x86-64, Linux and macOS (AAPCS64 and System V x86-64 records: the caller's
-//! frame pointer, then the return address). No system call, no allocation, no panic.
+//! frame pointer, then the return address). One checked record per frame, no allocation.
 
 use crate::posix::thread::StackRange;
-use crate::sample::{SamplePlant, Stack, Stop, walk_with};
+use crate::sample::{SamplePlant, Stack, Stop, walk_with_records};
+
+/// Both ABIs store the next FP first and the return PC second. On Linux the
+/// caller supplies the current thread's live range starting at its saved SP.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
+    if at == 0 || at & (crate::sample::ALIGN - 1) != 0 || !stack.holds_record(at) {
+        return None;
+    }
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    #[cfg(target_os = "linux")]
+    {
+        use crate::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
+        let remote = RemoteSlice { base: at as usize, len: bytes.len() };
+        match process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut bytes)], &[remote]) {
+            Ok(16) => {}
+            Err(crate::Errno::Perm | crate::Errno::NoSys) => {
+                let (next, ret): (u64, u64);
+                // SAFETY: both words are aligned and wholly within this thread's
+                // live stack above SP. Use volatile machine loads because a saved
+                // FP can point into padding, which is not a Rust u64 object.
+                unsafe {
+                    #[cfg(target_arch = "aarch64")]
+                    core::arch::asm!(
+                        "ldp {next}, {ret}, [{at}]",
+                        at = in(reg) at, next = out(reg) next, ret = out(reg) ret,
+                        options(readonly, nostack, preserves_flags),
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    core::arch::asm!(
+                        "mov {next}, [{at}]", "mov {ret}, [{at} + 8]",
+                        at = in(reg) at, next = out(reg) next, ret = out(reg) ret,
+                        options(readonly, nostack, preserves_flags),
+                    );
+                }
+                return Some((next, ret));
+            }
+            Ok(_) | Err(_) => return None,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::posix::thread::{KERN_SUCCESS, mach_task_self};
+        let mut copied = 0;
+        // SAFETY: Mach validates the source in this task. The distinct 16-byte
+        // destination and size output stay writable throughout the synchronous copy.
+        let status = unsafe {
+            crate::macos::cold::mach_vm_read_overwrite()(mach_task_self(), at, 16, bytes.as_mut_ptr() as u64, &mut copied)
+        };
+        if status != KERN_SUCCESS || copied != 16 {
+            return None;
+        }
+    }
+    let record = u128::from_le_bytes(bytes);
+    Some((record as u64, (record >> 64) as u64))
+}
 
 /// What a [`capture`] took: `into[..depth]` are return addresses, nearest caller first, and
 /// why the walk stopped there.
@@ -65,7 +124,8 @@ fn registers() -> (u64, u64) {
 /// is never followed out of the stack. A `stack` that does not hold the current stack pointer
 /// ends it at once with [`Stop::Bounds`] and depth 0.
 ///
-/// Cost: two 8-byte loads a frame, no system call; never allocates, never panics. On failure
+/// Cost: one checked 16-byte copy per frame. Linux uses local loads when the
+/// kernel copy is denied or unavailable. Never allocates, never panics. On failure
 /// there is no error to give: the [`Captured::stop`] names the rule that ended the walk, and
 /// nothing else is tried.
 /// replaces libc::backtrace
@@ -84,15 +144,7 @@ pub fn capture(stack: StackRange, into: &mut [usize]) -> Captured {
     // From the stack pointer up: nothing below it is a live frame.
     let bounds = Stack { low: sp, high };
     let room = into.len();
-    let read = |at: u64| {
-        // SAFETY: `walk_with` asks only for the two words of a record wholly inside `bounds`
-        // (`Stack::holds_record`, `SamplePlant::None`), that is inside `[sp, high)` of the
-        // calling thread's own stack, mapped readable while the thread runs; the frames there
-        // are this thread's live callers, which nothing writes during the read. Volatile: a
-        // read of words no Rust reference covers.
-        unsafe { core::ptr::read_volatile(core::ptr::with_exposed_provenance::<u64>(at as usize)) }
-    };
-    let (depth, stop) = walk_with(fp, bounds, read, SamplePlant::None, room, |at, ret| {
+    let (depth, stop) = walk_with_records(fp, bounds, |at| read_frame(bounds, at), SamplePlant::None, room, |at, ret| {
         if let Some(slot) = into.get_mut(at) {
             *slot = ret as usize;
         }
@@ -111,17 +163,26 @@ mod tests {
         return crate::posix::thread::this_thread_stack().expect("this_thread_stack");
         #[cfg(target_os = "linux")]
         {
-            // SAFETY: zero bytes are a valid attribute the call fills; it is destroyed below.
-            let mut attr: libc::pthread_attr_t = unsafe { core::mem::zeroed() };
+            let mut attr = core::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
             let (mut low, mut size) = (core::ptr::null_mut(), 0usize);
-            // SAFETY: the calling thread and live out-parameters.
+            // SAFETY: getattr initializes the aligned storage on success. Only
+            // then query it into live outputs and destroy it even if the query fails.
             unsafe {
-                assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr), 0);
-                assert_eq!(libc::pthread_attr_getstack(&raw const attr, &raw mut low, &raw mut size), 0);
-                libc::pthread_attr_destroy(&raw mut attr);
+                assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()), 0);
+                let status = libc::pthread_attr_getstack(attr.as_ptr(), &raw mut low, &raw mut size);
+                assert_eq!(libc::pthread_attr_destroy(attr.as_mut_ptr()), 0);
+                assert_eq!(status, 0);
             }
             StackRange { low: low.addr(), high: low.addr() + size }
         }
+    }
+
+    #[test]
+    fn out_of_stack_frame_is_rejected_even_when_kernel_reads_are_denied() {
+        let stack = own_stack();
+        let bounds = Stack { low: stack.low as u64, high: stack.high as u64 };
+        assert_eq!(read_frame(bounds, u64::MAX - 31), None);
+        assert_eq!(read_frame(bounds, bounds.high), None);
     }
 
     #[inline(never)]

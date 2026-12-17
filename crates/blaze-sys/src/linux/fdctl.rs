@@ -186,16 +186,20 @@ pub const FIONBIO: c_ulong = 0x5421;
 ///
 /// # Safety
 ///
-/// `arg` is what `request` reads or writes, live for the call (or null for a request that
-/// takes nothing).
+/// The descriptor must name the intended device throughout dispatch. Supply its
+/// exact scalar or pointer argument, including nested buffers, and uphold all
+/// alignment, initialization, aliasing and lifetime rules through completion
+/// (including any access retained beyond return). Own any newly returned fd.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg_ptr: *mut c_void) -> Result<c_int, Errno> {
-    // SAFETY: the caller's contract; the request is passed whole, as the kernel's `unsigned
-    // int cmd` reads its low 32 bits.
+    // Linux dispatches on an unsigned int. Never silently select another request.
+    let request = u32::try_from(request).map_err(|_| Errno::Inval)?;
+    // SAFETY: the command fits cmd exactly. The caller guarantees its device,
+    // argument layout and buffer lifetimes, including asynchronous use.
     let result = raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), request as usize, arg_ptr as usize) })?;
-    // An ioctl's value is the kernel's `long` result of an `int` handler.
-    Ok(result as c_int)
+    // Drivers return signed long, while this interface returns int.
+    c_int::try_from(result as isize).map_err(|_| Errno::Overflow)
 }
 
 /// `ioctl(FIONBIO)`: the descriptor's non-blocking mode set (`on`) or cleared in one call (a

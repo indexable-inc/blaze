@@ -94,7 +94,7 @@ pub const MEM_IMAGE: PAGE_TYPE = 16777216u32;
 /// `MEMORY_MAPPED_VIEW_ADDRESS` (memoryapi.h): a view's base, as `MapViewOfFile` returns it and
 /// `UnmapViewOfFile` takes it; null on failure.
 /// replaces windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct MEMORY_MAPPED_VIEW_ADDRESS {
     pub Value: *mut c_void,
@@ -122,15 +122,15 @@ impl Default for WIN32_MEMORY_RANGE_ENTRY {
 }
 
 /// `MEMORY_BASIC_INFORMATION` (winnt.h): a region of pages that share their state, protection
-/// and type, as `VirtualQueryEx` writes it (the 64-bit layout, with `PartitionId`).
+/// and type, as `VirtualQueryEx` writes it. Only Win64 includes `PartitionId`.
 /// replaces windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MEMORY_BASIC_INFORMATION {
     pub BaseAddress: *mut c_void,
     pub AllocationBase: *mut c_void,
     pub AllocationProtect: PAGE_PROTECTION_FLAGS,
+    #[cfg(target_pointer_width = "64")]
     pub PartitionId: u16,
     pub RegionSize: usize,
     pub State: VIRTUAL_ALLOCATION_TYPE,
@@ -138,13 +138,13 @@ pub struct MEMORY_BASIC_INFORMATION {
     pub Type: PAGE_TYPE,
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl Default for MEMORY_BASIC_INFORMATION {
     fn default() -> Self {
         MEMORY_BASIC_INFORMATION {
             BaseAddress: core::ptr::null_mut(),
             AllocationBase: core::ptr::null_mut(),
             AllocationProtect: 0,
+            #[cfg(target_pointer_width = "64")]
             PartitionId: 0,
             RegionSize: 0,
             State: 0,
@@ -191,6 +191,14 @@ impl Default for MEM_EXTENDED_PARAMETER_1 {
     }
 }
 
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(size_of::<MEMORY_BASIC_INFORMATION>() == 28);
+    assert!(align_of::<MEMORY_BASIC_INFORMATION>() == 4);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, RegionSize) == 12);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, Type) == 24);
+};
+
 // Win32 API: memoryapi.h and winnt.h. LLP64: x86-64 and arm64 Windows lay these out alike.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = {
@@ -221,6 +229,8 @@ const _: () = {
 
 // ---- Functions -------------------------------------------------------------------------------
 
+// SAFETY: memoryapi.h uses the system ABI, pointer-sized SIZE_T and pointer-valued
+// view addresses. Callers supply live handles, regions and counted buffers.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `CreateFileMappingW` (memoryapi.h): [`Handle::NULL`] on failure (not `INVALID`).
@@ -315,7 +325,6 @@ unsafe extern "system" {
     /// `VirtualQueryEx` (memoryapi.h): the region of `hprocess` holding `lpaddress`; the bytes
     /// written, 0 on failure.
     /// replaces windows_sys::Win32::System::Memory::VirtualQueryEx
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub fn VirtualQueryEx(
         hprocess: Handle,
         lpaddress: *const c_void,
@@ -326,6 +335,8 @@ unsafe extern "system" {
 
 // windows-sys links these through the API set the Win32 reference names for them (they are
 // kernelbase's exports; Windows 10 1803 and later).
+// SAFETY: memoryapi.h uses a 64-bit section offset, SIZE_T lengths and a DWORD
+// count of MEM_EXTENDED_PARAMETER entries. The caller owns any replaced placeholder.
 #[link(name = "api-ms-win-core-memory-l1-1-6", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `MapViewOfFile3` (memoryapi.h): a view of `filemapping` in `process`, anywhere (a null
@@ -358,6 +369,8 @@ unsafe extern "system" {
     ) -> *mut c_void;
 }
 
+// SAFETY: UnmapViewOfFile2 takes a handle, a transparent pointer and a DWORD.
+// The caller must own the idle view in the specified process.
 #[link(name = "api-ms-win-core-memory-l1-1-5", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `UnmapViewOfFile2` (memoryapi.h): unmaps a view of `process`; `MEM_PRESERVE_PLACEHOLDER`
@@ -415,7 +428,7 @@ impl Protect {
 /// What `VirtualFree` does: the two forms take different sizes, so the size is the choice's.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum MemFree {
-    /// `MEM_DECOMMIT` of `bytes` from the address: the pages go, the reservation stays.
+    /// `MEM_DECOMMIT` of a nonzero byte count. The reservation stays.
     Decommit { bytes: usize },
     /// `MEM_RELEASE` of the whole reservation whose base is the address (size 0, as the call
     /// requires).
@@ -430,9 +443,8 @@ const CURRENT_PROCESS: Handle = Handle::INVALID;
 ///
 /// # Safety
 ///
-/// `address` is null, or it lies in a reservation this caller owns and no live reference
-/// reads or writes pages of the range in a way `protect` forbids (committing changes the
-/// protection of pages already committed).
+/// `address` is null, or the caller controls the entire page-rounded range and
+/// ensures no outstanding accesses or references conflict with its new state.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn virtual_alloc(
@@ -441,7 +453,8 @@ pub unsafe fn virtual_alloc(
     kind: Allocation,
     protect: Protect,
 ) -> Result<NonNull<c_void>, WinError> {
-    // SAFETY: the caller's contract above; the call reads no memory of ours.
+    // SAFETY: Windows selects fresh pages for null. Otherwise the caller controls
+    // all affected pages and excludes accesses incompatible with the new protection.
     let base = unsafe { VirtualAlloc(address, bytes, kind.bits(), protect.bits()) };
     NonNull::new(base).ok_or_else(WinError::last)
 }
@@ -463,16 +476,21 @@ pub fn virtual_alloc_numa(bytes: usize, kind: Allocation, protect: Protect, node
 ///
 /// # Safety
 ///
-/// `address` is in a range this caller owns (for [`MemFree::Release`], its reservation's base,
-/// as `virtual_alloc` returned it), and nothing reads or writes the freed pages afterwards.
+/// The caller owns the entire page-rounded decommit range or, for [`MemFree::Release`],
+/// the entire reservation starting at `address`. No references or pending accesses
+/// may survive to affected pages, including accesses by other threads and devices.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn virtual_free(address: NonNull<c_void>, how: MemFree) -> Result<(), WinError> {
     let (bytes, kind) = match how {
+        // At the reservation base, zero asks Windows to decommit the entire reservation.
+        MemFree::Decommit { bytes: 0 } => {
+            return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+        }
         MemFree::Decommit { bytes } => (bytes, MEM_DECOMMIT),
         MemFree::Release => (0, MEM_RELEASE),
     };
-    // SAFETY: the caller's contract above; the size is the one each form requires.
+    // SAFETY: caller owns the idle pages. Only whole-reservation release passes zero.
     unsafe { VirtualFree(address.as_ptr(), bytes, kind) }.ok()
 }
 
@@ -480,8 +498,9 @@ pub unsafe fn virtual_free(address: NonNull<c_void>, how: MemFree) -> Result<(),
 ///
 /// # Safety
 ///
-/// `[address, address + bytes)` lies in committed memory owned by this caller, and no live
-/// references violate the new protection.
+/// The caller owns every committed page touched by `[address, address + bytes)`
+/// within one reservation. No references or pending accesses on any of those
+/// pages may violate the new protection.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn virtual_protect(
@@ -490,7 +509,8 @@ pub unsafe fn virtual_protect(
     protect: Protect,
 ) -> Result<PAGE_PROTECTION_FLAGS, WinError> {
     let mut old: PAGE_PROTECTION_FLAGS = 0;
-    // SAFETY: the caller's contract above; `old` is a live `u32` written by `VirtualProtect`.
+    // SAFETY: caller controls the complete affected pages and their accesses.
+    // `old` is a separate writable DWORD, consumed only on success.
     unsafe { VirtualProtect(address.as_ptr(), bytes, protect.bits(), &raw mut old) }.ok()?;
     Ok(old)
 }
@@ -517,24 +537,19 @@ pub fn map_view_read_only(
     offset: u64,
     bytes: usize,
 ) -> Result<NonNull<c_void>, WinError> {
-    // SAFETY: `MapViewOfFile` creates a fresh read-only address range; invalid handles or
-    // misaligned offsets return null with `GetLastError` set.
-    let view = unsafe {
-        MapViewOfFile(mapping, FILE_MAP_READ, (offset >> 32) as u32, offset as u32, bytes)
-    };
-    NonNull::new(view.Value).ok_or_else(WinError::last)
+    map_view_with_access(mapping, FILE_MAP_READ, offset, bytes)
 }
 
 /// `UnmapViewOfFile`: unmaps a view previously returned by [`map_view_read_only`].
 ///
 /// # Safety
 ///
-/// `base` is the exact base pointer returned by `MapViewOfFile`, and no live references point
-/// into the unmapped view afterwards.
+/// The caller owns the live view at the exact base returned by `MapViewOfFile`.
+/// End all borrows and outstanding accesses before unmapping it exactly once.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn unmap_view(base: NonNull<c_void>) -> Result<(), WinError> {
-    // SAFETY: the caller's contract above.
+    // SAFETY: caller surrenders the original base of a live, idle view.
     unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base.as_ptr() }) }.ok()
 }
 

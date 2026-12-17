@@ -311,7 +311,7 @@ mod x86 {
             cpu::has(Feature::Avx512f),
             "AVX-512F lanes on a CPU without it"
         );
-        // SAFETY: the CPU has AVX-512F, asserted just above.
+        // SAFETY: cpu::has confirms AVX-512F and OS support for ZMM and opmask state.
         unsafe { leading_wide(key, inputs, members, blocks, cvs) }
     }
 
@@ -323,7 +323,7 @@ mod x86 {
         cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
     ) {
         assert!(cpu::has(Feature::Avx2), "AVX2 lanes on a CPU without it");
-        // SAFETY: the CPU has AVX2, asserted just above.
+        // SAFETY: cpu::has confirms AVX2 and OS support for saving YMM registers.
         unsafe { leading_narrow(key, inputs, members, blocks, cvs) }
     }
 
@@ -338,7 +338,7 @@ mod x86 {
             cpu::has(Feature::Avx512f),
             "AVX-512F lanes on a CPU without it"
         );
-        // SAFETY: the CPU has AVX-512F, asserted just above.
+        // SAFETY: cpu::has confirms AVX-512F and OS support for ZMM and opmask state.
         unsafe { last_wide(inputs, members, start, group, out) }
     }
 
@@ -350,7 +350,7 @@ mod x86 {
         out: &mut [ContentId],
     ) {
         assert!(cpu::has(Feature::Avx2), "AVX2 lanes on a CPU without it");
-        // SAFETY: the CPU has AVX2, asserted just above.
+        // SAFETY: cpu::has confirms AVX2 and OS support for saving YMM registers.
         unsafe { last_narrow(inputs, members, start, group, out) }
     }
 

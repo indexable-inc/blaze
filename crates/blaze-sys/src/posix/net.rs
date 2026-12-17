@@ -390,7 +390,8 @@ pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
 }
 
 /// `CMSG_FIRSTHDR(mhdr)`: the first control message of `mhdr`'s buffer, or null when the
-/// buffer cannot hold a header.
+/// buffer cannot hold a header. The pointer may be unaligned. Before reading a payload,
+/// check both the header's declared length and the available control bytes.
 /// replaces libc::CMSG_FIRSTHDR
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -421,38 +422,40 @@ pub const fn CMSG_DATA(cmsg: *const cmsghdr) -> *mut u8 {
 ///
 /// # Safety
 ///
-/// `cmsg` is a header within `mhdr`'s control buffer (from [`CMSG_FIRSTHDR`] or this), and
-/// the buffer is `msg_controllen` live bytes. Both this header's length and any next
-/// header's length must be initialized. Zero the buffer before constructing a message.
+/// `msg_control` grants read access to `msg_controllen` live bytes. Supply null to
+/// start or the address of a header in that buffer. The current and next length
+/// fields must be initialized and stable. Zero the buffer before constructing a message.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller supplies readable length fields under the control buffer's provenance.
 pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
     if cmsg.is_null() {
         return CMSG_FIRSTHDR(mhdr);
     }
-    // SAFETY: the caller supplies a live header. A byte buffer may be unaligned.
-    let len = unsafe { (&raw const (*cmsg).cmsg_len).read_unaligned() } as usize;
+    let base = mhdr.msg_control.cast::<u8>();
+    let Some(offset) = (cmsg as usize).checked_sub(base as usize) else {
+        return ptr::null_mut();
+    };
+    let remaining = (mhdr.msg_controllen as usize).saturating_sub(offset);
+    if base.is_null() || remaining < CMSG_HEADER {
+        return ptr::null_mut();
+    }
+    let current = base.wrapping_add(offset).cast::<cmsghdr>();
+    // SAFETY: a whole header fits above and its length is initialized by contract.
+    let len = unsafe { (&raw const (*current).cmsg_len).read_unaligned() } as usize;
     if len < size_of::<cmsghdr>() {
         return ptr::null_mut();
     }
-    let start = mhdr.msg_control as usize;
-    let Some(end) = start.checked_add(mhdr.msg_controllen as usize) else {
+    let step = cmsg_align(len);
+    let available = remaining.saturating_sub(step);
+    if available < CMSG_HEADER {
         return ptr::null_mut();
-    };
-    let Some(next) = (cmsg as usize).checked_add(cmsg_align(len)) else {
-        return ptr::null_mut();
-    };
-    match next.checked_add(size_of::<cmsghdr>()) {
-        Some(header_end) if header_end <= end => {}
-        Some(_) | None => return ptr::null_mut(),
     }
-    let next_header = cmsg.cast::<u8>().wrapping_add(cmsg_align(len)).cast::<cmsghdr>().cast_mut();
-    // SAFETY: `next_header` and its whole header lie within the live buffer (checked above).
+    let next_header = current.cast::<u8>().wrapping_add(step).cast::<cmsghdr>();
+    // SAFETY: the next header fits and its length is initialized even during construction.
     let next_len = unsafe { (&raw const (*next_header).cmsg_len).read_unaligned() } as usize;
-    match next.checked_add(cmsg_align(next_len)) {
-        Some(next_end) if next_end <= end => next_header,
-        Some(_) | None => ptr::null_mut(),
-    }
+    // A final control message need not include trailing alignment padding.
+    if next_len <= available { next_header } else { ptr::null_mut() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -578,6 +581,9 @@ pub const TCP_KEEPIDLE: c_int = 4;
 /// replaces libc::TCP_KEEPALIVE
 #[cfg(target_os = "macos")]
 pub const TCP_KEEPALIVE: c_int = 0x10;
+/// Darwin netinet/tcp.h: explicit congestion notification, passed as a c_int.
+#[cfg(target_os = "macos")]
+const TCP_ENABLE_ECN: c_int = 0x104;
 posix_int! {
     /// `TCP_KEEPINTVL` (netinet/tcp.h).
     /// replaces libc::TCP_KEEPINTVL
@@ -1036,7 +1042,8 @@ fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::Soc
             if len < size_of::<sockaddr_in6>() {
                 return Err(Errno::Inval);
             }
-            // SAFETY: as for `sockaddr_in`.
+            // SAFETY: storage has 128 initialized bytes aligned to 8. IPv6 needs
+            // 28 aligned to 4 and consists entirely of integers and byte arrays.
             let v6 = unsafe { &*ptr::from_ref(at).cast::<sockaddr_in6>() };
             if v6.sin6_flowinfo != 0 {
                 return Err(Errno::Inval);
@@ -1044,17 +1051,16 @@ fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::Soc
             Ok(SockAddr::v6(v6.sin6_addr.s6_addr, u16::from_be(v6.sin6_port), v6.sin6_scope_id))
         }
         AF_UNIX => {
-            // SAFETY: as for `sockaddr_in`.
-            let un = unsafe { &*ptr::from_ref(at).cast::<sockaddr_un>() };
+            // Linux's sun_path starts directly after ss_family, in storage's byte array.
             let given = len.saturating_sub(core::mem::offset_of!(sockaddr_un, sun_path));
             let mut path = [0u8; 108];
             // The path ends at its NUL or at the length given, whichever is first.
             let mut end = 0usize;
-            while let (true, Some(&byte), Some(to)) = (end < given, un.sun_path.get(end), path.get_mut(end)) {
+            while let (true, Some(&byte), Some(to)) = (end < given, at.pad.get(end), path.get_mut(end)) {
                 if byte == 0 {
                     break;
                 }
-                *to = byte as u8;
+                *to = byte;
                 // Below 108, so it cannot wrap; the wrapping form has no overflow check.
                 end = end.wrapping_add(1);
             }
@@ -1102,7 +1108,7 @@ pub fn connect(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), 
     #[cfg(target_os = "macos")]
     {
         let len = within_storage(len)?;
-        // SAFETY: as `bind`.
+        // SAFETY: the checked length fits the initialized storage borrowed until connect returns.
         said(unsafe { c::connect(socket.raw(), ptr::from_ref(at).cast(), len) }).map(|_| ())
     }
 }
@@ -1139,8 +1145,8 @@ fn unix_sockaddr(path: &[u8]) -> Result<(sockaddr_storage, socklen_t), Errno> {
         };
     }
     let mut storage = sockaddr_storage::ZERO;
-    // SAFETY: `sockaddr_storage` is strictly larger and at least as aligned as `sockaddr_un`,
-    // and both are plain-old-data C structs.
+    // SAFETY: distinct locals, no padding in sockaddr_un, and the 128-byte destination
+    // accepts all bit patterns. The byte copy requires alignment one.
     unsafe {
         ptr::copy_nonoverlapping(ptr::from_ref(&un).cast::<u8>(), ptr::from_mut(&mut storage).cast::<u8>(), size_of::<sockaddr_un>());
     }
@@ -1201,9 +1207,7 @@ pub fn accept_unix(listener: Fd) -> Result<super::io::OwnedFd, Errno> {
     #[cfg(target_os = "linux")]
     {
         use crate::linux::SockFlags;
-        let owned = crate::linux::accept4(listener, SockFlags::NONBLOCK.with(SockFlags::CLOSE_ON_EXEC))?;
-        // SAFETY: `owned` is a freshly accepted open file descriptor.
-        Ok(unsafe { super::io::OwnedFd::from_raw(owned.into_raw()) })
+        crate::linux::accept4(listener, SockFlags::NONBLOCK.with(SockFlags::CLOSE_ON_EXEC))
     }
     #[cfg(target_os = "macos")]
     {
@@ -1261,13 +1265,18 @@ pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, socklen_t), Errno> {
 }
 
 /// `send`: `bytes` sent on the socket: how many, which may be fewer than all. On Linux,
-/// `crate::linux::sendmsg` of one part.
+/// `crate::linux::sendmsg` of one part. Linux MSG_ZEROCOPY returns [`Errno::Inval`]
+/// because the payload borrow ends when this call returns.
 /// replaces libc::send
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn send(socket: Fd, bytes: &[u8], flags: MsgFlags) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     {
+        // MSG_ZEROCOPY lets the kernel keep reading after this borrow ends.
+        if flags.bits() & 0x0400_0000 != 0 {
+            return Err(Errno::Inval);
+        }
         crate::linux::sendmsg(socket, &[crate::linux::IoSlice::new(bytes)], flags)
     }
     #[cfg(target_os = "macos")]
@@ -1296,27 +1305,57 @@ pub fn recv(socket: Fd, into: &mut [u8], flags: MsgFlags) -> Result<usize, Errno
     }
 }
 
+/// Safe wrappers accept only options with an inline, byte-counted ABI. In particular,
+/// Linux SO_GET_FILTER counts instructions, and SO_ATTACH_FILTER reads a nested pointer.
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn byte_option(level: c_int, name: c_int) -> Result<(), Errno> {
+    match (level, name) {
+        (SOL_SOCKET, SO_REUSEADDR | SO_TYPE | SO_ERROR | SO_BROADCAST | SO_SNDBUF | SO_RCVBUF
+            | SO_KEEPALIVE | SO_LINGER | SO_REUSEPORT | SO_ACCEPTCONN | SO_RCVTIMEO | SO_SNDTIMEO)
+        | (IPPROTO_TCP, TCP_NODELAY | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_FASTOPEN | TCP_NOTSENT_LOWAT)
+        | (IPPROTO_IP, IP_TOS | IP_PKTINFO | IP_RECVTOS | IP_MULTICAST_TTL | IP_MULTICAST_LOOP | IP_ADD_MEMBERSHIP)
+        | (IPPROTO_IPV6, IPV6_V6ONLY | IPV6_TCLASS | IPV6_RECVTCLASS | IPV6_PKTINFO | IPV6_RECVPKTINFO | IPV6_DONTFRAG) => Ok(()),
+        #[cfg(target_os = "linux")]
+        (SOL_SOCKET, SO_PEERCRED)
+        | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_QUICKACK | TCP_CONGESTION | TCP_FASTOPEN_CONNECT)
+        | (IPPROTO_IP, IP_MTU_DISCOVER)
+        | (IPPROTO_IPV6, IPV6_MTU_DISCOVER)
+        | (SOL_UDP, UDP_SEGMENT | UDP_GRO) => Ok(()),
+        #[cfg(target_os = "macos")]
+        (SOL_SOCKET, SO_NOSIGPIPE | SO_LINGER_SEC)
+        | (SOL_LOCAL, LOCAL_PEERPID | LOCAL_PEERTOKEN)
+        | (IPPROTO_TCP, TCP_KEEPALIVE | TCP_ENABLE_ECN)
+        | (IPPROTO_IP, IP_RECVDSTADDR | IP_DONTFRAG) => Ok(()),
+        _ => Err(Errno::Inval),
+    }
+}
+
 /// `setsockopt` of `len` bytes at `value`: on Linux `crate::linux::sock::setsockopt_raw`,
 /// on macOS the C call.
 ///
 /// # Safety
 ///
-/// `value` is `len` live bytes.
+/// `value` is `len` initialized bytes and the option reads only those bytes synchronously.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: callers establish the option's read extent and lifetime.
 unsafe fn set_raw(socket: Fd, level: c_int, name: c_int, value: *const u8, len: usize) -> Result<(), Errno> {
+    #[cfg(target_os = "linux")]
+    if len > c_int::MAX as usize {
+        return Err(Errno::Inval);
+    }
     let Ok(len) = socklen_t::try_from(len) else {
         return Err(Errno::Inval);
     };
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: the caller's: `value` is `len` live bytes.
+        // SAFETY: the checked count preserves the caller's initialized, readable extent.
         unsafe { crate::linux::sock::setsockopt_raw(socket, level, name, value, len) }
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: the caller's: `value` is `len` live bytes; the call reads them and keeps
-        // nothing.
+        // SAFETY: the caller guarantees a synchronous read of at most len initialized bytes.
         said(unsafe { c::setsockopt(socket.raw(), level, name, value.cast(), len) }).map(|_| ())
     }
 }
@@ -1326,25 +1365,31 @@ unsafe fn set_raw(socket: Fd, level: c_int, name: c_int, value: *const u8, len: 
 ///
 /// # Safety
 ///
-/// `into` is `len` live bytes held exclusively.
+/// `into` is `len` exclusive writable bytes. The option accesses only these bytes
+/// synchronously, and all bytes it reads have been initialized.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: callers establish the option's write extent, exclusivity and lifetime.
 unsafe fn get_raw(socket: Fd, level: c_int, name: c_int, into: *mut u8, len: usize) -> Result<usize, Errno> {
+    #[cfg(target_os = "linux")]
+    if len > c_int::MAX as usize {
+        return Err(Errno::Inval);
+    }
     let Ok(mut got) = socklen_t::try_from(len) else {
         return Err(Errno::Inval);
     };
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: the caller's: `into` is `len` (`got`) live bytes held exclusively.
+        // SAFETY: got is the checked byte count for the caller's exclusive buffer.
         got = unsafe { crate::linux::sock::getsockopt_raw(socket, level, name, into, got) }?;
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: the caller's: `into` is `len` live bytes the call writes at most `got` of,
-        // with the length; it keeps nothing.
+        // SAFETY: got is a separate writable count for the caller's exclusive output.
+        // The option uses only this extent and retains neither pointer.
         said(unsafe { c::getsockopt(socket.raw(), level, name, into.cast(), &raw mut got) })?;
     }
-    Ok((got as usize).min(len))
+    if got as usize > len { Err(Errno::Inval) } else { Ok(got as usize) }
 }
 
 /// `setsockopt` of an `int` option. (On Linux the options blaze's TCP sockets set have the
@@ -1354,8 +1399,7 @@ unsafe fn get_raw(socket: Fd, level: c_int, name: c_int, into: *mut u8, len: usi
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn setsockopt_int(socket: Fd, level: c_int, name: c_int, value: c_int) -> Result<(), Errno> {
-    // SAFETY: `value` is a live `int` for the call.
-    unsafe { set_raw(socket, level, name, ptr::from_ref(&value).cast(), size_of::<c_int>()) }
+    setsockopt_bytes(socket, level, name, &value.to_ne_bytes())
 }
 
 /// `setsockopt` of a [`linger`] option (`SO_LINGER`, macOS's `SO_LINGER_SEC`).
@@ -1363,16 +1407,19 @@ pub fn setsockopt_int(socket: Fd, level: c_int, name: c_int, value: c_int) -> Re
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn setsockopt_linger(socket: Fd, level: c_int, name: c_int, value: linger) -> Result<(), Errno> {
-    // SAFETY: `value` is a live `struct linger` for the call.
-    unsafe { set_raw(socket, level, name, ptr::from_ref(&value).cast(), size_of::<linger>()) }
+    let [a, b, c, d] = value.l_onoff.to_ne_bytes();
+    let [e, f, g, h] = value.l_linger.to_ne_bytes();
+    setsockopt_bytes(socket, level, name, &[a, b, c, d, e, f, g, h])
 }
 
 /// `setsockopt` of an option whose value is bytes (`TCP_CONGESTION`'s name).
+/// Returns [`Errno::Inval`] for options outside this module's byte-counted set.
 /// replaces libc::setsockopt
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn setsockopt_bytes(socket: Fd, level: c_int, name: c_int, value: &[u8]) -> Result<(), Errno> {
-    // SAFETY: `value` is live for the call.
+    byte_option(level, name)?;
+    // SAFETY: this inline option reads at most the initialized slice during the call.
     unsafe { set_raw(socket, level, name, value.as_ptr(), value.len()) }
 }
 
@@ -1382,13 +1429,12 @@ pub fn setsockopt_bytes(socket: Fd, level: c_int, name: c_int, value: &[u8]) -> 
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn getsockopt_int(socket: Fd, level: c_int, name: c_int) -> Result<c_int, Errno> {
-    let mut value: c_int = 0;
-    // SAFETY: `value` is a live `int` held for the call.
-    let got = unsafe { get_raw(socket, level, name, ptr::from_mut(&mut value).cast(), size_of::<c_int>()) }?;
+    let mut value = [0; size_of::<c_int>()];
+    let got = getsockopt_bytes(socket, level, name, &mut value)?;
     if got != size_of::<c_int>() {
         return Err(Errno::Inval);
     }
-    Ok(value)
+    Ok(c_int::from_ne_bytes(value))
 }
 
 /// `getsockopt` of a [`linger`] option. [`Errno::Inval`] when the system wrote other than a
@@ -1397,21 +1443,23 @@ pub fn getsockopt_int(socket: Fd, level: c_int, name: c_int) -> Result<c_int, Er
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn getsockopt_linger(socket: Fd, level: c_int, name: c_int) -> Result<linger, Errno> {
-    let mut value = linger::default();
-    // SAFETY: `value` is a live `struct linger` held for the call.
-    let got = unsafe { get_raw(socket, level, name, ptr::from_mut(&mut value).cast(), size_of::<linger>()) }?;
+    let mut value = [0; size_of::<linger>()];
+    let got = getsockopt_bytes(socket, level, name, &mut value)?;
     if got != size_of::<linger>() {
         return Err(Errno::Inval);
     }
-    Ok(value)
+    let [a, b, c, d, e, f, g, h] = value;
+    Ok(linger { l_onoff: c_int::from_ne_bytes([a, b, c, d]), l_linger: c_int::from_ne_bytes([e, f, g, h]) })
 }
 
 /// `getsockopt` of an option whose value is bytes, into `into`: how many were written.
+/// Returns [`Errno::Inval`] for options outside this module's byte-counted set.
 /// replaces libc::getsockopt
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn getsockopt_bytes(socket: Fd, level: c_int, name: c_int, into: &mut [u8]) -> Result<usize, Errno> {
-    // SAFETY: `into` is held exclusively for the call.
+    byte_option(level, name)?;
+    // SAFETY: this inline option receives exclusive access to the initialized slice for the call.
     unsafe { get_raw(socket, level, name, into.as_mut_ptr(), into.len()) }
 }
 
@@ -1447,11 +1495,13 @@ pub fn peer_pid(socket: Fd) -> Result<pid_t, Errno> {
 /// # Safety
 ///
 /// `T` is the C type the option takes, `#[repr(C)]` and with no padding the system would
-/// read uninitialised.
+/// read uninitialised. The option reads at most these bytes synchronously, with
+/// no indirect accesses or retained pointers.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller establishes the inline ABI and initialization of the representation.
 pub unsafe fn setsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, value: &T) -> Result<(), Errno> {
-    // SAFETY: `value` is a live `T` for the call; the caller's for its type.
+    // SAFETY: the shared borrow covers the caller-certified readable representation.
     unsafe { set_raw(socket, level, name, ptr::from_ref(value).cast(), size_of::<T>()) }
 }
 
@@ -1461,11 +1511,14 @@ pub unsafe fn setsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, v
 ///
 /// # Safety
 ///
-/// `T` is the C type the option gives, `#[repr(C)]`, and every bit pattern is one.
+/// `T` has the option's C layout and accepts every bit pattern, including partial
+/// updates on error. The option accesses only this object synchronously, reading
+/// no uninitialized padding, and takes a byte count.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller establishes the option's byte ABI and validity of partial writes.
 pub unsafe fn getsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, into: &mut T) -> Result<(), Errno> {
-    // SAFETY: `into` is a live `T` held for the call; the caller's for its type.
+    // SAFETY: the exclusive borrow covers the caller-certified output representation.
     let got = unsafe { get_raw(socket, level, name, ptr::from_mut(into).cast(), size_of::<T>()) }?;
     if got != size_of::<T>() {
         return Err(Errno::Inval);
@@ -1529,45 +1582,49 @@ pub fn peer_token(socket: Fd) -> Result<[u32; 8], Errno> {
 ///
 /// # Safety
 ///
-/// `message`'s pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live for
-/// their lengths across the call.
+/// The name, iovec array, parts and control data are initialized, readable and stable
+/// for their declared lengths during the call. With Linux MSG_ZEROCOPY, keep payloads
+/// live and immutable until completion is reported.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller supplies the nested buffers and maintains their send lifetimes.
 pub unsafe fn sendmsg(socket: Fd, message: &msghdr, flags: MsgFlags) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: the caller's for the header's pointers.
+        // SAFETY: the caller guarantees all input extents through completion.
         unsafe { crate::linux::sock::sendmsg_header(socket, message, flags) }
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: the caller's for the header's pointers; the call reads them and keeps
-        // nothing.
+        // SAFETY: Darwin reads the borrowed header and caller-backed buffers synchronously.
         counted(unsafe { c::sendmsg(socket.raw(), ptr::from_ref(message), flags.bits() as c_int) })
     }
 }
 
 /// `recvmsg` with the whole header: the peer's address, parts and control messages, and
 /// `msg_flags` (`MSG_TRUNC`, `MSG_CTRUNC`) written back: the bytes received, 0 once a
-/// stream's peer has closed.
+/// stream's peer has closed. MSG_TRUNC can report more bytes than were written.
+/// Check returned lengths against capacities before reuse. The caller owns all received
+/// SCM_RIGHTS descriptors, including those delivered alongside MSG_CTRUNC.
 /// replaces libc::recvmsg
 ///
 /// # Safety
 ///
-/// `message`'s pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live and
-/// held exclusively for their lengths across the call.
+/// The iovec array is initialized and readable. The name, parts and control buffers
+/// are exclusively writable for their declared lengths and disjoint from each other,
+/// the header and the iovec array for the duration of the call.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller supplies the nested array and disjoint writable output buffers.
 pub unsafe fn recvmsg(socket: Fd, message: &mut msghdr, flags: MsgFlags) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: the caller's for the header's pointers; `message` is held exclusively.
+        // SAFETY: exclusive header and caller-validated output extents cover all kernel writes.
         unsafe { crate::linux::sock::recvmsg_header(socket, message, flags) }
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: the caller's for the header's pointers; `message` is held exclusively and
-        // the call writes its lengths and flags; it keeps nothing.
+        // SAFETY: Darwin writes to the exclusive header and caller-validated disjoint buffers.
         counted(unsafe { c::recvmsg(socket.raw(), ptr::from_mut(message), flags.bits() as c_int) })
     }
 }
@@ -1579,13 +1636,14 @@ pub unsafe fn recvmsg(socket: Fd, message: &mut msghdr, flags: MsgFlags) -> Resu
 ///
 /// # Safety
 ///
-/// Every header's pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live for
-/// their lengths across the call.
+/// Each header meets [`sendmsg`]'s requirements, including zero-copy lifetimes.
+/// Its buffers are disjoint from the writable header array.
 #[cfg(target_os = "linux")]
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller maintains each header's readable inputs through completion.
 pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) -> Result<usize, Errno> {
-    // SAFETY: the caller's for each header's pointers.
+    // SAFETY: the exclusive slice covers every length write and cannot alias the inputs.
     unsafe { crate::linux::sock::sendmmsg(socket, messages, flags) }
 }
 
@@ -1597,18 +1655,19 @@ pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) ->
 ///
 /// # Safety
 ///
-/// Every header's pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live and
-/// held exclusively for their lengths across the call.
+/// Each header meets [`recvmsg`]'s requirements. Its outputs are also disjoint
+/// from every other message, the header array and the optional timeout.
 #[cfg(target_os = "linux")]
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller supplies readable vectors and exclusive outputs across the batch.
 pub unsafe fn recvmmsg(
     socket: Fd,
     messages: &mut [mmsghdr],
     flags: MsgFlags,
     timeout: Option<&mut crate::Timespec>,
 ) -> Result<usize, Errno> {
-    // SAFETY: the caller's for each header's pointers.
+    // SAFETY: headers and timeout are exclusive and the caller guarantees disjoint buffers.
     unsafe { crate::linux::sock::recvmmsg(socket, messages, flags, timeout) }
 }
 
@@ -1621,6 +1680,23 @@ mod tests {
     use core::mem::offset_of;
 
     use super::*;
+    use super::super::io::OwnedFd;
+
+    fn test_pair(kind: c_int) -> [OwnedFd; 2] {
+        let [a, b] = socketpair(AF_UNIX, kind, 0).expect("a socket pair");
+        // SAFETY: socketpair transferred two distinct open descriptors to this test.
+        unsafe { [OwnedFd::from_raw(a.raw()), OwnedFd::from_raw(b.raw())] }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn safe_sockets_reject_non_byte_options_and_retained_buffers() {
+        let invalid = Fd::new(-1);
+        // Linux SO_GET_FILTER and SO_ATTACH_FILTER share number 26.
+        assert_eq!(getsockopt_int(invalid, SOL_SOCKET, 26), Err(Errno::Inval));
+        assert_eq!(setsockopt_bytes(invalid, SOL_SOCKET, 26, &[0; 16]), Err(Errno::Inval));
+        assert_eq!(send(invalid, &[0], MsgFlags::from_bits(0x0400_0000)), Err(Errno::Inval));
+    }
 
     macro_rules! same_layout {
         ($ty:ident: $($field:ident),*) => {{
@@ -1744,7 +1820,8 @@ mod tests {
     #[test]
     fn the_message_calls_round_trip() {
         use super::super::io::IoSliceMut;
-        let [a, b] = socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0).expect("a datagram pair");
+        let pair = test_pair(SOCK_DGRAM | SOCK_CLOEXEC);
+        let (a, b) = (pair[0].fd(), pair[1].fd());
         let (mut one, mut two) = (*b"one", *b"second");
         let mut parts = [IoSliceMut::new(&mut one), IoSliceMut::new(&mut two)];
         let mut out = [mmsghdr::ZERO; 2];
@@ -1779,7 +1856,7 @@ mod tests {
         message.msg_controllen = CMSG_SPACE(size_of::<c_int>() as c_uint) as usize;
         let header = CMSG_FIRSTHDR(&message);
         assert!(!header.is_null());
-        // SAFETY: the header and its `int` of data lie within `control`, as `CMSG_SPACE` sized.
+        // SAFETY: control is 8-aligned and CMSG_SPACE covers the header and its int.
         unsafe {
             (*header).cmsg_len = CMSG_LEN(size_of::<c_int>() as c_uint) as usize;
             (*header).cmsg_level = SOL_SOCKET;
@@ -1801,25 +1878,24 @@ mod tests {
         assert_eq!(got_byte, [7]);
         let header = CMSG_FIRSTHDR(&got);
         assert!(!header.is_null());
-        // SAFETY: the kernel wrote one `SCM_RIGHTS` header and its `int` into `got_control`.
+        assert_eq!(got.msg_flags & MSG_CTRUNC, 0);
+        let expected = CMSG_LEN(size_of::<c_int>() as c_uint) as usize;
+        assert!(got.msg_controllen >= expected && got.msg_controllen <= got_control.0.len());
+        // SAFETY: the 8-aligned initialized buffer covers the header and one int.
+        // A complete SCM_RIGHTS payload transfers a fresh descriptor to this test.
         let passed = unsafe {
             assert_eq!(((*header).cmsg_level, (*header).cmsg_type), (SOL_SOCKET, SCM_RIGHTS));
-            CMSG_DATA(header).cast::<c_int>().read_unaligned()
+            assert_eq!((*header).cmsg_len, expected);
+            OwnedFd::from_raw(CMSG_DATA(header).cast::<c_int>().read_unaligned())
         };
         // SAFETY: an all-zero `stat` is one; `fstat` writes it for each descriptor.
         let (mut ours, mut theirs): (libc::stat, libc::stat) = unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
         // SAFETY: both are open descriptors of this test and `stat`s live for the calls.
         unsafe {
             assert_eq!(libc::fstat(a.raw(), &mut ours), 0);
-            assert_eq!(libc::fstat(passed, &mut theirs), 0);
+            assert_eq!(libc::fstat(passed.fd().raw(), &mut theirs), 0);
         }
         assert_eq!((ours.st_dev, ours.st_ino), (theirs.st_dev, theirs.st_ino), "the same socket arrived");
-        // SAFETY: the three descriptors are this test's own.
-        unsafe {
-            libc::close(passed);
-            libc::close(a.raw());
-            libc::close(b.raw());
-        }
     }
 
     /// `CMSG_LEN` and `CMSG_SPACE` are libc's for every small length, and a walk of a buffer
@@ -1840,7 +1916,8 @@ mod tests {
         let mut ours = msghdr::ZERO;
         ours.msg_control = buffer.0.as_mut_ptr().cast();
         ours.msg_controllen = used as _;
-        // SAFETY: each header is written where the walk said it fits within `buffer`.
+        // SAFETY: the buffer is 8-aligned and zeroed. Each step preserves target
+        // alignment and the three CMSG_SPACE slots fit within 256 bytes.
         unsafe {
             let mut at = CMSG_FIRSTHDR(&ours);
             for &len in &data_lens {
@@ -1854,9 +1931,9 @@ mod tests {
         }
         // SAFETY: an all-zero `msghdr` is one; its control is set to the same buffer.
         let mut theirs: libc::msghdr = unsafe { core::mem::zeroed() };
-        theirs.msg_control = buffer.0.as_mut_ptr().cast();
+        theirs.msg_control = ours.msg_control;
         theirs.msg_controllen = used as _;
-        // SAFETY: both walk the same live buffer of headers written above.
+        // SAFETY: both walks share one pointer to the aligned, initialized headers above.
         unsafe {
             let (mut a, mut b) = (CMSG_FIRSTHDR(&ours), libc::CMSG_FIRSTHDR(&theirs));
             while !b.is_null() {
@@ -1888,6 +1965,10 @@ mod tests {
             assert_eq!(CMSG_NXTHDR(&message, first), second);
             (&raw mut (*second).cmsg_len).write_unaligned((CMSG_HEADER + 1) as _);
             assert!(CMSG_NXTHDR(&message, first).is_null());
+            message.msg_controllen = (2 * CMSG_HEADER + 1) as _;
+            assert_eq!(CMSG_NXTHDR(&message, first), second, "final payload without padding");
+            (&raw mut (*first).cmsg_len).write_unaligned(!0);
+            assert!(CMSG_NXTHDR(&message, first).is_null());
         }
     }
 
@@ -1895,7 +1976,8 @@ mod tests {
     /// option set reads back.
     #[test]
     fn a_socket_pair_round_trips() {
-        let [a, b] = socketpair(AF_UNIX, SOCK_STREAM, 0).expect("a socket pair");
+        let pair = test_pair(SOCK_STREAM);
+        let (a, b) = (pair[0].fd(), pair[1].fd());
         assert_eq!(getsockopt_int(a, SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM));
         assert_eq!(pending_error(a), Ok(None));
         assert_eq!(send(a, b"hello", MsgFlags::NO_SIGNAL), Ok(5));
@@ -1913,11 +1995,6 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         assert_eq!(peer_cred(b).map(|cred| cred.pid as u32), Ok(std::process::id()));
-        // SAFETY: both descriptors are this test's own.
-        unsafe {
-            libc::close(a.raw());
-            libc::close(b.raw());
-        }
     }
 
     /// A datagram socket bound to the loopback's port 0 reads back an address of its family
@@ -1925,9 +2002,12 @@ mod tests {
     #[test]
     fn a_bound_socket_names_its_address() {
         let socket = socket(AF_INET, SOCK_DGRAM, 0).expect("a socket");
+        // SAFETY: socket returned a new open descriptor with no other owner.
+        let _owner = unsafe { OwnedFd::from_raw(socket.raw()) };
         let mut at = sockaddr_storage::ZERO;
         {
-            // SAFETY: a `sockaddr_storage` is larger and more aligned than a `sockaddr_in`.
+            // SAFETY: exclusive initialized storage covers the aligned IPv4 prefix.
+            // Both structs accept all byte patterns and have no implicit padding.
             let v4 = unsafe { &mut *ptr::from_mut(&mut at).cast::<sockaddr_in>() };
             #[cfg(target_os = "macos")]
             {
@@ -1940,12 +2020,10 @@ mod tests {
         let (named, len) = getsockname(socket).expect("its name");
         assert_eq!(len as usize, size_of::<sockaddr_in>());
         assert_eq!(named.ss_family as c_int, AF_INET);
-        // SAFETY: as above.
+        // SAFETY: initialized storage covers the 16-byte, 4-aligned integer prefix.
         let v4 = unsafe { &*ptr::from_ref(&named).cast::<sockaddr_in>() };
         assert_eq!(v4.sin_addr.s_addr.to_ne_bytes(), [127, 0, 0, 1]);
         assert_ne!(v4.sin_port, 0);
         assert_eq!(bind(socket, &at, 129), Err(Errno::Inval), "a length past the storage");
-        // SAFETY: the descriptor is this test's own.
-        unsafe { libc::close(socket.raw()) };
     }
 }

@@ -47,10 +47,10 @@ pub struct UnmanagedMap<'id, K, V, S = FixedState> {
     _owns: PhantomData<(K, V)>,
 }
 
-// SAFETY: the map owns its entries and hasher and holds no allocator; `&UnmanagedMap` exposes
-// only `&K`, `&V`, and `&S`.
+// SAFETY: moving transfers exclusive ownership of the Send entries and hasher.
+// No allocator moves with them. Freeing the slab requires the matching branded handle.
 unsafe impl<K: Send, V: Send, S: Send> Send for UnmanagedMap<'_, K, V, S> {}
-// SAFETY: as above.
+// SAFETY: shared access only reads tags and borrows Sync entries and the Sync hasher.
 unsafe impl<K: Sync, V: Sync, S: Sync> Sync for UnmanagedMap<'_, K, V, S> {}
 
 impl<'id, K, V> UnmanagedMap<'id, K, V, FixedState> {
@@ -139,8 +139,8 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
         let ctrl = self.ctrl;
         let groups = self.groups as usize;
         let _slab = DropGuard::new((ctrl, groups), |(c, g)| {
-            // SAFETY: all live entries are dropped (or leaked on panic) before freeing `c`,
-            // which was allocated in `alloc` for `g` groups.
+            // SAFETY: clear finishes or unwinds before this guard runs. The brand
+            // selects the original allocator for the consumed slab (zero groups is a no-op).
             unsafe { raw::deallocate::<(K, V), A>(c, g, alloc.alloc()) };
         });
         self.clear();
@@ -257,7 +257,8 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         self.ctrl = ctrl;
         self.groups = groups32;
         self.growth_left = room - self.items;
-        // SAFETY: every live value was bitwise-moved into the new slab above; free the old slab.
+        // SAFETY: the saved pointer and group count describe the old slab in this
+        // branded allocator (or zero groups). The new slab now owns every entry.
         unsafe { raw::deallocate::<(K, V), A>(old_ctrl, old_groups, alloc.alloc()) };
         Ok(())
     }

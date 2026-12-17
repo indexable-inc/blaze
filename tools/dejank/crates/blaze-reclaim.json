@@ -23,6 +23,17 @@
       "files": [
         "crates/blaze-reclaim/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H135",
+      "severity": "P1",
+      "summary": "Miri-grade line-by-line unsafe audit across all 4 files (27 -> 19 unsafe sites, -8 net eliminated)",
+      "mechanism": "Eliminated 8 unnecessary unsafe sites and hardened 3 sites across lib.rs, model.rs, and tests.rs: retained shared Arc ownership across retirement and unwinding in model.rs/tests.rs; added unwind-safe reader stop guard and deterministic reader-ready startup synchronization in tests.rs; tightened 11 SAFETY proofs.",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/model.rs",
+        "crates/blaze-reclaim/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -45,6 +56,7 @@
     "park/unpark/end_parked safety contract, Guard TLS-teardown retention, reentrancy-safe pinned callbacks, nesting-depth checks, and non-wrapping epoch reuse are enforced (#3890).",
     "Epoch protocol ordering is internally consistent: Acquire CAS slot claim, AcqRel CAS overflow-block link, Acquire epoch load + Release pin publish + SeqCst fence on reader entry, SeqCst fence + checked RMW on grace start, SeqCst fence + scan, Release leave, and SeqCst horizon capture (H74).",
     "Epoch ABA is prevented by checked saturation at u64::MAX (strict comparison holds exhausted graces safely rather than wrapping through OUT); overflow blocks preserve stable slot addresses (H74).",
-    "Nested pins preserve original epoch, Guard is !Send, TLS teardown transfers active depth to slot.parked safely, hold uses ManuallyDrop to avoid reader-visible destruction on retirement OOM, and MinSync restores cached min-grace on unwind (H74)."
+    "Nested pins preserve original epoch, Guard is !Send, TLS teardown transfers active depth to slot.parked safely, hold uses ManuallyDrop to avoid reader-visible destruction on retirement OOM, and MinSync restores cached min-grace on unwind (H74).",
+    "Miri-grade unsafe audit (H135): 27 unsafe sites audited across 4 files, 8 net eliminated (27 -> 19), retirement/unwind ownership hardened in model.rs and tests.rs."
   ]
 }

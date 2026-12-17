@@ -37,11 +37,11 @@ pub const OP_RECVMSG_MULTISHOT: u8 = OP_RECVMSG;
 pub const OP_SEND_ZC: u8 = 47;
 
 /// `IORING_OP_SENDMSG_ZC` (`linux/io_uring.h`, Linux 6.1): zero-copy `sendmsg` transmit.
-pub const OP_SENDMSG_ZC: u8 = 53;
+pub const OP_SENDMSG_ZC: u8 = 48;
 
 /// `IORING_OP_RECV_ZC` (`linux/io_uring.h`, Linux 6.15+): hardware zero-copy receive into a
 /// registered ZCRX interface queue (`IORING_REGISTER_ZCRX_IFQ`).
-pub const IORING_OP_RECV_ZC: u8 = 57;
+pub const IORING_OP_RECV_ZC: u8 = 58;
 
 /// `IORING_REGISTER_ZCRX_IFQ` (`linux/io_uring.h`, Linux 6.15+): register a NIC RX queue and
 /// refill ring for zero-copy receive (`IORING_OP_RECV_ZC`).
@@ -611,7 +611,8 @@ mod tests {
         assert_eq!(IORING_RECV_MULTISHOT, 2);
         assert_eq!(OP_RECVMSG_MULTISHOT, 10);
         assert_eq!(OP_SEND_ZC, 47);
-        assert_eq!(IORING_OP_RECV_ZC, 57);
+        assert_eq!(OP_SENDMSG_ZC, 48);
+        assert_eq!(IORING_OP_RECV_ZC, 58);
         assert_eq!(IORING_REGISTER_ZCRX_IFQ, 32);
 
         assert_eq!(AF_XDP, 44);

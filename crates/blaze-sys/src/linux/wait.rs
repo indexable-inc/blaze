@@ -55,6 +55,11 @@ pub fn futex_wait_bitset(
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn futex_wake(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
+    // Legacy FUTEX_WAKE can wake one waiter even for zero. Its limit is a signed int.
+    if most == 0 {
+        return Ok(0);
+    }
+    let most = most.min(i32::MAX as u32);
     // SAFETY: a wake names a word of this process by its address; the kernel reads no memory.
     raw::check(unsafe {
         raw::syscall3(nr::FUTEX, word.as_ptr() as usize, FUTEX_WAKE_PRIVATE, most as usize)
@@ -123,6 +128,11 @@ pub fn futex_wait_bitset_shared(
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn futex_wake_shared(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
+    // Match the private form's zero case and signed kernel limit.
+    if most == 0 {
+        return Ok(0);
+    }
+    let most = most.min(i32::MAX as u32);
     // SAFETY: a wake names a word by its address (resolved to its page); the kernel reads no
     // memory of it.
     raw::check(unsafe {
@@ -209,6 +219,8 @@ impl SigSet {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn ppoll(fds: &mut [PollFd], left: Option<Timespec>, mask: Option<SigSet>) -> Result<usize, Errno> {
+    // Linux takes an unsigned int, even though the syscall register is wider.
+    let count = u32::try_from(fds.len()).map_err(|_| Errno::Inval)?;
     // The kernel writes what was left into the timespec: a copy, so the caller's is its own.
     let mut left = left;
     let ts = left.as_mut().map_or(0, |it| core::ptr::from_mut(it) as usize);
@@ -216,11 +228,10 @@ pub fn ppoll(fds: &mut [PollFd], left: Option<Timespec>, mask: Option<SigSet>) -
         Some(mask) => (core::ptr::from_ref(mask) as usize, size_of::<SigSet>()),
         None => (0, 0),
     };
-    // SAFETY: `fds` is `fds.len()` live `pollfd`s the kernel writes `revents` of; the
-    // timespec and the mask (null for none) are live locals, the mask of the kernel's own
-    // size; it keeps no pointer after the call.
+    // SAFETY: the kernel can write revents in all count pollfds and update the exclusive
+    // timeout copy. It reads the kernel-sized mask. Absent options are null, none retained.
     raw::check(unsafe {
-        raw::syscall5(nr::PPOLL, fds.as_mut_ptr() as usize, fds.len(), ts, set, size)
+        raw::syscall5(nr::PPOLL, fds.as_mut_ptr() as usize, count as usize, ts, set, size)
     })
 }
 
@@ -324,7 +335,7 @@ pub fn clock_gettime_vdso(vdso: &super::vdso::Vdso, clock: ClockId) -> Result<Ti
     // `Vdso::find` makes the pointer, from this process's own `AT_SYSINFO_EHDR`), mapped
     // executable for the process's life, with the C ABI vdso(7) documents. `now` is a live
     // `struct timespec` (two `i64`s on a 64-bit Linux, any bytes valid) it writes and keeps no
-    // pointer to; the clock id is one of the kernel's (0, 1, 7).
+    // pointer to. The ABI accepts any clockid_t, returning an error for unsupported IDs.
     let said = unsafe { read(clock.raw(), core::ptr::from_mut(&mut now)) };
     // 0, or `-errno`: sign-extended, the raw call's result form `raw::check` reads.
     raw::check(said as isize as usize)?;
@@ -401,8 +412,7 @@ mod clock_ids {
             assert_eq!(ours.raw(), theirs, "{ours:?}");
             assert_eq!(ours.id(), theirs, "{ours:?}");
         }
-        // SAFETY: getpid takes nothing and cannot fail.
-        let pid = unsafe { libc::getpid() };
+        let pid = crate::linux::getpid();
         let mut theirs: libc::clockid_t = 0;
         // SAFETY: `theirs` is a live clockid_t libc writes.
         assert_eq!(unsafe { libc::clock_getcpuclockid(pid, &mut theirs) }, 0);

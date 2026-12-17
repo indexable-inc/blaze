@@ -35,12 +35,8 @@
 //! `syscall(n, ...)` passthrough; each call is its typed wrapper in [`crate::linux`] and its
 //! number is [`crate::linux::nr`]'s.
 
-#![allow(
-    non_camel_case_types,
-    non_snake_case,
-    non_upper_case_globals,
-    reason = "the declarations keep the C names, so a port and the man page read alike"
-)]
+#![expect(non_camel_case_types, reason = "public types follow their system headers")]
+#![cfg_attr(target_os = "linux", expect(non_snake_case, reason = "CPU_SET follows sched.h"))]
 
 mod dl;
 mod host;

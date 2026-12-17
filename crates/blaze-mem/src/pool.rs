@@ -84,12 +84,9 @@ pub struct Pool<T> {
     _owns: PhantomData<T>,
 }
 
-// SAFETY: the pool's shared state is atomics and synchronized stacks; a slot is reached only by
-// the one `Pooled` that owns it, and values move between threads with their `Pooled`, hence
-// `T: Send`.
+// SAFETY: shared pool operations hand out disjoint slots through atomic cursors and
+// release/acquire stacks. Only the owning handles expose T, with their own sharing bounds.
 unsafe impl<T: Send> Sync for Pool<T> {}
-// SAFETY: as for `Sync`.
-unsafe impl<T: Send> Send for Pool<T> {}
 
 impl<T> Pool<T> {
     const SIZE: usize = {
@@ -209,8 +206,7 @@ impl<T> Pool<T> {
 
 impl<T> Drop for Pool<T> {
     fn drop(&mut self) {
-        // Every `Pooled` borrowed the pool, so none is left: every slot is free and holds no
-        // value. The regions unmap themselves.
+        // No safe handle can still access the slots. Forgotten handles leak their values.
     }
 }
 
@@ -224,8 +220,7 @@ impl<T> fmt::Debug for Pool<T> {
     }
 }
 
-/// A worker's cache of free slots of a [`Pool`]. `Send`, not `Sync`: it belongs to one worker
-/// at a time.
+/// A worker's cache of free slots of a [`Pool`]. Allocating and freeing require exclusive access.
 pub struct Cache<'p, T> {
     pool: &'p Pool<T>,
     items: [u32; CACHE],
@@ -393,9 +388,6 @@ impl<T> Drop for Cache<'_, T> {
     }
 }
 
-// SAFETY: a cache holds free indices only, no value; moving it moves which thread returns them.
-unsafe impl<T: Send> Send for Cache<'_, T> {}
-
 /// A `T` in a slot of a [`Pool`], owned like a `Box<T>`. Dropping it drops the value and
 /// returns the slot to the pool (one compare-and-swap); [`Cache::free`] returns it to a cache
 /// instead, which batches.
@@ -405,9 +397,9 @@ pub struct Pooled<'p, T> {
     ptr: NonNull<T>,
 }
 
-// SAFETY: a `Pooled` owns its value as a `Box` does.
+// SAFETY: moving the sole owner transfers T; T: Send also makes the borrowed pool Sync.
 unsafe impl<T: Send> Send for Pooled<'_, T> {}
-// SAFETY: `&Pooled<T>` gives only `&T`.
+// SAFETY: &Pooled exposes only the index and &T, never the pool or a second owner.
 unsafe impl<T: Sync> Sync for Pooled<'_, T> {}
 
 impl<'p, T> Pooled<'p, T> {
@@ -426,9 +418,13 @@ impl<'p, T> Pooled<'p, T> {
     ///
     /// # Safety
     ///
-    /// `ptr` came from `into_raw` of a `Pooled` of `pool`, and is taken back once.
+    /// `ptr` must be the original pointer from `into_raw` in this still-live pool, taken
+    /// back once, with a valid T in the slot. The caller must prevent conflicting accesses
+    /// through outstanding pointers, including on unwind and when dropping the owner.
+    /// For guarded readers, unlink before retirement and keep the limbo and pool alive
+    /// until those readers have finished.
     pub unsafe fn from_raw(pool: &'p Pool<T>, ptr: NonNull<T>) -> Pooled<'p, T> {
-        let offset = (ptr.as_ptr() as usize).wrapping_sub(pool.slots.base().as_ptr() as usize);
+        let offset = ptr.as_ptr().addr().wrapping_sub(pool.slots.base().as_ptr().addr());
         let index = offset / Pool::<T>::SIZE;
         debug_assert!(
             offset % Pool::<T>::SIZE == 0 && index < pool.max as usize,
@@ -520,22 +516,22 @@ impl<'p, E: Clone, const N: usize> Cache<'p, Counted<[E; N]>> {
         let index = self.items[self.len];
         let ptr = self.pool.slot(index);
         let slot = ptr.as_ptr();
-        // SAFETY: a free slot is committed, aligned for `Counted<[E; N]>`, holds no value and is
-        // held by this cache alone; its fields are written through raw pointers, never read.
-        let owners = unsafe { &raw mut (*slot).owners };
-        // SAFETY: as above: the slot's count, written once, before anything reads it.
-        unsafe { owners.write(AtomicU32::new(1)) };
-        // SAFETY: as above: a place of the slot, taken without reading it.
-        let items = unsafe { &raw mut (*slot).value }.cast::<E>();
+        // SAFETY: the cache exclusively owns this committed, aligned Counted slot. Raw
+        // projections do not read the uninitialized fields. The array covers N aligned
+        // elements within that slot, non-null even for an empty array or ZST elements.
+        let items = unsafe {
+            (&raw mut (*slot).owners).write(AtomicU32::new(1));
+            let array = (&raw mut (*slot).value).cast::<mem::MaybeUninit<E>>();
+            core::slice::from_raw_parts_mut(array, N)
+        };
         let mut written = Written { pool: self.pool, index, items, len: 0 };
-        for item in head {
-            // SAFETY: `written.len < head.len() <= N`: in the array, and nothing is there yet.
-            unsafe { items.wrapping_add(written.len).write(item.clone()) }; // clone: the copy into the slot is this call's work
+        let (prefix, tail) = written.items.split_at_mut(head.len());
+        for (slot, item) in prefix.iter_mut().zip(head) {
+            slot.write(item.clone());
             written.len += 1;
         }
-        while written.len < N {
-            // SAFETY: as above, `written.len < N`.
-            unsafe { items.wrapping_add(written.len).write(fill.clone()) }; // clone: the copy into the slot is this call's work
+        for slot in tail {
+            slot.write(fill.clone());
             written.len += 1;
         }
         mem::forget(written);
@@ -558,21 +554,22 @@ impl<'p, E: Clone, const N: usize> Cache<'p, Counted<[E; N]>> {
 struct Written<'p, E, T> {
     pool: &'p Pool<T>,
     index: u32,
-    items: *mut E,
+    items: &'p mut [mem::MaybeUninit<E>],
     len: usize,
 }
 
 impl<E, T> Drop for Written<'_, E, T> {
     fn drop(&mut self) {
-        // SAFETY: the first `len` elements were written and nothing else owns them; the slot's
-        // count is a plain atomic with nothing to drop.
-        unsafe { ptr::slice_from_raw_parts_mut(self.items, self.len).drop_in_place() };
+        let items = self.items[..self.len].as_mut_ptr().cast::<E>();
+        // SAFETY: len counts successfully initialized elements in this exclusive slice.
+        // MaybeUninit<E> has E's size and alignment, also for a zero-length prefix.
+        unsafe { ptr::slice_from_raw_parts_mut(items, self.len).drop_in_place() };
         self.pool.give_one(self.index);
     }
 }
 
-/// A `T` in a slot of a [`Pool`], owned like an `Arc<T>`: [`Clone`] adds an owner (one atomic
-/// add), the last owner's drop drops the value and returns the slot, and [`Shared::make_mut`]
+/// A `T` in a slot of a [`Pool`], owned like an `Arc<T>`: [`Clone`] atomically adds an
+/// owner, the last owner's drop drops the value and returns the slot, and [`Shared::make_mut`]
 /// copies into a fresh slot only while the value is shared. For copy-on-write chunks that come
 /// and go at a steady rate: their slots are reused, never freed to the global allocator.
 pub struct Shared<'p, T> {
@@ -638,8 +635,12 @@ impl<'p, T> Shared<'p, T> {
 
 impl<T> Clone for Shared<'_, T> {
     fn clone(&self) -> Self {
-        let before = self.counted().owners.fetch_add(1, Ordering::Relaxed);
-        if before >= MAX_OWNERS {
+        // Reject before incrementing: even racing clones suspended on the abort path
+        // cannot wrap the count. This owner already keeps the slot alive.
+        let owners = &self.counted().owners;
+        if owners.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            if n < MAX_OWNERS { Some(n + 1) } else { None }
+        }).is_err() {
             crate::sync::abort();
         }
         Shared { pool: self.pool, index: self.index, ptr: self.ptr }
@@ -725,6 +726,9 @@ impl<'p, T> Limbo<'p, T> {
     /// batch). A grace older than one held already is held as the newer one: later, never
     /// sooner.
     pub fn hold(&mut self, grace: Grace, pooled: Pooled<'p, T>) {
+        // The slot may still have readers. Disarm before even the pool identity check:
+        // unwinding before insertion must leak the slot rather than prematurely recycle it.
+        let pooled = mem::ManuallyDrop::new(pooled);
         assert!(core::ptr::eq(pooled.pool, self.pool), "a Pooled of another pool");
         // Compact only after at least as many removals as entries moved. Once full,
         // reuse the drained prefix as a ring so collecting and retiring one object
@@ -741,10 +745,6 @@ impl<'p, T> Limbo<'p, T> {
         };
         let at = self.position(self.len);
         let entry = Retired { grace, index: pooled.index };
-        // Transfer ownership BEFORE the potentially-committing push: the caller has already
-        // unlinked `pooled`, so dropping it on commit refusal would recycle the slot before
-        // `grace` passes (reader UAF). Leaking on commit OOM preserves reader soundness.
-        let _disarmed = mem::ManuallyDrop::new(pooled);
         if at == self.held.len() {
             self.held.push(entry);
         } else {
@@ -855,8 +855,8 @@ impl<T> Drop for Limbo<'_, T> {
             while !self.is_empty() {
                 let index = self.pop_index();
                 let _return_slot = ReturnToPool { pool: self.pool, index };
-                // SAFETY: the slot holds the value retired into it, dropped once: `self.head` moved
-                // past it above, the limbo is going away and its owner says no reader is left.
+                // SAFETY: pop_index removed the sole owner before drop. Safe borrows ended
+                // before retirement; from_raw requires readers to finish before limbo teardown.
                 unsafe { self.pool.slot(index).drop_in_place() };
             }
         });

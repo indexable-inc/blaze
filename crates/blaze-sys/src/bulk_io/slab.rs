@@ -48,8 +48,8 @@ pub struct FixedSlabPool {
     backing: SlabBacking,
 }
 
-// SAFETY: `FixedSlabPool` uniquely owns its anonymous virtual memory region; all mutable access
-// goes through `&mut self`.
+// SAFETY: the process-wide mapping moves with its sole owner. Writes require
+// an exclusive pool borrow, including until any kernel writes have completed.
 unsafe impl Send for FixedSlabPool {}
 
 impl FixedSlabPool {
@@ -77,7 +77,14 @@ impl FixedSlabPool {
             });
         }
 
-        let id = NEXT_SLAB_ID.fetch_add(1, Ordering::Relaxed);
+        // Only uniqueness is needed. Reusing an ID could select stale registered pages
+        // if the OS also recycles this pool's virtual address.
+        let id = NEXT_SLAB_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| BulkError::InvalidArg {
+                op: BulkOp::SlabAlloc,
+                what: "slab identity space exhausted",
+            })?;
 
         #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
@@ -209,7 +216,7 @@ impl FixedSlabPool {
         }
         let offset = slot_index.wrapping_mul(self.slot_bytes);
         // SAFETY: `slot_index < self.slot_count`, `slot_count * slot_bytes <= total_len <= isize::MAX`,
-        // and `&mut self` guarantees exclusive access to the mapping.
+        // and `&mut self` gives exclusive access to these initially zero-filled bytes.
         Ok(unsafe {
             core::slice::from_raw_parts_mut(self.base.as_ptr().add(offset), self.slot_bytes)
         })
@@ -264,8 +271,7 @@ impl FixedSlabPool {
             });
         }
         let offset = slot_index.wrapping_mul(self.slot_bytes);
-        // SAFETY: `offset < total_len <= isize::MAX` inside our owned mapping.
-        Ok(unsafe { self.base.as_ptr().add(offset) })
+        Ok(self.base.as_ptr().wrapping_add(offset))
     }
 }
 
@@ -311,24 +317,28 @@ fn alloc_aligned_unix(total_len: usize) -> Result<NonNull<u8>, BulkError> {
     }
     .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
 
-    let raw_addr = raw.as_ptr() as usize;
-    let aligned_addr = align_up(raw_addr, SLAB_ALIGN).ok_or(BulkError::InvalidArg {
-        op: BulkOp::SlabAlloc,
-        what: "aligned address overflow",
-    })?;
-    let leading = aligned_addr.wrapping_sub(raw_addr);
-    let trailing = over_len.wrapping_sub(leading).wrapping_sub(total_len);
-
+    // Distance to the next boundary modulo SLAB_ALIGN. Both trims are page multiples.
+    let leading = (raw.as_ptr() as usize).wrapping_neg() & (SLAB_ALIGN - 1);
+    let trailing = SLAB_ALIGN - leading;
+    // SAFETY: leading < SLAB_ALIGN, so both starts are inside the live over-allocation.
+    // Derive them before unmapping any part of it.
+    let (aligned, tail) = unsafe {
+        let aligned = raw.add(leading);
+        (aligned, aligned.add(total_len))
+    };
     if leading > 0 {
-        // SAFETY: `[raw, raw + leading)` is our unaligned prefix and never exposed.
-        let _ = unsafe { munmap(raw, leading) };
+        // SAFETY: the prefix precedes the slab and has never been exposed.
+        if let Err(errno) = unsafe { munmap(raw, leading) } {
+            // SAFETY: the failed trim left the whole private mapping owned by us.
+            let _ = unsafe { munmap(raw, over_len) };
+            return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
+        }
     }
-    // SAFETY: `aligned_addr` lies within `[raw_addr, raw_addr + over_len)` and is non-zero.
-    let aligned = unsafe { NonNull::new_unchecked(raw.as_ptr().add(leading)) };
-    if trailing > 0 {
-        // SAFETY: `[aligned + total_len, raw + over_len)` is our unaligned suffix and never exposed.
-        let tail = unsafe { NonNull::new_unchecked(aligned.as_ptr().add(total_len)) };
-        let _ = unsafe { munmap(tail, trailing) };
+    // SAFETY: the nonempty suffix starts immediately after the slab and is still ours.
+    if let Err(errno) = unsafe { munmap(tail, trailing) } {
+        // SAFETY: release only the remaining mapping, excluding any freed prefix.
+        let _ = unsafe { munmap(aligned, over_len - leading) };
+        return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
     }
     Ok(aligned)
 }
@@ -376,16 +386,9 @@ fn alloc_windows(
         let errno = crate::windows::WinError::last().to_errno();
         return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
     };
-    let raw_addr = reserve_base.as_ptr() as usize;
-    let aligned_addr = align_up(raw_addr, SLAB_ALIGN).ok_or_else(|| {
-        // SAFETY: `reserve_base` was just returned by `VirtualAlloc(MEM_RESERVE)`.
-        let _ = unsafe { VirtualFree(reserve_base.as_ptr(), 0, MEM_RELEASE) };
-        BulkError::InvalidArg { op: BulkOp::SlabAlloc, what: "aligned Windows base overflow" }
-    })?;
-    let leading = aligned_addr.wrapping_sub(raw_addr);
-    // SAFETY: `[aligned, aligned + total_len)` lies strictly inside our `reserve_len` reservation.
-    let aligned_ptr = unsafe { reserve_base.as_ptr().cast::<u8>().add(leading) };
-    // SAFETY: committing a sub-range of our exclusive reservation with `PAGE_READWRITE`.
+    let leading = (reserve_base.as_ptr() as usize).wrapping_neg() & (SLAB_ALIGN - 1);
+    let aligned_ptr = reserve_base.as_ptr().cast::<u8>().wrapping_add(leading);
+    // SAFETY: leading < SLAB_ALIGN leaves total_len bytes inside our exclusive reservation.
     let committed = unsafe {
         VirtualAlloc(aligned_ptr.cast(), total_len, MEM_COMMIT, PAGE_READWRITE)
     };

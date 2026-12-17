@@ -13,7 +13,7 @@
 
 use super::{
     fs::{OwnedFd, arg},
-    net::MsgFlags,
+    net::{MSG_ZEROCOPY, MsgFlags},
     nr, raw,
 };
 use crate::posix::net::{mmsghdr, msghdr, sockaddr_storage};
@@ -73,12 +73,16 @@ pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, u32), Errno> {
 ///
 /// # Safety
 ///
-/// `value` is `len` live, initialised bytes for the call.
+/// `value` is `len` initialized bytes. The option must read only these bytes synchronously,
+/// without following embedded pointers or registering memory.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller establishes the selected option's complete input extent and lifetime.
 pub unsafe fn setsockopt_raw(socket: Fd, level: i32, name: i32, value: *const u8, len: u32) -> Result<(), Errno> {
-    // SAFETY: the caller's: `value` is `len` live bytes; the kernel reads them and keeps
-    // nothing.
+    if len > i32::MAX as u32 {
+        return Err(Errno::Inval);
+    }
+    // SAFETY: the byte count fits Linux's int and the caller guarantees synchronous reads.
     raw::check(unsafe {
         raw::syscall5(nr::SETSOCKOPT, arg(socket), int(level), int(name), value as usize, len as usize)
     })
@@ -91,13 +95,19 @@ pub unsafe fn setsockopt_raw(socket: Fd, level: i32, name: i32, value: *const u8
 ///
 /// # Safety
 ///
-/// `into` is `len` live bytes held exclusively for the call.
+/// `into` is `len` live bytes held exclusively for the call. The option must use byte
+/// counts, access only this buffer synchronously, and have any input fields initialized.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller establishes the option's byte-counted in/out buffer contract.
 pub unsafe fn getsockopt_raw(socket: Fd, level: i32, name: i32, into: *mut u8, len: u32) -> Result<u32, Errno> {
+    // SOL_SOCKET/SO_GET_FILTER measures capacity in eight-byte instructions, not bytes.
+    if len > i32::MAX as u32 || (level == 1 && name == 26) {
+        return Err(Errno::Inval);
+    }
     let mut got = len;
-    // SAFETY: the caller's for `into`'s `len` bytes, of which the kernel writes at most `got`;
-    // `got` is a live `int` it reads and writes; it keeps neither pointer.
+    // SAFETY: the caller supplies exclusive storage for the checked byte extent, and
+    // the kernel synchronously updates the separate live length word.
     raw::check(unsafe {
         raw::syscall5(
             nr::GETSOCKOPT,
@@ -118,12 +128,16 @@ pub unsafe fn getsockopt_raw(socket: Fd, level: i32, name: i32, into: *mut u8, l
 /// # Safety
 ///
 /// `message`'s pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live for
-/// their lengths across the call.
+/// their lengths across the call and initialized for every kernel read.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller lends readable payloads and ancillary data for this synchronous send.
 pub unsafe fn sendmsg_header(socket: Fd, message: &msghdr, flags: MsgFlags) -> Result<usize, Errno> {
-    // SAFETY: `message` is a live `struct user_msghdr` (the module's note); the caller's for
-    // its pointers; the kernel reads them and keeps nothing.
+    if flags.bits() & MSG_ZEROCOPY != 0 {
+        return Err(Errno::Inval);
+    }
+    // SAFETY: the ABI header and caller-provided nested inputs are readable through
+    // return. Rejecting MSG_ZEROCOPY prevents deferred payload reads.
     raw::check(unsafe {
         raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::from_ref(message) as usize, flags.bits() as usize)
     })
@@ -137,9 +151,12 @@ pub unsafe fn sendmsg_header(socket: Fd, message: &msghdr, flags: MsgFlags) -> R
 /// # Safety
 ///
 /// `message`'s pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live and
-/// held exclusively for their lengths across the call.
+/// held exclusively for their lengths across the call. The iovecs are initialized and
+/// output regions do not overlap the header, iovecs or each other. Input MSG_TRUNC
+/// can count discarded bytes and does not prove initialization.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller supplies disjoint writable buffers and a readable iovec table.
 pub unsafe fn recvmsg_header(socket: Fd, message: &mut msghdr, flags: MsgFlags) -> Result<usize, Errno> {
     // SAFETY: `message` is a live `struct user_msghdr` held exclusively, whose lengths and
     // flags the kernel writes; the caller's for its pointers; nothing is kept.
@@ -156,16 +173,20 @@ pub unsafe fn recvmsg_header(socket: Fd, message: &mut msghdr, flags: MsgFlags) 
 /// # Safety
 ///
 /// Every header's pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live for
-/// their lengths across the call.
+/// their lengths across the call, initialized for reads and disjoint from `messages`.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: callers lend readable inputs disjoint from all writable headers.
 pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) -> Result<usize, Errno> {
+    if flags.bits() & MSG_ZEROCOPY != 0 {
+        return Err(Errno::Inval);
+    }
     let Ok(count) = u32::try_from(messages.len()) else {
         return Err(Errno::Inval);
     };
-    // SAFETY: `messages` is `count` live `struct mmsghdr`s held exclusively, of which the
-    // kernel writes only the `msg_len`s; the caller's for each header's pointers; nothing is
-    // kept.
+    // SAFETY: `messages` holds exactly `count` exclusive mmsghdr records, of which the
+    // kernel writes only the `msg_len`s. Caller-provided inputs live through the send
+    // and MSG_ZEROCOPY is excluded, so the kernel cannot retain their payloads.
     raw::check(unsafe {
         raw::syscall4(nr::SENDMMSG, arg(socket), messages.as_mut_ptr() as usize, count as usize, flags.bits() as usize)
     })
@@ -182,9 +203,12 @@ pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) ->
 /// # Safety
 ///
 /// Every header's pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live and
-/// held exclusively for their lengths across the call.
+/// held exclusively for their lengths across the call. The iovecs are initialized and
+/// output regions are disjoint from each other, headers, iovecs and the timeout.
+/// Input MSG_TRUNC can count discarded bytes without initializing the output.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller supplies readable iovecs and disjoint writable regions for the batch.
 pub unsafe fn recvmmsg(
     socket: Fd,
     messages: &mut [mmsghdr],

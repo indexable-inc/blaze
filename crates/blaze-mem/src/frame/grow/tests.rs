@@ -86,9 +86,9 @@ fn placed(frame: &Frame, ptr: NonNull<u8>, layout: Layout) -> Result<(), Broke> 
 
 /// The first `model.len()` bytes of the block are the model's.
 fn same(it: &Live) -> Result<(), Broke> {
-    // SAFETY: `ptr` is a live block of the frame of at least `model.len()` bytes (`placed`
-    // held for its layout, and the model is never longer than the layout); only the test
-    // writes it, through this pointer.
+    // SAFETY: `fill` initialized the model prefix and resizing preserves that prefix
+    // (truncated on shrink). It lies in one live, layout-bounded block checked by
+    // `placed`; no writes or frame resets occur during this shared read.
     let bytes = unsafe { slice::from_raw_parts(it.ptr.as_ptr(), it.model.len()) };
     match bytes == it.model.as_slice() {
         true => Ok(()),
@@ -99,7 +99,8 @@ fn same(it: &Live) -> Result<(), Broke> {
 /// Writes bytes `model.len()..layout.size()` of the block, in the frame and the model alike.
 fn fill(it: &mut Live, seed: u64) {
     for i in it.model.len()..it.layout.size() {
-        // SAFETY: `i < layout.size()`, inside the live block `placed` found whole in the frame.
+        // SAFETY: `it` owns this live block checked by `placed`; each byte index
+        // is below its layout size and no slice is live during the write.
         unsafe { it.ptr.as_ptr().wrapping_add(i).write(byte(seed, i)) };
         it.model.push(byte(seed, i));
     }
@@ -167,12 +168,14 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 let room = ptr.addr().get() + new.size() <= frame.end.get();
                 let used = frame.used();
                 let moved = match (grows, zeroed) {
-                    // SAFETY: `ptr` is a live block of the frame of layout `old`, and
-                    // `new.size() >= old.size()`.
+                    // SAFETY: `live` retains the frame's latest pointer and matching
+                    // layout, with no slices outstanding. Growth adds a positive size.
                     (true, false) => unsafe { frame.grow(ptr, old, new) },
-                    // SAFETY: as above.
+                    // SAFETY: the frame block is live and exclusive with layout `old`;
+                    // `new` is larger and zeroing runs only without the bounds plant.
                     (true, true) => unsafe { frame.grow_zeroed(ptr, old, new) },
-                    // SAFETY: a live block of layout `old`, and `new.size() <= old.size()`.
+                    // SAFETY: the frame block is live and exclusive with layout `old`;
+                    // the shrink draw gives a size in `1..=old.size()`.
                     (false, _) => unsafe { frame.shrink(ptr, old, new) },
                 }
                 .map_err(|_| Broke::Harness(format!("{old:?} to {new:?} refused")))?
@@ -198,7 +201,8 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 it.model.truncate(new.size());
                 same(it)?;
                 if zeroed {
-                    // SAFETY: `[old.size(), new.size())` is inside the block `placed` found.
+                    // SAFETY: `grow_zeroed` initialized this tail in the single live
+                    // block checked by `placed`. The read ends before `fill` writes.
                     let tail = unsafe {
                         slice::from_raw_parts(
                             moved.as_ptr().wrapping_add(old.size()),
@@ -214,7 +218,8 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             6 if !live.is_empty() => {
                 let which = tape.index(live.len(), "which");
                 let it = live.swap_remove(which);
-                // SAFETY: a live block of the frame of this layout, given back once.
+                // SAFETY: removing the sole live entry transfers the frame's latest
+                // pointer and matching layout for one deallocation, with no borrows.
                 unsafe { frame.deallocate(it.ptr, it.layout) };
             }
             7 if tape.one_in(4, "reset") => {

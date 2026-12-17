@@ -39,7 +39,9 @@ macro_rules! raw_calls {
             /// # Safety
             ///
             /// The caller upholds the kernel's contract for call `nr` with these arguments:
-            /// every pointer among them is valid for what that call reads or writes.
+            /// every pointer is valid for all kernel accesses, including retained
+            /// buffers. Any return must resume with the same stack and Rust execution
+            /// context, with no second return into a shared stack.
             #[inline]
             #[blaze::noalloc(trusted = "one system call instruction: the kernel runs on its own stack and calls no code of this process, so no allocator runs")]
             #[blaze::nopanic(trusted = "one system call instruction: the kernel runs on its own stack and returns a register value, never unwinding or panicking")]

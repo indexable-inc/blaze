@@ -15,7 +15,7 @@ use crate::windows::{
         CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION,
         FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
         FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, PositionedIo, WideCStr, create_file, flush_data_sync, flush_file_buffers,
+        OPEN_EXISTING, PositionedIo, WideCStr, create_file, flush_file_buffers,
         read_at, set_end_of_file,
     },
 };
@@ -382,7 +382,9 @@ impl SliceWriter for WindowsSliceWriter<'_> {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn sync_data(&mut self) -> Result<(), BulkError> {
-        flush_data_sync(self.file.handle()).map_err(|error| os_error(BulkOp::SyncData, error))
+        // This handle is overlapped. A native flush could return STATUS_PENDING and
+        // retain the wrapper's stack IO_STATUS_BLOCK. Win32 waits for completion.
+        flush_file_buffers(self.file.handle()).map_err(|error| os_error(BulkOp::SyncData, error))
     }
 
     #[blaze::noalloc]

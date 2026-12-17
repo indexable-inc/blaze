@@ -24,7 +24,7 @@ use core::{
     cell::Cell,
     fmt,
     marker::PhantomData,
-    mem::{align_of, size_of},
+    mem::{self, align_of, size_of},
     num::NonZeroUsize,
     ptr::{self, NonNull},
 };
@@ -376,9 +376,8 @@ impl ChunkBump {
             return;
         }
 
-        // SAFETY: `sub_ptr` is a live `SubChunkHeader` owned by `self` with `live == 0` and not
-        // equal to `self.active`.
         let (meta_ptr, sub_idx) = {
+            // SAFETY: the detached header stays live until its bit is set below.
             let sub = unsafe { sub_ptr.as_ref() };
             debug_assert_eq!(sub.magic, SUB_MAGIC);
             debug_assert_eq!(sub.live.get(), 0);
@@ -453,18 +452,16 @@ impl ChunkBump {
     /// Recovers the 64 KiB-aligned [`SubChunkHeader`] from any sub-chunk allocation pointer in
     /// one bitmask instruction (`ptr.addr() & !(SUB_CHUNK - 1)`).
     ///
-    /// # Safety
-    ///
-    /// `ptr` must start a live non-oversized allocation previously returned by `self.allocate`.
+    /// This computes an address only. Dereferencing it requires a live, nonempty
+    /// sub-chunk allocation, which pins the mapping exposed in `take_new_chunk`.
     #[inline(always)]
-    unsafe fn header_from_ptr(ptr: NonNull<u8>) -> (NonNull<SubChunkHeader>, usize) {
+    fn header_from_ptr(ptr: NonNull<u8>) -> (NonNull<SubChunkHeader>, usize) {
         let addr = ptr.addr().get();
         let sub_addr = addr & !(SUB_CHUNK - 1);
         // Recover the provenance exposed in take_new_chunk, not the caller's
         // potentially narrower payload provenance. The live block pins the chunk.
         let raw = ptr::with_exposed_provenance_mut::<SubChunkHeader>(sub_addr);
-        // SAFETY: the sub-chunk starts inside the live, non-null chunk mapping.
-        let sub_ptr = unsafe { NonNull::new_unchecked(raw) };
+        let sub_ptr = NonNull::new(raw).expect("sub-chunk mapping must be non-null");
         (sub_ptr, addr - sub_addr)
     }
 
@@ -481,15 +478,16 @@ impl ChunkBump {
             // SAFETY: every node in `all_chunks` is a live `ChunkMeta` owned by `self`.
             let meta = unsafe { meta_ptr.as_ref() };
             let base = meta.chunk_base.addr().get();
-            if addr >= base && end <= base + CHUNK {
+            if size != 0 && addr >= base && end <= base + CHUNK {
                 let sub_idx = (addr - base) / SUB_CHUNK;
                 if meta.free_mask.get() & (1u32 << sub_idx) != 0 {
                     return false;
                 }
                 let sub_base = base + sub_idx * SUB_CHUNK;
-                // SAFETY: sub-chunk `sub_idx` is not free, so its `SubChunkHeader` is initialized.
+                // SAFETY: the nonempty range fits this chunk, so its index is below 32.
                 let sub_ptr: NonNull<SubChunkHeader> =
                     unsafe { meta.chunk_base.add(sub_idx * SUB_CHUNK) }.cast();
+                // SAFETY: the clear bit identifies an initialized, aligned header.
                 let sub = unsafe { sub_ptr.as_ref() };
                 if sub.magic != SUB_MAGIC || sub.live.get() == 0 {
                     return false;
@@ -510,9 +508,8 @@ impl Drop for ChunkBump {
         self.avail_chunks.set(None);
         let mut cur = self.all_chunks.replace(None);
         while let Some(meta_ptr) = cur {
-            // SAFETY: `meta_ptr` is a live `ChunkMeta` owned by `self`; copy `all_next` and
-            // `chunk_index` before returning the backing 2 MiB chunk to `chunks::give`.
             let (next, chunk_index) = {
+                // SAFETY: this node is still owned. Copy both fields before giving it back.
                 let meta = unsafe { meta_ptr.as_ref() };
                 (meta.all_next.get(), meta.chunk_index)
             };
@@ -534,10 +531,10 @@ impl fmt::Debug for ChunkBump {
     }
 }
 
-// SAFETY: `ChunkBump` upholds `Allocator`'s layout, alignment, non-aliasing, and zero-fill
-// invariants: non-oversized allocations come from disjoint ranges of committed 64 KiB sub-chunks
+// SAFETY: non-oversized allocations come from disjoint ranges of committed 64 KiB sub-chunks
 // aligned to 64 KiB, oversized allocations delegate to `Kept`, and ZSTs return aligned dangling
-// pointers.
+// pointers. Bump blocks return exactly the requested length. Any fitting layout for
+// a Kept block retains its alignment and at least the requested size, so it stays oversized.
 unsafe impl Allocator for ChunkBump {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -556,8 +553,8 @@ unsafe impl Allocator for ChunkBump {
                 return Ok(block);
             }
             // Active sub-chunk is full: seal it and reclaim immediately if somehow empty.
-            // SAFETY: `sub_ptr` is `self`'s active `SubChunkHeader`.
             let empty = {
+                // SAFETY: a failed bump leaves this initialized header active until detached below.
                 let sub = unsafe { sub_ptr.as_ref() };
                 sub.sealed.set(true);
                 sub.live.get() == 0
@@ -604,49 +601,45 @@ unsafe impl Allocator for ChunkBump {
             return;
         }
 
-        // SAFETY: `ptr` is a live non-oversized allocation from `self`.
-        let (sub_ptr, ptr_off) = unsafe { Self::header_from_ptr(ptr) };
-        // SAFETY: `sub_ptr` is the live `SubChunkHeader` owning `ptr`.
-        let (new_live, sealed, is_top, floor, meta_ptr, sub_idx) = {
-            let sub = unsafe { sub_ptr.as_ref() };
-            debug_assert_eq!(sub.magic, SUB_MAGIC, "ChunkBump::deallocate: invalid sub-chunk header");
-            let prev_live = sub.live.get();
-            debug_assert!(prev_live > 0, "ChunkBump::deallocate: double free");
-            let new_live = prev_live - 1;
-            sub.live.set(new_live);
-            let sealed = sub.sealed.get();
-            let is_top = !sealed && ptr_off + layout.size() == sub.cursor.get() as usize;
-            (new_live, sealed, is_top, sub.floor, sub.chunk, sub.sub_idx)
-        };
+        let (sub_ptr, ptr_off) = Self::header_from_ptr(ptr);
+        // SAFETY: the caller's live bump block pins this aligned header in the exposed
+        // mapping. No access through `sub` follows reclamation on either path.
+        let sub = unsafe { sub_ptr.as_ref() };
+        debug_assert_eq!(sub.magic, SUB_MAGIC, "ChunkBump::deallocate: invalid sub-chunk header");
+        let prev_live = sub.live.get();
+        debug_assert!(prev_live > 0, "ChunkBump::deallocate: double free");
+        let new_live = prev_live - 1;
+        // A moving resize still has the old pointer in the caller until it returns.
+        // Once retirement starts, unwinding through chunk publication would revive it.
+        let retiring = mem::DropGuard::new((), |()| crate::sync::abort());
+        sub.live.set(new_live);
 
         self.live_allocs.set(self.live_allocs.get() - 1);
         self.live_bytes.set(self.live_bytes.get().saturating_sub(layout.size()));
 
         if new_live == 0 {
-            if sealed {
+            if sub.sealed.get() {
                 // Sealed sub-chunk reached zero live allocations: reclaim immediately.
                 self.reclaim_sub_chunk(sub_ptr);
             } else {
                 // Active sub-chunk reached zero live allocations: if all 31 sibling sub-chunks
                 // in its 2 MiB chunk are already free, release the entire 2 MiB chunk immediately;
                 // otherwise rewind cursor to `floor` for O(1) reuse.
-                // SAFETY: `meta_ptr` is live while this sub-chunk is active.
-                let chunk_would_empty =
-                    (unsafe { meta_ptr.as_ref() }.free_mask.get() | (1u32 << sub_idx)) == u32::MAX;
+                // SAFETY: the active sub-chunk pins its parent's initialized metadata.
+                let free = unsafe { sub.chunk.as_ref() }.free_mask.get();
+                let chunk_would_empty = (free | (1u32 << sub.sub_idx)) == u32::MAX;
                 if chunk_would_empty {
                     self.active.set(None);
                     self.reclaim_sub_chunk(sub_ptr);
                 } else {
-                    // SAFETY: `sub_ptr` is still `self.active` and has zero live objects.
-                    unsafe { sub_ptr.as_ref() }.cursor.set(floor);
+                    sub.cursor.set(sub.floor);
                 }
             }
-        } else if is_top {
+        } else if !sub.sealed.get() && ptr_off + layout.size() == sub.cursor.get() as usize {
             // LIFO deallocation of the newest block in the active sub-chunk: rewind bump cursor.
-            // SAFETY: `sub_ptr` is still `self.active` and `[ptr_off..ptr_off + size]` was its
-            // newest allocation, so no live object lies at or past `ptr_off`.
-            unsafe { sub_ptr.as_ref() }.cursor.set(ptr_off as u32);
+            sub.cursor.set(ptr_off as u32);
         }
+        mem::DropGuard::dismiss(retiring);
     }
 
     #[inline]
@@ -728,9 +721,8 @@ unsafe impl Allocator for ChunkBump {
             return Ok(block);
         }
         if !is_oversized(old) && !is_oversized(new) && ptr.addr().get() % new.align() == 0 {
-            // SAFETY: `ptr` is a live non-oversized allocation from `self`.
-            let (sub_ptr, ptr_off) = unsafe { Self::header_from_ptr(ptr) };
-            // SAFETY: `sub_ptr` is the live `SubChunkHeader` owning `ptr`.
+            let (sub_ptr, ptr_off) = Self::header_from_ptr(ptr);
+            // SAFETY: the caller's live bump block pins its aligned header in the exposed mapping.
             let sub = unsafe { sub_ptr.as_ref() };
             debug_assert_eq!(sub.magic, SUB_MAGIC);
             if !sub.sealed.get() && ptr_off + old.size() == sub.cursor.get() as usize {
@@ -801,7 +793,7 @@ impl ExtendTop for ChunkBump {
 impl ExtendTop for &ChunkBump {
     #[inline]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
-        // SAFETY: the caller's contract, passed on.
+        // SAFETY: same live, exclusive block and same-alignment growth as the caller supplied.
         unsafe { ExtendTop::extend_top(*self, ptr, old, new) }
     }
 }
@@ -811,6 +803,7 @@ mod tests {
     use core::{
         alloc::{Allocator, Layout},
         cell::Cell,
+        mem::MaybeUninit,
         ptr::NonNull,
         slice,
     };
@@ -933,7 +926,7 @@ mod tests {
         if blk.model.is_empty() {
             return Ok(());
         }
-        // SAFETY: `blk.ptr` is a live allocation of `blk.layout.size() == blk.model.len()` bytes.
+        // SAFETY: the model covers only the initialized prefix of this live, unmodified block.
         let bytes = unsafe { slice::from_raw_parts(blk.ptr.as_ptr(), blk.model.len()) };
         if bytes != blk.model.as_slice() {
             return Err(oracle(format!(
@@ -967,7 +960,9 @@ mod tests {
                         }
                         .map_err(|_| oracle(format!("unexpected OOM on {layout:?}")))?;
                         let ptr = block.cast::<u8>();
-                        let mut model = Vec::with_capacity(layout.size());
+                        let seed = step as u64 ^ (live.len() as u64).wrapping_mul(13);
+                        let model = Vec::with_capacity(layout.size());
+                        live.push(LiveBlock { ptr, layout, model });
                         if layout.size() > 0 {
                             if zeroed {
                                 // SAFETY: `block` is freshly allocated and zeroed for `layout.size()`.
@@ -980,18 +975,20 @@ mod tests {
                                     )));
                                 }
                             }
-                            let seed = step as u64 ^ (live.len() as u64).wrapping_mul(13);
-                            // SAFETY: `ptr` owns `layout.size()` writable bytes.
+                            let model = &mut live.last_mut().expect("just pushed").model;
+                            // SAFETY: this fresh exclusive block may still be uninitialized.
                             let dst = unsafe {
-                                slice::from_raw_parts_mut(ptr.as_ptr(), layout.size())
+                                slice::from_raw_parts_mut(
+                                    ptr.cast::<MaybeUninit<u8>>().as_ptr(),
+                                    layout.size(),
+                                )
                             };
                             for (i, slot) in dst.iter_mut().enumerate() {
                                 let b = pattern_byte(seed, i);
-                                *slot = b;
+                                slot.write(b);
                                 model.push(b);
                             }
                         }
-                        live.push(LiveBlock { ptr, layout, model });
                     }
                     3 if !live.is_empty() => {
                         // Deallocate random live block (also exercises LIFO when idx == len - 1).
@@ -1000,8 +997,8 @@ mod tests {
                         } else {
                             tape.below(live.len() as u64, "free_idx") as usize
                         };
+                        verify_contents(&live[idx])?;
                         let blk = live.swap_remove(idx);
-                        verify_contents(&blk)?;
                         // SAFETY: `blk.ptr` was allocated by `bump` with `blk.layout`.
                         unsafe { bump.deallocate(blk.ptr, blk.layout) };
                     }
@@ -1014,7 +1011,7 @@ mod tests {
                         let new = Layout::from_size_align(old.size() + delta, old.align())
                             .expect("valid grown layout");
                         let zeroed = tape.coin("grow_zeroed");
-                        // SAFETY: `live[idx]` is a live block allocated by `bump` with `old`.
+                        // SAFETY: this live block fits `old`, and the positive delta grows it.
                         let grown = unsafe {
                             if zeroed {
                                 bump.grow_zeroed(live[idx].ptr, old, new)
@@ -1023,27 +1020,29 @@ mod tests {
                             }
                         }
                         .map_err(|_| oracle(format!("unexpected grow OOM {old:?} -> {new:?}")))?;
-                        let new_ptr = grown.cast::<u8>();
-                        // SAFETY: `new_ptr` owns `new.size()` bytes; prefix `0..old.size()` was copied.
-                        let bytes = unsafe { slice::from_raw_parts_mut(new_ptr.as_ptr(), new.size()) };
-                        if &bytes[..old.size()] != live[idx].model.as_slice() {
-                            return Err(oracle(format!(
-                                "grow corrupted prefix {old:?} -> {new:?}"
-                            )));
+                        // Cleanup must own the replacement before any fallible checks.
+                        let blk = &mut live[idx];
+                        blk.ptr = grown.cast();
+                        blk.layout = new;
+                        if zeroed {
+                            blk.model.resize(new.size(), 0);
                         }
-                        if zeroed && bytes[old.size()..].iter().any(|&b| b != 0) {
-                            return Err(oracle(format!(
-                                "grow_zeroed left non-zero tail {old:?} -> {new:?}"
-                            )));
-                        }
+                        verify_contents(blk)?;
+                        blk.model.truncate(old.size());
                         let seed = (step as u64).wrapping_add(0x9E37);
-                        for i in old.size()..new.size() {
-                            let b = pattern_byte(seed, i);
-                            bytes[i] = b;
-                            live[idx].model.push(b);
+                        // SAFETY: growth grants exclusive access to this entire suffix,
+                        // which may be uninitialized for ordinary grow.
+                        let tail = unsafe {
+                            slice::from_raw_parts_mut(
+                                blk.ptr.cast::<MaybeUninit<u8>>().as_ptr().add(old.size()),
+                                delta,
+                            )
+                        };
+                        for (i, slot) in tail.iter_mut().enumerate() {
+                            let b = pattern_byte(seed, old.size() + i);
+                            slot.write(b);
+                            blk.model.push(b);
                         }
-                        live[idx].ptr = new_ptr;
-                        live[idx].layout = new;
                     }
                     5 if !live.is_empty() => {
                         // Shrink a live block.
@@ -1057,7 +1056,7 @@ mod tests {
                         };
                         let new = Layout::from_size_align(new_size, old.align())
                             .expect("valid shrunk layout");
-                        // SAFETY: `live[idx]` is a live block allocated by `bump` with `old`.
+                        // SAFETY: the block fits `old` and the draw never increases its size.
                         let shrunk = unsafe { bump.shrink(live[idx].ptr, old, new) }
                             .map_err(|_| oracle(format!("unexpected shrink OOM {old:?} -> {new:?}")))?;
                         let new_ptr = shrunk.cast::<u8>();
@@ -1074,8 +1073,8 @@ mod tests {
             // Drain all remaining live blocks in randomized order, checking every byte before free.
             while !live.is_empty() {
                 let idx = tape.below(live.len() as u64, "drain_idx") as usize;
+                verify_contents(&live[idx])?;
                 let blk = live.swap_remove(idx);
-                verify_contents(&blk)?;
                 // SAFETY: `blk.ptr` was allocated by `bump` with `blk.layout`.
                 unsafe { bump.deallocate(blk.ptr, blk.layout) };
             }
@@ -1186,10 +1185,11 @@ mod tests {
         let l2 = Layout::from_size_align(256, 8).unwrap();
         let b1 = bump.allocate(l1).unwrap();
         let p1 = b1.cast::<u8>();
-        // SAFETY: `p1` is live for `l1` and is the newest allocation in the active sub-chunk.
+        // SAFETY: `p1` is live and exclusive for `l1`. All extensions grow at alignment 8.
         let ext = unsafe { ExtendTop::extend_top(&bump, p1, l1, l2) }.unwrap();
         let grown = ext.expect("top allocation must extend in place");
         assert_eq!(grown.cast::<u8>().addr(), p1.addr());
+        let p1 = grown.cast::<u8>();
         assert_eq!(bump.live_allocs(), 1);
         assert_eq!(bump.live_bytes(), 256);
 
@@ -1197,17 +1197,18 @@ mod tests {
         let b2 = bump.allocate(l1).unwrap();
         let p2 = b2.cast::<u8>();
         let l3 = Layout::from_size_align(512, 8).unwrap();
-        // SAFETY: `p1` is live for `l2`.
+        // SAFETY: the first extension returned this exclusive block for `l2`.
         assert!(unsafe { ExtendTop::extend_top(&bump, p1, l2, l3) }.unwrap().is_none());
 
         // Freeing `p2` (LIFO) rewinds top cursor so `p1` is top again and extends in place!
         // SAFETY: `p2` was allocated with `l1`.
         unsafe { bump.deallocate(p2, l1) };
-        // SAFETY: `p1` is live for `l2`.
+        // SAFETY: the declined extension left `p1` exclusive and live for `l2`.
         let ext2 = unsafe { ExtendTop::extend_top(&bump, p1, l2, l3) }.unwrap();
-        assert_eq!(ext2.expect("p1 is top again after LIFO free").cast::<u8>().addr(), p1.addr());
-        // SAFETY: `p1` is now live for `l3`.
-        unsafe { bump.deallocate(p1, l3) };
+        let grown = ext2.expect("p1 is top again after LIFO free").cast::<u8>();
+        assert_eq!(grown.addr(), p1.addr());
+        // SAFETY: the second extension returned this live block for `l3`.
+        unsafe { bump.deallocate(grown, l3) };
         assert_eq!(bump.chunks_held(), 0);
 
         // 2. Pin one small block in chunk 0, then allocate > 4 MiB across 3+ 2 MiB chunks

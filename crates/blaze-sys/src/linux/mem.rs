@@ -103,12 +103,11 @@ impl Advice {
 ///
 /// # Safety
 ///
-/// With [`MapFlags::FIXED`] the range `hint..hint + len` holds nothing the program still
-/// uses, or, where it is used (code a thread may be running), the new mapping's bytes are
-/// equal to the old ones at every address with the same or wider protection: the kernel
-/// replaces the range's pages under its mmap lock in one call, so a reader sees the old bytes
-/// or the new, which are the same. A shared mapping of a file is memory other processes can change under any reference
-/// made to it.
+/// With [`MapFlags::FIXED`], the caller owns the entire page-rounded range and must
+/// tolerate its loss even on error. No live references or concurrent users may depend
+/// on the old mapping. For hugetlb mappings make `len` a multiple of the huge
+/// page size so the range can be unmapped exactly. Keep file-backed pages
+/// accessible and exclude external writes while creating or using shared references.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn mmap(
@@ -120,21 +119,33 @@ pub unsafe fn mmap(
     offset: u64,
 ) -> Result<NonNull<u8>, Errno> {
     let hint = hint.map_or(0, |it| it.as_ptr() as usize);
+    let exact = flags.contains(MapFlags::FIXED_NO_REPLACE);
+    if (exact || flags.contains(MapFlags::FIXED)) && hint == 0 {
+        return Err(Errno::Inval);
+    }
     let fd = file.map_or(usize::MAX, arg);
-    // SAFETY: the kernel changes only the address space; the caller answers for what a fixed
-    // mapping replaces.
+    // SAFETY: all arguments are scalars. The caller owns any fixed destination,
+    // including its rounded tail, and controls the backing file's lifetime.
     let at = raw::check(unsafe {
         raw::syscall6(nr::MMAP, hint, len, prot.bits() as usize, flags.bits() as usize, fd, offset as usize)
     })?;
-    // A successful mapping is never at address 0 (`mmap_min_addr`).
-    mapped(at).ok_or(Errno::NoMem)
+    // Older kernels ignore MAP_FIXED_NOREPLACE. A privileged process can also
+    // map page zero, which cannot be represented by the return type.
+    if !exact || at == hint {
+        if let Some(ptr) = mapped(at) {
+            return Ok(ptr);
+        }
+    }
+    // SAFETY: mmap just gave us this entire range. No pointer escaped.
+    raw::check(unsafe { raw::syscall2(nr::MUNMAP, at, len) })?;
+    Err(if exact { Errno::Exist } else { Errno::NoMem })
 }
 
 /// Map private, anonymous zero pages.
 ///
 /// # Safety
 ///
-/// With [`MapFlags::FIXED`], nothing still uses the range being replaced.
+/// Uphold [`mmap`]'s fixed-range ownership and huge-page length requirements.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn mmap_anonymous(
@@ -143,32 +154,28 @@ pub unsafe fn mmap_anonymous(
     prot: Prot,
     flags: MapFlags,
 ) -> Result<NonNull<u8>, Errno> {
-    // SAFETY: the caller owns any fixed range. None supplies fd -1 to the raw syscall.
+    // SAFETY: the caller covers fixed placement and huge-page alignment.
+    // The flags force private zero pages, with fd -1 and offset zero.
     unsafe { mmap(hint, len, prot, flags.private_anonymous(), None, 0) }
 }
 
 /// The address the kernel mapped, as a pointer; `None` for address 0.
 #[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::nopanic(trusted = "NonNull::new checks for null before constructing the pointer")]
 fn mapped(at: usize) -> Option<NonNull<u8>> {
-    if at == 0 {
-        None
-    } else {
-        // SAFETY: `at != 0`, and `NonNull<u8>` is `#[repr(transparent)]` over `*const u8`,
-        // sharing the exact size, alignment, and non-null niche of `*mut u8`.
-        Some(unsafe { core::mem::transmute::<*mut u8, NonNull<u8>>(at as *mut u8) })
-    }
+    NonNull::new(at as *mut u8)
 }
 
 /// `munmap`: the pages of `at..at + len` unmapped.
 ///
 /// # Safety
 ///
-/// Nothing uses the range after the call: no reference, no stack, no code.
+/// No reference, stack, code or pending I/O uses any page in the rounded range
+/// during or after unmapping.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn munmap(at: NonNull<u8>, len: usize) -> Result<(), Errno> {
-    // SAFETY: the kernel changes only the address space; the caller answers for the range.
+    // SAFETY: the caller has retired all uses of the pages munmap removes.
     raw::check(unsafe { raw::syscall2(nr::MUNMAP, at.as_ptr() as usize, len) }).map(|_| ())
 }
 
@@ -177,11 +184,14 @@ pub unsafe fn munmap(at: NonNull<u8>, len: usize) -> Result<(), Errno> {
 ///
 /// # Safety
 ///
-/// For [`Advice::DontNeed`] and [`Advice::Free`], nothing still needs the bytes of the range.
+/// For [`Advice::DontNeed`] and [`Advice::Free`], no references or pending accesses
+/// depend on the contents of any affected page. For [`Advice::DontFork`], ensure
+/// forked children never use the omitted pages.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn madvise(at: NonNull<u8>, len: usize, advice: Advice) -> Result<(), Errno> {
-    // SAFETY: the kernel changes only the pages of the range; the caller answers for them.
+    // SAFETY: the caller permits any discarded contents or fork exclusions
+    // for every page the advice affects.
     raw::check(unsafe { raw::syscall3(nr::MADVISE, at.as_ptr() as usize, len, advice.raw()) })
         .map(|_| ())
 }
@@ -191,11 +201,12 @@ pub unsafe fn madvise(at: NonNull<u8>, len: usize, advice: Advice) -> Result<(),
 ///
 /// # Safety
 ///
-/// No reference to the range allows a use `prot` takes away.
+/// No reference, code, stack or pending access needs a permission removed from
+/// any affected page, including the rounded tail.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn mprotect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), Errno> {
-    // SAFETY: the kernel changes only the pages' protection; the caller answers for the range.
+    // SAFETY: the caller excludes conflicting uses of every page whose permissions change.
     raw::check(unsafe { raw::syscall3(nr::MPROTECT, at.as_ptr() as usize, len, prot.bits() as usize) })
         .map(|_| ())
 }
@@ -213,8 +224,8 @@ pub const PIDFD_SELF_THREAD_GROUP: Fd = Fd::new(-10001);
 ///
 /// # Safety
 ///
-/// For this process and [`Advice::DontNeed`] or [`Advice::Free`]: nothing still needs the
-/// bytes of any range; each range is page-aligned.
+/// Each range is page-aligned and meets [`madvise`]'s requirements in the target
+/// process. Discarded pages must exclude the live `ranges` array itself.
 /// replaces libc::syscall(libc::SYS_process_madvise) (as blaze_sys::linux::process_madvise(PIDFD_SELF_THREAD_GROUP, &[[addr, len]], Advice::DontNeed); flags 0; returns Result<usize bytes, Errno>)
 /// replaces libc::SYS_process_madvise (the call; the number as data stays nr::PROCESS_MADVISE)
 #[blaze::noalloc]
@@ -315,14 +326,14 @@ mod advice_tests {
             Ok(()) | Err(Errno::Inval) => {}
             Err(other) => panic!("MADV_POPULATE_WRITE: {other}"),
         }
-        // SAFETY: as above.
+        // SAFETY: these unused pages are disjoint from the stack iovec.
         match unsafe { process_madvise(PIDFD_SELF_THREAD_GROUP, &[[at.as_ptr() as usize, LEN]], Advice::DontNeed) } {
             Ok(given) => assert_eq!(given, LEN),
             // Before 6.14 (no PIDFD_SELF), before 5.10 (no call), or under a filter.
             Err(Errno::BadF | Errno::NoSys | Errno::Perm | Errno::Inval) => {}
             Err(other) => panic!("process_madvise: {other}"),
         }
-        // SAFETY: as above.
+        // SAFETY: the mapping is ours, page-aligned, and LEN covers whole pages.
         match unsafe { mbind(at, LEN, MemPolicy::Preferred, &[1]) } {
             // NoSys: a kernel built without NUMA.
             Ok(()) | Err(Errno::NoSys | Errno::Perm) => {}

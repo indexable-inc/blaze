@@ -186,9 +186,11 @@ function renderResults(ul, raw) {
       const li = document.createElement('li');
       const link = document.createElement('a');
       const href = unescapeField(match[1]);
-      // Match blaze-site/src/href.rs while preserving spelling for accepted links.
-      const normalized = href.replace(/^[\x00-\x20\x7f]+/, '').replace(/[\t\n\r]/g, '');
-      link.setAttribute('href', /^(javascript|vbscript|data):/i.test(normalized) ? '#' : href);
+      // Match blaze-site/src/href.rs. Rust trims Unicode White_Space, which excludes U+FEFF.
+      const rejected = href.startsWith('//') || /^\p{White_Space}|\p{White_Space}$/u.test(href)
+        || /[\x00-\x1f\x7f-\x9f\\]/.test(href)
+        || (/^[^/:?#]*:/.test(href) && !/^(?:https?|mailto|tel):/i.test(href));
+      link.setAttribute('href', rejected ? '#' : href);
       for (const [name, field] of [['t', match[2]], ['p', match[3]]]) {
         const span = document.createElement('span');
         span.className = name;

@@ -99,6 +99,8 @@ pub const HRESULT_ALREADY_EXISTS: HRESULT = 0x8007_00B7u32.cast_signed();
 
 // ---- Raw DLL imports -------------------------------------------------------------------------
 
+// SAFETY: userenv.h uses WINAPI, UTF-16 pointers, a DWORD entry count and PSID* outputs.
+// Callers provide terminated strings and live capability SIDs, and own successful SID outputs.
 #[link(name = "userenv", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `CreateAppContainerProfile` (userenv.h): creates a per-user AppContainer profile and
@@ -123,6 +125,8 @@ unsafe extern "system" {
     ) -> HRESULT;
 }
 
+// SAFETY: securitybaseapi.h declares WINAPI FreeSid(PSID) returning PVOID.
+// Only an owned SID from a matching allocator may be released.
 #[link(name = "advapi32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `FreeSid` (securitybaseapi.h): frees a SID allocated by `AllocateAndInitializeSid`,
@@ -173,11 +177,6 @@ impl JobLimits {
 /// Owned Windows Job Object handle; closed automatically on [`Drop`].
 #[repr(transparent)]
 pub struct JobObject(Handle);
-
-// SAFETY: kernel job handles are process-global tokens serialized by the NT kernel.
-unsafe impl Send for JobObject {}
-// SAFETY: as above.
-unsafe impl Sync for JobObject {}
 
 impl JobObject {
     /// Creates an unnamed Windows Job Object via `CreateJobObjectW`.
@@ -270,8 +269,8 @@ impl JobObject {
             Ok(n) => n,
             Err(_) => return Err(WinError(ERROR_INVALID_PARAMETER)),
         };
-        // SAFETY: `info` is a live `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` matching
-        // `JobObjectExtendedLimitInformation`.
+        // SAFETY: self keeps the job open. The class selects the exact repr(C) record
+        // passed by address and byte size, read only during the call.
         check_bool(unsafe {
             SetInformationJobObject(
                 self.0,
@@ -289,8 +288,8 @@ impl JobObject {
                 Ok(n) => n,
                 Err(_) => return Err(WinError(ERROR_INVALID_PARAMETER)),
             };
-            // SAFETY: `ui` is a live `JOBOBJECT_BASIC_UI_RESTRICTIONS` matching
-            // `JobObjectBasicUIRestrictions`.
+            // SAFETY: the live job receives the UI class's single DWORD by address
+            // and byte size. The call finishes reading it before returning.
             check_bool(unsafe {
                 SetInformationJobObject(
                     self.0,
@@ -362,9 +361,10 @@ fn win_error_from_hresult(hr: HRESULT) -> WinError {
 #[repr(transparent)]
 pub struct AppContainerSid(PSID);
 
-// SAFETY: an allocated SID buffer is immutable data safe to pass across threads.
+// SAFETY: the owned SID is a process allocation. FreeSid has no thread affinity.
 unsafe impl Send for AppContainerSid {}
-// SAFETY: as above.
+// SAFETY: shared methods only copy the SID pointer. No safe method mutates the SID,
+// and freeing it requires exclusive ownership.
 unsafe impl Sync for AppContainerSid {}
 
 impl AppContainerSid {
@@ -372,9 +372,14 @@ impl AppContainerSid {
     ///
     /// Fails with `WinError(ERROR_ALREADY_EXISTS)` if a profile with `name` already exists (no
     /// silent fallback: callers wanting an existing SID call [`derive_from_name`] explicitly).
+    ///
+    /// # Safety
+    ///
+    /// Every `Sid` in `capabilities` must point to an aligned, valid capability SID,
+    /// readable in full and unchanged until the call returns.
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub fn create_profile(
+    pub unsafe fn create_profile(
         name: WideCStr<'_>,
         display_name: WideCStr<'_>,
         description: WideCStr<'_>,
@@ -390,8 +395,9 @@ impl AppContainerSid {
             capabilities.as_ptr()
         };
         let mut sid: PSID = core::ptr::null_mut();
-        // SAFETY: `name`, `display_name`, and `description` are NUL-terminated UTF-16 (`WideCStr`);
-        // `cap_ptr` points to `cap_count` valid `SID_AND_ATTRIBUTES` entries; `sid` is a live out ptr.
+        // SAFETY: WideCStr supplies terminated inputs. The slice covers the checked
+        // entry count (null for zero), and the caller guarantees each nested SID.
+        // The exclusive output slot is consumed only on success with a non-null SID.
         let hr = unsafe {
             CreateAppContainerProfile(
                 name.as_ptr(),
@@ -453,8 +459,8 @@ impl AppContainerSid {
 
     /// Builds a [`SECURITY_CAPABILITIES`] record borrowing `self` and `capabilities`.
     ///
-    /// Both `self` and `capabilities` must outlive the `CreateProcessW` call that consumes the
-    /// returned record through `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`.
+    /// The raw record carries no lifetime. Keep `self`, the array and its SIDs alive
+    /// and the referenced storage stable until the attribute list is deleted.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn security_capabilities(
@@ -493,16 +499,21 @@ impl Drop for AppContainerSid {
 ///
 /// # Safety
 ///
-/// `attr_list` must be initialized with `InitializeProcThreadAttributeList` with room for this
-/// attribute, and both `capabilities` and its referenced SIDs must remain pinned and valid until
-/// `DeleteProcThreadAttributeList` is called after `CreateProcessW`.
+/// `attr_list` must be exclusively writable, initialized by
+/// `InitializeProcThreadAttributeList` and have room for this attribute.
+/// `capabilities` must point to an initialized record with zero reserved bits, a valid
+/// AppContainer SID and `CapabilityCount` readable entries (null allowed for zero),
+/// each with a valid SID. Keep the record, array and SIDs disjoint from the list,
+/// aligned, readable and unchanged through `DeleteProcThreadAttributeList`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn attach_security_capabilities(
     attr_list: LPPROC_THREAD_ATTRIBUTE_LIST,
     capabilities: *const SECURITY_CAPABILITIES,
 ) -> Result<(), WinError> {
-    // SAFETY: caller guarantees `attr_list` is initialized and `capabilities` stays pinned.
+    // SAFETY: the caller supplies exclusive list space and keeps all referenced
+    // storage valid through deletion. The attribute uses the record's byte size
+    // and requires zero flags and null previous-value and size pointers.
     check_bool(unsafe {
         UpdateProcThreadAttribute(
             attr_list,

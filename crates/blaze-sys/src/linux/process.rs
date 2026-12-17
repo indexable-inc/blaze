@@ -179,8 +179,12 @@ flag_set! {
     }
 }
 
-/// `CLONE_VM`.
+/// These flags would share memory or descriptor ownership across the fork,
+/// replace Rust's thread pointer, or leave a pending kernel write at exit.
 const CLONE_VM: u64 = 0x100;
+const CLONE_FILES: u64 = 0x400;
+const CLONE_SETTLS: u64 = 0x8_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 
 /// `struct clone_args`, to its `cgroup` field (88 bytes, Linux 5.7).
 #[derive(Clone, Copy, Debug, Default)]
@@ -220,24 +224,28 @@ pub enum Cloned {
 }
 
 /// `clone3`: a child process with a copy of the caller's memory (a fork). A request for a
-/// child that shares it (`CLONE_VM`) is [`Errno::Inval`] before any call: a thread's entry
-/// needs its own stack switch, which is `bstd::rt`'s (sys.md, "Runtime"). Used by a spawn
+/// child with shared memory or fd table, a different stack or TLS, or a deferred
+/// child-tid clear gives [`Errno::Inval`] before any call. Used by a spawn
 /// that must run code between the fork and the exec (the sandbox's setup).
 ///
 /// # Safety
 ///
 /// The child of a process with other threads holds only the calling thread: until it execs
-/// or exits it may call only what is async-signal-safe (the functions of this crate are; an
-/// allocator's or a lock's are not). Every pointer field of `args` is 0 or valid for what its
-/// flag has the kernel write.
+/// or exits it may call only async-signal-safe operations. Each requested tid or pidfd
+/// output must point to a distinct, exclusively writable i32 in the appropriate process,
+/// outside `args`. For nonzero `set_tid_size`, `set_tid` must name that many readable
+/// i32 values. The parent must take ownership of any returned pidfd.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
-    if args.flags & CLONE_VM != 0 || args.stack != 0 {
+    if args.flags & (CLONE_VM | CLONE_FILES | CLONE_SETTLS | CLONE_CHILD_CLEARTID) != 0
+        || args.stack != 0 || args.stack_size != 0
+    {
         return Err(Errno::Inval);
     }
-    // SAFETY: `args` is a live `clone_args` of the size passed, which the kernel reads; with
-    // no `CLONE_VM` and no new stack the child returns here on a copy of this stack.
+    // SAFETY: the caller supplies the set_tid array and exclusive output slots. The
+    // kernel copies the live 88-byte clone_args. The checks above preserve the stack,
+    // TLS and private fd table on return and rule out a delayed child_tid write.
     let pid = raw::check(unsafe {
         raw::syscall2(nr::CLONE3, core::ptr::from_ref(args) as usize, size_of::<CloneArgs>())
     })?;
@@ -252,8 +260,7 @@ pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
 #[blaze::nopanic]
 pub fn exit_thread(status: i32) -> ! {
     loop {
-        // SAFETY: the call takes a number and never returns; the loop is what the type
-        // checker needs, not a wait.
+        // SAFETY: exit takes only a status and accesses no caller buffers.
         _ = unsafe { raw::syscall1(nr::EXIT, status as usize) };
     }
 }
@@ -264,7 +271,7 @@ pub fn exit_thread(status: i32) -> ! {
 #[blaze::nopanic]
 pub fn exit_group(status: i32) -> ! {
     loop {
-        // SAFETY: as `exit_thread`.
+        // SAFETY: exit_group takes only a status and accesses no caller buffers.
         _ = unsafe { raw::syscall1(nr::EXIT_GROUP, status as usize) };
     }
 }
@@ -459,8 +466,18 @@ pub struct SockFilter {
 #[repr(C)]
 struct SockFprog {
     len: u16,
+    pad: [u8; 6],
     filter: *const SockFilter,
 }
+
+const _: () = {
+    assert!(size_of::<SigInfo>() == 128);
+    assert!(size_of::<Rusage>() == 144);
+    assert!(size_of::<CloneArgs>() == 88);
+    assert!(size_of::<SockFilter>() == 8);
+    assert!(core::mem::offset_of!(SockFprog, filter) == 8);
+    assert!(size_of::<SockFprog>() == 16);
+};
 
 flag_set! {
     /// `seccomp(SECCOMP_SET_MODE_FILTER)`'s flags.
@@ -488,9 +505,9 @@ pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), 
     /// `SECCOMP_SET_MODE_FILTER`.
     const SET_MODE_FILTER: usize = 1;
     let len = filter_length(filter.len(), flags)?;
-    let program = SockFprog { len, filter: filter.as_ptr() };
-    // SAFETY: `program` is a live `sock_fprog` naming `len` live instructions; the kernel
-    // copies them and keeps no pointer.
+    let program = SockFprog { len, pad: [0; 6], filter: filter.as_ptr() };
+    // SAFETY: every byte of sock_fprog is initialized. Its checked length matches
+    // the borrowed instruction array and the kernel copies both synchronously.
     filter_status(unsafe {
         raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, flags.bits() as usize, core::ptr::from_ref(&program) as usize)
     })

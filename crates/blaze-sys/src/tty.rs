@@ -392,7 +392,7 @@ pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
             y_pixels: 0,
         };
         // SAFETY: `TIOCSWINSZ` reads one live `struct winsize` and retains no pointer.
-        let said = unsafe { crate::macos::ffi::ioctl(fd.raw(), TIOCSWINSZ, &raw mut ws) };
+        let said = unsafe { crate::macos::cold::ioctl()(fd.raw(), TIOCSWINSZ, &raw mut ws) };
         if said != 0 {
             return Err(TtyError::Os { op: "TIOCSWINSZ", errno: crate::posix::signal::errno() });
         }
@@ -433,7 +433,7 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
         const TIOCGETA: core::ffi::c_ulong = 0x4048_7413;
         let mut t = Termios::ZEROED;
         // SAFETY: `TIOCGETA` writes one 72-byte Darwin `struct termios` into `t`.
-        let said = unsafe { crate::macos::ffi::ioctl(fd.raw(), TIOCGETA, &raw mut t) };
+        let said = unsafe { crate::macos::cold::ioctl()(fd.raw(), TIOCGETA, &raw mut t) };
         if said != 0 {
             return Err(TtyError::Os { op: "TIOCGETA", errno: crate::posix::signal::errno() });
         }
@@ -480,7 +480,7 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
 }
 
 /// Applies `termios` immediately to `fd` (`TCSANOW` on Unix, `SetConsoleMode` on Windows).
-/// Async-signal-safe (`ioctl` only on Unix).
+/// On macOS, warm `crate::macos::cold::ioctl()` before using this in a signal handler.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
@@ -490,7 +490,7 @@ pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
         const TIOCSETA: core::ffi::c_ulong = 0x8048_7414;
         let mut copy = *termios;
         // SAFETY: `TIOCSETA` reads one 72-byte Darwin `struct termios` and retains no pointer.
-        let said = unsafe { crate::macos::ffi::ioctl(fd.raw(), TIOCSETA, &raw mut copy) };
+        let said = unsafe { crate::macos::cold::ioctl()(fd.raw(), TIOCSETA, &raw mut copy) };
         if said != 0 {
             return Err(TtyError::Os { op: "TIOCSETA", errno: crate::posix::signal::errno() });
         }
@@ -551,16 +551,16 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
             .map_err(|errno| TtyError::Os { op: "open(/dev/ptmx)", errno })?;
 
         // SAFETY: `TIOCPTYGRANT` takes no argument pointer on a valid ptmx master fd.
-        if unsafe { crate::macos::ffi::ioctl(master.fd().raw(), TIOCPTYGRANT, 0usize) } != 0 {
+        if unsafe { crate::macos::cold::ioctl()(master.fd().raw(), TIOCPTYGRANT, 0usize) } != 0 {
             return Err(TtyError::Os { op: "TIOCPTYGRANT", errno: crate::posix::signal::errno() });
         }
         // SAFETY: `TIOCPTYUNLK` takes no argument pointer on a valid ptmx master fd.
-        if unsafe { crate::macos::ffi::ioctl(master.fd().raw(), TIOCPTYUNLK, 0usize) } != 0 {
+        if unsafe { crate::macos::cold::ioctl()(master.fd().raw(), TIOCPTYUNLK, 0usize) } != 0 {
             return Err(TtyError::Os { op: "TIOCPTYUNLK", errno: crate::posix::signal::errno() });
         }
         let mut raw_name = [0u8; 128];
         // SAFETY: `TIOCPTYGNAME` writes at most 128 bytes (NUL-terminated slave path) into `raw_name`.
-        if unsafe { crate::macos::ffi::ioctl(master.fd().raw(), TIOCPTYGNAME, raw_name.as_mut_ptr()) } != 0 {
+        if unsafe { crate::macos::cold::ioctl()(master.fd().raw(), TIOCPTYGNAME, raw_name.as_mut_ptr()) } != 0 {
             return Err(TtyError::Os { op: "TIOCPTYGNAME", errno: crate::posix::signal::errno() });
         }
         let mut nul_at = 0usize;

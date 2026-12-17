@@ -11,7 +11,7 @@
 //! | entered at blaze's own `_start` (Linux; the end state, sys.md "Runtime") | [`Aux::from_entry`] | the start block: past `argc`, `argv` and `envp`, the vector; no call at all |
 //! | a child blaze starts itself (launcher, compile-time children, confined helpers; every unix) | [`Aux::from_parent`] | the parent's start message, encoded by [`Aux::to_bytes`] |
 //! | the top-level blaze process while std enters it (Linux, the transition), kernel 6.4 and later | [`Aux::from_prctl`] | one `prctl(PR_GET_AUXV)` into a stack buffer; no procfs |
-//! | the same process on an older kernel | [`Aux::from_proc`] | one `openat` and read of `/proc/self/auxv` into a stack buffer |
+//! | the same process on an older kernel | [`Aux::from_proc`] | read `self/auxv` beneath a verified procfs root into a stack buffer |
 //! | any process on macOS | [`Aux::from_system`] | `sysconf(_SC_PAGESIZE)`; `CLK_TCK`, 100 |
 //!
 //! The top-level process's two rows are a selection by a probed fact, not a fallback (D185,
@@ -158,7 +158,7 @@ impl Aux {
         let clock_ticks = table.get(AT_CLKTCK).ok_or(AuxError::Missing { key: "AT_CLKTCK" })?;
         let (page_size, clock_ticks) = checked(page_size, clock_ticks)?;
         let address = |key| table.get(key).filter(|it| *it != 0).and_then(|it| usize::try_from(it).ok());
-        let phent_ok = table.get(AT_PHENT).is_none_or(|e| e == 56);
+        let phent_ok = table.get(AT_PHENT) == Some(56);
         let phdr = if phent_ok {
             address(AT_PHDR).zip(table.get(AT_PHNUM).and_then(|it| usize::try_from(it).ok()))
         } else {
@@ -166,8 +166,8 @@ impl Aux {
         };
         let random = address(AT_RANDOM).map(|at| {
             // SAFETY: the caller's contract: `AT_RANDOM` is the address of the 16 bytes the
-            // kernel wrote above this process's start block, readable for its life; a byte
-            // array has no alignment.
+            // kernel wrote above this process's start block, still readable at startup.
+            // The array has alignment one and the copy retains no stack reference.
             unsafe { (at as *const [u8; 16]).read() }
         });
         Ok(Aux {
@@ -221,7 +221,7 @@ impl Aux {
     }
 
     /// The facts of the top-level blaze process while std enters it (Linux, the transition):
-    /// one `openat` of `/proc/self/auxv` and its reads to the end into a stack buffer of
+    /// open `self/auxv` with `openat2` (or `openat` on older kernels) from the procfs root and read into a buffer of
     /// `linux::auxv::ROOM` bytes. [`AuxError::Proc`] with the errno where the file cannot be
     /// opened or read, [`AuxError::TooLong`] where it fills the buffer. No other source is
     /// tried. Only that process calls it: a child blaze starts is told by [`Aux::from_parent`].
@@ -230,9 +230,33 @@ impl Aux {
     #[blaze::nopanic]
     pub fn from_proc() -> Result<Aux, AuxError> {
         use crate::linux::auxv::ROOM;
-        use crate::linux::{CWD, OpenFlags, openat, read};
-        let file = openat(CWD, crate::Path::new(c"/proc/self/auxv"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
-            .map_err(AuxError::Proc)?;
+        use crate::linux::{CWD, OpenFlags, OpenHow, Resolve, fstatfs, openat, openat2, read, task};
+        // The table supplies addresses used as data and code. Pin the procfs root.
+        let flags = OpenFlags::PATH.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
+        let root = openat(CWD, crate::Path::new(c"/proc"), flags, 0).map_err(AuxError::Proc)?;
+        const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+        let root_stat = task::fstat(root.fd()).map_err(AuxError::Proc)?;
+        if fstatfs(root.fd()).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC || root_stat.st_ino != 1 {
+            return Err(AuxError::Invalid { field: "procfs root" });
+        }
+        let flags = OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC).with(OpenFlags::NO_FOLLOW);
+        let path = crate::Path::new(c"self/auxv");
+        let how = OpenHow::new(flags, 0, Resolve::NO_XDEV);
+        let file = match openat2(root.fd(), path, &how) {
+            Ok(file) => file,
+            Err(crate::Errno::NoSys) => {
+                // Pre-5.6 kernels lack NO_XDEV. Check the opened file itself and
+                // require the same procfs instance as the root.
+                let file = openat(root.fd(), path, flags, 0).map_err(AuxError::Proc)?;
+                if fstatfs(file.fd()).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC
+                    || task::fstat(file.fd()).map_err(AuxError::Proc)?.st_dev != root_stat.st_dev
+                {
+                    return Err(AuxError::Invalid { field: "procfs auxv" });
+                }
+                file
+            }
+            Err(error) => return Err(AuxError::Proc(error)),
+        };
         let mut room = [0u8; ROOM];
         let mut filled = 0;
         // The reads of one file to its end, not attempts: each fills at least one byte or
@@ -245,8 +269,8 @@ impl Aux {
             match read(file.fd(), rest).map_err(AuxError::Proc)? {
                 0 => {
                     let table = Auxv::from_bytes(room.get(..filled).ok_or(AuxError::TooLong)?)?;
-                    // SAFETY: `/proc/self/auxv` is this process's own vector as the kernel
-                    // saved it at exec.
+                    // SAFETY: procfs self/auxv supplies the caller's kernel-saved vector.
+                    // Older kernels require a trusted procfs layout (no same-device binds).
                     return unsafe { Aux::from_own_table(&table) };
                 }
                 got => filled = filled.saturating_add(got),
@@ -416,22 +440,46 @@ impl Aux {
 
     /// `(p_memsz, p_align)` of this process's `PT_TLS` (`p_type == 7`) program header, read from
     /// [`Aux::program_headers`]; `None` when not from this process's own ELF auxiliary vector or
-    /// when the executable has no `PT_TLS` segment.
+    /// when the executable has no `PT_TLS` segment or its headers cannot be copied.
+    /// If Linux denies self-reads, the executable's original headers must remain mapped.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn pt_tls(&self) -> Option<(u64, u64)> {
-        const ELF64_PHDR_SIZE: usize = 56;
-        const MAX_PHNUM: usize = 4096;
-        let (addr, phnum) = self.phdr?;
-        if addr == 0 || phnum == 0 || phnum > MAX_PHNUM {
-            return None;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            use crate::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
+            const ELF64_PHDR_SIZE: usize = 56;
+            let (mut base, phnum) = self.phdr?;
+            if base == 0 || base % 8 != 0 || phnum == 0 || phnum > 4096 {
+                return None;
+            }
+            let mut remaining = phnum.checked_mul(ELF64_PHDR_SIZE)?;
+            base.checked_add(remaining)?;
+            let mut batch = [0u8; 32 * ELF64_PHDR_SIZE];
+            let pid = getpid();
+            while remaining != 0 {
+                let len = remaining.min(batch.len());
+                let bytes = batch.get_mut(..len)?;
+                let remote = [RemoteSlice { base, len }];
+                match process_vm_readv(pid, &mut [IoSliceMut::new(bytes)], &remote) {
+                    Ok(n) if n == len => {}
+                    Err(crate::Errno::Perm | crate::Errno::NoSys) => {
+                        // SAFETY: only this process's own AT_PHDR supplies the source.
+                        // The executable's read-only table stays mapped for its lifetime.
+                        // AT_PHENT was checked at construction, and the checked extent
+                        // covers this whole batch. The local buffer cannot overlap it.
+                        unsafe { core::ptr::copy_nonoverlapping(base as *const u8, bytes.as_mut_ptr(), len) };
+                    }
+                    Ok(_) | Err(_) => return None,
+                }
+                if let Some(tls) = parse_elf64_pt_tls(bytes) {
+                    return Some(tls);
+                }
+                base = base.checked_add(len)?;
+                remaining = remaining.checked_sub(len)?;
+            }
         }
-        let bytes = phnum.checked_mul(ELF64_PHDR_SIZE)?;
-        // SAFETY: `self.phdr` is populated only by `Aux::from_own_table` from this process's
-        // kernel-written `AT_PHDR`/`AT_PHNUM` (with `AT_PHENT == 56`), pointing to the read-only
-        // mapped program header table valid for the process's lifetime.
-        let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, bytes) };
-        parse_elf64_pt_tls(slice)
+        None
     }
 
     /// The 16 random bytes the kernel wrote at `AT_RANDOM`, copied; `None` likewise.
@@ -494,8 +542,10 @@ mod tests {
         let get = |key: libc::c_ulong| unsafe { libc::getauxval(key) } as usize;
         assert_eq!(aux.vdso(), Some(get(libc::AT_SYSINFO_EHDR)).filter(|it| *it != 0));
         assert_eq!(aux.program_headers(), Some((get(libc::AT_PHDR), get(libc::AT_PHNUM))));
-        // SAFETY: `AT_RANDOM`'s 16 bytes, as the kernel wrote them.
-        let random = unsafe { (get(libc::AT_RANDOM) as *const [u8; 16]).read() };
+        let at = get(libc::AT_RANDOM);
+        assert_ne!(at, 0);
+        // SAFETY: nonzero AT_RANDOM points at 16 readable startup bytes. Alignment is one.
+        let random = unsafe { (at as *const [u8; 16]).read() };
         assert_eq!(aux.random(), Some(random));
         assert_eq!(aux.hwcap2(), get(libc::AT_HWCAP2) as u64);
         // glibc on x86-64 answers `AT_HWCAP` with its own `HWCAP_X86_64`, not the kernel's word.
@@ -583,5 +633,32 @@ mod tests {
         assert_eq!(parse_elf64_pt_tls(&table), Some((32, 16)));
         assert_eq!(parse_elf64_pt_tls(&table[..56]), None);
         assert_eq!(parse_elf64_pt_tls(&table[..20]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tls_snapshot_checks_the_last_batch_and_unreadable_addresses() {
+        #[repr(align(8))]
+        struct Headers([u8; 33 * 56]);
+        let mut headers = Headers([0u8; 33 * 56]);
+        let table = &mut headers.0;
+        let last = &mut table[32 * 56..];
+        last[..4].copy_from_slice(&7u32.to_le_bytes());
+        last[40..48].copy_from_slice(&32u64.to_le_bytes());
+        last[48..56].copy_from_slice(&16u64.to_le_bytes());
+        let mut aux = Aux {
+            page_size: 4096,
+            clock_ticks: 100,
+            hwcap: 0,
+            hwcap2: 0,
+            vdso: None,
+            phdr: Some((table.as_ptr() as usize, 33)),
+            random: None,
+        };
+        assert_eq!(aux.pt_tls(), Some((32, 16)));
+        aux.phdr = Some((table.as_ptr() as usize + 1, 1));
+        assert_eq!(aux.pt_tls(), None);
+        aux.phdr = Some((usize::MAX - 7, 1));
+        assert_eq!(aux.pt_tls(), None);
     }
 }

@@ -209,7 +209,8 @@ fn header<'a>(block: *mut Block) -> &'a Block {
 
 /// The header of a held block, to change.
 fn header_mut<'a>(block: *mut Block) -> &'a mut Block {
-    // SAFETY: as for `header`; the holder makes no other reference to it meanwhile.
+    // SAFETY: the holder has exclusive access to the initialized, aligned header
+    // until the last use of this borrow. It excludes the disjoint payload after HEADER.
     unsafe { &mut *block }
 }
 
@@ -283,8 +284,7 @@ pub struct Frame {
     /// [`sealed`] of `id` while the frame is alive, [`UNSEALED`] once dropped: what [`task`]
     /// checks of the frame a thread says encloses it before using it.
     seal: Cell<u64>,
-    /// Where the frame was made: for a task's, the call of [`task`]. Named when a later task
-    /// finds this frame dropped where its thread says its enclosing task's is.
+    /// Where the frame was made, for allocation failures and seal diagnostics.
     opened_at: &'static Location<'static>,
     /// The thread whose task stack the task's end put back (its [`STACK`]'s address), 0 until it
     /// ends: whether a dropped frame a thread still names was ended on that thread or another.
@@ -325,6 +325,20 @@ pub struct Marker {
 }
 
 const CUT_HISTORY: usize = 16;
+
+/// The exclusive borrow prevents a reset past this cursor, even when the
+/// conservative public marker history compacts during the scope.
+pub(crate) struct MarkerGuard<'f> {
+    pub(crate) frame: &'f mut Frame,
+    used: usize,
+}
+
+impl Drop for MarkerGuard<'_> {
+    fn drop(&mut self) {
+        let back = self.frame.roll_back(self.used);
+        debug_assert!(back, "a scope's own mark is a point of its frame");
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Cut {
@@ -751,17 +765,40 @@ impl Frame {
         Ok(())
     }
 
+    /// Move the region out of the live header before the syscall meter can
+    /// reenter this frame. A nested allocation may advance to another block.
+    fn change_span<R>(&self, block: *mut Block, change: impl FnOnce(&mut Region) -> R) -> R {
+        struct Restore<'f> {
+            frame: &'f Frame,
+            block: *mut Block,
+            span: Option<ManuallyDrop<Region>>,
+            before: usize,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let after = self.span.as_deref().map_or(0, Region::committed);
+                header_mut(self.block).span = self.span.take();
+                let frame = self.frame;
+                frame.held.set(frame.held.get() - self.before + after);
+                if frame.current.get() == self.block {
+                    frame.lent.set(false);
+                    frame.end.set(frame.bound_end());
+                }
+            }
+        }
+        debug_assert_eq!(self.current.get(), block);
+        debug_assert!(!self.lent.get());
+        let span = header_mut(block).span.take();
+        let before = span.as_deref().map_or(0, Region::committed);
+        let mut guard = Restore { frame: self, block, span, before };
+        self.end.set(self.cursor.get().addr());
+        self.lent.set(true);
+        change(guard.span.as_deref_mut().expect("a span holds its region"))
+    }
+
     /// Commits the current span `block` up to address `end` and moves the bump's end there.
     fn commit_span(&self, block: *mut Block, end: usize) -> Result<(), MemError> {
-        let Some(region) = header(block).span.as_deref() else {
-            unreachable!("a chunk has no pages to commit")
-        };
-        let len = end - region.base().addr().get();
-        let before = region.committed();
-        region.ensure(len)?;
-        self.held.set(self.held.get() + region.committed() - before);
-        self.end.set(self.usable_end(block, header(block).before));
-        Ok(())
+        self.change_span(block, |region| region.ensure(end - region.base().addr().get()))
     }
 
     /// Where the bump of `block` must stop: its end (a span's committed end), or the limit's.
@@ -963,13 +1000,7 @@ impl Frame {
     #[track_caller]
     #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc<T>(&self, value: T) -> &mut T {
-        let ptr = self.alloc_layout(Layout::new::<T>()).cast::<T>();
-        // SAFETY: `ptr` is fresh memory of this frame, sized and aligned for `T`, handed out
-        // once; it stays valid until a reset, which takes `&mut self` and so outlives this
-        // borrow.
-        unsafe { ptr.write(value) };
-        // SAFETY: just initialized, and no other reference to it exists.
-        unsafe { &mut *ptr.as_ptr() }
+        self.alloc_uninit_slice::<T>(1)[0].write(value)
     }
 
     /// Copies `values` into the frame.
@@ -977,20 +1008,7 @@ impl Frame {
     #[track_caller]
     #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &mut [T] {
-        let slots = self.alloc_uninit_slice::<T>(values.len());
-        if !values.is_empty() {
-            // SAFETY: `slots` is freshly allocated, aligned for `T`, and disjoint from `values`,
-            // with room for `values.len()` elements; copying `Copy` values initializes every slot.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    values.as_ptr(),
-                    slots.as_mut_ptr().cast::<T>(),
-                    values.len(),
-                );
-            }
-        }
-        // SAFETY: every element was just written.
-        unsafe { slots.assume_init_mut() }
+        self.alloc_uninit_slice::<T>(values.len()).write_copy_of_slice(values)
     }
 
     /// `len` values made by `f(0)`, `f(1)`, ... in the frame. If `f` panics, the values made
@@ -1046,8 +1064,9 @@ impl Frame {
             }
         };
         let ptr = self.alloc_layout(layout).cast::<MaybeUninit<T>>();
-        // SAFETY: fresh memory of this frame for `len` elements, aligned, handed out once and
-        // valid until a reset (which takes `&mut self`); `MaybeUninit` needs no initialization.
+        // SAFETY: Layout::array bounds the byte size by isize::MAX. The frame gives one
+        // fresh span (aligned non-null sentinel for zero bytes) until an exclusive reset.
+        // MaybeUninit permits unwritten elements.
         unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) }
     }
 
@@ -1217,20 +1236,14 @@ impl Frame {
         f(&guard)
     }
 
+    pub(crate) fn marker_guard(&mut self) -> MarkerGuard<'_> {
+        MarkerGuard { used: self.used(), frame: self }
+    }
+
     /// Runs `f` with this frame and frees what it allocated once it returns. What `f` returns
     /// cannot borrow the frame, so nothing it allocated outlives the rollback.
     pub fn scope<R>(&mut self, f: impl FnOnce(&Frame) -> R) -> R {
-        struct Back<'f> {
-            frame: &'f mut Frame,
-            used: usize,
-        }
-        impl Drop for Back<'_> {
-            fn drop(&mut self) {
-                let back = self.frame.roll_back(self.used);
-                debug_assert!(back, "a scope's own mark is a point of its frame");
-            }
-        }
-        let back = Back { used: self.used(), frame: self };
+        let back = self.marker_guard();
         f(&*back.frame)
     }
 
@@ -1286,37 +1299,19 @@ impl Frame {
             self.release(current, false);
             return;
         }
-        let head = header_mut(current);
-        if let Some(region) = head.span.as_deref_mut() {
-            let before = region.committed();
-            let in_use = self.cursor.get().addr() - region.base().addr().get();
-            // Discard tail pages without `MAP_FIXED` remap; a refused discard leaves pages
-            // committed with nothing broken.
-            _ = region.discard_after(in_use.max(HEADER));
-            let freed = before.saturating_sub(region.committed());
-            self.held.set(self.held.get() - freed);
-            self.end.set(self.usable_end(current, head.before));
-        }
+        self.trim_tail();
     }
 
-    /// Discards committed pages strictly past the cursor in the current span without `MAP_FIXED`,
-    /// keeping every live allocation before the cursor intact. Safe through `&Frame` because
-    /// `Frame` is `!Sync` and no allocation is live at or past `cursor`.
+    /// Discards pages strictly past the cursor in the current span. No allocation
+    /// can be live there because Frame is !Sync and lent blocks are excluded.
     pub fn trim_tail(&self) {
         let current = self.current.get();
         if current.is_null() || self.lent.get() {
             return;
         }
-        let head = header_mut(current);
-        if let Some(region) = head.span.as_deref_mut() {
-            let before = region.committed();
-            let in_use = self.cursor.get().addr() - region.base().addr().get();
-            // Discard tail pages without `MAP_FIXED` remap; a refused discard leaves pages
-            // committed with nothing broken.
-            _ = region.discard_after(in_use.max(HEADER));
-            let freed = before.saturating_sub(region.committed());
-            self.held.set(self.held.get() - freed);
-            self.end.set(self.usable_end(current, head.before));
+        if header(current).span.is_some() {
+            let in_use = self.cursor.get().addr() - current.addr();
+            _ = self.change_span(current, |region| region.discard_after(in_use.max(HEADER)));
         }
     }
 
@@ -1342,8 +1337,9 @@ impl Frame {
             if self.used().saturating_add(end - self.cursor.get().addr()) > self.bound() {
                 return Ok(false);
             }
+            let cursor = self.cursor.get();
             self.commit_span(current, end)?;
-            if end > self.end.get() {
+            if self.cursor.get() != cursor || end > self.end.get() {
                 return Ok(false);
             }
         }
@@ -1401,15 +1397,13 @@ impl Drop for Frame {
             self.release(block, false);
             block = next;
         }
-        // SAFETY: `seal` is this frame's own field, alive until `drop` returns. Volatile, as a
-        // store to an object about to die is otherwise one the compiler may drop, and a stale
-        // pointer to this frame must find it unsealed.
-        unsafe { self.seal.as_ptr().write_volatile(UNSEALED) };
+        self.seal.set(UNSEALED);
     }
 }
 
-// SAFETY: `Frame` is a bump arena whose allocations stay live until the frame resets or drops,
-// reclaiming all storage in bulk; forgetting a container handle never leaks memory past the frame.
+// SAFETY: only the owning allocation's unsafe resize/free calls can retire live bytes
+// through &Frame. Reset requires exclusivity, and scope and task borrows cannot escape.
+// Forgotten blocks are reclaimed in bulk.
 unsafe impl blaze_own::BumpAlloc for Frame {}
 
 // SAFETY: `#[repr(C)]` with `header: Header::of::<Frame>()` its first field, made in
@@ -1471,8 +1465,8 @@ unsafe impl Allocator for Frame {
                 if self.grow_top(end).map_err(|_| AllocError)? {
                     // Use the block's provenance, as in `extend_top`: the caller's pointer
                     // may only cover the old allocation.
-                    // SAFETY: this is the caller's non-null address.
-                    let at = unsafe { NonNull::new_unchecked(self.cursor.get().with_addr(ptr.addr().get())) };
+                    let at = NonNull::new(self.cursor.get().with_addr(ptr.addr().get()))
+                        .expect("the caller supplied a non-null address");
                     return Ok(NonNull::slice_from_raw_parts(at, new.size()));
                 }
             }
@@ -1587,8 +1581,8 @@ impl ExtendTop for Frame {
         }
         // The cursor's pointer, so the block's provenance is the current block's, covering the
         // new bytes; `ptr`'s may be narrower (an arena nested in this frame's newest block).
-        // SAFETY: `ptr` is at or past the floor of the current block, so not null.
-        let at = unsafe { NonNull::new_unchecked(self.cursor.get().with_addr(ptr.addr().get())) };
+        let at = NonNull::new(self.cursor.get().with_addr(ptr.addr().get()))
+            .expect("the caller supplied a non-null address");
         Ok(Some(NonNull::slice_from_raw_parts(at, new.size())))
     }
 }
@@ -1596,7 +1590,8 @@ impl ExtendTop for Frame {
 impl ExtendTop for &Frame {
     #[inline]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
-        // SAFETY: the caller's contract, passed on.
+        // SAFETY: forwarding preserves the same live, exclusive bump allocation,
+        // equal alignment and nondecreasing size required by ExtendTop.
         unsafe { ExtendTop::extend_top(*self, ptr, old, new) }
     }
 }
@@ -1678,9 +1673,8 @@ struct SpanPool {
     cold_len: usize,
 }
 
-// SAFETY: a pooled span is the pool's alone: by the invariant above `header`, its header and
-// committed pages are owned by their one holder, here the pool, and no thread keeps a pointer
-// into it; handing it to another thread moves that ownership whole.
+// SAFETY: the shard mutex transfers exclusive ownership of each detached span and
+// its Send region. The atomic mask is only a hint and never authorizes a dereference.
 unsafe impl Send for SpanPool {}
 
 impl SpanPool {
@@ -2136,6 +2130,16 @@ impl Shelf {
             // A refused discard leaves the pages committed: memory held, nothing broken.
             _ = region.discard_after(SPAN_WARM);
         }
+        self.store_span(span);
+    }
+
+    fn store_span(&self, span: *mut Block) {
+        // A meter callback may have filled or resized the shelf during discard.
+        if self.span_count.get() >= self.most_spans.get() {
+            pool_or_drop_span(span);
+            return;
+        }
+        let head = header_mut(span);
         head.prev = ptr::null_mut();
         head.next = self.spans.get();
         self.spans.set(span);
@@ -2163,31 +2167,48 @@ impl Shelf {
             }
         }
         let mut left = keep - keep_chunks * CHUNK;
+        // Detach the entire suffix before any discard or unmap. A callback
+        // can take or replace even the preceding span through the live shelf.
+        struct Detached(*mut Block);
+        impl Drop for Detached {
+            fn drop(&mut self) {
+                while !self.0.is_null() {
+                    let span = self.0;
+                    self.0 = header(span).next;
+                    drop_span(span);
+                }
+            }
+        }
         let mut prev: *mut Block = ptr::null_mut();
         let mut span = self.spans.get();
+        let mut kept = 0;
         while !span.is_null() {
-            let head = header_mut(span);
-            let next = head.next;
+            let head = header(span);
             let committed = head.span.as_deref().map_or(0, Region::committed);
-            if left >= committed {
-                left -= committed;
-                prev = span;
-            } else if left >= HEADER {
-                if let Some(region) = head.span.as_deref_mut() {
-                    // A refused discard leaves the pages committed: memory held, nothing broken.
-                    _ = region.discard_after(left);
-                }
-                left = 0;
-                prev = span;
-            } else {
-                match prev.is_null() {
-                    true => self.spans.set(next),
-                    false => header_mut(prev).next = next,
-                }
-                self.span_count.set(self.span_count.get() - 1);
-                drop_span(span);
+            if left < committed {
+                break;
             }
-            span = next;
+            left -= committed;
+            kept += 1;
+            prev = span;
+            span = head.next;
+        }
+        if span.is_null() {
+            return;
+        }
+        let mut detached = Detached(span);
+        if prev.is_null() {
+            self.spans.set(ptr::null_mut());
+        } else {
+            header_mut(prev).next = ptr::null_mut();
+        }
+        self.span_count.set(kept);
+        if left >= HEADER {
+            if let Some(region) = header_mut(span).span.as_deref_mut() {
+                _ = region.discard_after(left);
+            }
+            detached.0 = header(span).next;
+            self.store_span(span);
         }
     }
 
@@ -2321,7 +2342,7 @@ fn task_id(stack: &Stack) -> u32 {
 #[inline(never)]
 unsafe fn innermost<'a>() -> Option<&'a Frame> {
     let frame = STACK.try_with(|stack| stack.current.get()).unwrap_or(ptr::null());
-    // SAFETY: `task` points `current` at the frame its `Back` holds on `task`'s own stack (never
+    // SAFETY: `task` points `current` at the frame its `Back` borrows on `task`'s own stack (never
     // moved while its closure runs) and points it back at the outer task's before that frame
     // is dropped. The caller uses it only within that closure, deeper on the same thread's
     // stack, so the frame is alive meanwhile, and no reset happens: a reset takes `&mut Frame`,
@@ -2329,10 +2350,7 @@ unsafe fn innermost<'a>() -> Option<&'a Frame> {
     unsafe { frame.as_ref() }
 }
 
-/// Panics, naming the frame, its owner and task `starting`, when `outer`, the frame the thread
-/// says encloses `starting`, is not a live task's frame: one dropped, or memory that never was a
-/// frame. That is a thread-local carried wrong across a job's switch (a job resumed or started
-/// on a thread whose current frame is another job's), which used as is corrupts both.
+/// Reject a malformed enclosing address without reading through it.
 #[cold]
 #[inline(never)]
 fn refuse_unmapped(outer: *const Frame, starting: u32) -> ! {
@@ -2356,21 +2374,14 @@ const LOWEST: usize = 1 << 16;
 
 #[cold]
 #[inline(never)]
-fn refuse_outer(outer: *const Frame, seal: u64, owner: u32, starting: u32) -> ! {
+fn refuse_outer(outer: &Frame, starting: u32) -> ! {
+    let seal = outer.seal.get();
+    let owner = outer.id;
     let why = if seal == UNSEALED { "dropped" } else { "not a frame, or overwritten" };
-    // A frame's drop writes only its seal, so a frame sealed as dropped still has its other
-    // bytes as they were; any other seal says the bytes are not a frame's, and nothing more is
-    // read of them.
+    // A seal is diagnostic only. Read owner metadata exclusively from a live borrow.
     let owned = if seal == UNSEALED {
-        let opened_at = outer
-            .wrapping_byte_add(mem::offset_of!(Frame, opened_at))
-            .cast::<&'static Location<'static>>();
-        let ended_on = outer.wrapping_byte_add(mem::offset_of!(Frame, ended_on)).cast::<usize>();
-        // SAFETY: the `opened_at` field of the dropped frame's bytes, as they were when it was
-        // alive: a `&'static Location`, which a drop leaves as it was.
-        let opened_at = unsafe { opened_at.read_volatile() };
-        // SAFETY: the `ended_on` field of the same bytes; a `Cell<usize>` is a `usize`.
-        let ended_on = unsafe { ended_on.read_volatile() };
+        let opened_at = outer.opened_at;
+        let ended_on = outer.ended_on.get();
         let here = STACK.try_with(|stack| ptr::from_ref(stack).addr()).unwrap_or(0);
         let ended = match ended_on {
             0 => "ended by no task's end",
@@ -2392,9 +2403,7 @@ fn refuse_outer(outer: *const Frame, seal: u64, owner: u32, starting: u32) -> ! 
     )
 }
 
-/// What a dropped frame's bytes still say of its owner (its id, where it was opened, where it
-/// ended), for [`refuse_outer`]'s message; nothing for bytes that are no frame's. Written into
-/// the panic's message, so nothing is allocated for it.
+/// Details of a live frame whose seal indicates a premature task end.
 struct DroppedOwner(Option<(u32, &'static Location<'static>, &'static str)>);
 
 impl core::fmt::Display for DroppedOwner {
@@ -2436,43 +2445,15 @@ fn whereabouts(at: *const Frame) -> Whereabouts {
     Whereabouts { by, side, sp }
 }
 
-/// The seal and the owner's id in the frame-sized, aligned bytes at `at`, as the memory holds
-/// them now: only the two fields are read, at their offsets, with no reference to a frame made.
-fn read_seal(at: *const Frame) -> (u64, u32) {
-    // `at` points at a live frame, or, when a thread-local was carried wrong, at the stack
-    // memory a dropped one was in: a fiber's stack, which the scheduler keeps mapped for its
-    // next job, so the reads are of mapped bytes (were they not, the read faults and the
-    // daemon's signal line names it). Volatile, so each read is of the memory now and not a
-    // value the compiler assumed of a frame it believes alive.
-    let seal_at = at.wrapping_byte_add(mem::offset_of!(Frame, seal)).cast::<u64>();
-    let id_at = at.wrapping_byte_add(mem::offset_of!(Frame, id)).cast::<u32>();
-    // SAFETY: `seal_at` is the `seal` field of the frame-sized, aligned bytes at `at`, as
-    // above; a `Cell<u64>` is a `u64`.
-    let seal = unsafe { seal_at.read_volatile() };
-    // SAFETY: `id_at` is the `id` field of the same bytes, as above.
-    let owner = unsafe { id_at.read_volatile() };
-    (seal, owner)
-}
-
-/// Panics, naming the switch, when the frame a job carries across it ([`take_current`],
-/// [`put_current`]) is not a live task's frame, so a frame carried wrong fails at the switch
-/// that carries it rather than at the next task that starts inside it.
+/// Report a bad seal at the switch. Only the task lifetime protocol can establish
+/// liveness. A mapped stack or matching seal alone never justifies a dereference.
 #[inline(never)]
-fn check_carried(frame: *const Frame, switch: &'static str) {
-    if frame.is_null() {
+fn check_carried(frame: &Frame, switch: &'static str) {
+    let seal = frame.seal.get();
+    if seal == sealed(frame.id) {
         return;
     }
-    let why = if frame.addr() < LOWEST {
-        "below the lowest address mapped"
-    } else if !frame.is_aligned() {
-        "not aligned as a frame is"
-    } else {
-        let (seal, owner) = read_seal(frame);
-        if seal == sealed(owner) {
-            return;
-        }
-        if seal == UNSEALED { "dropped" } else { "not a frame, or overwritten" }
-    };
+    let why = if seal == UNSEALED { "dropped" } else { "not a frame, or overwritten" };
     panic!(
         "blaze-mem: a job {switch} carrying the frame at {frame:p} as its innermost task's, and it \
          is {why}; the frame's address is {}. The switch is at:\n{}",
@@ -2481,18 +2462,11 @@ fn check_carried(frame: *const Frame, switch: &'static str) {
     )
 }
 
-/// [`refuse_outer`] unless `outer` is null or a live frame.
+/// Reject implausible addresses before the first dereference.
 #[inline]
-fn check_outer(outer: *const Frame, starting: u32) {
-    if outer.is_null() {
-        return;
-    }
-    if outer.addr() < LOWEST || !outer.is_aligned() {
+fn check_outer_address(outer: *const Frame, starting: u32) {
+    if !outer.is_null() && (outer.addr() < LOWEST || !outer.is_aligned()) {
         refuse_unmapped(outer, starting);
-    }
-    let (seal, owner) = read_seal(outer);
-    if seal != sealed(owner) {
-        refuse_outer(outer, seal, owner, starting);
     }
 }
 
@@ -2505,9 +2479,11 @@ fn check_outer(outer: *const Frame, starting: u32) {
 /// process's chunk cache).
 #[track_caller]
 pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
-    struct Back {
-        frame: Frame,
-        outer: *const Frame,
+    // Keep the frame outside the guard. Drop's exclusive borrow of Back must not
+    // invalidate the shared frame pointer still installed in TLS.
+    struct Back<'f> {
+        frame: &'f Frame,
+        outer: Option<&'f Frame>,
         /// What the enclosing frames used when this task began, and the outer one's part.
         below: usize,
         outer_below: usize,
@@ -2515,11 +2491,9 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
         /// Where the outer frame's bump stopped before it lent this one the rest of its chunk.
         lent: Option<usize>,
     }
-    impl Drop for Back {
+    impl Drop for Back<'_> {
         fn drop(&mut self) {
-            // SAFETY: `outer` is the enclosing task's frame, alive until that task ends, which
-            // is after this one; null outside any.
-            let outer = unsafe { self.outer.as_ref() };
+            let outer = self.outer;
             let outer_now = outer.map_or(0, Frame::used);
             // Nothing of this task's is used past here: what `f` returned cannot borrow its
             // frame, so the lent bytes are the outer frame's again.
@@ -2531,7 +2505,7 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
             let grew = outer_now.saturating_sub(self.outer_used);
             // Telemetry must never unwind before end_task restores the live TLS pointer.
             let held = self.below.saturating_add(self.frame.peak()).saturating_add(grew);
-            end_task(&self.frame, self.outer, self.outer_below, held);
+            end_task(self.frame, outer.map_or(ptr::null(), ptr::from_ref), self.outer_below, held);
             let tag = self.frame.tag();
             tag::task_ended(tag, self.frame.peak(), self.frame.copied());
             grow::report(tag, self.frame.abandoned());
@@ -2539,19 +2513,24 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
         }
     }
     let (outer, outer_below, id) = begin_task();
-    check_outer(outer, id);
-    // SAFETY: `outer` is the enclosing task's frame, alive while this call, made from inside
-    // its closure, runs; null outside any. `check_outer` refused one that is not.
+    check_outer_address(outer, id);
+    // SAFETY: TLS is null or points to the enclosing task's unmoved stack frame.
+    // Its guard outlives this call, including unwind, and permits only shared access.
     let outer_frame = unsafe { outer.as_ref() };
+    if let Some(parent) = outer_frame {
+        if parent.seal.get() != sealed(parent.id) {
+            refuse_outer(parent, id);
+        }
+    }
     let outer_used = outer_frame.map_or(0, Frame::used);
     let below = outer_below.saturating_add(outer_used);
     let (frame, lent) = match outer_frame {
         Some(outer) => Frame::inner(outer, tag, id),
         None => (Frame::empty(FRAME_RESERVE, tag, id, true), None),
     };
-    let back = Back { frame, outer, below, outer_below, outer_used, lent };
-    enter_task(&back.frame, below);
-    f(&back.frame)
+    let _back = Back { frame: &frame, outer: outer_frame, below, outer_below, outer_used, lent };
+    enter_task(&frame, below);
+    f(&frame)
 }
 
 // A job can resume on another thread after any wait inside a task, so every access to `STACK`
@@ -2608,7 +2587,9 @@ pub fn current<R>(f: impl FnOnce(&Frame) -> R) -> R {
 #[inline(never)]
 pub fn take_current() -> Option<NonZeroUsize> {
     let taken = STACK.try_with(|stack| stack.current.replace(ptr::null())).unwrap_or(ptr::null());
-    check_carried(taken, "switched out");
+    // SAFETY: as in innermost, the current task owns the unmoved frame for this call.
+    let frame = unsafe { taken.as_ref() }?;
+    check_carried(frame, "switched out");
     NonZeroUsize::new(taken.expose_provenance())
 }
 
@@ -2618,7 +2599,8 @@ pub fn take_current() -> Option<NonZeroUsize> {
 ///
 /// `taken` must be the live frame pointer returned by [`take_current`] for the resuming
 /// task and must not have been put back since then. The task's stack frame must remain
-/// alive while installed, and the task must not be active on another thread.
+/// alive at its original address while installed. A cross-thread handoff must
+/// synchronize with suspension and exclude all concurrent access to the task.
 ///
 /// # Panics
 ///
@@ -2626,7 +2608,9 @@ pub fn take_current() -> Option<NonZeroUsize> {
 #[inline(never)]
 pub unsafe fn put_current(taken: NonZeroUsize) {
     let frame: *const Frame = ptr::with_exposed_provenance(taken.get());
-    check_carried(frame, "switched in");
+    // SAFETY: the caller returns the exact exposed pointer from take_current, keeping
+    // its task's stack alive and exclusively scheduled throughout this installation.
+    check_carried(unsafe { &*frame }, "switched in");
     STACK.with(|stack| {
         assert!(
             stack.current.get().is_null(),
@@ -2898,12 +2882,12 @@ const _: () = assert!(mem::size_of::<Marker>() <= 2 * mem::size_of::<usize>() + 
 
 #[cfg(test)]
 mod tests {
-    use std::{mem::MaybeUninit, panic};
+    use std::panic;
 
     use super::*;
 
     /// What `task` panics with when this thread's stack names `stale` as the enclosing frame.
-    fn started_inside(stale: *const Frame) -> String {
+    fn started_inside(stale: &Frame) -> String {
         let before = STACK.with(|stack| stack.current.replace(stale));
         let got = panic::catch_unwind(|| task(Tag::Other, |_| ()));
         STACK.with(|stack| stack.current.set(before));
@@ -2912,12 +2896,11 @@ mod tests {
     }
 
     #[test]
-    fn a_task_inside_a_dropped_frame_panics_naming_the_frame_its_owner_and_the_task() {
-        let mut slot = MaybeUninit::new(Frame::empty(FRAME_RESERVE, Tag::Other, 7, true));
-        let stale: *const Frame = slot.as_ptr();
-        // SAFETY: the frame was written just above and is dropped once; its bytes stay, as a
-        // fiber's stack's do after the task on it ends.
-        unsafe { slot.assume_init_drop() };
+    fn a_task_inside_an_unsealed_frame_panics_naming_the_frame_its_owner_and_the_task() {
+        // Simulate the dropped seal without installing a dangling pointer in TLS.
+        let frame = Frame::empty(FRAME_RESERVE, Tag::Other, 7, true);
+        frame.seal.set(UNSEALED);
+        let stale = &frame;
         let text = started_inside(stale);
         assert!(text.contains(&format!("inside the frame at {stale:p}")), "{text}");
         assert!(text.contains("it is dropped: its seal is 0xdeadf4a3deadf4a3"), "{text}");
@@ -2928,22 +2911,29 @@ mod tests {
     }
 
     #[test]
-    fn a_task_inside_memory_that_never_was_a_frame_panics_naming_it() {
-        let junk = [0u64; mem::size_of::<Frame>().div_ceil(mem::size_of::<u64>())];
-        let stale = junk.as_ptr().cast::<Frame>();
-        let text = started_inside(stale);
+    fn a_task_inside_a_frame_with_a_corrupt_seal_panics_naming_it() {
+        let frame = Frame::empty(FRAME_RESERVE, Tag::Other, 7, true);
+        frame.seal.set(0);
+        let text = started_inside(&frame);
         assert!(text.contains("it is not a frame, or overwritten: its seal is 0x0"), "{text}");
     }
 
     #[test]
     fn a_task_inside_a_small_number_taken_for_a_frame_panics_before_reading_it() {
+        // Never put invalid pointers in TLS, even briefly. Panic hooks can call running_tag.
+        let rejected = |at: *const Frame| {
+            let addr = at.addr();
+            let payload = panic::catch_unwind(|| check_outer_address(ptr::without_provenance(addr), 7))
+                .expect_err("invalid frame address");
+            payload.downcast_ref::<String>().cloned().expect("formatted diagnostic")
+        };
         for at in [0x8usize, 0x40, LOWEST - 1] {
-            let text = started_inside(ptr::without_provenance(at));
+            let text = rejected(ptr::without_provenance(at));
             assert!(text.contains("is below the lowest address mapped"), "{text}");
         }
         let junk = [0u64; 64];
         let skewed = junk.as_ptr().cast::<u8>().wrapping_add(1).cast::<Frame>();
-        assert!(started_inside(skewed).contains("is not aligned as a frame is"));
+        assert!(rejected(skewed).contains("is not aligned as a frame is"));
     }
 
     #[test]
@@ -3058,6 +3048,29 @@ mod tests {
         assert_eq!(wide, ShelfSize { chunks: 2, spans: 2 });
         let huge = ShelfSize::for_threads(256);
         assert!(huge.chunks >= 2 && huge.spans >= 2, "256 cores got {huge:?}");
+    }
+
+    #[test]
+    fn span_change_reconciles_after_reentry_and_unwind() {
+        let mut frame = Frame::new(Tag::Other).expect("a frame");
+        let _ = frame.alloc_uninit_slice::<u8>(3 << 20);
+        frame.reset();
+        let span = frame.current.get();
+        let unwound = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            frame.change_span(span, |region| {
+                region.discard_after(HEADER).expect("discard unused span tail");
+                frame.alloc(1u8);
+                panic!("meter unwound after reentering the frame");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_ne!(frame.current.get(), span);
+        let remaining = header(span).span.as_deref().expect("restored span").committed();
+        assert_eq!(frame.committed(), remaining + CHUNK);
+        assert_eq!(frame.end.get(), frame.bound_end());
+        frame.reset();
+        frame.trim(0);
+        assert_eq!(frame.committed(), 0);
     }
 
     #[test]

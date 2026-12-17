@@ -73,6 +73,8 @@ struct Cqe {
 }
 
 const _: () = {
+    // The read-batch disjointness bitmap has two words. This also bounds u16 slot IDs.
+    assert!(MAX_RING_BATCH <= 128);
     assert!(size_of::<Sqe>() == 64);
     assert!(offset_of!(Sqe, flags) == 1);
     assert!(offset_of!(Sqe, fd) == 4);
@@ -208,7 +210,8 @@ struct Mapping {
 impl Mapping {
     #[blaze::noalloc]
     fn new(fd: Fd, len: usize, offset: u64) -> Result<Self, BulkError> {
-        // SAFETY: fresh shared mapping of an io_uring queue; accessed only through raw pointers.
+        // SAFETY: kernel-chosen address, live ring fd and checked queue length. Only atomic
+        // cursors and raw volatile entries access the shared mapping.
         let ptr =
             unsafe { mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::SHARED, Some(fd), offset) }
                 .map_err(|errno| os(BulkOp::RingSetup, errno))?;
@@ -270,6 +273,10 @@ impl LinuxBulkRing {
 
     #[blaze::noalloc]
     fn with_flags(flags: SetupFlags) -> Result<Self, BulkError> {
+        // Error recovery can retract unconsumed work only with no polling submitter.
+        if flags.bits() & SetupFlags::SQ_POLL.bits() != 0 {
+            return Err(invalid(BulkOp::RingSetup, "SQPOLL cannot retract pending submissions"));
+        }
         let mut params = UringParams {
             flags: flags.bits(),
             ..UringParams::default()
@@ -370,9 +377,9 @@ impl LinuxBulkRing {
         let Some(slice) = iovecs.get(..written) else {
             return Err(invalid(BulkOp::RingRegister, "fixed buffer count"));
         };
-        // SAFETY: `slice` describes live 2 MiB-aligned slots of `pool`; the kernel pins the
-        // backing pages (`pin_user_pages`) until `UnregisterBuffers` or `close(ring_fd)`, and
-        // `pool.id()` distinguishes any future pool allocated at a recycled virtual address.
+        // SAFETY: each iovec names a writable range of the live pool. The kernel pins pages,
+        // run drains all uses before the borrow ends, and a new pool ID forces unregister
+        // before any reuse, even if the virtual address was recycled.
         unsafe { io_uring_register(fd, Register::Buffers(slice)) }
             .map_err(|errno| os(BulkOp::RingRegister, errno))?;
         self.registered = Some(key);
@@ -383,8 +390,8 @@ impl LinuxBulkRing {
     ///
     /// # Safety
     ///
-    /// Every pointer referenced by `sqes` (paths and fixed buffers) must stay valid until all
-    /// completions are reaped, with exclusive access for read targets.
+    /// Each SQE must produce exactly one CQE. Keep input paths and write sources readable
+    /// and unchanged and read destinations disjoint and exclusive until return.
     #[blaze::noalloc(trusted = "io_uring submission/completion ring uses only stack arrays and pre-registered slabs")]
     unsafe fn run(
         &mut self,
@@ -393,10 +400,10 @@ impl LinuxBulkRing {
         stats: &mut BulkStats,
     ) -> Result<(), BulkError> {
         let fd = self.fd()?;
-        let count = sqes.len() as u32;
         if sqes.len() != results.len() || sqes.len() > MAX_RING_BATCH {
             return Err(invalid(BulkOp::RingSetup, "submission batch size"));
         }
+        let count = sqes.len() as u32;
         if count == 0 {
             return Ok(());
         }
@@ -404,7 +411,8 @@ impl LinuxBulkRing {
             Some(cq) => cq,
             None => &self.sq,
         };
-        // SAFETY: offsets come from the kernel's `io_uring_params` inside live ring mappings.
+        // SAFETY: Linux supplies aligned u32 cursor offsets in these live writable mappings.
+        // Only shared atomic views of the cursors are formed, including on SINGLE_MMAP.
         let (sq_head, sq_tail, cq_head, cq_tail) = unsafe {
             (
                 &*self.sq.at::<AtomicU32>(self.params.sq_off.head),
@@ -414,6 +422,10 @@ impl LinuxBulkRing {
             )
         };
         let start = sq_tail.load(Ordering::Relaxed);
+        // Pair with the kernel's SQ head publication before overwriting any consumed slot.
+        if sq_head.load(Ordering::Acquire) != start {
+            return Err(invalid(BulkOp::RingSetup, "undrained submission queue"));
+        }
         let end = start.wrapping_add(count);
         let sq_mask = self.params.sq_entries.wrapping_sub(1);
         let cq_mask = self.params.cq_entries.wrapping_sub(1);
@@ -423,7 +435,8 @@ impl LinuxBulkRing {
             let slot = (start.wrapping_add(index as u32) & sq_mask) as usize;
             let mut tagged = sqes[index];
             tagged.user_data = index as u64;
-            // SAFETY: `slot` is masked to `sq_entries`; previous batch was fully drained.
+            // SAFETY: both mappings cover sq_entries slots. The mask selects a free slot
+            // owned solely by this producer until the Release store to sq_tail.
             unsafe {
                 entries.add(slot).write_volatile(tagged);
                 array.add(slot).write_volatile(slot as u32);
@@ -439,7 +452,8 @@ impl LinuxBulkRing {
             let ready = cq_tail.load(Ordering::Acquire);
             while cursor != ready {
                 let slot = (cursor & cq_mask) as usize;
-                // SAFETY: Acquire load on `cq_tail` published this initialized CQE.
+                // SAFETY: the mask bounds the aligned slot in the CQ mapping. Acquire sees
+                // its initialized CQE and the kernel cannot reuse it until cq_head advances.
                 let entry = unsafe { completions.add(slot).read_volatile() };
                 match results.get_mut(entry.user_data as usize) {
                     Some(result) => *result = entry.res,
@@ -455,7 +469,9 @@ impl LinuxBulkRing {
             let submitted = sq_head.load(Ordering::Acquire);
             let pending = end.wrapping_sub(submitted);
             let want = count.wrapping_sub(received);
-            // SAFETY: caller keeps all referenced paths and fixed buffers valid until all CQEs arrive.
+            // SAFETY: the caller holds every input and exclusive output through return.
+            // Without SQPOLL an unchanged head after enter permits rollback. Otherwise
+            // drain every one-shot CQE or terminate before any borrow can end.
             let entered = unsafe {
                 io_uring_enter(fd, pending, want, EnterFlags::GET_EVENTS, None)
             };
@@ -639,7 +655,8 @@ impl LinuxBulkReader<'_> {
             let Some(res_slice) = results.get_mut(..sqe_count) else {
                 return Err(invalid(BulkOp::RingSetup, "cqe slice"));
             };
-            // SAFETY: `path_arena` and `pool` stay live and exclusively borrowed through `run`.
+            // SAFETY: unix_path terminated each live arena string. The batch bitmap excludes
+            // duplicate slots and each one-shot read fits its exclusively borrowed slot.
             unsafe { self.ring.get_mut().run(sqe_slice, res_slice, self.stats.get_mut()) }?;
         }
 
@@ -733,17 +750,15 @@ impl LinuxBulkReader<'_> {
                 (close_sqes.get(..close_count), close_res.get_mut(..close_count))
             {
                 // SAFETY: `OP_CLOSE` on direct slots holds no user buffer pointers.
-                if unsafe { ring.run(sqe_slice, res_slice, stats) }.is_err() {
-                    for &slot in &close_slots[..close_count] {
-                        let _ = ring.clear_file(slot);
-                    }
-                } else {
-                    for i in 0..close_count {
-                        if completion(res_slice[i]).is_err() {
-                            let _ = ring.clear_file(close_slots[i]);
-                        }
+                let batch_failed = unsafe { ring.run(sqe_slice, res_slice, stats) }.is_err();
+                let mut cleanup = Ok(());
+                for (&slot, &result) in close_slots.iter().zip(res_slice.iter()) {
+                    if batch_failed || completion(result).is_err() {
+                        // Eager evaluation attempts every clear while retaining the first error.
+                        cleanup = cleanup.and(ring.clear_file(slot));
                     }
                 }
+                cleanup?;
             }
         }
 
@@ -964,8 +979,7 @@ impl LinuxSliceWriter<'_> {
                 }
                 let step = remaining.min(MAX_RW_BYTES);
                 let base_ptr = pool.slot_ptr(item.slot_index)?;
-                // SAFETY: `validate_disjoint_fixed_writes` checked `slot_offset + expected <= slot_bytes`.
-                let addr = unsafe { base_ptr.add(item.slot_offset.wrapping_add(item.transferred)) };
+                let addr = base_ptr.wrapping_add(item.slot_offset.wrapping_add(item.transferred));
                 if let Some(s) = sqes.get_mut(batch) {
                     *s = Sqe::write_fixed(
                         0,
@@ -989,7 +1003,8 @@ impl LinuxSliceWriter<'_> {
             let Some(res_slice) = results.get_mut(..batch) else {
                 return Err(invalid(BulkOp::WriteFixed, "cqe slice"));
             };
-            // SAFETY: `pool` is borrowed immutably through `run` and registered on this ring.
+            // SAFETY: staging or validation bounded each source within its registered slot.
+            // Each one-shot write reads at most the remaining bytes while pool stays borrowed.
             unsafe { self.ring.get_mut().run(sqe_slice, res_slice, self.stats.get_mut()) }?;
 
             let stats = self.stats.get_mut();

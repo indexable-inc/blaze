@@ -60,6 +60,8 @@ pub fn geteuid() -> uid_t {
 pub use crate::linux::host::{geteuid, getppid, getuid};
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin unistd.h uses scalar pid_t, uid_t, int and long here. All inputs
+// are passed by value and invalid numbers are handled by libSystem.
 unsafe extern "C" {
     /// `getppid` (unistd.h): the parent's process id (1, or a subreaper's, once the parent
     /// has exited). Cannot fail.
@@ -179,6 +181,7 @@ pub fn getsid(pid: pid_t) -> Result<pid_t, Errno> {
 pub const _SC_GETPW_R_SIZE_MAX: c_int = 70;
 
 #[cfg(target_os = "linux")]
+// SAFETY: glibc sysconf takes any int by value and returns a C long.
 unsafe extern "C" {
     /// `sysconf` (unistd.h, glibc): a value of the system's configuration (`_SC_*`).
     /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
@@ -257,6 +260,7 @@ pub fn sysctl_bytes(name: &core::ffi::CStr, into: &mut [u8]) -> Result<Option<us
         let errno = errno();
         return if errno == Errno::NoEnt { Ok(None) } else { Err(errno) };
     }
+    if len > into.len() { return Err(Errno::Range); }
     Ok(Some(len))
 }
 
@@ -303,6 +307,7 @@ const _: () = {
 };
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin uname takes a writable pointer to the checked five-array layout above.
 unsafe extern "C" {
     /// `uname` (sys/utsname.h): the system's names into `name`; -1 and `errno` on failure.
     /// macOS only: Linux's is [`crate::linux::host::uname`], typed.
@@ -384,6 +389,8 @@ const _: () = {
 };
 
 #[cfg(target_os = "linux")]
+// SAFETY: pwd.h uses the target passwd layout checked above. Callers supply disjoint
+// writable outputs and keep the buffer alive while using returned strings.
 unsafe extern "C" {
     /// `getpwuid_r` (pwd.h, glibc): the user database's entry for `uid` into `entry`, its
     /// strings in `buffer` of `len` bytes, `*found` set to `entry` (or null where there is no
@@ -451,6 +458,8 @@ const _: () = {
 };
 
 #[cfg(target_os = "macos")]
+// SAFETY: pwd.h uses the target passwd layout checked above. Callers supply disjoint
+// writable outputs and keep the buffer alive while using returned strings.
 unsafe extern "C" {
     /// `getpwuid_r` (pwd.h): the user database's entry for `uid` into `entry`, its strings in
     /// `buffer` of `len` bytes, `*found` set to `entry` (or null where there is no such user);
@@ -543,7 +552,7 @@ pub const RLIM_INFINITY: rlim_t = 0x7fff_ffff_ffff_ffff;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn getrlimit(resource: c_int, limit: *mut rlimit) -> c_int {
-    // SAFETY: the caller's contract; the cold entry takes the `struct rlimit *` as `*mut c_void`.
+    // SAFETY: the caller supplies writable rlimit storage. The void pointer preserves its layout and provenance.
     unsafe { crate::macos::cold::getrlimit(resource, limit.cast()) }
 }
 

@@ -80,6 +80,7 @@ pub(in crate::posix::io) mod sys_event {
 
     use crate::posix::types::nfds_t;
 
+    // SAFETY: Darwin poll.h uses the checked pollfd layout above and unsigned 32-bit nfds_t.
     unsafe extern "C" {
         /// poll.h: `int poll(struct pollfd fds[], nfds_t nfds, int timeout)`.
         #[blaze::noalloc(trusted = "POSIX poll C syscall")]
@@ -301,7 +302,11 @@ mod kq {
                 timeout,
             )
         };
-        said(written).map(|written: c_int| written as usize)
+        let written: c_int = said(written)?;
+        if written > room {
+            return Err(Errno::Io);
+        }
+        Ok(written as usize)
     }
 
     /// [`kevent`] into room not yet initialized: the events the call wrote, the first ones of
@@ -318,7 +323,9 @@ mod kq {
     ) -> Result<&'a mut [Kevent], Errno> {
         let (changed, room) = (c_count(changes.len())?, c_count(events.len())?);
         let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast::<c_void>());
-        // SAFETY: as `kevent`'s; the call only writes `events`, never reads it.
+        // SAFETY: the checked counts match disjoint input and output slices.
+        // MaybeUninit preserves Kevent layout and the kernel only writes the
+        // output. The optional timespec stays live and no buffer is retained.
         let written = unsafe {
             crate::macos::cold::kevent(
                 kq.raw(),
@@ -330,10 +337,13 @@ mod kq {
             )
         };
         let written: c_int = said(written)?;
-        let written = (written as usize).min(events.len());
-        // SAFETY: the call wrote `written` whole `struct kevent`s from the start of `events`
-        // (at most its room), so those slots are initialized; the borrow is `events`'s.
-        Ok(unsafe { core::slice::from_raw_parts_mut(events.as_mut_ptr().cast::<Kevent>(), written) })
+        if written > room {
+            return Err(Errno::Io);
+        }
+        // SAFETY: success initializes exactly this bounded prefix of integer-only
+        // records. The exclusive slice supplies a non-null aligned pointer even
+        // when empty, and the returned borrow lasts no longer than the input.
+        Ok(unsafe { core::slice::from_raw_parts_mut(events.as_mut_ptr().cast::<Kevent>(), written as usize) })
     }
 
     #[cfg(test)]

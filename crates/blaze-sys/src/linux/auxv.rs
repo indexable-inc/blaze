@@ -66,11 +66,13 @@ const PR_GET_AUXV: usize = 0x4155_5856;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn prctl_get_auxv(into: &mut [u8]) -> Result<usize, crate::Errno> {
-    // SAFETY: `into` is a live, writable buffer of `into.len()` bytes, the length passed; the
+    let dst = if into.is_empty() { 0 } else { into.as_mut_ptr() as usize };
+    // SAFETY: null with zero length queries the size. Otherwise `into` is writable for the
+    // supplied length and lives through this call. In either case the
     // kernel copies at most that many and keeps no pointer. The fourth and fifth arguments are
     // 0, as `PR_GET_AUXV` requires.
     super::raw::check(unsafe {
-        super::raw::syscall5(super::nr::PRCTL, PR_GET_AUXV, into.as_mut_ptr() as usize, into.len(), 0, 0)
+        super::raw::syscall5(super::nr::PRCTL, PR_GET_AUXV, dst, into.len(), 0, 0)
     })
 }
 
@@ -135,16 +137,17 @@ impl Auxv {
     ///
     /// # Safety
     ///
-    /// `vector` is aligned to 8 and readable for pairs to its `AT_NULL` pair (or for
-    /// `CAP + 1` pairs, whichever comes first), unchanged while this runs.
+    /// `vector` points into one 8-byte aligned allocation of initialized words through
+    /// the `AT_NULL` pair or `CAP + 1` pairs, whichever comes first. These words remain
+    /// readable and unchanged while this runs.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn from_vector(vector: *const u64) -> Result<Auxv, AuxvError> {
         let mut table = Auxv { pairs: [(0, 0); CAP], len: 0 };
         for pair in 0..=CAP {
-            // SAFETY: the caller's contract: the pairs up to the end are readable and aligned;
-            // the loop stops at the end, and at `CAP + 1` pairs at most.
             let base = pair.wrapping_mul(2);
+            // SAFETY: both aligned words are in the caller's initialized prefix since no
+            // earlier pair terminated the vector and pair is at most CAP.
             let (key, value) = unsafe { (vector.add(base).read(), vector.add(base.wrapping_add(1)).read()) };
             if key == AT_NULL {
                 return Ok(table);

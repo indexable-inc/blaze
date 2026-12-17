@@ -12,9 +12,8 @@
 //! block and a queue of 1. It reports no volatile cache either; blaze takes one (every Apple
 //! SSD has a cache `F_FULLFSYNC` flushes).
 
-use core::ffi::{c_int, c_ulong};
+use core::ffi::c_ulong;
 
-use crate::macos::cold;
 use crate::{Errno, Fd};
 
 /// `DKIOCGETBLOCKSIZE`: `_IOR('d', 24, uint32_t)`.
@@ -45,17 +44,13 @@ pub struct DiskFacts {
 ///
 /// # Safety
 ///
-/// `request` is an `_IOR` request that writes exactly one `T`.
+/// `request` is a synchronous disk `_IOR` writing exactly one `T`. Every bit pattern
+/// must be valid for `T`, including a partial write on failure.
 unsafe fn ask<T: Copy>(fd: Fd, request: c_ulong, zero: T) -> Result<T, Errno> {
     let mut value = zero;
-    // SAFETY: the caller's contract: `request` writes one `T` through the pointer, which is a
-    // live `T` here; `ioctl` passes the pointer on (an `_IOR` request is not `IOC_VOID`).
-    let said: c_int = unsafe { cold::ioctl(fd.raw(), request, core::ptr::from_mut(&mut value)) };
-    if said != 0 {
-        // SAFETY: `__error` returns the calling thread's `errno`, valid while it runs.
-        let code = unsafe { *crate::macos::ffi::__error() };
-        return Err(Errno::from_raw(code as u16));
-    }
+    // SAFETY: the caller pairs this synchronous _IOR with its all-bits-valid
+    // output type. The exclusive local is aligned and lives through the call.
+    unsafe { crate::posix::io::ioctl(fd, request, (&raw mut value).cast()) }?;
     Ok(value)
 }
 
@@ -90,7 +85,8 @@ pub fn punch_hole(fd: Fd, at: u64, len: u64) -> Result<(), Errno> {
 /// The facts of the raw disk `fd`. A descriptor that is not a disk fails `ENOTTY`.
 #[blaze::nopanic]
 pub fn disk_facts(fd: Fd) -> Result<DiskFacts, Errno> {
-    // SAFETY: each request writes one value of the type asked, as sys/disk.h declares it.
+    // SAFETY: sys/disk.h encodes GETBLOCKCOUNT as a u64 and the other three as
+    // u32. These synchronous disk queries retain no pointer and all bit patterns fit.
     unsafe {
         let logical: u32 = ask(fd, DKIOCGETBLOCKSIZE, 0u32)?;
         let blocks: u64 = ask(fd, DKIOCGETBLOCKCOUNT, 0u64)?;

@@ -178,7 +178,7 @@ pub fn connect(socket: Fd, to: &SockAddr) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn bind(socket: Fd, at: &SockAddr) -> Result<(), Errno> {
     let (address, len) = at.raw();
-    // SAFETY: as `connect`.
+    // SAFETY: `at.raw()` pairs a live initialized sockaddr with its exact byte size.
     raw::check(unsafe { raw::syscall3(nr::BIND, arg(socket), address, len) }).map(|_| ())
 }
 
@@ -218,6 +218,9 @@ flag_set! {
     }
 }
 
+// A borrowed send has no completion token to keep payloads alive past the syscall.
+pub(super) const MSG_ZEROCOPY: u32 = 0x0400_0000;
+
 include!("../iovec.rs");
 
 #[cfg(test)]
@@ -231,8 +234,13 @@ mod uninit_tests {
     fn a_receive_fills_uninitialized_room() {
         assert_eq!(size_of::<IoSliceMut<'_>>(), size_of::<libc::iovec>());
         let [a, b] = super::super::sock::socketpair(1, 1, 0).unwrap(); // AF_UNIX, SOCK_STREAM
+        assert_eq!(super::sendmsg(a.fd(), &[], MsgFlags::from_bits(super::MSG_ZEROCOPY)), Err(crate::Errno::Inval));
         assert_eq!(crate::linux::write(a.fd(), b"blaze"), Ok(5));
         let mut room = [MaybeUninit::<u8>::uninit(); 16];
+        assert_eq!(
+            recvmsg(b.fd(), &mut [IoSliceMut::uninit(&mut room)], MsgFlags::from_bits(0x20)),
+            Err(crate::Errno::Inval)
+        );
         let got = recvmsg(b.fd(), &mut [IoSliceMut::uninit(&mut room)], MsgFlags::NONE).unwrap();
         assert_eq!(got, 5);
         // SAFETY: the receive initialized the first `got` bytes.
@@ -246,29 +254,38 @@ mod uninit_tests {
 struct MsgHdr {
     name: usize,
     name_len: u32,
+    name_pad: u32,
     iov: usize,
     iov_len: usize,
     control: usize,
     control_len: usize,
     flags: i32,
+    flags_pad: u32,
 }
+
+const _: () = assert!(size_of::<MsgHdr>() == size_of::<crate::posix::net::msghdr>());
 
 /// `sendmsg`: the bytes of `parts`, in order, sent on the socket: how many were sent, which
 /// may be fewer than all (the caller continues). `Effect::Send`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn sendmsg(socket: Fd, parts: &[IoSlice<'_>], flags: MsgFlags) -> Result<usize, Errno> {
+    if flags.bits() & MSG_ZEROCOPY != 0 {
+        return Err(Errno::Inval);
+    }
     let message = MsgHdr {
         name: 0,
         name_len: 0,
+        name_pad: 0,
         iov: parts.as_ptr() as usize,
         iov_len: parts.len(),
         control: 0,
         control_len: 0,
         flags: 0,
+        flags_pad: 0,
     };
-    // SAFETY: `message` is a live `msghdr` naming `parts.len()` live `iovec`s, each over
-    // live bytes the kernel only reads; no name and no control (null); nothing is kept.
+    // SAFETY: the initialized header points at parts.len() live iovecs of borrowed bytes.
+    // No name/control pointers or deferred MSG_ZEROCOPY reads.
     raw::check(unsafe {
         raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::from_ref(&message) as usize, flags.bits() as usize)
     })
@@ -279,14 +296,20 @@ pub fn sendmsg(socket: Fd, parts: &[IoSlice<'_>], flags: MsgFlags) -> Result<usi
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn recvmsg(socket: Fd, parts: &mut [IoSliceMut<'_>], flags: MsgFlags) -> Result<usize, Errno> {
+    // Input MSG_TRUNC may count discarded bytes, even an entire uncopied TCP read.
+    if flags.bits() & crate::posix::net::MSG_TRUNC as u32 != 0 {
+        return Err(Errno::Inval);
+    }
     let mut message = MsgHdr {
         name: 0,
         name_len: 0,
+        name_pad: 0,
         iov: parts.as_mut_ptr() as usize,
         iov_len: parts.len(),
         control: 0,
         control_len: 0,
         flags: 0,
+        flags_pad: 0,
     };
     // SAFETY: `message` is a live `msghdr` naming `parts.len()` live `iovec`s, each over
     // memory this call holds exclusively and the kernel writes at most its length of; no

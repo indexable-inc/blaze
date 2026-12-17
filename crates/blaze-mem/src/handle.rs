@@ -214,7 +214,7 @@ impl<T> Slab<T> {
         if !entry.holds(handle) {
             return None;
         }
-        // SAFETY: as for `get`.
+        // SAFETY: `holds` proves initialization and get_mut uniquely borrowed this slot.
         Some(unsafe { entry.value.assume_init_mut() })
     }
 
@@ -235,7 +235,8 @@ impl<T> Slab<T> {
         if !entry.holds(handle) {
             return None;
         }
-        // SAFETY: as for `get`; the generation moves on below, so the value is read out once.
+        // SAFETY: `holds` proves initialization. Exclusive access lasts through the
+        // non-panicking transition to an even generation, preventing a second read or drop.
         let value = unsafe { entry.value.assume_init_read() };
         if entry.generation == u32::MAX {
             // Its next generation would wrap to one an old handle may hold: retire the slot.
@@ -266,7 +267,7 @@ impl<T> Slab<T> {
             |(index, entry)| {
                 let handle =
                     Handle { index: index as u32, generation: entry.generation, _of: PhantomData };
-                // SAFETY: the entry is occupied, so it holds a value.
+                // SAFETY: the filter proves initialization and iter_mut yields disjoint slots.
                 (handle, unsafe { entry.value.assume_init_mut() })
             },
         )
@@ -285,15 +286,13 @@ impl<T> Slab<T> {
     }
 }
 
-impl<T> Drop for Slab<T> {
+// RegionVec's slice drop glue continues with the remaining entries if a T panics.
+impl<T> Drop for Entry<T> {
     fn drop(&mut self) {
-        if mem::needs_drop::<T>() {
-            for entry in self.entries.iter_mut() {
-                if entry.occupied() {
-                    // SAFETY: the entry holds a value, dropped once: the slab is going away.
-                    unsafe { entry.value.assume_init_drop() };
-                }
-            }
+        if mem::needs_drop::<T>() && self.occupied() {
+            // SAFETY: odd generation means initialized and never removed. This is the
+            // entry's sole drop and MaybeUninit has no drop glue for its contents.
+            unsafe { self.value.assume_init_drop() };
         }
     }
 }

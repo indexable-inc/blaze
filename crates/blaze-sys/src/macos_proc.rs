@@ -14,6 +14,7 @@ use core::ffi::{CStr, c_int, c_void};
 use core::mem::{MaybeUninit, offset_of, size_of};
 
 use crate::Errno;
+pub(crate) use ffi::mach_port_deallocate;
 
 // ---------------------------------------------------------------------------------------------
 // Mach / XNU / BSD / libproc constants (verified against MacOSX.sdk headers)
@@ -114,12 +115,11 @@ struct RawXswUsage {
 struct RawTimeval {
     tv_sec: i64,
     tv_usec: i32,
-    _pad: i32,
 }
 
 /// `<sys/proc_info.h>` `struct proc_bsdinfo` (136 bytes).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RawProcBsdInfo {
     pbi_flags: u32,
     pbi_status: u32,
@@ -171,7 +171,7 @@ struct RawProcTaskInfo {
 
 /// `<sys/resource.h>` `struct rusage_info_v4` (296 bytes).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RawRusageInfoV4 {
     ri_uuid: [u8; 16],
     ri_user_time: u64,
@@ -218,7 +218,7 @@ struct RawRusageInfoV4 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawVnodeInfoPath {
-    vip_vi: [u64; 19],
+    vip_vi: MaybeUninit<[u64; 19]>,
     vip_path: [u8; MAXPATHLEN],
 }
 
@@ -227,7 +227,7 @@ struct RawVnodeInfoPath {
 #[derive(Clone, Copy)]
 struct RawProcVnodePathInfo {
     pvi_cdir: RawVnodeInfoPath,
-    pvi_rdir: RawVnodeInfoPath,
+    pvi_rdir: MaybeUninit<RawVnodeInfoPath>,
 }
 
 /// `<sys/sysctl.h>` `struct kinfo_proc` on 64-bit macOS arm64 & x86_64 (648 bytes, 8-byte aligned).
@@ -304,6 +304,8 @@ const _: () = {
 mod ffi {
     use core::ffi::{c_int, c_void};
 
+    // SAFETY: Darwin LP64 uses 32-bit Mach names, counts and ints, pointer-sized VM
+    // sizes and addresses, and the libproc and sysctl buffer widths declared below.
     unsafe extern "C" {
         /// `<mach/mach_init.h>`: allocates a send right for the Mach host port; release with
         /// `mach_port_deallocate`.
@@ -313,7 +315,7 @@ mod ffi {
         /// `<mach/mach_port.h>`: releases a send right in `task`.
         #[blaze::noalloc(trusted = "Mach C syscall")]
         #[blaze::nopanic(trusted = "Mach C syscall")]
-        pub(super) fn mach_port_deallocate(task: u32, name: u32) -> c_int;
+        pub(crate) fn mach_port_deallocate(task: u32, name: u32) -> c_int;
         /// `<mach/mach_host.h>`: reads the host's VM page size in bytes.
         #[blaze::noalloc(trusted = "Mach C syscall")]
         #[blaze::nopanic(trusted = "Mach C syscall")]
@@ -358,7 +360,7 @@ mod ffi {
             namelen: u32,
             oldp: *mut c_void,
             oldlenp: *mut usize,
-            newp: *const c_void,
+            newp: *mut c_void,
             newlen: usize,
         ) -> c_int;
     }
@@ -378,7 +380,7 @@ impl Drop for MachHostPort {
         if self.0 != 0 {
             let task = crate::posix::thread::mach_task_self();
             // SAFETY: `self.0` is an owned send right returned by `mach_host_self` for `task`.
-            let _ = unsafe { ffi::mach_port_deallocate(task, self.0) };
+            let _ = unsafe { mach_port_deallocate(task, self.0) };
         }
     }
 }
@@ -439,18 +441,28 @@ fn kinfo_bytes<const OFFSET: usize, const N: usize>(raw: &RawKinfoProc) -> Resul
     Ok(out)
 }
 
+enum SysctlOutput<'a> {
+    Memory(&'a mut u64),
+    Swap(&'a mut RawXswUsage),
+    Boot(&'a mut RawTimeval),
+}
+
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn sysctl_pod<#[blaze::noalloc] #[blaze::nopanic] T: Copy + Default>(name: &CStr) -> Result<T, Errno> {
-    let mut val = T::default();
-    let mut size = size_of::<T>();
+fn sysctl_pod(output: SysctlOutput<'_>) -> Result<(), Errno> {
+    let (name, ptr, expected): (&CStr, *mut c_void, usize) = match output {
+        SysctlOutput::Memory(v) => (c"hw.memsize", (&raw mut *v).cast(), size_of::<u64>()),
+        SysctlOutput::Swap(v) => (c"vm.swapusage", (&raw mut *v).cast(), size_of::<RawXswUsage>()),
+        SysctlOutput::Boot(v) => (c"kern.boottime", (&raw mut *v).cast(), size_of::<RawTimeval>()),
+    };
+    let mut size = expected;
     crate::posix::signal::set_errno(Errno::from_raw(0));
-    // SAFETY: `name` is a live NUL-terminated C string; `val` holds `size` writable bytes and
-    // `newp` is null (read-only query).
+    // SAFETY: Each C string is paired with an exclusively borrowed output of its ABI
+    // size. All fields accept arbitrary bits, including on a short or failed write.
     let rc = unsafe {
         crate::macos::cold::sysctlbyname(
             name.as_ptr(),
-            (&raw mut val).cast::<c_void>(),
+            ptr,
             &raw mut size,
             core::ptr::null_mut(),
             0,
@@ -459,10 +471,10 @@ fn sysctl_pod<#[blaze::noalloc] #[blaze::nopanic] T: Copy + Default>(name: &CStr
     if rc != 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    if size != size_of::<T>() {
+    if size != expected {
         return Err(Errno::Inval);
     }
-    Ok(val)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -512,8 +524,9 @@ pub fn cpu_core_ticks(out: &mut [CpuCoreTicks]) -> Result<usize, Errno> {
     let total_words = info_cnt as usize;
     let total_cpus = (num_cpus as usize).min(total_words / CPU_STATE_MAX);
 
-    // SAFETY: `host_processor_info` succeeded and returned a non-null VM buffer of `total_words`
-    // contiguous `c_int` values valid until `vm_deallocate` below.
+    // SAFETY: Mach returned one private, page-aligned non-null mapping of initialized
+    // c_int words. A u32 count fits isize bytes on LP64 even after scaling by four.
+    // No mutation or unmapping occurs until the final slice use.
     let slice = unsafe { core::slice::from_raw_parts(info_ptr, total_words) };
     let count = out.len().min(total_cpus);
     let mut i = 0usize;
@@ -536,7 +549,10 @@ pub fn cpu_core_ticks(out: &mut [CpuCoreTicks]) -> Result<usize, Errno> {
     let byte_len = total_words.saturating_mul(size_of::<c_int>());
     // SAFETY: `info_ptr` was allocated in `task` by `host_processor_info` with `byte_len` bytes,
     // and `slice` is no longer live.
-    let _ = unsafe { ffi::vm_deallocate(task, info_ptr as usize, byte_len) };
+    let kr = unsafe { ffi::vm_deallocate(task, info_ptr as usize, byte_len) };
+    if kr != KERN_SUCCESS {
+        return Err(mach_kern_to_errno(kr));
+    }
 
     Ok(total_cpus)
 }
@@ -562,7 +578,8 @@ pub struct VmMemInfo {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn vm_mem_info() -> Result<VmMemInfo, Errno> {
-    let total_bytes = sysctl_pod::<u64>(c"hw.memsize")?;
+    let mut total_bytes = 0;
+    sysctl_pod(SysctlOutput::Memory(&mut total_bytes))?;
     let host = acquire_host_port()?;
 
     let mut page_size_raw: usize = 0;
@@ -587,7 +604,11 @@ pub fn vm_mem_info() -> Result<VmMemInfo, Errno> {
         return Err(mach_kern_to_errno(vm_kr));
     }
 
-    let swap = sysctl_pod::<RawXswUsage>(c"vm.swapusage")?;
+    if count != HOST_VM_INFO64_REV1_COUNT {
+        return Err(Errno::Io);
+    }
+    let mut swap = RawXswUsage::default();
+    sysctl_pod(SysctlOutput::Swap(&mut swap))?;
 
     let internal = u64::from(vm.internal_page_count);
     let purgeable = u64::from(vm.purgeable_count);
@@ -617,7 +638,8 @@ pub fn vm_mem_info() -> Result<VmMemInfo, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn boot_time_secs() -> Result<u64, Errno> {
-    let boot = sysctl_pod::<RawTimeval>(c"kern.boottime")?;
+    let mut boot = RawTimeval::default();
+    sysctl_pod(SysctlOutput::Boot(&mut boot))?;
     u64::try_from(boot.tv_sec).map_err(|_| Errno::Range)
 }
 
@@ -735,11 +757,11 @@ impl ProcBsdInfo {
 #[blaze::nopanic]
 pub fn proc_bsd_info(pid: i32) -> Result<ProcBsdInfo, Errno> {
     const SIZE: c_int = size_of::<RawProcBsdInfo>() as c_int;
-    let mut raw = MaybeUninit::<RawProcBsdInfo>::zeroed();
+    let mut raw = RawProcBsdInfo::default();
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` points to 136 writable bytes matching `PROC_PIDTBSDINFO`.
     let said = unsafe {
-        crate::posix::thread::proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, raw.as_mut_ptr().cast::<c_void>(), SIZE)
+        crate::posix::thread::proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, (&raw mut raw).cast::<c_void>(), SIZE)
     };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
@@ -747,8 +769,6 @@ pub fn proc_bsd_info(pid: i32) -> Result<ProcBsdInfo, Errno> {
     if said != SIZE {
         return Err(Errno::Inval);
     }
-    // SAFETY: `proc_pidinfo` wrote all 136 bytes of `RawProcBsdInfo` (all integer fields).
-    let raw = unsafe { raw.assume_init() };
     Ok(ProcBsdInfo {
         pid: raw.pbi_pid,
         ppid: raw.pbi_ppid,
@@ -801,7 +821,7 @@ pub fn proc_kinfo_basic(pid: i32) -> Result<ProcKinfoBasic, Errno> {
             mib.len() as u32,
             raw.0.as_mut_ptr().cast::<c_void>(),
             &raw mut len,
-            core::ptr::null(),
+            core::ptr::null_mut(),
             0,
         )
     };
@@ -875,15 +895,13 @@ pub struct ProcRusage {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn proc_rusage_v4(pid: i32) -> Result<ProcRusage, Errno> {
-    let mut raw = MaybeUninit::<RawRusageInfoV4>::zeroed();
+    let mut raw = RawRusageInfoV4::default();
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` points to 296 writable bytes matching `RUSAGE_INFO_V4`.
-    let rc = unsafe { crate::macos::cold::proc_pid_rusage(pid, RUSAGE_INFO_V4, raw.as_mut_ptr().cast::<c_void>()) };
+    let rc = unsafe { crate::macos::cold::proc_pid_rusage(pid, RUSAGE_INFO_V4, (&raw mut raw).cast::<c_void>()) };
     if rc != 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    // SAFETY: `proc_pid_rusage` returned 0 and populated `RawRusageInfoV4` (all integer fields).
-    let raw = unsafe { raw.assume_init() };
     Ok(ProcRusage {
         phys_footprint: raw.ri_phys_footprint,
         user_time: raw.ri_user_time,
@@ -901,17 +919,20 @@ pub fn proc_rusage_v4(pid: i32) -> Result<ProcRusage, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn proc_exe_path(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
-    if buf.is_empty() {
+    if buf.len() < MAXPATHLEN {
         return Err(Errno::NoMem);
     }
-    let buf_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    let buf_len = buf.len().min(4 * MAXPATHLEN) as u32;
     crate::posix::signal::set_errno(Errno::from_raw(0));
-    // SAFETY: `buf` has `buf_len` writable bytes for `proc_pidpath`.
+    // SAFETY: The exclusive prefix has 1024..=4096 bytes, the libproc size range.
     let said = unsafe { ffi::proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), buf_len) };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    Ok((said as usize).min(buf.len()))
+    if said as u32 >= buf_len || buf.get(said as usize) != Some(&0) {
+        return Err(Errno::Io);
+    }
+    Ok(said as usize)
 }
 
 /// Reads the current working directory of `pid` via `proc_pidinfo(PROC_PIDVNODEPATHINFO = 9)`,
@@ -922,11 +943,15 @@ pub fn proc_exe_path(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
 #[blaze::nopanic]
 pub fn proc_cwd(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
     const SIZE: c_int = size_of::<RawProcVnodePathInfo>() as c_int;
-    let mut raw = MaybeUninit::<RawProcVnodePathInfo>::zeroed();
+    let mut raw = RawProcVnodePathInfo {
+        pvi_cdir: RawVnodeInfoPath { vip_vi: MaybeUninit::uninit(), vip_path: [0; MAXPATHLEN] },
+        pvi_rdir: MaybeUninit::uninit(),
+    };
     crate::posix::signal::set_errno(Errno::from_raw(0));
-    // SAFETY: `raw` points to 2352 writable bytes matching `PROC_PIDVNODEPATHINFO`.
+    // SAFETY: The exclusive output matches PROC_PIDVNODEPATHINFO in size and alignment.
+    // Only the preinitialized path is read. Opaque vnode bytes may contain padding.
     let said = unsafe {
-        crate::posix::thread::proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, raw.as_mut_ptr().cast::<c_void>(), SIZE)
+        crate::posix::thread::proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, (&raw mut raw).cast::<c_void>(), SIZE)
     };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
@@ -934,8 +959,6 @@ pub fn proc_cwd(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
     if said != SIZE {
         return Err(Errno::Inval);
     }
-    // SAFETY: `proc_pidinfo` wrote all 2352 bytes of `RawProcVnodePathInfo`.
-    let raw = unsafe { raw.assume_init() };
     let path = trim_nul(&raw.pvi_cdir.vip_path);
     let Some(dst) = buf.get_mut(..path.len()) else {
         return Err(Errno::Range);
@@ -965,7 +988,7 @@ pub fn proc_args2_len(pid: i32) -> Result<usize, Errno> {
             mib.len() as u32,
             core::ptr::null_mut(),
             &raw mut needed,
-            core::ptr::null(),
+            core::ptr::null_mut(),
             0,
         )
     };
@@ -996,14 +1019,17 @@ pub fn proc_args2(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
             mib.len() as u32,
             buf.as_mut_ptr().cast::<c_void>(),
             &raw mut size,
-            core::ptr::null(),
+            core::ptr::null_mut(),
             0,
         )
     };
     if rc != 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    Ok(size.min(buf.len()))
+    if size > buf.len() {
+        return Err(Errno::Io);
+    }
+    Ok(size)
 }
 
 /// Sends signal `sig` to process `pid` via `kill(2)`.
@@ -1177,6 +1203,10 @@ mod tests {
         let exe = core::str::from_utf8(&exe_buf[..exe_len]).expect("UTF-8 exe path");
         assert!(exe.starts_with('/'), "expected absolute exe path, got {exe:?}");
         assert_eq!(proc_exe_path(self_pid, &mut []), Err(Errno::NoMem));
+        let mut oversized = [0xff; 4097];
+        assert_eq!(proc_exe_path(self_pid, &mut oversized), Ok(exe_len));
+        assert_eq!(oversized[exe_len], 0);
+        assert_eq!(oversized[4096], 0xff);
 
         // proc_cwd
         let mut cwd_buf = [0u8; 1024];

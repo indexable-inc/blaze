@@ -35,6 +35,13 @@ impl Drop for Counted {
     }
 }
 
+#[test]
+#[should_panic(expected = "uncommitted stack link")]
+fn stack_link_requires_commit() {
+    let table = crate::stack::LinkTable::new(1, Tag::Infer).expect("reserve link table");
+    crate::stack::Links::link(&table, 0);
+}
+
 // Region
 
 #[test]
@@ -72,7 +79,7 @@ fn region_decommit_after_gives_pages_back_and_commits_again() {
     let at = region.at(3 << 20).as_ptr();
     // SAFETY: committed again just now.
     unsafe { at.write(7) };
-    // SAFETY: as above.
+    // SAFETY: the committed byte was initialized above and remains exclusively owned.
     assert_eq!(unsafe { at.read() }, 7);
 }
 
@@ -95,7 +102,7 @@ fn a_sparse_region_reads_zero_everywhere_and_counts_only_what_its_owner_commits(
     }
     // SAFETY: committed just now; this test owns the region.
     unsafe { region.at(0).as_ptr().write(9) };
-    // SAFETY: as above.
+    // SAFETY: byte zero is still committed and was initialized above.
     assert_eq!(unsafe { region.at(0).as_ptr().read() }, 9);
     assert!(region.decommit_after(0).is_err(), "a sparse region refuses a decommit");
 }
@@ -111,8 +118,7 @@ fn regions_grow_from_many_threads_at_once() {
                     let len = (t * 64 + step + 1) * (256 << 10);
                     region.ensure(len).expect("commit");
                     let at = region.at(len - 1).as_ptr();
-                    // SAFETY: the byte is committed; each thread writes the last byte of its
-                    // own lengths, which other threads write too only with the same value.
+                    // SAFETY: ensure committed this byte and t * 64 + step is unique across writers.
                     unsafe { at.write(1) };
                 }
             })
@@ -217,7 +223,7 @@ fn huge_regions_grow_from_many_threads_at_once() {
                 for step in 0..64 {
                     let len = (t * 64 + step + 1) * (64 << 10);
                     region.ensure(len).expect("commit");
-                    // SAFETY: the byte is committed; every thread writes 1 to it.
+                    // SAFETY: ensure committed this byte and t * 64 + step is unique across writers.
                     unsafe { region.at(len - 1).as_ptr().write(1) };
                 }
             })
@@ -287,7 +293,7 @@ fn anon_huge_kib(addr: usize) -> u64 {
 #[cfg(target_os = "linux")]
 fn touch_sparsely(base: *mut u8, bytes: usize) {
     for at in (0..bytes).step_by(2 << 20) {
-        // SAFETY: the caller's range is committed and its own.
+        // SAFETY: each test exclusively owns a writable 64 MiB mapping, including sparse pages.
         unsafe { base.wrapping_add(at).write_volatile(1) };
     }
 }
@@ -435,9 +441,12 @@ fn a_reserved_region_takes_pool_pages_or_names_the_pool() {
         0,
         "a page made again is zeroed"
     );
-    // SAFETY: nothing reads the purged range before writing it; pool pages are kept.
-    unsafe { region.purge(0, 3 * HUGE_PAGE) };
-    assert!(filled(&region, HUGE_PAGE, 2 * HUGE_PAGE), "a purge keeps the pool's pages");
+    // SAFETY: the first huge page is committed, exclusively owned and never read again.
+    unsafe { region.purge(0, HUGE_PAGE) };
+    assert!(filled(&region, HUGE_PAGE, 2 * HUGE_PAGE), "neighboring pool page kept its bytes");
+    // SAFETY: no further accesses before decommit, even if the kernel declines the purge.
+    let purged = unsafe { region.purge(HUGE_PAGE, 2 * HUGE_PAGE) };
+    assert_eq!(purged, 0, "a purge keeps the pool's pages");
     region.decommit_after(0).expect("give everything back");
     assert_eq!(region.committed(), 0);
     let region = Arc::new(region);
@@ -449,7 +458,7 @@ fn a_reserved_region_takes_pool_pages_or_names_the_pool() {
                     // Up to 32 × 192 KiB, three huge pages.
                     let len = (t * 8 + step + 1) * (192 << 10);
                     region.ensure(len).expect("commit");
-                    // SAFETY: committed; every thread writes 1 to it.
+                    // SAFETY: ensure committed this byte and t * 8 + step is unique across writers.
                     unsafe { region.at(len - 1).as_ptr().write(1) };
                 }
             })
@@ -482,7 +491,7 @@ fn apple_silicon_has_no_superpages_for_anonymous_memory() {
     };
     if let Ok(at) = mapped {
         // SAFETY: the mapping just made, which nothing else knows of.
-        let _ = unsafe { blaze_sys::posix::io::munmap(at, HUGE_PAGE) };
+        unsafe { blaze_sys::posix::io::munmap(at, HUGE_PAGE) }.expect("munmap superpage");
     }
     assert!(
         mapped.is_err(),
@@ -1316,21 +1325,19 @@ fn frame_task_allocates_nothing_once_warm() {
 fn nest(depth: usize) {
     frame::task(Tag::Infer, |_| {
         let pattern = |i: usize| (depth ^ i) as u8;
-        let kept =
-            frame::current(|frame| std::ptr::from_mut(frame.alloc_slice_fill_with(1024, pattern)));
-        if depth > 1 {
-            nest(depth - 1);
-        }
         frame::current(|frame| {
-            frame.alloc_slice_fill_with(64, |_| 0xAA);
+            let kept = frame.alloc_slice_fill_with(1024, pattern);
+            if depth > 1 {
+                nest(depth - 1);
+            }
+            frame::current(|current| {
+                current.alloc_slice_fill_with(64, |_| 0xAA);
+            });
+            assert!(
+                kept.iter().enumerate().all(|(i, &byte)| byte == pattern(i)),
+                "task {depth} keeps its bytes past its inner task"
+            );
         });
-        // SAFETY: the bytes are in this task's frame, alive until the task ends, and nothing
-        // else refers to them.
-        let kept = unsafe { &*kept };
-        assert!(
-            kept.iter().enumerate().all(|(i, &byte)| byte == pattern(i)),
-            "task {depth} keeps its bytes past its inner task"
-        );
     });
 }
 
@@ -1380,16 +1387,14 @@ fn frame_outer_task_grows_while_an_inner_task_allocates() {
             for i in 16..100_000 {
                 types.push(i);
             }
-            let more = frame::current(|frame| {
-                std::ptr::from_mut(frame.alloc_slice_fill_with(4096, |i| !(i as u32)))
+            frame::current(|frame| {
+                let more = frame.alloc_slice_fill_with(4096, |i| !(i as u32));
+                assert!(
+                    mine.iter().enumerate().all(|(i, &v)| v == i as u32),
+                    "the outer frame's growth leaves the inner task's bytes alone"
+                );
+                assert!(more.iter().enumerate().all(|(i, &v)| v == !(i as u32)));
             });
-            assert!(
-                mine.iter().enumerate().all(|(i, &v)| v == i as u32),
-                "the outer frame's growth leaves the inner task's bytes alone"
-            );
-            // SAFETY: in the inner task's frame, alive until it ends; nothing else refers to it.
-            let more = unsafe { &*more };
-            assert!(more.iter().enumerate().all(|(i, &v)| v == !(i as u32)));
         });
         assert!(types.iter().copied().eq(0..100_000));
         let after = outer.alloc_slice_fill_with(4096, |i| i as u16);
@@ -1631,7 +1636,8 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
 
     fn check(frame: &Frame, live: &Live) {
         assert_eq!(live.ptr.as_ptr() as usize % live.layout.align(), 0, "aligned");
-        // SAFETY: as in `write`; only the test writes it.
+        // SAFETY: the frame supplies a non-null layout-sized block even at size zero.
+        // Each resize preserves the prefix and write initializes the remainder before check.
         let bytes = unsafe { slice::from_raw_parts(live.ptr.as_ptr(), live.layout.size()) };
         assert!(bytes == live.model.as_slice(), "an allocation keeps its bytes");
         if live.layout.size() > 0 {
@@ -1673,7 +1679,7 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
                 let moved = match size >= old.size() {
                     // SAFETY: `last` is a live allocation of the frame with layout `old`.
                     true => unsafe { frame.grow(last.ptr, old, new) },
-                    // SAFETY: as above.
+                    // SAFETY: the same live block has layout `old` and this branch only shrinks it.
                     false => unsafe { frame.shrink(last.ptr, old, new) },
                 };
                 last.ptr = moved.expect("within the reserve").cast();
@@ -1755,7 +1761,7 @@ fn frame_peak_folded_lazily_is_the_most_used_after_every_operation() {
                 let moved = match size >= old.size() {
                     // SAFETY: `ptr` is a live allocation of the frame with layout `old`.
                     true => unsafe { frame.grow(ptr, old, new) },
-                    // SAFETY: as above.
+                    // SAFETY: the same live block has layout `old` and this branch only shrinks it.
                     false => unsafe { frame.shrink(ptr, old, new) },
                 };
                 live.push((moved.expect("within the reserve").cast(), new));
@@ -2524,7 +2530,7 @@ fn pool_raw_round_trip_keeps_the_slot_and_drops_once() {
     let again = cache.alloc(Counted { value: 6, drops: Rc::clone(&drops) });
     assert_eq!(again.index(), first, "the slot is the cache's next");
     let (_, used) = measure(|| {
-        // SAFETY: as above, for `again`'s pointer.
+        // SAFETY: into_raw transfers this pool's live slot back exactly once here.
         unsafe { pool::Pooled::from_raw(&pool, again.into_raw()) }
     });
     assert_eq!(used.allocations, 0);

@@ -40,26 +40,45 @@ pub fn power_source() -> PowerSource {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_power_source() -> Option<PowerSource> {
-    use core::ffi::{CStr, c_char, c_int, c_void};
+pub(crate) use image::Image;
+
+#[cfg(target_os = "macos")]
+mod image {
+    use core::ffi::{CStr, c_int, c_void};
     use core::ptr::NonNull;
 
-    use crate::posix::thread::{RTLD_DEFAULT, RtldFlags, dlopen, dlsym};
+    use crate::posix::thread::{RtldFlags, dlopen, dlsym};
 
     type Close = unsafe extern "C" fn(*mut c_void) -> c_int;
-    struct Image {
+    pub(crate) struct Image {
         handle: NonNull<c_void>,
         close: Close,
     }
+    // SAFETY: dyld permits closing a dlopen reference on a different thread.
+    unsafe impl Send for Image {}
+    // SAFETY: dlsym supports concurrent lookups and shared borrows prevent final close.
+    unsafe impl Sync for Image {}
+
     impl Image {
-        fn open(path: &CStr, close: Close) -> Option<Self> {
+        pub(crate) fn open(path: &CStr) -> Option<Self> {
+            if path != c"/System/Library/Frameworks/IOKit.framework/IOKit"
+                && path != c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+                && path != c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor"
+            {
+                return None;
+            }
+            // Keep the function pointer valid through Drop even if a plugin that
+            // also exports dlclose unloads. The cold table holds libSystem for life.
+            let close = NonNull::new(crate::macos::cold::lookup(c"dlclose"))?;
+            // SAFETY: the resolved POSIX dlclose function has the Close signature.
+            let close = unsafe { core::mem::transmute::<*mut c_void, Close>(close.as_ptr()) };
             // SAFETY: path is a NUL-terminated system framework path.
             let handle =
                 unsafe { dlopen(path.as_ptr(), (RtldFlags::LAZY | RtldFlags::LOCAL).bits()) };
             Some(Self { handle: NonNull::new(handle)?, close })
         }
 
-        fn symbol(&self, name: &CStr) -> Option<NonNull<c_void>> {
+        pub(crate) fn symbol(&self, name: &CStr) -> Option<NonNull<c_void>> {
             // SAFETY: the handle stays open and name is NUL terminated.
             NonNull::new(unsafe { dlsym(self.handle.as_ptr(), name.as_ptr()) })
         }
@@ -70,15 +89,15 @@ fn macos_power_source() -> Option<PowerSource> {
             let _ = unsafe { (self.close)(self.handle.as_ptr()) };
         }
     }
+}
 
-    // SAFETY: RTLD_DEFAULT is a valid lookup scope and the symbol name is NUL terminated.
-    // Resolving dlclose dynamically keeps it out of the direct libSystem import list.
-    let close = NonNull::new(unsafe { dlsym(RTLD_DEFAULT, c"dlclose".as_ptr()) })?;
-    // SAFETY: the resolved POSIX dlclose function has the Close signature.
-    let close = unsafe { core::mem::transmute::<*mut c_void, Close>(close.as_ptr()) };
-    let io = Image::open(c"/System/Library/Frameworks/IOKit.framework/IOKit", close)?;
+#[cfg(target_os = "macos")]
+fn macos_power_source() -> Option<PowerSource> {
+    use core::ffi::{CStr, c_char, c_void};
+
+    let io = Image::open(c"/System/Library/Frameworks/IOKit.framework/IOKit")?;
     let cf =
-        Image::open(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", close)?;
+        Image::open(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
 
     type CopyInfo = unsafe extern "C" fn() -> *const c_void;
     type ProvidingType = unsafe extern "C" fn(*const c_void) -> *const c_void;
@@ -88,7 +107,9 @@ fn macos_power_source() -> Option<PowerSource> {
     let providing_type = io.symbol(c"IOPSGetProvidingPowerSourceType")?;
     let get_c_string = cf.symbol(c"CFStringGetCString")?;
     let release = cf.symbol(c"CFRelease")?;
-    // SAFETY: each symbol was found in its system framework and has the declared C ABI.
+    // SAFETY: the system symbols have the declared C ABI and both images remain open.
+    // Copy returns owned info or null. The borrowed string is copied into a live buffer
+    // with its exact capacity before the single release of non-null info.
     unsafe {
         let copy_info = core::mem::transmute::<*mut c_void, CopyInfo>(copy_info.as_ptr());
         let providing_type =

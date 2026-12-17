@@ -32,16 +32,16 @@ use blaze_swiss::sync::Once;
 /// [`LazyKey::get_or`]: a lazy key filled from a key its caller drew.
 mod drawn;
 
-// libc's door to the operating system's randomness (POSIX 2024; macOS 10.12, glibc 2.25, musl,
-// wasi-libc): fills `len` bytes, at most 256, and returns 0, or -1 with `errno` set.
+// SAFETY: libc declares getentropy(void *, size_t) returning int under the C ABI.
+// The caller supplies writable storage for at most 256 bytes.
 #[cfg(not(windows))]
 #[allow(blaze::sans_io_core, reason = "`SipKey::random`'s draw, kept until intern takes a handed key")]
 unsafe extern "C" {
     fn getentropy(buf: *mut u8, len: usize) -> i32;
 }
 
-// Windows CNG `ProcessPrng` (bcryptprimitives.dll): fills `cbdata` bytes from the OS CSPRNG
-// and returns non-zero on success.
+// SAFETY: bcryptprimitives.dll exports ProcessPrng(PBYTE, SIZE_T) returning
+// a 32-bit BOOL with the Windows system calling convention.
 #[cfg(windows)]
 #[allow(blaze::sans_io_core, reason = "`SipKey::random`'s draw, kept until intern takes a handed key")]
 #[link(name = "bcryptprimitives", kind = "raw-dylib")]

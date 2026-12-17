@@ -479,17 +479,9 @@ const UL_COMPARE_AND_WAIT: u32 = 1;
 /// `ULF_NO_ERRNO` (bsd/sys/ulock.h): the error is returned negated, `errno` is not written.
 const ULF_NO_ERRNO: u32 = 0x0100_0000;
 
-/// `RTLD_DEFAULT` (dlfcn.h, macOS): every image loaded. None of [`KERNEL_ENTRIES`] is defined
-/// in blaze's own image (none is in the cold table), so this finds libSystem's.
-pub(crate) const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
-
-/// The address of `name` in the loaded images, or null.
-#[blaze::noalloc]
-#[blaze::nopanic]
-pub(crate) fn find(name: &CStr) -> *mut c_void {
-    // SAFETY: `dlsym` reads a live NUL-terminated name and returns an address or null.
-    unsafe { crate::macos::ffi::dlsym(RTLD_DEFAULT, name.as_ptr()) }
-}
+// Resolve against the process-lifetime libSystem image. A global lookup could
+// cache an unrelated export from an unloadable plugin in a Copy Kernel.
+pub(crate) use crate::macos::cold::lookup as find;
 
 /// libsystem_kernel's own entry points one layer down ([`KERNEL_ENTRIES`]), each found by
 /// `dlsym` once when the value is made and held in it (no `static`). `fstat` is [`Public`]'s:
@@ -522,11 +514,10 @@ impl Kernel {
             let found = find(name);
             if found.is_null() { Err(KernelRefusal::Vanished { name }) } else { Ok(found) }
         };
-        // SAFETY (every transmute below): each address is libsystem_kernel's definition of the
-        // name its entry names, a function whose C type is the alias it is cast to (each
-        // alias's doc names the prototype; the `_nocancel` stubs take the system call's
-        // arguments in registers, as XNU's bsd/kern/syscalls.master lists them). A function
-        // address and a function pointer have one size and representation on arm64 macOS.
+        // SAFETY: `at` rejects null and looks up only the named libSystem exports,
+        // which stay mapped for the process lifetime. Each alias above matches its
+        // entry's C ABI (fixed-register XNU stubs for `_nocancel`), and Darwin
+        // dlsym returns the native function pointer representation.
         unsafe {
             Ok(Kernel {
                 open: core::mem::transmute::<*mut c_void, OpenFn>(at(Entry::OpenNocancel)?),
@@ -572,7 +563,8 @@ impl Calls for Kernel {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
         };
-        // SAFETY: as `read`.
+        // SAFETY: the stub writes at most the exclusive slice length, retains no
+        // pointer, and the checked offset fits Darwin's signed off_t.
         count_said(unsafe { (self.pread)(fd.raw(), into.as_mut_ptr().cast(), into.len(), at) })
     }
 
@@ -702,7 +694,8 @@ mod nr {
 #[blaze::noalloc(trusted = "raw svc #0x80 kernel syscall trap never allocates")]
 #[blaze::nopanic(trusted = "raw svc #0x80 kernel syscall trap never panics")]
 #[inline(always)]
-unsafe fn trap(number: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> Result<usize, Errno> {
+// SAFETY: callers must provide the XNU operands and live buffers described above.
+unsafe fn trap(number: usize, a0: usize, a1: *const u8, a2: usize, a3: usize) -> Result<usize, Errno> {
     let result: usize;
     let failed: usize;
     // SAFETY: the caller's contract for the call itself. What this rests on, stated (XNU's
@@ -747,7 +740,7 @@ impl Calls for Trap {
     #[blaze::nopanic]
     fn getpid(&self) -> i32 {
         // SAFETY: `getpid` takes no arguments and cannot fail.
-        match unsafe { trap(nr::GETPID, 0, 0, 0, 0) } {
+        match unsafe { trap(nr::GETPID, 0, core::ptr::null(), 0, 0) } {
             Ok(pid) => pid as i32,
             Err(_) => -1,
         }
@@ -758,7 +751,7 @@ impl Calls for Trap {
     fn read(&self, fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
         // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
         // many of and keeps no pointer to.
-        unsafe { trap(nr::READ, fd.raw() as usize, into.as_mut_ptr() as usize, into.len(), 0) }
+        unsafe { trap(nr::READ, fd.raw() as usize, into.as_mut_ptr(), into.len(), 0) }
     }
 
     #[blaze::noalloc]
@@ -767,15 +760,16 @@ impl Calls for Trap {
         if i64::try_from(at).is_err() {
             return Err(Errno::Inval);
         }
-        // SAFETY: as `read`; the offset is the 64-bit `off_t` in `x3`.
-        unsafe { trap(nr::PREAD, fd.raw() as usize, into.as_mut_ptr() as usize, into.len(), at as usize) }
+        // SAFETY: x1 points to x2 exclusively writable bytes for this call only.
+        // The checked offset fits the signed 64-bit off_t in x3.
+        unsafe { trap(nr::PREAD, fd.raw() as usize, into.as_mut_ptr(), into.len(), at as usize) }
     }
 
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn write(&self, fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
         // SAFETY: `bytes` is live memory of `bytes.len()` bytes the kernel only reads.
-        unsafe { trap(nr::WRITE, fd.raw() as usize, bytes.as_ptr() as usize, bytes.len(), 0) }
+        unsafe { trap(nr::WRITE, fd.raw() as usize, bytes.as_ptr(), bytes.len(), 0) }
     }
 
     /// [`Kernel`]'s `__open_nocancel`: not trapped.
@@ -790,7 +784,7 @@ impl Calls for Trap {
     fn close(&self, fd: OwnedFd) -> Result<(), Errno> {
         let raw = fd.into_raw();
         // SAFETY: the call takes a number and no memory; `fd` owned the descriptor.
-        unsafe { trap(nr::CLOSE, raw as usize, 0, 0, 0) }.map(drop)
+        unsafe { trap(nr::CLOSE, raw as usize, core::ptr::null(), 0, 0) }.map(drop)
     }
 
     /// [`Public`]'s `fstat`: not trapped.

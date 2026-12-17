@@ -34,15 +34,14 @@ pub struct AppendVec<T> {
     /// Set while an append runs, so a second writer at once stops instead of racing.
     writing: Padded<AtomicBool>,
     max: usize,
-    _owns: PhantomData<T>,
+    // Invariant in T: a shared borrow can insert values retained by the original owner.
+    _owns: PhantomData<(T, fn(T))>,
 }
 
 // SAFETY: an element is written once, by the one writer (`writing`), before the release store
 // of a length that covers it, and read only below a length loaded with acquire; `T: Sync` lets
 // every thread read it, `T: Send` lets the thread that drops the column drop it.
 unsafe impl<T: Send + Sync> Sync for AppendVec<T> {}
-// SAFETY: the column owns its values as a `Vec` does.
-unsafe impl<T: Send> Send for AppendVec<T> {}
 
 impl<T> AppendVec<T> {
     const SIZE: usize = {
@@ -159,7 +158,8 @@ impl<T> AppendVec<T> {
         let len = self.len.0.load(Ordering::Acquire);
         // SAFETY: the first `len` slots were written before the release store of `len` this
         // load synchronized with, are never written again through `&self`, and stay committed
-        // for the column's life; the base is not null and aligned.
+        // for the column's life. Region bounds the reservation by isize::MAX and supplies
+        // a non-null page-aligned base even for an empty prefix.
         unsafe { slice::from_raw_parts(self.region.base().as_ptr().cast::<T>(), len) }
     }
 

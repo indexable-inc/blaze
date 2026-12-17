@@ -10,6 +10,11 @@
 //! replaces libc::syscall: by the typed call per number (grep "replaces libc::SYS_<name>"; the
 //! table of every number and its wrapper is linux/nr.rs's module doc)
 
+// x32 and AArch64 ILP32 share target_arch names with LP64 but cannot use
+// this layer's register widths, syscall numbers and pointer-bearing layouts.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("blaze-sys Linux raw syscalls require a 64-bit pointer ABI");
+
 pub mod nr;
 mod raw;
 

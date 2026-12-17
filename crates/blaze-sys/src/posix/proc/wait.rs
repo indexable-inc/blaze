@@ -29,7 +29,7 @@ pub const WNOWAIT: c_int = 0x20;
 
 /// `idtype_t` (sys/wait.h): which kind of id a `waitid` names.
 /// replaces libc::idtype_t
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type idtype_t = c_uint;
 
 /// `P_PID` (sys/wait.h): the id is one child's pid. Also io_uring's `IORING_OP_WAITID` `len`.
@@ -38,7 +38,7 @@ pub const P_PID: idtype_t = 1;
 
 /// `WIFEXITED(status)`: the child exited (its low seven bits are 0).
 /// replaces libc::WIFEXITED
-#[allow(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
+#[expect(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn WIFEXITED(status: c_int) -> bool {
@@ -47,7 +47,7 @@ pub const fn WIFEXITED(status: c_int) -> bool {
 
 /// `WEXITSTATUS(status)`: the exit code of a child that exited.
 /// replaces libc::WEXITSTATUS
-#[allow(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
+#[expect(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn WEXITSTATUS(status: c_int) -> c_int {
@@ -58,7 +58,7 @@ pub const fn WEXITSTATUS(status: c_int) -> c_int {
 /// nor 0x7f, a stop). Linux's form (`((s & 0x7f) + 1) >> 1 > 0` as a signed byte) and macOS's
 /// (`(s & 0x7f) != 0x7f && (s & 0x7f) != 0`) say the same.
 /// replaces libc::WIFSIGNALED
-#[allow(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
+#[expect(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn WIFSIGNALED(status: c_int) -> bool {
@@ -68,7 +68,7 @@ pub const fn WIFSIGNALED(status: c_int) -> bool {
 
 /// `WTERMSIG(status)`: the signal that ended a child [`WIFSIGNALED`] says a signal ended.
 /// replaces libc::WTERMSIG
-#[allow(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
+#[expect(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn WTERMSIG(status: c_int) -> c_int {
@@ -109,6 +109,7 @@ impl WaitStatus {
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin waitpid takes integer pid and flags, plus a nullable writable int.
 unsafe extern "C" {
     /// `pid_t waitpid(pid_t pid, int *status, int options)` (sys/wait.h): a child's end
     /// (`pid` > 0 one child, -1 any), its status written to `status` (may be null); 0 with
@@ -167,20 +168,6 @@ pub struct Waited {
     pub ended: Ended,
 }
 
-/// macOS's `siginfo_t` (sys/signal.h, `struct __siginfo`): 104 bytes. For a `SIGCHLD`:
-/// `si_signo` at 0, `si_errno` at 4, `si_code` at 8, `si_pid` at 12, `si_uid` at 16,
-/// `si_status` at 20. Private: read only here; the full type is lane L1's `siginfo_t`.
-#[cfg(target_os = "macos")]
-#[repr(C, align(8))]
-struct ChildInfo([i32; 26]);
-
-// sys/signal.h, macOS arm64: `struct __siginfo` is 104 bytes, aligned to its pointer.
-#[cfg(target_os = "macos")]
-const _: () = {
-    assert!(size_of::<ChildInfo>() == 104);
-    assert!(align_of::<ChildInfo>() == 8);
-};
-
 /// One `waitpid(pid, options)`: the child and its status, or `None` where
 /// [`WaitFlags::NO_HANG`] found none ended. [`Errno::Child`] where there is no such child;
 /// [`Errno::Intr`] is the caller's to retry (its loop is the bounded one).
@@ -200,8 +187,8 @@ pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitSta
 #[blaze::nopanic]
 pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitStatus)>, Errno> {
     let mut status: c_int = 0;
-    // SAFETY: `status` is a live `int` the call writes and does not keep; the options are
-    // `waitpid`'s own bits.
+    // SAFETY: waitpid borrows one writable int for the call. Only a positive
+    // return reports a child. Unsupported flag combinations yield an error.
     let reaped = said(unsafe { waitpid(pid, &raw mut status, options.bits()) })?;
     Ok(match reaped {
         0 => None,
@@ -231,16 +218,16 @@ pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> 
 #[blaze::nopanic]
 pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> {
     // Zeroed, so that a child still running, of which the call writes nothing, reads as pid 0.
-    let mut info = ChildInfo([0; 26]);
-    // SAFETY: `info` is 104 live bytes of integers (any bytes valid) the call writes one
-    // `siginfo_t` into and does not keep.
+    let mut info = crate::posix::signal::siginfo_t::ZERO;
+    // SAFETY: the exclusive output has Darwin siginfo_t size and alignment. waitid
+    // retains no pointer. Only SIGCHLD fields are read, after checking for a child.
     said(unsafe { waitid(P_PID, pid as crate::posix::types::id_t, (&raw mut info).cast(), options.bits()) })?;
-    let ChildInfo(words) = info;
-    let [_signo, _errno, code, child, _uid, status, ..] = words;
+    let child = info.si_pid;
     if child == 0 {
         return Ok(None);
     }
-    let ended = match code {
+    let status = info.si_status;
+    let ended = match info.si_code {
         1 => Ended::Exited(status),
         2 | 3 => Ended::Signaled(status),
         other => Ended::Other(other, status),

@@ -53,8 +53,7 @@
 //!   than [`MIN_STACK`] are refused before any call ([`StartFailed::StackTooSmall`]).
 //! - What the child wrote through `arg` is read by the parent after the call returns, through
 //!   the same `&mut T`: the wrapper hands `arg`'s address to the trampoline (an opaque call) by
-//!   storing it on the lent stack, so the compiler must assume that call wrote it. A caller
-//!   that kept a raw pointer instead reads through it with `read_volatile`.
+//!   storing it on the lent stack, so the compiler must assume that call wrote it.
 //!
 //! On x86-64 with user shadow stacks (6.6), a `CLONE_VFORK` child shares the parent's shadow
 //! stack (arch/x86/kernel/shstk.c): the child's `call` into `entry` pushes below the parent's
@@ -178,8 +177,8 @@ unsafe extern "C" fn launch<T>(frame: *const u8) -> i32 {
     // SAFETY: as the function's contract: `start_on_stack` wrote a `Launch<T>` there, 8-byte
     // aligned (16-aligned `sp` plus 16), and nothing writes it while the child runs.
     let Launch { entry, arg } = unsafe { frame.cast::<Launch<T>>().read() };
-    // SAFETY: `arg` came from the `&mut T` the parent lent for the whole call; the parent's
-    // thread is suspended, so this is the one live reference to it.
+    // SAFETY: the exclusive parent borrow is suspended until exec or exit; the entry
+    // reborrows the same live T and cannot retain this reference past the call.
     entry(unsafe { &mut *arg })
 }
 
@@ -197,12 +196,15 @@ unsafe extern "C" fn launch<T>(frame: *const u8) -> i32 {
 /// # Safety
 ///
 /// `nr` is `clone` or `clone3` with `CLONE_VM | CLONE_VFORK` and a child stack whose start
-/// holds the [`FRAME`] words [`start_on_stack`] writes; anything else is undefined.
+/// holds the [`FRAME`] words [`start_on_stack`] writes. Its entry must obey the
+/// shared-memory contract above and the kernel must have an exclusive pidfd slot.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[blaze::noalloc(trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
 #[blaze::nopanic(trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
 unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _nr: usize) -> usize {
+    // SAFETY: the parent path clobbers only SysV caller-saved registers. The child
+    // calls the shim from the supplied aligned rsp and cannot return to the parent.
     core::arch::naked_asm!(
         "mov rax, r9",
         "mov r10, rcx",
@@ -227,12 +229,15 @@ unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, 
 ///
 /// # Safety
 ///
-/// As x86-64's.
+/// The clone arguments must describe the aligned frame, exclusive pidfd output
+/// and CLONE_VM | CLONE_VFORK lifetime documented by start_on_stack.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[blaze::noalloc(trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
 #[blaze::nopanic(trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
 unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _nr: usize) -> usize {
+    // SAFETY: the parent retains its link register and callee-saved registers.
+    // The child calls the shim with aligned sp and exits without using parent frames.
     core::arch::naked_asm!(
         "mov x8, x5",
         "svc #0",
@@ -268,7 +273,10 @@ unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, 
 ///
 /// `entry` keeps the module doc's contract until it execs or exits: raw system calls,
 /// loads and stores to `arg` and its own stack, no allocation, lock or panic, and frames that
-/// fit in `stack` (no guard page: past it, it writes whatever lies below).
+/// fit below the initial stack pointer (`stack.len() - FRAME - 15` bytes guaranteed,
+/// including the ABI red zone). It must leave `arg` valid even if killed mid-update,
+/// retain no borrowed pointers after exec or exit, and reset inherited handlers
+/// before unblocking their signals.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn start_on_stack<T>(
@@ -286,11 +294,11 @@ pub unsafe fn start_on_stack<T>(
     // end are the trampoline's words, and the child's `sp` is their start.
     let top = base.wrapping_add(len).map_addr(|addr| addr & !15);
     let sp = top.wrapping_sub(FRAME);
+    let launch_fn: unsafe extern "C" fn(*const u8) -> i32 = launch::<T>;
     // SAFETY: `len >= MIN_STACK` (far over `FRAME + 15`), so `sp .. top` is inside `stack`,
     // which this call borrows mutably; `sp` is 16-aligned, so the word at `sp` and the
     // `Launch<T>` at `sp + 16` (align 8) are aligned. Plain writes of initialized values into
     // uninitialized bytes.
-    let launch_fn: unsafe extern "C" fn(*const u8) -> i32 = launch::<T>;
     unsafe {
         sp.cast::<usize>().write((launch_fn as *const ()).expose_provenance());
         sp.add(16).cast::<Launch<T>>().write(Launch { entry, arg: core::ptr::from_mut(arg) });
@@ -348,9 +356,8 @@ pub unsafe fn start_on_stack<T>(
         // No child: the mask's restore matters alone, and its failure is the error to name.
         Err(errno) => return Err(restored.err().map_or(StartFailed::Clone(errno), StartFailed::Mask)),
     };
-    // SAFETY: a live local the kernel wrote through the address the call was given, which the
-    // compiler cannot see; volatile, so it is read after the call.
-    let pidfd = unsafe { core::ptr::read_volatile(&raw const pidfd) };
+    // Both opaque calls receive the writable slot's exposed address. By return
+    // the kernel has finished the write, or left the initialized sentinel intact.
     if pidfd < 0 {
         return Err(StartFailed::NoPidfd { pid });
     }
@@ -417,7 +424,8 @@ mod tests {
                 let mut stack = stack();
                 let mut record = Record { value: 0 };
                 let mask = rt_sigprocmask(MaskHow::Block, SigSet::EMPTY).unwrap();
-                // SAFETY: both entries store into the record and make one raw system call.
+                // SAFETY: both tiny entries fit the 64 KiB stack, write only a u64,
+                // leave signals blocked and exit via the raw syscall or trampoline.
                 let launched = unsafe { start_on_stack(form, &mut stack, entry, &mut record) }.unwrap();
                 assert_eq!(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY).unwrap(), mask, "{form:?}: mask restored");
                 assert_eq!(record.value, value, "{form:?}: the child's write");
@@ -460,8 +468,8 @@ mod tests {
             }
             let mut stack = stack();
             let mut exec = Exec { argv: Args::new(&argv).unwrap(), envp: Args::new(&envp).unwrap(), errno: 0 };
-            // SAFETY: the entry makes one raw system call (or two: `execveat`, then the
-            // trampoline's `exit_group`) and one store into the record.
+            // SAFETY: exec_sh fits the 64 KiB stack and keeps signals blocked. It
+            // only reads live argv/envp, calls raw execveat and stores a u16 on error.
             let launched = unsafe { start_on_stack(form, &mut stack, exec_sh, &mut exec) }.unwrap();
             let waited = waitid(Children::Pidfd(launched.pidfd.fd()), WaitOptions::EXITED);
             assert_eq!(exec.errno, 0, "{form:?}: the exec was refused");

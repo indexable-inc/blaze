@@ -43,9 +43,36 @@
         "crates/blaze-hash/src/shared.rs",
         "crates/blaze-hash/src/shared/tests.rs"
       ]
+    },
+    {
+      "lane": "H135",
+      "severity": "P1",
+      "summary": "Miri-grade line-by-line unsafe audit across all 23 files (176 -> 163 unsafe sites, -13 net eliminated)",
+      "mechanism": "Eliminated 13 unsafe sites and hardened 7 retained sites across 10 files: enforced aligned empty storage, checked layouts, initialized-prefix unwind cleanup, and shard/entry panic-resuming DropGuards in cap.rs and raw.rs; added precise slot/vacancy/prefetch bounds in raw.rs; tied shared::Map returned entry references to epoch guards in shared.rs; tightened 51 SAFETY proofs.",
+      "files": [
+        "crates/blaze-hash/src/cap.rs",
+        "crates/blaze-hash/src/frame_map.rs",
+        "crates/blaze-hash/src/order_tests.rs",
+        "crates/blaze-hash/src/plain.rs",
+        "crates/blaze-hash/src/raw.rs",
+        "crates/blaze-hash/src/raw_tests.rs",
+        "crates/blaze-hash/src/shared.rs",
+        "crates/blaze-hash/src/shared/tests.rs",
+        "crates/blaze-hash/src/sip.rs",
+        "crates/blaze-hash/src/unmanaged_map.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "cap.rs safe DropWith<Alloc> and growth methods rely on caller-supplied matching Alloc without generative allocator branding",
+      "files": [
+        "crates/blaze-hash/src/cap.rs"
+      ],
+      "blocked_by": "Requires coordinated public API migration to BrandedAlloc across downstream workspace callers."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -57,6 +84,7 @@
     "shared::Map retains exact owning allocators per Entry/Table, drains unwind-safely on drop, and weights detached-table entries toward collection pressure while dropping passed retirements outside writer locks (H74).",
     "KeyHash::hash_for::<K> guarantees Borrow<Q> hash consistency for FixedState across all table families while keeping PlainKey/slice fast paths intact (H74).",
     "Set::try_replace replaces occupied slots in-place without allocating or losing the previous element on OOM (H74).",
-    "FixedState seed-0 determinism, FNV-1a and SipHash streaming/one-shot LE equivalence, Blake3Hasher scalar LE normalization, DigestState LE extraction, KeyHasher first-word LE identity hashing, and #![no_std] / shared feature gating were source-verified clean (H74)."
+    "FixedState seed-0 determinism, FNV-1a and SipHash streaming/one-shot LE equivalence, Blake3Hasher scalar LE normalization, DigestState LE extraction, KeyHasher first-word LE identity hashing, and #![no_std] / shared feature gating were source-verified clean (H74).",
+    "Miri-grade unsafe audit (H135): 176 unsafe sites audited across 23 files, 13 net eliminated (176 -> 163), shard/entry unwind guards hardened in cap.rs/raw.rs, and epoch-guard lifetime coupling tightened in shared.rs."
   ]
 }
