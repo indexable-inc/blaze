@@ -68,7 +68,7 @@ fn next_code_token<'t>(tokens: &mut impl Iterator<Item = &'t str>) -> Option<Opt
             while depth != 0 {
                 let token = tokens.next()?;
                 if token == "[" {
-                    depth += 1;
+                    depth = depth.checked_add(1)?;
                 } else if token == "]" {
                     depth -= 1;
                 }
@@ -93,21 +93,17 @@ impl MacroNesting {
         let word = if self.arguments == 0 { next_code_token(tokens)? } else { tokens.next() };
         let Some(word) = word else { return Some(None) };
         if matches!(word, "(" | "[" | "{") && (self.bang || self.arguments != 0) {
-            self.arguments += 1;
+            self.arguments = self.arguments.checked_add(1)?;
         } else if matches!(word, ")" | "]" | "}") {
             self.arguments = self.arguments.saturating_sub(1);
         }
         self.bang = self.identifier && word == "!";
+        // Keep possible macro names conservative across editions, including
+        // `gen` before 2024 and reserved words the scanner has always tracked.
         self.identifier = word.starts_with("r#")
-            || (word.starts_with(|c: char| c == '_' || c.is_alphabetic())
-                && !matches!(word,
-                    "if" | "else" | "while" | "for" | "loop" | "match" | "return" | "break"
-                    | "continue" | "in" | "as" | "let" | "mut" | "ref" | "const" | "static"
-                    | "unsafe" | "async" | "move" | "yield" | "where" | "fn" | "type" | "pub"
-                    | "use" | "mod" | "struct" | "enum" | "trait" | "impl" | "extern"
-                    | "crate" | "box" | "await" | "dyn" | "true" | "false" | "self" | "Self"
-                    | "super" | "become" | "do" | "try" | "_"
-                ));
+            || (word != "_" && word.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                && (!blaze_comptime::is_rust_keyword(word)
+                    || matches!(word, "gen" | "abstract" | "final" | "macro" | "override" | "priv" | "typeof" | "unsized" | "virtual")));
         Some(Some(word))
     }
 }
@@ -205,8 +201,9 @@ impl<'a> DeferredReads<'a> {
     pub fn body_with_environment<'t>(
         &mut self,
         tokens: impl Iterator<Item = &'t str>,
-        _environment: HashedEnvironment,
+        environment: HashedEnvironment,
     ) -> Option<()> {
+        environment.0?;
         self.calls(None, tokens, true)
     }
 
@@ -216,7 +213,10 @@ impl<'a> DeferredReads<'a> {
         tokens: impl Iterator<Item = &'t str>,
         hashed_environment: bool,
     ) -> Option<()> {
-        let mut tokens = tokens.peekable();
+        // Bound the underlying stream so skipped attributes also spend fuel.
+        // Probe the tail afterwards: a truncated prefix is never a complete scan.
+        let mut source = tokens.fuse();
+        let mut tokens = source.by_ref().take(usize::try_from(crate::Limits::DEFAULT.steps).ok()?).peekable();
         let mut previous = "";
         let mut nesting = MacroNesting::default();
         let mut in_use = false;
@@ -261,10 +261,12 @@ impl<'a> DeferredReads<'a> {
                 self.deferred.insert(Self::symbol(word));
             }
         }
-        Some(())
+        source.next().is_none().then_some(())
     }
 
     pub fn complete(mut self) -> Option<()> {
+        // Each name enters pending only on its first insertion into opaque.
+        // Even cyclic aliases therefore visit each adjacency list at most once.
         while let Some(name) = self.pending.pop() {
             if self.deferred.contains(&name) {
                 return None;
@@ -289,7 +291,9 @@ pub fn macro_inputs<'t, 'a>(
     tokens: impl Iterator<Item = &'t str>,
     alloc: Alloc<'a>,
 ) -> Option<MacroInputs<'a>> {
-    let mut tokens = tokens.peekable();
+    // Charge nested concat! arguments and doc attributes to this same scan.
+    let mut source = tokens.fuse();
+    let mut tokens = source.by_ref().take(usize::try_from(crate::Limits::DEFAULT.steps).ok()?).peekable();
     let mut reads = MacroInputs(Vec::new(), alloc);
     let mut nesting = MacroNesting::default();
     while let Some(word) = nesting.next(&mut tokens)? {
@@ -372,12 +376,13 @@ pub fn macro_inputs<'t, 'a>(
         };
         with alloc = alloc { reads.0.push(input) }
     }
-    Some(reads)
+    source.next().is_none().then_some(reads)
 }
 
-/// Evidence that the complete crate environment was included in the identity.
+/// A completed environment scan authorizes forwarded reads. Exhaustion
+/// invalidates both the crate digest and this independently passed proof.
 #[derive(Clone, Copy)]
-pub struct HashedEnvironment(());
+pub struct HashedEnvironment(Option<()>);
 
 /// One resolved unit. Keep the categories tagged so omitting a field or
 /// moving bytes between categories can never preserve the encoded stream.
@@ -415,13 +420,24 @@ impl CrateInputs {
         vars: impl Iterator<Item = (&'v str, &'v str)>,
         unknown: impl Iterator<Item = &'u str>,
     ) -> HashedEnvironment {
+        let mut remaining = crate::Limits::DEFAULT.steps;
         for (name, value) in vars {
+            if remaining == 0 {
+                self.valid = false;
+                return HashedEnvironment(None);
+            }
+            remaining -= 1;
             self.environment(name, value);
         }
         for name in unknown {
+            if remaining == 0 {
+                self.valid = false;
+                return HashedEnvironment(None);
+            }
+            remaining -= 1;
             self.hash.update(b"u").part(name.as_bytes());
         }
-        HashedEnvironment(())
+        HashedEnvironment(Some(()))
     }
 
     pub fn external(&mut self, alias: &str, key: ContentId) {
@@ -480,6 +496,8 @@ fn write_rows(
 ) -> Option<()> using alloc: Alloc<'_> {
     if rows.len() > 1 {
         let mut scratch = LinearGuard::new(Vec::try_from_slice(rows).ok()?, move |v| v.drop_with(alloc));
+        // ContentId has 32 bytes, each selecting one of 256 buckets.
+        // Counts, prefix sums and cursors never exceed rows.len().
         for byte in (0..32).rev() {
             let mut next = [0usize; 256];
             for &(key, _) in rows.iter() {
@@ -493,13 +511,13 @@ fn write_rows(
             }
             for &(key, value) in rows.iter() {
                 let at = &mut next[usize::from(key.0[byte])];
-                scratch[*at] = (key, value);
+                *scratch.get_mut_at(*at)? = (key, value);
                 *at += 1;
             }
             rows.copy_from_slice(&scratch);
         }
     }
-    hash.update(&(rows.len() as u64).to_le_bytes());
+    hash.update(&u64::try_from(rows.len()).ok()?.to_le_bytes());
     let mut previous = None;
     for &(key, id) in rows.iter() {
         if key.0 == [0; 32] || id.0 == [0; 32] || previous == Some(key) {

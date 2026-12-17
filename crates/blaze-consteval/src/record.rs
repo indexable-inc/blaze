@@ -131,12 +131,14 @@ impl<A: Allocator> ConstRecord<A> {
 
     /// The instance fn word `key` of this record names.
     pub fn fn_named(&self, key: InstanceKey) -> Option<ConstFn> {
-        self.fns.binary_search_by_key(&key, |f| f.key).ok().map(|at| self.fns[at])
+        let Ok(at) = self.fns.binary_search_by_key(&key, |f| f.key) else { return None };
+        self.fns.get(at).copied()
     }
 
     /// The vtable word `key` of this record names.
     pub fn vtable_named(&self, key: VtableKey) -> Option<ConstVtable> {
-        self.vtables.binary_search_by_key(&key, |v| v.key).ok().and_then(|at| self.vtables.get(at).copied())
+        let Ok(at) = self.vtables.binary_search_by_key(&key, |v| v.key) else { return None };
+        self.vtables.get(at).copied()
     }
 }
 

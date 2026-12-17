@@ -66,7 +66,7 @@ impl Format {
         }
     }
 
-    const fn width(self) -> u32 {
+    pub(crate) const fn width(self) -> u32 {
         1 + self.exp + self.frac
     }
 
@@ -132,14 +132,15 @@ impl Format {
     pub(crate) fn add(self, a: u128, b: u128) -> u128 {
         let ((sa, ca), (sb, cb)) = (self.unpack(a), self.unpack(b));
         match (ca, cb) {
-            (Class::Nan, _) | (_, Class::Nan) => self.nan(),
+            (Class::Nan, Class::Nan | Class::Inf | Class::Zero | Class::Finite { .. })
+            | (Class::Inf | Class::Zero | Class::Finite { .. }, Class::Nan) => self.nan(),
             // "inf - inf" is invalid: NaN.
             (Class::Inf, Class::Inf) if sa != sb => self.nan(),
-            (Class::Inf, _) => self.inf(sa),
-            (_, Class::Inf) => self.inf(sb),
+            (Class::Inf, Class::Inf | Class::Zero | Class::Finite { .. }) => self.inf(sa),
+            (Class::Zero | Class::Finite { .. }, Class::Inf) => self.inf(sb),
             (Class::Zero, Class::Zero) => self.signed(sa && sb),
-            (Class::Zero, _) => b & low(self.width()),
-            (_, Class::Zero) => a & low(self.width()),
+            (Class::Zero, Class::Finite { .. }) => b & low(self.width()),
+            (Class::Finite { .. }, Class::Zero) => a & low(self.width()),
             (Class::Finite { m: ma, e: ea }, Class::Finite { m: mb, e: eb }) => {
                 // The larger magnitude first: a larger exponent is a larger value (a value with
                 // an exponent above the subnormals' is normal, so above every value of a
@@ -175,10 +176,11 @@ impl Format {
         let ((sa, ca), (sb, cb)) = (self.unpack(a), self.unpack(b));
         let negative = sa != sb;
         match (ca, cb) {
-            (Class::Nan, _) | (_, Class::Nan) => self.nan(),
+            (Class::Nan, Class::Nan | Class::Inf | Class::Zero | Class::Finite { .. })
+            | (Class::Inf | Class::Zero | Class::Finite { .. }, Class::Nan) => self.nan(),
             (Class::Inf, Class::Zero) | (Class::Zero, Class::Inf) => self.nan(),
-            (Class::Inf, _) | (_, Class::Inf) => self.inf(negative),
-            (Class::Zero, _) | (_, Class::Zero) => self.signed(negative),
+            (Class::Inf, Class::Inf | Class::Finite { .. }) | (Class::Finite { .. }, Class::Inf) => self.inf(negative),
+            (Class::Zero, Class::Zero | Class::Finite { .. }) | (Class::Finite { .. }, Class::Zero) => self.signed(negative),
             (Class::Finite { m: ma, e: ea }, Class::Finite { m: mb, e: eb }) => {
                 let (hi, lo) = mul_wide(ma, mb);
                 match hi {
@@ -200,10 +202,11 @@ impl Format {
         let ((sa, ca), (sb, cb)) = (self.unpack(a), self.unpack(b));
         let negative = sa != sb;
         match (ca, cb) {
-            (Class::Nan, _) | (_, Class::Nan) => self.nan(),
+            (Class::Nan, Class::Nan | Class::Inf | Class::Zero | Class::Finite { .. })
+            | (Class::Inf | Class::Zero | Class::Finite { .. }, Class::Nan) => self.nan(),
             (Class::Inf, Class::Inf) | (Class::Zero, Class::Zero) => self.nan(),
-            (Class::Inf, _) | (_, Class::Zero) => self.inf(negative),
-            (_, Class::Inf) | (Class::Zero, _) => self.signed(negative),
+            (Class::Inf, Class::Zero | Class::Finite { .. }) | (Class::Finite { .. }, Class::Zero) => self.inf(negative),
+            (Class::Zero, Class::Inf | Class::Finite { .. }) | (Class::Finite { .. }, Class::Inf) => self.signed(negative),
             (Class::Finite { m: ma, e: ea }, Class::Finite { m: mb, e: eb }) => {
                 // Both significands with their leading bit at bit 116, so `a / b` is in
                 // (1/2, 2) and the remainder, below `2 b`, shifted once stays below 2^118.
@@ -234,8 +237,9 @@ impl Format {
     pub(crate) fn rem(self, a: u128, b: u128) -> u128 {
         let ((sa, ca), (_, cb)) = (self.unpack(a), self.unpack(b));
         match (ca, cb) {
-            (Class::Nan, _) | (_, Class::Nan) | (Class::Inf, _) | (_, Class::Zero) => self.nan(),
-            (Class::Zero, _) | (_, Class::Inf) => a & low(self.width()),
+            (Class::Nan | Class::Inf, Class::Nan | Class::Inf | Class::Zero | Class::Finite { .. })
+            | (Class::Zero | Class::Finite { .. }, Class::Nan | Class::Zero) => self.nan(),
+            (Class::Zero, Class::Inf | Class::Finite { .. }) | (Class::Finite { .. }, Class::Inf) => a & low(self.width()),
             (Class::Finite { m: ma, e: ea }, Class::Finite { m: mb, e: eb }) => {
                 if (ea, ma) < (eb, mb) {
                     // `|a| < |b|`: `n` is 0.
@@ -293,6 +297,7 @@ impl Format {
     /// maximum value of the integer type; values smaller than the minimum integer value,
     /// including NEG_INFINITY, will saturate to the minimum value"), as that integer's bits.
     pub(crate) fn to_int(self, a: u128, bits: u32, signed: bool) -> u128 {
+        // The sole production caller takes bits from int_info, hence 1..=128.
         let (negative, class) = self.unpack(a);
         let umax = low(bits);
         let smax = low(bits - 1);
@@ -324,19 +329,25 @@ impl Format {
     /// The value is `d * 10^e10` = `n / m` with big integers; `q = floor(n * 2^k / m)` is taken
     /// to 116 or 117 bits with a sticky bit for a nonzero remainder, and rounded once. A text
     /// past the largest binary128 is infinity and one under half the least binary128
-    /// subnormal is zero, both clamped before any big arithmetic, so the integers stay within
-    /// about 16,600 bits past the text's own digits.
+    /// subnormal is zero. Every rounding midpoint is a dyadic with at most 114 numerator
+    /// bits before scaling by a power of two. Negative exponents need at most 16,495
+    /// factors of five, so even the longest midpoint has fewer than 12,000 significant
+    /// decimal digits. A discarded nonzero tail can only break a tie upward.
     pub(crate) fn parse(self, text: &str, alloc: Alloc<'_>) -> Result<u128, LitError> {
         let text = text.trim();
         // A float suffix, if any (none is a tail of another).
         let digits_text = ["f128", "f16", "f32", "f64"].iter().find_map(|s| text.strip_suffix(*s)).unwrap_or(text);
         let bytes = digits_text.as_bytes();
+        // Source ranges are u32. All digit counts and signed exponents then fit i64.
+        u32::try_from(bytes.len()).map_err(|_| LitError::TooLarge)?;
         if !bytes.first().is_some_and(u8::is_ascii_digit) {
             return Err(LitError::NotThatKind);
         }
         let mut d = Big::new(alloc);
         // Significant digits in `d` (from the first nonzero one), and digits after the point.
         let mut digits: i64 = 0;
+        let mut discarded = 0i64;
+        let mut tail = false;
         let mut frac: i64 = 0;
         let mut point = false;
         let mut i = 0;
@@ -346,7 +357,10 @@ impl Format {
                     if point {
                         frac += 1;
                     }
-                    if !(d.is_zero() && c == b'0') {
+                    if digits == 12_000 {
+                        discarded += 1;
+                        tail |= c != b'0';
+                    } else if !(d.is_zero() && c == b'0') {
                         d.mul_add_small(10, u32::from(c - b'0'));
                         digits += 1;
                     }
@@ -388,7 +402,7 @@ impl Format {
             return Ok(0);
         }
         // The value is `d * 10^e10`, and `10^(total - 1) <= value < 10^total`.
-        let e10 = exp - frac;
+        let e10 = exp - frac + discarded;
         let total = e10 + digits;
         if total - 1 >= QUAD_OVER {
             return Ok(self.inf(false));
@@ -399,7 +413,7 @@ impl Format {
         let (q, k, sticky) = quotient(d, e10, alloc);
         // `|k|` is under 16,600 + 117 after the clamps above.
         let e = i32::try_from(-k).map_err(|_| LitError::TooLarge)?;
-        Ok(round_pack(self, false, q, e, sticky))
+        Ok(round_pack(self, false, q, e, sticky || tail))
     }
 }
 
@@ -436,7 +450,6 @@ fn round_pack(format: Format, negative: bool, m: u128, e: i32, sticky: bool) -> 
     let sign = format.signed(negative);
     let n = bit_len(m);
     if n == 0 {
-        debug_assert!(!sticky, "a rounding of a sticky bit alone");
         return sign;
     }
     let lead = e + n as i32 - 1;
@@ -447,7 +460,6 @@ fn round_pack(format: Format, negative: bool, m: u128, e: i32, sticky: bool) -> 
     let (mut m, round, sticky) = match q > e {
         true => shr_round(m, (q - e) as u32, sticky),
         false => {
-            debug_assert!(!sticky, "a sticky bit under a value that needs no rounding");
             // At most `frac + 1` bits after the shift: `q >= lead - frac`.
             (m << (e - q) as u32, false, sticky)
         }
@@ -493,7 +505,7 @@ const QUAD_OVER: i64 = 4933;
 /// zero in every format.
 const QUAD_UNDER: i64 = -4966;
 /// An exponent's digits stop counting at this magnitude: far past both clamps above.
-const EXP_CAP: i64 = 1_000_000_000;
+const EXP_CAP: i64 = 5_000_000_000;
 
 /// `(q, k, sticky)` with `d * 10^e10 = (q + f) * 2^-k`, `0 <= f < 1`, `sticky` = `f != 0`,
 /// and `2^(Q_BITS - 2) <= q < 2^Q_BITS`. `d` is nonzero.
@@ -529,6 +541,8 @@ fn quotient<'a>(d: Big<'a>, e10: i64, alloc: Alloc<'a>) -> (u128, i64, bool) {
 }
 
 /// A nonnegative integer as little-endian 32-bit limbs, with no zero limb on top.
+/// After the decimal clamps, at most 12,000 + 4,966 digits and 16,834 shift bits,
+/// so limb counts and shift word counts fit even a 32-bit host.
 struct Big<'a> {
     limbs: Vec<u32, Alloc<'a>>,
 }
@@ -547,6 +561,7 @@ impl<'a> Big<'a> {
         let mut carry = u64::from(add);
         for limb in self.limbs.iter_mut() {
             let x = u64::from(*limb) * u64::from(mul) + carry;
+            // Split the full 64-bit product plus carry into its two 32-bit halves.
             *limb = x as u32;
             carry = x >> 32;
         }
@@ -562,7 +577,7 @@ impl<'a> Big<'a> {
             n -= 9;
         }
         if n > 0 {
-            self.mul_add_small(10u32.pow(n as u32), 0);
+            self.mul_add_small(10u32.pow(n as u32), 0); // 1 <= n < 9
         }
     }
 
@@ -616,12 +631,12 @@ impl<'a> Big<'a> {
     fn cmp(&self, other: &Big<'_>) -> Ordering {
         match self.limbs.len().cmp(&other.limbs.len()) {
             Ordering::Equal => {}
-            unequal => return unequal,
+            unequal @ (Ordering::Less | Ordering::Greater) => return unequal,
         }
         for (a, b) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
             match a.cmp(b) {
                 Ordering::Equal => {}
-                unequal => return unequal,
+                unequal @ (Ordering::Less | Ordering::Greater) => return unequal,
             }
         }
         Ordering::Equal
@@ -633,6 +648,7 @@ impl<'a> Big<'a> {
         for (i, limb) in self.limbs.iter_mut().enumerate() {
             let a = u64::from(*limb);
             let b = u64::from(other.limbs.get(i).copied().unwrap_or(0)) + borrow;
+            // Both differences are in 0..2^32 since a < 2^32 and b <= 2^32.
             if a >= b {
                 *limb = (a - b) as u32;
                 borrow = 0;

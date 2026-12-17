@@ -19,7 +19,9 @@ fn fn_target(w: &mut crate::fixture::World, name: &str) -> blaze_build::Instance
     assert_eq!(r.data.allocs[0].relocs.len(), 1, "`{name}`: its one relocation");
     match r.data.allocs[0].relocs[0].target {
         DataTarget::Fn(key) => key,
-        ref other => panic!("`{name}`: the pointer's target is {other:?}, not a fn instance"),
+        other @ (DataTarget::Local(_) | DataTarget::Static(_) | DataTarget::Vtable(_)) => {
+            panic!("`{name}`: the pointer's target is {other:?}, not a fn instance")
+        }
     }
 }
 

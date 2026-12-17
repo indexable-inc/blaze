@@ -87,26 +87,114 @@ fn stop(e: &blaze_build::layout::LayoutError) -> Stop {
         L::NoAdt(item) => Refusal::Missing { what: "ADT definition", item },
         L::NoClosure { owner, .. } => Refusal::Missing { what: "closure facts", item: owner },
         L::NoCoroutine { owner, .. } => Refusal::Missing { what: "coroutine facts", item: owner },
-        L::Ground(ref error) => match *error {
-            blaze_build::BuildError::OpaqueOwnerUnchecked { owner, .. } => Refusal::Missing { what: "opaque defining body", item: owner },
-            blaze_build::BuildError::ClosureOwnerUnchecked { owner, .. } => Refusal::Missing { what: "closure facts", item: owner },
-            blaze_build::BuildError::CoroutineOwnerUnchecked { owner, .. } => Refusal::Missing { what: "coroutine facts", item: owner },
-            _ => match projection_of(error) {
-                Some((trait_, name)) => Refusal::Projection { trait_, name },
-                None => Refusal::Unsupported { what: "a field type with no ground form" },
-            },
-        },
-        L::FieldGround { adt, field, name, ref error } => match *error {
-            blaze_build::BuildError::OpaqueOwnerUnchecked { owner, .. } => Refusal::Missing { what: "opaque defining body", item: owner },
-            blaze_build::BuildError::ClosureOwnerUnchecked { owner, .. } => Refusal::Missing { what: "closure facts", item: owner },
-            blaze_build::BuildError::CoroutineOwnerUnchecked { owner, .. } => Refusal::Missing { what: "coroutine facts", item: owner },
-            _ => Refusal::FieldGround { adt, field, name, projection: projection_of(error) },
-        },
+        L::Ground(ref error) => ground_refusal(error, None, Refusal::Unsupported { what: "a field type with no ground form" }),
+        L::FieldGround { adt, field, name, ref error } => {
+            ground_refusal(error, Some((adt, field, name)), NO_ROW)
+        }
         L::NoSize(item) => Refusal::NoSize { item },
     })
 }
 
 const NO_ROW: Refusal<'static> = Refusal::Malformed { what: "a layout row its type does not have" };
+
+// Layouts detects repeated ground types. A recursive definition can also
+// instantiate a fresh type on each descent, e.g. A<T> containing A<(T,)>.
+// Only nominal, closure and coroutine expansion can introduce fresh parts.
+// Bound those queries per walk, as in blaze-build's interior_mut walk.
+struct BoundedFacts<'a> {
+    inner: &'a dyn LayoutFacts,
+    remaining: core::cell::Cell<Option<u64>>,
+}
+
+impl BoundedFacts<'_> {
+    fn expand(&self) -> Option<()> {
+        let next = self.remaining.get()?.checked_sub(1);
+        self.remaining.set(next);
+        next.map(|_| ())
+    }
+}
+
+impl LayoutFacts for BoundedFacts<'_> {
+    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+        self.expand()?;
+        self.inner.adt(key)
+    }
+
+    fn closure(&self, owner: ItemKey, ordinal: u32) -> Option<blaze_build::layout::ClosureFacts<'_>> {
+        self.expand()?;
+        self.inner.closure(owner, ordinal)
+    }
+
+    fn coroutine(&self, owner: ItemKey, ordinal: u32) -> Option<blaze_build::CoroutineFacts<'_>> {
+        self.expand()?;
+        self.inner.coroutine(owner, ordinal)
+    }
+
+    fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
+        self.inner.repr(key)
+    }
+
+    fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {
+        self.inner.discriminant(key, variant)
+    }
+
+    fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
+        self.inner.valid_range(key)
+    }
+
+    fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, blaze_build::BuildError> {
+        self.inner.normalize(trait_, name, args, ground)
+    }
+
+    fn opaque_hidden(&self, opaque: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, blaze_build::BuildError> {
+        self.inner.opaque_hidden(opaque, args, ground)
+    }
+
+    fn coroutine_state(&self, owner: ItemKey, ordinal: u32, args: &[PTy], ground: blaze_typeck::PTys<'_>) -> Result<Option<blaze_build::StateShape>, Missing> {
+        self.inner.coroutine_state(owner, ordinal, args, ground)
+    }
+
+    fn coroutine_niche(&self, owner: ItemKey, ordinal: u32, args: &[PTy], ground: blaze_typeck::PTys<'_>) -> Result<Option<blaze_build::StateNiche>, Missing> {
+        self.inner.coroutine_niche(owner, ordinal, args, ground)
+    }
+}
+
+fn bounded_layout<'t, T>(
+    cx: &mut LayoutCx<'_, 't>,
+    walk: impl FnOnce(&mut LayoutCx<'_, 't>) -> Result<T, blaze_build::layout::LayoutError>,
+) -> Result<T, Stop> {
+    const LIMIT: u64 = 1 << 16;
+    let facts = BoundedFacts { inner: cx.facts, remaining: core::cell::Cell::new(Some(LIMIT)) };
+    let result = walk(&mut LayoutCx { ground: &mut *cx.ground, facts: &facts, scratch: cx.scratch });
+    if facts.remaining.get().is_none() {
+        return Err(Refusal::StepLimit { limit: LIMIT }.into());
+    }
+    result.map_err(|e| stop(&e))
+}
+
+/// Check the static prefix on every layout read. blaze-build bounds sizes at
+/// 64 bits, but CTFE also targets wasm32. Return target isize::MAX for DSTs.
+fn target_layout<A: Allocator + Clone>(
+    layouts: &mut Layouts<A>,
+    ty: PTy,
+    cx: &mut LayoutCx<'_, '_>,
+) -> Result<(blaze_build::layout::LayoutId, u64), Stop> {
+    let max = match layouts.ptr_bytes() {
+        4 => u64::from(u32::MAX >> 1),
+        8 => blaze_build::layout::MAX_SIZE,
+        _ => return Err(Refusal::Malformed { what: "an unsupported target pointer width" }.into()),
+    };
+    let id = bounded_layout(cx, |cx| layouts.of(ty, cx))?;
+    let l = layouts.get(id);
+    if l.size > max || u32::from(l.align) >= max.count_ones() {
+        return Err(Refusal::Unsupported { what: "a size or alignment larger than target `isize::MAX`" }.into());
+    }
+    // The byte extent cannot constrain the count of zero-sized elements.
+    if matches!(l.fields, blaze_build::layout::Fields::Array { count, .. } if count > max * 2 + 1) {
+        return Err(Refusal::Malformed { what: "an array length larger than target `usize::MAX`" }.into());
+    }
+    Ok((id, max))
+}
 
 impl<A: Allocator + Clone> Layout for Layouts<A> {
     fn ptr_bytes(&self) -> u64 {
@@ -114,7 +202,7 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
     }
 
     fn size_align(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<(u64, u8), Stop> {
-        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        let (id, _) = target_layout(self, ty, cx)?;
         let l = self.get(id);
         if l.tail != blaze_build::layout::Tail::Sized {
             return Err(Stop::Refused(Refusal::Unsupported { what: "a value of an unsized type" }));
@@ -123,15 +211,19 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
     }
 
     fn slice_size(&mut self, ty: PTy, len: u64, cx: &mut LayoutCx<'_, '_>) -> Result<Option<u64>, Stop> {
-        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        let (id, max) = target_layout(self, ty, cx)?;
         if !matches!(self.get(id).tail, blaze_build::layout::Tail::Slice { .. }) {
             return Err(Refusal::Malformed { what: "length metadata without a slice or str tail" }.into());
         }
-        Ok(self.size_of_val(id, len))
+        // A ZST may have more than isize::MAX elements, but metadata must fit usize.
+        if len > max * 2 + 1 {
+            return Ok(None);
+        }
+        Ok(self.size_of_val(id, len).filter(|&size| size <= max))
     }
 
     fn dyn_size(&mut self, ty: PTy, concrete: (u64, u8), cx: &mut LayoutCx<'_, '_>) -> Result<Option<u64>, Stop> {
-        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        let (id, max) = target_layout(self, ty, cx)?;
         let chain = self.dyn_chain(id).ok_or(Refusal::Malformed { what: "vtable metadata without a dyn tail" })?;
         // Evaluate blaze-build's dyn_tail::size_and_align from the innermost tail out.
         let round = |n: u64, align: u8| {
@@ -143,16 +235,16 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
             let align = align.max(level.align);
             Some((round(end, align)?, align))
         });
-        Ok(extent.map(|(size, _)| size).filter(|&size| size <= blaze_build::layout::MAX_SIZE))
+        Ok(extent.filter(|&(size, align)| size <= max && u32::from(align) < max.count_ones()).map(|(size, _)| size))
     }
 
     fn place_align(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<u8, Stop> {
-        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        let (id, _) = target_layout(self, ty, cx)?;
         Ok(self.get(id).align)
     }
 
     fn field_offset(&mut self, ty: PTy, variant: u32, field: u32, cx: &mut LayoutCx<'_, '_>) -> Result<u64, Stop> {
-        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        let (id, _) = target_layout(self, ty, cx)?;
         let row = match self.get(id).variants {
             blaze_build::layout::Variants::Multiple { .. } => self.variant(id, variant).ok_or(NO_ROW)?,
             blaze_build::layout::Variants::Single { index } if index == variant => id,
@@ -164,7 +256,7 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
     }
 
     fn tag_write(&mut self, ty: PTy, variant: u32, cx: &mut LayoutCx<'_, '_>) -> Result<Option<TagWrite>, Stop> {
-        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        let (id, _) = target_layout(self, ty, cx)?;
         if self.is_tbi_ptr_variant(id, variant) {
             // Writing the top byte of a pointer would erase its relocation.
             return Err(Refusal::Unsupported { what: "constructing a packed tagged-pointer enum payload in const evaluation" }.into());
@@ -177,12 +269,14 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
     }
 
     fn permits(&mut self, check: blaze_build::intrinsics::validity::Check, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<bool, Stop> {
-        blaze_build::intrinsics::validity::permits(check, ty, self, cx).map_err(|e| stop(&e))
+        // The validity walk uses blaze-build's 64-bit size bound, even on wasm32.
+        target_layout(self, ty, cx)?;
+        bounded_layout(cx, |cx| blaze_build::intrinsics::validity::permits(check, ty, self, cx))
     }
 
     fn tag(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<Tag, Stop> {
         use blaze_build::layout::{TagEncoding, Variants};
-        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        let (id, _) = target_layout(self, ty, cx)?;
         Ok(match self.get(id).variants {
             Variants::Single { index } => Tag { at: None, decode: Decode::Single(index) },
             Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
@@ -219,14 +313,22 @@ impl Tag {
         match self.decode {
             Decode::Single(v) => Ok(v),
             Decode::Direct { mask } => {
-                discrs.iter().position(|&d| (d as u128) & mask == bits & mask).map(|v| v as u32).ok_or(Refusal::InvalidTag { bits })
+                // Interpret the signed discriminant's two's-complement bits at the tag width.
+                let v = discrs.iter().position(|&d| (d as u128) & mask == bits & mask).ok_or(Refusal::InvalidTag { bits })?;
+                u32::try_from(v).map_err(|_| NO_ROW)
             }
             Decode::Niche { untagged, first, last, start, mask } => {
                 let rel = bits.wrapping_sub(start) & mask;
-                Ok(if rel <= u128::from(last - first) { first + rel as u32 } else { untagged })
+                let span = last.checked_sub(first).ok_or(NO_ROW)?;
+                if rel > u128::from(span) {
+                    return Ok(untagged);
+                }
+                // rel <= last - first, hence the sum fits u32.
+                Ok(first + u32::try_from(rel).map_err(|_| NO_ROW)?)
             }
             Decode::TbiTopByte { count } => {
-                let v = ((bits as u64) >> blaze_build::layout::TBI_TAG_SHIFT) as u32;
+                let word = u64::try_from(bits).map_err(|_| Refusal::InvalidTag { bits })?;
+                let v = u32::try_from(word >> blaze_build::layout::TBI_TAG_SHIFT).map_err(|_| NO_ROW)?;
                 (v < count).then_some(v).ok_or(Refusal::InvalidTag { bits })
             }
         }
@@ -244,7 +346,7 @@ impl Tag {
         match self.decode {
             Decode::Single(v) => Some(v),
             Decode::Niche { untagged, first, last, start: 0, .. } if first == last => Some(untagged),
-            _ => None,
+            Decode::Niche { .. } | Decode::Direct { .. } | Decode::TbiTopByte { .. } => None,
         }
     }
 }
@@ -274,7 +376,13 @@ pub(crate) fn int_size(n: PNode, ptr_bytes: u64) -> Option<u64> {
         PNode::Int(IntTy::I128) | PNode::Uint(UintTy::U128) => 16,
         PNode::Int(IntTy::Bits(w)) => u64::from(IntTy::Bits(w).storage_bytes(64)),
         PNode::Uint(UintTy::Bits(w)) => u64::from(UintTy::Bits(w).storage_bytes(64)),
-        _ => return None,
+        PNode::Float(_) | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
+        | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+        | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+        | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+        | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+        | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..)
+        | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => return None,
     })
 }
 
@@ -309,7 +417,8 @@ pub(crate) fn wide_tail<W: LayoutFacts>(world: &W, g: &mut PortableTys<'_>, poin
                 if v.fields.len == 0 {
                     return Ok(None);
                 }
-                t = field_ty(key, &adt, v.fields.start + v.fields.len - 1, args, g, scratch, world)?;
+                let last = v.fields.start.checked_add(v.fields.len - 1).ok_or(NO_ROW)?;
+                t = field_ty(key, &adt, last, args, g, scratch, world)?;
             }
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
             | PNode::Never | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
@@ -327,28 +436,70 @@ fn bad() -> Refusal<'static> {
     Refusal::Malformed { what: "a type past the ground table" }
 }
 
-/// The `(trait, associated type)` of a grounding refusal that is a projection no impl
-/// answered; `None` for any other.
-fn projection_of(error: &blaze_build::BuildError) -> Option<(ItemKey, blaze_typeck::Name)> {
-    match *error {
-        blaze_build::BuildError::Projection { trait_, name } => Some((trait_, name)),
-        _ => None,
+/// Extract retryable owner and projection facts from build errors. BuildError's
+/// CoroutineRecipe variant depends on a feature of blaze-build, so query only
+/// the stable facts used by CTFE, independent of workspace feature unification.
+pub(crate) fn ground_refusal(
+    error: &blaze_build::BuildError,
+    field_site: Option<(ItemKey, u32, blaze_typeck::Name)>,
+    otherwise: Refusal<'static>,
+) -> Refusal<'static> {
+    use blaze_build::BuildError;
+    if let BuildError::OpaqueOwnerUnchecked { owner, .. } = *error {
+        return Refusal::Missing { what: "opaque defining body", item: owner };
+    }
+    if let BuildError::ClosureOwnerUnchecked { owner, .. } = *error {
+        return Refusal::Missing { what: "closure facts", item: owner };
+    }
+    if let BuildError::CoroutineOwnerUnchecked { owner, .. } = *error {
+        return Refusal::Missing { what: "coroutine facts", item: owner };
+    }
+    let projection = if let BuildError::Projection { trait_, name } = *error {
+        Some((trait_, name))
+    } else {
+        None
+    };
+    if let Some((adt, field, name)) = field_site {
+        Refusal::FieldGround { adt, field, name, projection }
+    } else if let Some((trait_, name)) = projection {
+        Refusal::Projection { trait_, name }
+    } else {
+        otherwise
     }
 }
 
 /// The ground type of field `field` (its row in `adt.fields`) of ADT `key` (`adt`) at `args`;
 /// a type with no ground form is refused naming the field ([`Refusal::FieldGround`]).
 pub(crate) fn field_ty(key: ItemKey, adt: &Adt<'_>, field: u32, args: List, ground: &mut PortableTys<'_>, scratch: Alloc<'_>, facts: &dyn LayoutFacts) -> Result<PTy, Refusal<'static>> {
-    let f = adt.fields.get(field as usize).ok_or(Refusal::Malformed { what: "a field past its ADT" })?;
+    let f = adt.fields.get(usize::try_from(field).map_err(|_| NO_ROW)?).ok_or(Refusal::Malformed { what: "a field past its ADT" })?;
     let mut a: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     a.extend_from_slice(ground.view().list(args).map_err(|_| bad())?);
-    blaze_build::ground(adt.types, f.ty, &a, ground, scratch, facts).map_err(|e| match e {
-        blaze_build::BuildError::OpaqueOwnerUnchecked { owner, .. } => Refusal::Missing { what: "opaque defining body", item: owner },
-        blaze_build::BuildError::ClosureOwnerUnchecked { owner, .. } => Refusal::Missing { what: "closure facts", item: owner },
-        blaze_build::BuildError::CoroutineOwnerUnchecked { owner, .. } => Refusal::Missing { what: "coroutine facts", item: owner },
-        _ => Refusal::FieldGround { adt: key, field, name: f.name, projection: projection_of(&e) },
-    })
+    blaze_build::ground(adt.types, f.ty, &a, ground, scratch, facts)
+        .map_err(|e| ground_refusal(&e, Some((key, field, f.name)), NO_ROW))
 }
 
 #[cfg(test)]
 mod field_ground_tests;
+
+#[cfg(test)]
+#[test]
+fn wasm32_validity_and_slice_metadata_respect_target_bounds() {
+    use blaze_build::intrinsics::validity::Check;
+    let alloc = blaze_own::testing::heap().alloc();
+    let world = crate::fixture::World::new();
+    let mut layouts = Layouts::with_ptr_bytes_in(4, alloc);
+    let mut ground = PortableTys::new_in(alloc);
+    let byte = ground.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let huge = ground.array_n(byte, 1u64 << 31).unwrap();
+    let unit = ground.intern_list(&[]).unwrap();
+    let unit = ground.intern(PNode::Tuple(unit)).unwrap();
+    let max_array = ground.array_n(unit, u64::from(u32::MAX)).unwrap();
+    let invalid_array = ground.array_n(unit, 1u64 << 32).unwrap();
+    let slice = ground.intern(PNode::Slice(unit)).unwrap();
+    let mut cx = LayoutCx { ground: &mut ground, facts: &world, scratch: alloc };
+    assert!(matches!(layouts.permits(Check::Inhabited, huge, &mut cx), Err(Stop::Refused(Refusal::Unsupported { .. }))));
+    assert_eq!(layouts.size_align(max_array, &mut cx).unwrap(), (0, 0));
+    assert!(matches!(layouts.size_align(invalid_array, &mut cx), Err(Stop::Refused(Refusal::Malformed { .. }))));
+    assert_eq!(layouts.slice_size(slice, u64::from(u32::MAX), &mut cx).unwrap(), Some(0));
+    assert_eq!(layouts.slice_size(slice, 1u64 << 32, &mut cx).unwrap(), None);
+}

@@ -9,6 +9,7 @@ use blaze_ty::unified::{ConstValId, InternPool, MonoKeyId, PoolTyId};
 use blaze_typeck::infer::item_key;
 use blaze_typeck::{IntTy, ItemKey, List, PNode, PTy, PTys, UintTy};
 
+use crate::Limits;
 use crate::error::Refusal;
 
 type Result<T> = core::result::Result<T, Refusal<'static>>;
@@ -16,6 +17,10 @@ type Result<T> = core::result::Result<T, Refusal<'static>>;
 pub(super) type Imports<A> = HashMap<PTy, PoolTyId, A>;
 
 pub(super) fn node(tys: PTys<'_>, t: PTy) -> Result<PNode> {
+    node_and_cost(tys, t).map(|(n, _)| n)
+}
+
+fn node_and_cost(tys: PTys<'_>, t: PTy) -> Result<(PNode, u64)> {
     let n = tys.get(t).copied().ok_or(Refusal::Malformed { what: "a type past the ground table" })?;
     // Flat tables can bypass the width constructors. The code adds 128 in u8.
     if let PNode::Int(IntTy::Bits(w)) = n {
@@ -28,7 +33,21 @@ pub(super) fn node(tys: PTys<'_>, t: PTy) -> Result<PNode> {
             return Err(Refusal::Malformed { what: "an invalid unsigned ground integer width" });
         }
     }
-    Ok(n)
+    // Fixed arity is at most two. Charge the variable part before
+    // children_of copies it, including when many nodes share a list.
+    let mut cost = 2u64;
+    if let PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Pat(_, l)
+    | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Opaque(_, l)
+    | PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. }
+    | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l)
+    | PNode::ExProj { args: l, .. } = n {
+        check_range(l)?;
+        if tys.list_at(l.range()).is_none() {
+            return Err(Refusal::Malformed { what: "a type list past the ground table" });
+        }
+        cost += u64::from(l.len);
+    }
+    Ok((n, cost))
 }
 
 // List::range adds two u32s. Reject overflow before looking up either
@@ -84,6 +103,10 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
     pool: &mut InternPool<A>, tys: PTys<'_>, item: ItemKey, args: List, imports: &mut Imports<A>,
 ) -> Result<MonoKeyId> {
     check_range(args)?;
+    // Pool imports run outside the instruction loop. Share one work budget
+    // over the argument roots and every child list expanded on their behalf.
+    let mut fuel = Limits::DEFAULT.steps.checked_sub(u64::from(args.len))
+        .ok_or(Refusal::StepLimit { limit: Limits::DEFAULT.steps })?;
     let args = tys.list_at(args.range()).ok_or(Refusal::Malformed { what: "arguments past the ground table" })?;
     let alloc = *imports.allocator();
     let mut types = Vec::new_in(alloc);
@@ -95,12 +118,12 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
                 if ty >= arg {
                     return Err(Refusal::Malformed { what: "a ground type child out of order" });
                 }
-                let id = intern_portable_ty(pool, tys, ty, imports)?;
+                let id = import_ty(pool, tys, ty, imports, &mut fuel)?;
                 intern_bits(pool, id, node(tys, ty)?, bits)
             }
             // A symbolic argument has no bits. Its typed leaf carries the parameter index.
             PNode::ConstParam(_) => {
-                let id = intern_portable_ty(pool, tys, arg, imports)?;
+                let id = import_ty(pool, tys, arg, imports, &mut fuel)?;
                 pool.intern_zst(id)
             }
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
@@ -111,14 +134,15 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
             | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(_, _)
             | PNode::Infer | PNode::Error | PNode::Dynamic(_) | PNode::ExTrait(_, _)
             | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {
-                types.push(intern_portable_ty(pool, tys, arg, imports)?);
+                types.push(import_ty(pool, tys, arg, imports, &mut fuel)?);
                 continue;
             }
         };
         if order.is_empty() {
             order.resize(args.len().div_ceil(32), 0u32);
         }
-        order[i / 32] |= 1 << (i % 32);
+        let word = order.get_mut(i / 32).ok_or(Refusal::Malformed { what: "a short argument order bitmap" })?;
+        *word |= 1u32 << (i % 32);
         values.push(value);
     }
     Ok(pool.intern_mono_key_pooled(item_key(item.0), &types, &values, &order))
@@ -126,6 +150,13 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
 
 pub(super) fn intern_portable_ty<A: Allocator + Copy>(
     pool: &mut InternPool<A>, tys: PTys<'_>, t: PTy, imports: &mut Imports<A>,
+) -> Result<PoolTyId> {
+    let mut fuel = Limits::DEFAULT.steps;
+    import_ty(pool, tys, t, imports, &mut fuel)
+}
+
+fn import_ty<A: Allocator + Copy>(
+    pool: &mut InternPool<A>, tys: PTys<'_>, t: PTy, imports: &mut Imports<A>, fuel: &mut u64,
 ) -> Result<PoolTyId> {
     if let Some(&id) = imports.get(&t) {
         return Ok(id);
@@ -141,19 +172,12 @@ pub(super) fn intern_portable_ty<A: Allocator + Copy>(
             ids.push(id);
             continue;
         }
-        let n = node(tys, current)?;
+        let (n, cost) = node_and_cost(tys, current)?;
         let first = if let Some(first) = finish {
             first
         } else {
-            if let PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Pat(_, l)
-            | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Opaque(_, l)
-            | PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. }
-            | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l)
-            | PNode::ExProj { args: l, .. } = n {
-                check_range(l)?;
-            }
-            // children_of only fails on an out-of-bounds types.lists span.
-            tys.children_of(n, &mut children).map_err(|_| Refusal::Malformed { what: "a type list past the ground table" })?;
+            *fuel = fuel.checked_sub(cost).ok_or(Refusal::StepLimit { limit: Limits::DEFAULT.steps })?;
+            tys.children_of(n, &mut children).map_err(|_| Refusal::Malformed { what: "an invalid ground type child list" })?;
             if !children.is_empty() {
                 stack.push((current, Some(ids.len())));
                 while let Some(child) = children.pop() {
@@ -166,17 +190,24 @@ pub(super) fn intern_portable_ty<A: Allocator + Copy>(
             }
             ids.len()
         };
-        let id = intern_node(pool, tys, current, n, &ids[first..]);
-        let previous = imports.insert(current, id);
-        assert!(previous.is_none(), "ground type imported twice");
+        let args = ids.get(first..).ok_or(Refusal::Malformed { what: "a missing ground type child" })?;
+        let id = intern_node(pool, tys, current, n, args);
+        if imports.insert(current, id).is_some() {
+            return Err(Refusal::Malformed { what: "a ground type imported twice" });
+        }
         ids.truncate(first);
         ids.push(id);
     }
-    Ok(ids[0])
+    match ids.as_slice() {
+        [root] => Ok(*root),
+        [] | [_, _, ..] => Err(Refusal::Malformed { what: "a ground type without a unique root" }),
+    }
 }
 
 // Kind numbers follow portable::hash_node. All edges use remappable pool
-// handles, including the item of a nominal node. Data contains only scalars.
+// handles, including the item of a nominal node. Enum tags fit in one word.
+// The u32 casts below extract successive low-to-high words, retaining every
+// bit of the u64 names, schema hashes and defaults tags and u128 constants.
 fn intern_node<A: Allocator + Copy>(
     pool: &mut InternPool<A>, tys: PTys<'_>, t: PTy, n: PNode, children: &[PoolTyId],
 ) -> PoolTyId {

@@ -82,15 +82,15 @@ impl<'b> Lits<'b> {
     /// The written text of literal expression `e`.
     pub fn expr(&self, e: ExprId) -> Option<&'b str> {
         let i = self.exprs.0.binary_search(&e).ok()?;
-        let r = self.exprs.1[i];
-        self.text.get(r.start as usize..r.end as usize)
+        let r = self.exprs.1.get(i)?;
+        self.text.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
     }
 
     /// The written text of literal pattern `p`, a leading minus included.
     pub fn pat(&self, p: PatId) -> Option<&'b str> {
         let i = self.pats.0.binary_search(&p).ok()?;
-        let r = self.pats.1[i];
-        self.text.get(r.start as usize..r.end as usize)
+        let r = self.pats.1.get(i)?;
+        self.text.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
     }
 }
 
@@ -168,6 +168,19 @@ impl<'b> Typed<'b> {
             union_pats: (checked.union_pats.column::<0>(), checked.union_pats.column::<1>()),
             skip_adjusts: None,
         }
+    }
+
+    /// A row found by key must exist in every parallel payload column.
+    fn columns_valid(&self) -> bool {
+        self.adjusts.0.len() == self.adjusts.1.len() && self.adjusts.0.len() == self.adjusts.2.len()
+            && self.callees.0.len() == self.callees.1.len() && self.callees.0.len() == self.callees.2.len()
+            && self.fields.0.len() == self.fields.1.len() && self.fields.0.len() == self.fields.2.len()
+            && self.expr_defs.0.len() == self.expr_defs.1.len()
+            && self.pat_defs.0.len() == self.pat_defs.1.len()
+            && self.const_args.0.len() == self.const_args.1.len()
+            && self.default_fields.0.len() == self.default_fields.1.len() && self.default_fields.0.len() == self.default_fields.2.len()
+            && self.fru_fields.0.len() == self.fru_fields.1.len() && self.fru_fields.0.len() == self.fru_fields.2.len()
+            && self.union_pats.0.len() == self.union_pats.1.len()
     }
 
     /// The index range of `e`'s rows in `self.adjusts`, empty when `self.skip_adjusts == Some(e)`.

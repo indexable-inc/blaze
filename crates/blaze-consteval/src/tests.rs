@@ -239,6 +239,26 @@ fn casts() {
 }
 
 #[test]
+fn wasm32_casts_use_target_pointer_width() {
+    let mut w = world();
+    let signed = w.konst("SIGNED", "i64", "0xffff_ffffusize as isize as i64");
+    // Widen again so the final store cannot hide a missing truncation.
+    let narrow = w.konst("NARROW", "u64", "0x1_0000_002au64 as usize as u64");
+    w.build();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut layouts = Layouts::with_ptr_bytes_in(4, alloc);
+    let mut codes = Codes::new_in(alloc);
+    let mut ground = PortableTys::new_in(alloc);
+    for (item, expected) in [(signed, u128::from(u64::MAX)), (narrow, 42)] {
+        match crate::value_of(&w, &mut layouts, &mut codes, item, blaze_typeck::List::EMPTY, &mut ground, Limits::DEFAULT, alloc) {
+            Ok(Answer::Done(record)) => assert_eq!(int_of(&record), expected),
+            Ok(Answer::Need(need)) => panic!("unexpected dependency for {item:?}: {need:?}"),
+            Err(error) => panic!("wasm32 cast failed for {item:?}: {error:?}"),
+        }
+    }
+}
+
+#[test]
 fn integer_pointer_casts() {
     use blaze_typeck::{IntTy, Mutbl, UintTy};
     use crate::arith::num_cast;
@@ -274,7 +294,7 @@ fn aggregates_built_and_read() {
         "u32",
         "match Shape::Rect(2, 3) { Shape::Circle(r) => r, Shape::Rect(a, b) => a * b, Shape::Empty => 0 }",
     );
-    w.konst("E", "u32", "match Shape::Empty { Shape::Circle(r) => r, Shape::Rect(_, _) => 1, _ => 9 }");
+    w.konst("E", "u32", "match Shape::Empty { Shape::Circle(r) => r, Shape::Rect(_, _) => 1, Shape::Empty => 9 }");
     w.konst("G", "u32", "match (3u32, 4u32) { (a, b) if a > b => a, (_, b) => b }");
     w.konst("F", "u8", "{ let mut p = P { x: 1, y: 2 }; p.y = 40; let q = P { x: 2, ..p }; q.y as u8 + q.x as u8 }");
     w.konst("O", "u8", "{ let a = [1u8, 2]; let i = 2usize; a[i] }");
@@ -849,7 +869,7 @@ fn hosted_hello_constants() {
         "param_new",
         &[("name", "&str"), ("kind", "Kind")],
         "Param",
-        "{ if (match kind { Kind::Out => true, _ => false }) && !same(name, \"out\") && !same(name, \"err\") { panic_display(\"an `Out` parameter of `main` is named `out` (standard output) or `err` (standard error)\"); } if !is_name(name) { panic_display(\"a parameter of `main` is named by ASCII letters, digits and `_`, at most 64 bytes\"); } Param { name, kind } }",
+        "{ if (match kind { Kind::Out => true, Kind::Args | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Dir(_) | Kind::Net | Kind::Env | Kind::Everything | Kind::Whole(_) => false }) && !same(name, \"out\") && !same(name, \"err\") { panic_display(\"an `Out` parameter of `main` is named `out` (standard output) or `err` (standard error)\"); } if !is_name(name) { panic_display(\"a parameter of `main` is named by ASCII letters, digits and `_`, at most 64 bytes\"); } Param { name, kind } }",
     );
     w.strukt("Manifest", &[("params", "&[Param]")]);
     w.stat("MANIFEST", "Manifest", "Manifest { params: &[param_new(\"io\", IO_KIND)] }");
@@ -1060,7 +1080,9 @@ fn arithmetic_oracle(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         (Ok(g), Some(w)) if g == w => Ok(()),
         (Err(_), None) => Ok(()),
         (Ok(g), None) => Err(Broke::Oracle(std::format!("an overflow answered {g:#x} where the language makes it an error: {}", case_text(&c)))),
-        (got, want) => Err(Broke::Oracle(std::format!("the evaluator differs from direct computation: {got:?} against {want:?}: {}", case_text(&c)))),
+        (got @ (Ok(_) | Err(_)), want @ Some(_)) => {
+            Err(Broke::Oracle(std::format!("the evaluator differs from direct computation: {got:?} against {want:?}: {}", case_text(&c))))
+        }
     }
 }
 
@@ -1103,7 +1125,7 @@ fn control_pointer_comparison_answered_is_caught() {
         match value_of_planted(&w, &mut layout, &mut codes, k, &mut ground, plant, alloc) {
             Err(ConstError { refusal: Refusal::PointerCompare, .. }) => Ok(()),
             Ok(Answer::Done(r)) => Err(Broke::Oracle(std::format!("pointer comparison answered {}", int_of(&r)))),
-            other => Err(Broke::Harness(std::format!("{other:?}"))),
+            other @ (Ok(Answer::Need(_)) | Err(_)) => Err(Broke::Harness(std::format!("{other:?}"))),
         }
     });
 }
@@ -1137,7 +1159,7 @@ fn control_discriminant_of_the_wrong_variant_is_caught() {
             match discriminant_with_plant(&w, e, v as u32, plant, blaze_own::testing::heap().alloc()) {
                 Ok(Answer::Done(got)) if got == want => {}
                 Ok(Answer::Done(got)) => return Err(Broke::Oracle(std::format!("wrong discriminant for variant {v}: {got}, the rule gives {want}"))),
-                other => return Err(Broke::Harness(std::format!("{other:?}"))),
+                other @ (Ok(Answer::Need(_)) | Err(_)) => return Err(Broke::Harness(std::format!("{other:?}"))),
             }
         }
         Ok(())
@@ -2040,7 +2062,8 @@ fn dyn_trait_unsizing_coercions_produce_vtable_relocs() {
             Ok((item == self.item).then_some(self.typed))
         }
         fn fn_kind(&self, item: ItemKey) -> FnKind {
-            if let Some(&(_, adt)) = self.ctors.iter().find(|&&(ctor, _)| ctor == item) {
+            let constructor = self.ctors.iter().find(|&&(ctor, _)| ctor == item);
+            if let Some(&(_, adt)) = constructor {
                 FnKind::Ctor { adt, variant: 0 }
             } else {
                 FnKind::NotConst
@@ -2690,4 +2713,51 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     let err6 = w6.eval("K_NC").expect_err("non-const fn must fail with NotConstFn");
     assert!(err6.refusal == Refusal::NotConstFn { item: plain });
     let _ = caller;
+}
+
+#[test]
+fn invalid_widths_and_signed_division_boundaries_are_refused() {
+    use blaze_typeck::BinOp;
+    for width in [0, 129, u32::MAX] {
+        assert!(matches!(
+            int_binop(BinOp::Shl, 1, 0, width, false, (8, false), Plant::None),
+            Err(Refusal::Malformed { .. })
+        ));
+    }
+    for (op, expected) in [(BinOp::Div, Op::Div), (BinOp::Rem, Op::Rem)] {
+        assert_eq!(
+            int_binop(op, 1u128 << 127, u128::MAX, 128, true, (128, true), Plant::None),
+            Err(Refusal::Overflow { op: expected })
+        );
+    }
+    // Nonzero padding does not make a zero divisor nonzero.
+    for signed in [false, true] {
+        assert_eq!(int_binop(BinOp::Div, 1, 256, 8, signed, (8, signed), Plant::None), Err(Refusal::DivByZero));
+        assert_eq!(int_binop(BinOp::Rem, 1, 256, 8, signed, (8, signed), Plant::None), Err(Refusal::RemByZero));
+    }
+    assert!(matches!(
+        int_binop(BinOp::Shr, 1, 128, 128, false, (32, false), Plant::None),
+        Err(Refusal::ShiftTooFar { amount: 128, bits: 128 })
+    ));
+}
+
+#[test]
+fn long_float_literal_rounds_without_truncating() {
+    let literal = std::format!("0.{}5e129", "0".repeat(128));
+    assert_eq!(int("f64", &literal), Ok(u128::from(5.0f64.to_bits())));
+}
+
+#[test]
+fn identity_float_cast_preserves_signaling_nan_bits() {
+    let half = PNode::Float(blaze_typeck::FloatTy::F16);
+    assert_eq!(crate::arith::num_cast(half, half, 0x7c01), Ok(0x7c01));
+}
+
+#[test]
+fn missing_literal_ranges_are_absent() {
+    let expr = blaze_typeck::ExprId(0);
+    let pat = blaze_typeck::PatId(0);
+    let lits = crate::Lits { text: "1", exprs: (&[expr], &[]), pats: (&[pat], &[]) };
+    assert_eq!(lits.expr(expr), None);
+    assert_eq!(lits.pat(pat), None);
 }

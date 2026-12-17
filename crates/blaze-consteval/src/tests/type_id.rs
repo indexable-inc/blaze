@@ -148,8 +148,8 @@ fn a_fn_pointer_type_is_described() {
     let opt = w.ty("OptFnPtr");
     w.intrinsic("type_id", 1, &[], tid, Intrinsic::TypeId);
     w.intrinsic("type_id_function_ptr", 0, &[tid], opt, Intrinsic::TypeIdFunctionPtr);
-    w.konst("UNSAFE_C_INPUTS", "usize", "match type_id_function_ptr(type_id::<unsafe extern \"C\" fn(u8, u16) -> u32>()) { OptFnPtr::Some(f) => if f.is_unsafe { match f.abi { Abi::ExternC => match f.inputs { [_, _] => 2, _ => 400 }, _ => 100 } } else { 200 }, OptFnPtr::None => 300 }");
-    w.konst("RUST_SAFE", "usize", "match type_id_function_ptr(type_id::<fn() -> u8>()) { OptFnPtr::Some(f) => match f.abi { Abi::ExternRust => if f.is_unsafe { 1 } else { 0 }, _ => 100 }, OptFnPtr::None => 300 }");
+    w.konst("UNSAFE_C_INPUTS", "usize", "match type_id_function_ptr(type_id::<unsafe extern \"C\" fn(u8, u16) -> u32>()) { OptFnPtr::Some(f) => if f.is_unsafe { match f.abi { Abi::ExternC => match f.inputs { [_, _] => 2, _ => 400 }, Abi::Named(_) | Abi::ExternRust => 100 } } else { 200 }, OptFnPtr::None => 300 }");
+    w.konst("RUST_SAFE", "usize", "match type_id_function_ptr(type_id::<fn() -> u8>()) { OptFnPtr::Some(f) => match f.abi { Abi::ExternRust => if f.is_unsafe { 1 } else { 0 }, Abi::Named(_) | Abi::ExternC => 100 }, OptFnPtr::None => 300 }");
     w.konst("LEAF", "usize", "match type_id_function_ptr(type_id::<u64>()) { OptFnPtr::Some(_) => 1, OptFnPtr::None => 0 }");
     w.build();
     assert_eq!(eval_int(&mut w, "UNSAFE_C_INPUTS"), Ok(2));
@@ -264,7 +264,7 @@ fn type_id_reflection_intrinsics_and_write_bytes_evaluate() {
     w.intrinsic("assert_zero_valid", 1, &[], unit, Intrinsic::AssertZeroValid);
     w.enum_("Empty", None, &[]);
 
-    w.konst("PAIR_IS_STRUCT", "bool", "match type_id_type_of(type_id::<Pair>()).kind { TypeKind::Struct => true, _ => false }");
+    w.konst("PAIR_IS_STRUCT", "bool", "match type_id_type_of(type_id::<Pair>()).kind { TypeKind::Struct => true, TypeKind::Tuple | TypeKind::Array | TypeKind::Slice | TypeKind::Enum | TypeKind::Union | TypeKind::Bool | TypeKind::Char | TypeKind::Int | TypeKind::Float | TypeKind::Reference | TypeKind::Pointer | TypeKind::FnPtr | TypeKind::Other => false }");
     w.konst("E_VARIANTS", "usize", "type_id_variants(type_id::<E>())");
     w.konst("PAIR_FIELDS", "usize", "type_id_fields(type_id::<Pair>(), 0)");
     w.konst("PAIR_F1_OFF", "usize", "field_representing_type_offset(type_id_field_representing_type(type_id::<Pair>(), 0, 1))");
