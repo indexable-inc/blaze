@@ -9,7 +9,7 @@
 //! each one element. Malformed input is a typed refusal ([`NotAnAdt::Syntax`]) naming the
 //! element, never a silent cut.
 
-use core::ops::Range;
+use core::{mem::size_of, ops::Range};
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
@@ -18,6 +18,7 @@ use parser::SyntaxKind;
 
 use crate::{
     extent::{ExtentError, Tree},
+    limit::OUTPUT_BYTES,
     tokens::{Delim, Raw, Spacing, TokenKind, TokenStream},
 };
 
@@ -231,10 +232,10 @@ fn read_in<'a>(stream: &TokenStream<'_>) -> Result<Adt<'a>, NotAnAdt> using allo
     let mut adt = Adt {
         name,
         kind,
-        variants: guard(Vec::with_capacity(variant_cap), alloc),
-        fields: guard(Vec::with_capacity(field_cap), alloc),
-        params: guard(Vec::with_capacity(param_cap), alloc),
-        predicates: guard(Vec::with_capacity(predicate_cap), alloc),
+        variants: guard(Vec::with_capacity(variant_cap.min(OUTPUT_BYTES / size_of::<Variant>())), alloc),
+        fields: guard(Vec::with_capacity(field_cap.min(OUTPUT_BYTES / size_of::<Field>())), alloc),
+        params: guard(Vec::with_capacity(param_cap.min(OUTPUT_BYTES / size_of::<Param>())), alloc),
+        predicates: guard(Vec::with_capacity(predicate_cap.min(OUTPUT_BYTES / size_of::<Range<usize>>())), alloc),
         assoc: guard(Vec::new(), alloc),
         packed,
         immovable,
@@ -431,7 +432,7 @@ impl Reader<'_, '_> {
                 qualified = true;
             }
             let first = t.child(path, SyntaxKind::PATH_SEGMENT).and_then(|segment| t.children(segment).next());
-            let named = first.is_some_and(|f| t.kind(f) == SyntaxKind::NAME_REF && is_type_param(t.token(f)));
+            let named = first.map_or(false, |f| t.kind(f) == SyntaxKind::NAME_REF && is_type_param(t.token(f)));
             if qualified && named {
                 assoc.push(t.range(node));
             }

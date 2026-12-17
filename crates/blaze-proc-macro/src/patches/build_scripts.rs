@@ -219,7 +219,7 @@ pub fn audited_archive(crate_name: &str, version: &str) -> Option<&'static str> 
 /// These recipes require the complete published package and dependency checks.
 /// A source-only retry cannot prove that the manifest and file set are intact.
 pub fn requires_archive(name: &str) -> bool {
-    registry_entry(PatchKind::BuildScript, name).is_some_and(|entry| {
+    registry_entry(PatchKind::BuildScript, name).map_or(false, |entry| {
         matches!(entry.crate_name, "crossbeam-deque" | "crossbeam-epoch" | "zmij" | "encoding_rs")
     })
 }

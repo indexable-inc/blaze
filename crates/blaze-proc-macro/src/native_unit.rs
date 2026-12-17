@@ -382,7 +382,7 @@ pub const COMPTIME_TRACED_MARKER_FILE: &str = "comptime-traced";
 pub fn module_has_comptime_transport(module_dir: &str) -> bool {
     let dir = Path::new(module_dir);
     [crate::comptime_script::INPROC_SCRIPT_LIB_FILE, COMPTIME_TRACED_MARKER_FILE]
-        .iter().any(|name| symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()))
+        .iter().any(|name| symlink_metadata(dir.join(name)).map_or(false, |meta| meta.is_file()))
 }
 
 /// Reads `<module_dir>/safety` into a [`PublishedSafetyKind`]. Missing files return
@@ -953,7 +953,7 @@ fn fresh_folder_on(
     let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
     let marker = ".blaze-made";
     let made: [(String, std::vec::Vec<u8>); 1] = [(marker.to_owned(), std::vec::Vec::new())];
-    let all = if files.is_empty() { &made[..] } else { files };
+    let all = if files.is_empty() { made.as_slice() } else { files };
     for (name, bytes) in all {
         let under = format!("{rel}/{name}");
         let path = bstd::path::Path::new(&under).map_err(|_| failed(format!("{name}: not a relative path")))?;
@@ -1149,7 +1149,7 @@ pub fn source_outputs<'a>(
     use crate::patches::inproc_eval::{BailReason, InprocOutcome};
     let Some(unit) = graph.units.get(script.index()) else { return InprocOutcome::Bail(BailReason::Unsupported) };
     let Some(serves) = crate::script_unit::served(graph, script) else { return InprocOutcome::Bail(BailReason::Unsupported) };
-    let served = &graph.units[serves.index()];
+    let Some(served) = graph.units.get(serves.index()) else { return InprocOutcome::Bail(BailReason::Unsupported) };
     // No metadata or dependency mounts are available here. Reject even an
     // unresolved edge instead of constructing a partial environment.
     if !unit.deps.is_empty() || unit.links.is_some() || served.links.is_some()
@@ -1245,7 +1245,7 @@ pub(crate) fn native_outputs_in<'a>(
     let module_digest = blaze_sha256::digest(&read_file(native.fs_root, &module, "script.bin")?);
     if setting.producer.is_some() {
         let recorded = read_file(native.fs_root, &module, "bin-sha256")?;
-        if !core::str::from_utf8(&recorded).is_ok_and(|sha| blaze_hex::is_encoding(sha.trim(), &module_digest)) {
+        if !core::str::from_utf8(&recorded).map_or(false, |sha| blaze_hex::is_encoding(sha.trim(), &module_digest)) {
             return Err(NativeUnitError::Read {
                 path: program,
                 why: "the native build script no longer matches bin-sha256".to_owned(),
@@ -2069,7 +2069,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
             }
         };
         let (sub_dirs, sub_files) = walk_tree(&pkg_cap, alloc)?;
-        let mut out = GuardedVec::with_capacity(1 + sub_dirs.len() + sub_files.len());
+        let mut out = GuardedVec::with_capacity((1 + sub_dirs.len() + sub_files.len()).min(4096));
         out.push(("dir:", GuardedString::from_str(pkg_rel), pkg_listing));
         for sub in sub_dirs.iter() {
             let sub_rel = join_rel(pkg_rel, sub.0.as_str());

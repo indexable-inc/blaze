@@ -380,9 +380,14 @@ impl<'a> TracedGrantBacking<'a> {
             env_pairs.sort_by(|(left, _), (right, _)| left.0.as_str().cmp(right.0.as_str()));
             let mut kept = 0;
             for read in 0..env_pairs.len() {
-                if kept > 0 && env_pairs[kept - 1].0.0.as_str() == env_pairs[read].0.0.as_str() {
-                    env_pairs.swap(kept - 1, read);
-                } else {
+                let Some([entry, tail @ ..]) = env_pairs.as_slice().get(read..) else {
+                    return Err(ComptimeScriptError::Grants {
+                        package: package.to_owned(),
+                        why: "missing sorted environment entry".to_owned(),
+                    });
+                };
+                // Keep the last value in each stable run. Earlier swaps only touch the prefix.
+                if !matches!(tail.first(), Some(next) if entry.0.0.as_str() == next.0.0.as_str()) {
                     env_pairs.swap(kept, read);
                     kept += 1;
                 }
@@ -458,7 +463,10 @@ impl<'g, 'a> TracedGrantSlices<'g, 'a> {
                 package: package.to_owned(),
                 why: format!("output limit {} exceeds the host's u32 byte count", limits.output),
             })?,
-            most_log: STDERR_CAP as u32,
+            most_log: u32::try_from(STDERR_CAP).map_err(|_| ComptimeScriptError::Grants {
+                package: package.to_owned(),
+                why: "stderr limit exceeds the host's u32 byte count".to_owned(),
+            })?,
             most_files: limits.out_dir_files,
             most_file_bytes: limits.out_dir_bytes,
         };
@@ -781,7 +789,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                         // A traced spawn exposes stdout to the guest. The verdict table
                         // and checker cannot supply compiler-generated artifact bytes.
                         if compile.out == Some("-") || args_refs.iter().enumerate().any(|(index, arg)| {
-                            (arg.starts_with("--emit=") || (index > 0 && args_refs[index - 1] == "--emit"))
+                            (arg.starts_with("--emit=") || index.checked_sub(1).and_then(|i| args_refs.get(i)).copied() == Some("--emit"))
                                 && arg.split(',').any(|kind| kind.ends_with("=-"))
                         }) {
                             return Err(refused("rustc probe requested an artifact on stdout".to_owned()));
@@ -1099,11 +1107,11 @@ fn convert_done_reads<P: Planted<ComptimePlant>>(
         reads.push(read.clone());
     }
     reads.sort_by(|a, b| a.subject.cmp(&b.subject));
-    for pair in reads.windows(2) {
-        if pair[0].subject == pair[1].subject && pair[0].digest != pair[1].digest {
+    for (left, right) in reads.iter().zip(reads.iter().skip(1)) {
+        if left.subject == right.subject && left.digest != right.digest {
             return Err(ComptimeScriptError::ReadDigest {
                 package: package.to_owned(),
-                subject: pair[0].subject.clone(),
+                subject: left.subject.clone(),
                 why: "different answers for the same replay subject".to_owned(),
             });
         }
@@ -1286,7 +1294,12 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
                     errno: i32::from(blaze_sys::Errno::Overflow.raw()),
                 })?;
                 if let Ok(info) = blaze_sys::seatbelt::child_usage(pid) {
-                    let instructions = info.words[blaze_sys::macos::RusageInfoV4::INSTRUCTIONS];
+                    let &instructions = info.words.get(blaze_sys::macos::RusageInfoV4::INSTRUCTIONS)
+                        .ok_or_else(|| ComptimeScriptError::Io {
+                            package: script.package.to_owned(),
+                            op: "child_usage(instructions)",
+                            errno: i32::from(blaze_sys::Errno::Overflow.raw()),
+                        })?;
                     if instructions > 0 {
                         host.step(now_ns, Event::Retired { instructions }).map_err(|error| {
                             ComptimeScriptError::HostProtocol { package: script.package.to_owned(), error }
@@ -1586,7 +1599,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
             };
             // Sys::environ puts previously read variables last in first-read order. The
             // spawn fact hashes the actual envp bytes, including this ordering.
-            let mut envp = Vec::with_capacity(words.as_bytes().len());
+            let mut envp = Vec::with_capacity(words.as_bytes().len().min(64 * 1024));
             let mut keys: Vec<&[u8]> = self.vars.iter().map(|(key, _)| key.as_bytes()).collect();
             keys.sort_unstable();
             for word in words.iter() {
@@ -2196,11 +2209,12 @@ fn spawn_confined_child(
 ) -> Result<blaze_core::linked::Started, ComptimeScriptError> {
     use blaze_roots::seatbelt::{MACOS_SYSTEM, SbplAccess, SbplRule, render_sbpl};
 
+    let [usr_lib, system, cryptex] = MACOS_SYSTEM;
     let rules = [
         SbplRule { path: program, subtree: false, access: SbplAccess::Exec },
-        SbplRule { path: MACOS_SYSTEM[0], subtree: true, access: SbplAccess::Read },
-        SbplRule { path: MACOS_SYSTEM[1], subtree: true, access: SbplAccess::Read },
-        SbplRule { path: MACOS_SYSTEM[2], subtree: true, access: SbplAccess::Read },
+        SbplRule { path: usr_lib, subtree: true, access: SbplAccess::Read },
+        SbplRule { path: system, subtree: true, access: SbplAccess::Read },
+        SbplRule { path: cryptex, subtree: true, access: SbplAccess::Read },
         SbplRule { path: "/dev/null", subtree: false, access: SbplAccess::Write },
     ];
     let profile = render_sbpl(rules.into_iter(), alloc).map_err(|e| ComptimeScriptError::Confinement {

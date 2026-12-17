@@ -286,7 +286,8 @@ impl DepViews {
             Served::Stored { inline, stored } => {
                 if !rel.is_empty() {
                     if let Ok(i) = inline.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
-                        return Ok(Some(Node::File(Cow::Owned(inline[i].1.to_vec()))));
+                        let (_, bytes) = inline.get(i).ok_or_else(|| format!("missing inline OUT_DIR file {rel}"))?;
+                        return Ok(Some(Node::File(Cow::Owned(bytes.to_vec()))));
                     }
                     if let Ok(i) = stored.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
                         let Some(area) = self.file_area.as_deref() else {
@@ -296,8 +297,8 @@ impl DepViews {
                             ));
                         };
                         let mut hex_buf = [0u8; 64];
-                        let digest = &stored[i].1;
-                        let hex = blaze_hex::encode_into(&digest[..], &mut hex_buf)
+                        let (_, digest) = stored.get(i).ok_or_else(|| format!("missing stored OUT_DIR digest for {rel}"))?;
+                        let hex = blaze_hex::encode_into(digest, &mut hex_buf)
                             .map_err(|err| format!("encoding stored OUT_DIR digest for {rel}: {err}"))?;
                         let read_err = |msg: &dyn fmt::Display, show_path: bool| {
                             let at = if show_path { format!(" ({})", area.join(hex).display()) } else { String::new() };
@@ -384,15 +385,15 @@ impl DepViews {
         for (at, mount) in self.mounts.iter().enumerate() {
             let len = mount.parts.len();
             if parts.len() >= len && mount.parts.iter().zip(parts).all(|(a, b)| a == b) {
-                return Some(Place::Dep { mount: at, rel: parts[len..].join("/") });
+                return Some(Place::Dep { mount: at, rel: parts.get(len..)?.join("/") });
             }
         }
         if !self.mounts.iter().any(|mount| mount.is_under(parts)) {
             return None;
         }
-        let mut entries: Vec<(Vec<u8>, Filetype)> = self.mounts.iter().filter(|m| m.is_under(parts)).map(|m| (m.parts[parts.len()].as_bytes().to_vec(), Filetype::Directory)).collect();
-        if parts.len() < own_out.len() && own_out[..parts.len()] == parts[..] {
-            entries.push((own_out[parts.len()].as_bytes().to_vec(), Filetype::Directory));
+        let mut entries: Vec<(Vec<u8>, Filetype)> = self.mounts.iter().filter(|m| m.is_under(parts)).filter_map(|m| m.parts.get(parts.len())).map(|name| (name.as_bytes().to_vec(), Filetype::Directory)).collect();
+        if let Some(name) = own_out.strip_prefix(parts).and_then(|rest| rest.first()) {
+            entries.push((name.as_bytes().to_vec(), Filetype::Directory));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries.dedup_by(|a, b| a.0 == b.0);
@@ -535,7 +536,7 @@ pub(crate) struct Resolved<'p, 'a> {
 /// `sight` sees that tree. Used by the wasm sandbox ([`view`]) and the native run
 /// ([`native::lay`]) alike; a value under neither tree of any candidate is refused by name.
 pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepProducer)], deps: &[DepMetadata<'p>]) -> Result<Resolved<'p, 'a>, DepViewError> using alloc: Alloc<'a> {
-    let mut values = GuardedVec::with_capacity(deps.len());
+    let mut values = GuardedVec::with_capacity(deps.len().min(4096));
     let mut serve = Scratch::new();
     for dep in deps {
         let direct = find(producers, dep.links).map_err(|_| DepViewError::NoProducer { links: dep.links.to_owned(), key: dep.key.to_owned() })?;
@@ -740,7 +741,9 @@ fn owned(node: Node<'_>) -> Node<'static> {
 impl ScriptSandbox {
     /// The stop for a write under the mount `mount` at `rel`.
     pub(super) fn dep_write(&mut self, mount: usize, rel: &str) -> Stop {
-        let mounted = &self.script.deps.mounts[mount];
+        let Some(mounted) = self.script.deps.mounts.get(mount) else {
+            return self.refuse(Refusal::Path(format!("unknown dependency mount {mount} for {rel}")));
+        };
         let (at, links) = (mounted.at(), mounted.links.clone());
         let path = if rel.is_empty() { at } else { format!("{at}/{rel}") };
         let whose = match mounted.served {
@@ -753,7 +756,9 @@ impl ScriptSandbox {
     /// Serve the operation through the mount whose grant the script used.
     fn dep_node(&mut self, mount: usize, rel: String, op: super::NodeRead) -> Result<Option<Node<'static>>, Stop> {
         let script = &self.script;
-        let mounted = &script.deps.mounts[mount];
+        let Some(mounted) = script.deps.mounts.get(mount) else {
+            return Err(self.refuse(Refusal::Path(format!("unknown dependency mount {mount} for {rel}"))));
+        };
         let found = match script.deps.lookup_node(mounted, &rel, &script.tree, true) {
             Ok(found) => found,
             Err(why) => return Err(self.refuse(Refusal::Path(why))),

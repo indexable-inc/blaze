@@ -137,9 +137,9 @@ fn member_end(stream: &TokenStream<'_>, mut at: usize, end: usize, method: bool)
         if is_punct(stream, at, ';') {
             return Ok(at);
         }
-        if let TokenKind::Open(delim) = stream.tokens()[at].kind {
+        if let Some(TokenKind::Open(delim)) = stream.tokens().get(at).map(|token| token.kind) {
             let close = stream.close_of(at).ok_or(Declined::Shape)?;
-            let macro_body = at.checked_sub(1).is_some_and(|before| is_punct(stream, before, '!'));
+            let macro_body = at.checked_sub(1).map_or(false, |before| is_punct(stream, before, '!'));
             if delim == Delim::Brace && (method || macro_body) {
                 return Ok(at);
             }
@@ -248,7 +248,7 @@ fn trait_impl(stream: &TokenStream<'_>, mut at: usize, end: usize) -> bool {
         }
         if is_punct(stream, at, '<') {
             at = find_top_level(stream, at + 1, end, &['>']);
-        } else if matches!(stream.tokens()[at].kind, TokenKind::Open(_)) {
+        } else if matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Open(_))) {
             let Some(close) = stream.close_of(at) else { return false };
             at = close;
         }
@@ -267,7 +267,7 @@ pub(crate) fn plan_async_trait(
         Some(args) if args.len() == 2
             && is_punct(args, 0, '?')
             && is_ident(args, 1, "Send")
-            && matches!(args.tokens()[1].kind, TokenKind::Ident { raw: Raw::No, .. }) => false,
+            && matches!(args.tokens().get(1).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. })) => false,
         Some(_) => return Err(Declined::Attribute),
     };
     let end = stream.len();
@@ -278,7 +278,7 @@ pub(crate) fn plan_async_trait(
     }
     parse_visibility(stream, &mut at, end);
     let body = (at + 1..end).find(|&at| {
-        matches!(stream.tokens()[at].kind, TokenKind::Open(Delim::Brace))
+        matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Open(Delim::Brace)))
             && stream.close_of(at) == Some(end - 1)
     }).ok_or(Declined::Shape)?;
     let kind = if is_ident(stream, at, "trait") {

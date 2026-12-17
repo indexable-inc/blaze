@@ -1,24 +1,26 @@
 use blaze_own::{Alloc, DropWith};
 use blaze_own::cap::Vec;
+use core::mem::ManuallyDrop;
 use crate::error::{StreamError, Table};
 
 // Storing a fn(T) would make the borrows inside T invariant, even if the
 // callback accepted every allocator lifetime. Keep only the owned pair.
 pub(crate) struct Guarded<'a, T: DropWith<Alloc<'a>>> {
-    pair: Option<(T, Alloc<'a>)>,
+    pair: ManuallyDrop<(T, Alloc<'a>)>,
 }
 
 pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
-    Guarded { pair: Some((value, alloc)) }
+    Guarded { pair: ManuallyDrop::new((value, alloc)) }
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> Drop for Guarded<'a, T> {
     fn drop(&mut self) {
-        let (value, alloc) = blaze_own::take_option(&mut self.pair)
-            .expect("guard holds its value until drop");
+        // SAFETY: guard initializes the private pair and only lends it until
+        // this sole take. ManuallyDrop prevents a second drop on unwind.
+        let (value, alloc) = unsafe { ManuallyDrop::take(&mut self.pair) };
         value.drop_with(alloc);
     }
 }
@@ -27,13 +29,13 @@ impl<'a, T: DropWith<Alloc<'a>>> core::ops::Deref for Guarded<'a, T> {
     type Target = (T, Alloc<'a>);
 
     fn deref(&self) -> &Self::Target {
-        self.pair.as_ref().expect("guard holds its value until drop")
+        &self.pair
     }
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> core::ops::DerefMut for Guarded<'a, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.pair.as_mut().expect("guard holds its value until drop")
+        &mut self.pair
     }
 }
 
@@ -111,13 +113,13 @@ impl<T> AsRef<[T]> for GuardedVec<'_, T> {
 
 impl<T: core::fmt::Debug> core::fmt::Debug for GuardedVec<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&self[..], f)
+        core::fmt::Debug::fmt(self.as_slice(), f)
     }
 }
 
 impl<T: PartialEq> PartialEq for GuardedVec<'_, T> {
     fn eq(&self, other: &Self) -> bool {
-        self[..] == other[..]
+        self.as_slice() == other.as_slice()
     }
 }
 

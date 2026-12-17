@@ -98,33 +98,26 @@ impl<'d> Def<'d> {
         Def { body: def.body(), params: def.params() }
     }
 
-    pub(crate) fn stream(self, tok: DefTok) -> &'d TokenStream<'d> {
-        match tok.0 & PARAMS {
-            0 => self.body,
-            _ => self.params.expect("a parameter token is of a definition with parameters"),
-        }
-    }
-
-    pub(crate) fn token(self, tok: DefTok) -> Token {
-        self.stream(tok).tokens()[tok.at()]
+    fn source(self, tok: DefTok) -> Option<(&'d TokenStream<'d>, &'d Token)> {
+        let stream = if tok.0 & PARAMS == 0 { self.body } else { self.params? };
+        Some((stream, stream.tokens().get(tok.at())?))
     }
 
     pub(crate) fn kind(self, tok: DefTok) -> TokenKind {
-        self.token(tok).kind
+        // A missing token is outside the level, just like the input view's end.
+        self.source(tok).map_or(TokenKind::Close(Delim::Invisible), |(_, token)| token.kind)
     }
 
     pub(crate) fn text(self, tok: DefTok) -> &'d str {
-        self.stream(tok).text_at(tok.at())
+        self.source(tok).map_or("", |(stream, token)| stream.text_of(token))
     }
 
-    /// [`Def::text`] as a [`WholeText`]: what a copy writes, with no UTF-8 check.
     pub(crate) fn whole(self, tok: DefTok) -> WholeText<'d> {
-        self.stream(tok).whole_at(tok.at())
+        WholeText::of(self.text(tok))
     }
 
     pub(crate) fn edition(self, tok: DefTok) -> Edition {
-        let stream = self.stream(tok);
-        stream.edition_of(stream.tokens()[tok.at()].ctx)
+        self.source(tok).map_or(Edition::E2021, |(stream, token)| stream.edition_of(token.ctx))
     }
 
     /// The character of a punctuation token; `'\0'` for any other.
@@ -140,8 +133,9 @@ impl<'d> Def<'d> {
     /// index is local to one stream, and roots of different editions still compare equal.
     fn name_hash(self, name: DefTok) -> u64 {
         let mut hash = Ident(self.text(name)).hash(0xcbf2_9ce4_8422_2325);
-        let mut ctx = self.token(name).ctx;
-        while let Some(mark) = opaque_node(self.stream(name), &mut ctx) {
+        let Some((stream, token)) = self.source(name) else { return hash };
+        let mut ctx = token.ctx;
+        while let Some(mark) = opaque_node(stream, &mut ctx) {
             hash = crate::tokens::hash_bytes(hash, &crate::tokens::hash_mark(mark).to_le_bytes());
         }
         hash
@@ -153,8 +147,8 @@ impl<'d> Def<'d> {
         if Ident(self.text(a)) != Ident(self.text(b)) {
             return false;
         }
-        let (sa, sb) = (self.stream(a), self.stream(b));
-        let (mut ca, mut cb) = (self.token(a).ctx, self.token(b).ctx);
+        let (Some((sa, a)), Some((sb, b))) = (self.source(a), self.source(b)) else { return false };
+        let (mut ca, mut cb) = (a.ctx, b.ctx);
         loop {
             let na = opaque_node(sa, &mut ca);
             let nb = opaque_node(sb, &mut cb);
@@ -434,7 +428,8 @@ pub fn rules_oracle(on: bool) {
 /// The oracle's counts since the process began: arms equal, arms different, arms left to the
 /// exact mode, calls no arm matched (the exact mode makes their diagnostic), calls.
 pub fn rules_oracle_counts() -> [u64; 5] {
-    core::array::from_fn(|at| ORACLE_COUNTS[at].load(Ordering::Relaxed))
+    let [equal, different, exact, missed, calls] = &ORACLE_COUNTS;
+    [equal, different, exact, missed, calls].map(|count| count.load(Ordering::Relaxed))
 }
 
 /// Compiles `def`, a `macro_rules!` or `macro`, in the definition's allocator.
@@ -496,10 +491,11 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
                 Ok(())
             }
             Err(Stop::Deep) => Err(refused(RulesLimit::Depth)),
+            Err(Stop::BinderCapacity) => Err(StreamError::TooLarge { table: Table::Tokens }.into()),
         }
     })?;
-    if program.error.is_none() {
-        program.dispatch.build(Def::of(def), &program.columns.0.arms);
+    if program.error.is_none() && !program.dispatch.build(Def::of(def), &program.columns.0.arms) {
+        return Err(StreamError::TooLarge { table: Table::Tokens }.into());
     }
     linear::nest(&mut program);
     Ok(program)
@@ -534,7 +530,12 @@ fn closes_in<'f>(
 ) -> Result<Guarded<'f, CapVec<u32>>, ExpandError> using alloc: Alloc<'f> {
     check_def_len(source, stream.len())?;
     let mut close = guard(CapVec::from_elem(NONE, stream.len()), alloc);
-    if let Some(token) = stream.check_groups(|start, end| close.0[start as usize] = end) {
+    let mut invalid = None;
+    let unbalanced = stream.check_groups(|start, end| match close.0.get_mut(start as usize) {
+        Some(slot) => *slot = end,
+        None => invalid = Some(start),
+    });
+    if let Some(token) = unbalanced.or(invalid) {
         return Err(ExpandError::Unbalanced { stream: source, token });
     }
     Ok(close)
@@ -548,11 +549,14 @@ enum Next<'c> {
 }
 
 /// Why compiling stopped: the definition's own error, a value of the program; or a nesting
-/// past [`DEPTH_BOUND`].
+/// past [`DEPTH_BOUND`], or a binder table that could not grow.
 enum Stop {
     Def(DefError),
     Deep,
+    BinderCapacity,
 }
+
+const INVALID_RULE: DefError = DefError::Message("invalid macro rule table");
 
 impl From<DefError> for Stop {
     fn from(error: DefError) -> Stop {
@@ -619,7 +623,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         let kind = self.kind(*c)?;
         let tok = c.tok();
         c.at = match kind {
-            TokenKind::Open(_) => c.src.close[c.at as usize] + 1,
+            TokenKind::Open(_) => c.src.close.get(c.at as usize)?.checked_add(1)?,
             TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
             | TokenKind::Close(_) => c.at + 1,
         };
@@ -632,7 +636,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         let tok = self.next(c)?;
         match self.def.kind(tok) {
             TokenKind::Open(_) => {
-                let close = c.src.close[open as usize];
+                let close = *c.src.close.get(open as usize)?;
                 Some((tok, Cur { src: c.src, at: open + 1, end: close }))
             }
             TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
@@ -680,7 +684,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             if let Err(stop) = self.rule(&mut c) {
                 match stop {
                     Stop::Def(e) => error = Some(e),
-                    Stop::Deep => return Err(Stop::Deep),
+                    Stop::Deep | Stop::BinderCapacity => return Err(stop),
                 }
                 break;
             }
@@ -759,11 +763,12 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 self.group_op(args_open, args, 0)?;
                 // Move the args group before the item group, fixing the groups' ends.
                 let moved = self.scratch.0.len() - at;
-                self.scratch.0[item..].rotate_left(item_ops);
+                let groups = self.scratch.0.get_mut(item..).ok_or(INVALID_RULE)?;
+                groups.rotate_left(item_ops);
                 let item_ops = crate::tokens::index(item_ops);
                 let moved = crate::tokens::index(moved);
                 let start = crate::tokens::index(item);
-                for op in &mut self.scratch.0[item..] {
+                for op in groups {
                     shift_end(op, item_ops, moved, start);
                 }
             }
@@ -781,9 +786,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         }
         self.pattern(inner, depth + 1)?;
         let end = crate::tokens::index(self.scratch.0.len());
-        if let Op::Group { end: slot, .. } = &mut self.scratch.0[at] {
-            *slot = end;
-        }
+        self.set_end(Mode::Pattern, at, end)?;
         Ok(at)
     }
 
@@ -794,14 +797,14 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         self.declarations.0.clear();
         self.binder_slots.0.clear();
         with alloc = self.program.columns.1 {
-            self.flatten();
+            self.flatten()?;
         }
         let binders = crate::tokens::index(self.declarations.0.len());
         self.program.binder_count += binders;
         with alloc = self.program.columns.1 {
             self.program.columns.0.locs.push(Loc::Eof);
         }
-        let first = self.first(locs);
+        let first = self.first(locs)?;
         let ops = crate::tokens::index(self.program.ops.len());
         self.template(rhs, 0)?;
         let ops_end = crate::tokens::index(self.program.ops.len());
@@ -812,7 +815,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
     }
 
     /// Number binders in flattened pattern order (including reordered attribute groups).
-    fn declare(&mut self, name: DefTok) -> u32 using alloc: Alloc<'_> {
+    fn declare(&mut self, name: DefTok) -> Result<u32, Stop> using alloc: Alloc<'_> {
         let def = self.def;
         let hash = def.name_hash(name);
         let rows = &mut self.declarations.0;
@@ -821,15 +824,16 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             slots,
             rows.len(),
             hash,
-            |i| rows[i].1,
-            |i| rows[i].1 == hash && def.same_name(rows[i].0, name),
+            |i| rows.get(i).map_or(0, |row| row.1),
+            |i| matches!(rows.get(i), Some(&(decl, stored)) if stored == hash && def.same_name(decl, name)),
             alloc,
         );
-        if slots[at] == 0 {
+        let slot = slots.get_mut(at).ok_or(Stop::BinderCapacity)?;
+        if *slot == 0 {
             rows.push((name, hash));
-            slots[at] = crate::tokens::index(rows.len());
+            *slot = crate::tokens::index(rows.len());
         }
-        slots[at] - 1
+        slot.checked_sub(1).ok_or(Stop::Def(INVALID_RULE))
     }
 
     /// Resolve each template reference as it is read, including inside `${concat(..)}`.
@@ -840,14 +844,13 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         }
         let hash = self.def.name_hash(name);
         let at = crate::tokens::row_slot(slots, hash, |i| {
-            let (decl, stored) = self.declarations.0[i];
-            stored == hash && self.def.same_name(decl, name)
+            matches!(self.declarations.0.get(i), Some(&(decl, stored)) if stored == hash && self.def.same_name(decl, name))
         });
-        slots[at].wrapping_sub(1)
+        slots.get(at).map_or(NONE, |slot| slot.wrapping_sub(1))
     }
 
     /// The scratch's pattern operations as matcher locations.
-    fn flatten(&mut self) using alloc: Alloc<'_> {
+    fn flatten(&mut self) -> Result<(), Stop> using alloc: Alloc<'_> {
         enum Close {
             Group(Delim),
             Repeat { rep: u32, body: u32 },
@@ -877,7 +880,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                         self.program.columns.0.locs.push(Loc::RepEnd(rep));
                         let after = crate::tokens::index(self.program.locs.len());
                         let vars_end = crate::tokens::index(self.program.rep_vars.len());
-                        let rep = &mut self.program.columns.0.reps[rep as usize];
+                        let rep = self.program.columns.0.reps.get_mut(rep as usize).ok_or(INVALID_RULE)?;
                         rep.body = body;
                         rep.after = after;
                         rep.vars_len = vars_end - rep.vars;
@@ -887,7 +890,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 continue;
             }
             let at = top.at;
-            match self.scratch.0[at] {
+            match *self.scratch.0.get(at).ok_or(INVALID_RULE)? {
                 Op::Tok(tok) => {
                     self.program.columns.0.locs.push(match self.def.kind(tok) {
                         TokenKind::Literal { .. } => Loc::Literal(tok),
@@ -906,7 +909,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 }
                 Op::Var { kind, name, spec, .. } => {
                     let binder = with alloc = Alloc::of(self.frame) {
-                        self.declare(name)
+                        self.declare(name)?
                     };
                     // Nested repetitions share slices of one declaration-order list.
                     if repetitions != 0 {
@@ -942,33 +945,34 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 | Op::Index { .. }
                 | Op::Len { .. }
                 | Op::Count { .. }
-                | Op::Concat { .. } => unreachable!("a pattern has no metavariable expressions"),
+                | Op::Concat { .. } => return Err(INVALID_RULE.into()),
             }
         }
+        Ok(())
     }
 
     /// What the first input token must be for the matcher at `locs` to match.
-    fn first(&self, locs: u32) -> First {
-        match self.program.locs[locs as usize] {
+    fn first(&self, locs: u32) -> Result<First, DefError> {
+        Ok(match *self.program.locs.get(locs as usize).ok_or(INVALID_RULE)? {
             Loc::Literal(tok) | Loc::Ident(tok) | Loc::Punct { at: tok, .. } => First::Token(tok),
             Loc::Crate(_) => First::Crate,
             Loc::Subtree(delim) if delim != Delim::Invisible => First::Group(delim),
             Loc::Eof => First::Empty,
             Loc::Var { .. } | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_)
             | Loc::RepStart(_) | Loc::RepEnd(_) => First::Any,
-        }
+        })
     }
 
     /// rustc's check that no repetition of the arm's pattern can match no tokens.
     fn validate(&self, arm: usize) -> Result<(), DefError> {
-        let start = self.program.arms[arm].locs as usize;
+        let start = self.program.arms.get(arm).ok_or(INVALID_RULE)?.locs as usize;
         let mut at = start;
         loop {
-            match self.program.locs[at] {
+            match *self.program.locs.get(at).ok_or(INVALID_RULE)? {
                 Loc::Eof => return Ok(()),
                 Loc::RepStart(rep) => {
-                    let rep = self.program.reps[rep as usize];
-                    if rep.sep == NONE && self.empty_body(rep) {
+                    let rep = *self.program.reps.get(rep as usize).ok_or(INVALID_RULE)?;
+                    if rep.sep == NONE && self.empty_body(rep)? {
                         return Err(DefError::EmptyRepetition);
                     }
                 }
@@ -981,25 +985,25 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
 
     /// Whether every top-level place of `rep`'s body is a `vis` or a repetition that may match
     /// nothing (an empty body too).
-    fn empty_body(&self, rep: Rep) -> bool {
+    fn empty_body(&self, rep: Rep) -> Result<bool, DefError> {
         let mut at = rep.body as usize;
-        let end = rep.after as usize - 1;
+        let end = (rep.after as usize).checked_sub(1).ok_or(INVALID_RULE)?;
         while at < end {
-            match self.program.locs[at] {
+            match *self.program.locs.get(at).ok_or(INVALID_RULE)? {
                 Loc::Var { kind: Some(Frag::Vis), .. } => at += 1,
                 Loc::RepStart(inner) => {
-                    let inner = self.program.reps[inner as usize];
+                    let inner = *self.program.reps.get(inner as usize).ok_or(INVALID_RULE)?;
                     if inner.kind == RepKind::OneOrMore {
-                        return false;
+                        return Ok(false);
                     }
                     at = inner.after as usize;
                 }
                 Loc::Literal(_) | Loc::Ident(_) | Loc::Crate(_) | Loc::Punct { .. }
                 | Loc::Var { .. } | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_)
-                | Loc::RepEnd(_) | Loc::Eof => return false,
+                | Loc::RepEnd(_) | Loc::Eof => return Ok(false),
             }
         }
-        true
+        Ok(true)
     }
 
     /// Reads a pattern into the scratch.
@@ -1032,7 +1036,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             if c.is_empty() {
                 let Some((outer, at)) = open.pop() else { return Ok(()) };
                 let end = self.ops_len(mode);
-                self.set_end(mode, at, end);
+                self.set_end(mode, at, end)?;
                 c = outer;
                 continue;
             }
@@ -1078,7 +1082,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             return None;
         }
         let (_, mut inside) = self.expect_group(&mut at)?;
-        let doc = self.expect_ident(&mut inside, false).is_some_and(|tok| self.def.text(tok) == "doc");
+        let doc = self.expect_ident(&mut inside, false).map_or(false, |tok| self.def.text(tok) == "doc");
         let eq = doc && self.expect_char(&mut inside, &['=']);
         let lit = eq
             && matches!(
@@ -1112,23 +1116,24 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         })
     }
 
-    fn set_end(&mut self, mode: Mode, at: usize, end: u32) {
+    fn set_end(&mut self, mode: Mode, at: usize, end: u32) -> Result<(), DefError> {
         let op = match mode {
-            Mode::Pattern => &mut self.scratch.0[at],
-            Mode::Template => &mut self.program.columns.0.ops[at],
-        };
+            Mode::Pattern => self.scratch.0.get_mut(at),
+            Mode::Template => self.program.columns.0.ops.get_mut(at),
+        }.ok_or(INVALID_RULE)?;
         match op {
             Op::Group { end: slot, .. } | Op::Repeat { end: slot, .. } => *slot = end,
             Op::Tok(_) | Op::Crate(_) | Op::Puncts { .. } | Op::Var { .. }
             | Op::Ignore { .. } | Op::Index { .. } | Op::Len { .. }
-            | Op::Count { .. } | Op::Concat { .. } => unreachable!("only groups and repetitions have an end"),
+            | Op::Count { .. } | Op::Concat { .. } => return Err(INVALID_RULE),
         }
+        Ok(())
     }
 
     /// Reads one operation at `c`; a group or a repetition is pushed itself and its body given
     /// back to read, any other operation is given back to push.
     fn next_op(&mut self, c: &mut Cur<'f>, mode: Mode) -> Result<Next<'f>, Stop> {
-        let kind = self.kind(*c).expect("`next_op` is called before a token");
+        let kind = self.kind(*c).ok_or(INVALID_RULE)?;
         let tok = c.tok();
         match kind {
             TokenKind::Punct { char: '$', .. } => {
@@ -1139,7 +1144,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 let second_tok = c.tok();
                 match second {
                     TokenKind::Open(delim) => {
-                        let (_, inner) = self.expect_group(c).expect("the token opens a group");
+                        let (_, inner) = self.expect_group(c).ok_or(INVALID_RULE)?;
                         match delim {
                             Delim::Paren => {
                                 let (sep, kind) = self.repeat_kind(c)?;
@@ -1197,17 +1202,17 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 Ok(Next::Op(Op::Tok(tok)))
             }
             TokenKind::Punct { .. } => {
-                let len = self.glued(*c).expect("the token is punctuation");
+                let len = self.glued(*c).ok_or(INVALID_RULE)?;
                 c.at += u32::from(len);
                 Ok(Next::Op(Op::Puncts { at: tok, len }))
             }
             TokenKind::Open(delim) => {
-                let (open, inner) = self.expect_group(c).expect("the token opens a group");
+                let (open, inner) = self.expect_group(c).ok_or(INVALID_RULE)?;
                 let close = DefTok(inner.end | inner.src.base);
                 let at = self.push_op(mode, Op::Group { delim, open, close, end: 0 });
                 Ok(Next::Open { at, inner })
             }
-            TokenKind::Close(_) => unreachable!("a level's cursor ends before its close"),
+            TokenKind::Close(_) => Err(INVALID_RULE.into()),
         }
     }
 
@@ -1245,7 +1250,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             Some(TokenKind::Ident { .. }) => Sep::Ident(tok),
             Some(TokenKind::Literal { .. }) => Sep::Literal(tok),
             Some(TokenKind::Punct { char, spacing }) => {
-                let len = self.glued(*c).expect("the token is punctuation");
+                let len = self.glued(*c).ok_or(INVALID_RULE)?;
                 c.at += u32::from(len);
                 return Ok(match (len, char) {
                     (1, '*') => Ok(RepKind::ZeroOrMore),
@@ -1449,7 +1454,9 @@ pub(crate) fn write_literal(
         LitKind::ByteStrRaw(hashes) => ("br", hashes, "\""),
         LitKind::CStrRaw(hashes) => ("cr", hashes, "\""),
     };
-    let (inside, suffix) = text.split_at(text.len() - suffix_len as usize);
+    let boundary = text.len().checked_sub(suffix_len as usize).ok_or(fmt::Error)?;
+    let inside = text.get(..boundary).ok_or(fmt::Error)?;
+    let suffix = text.get(boundary..).ok_or(fmt::Error)?;
     f.write_str(prefix)?;
     for _ in 0..hashes {
         f.write_char('#')?;
@@ -1499,9 +1506,12 @@ pub(crate) enum CallError {
     UnexpectedToken(At),
 }
 
-/// The engine's refusal of a call past a bound.
+/// The engine refused a call at a limit or found an invalid matcher state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Bound(pub(crate) RulesLimit);
+pub(crate) enum Bound {
+    Limit(RulesLimit),
+    Invalid,
+}
 
 /// Counts the steps of one call.
 pub(crate) struct Budget {
@@ -1519,7 +1529,7 @@ impl Budget {
     pub(crate) fn charge(&mut self, steps: u64) -> Result<(), Bound> {
         if steps > STEP_BOUND || self.steps > STEP_BOUND - steps {
             self.steps = STEP_BOUND + 1;
-            return Err(Bound(RulesLimit::Steps));
+            return Err(Bound::Limit(RulesLimit::Steps));
         }
         self.steps += steps;
         Ok(())
@@ -1544,11 +1554,12 @@ pub(crate) fn expand(
         CallKind::Derive { .. } => Style::Derive,
     };
     let (def, content) = (Def::of(out.def), out.def.content());
-    let refused = |Bound(bound): Bound, out: &Out<'_, '_>| ExpandError::RulesBound {
+    let refused = |bound: RulesLimit, out: &Out<'_, '_>| ExpandError::RulesBound {
         bound,
         def: content,
         call: Some(call_key(out.def, out.call)),
     };
+    let start = out.exp.tokens.mark();
     let result = task(Tag::Expand, |frame| {
         let mut engine = Engine::new_in(program, def, frame);
         let view = match input::View::new_in(call, frame) {
@@ -1560,7 +1571,14 @@ pub(crate) fn expand(
     match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error),
-        Err(bound) => Err(refused(bound, out)),
+        Err(Bound::Limit(bound)) => Err(refused(bound, out)),
+        Err(Bound::Invalid) => {
+            out.exp.tokens.truncate(start);
+            out.exp.origins.truncate(start.tokens);
+            let message = out.note("invalid macro matcher state")?;
+            out.diagnose(Diagnostic::BadDefinition { message });
+            Ok(())
+        }
     }
 }
 
@@ -1587,7 +1605,7 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         mut view: input::View<'_, 'f>,
     ) -> Result<Result<(), ExpandError>, Bound> {
         if view.depth > DEPTH_BOUND {
-            return Err(Bound(RulesLimit::Depth));
+            return Err(Bound::Limit(RulesLimit::Depth));
         }
         if !self.program.dispatch.has(style) {
             let rules = crate::tokens::index(self.program.arms.len());
@@ -1599,12 +1617,13 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         let start = out.exp.tokens.mark();
         let mut lin = linear::Linear::new_in(self.program, self.frame);
         let oracle = ORACLE.load(Ordering::Relaxed);
+        let [_, _, exact_count, missed_count, calls] = &ORACLE_COUNTS;
         if oracle {
-            ORACLE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+            calls.fetch_add(1, Ordering::Relaxed);
         }
         let mut candidates = self.program.dispatch.candidates(self.def, &self.program.arms, style, &view);
         while let Some(idx) = candidates.next() {
-            let arm = self.program.arms[idx];
+            let arm = *self.program.arms.get(idx).ok_or(Bound::Invalid)?;
             if arm.style != style || !view.admits(self.def, arm.first) {
                 continue;
             }
@@ -1612,7 +1631,7 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
             if oracle {
                 match outcome {
                     linear::Outcome::Exact => {
-                        ORACLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                        exact_count.fetch_add(1, Ordering::Relaxed);
                     }
                     linear::Outcome::Matched | linear::Outcome::Failed | linear::Outcome::Ambiguous(_) => {
                         let checked = self.oracle_arm(
@@ -1633,7 +1652,7 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
             let written = match resolved {
                 linear::Outcome::Failed => continue,
                 linear::Outcome::Ambiguous(at) => return Ok(Self::ambiguity(out, at)),
-                linear::Outcome::Exact => unreachable!("the exact matcher decides every arm"),
+                linear::Outcome::Exact => return Err(Bound::Invalid),
                 linear::Outcome::Matched if exact => {
                     transcribe::transcribe(self, &arm, &view, &scratch.bindings.0, out, &mut tx)?
                 }
@@ -1657,12 +1676,12 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         // No arm matched. Try every arm of this style in exact mode to diagnose the
         // closest failure. Only its rank and first error survive the next match.
         if oracle {
-            ORACLE_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            missed_count.fetch_add(1, Ordering::Relaxed);
         }
         let mut track = failure::Tracker::new(self.budget.steps);
         let mut best: Option<((usize, Reverse<usize>), matcher::MatchError)> = None;
         for idx in 0..self.program.arms.len() {
-            let arm = self.program.arms[idx];
+            let arm = *self.program.arms.get(idx).ok_or(Bound::Invalid)?;
             if arm.style != style {
                 continue;
             }
@@ -1672,14 +1691,14 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
             if let linear::Outcome::Ambiguous(at) = outcome {
                 return Ok(Self::ambiguity(out, at));
             }
-            let error = scratch.err.expect("the first matching arm committed the call");
+            let error = scratch.err.ok_or(Bound::Invalid)?;
             let rank = (scratch.unmatched, Reverse(scratch.bound));
             if best.map_or(true, |(prev, _)| rank < prev) {
                 best = Some((rank, error));
             }
         }
         let rules = crate::tokens::index(self.program.arms.len());
-        let (_, best) = best.expect("an arm of the style was tried");
+        let (_, best) = best.ok_or(Bound::Invalid)?;
         let error = match best {
             matcher::MatchError::Fragment(error) => error,
             matcher::MatchError::Built(_) | matcher::MatchError::Expected { .. } => {
@@ -1745,14 +1764,18 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
                 && origins.as_slice() == out.exp.origins.as_slice();
             tx.truncate(out, start);
         }
-        ORACLE_COUNTS[if equal { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+        let [same, different, ..] = &ORACLE_COUNTS;
+        let counter = if equal { same } else { different };
+        counter.fetch_add(1, Ordering::Relaxed);
         Ok(Ok(()))
     }
 
     /// The text of a kept parser message.
     pub(crate) fn parser_text(&self, start: u32, len: u32) -> &str {
-        let bytes = &self.parser_texts.0[start as usize..(start + len) as usize];
-        core::str::from_utf8(bytes).expect("a parser message is kept whole")
+        let invalid = "invalid macro parser message";
+        let Some(end) = start.checked_add(len) else { return invalid };
+        let Some(bytes) = self.parser_texts.0.get(start as usize..end as usize) else { return invalid };
+        core::str::from_utf8(bytes).unwrap_or(invalid)
     }
 
     /// Keeps a parser message for the error that names it.
@@ -1806,7 +1829,7 @@ impl fmt::Display for MsgText<'_, '_, '_, '_> {
             Msg::ExpectedLiteral(tok) => {
                 f.write_str("expected literal: `")?;
                 let TokenKind::Literal { kind, suffix_len, .. } = def.kind(tok) else {
-                    unreachable!("a literal location is a literal")
+                    return Err(fmt::Error);
                 };
                 write_literal(f, kind, def.text(tok), suffix_len)?;
                 f.write_str("`")

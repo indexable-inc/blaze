@@ -230,7 +230,8 @@ pub(crate) fn insert<T>(files: &mut Vec<Option<T>>, opened: T) -> Answer<u32> {
 }
 
 pub(crate) fn slot_mut<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut Option<T>> {
-    slots.get_mut(fd.checked_sub(ROOT_FD + 1)? as usize)
+    let Ok(at) = usize::try_from(fd.checked_sub(ROOT_FD + 1)?) else { return None };
+    slots.get_mut(at)
 }
 
 pub(crate) fn opened<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut T> {
@@ -238,9 +239,11 @@ pub(crate) fn opened<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut T> {
 }
 
 pub(crate) fn read_bytes(bytes: &[u8], pos: &mut u64, into: &mut [u8]) -> Answer<usize> {
-    let at = (*pos).min(bytes.len() as u64) as usize;
-    let n = into.len().min(bytes.len() - at);
-    into[..n].copy_from_slice(&bytes[at..at + n]);
+    let Ok(at) = usize::try_from(*pos) else { return Ok(Ok(0)) };
+    let Some(rest) = bytes.get(at..) else { return Ok(Ok(0)) };
+    let n = into.len().min(rest.len());
+    let (Some(dst), Some(src)) = (into.get_mut(..n), rest.get(..n)) else { return Ok(Err(Errno::INVAL)) };
+    dst.copy_from_slice(src);
     *pos += n as u64;
     Ok(Ok(n))
 }
@@ -253,8 +256,9 @@ pub(crate) fn seek(pos: &mut u64, size: u64, offset: i64, whence: u32) -> Answer
         _ => return Ok(Err(Errno::INVAL)),
     };
     let Ok(base) = i64::try_from(base) else { return Ok(Err(Errno::OVERFLOW)) };
-    let Some(new) = base.checked_add(offset).filter(|it| *it >= 0) else { return Ok(Err(Errno::INVAL)) };
-    *pos = new as u64;
+    let Some(new) = base.checked_add(offset) else { return Ok(Err(Errno::INVAL)) };
+    let Ok(new) = u64::try_from(new) else { return Ok(Err(Errno::INVAL)) };
+    *pos = new;
     Ok(Ok(*pos))
 }
 

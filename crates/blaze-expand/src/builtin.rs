@@ -102,13 +102,6 @@ struct Args<'s> {
 }
 
 impl Args<'_> {
-    fn origin(&self, at: usize) -> TokenOrigin {
-        match self.from {
-            Some(from) => from[at],
-            None => TokenOrigin::Input(index(at)),
-        }
-    }
-
     /// The `,`-separated arguments, each an expression (rustc's `get_exprs_from_tts`) without
     /// the invisible groups around it, a trailing `,` taken: the parser's list
     /// ([`Words::list`]), so `f::<A, B>()` is one argument.
@@ -333,7 +326,11 @@ fn arguments<'b>(
 
 /// Where argument token `at` is, or the end of the input.
 fn at_token(args: &Args<'_>, at: usize) -> Option<TokenOrigin> {
-    (at < args.stream.len()).then(|| args.origin(at))
+    args.stream.tokens().get(at)?;
+    match args.from {
+        Some(from) => from.get(at).copied(),
+        None => Some(TokenOrigin::Input(index(at))),
+    }
 }
 
 /// The value of a string literal argument, into `value`.
@@ -345,7 +342,7 @@ fn string_arg(
     match args.atom(range) {
         Atom::Lit { kind, text, suffix_len, negative: false, at } => {
             literal::string_value(kind, text, suffix_len, value)
-                .map_err(|it| (it, Some(args.origin(at))))
+                .map_err(|it| (it, at_token(args, at)))
         }
         Atom::Lit { at, .. } | Atom::Other { at } => {
             Err((LitError::NotAString, at_token(args, at)))
@@ -403,7 +400,7 @@ fn concat(
                 if let Err(error) =
                     literal::concat_piece(kind, text, suffix_len, negative, &mut value)
                 {
-                    return refuse(out, error.message(), Some(args.origin(at)));
+                    return refuse(out, error.message(), at_token(args, at));
                 }
             }
             Atom::Bool(value_of) => {
@@ -446,7 +443,7 @@ fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandE
             match args.atom(range) {
                 Atom::Lit { kind, text, suffix_len, negative: false, at } => {
                     literal::bytes_piece(kind, text, suffix_len, &mut value)
-                        .map_err(|error| (error.message(), Some(args.origin(at))))
+                        .map_err(|error| (error.message(), at_token(args, at)))
                 }
                 Atom::Lit { at, .. } | Atom::Other { at } => Err(("expected a byte literal", at_token(args, at))),
                 Atom::Bool(_) => Err(("cannot concatenate a boolean literal", None)),
@@ -477,7 +474,7 @@ fn bytes_array(
         match args.atom(range) {
             Atom::Lit { kind, text, suffix_len, negative: false, at } => {
                 literal::byte_element(kind, text, suffix_len)
-                    .map_err(|error| (error.message(), Some(args.origin(at))))
+                    .map_err(|error| (error.message(), at_token(args, at)))
             }
             Atom::Lit { at, .. } | Atom::Other { at } => {
                 Err(("expected a byte or a `u8` literal", at_token(args, at)))
@@ -535,23 +532,25 @@ fn env(
     optional: Optional,
 ) -> Result<(), ExpandError> {
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
-    let most = if optional == Optional::Yes { 1 } else { 2 };
-    if pieces.0.is_empty() || pieces.0.len() > most {
-        let message = if optional == Optional::Yes {
-            "`option_env!` takes 1 argument"
-        } else {
-            "`env!` takes 1 or 2 arguments"
-        };
-        return refuse(out, message, None);
-    }
+    let (name_range, message_range) = match pieces.0.as_slice() {
+        [name] => (name, None),
+        [name, message] if optional == Optional::No => (name, Some(message)),
+        _ => {
+            let message = if optional == Optional::Yes {
+                "`option_env!` takes 1 argument"
+            } else {
+                "`env!` takes 1 or 2 arguments"
+            };
+            return refuse(out, message, None);
+        }
+    };
     let mut name = Buf::new_in(out.alloc);
-    if let Err((error, at)) = string_arg(args, pieces.0[0].clone(), &mut name) {
+    if let Err((error, at)) = string_arg(args, name_range.clone(), &mut name) {
         return refuse(out, error.message(), at);
     }
     let mut message = Buf::new_in(out.alloc);
-    let has_message = pieces.0.len() == 2;
-    if has_message {
-        if let Err((error, at)) = string_arg(args, pieces.0[1].clone(), &mut message) {
+    if let Some(range) = message_range {
+        if let Err((error, at)) = string_arg(args, range.clone(), &mut message) {
             return refuse(out, error.message(), at);
         }
     }
@@ -560,7 +559,7 @@ fn env(
         (Some(value), Optional::No) => push_str_literal(out, value),
         (None, Optional::No) => {
             let name = out.note(name.as_str())?;
-            let message = if has_message { Some(out.note(message.as_str())?) } else { None };
+            let message = if message_range.is_some() { Some(out.note(message.as_str())?) } else { None };
             out.diagnose(Diagnostic::EnvNotDefined { name, message });
             Ok(())
         }
@@ -606,11 +605,11 @@ fn include(
     inclusion: Inclusion,
 ) -> Result<(), ExpandError> {
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
-    if pieces.0.len() != 1 {
+    let [range] = pieces.0.as_slice() else {
         return refuse(out, "expected one string literal: the path", None);
-    }
+    };
     let mut path = Buf::new_in(out.alloc);
-    if let Err((error, at)) = string_arg(args, pieces.0[0].clone(), &mut path) {
+    if let Err((error, at)) = string_arg(args, range.clone(), &mut path) {
         return refuse(out, error.message(), at);
     }
     let how = match inclusion {
@@ -719,8 +718,9 @@ fn assert(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
     punct(out, '!', Spacing::Alone)?;
     out.made(TokenKind::Open(Delim::Paren), "", MADE)?;
     for at in cond.clone() {
-        let token = input.tokens()[at];
-        out.push(token.kind, input.text_of(&token), TokenOrigin::Input(index(at)))?;
+        let origin = TokenOrigin::Input(index(at));
+        let token = input.tokens().get(at).ok_or(ExpandError::ForeignOrigin { origin })?;
+        out.push(token.kind, input.text_of(token), origin)?;
     }
     out.made(TokenKind::Close(Delim::Paren), "", MADE)?;
     out.made(TokenKind::Open(Delim::Brace), "", MADE)?;
@@ -735,8 +735,9 @@ fn assert(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
             punct(out, '!', Spacing::Alone)?;
             out.made(TokenKind::Open(Delim::Paren), "", MADE)?;
             for at in message {
-                let token = input.tokens()[at];
-                out.push(token.kind, input.text_of(&token), TokenOrigin::Input(index(at)))?;
+                let origin = TokenOrigin::Input(index(at));
+                let token = input.tokens().get(at).ok_or(ExpandError::ForeignOrigin { origin })?;
+                out.push(token.kind, input.text_of(token), origin)?;
             }
             out.made(TokenKind::Close(Delim::Paren), "", MADE)?;
         }
@@ -856,7 +857,9 @@ fn cfg_select(
             continue;
         }
         let wildcard = arrow == start + 1
-            && match tokens[start].kind {
+            && match tokens.get(start).ok_or(ExpandError::ForeignOrigin {
+                origin: TokenOrigin::Input(index(start)),
+            })?.kind {
                 TokenKind::Ident { raw: Raw::No, .. } => input.text_at(start) == "_",
                 TokenKind::Punct { char: '_', .. } => true,
                 TokenKind::Ident { raw: Raw::Yes, .. } | TokenKind::Punct { .. }
@@ -879,8 +882,9 @@ fn cfg_select(
         return refuse(out, "none of the predicates in this `cfg_select!` holds", None);
     };
     for at in body {
-        let token = tokens[at];
-        out.push(token.kind, input.text_of(&token), TokenOrigin::Input(index(at)))?;
+        let origin = TokenOrigin::Input(index(at));
+        let token = tokens.get(at).ok_or(ExpandError::ForeignOrigin { origin })?;
+        out.push(token.kind, input.text_of(token), origin)?;
     }
     Ok(())
 }
@@ -891,10 +895,10 @@ fn compile_error(
 ) -> Result<(), ExpandError> {
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
     let mut message = Buf::new_in(out.alloc);
-    if pieces.0.len() != 1 {
+    let [range] = pieces.0.as_slice() else {
         return refuse(out, "`compile_error!` takes 1 string literal", None);
-    }
-    if let Err((error, at)) = string_arg(args, pieces.0[0].clone(), &mut message) {
+    };
+    if let Err((error, at)) = string_arg(args, range.clone(), &mut message) {
         return refuse(out, error.message(), at);
     }
     let message = out.note(message.as_str())?;
@@ -950,16 +954,21 @@ fn format_args(
     ident(out, "format_args")?;
     out.made(TokenKind::Open(Delim::Paren), "", MADE)?;
     let mut at = 0;
-    while at < args.stream.len() {
+    while let Some(token) = args.stream.tokens().get(at) {
         if let Some((range, literal_at, text)) = template.as_ref().filter(|(range, _, _)| at == range.start) {
             let kind =
                 TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
-            out.push(kind, text.as_str(), args.origin(*literal_at))?;
+            let origin = at_token(args, *literal_at).ok_or(ExpandError::ForeignOrigin {
+                origin: TokenOrigin::Input(index(*literal_at)),
+            })?;
+            out.push(kind, text.as_str(), origin)?;
             at = range.end;
             continue;
         }
-        let token = args.stream.tokens()[at];
-        out.push(token.kind, args.stream.text_of(&token), args.origin(at))?;
+        let origin = at_token(args, at).ok_or(ExpandError::ForeignOrigin {
+            origin: TokenOrigin::Input(index(at)),
+        })?;
+        out.push(token.kind, args.stream.text_of(token), origin)?;
         at += 1;
     }
     out.made(TokenKind::Close(Delim::Paren), "", MADE)
@@ -984,9 +993,8 @@ fn asm(out: &mut Out<'_, '_>, keyword: &str) -> Result<(), ExpandError> {
     punct(out, '#', Spacing::Alone)?;
     ident(out, keyword)?;
     out.made(TokenKind::Open(Delim::Paren), "", MADE)?;
-    for at in 0..input.len() {
-        let token = input.tokens()[at];
-        out.push(token.kind, input.text_of(&token), TokenOrigin::Input(index(at)))?;
+    for (at, token) in input.tokens().iter().enumerate() {
+        out.push(token.kind, input.text_of(token), TokenOrigin::Input(index(at)))?;
     }
     out.made(TokenKind::Close(Delim::Paren), "", MADE)
 }
@@ -1004,9 +1012,8 @@ fn pattern_type(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
     punct(out, '#', Spacing::Alone)?;
     ident(out, "pattern_type")?;
     out.made(TokenKind::Open(Delim::Paren), "", MADE)?;
-    for at in 0..input.len() {
-        let token = input.tokens()[at];
-        out.push(token.kind, input.text_of(&token), TokenOrigin::Input(index(at)))?;
+    for (at, token) in input.tokens().iter().enumerate() {
+        out.push(token.kind, input.text_of(token), TokenOrigin::Input(index(at)))?;
     }
     out.made(TokenKind::Close(Delim::Paren), "", MADE)
 }
@@ -1087,7 +1094,7 @@ pub(crate) fn stringified(
             },
             TokenKind::Literal { spacing, .. } => Printed::Literal { joint: spacing != Spacing::Alone },
         };
-        if prev.is_some_and(|prev| prev.space_before(next)) {
+        if matches!(prev, Some(prev) if prev.space_before(next)) {
             into.push_output(" ")?;
         }
         match token.kind {

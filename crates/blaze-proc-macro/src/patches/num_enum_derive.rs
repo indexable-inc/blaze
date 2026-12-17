@@ -9,7 +9,7 @@ use crate::comptime_patch::{AdtKind, Declined, FieldsShape, ParsedAdt, bytemuck_
 enum Derive {
     Into,
     TryFrom,
-    From { default: Option<usize> },
+    From { default: Option<String> },
 }
 
 pub(crate) struct NumEnumPlan {
@@ -33,22 +33,22 @@ pub(crate) fn plan_num_enum(stream: &TokenStream<'_>, macro_name: &str) -> Resul
 
     let repr = bytemuck_repr(&adt.attrs).and_then(|repr| repr.integer).ok_or(Declined::Attribute)?;
     let mut repr_attrs = adt.attrs.iter().filter(|attr| attr.path == "repr");
-    if !repr_attrs.next().is_some_and(|attr| attr.meta_items().is_some_and(|items| items == [repr]))
+    if !repr_attrs.next().map_or(false, |attr| attr.meta_items().map_or(false, |items| items == [repr]))
         || repr_attrs.next().is_some()
     {
         return Err(Declined::Attribute);
     }
 
     let mut default = None;
-    for (index, variant) in adt.variants.iter().enumerate() {
+    for variant in &adt.variants {
         for attr in &variant.attrs {
             let is_default = match attr.path.as_str() {
-                "num_enum" if attr.meta_items().is_some_and(|items| items == ["default"]) => true,
+                "num_enum" if attr.meta_items().map_or(false, |items| items == ["default"]) => true,
                 "default" if attr.args.is_none() => true,
                 "num_enum" | "catch_all" | "default" => return Err(Declined::Attribute),
                 _ => false,
             };
-            if is_default && default.replace(index).is_some() {
+            if is_default && default.replace(variant.name.clone()).is_some() {
                 return Err(Declined::Attribute);
             }
         }
@@ -118,7 +118,7 @@ pub(crate) fn emit_num_enum(plan: &NumEnumPlan) -> String {
                 "_ => ::core::result::Result::Err(::num_enum::TryFromPrimitiveError::<Self>::new(number)),",
             ),
             Derive::From { default: Some(default) } => {
-                let _ = writeln!(body, "_ => Self::{},", adt.variants[*default].name);
+                let _ = writeln!(body, "_ => Self::{default},");
             }
             Derive::From { default: None } | Derive::Into => {}
         }

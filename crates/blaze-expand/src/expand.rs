@@ -26,8 +26,8 @@ impl<'d> Prepared<'d> {
         self.def
     }
 
-    pub(crate) fn rules_program(&self) -> &rules::Program<'d> {
-        self.program.as_ref().expect("`prepare` compiles a declarative definition")
+    pub(crate) fn rules_program(&self) -> Option<&rules::Program<'d>> {
+        self.program.as_ref()
     }
 }
 
@@ -67,7 +67,7 @@ pub fn expand_prepared<'a>(
     if def.body().has_own_marks() {
         return Err(ExpandError::Unsealed { stream: Stream::Def });
     }
-    if def.params().is_some_and(|params| params.has_own_marks()) {
+    if def.params().map_or(false, |params| params.has_own_marks()) {
         return Err(ExpandError::Unsealed { stream: Stream::Params });
     }
     if let Some(shape) = def.kind().shape().filter(|shape| shape != &call.shape()) {
@@ -82,7 +82,10 @@ pub fn expand_prepared<'a>(
     let mut out = Out { exp: Expansion::new_in(alloc), def, call, alloc };
     match def.kind() {
         MacroKind::Rules | MacroKind::Macro2 => {
-            rules::expand(prepared.rules_program(), &mut out)?;
+            match prepared.rules_program() {
+                Some(program) => rules::expand(program, &mut out)?,
+                None => rules::expand(&rules::compile(def)?, &mut out)?,
+            }
         }
         MacroKind::BuiltinFn(which) => {
             if let builtin::Step::Needs = builtin::expand(which, &mut out, cx)? {
@@ -165,7 +168,7 @@ fn proc_macro(
 fn proc_origin(call: &Call<'_>, origin: TokenOrigin) -> Result<(), ExpandError> {
     let given = match origin {
         TokenOrigin::Input(i) => (i as usize) < call.input().len(),
-        TokenOrigin::AttrArgs(i) => call.attr_args().is_some_and(|args| (i as usize) < args.len()),
+        TokenOrigin::AttrArgs(i) => call.attr_args().map_or(false, |args| (i as usize) < args.len()),
         TokenOrigin::Def(_) | TokenOrigin::Params(_) => false,
         TokenOrigin::Made(_) => true,
     };
@@ -318,11 +321,11 @@ impl<'a> Out<'_, 'a> {
             }
             if word(byte) {
                 let start = at;
-                while bytes.get(at).is_some_and(|&it| word(it)) {
+                while bytes.get(at).map_or(false, |&it| word(it)) {
                     at += 1;
                 }
                 let ident = TokenKind::Ident { raw: crate::tokens::Raw::No, spacing: Spacing::Alone };
-                self.made(ident, &code[start..at], transparency)?;
+                self.made(ident, code.get(start..at).ok_or(StreamError::TooLarge { table: Table::Text })?, transparency)?;
                 continue;
             }
             let kind = match byte {
@@ -333,7 +336,7 @@ impl<'a> Out<'_, 'a> {
                 b'{' => TokenKind::Open(Delim::Brace),
                 b'}' => TokenKind::Close(Delim::Brace),
                 _ => {
-                    let joined = bytes.get(at + 1).is_some_and(|&next| {
+                    let joined = bytes.get(at + 1).map_or(false, |&next| {
                         next.is_ascii_punctuation() && !word(next) && !delim(next)
                     });
                     let spacing = if joined { Spacing::Joint } else { Spacing::Alone };
@@ -385,7 +388,7 @@ impl<'a> Out<'_, 'a> {
         if self.def.at().local_inner == LocalInner::Yes {
             for call in calls.iter_mut() {
                 let single = call.path.end - call.path.start == 1;
-                let from_def = matches!(self.exp.origins[call.path.start as usize], TokenOrigin::Def(_));
+                let from_def = matches!(self.exp.origins.get(call.path.start as usize), Some(TokenOrigin::Def(_)));
                 if single && from_def {
                     call.scope = PathScope::DefCrate;
                 }

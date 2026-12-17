@@ -95,7 +95,7 @@ fn format_mode(stream: &TokenStream<'_>, at: &mut usize, end: usize, default: ch
     }
     let close = paren(stream, *at, end)?;
     if close != *at + 2
-        || !matches!(stream.tokens()[*at + 1].kind, TokenKind::Ident { raw: Raw::No, .. })
+        || !matches!(stream.tokens().get(*at + 1).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. }))
     {
         return Err(Declined::Attribute);
     }
@@ -176,7 +176,7 @@ fn parse_args(args: Option<&TokenStream<'_>>, path: &str) -> Result<Instrument, 
     let end = stream.len();
     let mut at = 0;
     while at < end {
-        if !matches!(stream.tokens()[at].kind, TokenKind::Ident { raw: Raw::No, .. }) {
+        if !matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. })) {
             return Err(Declined::Attribute);
         }
         let key = stream.text_at(at);
@@ -251,7 +251,7 @@ fn records_value(stream: &TokenStream<'_>, mut at: usize, end: usize, patch: u32
         if at >= end || !is_any_ident(stream, at) {
             return false;
         }
-        name = if matches!(stream.tokens()[at].kind, TokenKind::Ident { raw: Raw::No, .. }) {
+        name = if matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. })) {
             stream.text_at(at)
         } else {
             ""
@@ -380,7 +380,7 @@ pub(crate) fn plan_instrument(
     let params = paren(stream, at, end).map_err(|_| Declined::Shape)?;
     let mut fields = parameter_fields(stream, at + 1, params, options.skip_all, tracing.patch)?;
     let body = (params + 1..end).find(|&at| {
-        matches!(stream.tokens()[at].kind, TokenKind::Open(Delim::Brace))
+        matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Open(Delim::Brace)))
             && stream.close_of(at) == Some(end - 1)
     }).ok_or(Declined::Shape)?;
     let output = params + 1;
@@ -404,7 +404,7 @@ pub(crate) fn plan_instrument(
     ];
     if reserved.iter().any(|name| {
         (0..end).any(|at| is_ident(stream, at, name))
-            || args.is_some_and(|args| (0..args.len()).any(|at| is_ident(args, at, name)))
+            || args.map_or(false, |args| (0..args.len()).any(|at| is_ident(args, at, name)))
     }) {
         return Err(Declined::HygieneSensitive);
     }

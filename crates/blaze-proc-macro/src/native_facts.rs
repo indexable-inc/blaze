@@ -264,7 +264,7 @@ pub fn prepare_with_probes(
     if let Some(folder) = deployed.parent() {
         if folder.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(SHIM_IN_WORK)) {
             let digest = image_digest(Path::new(snapshot.0.as_str())).map_err(files(snapshot.0.as_str()))?;
-            if !folder.file_name().and_then(|name| name.to_str()).is_some_and(|hex| blaze_hex::is_encoding(hex, &digest.0)) {
+            if !folder.file_name().and_then(|name| name.to_str()).map_or(false, |hex| blaze_hex::is_encoding(hex, &digest.0)) {
                 return Err(NativeFactsError::NoShim { path: shim.to_owned(), why: "copied fact shim does not match its digest".to_owned() });
             }
         }
@@ -341,7 +341,9 @@ fn rpc_token_for(folder: &str, checker_id: &ContentId) -> [u8; RPC_TOKEN_LEN] {
     h.part(folder.as_bytes()).id(checker_id);
     let digest = h.finish();
     let mut token = [0u8; RPC_TOKEN_LEN];
-    token.copy_from_slice(&digest.0[..RPC_TOKEN_LEN]);
+    for (dest, byte) in token.iter_mut().zip(digest.0) {
+        *dest = byte;
+    }
     token
 }
 
@@ -366,7 +368,8 @@ fn write_rpc_response_and_wake(rpc_dir: &str, id: &str, resp: &ProbeRpcResponse<
     file.write_all(encoded.as_slice()).map_err(files(&res_tmp))?;
     std::fs::rename(&res_tmp, &res_path).map_err(files(&res_path))?;
     let reply_fifo = format!("{rpc_dir}/r-{id}.fifo");
-    let flags = OpenFlags::NONBLOCK.with(OpenFlags::NO_FOLLOW).bits() as core::ffi::c_int;
+    let flags = core::ffi::c_int::try_from(OpenFlags::NONBLOCK.with(OpenFlags::NO_FOLLOW).bits())
+        .map_err(|e| NativeFactsError::Files { path: reply_fifo.clone(), why: e.to_string() })?;
     let mut f = std::fs::OpenOptions::new().write(true).custom_flags(flags).open(&reply_fifo).map_err(files(&reply_fifo))?;
     if !f.metadata().map_err(files(&reply_fifo))?.file_type().is_fifo() {
         return Err(NativeFactsError::Files { path: reply_fifo, why: "expected a probe reply FIFO".to_owned() });

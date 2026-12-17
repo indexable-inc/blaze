@@ -92,7 +92,7 @@ impl<'s> Iterator for PathWords<'s, '_> {
             let first = self.first;
             self.first = false;
             let colon = |at: usize| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }));
-            match tokens[at].kind {
+            match tokens.get(at)?.kind {
                 TokenKind::Punct { char: ':', .. } if at + 1 < self.end && colon(at + 1) => {
                     self.at += 2;
                     if first {

@@ -82,7 +82,7 @@ impl OriginMaps<'_> {
         ] {
             if let Some(rows) = map {
                 if rows.first() != Some(&0) || rows.len().saturating_sub(1) > u32::MAX as usize
-                    || rows.windows(2).any(|pair| pair[1] < pair[0] || pair[1] - pair[0] > 1)
+                    || rows.iter().zip(rows.iter().skip(1)).any(|(&a, &b)| b < a || b - a > 1)
                 {
                     return Err(TokenRecordError::InvalidMap { source });
                 }
@@ -120,10 +120,10 @@ impl<'a> SourceIndexes<'a> {
 
     pub fn maps(&self) -> OriginMaps<'_> {
         OriginMaps {
-            input: Some(&self.input[..]),
-            attr_args: self.attr_args.as_ref().map(|map| &map[..]),
-            body: Some(&self.body[..]),
-            params: self.params.as_ref().map(|map| &map[..]),
+            input: Some(self.input.as_slice()),
+            attr_args: self.attr_args.as_ref().map(|map| map.as_slice()),
+            body: Some(self.body.as_slice()),
+            params: self.params.as_ref().map(|map| map.as_slice()),
         }
     }
 }
@@ -132,7 +132,7 @@ impl<'a> SourceIndexes<'a> {
 /// the same one; an invisible delimiter the record token after it), then the record's token
 /// count: the `word_at` of the one conversion ([`crate::parser_words`]).
 pub fn record_indexes<'a>(stream: &TokenStream<'_>) -> GuardedVec<'a, u32> using alloc: Alloc<'a> {
-    let mut indexes = guard(Vec::<u32>::with_capacity(stream.len() + 1), alloc);
+    let mut indexes = guard(Vec::<u32>::with_capacity(stream.len().min(4095) + 1), alloc);
     emit_words(stream, |_| {}, |at| indexes.0.push(at));
     GuardedVec::new(indexes)
 }
@@ -231,14 +231,17 @@ fn token_record_in<'b>(
     }
     let mut spelled = Buf::new_in(alloc);
     for (k, range) in parser.source_tokens(stream).enumerate() {
-        let word = parser.words[k];
-        let token = &stream.tokens()[range.end - 1];
-        let origin = mapped_origin(origins[range.start], maps, OriginPosition::Record(index(k)))?;
+        let invalid = TokenRecordError::Group { token: index(range.start), what: "invalid parser word projection" };
+        let word = *parser.words.get(k).ok_or(invalid)?;
+        let source = *origins.get(range.start).ok_or(invalid)?;
+        let tokens = stream.tokens().get(range).ok_or(invalid)?;
+        let token = tokens.last().ok_or(invalid)?;
+        let origin = mapped_origin(source, maps, OriginPosition::Record(index(k)))?;
         let ctx = blaze_tokens::Ctx::checked(token.ctx.raw(), stream.contexts().len())
             .ok_or(BuildError::Context { token: index(k) })?;
         out.push(arena, NewToken {
             word,
-            lexeme: lexeme(stream, range, word, &mut spelled),
+            lexeme: lexeme(stream, tokens, word, &mut spelled),
             joined: token.kind.spacing() == Spacing::Joint,
             ctx,
             origin,
@@ -258,11 +261,23 @@ fn record_groups<'a>(
     parser: &crate::body::ParserWords<'_>,
 ) -> Result<GuardedVec<'a, TokenRange>, TokenRecordError> using alloc: Alloc<'a> {
     let mut groups = GuardedVec::empty();
+    let mut invalid = None;
     let bad = stream.check_groups(|open, close| {
-        if stream.tokens()[open as usize].kind == TokenKind::Open(Delim::Invisible) {
-            groups.push(TokenRange::new(parser.word_at[open as usize], parser.word_at[close as usize]));
+        let (Some(token), Some(&start), Some(&end)) = (
+            stream.tokens().get(open as usize),
+            parser.word_at.get(open as usize),
+            parser.word_at.get(close as usize),
+        ) else {
+            invalid = Some(open);
+            return;
+        };
+        if token.kind == TokenKind::Open(Delim::Invisible) {
+            groups.push(TokenRange::new(start, end));
         }
     });
+    if let Some(token) = invalid {
+        return Err(TokenRecordError::Group { token, what: "missing delimiter projection" });
+    }
     if let Some(token) = bad {
         return Err(TokenRecordError::Group { token, what: "unpaired or crossing delimiters" });
     }
@@ -272,7 +287,7 @@ fn record_groups<'a>(
 
 fn lexeme<'s>(
     stream: &TokenStream<'_>,
-    range: core::ops::Range<usize>,
+    tokens: &[crate::tokens::Token],
     word: u32,
     spelled: &'s mut Buf<'_>,
 ) -> Option<&'s str> {
@@ -280,7 +295,7 @@ fn lexeme<'s>(
         return None;
     }
     spelled.clear();
-    for token in &stream.tokens()[range] {
+    for token in tokens {
         spell_token(stream, token, &mut |piece| spelled.push_str(piece));
     }
     Some(spelled.as_str())
@@ -302,7 +317,9 @@ pub(crate) fn verify_projection(
     }
     let alloc = stream.allocator();
     let parser = crate::body::parser_words(stream, alloc);
-    let words = parser.words.len() - parser::Tokens::PAD;
+    let words = parser.words.len().checked_sub(parser::Tokens::PAD).ok_or(RecordError::Invalid {
+        column: RecordColumn::Tokens, at: 0, what: "missing parser word padding",
+    })?;
     if record.len() != words {
         return Err(RecordError::TokenCount { tokens: index(record.len()), words: index(words) });
     }
@@ -323,9 +340,14 @@ pub(crate) fn verify_projection(
     // restriction of a map starting at zero and advancing by zero or one.
     let mut observed = with alloc = alloc { GuardedVec::<(u64, u32, u32)>::empty() };
     for (k, range) in parser.source_tokens(stream).enumerate() {
-        let token = &stream.tokens()[range.end - 1];
         let first = range.start;
-        let source = expansion.origins[first];
+        let invalid = || RecordError::Invalid {
+            column: RecordColumn::Tokens, at: first.saturating_mul(4), what: "invalid parser word projection",
+        };
+        let tokens = stream.tokens().get(range).ok_or_else(invalid)?;
+        let token = tokens.last().ok_or_else(invalid)?;
+        let word = *parser.words.get(k).filter(|_| k < words).ok_or_else(invalid)?;
+        let source = *expansion.origins.get(first).ok_or_else(invalid)?;
         let stored = record.origin(k);
         let mut observe = |at: u32, word: u32| {
             // Group by the low three source bits of TokenOrigin::to_word.
@@ -342,21 +364,19 @@ pub(crate) fn verify_projection(
                 TokenOrigin::Made(mode) => stored == Origin::Made(mode),
             },
         };
-        if record.word(k) != parser.words[k]
+        if record.word(k) != word
             || record.ctx(k).raw() != token.ctx.raw()
             || record.is_joined(k) != (token.kind.spacing() == Spacing::Joint)
             || !agrees
-            || record.lexeme(k) != lexeme(stream, range, parser.words[k], &mut spelled)
+            || record.lexeme(k) != lexeme(stream, tokens, word, &mut spelled)
         {
             return Err(RecordError::Invalid {
-                column: RecordColumn::Tokens, at: first * 4, what: "stream token disagrees with token record",
+                column: RecordColumn::Tokens, at: first.saturating_mul(4), what: "stream token disagrees with token record",
             });
         }
     }
     observed.sort_unstable();
-    for pair in observed.windows(2) {
-        let (kind, from, left) = pair[0];
-        let (next, to, right) = pair[1];
+    for (&(kind, from, left), &(next, to, right)) in observed.iter().zip(observed.iter().skip(1)) {
         if kind == next && (right < left || right - left > to - from) {
             return Err(RecordError::Invalid {
                 column: RecordColumn::Origins, at: 0, what: "inconsistent source-to-record indexes",
@@ -403,10 +423,14 @@ fn mapped_origin(
     let map = map.ok_or(TokenRecordError::NoSource { token, origin })?;
     // One entry per source token, then one for the record's end: an origin names a token.
     let tokens = map.len().saturating_sub(1);
-    match (at as usize) < tokens && (!projected || map[at as usize] < map[tokens]) {
-        true => Ok(record(map[at as usize])),
-        false => Err(TokenRecordError::PastSource { token, origin, tokens: index(tokens) }),
+    if let Some((&end, rows)) = map.split_last() {
+        if let Some(&word) = rows.get(at as usize) {
+            if !projected || word < end {
+                return Ok(record(word));
+            }
+        }
     }
+    Err(TokenRecordError::PastSource { token, origin, tokens: index(tokens) })
 }
 
 #[cfg(test)]

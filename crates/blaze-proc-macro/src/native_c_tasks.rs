@@ -305,7 +305,8 @@ pub fn run_tasks<'a, 'b>(
 
     let plan = c_tasks::plan(outputs, &roots, demand, alloc).map_err(|why| TasksError::Task(TaskError::Plan { package, why }))?;
     let c_tasks::Plan { units, planned, archives, counts, trees: tree_requests } = plan;
-    let states = outputs.c_state_count() as usize;
+    let index = |n: u32| usize::try_from(n).map_err(|_| no_worker("C request index exceeds the host range"));
+    let states = index(outputs.c_state_count())?;
     if states > c_tasks::MOST_REQUESTS + 1 {
         return Err(no_worker("too many recorded C request states"));
     }
@@ -355,7 +356,7 @@ pub fn run_tasks<'a, 'b>(
         }
     };
     let planned_count = planned;
-    let planned = planned as usize;
+    let planned = index(planned)?;
     let texts = with alloc = alloc {
         let mut texts = Scratch::new();
         texts.extend_from_iter(outputs.c_requests());
@@ -375,7 +376,7 @@ pub fn run_tasks<'a, 'b>(
                 .map_err(TasksError::Task)?;
             if matches!(one, Looked::Miss { .. }) {
                 let (request, state) = (unit.request, unit.state);
-                let text = texts.get(request as usize).ok_or_else(|| no_worker("a planned compile has no recorded request"))?;
+                let text = texts.get(index(request)?).ok_or_else(|| no_worker("a planned compile has no recorded request"))?;
                 jobs.push(Job { unit: at, request, state, text: *text });
             }
             looked.push(one);
@@ -389,7 +390,7 @@ pub fn run_tasks<'a, 'b>(
         let mut wanted = Scratch::with_capacity(states);
         wanted.resize(states, false);
         for job in jobs.iter() {
-            *wanted.get_mut(job.state as usize).ok_or_else(|| no_worker("a planned compile has no recorded OUT_DIR state"))? = true;
+            *wanted.get_mut(index(job.state)?).ok_or_else(|| no_worker("a planned compile has no recorded OUT_DIR state"))? = true;
         }
         let record = blaze_hex::encode_in(&outputs.crate_digest().0, alloc);
         let mut folders = Scratch::with_capacity(states);
@@ -492,7 +493,7 @@ pub fn run_tasks<'a, 'b>(
         };
         let answer = answers.0.get(answer_at).and_then(|it| it.as_ref());
         answer_at += 1;
-        let text = *texts.get(unit.request as usize).ok_or_else(|| no_worker("a planned compile has no recorded request"))?;
+        let text = *texts.get(index(unit.request)?).ok_or_else(|| no_worker("a planned compile has no recorded request"))?;
         let command = || with alloc = alloc { c_tasks_tree::command(text) };
         let Some(answer) = answer else {
             // Not run: a failure stopped new compiles first.
@@ -540,7 +541,7 @@ pub fn run_tasks<'a, 'b>(
     }
 
     // The archives, from the demanded objects alone.
-    if report.compiled as usize != jobs.len() {
+    if index(report.compiled)? != jobs.len() {
         return Err(no_worker("the compile plan has missing object answers"));
     }
     let units = units.get(..planned).ok_or_else(|| no_worker("missing archive units"))?;
@@ -653,7 +654,7 @@ fn decode(bytes: &[u8]) -> Answer<'_> {
 fn empty_worker_answers(count: usize, shared: blaze_own::SharedAlloc<'static>) -> SharedGuarded<'static, CapVec<Option<Bytes>>> {
     let alloc = shared.local();
     with alloc = alloc {
-        let mut answers = shared_guard(CapVec::with_capacity(count), shared);
+        let mut answers = shared_guard(CapVec::with_capacity(count.min(c_tasks::MOST_REQUESTS)), shared);
         for _ in 0..count {
             answers.0.push(None);
         }
@@ -673,11 +674,11 @@ fn compile_all<'b>(
     if jobs.is_empty() {
         return Ok(answers);
     }
-    let workers = (setting.workers.max(1) as usize).min(jobs.len());
+    let workers = usize::try_from(setting.workers.max(1)).map_err(|_| "worker count exceeds the host range".to_owned())?.min(jobs.len());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let done = std::thread::scope(|scope| {
-        let mut handles = std::vec::Vec::with_capacity(workers);
+        let mut handles = std::vec::Vec::with_capacity(workers.min(256));
         for n in 0..workers {
             let (next, stop) = (&next, &stop);
             let handle = std::thread::Builder::new().spawn_scoped(scope, move || worker(setting, sources, roots, jobs, n, next, stop));
@@ -688,7 +689,7 @@ fn compile_all<'b>(
                 break;
             }
         }
-        let mut all = std::vec::Vec::with_capacity(workers);
+        let mut all = std::vec::Vec::with_capacity(workers.min(256));
         for handle in handles {
             all.push(handle.map_err(|e| format!("starting a compile worker: {e}"))
                 .and_then(|handle| handle.join().map_err(|_| "a compile worker panicked".to_owned())).and_then(|it| it));
@@ -736,7 +737,7 @@ fn worker<'b>(
         }
         let at = next.fetch_add(1, Ordering::AcqRel);
         let Some(job) = jobs.get(at) else { break };
-        let Some(&laid) = sources.get(job.state as usize) else {
+        let Some(&laid) = usize::try_from(job.state).ok().and_then(|state| sources.get(state)) else {
             stop.store(true, Ordering::Release);
             return Err(format!("C request {} has no laid OUT_DIR state {}", job.request, job.state));
         };
@@ -897,34 +898,43 @@ fn names_on(byte: u8) -> bool {
 /// folder where a word begins with it, or a flag's letters do (`-I/out/x`, `--prefix=/out`).
 /// A guest spelling inside a word (`a/out`) or followed by a name's byte is left as it is.
 fn to_host<'a>(text: &str, pairs: &[(&str, &str)]) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let bytes = text.as_bytes();
     let mut out = guard(CapString::with_capacity(text.len()), alloc);
-    let (mut word, mut slashed, mut copied, mut at) = (0usize, false, 0usize, 0usize);
-    while at < bytes.len() {
-        let byte = bytes[at];
-        if ends_word(byte) {
-            (word, slashed) = (at + 1, false);
-            at += 1;
-            continue;
-        }
+    let mut rest = text;
+    let mut at_start = true;
+    let mut flag = false;
+    let mut slashed = false;
+    while let Some(&byte) = rest.as_bytes().first() {
         if byte == b'/' && !slashed {
             slashed = true;
-            let before = &text[word..at];
-            if before.is_empty() || before.starts_with('-') {
-                let rest = &text[at..];
-                let found = pairs.iter().find(|(guest, _)| rest.starts_with(guest) && !bytes.get(at + guest.len()).is_some_and(|next| names_on(*next)));
-                if let Some((guest, host)) = found {
-                    out.0.push_str(&text[copied..at]);
+            if at_start || flag {
+                let found = pairs.iter().find_map(|(guest, host)| {
+                    let tail = rest.strip_prefix(*guest)?;
+                    if tail.as_bytes().first().map_or(false, |next| names_on(*next)) {
+                        return None;
+                    }
+                    Some((*host, tail))
+                });
+                if let Some((host, tail)) = found {
                     out.0.push_str(host);
-                    at += guest.len();
-                    copied = at;
+                    rest = tail;
+                    at_start = false;
                     continue;
                 }
             }
         }
-        at += 1;
+        if at_start {
+            flag = byte == b'-';
+        }
+        at_start = ends_word(byte);
+        if at_start {
+            slashed = false;
+        }
+        let mut chars = rest.chars();
+        if let Some(ch) = chars.next() {
+            out.0.push(ch);
+        }
+        rest = chars.as_str();
     }
-    out.0.push_str(&text[copied..]);
     out
 }
 
@@ -1049,7 +1059,7 @@ impl ShelfTree<'_> {
                 if let Some(dyn_linker) = self.setting.sdk_dynamic_linker {
                     let covered = out.iter().any(|(seen, _)| {
                         seen.0.as_str() == dyn_linker
-                            || dyn_linker.strip_prefix(seen.0.as_str()).is_some_and(|rest| rest.starts_with('/'))
+                            || dyn_linker.strip_prefix(seen.0.as_str()).map_or(false, |rest| rest.starts_with('/'))
                     });
                     if !covered {
                         push_unique(&mut out, dyn_linker, self.setting.sdk.digest, alloc);
@@ -1509,7 +1519,8 @@ impl TreeRunner for ShelfTree<'_> {
             }
             let bytes = crate::include_reads::read_bytes(file, &meta)
                 .map_err(|e| fail(&[name, ": ", &e.to_string()]))?;
-            let same = laid.binary_search_by(|(laid_name, _)| (*laid_name).cmp(name)).ok().and_then(|at| laid[at].1).is_some_and(|was| was == bytes.as_slice());
+            let same = laid.binary_search_by(|(laid_name, _)| (*laid_name).cmp(name)).ok()
+                .and_then(|at| laid.get(at)).and_then(|entry| entry.1) == Some(bytes.as_slice());
             if same {
                 continue;
             }

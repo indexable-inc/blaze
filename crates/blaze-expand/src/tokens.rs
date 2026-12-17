@@ -147,10 +147,10 @@ impl Text {
     pub const EMPTY: Text = Text { at: 0, len: 0 };
 
     /// The text in `table`, a table this range is of: one that holds only UTF-8 pushed as
-    /// `&str` and cut at the ends of what was pushed.
+    /// `&str` and cut at the ends of what was pushed. Invalid ranges yield
+    /// empty text. Use [`Self::get`] to distinguish them from valid empty strings.
     pub fn of(self, table: &[u8]) -> &str {
-        self.get(table)
-            .expect("a text table holds whole `&str`s, and a `Text` is the range of one")
+        self.get(table).unwrap_or_default()
     }
 
     /// The text in `table` when this range is a whole `str` of it; `None` past its end or off
@@ -414,8 +414,11 @@ impl<'a> Ident<'a> {
 
     /// Only a literal's suffix is an identifier. The stream validates its boundary.
     pub(crate) fn literal(text: &'a str, suffix_len: u32) -> (&'a str, Self) {
-        let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
-        (body, Self(suffix))
+        let Some(at) = text.len().checked_sub(suffix_len as usize) else { return (text, Self("")) };
+        match (text.get(..at), text.get(at..)) {
+            (Some(body), Some(suffix)) => (body, Self(suffix)),
+            (None, _) | (_, None) => (text, Self("")),
+        }
     }
 }
 
@@ -442,19 +445,22 @@ pub(crate) fn hash_mark(mark: Mark) -> u64 {
 /// A nonempty power-of-two table stores row + 1, with zero for a vacancy.
 /// Probe in insertion order, including after rebuilding an index with equal keys.
 pub(crate) fn row_slot(slots: &[u32], hash: u64, equal: impl Fn(usize) -> bool) -> usize {
-    let mask = slots.len() - 1;
-    let mut slot = (hash as usize) & mask;
-    while let Some(row) = slots[slot].checked_sub(1) {
+    let Some(mask) = slots.len().checked_sub(1) else { return 0 };
+    let Ok(bits) = u64::try_from(mask) else { return slots.len() };
+    let Ok(mut slot) = usize::try_from(hash & bits) else { return slots.len() };
+    for _ in 0..slots.len() {
+        let Some(row) = slots.get(slot).and_then(|v| v.checked_sub(1)) else { return slot };
         if equal(row as usize) {
-            break;
+            return slot;
         }
         slot = (slot + 1) & mask;
     }
-    slot
+    slots.len()
 }
 
 /// Find the matching row or the vacancy for one more. An empty index is built lazily
 /// from the canonical rows, e.g. after copying a stream or sealing its marks.
+/// Returns the out-of-bounds slot `slots.len()` if the table cannot grow.
 pub(crate) fn probe_row(
     slots: &mut CapVec<u32>,
     len: usize,
@@ -466,16 +472,20 @@ pub(crate) fn probe_row(
     if len >= slots.len() / 2 {
         let mut size = 8usize;
         while len >= size / 2 {
-            size = size.checked_mul(2).expect("token row index exceeds address space");
+            let Some(next) = size.checked_mul(2) else { return slots.len() };
+            size = next;
         }
         with alloc = alloc {
-            slots.reserve(size - slots.len());
+            if slots.try_reserve(size.saturating_sub(slots.len())).is_err() {
+                return slots.len();
+            }
             slots.clear();
             slots.resize(size, 0);
         }
         for row in 0..len {
             let slot = row_slot(slots, row_hash(row), |_| false);
-            slots[slot] = index(row) + 1;
+            let Some(place) = slots.get_mut(slot) else { return slots.len() };
+            *place = index(row + 1);
         }
     }
     row_slot(slots, hash, equal)
@@ -542,7 +552,9 @@ impl<'h> Buffered<'h> {
 
     fn feed(&mut self) {
         if self.len > 0 {
-            self.hasher.update(&self.held[..self.len]);
+            if let Some(held) = self.held.get(..self.len) {
+                self.hasher.update(held);
+            }
             self.len = 0;
         }
     }
@@ -551,23 +563,19 @@ impl<'h> Buffered<'h> {
 impl Sink for Buffered<'_> {
     #[inline]
     fn put(&mut self, bytes: &[u8]) {
-        let room = BUFFERED - self.len;
-        if bytes.len() <= room {
-            self.held[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-            self.len += bytes.len();
-            return;
+        if let Some(dst) = self.held.get_mut(self.len..) {
+            if let Some(place) = dst.get_mut(..bytes.len()) {
+                place.copy_from_slice(bytes);
+                self.len += bytes.len();
+                return;
+            }
         }
-        // Fill the held bytes to a whole feed, then feed what is left of `bytes` straight from
-        // them when it is a feed or more (a long literal: no copy), else hold it.
-        let (first, rest) = bytes.split_at(room);
-        self.held[self.len..].copy_from_slice(first);
-        self.len = BUFFERED;
         self.feed();
-        if rest.len() >= BUFFERED {
-            self.hasher.update(rest);
+        if let Some(place) = self.held.get_mut(..bytes.len()) {
+            place.copy_from_slice(bytes);
+            self.len = bytes.len();
         } else {
-            self.held[..rest.len()].copy_from_slice(rest);
-            self.len = rest.len();
+            self.hasher.update(bytes);
         }
     }
 }
@@ -662,19 +670,17 @@ impl<'a> TokenStream<'a> {
     }
 
     /// A token's text: the table read as the one `str` it is, with no UTF-8 check, and cut at
-    /// the token's range, which is checked to be inside it and on character boundaries (a
-    /// [`Token`] is plain data: one made by hand, or another stream's, is refused with a panic,
-    /// never read off a character).
+    /// the token's range. Out-of-bounds or misaligned ranges yield empty text.
     pub fn text_of(&self, token: &Token) -> &str {
         let table = self.tables.0.text.as_str();
         let (at, len) = (token.text.at as usize, token.text.len as usize);
         at.checked_add(len).and_then(|end| table.get(at..end))
-            .expect("a token's text is a range of its own stream's table, on character boundaries")
+            .unwrap_or_default()
     }
 
-    /// The text of the token at `at`.
+    /// The text of the token at `at`, empty if the index is out of bounds.
     pub fn text_at(&self, at: usize) -> &str {
-        self.text_of(&self.tokens()[at])
+        self.tokens().get(at).map_or("", |token| self.text_of(token))
     }
 
     /// The number of stream tokens forming a `$crate` root at `at`.
@@ -705,14 +711,13 @@ impl<'a> TokenStream<'a> {
     /// The edition a token of `ctx` is read in: its innermost mark's edition (including
     /// [`Transparency::Transparent`] proc-macro marks), or its root's edition when `ctx` carries
     /// no mark (`include!` strips leading transparent marks in `builtin::included_tokens`, so
-    /// included files still inherit the caller's edition).
+    /// included files still inherit the caller's edition). Unknown contexts
+    /// use the original Rust edition, with no newer edition features.
     pub fn edition_of(&self, ctx: Ctx) -> Edition {
         match (ctx.root_edition(), self.node(ctx)) {
             (Some(edition), _) => edition,
             (None, Some(node)) => node.mark.edition,
-            (None, None) => unreachable!(
-                "a token's context is checked to be its stream's when it is pushed (`TokenStream::push`)"
-            ),
+            (None, None) => Edition::E2015,
         }
     }
 
@@ -767,16 +772,13 @@ impl<'a> TokenStream<'a> {
         if range.len() < 2 {
             return range;
         }
-        let tokens = &self.tokens()[range.clone()];
-        let mut wrappers = 0;
-        while wrappers < tokens.len() && tokens[wrappers].kind == TokenKind::Open(Delim::Invisible) {
-            wrappers += 1;
-        }
+        let Some(tokens) = self.tokens().get(range.clone()) else { return range };
+        let mut wrappers = tokens.iter().take_while(|t| t.kind == TokenKind::Open(Delim::Invisible)).count();
         if wrappers == 0 || self.unbalanced_range(range.clone()).is_some() {
             return range;
         }
         let mut depth = wrappers;
-        for token in &tokens[wrappers..] {
+        for token in tokens.iter().skip(wrappers) {
             if depth == 0 {
                 return range;
             }
@@ -812,7 +814,7 @@ impl<'a> TokenStream<'a> {
                 }
                 TokenKind::Close(delim) => {
                     depth -= 1;
-                    if stack.get(depth).is_some_and(|&expected| expected != delim) {
+                    if matches!(stack.get(depth), Some(&expected) if expected != delim) {
                         return None;
                     }
                     if depth == 0 {
@@ -850,11 +852,12 @@ impl<'a> TokenStream<'a> {
         let mut open = guard(CapVec::<u32>::new(), alloc);
         let end = range.end;
         for at in range {
-            match self.tokens()[at].kind {
+            let Some(token) = self.tokens().get(at) else { return Some(index(at)) };
+            match token.kind {
                 TokenKind::Open(_) => open.0.push(index(at)),
                 TokenKind::Close(delim) => {
                     let Some(start) = open.0.pop() else { return Some(index(at)) };
-                    if self.tokens()[start as usize].kind != TokenKind::Open(delim) {
+                    if self.tokens().get(start as usize).map(|t| t.kind) != Some(TokenKind::Open(delim)) {
                         return Some(index(at));
                     }
                     pair(start, index(at));
@@ -875,10 +878,8 @@ impl<'a> TokenStream<'a> {
         out.put(&index(self.len()).to_be_bytes());
         for token in self.tokens() {
             token.kind.encode(out);
-            // The text's bytes, as `text_of(token).as_bytes()` are: no `str` is needed here.
-            let (at, len) = (token.text.at as usize, token.text.len as usize);
             out.put(&token.text.len.to_be_bytes());
-            out.put(&self.text_table()[at..at + len]);
+            out.put(self.text_of(token).as_bytes());
             out.put(&token.ctx.0.to_be_bytes());
         }
         out.put(&index(self.contexts().len()).to_be_bytes());
@@ -941,8 +942,7 @@ impl<'a> TokenStream<'a> {
 
     /// The text of the token at `at` as bytes, for a copy or a comparison.
     pub(crate) fn bytes_at(&self, at: usize) -> &[u8] {
-        let text = self.tokens()[at].text;
-        &self.text_table()[text.at as usize..text.at as usize + text.len as usize]
+        self.text_at(at).as_bytes()
     }
 
     /// The text of the token at `at` as a [`WholeText`], for a copy ([`TokenStream::push_whole`]).
@@ -975,7 +975,7 @@ impl<'a> TokenStream<'a> {
         ctx: Ctx,
     ) -> Result<(), StreamError> {
         kind.check_text(head, tail)?;
-        if ctx.node().is_some_and(|at| at as usize >= self.contexts().len()) {
+        if matches!(ctx.node(), Some(at) if at as usize >= self.contexts().len()) {
             return Err(StreamError::NoSuchContext { ctx: ctx.0 });
         }
         let len = head.len().checked_add(tail.len()).ok_or(StreamError::TooLarge { table: Table::Text })?;
@@ -1043,7 +1043,7 @@ impl<'a> TokenStream<'a> {
 
     /// The context `node`: an equal one of the table, or a new one.
     pub fn context(&mut self, node: CtxNode) -> Result<Ctx, StreamError> {
-        if node.parent.node().is_some_and(|at| at as usize >= self.contexts().len()) {
+        if matches!(node.parent.node(), Some(at) if at as usize >= self.contexts().len()) {
             return Err(StreamError::NoSuchContext { ctx: node.parent.0 });
         }
         let alloc = self.allocator();
@@ -1058,14 +1058,15 @@ impl<'a> TokenStream<'a> {
             }
             return Ctx::of_node(0);
         }
-        if rows[0] == node {
+        if rows.first() == Some(&node) {
             return Ctx::of_node(0);
         }
         let slot = probe_row(
             &mut tables.context_slots, rows.len(), hash_node(node),
-            |at| hash_node(rows[at]), |at| rows[at] == node, alloc,
+            |at| rows.get(at).copied().map_or(0, hash_node), |at| rows.get(at) == Some(&node), alloc,
         );
-        if let Some(at) = tables.context_slots[slot].checked_sub(1) {
+        let place = tables.context_slots.get_mut(slot).ok_or(StreamError::TooLarge { table: Table::Contexts })?;
+        if let Some(at) = place.checked_sub(1) {
             return Ctx::of_node(at);
         }
         check_table::<CtxNode>(rows.len(), 1, Table::Contexts)?;
@@ -1076,7 +1077,7 @@ impl<'a> TokenStream<'a> {
         with alloc = alloc {
             tables.contexts.push(node);
         }
-        tables.context_slots[slot] = index(tables.contexts.len());
+        *place = index(tables.contexts.len());
         Ok(ctx)
     }
 
@@ -1165,7 +1166,8 @@ impl<'a> TokenStream<'a> {
 
     /// Names this stream's own expansion by its key: every [`MarkOf::This`] becomes
     /// [`MarkOf::Outer`] of `key`. An expansion's tokens are sealed so before they are the
-    /// input of another call.
+    /// input of another call. If rebuilding the context index fails, the
+    /// stream retains its original marks and is refused as unsealed.
     pub fn seal(&mut self, key: ContentId) {
         if !self.has_own_marks() {
             return;
@@ -1180,17 +1182,21 @@ impl<'a> TokenStream<'a> {
                 ids.0.reserve_exact(self.contexts().len());
                 for mut node in self.contexts().iter().copied() {
                     if let Some(at) = node.parent.node() {
-                        node.parent = ids.0[at as usize];
+                        let Some(&parent) = ids.0.get(at as usize) else { return };
+                        node.parent = parent;
                     }
                     if node.mark.of == MarkOf::This {
                         node.mark.of = MarkOf::Outer(key);
                     }
-                    ids.0.push(sealed.context(node).expect("parent precedes child and sealing cannot grow the table"));
+                    let Ok(ctx) = sealed.context(node) else { return };
+                    ids.0.push(ctx);
                 }
             }
+            // Every token context was checked on insertion, and ids has one
+            // row per original context. Root contexts keep their numbering.
             for token in self.tables.0.tokens.iter_mut() {
-                if let Some(at) = token.ctx.node() {
-                    token.ctx = ids.0[at as usize];
+                if let Some(&ctx) = token.ctx.node().and_then(|at| ids.0.get(at as usize)) {
+                    token.ctx = ctx;
                 }
             }
             core::mem::swap(&mut self.tables.0.contexts, &mut sealed.tables.0.contexts);
@@ -1207,8 +1213,9 @@ impl<'a> TokenStream<'a> {
 
     /// Sets the spacing of the token at `at`.
     pub(crate) fn set_spacing(&mut self, at: usize, spacing: Spacing) {
-        let token = &mut self.tables.0.tokens[at];
-        token.kind = token.kind.with_spacing(spacing);
+        if let Some(token) = self.tables.0.tokens.get_mut(at) {
+            token.kind = token.kind.with_spacing(spacing);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1229,26 +1236,32 @@ impl<'a> TokenStream<'a> {
     }
 
     /// Back to `mark`: the tokens pushed since, their text and the contexts made since go. A
-    /// mark past the end changes nothing. Importing a context can fail before its first
-    /// token is written, so equal token counts alone do not imply an empty rollback.
+    /// mark past the end or inside a UTF-8 character changes nothing.
+    /// Importing a context can fail before its first token is written, so equal token
+    /// counts alone do not imply an empty rollback.
     pub(crate) fn truncate(&mut self, mark: StreamMark) {
-        if mark.tokens > self.len() || (mark.tokens == self.len() && mark.contexts >= self.contexts().len()) {
+        if mark.tokens > self.len() || mark.contexts > self.contexts().len()
+            || (mark.tokens == self.len() && mark.contexts == self.contexts().len())
+        {
             return;
         }
         // A mark of this stream, taken between pushes, is always on a character boundary.
-        assert!(
-            self.tables.0.text.as_str().is_char_boundary(mark.text),
-            "a token stream is cut back only to a mark of its own (`TokenStream::mark`), taken between pushes"
-        );
+        if !self.tables.0.text.as_str().is_char_boundary(mark.text) {
+            return;
+        }
         let tables = &mut self.tables.0;
         tables.tokens.truncate(mark.tokens);
         tables.text.truncate(mark.text);
         // Removing in reverse insertion order cannot break a retained probe chain.
         if !tables.context_slots.is_empty() {
-            for at in (mark.contexts..tables.contexts.len()).rev() {
-                let hash = hash_node(tables.contexts[at]);
-                let slot = row_slot(&tables.context_slots, hash, |row| row == at);
-                tables.context_slots[slot] = 0;
+            for (at, &node) in tables.contexts.iter().enumerate().skip(mark.contexts).rev() {
+                let slot = row_slot(&tables.context_slots, hash_node(node), |row| row == at);
+                if let Some(place) = tables.context_slots.get_mut(slot) {
+                    *place = 0;
+                } else {
+                    tables.context_slots.clear();
+                    break;
+                }
             }
         }
         tables.contexts.truncate(mark.contexts);
@@ -1266,7 +1279,7 @@ pub(crate) struct StreamMark {
 /// An index of a table this crate keeps under `u32::MAX` entries ([`TokenStream::push`] refuses
 /// more), as a `u32`.
 pub(crate) fn index(at: usize) -> u32 {
-    u32::try_from(at).expect("a stream's tables are kept under 2^32 entries by `TokenStream::push`")
+    u32::try_from(at).unwrap_or(u32::MAX)
 }
 
 /// The tokens of `text` read in `edition`, each of the root context of that edition: comments
@@ -1360,12 +1373,13 @@ fn lex_placed_in<'a>(
         if let Some(delim) = delimiter.filter(|_| kind.is_l_delimiter()) {
             joined_to(&mut out, &mut last, start);
             open.0.push(delim);
-            counts[delim.byte() as usize] += 1;
+            *counts.get_mut(usize::from(delim.byte())).ok_or(refused)? += 1;
             out.open(delim, ctx)?;
-        } else if let Some(target) = delimiter.filter(|target| counts[target.byte() as usize] != 0) {
+        } else if let Some(target) = delimiter.filter(|target| matches!(counts.get(usize::from(target.byte())), Some(&n) if n != 0)) {
             loop {
                 let delim = open.0.pop().ok_or(refused)?;
-                counts[delim.byte() as usize] -= 1;
+                let count = counts.get_mut(usize::from(delim.byte())).ok_or(refused)?;
+                *count = count.checked_sub(1).ok_or(refused)?;
                 joined_to(&mut out, &mut last, start);
                 out.close(delim, ctx)?;
                 if delim == target {
@@ -1636,13 +1650,12 @@ pub fn lex_marked<'a>(
     let mut out = TokenStream::new_in(alloc);
     out.try_reserve(tokens.len(), lexed.text_table().len())?;
     let mut i = 0;
-    while i < tokens.len() {
-        let token = tokens[i];
-        let (start, end) = places[i];
+    while let Some(&token) = tokens.get(i) {
+        let &(start, end) = places.get(i).ok_or(LexError::Refused { edition })?;
         // Both halves of a lifetime share one lexer range. A rendered token column
         // can mark the name separately, while a parser word marks only the quote.
-        let mark = if i > 0 && places[i - 1] == places[i]
-            && matches!(tokens[i - 1].kind, TokenKind::Punct { char: '\'', spacing: Spacing::Joint })
+        let mark = if i > 0 && places.get(i - 1) == Some(&(start, end))
+            && matches!(tokens.get(i - 1).map(|t| t.kind), Some(TokenKind::Punct { char: '\'', spacing: Spacing::Joint }))
             && matches!(token.kind, TokenKind::Ident { .. })
         {
             start.checked_add(1).and_then(mark_at).or_else(|| mark_at(start))
@@ -2208,13 +2221,17 @@ mod text_tests {
     /// A cut inside a character is refused: the table stays one `str`. A mark is only ever
     /// taken between pushes, so this one is made by hand, its text cut one byte into `é`.
     #[test]
-    #[should_panic(expected = "a token stream is cut back only to a mark of its own")]
     fn a_cut_inside_a_character_is_refused() {
         let alloc = blaze_own::testing::heap().alloc();
         let ctx = Ctx::root(Edition::E2021);
         let mut stream = TokenStream::new_in(alloc);
         stream.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "é", ctx).expect("one token");
+        let before = stream.clone_in(alloc);
         stream.truncate(StreamMark { tokens: 0, text: 1, contexts: 0 });
+        assert_eq!(stream, before);
+        assert_eq!(stream.text_at(0), "é");
+        stream.truncate(StreamMark { tokens: 0, text: 0, contexts: 1 });
+        assert_eq!(stream, before);
     }
 
     /// Every token's text reads back as the `str` pushed; a stream copied token by

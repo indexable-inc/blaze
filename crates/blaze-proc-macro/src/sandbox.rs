@@ -294,7 +294,7 @@ impl Files {
                 path.as_bytes().iter().copied().lt(rel.as_bytes().iter().copied().chain(core::iter::once(b'/')))
             })
         };
-        files[start..].iter().map_while(move |(path, bytes)| {
+        files.iter().skip(start).map_while(move |(path, bytes)| {
             if rel.is_empty() {
                 Some((path.as_str(), bytes))
             } else {
@@ -308,8 +308,9 @@ impl Files {
         // Listed paths are sorted and unique. Only the path and its component
         // prefixes can cover it, regardless of the size of the checkout.
         for end in rel.match_indices('/').map(|(at, _)| at).chain(core::iter::once(rel.len())) {
-            if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(&rel[..end])) {
-                if let (path, ListedBytes::Submodule(commit)) = &files[at] {
+            let prefix = rel.get(..end)?;
+            if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(prefix)) {
+                if let (path, ListedBytes::Submodule(commit)) = files.get(at)? {
                     return Some((path.as_str(), *commit));
                 }
             }
@@ -361,7 +362,8 @@ impl Files {
                     return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
                 if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(rel)) {
-                    return Ok(Some(Found::File(files[at].1.len() as u64)));
+                    let (_, bytes) = files.get(at).ok_or_else(|| format!("invalid listing index for {rel}"))?;
+                    return Ok(Some(Found::File(bytes.len() as u64)));
                 }
                 Ok((rel.is_empty() || Files::under(files, rel).next().is_some()).then_some(Found::Folder))
             }
@@ -393,7 +395,10 @@ impl Files {
                     return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
                 Ok(match files.binary_search_by(|(path, _)| path.as_str().cmp(rel)) {
-                    Ok(at) => Some(files[at].1.to_vec()),
+                    Ok(at) => {
+                        let (_, bytes) = files.get(at).ok_or_else(|| format!("invalid listing index for {rel}"))?;
+                        Some(bytes.to_vec())
+                    }
                     Err(_) => None,
                 })
             }

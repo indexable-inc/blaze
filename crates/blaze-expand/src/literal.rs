@@ -238,7 +238,7 @@ pub fn decode_name_value_str(rest: &str, push: impl FnMut(char)) -> bool {
             return false;
         }
     }
-    literal.is_some_and(|text| decode_str_literal(text, push))
+    literal.map_or(false, |text| decode_str_literal(text, push))
 }
 
 /// Decodes one unsuffixed Rust string literal token (`"..."` or `r#"..."#`, NOT byte/C-string)
@@ -445,11 +445,14 @@ fn unescape_char(body: &str) -> Result<char, LitError> {
 
 /// An integer literal's value: its radix prefix and `_`s read.
 fn integer_value(body: &str) -> Result<u128, LitError> {
-    let (radix, digits) = match body.get(..2) {
-        Some("0x") => (16, &body[2..]),
-        Some("0o") => (8, &body[2..]),
-        Some("0b") => (2, &body[2..]),
-        _ => (10, body),
+    let (radix, digits) = if let Some(rest) = body.strip_prefix("0x") {
+        (16, rest)
+    } else if let Some(rest) = body.strip_prefix("0o") {
+        (8, rest)
+    } else if let Some(rest) = body.strip_prefix("0b") {
+        (2, rest)
+    } else {
+        (10, body)
     };
     let mut value: u128 = 0;
     let mut any = false;

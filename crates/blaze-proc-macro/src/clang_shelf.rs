@@ -286,7 +286,7 @@ pub fn resolve_shelf_paths_in_table<'t>(
 /// Structural check only. LLVM ships aliases and versioned library links, but their
 /// targets must remain beneath a direct shelf directory.
 pub fn shelf_complete(shelf_dir: &Path, sysroot: Sysroot) -> Result<(), &'static str> {
-    if !fs::symlink_metadata(shelf_dir).is_ok_and(|m| m.is_dir()) {
+    if !fs::symlink_metadata(shelf_dir).map_or(false, |m| m.is_dir()) {
         return Err("bin/clang");
     }
     let root = fs::canonicalize(shelf_dir).map_err(|_| "bin/clang")?;
@@ -517,7 +517,7 @@ impl ArchiveUnpacker for TarXzUnpacker {
             return Err(std::format!("tar member count exceeds {MAX_SHELF_ENTRIES}"));
         }
         let flavor = detect_tar_flavor(tar_bin);
-        let mut effective_members = std::vec::Vec::with_capacity(members.len());
+        let mut effective_members = std::vec::Vec::with_capacity(members.len().min(4096));
         let mut used_wildcard = false;
         for member in members {
             // Linux LLVM archives store `lib/libclang.so` as a versioned symlink chain
@@ -941,7 +941,7 @@ fn download_verified_archive(
     drop(file);
 
     let got_sha = sha.finish();
-    let size_mismatch = exact_size.is_some_and(|want| got_size != want);
+    let size_mismatch = exact_size.map_or(false, |want| got_size != want);
     if size_mismatch || got_sha != expected_sha256 {
         return Err(ClangShelfError::SizeOrDigestMismatch {
             url: cat_str(&[url]),
@@ -1083,7 +1083,7 @@ pub fn ensure_shelf_with(
 
     let required_members = toolchain::shelf_members_for(paths.sysroot);
     let mut archive_members: std::vec::Vec<OwnedStr> =
-        std::vec::Vec::with_capacity(required_members.len());
+        std::vec::Vec::with_capacity(required_members.len().min(4096));
     for member in required_members {
         archive_members.push(cat_str(&[&paths.archive_top, "/", member]));
     }
@@ -1309,7 +1309,7 @@ fn resolve_dangling_symlinks(
             ));
         }
         let mut bytes_left = MAX_SHELF_PATH_BYTES;
-        let mut archive_targets = std::vec::Vec::with_capacity(missing.len());
+        let mut archive_targets = std::vec::Vec::with_capacity(missing.len().min(4096));
         for target_rel in missing {
             bytes_left = bytes_left.checked_sub(archive_top.len())
                 .and_then(|left| left.checked_sub(target_rel.len() + 1))

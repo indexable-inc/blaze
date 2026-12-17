@@ -56,7 +56,7 @@ pub(crate) fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Re
     if has_derive_more_attr(&adt.attrs) || adt.variants.iter().any(|v| has_derive_more_attr(&v.attrs) || v.fields.iter().any(|f| has_derive_more_attr(&f.attrs))) {
         return Err(Declined::Attribute);
     }
-    let one_field_struct = adt.kind == AdtKind::Struct && adt.variants[0].fields.len() == 1;
+    let one_field_struct = adt.kind == AdtKind::Struct && adt.variants.first().map_or(false, |v| v.fields.len() == 1);
     let fits = match which {
         // A one-field struct, or an enum whose variants each hold one field of a type no other
         // variant holds.
@@ -65,7 +65,7 @@ pub(crate) fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Re
             AdtKind::Enum => {
                 let mut seen = std::collections::BTreeSet::new();
                 adt.variants.iter().all(|v| {
-                    v.fields.len() == 1 && seen.insert(v.fields[0].ty.as_str())
+                    matches!(v.fields.as_slice(), [field] if seen.insert(field.ty.as_str()))
                 })
             }
         },
@@ -86,7 +86,7 @@ pub(crate) fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Re
             if !adt.generics.is_empty() {
                 return Err(Declined::Generics);
             }
-            adt.kind == AdtKind::Struct && !adt.variants[0].fields.is_empty()
+            adt.kind == AdtKind::Struct && adt.variants.first().map_or(false, |v| !v.fields.is_empty())
         }
     };
     if !fits {
@@ -168,7 +168,7 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
             ))
         }
         DeriveMoreMacro::Constructor => {
-            let v = &adt.variants[0];
+            let v = adt.variants.first()?;
             let params: Vec<String> = v
                 .fields
                 .iter()
@@ -210,7 +210,7 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
         }
         DeriveMoreMacro::Display => {
             match adt.kind {
-                AdtKind::Struct if adt.variants[0].fields.len() == 1 => {
+                AdtKind::Struct if adt.variants.first().map_or(false, |v| v.fields.len() == 1) => {
                     let (key, ty) = member()?;
                     let mut disp_where = where_c;
                     if adt.generics.iter().any(|param| param.kind == GenericParamKind::Type) {
@@ -259,8 +259,8 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
         }
         DeriveMoreMacro::Add | DeriveMoreMacro::Sub => {
             let (trait_name, method) = if which == DeriveMoreMacro::Add { ("Add", "add") } else { ("Sub", "sub") };
-            let variant = &adt.variants[0];
-            let mut fields = Vec::with_capacity(variant.fields.len());
+            let variant = adt.variants.first()?;
+            let mut fields = Vec::with_capacity(variant.fields.len().min(1024));
             for (index, field) in variant.fields.iter().enumerate() {
                 let member = field.name.clone().unwrap_or_else(|| index.to_string());
                 let value = format!("::core::ops::{trait_name}::{method}(self.{member}, __rhs.{member})");

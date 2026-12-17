@@ -128,12 +128,12 @@ impl OnDir {
         let mut filled = 0usize;
         while filled < cap {
             let step_off = u64::try_from(filled).map_err(|_| FilesError::Stopped { name: *name })?;
-            let dst = &mut bytes[filled..cap];
+            let dst = bytes.get_mut(filled..cap).ok_or(FilesError::Stopped { name: *name })?;
             let n = file.read_into(dst, step_off).wait(&cx).map_err(FilesError::Effect)?;
             if n == 0 {
                 break;
             }
-            filled += n;
+            filled = filled.checked_add(n).ok_or(FilesError::Stopped { name: *name })?;
             if single_read_plant {
                 break;
             }
@@ -141,7 +141,8 @@ impl OnDir {
         if filled > len {
             return Err(FilesError::OtherBytes { name: *name });
         }
-        let Some(body_len) = unseal_record(&bytes[..filled]).map(<[u8]>::len) else {
+        let read = bytes.get(..filled).ok_or(FilesError::Stopped { name: *name })?;
+        let Some(body_len) = unseal_record(read).map(<[u8]>::len) else {
             return Ok(None);
         };
         Ok(Some((bytes, body_len)))
@@ -171,11 +172,12 @@ impl OnDir {
         let mut read = file.read_into(&mut bytes, 0).wait(&cx).map_err(FilesError::Effect)?;
         let first = read;
         while read != 0 && read < cap {
-            let step = file.read_into(&mut bytes[read..], read as u64).wait(&cx).map_err(FilesError::Effect)?;
+            let dst = bytes.get_mut(read..).ok_or(FilesError::Stopped { name: *name })?;
+            let step = file.read_into(dst, read as u64).wait(&cx).map_err(FilesError::Effect)?;
             if step == 0 {
                 break;
             }
-            read += step;
+            read = read.checked_add(step).ok_or(FilesError::Stopped { name: *name })?;
         }
         if read > len {
             return Ok(Held::Replaced);
@@ -315,11 +317,7 @@ fn split_abs_root<'a>(abs: &'a str, buf: &'a mut [u8; 4096]) -> Option<(&'a str,
         return Some(("/", trimmed));
     }
     let bytes = abs.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-    {
+    if matches!(bytes, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
         let (root, tail) = abs.split_at(3);
         let rest = tail.trim_matches(['/', '\\']);
         if !rest.contains('\\') {
@@ -552,7 +550,7 @@ pub struct DirStore {
 impl DirStore {
     /// The expansion records, `proc-macro/records` beneath the store's folder `store`.
     pub fn expansions(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>) -> DirStore {
-        DirStore::within(cx, boot, store, "proc-macro/records")
+        DirStore::within(cx, boot, store, bstd::path!("proc-macro/records"))
     }
 
     /// Expansion records under the absolute store folder `abs_store`, reusing the caller's
@@ -574,18 +572,17 @@ impl DirStore {
     /// store's folder `store`. A script run itself is kept by no store here: its only cache is
     /// the command's `Script` task record (D115).
     pub fn build_scripts(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>) -> DirStore {
-        DirStore::within(cx, boot, store, "build-script/records")
+        DirStore::within(cx, boot, store, bstd::path!("build-script/records"))
     }
 
     /// Content-addressed compiler probe answer records (`<store>/probes/`, Rule 21): each record
     /// is written once, sealed, and keyed by the normalized `ProbeKey` covering probe source,
     /// target, toolchain digest, edition, and checker identity.
     pub fn probes(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>) -> DirStore {
-        DirStore::within(cx, boot, store, "probes")
+        DirStore::within(cx, boot, store, bstd::path!("probes"))
     }
 
-    fn within(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>, at: &'static str) -> DirStore {
-        let at = BPath::new(at).expect("a records folder's name is a relative path by construction");
+    fn within(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>, at: BPath) -> DirStore {
         DirStore::on(OnDir { cx, boot, dir: store.subdir(&at) }, RecordPlant::None)
     }
 
@@ -621,12 +618,15 @@ impl DirStore {
 
     /// `<folder><64 hex of key>`: `folder` is one of the store's (at most eight bytes).
     fn named(kind: &[u8], key: &ContentId) -> RecordName {
-        let mut name = RecordName { bytes: [0; 72], len: 0 };
-        name.bytes[..kind.len()].copy_from_slice(kind);
-        let at = kind.len() + 64;
+        let mut name = RecordName::from_ascii(kind);
         let digits: [u8; 64] = blaze_hex::encode_array(&key.0);
-        name.bytes[kind.len()..at].copy_from_slice(&digits);
-        name.len = at as u8;
+        let at = usize::from(name.len);
+        if at == 0 || at > 8 {
+            return RecordName::INVALID;
+        }
+        let Some(dst) = name.bytes.get_mut(at..at + digits.len()) else { return RecordName::INVALID };
+        dst.copy_from_slice(&digits);
+        name.len += 64;
         name
     }
 }
@@ -639,17 +639,22 @@ pub struct RecordName {
 }
 
 impl RecordName {
+    // The empty name is rejected by OnDir::path before any filesystem operation.
+    const INVALID: Self = Self { bytes: [0; 72], len: 0 };
+
     fn from_ascii(raw: &[u8]) -> RecordName {
         let mut bytes = [0u8; 72];
-        let n = raw.len().min(bytes.len());
-        if let (Some(dst), Some(src)) = (bytes.get_mut(..n), raw.get(..n)) {
-            dst.copy_from_slice(src);
-        }
-        RecordName { bytes, len: u8::try_from(n).unwrap_or(72) }
+        let Some(dst) = bytes.get_mut(..raw.len()) else { return Self::INVALID };
+        let Ok(len) = u8::try_from(raw.len()) else { return Self::INVALID };
+        dst.copy_from_slice(raw);
+        RecordName { bytes, len }
     }
 
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("a record name is ASCII by construction")
+        match self.bytes.get(..usize::from(self.len)).map(core::str::from_utf8) {
+            Some(Ok(name)) => name,
+            Some(Err(_)) | None => "",
+        }
     }
 }
 
@@ -768,7 +773,7 @@ impl DirStore {
             whole
         })?;
         if let Some((held, len)) = held {
-            return if &held[..len] == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name }) };
+            return if held.as_slice().get(..len) == Some(bytes) { Ok(()) } else { Err(FilesError::OtherBytes { name }) };
         }
         with alloc = alloc { self.repair_c_probe_after_invalid(&name, bytes) }
     }
@@ -801,8 +806,7 @@ impl DirStore {
         };
         // A torn file (any prefix of a publish, or zeros where a sector was lost) is a miss.
         let Some(body_len) = bytes.len().checked_sub(SEAL_LEN) else { return Ok(None) };
-        let sealed = ContentId::of(SEAL, &bytes[..body_len]).0 == bytes[body_len..];
-        if !sealed && self.plant != RecordPlant::SealSkipped {
+        if self.plant != RecordPlant::SealSkipped && unseal_record(&bytes).is_none() {
             return Ok(None);
         }
         bytes.truncate(body_len);
@@ -903,44 +907,31 @@ pub(crate) fn lit_of(tag: u8, n: u8) -> Option<LitKind> {
 
 /// A token's kind in eight bytes: tag, then its fields.
 fn token_bytes(kind: TokenKind) -> [u8; 8] {
-    let mut out = [0u8; 8];
     match kind {
-        TokenKind::Ident { raw, spacing } => {
-            out[0] = 0;
-            out[1] = u8::from(raw == Raw::Yes);
-            out[2] = spacing_byte(spacing);
-        }
+        TokenKind::Ident { raw, spacing } => [0, u8::from(raw == Raw::Yes), spacing_byte(spacing), 0, 0, 0, 0, 0],
         TokenKind::Punct { char, spacing } => {
-            out[0] = 1;
-            out[1] = spacing_byte(spacing);
-            out[4..8].copy_from_slice(&u32::from(char).to_le_bytes());
+            let [a, b, c, d] = u32::from(char).to_le_bytes();
+            [1, spacing_byte(spacing), 0, 0, a, b, c, d]
         }
         TokenKind::Literal { kind, suffix_len, spacing } => {
-            out[0] = 2;
-            out[1] = spacing_byte(spacing);
-            out[2..4].copy_from_slice(&lit_bytes(kind));
-            out[4..8].copy_from_slice(&suffix_len.to_le_bytes());
+            let [tag, hashes] = lit_bytes(kind);
+            let [a, b, c, d] = suffix_len.to_le_bytes();
+            [2, spacing_byte(spacing), tag, hashes, a, b, c, d]
         }
-        TokenKind::Open(delim) => {
-            out[0] = 3;
-            out[1] = delim_byte(delim);
-        }
-        TokenKind::Close(delim) => {
-            out[0] = 4;
-            out[1] = delim_byte(delim);
-        }
+        TokenKind::Open(delim) => [3, delim_byte(delim), 0, 0, 0, 0, 0, 0],
+        TokenKind::Close(delim) => [4, delim_byte(delim), 0, 0, 0, 0, 0, 0],
     }
-    out
 }
 
 fn token_of(bytes: [u8; 8]) -> Option<TokenKind> {
-    let word = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let kind = match bytes[0] {
-        0 => TokenKind::Ident { raw: if bytes[1] == 1 { Raw::Yes } else { Raw::No }, spacing: spacing_of(bytes[2])? },
-        1 => TokenKind::Punct { char: char::from_u32(word)?, spacing: spacing_of(bytes[1])? },
-        2 => TokenKind::Literal { kind: lit_of(bytes[2], bytes[3])?, suffix_len: word, spacing: spacing_of(bytes[1])? },
-        3 => TokenKind::Open(delim_of(bytes[1])?),
-        4 => TokenKind::Close(delim_of(bytes[1])?),
+    let [tag, first, second, third, a, b, c, d] = bytes;
+    let word = u32::from_le_bytes([a, b, c, d]);
+    let kind = match tag {
+        0 => TokenKind::Ident { raw: if first == 1 { Raw::Yes } else { Raw::No }, spacing: spacing_of(second)? },
+        1 => TokenKind::Punct { char: char::from_u32(word)?, spacing: spacing_of(first)? },
+        2 => TokenKind::Literal { kind: lit_of(second, third)?, suffix_len: word, spacing: spacing_of(first)? },
+        3 => TokenKind::Open(delim_of(first)?),
+        4 => TokenKind::Close(delim_of(first)?),
         _ => return None,
     };
     if token_bytes(kind) != bytes {
@@ -954,7 +945,7 @@ fn token_of(bytes: [u8; 8]) -> Option<TokenKind> {
 fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
     // TokenStream::check_growth limits both tables to 64 MiB, so the
     // stream count and every text length fit the record's u32 words.
-    out(&(stream.len() as u32).to_le_bytes());
+    out(&u32::try_from(stream.len()).unwrap_or(u32::MAX).to_le_bytes());
     for token in stream.tokens() {
         out(&token_bytes(token.kind));
         let text = stream.text_of(token);
@@ -1001,7 +992,7 @@ pub(crate) fn base_key_under(host_version: u32, module_wasm_sha256: &str, export
         Err(_) => hasher.update(&(export.name.len() as u64).to_le_bytes()),
     };
     hasher.update(export.name.as_bytes());
-    hasher.update(&[kind_byte(call.kind), edition as u8]);
+    hasher.update(&[kind_byte(call.kind), edition.byte()]);
     stream_pieces(call.input, |piece| {
         hasher.update(piece);
     });
@@ -1038,7 +1029,7 @@ pub(crate) fn base_key_under(host_version: u32, module_wasm_sha256: &str, export
 /// `stream`'s tokens' written flags (a root context: no expansion made the token), eight to
 /// a byte, after the count.
 fn written_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
-    out(&(stream.len() as u32).to_le_bytes());
+    out(&u32::try_from(stream.len()).unwrap_or(u32::MAX).to_le_bytes());
     let mut byte = 0u8;
     for (at, token) in stream.tokens().iter().enumerate() {
         byte |= u8::from(token.ctx.root_edition().is_some()) << (at % 8);
@@ -1067,8 +1058,8 @@ fn origin_piece(origin: TokenOrigin) -> [u8; 5] {
         TokenOrigin::Made(Transparency::SemiOpaque) => (4, 1),
         TokenOrigin::Made(Transparency::Opaque) => (4, 2),
     };
-    let v = value.to_le_bytes();
-    [tag, v[0], v[1], v[2], v[3]]
+    let [a, b, c, d] = value.to_le_bytes();
+    [tag, a, b, c, d]
 }
 
 fn origin_of(tag: u8, value: u32) -> Option<TokenOrigin> {
@@ -1099,7 +1090,8 @@ fn answer_pieces(produced: &Produced<'_>, mut out: impl FnMut(&[u8])) {
     for origin in produced.origins.iter() {
         out(&origin_piece(*origin));
     }
-    out(&(produced.diagnostics.len() as u32).to_le_bytes());
+    // row_lengths rejects counts beyond MAX_DIAGNOSTICS and MAX_MESSAGES before writing.
+    out(&u32::try_from(produced.diagnostics.len()).unwrap_or(u32::MAX).to_le_bytes());
     for diagnostic in produced.diagnostics.iter() {
         match *diagnostic {
             ProcDiagnostic::Emitted { level, message, at } => {
@@ -1121,7 +1113,7 @@ fn answer_pieces(produced: &Produced<'_>, mut out: impl FnMut(&[u8])) {
             }
         }
     }
-    out(&(produced.text.len() as u32).to_le_bytes());
+    out(&u32::try_from(produced.text.len()).unwrap_or(u32::MAX).to_le_bytes());
     out(produced.text.as_slice());
 }
 
@@ -1283,7 +1275,7 @@ fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: A
 /// An answer's diagnostics and their text: what `c` holds after the tokens and their origins,
 /// in the loose form ([`answer_into`]) and in a table's dense one alike.
 fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
-    let count = c.u32("the diagnostic count")? as usize;
+    let count = usize::try_from(c.u32("the diagnostic count")?).map_err(|_| Corrupt("the diagnostic count"))?;
     if count > MAX_DIAGNOSTICS || count > c.bytes.len() / 9 {
         return Err(Corrupt("the diagnostic count"));
     }
@@ -1317,7 +1309,9 @@ fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
             ProcDiagnostic::Emitted { message, .. } | ProcDiagnostic::Panicked { message } => message,
         };
         let end = message.at.checked_add(message.len).ok_or(Corrupt("diagnostic range overflow"))?;
-        messages.get(message.at as usize..end as usize).ok_or(Corrupt("diagnostic range outside text"))?;
+        let start = usize::try_from(message.at).map_err(|_| Corrupt("diagnostic range overflow"))?;
+        let end = usize::try_from(end).map_err(|_| Corrupt("diagnostic range overflow"))?;
+        messages.get(start..end).ok_or(Corrupt("diagnostic range outside text"))?;
     }
     out.text.extend_from_slice(text);
     Ok(())
@@ -1325,6 +1319,7 @@ fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
 
 #[cfg(feature = "runtime")]
 fn sealed_probe<'a>(body: &[u8]) -> GuardedVec<'a, u8> using alloc: Alloc<'a> {
+    // put_c_probe bounds the body by MAX_RECORD_BYTES minus the seal before either write path.
     let mut whole = GuardedVec::with_capacity(body.len() + SEAL_LEN + 1);
     whole.extend_from_slice(body);
     whole.extend_from_slice(&ContentId::of(SEAL, body).0);

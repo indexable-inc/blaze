@@ -51,14 +51,25 @@ impl<'a> Failed<'a> {
     /// The failure as a record of its own: blaze-expand's expansion record
     /// ([`crate::record::EXPANSION_SCHEMA`], the one encoding of a [`Diagnostic`]) of an
     /// expansion holding this diagnostic and its note table, no tokens. Equal failures write
-    /// equal bytes.
+    /// equal bytes. If the token writer ever rejects an empty stream, return
+    /// its diagnostic as invalid record bytes so readers reject the entry.
     pub fn write_record<'b>(&self, arena: Arena<'b>) -> RecordBytes<'b> {
         let mut expansion = Expansion::new_in(arena.alloc());
         expansion.notes.extend_from_slice(self.notes);
         expansion.diagnostics.push(self.diagnostic);
-        expansion
-            .write_record(arena, &crate::OriginMaps::NONE)
-            .expect("a failure's expansion holds no token, so no origin needs a source")
+        match expansion.write_record(arena, &crate::OriginMaps::NONE) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let mut bytes = RecordBytes::new_in(arena.alloc());
+                bytes.extend_from_slice(b"Failed to encode empty expansion: ");
+                let mut message = crate::literal::Buf::new_in(arena.alloc());
+                match fmt::Write::write_fmt(&mut message, format_args!("{error}")) {
+                    Ok(()) => bytes.extend_from_slice(message.as_str().as_bytes()),
+                    Err(fmt::Error) => bytes.extend_from_slice(b"token record error exceeded diagnostic limit"),
+                }
+                bytes
+            }
+        }
     }
 
     /// A failure read back from [`Failed::write_record`]'s bytes (16-aligned, as every

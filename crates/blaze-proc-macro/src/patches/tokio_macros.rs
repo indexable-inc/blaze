@@ -56,7 +56,7 @@ fn runtime(args: Option<&TokenStream<'_>>, is_test: bool, multithread: bool) -> 
     let mut at = 0;
     while let Some(args) = args.filter(|args| at < args.len()) {
         let tokens = args.tokens();
-        if !matches!(tokens[at].kind, TokenKind::Ident { raw: Raw::No, .. })
+        if !matches!(tokens.get(at).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. }))
             || !is_punct(args, at + 1, '=')
         {
             return Err(Declined::Attribute);
@@ -138,7 +138,7 @@ pub(crate) fn plan_tokio(
         let prelude = path.strip_prefix("core::prelude::").or_else(|| path.strip_prefix("std::prelude::"));
         let builtin_test = attr.args.is_none()
             && (attr.path == "test"
-                || prelude.and_then(|path| path.split_once("::")).is_some_and(|(_, name)| name == "test"));
+                || prelude.and_then(|path| path.split_once("::")).map_or(false, |(_, name)| name == "test"));
         if builtin_test { is_test } else { !passive_function_attr(&attr.path) }
     }) {
         return Err(Declined::Attribute);
@@ -222,6 +222,7 @@ pub(crate) fn emit_tokio(plan: &TokioPlan) -> String {
     if let Some(paused) = plan.runtime.start_paused {
         let _ = write!(out, ".start_paused({paused})");
     }
+    // Preserve Tokio’s caller-side startup failure for arbitrary function return types.
     out.push_str(".enable_all().build().expect(\"Failed building the Runtime\").block_on(body); } }");
     out
 }

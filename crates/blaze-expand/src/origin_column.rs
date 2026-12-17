@@ -136,9 +136,8 @@ impl TextMark {
         h.id(&key);
         h.part(&[u8::from(mark.transparency == Transparency::Opaque)]);
         let id = h.finish();
-        let mut first = [0u8; 8];
-        first.copy_from_slice(&id.0[..8]);
-        u64::from_le_bytes(first) | 1
+        let [a, b, c, d, e, f, g, h, ..] = id.0;
+        u64::from_le_bytes([a, b, c, d, e, f, g, h]) | 1
     }
 
     /// The mark's [`MARK`] bytes, little-endian: the crate key (32), the module flag u32 (0 none,
@@ -147,15 +146,20 @@ impl TextMark {
     /// the column's table and the lowered body's marks (blaze-zir) both keep these bytes.
     pub fn to_bytes(self) -> [u8; MARK] {
         let mut out = [0u8; MARK];
-        out[..32].copy_from_slice(&self.site.krate.0.0);
-        if let Some(module) = self.site.module {
-            out[32..36].copy_from_slice(&1u32.to_le_bytes());
-            out[36..68].copy_from_slice(&module.0.0);
-        }
+        let (present, module) = match self.site.module {
+            Some(key) => (1u32, key.0.0),
+            None => (0u32, [0u8; 32]),
+        };
         let flags = u32::from(self.transparency.byte()) | if self.local_inner { LOCAL_INNER_BIT } else { 0 };
-        out[68..72].copy_from_slice(&flags.to_le_bytes());
-        out[72..76].copy_from_slice(&u32::from(self.edition.byte()).to_le_bytes());
-        out[76..84].copy_from_slice(&self.hygiene.to_le_bytes());
+        let bytes = self.site.krate.0.0.into_iter()
+            .chain(present.to_le_bytes())
+            .chain(module)
+            .chain(flags.to_le_bytes())
+            .chain(u32::from(self.edition.byte()).to_le_bytes())
+            .chain(self.hygiene.to_le_bytes());
+        for (slot, byte) in out.iter_mut().zip(bytes) {
+            *slot = byte;
+        }
         out
     }
 
@@ -168,33 +172,28 @@ impl TextMark {
         if bytes.len() != MARK {
             return None;
         }
-        let key = |at: usize| {
-            let mut k = [0u8; 32];
-            k.copy_from_slice(&bytes[at..at + 32]);
-            ContentId(k)
-        };
-        let module = match u32_at(bytes, 32) {
-            0 if bytes[36..68].iter().all(|&b| b == 0) => None,
-            1 => Some(ItemKey(key(36))),
+        let krate = CrateItemKey(ContentId(bytes.get(..32)?.try_into().ok()?));
+        let key = ContentId(bytes.get(36..68)?.try_into().ok()?);
+        let module = match u32_at(bytes, 32)? {
+            0 if key.0 == [0; 32] => None,
+            1 => Some(ItemKey(key)),
             _ => return None,
         };
-        let flags = u32_at(bytes, 68);
+        let flags = u32_at(bytes, 68)?;
         if (flags & !(0xff | LOCAL_INNER_BIT)) != 0 {
             return None;
         }
         let transparency = Transparency::from_byte(u8::try_from(flags & 0xff).ok()?)?;
         let local_inner = (flags & LOCAL_INNER_BIT) != 0;
-        let edition = Edition::from_byte(u8::try_from(u32_at(bytes, 72)).ok()?)?;
-        let mut hygiene_bytes = [0u8; 8];
-        hygiene_bytes.copy_from_slice(&bytes[76..84]);
-        let hygiene = u64::from_le_bytes(hygiene_bytes);
+        let edition = Edition::from_byte(u8::try_from(u32_at(bytes, 72)?).ok()?)?;
+        let hygiene = u64::from_le_bytes(bytes.get(76..84)?.try_into().ok()?);
         if transparency == Transparency::Transparent && hygiene != 0 {
             return None;
         }
         if hygiene != 0 && (hygiene & 1) == 0 {
             return None;
         }
-        Some(TextMark { site: DefSite { krate: CrateItemKey(key(0)), module }, transparency, edition, local_inner, hygiene })
+        Some(TextMark { site: DefSite { krate, module }, transparency, edition, local_inner, hygiene })
     }
 }
 
@@ -282,16 +281,12 @@ pub fn align_suffix<'a>(item: &TokenStream<'_>, written: &TokenStream<'_>, alloc
     let mut out = with alloc = alloc {
         GuardedVec::new(guard(Vec::<Option<u32>>::from_elem(None, a.len()), alloc))
     };
-    let (mut i, mut j) = (a.len(), b.len());
-    while i > 0 && j > 0 {
-        let (x, y) = (&a[i - 1], &b[j - 1]);
+    for ((slot, x), (j, y)) in out.iter_mut().zip(a).rev().zip(b.iter().enumerate().rev()) {
         if x.kind != y.kind || item.text_of(x) != written.text_of(y) {
             break;
         }
         // Fits: a stream's length is a u32 (its tables are u32-indexed, `StreamError::TooLarge`).
-        out[i - 1] = Some(crate::tokens::index(j - 1));
-        i -= 1;
-        j -= 1;
+        *slot = Some(crate::tokens::index(j));
     }
     out
 }
@@ -442,15 +437,7 @@ impl<'a> OriginColumn<'a> {
         let marks = &mut storage.0;
         marks.extend_from_iter(self.rows().iter().filter_map(|r| r.mark.map(TextMark::to_bytes)));
         marks.sort_unstable();
-        let mut unique = 0;
-        for at in 0..marks.len() {
-            if unique == 0 || marks[at] != marks[unique - 1] {
-                let mark = marks[at];
-                marks[unique] = mark;
-                unique += 1;
-            }
-        }
-        marks.truncate(unique);
+        marks.dedup();
         put(&place32(self.rows().len())?.to_le_bytes());
         put(&place32(marks.len())?.to_le_bytes());
         for mark in marks.iter() {
@@ -471,10 +458,8 @@ impl<'a> OriginColumn<'a> {
     }
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    let mut word = [0u8; 4];
-    word.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(word)
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
 
 /// A column read in place, its length checked once.
@@ -487,45 +472,45 @@ pub struct OriginsRef<'s> {
 impl<'s> OriginsRef<'s> {
     /// The column at the start of `bytes`, and the bytes after it.
     pub fn open(bytes: &'s [u8]) -> Result<(OriginsRef<'s>, &'s [u8]), ColumnError> {
-        if bytes.len() < HEAD {
-            return Err(ColumnError::Short { len: bytes.len(), want: HEAD });
-        }
-        let (count, mark_count) = (u32_at(bytes, 0) as usize, u32_at(bytes, 4) as usize);
+        let header = ColumnError::Short { len: bytes.len(), want: HEAD };
+        let count = u32_at(bytes, 0).ok_or(header)? as usize;
+        let mark_count = u32_at(bytes, 4).ok_or(header)? as usize;
         let short = ColumnError::Short { len: bytes.len(), want: usize::MAX };
         let marks_end = mark_count.checked_mul(MARK).and_then(|n| n.checked_add(HEAD)).ok_or(short)?;
         let want = count.checked_mul(ROW).and_then(|n| n.checked_add(marks_end)).ok_or(short)?;
-        if bytes.len() < want {
-            return Err(ColumnError::Short { len: bytes.len(), want });
-        }
-        let column = OriginsRef { marks: &bytes[HEAD..marks_end], rows: &bytes[marks_end..want] };
+        let short = ColumnError::Short { len: bytes.len(), want };
+        let column = OriginsRef {
+            marks: bytes.get(HEAD..marks_end).ok_or(short)?,
+            rows: bytes.get(marks_end..want).ok_or(short)?,
+        };
         // Every mark read once here, and the table sorted, each once (rule 25).
-        for m in 0..mark_count {
-            let at = m * MARK;
-            let sorted = m == 0 || column.marks[at - MARK..at] < column.marks[at..at + MARK];
-            if !sorted || TextMark::from_bytes(&column.marks[at..at + MARK]).is_none() {
+        let mut previous = None;
+        for (m, mark) in column.marks.chunks_exact(MARK).enumerate() {
+            if matches!(previous, Some(prev) if prev >= mark) || TextMark::from_bytes(mark).is_none() {
                 return Err(ColumnError::Mark { mark: place32(m)? });
             }
+            previous = Some(mark);
         }
         // Every tag and mark index read once here, so `row` never meets a bad one; and the rows
         // sorted and apart, as [`OriginColumn::push`] made them ([`map_range`] and
         // `crate_roots::remap` search them by place).
         let (mut previous_start, mut previous_end) = (0u32, 0u32);
-        for i in 0..column.len() {
-            let (start, end) = (u32_at(column.rows, i * ROW), u32_at(column.rows, i * ROW + 4));
+        for (i, row) in column.rows.chunks_exact(ROW).enumerate() {
+            let (start, end) = (u32_at(row, 0).ok_or(short)?, u32_at(row, 4).ok_or(short)?);
             if start < previous_end || end < start {
                 return Err(ColumnError::Unsorted { row: place32(i)?, start, end, previous_start, previous_end });
             }
             (previous_start, previous_end) = (start, end);
-            let tag = u32_at(column.rows, i * ROW + 8);
-            if TextOrigin::of_tag(tag, u32_at(column.rows, i * ROW + 12)).is_none() {
+            let tag = u32_at(row, 8).ok_or(short)?;
+            if TextOrigin::of_tag(tag, u32_at(row, 12).ok_or(short)?).is_none() {
                 return Err(ColumnError::Tag { row: place32(i)?, tag });
             }
-            let index = u32_at(column.rows, i * ROW + 16);
+            let index = u32_at(row, 16).ok_or(short)?;
             if index != NO_MARK && index as usize >= mark_count {
                 return Err(ColumnError::MarkIndex { row: place32(i)?, index });
             }
         }
-        Ok((column, &bytes[want..]))
+        Ok((column, bytes.get(want..).ok_or(short)?))
     }
 
     /// A column with no row: what a text with no origins kept maps through (every range to the
@@ -540,13 +525,14 @@ impl<'s> OriginsRef<'s> {
         self.rows.is_empty()
     }
 
-    /// Requires `i < self.len()`.
+    /// An out-of-range index has no source location and maps to the call site.
     pub fn row(&self, i: usize) -> OriginRow {
-        let at = i * ROW;
-        let word = |k: usize| u32_at(self.rows, at + 4 * k);
-        // Checked by `open`: every tag names an origin.
-        let origin = TextOrigin::of_tag(word(2), word(3)).unwrap_or(TextOrigin::Made);
-        OriginRow { start: word(0), end: word(1), origin, mark: self.mark(i) }
+        let read = || {
+            let row = self.rows.get(i.checked_mul(ROW)?..)?;
+            let origin = TextOrigin::of_tag(u32_at(row, 8)?, u32_at(row, 12)?)?;
+            Some(OriginRow { start: u32_at(row, 0)?, end: u32_at(row, 4)?, origin, mark: self.mark(i) })
+        };
+        read().unwrap_or(OriginRow { start: 0, end: 0, origin: TextOrigin::Made, mark: None })
     }
 
     /// Row `i`'s mark: what a path whose first segment is this token resolves by (drive.md, "A
@@ -555,13 +541,13 @@ impl<'s> OriginsRef<'s> {
         if i >= self.len() {
             return None;
         }
-        let index = u32_at(self.rows, i * ROW + 16);
+        let index = u32_at(self.rows, i * ROW + 16)?;
         if index == NO_MARK {
             return None;
         }
         // Checked by `open`: the index is in the table and its mark reads.
-        let at = index as usize * MARK;
-        TextMark::from_bytes(&self.marks[at..at + MARK])
+        let at = (index as usize).checked_mul(MARK)?;
+        TextMark::from_bytes(self.marks.get(at..at.checked_add(MARK)?)?)
     }
 }
 

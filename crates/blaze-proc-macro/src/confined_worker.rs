@@ -218,19 +218,15 @@ pub(crate) fn encode_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
 /// complete frame, or `Err(why)` on a malformed or oversized frame header.
 #[cfg(any(unix, test))]
 pub(crate) fn try_split_frame(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, String> {
-    if buf.len() < 4 {
-        return Ok(None);
-    }
-    let body_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let [a, b, c, d, body @ ..] = buf else { return Ok(None) };
+    let body_len = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
     if body_len == 0 || body_len > MAX_FRAME_BYTES {
         return Err(format!("invalid IPC frame length {body_len} (must be in 1..={MAX_FRAME_BYTES})"));
     }
     let total = 4usize.checked_add(body_len).ok_or_else(|| "IPC frame length overflow".to_owned())?;
-    if buf.len() < total {
+    let Some((&tag, payload)) = body.get(..body_len).and_then(|frame| frame.split_first()) else {
         return Ok(None);
-    }
-    let tag = buf[4];
-    let payload = &buf[5..total];
+    };
     Ok(Some((tag, payload, total)))
 }
 
@@ -369,7 +365,8 @@ impl ConfinedWorker {
         match blaze_sys::posix::io::poll(&mut pfd, Some(blaze_sys::Timespec::from_duration(Duration::ZERO))) {
             Ok(0) => true,
             Ok(_) => {
-                let revents = pfd[0].found();
+                let [descriptor] = pfd;
+                let revents = descriptor.found();
                 !revents.contains(blaze_sys::posix::io::PollEvents::HUP)
                     && !revents.contains(blaze_sys::posix::io::PollEvents::ERR)
                     && !revents.contains(blaze_sys::posix::io::PollEvents::NVAL)
@@ -423,7 +420,7 @@ impl ConfinedWorker {
             // include bytes of a following frame, outside this frame's limit.
             match blaze_sys::posix::io::read(fd, &mut read_buf) {
                 Ok(0) => return Err("worker closed IPC socket unexpectedly (EOF)".to_owned()),
-                Ok(n) => self.incoming.extend_from_slice(&read_buf[..n]),
+                Ok(n) => self.incoming.extend_from_slice(read_buf.get(..n).ok_or("invalid IPC read count")?),
                 Err(blaze_sys::Errno::Intr | blaze_sys::Errno::Again) => continue,
                 Err(errno) => return Err(format!("read failed (errno {})", errno.raw())),
             }
@@ -778,15 +775,14 @@ impl ConfinedWorkerPool {
                     }
                 }
                 WorkerTag::ExpandDoneOk => {
-                    if req.len() != 4 {
+                    let Ok(status) = <[u8; 4]>::try_from(req.as_slice()) else {
                         let _ = worker.reap_after_failure(&mut stderr_tail);
                         call_ctx.stop.get_or_insert_with(|| {
                             Stop(format!("confined worker sent malformed ExpandDoneOk ({} bytes)", req.len()))
                         });
                         break;
-                    }
-                    let status = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
-                    call_result = Ok(status);
+                    };
+                    call_result = Ok(u32::from_le_bytes(status));
                     clean_done = true;
                     break;
                 }
@@ -880,7 +876,7 @@ fn write_all_nonblocking(fd: blaze_sys::Fd, mut bytes: &[u8], started_at: Instan
         }
         match blaze_sys::posix::io::write(fd, bytes) {
             Ok(0) => return Err("IPC socket closed on write (EOF)".to_owned()),
-            Ok(n) => bytes = &bytes[n..],
+            Ok(n) => bytes = bytes.get(n..).ok_or("invalid IPC write count")?,
             Err(blaze_sys::Errno::Intr) => continue,
             Err(blaze_sys::Errno::Again) => {
                 let mut fds = [blaze_sys::posix::io::PollFd::new(fd, blaze_sys::posix::io::PollEvents::OUT)];
@@ -959,12 +955,13 @@ fn spawn_confined_worker_process(
 ) -> Result<blaze_core::linked::Started, SandboxError> {
     use blaze_roots::seatbelt::{MACOS_SYSTEM, SbplAccess, SbplRule, render_sbpl};
 
+    let [usr_lib, system, cryptex] = MACOS_SYSTEM;
     let rules = [
         SbplRule { path: worker_exe, subtree: false, access: SbplAccess::Exec },
         SbplRule { path: dylib_path, subtree: false, access: SbplAccess::MapExec },
-        SbplRule { path: MACOS_SYSTEM[0], subtree: true, access: SbplAccess::Read },
-        SbplRule { path: MACOS_SYSTEM[1], subtree: true, access: SbplAccess::Read },
-        SbplRule { path: MACOS_SYSTEM[2], subtree: true, access: SbplAccess::Read },
+        SbplRule { path: usr_lib, subtree: true, access: SbplAccess::Read },
+        SbplRule { path: system, subtree: true, access: SbplAccess::Read },
+        SbplRule { path: cryptex, subtree: true, access: SbplAccess::Read },
         SbplRule { path: "/dev/null", subtree: false, access: SbplAccess::Write },
     ];
     let profile = render_sbpl(rules.into_iter(), alloc).map_err(|e| SandboxError::Seatbelt {
@@ -1159,7 +1156,7 @@ fn spawn_confined_worker_process(
 /// Returns `true` when this process was started as an internal confined proc-macro worker
 /// (`argv[1] == "--blaze-proc-macro-worker"`).
 pub fn is_worker_invocation() -> bool {
-    std::env::args_os().nth(1).is_some_and(|arg| arg == PM_WORKER_FLAG)
+    std::env::args_os().nth(1).map_or(false, |arg| arg == PM_WORKER_FLAG)
 }
 
 /// If this process was invoked as an internal confined proc-macro worker, executes the worker
@@ -1175,7 +1172,7 @@ fn worker_write_all(fd: blaze_sys::Fd, mut bytes: &[u8]) -> Result<(), ()> {
     while !bytes.is_empty() {
         match blaze_sys::posix::io::write(fd, bytes) {
             Ok(0) => return Err(()),
-            Ok(n) => bytes = &bytes[n..],
+            Ok(n) => bytes = bytes.get(n..).ok_or(())?,
             Err(blaze_sys::Errno::Intr) => continue,
             Err(_) => return Err(()),
         }
@@ -1193,11 +1190,12 @@ fn worker_send_frame(fd: blaze_sys::Fd, tag: WorkerTag, payload: &[u8]) -> Resul
 fn worker_read_exact(fd: blaze_sys::Fd, buf: &mut [u8]) -> Result<bool, ()> {
     let mut read_total = 0usize;
     while read_total < buf.len() {
-        match blaze_sys::posix::io::read(fd, &mut buf[read_total..]) {
+        match blaze_sys::posix::io::read(fd, buf.get_mut(read_total..).ok_or(())?) {
             Ok(0) => {
                 return if read_total == 0 { Ok(false) } else { Err(()) };
             }
-            Ok(n) => read_total += n,
+            Ok(n) if n <= buf.len() - read_total => read_total += n,
+            Ok(_) => return Err(()),
             Err(blaze_sys::Errno::Intr) => continue,
             Err(_) => return Err(()),
         }
@@ -1219,7 +1217,8 @@ fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()
     if !worker_read_exact(fd, &mut tag)? {
         return Err(());
     }
-    let tag = HostTag::from_byte(tag[0]).ok_or(())?;
+    let [byte] = tag;
+    let tag = HostTag::from_byte(byte).ok_or(())?;
     let len = body_len - 1;
     let valid = match tag {
         // Export index, three global spans and one or two stream handles, all u32.
@@ -1459,7 +1458,8 @@ unsafe extern "C" fn worker_cb_comptime_frame(
 /// Unix stream socket on FD [`PM_WORKER_FD`] (4). Returns process exit code.
 #[cfg(unix)]
 pub fn run_worker_main() -> i32 {
-    let fd = blaze_sys::Fd::new(PM_WORKER_FD as i32);
+    let Ok(raw_fd) = i32::try_from(PM_WORKER_FD) else { return 1 };
+    let fd = blaze_sys::Fd::new(raw_fd);
     let mut args = std::env::args_os();
     let _exe = args.next();
     let Some(flag) = args.next() else {
@@ -1527,7 +1527,7 @@ pub fn run_worker_main() -> i32 {
             (HostTag::Expand, payload) => {
                 let mut reader = crate::wire::Reader::new(&payload);
                 let Ok(index) = reader.u32() else { return 1 };
-                let input = &payload[4..];
+                let Some(input) = payload.get(4..) else { return 1 };
                 while !reader.is_empty() {
                     if reader.handle().is_err() {
                         return 1;

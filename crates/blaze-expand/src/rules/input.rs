@@ -12,7 +12,7 @@ use crate::{
     call::{Call, CallKind, Checked},
     error::{ExpandError, Stream, StreamError, Table},
     expansion::TokenOrigin,
-    tokens::{Delim, Edition, Ident, LitKind, Raw, Spacing, TokenKind, TokenStream, WholeText, parser_edition},
+    tokens::{Delim, Edition, Ident, LitKind, Raw, Spacing, Token, TokenKind, TokenStream, WholeText, parser_edition},
 };
 
 const JOINT_QUOTE: TokenKind = TokenKind::Punct { char: '\'', spacing: Spacing::Joint };
@@ -33,9 +33,10 @@ struct Position {
     suffix: u32,
 }
 
-fn record_pair(positions: &mut [Position], open: u32, close: u32) {
-    positions[open as usize].close = close;
-    positions[close as usize].suffix = 0;
+fn record_pair(positions: &mut [Position], open: u32, close: u32) -> Option<()> {
+    positions.get_mut(open as usize)?.close = close;
+    positions.get_mut(close as usize)?.suffix = 0;
+    Some(())
 }
 
 /// One level of the view: the tokens `at..end`, the inside of one group.
@@ -102,18 +103,29 @@ impl<'c, 'f> View<'c, 'f> {
         let mut positions = guard(CapVec::from_elem(row, len as usize), alloc);
         // Check the input first, even though the arguments precede it in the logical view.
         // Answers are validated in order too, but are never visible to the matcher.
+        let mut invalid = None;
         let checked = call.check_groups(|stream, open, close| {
             let base = match stream {
                 Stream::Input => input_start,
                 Stream::AttrArgs => 1,
                 Stream::Answer(_) => return,
-                Stream::Def | Stream::Params | Stream::Produced => unreachable!("not call streams"),
+                Stream::Def | Stream::Params | Stream::Produced => {
+                    invalid = Some(ExpandError::Unbalanced { stream, token: open });
+                    return;
+                }
             };
-            record_pair(&mut positions.0, base + open, base + close);
+            if record_pair(&mut positions.0, base + open, base + close).is_none() {
+                invalid = Some(ExpandError::Unbalanced { stream, token: open });
+            }
         })?;
+        if let Some(error) = invalid {
+            return Err(error);
+        }
         if input_start != 0 {
-            record_pair(&mut positions.0, 0, input_start - 2);
-            record_pair(&mut positions.0, input_start - 1, len - 1);
+            record_pair(&mut positions.0, 0, input_start - 2)
+                .ok_or(ExpandError::Unbalanced { stream: Stream::AttrArgs, token: 0 })?;
+            record_pair(&mut positions.0, input_start - 1, len - 1)
+                .ok_or(ExpandError::Unbalanced { stream: Stream::Input, token: 0 })?;
         }
         // Non-close tokens count once. Subtracting two suffixes counts any nested level.
         let mut suffix = 0;
@@ -148,9 +160,9 @@ impl<'c, 'f> View<'c, 'f> {
 
     pub(crate) fn remaining(&self, level: Level) -> usize {
         let suffix = |at: u32| {
-            if at == self.len { 0 } else { self.positions.0[at as usize].suffix }
+            self.positions.0.get(at as usize).map_or(0, |pos| pos.suffix)
         };
-        if level.is_empty() { 0 } else { (suffix(level.at) - suffix(level.end)) as usize }
+        if level.is_empty() { 0 } else { suffix(level.at).saturating_sub(suffix(level.end)) as usize }
     }
 
     fn src(&self, at: u32) -> Src {
@@ -170,71 +182,59 @@ impl<'c, 'f> View<'c, 'f> {
         Level { at: 0, end: self.len() }
     }
 
+    fn source(&self, at: u32) -> Option<(&'c TokenStream<'c>, &'c Token)> {
+        let (stream, i) = match self.src(at) {
+            Src::Input(i) => (self.input, i),
+            Src::Args(i) => (self.args?, i),
+            Src::Made => return None,
+        };
+        Some((stream, stream.tokens().get(i as usize)?))
+    }
+
     pub(crate) fn kind(&self, at: u32) -> TokenKind {
-        match self.src(at) {
-            Src::Input(i) => self.input.tokens()[i as usize].kind,
-            Src::Args(i) => self.args().tokens()[i as usize].kind,
-            Src::Made if at == 0 || at == self.input_start - 1 => TokenKind::Open(Delim::Paren),
-            Src::Made => TokenKind::Close(Delim::Paren),
+        match self.source(at) {
+            Some((_, token)) => token.kind,
+            None if at >= self.len => TokenKind::Close(Delim::Invisible),
+            None if at == 0 || at + 1 == self.input_start => TokenKind::Open(Delim::Paren),
+            None => TokenKind::Close(Delim::Paren),
         }
     }
 
     /// The close of the group opened at `at`.
     pub(crate) fn close_of(&self, at: u32) -> u32 {
-        self.positions.0[at as usize].close
+        self.positions.0.get(at as usize).map_or(self.len, |pos| pos.close.min(self.len))
     }
 
     /// The inside of the group opened at `at`.
     pub(crate) fn inside(&self, at: u32) -> Level {
-        Level { at: at + 1, end: self.close_of(at) }
+        Level { at: at.saturating_add(1), end: self.close_of(at) }
     }
 
     /// The token after the tree at `at`.
     pub(crate) fn after_tree(&self, at: u32) -> u32 {
         match self.kind(at) {
-            TokenKind::Open(_) => self.close_of(at) + 1,
+            TokenKind::Open(_) => self.close_of(at).saturating_add(1),
             TokenKind::Ident { .. } | TokenKind::Literal { .. }
-            | TokenKind::Punct { .. } | TokenKind::Close(_) => at + 1,
+            | TokenKind::Punct { .. } | TokenKind::Close(_) => at.saturating_add(1),
         }
     }
 
     pub(crate) fn text(&self, at: u32) -> &'c str {
-        match self.src(at) {
-            Src::Input(i) => self.input.text_at(i as usize),
-            Src::Args(i) => self.args().text_at(i as usize),
-            Src::Made => "",
-        }
+        self.source(at).map_or("", |(stream, token)| stream.text_of(token))
     }
 
-    /// [`View::text`] as bytes: what a match compares (a copy writes [`View::whole`]).
+    /// The bytes a match compares.
     pub(crate) fn bytes(&self, at: u32) -> &'c [u8] {
-        match self.src(at) {
-            Src::Input(i) => self.input.bytes_at(i as usize),
-            Src::Args(i) => self.args().bytes_at(i as usize),
-            Src::Made => b"",
-        }
+        self.text(at).as_bytes()
     }
 
-    /// [`View::text`] as a [`WholeText`]: what a copy writes, with no UTF-8 check.
+    /// The spelling a copy writes.
     pub(crate) fn whole(&self, at: u32) -> WholeText<'c> {
-        match self.src(at) {
-            Src::Input(i) => self.input.whole_at(i as usize),
-            Src::Args(i) => self.args().whole_at(i as usize),
-            Src::Made => WholeText::of(""),
-        }
-    }
-
-    fn args(&self) -> &'c TokenStream<'c> {
-        self.args.expect("a token of the arguments is of an attribute call")
+        WholeText::of(self.text(at))
     }
 
     pub(crate) fn edition(&self, at: u32) -> Edition {
-        let (stream, i) = match self.src(at) {
-            Src::Input(i) => (self.input, i),
-            Src::Args(i) => (self.args(), i),
-            Src::Made => return self.site,
-        };
-        stream.edition_of(stream.tokens()[i as usize].ctx)
+        self.source(at).map_or(self.site, |(stream, token)| stream.edition_of(token.ctx))
     }
 
     /// The origin of the token at `at` where an output token or a diagnostic names it.
@@ -674,7 +674,9 @@ fn words_range<'s>(
                 let syntax = literal_kind(kind);
                 let mut word = plain(syntax);
                 if syntax == SyntaxKind::FLOAT_NUMBER
-                    && !text[..text.len() - suffix_len as usize].ends_with('.')
+                    && text.len().checked_sub(suffix_len as usize)
+                        .and_then(|end| text.get(..end))
+                        .map_or(false, |number| !number.ends_with('.'))
                 {
                     word |= parser::JOINT;
                 }

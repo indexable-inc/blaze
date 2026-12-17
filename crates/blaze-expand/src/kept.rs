@@ -92,13 +92,13 @@ impl fmt::Display for KeptError {
             KeptError::Table { what, index } => write!(f, "a kept expansions set with {what} (at {index})"),
             KeptError::Trailing => f.write_str("a kept expansions set with bytes past its last column"),
             KeptError::OutOfMemory => f.write_str("a kept expansions set whose allocator refused to grow"),
-            KeptError::Unreadable { key } => write!(f, "an expansion under call key {:02x?} that did not read back to be compared", &key.0.0[..8]),
+            KeptError::Unreadable { key } => write!(f, "an expansion under call key {:02x?} that did not read back to be compared", key.0.0.get(..8).ok_or(fmt::Error)?),
             KeptError::Short { what } => write!(f, "a kept expansions set cut short in {what}"),
             KeptError::KeyOrder { index } => write!(f, "a kept expansions set whose key {index} is not above the one before"),
             KeptError::EntryEnd { index } => write!(f, "a kept expansions set whose entry {index} ends outside it"),
             KeptError::Asked { what } => write!(f, "a kept expansion whose asked atoms are not as written: {what}"),
             KeptError::AtomTooLong => f.write_str("a cfg atom too long for a kept expansion (65535 bytes a name or a value)"),
-            KeptError::TwoValues { key } => write!(f, "two expansions under one call key {:02x?} with different bytes (rule 21: the key misses an input)", &key.0.0[..8]),
+            KeptError::TwoValues { key } => write!(f, "two expansions under one call key {:02x?} with different bytes (rule 21: the key misses an input)", key.0.0.get(..8).ok_or(fmt::Error)?),
             KeptError::TooLarge => f.write_str("a kept expansions set past what its layout counts"),
             KeptError::TokenRecord { error } => write!(f, "a kept expansion whose tokens make no token record: {error}"),
             KeptError::TokenPad => f.write_str("a kept expansion whose bytes before its token record are not the zeros written"),
@@ -108,12 +108,10 @@ impl fmt::Display for KeptError {
 
 impl core::error::Error for KeptError {}
 
-fn u16_at(bytes: &[u8], at: usize) -> usize {
-    usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> usize {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+pub(super) fn u32_at(bytes: &[u8], at: usize) -> Result<u32, KeptError> {
+    let end = at.checked_add(4).ok_or(KeptError::TooLarge)?;
+    let word = bytes.get(at..end).ok_or(KeptError::Short { what: "a 32-bit word" })?;
+    Ok(u32::from_le_bytes(word.try_into().map_err(|_| KeptError::Short { what: "a 32-bit word" })?))
 }
 
 /// The cfg atoms an item walk asked ([`crate::ItemAttrs`]) with what each was answered, in the
@@ -225,20 +223,22 @@ impl<'e> AskedIter<'e> {
             };
         }
         let bytes = self.bytes;
-        if bytes.len() < ATOM_HEAD {
+        let &[answer, present, a, b, c, d, ..] = bytes else {
             return Err(KeptError::Asked { what: "an atom cut short" });
-        }
-        let (name_len, value_len) = (u16_at(bytes, 2), u16_at(bytes, 4));
+        };
+        let name_len = usize::from(u16::from_le_bytes([a, b]));
+        let value_len = usize::from(u16::from_le_bytes([c, d]));
         let end = ATOM_HEAD + name_len + value_len;
-        if bytes.len() < end || bytes[0] > 1 || bytes[1] > 1 || (bytes[1] == 0 && value_len != 0) {
-            return Err(KeptError::Asked { what: "an atom's lengths or flags" });
+        let invalid = KeptError::Asked { what: "an atom's lengths or flags" };
+        if answer > 1 || present > 1 || (present == 0 && value_len != 0) {
+            return Err(invalid);
         }
         let text = |part: &'e [u8]| core::str::from_utf8(part).map_err(|_| KeptError::Asked { what: "an atom that is not UTF-8" });
-        let name = text(&bytes[ATOM_HEAD..ATOM_HEAD + name_len])?;
-        let value = text(&bytes[ATOM_HEAD + name_len..end])?;
-        self.bytes = &bytes[end..];
+        let name = text(bytes.get(ATOM_HEAD..ATOM_HEAD + name_len).ok_or(invalid)?)?;
+        let value = text(bytes.get(ATOM_HEAD + name_len..end).ok_or(invalid)?)?;
+        self.bytes = bytes.get(end..).ok_or(invalid)?;
         self.left -= 1;
-        Ok(Some(AskedAtom { name, value: (bytes[1] == 1).then_some(value), answer: bytes[0] == 1 }))
+        Ok(Some(AskedAtom { name, value: (present == 1).then_some(value), answer: answer == 1 }))
     }
 }
 
@@ -271,35 +271,30 @@ impl<'e> KeptEntry<'e> {
         if bytes.len() < ENTRY_HEAD {
             return Err(KeptError::Short { what: "an entry's head" });
         }
-        let (count, len) = (u32_at(bytes, 0), u32_at(bytes, 4));
+        let (count, len) = (u32_at(bytes, 0)? as usize, u32_at(bytes, 4)? as usize);
         let lens_at = ENTRY_HEAD.checked_add(len).ok_or(KeptError::TooLarge)?;
         let tokens_len_at = lens_at.checked_add(COLUMNS * 4).ok_or(KeptError::TooLarge)?;
         let mut at = tokens_len_at.checked_add(4).ok_or(KeptError::TooLarge)?;
         if bytes.len() < at {
             return Err(KeptError::Short { what: "an entry's asked atoms, column lengths or token record length" });
         }
-        let asked = AskedIter::checked(&bytes[ENTRY_HEAD..lens_at], count)?;
+        let asked = AskedIter::checked(bytes.get(ENTRY_HEAD..lens_at).ok_or(KeptError::Short { what: "an entry's asked atoms" })?, count)?;
         let mut columns: [&'e [u8]; COLUMNS] = [&[]; COLUMNS];
         for (column, place) in columns.iter_mut().enumerate() {
-            let end = at.checked_add(u32_at(bytes, lens_at + column * 4)).ok_or(KeptError::TooLarge)?;
-            if end > bytes.len() {
-                return Err(KeptError::Short { what: "an entry's columns" });
-            }
-            *place = &bytes[at..end];
+            let end = at.checked_add(u32_at(bytes, lens_at + column * 4)? as usize).ok_or(KeptError::TooLarge)?;
+            *place = bytes.get(at..end).ok_or(KeptError::Short { what: "an entry's columns" })?;
             at = end;
         }
         let tokens_at = align_up(at, TOKENS_ALIGN).map_err(|_| KeptError::TooLarge)?;
-        let tokens_end = tokens_at.checked_add(u32_at(bytes, tokens_len_at)).ok_or(KeptError::TooLarge)?;
-        if tokens_end > bytes.len() {
-            return Err(KeptError::Short { what: "an entry's token record" });
-        }
-        if bytes[at..tokens_at].iter().any(|&b| b != 0) {
+        let tokens_end = tokens_at.checked_add(u32_at(bytes, tokens_len_at)? as usize).ok_or(KeptError::TooLarge)?;
+        let tokens = bytes.get(tokens_at..tokens_end).ok_or(KeptError::Short { what: "an entry's token record" })?;
+        if bytes.get(at..tokens_at).ok_or(KeptError::TokenPad)?.iter().any(|&b| b != 0) {
             return Err(KeptError::TokenPad);
         }
         if tokens_end != bytes.len() {
             return Err(KeptError::Trailing);
         }
-        Ok(KeptEntry { asked, columns, tokens: &bytes[tokens_at..tokens_end] })
+        Ok(KeptEntry { asked, columns, tokens })
     }
 
     /// The expansion's token record (D122), opened where it is and checked once by
@@ -329,7 +324,7 @@ impl<'e> KeptEntry<'e> {
         } else {
             aligned = blaze_format::AlignedIn::try_copy_from(self.tokens, alloc)
                 .map_err(RecordError::AlignmentCopy)?;
-            &aligned[..]
+            &*aligned
         };
         let record = Tokens::open(bytes).map_err(|error| RecordError::Tokens { error })?;
         Expansion::read_columns(self.columns, record, alloc)
@@ -374,4 +369,3 @@ pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansio
         Ok(GuardedVec::new(storage))
     }
 }
-

@@ -523,7 +523,7 @@ const FHS_GCC_LIBSTDCXX: &[&str] = &["libstdc++.so", "libstdc++.a"];
 fn has_complete_fhs_gcc_runtime(dir: &str) -> bool using alloc: Alloc<'_> {
     let exists_file = |name: &str| with alloc = alloc {
         let p = text(&[dir, "/", name]);
-        stat_meta(p.0.as_str()).is_ok_and(|m| m.is_file())
+        stat_meta(p.0.as_str()).map_or(false, |m| m.is_file())
     };
     FHS_GCC_REQUIRED.iter().all(|name| exists_file(name))
         && FHS_GCC_UNWIND.iter().any(|name| exists_file(name))
@@ -639,7 +639,7 @@ fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str]) -> Result<Option<Guard
                 } else {
                     text(&[base, "/", lib_sub, "/", triple])
                 };
-                if !stat_meta(parent.0.as_str()).is_ok_and(|m| m.is_dir()) {
+                if !stat_meta(parent.0.as_str()).map_or(false, |m| m.is_dir()) {
                     continue;
                 }
                 let entries = list_sysroot_dir_unfiltered(parent.0.as_str(), &mut remaining)
@@ -649,11 +649,11 @@ fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str]) -> Result<Option<Guard
                         continue;
                     }
                     let ver = ver_s.0.as_str();
-                    if ver.is_empty() || !ver.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                    if ver.is_empty() || !ver.bytes().next().map_or(false, |b| b.is_ascii_digit()) {
                         continue;
                     }
                     let cand = text(&[parent.0.as_str(), "/", ver]);
-                    if !stat_meta(cand.0.as_str()).is_ok_and(|m| m.is_dir()) {
+                    if !stat_meta(cand.0.as_str()).map_or(false, |m| m.is_dir()) {
                         continue;
                     }
                     let Ok(real_dir) = resolved_probe(cand.0.as_str()) else {
@@ -677,7 +677,7 @@ fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str]) -> Result<Option<Guard
 }
 
 fn is_under_dir(path: &str, dir: &str) -> bool {
-    path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+    path == dir || path.strip_prefix(dir).map_or(false, |rest| rest.starts_with('/'))
 }
 
 fn push_unique_str<'a>(out: &mut Scratch<'a, Guarded<'a, CapString>>, value: &str) using alloc: Alloc<'a> {
@@ -746,7 +746,7 @@ fn resolve_linux_sysroot_inner<'a>(
     let linux_inc = text(&[sdk.as_str(), "/include/linux"]);
     let sdk_extra = match resolved_probe(linux_inc.0.as_str()) {
         Ok(real_linux) => {
-            let inside_sdk = real_linux.0.as_str().strip_prefix(sdk.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            let inside_sdk = real_linux.0.as_str().strip_prefix(sdk.as_str()).map_or(false, |rest| rest.starts_with('/'));
             if inside_sdk {
                 None
             } else {
@@ -777,7 +777,7 @@ fn resolve_linux_sysroot_inner<'a>(
     let mut sdk_rpaths: GuardedVec<'a, GuardedString<'a>> = GuardedVec::new_in(alloc);
     for raw_rpath in link.rpaths {
         let real_rpath = resolved_sdk(raw_rpath, alloc)?;
-        let same_as_lib = sdk_lib.as_ref().is_some_and(|l| l.as_str() == real_rpath.as_str());
+        let same_as_lib = sdk_lib.as_ref().map_or(false, |l| l.as_str() == real_rpath.as_str());
         if !same_as_lib && !sdk_rpaths.iter().any(|seen| seen.as_str() == real_rpath.as_str()) {
             sdk_rpaths.push(real_rpath);
         }
@@ -987,13 +987,13 @@ fn resolve_linux_sysroot_inner<'a>(
                     } else {
                         text(&[base, "/", sub])
                     };
-                    if !stat_meta(cand.0.as_str()).is_ok_and(|m| m.is_dir()) {
+                    if !stat_meta(cand.0.as_str()).map_or(false, |m| m.is_dir()) {
                         continue;
                     }
                     if let Ok(real_dir) = resolved_probe(cand.0.as_str()) {
                         let has_marker = FHS_LIBC_MARKERS.iter().any(|marker| with alloc = alloc {
                             let p = text(&[real_dir.0.as_str(), "/", marker]);
-                            stat_meta(p.0.as_str()).is_ok_and(|m| m.is_file())
+                            stat_meta(p.0.as_str()).map_or(false, |m| m.is_file())
                         });
                         if has_marker {
                             push_unique_str(&mut fhs_dirs, real_dir.0.as_str());
@@ -1014,7 +1014,7 @@ fn resolve_linux_sysroot_inner<'a>(
                     sha.update(b"D");
                     for name in FHS_LIBC_FILES.iter().chain(arch.loaders.iter()) {
                         let full = text(&[dir.0.as_str(), "/", name]);
-                        if stat_meta(full.0.as_str()).is_ok_and(|m| m.is_file()) {
+                        if stat_meta(full.0.as_str()).map_or(false, |m| m.is_file()) {
                             let real_file = resolved_probe(full.0.as_str())?;
                             sha.update(b"F");
                             sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
@@ -1030,7 +1030,8 @@ fn resolve_linux_sysroot_inner<'a>(
                 }
             }
             let gcc_bases: [&str; 2] = [sdk.as_str(), sysroot_prefix];
-            let gcc_slice = if sysroot_prefix != sdk.as_str() { &gcc_bases[..] } else { &gcc_bases[..1] };
+            let sdk_base = [sdk.as_str()];
+            let gcc_slice: &[&str] = if sysroot_prefix != sdk.as_str() { &gcc_bases } else { &sdk_base };
             sdk_gcc_lib = find_fhs_gcc_dir(gcc_slice, arch.gcc_triples)?;
             if let Some(gcc_dir) = sdk_gcc_lib.as_ref() {
                 // Hash the entire granted GCC runtime directory (every regular file, symlink, and
@@ -1047,7 +1048,7 @@ fn resolve_linux_sysroot_inner<'a>(
                     } else {
                         text(&[sysroot_prefix, "/", loader_rel])
                     };
-                    if !stat_meta(cand.0.as_str()).is_ok_and(|m| m.is_file()) {
+                    if !stat_meta(cand.0.as_str()).map_or(false, |m| m.is_file()) {
                         continue;
                     }
                     if let Ok(real_loader) = resolved_probe(cand.0.as_str()) {
@@ -1086,7 +1087,7 @@ fn resolve_linux_sysroot_inner<'a>(
             let d = dir.0.as_str();
             d != s && is_under_dir(s, d)
         });
-        if covered_by_other_dir && (explicit_lib_dir || !sdk_lib.as_ref().is_some_and(|l| is_under_dir(s, l.as_str()))) {
+        if covered_by_other_dir && (explicit_lib_dir || !sdk_lib.as_ref().map_or(false, |l| is_under_dir(s, l.as_str()))) {
             continue;
         }
         sdk_extra_reads.push(GuardedString::from_str_in(s, alloc));
@@ -1276,7 +1277,7 @@ pub(crate) fn pinned_digest(path: &str, marker: &str, alloc: Alloc<'_>) -> io::R
     // Revalidation by the native task cache must use the same tree identity
     // as resolution. Never count the self-referential tree stamp as payload.
     let dir = std::path::Path::new(path);
-    if dir.parent().is_some_and(|root| root.ends_with(toolchain::PINNED_SYSROOT_HOME_SUBDIR)) {
+    if dir.parent().map_or(false, |root| root.ends_with(toolchain::PINNED_SYSROOT_HOME_SUBDIR)) {
         let target = dir.file_name().and_then(|name| name.to_str())
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let pin = match toolchain::cross_sysroot_pin(CLANG_JSON, target) {

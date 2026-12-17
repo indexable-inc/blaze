@@ -76,7 +76,7 @@ impl ParserWords<'_> {
         let tokens = stream.tokens();
         let mut quote = None;
         self.word_at.windows(2).zip(tokens.iter()).enumerate().filter_map(move |(at, (limits, token))| {
-            if limits[0] != limits[1] {
+            if limits.first() != limits.last() {
                 return Some(quote.take().unwrap_or(at)..at + 1);
             }
             if matches!(token.kind, TokenKind::Punct { char: '\'', .. }) {
@@ -90,8 +90,9 @@ impl ParserWords<'_> {
 /// The parser's words for `stream`, in `alloc`.
 pub fn parser_words<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> ParserWords<'a> {
     with alloc = alloc {
-        let mut words = GuardedVec::new(guard(Vec::with_capacity(stream.len() + parser::Tokens::PAD), alloc));
-        let mut word_at = GuardedVec::new(guard(Vec::with_capacity(stream.len() + 1), alloc));
+        let count = stream.len().min(crate::limit::OUTPUT_BYTES / core::mem::size_of::<u32>());
+        let mut words = GuardedVec::new(guard(Vec::with_capacity(count + parser::Tokens::PAD), alloc));
+        let mut word_at = GuardedVec::new(guard(Vec::with_capacity(count + 1), alloc));
         emit_words(stream, |word| words.push(word), |at| word_at.push(at));
         ParserWords { words, word_at }
     }
@@ -107,8 +108,12 @@ pub(crate) fn emit_words(
     crate::rules::words_of(
         crate::tokens::index(tokens.len()),
         |at| {
-            let token = tokens[at as usize];
-            (token.kind, stream.text_of(&token), stream.edition_of(token.ctx))
+            let Some(token) = tokens.get(at as usize) else {
+                // A missing word must parse as ERROR, never a valid identifier.
+                let error = TokenKind::Literal { kind: LitKind::Err, suffix_len: 0, spacing: crate::Spacing::Alone };
+                return (error, "", crate::Edition::E2024);
+            };
+            (token.kind, stream.text_of(token), stream.edition_of(token.ctx))
         },
         push_word,
         push_at,
@@ -138,10 +143,9 @@ pub fn local_hygiene(stream: &TokenStream<'_>, mut ctx: Ctx, this: ContentId) ->
         None => 0,
         Some(h) => {
             let id = h.finish();
-            let mut first = [0u8; 8];
-            first.copy_from_slice(&id.0[..8]);
+            let [a, b, c, d, e, f, g, h, ..] = id.0;
             // Never 0, which is a token of no mark's.
-            u64::from_le_bytes(first) | 1
+            u64::from_le_bytes([a, b, c, d, e, f, g, h]) | 1
         }
     }
 }
@@ -209,18 +213,20 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
     let parser = parser_words(stream, alloc);
     let tokens = stream.tokens();
     with alloc = alloc {
-        let mut words: GuardedVec<'a, BodyWord> = GuardedVec::new(guard(Vec::with_capacity(tokens.len()), alloc));
+        let count = tokens.len().min(crate::limit::OUTPUT_BYTES / core::mem::size_of::<BodyWord>());
+        let mut words: GuardedVec<'a, BodyWord> = GuardedVec::new(guard(Vec::with_capacity(count), alloc));
         let mut text = crate::GuardedString::new_in(alloc);
         let mut glued = false;
         for range in parser.source_tokens(stream) {
             let start = crate::tokens::index(text.len());
-            let last = tokens[range.end - 1];
+            let Some(source) = tokens.get(range.clone()) else { return BodyWords::new_in(alloc) };
+            let Some(last) = source.last() else { return BodyWords::new_in(alloc) };
             let ctx = last.ctx;
             let mark = stream.text_mark_of(ctx, this);
             // `$crate` "refers to the crate defining the macro" (the Reference, "Macros By
             // Example", Hygiene): written as `$crate`; its crate is its word's mark
             // (`BodyWord::mark`), which the lowering keeps beside the text.
-            for token in &tokens[range.clone()] {
+            for token in source {
                 spell_token(stream, token, &mut |piece| text.push_str(piece));
             }
             words.push(BodyWord {
@@ -340,7 +346,8 @@ pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut
             Delim::Invisible => "",
         }),
         TokenKind::Literal { kind, suffix_len, .. } => {
-            let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
+            let Some(split) = text.len().checked_sub(suffix_len as usize) else { return put(text) };
+            let (Some(body), Some(suffix)) = (text.get(..split), text.get(split..)) else { return put(text) };
             if matches!(kind, LitKind::StrRaw(n) | LitKind::DocStrRaw(n) if !raw_str_fits(n, body)) {
                 put("\"");
                 for ch in body.escape_debug() {

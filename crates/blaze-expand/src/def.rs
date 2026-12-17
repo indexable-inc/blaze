@@ -74,6 +74,12 @@ struct Names<'a> {
     helpers: Guarded<'a, Vec<Text>>,
 }
 
+impl<'a> Names<'a> {
+    fn empty(alloc: Alloc<'a>) -> Self {
+        Self { bytes: guard(Vec::new(), alloc), helpers: guard(Vec::new(), alloc) }
+    }
+}
+
 impl Clone for Names<'_> {
     fn clone(&self) -> Self {
         let alloc = self.bytes.1;
@@ -103,8 +109,8 @@ pub struct MacroDefinition<'a> {
     params: Option<TokenStream<'a>>,
     /// The text of a proc macro's name and of the helper attributes.
     names: Names<'a>,
-    /// A proc macro's export name, in `names`.
-    proc_name: Option<Text>,
+    /// A proc macro's export name, in `names`. Empty for other kinds.
+    proc_name: Text,
     at: DefAt,
     /// When a macro-generating-macro of another crate wrote this definition (`token-mark-3`),
     /// explicit `$crate` tokens in this definition's template name this crate while `at.site.krate`
@@ -193,7 +199,7 @@ impl<'a> MacroDefinition<'a> {
             MacroKind::ProcMacro { krate, kind },
             TokenStream::new_in(alloc),
             None,
-            Some(name),
+            name,
             helpers.iter().copied(),
             at,
             alloc,
@@ -207,29 +213,22 @@ impl<'a> MacroDefinition<'a> {
         at: DefAt,
         alloc: Alloc<'a>,
     ) -> MacroDefinition<'a> {
-        MacroDefinition::with_names(kind, body, params, None, core::iter::empty(), at, alloc)
-            .expect("a definition with no names fits the name table")
+        Self::assemble(kind, body, params, Names::empty(alloc), Text::EMPTY, at)
     }
 
-    /// The one constructor: every other is this one.
+    /// Build a checked name table before assembling the definition.
     fn with_names<'h>(
         kind: MacroKind,
         body: TokenStream<'a>,
         params: Option<TokenStream<'a>>,
-        proc_name: Option<&str>,
+        proc_name: &str,
         helpers: impl Iterator<Item = &'h str>,
         at: DefAt,
         alloc: Alloc<'a>,
     ) -> Result<MacroDefinition<'a>, StreamError> {
-        let mut names = Names {
-            bytes: guard(Vec::new(), alloc),
-            helpers: guard(Vec::new(), alloc),
-        };
+        let mut names = Names::empty(alloc);
         let proc_name = with alloc = alloc {
-            let name = match proc_name {
-                Some(name) => Some(push_text(&mut names.bytes.0, name, Table::Text)?),
-                None => None,
-            };
+            let name = push_text(&mut names.bytes.0, proc_name, Table::Text)?;
             let count = helpers.size_hint().0;
             crate::limit::check_table::<Text>(0, count, Table::Text)?;
             let too_large = StreamError::TooLarge { table: Table::Text };
@@ -241,6 +240,17 @@ impl<'a> MacroDefinition<'a> {
             }
             name
         };
+        Ok(Self::assemble(kind, body, params, names, proc_name, at))
+    }
+
+    fn assemble(
+        kind: MacroKind,
+        body: TokenStream<'a>,
+        params: Option<TokenStream<'a>>,
+        names: Names<'a>,
+        proc_name: Text,
+        at: DefAt,
+    ) -> Self {
         let mut def = MacroDefinition {
             kind,
             body,
@@ -253,7 +263,7 @@ impl<'a> MacroDefinition<'a> {
             content: MacroContent(ContentId([0; 32])),
         };
         def.content = def.hash();
-        Ok(def)
+        def
     }
 
     /// Overrides the crate that explicit `$crate` tokens in this macro's template name
@@ -301,9 +311,9 @@ impl<'a> MacroDefinition<'a> {
             transparency: head.written_transparency,
         };
         let proc_name = match head.kind {
-            MacroKind::ProcMacro { .. } => Some(head.name),
+            MacroKind::ProcMacro { .. } => head.name,
             MacroKind::Rules | MacroKind::Macro2 | MacroKind::BuiltinFn(_)
-            | MacroKind::BuiltinAttr(_) | MacroKind::BuiltinDerive(_) => None,
+            | MacroKind::BuiltinAttr(_) | MacroKind::BuiltinDerive(_) => "",
         };
         let def = MacroDefinition::with_names(
             head.kind,
@@ -366,7 +376,7 @@ impl<'a> MacroDefinition<'a> {
 
     /// A proc macro's export name.
     pub fn proc_name(&self) -> Option<&str> {
-        self.proc_name.map(|name| name.of(&self.names.bytes.0))
+        matches!(self.kind, MacroKind::ProcMacro { .. }).then(|| self.proc_name.of(&self.names.bytes.0))
     }
 
     /// A derive's helper attributes, in the order declared.
@@ -384,7 +394,7 @@ impl<'a> MacroDefinition<'a> {
         place: Option<blaze_surface::Place>,
         alloc: Alloc<'b>,
     ) -> Result<DefinitionRecords<'b>, BuildError> {
-        if self.proc_name().is_some_and(|proc_name| proc_name != name) {
+        if matches!(self.proc_name(), Some(proc_name) if proc_name != name) {
             return Err(BuildError::Disagrees {
                 table: "MacroDef",
                 what: "a proc macro's export name and the name of its item",
@@ -463,7 +473,7 @@ impl<'a> MacroDefinition<'a> {
             MacroKind::ProcMacro { krate, kind } => {
                 hasher.put(&[5, kind.byte()]);
                 hasher.id(&krate.0);
-                let name = self.proc_name().expect("every constructor of a proc macro names it");
+                let name = self.proc_name.of(&self.names.bytes.0);
                 hasher.part(name.as_bytes());
             }
         }

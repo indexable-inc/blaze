@@ -18,6 +18,13 @@ macro_rules! parts {
             /// Every part, in order.
             pub const ALL: [Part; 16] = [$(Part::$part),+];
 
+            // Destructure in declaration order so every part has exactly one counter.
+            #[allow(non_snake_case)]
+            fn counter(self, counters: &[AtomicU64; 16]) -> &AtomicU64 {
+                let [$($part),+] = counters;
+                match self { $(Part::$part => $part),+ }
+            }
+
             /// The part's name, as a profile prints it.
             pub const fn name(self) -> &'static str {
                 match self { $(Part::$part => stringify!($part)),+ }
@@ -115,21 +122,25 @@ impl Parts {
     /// `nanos` more in `part`, entered once.
     #[inline]
     pub fn add(&self, part: Part, nanos: u64) {
-        self.entered[part as usize].fetch_add(1, Ordering::Relaxed);
+        part.counter(&self.entered).fetch_add(1, Ordering::Relaxed);
         if nanos != 0 {
-            self.nanos[part as usize].fetch_add(nanos, Ordering::Relaxed);
+            part.counter(&self.nanos).fetch_add(nanos, Ordering::Relaxed);
         }
     }
 
     /// `nanos` more in `part`, entered `entered` times: the bridge's requests of one call.
     pub fn add_many(&self, part: Part, nanos: u64, entered: u64) {
-        self.entered[part as usize].fetch_add(entered, Ordering::Relaxed);
-        self.nanos[part as usize].fetch_add(nanos, Ordering::Relaxed);
+        part.counter(&self.entered).fetch_add(entered, Ordering::Relaxed);
+        part.counter(&self.nanos).fetch_add(nanos, Ordering::Relaxed);
     }
 
     /// Every part's sum so far, in [`Part::ALL`]'s order.
     pub fn rows(&self) -> [Row; 16] {
-        Part::ALL.map(|part| Row { part, entered: self.entered[part as usize].load(Ordering::Relaxed), nanos: self.nanos[part as usize].load(Ordering::Relaxed) })
+        Part::ALL.map(|part| Row {
+            part,
+            entered: part.counter(&self.entered).load(Ordering::Relaxed),
+            nanos: part.counter(&self.nanos).load(Ordering::Relaxed),
+        })
     }
 }
 

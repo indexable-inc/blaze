@@ -287,7 +287,7 @@ pub(crate) fn source_run<'a>(
         let custom = target_override || env_override || unit.cfg.iter().chain(target_cfg.iter()).any(|atom| {
             let name = atom.name.as_str();
             matches!(name, "sanitize" | "procmacro2_semver_exempt") || name.starts_with("libc_unstable_")
-                || (name == "feature" && !atom.value.as_ref().is_some_and(|v| features.contains(&v.as_str())))
+                || (name == "feature" && !atom.value.as_ref().map_or(false, |v| features.contains(&v.as_str())))
         });
         let input = build_scripts::BuildScriptPatchInput {
             crate_name: unit.name.as_str(), version: unit.version.as_str(), rustc_minor, is_nightly,
@@ -952,7 +952,7 @@ fn run_native_build_script_in(
     }
 
     let bin_bytes = crate::include_reads::read_artifact(&canon_bin).map_err(|e| format!("{}: {e}", canon_bin.display()))?;
-    if expected.is_some_and(|digest| *digest != blaze_sha256::digest(&bin_bytes)) {
+    if expected.map_or(false, |digest| *digest != blaze_sha256::digest(&bin_bytes)) {
         return Err(format!("{bin_str}: build script changed after load"));
     }
     let bin_digest = Digest(bstd::digest::blake3(&bin_bytes));
@@ -1327,7 +1327,7 @@ pub(crate) fn answer_rustc_print<'e>(
     if what == "cfg" && args.iter().any(|a| {
         a.starts_with("-C") || a.starts_with("-Z") || a.starts_with("--codegen")
             || matches!(*a, "--test" | "--cfg") || a.starts_with("--cfg=")
-            || a.strip_prefix('-').is_some_and(|flags| {
+            || a.strip_prefix('-').map_or(false, |flags| {
                 flags.bytes().take_while(|b| matches!(*b, b'V' | b'v' | b'O' | b'g')).any(|b| b == b'O')
             })
     }) {
@@ -1766,7 +1766,7 @@ fn stage_executable(dest: &Path, bytes: &[u8], owner: u32) -> std::io::Result<bo
         let executable = meta.uid() == owner && meta.mode() & 0o7777 == 0o755;
         #[cfg(not(unix))]
         let executable = { let _ = owner; true };
-        meta.is_file() && executable && meta.len() == bytes.len() as u64
+        meta.is_file() && executable && u64::try_from(bytes.len()) == Ok(meta.len())
     };
     match fs::symlink_metadata(dest) {
         Ok(entry) if trusted(&entry) => {

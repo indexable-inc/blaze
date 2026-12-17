@@ -71,6 +71,27 @@ pub enum RecordColumn {
 }
 
 impl RecordColumn {
+    fn select<T>(self, columns: &mut [T; COLUMNS]) -> &mut T {
+        let [tokens, text, lens, ctxs, origins, suffixes, contexts, nested, holes,
+            reads, subjects, diagnostics, notes, arm] = columns;
+        match self {
+            Self::Tokens => tokens,
+            Self::Text => text,
+            Self::TextLens => lens,
+            Self::Ctxs => ctxs,
+            Self::Origins => origins,
+            Self::Suffixes => suffixes,
+            Self::Contexts => contexts,
+            Self::Nested => nested,
+            Self::Holes => holes,
+            Self::Reads => reads,
+            Self::ReadText => subjects,
+            Self::Diagnostics => diagnostics,
+            Self::Notes => notes,
+            Self::Arm => arm,
+        }
+    }
+
     const ALL: [RecordColumn; COLUMNS] = [
         RecordColumn::Tokens,
         RecordColumn::Text,
@@ -167,7 +188,7 @@ impl fmt::Display for RecordError {
 impl core::error::Error for RecordError {}
 
 fn wide(value: usize) -> u64 {
-    u64::try_from(value).expect("a usize fits a u64 on every target blaze runs on")
+    value as u64
 }
 
 fn spacing_bits(spacing: Spacing) -> u32 {
@@ -239,11 +260,11 @@ impl<'a> Columns<'a> {
 
     fn leb(&mut self, column: RecordColumn, value: u64) using alloc: Alloc<'_> {
         let (bytes, len) = blaze_leb128::encode_u64(value);
-        self.put(column, &bytes[..len]);
+        column.select(&mut self.columns).0.extend_from_iter(bytes.into_iter().take(len));
     }
 
     fn put(&mut self, column: RecordColumn, bytes: &[u8]) using alloc: Alloc<'_> {
-        self.columns[column as usize].0.extend_from_slice(bytes);
+        column.select(&mut self.columns).0.extend_from_slice(bytes);
     }
 
     /// A text of the notes: its start and length.
@@ -429,16 +450,19 @@ fn finish_columns<'b>(
     schema: SchemaHash,
     alloc: Alloc<'b>,
 ) -> RecordBytes<'b> {
-    let slots: [&[u8]; COLUMNS] = core::array::from_fn(|i| &c.columns[i].0[..]);
+    let mut slots: [&[u8]; COLUMNS] = [&[]; COLUMNS];
+    for (slot, column) in slots.iter_mut().zip(&c.columns) {
+        *slot = column.0.as_slice();
+    }
     finish_slots(&slots, None, schema, alloc)
 }
 
 /// An expansion's columns and its token record `tokens` as one buffer of [`EXPANSION_SCHEMA`].
 fn finish_expansion<'b>(c: &Columns<'_>, tokens: &[u8], alloc: Alloc<'b>) -> RecordBytes<'b> {
-    let slots: [&[u8]; COLUMNS + 1] = core::array::from_fn(|i| match i == TOKENS_SLOT {
-        true => tokens,
-        false => &c.columns[i].0[..],
-    });
+    let mut slots: [&[u8]; COLUMNS + 1] = [tokens; COLUMNS + 1];
+    for (slot, column) in slots.iter_mut().zip(&c.columns) {
+        *slot = column.0.as_slice();
+    }
     finish_slots(&slots, Some(TOKENS_SLOT), EXPANSION_SCHEMA, alloc)
 }
 
@@ -467,13 +491,14 @@ where
     }
     let root_at = out.next::<[Slice<u8>; N]>();
     let field = wide(size_of::<Slice<u8>>());
-    let root: [Slice<u8>; N] = core::array::from_fn(|i| match places[i] {
-        (_, 0) => Slice::EMPTY,
-        (at, len) => Slice::between(root_at + wide(i) * field, at, len),
-    });
+    let mut root = [Slice::<u8>::EMPTY; N];
+    for (i, (slot, (at, len))) in root.iter_mut().zip(places).enumerate() {
+        if len != 0 {
+            *slot = Slice::between(root_at + wide(i) * field, at, len);
+        }
+    }
     let written = out.push(&root);
-    debug_assert_eq!(written, root_at);
-    out.finish(root_at)
+    out.finish(written)
 }
 
 /// A buffer of `schema` opened: each column's bytes, none read yet.
@@ -484,8 +509,8 @@ fn open_columns(buffer: &[u8], schema: SchemaHash) -> Result<Reader<'_>, RecordE
 /// An expansion record opened: each column's bytes, none read yet, and its token record's.
 fn open_expansion(buffer: &[u8]) -> Result<(Reader<'_>, &[u8]), RecordError> {
     let slots = open_slots::<{ COLUMNS + 1 }>(buffer, EXPANSION_SCHEMA)?;
-    let columns: [&[u8]; COLUMNS] = core::array::from_fn(|i| slots[i]);
-    Ok((reader(columns), slots[TOKENS_SLOT]))
+    let [columns @ .., tokens] = slots;
+    Ok((reader(columns), tokens))
 }
 
 /// Each slot's bytes of a buffer of `schema` whose root is `N` slices.
@@ -502,7 +527,11 @@ where
 }
 
 fn reader(bytes: [&[u8]; COLUMNS]) -> Reader<'_> {
-    Reader { columns: core::array::from_fn(|i| Col { column: RecordColumn::ALL[i], bytes: bytes[i], at: 0 }) }
+    let mut columns = RecordColumn::ALL.map(|column| Col { column, bytes: &[], at: 0 });
+    for (col, data) in columns.iter_mut().zip(bytes) {
+        col.bytes = data;
+    }
+    Reader { columns }
 }
 
 /// The token record of an expansion record ([`Expansion::write_record`]'s bytes), opened where
@@ -511,7 +540,8 @@ fn reader(bytes: [&[u8]; COLUMNS]) -> Reader<'_> {
 /// every expansion record.
 pub fn expansion_tokens(buffer: &[u8]) -> Result<Tokens<'_>, RecordError> {
     let slots = open_slots::<{ COLUMNS + 1 }>(buffer, EXPANSION_SCHEMA)?;
-    Tokens::open(slots[TOKENS_SLOT]).map_err(|error| RecordError::Tokens { error })
+    let [.., tokens] = slots;
+    Tokens::open(tokens).map_err(|error| RecordError::Tokens { error })
 }
 
 fn write_diagnostic(c: &mut Columns<'_>, diagnostic: Diagnostic) using alloc: Alloc<'_> {
@@ -640,9 +670,9 @@ impl<'b> Col<'b> {
     }
 
     fn take(&mut self, len: usize) -> Result<&'b [u8], RecordError> {
-        let end = self.at.checked_add(len).filter(|&end| end <= self.bytes.len());
+        let end = self.at.checked_add(len);
         let end = end.ok_or_else(|| self.bad("cut off by its end"))?;
-        let bytes = &self.bytes[self.at..end];
+        let bytes = self.bytes.get(self.at..end).ok_or_else(|| self.bad("cut off by its end"))?;
         self.at = end;
         Ok(bytes)
     }
@@ -736,7 +766,7 @@ struct Reader<'b> {
 
 impl<'b> Reader<'b> {
     fn col(&mut self, column: RecordColumn) -> &mut Col<'b> {
-        &mut self.columns[column as usize]
+        column.select(&mut self.columns)
     }
 }
 
@@ -781,7 +811,7 @@ impl<'a> Expansion<'a> {
     /// The expansion whose columns ([`Expansion::write_columns`]'s) are `columns`, checked as
     /// [`Expansion::read_record`] checks: a kept expansion's entry ([`crate::kept::KeptEntry`]).
     pub(crate) fn read_columns(columns: [&[u8]; COLUMNS], record: Tokens<'_>, alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
-        let mut r = Reader { columns: core::array::from_fn(|i| Col { column: RecordColumn::ALL[i], bytes: columns[i], at: 0 }) };
+        let mut r = reader(columns);
         let tokens = read_tokens(&mut r, alloc)?;
         let expansion = Expansion::read_rest(r, tokens, alloc)?;
         crate::token_record::verify_projection(&expansion, record, None)?;
@@ -793,7 +823,7 @@ impl<'a> Expansion<'a> {
     /// ([`RecordColumn::Tokens`] to [`RecordColumn::Contexts`]) empty.
     pub(crate) fn read_after_tokens(columns: [&[u8]; COLUMNS], tokens: TokenStream<'a>, alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
         check_pairs(&tokens)?;
-        let r = Reader { columns: core::array::from_fn(|i| Col { column: RecordColumn::ALL[i], bytes: columns[i], at: 0 }) };
+        let r = reader(columns);
         Expansion::read_rest(r, tokens, alloc)
     }
 
@@ -861,13 +891,15 @@ impl<'a> Expansion<'a> {
             if let Some(params) = params {
                 if kind != NestedKind::Macro2 || params.start < path.end || params.end != args.start
                     || params.end - params.start < 2
-                    || exp.tokens.tokens()[params.start as usize].kind != TokenKind::Open(Delim::Paren)
+                    || exp.tokens.tokens().get(params.start as usize).map(|t| t.kind) != Some(TokenKind::Open(Delim::Paren))
                     || !group(params)
                 {
                     return Err(nested.bad("invalid nested macro parameter group"));
                 }
             }
-            if kind == NestedKind::Macro2 && exp.tokens.tokens()[args.start as usize].kind != TokenKind::Open(Delim::Brace) {
+            if kind == NestedKind::Macro2
+                && exp.tokens.tokens().get(args.start as usize).map(|t| t.kind) != Some(TokenKind::Open(Delim::Brace))
+            {
                 return Err(nested.bad("a nested macro body without braces"));
             }
             if !group(args) || (kind == NestedKind::FnLike) != name.is_none() {
@@ -880,7 +912,7 @@ impl<'a> Expansion<'a> {
         while holes.more() {
             let token = holes.u32()?;
             let token = token_at(&*holes, token)?;
-            if exp.holes.last().is_some_and(|previous| previous.token >= token) {
+            if matches!(exp.holes.last(), Some(previous) if previous.token >= token) {
                 return Err(holes.bad("duplicate or out-of-order hole"));
             }
             let of = HoleOf::from_byte(holes.byte()?).ok_or_else(|| holes.bad("a hole of no kind"))?;
@@ -980,7 +1012,7 @@ fn read_tokens_in<'a>(
     }
     for word in words.chunks_exact(4) {
         let entries = r.col(RecordColumn::Tokens);
-        let raw = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        let raw = u32::from_le_bytes(word.try_into().map_err(|_| entries.bad("incomplete token word"))?);
         let mut kind =
             token_of(raw).ok_or_else(|| entries.bad("a token entry this crate does not write"))?;
         entries.at += 4;

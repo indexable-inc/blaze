@@ -293,7 +293,7 @@ patch_catalog! {
 /// Exports implemented by the canonical patch registry.
 pub fn patched_exports(crate_name: &str) -> Option<&'static [PatchedExport]> {
     let (name, version) = crate_label(crate_name);
-    if name == IDENTITY_CRATE && !version.is_some_and(|release| total_macro_release(name, release)) {
+    if name == IDENTITY_CRATE && !version.map_or(false, |release| total_macro_release(name, release)) {
         return None;
     }
     let exports = catalog(name)?.exports;
@@ -321,7 +321,7 @@ pub const IDENTITY_ARCHIVE: &str = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac0840
 pub(crate) fn is_identity_macro(label: &str) -> bool {
     let name = crate_label(label).0;
     name.len() == IDENTITY_CRATE.len()
-        && registry_entry(PatchKind::ProcMacro, name).is_some_and(|entry| entry.crate_name == IDENTITY_CRATE)
+        && registry_entry(PatchKind::ProcMacro, name).map_or(false, |entry| entry.crate_name == IDENTITY_CRATE)
 }
 
 /// Whether every invocation in this release has a total expansion.
@@ -361,7 +361,7 @@ pub fn is_patched_crate(crate_name: &str) -> bool {
 
 /// Return `true` if `(crate_name, kind, macro_name)` has a built-in comptime patch handler.
 pub fn has_patch(crate_name: &str, kind: ProcKind, macro_name: &str) -> bool {
-    patched_exports(crate_name).is_some_and(|exports| {
+    patched_exports(crate_name).map_or(false, |exports| {
         exports.iter().any(|export| export.kind == kind && export.name == macro_name)
     })
 }
@@ -587,7 +587,7 @@ fn check_source_elision(
         }
 
         let end = attributed_item_end(tokens, at).ok_or(unparsed)?;
-        if !derives.is_empty() || macro_attr.as_ref().is_some_and(|(name, _, _)| *name == "pin_project") {
+        if !derives.is_empty() || macro_attr.as_ref().map_or(false, |(name, _, _)| *name == "pin_project") {
             helper_scope_end = end.max(helper_scope_end);
         }
         if let Some((name, removed, args)) = macro_attr {
@@ -597,7 +597,7 @@ fn check_source_elision(
             let args = if args.is_empty() {
                 None
             } else {
-                if !matches!(tokens.tokens()[args.start].kind, TokenKind::Open(Delim::Paren))
+                if !matches!(tokens.tokens().get(args.start).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren)))
                     || tokens.close_of(args.start) != Some(args.end - 1)
                 {
                     return Err(UnsupportedItem(Declined::Attribute));
@@ -752,11 +752,11 @@ fn attributed_item_end(tokens: &TokenStream<'_>, at: usize) -> Option<usize> {
 /// the patch cannot preserve when it re-lexes output.
 pub(crate) fn has_hygiene_sensitive_tokens(stream: &TokenStream<'_>) -> bool {
     let tokens = stream.tokens();
-    for i in 0..tokens.len() {
-        if tokens[i].ctx.node().is_some() {
+    for (i, token) in tokens.iter().enumerate() {
+        if token.ctx.node().is_some() {
             return true;
         }
-        match tokens[i].kind {
+        match token.kind {
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => return true,
             TokenKind::Ident { .. } if stream.text_at(i) == "$crate" => return true,
             TokenKind::Ident { .. }
@@ -769,7 +769,7 @@ pub(crate) fn has_hygiene_sensitive_tokens(stream: &TokenStream<'_>) -> bool {
             }
             TokenKind::Punct { char: '$', .. }
                 if i + 1 < tokens.len()
-                    && matches!(tokens[i + 1].kind, TokenKind::Ident { .. })
+                    && matches!(tokens.get(i + 1).map(|t| t.kind), Some(TokenKind::Ident { .. }))
                     && stream.text_at(i + 1) == "crate" =>
             {
                 return true;
@@ -796,8 +796,9 @@ fn well_formed_tokens(stream: &TokenStream<'_>) -> bool {
     let mut groups = Vec::new();
     for token in stream.tokens() {
         // Charge each reference, including repeated ranges of the same text.
-        let start = token.text.at as usize;
-        let Some(end) = start.checked_add(token.text.len as usize) else { return false };
+        let Ok(start) = usize::try_from(token.text.at) else { return false };
+        let Ok(len) = usize::try_from(token.text.len) else { return false };
+        let Some(end) = start.checked_add(len) else { return false };
         let Some(text) = table.get(start..end) else { return false };
         let Some(left) = remaining.checked_sub(text.len()) else { return false };
         remaining = left;
@@ -806,7 +807,8 @@ fn well_formed_tokens(stream: &TokenStream<'_>) -> bool {
             TokenKind::Open(delim) => groups.push(delim),
             TokenKind::Close(delim) if groups.pop() != Some(delim) => return false,
             TokenKind::Literal { kind, suffix_len, .. } => {
-                if !text.len().checked_sub(suffix_len as usize).is_some_and(|split| text.is_char_boundary(split)) {
+                let Ok(suffix_len) = usize::try_from(suffix_len) else { return false };
+                if !text.len().checked_sub(suffix_len).map_or(false, |split| text.is_char_boundary(split)) {
                     return false;
                 }
                 if let LitKind::StrRaw(h) | LitKind::DocStrRaw(h) | LitKind::ByteStrRaw(h) | LitKind::CStrRaw(h) = kind {
@@ -896,13 +898,13 @@ pub fn plan_with_attr(
     if !well_formed_tokens(input) {
         return Err(Declined::Unparsed);
     }
-    if attr_args.is_some_and(|args| !well_formed_tokens(args)) {
+    if attr_args.map_or(false, |args| !well_formed_tokens(args)) {
         return Err(Declined::Attribute);
     }
     if is_identity_macro(crate_name) {
         return Ok(Plan { what: Planned::Identity });
     }
-    if has_hygiene_sensitive_tokens(input) || attr_args.is_some_and(has_hygiene_sensitive_tokens) {
+    if has_hygiene_sensitive_tokens(input) || attr_args.map_or(false, has_hygiene_sensitive_tokens) {
         return Err(Declined::HygieneSensitive);
     }
     let norm = normalize_crate_name(crate_name);
@@ -941,7 +943,7 @@ fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
     let code = match &plan.what {
         Planned::Identity => Some(render_tokens(input, 0, input.len())),
         Planned::Serde(p) => emit_serde(p),
-        Planned::Bytemuck(p) => Some(emit_bytemuck(p)),
+        Planned::Bytemuck(p) => emit_bytemuck(p),
         Planned::Thiserror(p) => emit_thiserror(p, input),
         Planned::DeriveMore(adt, which) => emit_derive_more(adt, *which),
         Planned::Strum(p) => Some(emit_strum(p)),
@@ -1126,8 +1128,12 @@ impl ParsedAdt {
 
 /// Render a single `TokenKind::Literal` back to valid Rust source syntax (including quotes).
 fn write_literal(out: &mut String, kind: LitKind, text: &str, suffix_len: u32) {
-    let split = text.len().saturating_sub(suffix_len as usize);
-    let (inside, suffix) = text.split_at(split);
+    // Validated by well_formed_tokens. Keep a malformed literal intact if called directly.
+    let split = usize::try_from(suffix_len).ok().and_then(|len| text.len().checked_sub(len));
+    let (inside, suffix) = match split {
+        Some(at) if text.is_char_boundary(at) => text.split_at(at),
+        Some(_) | None => (text, ""),
+    };
     if matches!(kind, LitKind::StrRaw(h) | LitKind::DocStrRaw(h) if !blaze_expand::raw_str_fits(h, inside)) {
         out.push('"');
         for ch in inside.escape_debug() {
@@ -1178,11 +1184,10 @@ fn must_separate_punct(prev: TokenKind, next: char) -> bool {
 pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) -> String {
     let tokens = stream.tokens();
     let mut out = String::new();
-    let mut i = start;
+    let mut previous = None;
     let mut prev_joint = false;
     let mut prev_word: Option<&str> = None;
-    while i < end && i < tokens.len() {
-        let tok = &tokens[i];
+    for (i, tok) in tokens.iter().enumerate().take(end).skip(start) {
         match tok.kind {
             TokenKind::Open(d) => {
                 let space_before_open = match d {
@@ -1229,7 +1234,7 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
                                 | "ref" | "mut" | "dyn" | "if" | "else" | "while"
                         )
                     );
-                let must_separate = i > start && must_separate_punct(tokens[i - 1].kind, c);
+                let must_separate = previous.map_or(false, |kind| must_separate_punct(kind, c));
                 if !out.is_empty()
                     && !prev_joint
                     && (must_separate
@@ -1246,7 +1251,7 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
                 if !out.is_empty()
                     && !prev_joint
                     && (!out.ends_with(['(', '[', '{', '<', '\'', '.', '&', '#'])
-                        || (i > start && matches!(tokens[i - 1].kind, TokenKind::Literal { .. })))
+                        || matches!(previous, Some(TokenKind::Literal { .. })))
                     && !out.ends_with("::")
                 {
                     out.push(' ');
@@ -1263,7 +1268,7 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
                 if !out.is_empty()
                     && !prev_joint
                     && (!out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&'])
-                        || (i > start && matches!(tokens[i - 1].kind, TokenKind::Literal { .. })))
+                        || matches!(previous, Some(TokenKind::Literal { .. })))
                 {
                     out.push(' ');
                 }
@@ -1272,7 +1277,7 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
                 prev_word = None;
             }
         }
-        i += 1;
+        previous = Some(tok.kind);
     }
     out.trim().to_owned()
 }
@@ -1288,7 +1293,7 @@ pub(crate) fn is_pair(stream: &TokenStream<'_>, at: usize, first: char, second: 
 }
 
 fn arrow_end(stream: &TokenStream<'_>, at: usize) -> bool {
-    at.checked_sub(1).is_some_and(|before| is_pair(stream, before, '-', '>'))
+    at.checked_sub(1).map_or(false, |before| is_pair(stream, before, '-', '>'))
 }
 
 pub(crate) fn is_ident(stream: &TokenStream<'_>, at: usize, want: &str) -> bool {
@@ -1309,7 +1314,7 @@ pub(crate) fn parse_attrs(stream: &TokenStream<'_>, i: &mut usize, end: usize) -
             return None;
         }
         if *i + 1 >= end
-            || !matches!(tokens[*i + 1].kind, TokenKind::Open(Delim::Bracket))
+            || !matches!(tokens.get(*i + 1)?.kind, TokenKind::Open(Delim::Bracket))
         {
             return None;
         }
@@ -1320,7 +1325,7 @@ pub(crate) fn parse_attrs(stream: &TokenStream<'_>, i: &mut usize, end: usize) -
         let mut args = None;
         let mut is_list = false;
         if p < close_bracket {
-            if matches!(tokens[p].kind, TokenKind::Open(Delim::Paren)) {
+            if matches!(tokens.get(p)?.kind, TokenKind::Open(Delim::Paren)) {
                 let close_p = stream.close_of(p)?;
                 if close_p + 1 != close_bracket {
                     return None;
@@ -1343,7 +1348,7 @@ pub(crate) fn parse_visibility(stream: &TokenStream<'_>, i: &mut usize, end: usi
     let start = *i;
     if *i < end && is_ident(stream, *i, "pub") {
         *i += 1;
-        if *i < end && matches!(stream.tokens()[*i].kind, TokenKind::Open(Delim::Paren)) {
+        if *i < end && matches!(stream.tokens().get(*i).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren))) {
             if let Some(close) = stream.close_of(*i) {
                 *i = close + 1;
             }
@@ -1360,7 +1365,8 @@ pub(crate) fn find_top_level(stream: &TokenStream<'_>, start: usize, end: usize,
     let mut i = start;
     let mut angle_depth: usize = 0;
     while i < end {
-        match tokens[i].kind {
+        let Some(token) = tokens.get(i) else { return end };
+        match token.kind {
             TokenKind::Open(_) => {
                 if let Some(c) = stream.close_of(i) {
                     i = c + 1;
@@ -1441,7 +1447,7 @@ pub(crate) fn parse_where_clause(stream: &TokenStream<'_>, i: &mut usize, end: u
     let mut clause_end = *i;
     let mut angle = 0usize;
     while clause_end < end {
-        match tokens[clause_end].kind {
+        match tokens.get(clause_end)?.kind {
             TokenKind::Open(Delim::Brace) if angle == 0 => break,
             TokenKind::Open(_) => {
                 if let Some(c) = stream.close_of(clause_end) {
@@ -1536,7 +1542,7 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
     let generics = parse_generics(stream, &mut i, end)?;
 
     // A tuple struct declares its fields before the where clause.
-    let tuple = if kind == AdtKind::Struct && i < end && matches!(tokens[i].kind, TokenKind::Open(Delim::Paren)) {
+    let tuple = if kind == AdtKind::Struct && i < end && matches!(tokens.get(i)?.kind, TokenKind::Open(Delim::Paren)) {
         let close = stream.close_of(i)?;
         let fields = parse_fields(stream, i, close, FieldsShape::Tuple)?;
         i = close + 1;
@@ -1552,7 +1558,7 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                     Some(fields) => (FieldsShape::Tuple, fields),
                     None => (FieldsShape::Unit, Vec::new()),
                 }
-            } else if tuple.is_none() && i < end && matches!(tokens[i].kind, TokenKind::Open(Delim::Brace))
+            } else if tuple.is_none() && i < end && matches!(tokens.get(i)?.kind, TokenKind::Open(Delim::Brace))
                 && stream.close_of(i)? + 1 == end
             {
                 (FieldsShape::Named, parse_fields(stream, i, end - 1, FieldsShape::Named)?)
@@ -1562,7 +1568,7 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
             vec![ParsedVariant { attrs: Vec::new(), name: name.clone(), shape, fields, discriminant: None }]
         }
         AdtKind::Enum => {
-            if i >= end || !matches!(tokens[i].kind, TokenKind::Open(Delim::Brace)) {
+            if i >= end || !matches!(tokens.get(i)?.kind, TokenKind::Open(Delim::Brace)) {
                 return None;
             }
             let close = stream.close_of(i)?;
@@ -1622,7 +1628,7 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
     let sites = variants.iter().try_fold(1 + generics.len(), |n, v| n.checked_add(1 + v.fields.len()))?;
     let mut remaining = MAX_PATCH_BYTES / sites;
     for token in tokens {
-        remaining = remaining.checked_sub(token.text.len as usize)?.checked_sub(1)?;
+        remaining = remaining.checked_sub(usize::try_from(token.text.len).ok()?)?.checked_sub(1)?;
     }
     Some(ParsedAdt { attrs, vis, kind, name, generics, where_predicates, variants })
 }
@@ -1696,9 +1702,8 @@ pub(crate) fn to_snake_case(s: &str) -> String {
             continue;
         }
         if c.is_ascii_uppercase() {
-            if i > 0 {
-                let prev = chars[i - 1];
-                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if let Some(&prev) = i.checked_sub(1).and_then(|j| chars.get(j)) {
+                let next_lower = chars.get(i + 1).map_or(false, |n| n.is_ascii_lowercase());
                 if prev != '_' && prev != '-' && (prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower) {
                     out.push('_');
                 }
@@ -1738,46 +1743,41 @@ fn push_non_empty<'a>(items: &mut Vec<&'a str>, raw: &'a str) {
 
 pub(crate) fn split_meta_items(s: &str) -> Vec<&str> {
     let mut items = Vec::new();
-    let bytes = s.as_bytes();
+    let mut remaining = s;
     let mut start = 0usize;
     let mut depth = 0usize;
     let mut in_str = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    let mut chars = s.char_indices();
+    while let Some((i, ch)) = chars.next() {
         if in_str {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-            } else {
-                if b == b'"' {
-                    in_str = false;
-                }
-                i += 1;
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == '"' {
+                in_str = false;
             }
         } else {
-            match b {
-                b'"' => in_str = true,
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    push_non_empty(&mut items, &s[start..i]);
+            match ch {
+                '"' => in_str = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    // Both offsets are UTF-8 boundaries in the original string.
+                    let (item, _) = remaining.split_at(i - start);
+                    push_non_empty(&mut items, item);
+                    remaining = chars.as_str();
                     start = i + 1;
                 }
                 _ => {}
             }
-            i += 1;
         }
     }
-    push_non_empty(&mut items, &s[start..]);
+    push_non_empty(&mut items, remaining);
     items
 }
 
 pub(crate) fn unquote_str(s: &str) -> Option<String> {
     let s = s.trim();
-    if s.len() < 2 || !s.starts_with('"') || !s.ends_with('"') {
-        return None;
-    }
-    let inner = &s[1..s.len() - 1];
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -1880,7 +1880,7 @@ fn attribute_path_value(value: &str) -> Option<String> {
     for part in path.split("::") {
         let part = part.trim();
         let mut chars = part.strip_prefix("r#").unwrap_or(part).chars();
-        if !chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+        if !chars.next().map_or(false, |c| c == '_' || c.is_alphabetic())
             || !chars.all(|c| c == '_' || c.is_alphanumeric())
         {
             return None;
@@ -1958,8 +1958,7 @@ fn parse_serde_container_attrs(attrs: &[RawAttr], ignore_unknown: bool) -> Optio
                 out.deny_unknown_fields = true;
             } else if item == "untagged" {
                 out.untagged = true;
-            } else if item.starts_with("bound")
-                && item[5..].trim_start().starts_with(['=', '('])
+            } else if item.strip_prefix("bound").map_or(false, |tail| tail.trim_start().starts_with(['=', '(']))
             {
                 out.bound.parse(item)?;
             } else if let Some((k, v)) = item.split_once('=') {
@@ -2009,8 +2008,7 @@ fn parse_serde_field_attrs(attrs: &[RawAttr], variant: bool, ignore_unknown: boo
                 out.other = true;
             } else if item == "untagged" && variant {
                 out.untagged = true;
-            } else if item.starts_with("bound")
-                && item[5..].trim_start().starts_with(['=', '('])
+            } else if item.strip_prefix("bound").map_or(false, |tail| tail.trim_start().starts_with(['=', '(']))
             {
                 out.bound.parse(item)?;
             } else if let Some((k, v)) = item.split_once('=') {
@@ -2064,7 +2062,7 @@ fn serde_borrowed_lifetimes<'a>(
     attrs: &SerdeFieldAttrs,
 ) -> Option<Vec<&'a str>> {
     let ty = field.ty.trim();
-    let implied = ty.strip_prefix('&').is_some_and(|target| {
+    let implied = ty.strip_prefix('&').map_or(false, |target| {
         let target = target.trim_start();
         let target = target.split_once(' ').map_or(target, |(first, rest)| {
             if first.starts_with('\'') { rest.trim_start() } else { target }
@@ -2159,13 +2157,12 @@ fn serde_where_clause(
     } else if deserialize && container.default && container.default_path.is_none() {
         add(&format!("{}{}: ::core::default::Default", adt.name, adt.ty_generics()));
     }
-    for (index, v) in adt.variants.iter().enumerate() {
-        let va = &variants[index];
+    for ((v, va), variant_fields) in adt.variants.iter().zip(variants).zip(fields) {
         let variant_bound = va.bound.get(deserialize);
         if let Some(bound) = variant_bound {
             add(bound);
         }
-        for (f, fa) in v.fields.iter().zip(&fields[index]) {
+        for (f, fa) in v.fields.iter().zip(variant_fields) {
             let field_bound = fa.bound.get(deserialize);
             if let Some(bound) = field_bound {
                 add(bound);
@@ -2232,7 +2229,7 @@ fn plan_serde_with_plant(stream: &TokenStream<'_>, is_deserialize: bool, ignore_
     }) {
         return Err(Declined::Generics);
     }
-    if !bytemuck_repr(&adt.attrs).is_some_and(|repr| repr.packed.is_none())
+    if !bytemuck_repr(&adt.attrs).map_or(false, |repr| repr.packed.is_none())
         || adt.where_predicates.iter().any(|bound| serde_type_mentions(bound, "Self"))
         || adt.generics.iter().any(|param| serde_type_mentions(&param.decl, "Self"))
     {
@@ -2247,8 +2244,9 @@ fn plan_serde_with_plant(stream: &TokenStream<'_>, is_deserialize: bool, ignore_
     {
         return Err(Declined::Attribute);
     }
-    let mut variant_attrs = Vec::with_capacity(adt.variants.len());
-    let mut field_attrs = Vec::with_capacity(adt.variants.len());
+    let count = adt.variants.len().min(MAX_PATCH_TOKENS);
+    let mut variant_attrs = Vec::with_capacity(count);
+    let mut field_attrs = Vec::with_capacity(count);
     for v in &adt.variants {
         if adt.kind == AdtKind::Enum {
             let va = parse_serde_field_attrs(&v.attrs, true, ignore_unknown).ok_or(Declined::Attribute)?;
@@ -2264,7 +2262,7 @@ fn plan_serde_with_plant(stream: &TokenStream<'_>, is_deserialize: bool, ignore_
         } else {
             variant_attrs.push(SerdeFieldAttrs::default());
         }
-        let mut v_fattrs = Vec::with_capacity(v.fields.len());
+        let mut v_fattrs = Vec::with_capacity(v.fields.len().min(MAX_PATCH_TOKENS));
         for f in &v.fields {
             let fa = parse_serde_field_attrs(&f.attrs, false, ignore_unknown).ok_or(Declined::Attribute)?;
             if (fa.skip_serializing_if.is_some() && v.shape == FieldsShape::Tuple && v.fields.len() == 1)
@@ -2283,12 +2281,11 @@ fn plan_serde_with_plant(stream: &TokenStream<'_>, is_deserialize: bool, ignore_
 
     // `#[serde(transparent)]` only on single-field struct without skipping that field.
     if cattrs.transparent {
-        if adt.kind != AdtKind::Struct || adt.variants[0].fields.len() != 1 {
+        if adt.kind != AdtKind::Struct || adt.variants.first().ok_or(Declined::Shape)?.fields.len() != 1 {
             return Err(Declined::Shape);
         }
-        if field_attrs[0][0].skip_serializing || field_attrs[0][0].skip_deserializing
-            || field_attrs[0][0].skip_serializing_if.is_some()
-        {
+        let field = field_attrs.first().and_then(|fields| fields.first()).ok_or(Declined::Shape)?;
+        if field.skip_serializing || field.skip_deserializing || field.skip_serializing_if.is_some() {
             return Err(Declined::Attribute);
         }
     }
@@ -2299,10 +2296,12 @@ fn plan_serde_with_plant(stream: &TokenStream<'_>, is_deserialize: bool, ignore_
             return Err(Declined::Shape);
         }
         for (vi, v) in adt.variants.iter().enumerate() {
-            if variant_attrs[vi].skip_deserializing {
+            if variant_attrs.get(vi).ok_or(Declined::Shape)?.skip_deserializing {
                 continue;
             }
-            if v.shape == FieldsShape::Tuple && v.fields.len() == 1 && field_attrs[vi][0].skip_deserializing {
+            if v.shape == FieldsShape::Tuple && v.fields.len() == 1
+                && field_attrs.get(vi).and_then(|fields| fields.first()).ok_or(Declined::Shape)?.skip_deserializing
+            {
                 return Err(Declined::Shape);
             }
         }
@@ -2389,21 +2388,21 @@ impl {sp}::Serialize for __AdjacentTag {{
         let _ = writeln!(out, "        match self {{");
     }
     for (i, variant) in adt.variants.iter().enumerate() {
-        let va = &vattrs[i];
-        let fa = &fattrs[i];
+        let va = vattrs.get(i)?;
+        let fa = fattrs.get(i)?;
         let is_enum = adt.kind == AdtKind::Enum;
-        let accesses: Vec<_> = (0..variant.fields.len()).map(|field_i| {
+        let accesses: Vec<_> = variant.fields.iter().enumerate().map(|(field_i, item)| {
             if is_enum { format!("__f{field_i}") }
-            else if let Some(field) = &variant.fields[field_i].name { format!("&self.{field}") }
+            else if let Some(field) = &item.name { format!("&self.{field}") }
             else { format!("&self.{field_i}") }
         }).collect();
         let data = SerdeSerFields { variant, attrs: fa, access: &accesses,
             rename: if is_enum { serde_variant_field_rule(cattrs, va) } else { cattrs.rename_all } };
         if !is_enum {
             if cattrs.transparent {
-                let path = fa[0].serialize_with.as_deref().map(str::to_owned)
+                let path = fa.first()?.serialize_with.as_deref().map(str::to_owned)
                     .unwrap_or_else(|| format!("{sp}::Serialize::serialize"));
-                let _ = writeln!(out, "        {path}({}, __serializer)", accesses[0]);
+                let _ = writeln!(out, "        {path}({}, __serializer)", accesses.first()?);
             } else {
                 ctx.payload(&mut out, &data, &container_wire, SerdeSerMode::Struct)?;
             }
@@ -2430,7 +2429,7 @@ impl {sp}::Serialize for __AdjacentTag {{
                     let payload = SerdeSerFields { access: &payload_accesses, ..data };
                     ctx.variant_payload(&mut body, &payload, &container_wire, SerdeSerMode::Untagged, va)?;
                     let types: Vec<_> = variant.fields.iter().map(|f| f.ty.as_str()).collect();
-                    let wrapped = ctx.wrapper(&mut out, "__AdjacentPayload", &types, &accesses, &body.finish()?);
+                    let wrapped = ctx.wrapper(&mut out, "__AdjacentPayload", &types, &accesses, &body.finish()?)?;
                     let _ = writeln!(out, "        {sp}::ser::SerializeStruct::serialize_field(&mut __outer, {content}, {wrapped})?;");
                 }
                 let _ = writeln!(out, "        {sp}::ser::SerializeStruct::end(__outer)");
@@ -2468,7 +2467,7 @@ struct SerdeSerFields<'a> {
 impl SerdeSerFields<'_> {
     fn is_unit(&self) -> bool {
         self.variant.shape == FieldsShape::Unit
-            || (self.variant.shape == FieldsShape::Tuple && self.attrs.len() == 1 && self.attrs[0].skip_serializing)
+            || (self.variant.shape == FieldsShape::Tuple && matches!(self.attrs, [attr] if attr.skip_serializing))
     }
 }
 
@@ -2486,7 +2485,7 @@ impl SerdeSer<'_> {
         types: &[&str],
         accesses: &[String],
         body: &str,
-    ) -> String {
+    ) -> Option<String> {
         let Self { adt, where_c, sp } = self;
         let name = &adt.name;
         let ty_g = adt.ty_generics();
@@ -2496,7 +2495,7 @@ impl SerdeSer<'_> {
         let use_g = if lifetime.is_none() { ty_g.clone() } else if ty_g.is_empty() {
             String::from("<'__blaze_ser>")
         } else {
-            format!("<'__blaze_ser, {}", &ty_g[1..])
+            format!("<'__blaze_ser, {}", ty_g.strip_prefix('<')?)
         };
         let field_types: String = types.iter().map(|ty| format!("&'__blaze_ser {ty},")).collect();
         let values: String = accesses.iter().map(|expr| format!("{expr},")).collect();
@@ -2512,18 +2511,18 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
         let generic_args = if ty_g.is_empty() { String::new() } else if lifetime.is_none() {
             format!("::{ty_g}")
         } else {
-            format!("::<'_, {}", &ty_g[1..])
+            format!("::<'_, {}", ty_g.strip_prefix('<')?)
         };
-        format!("&{wrapper}{generic_args}(({values}), ::core::marker::PhantomData)")
+        Some(format!("&{wrapper}{generic_args}(({values}), ::core::marker::PhantomData)"))
     }
 
-    fn field_access(&self, out: &mut PatchText, data: &SerdeSerFields<'_>, i: usize) -> String {
-        let access = &data.access[i];
-        if let Some(custom) = data.attrs[i].serialize_with.as_deref() {
-            self.wrapper(out, &format!("__SerializeField{i}"), &[&data.variant.fields[i].ty],
+    fn field_access(&self, out: &mut PatchText, data: &SerdeSerFields<'_>, i: usize) -> Option<String> {
+        let access = data.access.get(i)?;
+        if let Some(custom) = data.attrs.get(i)?.serialize_with.as_deref() {
+            self.wrapper(out, &format!("__SerializeField{i}"), &[&data.variant.fields.get(i)?.ty],
                 core::slice::from_ref(access), &format!("{custom}(self.0.0, __serializer)"))
         } else {
-            access.clone()
+            Some(access.clone())
         }
     }
 
@@ -2547,7 +2546,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
                     let types: Vec<_> = data.variant.fields.iter().map(|field| field.ty.as_str()).collect();
                     let args: String = (0..types.len()).map(|i| format!("self.0.{i}, ")).collect();
                     let wrapped = self.wrapper(out, "__SerializeVariant", &types, data.access,
-                        &format!("{custom}({args}__serializer)"));
+                        &format!("{custom}({args}__serializer)"))?;
                     let _ = writeln!(out, "        {sp}::Serializer::serialize_newtype_variant(__serializer, {container_wire}, {index}u32, {wire}, {wrapped})");
                 }
                 SerdeSerMode::Struct | SerdeSerMode::Internal { .. } => return None,
@@ -2577,7 +2576,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
             return Some(());
         }
         if data.variant.shape == FieldsShape::Tuple && data.attrs.len() == 1 {
-            let value = self.field_access(out, data, 0);
+            let value = self.field_access(out, data, 0)?;
             let expression = match mode {
                 SerdeSerMode::Struct => format!("{sp}::Serializer::serialize_newtype_struct(__serializer, {container_wire}, {value})"),
                 SerdeSerMode::External { index, wire } => format!("{sp}::Serializer::serialize_newtype_variant(__serializer, {container_wire}, {index}u32, {wire}, {value})"),
@@ -2591,7 +2590,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
         for (i, fa) in data.attrs.iter().enumerate() {
             if fa.skip_serializing { continue; }
             if let Some(path) = fa.skip_serializing_if.as_deref() {
-                let _ = writeln!(out, "        let __skip{i} = {path}({});", data.access[i]);
+                let _ = writeln!(out, "        let __skip{i} = {path}({});", data.access.get(i)?);
                 let _ = write!(len, " + (!__skip{i}) as usize");
             } else {
                 len.push_str(" + 1");
@@ -2620,7 +2619,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
             if fa.skip_serializing_if.is_some() {
                 let _ = writeln!(out, "        if !__skip{i} {{");
             }
-            let value = self.field_access(out, data, i);
+            let value = self.field_access(out, data, i)?;
             let args = key.as_deref().map_or_else(|| value.clone(), |key| format!("{key}, {value}"));
             let _ = writeln!(out, "        {method}::serialize_field(&mut __state, {args})?;");
             if fa.skip_serializing_if.is_some() {
@@ -2657,9 +2656,9 @@ fn gen_serde_deserialize(
     let original_where = adt.where_clause_with_bounds(&[]);
     let decl_g = adt.impl_generics(None);
     for (vi, variant) in adt.variants.iter().enumerate() {
-        for (i, (field, attrs)) in variant.fields.iter().zip(&fattrs[vi]).enumerate() {
+        for (i, (field, attrs)) in variant.fields.iter().zip(fattrs.get(vi)?).enumerate() {
             let Some(path) = attrs.deserialize_with.as_deref() else { continue };
-            if attrs.skip_deserializing || vattrs[vi].skip_deserializing {
+            if attrs.skip_deserializing || vattrs.get(vi)?.skip_deserializing {
                 continue;
             }
             let ty = &field.ty;
@@ -2676,9 +2675,9 @@ impl{impl_g} {sp}::Deserialize<'de> for {wrapper}{ty_g}{where_c} {{
     }
     if !cattrs.transparent
         && !cattrs.default
-        && adt.variants.iter().enumerate().any(|(i, v)| {
-            !vattrs[i].skip_deserializing && v.shape == FieldsShape::Named
-                && fattrs[i].iter().any(|f| !f.skip_deserializing && !f.default && f.deserialize_with.is_none())
+        && adt.variants.iter().zip(vattrs).zip(fattrs).any(|((v, va), fs)| {
+            !va.skip_deserializing && v.shape == FieldsShape::Named
+                && fs.iter().any(|f| !f.skip_deserializing && !f.default && f.deserialize_with.is_none())
         })
     {
         emit_serde_missing_field_helper(&mut out, sp);
@@ -2694,11 +2693,11 @@ impl{impl_g} {sp}::Deserialize<'de> for {wrapper}{ty_g}{where_c} {{
 
     match adt.kind {
         AdtKind::Struct => {
-            let v = &adt.variants[0];
-            let fs = &fattrs[0];
+            let v = adt.variants.first()?;
+            let fs = fattrs.first()?;
             if cattrs.transparent {
-                let f = &v.fields[0];
-                let deserialize = serde_deserialize_value(&f.ty, &fs[0], sp);
+                let f = v.fields.first()?;
+                let deserialize = serde_deserialize_value(&f.ty, fs.first()?, sp);
                 let _ = writeln!(
                     out,
                     "        let __v = {deserialize}(__deserializer)?;"
@@ -2739,10 +2738,8 @@ impl{impl_g} {sp}::Deserialize<'de> for {wrapper}{ty_g}{where_c} {{
                         );
                     }
                     FieldsShape::Tuple => {
-                        let active: Vec<usize> = (0..v.fields.len())
-                            .filter(|&i| !fs[i].skip_deserializing)
-                            .collect();
-                        if active.len() == 1 && v.fields.len() == 1 && !fs[0].default && !cattrs.default {
+                        let active = fs.iter().filter(|attr| !attr.skip_deserializing).count();
+                        if active == 1 && v.fields.len() == 1 && !fs.first()?.default && !cattrs.default {
                             let _ = writeln!(out, "        {}", serde_visitor_declaration(adt));
                             let _ = writeln!(
                                 out,
@@ -2754,20 +2751,13 @@ impl{impl_g} {sp}::Deserialize<'de> for {wrapper}{ty_g}{where_c} {{
                                 "            fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, {}) }}",
                                 quote_str(&format!("tuple struct {name}"))
                             );
-                            let deserialize = serde_deserialize_value(&v.fields[0].ty, &fs[0], sp);
-                            let next = serde_next_element(sp, &ty_g, 0, 0, &fs[0]);
+                            let deserialize = serde_deserialize_value(&v.fields.first()?.ty, fs.first()?, sp);
+                            let next = serde_next_element(sp, &ty_g, 0, 0, fs.first()?);
                             let _ = writeln!(
                                 out,
                                 "            fn visit_newtype_struct<__E>(self, __e: __E) -> ::core::result::Result<Self::Value, __E::Error> where __E: {sp}::Deserializer<'de> {{ ::core::result::Result::Ok({name}({deserialize}(__e)?)) }}"
                             );
-                            let absent = if fs[0].default {
-                                serde_default_expr(fs[0].default_path.as_deref())
-                            } else if cattrs.default {
-                                let default = serde_default_expr(cattrs.default_path.as_deref());
-                                format!("{{ let __default: Self::Value = {default}; __default.0 }}")
-                            } else {
-                                format!("return ::core::result::Result::Err({sp}::de::Error::invalid_length(0usize, &self))")
-                            };
+                            let absent = format!("return ::core::result::Result::Err({sp}::de::Error::invalid_length(0usize, &self))");
                             let _ = writeln!(
                                 out,
                                 "            fn visit_seq<__A>(self, mut __seq: __A) -> ::core::result::Result<Self::Value, __A::Error> where __A: {sp}::de::SeqAccess<'de> {{ let __f0 = match {next} {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => {absent}, }}; ::core::result::Result::Ok({name}(__f0)) }}"
@@ -2804,20 +2794,20 @@ impl{impl_g} {sp}::Deserialize<'de> for {wrapper}{ty_g}{where_c} {{
                                 let _ = writeln!(out, "                let __default: Self::Value = {default};");
                             }
                             let mut elem_idx = 0usize;
-                            for (i, f) in v.fields.iter().enumerate() {
-                                let next = serde_next_element(sp, &ty_g, 0, i, &fs[i]);
-                                let default = if cattrs.default && !fs[i].default {
+                            for (i, (f, attr)) in v.fields.iter().zip(fs).enumerate() {
+                                let next = serde_next_element(sp, &ty_g, 0, i, attr);
+                                let default = if cattrs.default && !attr.default {
                                     format!("__default.{i}")
                                 } else {
-                                    serde_default_expr(fs[i].default_path.as_deref())
+                                    serde_default_expr(attr.default_path.as_deref())
                                 };
-                                if fs[i].skip_deserializing {
+                                if attr.skip_deserializing {
                                     let _ = writeln!(
                                         out,
                                         "                let __f{i}: {} = {default};",
                                         f.ty
                                     );
-                                } else if fs[i].default || cattrs.default {
+                                } else if attr.default || cattrs.default {
                                     let _ = writeln!(
                                         out,
                                         "                let __f{i}: {} = match {next} {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => {default} }};",
@@ -2851,7 +2841,7 @@ impl{impl_g} {sp}::Deserialize<'de> for {wrapper}{ty_g}{where_c} {{
                                 out,
                                 "        {sp}::Deserializer::deserialize_tuple_struct(__deserializer, {}, {}, {vinit})",
                                 quote_str(container_wire),
-                                active.len()
+                                active
                             );
                         }
                     }
@@ -2921,14 +2911,16 @@ fn emit_serde_identifier(
     kind: SerdeIdentifier,
     active: &[(usize, Cow<'_, str>)],
     attrs: &[SerdeFieldAttrs],
-) {
+) -> Option<()> {
     let (noun, prefix, list, ignore) = match kind {
         SerdeIdentifier::Field { deny_unknown } => ("field", "Field", "__FIELDS", !deny_unknown),
         SerdeIdentifier::Variant => ("variant", "Variant", "__VARIANTS", false),
     };
-    let names: Vec<String> = active.iter().flat_map(|(idx, wire)| {
-        core::iter::once(wire.as_ref()).chain(attrs[*idx].aliases.iter().map(String::as_str)).map(quote_str)
-    }).collect();
+    let mut names = Vec::new();
+    for (idx, wire) in active {
+        names.push(quote_str(wire));
+        names.extend(attrs.get(*idx)?.aliases.iter().map(|alias| quote_str(alias)));
+    }
     let emit_names = |out: &mut PatchText| {
         let _ = writeln!(out, "        const {list}: &'static [&'static str] = &[{}];", names.join(", "));
     };
@@ -2983,7 +2975,7 @@ fn emit_serde_identifier(
         );
         let quote: fn(&str) -> String = if bytes { quote_bytes } else { quote_str };
         for (idx, wire) in active {
-            let names = core::iter::once(wire.as_ref()).chain(attrs[*idx].aliases.iter().map(String::as_str));
+            let names = core::iter::once(wire.as_ref()).chain(attrs.get(*idx)?.aliases.iter().map(String::as_str));
             let _ = writeln!(
                 out,
                 "                    {} => ::core::result::Result::Ok(__Field::{prefix}{idx}),",
@@ -3008,6 +3000,7 @@ fn emit_serde_identifier(
         "            {sp}::Deserializer::deserialize_identifier(__d, __FieldVisitor)"
     );
     let _ = writeln!(out, "        }} }}");
+    Some(())
 }
 
 fn gen_serde_struct_visitor(
@@ -3026,11 +3019,11 @@ fn gen_serde_struct_visitor(
     let name = &adt.name;
     let vi = variant_index.unwrap_or(0);
     let ctor = if variant_index.is_some() { format!("{name}::{}", v.name) } else { name.clone() };
-    let active: Vec<(usize, Cow<'_, str>)> = (0..v.fields.len())
-        .filter(|&i| !fs[i].skip_deserializing)
-        .map(|i| {
-            let raw = v.fields[i].name.as_deref().unwrap_or("");
-            let wire = match fs[i].rename.as_deref() {
+    let active: Vec<(usize, Cow<'_, str>)> = v.fields.iter().zip(fs).enumerate()
+        .filter(|(_, (_, attr))| !attr.skip_deserializing)
+        .map(|(i, (field, attr))| {
+            let raw = field.name.as_deref().unwrap_or("");
+            let wire = match attr.rename.as_deref() {
                 Some(r) => Cow::Borrowed(r),
                 None => Cow::Owned(serde_field_name(cattrs.rename_all, raw)),
             };
@@ -3039,7 +3032,7 @@ fn gen_serde_struct_visitor(
         .collect();
 
     let identifier = SerdeIdentifier::Field { deny_unknown: cattrs.deny_unknown_fields };
-    emit_serde_identifier(out, sp, identifier, &active, fs);
+    emit_serde_identifier(out, sp, identifier, &active, fs)?;
 
     // Struct Visitor
     let _ = writeln!(out, "        {}", serde_visitor_declaration(adt));
@@ -3064,20 +3057,20 @@ fn gen_serde_struct_visitor(
         let _ = writeln!(out, "                let __default: Self::Value = {default};");
     }
     let mut seq_i = 0usize;
-    for (i, f) in v.fields.iter().enumerate() {
-        let next = serde_next_element(sp, ty_g, vi, i, &fs[i]);
-        let default = if cattrs.default && !fs[i].default {
+    for (i, (f, attr)) in v.fields.iter().zip(fs).enumerate() {
+        let next = serde_next_element(sp, ty_g, vi, i, attr);
+        let default = if cattrs.default && !attr.default {
             format!("__default.{}", f.name.as_deref()?)
         } else {
-            serde_default_expr(fs[i].default_path.as_deref())
+            serde_default_expr(attr.default_path.as_deref())
         };
-        if fs[i].skip_deserializing {
+        if attr.skip_deserializing {
             let _ = writeln!(
                 out,
                 "                let __f{i}: {} = {default};",
                 f.ty
             );
-        } else if fs[i].default || cattrs.default {
+        } else if attr.default || cattrs.default {
             let _ = writeln!(
                 out,
                 "                let __f{i}: {} = match {next} {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => {default} }};",
@@ -3115,7 +3108,7 @@ fn gen_serde_struct_visitor(
         let _ = writeln!(
             out,
             "                let mut __f{idx}: ::core::option::Option<{}> = ::core::option::Option::None;",
-            v.fields[*idx].ty
+            v.fields.get(*idx)?.ty
         );
     }
     let _ = writeln!(
@@ -3124,7 +3117,7 @@ fn gen_serde_struct_visitor(
     );
     let _ = writeln!(out, "                    match __key {{");
     for (idx, wire) in &active {
-        let value = if fs[*idx].deserialize_with.is_some() {
+        let value = if fs.get(*idx)?.deserialize_with.is_some() {
             format!("{sp}::de::MapAccess::next_value::<__BlazeDeserialize{vi}Field{idx}{ty_g}>(&mut __map)?.0")
         } else {
             format!("{sp}::de::MapAccess::next_value(&mut __map)?")
@@ -3150,20 +3143,20 @@ fn gen_serde_struct_visitor(
             "                let __default: Self::Value = {default};"
         );
     }
-    for (i, f) in v.fields.iter().enumerate() {
+    for (i, (f, attr)) in v.fields.iter().zip(fs).enumerate() {
         let raw = f.name.as_deref()?;
-        let default = if cattrs.default && !fs[i].default {
+        let default = if cattrs.default && !attr.default {
             format!("__default.{raw}")
         } else {
-            serde_default_expr(fs[i].default_path.as_deref())
+            serde_default_expr(attr.default_path.as_deref())
         };
-        if fs[i].skip_deserializing {
+        if attr.skip_deserializing {
             let _ = writeln!(
                 out,
                 "                let __f{i}: {} = {default};",
                 f.ty
             );
-        } else if fs[i].default {
+        } else if attr.default {
             let _ = writeln!(
                 out,
                 "                let __f{i} = match __f{i} {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => {default} }};"
@@ -3174,11 +3167,11 @@ fn gen_serde_struct_visitor(
                 "                let __f{i} = match __f{i} {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => __default.{raw} }};"
             );
         } else {
-            let wire = match fs[i].rename.as_deref() {
+            let wire = match attr.rename.as_deref() {
                 Some(r) => Cow::Borrowed(r),
                 None => Cow::Owned(serde_field_name(cattrs.rename_all, raw)),
             };
-            let absent = if fs[i].deserialize_with.is_some() {
+            let absent = if attr.deserialize_with.is_some() {
                 format!("return ::core::result::Result::Err({sp}::de::Error::missing_field({}))", quote_str(&wire))
             } else {
                 format!("__missing_field::<_, __A::Error>({})?", quote_str(&wire))
@@ -3300,18 +3293,18 @@ fn gen_serde_enum_deserialize(
 ) -> Option<()> {
     // Externally tagged enums use VariantAccess for all four variant shapes.
     let name = &adt.name;
-    let active_vars: Vec<(usize, Cow<'_, str>)> = (0..adt.variants.len())
-        .filter(|&i| !vattrs[i].skip_deserializing)
-        .map(|i| {
-            let wire = match vattrs[i].rename.as_deref() {
+    let active_vars: Vec<(usize, Cow<'_, str>)> = adt.variants.iter().zip(vattrs).enumerate()
+        .filter(|(_, (_, attr))| !attr.skip_deserializing)
+        .map(|(i, (variant, attr))| {
+            let wire = match attr.rename.as_deref() {
                 Some(r) => Cow::Borrowed(r),
-                None => Cow::Owned(serde_variant_name(cattrs.rename_all, &adt.variants[i].name)),
+                None => Cow::Owned(serde_variant_name(cattrs.rename_all, &variant.name)),
             };
             (i, wire)
         })
         .collect();
 
-    emit_serde_identifier(out, sp, SerdeIdentifier::Variant, &active_vars, vattrs);
+    emit_serde_identifier(out, sp, SerdeIdentifier::Variant, &active_vars, vattrs)?;
 
     let _ = writeln!(out, "        {}", serde_visitor_declaration(adt));
     let _ = writeln!(
@@ -3333,7 +3326,7 @@ fn gen_serde_enum_deserialize(
         "                match {sp}::de::EnumAccess::variant::<__Field>(__data)? {{"
     );
     for &(vi, _) in &active_vars {
-        let v = &adt.variants[vi];
+        let v = adt.variants.get(vi)?;
         let vname = &v.name;
         match v.shape {
             FieldsShape::Unit => {
@@ -3343,10 +3336,10 @@ fn gen_serde_enum_deserialize(
                 );
             }
             FieldsShape::Tuple if v.fields.len() == 1 => {
-                let (ty, access) = if fattrs[vi][0].deserialize_with.is_some() {
+                let (ty, access) = if fattrs.get(vi)?.first()?.deserialize_with.is_some() {
                     (format!("__BlazeDeserialize{vi}Field0{ty_g}"), ".0")
                 } else {
-                    (v.fields[0].ty.clone(), "")
+                    (v.fields.first()?.ty.clone(), "")
                 };
                 let _ = writeln!(
                     out,
@@ -3354,7 +3347,7 @@ fn gen_serde_enum_deserialize(
                 );
             }
             FieldsShape::Tuple => {
-                let fs = &fattrs[vi];
+                let fs = fattrs.get(vi)?;
                 let n = fs.iter().filter(|fa| !fa.skip_deserializing).count();
                 let _ = writeln!(out, "                    (__Field::Variant{vi}, __variant) => {{");
                 let _ = writeln!(out, "        {}", serde_visitor_declaration(adt));
@@ -3388,8 +3381,8 @@ fn gen_serde_enum_deserialize(
             FieldsShape::Named => {
                 let _ = writeln!(out, "                    (__Field::Variant{vi}, __variant) => {{");
                 let mut fields_container = cattrs.clone();
-                fields_container.rename_all = serde_variant_field_rule(cattrs, &vattrs[vi]);
-                gen_serde_struct_visitor(out, adt, &fields_container, v, &fattrs[vi],
+                fields_container.rename_all = serde_variant_field_rule(cattrs, vattrs.get(vi)?);
+                gen_serde_struct_visitor(out, adt, &fields_container, v, fattrs.get(vi)?,
                     &v.name, impl_g, ty_g, where_c, Some(vi), sp)?;
                 let _ = writeln!(out, "                    }}");
             }
@@ -3528,7 +3521,8 @@ fn plan_bytemuck(stream: &TokenStream<'_>, macro_name: &str) -> Result<BytemuckP
         let discriminant_type = Some(repr.integer.ok_or(Declined::Attribute)?);
         return Ok(BytemuckPlan { adt, which, crate_path, discriminant_type });
     }
-    if adt.variants[0].fields.iter().any(|field| {
+    let fields = &adt.variants.first().ok_or(Declined::Shape)?.fields;
+    if fields.iter().any(|field| {
         (field.ty_range.0..field.ty_range.1).any(|at| is_ident(stream, at, "Self"))
     }) {
         return Err(Declined::FieldType);
@@ -3549,7 +3543,7 @@ fn plan_bytemuck(stream: &TokenStream<'_>, macro_name: &str) -> Result<BytemuckP
             }
         }
         BytemuckMacro::TransparentWrapper => {
-            if adt.variants[0].fields.len() != 1 {
+            if fields.len() != 1 {
                 return Err(Declined::Shape);
             }
             if !repr.transparent {
@@ -3561,10 +3555,10 @@ fn plan_bytemuck(stream: &TokenStream<'_>, macro_name: &str) -> Result<BytemuckP
 }
 
 /// bytemuck's emitter over an accepted plan.
-fn emit_bytemuck(plan: &BytemuckPlan) -> String {
+fn emit_bytemuck(plan: &BytemuckPlan) -> Option<String> {
     let BytemuckPlan { adt, which, crate_path, discriminant_type } = plan;
     let name = &adt.name;
-    let fields = &adt.variants[0].fields;
+    let fields = &adt.variants.first()?.fields;
     let impl_g = adt.impl_generics(None);
     let ty_g = adt.ty_generics();
     let macro_name = match which {
@@ -3577,9 +3571,9 @@ fn emit_bytemuck(plan: &BytemuckPlan) -> String {
 
     let trait_path = format!("{crate_path}::{macro_name}");
     if *which == BytemuckMacro::TransparentWrapper {
-        let inner = &fields[0].ty;
+        let inner = &fields.first()?.ty;
         let where_c = adt.where_clause_with_bounds(&[]);
-        return format!("unsafe impl{impl_g} {trait_path}<{inner}> for {name}{ty_g}{where_c} {{}}");
+        return Some(format!("unsafe impl{impl_g} {trait_path}<{inner}> for {name}{ty_g}{where_c} {{}}"));
     }
     let where_c = adt.where_clause_with_bounds(&[&trait_path]);
     let mut out = String::new();
@@ -3610,7 +3604,7 @@ fn emit_bytemuck(plan: &BytemuckPlan) -> String {
         let _ = writeln!(out, "__assert_field::<{}>();", field.ty);
     }
     let _ = writeln!(out, "}} }};");
-    out
+    Some(out)
 }
 
 // =================================================================================================
@@ -3830,7 +3824,7 @@ fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
     if adt.kind == AdtKind::Enum && adt.variants.is_empty() {
         return Err(Declined::Shape);
     }
-    let mut variants = Vec::with_capacity(adt.variants.len());
+    let mut variants = Vec::with_capacity(adt.variants.len().min(MAX_PATCH_TOKENS));
     for v in &adt.variants {
         let is_struct = adt.kind == AdtKind::Struct;
         if !is_struct && field_only(&v.attrs) {
@@ -3852,7 +3846,7 @@ fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
         for (i, f) in v.fields.iter().enumerate() {
             for helper in ["from", "source", "backtrace"] {
                 let mut attrs = f.attrs.iter().filter(|a| a.path == helper);
-                if attrs.next().is_some_and(|a| a.args.is_some()) || attrs.next().is_some() {
+                if matches!(attrs.next(), Some(a) if a.args.is_some()) || attrs.next().is_some() {
                     return Err(Declined::Attribute);
                 }
             }
@@ -3864,7 +3858,7 @@ fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
                 return Err(Declined::Attribute);
             }
             let (start, end) = f.ty_range;
-            if is_ident(stream, end - 1, "Backtrace")
+            if is_ident(stream, end.checked_sub(1).ok_or(Declined::Shape)?, "Backtrace")
                 && (start..end).all(|at| is_any_ident(stream, at) || is_punct(stream, at, ':'))
                 && implicit_backtrace.is_none()
             {
@@ -3887,13 +3881,13 @@ fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
                 implicit_source = Some(i);
             }
         }
-        if transparent && v.fields[0].attrs.iter().any(|a| a.path == "source") {
+        if transparent && v.fields.first().ok_or(Declined::Shape)?.attrs.iter().any(|a| a.path == "source") {
             return Err(Declined::Attribute);
         }
         let source = explicit_source.or(implicit_source);
         let backtrace = explicit_backtrace.map(|i| (i, true)).or_else(|| implicit_backtrace.map(|i| (i, false)));
         if let Some(from) = from {
-            let extra_backtrace = backtrace.is_some_and(|(i, _)| i != from);
+            let extra_backtrace = matches!(backtrace, Some((i, _)) if i != from);
             if v.fields.len() != 1 + usize::from(extra_backtrace) {
                 return Err(Declined::Shape);
             }
@@ -3910,7 +3904,7 @@ fn thiserror_from_impl(
     error: &ErrVariant,
 ) -> Option<String> {
     let from = error.from?;
-    let field = &variant.fields[from];
+    let field = variant.fields.get(from)?;
     let opt_inner = option_inner_range(stream, field.ty_range.0, field.ty_range.1)
         .map(|(s, e)| render_tokens(stream, s, e));
     let (from_ty, source_expr) = match opt_inner.as_deref() {
@@ -3972,11 +3966,11 @@ fn thiserror_type_is_generic(adt: &ParsedAdt, stream: &TokenStream<'_>, range: (
         })
 }
 
-fn thiserror_provide(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> String {
+fn thiserror_provide(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<String> {
     let adt = &plan.adt;
     let mut out = String::new();
     if !plan.variants.iter().any(|v| v.backtrace.is_some()) {
-        return out;
+        return Some(out);
     }
     let _ = writeln!(out,
         "fn provide<'__blaze_request>(&'__blaze_request self, __request: &mut ::core::error::Request<'__blaze_request>) {{");
@@ -3989,18 +3983,18 @@ fn thiserror_provide(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> String {
             let _ = writeln!(out, "{} => {{", variant_ref_pattern(&adt.name, variant));
         }
         if let Some((backtrace, explicit)) = error.backtrace {
-            let access = |i: usize| {
+            let access = |i: usize, field: &ParsedField| {
                 if is_enum {
                     format!("__f{i}")
-                } else if let Some(name) = &variant.fields[i].name {
+                } else if let Some(name) = &field.name {
                     format!("&self.{name}")
                 } else {
                     format!("&self.{i}")
                 }
             };
             if let Some(source) = error.source.filter(|&source| !is_enum || !explicit || source == backtrace) {
-                let f = &variant.fields[source];
-                let acc = access(source);
+                let f = variant.fields.get(source)?;
+                let acc = access(source, f);
                 if option_inner_range(stream, f.ty_range.0, f.ty_range.1).is_some() {
                     let _ = writeln!(out, "if let ::core::option::Option::Some(__source) = ({acc}).as_ref() {{ ::core::error::Error::provide(__source, __request); }}");
                 } else {
@@ -4008,8 +4002,8 @@ fn thiserror_provide(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> String {
                 }
             }
             if Some(backtrace) != error.source {
-                let f = &variant.fields[backtrace];
-                let acc = access(backtrace);
+                let f = variant.fields.get(backtrace)?;
+                let acc = access(backtrace, f);
                 if option_inner_range(stream, f.ty_range.0, f.ty_range.1).is_some() {
                     let _ = writeln!(out, "if let ::core::option::Option::Some(__trace) = ({acc}).as_ref() {{ __request.provide_ref::<::std::backtrace::Backtrace>(__trace); }}");
                 } else {
@@ -4025,7 +4019,7 @@ fn thiserror_provide(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> String {
         let _ = writeln!(out, "}}");
     }
     let _ = writeln!(out, "}}");
-    out
+    Some(out)
 }
 
 /// thiserror's emitter over an accepted plan; `None` only for a bug.
@@ -4044,13 +4038,13 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
             from_impls.push_str(&thiserror_from_impl(stream, adt, v, ev)?);
         }
         for &idx in &ev.display_fields {
-            let field = &v.fields[idx];
+            let field = v.fields.get(idx)?;
             if thiserror_type_is_generic(adt, stream, field.ty_range) {
                 display_bounds.push(format!("{}: ::core::fmt::Display", field.ty));
             }
         }
         if let Some(idx) = if ev.transparent { Some(0) } else { ev.source } {
-            let field = &v.fields[idx];
+            let field = v.fields.get(idx)?;
             let range = if ev.transparent {
                 field.ty_range
             } else {
@@ -4066,13 +4060,12 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
 
     match adt.kind {
         AdtKind::Struct => {
-            let v = &adt.variants[0];
+            let v = adt.variants.first()?;
             let ev = plan.variants.first()?;
             let _ = writeln!(display_arms, "        {}", ev.display);
-            let source_field = ev.source.map(|i| (i, &v.fields[i]));
             if ev.transparent && v.fields.len() == 1 {
                 let acc = match v.shape {
-                    FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_deref()?),
+                    FieldsShape::Named => format!("&self.{}", v.fields.first()?.name.as_deref()?),
                     FieldsShape::Tuple => "&self.0".to_owned(),
                     FieldsShape::Unit => return None,
                 };
@@ -4080,7 +4073,8 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
                     source_arms,
                     "        ::core::error::Error::source({acc})"
                 );
-            } else if let Some((idx, f)) = source_field {
+            } else if let Some(idx) = ev.source {
+                let f = v.fields.get(idx)?;
                 let acc = match v.shape {
                     FieldsShape::Named => format!("&self.{}", f.name.as_deref()?),
                     FieldsShape::Tuple => format!("&self.{idx}"),
@@ -4108,13 +4102,13 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
                 let ev = plan.variants.get(vi)?;
                 let pat = variant_ref_pattern(name, v);
                 let _ = writeln!(display_arms, "            {pat} => {},", ev.display);
-                let source_field = ev.source.map(|i| (i, &v.fields[i]));
                 if ev.transparent && v.fields.len() == 1 {
                     let _ = writeln!(
                         source_arms,
                         "            {pat} => ::core::error::Error::source(__f0),"
                     );
-                } else if let Some((idx, f)) = source_field {
+                } else if let Some(idx) = ev.source {
+                    let f = v.fields.get(idx)?;
                     if option_inner_range(stream, f.ty_range.0, f.ty_range.1).is_some() {
                         let _ = writeln!(
                             source_arms,
@@ -4143,7 +4137,7 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
     }
     let err_where = thiserror_where(adt, error_bounds);
     let disp_where = thiserror_where(adt, display_bounds);
-    let provide = thiserror_provide(plan, stream);
+    let provide = thiserror_provide(plan, stream)?;
     Some(format!(
         "#[automatically_derived] impl{impl_g} ::core::fmt::Display for {name}{ty_g}{disp_where} {{\n    fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{\n{display_arms}    }}\n}}\n#[automatically_derived] impl{impl_g} ::core::error::Error for {name}{ty_g}{err_where} {{\n    fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {{\n{source_arms}    }}\n{provide}}}\n{from_impls}"
     ))
@@ -4179,11 +4173,11 @@ fn parse_thiserror_attr(
 ) -> Result<(String, bool, Vec<usize>), Declined> {
     let args = attr.args.as_deref().ok_or(Declined::Attribute)?.trim();
     if args == "transparent" {
-        if v.fields.len() != 1 {
+        let [field] = v.fields.as_slice() else {
             return Err(Declined::Shape);
-        }
+        };
         let target = if is_struct {
-            match (v.shape, v.fields[0].name.as_deref()) {
+            match (v.shape, field.name.as_deref()) {
                 (FieldsShape::Named, Some(field)) => format!("&self.{field}"),
                 (FieldsShape::Tuple, None) => "&self.0".to_owned(),
                 (FieldsShape::Named, None) | (FieldsShape::Tuple, Some(_))
@@ -4204,17 +4198,16 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
     let mut new_fmt = String::new();
     let mut fmt_args: Vec<String> = Vec::new();
     let mut display_fields = Vec::new();
-    let bytes = fmt_str.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+    let mut chars = fmt_str.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            if chars.as_str().starts_with('{') {
                 new_fmt.push_str("{{");
-                i += 2;
+                chars.next()?;
                 continue;
             }
-            let close = fmt_str[i + 1..].find('}')? + i + 1;
-            let key = &fmt_str[i + 1..close];
+            let (key, rest) = chars.as_str().split_once('}')?;
+            chars = rest.chars();
             // Any format spec (`:` like `{0:?}` or `{x:#}`): declined.
             if key.is_empty() || key.contains(':') || key.contains('.') {
                 return None;
@@ -4236,18 +4229,13 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
             }
             new_fmt.push_str("{}");
             fmt_args.push(expr);
-            i = close + 1;
-        } else if bytes[i] == b'}' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
-                new_fmt.push_str("}}");
-                i += 2;
-                continue;
+        } else if ch == '}' {
+            if chars.next()? != '}' {
+                return None;
             }
-            return None;
+            new_fmt.push_str("}}");
         } else {
-            let ch = fmt_str[i..].chars().next()?;
             new_fmt.push(ch);
-            i += ch.len_utf8();
         }
     }
     if fmt_args.is_empty() {
@@ -4306,13 +4294,13 @@ fn walk_paste(stream: &TokenStream<'_>, mut visit: impl FnMut(usize, usize) -> O
         } else if matches!(token.kind, TokenKind::Close(Delim::Bracket)) {
             let open = stack.pop()?;
             if open + 2 < at && is_punct(stream, open + 1, '<') && is_punct(stream, at - 1, '>') {
-                ends[open] = at + 1;
+                *ends.get_mut(open)? = at + 1;
             }
         }
     }
     let mut at = 0;
     while at < stream.len() {
-        let end = ends[at].max(at + 1);
+        let end = (*ends.get(at)?).max(at + 1);
         visit(at, end)?;
         at = end;
     }
@@ -4330,7 +4318,7 @@ fn emit_paste<'a>(stream: &TokenStream<'_>, pasted: &[String], alloc: Alloc<'a>)
             out.tokens.push_from(stream, start).ok()?;
             out.origins.push(TokenOrigin::Input(u32::try_from(start).ok()?));
         } else {
-            out.tokens.ident(groups.next()?, stream.tokens()[start].ctx).ok()?;
+            out.tokens.ident(groups.next()?, stream.tokens().get(start)?.ctx).ok()?;
             out.origins.push(TokenOrigin::Made(Transparency::Transparent));
         }
         Some(())
@@ -4346,7 +4334,7 @@ fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize, remainin
     let mut out = String::new();
     let mut i = start;
     while i < end {
-        let mut part = match tokens[i].kind {
+        let mut part = match tokens.get(i)?.kind {
             TokenKind::Ident { .. } => stream.text_at(i).strip_prefix("r#").unwrap_or(stream.text_at(i)).to_owned(),
             TokenKind::Literal { kind, suffix_len: 0, .. } => {
                 let t = stream.text_at(i);
@@ -4403,7 +4391,7 @@ fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize, remainin
         *remaining = remaining.checked_sub(part.len())?;
         out.push_str(&part);
     }
-    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+    if out.as_bytes().first()?.is_ascii_digit() {
         return None;
     }
     Some(out)

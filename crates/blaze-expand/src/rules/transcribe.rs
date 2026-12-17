@@ -15,7 +15,7 @@ use super::{
     matcher::{Fragment, Origin, Toks},
 };
 use crate::{
-    error::ExpandError,
+    error::{ExpandError, StreamError, Table},
     expand::Out,
     guarded::{Guarded, guard},
     literal::Buf,
@@ -111,18 +111,23 @@ impl<'f> Scratch<'f> {
                 break;
             }
             let row = self.memo.0.len() - 1;
-            if row == 0 {
+            if row == 0 || self.slots.0.is_empty() {
                 self.slots.0.clear();
             } else {
                 let slot = row_slot(&self.slots.0, memo_hash(entry.key), |at| at == row);
-                self.slots.0[slot] = 0;
+                if let Some(cell) = self.slots.0.get_mut(slot) {
+                    *cell = 0;
+                } else {
+                    // Rebuild from the retained memo rows on the next probe.
+                    self.slots.0.clear();
+                }
             }
             self.memo.0.truncate(row);
         }
         self.last = 0;
         // The token now last was joined to one let go of: it is last, so `Alone`.
         if let Some(last) = mark.tokens.checked_sub(1) {
-            if out.exp.tokens.tokens()[last].kind.spacing() == Spacing::JointHidden {
+            if matches!(out.exp.tokens.tokens().last(), Some(t) if t.kind.spacing() == Spacing::JointHidden) {
                 out.exp.tokens.set_spacing(last, Spacing::Alone);
             }
         }
@@ -138,7 +143,7 @@ fn push(
     origin: TokenOrigin,
 ) -> Result<(), ExpandError> {
     join_prev(out, origin);
-    let key = copy::source_key(out, origin);
+    let key = copy::source_key(out, origin)?;
     let ctx = memo_ctx(scratch, out, origin, key)?;
     out.push_whole_ctx(kind, text, origin, ctx)
 }
@@ -167,18 +172,21 @@ fn memo_ctx(
     }
     let slot = probe_row(
         &mut scratch.slots.0, memo.len(), memo_hash(key),
-        |at| memo_hash(memo[at].key), |at| memo[at].key == key, alloc,
+        |at| memo.get(at).map_or(0, |entry| memo_hash(entry.key)),
+        |at| matches!(memo.get(at), Some(entry) if entry.key == key), alloc,
     );
-    if let Some(row) = scratch.slots.0[slot].checked_sub(1) {
+    let invalid = ExpandError::ForeignOrigin { origin };
+    let cell = scratch.slots.0.get_mut(slot).ok_or(StreamError::TooLarge { table: Table::Contexts })?;
+    if let Some(row) = cell.checked_sub(1) {
         scratch.last = row as usize;
-        return Ok(memo[scratch.last].ctx);
+        return Ok(memo.get(scratch.last).ok_or(invalid)?.ctx);
     }
     let ctx = out.ctx_for(origin)?;
     scratch.last = memo.len();
     with alloc = alloc {
         memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
     }
-    scratch.slots.0[slot] = index(memo.len());
+    *cell = index(memo.len());
     Ok(ctx)
 }
 
@@ -205,7 +213,7 @@ fn push_view(
 ) -> Result<(), ExpandError> {
     if range && !toks.is_empty() {
         join_prev(out, view.origin(toks.at));
-        return copy::copy_frags(out, view, 1, |_| toks, alone, |out, origin, key| {
+        return copy::copy_frags(out, view, 1, |_| Some(toks), alone, |out, origin, key| {
             memo_ctx(scratch, out, origin, key)
         });
     }
@@ -232,7 +240,7 @@ fn strip_invisible(view: &View<'_, '_>, toks: Toks) -> Toks {
 /// Splits leading outer attributes (`#[...]`) off `toks`, returning `(attrs, body)` with
 /// `attrs.end == body.at`. Keeping outer attributes outside the synthetic parentheses of a
 /// `Fragment::Expr` ensures `#[cfg(...)]` attaches to the parenthesized expression itself (e.g.
-/// inside `vec![#[cfg(windows)] "a".parse().unwrap(), ...]`) rather than leaving an empty
+/// inside `vec![#[cfg(windows)] "a".to_owned(), ...]`) rather than leaving an empty
 /// `PAREN_EXPR` (`Expr::Missing`) when the `cfg` is false.
 fn split_leading_outer_attrs(view: &View<'_, '_>, toks: Toks) -> (Toks, Toks) {
     let mut at = toks.at;
@@ -323,11 +331,11 @@ pub(crate) fn transcribe<'f, B: Copying>(
     let program = engine.program;
     loop {
         engine.budget.step()?;
-        let top = scratch.stack.0.len() - 1;
-        let (at, end) = (scratch.stack.0[top].at, scratch.stack.0[top].end);
+        let top = scratch.stack.0.last_mut().ok_or(Bound::Invalid)?;
+        let (at, end) = (top.at, top.end);
         if at < end {
-            let op = program.ops[at as usize];
-            scratch.stack.0[top].at += 1;
+            let op = *program.ops.get(at as usize).ok_or(Bound::Invalid)?;
+            top.at += 1;
             let e = match op {
                 Op::Tok(tok) => {
                     let is_dollar_crate = matches!(engine.def.kind(tok), TokenKind::Ident { raw: Raw::No, .. })
@@ -376,7 +384,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     if let Err(error) = push(scratch, out, TokenKind::Open(delim), WholeText::of(""), open.origin()) {
                         return Ok(Err(error));
                     }
-                    scratch.stack.0[top].at = end;
+                    scratch.stack.0.last_mut().ok_or(Bound::Invalid)?.at = end;
                     let seq = Seq::Group { delim, close };
                     push_entry(scratch, Entry { at: at + 1, end, seq })?;
                     continue;
@@ -387,15 +395,15 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     // stack below. Not past the stack's bound: there the stack refuses it.
                     if B::RANGES
                         && sep == NONE
-                        && end == at + 2
+                        && Some(end) == at.checked_add(2)
                         && scratch.stack.0.len() < DEPTH_BOUND
                     {
-                        if let Op::Var { binder, .. } = program.ops[(at + 1) as usize] {
+                        if let Some(&Op::Var { binder, .. }) = program.ops.get((at + 1) as usize) {
                             if let Some((run, len)) = tt_run(bindings, &scratch.nesting.0, binder) {
                                 if kind == RepKind::ZeroOrOne && len > 1 {
                                     return Ok(Ok(Some(too_many_optional())));
                                 }
-                                scratch.stack.0[top].at = end;
+                                scratch.stack.0.last_mut().ok_or(Bound::Invalid)?.at = end;
                                 if let Err(error) = repeat_run(engine, view, bindings, scratch, out, run, len)? {
                                     return Ok(Err(error));
                                 }
@@ -403,8 +411,8 @@ pub(crate) fn transcribe<'f, B: Copying>(
                             }
                         }
                     }
-                    scratch.stack.0[top].at = end;
-                    let ops = &program.ops[(at + 1) as usize..end as usize];
+                    scratch.stack.0.last_mut().ok_or(Bound::Invalid)?.at = end;
+                    let ops = program.ops.get((at + 1) as usize..end as usize).ok_or(Bound::Invalid)?;
                     engine.budget.charge(u64::from(end - at))?;
                     // Sizing visits every concat element even for a zero-length repeat.
                     for op in ops {
@@ -436,7 +444,11 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     continue;
                 }
                 Op::Var { binder, name, .. } => {
-                    let next = (at + 1 < end).then(|| program.ops[(at + 1) as usize]);
+                    let next = if at + 1 < end {
+                        Some(*program.ops.get((at + 1) as usize).ok_or(Bound::Invalid)?)
+                    } else {
+                        None
+                    };
                     let follower = follower(engine, next);
                     match var(engine, view, bindings, scratch, out, binder, name, follower) {
                         Ok(e) => e,
@@ -449,11 +461,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                 Op::Index { depth } => {
                     let nesting = &scratch.nesting.0;
                     // The definition reader maps oversized depths to u32::MAX.
-                    let index = if (depth as usize) < nesting.len() {
-                        nesting[nesting.len() - 1 - depth as usize].idx
-                    } else {
-                        0
-                    };
+                    let index = nesting.iter().rev().nth(depth as usize).map_or(0, |state| state.idx);
                     if let Err(error) = integer(scratch, out, index) {
                         return Ok(Err(error));
                     }
@@ -507,7 +515,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
             continue;
         }
         // The sequence on top is done.
-        let done = scratch.stack.0.pop().expect("a sequence is on the stack");
+        let done = scratch.stack.0.pop().ok_or(Bound::Invalid)?;
         match done.seq {
             Seq::Top => return Ok(Ok(None)),
             Seq::Group { delim, close } => {
@@ -516,11 +524,12 @@ pub(crate) fn transcribe<'f, B: Copying>(
                 }
             }
             Seq::Repeat { body, sep } => {
-                let state = scratch.nesting.0.last_mut().expect("a repetition has its nesting");
+                let state = scratch.nesting.0.last_mut().ok_or(Bound::Invalid)?;
                 state.idx += 1;
                 if state.idx < state.len {
                     if sep != NONE {
-                        if let Err(error) = separator(engine, scratch, out, program.seps[sep as usize]) {
+                        let sep = *program.seps.get(sep as usize).ok_or(Bound::Invalid)?;
+                        if let Err(error) = separator(engine, scratch, out, sep) {
                             return Ok(Err(error));
                         }
                     }
@@ -535,7 +544,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
 
 fn push_entry(scratch: &mut Scratch<'_>, entry: Entry) -> Result<(), Bound> {
     if scratch.stack.0.len() >= DEPTH_BOUND {
-        return Err(Bound(crate::error::RulesLimit::Depth));
+        return Err(Bound::Limit(crate::error::RulesLimit::Depth));
     }
     scratch.push_stack(entry);
     Ok(())
@@ -601,13 +610,11 @@ fn repeat_run<B: Values>(
         }
     };
     let frag = |idx: u32| match bindings.kind(bindings.child(node, idx)) {
-        NodeKind::Fragment(Fragment::Tokens { toks, .. }) => toks,
+        NodeKind::Fragment(Fragment::Tokens { toks, .. }) => Some(toks),
         NodeKind::Empty | NodeKind::Nested(_) | NodeKind::Missing(_)
-        | NodeKind::Fragment(Fragment::Empty | Fragment::Expr(_) | Fragment::Path(_) | Fragment::Ty(_)) => {
-            unreachable!("`tt_run` checked every iteration's value")
-        }
+        | NodeKind::Fragment(Fragment::Empty | Fragment::Expr(_) | Fragment::Path(_) | Fragment::Ty(_)) => None,
     };
-    join_prev(out, view.origin(frag(0).at));
+    join_prev(out, view.origin(frag(0).ok_or(Bound::Invalid)?.at));
     Ok(copy::copy_frags(out, view, len, frag, true, |out, origin, key| {
         memo_ctx(scratch, out, origin, key)
     }))
@@ -636,19 +643,20 @@ fn separator(
 
 /// An integer literal made at the call site.
 fn integer(scratch: &mut Scratch<'_>, out: &mut Out<'_, '_>, value: u32) -> Result<(), ExpandError> {
+    let invalid = StreamError::TooLarge { table: Table::Text };
     let mut digits = [0u8; 10];
     let mut at = digits.len();
     let mut rest = value;
     loop {
-        at -= 1;
-        digits[at] = b'0' + (rest % 10) as u8;
+        at = at.checked_sub(1).ok_or(invalid)?;
+        *digits.get_mut(at).ok_or(invalid)? = b'0' + u8::try_from(rest % 10).map_err(|_| invalid)?;
         rest /= 10;
         if rest == 0 {
             break;
         }
     }
     let kind = TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, spacing: Spacing::Alone };
-    let digits = core::str::from_utf8(&digits[at..]).expect("ASCII digits are a whole `str`");
+    let digits = core::str::from_utf8(digits.get(at..).ok_or(invalid)?).map_err(|_| invalid)?;
     push(scratch, out, kind, WholeText::of(digits), SITE)
 }
 
@@ -682,12 +690,12 @@ fn count<B: Values>(
         let next_d = *d + 1;
         match bindings.kind(child) {
             NodeKind::Nested(n) => match next_d == max {
-                true => total = total.checked_add(n).ok_or(Bound(crate::error::RulesLimit::Steps))?,
+                true => total = total.checked_add(n).ok_or(Bound::Limit(crate::error::RulesLimit::Steps))?,
                 false => stack.push((child, next_d, 0, n)),
             },
             NodeKind::Empty => {}
             NodeKind::Fragment(_) | NodeKind::Missing(_) => {
-                total = total.checked_add(1).ok_or(Bound(crate::error::RulesLimit::Steps))?;
+                total = total.checked_add(1).ok_or(Bound::Limit(crate::error::RulesLimit::Steps))?;
             }
         }
     }
@@ -752,7 +760,9 @@ fn repeat_len<B: Values>(
             Op::Var { binder, name, .. } | Op::Ignore { binder, name }
             | Op::Count { binder, name, .. } => constrain(binder, name)?,
             Op::Concat { start, len, .. } => {
-                for &elem in &concat[start as usize..(start + len) as usize] {
+                let end = start.checked_add(len).ok_or(CallError::LimitExceeded)?;
+                let elems = concat.get(start as usize..end as usize).ok_or(CallError::LimitExceeded)?;
+                for &elem in elems {
                     if let ConcatElem::Var { binder, name } = elem {
                         constrain(binder, name)?;
                     }
@@ -932,10 +942,12 @@ fn concat<'f, B: Values>(
     let mut err = None;
     let mut text = blaze_own::replace_linear(&mut scratch.text, Buf::new_in(Alloc::of(engine.frame)));
     text.clear();
-    for &elem in &engine.program.concat[start as usize..(start + len) as usize] {
+    let end = start.checked_add(len).ok_or(Bound::Invalid)?;
+    let elems = engine.program.concat.get(start as usize..end as usize).ok_or(Bound::Invalid)?;
+    for &elem in elems {
         let piece = match elem {
             ConcatElem::Ident(tok) => def.text(tok),
-            ConcatElem::Literal(tok) => unsuffixed(def.kind(tok), def.text(tok)),
+            ConcatElem::Literal(tok) => unsuffixed(def.kind(tok), def.text(tok))?,
             ConcatElem::Var { binder, name } => {
                 let value = match get_fragment(bindings, &scratch.nesting.0, binder, name) {
                     Ok(value) => value,
@@ -969,7 +981,7 @@ fn concat<'f, B: Values>(
                 };
                 match single {
                     Some((TokenKind::Ident { .. }, s)) => s,
-                    Some((kind @ TokenKind::Literal { .. }, s)) => unsuffixed(kind, s),
+                    Some((kind @ TokenKind::Literal { .. }, s)) => unsuffixed(kind, s)?,
                     Some((TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Punct { .. }, _))
                     | None => {
                         let msg = Msg::Static(
@@ -1004,11 +1016,14 @@ fn concat<'f, B: Values>(
 }
 
 /// A literal's text without its suffix.
-fn unsuffixed(kind: TokenKind, text: &str) -> &str {
+fn unsuffixed(kind: TokenKind, text: &str) -> Result<&str, Bound> {
     match kind {
-        TokenKind::Literal { suffix_len, .. } => &text[..text.len() - suffix_len as usize],
+        TokenKind::Literal { suffix_len, .. } => {
+            let end = text.len().checked_sub(suffix_len as usize).ok_or(Bound::Invalid)?;
+            text.get(..end).ok_or(Bound::Invalid)
+        }
         TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_)
-        | TokenKind::Close(_) => text,
+        | TokenKind::Close(_) => Ok(text),
     }
 }
 
@@ -1018,7 +1033,8 @@ fn unsuffixed(kind: TokenKind, text: &str) -> &str {
 /// truncation ([`Scratch::truncate`]) decides it again.
 fn join_prev(out: &mut Out<'_, '_>, next: TokenOrigin) {
     let Some(prev) = out.exp.tokens.len().checked_sub(1) else { return };
-    let kind = out.exp.tokens.tokens()[prev].kind;
+    let Some(token) = out.exp.tokens.tokens().last() else { return };
+    let kind = token.kind;
     if matches!(
         kind,
         TokenKind::Open(_)
@@ -1027,7 +1043,7 @@ fn join_prev(out: &mut Out<'_, '_>, next: TokenOrigin) {
     ) {
         return;
     }
-    let a = out.exp.origins[prev];
+    let Some(&a) = out.exp.origins.get(prev) else { return };
     let spacing = match copy::joint(out, a, next) {
         true => Spacing::JointHidden,
         false => Spacing::Alone,

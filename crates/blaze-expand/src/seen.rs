@@ -148,7 +148,7 @@ impl<'a> SeenRoot<'a> {
     pub fn left_package(&self, in_tree: &str) -> bool {
         match *self {
             SeenRoot::Package | SeenRoot::Member { dir: "" } | SeenRoot::Git { dir: "" } => false,
-            SeenRoot::Git { dir } | SeenRoot::Member { dir } => !(in_tree == dir || in_tree.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))),
+            SeenRoot::Git { dir } | SeenRoot::Member { dir } => !(in_tree == dir || matches!(in_tree.strip_prefix(dir), Some(rest) if rest.starts_with('/'))),
         }
     }
 

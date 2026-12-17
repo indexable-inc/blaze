@@ -34,6 +34,12 @@ macro_rules! bridge_methods {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Method { $($method),+ }
 
+        impl Method {
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$method => $name),+ }
+            }
+        }
+
         /// The methods by their tag, with their names in `with_api!`.
         pub const METHODS: [(Method, &str); 31] = [$( (Method::$method, $name) ),+];
     };
@@ -76,10 +82,6 @@ bridge_methods! {
 impl Method {
     pub fn of(tag: u8) -> Option<Method> {
         METHODS.get(tag as usize).map(|it| it.0)
-    }
-
-    pub fn name(self) -> &'static str {
-        METHODS[self as usize].1
     }
 }
 

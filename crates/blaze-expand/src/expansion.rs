@@ -413,7 +413,7 @@ impl Reads<'_> {
 
 impl<'b> PartialEq<Reads<'b>> for Reads<'_> {
     fn eq(&self, other: &Reads<'b>) -> bool {
-        self.list() == other.list() && self.text.0[..] == other.text.0[..]
+        self.list() == other.list() && self.text.0.as_slice() == other.text.0.as_slice()
     }
 }
 
@@ -582,8 +582,12 @@ impl<'a> Expansion<'a> {
     }
 
     /// What resolves the names of token `at`: `$crate`'s crate, def-site and local hygiene.
+    /// Outside the stream there is no mark, with the root edition E2015.
     pub fn hygiene(&self, at: usize) -> TokenHygiene {
-        self.tokens.hygiene(self.tokens.tokens()[at].ctx)
+        match self.tokens.tokens().get(at) {
+            Some(token) => self.tokens.hygiene(token.ctx),
+            None => TokenHygiene { mark: None, edition: Edition::E2015 },
+        }
     }
 
     /// The innermost non-transparent mark of token `at` ([`TokenStream::non_transparent_mark`]):
@@ -722,12 +726,12 @@ impl<'a> Expansion<'a> {
 impl<'b> PartialEq<Expansion<'b>> for Expansion<'_> {
     fn eq(&self, other: &Expansion<'b>) -> bool {
         self.tokens == other.tokens
-            && self.origins[..] == other.origins[..]
-            && self.nested[..] == other.nested[..]
-            && self.holes[..] == other.holes[..]
+            && self.origins.as_slice() == other.origins.as_slice()
+            && self.nested.as_slice() == other.nested.as_slice()
+            && self.holes.as_slice() == other.holes.as_slice()
             && self.reads == other.reads
-            && self.diagnostics[..] == other.diagnostics[..]
-            && self.notes[..] == other.notes[..]
+            && self.diagnostics.as_slice() == other.diagnostics.as_slice()
+            && self.notes.as_slice() == other.notes.as_slice()
             && self.arm == other.arm
     }
 }

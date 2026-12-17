@@ -17,6 +17,7 @@ enum Key<'a> {
     Literal(&'a str, Ident<'a>),
     Punct(char),
     Group(Delim),
+    Close(Delim),
 }
 
 impl<'a> Key<'a> {
@@ -29,7 +30,7 @@ impl<'a> Key<'a> {
             }
             TokenKind::Punct { char, .. } => Self::Punct(char),
             TokenKind::Open(delim) => Self::Group(delim),
-            TokenKind::Close(_) => unreachable!("a checked input cannot start with a close"),
+            TokenKind::Close(delim) => Self::Close(delim),
         }
     }
 
@@ -50,8 +51,9 @@ impl<'a> Key<'a> {
             Self::Empty => seed ^ 1,
             Self::Ident(name) => name.hash(seed ^ 2),
             Self::Literal(body, suffix) => suffix.hash(hash_bytes(seed ^ 3, body.as_bytes())),
-            Self::Punct(ch) => hash_bytes(seed ^ 4, &(ch as u32).to_le_bytes()),
+            Self::Punct(ch) => hash_bytes(seed ^ 4, &u32::from(ch).to_le_bytes()),
             Self::Group(delim) => seed ^ (5 + delim as u64),
+            Self::Close(delim) => seed ^ (9 + delim as u64),
         }
     }
 }
@@ -82,21 +84,24 @@ impl<'a> Index<'a> {
 
     fn slot(&self, def: Def<'_>, arms: &[Arm], style: Style, key: Key<'_>) -> usize {
         row_slot(&self.heads.0, key.hash(style), |idx| {
-            let arm = arms[idx];
-            arm.style == style && Key::of(def, arm.first) == key
+            matches!(arms.get(idx), Some(arm) if arm.style == style && Key::of(def, arm.first) == key)
         })
     }
 
-    pub(super) fn build(&mut self, def: Def<'_>, arms: &[Arm]) {
+    pub(super) fn build(&mut self, def: Def<'_>, arms: &[Arm]) -> bool {
         let mut size = if arms.is_empty() { 0usize } else { 2usize };
         while size / 2 < arms.len() {
-            size = size.checked_mul(2).expect("macro dispatch table exceeds address space");
+            let Some(next) = size.checked_mul(2) else { return false };
+            size = next;
         }
         let more_heads = size.saturating_sub(self.heads.0.len());
         let more_links = arms.len().saturating_sub(self.links.0.len());
         with alloc = self.heads.1 {
-            self.heads.0.reserve(more_heads);
-            self.links.0.reserve(more_links);
+            if self.heads.0.try_reserve(more_heads).is_err()
+                || self.links.0.try_reserve(more_links).is_err()
+            {
+                return false;
+            }
             self.heads.0.clear();
             self.links.0.clear();
             self.heads.0.resize(size, 0);
@@ -105,18 +110,21 @@ impl<'a> Index<'a> {
         self.invisible = [0; 3];
         self.styles = 0;
         // Prepending in reverse makes both lists strictly increasing without a sort.
-        for idx in (0..arms.len()).rev() {
-            let arm = arms[idx];
+        for (idx, arm) in arms.iter().enumerate().rev() {
             let style = arm.style as usize;
             self.styles |= 1 << style;
             let slot = self.slot(def, arms, arm.style, Key::of(def, arm.first));
             let id = index(idx + 1);
-            self.links.0[idx].next = core::mem::replace(&mut self.heads.0[slot], id);
+            let Some(link) = self.links.0.get_mut(idx) else { return false };
+            let Some(head) = self.heads.0.get_mut(slot) else { return false };
+            link.next = core::mem::replace(head, id);
             // First::Crate shares the ident bucket but never admits an invisible group.
             if matches!(arm.first, First::Token(_) | First::Group(Delim::Invisible)) {
-                self.links.0[idx].invisible = core::mem::replace(&mut self.invisible[style], id);
+                let Some(head) = self.invisible.get_mut(style) else { return false };
+                link.invisible = core::mem::replace(head, id);
             }
         }
+        true
     }
 
     pub(super) fn has(&self, style: Style) -> bool {
@@ -137,13 +145,13 @@ impl<'a> Index<'a> {
         };
         let invisible = key == Key::Group(Delim::Invisible);
         let fixed = if invisible {
-            self.invisible[style as usize]
+            self.invisible.get(style as usize).copied().unwrap_or(0)
         } else {
-            self.heads.0[self.slot(def, arms, style, key)]
+            self.heads.0.get(self.slot(def, arms, style, key)).copied().unwrap_or(0)
         };
         Candidates {
             links: &self.links.0,
-            any: self.heads.0[self.slot(def, arms, style, Key::Any)],
+            any: self.heads.0.get(self.slot(def, arms, style, Key::Any)).copied().unwrap_or(0),
             fixed,
             invisible,
         }
@@ -162,11 +170,11 @@ impl Candidates<'_> {
     pub(super) fn next(&mut self) -> Option<usize> {
         if self.fixed == 0 || (self.any != 0 && self.any < self.fixed) {
             let idx = self.any.checked_sub(1)? as usize;
-            self.any = self.links[idx].next;
+            self.any = self.links.get(idx)?.next;
             Some(idx)
         } else {
             let idx = (self.fixed - 1) as usize;
-            let link = self.links[idx];
+            let link = self.links.get(idx)?;
             self.fixed = if self.invisible { link.invisible } else { link.next };
             Some(idx)
         }
@@ -199,7 +207,7 @@ mod tests {
         let fixed = |at| arm(First::Token(DefTok(index(at))));
         let arms = [fixed(a), arm(First::Any), fixed(b), fixed(a)];
         let mut table = Index::new_in(alloc);
-        table.build(def, &arms);
+        assert!(table.build(def, &arms));
         assert_eq!(table.heads.0.len(), seen.len());
         assert!(!table.has(Style::Derive));
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
