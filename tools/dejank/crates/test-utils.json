@@ -11,7 +11,7 @@
   ],
   "status": "clean",
   "wave": 4,
-  "last_pr": 4071,
+  "last_pr": 4286,
   "fixed": [
     {
       "pr": 3908,
@@ -87,6 +87,7 @@
     "H317 source-only sign-off for all six safe-by-default rules across four production files. Test assertions, invalid fixtures and failed snapshot updates still fail the calling test by design. Public signatures are unchanged.",
     "H368 source review. Retained the exported assertion and snapshot macros. The invalid-range diff still returns both inputs when stderr is unavailable.",
     "H407 source review. repo_root and ExpectFile::data return io::Result, expect::locate returns a diagnostic and Patchwork::patch returns PatchError before mutation. Patchwork::as_str replaces mutable public text access to protect edit offsets. Updated snapshot paths, assertions and tests, including rejection of overlapping and split UTF-8 edits. No external callers of the changed APIs or stored blaze-own containers found. syntax uses extract_range and project_root. parser, syntax, rustc_lexer and blaze-fmt use the assertion interfaces, which retain test failure semantics.",
-    "H428 source audit found 47 external macro invocations and no private macros, casts, Deref impls, mem::forget or allow attributes. RedundantAutoDerive applies to Expect, ExpectFile, Position and Location. Retained these public derives for Stage-0, including Position's Copy for locate and Location's Debug and PartialEq in the delimiter assertion. This host test crate uses std and has no stored-allocator Blaze vectors. No build or tests run."
+    "H428 source audit found 47 external macro invocations and no private macros, casts, Deref impls, mem::forget or allow attributes. RedundantAutoDerive applies to Expect, ExpectFile, Position and Location. Retained these public derives for Stage-0, including Position's Copy for locate and Location's Debug and PartialEq in the delimiter assertion. This host test crate uses std and has no stored-allocator Blaze vectors. No build or tests run.",
+    "H456 static audit of all four source files. Eight syntax calls still require project_root (three in reparsing.rs, three in tests.rs and two in image.rs). Confined paths to this adapter and reused repo_root's PathBuf via checked from_path_buf without a lossy conversion or copy. After syntax migrates, delete the adapter, its equality assertion and the single paths.workspace = true line in test-utils/Cargo.toml. Kept all three exported macros with 35 expect!, 8 expect_file! and 4 assert_eq_text! calls outside this crate. No allow attributes, numeric casts, unwrap() or expect() calls. Both snapshot update paths already use exclusive sibling creation, write_all, sync_all, a stale-content check and rename. No builds or tests run."
   ]
 }

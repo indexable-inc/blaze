@@ -12,7 +12,7 @@
   ],
   "status": "clean",
   "wave": 4,
-  "last_pr": 4071,
+  "last_pr": 4286,
   "fixed": [
     {
       "pr": 3919,
@@ -94,6 +94,7 @@
     "H368 source review. Restored .addr() in the cache-line alignment assertion after Stage-0 gained pointer address support in #4188.",
     "H407 source review. Grow::try_build returns AllocFailure. Table::try_new_in reserves both blocks before initializing either. A FailAt regression covers both refusals, storage cleanup, growth retry and retained keys. Vacancy carries a checked log entry to fill. The live group slice bounds doubling before layout checks.",
     "H407 kept At::index, find_or_vacant and vacant for blaze-hash, Index::vacancy, Grow::build, Built::publish and Backoff::snooze for blaze-ids, and Index::insert for the unowned index_cost example. blaze-mem re-exports this crate. No public stored-allocator container signatures. The private group and log slices still use Vec into Box<[T], A> because cap::Box requires Sized and a scoped BrandedVec cannot escape into published levels of the allocator-generic Rust 2024 Index.",
-    "H428 source audit removed all numeric casts and changed Claim::fill to ManuallyDrop at the existing disarm point. A failing initializer still drops the live claim. Table creation and publication now avoid direct level indexing. The own module scopes unsafe operations with a reasoned unsafe_code expectation. mblaze bootstrap lists blaze_swiss and its resolver supports slice patterns, is_some_and and ManuallyDrop. No builds or tests ran."
+    "H428 source audit removed all numeric casts and changed Claim::fill to ManuallyDrop at the existing disarm point. A failing initializer still drops the live claim. Table creation and publication now avoid direct level indexing. The own module scopes unsafe operations with a reasoned unsafe_code expectation. mblaze bootstrap lists blaze_swiss and its resolver supports slice patterns, is_some_and and ManuallyDrop. No builds or tests ran.",
+    "H456 reviewed every #4286 Swiss hunk statically. The fixed 31-level array admits the first-cell pattern. Both Once implementations return Result<(), T> from set. Growth publishes the new index level with a release store only after set succeeds. Native Claim::fill disarms rollback after make() returns in get_or_init and before writing the value, then publishes READY with release ordering before set or get_or_init returns. Test conversions match blaze_int::idx(u32), slot byte order and bounded key counts. No public API change or regression found. No builds or tests run."
   ]
 }

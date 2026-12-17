@@ -51,7 +51,7 @@ pub use strs::{StrChoice, StrPolicy, StrScheme, StrView, encode_strs};
 pub enum EncError {
     /// Room for the column or a scratch buffer could not be had.
     Alloc(AllocFailure),
-    /// A column of more than `u32::MAX` values or bytes: `what` has `len`.
+    /// The column format or layout cannot represent `what` at length `len`.
     TooLong { what: &'static str, len: usize },
     /// A computed size exceeds the host's address space.
     AddressSpace { what: &'static str, size: u64 },
@@ -75,7 +75,7 @@ impl fmt::Display for EncError {
         match self {
             EncError::Alloc(failure) => write!(f, "blaze_columns::enc: {failure}"),
             EncError::TooLong { what, len } => {
-                write!(f, "blaze_columns::enc: {what} has {len}, more than a column's u32 holds")
+                write!(f, "blaze_columns::enc: {what} exceeds the column limit at {len}")
             }
             EncError::AddressSpace { what, size } => {
                 write!(f, "blaze_columns::enc: {what} has size {size}, past usize")

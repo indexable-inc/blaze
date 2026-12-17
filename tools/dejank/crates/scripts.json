@@ -7,7 +7,7 @@
   ],
   "status": "clean",
   "wave": 4,
-  "last_pr": 4071,
+  "last_pr": 4286,
   "fixed": [
     {
       "pr": 3908,
@@ -302,6 +302,17 @@
         "scripts/src/bin/unicode_tables.rs",
         "scripts/src/bin/untyped.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H456",
+      "severity": "P2",
+      "summary": "Prevent readers from seeing a partial first snapshot from ambient tests-write.",
+      "mechanism": "Write and sync a same-directory temporary file, then publish it with a hard link so a competing writer cannot overwrite the first snapshot. This requires hard-link support. Replacement writes retain rename. Added a deterministic selftest in which another writer publishes between lookup and link, checking AlreadyExists and the winning bytes.",
+      "files": [
+        "scripts/src/bin/ambient/in_tests.rs",
+        "scripts/src/bin/thirdparty/atomic.rs"
+      ]
     }
   ],
   "open": [],
@@ -323,6 +334,7 @@
     "H317 zero-production-panic sign-off. Source-only audit of all 65 files (32 binaries and 33 helpers) against all six safe-by-default rules. 49 files updated, 16 clean. Compilation and tests unverified per source-only lane policy.",
     "H368 source review. Updated perfladder and superopt conversions. Smoke passes fixed Git argument slices and bounds failure storage to one entry per project step. A single format! builds the repro header without discarding write results. Smith and perfladder now check formatting results instead of dropping them. RoutePlan keeps manual grouping because #4188 did not add slice::chunk_by.",
     "H407 source review. No live stored-allocator blaze_own containers found. Ambient checker fixtures remain literal. CorpusLedger::save_atomic streams rows through thirdparty/atomic.rs write_with, sharing permission checks, sync, rename and cleanup with byte writes. The writer rejects missing destination names. Mirror staging is private and limits name attempts to 128. Bootstrap fixpoint, CEF and smoke share thirdparty/file_chunks.rs for bounded reads and EINTR retry. scripts/Cargo.toml lacks blaze-std, so direct bstd Pack 3–4 imports require a future manifest change.",
-    "H428 source review. Host std operations block migration. Unit is a valid entry Outcome. The manifest inherits Rust 2024 and lists only workspace dependencies. lint_table.rs handles all 12 table formatting results. The add_lint_group definition is raw SAMPLE text at lines 876–936. Numeric casts in layouts.rs and lint_ratchet.rs are fixture text. No builds or tests run."
+    "H428 source review. Host std operations block migration. Unit is a valid entry Outcome. The manifest inherits Rust 2024 and lists only workspace dependencies. lint_table.rs handles all 12 table formatting results. The add_lint_group definition is raw SAMPLE text at lines 876–936. Numeric casts in layouts.rs and lint_ratchet.rs are fixture text. No builds or tests run.",
+    "H456 static review of 66 source files (32 binary roots, 34 helpers, no src/lib.rs). One atomic publication fix for the create-only snapshot. Zero persisted fs::write replacements because all 86 raw calls target scratch files, staging directories or fixtures. Found zero live macro_rules! definitions, allow attributes, production integer casts or production unwrap/expect calls requiring changes. No builds or tests run."
   ]
 }

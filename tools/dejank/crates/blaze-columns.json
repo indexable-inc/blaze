@@ -11,7 +11,7 @@
   ],
   "status": "clean",
   "wave": 4,
-  "last_pr": 4071,
+  "last_pr": 4286,
   "fixed": [
     {
       "pr": 3919,
@@ -129,6 +129,17 @@
         "crates/blaze-columns/src/factored_tree.rs",
         "crates/blaze-columns/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H456",
+      "severity": "P2",
+      "summary": "Stop reporting that an ID width of 256 exceeds u32.",
+      "mechanism": "Describe the column limit without assuming every length field is u32. Add a formatting regression case for the first width beyond the one-byte field.",
+      "files": [
+        "crates/blaze-columns/src/enc/mod.rs",
+        "crates/blaze-columns/src/enc/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -151,6 +162,7 @@
     "H407 made Column::repeat, Column::nulls and empty return allocation errors, Column::texts_of and opt_texts_of return ColumnError, and Batch::field return Option. Added source tests for overflow, nulls, text and field bounds. The blaze-std columns glob remains valid and no external callers of the changed signatures were found.",
     "H407 retained stored Vec and String contracts in Name, Texts, Values, Native, Column and Batch for blaze-arrow-ipc, blaze-parquet and blaze-causal. Existing callers also require infallible Texts construction and push, slice and value constructors and Batch::column. Parquet passes stored vectors to enc::bits::pack. Source review only.",
     "H407 review corrected the benchmark's wide skip byte count by measuring both stored slices and asserting that the breakdown sums to the payload.",
-    "H428 source audit replaced native! with seven sealed Native implementations. No as casts, macro_rules!, Deref implementations, mem::forget, allow attributes, production unwrap/expect or wildcard map_err closures remain. FrontView::find now returns Result<Result<usize, usize>, EncError> to separate decode failures from misses. Only local tests used it. Added a malformed-bucket regression case and retained table cast causes and oversized address values in EncError. No build or test run."
+    "H428 source audit replaced native! with seven sealed Native implementations. No as casts, macro_rules!, Deref implementations, mem::forget, allow attributes, production unwrap/expect or wildcard map_err closures remain. FrontView::find now returns Result<Result<usize, usize>, EncError> to separate decode failures from misses. Only local tests used it. Added a malformed-bucket regression case and retained table cast causes and oversized address values in EncError. No build or test run.",
+    "H456 reviewed all ten source files changed by #4286 statically. The seven Native mappings match their scalar variants. Elias-Fano sizes, sample comparisons, table cast errors and reflected tags retain their bounds and types. FrontView::find has only local callers, all using the nested result. blaze-scope stores EncError without matching variants. No builds or tests run."
   ]
 }

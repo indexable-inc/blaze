@@ -197,6 +197,12 @@ fn invalid_run_starts_cannot_change_codes_between_validation_and_lookup() {
 }
 
 #[test]
+fn id_width_error_reports_the_column_limit() {
+    let error = super::EncError::TooLong { what: "an id's width", len: 256 };
+    assert_eq!(format!("{error}"), "blaze_columns::enc: an id's width exceeds the column limit at 256");
+}
+
+#[test]
 fn zero_width_ids_have_at_most_one_distinct_value() {
     let mut bytes = buffer();
     for n in [0, 3] {

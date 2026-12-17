@@ -4,7 +4,7 @@
   "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 4,
-  "last_pr": 4071,
+  "last_pr": 4286,
   "fixed": [
     {
       "pr": 3945,
@@ -59,6 +59,7 @@
     "H317 source-only sign-off across all six rules. No fixes needed. Debug sorts by content ID using fallible scratch sized to live entries. The documented collision assertion protects the Consed equality contract.",
     "H368 source review. ContentMap debug sorting uses cap::BrandedVec with an explicit allocator context for Rust 2024 compatibility. It reserves once in the map allocator and guards teardown. Allocation failures include the cause.",
     "H407 source review. No legacy blaze-own containers remain. Debug scratch already uses cap::BrandedVec and LinearGuard. blaze-std re-exports ContentMap and Mismatch but no external code calls the changed methods. ContentMap::with_capacity_in now returns AllocFailure on failure. insert and insert_claimed return ContentInsertError for collisions and failed growth, with Mismatch preserved for invalid claims. Updated local callers and added coverage for refusal, capacity overflow and preservation of the original value on collision.",
-    "H428 source audit found no numeric or pointer casts. Tests now use alloc for Vec, BTreeMap and format! without a direct std import (blaze-own/testing still enables std), and assert removed values. The insertion path propagates allocation failures and explicitly discards the successful reference. Mismatch keeps its explicit derives for Rust 2024 with matching Blaze auto-synthesis disabled. No public signatures changed. No builds or tests run."
+    "H428 source audit found no numeric or pointer casts. Tests now use alloc for Vec, BTreeMap and format! without a direct std import (blaze-own/testing still enables std), and assert removed values. The insertion path propagates allocation failures and explicitly discards the successful reference. Mismatch keeps its explicit derives for Rust 2024 with matching Blaze auto-synthesis disabled. No public signatures changed. No builds or tests run.",
+    "H456 reviewed every #4286 hunk statically. Map::try_get_or_insert_with returns Result<&mut V, AllocFailure>, so the insertion path discards only the successful borrow and propagates allocation failures. The test-only alloc imports cover both the ordered debug model and formatting, and Half implements the traits required by the removal assertion. The blaze-std re-exports still match. No regression found. No builds or tests run."
   ]
 }
