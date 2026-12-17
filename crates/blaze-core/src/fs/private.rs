@@ -381,7 +381,7 @@ mod os {
             }
             // SAFETY: the checked entry contains four mask bytes after the header.
             let mask = unsafe { entry.byte_add(4).cast::<u32>().read_unaligned() };
-            if mask & WRITES == 0 {
+            if mask & refused == 0 {
                 continue;
             }
             if kind != ALLOWED || size < 16 {

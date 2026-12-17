@@ -734,7 +734,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         with alloc = alloc { s.free() }
     });
     let pinned_exports = LinearGuard::new(
-        sorted_export_symbols(program.exports, &[])?, move |v| v.drop_with(alloc),
+        sorted_pinned_symbols(program.exports, &[], pinned)?, move |v| v.drop_with(alloc),
     );
     let init_plan = InitPlan::for_export(program, start.tls_init, platform, sections, pinned_exports.as_slice())?;
     let mut members = LinearGuard::new(
@@ -1021,7 +1021,9 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             #[cfg(feature = "native")]
             drop(natives);
             let arch = pe::PeArch::of_platform(platform).ok_or(ExportError::UnsupportedPlatform)?;
-            let bound = count_bound_imports(&laid, platform, false, &[], 0)?;
+            let bound = count_bound_imports(&laid, platform, false, &[], 0)?
+                .checked_sub(text_plan.arm64_runtime.len())
+                .ok_or(ExportError::PeEmit(pe::PeEmitError::RelocOutOfBounds))?;
             let mut observed = ObservedImageSink {
                 sink,
                 observe: |image: &OutputImage<'_, S::Error>, len| capture(image, len, [0; 32], bound, 0),
@@ -1119,7 +1121,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     );
     let tls_init_sym = tls_init_rec.as_ref().map(|(sym, _)| *sym);
     let pinned_exports = LinearGuard::new(
-        sorted_export_symbols(program.exports, exported_symbols)?, move |v| v.drop_with(alloc),
+        sorted_pinned_symbols(program.exports, exported_symbols, &[])?, move |v| v.drop_with(alloc),
     );
     let init_plan = InitPlan::for_export(program, tls_init_sym, platform, sections, pinned_exports.as_slice())?;
     let layout_entry = exported_symbols
@@ -1445,7 +1447,9 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
                 runner,
                 &mut times,
             )?;
-            let bound = count_bound_imports(&laid, platform, true, &[], 0)?;
+            let bound = count_bound_imports(&laid, platform, true, &[], 0)?
+                .checked_sub(text_plan.arm64_runtime.len())
+                .ok_or(ExportError::PeEmit(pe::PeEmitError::RelocOutOfBounds))?;
             (unwind_fns, identity, bound)
         }
     };
@@ -1475,9 +1479,10 @@ fn combined_vec_rejects_count_and_allocation_overflow() {
     }
 }
 
-fn sorted_export_symbols(
+fn sorted_pinned_symbols(
     exports: &[CExport<'_>],
     exported_symbols: &[(&str, Symbol)],
+    pinned: &[Symbol],
 ) -> Result<Vec<Symbol>, ExportError> using alloc: Alloc<'_> {
     let mut symbols = combined_vec::<Symbol>(exports.len(), exported_symbols.len(), "export symbols")?;
     for export in exports {

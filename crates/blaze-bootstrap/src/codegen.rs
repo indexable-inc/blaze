@@ -431,11 +431,12 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         files: Buffer::new_in(alloc), items,
         descriptor: Symbol([11; 32]), getter: Symbol([12; 32]),
     };
-    with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxX86_64).unwrap(); }
+    let pinned = with alloc = alloc { runtime.plan_shapes(TargetSpec::WindowsArm64, alloc).unwrap() };
+    assert_eq!(pinned.as_slice(), &[0u8, 4, 5, 7, 8, 9].map(|i| Symbol([i; 32])));
     assert_eq!(runtime.canonical(0), Some(0));
     assert_eq!(runtime.canonical(1), Some(1));
     assert_eq!(runtime.canonical(2), Some(1));
-    for index in 3..9 {
+    for index in 3..10 {
         assert_eq!(runtime.canonical(index), Some(index));
     }
     let stats = runtime.shapes.stats();

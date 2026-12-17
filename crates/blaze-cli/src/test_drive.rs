@@ -16,6 +16,7 @@
 //! `2 * OUTPUT_CAP` bytes, all of it hashed and counted; [`StderrCapture`] also keeps fd 2
 //! in full for a signal report), and a deadline (rule 18: the plan's
 //! allowance, `--deadline`; past it the group is killed and the run is `TimedOut`).
+//! Windows ARM64 requires a matching final report from the single-use launcher.
 //!
 //! What this cannot say yet, and says: the launcher's run mode writes no descriptor-3 REPORT
 //! (test.md piece 10's tracer and report, and the zygote of piece 9, are the next pieces). For
@@ -56,7 +57,7 @@ use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::Roots;
 use blaze_ladder::run::special::test_roots::test_roots;
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(any(target_os = "linux", all(windows, target_arch = "aarch64"))), test))]
 use blaze_launch::wire::run::COMPLETION_FRAME_MAX;
 use blaze_launch::wire::run::{Symbol, TestCompletion};
 use blaze_ladder::Covariant;
@@ -4441,6 +4442,37 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         } else {
             let _ = drain_pipes(cx, &mut pipes, output, stderr, Deadline::PASSED)?;
         }
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            let _ = unwound_path;
+            // The process may exit between the last nonblocking read and wait(). Drain
+            // the final frame and require EOF, even if a report was seen before exit.
+            let mut closed = false;
+            if let Some(left) = over.as_mut()
+                && torn.is_none() && !matches!(ended, How::TimedOut { .. })
+            {
+                let until = Deadline::after(left.now(), DRAIN_AFTER);
+                loop {
+                    match left.recv_message(&mut inbox, blaze_launch::wire::LONGEST_FRAME, until).map_err(child_error)? {
+                        Message::Whole { len } => {
+                            if !report.receive(inbox.get(..len).unwrap_or(&[]))? {
+                                return Err(OneError::WindowsReport);
+                            }
+                            inbox.copy_within(len.., 0);
+                            inbox.truncate(inbox.len() - len);
+                        }
+                        Message::Closed => {
+                            closed = true;
+                            break;
+                        }
+                        Message::Deadline => break,
+                    }
+                }
+            }
+            let complete = closed && inbox.is_empty() && !signals.is_terminated() && needs.fault().is_none()
+                && needs.published_record(&head.line.symbol.0).is_some();
+            ended = report.confirm(ended, complete);
+        }
         let panic_text;
         if self.tests.harnessed() {
             #[cfg(target_os = "linux")]
@@ -4454,9 +4486,9 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                     b""
                 }
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", all(windows, target_arch = "aarch64"))))]
             let mut buf = [0; COMPLETION_FRAME_MAX];
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", all(windows, target_arch = "aarch64"))))]
             let marker: &[u8] = match suite_dir.open_read(cx, unwound_path) {
                 Ok(file) => {
                     // A full buffer is already oversized. Files omit the four-byte frame prefix.
@@ -4474,7 +4506,15 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                 Err(error) if error.kind == FsKind::NotFound => b"",
                 Err(error) => return Err(OneError::Capture(error)),
             };
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
             let completion = resolve_child_completion(protocol, ended, marker, self.tables);
+            // Only a confirmed Windows unwind can use the panic hook's stderr.
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            let completion = if matches!(ended, How::Reported(Said::Panicked { .. })) {
+                ChildCompletion::LegacyPanic
+            } else {
+                ChildCompletion::Other(ended)
+            };
             let mut lossy = Covariant::new(cap::String::new(), alloc);
             if matches!(completion, ChildCompletion::LegacyPanic) {
                 let tail = stderr.tail_bytes(cx, alloc)?;

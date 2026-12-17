@@ -964,7 +964,7 @@ impl<'n> Locals<'n> {
                         let erased = blaze_own::Erased::new(&frame);
                         let dll = blaze_scope::attr_values::raw_dylib_name(decl, erased.bump())
                             .map_err(|why| bad(Why::Unsupported(why, range)))?;
-                        Some(self.arena.alloc_str(dll))
+                        Some(self.keep_text(dll))
                     } else {
                         None
                     };
@@ -991,7 +991,7 @@ impl<'n> Locals<'n> {
                             self.heads.insert(ck, LocalHead { lib: key, kind, text: d.text, module: at.module, names_at, enclosing: at.owner, scope: s, range, copied: from.is_none(), marks });
                         }
                         with alloc = maps {
-                            self.foreign.insert(ck, LocalForeign { kind: d.kind, abi, safe: d.safe, wasm_import: d.wasm_import });
+                            self.foreign.insert(ck, LocalForeign { kind: d.kind, abi, safe: d.safe, wasm_import: d.wasm_import, raw_dylib });
                         }
                     }
                     continue;

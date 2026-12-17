@@ -3097,6 +3097,11 @@ impl<'id> TextEmitPlan<'id> {
             }
             writer.write_slice_at(text_at + (at - self.text_at), &bytes).map_err(EmitError::Storage)?;
         }
+        let runtime = self.arm64_runtime.code.as_slice();
+        if !runtime.is_empty() {
+            writer.write_slice_at(text_at + usize_to_u64(self.total_text_len - runtime.len()), runtime)
+                .map_err(EmitError::Storage)?;
+        }
         let len = usize::try_from(self.overflow_len)
             .map_err(|cause| ExportError::Integer { cause, what: "overflow arena size", len: self.overflow_len })?;
         for_each_job(runner, len / SLAB + usize::from(len % SLAB != 0), |job| {

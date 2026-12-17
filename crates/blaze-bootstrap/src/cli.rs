@@ -392,6 +392,12 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
             alloc,
         )));
     }
+    if parsed.no_sysroot && parsed.sysroot.is_some() {
+        return Err(BootstrapError::Cli(fmt_msg(
+            format_args!("--sysroot and --no-sysroot are mutually exclusive"),
+            alloc,
+        )));
+    }
     Ok(CliAction::Build(Command(ABox::new_in(parsed, alloc))))
 }
 
