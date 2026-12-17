@@ -2,7 +2,13 @@
 //! only code that touches a byte of a segment by hand. Every read here indexes a slice whose
 //! bounds the segment's open checked (segment.rs), so none of it fails on bytes that opened.
 
-use blaze_own::{Alloc, cap};
+use blaze_own::{Alloc, LenIdx, cap};
+
+/// Widen a host length to the wire format's 64-bit length field.
+pub(crate) fn len64(len: usize) -> u64 {
+    // The fixed-width reader zero-extends a 32-bit host word.
+    u64_at(&len.to_le_bytes(), 0)
+}
 
 pub(crate) fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(arr(b, at))
@@ -50,7 +56,7 @@ pub(crate) fn bits(x: u32) -> u32 {
 
 /// The bytes `count` values of `width` bits pack into.
 pub(crate) fn packed_bytes(count: usize, width: u32) -> usize {
-    let bits = count * width as usize;
+    let bits = count * width.to_usize();
     bits / 8 + usize::from(bits % 8 != 0)
 }
 
@@ -83,7 +89,7 @@ pub(crate) fn unpack(bytes: &[u8], i: usize, base: u32, width: u32) -> u32 {
     if width == 0 {
         return base;
     }
-    let bit = i * width as usize;
+    let bit = i * width.to_usize();
     let at = bit / 8;
     let shift = bit % 8;
     let word = arr(bytes, at);
@@ -123,11 +129,12 @@ pub(crate) fn filter_words(n: usize) -> usize {
 
 /// The word index and bit mask of each of the three bits in a power-of-two filter.
 fn filter_bits(h: u64, words: usize) -> [(usize, u64); 3] {
-    let word_mask = words.saturating_sub(1) as u64;
+    let word_mask = words.saturating_sub(1);
     let step = mix(h) | 1;
     [h, h.wrapping_add(step), h.wrapping_add(step.wrapping_mul(2))]
         .map(|hash| {
-            let word = ((hash >> 6) & word_mask) as usize;
+            // Only the low host word can contribute to the masked index.
+            let word = usize::from_le_bytes(arr(&(hash >> 6).to_le_bytes(), 0)) & word_mask;
             (word, 1 << (hash & 63))
         })
 }

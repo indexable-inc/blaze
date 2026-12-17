@@ -3,7 +3,7 @@
 //! This module contains utilities that work with the `SourceMap` from `libsyntax`/`syntex_syntax`.
 //! This includes extension traits and methods for looking up spans and line ranges for AST nodes.
 
-use crate::span::{BytePos, Span};
+use crate::span::{BytePos, Pos, Span};
 
 use crate::comment::FindUncommented;
 use crate::config::file_lines::LineRange;
@@ -33,7 +33,7 @@ fn last_delimiter(provider: &SnippetProvider, original: Span, needle: &str) -> O
     let mut offset = 0usize;
     let mut last = None;
     for token in rustc_lexer::tokenize(snippet, rustc_lexer::FrontmatterAllowed::No) {
-        let end = offset.checked_add(token.len as usize)?;
+        let end = offset.checked_add(BytePos(token.len).to_usize())?;
         if snippet.get(offset..end) == Some(needle) {
             last = Some(original.lo().checked_add(offset)?);
         }

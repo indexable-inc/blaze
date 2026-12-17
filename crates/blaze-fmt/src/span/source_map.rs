@@ -61,7 +61,7 @@ impl SourceFile {
                 lines.push(end);
             }
             extra += u32::from(b & 0xc0 == 0x80);
-            if end as usize % Self::BLOCK == 0 {
+            if BytePos(end).to_usize() % Self::BLOCK == 0 {
                 continuations.push(extra);
             }
         }
@@ -88,8 +88,8 @@ impl SourceFile {
         if !self.contains(span.hi()) {
             return Err(SpanSnippetError::DistinctSources);
         }
-        let lo = (span.lo().0 - self.start_pos.0) as usize;
-        let hi = (span.hi().0 - self.start_pos.0) as usize;
+        let lo = (span.lo() - self.start_pos).to_usize();
+        let hi = (span.hi() - self.start_pos).to_usize();
         src.get(lo..hi).ok_or(SpanSnippetError::MalformedForSourcemap)
     }
 
@@ -129,9 +129,9 @@ impl SourceFile {
     /// The text of line `line_number` (0-based), without its newline.
     pub fn get_line(&self, line_number: usize) -> Option<std::borrow::Cow<'_, str>> {
         let src = self.src.as_ref()?;
-        let start = *self.lines.get(line_number)? as usize;
+        let start = BytePos(*self.lines.get(line_number)?).to_usize();
         let end = self.lines.get(line_number + 1)
-            .map_or(src.len(), |&next| next as usize - 1);
+            .map_or(src.len(), |&next| BytePos(next).to_usize() - 1);
         src.get(start..end).map(std::borrow::Cow::Borrowed)
     }
 
@@ -142,7 +142,7 @@ impl SourceFile {
         let Some(&start) = self.lines.get(line) else {
             return CharPos(0);
         };
-        let mut rel = (pos.0.saturating_sub(self.start_pos.0) as usize).min(src.len());
+        let mut rel = pos.to_usize().saturating_sub(self.start_pos.to_usize()).min(src.len());
         // Diagnostics can point into a scalar. Report its starting column.
         while !src.is_char_boundary(rel) {
             rel -= 1;
@@ -150,11 +150,11 @@ impl SourceFile {
         let char_index = |offset: usize| -> Option<usize> {
             let block = offset / Self::BLOCK;
             let tail = src.as_bytes().get(block * Self::BLOCK..offset)?;
-            let extra = *self.continuations.get(block)? as usize
+            let extra = BytePos(*self.continuations.get(block)?).to_usize()
                 + tail.iter().filter(|&&b| b & 0xc0 == 0x80).count();
             offset.checked_sub(extra)
         };
-        let column = char_index(rel).zip(char_index(start as usize))
+        let column = char_index(rel).zip(char_index(BytePos(start).to_usize()))
             .and_then(|(end, begin)| end.checked_sub(begin));
         CharPos(column.unwrap_or(0))
     }
@@ -251,7 +251,12 @@ impl SourceMap {
                 format!("source map address space exhausted adding {name}"),
             )
         };
-        let size = u32::try_from(src.len()).map_err(|_| exhausted())?;
+        let size = u32::try_from(src.len()).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source map cannot represent {} bytes for {name}: {err}", src.len()),
+            )
+        })?;
         let next = start_pos.0.checked_add(size)
             .and_then(|end| end.checked_add(1))
             .ok_or_else(exhausted)?;

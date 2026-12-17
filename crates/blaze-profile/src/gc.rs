@@ -114,9 +114,7 @@ fn mark_protected_generations<'id, A: Allocator>(
             if log.get_generation(cur_id).is_none() {
                 break;
             }
-            live_gens
-                .try_insert(alloc, cur_id, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            live_gens.try_insert(alloc, cur_id, ())?;
             if remaining == 0 {
                 break;
             }
@@ -130,9 +128,7 @@ fn mark_protected_generations<'id, A: Allocator>(
 
     for g in log.generations() {
         if g.pinned {
-            live_gens
-                .try_insert(alloc, g.id, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            live_gens.try_insert(alloc, g.id, ())?;
         }
     }
     Ok(())
@@ -164,9 +160,7 @@ pub fn compute_reclaim_plan<'id, A: Allocator>(
         |m| m.free(alloc),
     );
     log.visit_apps(alloc, |id| live_gens.contains_key(&id), |app_hash| {
-        live_apps
-            .try_insert(alloc, app_hash, ())
-            .map_err(|_| ProfileError::AllocFailed)?;
+        live_apps.try_insert(alloc, app_hash, ())?;
         Ok(())
     })?;
 
@@ -181,9 +175,7 @@ pub fn compute_reclaim_plan<'id, A: Allocator>(
     for manifest in registry.installed_apps() {
         if live_apps.contains_key(&manifest.root_hash) {
             for rec in manifest.view().code_records {
-                live_records
-                    .try_insert(alloc, rec.record_hash, ())
-                    .map_err(|_| ProfileError::AllocFailed)?;
+                live_records.try_insert(alloc, rec.record_hash, ())?;
             }
         }
     }
@@ -275,9 +267,7 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
         if protected_gens.contains_key(&gid) {
             return Err(ProfileError::CannotReclaimLiveGeneration { id: gid });
         }
-        dead_gen_set
-            .try_insert(alloc, gid, ())
-            .map_err(|_| ProfileError::AllocFailed)?;
+        dead_gen_set.try_insert(alloc, gid, ())?;
     }
 
     // 2. Validate dead_apps does not touch any app referenced by surviving generations or dir pins.
@@ -290,9 +280,7 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
         |m| m.free(alloc),
     );
     for &ah in plan.dead_apps.as_slice() {
-        dead_app_set
-            .try_insert(alloc, ah, ())
-            .map_err(|_| ProfileError::AllocFailed)?;
+        dead_app_set.try_insert(alloc, ah, ())?;
     }
 
     log.visit_apps(alloc, |id| !dead_gen_set.contains_key(&id), |app_hash| {
@@ -312,9 +300,7 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
         |m| m.free(alloc),
     );
     for &rh in plan.dead_records.as_slice() {
-        dead_rec_set
-            .try_insert(alloc, rh, ())
-            .map_err(|_| ProfileError::AllocFailed)?;
+        dead_rec_set.try_insert(alloc, rh, ())?;
     }
     for manifest in registry.installed_apps() {
         if !dead_app_set.contains_key(&manifest.root_hash) {

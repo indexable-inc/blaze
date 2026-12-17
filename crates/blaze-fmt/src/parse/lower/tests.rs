@@ -115,3 +115,119 @@ fn qualified_paths_run_from_the_innermost_qualifier() {
     .collect();
     assert_eq!(got, want);
 }
+
+/// Exercise the formatter's parser, lowering and printer on both passes.
+fn formatted_twice(src: &str, width: usize) -> String {
+    let mut config = crate::Config::default();
+    config.set().max_width(width);
+    let format = |code: &str| {
+        crate::format_code_block(code, &config, false)
+            .expect("the block parses and fits the configured width")
+            .snippet
+    };
+    let first = format(src);
+    assert_eq!(format(&first), first, "second pass changed {src}");
+    first
+}
+
+#[test]
+fn short_pipes_preserve_arguments_and_grouping() {
+    for (src, want) in [
+        ("x|>f(a)", "x |> f(a)"),
+        ("x|>f(a,_)", "x |> f(a, _)"),
+        ("x|>f(a)|>g(b)", "x |> f(a) |> g(b)"),
+        ("(x|>f(a))+y", "(x |> f(a)) + y"),
+        ("x||y|>f(_)", "x || y |> f(_)"),
+    ] {
+        assert_eq!(formatted_twice(src, 100), want);
+    }
+}
+
+#[test]
+fn long_pipes_break_before_each_operator() {
+    assert_eq!(
+        formatted_twice("input_records|>normalize(config,_)|>summarize(key)", 36),
+        "input_records\n    |> normalize(config, _)\n    |> summarize(key)",
+    );
+    let matched = formatted_twice("input_records|>normalize(config,_)|>match{_=>y}", 36);
+    assert!(matched.contains("\n    |> match {"), "{matched}");
+    assert!(matched.contains("_ => y,"), "{matched}");
+    assert_eq!(
+        formatted_twice("input_records_from_cache.match{_=>y}", 32),
+        "input_records_from_cache\n    .match {\n        _ => y,\n    }",
+    );
+}
+
+#[test]
+fn pipes_and_match_headers_keep_comments_on_each_side_of_the_operator() {
+    for (src, want) in [
+        ("x/* a */|>/* b */f(a,_)", "x /* a */ |> /* b */ f(a, _)"),
+        ("x/* a */./* b */match{}", "x /* a */ . /* b */ match {}"),
+        ("x/* a */|>/* b */match{}", "x /* a */ |> /* b */ match {}"),
+    ] {
+        assert_eq!(formatted_twice(src, 100), want);
+    }
+
+    for (src, want) in [
+        ("x|>f(a)// left\n|>// right\ng(b,_)", "x |> f(a) // left |> // right g(b, _)"),
+        ("x// left\n.// right\nmatch{}", "x // left . // right match {}"),
+        ("x// left\n|>// right\nmatch{}", "x // left |> // right match {}"),
+    ] {
+        let formatted = formatted_twice(src, 36);
+        assert!(formatted.contains("// left\n"), "{formatted}");
+        assert!(formatted.contains("// right\n"), "{formatted}");
+        assert_eq!(formatted.split_whitespace().collect::<Vec<_>>().join(" "), want);
+    }
+}
+
+#[test]
+fn empty_matches_reserve_the_statement_semicolon() {
+    // The enclosing main block adds four columns. Only the semicolon overflows.
+    for (src, header, want) in [
+        ("input_records.match{};", "input_records.match {}", "input_records\n    .match {};"),
+        ("input_records|>match{};", "input_records |> match {}", "input_records\n    |> match {};"),
+    ] {
+        assert_eq!(formatted_twice(src, 4 + header.len()), want);
+    }
+}
+
+#[test]
+fn match_headers_preserve_the_scrutinee_position() {
+    for (src, want) in [
+        ("match x{}", "match x {}"),
+        ("x.match{}", "x.match {}"),
+        ("x|>match{}", "x |> match {}"),
+        ("x.match{_=>y}", "x.match {\n    _ => y,\n}"),
+        ("x|>match{_=>y}", "x |> match {\n    _ => y,\n}"),
+        ("x|>f(a)|>match{_=>y}", "x |> f(a) |> match {\n    _ => y,\n}"),
+        ("(x|>f(a)).match{}", "(x |> f(a)).match {}"),
+        ("(return x).match{}", "(return x).match {}"),
+        ("(x+y).match{}", "(x + y).match {}"),
+        ("x.match{}.match{_=>y}", "x.match {}.match {\n    _ => y,\n}"),
+        (
+            "a.b().match{Some(n) if n>0=>n,_=>0}",
+            "a.b().match {\n    Some(n) if n > 0 => n,\n    _ => 0,\n}",
+        ),
+    ] {
+        assert_eq!(formatted_twice(src, 100), want);
+    }
+}
+
+#[test]
+fn match_chains_keep_suffixes_and_comments() {
+    let chain = formatted_twice("x.foo().match{_=>y}.bar()", 100);
+    assert!(chain.starts_with("x.foo().match {\n    _ => y,\n}"));
+    assert!(chain.ends_with(".bar()"));
+    let nested = formatted_twice("x.match{_=>y.match{_=>z}}", 100);
+    assert!(nested.starts_with("x.match {\n    _ =>"));
+    assert!(nested.contains("y.match {"));
+    assert!(nested.contains("_ => z,"));
+    for src in [
+        "x /* keep */ |> f(a, _)",
+        "x /* keep */ .match { _ => y }",
+        "x |> match { /* keep */ _ => y }",
+    ] {
+        let formatted = formatted_twice(src, 100);
+        assert_eq!(formatted.matches("/* keep */").count(), 1, "{formatted}");
+    }
+}

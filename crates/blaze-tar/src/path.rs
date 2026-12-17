@@ -5,9 +5,11 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
-use blaze_own::{AllocFailure, BTreeMap, Vec, planted::Planted};
+use blaze_own::{
+    Alloc, AllocFailure, DropWith,
+    cap::{BTreeMap, Vec},
+    planted::Planted,
+};
 
 use crate::{
     error::{PathWhy, Why},
@@ -17,20 +19,18 @@ use crate::{
 
 /// `raw` in normal form, written to `out` (cleared first). An empty result is the top
 /// directory itself, which only a directory entry may name. `plant` is the seam.
-pub(crate) fn normalize<A: Allocator, E>(
+pub(crate) fn normalize<E>(
     raw: &[u8],
     most: u32,
-    out: &mut Vec<u8, A>,
+    out: &mut Vec<u8>,
     plant: impl Planted<TarPlant>,
     path: fn(PathWhy) -> E,
-    alloc: fn(AllocFailure) -> E,
-) -> Result<(), E> {
+    failure: fn(AllocFailure) -> E,
+) -> Result<(), E> using alloc: Alloc<'_> {
     out.clear();
-    if raw.len() > most as usize {
-        return Err(path(PathWhy::TooLong { len: raw.len().min(u32::MAX as usize) as u32, most }));
-    }
+    path_length(raw, most).map_err(path)?;
     syntax(raw).map_err(path)?;
-    out.try_reserve(raw.len()).map_err(alloc)?;
+    out.try_reserve(raw.len()).map_err(failure)?;
     for part in raw.split(|&b| b == b'/') {
         match part {
             b"" | b"." => {}
@@ -44,6 +44,14 @@ pub(crate) fn normalize<A: Allocator, E>(
         }
     }
     Ok(())
+}
+
+pub(crate) fn path_length(bytes: &[u8], most: u32) -> Result<(), PathWhy> {
+    match u32::try_from(bytes.len()) {
+        Ok(len) if len <= most => Ok(()),
+        Ok(len) => Err(PathWhy::TooLong { len, most }),
+        Err(_) => Err(PathWhy::TooLong { len: u32::MAX, most }),
+    }
 }
 
 /// What any path or target may not hold.
@@ -67,19 +75,16 @@ pub(crate) fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
     if raw.split(|&b| b == b'/').any(|part| part.eq_ignore_ascii_case(b".git")) {
         return Err(PathWhy::Repository);
     }
-    if core::str::from_utf8(raw).is_err() {
-        return Err(PathWhy::NotUtf8);
-    }
-    Ok(())
+    core::str::from_utf8(raw).map(|_| ()).map_err(PathWhy::NotUtf8)
 }
 
 /// A component trie. Each edge owns just one name, so a deep path never copies all
 /// its prefixes. Each component takes at most two ordered lookups, independent of link count
 /// except for the logarithmic tree height.
-pub(crate) struct Paths<A: Allocator> {
-    edges: BTreeMap<(usize, Vec<u8, A>), usize, A>,
-    nodes: Vec<Node, A>,
-    key: (usize, Vec<u8, A>),
+pub(crate) struct Paths {
+    edges: BTreeMap<(usize, Vec<u8>), usize>,
+    nodes: Vec<Node>,
+    key: (usize, Vec<u8>),
 }
 
 struct Node {
@@ -110,13 +115,19 @@ enum Role {
     Symlink,
 }
 
-impl<A: Allocator + Clone> Paths<A> {
-    pub(crate) fn new_in(alloc: A) -> Self {
-        Self {
-            edges: BTreeMap::new_in(alloc.clone()),
-            nodes: Vec::new_in(alloc.clone()),
-            key: (0, Vec::new_in(alloc)),
+impl Paths {
+    pub(crate) fn new() -> Self {
+        Self { edges: BTreeMap::new(), nodes: Vec::new(), key: (0, Vec::new()) }
+    }
+
+    pub(crate) fn release(&mut self) using alloc: Alloc<'_> {
+        // Map teardown runs ordinary drop glue, so release the linear keys first.
+        while let Some(((_, name), _)) = self.edges.pop_first() {
+            name.drop_with(alloc);
         }
+        blaze_own::replace_linear(&mut self.edges, BTreeMap::new()).drop_with(alloc);
+        self.nodes.clear_and_free();
+        self.key.1.clear_and_free();
     }
 
     fn node(&self, id: usize) -> Result<&Node, Why> {
@@ -127,7 +138,7 @@ impl<A: Allocator + Clone> Paths<A> {
         self.nodes.get_mut(id).ok_or(Why::PathConflict)
     }
 
-    fn child(&mut self, parent: usize, name: &[u8]) -> Result<usize, Why> {
+    fn child(&mut self, parent: usize, name: &[u8]) -> Result<usize, Why> using alloc: Alloc<'_> {
         let folded_parent = self.node(parent)?.alias;
         let alias = self.intern(folded_parent, name, None)?;
         if parent == folded_parent && !name.iter().any(u8::is_ascii_uppercase) {
@@ -136,7 +147,7 @@ impl<A: Allocator + Clone> Paths<A> {
         self.intern(parent, name, Some(alias))
     }
 
-    fn intern(&mut self, parent: usize, name: &[u8], alias: Option<usize>) -> Result<usize, Why> {
+    fn intern(&mut self, parent: usize, name: &[u8], alias: Option<usize>) -> Result<usize, Why> using alloc: Alloc<'_> {
         self.key.0 = parent;
         self.key.1.clear();
         self.key.1.try_extend_from_slice(name).map_err(Why::Alloc)?;
@@ -148,11 +159,15 @@ impl<A: Allocator + Clone> Paths<A> {
         }
         let id = self.nodes.len();
         self.nodes.try_reserve(1).map_err(Why::Alloc)?;
-        let empty = Vec::new_in(self.edges.allocator().clone());
-        let key = core::mem::replace(&mut self.key, (0, empty));
-        let old = self.edges.try_insert(key, id).map_err(|e| Why::Alloc(e.why))?;
-        if old.is_some() {
-            return Err(Why::PathConflict);
+        let key = blaze_own::replace_linear(&mut self.key, (0, Vec::new()));
+        match self.edges.try_insert(key, id) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(Why::PathConflict),
+            Err(refused) => {
+                let (key, _) = refused.value;
+                self.key = key;
+                return Err(Why::Alloc(refused.why));
+            }
         }
         self.nodes.push(Node {
             parent,
@@ -182,7 +197,7 @@ impl<A: Allocator + Clone> Paths<A> {
         Ok(())
     }
 
-    fn walk(&mut self, path: &[u8], plant: impl Planted<TarPlant>) -> Result<usize, Why> {
+    fn walk(&mut self, path: &[u8], plant: impl Planted<TarPlant>) -> Result<usize, Why> using alloc: Alloc<'_> {
         let mut id = 0;
         for part in path.split(|&b| b == b'/') {
             self.directory(id, Role::Parent, plant)?;
@@ -200,10 +215,10 @@ impl<A: Allocator + Clone> Paths<A> {
         path: &[u8],
         tag: Tag,
         target: &[u8],
-        resolved: &mut Vec<u8, A>,
+        resolved: &mut Vec<u8>,
         most: u32,
         plant: impl Planted<TarPlant>,
-    ) -> Result<(), Why> {
+    ) -> Result<(), Why> using alloc: Alloc<'_> {
         if self.nodes.is_empty() {
             self.nodes.try_push(Node { parent: 0, role: Role::Directory, alias: 0, alias_role: AliasRole::Occupied })
                 .map_err(|e| Why::Alloc(e.why))?;
@@ -265,16 +280,14 @@ impl<A: Allocator + Clone> Paths<A> {
         link: &[u8],
         target: &[u8],
         most: u32,
-        out: &mut Vec<u8, A>,
+        out: &mut Vec<u8>,
         plant: impl Planted<TarPlant>,
-    ) -> Result<(), Why> {
+    ) -> Result<(), Why> using alloc: Alloc<'_> {
         out.clear();
         if target.is_empty() {
             return Err(Why::Target(PathWhy::Empty));
         }
-        if target.len() > most as usize {
-            return Err(Why::Target(PathWhy::TooLong { len: target.len().min(u32::MAX as usize) as u32, most }));
-        }
+        path_length(target, most).map_err(Why::Target)?;
         syntax(target).map_err(Why::Target)?;
         let space = link.len().checked_add(target.len()).ok_or(Why::Alloc(AllocFailure::CapacityOverflow {
             what: "resolved tar link", len: link.len(), additional: target.len(),
@@ -300,9 +313,6 @@ impl<A: Allocator + Clone> Paths<A> {
                 }
             }
         }
-        if out.len() > most as usize {
-            return Err(Why::Target(PathWhy::TooLong { len: out.len().min(u32::MAX as usize) as u32, most }));
-        }
-        Ok(())
+        path_length(out, most).map_err(Why::Target)
     }
 }

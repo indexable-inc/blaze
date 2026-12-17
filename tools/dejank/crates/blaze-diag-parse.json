@@ -13,6 +13,16 @@
       "files": [
         "crates/blaze-diag-parse/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Consume Markdown candidates and ordered summary fields explicitly",
+      "mechanism": "Truncate skipped delimiters in one pass and require the peeked summary field to advance. Scratch and token vectors already use guarded cap::Vec.",
+      "files": [
+        "crates/blaze-diag-parse/src/lib.rs"
+      ]
     }
   ],
   "open": [],

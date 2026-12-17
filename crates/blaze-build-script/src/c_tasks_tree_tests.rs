@@ -84,7 +84,7 @@ fn record(shape: Shape, alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
             let mut env = GuardedVec::new_in(alloc);
             env.push((GuardedString::from_str_in("CC", alloc), GuardedString::from_str_in(shape.cc, alloc)));
             env.push((GuardedString::from_str_in("CFLAGS", alloc), GuardedString::from_str_in("-O2 -isysroot /sdk", alloc)));
-            outputs.c_trees.push(CTree { request: at as u32, cwd: GuardedString::from_str_in(cwd.0.as_str(), alloc), env });
+            outputs.c_trees.push(CTree { request: u32::try_from(at).expect("request index"), cwd: GuardedString::from_str_in(cwd.0.as_str(), alloc), env });
         }
     }
     let digest = snap_digest(shape.configure.as_bytes());
@@ -113,7 +113,9 @@ impl TreeRunner for Fake {
         if let Some((request, exit)) = self.fails {
             return Ok(TreeRan::Failed { request, exit, last_lines: with alloc = alloc { last_lines(b"checking for cc... cc\nmake: *** [lib/libjemalloc.a] Error 2\n", 1) } });
         }
-        let laid = c_tasks::laid_state(outputs, job.state, alloc).map_err(|_| Refused { words: GuardedString::from_str_in("the state", alloc) })?;
+        let laid = c_tasks::laid_state(outputs, job.state, alloc).map_err(|error| Refused {
+            words: GuardedString::from_str_in(&format!("the state: {error}"), alloc),
+        })?;
         let archive = with alloc = alloc {
             let mut archive = Scratch::new();
             for step in job.steps.iter() {
@@ -133,7 +135,7 @@ impl TreeRunner for Fake {
         let mut files = GuardedVec::new_in(alloc);
         // Unsorted on purpose: `run_tree` sorts.
         files.push(StoredFile { name: GuardedString::from_str_in("include/jemalloc/jemalloc.h", alloc), len: 3, mode: FileMode::Plain, sha256: [5; 32] });
-        files.push(StoredFile { name: GuardedString::from_str_in("build/lib/libjemalloc_pic.a", alloc), len: archive.len() as u64, mode: FileMode::Plain, sha256: ContentId::of("fake tree", &archive).0 });
+        files.push(StoredFile { name: GuardedString::from_str_in("build/lib/libjemalloc_pic.a", alloc), len: crate::wire_len(archive.len()), mode: FileMode::Plain, sha256: ContentId::of("fake tree", &archive).0 });
         Ok(TreeRan::Made { files, left_out: 1 })
     }
 }
@@ -277,12 +279,12 @@ fn a_changed_input_reruns_the_tree() {
         let (moved, _, ran) = ask(bytes, *beyond, &mut runner, &mut store).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_ne!(moved, key, "{what} moves the key");
         assert!(ran, "{what} reruns the tree");
-        assert_eq!(runner.ran, at as u32 + 2, "{what}: one run more");
+        assert_eq!(runner.ran, u32::try_from(at).expect("request index") + 2, "{what}: one run more");
     }
     // Control: the same inputs again run nothing.
     let (again, _, ran) = ask(&base, SAME, &mut runner, &mut store).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((again, ran), (key, false));
-    assert_eq!(runner.ran as usize, cases.len() + 1);
+    assert_eq!(usize::try_from(runner.ran).expect("run count"), cases.len() + 1);
 }
 
 #[test]

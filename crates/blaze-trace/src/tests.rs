@@ -472,29 +472,33 @@ fn per_thread_lock_free_buffers_merge_concurrent_threads_without_loss() {
     let cap: &'static Capture<Counter, blaze_own::SharedAlloc<'static>> =
         blaze_own::Box::leak_static(blaze_own::Box::new_in(Capture::new(Counter::new(), alloc), alloc));
 
-    let mut handles = blaze_own::Vec::with_capacity_in(THREADS, alloc);
+    use blaze_own::{DropWith, LinearGuard, cap::Vec as Handles};
+    let cx = alloc.local();
+    let storage = with alloc = cx { Handles::with_capacity(THREADS) };
+    let mut handles = LinearGuard::new(storage, |v: Handles<std::thread::JoinHandle<()>>| v.drop_with(cx));
     for tid in 0..THREADS {
-        handles.push(on_thread(move || {
+        let handle = on_thread(move || {
             crate::with_thread_sink(cap, || {
                 for iter in 0..ITERS {
                     let outer = crate::info_span!(
                         "worker_outer",
-                        tid = tid as u64,
-                        iter = iter as u64,
+                        tid = tid,
+                        iter = iter,
                         later = crate::field::Empty
                     );
                     let _g1 = outer.enter();
-                    outer.record("later", (tid * 1000 + iter) as u64);
+                    outer.record("later", tid * 1000 + iter);
                     {
-                        let inner = crate::info_span!("worker_inner", iter = iter as u64).entered();
+                        let inner = crate::info_span!("worker_inner", iter = iter).entered();
                         crate::info!("inside");
                         let _cloned = inner.clone();
                     }
                 }
             });
-        }));
+        });
+        with alloc = cx { handles.push(handle) };
     }
-    for h in handles {
+    while let Some(h) = handles.pop() {
         h.join().expect("trace worker");
     }
 

@@ -116,3 +116,9 @@ pub use instr::{Instr, Line, parse};
 #[cfg(feature = "runner")]
 pub use key::{CMode, KeyInputs, base};
 pub use outputs::{Outputs, OutputsRef};
+
+/// Wire lengths and key counts are always 64 bits, even on 32-bit hosts.
+#[inline]
+fn wire_len(n: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(n)
+}

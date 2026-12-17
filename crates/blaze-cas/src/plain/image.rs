@@ -28,6 +28,7 @@
 use core::alloc::Allocator;
 
 use blaze_ids::ContentId;
+use blaze_int::Int;
 use super::core::Placed;
 use crate::Key;
 
@@ -72,7 +73,7 @@ pub enum ImageError {
     /// Shorter than its header or than the rows it says it holds.
     Short { len: u64, wanted: u64 },
     /// The validated rows did not fit in the caller's allocator.
-    Alloc { rows: usize },
+    Alloc { rows: usize, why: std::collections::TryReserveError },
     /// Another magic: not a startup image.
     Magic,
     /// Another format of it: refused naming both (rule 26: the image is rebuilt by the next
@@ -88,7 +89,7 @@ impl core::fmt::Display for ImageError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ImageError::Short { len, wanted } => write!(f, "a startup image of {len} bytes, which needs {wanted}"),
-            ImageError::Alloc { rows } => write!(f, "could not allocate {rows} startup image placements"),
+            ImageError::Alloc { rows, why } => write!(f, "could not allocate {rows} startup image placements: {why}"),
             ImageError::Magic => write!(f, "a record under the startup image's tag that does not start with `BLSI`"),
             ImageError::Format { found, wanted } => write!(f, "a startup image of format {found}, not {wanted}: the next run writes it again"),
             ImageError::NotZero { at } => write!(f, "a startup image whose zero word at byte {at} is not zero"),
@@ -126,7 +127,7 @@ impl<A: Allocator> StartupImage<A> {
 
     /// The image `bytes` hold for the program `manifest` names, its rows in `alloc`.
     pub fn decode_in(bytes: &[u8], manifest: &ContentId, alloc: A) -> Result<StartupImage<A>, ImageError> {
-        let short = || ImageError::Short { len: bytes.len() as u64, wanted: HEADER as u64 };
+        let short = || ImageError::Short { len: bytes.len().widen_to::<u64>(), wanted: HEADER.widen_to::<u64>() };
         let u32_at = |at: usize| {
             bytes.get(at..).and_then(crate::prefix::<4>).copied().map(u32::from_le_bytes).ok_or_else(short)
         };
@@ -134,7 +135,7 @@ impl<A: Allocator> StartupImage<A> {
             bytes.get(at..).and_then(crate::prefix::<32>).copied().map(ContentId).ok_or_else(short)
         };
         if bytes.len() < HEADER {
-            return Err(ImageError::Short { len: bytes.len() as u64, wanted: HEADER as u64 });
+            return Err(short());
         }
         if !bytes.starts_with(&MAGIC) {
             return Err(ImageError::Magic);
@@ -150,17 +151,17 @@ impl<A: Allocator> StartupImage<A> {
         if u32_at(44)? != 0 {
             return Err(ImageError::NotZero { at: 44 });
         }
-        let n = u32_at(40)? as usize;
-        let wanted = HEADER as u64 + ROW as u64 * n as u64;
-        if bytes.len() as u64 != wanted {
-            return Err(ImageError::Short { len: bytes.len() as u64, wanted });
+        let n = u32_at(40)?.widen_to::<usize>();
+        let wanted = HEADER.widen_to::<u64>() + ROW.widen_to::<u64>() * n.widen_to::<u64>();
+        if bytes.len().widen_to::<u64>() != wanted {
+            return Err(ImageError::Short { len: bytes.len().widen_to::<u64>(), wanted });
         }
         let mut placed = Vec::new_in(alloc);
-        placed.try_reserve_exact(n).map_err(|_| ImageError::Alloc { rows: n })?;
+        placed.try_reserve_exact(n).map_err(|why| ImageError::Alloc { rows: n, why })?;
         for i in 0..n {
             let at = HEADER + ROW * i;
             if u32_at(at + 4)? != 0 {
-                return Err(ImageError::NotZero { at: (at + 4) as u64 });
+                return Err(ImageError::NotZero { at: (at + 4).widen_to::<u64>() });
             }
             placed.push(Placement { slot: u32_at(at)?, code: id_at(at + 8)? });
         }

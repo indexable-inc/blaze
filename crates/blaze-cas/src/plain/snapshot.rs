@@ -75,7 +75,7 @@ use super::arena::ArenaView;
 use super::core::{GRACE_NS, Plain, Probe};
 use super::extent::{EXTENT_TAG, ExtentError, ExtentLend, ExtentLoc};
 use super::format::{self, Entry, Segment};
-use super::lent::{Lent, LentError, planted};
+use super::lent::{Lent, LentError};
 use super::sidecar::{SIDECAR_ALLOC, SidecarMapped, SnapshotSidecar};
 use super::verified::{Boot, Checks, Proof, ProofKind, Unverified, Verified};
 use crate::Key;
@@ -113,6 +113,14 @@ pub enum SnapshotError {
     Unpublished { key: Key },
     /// On-demand lazy mapping or verification of a segment failed on first Ribbon hit (Rule 3).
     LazyMap { segment: u64, generation: u64, why: StoreError },
+}
+
+impl SnapshotError {
+    // The CLI matches Alloc by its exact fields. Trace the underlying allocator error here.
+    fn allocation(segments: usize, why: impl fmt::Display) -> Self {
+        blaze_trace::warn!(target: "blaze_cas::plain", "snapshot allocation for {segments} segments failed: {why}");
+        Self::Alloc { segments }
+    }
 }
 
 impl fmt::Display for SnapshotError {
@@ -160,6 +168,18 @@ pub(crate) enum SnapshotPlant {
     /// published a run before its last record's bytes would leave it.
     #[cfg(test)]
     ShortWatermark,
+}
+
+impl SnapshotPlant {
+    fn skips_map_all(self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::SkipsMapAll => true,
+            #[cfg(test)]
+            Self::CommitsFirst | Self::ShortPrefix | Self::SeesLater | Self::ShortWatermark => false,
+            Self::None => false,
+        }
+    }
 }
 
 fn snapshot_ready<P: Allocator + Clone>(plain: &Plain<P>) -> Result<(), SnapshotError> {
@@ -384,7 +404,9 @@ impl Listed {
         let entry = Entry::decode(bytes).map_err(|what| invalid(what, at))?;
         // A damaged place may still fit the mapping while naming framing or index bytes.
         let outside = || invalid("snapshot record outside its payload area", entry.at);
-        let start = usize::try_from(entry.at).map_err(|_| outside())?;
+        let Ok(start) = usize::try_from(entry.at) else {
+            return Err(invalid("snapshot record offset exceeds address space", entry.at));
+        };
         let end = start.checked_add(entry.len.widen_to::<usize>()).ok_or_else(outside)?;
         if start < HEADER || end.widen_to::<u64>() > self.seg.index_at {
             return Err(outside());
@@ -472,7 +494,7 @@ fn snapshot_extents<P: Allocator + Clone>(plain: &Plain<P>, listed: &[Listed]) -
     }
     let segments = listed.len();
     let mut rows = Map::try_new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: Some(segments) })
-        .map_err(|_| SnapshotError::Alloc { segments })?;
+        .map_err(|why| SnapshotError::allocation(segments, why))?;
     for (at, row) in listed.iter().enumerate() {
         if row.manifest_row < plain.named_rows().len() {
             rows.insert(row.seg.digest.0, at);
@@ -480,7 +502,7 @@ fn snapshot_extents<P: Allocator + Clone>(plain: &Plain<P>, listed: &[Listed]) -
     }
     for (key, loc) in locations {
         if let Some(&at) = rows.get(&loc.segment_digest.0) {
-            extents.try_reserve(1).map_err(|_| SnapshotError::Alloc { segments })?;
+            extents.try_reserve(1).map_err(|why| SnapshotError::allocation(segments, why))?;
             extents.insert(key.0.0, SnapshotExtent { at, loc, checked: false });
         }
     }
@@ -502,7 +524,7 @@ impl<A: Allocator> Snapshot<A> {
     pub(crate) fn of<P: Allocator + Clone>(plain: &Plain<P>, alloc: A, plant: SnapshotPlant) -> Result<Snapshot<A>, SnapshotError> {
         snapshot_ready(plain)?;
         let generation = plain.generation();
-        if !plain.whole() && !planted!(plant, SnapshotPlant::SkipsMapAll) {
+        if !plain.whole() && !plant.skips_map_all() {
             return Err(SnapshotError::NotWhole { generation });
         }
         let reads = plain.reads();
@@ -511,13 +533,13 @@ impl<A: Allocator> Snapshot<A> {
             return Err(SnapshotError::TooManySegments { generation, segments, most: SNAPSHOT_SEGMENTS_MOST });
         }
         let mut listed = Vec::new_in(alloc);
-        listed.try_reserve_exact(segments).map_err(|_| SnapshotError::Alloc { segments })?;
+        listed.try_reserve_exact(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
         let branded = Generation(generation);
         let sidecar_mapped = plain.sidecar_shared_mapped();
         for &space in reads {
             for (manifest_row, at) in in_space(plain, space) {
                 let Some(at) = at else {
-                    if planted!(plant, SnapshotPlant::SkipsMapAll) {
+                    if plant.skips_map_all() {
                         continue;
                     }
                     return Err(SnapshotError::NotWhole { generation });
@@ -576,7 +598,7 @@ impl<A: Allocator> Snapshot<A> {
             });
         }
         let mut listed = Vec::new_in(alloc);
-        listed.try_reserve_exact(segments).map_err(|_| SnapshotError::Alloc { segments })?;
+        listed.try_reserve_exact(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
         let branded = Generation(generation);
         let boot = plain.current_boot();
         let sidecar_mapped = plain.sidecar_shared_mapped();
@@ -677,7 +699,7 @@ impl<A: Allocator> Snapshot<A> {
             if !found.verify_bytes() {
                 return Err(ExtentError::DigestMismatch);
             }
-            self.extents.try_reserve(1).map_err(|_| SnapshotError::Alloc { segments: self.listed.len() })?;
+            self.extents.try_reserve(1).map_err(|why| SnapshotError::allocation(self.listed.len(), why))?;
             self.extents.insert(key.0.0, SnapshotExtent { at, loc, checked: true });
             return Ok(Some(found));
         }
@@ -698,7 +720,10 @@ impl<A: Allocator> Snapshot<A> {
         if let Some(view) = &self.arena {
             // Probe the arena's runs newest first. A repointed name can be present in several
             // runs, each of which keeps the bytes visible when it was sealed.
-            let unbounded = planted!(self.plant, SnapshotPlant::SeesLater);
+            #[cfg(test)]
+            let unbounded = self.plant == SnapshotPlant::SeesLater;
+            #[cfg(not(test))]
+            let unbounded = false;
             if let Some((slab, entry)) = view.find(&key.0.0, unbounded) {
                 if namespace.is_some_and(|want| want != entry.namespace) {
                     return Ok(None);
@@ -747,9 +772,10 @@ impl<A: Allocator> Snapshot<A> {
             return Ok(None);
         }
         let refused = |why| SnapshotError::Lent { doing: "reading a snapshot pointer", why };
-        let target = Key(ContentId(pointer.bytes.try_into().map_err(|_| {
-            refused(LentError::PointerForm { name: *name, len: pointer.bytes.len() })
-        })?));
+        let Ok(bytes) = <[u8; 32]>::try_from(pointer.bytes) else {
+            return Err(refused(LentError::PointerForm { name: *name, len: pointer.bytes.len() }));
+        };
+        let target = Key(ContentId(bytes));
         match self.get_tagged(&target)? {
             Some((found, proved)) if found == want => Ok(Some((target, proved))),
             Some((found, _)) => Err(refused(LentError::TargetTag { name: *name, target, want, found })),
@@ -833,17 +859,18 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
 
     pub(crate) fn snapshot_planted<B: Allocator>(&self, alloc: B, plant: SnapshotPlant) -> Result<Snapshot<B>, SnapshotError> {
         self.store_with(|store| snapshot_ready(store.core()))?;
-        if planted!(plant, SnapshotPlant::CommitsFirst) {
+        #[cfg(test)]
+        if plant == SnapshotPlant::CommitsFirst {
             self.commit().map_err(|why| SnapshotError::Lent { doing: "committing the arena before the snapshot (planted)", why })?;
         }
-        if !planted!(plant, SnapshotPlant::SkipsMapAll) {
+        if !plant.skips_map_all() {
             self.map_all_for_maintenance().map_err(|why| SnapshotError::Lent { doing: "mapping every segment named", why })?;
         }
         // `Visibility::InArena`: the puts since the last take sealed, and what is published now
         // seen (nothing under `AfterCommit`, which has no shared arena).
         let view = self.seal_run().map_err(|why| SnapshotError::Lent { doing: "sealing the shared arena's run", why })?;
         #[cfg(test)]
-        let view = if planted!(plant, SnapshotPlant::ShortWatermark) { view.map(ArenaView::short) } else { view };
+        let view = if plant == SnapshotPlant::ShortWatermark { view.map(ArenaView::short) } else { view };
         Ok(self.store_with(|store| Snapshot::of(store.core(), alloc, plant))?.with_arena(view))
     }
 }

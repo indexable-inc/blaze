@@ -122,7 +122,7 @@ impl Unverified {
     /// Its length on the disk (from the mapping, not a byte of it): what its row names, or the
     /// file is not the one named.
     pub(crate) fn len(&self) -> u64 {
-        self.map.bytes().len() as u64
+        self.map.bytes().len().widen_to::<u64>()
     }
 
     pub(crate) fn length_error(&self, kind: ProofKind) -> StoreError {
@@ -146,7 +146,7 @@ impl Unverified {
     /// the length was compared with the row, and the search stays inside the run.
     pub(crate) fn names(&self, key: &Key) -> bool {
         let bytes = self.map.bytes();
-        if bytes.len() as u64 != self.seg.file_len() {
+        if bytes.len().widen_to::<u64>() != self.seg.file_len() {
             return false;
         }
         format::find(self.seg.run(bytes), &key.0).is_some()
@@ -207,7 +207,7 @@ impl Verified {
         if run.len() / ENTRY != it.seg.count.widen_to::<usize>() || run.chunks_exact(ENTRY).any(|row| {
             let Ok(entry) = Entry::decode(row) else { return true };
             // A 40-bit place in units of ALIGN plus a u32 length fits in u64.
-            entry.at < HEADER as u64 || entry.at + u64::from(entry.len) > it.seg.index_at
+            entry.at < HEADER.widen_to::<u64>() || entry.at + u64::from(entry.len) > it.seg.index_at
         }) {
             return Err(it);
         }
@@ -353,7 +353,7 @@ impl Verified {
                 break;
             }
             let len = self.scrub_entry(row, out);
-            walked = walked.saturating_add(u64::from(len)).saturating_add(ENTRY as u64);
+            walked = walked.saturating_add(u64::from(len)).saturating_add(ENTRY.widen_to::<u64>());
             i += 1;
         }
         (i, walked)
@@ -374,7 +374,7 @@ impl Verified {
         };
         // Reject rotted offsets that overlap the header, violate alignment, overflow, or run past
         // the index BEFORE slicing payload bytes (prevents OOB panic or hashing header bytes).
-        let valid_span = entry.at >= HEADER as u64
+        let valid_span = entry.at >= HEADER.widen_to::<u64>()
             && entry.at % ALIGN == 0
             && entry.at.checked_add(u64::from(entry.len)).is_some_and(|end| end <= self.seg.index_at);
         let Some(payload) = self.checked_payload(&entry).filter(|_| valid_span) else {

@@ -184,8 +184,10 @@ impl<A: Allocator + Clone> FromValue<A> for Blocks {
 
 impl<A: Allocator + Clone> ToValue<A> for Report {
     fn to_value(&self, alloc: A) -> Value<A> {
+        let scratch = blaze_own::Erased::new(&alloc);
+        // The root and each split become blaze_data::Value::List, which owns its allocator.
         let mut finished = blaze_own::Vec::new_in(alloc.clone());
-        for (visit, report, depth) in self.walk(alloc.clone()) {
+        for (visit, report, depth) in self.walk(scratch.handle()) {
             if let crate::Visit::Leave = visit {
                 if depth == 0 {
                     break;

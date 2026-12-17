@@ -3,9 +3,8 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_int::Int;
-use blaze_own::Vec;
-use core::alloc::Allocator;
+use blaze_int::{Int, Narrowed};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 const SCALE: u32 = 12;
 const TOTAL: u32 = 1 << SCALE;
@@ -15,7 +14,8 @@ const LANES: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
-    Allocation,
+    Allocation(AllocFailure),
+    Narrow(Narrowed),
     Model,
     State,
     Length,
@@ -28,7 +28,7 @@ fn frequencies(input: &[u8]) -> [u32; 256] {
             *count += 1;
         }
     }
-    let present = counts.iter().filter(|&&count| count != 0).count() as u128;
+    let present = counts.iter().filter(|&&count| count != 0).count().widen_to::<u128>();
     let budget = u128::from(TOTAL) - present;
     let mut prefix = 0u128;
     let mut previous = 0;
@@ -38,7 +38,7 @@ fn frequencies(input: &[u8]) -> [u32; 256] {
         }
         prefix += u128::from(count);
         // prefix <= input.len(), so the quotient cannot exceed TOTAL.
-        let apportioned = (prefix * budget / input.len() as u128).saturate::<u32>();
+        let apportioned = (prefix * budget / input.len().widen_to::<u128>()).saturate::<u32>();
         let frequency = 1 + apportioned - previous;
         previous = apportioned;
         frequency
@@ -57,23 +57,26 @@ fn starts(frequencies: &[u32; 256]) -> [u32; 256] {
 /// Empty input has no bytes. A constant stream stores just a count and symbol.
 /// Other streams store the ascending (symbol, frequency) entries, four initial
 /// decoder states, then the interleaved 16-bit renormalization words.
-pub fn encode<A: Allocator>(input: &[u8], alloc: A) -> Result<Vec<u8, A>, Error> {
+pub fn encode(input: &[u8]) -> Result<Vec<u8>, Error> using alloc: Alloc<'_> {
     if input.is_empty() {
-        return Ok(Vec::new_in(alloc));
+        return Ok(Vec::new());
     }
     let frequencies = frequencies(input);
     let present = frequencies.iter().filter(|&&frequency| frequency != 0).count();
     let header = if present == 1 { 3 } else { 2 + present * 3 + LANES * 4 };
-    let mut out = Vec::try_with_capacity_in(header, alloc).map_err(|_| Error::Allocation)?;
-    out.extend_from_slice(&u16::try_from(present).map_err(|_| Error::Model)?.to_le_bytes());
-    for (symbol, &frequency) in frequencies.iter().enumerate().filter(|&(_, &frequency)| frequency != 0) {
-        out.push(u8::try_from(symbol).map_err(|_| Error::Model)?);
+    let mut out = LinearGuard::new(
+        Vec::try_with_capacity(header).map_err(Error::Allocation)?,
+        |v: Vec<u8>| v.drop_with(alloc),
+    );
+    out.extend_from_slice(&present.narrow::<u16>().map_err(Error::Narrow)?.to_le_bytes());
+    for (symbol, &frequency) in (0..=u8::MAX).zip(frequencies.iter()).filter(|&(_, &frequency)| frequency != 0) {
+        out.push(symbol);
         if present > 1 {
-            out.extend_from_slice(&u16::try_from(frequency).map_err(|_| Error::Model)?.to_le_bytes());
+            out.extend_from_slice(&frequency.narrow::<u16>().map_err(Error::Narrow)?.to_le_bytes());
         }
     }
     if present == 1 {
-        return Ok(out);
+        return Ok(LinearGuard::dismiss(out));
     }
     out.resize(header, 0);
     let starts = starts(&frequencies);
@@ -95,13 +98,13 @@ pub fn encode<A: Allocator>(input: &[u8], alloc: A) -> Result<Vec<u8, A>, Error>
                 len += 2;
                 *state >>= 16;
             }
-            let quotient = u32::try_from((u64::from(*state) * reciprocal) >> 32).map_err(|_| Error::State)?;
+            let quotient = ((u64::from(*state) * reciprocal) >> 32).narrow::<u32>().map_err(Error::Narrow)?;
             let remainder = *state - quotient * frequency;
             let correction = u32::from(remainder >= frequency);
             *state = ((quotient + correction) << SCALE) + remainder - correction * frequency + start;
         }
         let emitted = words.get(..len).ok_or(Error::State)?;
-        out.try_reserve(emitted.len()).map_err(|_| Error::Allocation)?;
+        out.try_reserve(emitted.len()).map_err(Error::Allocation)?;
         out.extend_from_slice(emitted);
     }
     out.get_mut(header..).ok_or(Error::Length)?.reverse();
@@ -109,7 +112,7 @@ pub fn encode<A: Allocator>(input: &[u8], alloc: A) -> Result<Vec<u8, A>, Error>
     for (bytes, state) in initial.chunks_exact_mut(4).zip(states) {
         bytes.copy_from_slice(&state.to_le_bytes());
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Decode into a slice of the exact original length. On error the slice may
@@ -136,7 +139,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
     }
     let (header_bytes, mut stream) = input.split_at(header);
     let mut frequencies = [0u32; 256];
-    let mut symbols = [0u8; TOTAL as usize];
+    let mut symbols = [0u8; blaze_int::idx(TOTAL)];
     let mut total = 0;
     let mut previous = None;
     let entries = header_bytes.get(2..header - LANES * 4).ok_or(Error::Length)?;
@@ -147,7 +150,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         }
         previous = Some(symbol);
         *frequencies.get_mut(usize::from(symbol)).ok_or(Error::Model)? = frequency;
-        symbols.get_mut(total as usize..(total + frequency) as usize).ok_or(Error::Model)?.fill(symbol);
+        symbols.get_mut(blaze_int::idx(total)..blaze_int::idx(total + frequency)).ok_or(Error::Model)?.fill(symbol);
         total += frequency;
     }
     if total != TOTAL {
@@ -167,7 +170,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
     for group in output.chunks_mut(LANES) {
         for (lane, byte) in states.iter_mut().zip(group) {
             let slot = *lane & (TOTAL - 1);
-            *byte = *symbols.get(slot as usize).ok_or(Error::Model)?;
+            *byte = *symbols.get(blaze_int::idx(slot)).ok_or(Error::Model)?;
             let symbol = usize::from(*byte);
             let frequency = *frequencies.get(symbol).ok_or(Error::Model)?;
             let start = *starts.get(symbol).ok_or(Error::Model)?;
@@ -197,12 +200,15 @@ mod tests {
     extern crate alloc;
 
     use super::*;
-    use blaze_own::testing::FailAt;
+    use blaze_own::{Erased, testing::FailAt};
     use blaze_sim::Config;
 
     fn round_trip(input: &[u8]) -> usize {
         let alloc = crate::plain::test_root();
-        let encoded = encode(input, &alloc).unwrap();
+        let erased = Erased::new(&alloc);
+        let cx = erased.handle();
+        let encoded = with (alloc = cx) { encode(input) }.unwrap();
+        let encoded = LinearGuard::new(encoded, |v: Vec<u8>| v.drop_with(cx));
         let model = frequencies(input);
         assert_eq!(model.iter().sum::<u32>(), if input.is_empty() { 0 } else { TOTAL });
         for &symbol in input {
@@ -251,7 +257,11 @@ mod tests {
         let input: [u8; 1024] = core::array::from_fn(|i| (i % 7) as u8);
         for at in [0, 1] {
             let alloc = FailAt::at(&root, at);
-            assert!(matches!(encode(&input, &alloc), Err(Error::Allocation)));
+            let erased = Erased::new(&alloc);
+            let cx = erased.handle();
+            let result = with (alloc = cx) { encode(&input) }
+                .map(|v| LinearGuard::new(v, |v: Vec<u8>| v.drop_with(cx)));
+            assert!(matches!(result, Err(Error::Allocation(_))));
             assert_eq!(alloc.seen(), at + 1);
         }
     }
@@ -273,19 +283,24 @@ mod tests {
     fn rans_rejects_bad_models_states_and_stream_lengths() {
         let input: alloc::vec::Vec<_> = (0..1025).map(|i| (i % 7) as u8).collect();
         let alloc = crate::plain::test_root();
-        let encoded = encode(&input, &alloc).unwrap();
+        let erased = Erased::new(&alloc);
+        let cx = erased.handle();
+        let encoded = with (alloc = cx) { encode(&input) }.unwrap();
+        let encoded = LinearGuard::new(encoded, |v: Vec<u8>| v.drop_with(cx));
         let mut output = alloc::vec![0; input.len()];
         for len in 0..encoded.len() {
             assert!(matches!(decode(&encoded[..len], &mut output), Err(Error::Length | Error::Model | Error::State)));
         }
-        let mut bad = encoded.clone();
+        let copy = with (alloc = cx) { encoded.clone_in() };
+        let mut bad = LinearGuard::new(copy, |v: Vec<u8>| v.drop_with(cx));
         bad[3..5].fill(0);
         assert_eq!(decode(&bad, &mut output), Err(Error::Model));
-        let mut bad = encoded.clone();
+        let copy = with (alloc = cx) { encoded.clone_in() };
+        let mut bad = LinearGuard::new(copy, |v: Vec<u8>| v.drop_with(cx));
         bad[23..27].fill(0);
         assert_eq!(decode(&bad, &mut output), Err(Error::State));
         let mut bad = encoded;
-        bad.push(0);
+        with (alloc = cx) { bad.push(0); }
         assert_eq!(decode(&bad, &mut output), Err(Error::Length));
     }
 }

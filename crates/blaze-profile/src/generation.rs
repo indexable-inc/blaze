@@ -118,7 +118,7 @@ fn split_bit(a: &str, b: &str) -> Result<usize, ProfileError> {
     for i in 0..a.len().max(b.len()) {
         let xor = a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
         if xor != 0 {
-            let prefix = usize::try_from(xor.leading_zeros()).map_err(|_| ProfileError::InvalidName)?;
+            let prefix = usize::try_from(xor.leading_zeros()).map_err(ProfileError::NameBitOverflow)?;
             return Ok(i * 8 + prefix);
         }
     }
@@ -803,9 +803,9 @@ impl<'id> GenerationLog<'id> {
             }
             let index = self.generations.len();
             self.generations.try_push(Snapshot { id, parent, pinned, root })?;
-            if self.gen_index.try_insert(brand, id, index).is_err() {
+            if let Err(refused) = self.gen_index.try_insert(brand, id, index) {
                 let _ = self.generations.pop();
-                return Err(ProfileError::AllocFailed);
+                return Err(ProfileError::AllocFailed(refused.why));
             }
             Ok(())
         })();
@@ -851,7 +851,7 @@ impl<'id> GenerationLog<'id> {
         let nodes = self.nodes.as_slice();
         let left = *nodes.get(left).ok_or(ProfileError::WireUnsortedBindings)?;
         let right = *nodes.get(right).ok_or(ProfileError::WireUnsortedBindings)?;
-        let bit = u16::try_from(branch.bit).map_err(|_| ProfileError::InvalidName)?.to_le_bytes();
+        let bit = u16::try_from(branch.bit).map_err(ProfileError::NameBitOverflow)?.to_le_bytes();
         self.write_node(reuse, Node {
             hash: generation_hash(
                 b"BZEX01.radix.branch",
@@ -915,7 +915,7 @@ impl<'id> GenerationLog<'id> {
                 };
                 if let Err(refused) = self.leaves.try_push(binding) {
                     refused.value.drop_with(alloc);
-                    return Err(ProfileError::AllocFailed);
+                    return Err(ProfileError::AllocFailed(refused.why));
                 }
                 first
             };
@@ -1040,7 +1040,7 @@ impl<'id> GenerationLog<'id> {
                     };
                     if let Err(refused) = self.dir_pins.try_insert_shift(insert_at, pin) {
                         refused.value.drop_with(handle);
-                        return Err(ProfileError::AllocFailed);
+                        return Err(ProfileError::AllocFailed(refused.why));
                     }
                 }
                 Ok(())
@@ -1207,9 +1207,7 @@ impl<'id> GenerationLog<'id> {
             |m| m.free(brand),
         );
         for &id in dead_generations {
-            dead_set
-                .try_insert(brand, id, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            dead_set.try_insert(brand, id, ())?;
         }
 
         // Stage all fallible work before changing any published root.
@@ -1244,7 +1242,7 @@ impl<'id> GenerationLog<'id> {
                 removed += 1;
                 continue;
             }
-            index.try_insert(brand, g.id, survivors.len()).map_err(|_| ProfileError::AllocFailed)?;
+            index.try_insert(brand, g.id, survivors.len())?;
             survivors.try_push(g)?;
             stack.visit_leaves(
                 g.root,
@@ -1383,7 +1381,7 @@ impl<'id> GenerationLog<'id> {
         };
         if let Err(refused) = self.dir_pins.try_push(pin) {
             refused.value.drop_with(alloc);
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
         Ok(())
     }

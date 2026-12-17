@@ -108,7 +108,7 @@ fn push_u64(out: &mut Vec<u8>, v: u64) -> Result<(), ProfileError> using alloc: 
 
 #[inline]
 fn push_len_prefixed_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ProfileError> using alloc: Alloc<'_> {
-    let len = u32::try_from(bytes.len()).map_err(|_| ProfileError::WireLimitExceeded)?;
+    let len = u32::try_from(bytes.len()).map_err(|cause| ProfileError::WireInteger { field: "byte string length", cause })?;
     push_u32(out, len)?;
     out.try_extend_from_slice(bytes)?;
     Ok(())
@@ -277,7 +277,7 @@ fn encode<'id>(
     sorted_apps.as_mut_slice().sort_unstable();
 
     let app_count =
-        u32::try_from(sorted_apps.len()).map_err(|_| ProfileError::WireLimitExceeded)?;
+        u32::try_from(sorted_apps.len()).map_err(|cause| ProfileError::WireInteger { field: "app count", cause })?;
     push_u32(&mut out, app_count)?;
     for &app_hash in sorted_apps.as_slice() {
         let Some(manifest) = registry.resolve_app(&app_hash) else {
@@ -287,7 +287,7 @@ fn encode<'id>(
         push_len_prefixed_bytes(&mut out, manifest.app_name.as_bytes())?;
         push_len_prefixed_bytes(&mut out, manifest.target_triple.as_bytes())?;
         let ref_count = u32::try_from(manifest.code_records.len())
-            .map_err(|_| ProfileError::WireLimitExceeded)?;
+            .map_err(|cause| ProfileError::WireInteger { field: "record count", cause })?;
         push_u32(&mut out, ref_count)?;
         for rec in manifest.code_records {
             out.try_extend_from_slice(rec.record_hash.as_bytes())?;
@@ -301,7 +301,7 @@ fn encode<'id>(
         log.active_generation_id().map_or(0u64, GenerationId::raw),
     )?;
     let gen_count =
-        u32::try_from(log.generation_count()).map_err(|_| ProfileError::WireLimitExceeded)?;
+        u32::try_from(log.generation_count()).map_err(|cause| ProfileError::WireInteger { field: "generation count", cause })?;
     push_u32(&mut out, gen_count)?;
     for g in log.generations() {
         push_u64(&mut out, g.id.raw())?;
@@ -329,7 +329,7 @@ fn encode<'id>(
 
     // Section 4: Per-directory pins (already strictly sorted by (dir, command_name)).
     let pin_count = u32::try_from(log.directory_pins().len())
-        .map_err(|_| ProfileError::WireLimitExceeded)?;
+        .map_err(|cause| ProfileError::WireInteger { field: "pin count", cause })?;
     push_u32(&mut out, pin_count)?;
     for pin in log.directory_pins() {
         push_len_prefixed_bytes(&mut out, pin.dir().as_bytes())?;
@@ -341,7 +341,7 @@ fn encode<'id>(
     for &(_, page_id) in sorted_pages.as_slice() {
         let page = registry.read_verified_page(page_id).ok_or(ProfileError::WireTruncated)?;
         let kind = payload_kind(page.identity().target_chip);
-        let len = u64::try_from(page.bytes().len()).map_err(|_| ProfileError::WireLimitExceeded)?;
+        let len = u64::try_from(page.bytes().len()).map_err(|cause| ProfileError::WireInteger { field: "page length", cause })?;
         let entry = page_entry(kind, page.payload_digest(), len);
         out.try_extend_from_slice(&entry.encode())?;
     }
@@ -411,21 +411,27 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], ProfileError> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.read_exact(N)?);
+        Ok(bytes)
+    }
+
     fn read_u32(&mut self) -> Result<u32, ProfileError> {
-        Ok(u32::from_le_bytes(self.read_exact(4)?.try_into().map_err(|_| ProfileError::WireTruncated)?))
+        Ok(u32::from_le_bytes(self.read_array()?))
     }
 
     fn read_u64(&mut self) -> Result<u64, ProfileError> {
-        Ok(u64::from_le_bytes(self.read_exact(8)?.try_into().map_err(|_| ProfileError::WireTruncated)?))
+        Ok(u64::from_le_bytes(self.read_array()?))
     }
 
     fn read_hash32(&mut self) -> Result<[u8; 32], ProfileError> {
-        self.read_exact(32)?.try_into().map_err(|_| ProfileError::WireTruncated)
+        self.read_array()
     }
 
     fn read_len_prefixed_bytes(&mut self, max_len: usize) -> Result<&'a [u8], ProfileError> {
         let len_u32 = self.read_u32()?;
-        let len = usize::try_from(len_u32).map_err(|_| ProfileError::WireLimitExceeded)?;
+        let len = usize::try_from(len_u32).map_err(|cause| ProfileError::WireInteger { field: "byte string length", cause })?;
         if len > max_len {
             return Err(ProfileError::WireLimitExceeded);
         }
@@ -434,7 +440,10 @@ impl<'a> Cursor<'a> {
 
     fn read_str(&mut self, max_len: usize) -> Result<&'a str, ProfileError> {
         let raw = self.read_len_prefixed_bytes(max_len)?;
-        core::str::from_utf8(raw).map_err(|_| ProfileError::WireInvalidUtf8)
+        core::str::from_utf8(raw).map_err(|cause| ProfileError::WireInvalidUtf8 {
+            at: self.pos - raw.len() + cause.valid_up_to(),
+            cause,
+        })
     }
 }
 
@@ -461,7 +470,7 @@ fn decode<'id, A: Allocator>(
     if header.mode != ExtentManifestMode::ProfileGraph || header.role != ManifestRole::Profile {
         return Err(ProfileError::WireWrongRole);
     }
-    let page_count = usize::try_from(header.count).map_err(|_| ProfileError::WireLimitExceeded)?;
+    let page_count = usize::try_from(header.count).map_err(|cause| ProfileError::WireInteger { field: "page count", cause })?;
     if page_count > MAX_WIRE_PAGES || u32::try_from(header.contract_len).is_err() {
         return Err(ProfileError::WireLimitExceeded);
     }
@@ -473,7 +482,7 @@ fn decode<'id, A: Allocator>(
     // sum here, before copying or hashing any of the individual payloads.
     let mut expected = 0usize;
     for entry in manifest.entries() {
-        let len = usize::try_from(entry.extent.len).map_err(|_| ProfileError::WireLimitExceeded)?;
+        let len = usize::try_from(entry.extent.len).map_err(|cause| ProfileError::WireInteger { field: "extent length", cause })?;
         if len == 0 {
             return Err(ProfileError::EmptyCodeRecord);
         }
@@ -522,9 +531,9 @@ fn decode<'id, A: Allocator>(
         if entry != page_entry(kind, payload_digest, entry.extent.len) {
             return Err(ProfileError::WireRecordMetadataMismatch { record_hash });
         }
-        let len = usize::try_from(entry.extent.len).map_err(|_| ProfileError::WireLimitExceeded)?;
+        let len = usize::try_from(entry.extent.len).map_err(|cause| ProfileError::WireInteger { field: "extent length", cause })?;
         let payload = payloads.read_exact(len)?;
-        let _ = registry.insert_verified_wire_page(
+        registry.insert_verified_wire_page(
             brand,
             record_hash,
             payload_digest,
@@ -535,7 +544,7 @@ fn decode<'id, A: Allocator>(
 
     // Section 2: Installed AppManifests (strictly ascending by AppHash).
     let app_count =
-        usize::try_from(cur.read_u32()?).map_err(|_| ProfileError::WireLimitExceeded)?;
+        usize::try_from(cur.read_u32()?).map_err(|cause| ProfileError::WireInteger { field: "app count", cause })?;
     if app_count > MAX_WIRE_APPS {
         return Err(ProfileError::WireLimitExceeded);
     }
@@ -555,7 +564,7 @@ fn decode<'id, A: Allocator>(
         let app_name = cur.read_str(MAX_NAME_LEN)?;
         let target_triple = cur.read_str(MAX_NAME_LEN)?;
         let ref_count =
-            usize::try_from(cur.read_u32()?).map_err(|_| ProfileError::WireLimitExceeded)?;
+            usize::try_from(cur.read_u32()?).map_err(|cause| ProfileError::WireInteger { field: "record count", cause })?;
         // A manifest may reference each distinct page at most once.
         if ref_count > MAX_WIRE_REFS_PER_APP || ref_count > page_count {
             return Err(ProfileError::WireLimitExceeded);
@@ -576,7 +585,7 @@ fn decode<'id, A: Allocator>(
                     record_hash,
                     payload_digest: page.payload_digest(),
                     def_hash: page.identity().def_hash,
-                    byte_len: u32::try_from(page.bytes().len()).map_err(|_| ProfileError::WireLimitExceeded)?,
+                    byte_len: u32::try_from(page.bytes().len()).map_err(|cause| ProfileError::WireInteger { field: "page length", cause })?,
                 },
             )?;
         }
@@ -597,7 +606,7 @@ fn decode<'id, A: Allocator>(
     let active_gen_raw = cur.read_u64()?;
     let active_gen = GenerationId::new(active_gen_raw);
     let gen_count =
-        usize::try_from(cur.read_u32()?).map_err(|_| ProfileError::WireLimitExceeded)?;
+        usize::try_from(cur.read_u32()?).map_err(|cause| ProfileError::WireInteger { field: "generation count", cause })?;
     if gen_count > MAX_WIRE_GENERATIONS {
         return Err(ProfileError::WireLimitExceeded);
     }
@@ -609,7 +618,7 @@ fn decode<'id, A: Allocator>(
         let pinned = cur.read_bool()?;
         let root_hash = GenerationHash::from_bytes(cur.read_hash32()?);
         let change_count =
-            usize::try_from(cur.read_u32()?).map_err(|_| ProfileError::WireLimitExceeded)?;
+            usize::try_from(cur.read_u32()?).map_err(|cause| ProfileError::WireInteger { field: "change count", cause })?;
         // Only inherited bindings can be removed. A pruned parent, like an
         // absent one, contributes no bindings to the replay.
         let inherited = parent.and_then(|pid| log.get_generation(pid))
@@ -656,7 +665,7 @@ fn decode<'id, A: Allocator>(
 
     // Section 4: Per-directory pins.
     let pin_count =
-        usize::try_from(cur.read_u32()?).map_err(|_| ProfileError::WireLimitExceeded)?;
+        usize::try_from(cur.read_u32()?).map_err(|cause| ProfileError::WireInteger { field: "pin count", cause })?;
     if pin_count > MAX_WIRE_DIR_PINS {
         return Err(ProfileError::WireLimitExceeded);
     }

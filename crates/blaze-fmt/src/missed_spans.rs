@@ -9,7 +9,6 @@ use crate::config::StyleEdition;
 use crate::config::file_lines::FileLines;
 use crate::coverage::transform_missing_snippet;
 use crate::shape::{Indent, Shape};
-use crate::source_map::LineRangeUtils;
 use crate::utils::{count_lf_crlf, count_newlines, last_line_width, mk_sp};
 use crate::visitor::FmtVisitor;
 
@@ -71,7 +70,7 @@ impl<'a> FmtVisitor<'a> {
             this.push_str(last_snippet.trim_end());
             if last_snippet == snippet
                 && !this.output_at_start()
-                && !out_of_file_lines_range!(this, mk_sp(this.last_pos, end))
+                && !this.psess.outside_file_lines(this.config, mk_sp(this.last_pos, end))
             {
                 // No new lines in the snippet.
                 this.push_str("\n");
@@ -109,14 +108,14 @@ impl<'a> FmtVisitor<'a> {
 
         // Do nothing for spaces in the beginning of the file
         if start == BytePos(0)
-            && end.0 as usize == snippet.len()
+            && end.to_usize() == snippet.len()
             && snippet.trim().is_empty()
-            && !out_of_file_lines_range!(self, span)
+            && !self.psess.outside_file_lines(self.config, span)
         {
             return;
         }
 
-        if snippet.trim().is_empty() && !out_of_file_lines_range!(self, span) {
+        if snippet.trim().is_empty() && !self.psess.outside_file_lines(self.config, span) {
             // Keep vertical spaces within range.
             self.push_vertical_spaces(count_newlines(snippet));
             process_last_snippet(self, "", snippet);

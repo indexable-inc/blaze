@@ -7,6 +7,7 @@
 //! a `>>`), is an error, as a fragment rustc cannot parse is.
 
 use core::cell::Cell;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use parser::{PrefixEntryPoint, Step, TopEntryPoint};
@@ -18,7 +19,7 @@ use crate::ast::tokenstream::{TokenStream, TokenTree};
 use crate::ast::{self, ThinVec};
 use crate::parse::lower::{DelimIndex, Lower};
 use crate::parse::session::ParseSess;
-use crate::span::{Ident, Span, kw};
+use crate::span::{BytePos, Ident, Pos, Span, kw};
 
 /// What `eat`, `check` and `expect` look for: rustc's `ExpTokenPair` and `ExpKeywordPair`.
 #[derive(Clone, Copy)]
@@ -58,7 +59,7 @@ pub(crate) use exp;
 #[derive(Debug)]
 pub(crate) struct PErr {
     pub(crate) span: Span,
-    pub(crate) message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl PErr {
@@ -108,7 +109,7 @@ impl<'a> Parser<'a> {
         flatten(stream, &mut tokens);
         let delims = Rc::new(DelimIndex::new(stream));
         let bytes = tokens.first().zip(tokens.last()).map_or(0, |(first, last)| {
-            last.span.hi().0.saturating_sub(first.span.lo().0) as usize
+            BytePos(last.span.hi().0.saturating_sub(first.span.lo().0)).to_usize()
         });
         let dummy = Token::new(TokenKind::Eof, Span::default());
         let mut parser = Parser {
@@ -175,10 +176,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn err(&self, message: &'static str) -> PErr {
+    fn err(&self, message: impl Into<Cow<'static, str>>) -> PErr {
         PErr {
             span: self.token.span,
-            message,
+            message: message.into(),
         }
     }
 
@@ -301,7 +302,7 @@ impl<'a> Parser<'a> {
                 .span
                 .hi();
             let text = file.snippet(Span::with_root_ctxt(lo, end))
-                .map_err(|_| self.err("a macro argument outside its file"))?;
+                .map_err(|cause| self.err(format!("macro argument outside its file: {cause:?}")))?;
             let remaining = self.remaining_bytes.get().checked_sub(text.len())
                 .ok_or_else(|| self.err("macro fragment parsing budget exhausted"))?;
             self.remaining_bytes.set(remaining);
@@ -309,12 +310,14 @@ impl<'a> Parser<'a> {
             let input = lexed.to_input(ra_edition);
             let output = prefix.parse(&input);
             let mut consumed = 0usize;
-            let mut failed = false;
+            let mut failure = None;
             for step in output.iter() {
                 match step {
                     Step::Token { n_input_tokens, .. } => consumed += usize::from(n_input_tokens),
                     Step::FloatSplit { .. } => consumed += 1,
-                    Step::Error { .. } => failed = true,
+                    Step::Error { msg } => {
+                        failure.get_or_insert(msg);
+                    }
                     Step::Enter { .. } | Step::Exit => {}
                 }
             }
@@ -322,7 +325,10 @@ impl<'a> Parser<'a> {
                 width = tokens.len().min(width.saturating_mul(2));
                 continue;
             }
-            if failed || consumed == 0 {
+            if let Some(reason) = failure {
+                return Err(self.err(reason.to_owned()));
+            }
+            if consumed == 0 {
                 return Err(self.err("a fragment rust-analyzer could not parse"));
             }
             let Some(last) = (0..lexed.len())
@@ -331,8 +337,8 @@ impl<'a> Parser<'a> {
             else {
                 return Err(self.err("a fragment past the end"));
             };
-            if lexed.errors().any(|(i, _)| i <= last) {
-                return Err(self.err("a fragment that does not lex"));
+            if let Some((i, reason)) = lexed.errors().find(|&(i, _)| i <= last) {
+                return Err(self.err(format!("fragment token {i}: {reason}")));
             }
             let frag_end = lexed.text_range(last).end;
             let end_pos = lo.checked_add(frag_end)
@@ -345,17 +351,17 @@ impl<'a> Parser<'a> {
             break (fragment, self.pos + k, *token);
         };
         let parse = parse_ra(text, ra_edition, top)
-            .map_err(|_| self.err("a fragment rust-analyzer could not reparse"))?;
+            .map_err(|(at, reason)| self.err(format!("fragment byte {at}: {reason}")))?;
         let root = parse.root();
         if root.kind() == syntax::SyntaxKind::ERROR {
             return Err(self.err("a fragment rust-analyzer could not reparse"));
         }
         let lowering = Lower::new(lo, edition, &self.delims);
         let value = lower(&lowering, root);
-        if let Err(unsupported) = lowering.finish() {
-            let _ = unsupported;
-            return Err(self.err("a fragment blaze fmt cannot lower yet"));
-        }
+        lowering.finish().map_err(|unsupported| PErr {
+            span: unsupported.span,
+            message: Cow::Owned(unsupported.message),
+        })?;
         let value = value.ok_or_else(|| self.err("a fragment of another kind"))?;
 
         self.prev_token = prev_token;
@@ -448,7 +454,7 @@ impl<'a> Parser<'a> {
         if !self.eat(exp!(Pound)) {
             return Err(self.err("expected `#`"));
         }
-        let _ = self.eat(exp!(Bang));
+        self.eat(exp!(Bang));
         if self.token.kind != TokenKind::OpenBracket {
             return Err(self.err("expected `[`"));
         }
@@ -458,7 +464,7 @@ impl<'a> Parser<'a> {
 
     /// Steps over a `cfg` predicate: a path and its arguments, delimited or `= expr`.
     pub(crate) fn parse_attr_item(&mut self, _: ForceCollect) -> PResult<()> {
-        let _ = self.eat(exp!(Unsafe));
+        self.eat(exp!(Unsafe));
         self.parse_mod_path()?;
         if matches!(
             self.token.kind,
@@ -496,7 +502,7 @@ impl<'a> Parser<'a> {
             self.bump();
             return ast::MetaItemLit::from_token_lit(lit, span)
                 .map(ast::MetaItemInner::Lit)
-                .map_err(|_| self.err("a literal that does not cook"));
+                .map_err(|cause| PErr { span, message: format!("invalid literal: {cause:?}").into() });
         }
         let lo = self.token.span;
         let path = self.parse_mod_path()?;
@@ -508,7 +514,7 @@ impl<'a> Parser<'a> {
             self.bump();
             ast::MetaItemKind::NameValue(
                 ast::MetaItemLit::from_token_lit(lit, span)
-                    .map_err(|_| self.err("a literal that does not cook"))?,
+                    .map_err(|cause| PErr { span, message: format!("invalid literal: {cause:?}").into() })?,
             )
         } else if self.eat(exp!(OpenParen)) {
             let mut items = ThinVec::new();

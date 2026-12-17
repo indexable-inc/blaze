@@ -134,11 +134,11 @@ impl Env<'_> {
 
     /// Appends the bytes the key hashes: a count, then each name and value length-prefixed.
     pub fn encode(&self, out: &mut GuardedVec<'_, u8>) {
-        out.extend_from_slice(&(self.vars.len() as u64).to_le_bytes());
+        out.extend_from_slice(&crate::wire_len(self.vars.len()).to_le_bytes());
         for (name, value) in self.vars.iter() {
-            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(&crate::wire_len(name.len()).to_le_bytes());
             out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            out.extend_from_slice(&crate::wire_len(value.len()).to_le_bytes());
             out.extend_from_slice(value.as_bytes());
         }
     }
@@ -235,11 +235,11 @@ fn config<'a>(given: &Given<'_, '_>, digits: &'a mut [u8; 16]) -> &'a str {
         .part(given.seen.folder().as_bytes())
         .part(given.host.as_bytes())
         .part(given.target.as_bytes())
-        .update(&(given.features.len() as u64).to_le_bytes());
+        .update(&crate::wire_len(given.features.len()).to_le_bytes());
     for feature in given.features {
         hasher.part(feature.as_bytes());
     }
-    hasher.update(&(given.target_cfg.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(given.target_cfg.len()).to_le_bytes());
     for atom in given.target_cfg {
         hasher.part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|v| v.as_bytes()));
     }

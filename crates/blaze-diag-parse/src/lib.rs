@@ -117,8 +117,11 @@ pub fn parse_inline_markdown_in<'a>(
     let mut plain = 0;
     let mut i = 0;
     while let Some(&byte) = bytes.get(i) {
-        while candidates.last().is_some_and(|&(start, _, _)| start < i) {
-            let _ = candidates.pop();
+        // Discard delimiters inside the token just consumed in one truncation.
+        let skipped = candidates.iter().rev().take_while(|&&(start, _, _)| start < i).count();
+        if skipped != 0 {
+            let keep = candidates.len() - skipped;
+            candidates.truncate(keep);
         }
         let flush_plain = |out: &mut Vec<MdInline>| {
             out.reserve(2);
@@ -437,13 +440,14 @@ fn parse_summary_line(trimmed: &str) -> Option<ClassifiedLine<'_>> {
         if noun != expected {
             return None;
         }
-        let _ = fields.next();
+        fields.next()?;
         Some(!significant.is_empty())
     };
     let failed = count("failure", "failures") == Some(true);
     let errors = count("error", "errors")?;
-    let _ = count("warning", "warnings");
-    let _ = count("fix", "fixes");
+    // Validate the optional suffix in order. Neither count changes error severity.
+    let _warnings = count("warning", "warnings");
+    let _fixes = count("fix", "fixes");
     if fields.next().is_some() {
         return None;
     }

@@ -133,7 +133,7 @@ pub(crate) fn host_tool_policy() -> ContentId {
 }
 
 pub(crate) fn hash_host_tools(hasher: &mut Hasher, tools: &[HostToolKey<'_>]) {
-    hasher.update(&(tools.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(tools.len()).to_le_bytes());
     if !tools.is_empty() {
         hasher.id(&host_tool_policy());
     }
@@ -191,7 +191,10 @@ pub fn base(inputs: &KeyInputs<'_>, scratch: &mut crate::guarded::GuardedVec<'_,
         .part(scratch)
         .id(&inputs.answers)
         .id(&print_answers())
-        .update(&[inputs.c_mode as u8])
+        .update(&[match inputs.c_mode {
+            CMode::Deferred => 0,
+            CMode::Built => 1,
+        }])
         .update(&l.fuel.to_le_bytes())
         .update(&l.memory.to_le_bytes())
         .update(&l.out_dir_bytes.to_le_bytes())

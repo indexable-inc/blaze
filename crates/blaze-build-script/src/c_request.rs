@@ -22,6 +22,7 @@
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::ContentId;
 use blaze_own::cap::{String, Vec};
+use blaze_own::blaze_int::{Narrowed, idx, len32};
 use blaze_own::{Alloc, DropWith};
 use blaze_spawn::{Input, MACHINE_V1, Personality, RequestError, SpawnRequest, Tool};
 
@@ -75,7 +76,7 @@ pub struct ArgAt {
 impl ArgAt {
     /// The argument's text in the request text it came from; `None` if `argv_nul` is another text.
     pub fn text<'t>(&self, argv_nul: &'t str) -> Option<&'t str> {
-        argv_nul.get(self.start as usize..self.end as usize)
+        argv_nul.get(idx(self.start)..idx(self.end))
     }
 }
 
@@ -95,7 +96,7 @@ pub enum RequestRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CRequestError {
     /// Argument offsets must fit the record's u32 byte ranges.
-    TooLong,
+    TooLong(Narrowed),
     /// Response-file contents are not part of the recorded argument list.
     ResponseFile { arg: ArgAt },
     /// The request text holds no program.
@@ -127,7 +128,7 @@ impl core::fmt::Display for Shown<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let text = |at: &ArgAt| at.text(self.argv_nul).unwrap_or("<argument of another request>");
         match self.error {
-            CRequestError::TooLong => f.write_str("the deferred C request exceeds the u32 byte limit"),
+            CRequestError::TooLong(source) => write!(f, "the deferred C request exceeds the u32 byte limit: {source}"),
             CRequestError::ResponseFile { arg } => write!(f, "argument {} `{}` requires response-file expansion", arg.index, text(arg)),
             CRequestError::Empty => f.write_str("a deferred C request holds no program (W4)"),
             CRequestError::NotCTool { program } => {
@@ -226,7 +227,8 @@ fn rule(error: &RequestError) -> RequestRule {
 /// Makes one `Outputs::c_requests` entry (argv joined by NUL) a spawn request for the
 /// deterministic sandbox. Pure: the same text and context give the same request, so one key.
 pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequestError> using alloc: Alloc<'_> {
-    u32::try_from(argv_nul.len()).map_err(|_| CRequestError::TooLong)?;
+    let offset = |n| len32(n).map_err(CRequestError::TooLong);
+    offset(argv_nul.len())?;
     let mut start = 0usize;
     let mut argument_count = 0usize;
     let mut program: Option<(ArgAt, &str)> = None;
@@ -241,9 +243,9 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
     for (index, text) in argv_nul.split('\0').enumerate() {
         let end = start + text.len();
         let place = ArgAt {
-            index: u32::try_from(index).map_err(|_| CRequestError::TooLong)?,
-            start: u32::try_from(start).map_err(|_| CRequestError::TooLong)?,
-            end: u32::try_from(end).map_err(|_| CRequestError::TooLong)?,
+            index: offset(index)?,
+            start: offset(start)?,
+            end: offset(end)?,
         };
         start = end + 1;
         if index == 0 {

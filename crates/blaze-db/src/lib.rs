@@ -37,10 +37,12 @@ mod tests;
 use core::alloc::Allocator;
 
 use blaze_own::planted::{NoPlant, Planted};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_sql::Checked;
 use blaze_sql::ast::Statement;
 use blaze_sql::schema::{Schema, Table};
 use bstd::storage::BlockDriver;
+use bstd::safety::ScopeGuard;
 
 pub use crate::catalog::{Catalog, CatalogColumn, CatalogIndex, CatalogTable};
 pub use crate::error::DbError;
@@ -52,6 +54,11 @@ pub use crate::pager::{
 };
 pub use crate::plan::{AccessKind, ExecStats, JoinStrategy, QueryPlan};
 pub use crate::record::{MAX_KEY_BYTES, MAX_ROW_BYTES, ROW_MAGIC, Value};
+
+/// Keep teardown paired with the allocator through every early return.
+fn scratch<'a, T: 'a>(alloc: Alloc<'a>) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a> {
+    LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<T>| v.drop_with(alloc))
+}
 
 /// Single-owner embedded SQL database directly over raw 4 KiB [`BlockDriver`] blocks.
 pub struct Database<D: BlockDriver, A: Allocator + Copy> {
@@ -181,7 +188,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         self.with_auto_tx(|db| {
             db.catalog.create_schema(schema, db.alloc)?;
             let old_root = db.pager.catalog_root_pba();
-            let _ = db.catalog.save(&mut db.pager, old_root)?;
+            db.catalog.save(&mut db.pager, old_root)?;
             Ok(())
         })
     }
@@ -317,19 +324,22 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         Ok(())
     }
 
+    fn rollback_if_possible(&mut self) {
+        if self.pager.rollback_if_possible() {
+            self.catalog = self.committed_catalog.clone_in(self.alloc);
+        }
+    }
+
     fn with_auto_tx<R>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<R, DbError>,
     ) -> Result<R, DbError> {
         self.begin_raw()?;
-        let result = f(self).and_then(|res| {
-            self.commit_planted(NoPlant)?;
-            Ok(res)
-        });
-        if result.is_err() && self.pager.can_rollback() {
-            self.rollback_raw()?;
-        }
-        result
+        let mut db = ScopeGuard::new(self, Self::rollback_if_possible);
+        let result = f(&mut **db)?;
+        db.commit_planted(NoPlant)?;
+        db.defuse();
+        Ok(result)
     }
 }
 
@@ -367,9 +377,9 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
     pub fn create_table(&mut self, table: &Table<'_>) -> Result<(), DbError> {
         self.db.pager.require_active()?;
         let res = (|| {
-            let _ = self.db.catalog.create_table(table, self.db.alloc)?;
+            self.db.catalog.create_table(table, self.db.alloc)?;
             let old_root = self.db.pager.catalog_root_pba();
-            let _ = self.db.catalog.save(&mut self.db.pager, old_root)?;
+            self.db.catalog.save(&mut self.db.pager, old_root)?;
             Ok(())
         })();
         if res.is_err() {
@@ -399,7 +409,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
             )?;
             exec::backfill_index(&mut self.db.pager, &mut self.db.catalog, idx_id)?;
             let old_root = self.db.pager.catalog_root_pba();
-            let _ = self.db.catalog.save(&mut self.db.pager, old_root)?;
+            self.db.catalog.save(&mut self.db.pager, old_root)?;
             Ok(())
         })();
         if res.is_err() {
@@ -418,11 +428,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
 
     /// Atomically commits this transaction through the [`Planted<PagerPlant>`] seam.
     pub fn commit_planted<P: Planted<PagerPlant>>(self, plant: P) -> Result<u64, DbError> {
-        let result = self.db.commit_planted(plant);
-        if result.is_err() && self.db.pager.can_rollback() {
-            self.db.rollback_raw()?;
-        }
-        result
+        self.db.commit_planted(plant)
     }
 
     /// Explicitly rolls back all uncommitted mutations in O(dirty_pages).
@@ -433,9 +439,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
 
 impl<D: BlockDriver, A: Allocator + Copy> Drop for Tx<'_, D, A> {
     fn drop(&mut self) {
-        if self.db.pager.can_rollback() {
-            let _ = self.db.rollback_raw();
-        }
+        self.db.rollback_if_possible();
     }
 }
 

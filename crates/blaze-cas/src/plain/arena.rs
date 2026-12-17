@@ -45,7 +45,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::{AppendVec, Kept, MemError, OsError, Tag as MemTag};
-use blaze_own::{Arc, Share, Vec};
+use blaze_own::{AllocFailure, Arc, DropWith, Erased, LinearGuard, Share, cap::Vec, replace_linear};
 
 use super::lent::LentError;
 
@@ -67,7 +67,7 @@ pub enum Visibility {
 
 /// Default block capacity of one slab: a segment's bound ([`blaze_keyed::store::SEGMENT_MOST`],
 /// 4 GiB). Reserved, with pages committed as records arrive.
-pub(super) const ARENA_BLOCKS: usize = (blaze_keyed::store::SEGMENT_MOST / 16) as usize;
+pub(super) const ARENA_BLOCKS: usize = blaze_int::Cast::<u64, usize>::narrow_or_stop(blaze_keyed::store::SEGMENT_MOST / 16);
 /// At most this many records of one arena (rule 18: a table has a cap): 16 Mi, a record of
 /// at least one block each fills `ARENA_BLOCKS` at 256 bytes a record on average.
 pub(super) const ARENA_RECORDS: usize = 1 << 24;
@@ -88,6 +88,8 @@ impl ArenaCaps {
 /// A shared arena's memory failure, retained by value in a cloneable `LentError`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArenaMemError {
+    Allocation(AllocFailure),
+    Narrow(core::num::TryFromIntError),
     Reserve { tag: MemTag, bytes: usize, os: OsError },
     Commit { tag: MemTag, bytes: usize, os: OsError },
     Exhausted { tag: MemTag, reserved: usize, wanted: usize },
@@ -110,6 +112,8 @@ impl From<MemError> for ArenaMemError {
 impl fmt::Display for ArenaMemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let error = match *self {
+            Self::Allocation(failure) => return fmt::Display::fmt(&failure, f),
+            Self::Narrow(failure) => return fmt::Display::fmt(&failure, f),
             Self::Reserve { tag, bytes, os } => MemError::Reserve { tag, bytes, os },
             Self::Commit { tag, bytes, os } => MemError::Commit { tag, bytes, os },
             Self::Exhausted { tag, reserved, wanted } => MemError::Exhausted { tag, reserved, wanted },
@@ -123,6 +127,8 @@ impl fmt::Display for ArenaMemError {
 impl core::error::Error for ArenaMemError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            Self::Allocation(failure) => Some(failure),
+            Self::Narrow(failure) => Some(failure),
             Self::Reserve { os, .. } | Self::Commit { os, .. } | Self::Evict { os, .. } => Some(os),
             Self::Exhausted { .. } | Self::TooLarge { .. } => None,
         }
@@ -210,7 +216,7 @@ impl Arena {
     /// only the final `< 16` byte tail block: returns its first block. The one writer is the
     /// `Lent`'s thread (`AppendVec::writer` stops a second).
     pub(super) fn append(&self, parts: &[&[u8]], total: usize) -> Result<u32, LentError> {
-        let need = ceil_ratio!(total, 16).max(1);
+        let need = crate::ceil_ratio(total, 16).max(1);
         let wanted_bytes = need.saturating_mul(16);
         let mut writer = self.blocks.writer();
         let start = self.blocks.len();
@@ -250,11 +256,12 @@ impl Arena {
     /// watermark; `u32::MAX` for the owner, which reads all it published).
     pub(super) fn bytes(&self, upto: u32, block: u32, len: u32) -> Option<&[u8]> {
         let all = self.blocks.as_slice();
-        let seen = all.get(..(upto as usize).min(all.len()))?;
-        let need = ceil_ratio!(len as usize, 16).max(1);
-        let start = block as usize;
+        let seen = all.get(..upto.widen_to::<usize>().min(all.len()))?;
+        let len = len.widen_to::<usize>();
+        let need = crate::ceil_ratio(len, 16).max(1);
+        let start = block.widen_to::<usize>();
         let blocks = seen.get(start..start.checked_add(need)?)?;
-        blaze_own::pod::as_bytes_slice(blocks).get(..len as usize)
+        blaze_own::pod::as_bytes_slice(blocks).get(..len)
     }
 
     /// `sorted` (entries sorted by key, of records whose blocks are published) sealed as one
@@ -271,7 +278,9 @@ impl Arena {
         if published.widen_to::<usize>() >= self.caps.runs {
             return Err(LentError::ArenaReserve { what: "runs past those reserved", wanted: 1, why: None });
         }
-        let len = u32::try_from(count).map_err(|_| LentError::ArenaReserve { what: "record entries in one run", wanted: count, why: None })?;
+        let len = u32::try_from(count).map_err(|failure| LentError::ArenaReserve {
+            what: "record entries in one run", wanted: count, why: Some(ArenaMemError::Narrow(failure)),
+        })?;
         // Reserve the run slot before appending entries. If their commit fails, this slot
         // stays invisible to readers and can be reused by the next snapshot take.
         if self.runs.len() == published {
@@ -293,13 +302,13 @@ impl Arena {
     /// The entry of `key` in the runs below `upto`, newest run first.
     pub(super) fn find(&self, upto: u32, key: &[u8; 32]) -> Option<RunEntry> {
         // The runs first: their entries were published before them.
-        let visible = upto.min(self.runs()) as usize;
+        let visible = upto.min(self.runs()).widen_to::<usize>();
         let runs = self.runs.as_slice().get(..visible)?;
         let entries = self.entries.as_slice();
         for run in runs.iter().rev() {
             let len = run.len.load(Ordering::Relaxed);
-            let start = run.start as usize;
-            let one = entries.get(start..start.checked_add(len as usize)?)?;
+            let start = run.start.widen_to::<usize>();
+            let one = entries.get(start..start.checked_add(len.widen_to::<usize>())?)?;
             if let Ok(at) = one.binary_search_by(|entry| entry.key.cmp(key)) {
                 return one.get(at).copied();
             }
@@ -326,7 +335,15 @@ impl SlabView {
 
 enum ArenaViewSlabs {
     One(SlabView),
-    Many(Vec<SlabView, Kept>),
+    Many { views: Vec<SlabView>, alloc: Kept },
+}
+
+impl Drop for ArenaViewSlabs {
+    fn drop(&mut self) {
+        if let Self::Many { views, alloc } = self {
+            replace_linear(views, Vec::new()).drop_with_fn(*alloc, drop);
+        }
+    }
 }
 
 /// What a snapshot sees of its shared slabs at the take, in creation order.
@@ -340,13 +357,16 @@ impl ArenaView {
             [] => return Ok(None),
             [slab] => ArenaViewSlabs::One(SlabView::of(slab)),
             [_, _, ..] => {
-                let mut views = Vec::try_with_capacity_in(slabs.len(), alloc).map_err(|_| LentError::Arena {
-                    bytes: slabs.len().saturating_mul(core::mem::size_of::<SlabView>()),
+                let owner = Erased::new(alloc);
+                let views = with (alloc = owner.handle()) { Vec::try_with_capacity(slabs.len()) };
+                let views = views.map_err(|failure| LentError::ArenaReserve {
+                    what: "snapshot slab views", wanted: slabs.len(), why: Some(ArenaMemError::Allocation(failure)),
                 })?;
-                for slab in slabs {
-                    views.push(SlabView::of(slab));
+                let mut views = LinearGuard::new(views, |v: Vec<SlabView>| v.drop_with(owner.handle()));
+                with (alloc = owner.handle()) {
+                    views.extend_from_iter(slabs.iter().map(SlabView::of));
                 }
-                ArenaViewSlabs::Many(views)
+                ArenaViewSlabs::Many { views: LinearGuard::dismiss(views), alloc }
             }
         };
         Ok(Some(Self { slabs }))
@@ -355,7 +375,7 @@ impl ArenaView {
     fn views(&self) -> &[SlabView] {
         match &self.slabs {
             ArenaViewSlabs::One(slab) => core::slice::from_ref(slab),
-            ArenaViewSlabs::Many(slabs) => slabs.as_slice(),
+            ArenaViewSlabs::Many { views, .. } => views.as_slice(),
         }
     }
 
@@ -365,7 +385,7 @@ impl ArenaView {
     pub(super) fn short(mut self) -> Self {
         let slabs = match &mut self.slabs {
             ArenaViewSlabs::One(slab) => core::slice::from_mut(slab),
-            ArenaViewSlabs::Many(slabs) => slabs.as_mut_slice(),
+            ArenaViewSlabs::Many { views, .. } => views.as_mut_slice(),
         };
         if let Some(last) = slabs.iter_mut().rfind(|slab| slab.blocks != 0) {
             last.blocks -= 1;

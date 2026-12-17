@@ -656,6 +656,10 @@ pub enum Refused {
     NoCommit,
     /// A file of `.git` that is not what git writes.
     Malformed(GitFile),
+    /// A text field starting at `at` is invalid UTF-8.
+    FileUtf8 { file: GitFile, at: usize, why: core::str::Utf8Error },
+    /// A literal in a date or log format was split inside a character.
+    FormatUtf8(core::str::Utf8Error),
     /// A `gitdir:` or `commondir` leading outside the served tree.
     Outside(GitFile),
     /// An object-store file that is not what git writes, at this byte.
@@ -675,6 +679,7 @@ pub enum Refused {
     TooManyPacks,
     /// A commit date outside the years 0 to 9999.
     DateOutOfRange,
+    DateConversion(core::num::TryFromIntError),
     /// An unsupported `--date=<mode>` value (e.g. `relative`, `local`).
     DateMode,
     /// An unsupported `--date=format:` strftime specifier (its first two bytes).
@@ -686,6 +691,7 @@ pub enum Refused {
     FormatTooLong,
     /// `.git/index` is not what git writes, at this byte.
     IndexMalformed { at: u64 },
+    IndexSize { at: usize, why: core::num::TryFromIntError },
     /// Too many index entries or worktree names, or too many decoded index path bytes.
     TooManyEntries,
     WorktreeDepth,
@@ -733,6 +739,8 @@ impl core::fmt::Display for Refused {
             Refused::NoRepository => f.write_str("the script asked from a folder outside the served tree, where no `.git` can be looked for"),
             Refused::NoCommit => f.write_str("HEAD names no commit (an unborn branch, or a ref neither loose nor packed)"),
             Refused::Malformed(file) => write!(f, "the {file:?} file of `.git` is not what git writes"),
+            Refused::FileUtf8 { file, at, why } => write!(f, "the {file:?} field at byte {at} is invalid UTF-8: {why}"),
+            Refused::FormatUtf8(why) => write!(f, "invalid git format literal: {why}"),
             Refused::Outside(file) => write!(f, "the {file:?} file of `.git` leads outside the served tree"),
             Refused::Store { file, at, why } => write!(f, "{file:?} is not what git writes at byte {at}: {why:?}"),
             Refused::Commit { commit, at, why } => write!(f, "the commit {commit} is not what git writes at byte {at} of its body: {why:?}"),
@@ -743,6 +751,7 @@ impl core::fmt::Display for Refused {
             Refused::NestedAlternates => f.write_str("an alternate object folder with alternates of its own (followed one level)"),
             Refused::TooManyPacks => f.write_str("more than 1024 packs"),
             Refused::DateOutOfRange => f.write_str("a commit date outside the years 0 to 9999"),
+            Refused::DateConversion(why) => write!(f, "a commit date component is out of range: {why}"),
             Refused::DateMode => f.write_str("an unsupported `--date=` mode (answered: default, short, iso, iso-strict, unix, raw, format:<strftime>)"),
             Refused::DateFormat(bytes) => {
                 f.write_str("the `--date=format:` specifier `%")?;
@@ -765,6 +774,7 @@ impl core::fmt::Display for Refused {
             }
             Refused::FormatTooLong => f.write_str("a `log` format longer than 32 pieces"),
             Refused::IndexMalformed { at } => write!(f, "`.git/index` is not what git writes at byte {at}"),
+            Refused::IndexSize { at, why } => write!(f, "`.git/index` extension size at byte {at} is out of range: {why}"),
             Refused::TooManyEntries => f.write_str("more than 4194304 index entries or worktree names, or over 256 MiB of decoded index paths"),
             Refused::WorktreeDepth => f.write_str("more than 128 levels of worktree directories"),
             Refused::IgnoreMatchLimit => f.write_str("an ignore pattern exceeded the matching work limit"),
@@ -802,7 +812,7 @@ impl Answer<'_> {
     pub fn digest_bytes(&self, out: &mut Vec<u8>) using alloc: Alloc<'_> {
         out.extend_from_slice(&self.code.to_le_bytes());
         for part in [self.stdout.as_bytes(), self.stderr.as_bytes()] {
-            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            out.extend_from_slice(&crate::wire_len(part.len()).to_le_bytes());
             out.extend_from_slice(part);
         }
     }
@@ -810,7 +820,7 @@ impl Answer<'_> {
 
 /// Both log and date formats split UTF-8 at ASCII `%`, so each literal run is whole text.
 pub(crate) fn flush_literal(out: &mut CapString, run: &mut Scratch<'_, u8>) -> Result<(), Refused> using alloc: Alloc<'_> {
-    let text = core::str::from_utf8(run).map_err(|_| Refused::CannotAnswerYet)?;
+    let text = core::str::from_utf8(run).map_err(Refused::FormatUtf8)?;
     out.push_str(text);
     run.clear();
     Ok(())
@@ -829,8 +839,8 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
     if let Vcs::Fetched(commit) = vcs {
         // The served files are exactly the commit's tree (digest-verified at fetch), and a
         // fetched source is checked out detached at the lock's commit.
-        let hex = commit.hex();
-        let hex = core::str::from_utf8(&hex).map_err(|_| Refused::Malformed(GitFile::Head))?;
+        let mut digits = [0; 40];
+        let hex = blaze_hex::encode_array_str(&commit.0, &mut digits);
         return match question {
             Question::Version => Ok(ok(VERSION)),
             Question::InsideWorkTree => Ok(ok("true")),
@@ -895,9 +905,10 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             let commit = head_commit(&repo, files)?;
             let mut store = crate::git_objects::Store::open(&repo.common.0, files)?;
             let len = store.abbrev_min(&commit, min_len, files)?;
-            let hex = commit.hex();
+            let mut digits = [0; 40];
+            let hex = blaze_hex::encode_array_str(&commit.0, &mut digits);
             let prefix = hex.get(..len).ok_or(Refused::Malformed(GitFile::Head))?;
-            return Ok(ok(core::str::from_utf8(prefix).map_err(|_| Refused::Malformed(GitFile::Head))?));
+            return Ok(ok(prefix));
         }
         Question::Log(Ok(format)) => {
             let commit = head_commit(&repo, files)?;
@@ -943,9 +954,10 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             // documentation: "Show uniquely abbreviated commit object as fallback").
             let mut store = crate::git_objects::Store::open(&repo.common.0, files)?;
             let len = store.abbrev(&commit, files)?;
-            let hex = commit.hex();
+            let mut digits = [0; 40];
+            let hex = blaze_hex::encode_array_str(&commit.0, &mut digits);
             let prefix = hex.get(..len).ok_or(Refused::Malformed(GitFile::Head))?;
-            let answer = ok(core::str::from_utf8(prefix).map_err(|_| Refused::Malformed(GitFile::Head))?);
+            let answer = ok(prefix);
             if !dirty {
                 return Ok(answer);
             }
@@ -1176,7 +1188,7 @@ fn common_dir<'a>(gitdir: &str, files: &mut impl GitFiles) -> Result<Guarded<'a,
 
 /// Strip only the record terminator. Whitespace can be part of a directory name.
 fn single_line(bytes: &[u8], file: GitFile) -> Result<&str, Refused> {
-    let text = core::str::from_utf8(bytes).map_err(|_| Refused::Malformed(file))?;
+    let text = core::str::from_utf8(bytes).map_err(|why| Refused::FileUtf8 { file, at: 0, why })?;
     let line = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
     if line.is_empty() || line.bytes().any(|b| b.is_ascii_control()) {
         return Err(Refused::Malformed(file));
@@ -1293,7 +1305,7 @@ pub(crate) fn packed_has_tags(bytes: &[u8]) -> Result<bool, Refused> {
 /// Validate all records before answering, even when the requested name appears first.
 fn packed_refs<'a>(bytes: &'a [u8], wanted: Option<&str>) -> Result<(Option<&'a str>, bool), Refused> {
     let malformed = Refused::Malformed(GitFile::PackedRefs);
-    let text = core::str::from_utf8(bytes).map_err(|_| malformed)?;
+    let text = core::str::from_utf8(bytes).map_err(|why| Refused::FileUtf8 { file: GitFile::PackedRefs, at: 0, why })?;
     // A truncated refname can itself be a valid refname.
     if !text.is_empty() && !text.ends_with('\n') {
         return Err(malformed);

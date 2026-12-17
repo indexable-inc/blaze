@@ -7,8 +7,8 @@
 //! (`ReadKind::Env`, `IncludeStr`, `IncludeBytes` with the value's digest), so a changed output
 //! invalidates exactly the items that read it; no machine path enters a key (rule 25).
 
-use crate::outputs::OutputsRef;
-use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
+use crate::outputs::{OutputsRef, StoredWhy};
+use blaze_expand::{BlazeEdition, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_own::Alloc;
 
 /// `inner` with the outputs of the crate's build script `out` laid over it, read in place from
@@ -38,6 +38,10 @@ impl<C: ExpandCx> ExpandCx for ScriptCx<'_, C> {
         self.inner.cfg_version_enabled()
     }
 
+    fn blaze_edition(&self) -> Option<BlazeEdition> {
+        self.inner.blaze_edition()
+    }
+
     fn include(&self, path: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {
         let Some(file) = self.out.file_at(path) else {
             return self.inner.include(path, how);
@@ -45,7 +49,14 @@ impl<C: ExpandCx> ExpandCx for ScriptCx<'_, C> {
         // A stored file (a native script's `OUT_DIR` file) is read from the record's file area,
         // this one file only; one it cannot read is an unreadable include, never no file.
         Ok(match file {
-            Some(file) => Included::Bytes(self.out.bytes_of(file).map_err(|_| HostError { ask: HostAsk::Include, why: HostWhy::Unreadable })?),
+            Some(file) => Included::Bytes(self.out.bytes_of(file).map_err(|error| {
+                // ExpandCx has one category for unreadable includes. Keep the
+                // storage reasons exhaustive so a new refusal needs a decision.
+                let why = match error.why {
+                    StoredWhy::NoArea | StoredWhy::NotThere | StoredWhy::Length { .. } | StoredWhy::Unreadable => HostWhy::Unreadable,
+                };
+                HostError { ask: HostAsk::Include, why }
+            })?),
             None => Included::Missing,
         })
     }

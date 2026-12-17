@@ -29,7 +29,7 @@ use crate::pairs::{PairParts, rewrite_all_pairs, rewrite_pair};
 use crate::range::rewrite_range;
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
 use crate::shape::{Indent, Shape};
-use crate::source_map::{LineRangeUtils, SpanUtils};
+use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::stmt;
 use crate::string::{StringFormat, rewrite_string};
@@ -100,7 +100,7 @@ pub(crate) fn format_expr(
     context: &RewriteContext<'_>,
     shape: Shape,
 ) -> RewriteResult {
-    skip_out_of_file_lines_range_err!(context, expr.span);
+    context.check_file_lines(expr.span)?;
 
     if contains_skip(&*expr.attrs) {
         return Ok(context.snippet(expr.span()).to_owned());
@@ -149,8 +149,13 @@ pub(crate) fn format_expr(
         }
         ast::ExprKind::Paren(ref subexpr) => rewrite_paren(context, subexpr, shape, expr.span),
         ast::ExprKind::Binary(op, ref lhs, ref rhs) => {
-            // FIXME: format comments between operands and operator
-            rewrite_all_pairs(expr, shape, context).or_else(|_| {
+            rewrite_all_pairs(expr, shape, context).or_else(|err| {
+                // The generic pair layout emits only the infix token between operands.
+                if op.node == ast::BinOpKind::Pipe
+                    && contains_comment(context.snippet(lhs.span.between(rhs.span)))
+                {
+                    return Err(err);
+                }
                 rewrite_pair(
                     &**lhs,
                     &**rhs,
@@ -696,7 +701,7 @@ pub(crate) fn rewrite_cond(
         E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
         | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
         | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
-        | E::Match(_, _, MatchKind::Postfix)
+        | E::Match(_, _, MatchKind::Postfix { .. } | MatchKind::Pipe { .. })
         | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
         | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
         | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
@@ -1459,7 +1464,8 @@ fn rewrite_float_lit(
     let symbol = token_lit.symbol.as_str();
     let suffix = token_lit.suffix.as_ref().map(|s| s.as_str());
 
-    let float_parts = parse_float_symbol(symbol).map_err(|_| RewriteError::Unknown)?;
+    let float_parts = parse_float_symbol(symbol)
+        .map_err(|reason| RewriteError::InvalidFloat { reason, span })?;
     let FloatSymbolParts {
         integer_part,
         fractional_part,

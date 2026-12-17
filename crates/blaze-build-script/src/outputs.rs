@@ -302,7 +302,19 @@ impl NoteKind {
     fn code(self) -> u8 {
         match self {
             NoteKind::Unknown => 0,
-            NoteKind::Malformed(why) => 1 + why as u8,
+            NoteKind::Malformed(why) => match why {
+                Malformed::NoValue => 1,
+                Malformed::NotUtf8 => 2,
+                Malformed::Cfg => 3,
+                Malformed::Env => 4,
+                Malformed::LinkSearch => 5,
+                Malformed::LinkLib => 6,
+                Malformed::LinkArgBin => 7,
+                Malformed::Metadata => 8,
+                Malformed::Flags => 9,
+                Malformed::Control => 10,
+                Malformed::RerunPath => 11,
+            },
         }
     }
 
@@ -493,7 +505,7 @@ impl<'a> Outputs<'a> {
     /// Takes a file the script left in `OUT_DIR`, kept sorted by name, within `limits`.
     pub fn add_file(&mut self, name: &str, bytes: &[u8], limits: FileLimits, alloc: Alloc<'a>) -> Result<(), FileError> {
         self.room_for(name, limits)?;
-        let total = self.files.iter().map(|f| f.bytes.len() as u64).sum::<u64>() + bytes.len() as u64;
+        let total = self.files.iter().map(|f| crate::wire_len(f.bytes.len())).sum::<u64>() + crate::wire_len(bytes.len());
         if total > limits.bytes {
             return Err(FileError::TooLarge { bytes: total, limit: limits.bytes });
         }
@@ -561,7 +573,7 @@ impl<'a> Outputs<'a> {
         count(out, self.files.len());
         for file in self.files.iter() {
             text(out, &file.name);
-            out(&(file.bytes.len() as u64).to_le_bytes());
+            out(&crate::wire_len(file.bytes.len()).to_le_bytes());
             out(&file.bytes);
         }
         self.encode_tail(out);
@@ -598,8 +610,9 @@ impl<'a> Outputs<'a> {
         for (digest, bytes) in self.c_bytes.iter() {
             out(digest);
             out(&offset.to_le_bytes());
-            out(&(bytes.len() as u64).to_le_bytes());
-            offset += bytes.len() as u64;
+            let len = crate::wire_len(bytes.len());
+            out(&len.to_le_bytes());
+            offset += len;
         }
         for (_, bytes) in self.c_bytes.iter() {
             out(bytes);
@@ -628,7 +641,7 @@ impl<'a> Outputs<'a> {
         self.link_libs.iter().for_each(|it| text(out, it));
         count(out, self.link_search.len());
         for (kind, path) in self.link_search.iter() {
-            out(&[*kind as u8]);
+            out(&[kind.tag()]);
             text(out, path);
         }
         count(out, self.link_args.len());
@@ -682,7 +695,9 @@ pub enum RecordError {
     /// The bytes end inside an entry at `at`.
     Short { at: usize },
     /// A string at `at` is not UTF-8.
-    NotUtf8 { at: usize },
+    NotUtf8 { at: usize, source: core::str::Utf8Error },
+    /// The length encoded at `at` exceeds this host's address space.
+    Length { at: usize, value: u64 },
     /// A kind byte at `at` is none this layout has.
     Kind { at: usize },
     /// Bytes are left after the last section.
@@ -727,8 +742,8 @@ impl<'b> Cursor<'b> {
 
     pub(crate) fn text(&mut self) -> Result<&'b str, RecordError> {
         let at = self.at;
-        let len = usize::try_from(self.u32()?).map_err(|_| RecordError::Short { at })?;
-        core::str::from_utf8(self.take(len)?).map_err(|_| RecordError::NotUtf8 { at })
+        let len = blaze_own::blaze_int::idx(self.u32()?);
+        core::str::from_utf8(self.take(len)?).map_err(|source| RecordError::NotUtf8 { at, source })
     }
 
     /// A field printed in one instruction, never a NUL-separated request.
@@ -743,8 +758,15 @@ impl<'b> Cursor<'b> {
 
     fn blob(&mut self) -> Result<&'b [u8], RecordError> {
         let at = self.at;
-        let len = usize::try_from(self.u64()?).map_err(|_| RecordError::Short { at })?;
+        let len = record_len(self.u64()?, at)?;
         self.take(len)
+    }
+}
+
+fn record_len(value: u64, at: usize) -> Result<usize, RecordError> {
+    match usize::try_from(value) {
+        Ok(len) => Ok(len),
+        Err(_) => Err(RecordError::Length { at, value }),
     }
 }
 
@@ -815,7 +837,10 @@ fn stored_entry<'b>(cur: &mut Cursor<'b>) -> Result<StoredRef<'b>, RecordError> 
     let len = cur.u64()?;
     let at = cur.at;
     let mode = FileMode::of_word(cur.u32()?).ok_or(RecordError::Kind { at })?;
-    let sha256 = <&[u8; 32]>::try_from(cur.take(32)?).map_err(|_| RecordError::Short { at: cur.at })?;
+    let at = cur.at;
+    let Ok(sha256) = <&[u8; 32]>::try_from(cur.take(32)?) else {
+        return Err(RecordError::Short { at });
+    };
     Ok(StoredRef { name, len, mode, sha256 })
 }
 
@@ -982,7 +1007,7 @@ impl<'b> OutputsRef<'b> {
         // Walk the fixed-width index and the payload together. Verify each distinct
         // blob once, even if many states refer to it by digest.
         let mut index = cur;
-        let count = usize::try_from(n).map_err(|_| RecordError::Short { at: cur.at })?;
+        let count = blaze_own::blaze_int::idx(n);
         let size = count.checked_mul(C_BYTES_ENTRY).ok_or(RecordError::Short { at: cur.at })?;
         let c_bytes = cur.take(size)?;
         let c_blobs = cur.at;
@@ -991,8 +1016,9 @@ impl<'b> OutputsRef<'b> {
             let at = index.at;
             let digest = index.take(32)?;
             let from = index.u64()?;
-            let len = usize::try_from(index.u64()?).map_err(|_| RecordError::CInput { at })?;
-            if last.is_some_and(|last| last >= digest) || from != (cur.at - c_blobs) as u64 {
+            let len_at = index.at;
+            let len = record_len(index.u64()?, len_at)?;
+            if last.is_some_and(|last| last >= digest) || from != crate::wire_len(cur.at - c_blobs) {
                 return Err(RecordError::CInput { at });
             }
             if snap_digest(cur.take(len)?).as_slice() != digest {
@@ -1007,7 +1033,7 @@ impl<'b> OutputsRef<'b> {
         let mut inline = opened.files().peekable();
         for file in opened.stored() {
             while inline.peek().is_some_and(|(name, _)| *name < file.name) {
-                let _ = inline.next();
+                inline.next().ok_or(RecordError::OutDir { at: stored_at })?;
             }
             if inline.peek().is_some_and(|(name, _)| *name == file.name) {
                 return Err(RecordError::OutDir { at: stored_at });
@@ -1163,8 +1189,9 @@ impl<'b> OutputsRef<'b> {
             OutFileRef::Stored(stored) => {
                 let area = self.area.ok_or(StoredError { sha256: *stored.sha256, why: StoredWhy::NoArea })?;
                 let bytes = area.bytes(&stored)?;
-                if bytes.len() as u64 != stored.len {
-                    return Err(StoredError { sha256: *stored.sha256, why: StoredWhy::Length { found: bytes.len() as u64 } });
+                let found = crate::wire_len(bytes.len());
+                if found != stored.len {
+                    return Err(StoredError { sha256: *stored.sha256, why: StoredWhy::Length { found } });
                 }
                 Ok(bytes)
             }

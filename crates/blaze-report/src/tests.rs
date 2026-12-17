@@ -270,10 +270,13 @@ fn cbor_is_deterministic_and_in_key_order() {
     // Every struct declares its fields in deterministic CBOR's key order (the shorter key first,
     // then bytewise) and its value inserts them so: the writer has nothing to put in order.
     let keys = |order: Order| {
-        let mut keys = blaze_own::Vec::new_in(alloc);
+        use blaze_own::{DropWith, LinearGuard, cap};
+        let mut keys = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
         for visit in Walk::new_in(&value, order, alloc) {
             if let Visit::Key(_, key) = visit {
-                keys.push(key);
+                with alloc = alloc {
+                    keys.push(key);
+                }
             }
         }
         keys

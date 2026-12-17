@@ -480,7 +480,7 @@ impl<'s> Compile<'_, 's> {
         let mut h = Hasher::new(KEY_DOMAIN);
         h.part(RUSTC_V.as_bytes()).part(COMMIT_HASH.as_bytes()).part(self.target_or(host).as_bytes());
         let list = |h: &mut Hasher, label: &[u8], values: &[&str]| {
-            h.part(label).update(&(values.len() as u64).to_le_bytes());
+            h.part(label).update(&crate::wire_len(values.len()).to_le_bytes());
             for value in values {
                 h.part(value.as_bytes());
             }
@@ -494,7 +494,7 @@ impl<'s> Compile<'_, 's> {
         h.update(&[u8::from(self.codegen), u8::from(self.test), self.emits.0]);
         list(&mut h, b"cfg", &self.cfgs);
         list(&mut h, b"check-cfg", &self.check_cfgs);
-        h.part(b"flags").update(&(self.flags.len() as u64).to_le_bytes());
+        h.part(b"flags").update(&crate::wire_len(self.flags.len()).to_le_bytes());
         for (letter, value) in self.flags.iter() {
             h.update(&[*letter]).part(value.as_bytes());
         }
@@ -599,7 +599,8 @@ impl Rejection {
             Rejection::Table => out.push_str("error: the pinned nightly rejects this probe (blaze's table of answers)\n"),
             Rejection::RemovedFeature { .. } => out.push_str("error[E0557]: feature has been removed\n"),
             Rejection::UnknownFeature { at, len } => {
-                let Some(bytes) = snippet.get(at as usize..).and_then(|rest| rest.get(..len as usize)) else {
+                use blaze_own::blaze_int::idx;
+                let Some(bytes) = snippet.get(idx(at)..).and_then(|rest| rest.get(..idx(len))) else {
                     out.push_str("error[E0635]: unknown feature (range outside probe source)\n");
                     return out;
                 };
@@ -638,8 +639,11 @@ pub enum Open {
     CrateType,
     /// The `future` edition (unstable: needs `-Z unstable-options`).
     Edition,
-    /// The snippet is not UTF-8, or a comment does not end.
+    /// The snippet has malformed comment or attribute syntax.
     Text,
+    Utf8(core::str::Utf8Error),
+    /// A feature's span cannot fit its wire representation.
+    FeatureRange { at: usize, len: usize },
     /// Decided accepted if the toolchain ships this crate for the target, and the table holds
     /// no [`ships_key`] row saying it does (no sysroot of that target was handed).
     Sysroot(Needs),
@@ -655,7 +659,9 @@ impl Open {
             Open::Flag => "unmodeled compiler flag",
             Open::CrateType => "unmodeled crate type",
             Open::Edition => "future edition",
-            Open::Text => "non-UTF-8 or unterminated comment",
+            Open::Text => "malformed attribute or unterminated comment",
+            Open::Utf8(_) => "non-UTF-8 snippet",
+            Open::FeatureRange { .. } => "feature byte range exceeds u32",
             Open::Sysroot(_) => "missing sysroot ships row",
         }
     }
@@ -690,7 +696,10 @@ pub fn decide(compile: &Compile<'_, '_>, snippet: &[u8]) -> Decided {
     if !compile.cfgs.iter().all(|cfg| plain_cfg(cfg)) {
         return Decided::Open(Open::Flag);
     }
-    let Ok(text) = core::str::from_utf8(snippet) else { return Decided::Open(Open::Text) };
+    let text = match core::str::from_utf8(snippet) {
+        Ok(text) => text,
+        Err(source) => return Decided::Open(Open::Utf8(source)),
+    };
     let inner = match inner_attributes(text) {
         Ok(inner) => inner,
         Err(open) => return Decided::Open(open),
@@ -703,7 +712,7 @@ pub fn decide(compile: &Compile<'_, '_>, snippet: &[u8]) -> Decided {
         match blaze_surface::lang_features::lang(name) {
             Some(Lang::Removed) => {
                 let (Ok(at), Ok(len)) = (u32::try_from(at), u32::try_from(name.len())) else {
-                    return Decided::Open(Open::Text);
+                    return Decided::Open(Open::FeatureRange { at, len: name.len() });
                 };
                 return Decided::Rejected(Rejection::RemovedFeature { at, len });
             }
@@ -952,7 +961,7 @@ pub fn answer<'s: 't, 't>(compile: &Compile<'_, 's>, host: &'t str, snippet: &[u
 /// (`Err(Ok)`), certain whatever the others are; else the first name known neither way
 /// (`Err(Err)`).
 fn library_features(snippet: &[u8], target: &str, needs: Needs, table: &Table<'_>) -> Result<(), Result<Rejection, Open>> {
-    let text = core::str::from_utf8(snippet).map_err(|_| Err(Open::Text))?;
+    let text = core::str::from_utf8(snippet).map_err(|source| Err(Open::Utf8(source)))?;
     let inner = inner_attributes(text).map_err(Err)?;
     let listed = table.answer(&features_listed_key(target, needs)) == Some(true);
     let mut open = None;
@@ -966,8 +975,9 @@ fn library_features(snippet: &[u8], target: &str, needs: Needs, table: &Table<'_
                 open.get_or_insert(Open::Feature { at });
             }
             None if listed => {
-                let at = u32::try_from(at).map_err(|_| Err(Open::Text))?;
-                let len = u32::try_from(name.len()).map_err(|_| Err(Open::Text))?;
+                let (Ok(at), Ok(len)) = (u32::try_from(at), u32::try_from(name.len())) else {
+                    return Err(Err(Open::FeatureRange { at, len: name.len() }));
+                };
                 return Err(Ok(Rejection::UnknownFeature { at, len }));
             }
             None => {

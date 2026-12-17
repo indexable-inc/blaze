@@ -198,7 +198,7 @@ impl Limits {
     }
 
     fn data_start(&self) -> DeviceAt {
-        DeviceAt(round_up!(2 * u64::from(self.super_bytes), self.align))
+        DeviceAt(crate::round_up_u64(2 * u64::from(self.super_bytes), self.align))
     }
 
     fn device_end(&self) -> DeviceAt {
@@ -474,8 +474,8 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     pub fn open(inner: D, device: FileName, limits: Limits, alloc: A, plant: P) -> Result<OverBlock<D, A, P>, BottomError> {
         // Both slots must fit one read, and a file may be moved in one buffer.
         let slots = 2 * u64::from(limits.super_bytes);
-        if limits.super_bytes < 64 || limits.align == 0 || slots > isize::MAX as u64
-            || ceil_ratio!(slots, limits.align).checked_mul(limits.align).map_or(true, |at| at > limits.device_bytes)
+        if limits.super_bytes < 64 || limits.align == 0 || slots > (usize::MAX >> 1).widen_to::<u64>()
+            || crate::ceil_ratio_u64(slots, limits.align).checked_mul(limits.align).map_or(true, |at| at > limits.device_bytes)
         {
             return Err(BottomError::Inner {
                 device, what: "validating the device layout", why: IoError(format!("invalid limits {limits:?}")),
@@ -518,7 +518,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             Done::Contended => return Err(BottomError::Held { device }),
             other => return Err(it.inner_error("taking the device's lock", &other)),
         }
-        let both = 2 * it.limits.super_bytes as usize;
+        let both = 2 * it.limits.super_bytes.widen_to::<usize>();
         let tag = it.tag();
         let slots = match it.own(|file, tag| Effect::Read { file, at: 0, len: both, tag }, tag, "reading the superblocks")? {
             Done::Read(bytes) => bytes,
@@ -526,13 +526,13 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         };
         if slots.len() < both {
             if slots.iter().any(|b| *b != 0) {
-                return Err(BottomError::Short { device, len: slots.len() as u64 });
+                return Err(BottomError::Short { device, len: slots.len().widen_to::<u64>() });
             }
             it.make()?;
             it.stale_free = it.free_runs();
             return Ok(it);
         }
-        let half = it.limits.super_bytes as usize;
+        let half = it.limits.super_bytes.widen_to::<usize>();
         let read = [slots.get(..half).and_then(|s| it.decode(s)), slots.get(half..).and_then(|s| it.decode(s))];
         let newest = match read {
             [Some(a), Some(b)] => Some(if a.generation >= b.generation { (0u8, a) } else { (1u8, b) }),
@@ -703,11 +703,11 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
 
     /// A free run of at least `bytes` for `file`, reserved.
     fn alloc(&mut self, file: &FileName, bytes: u64) -> Result<Run, BottomError> {
-        let units = ceil_ratio!(bytes.max(self.limits.extent_floor).max(1), self.limits.align);
+        let units = crate::ceil_ratio_u64(bytes.max(self.limits.extent_floor).max(1), self.limits.align);
         let Some(cap) = units.checked_mul(self.limits.align) else {
             return Err(BottomError::Full { device: self.device.share(), file: file.share(), bytes });
         };
-        let remaining = (self.limits.files as usize).saturating_sub(self.files.len());
+        let remaining = self.limits.files.widen_to::<usize>().saturating_sub(self.files.len());
         if self.placed(file).is_none() && self.reserved.len() >= remaining {
             // Pending creates need table slots too. Moves and replacements already have one.
             let creates = self.ops.iter().filter(|op| {
@@ -739,14 +739,17 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
 
     /// Every run no live, reserved or dropped extent covers, in order.
     fn free_runs(&self) -> Vec<Run, A> {
-        let mut used = Vec::with_capacity_in(self.files.len() + self.reserved.len() + self.dropped.len(), self.alloc);
-        used.extend(self.files.iter().map(|it| it.run));
-        used.extend(self.reserved.iter().copied());
-        used.extend(self.dropped.iter().map(|it| it.run));
+        let owner = blaze_own::Erased::new(&self.alloc);
+        let mut used = crate::scratch_vec::<Run>(self.files.len() + self.reserved.len() + self.dropped.len(), owner.handle());
+        with (alloc = owner.handle()) {
+            used.extend_from_iter(self.files.iter().map(|it| it.run));
+            used.extend_from_slice(&self.reserved);
+            used.extend_from_iter(self.dropped.iter().map(|it| it.run));
+        }
         used.sort_unstable_by_key(|it| it.at);
         let mut free = Vec::new_in(self.alloc);
         let mut at = self.limits.data_start();
-        for run in used {
+        for &run in used.iter() {
             if run.at > at {
                 free.push(Run { at, cap: run.at.since(at) });
             }
@@ -771,7 +774,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
 
     /// The table as `generation`'s slot.
     fn encode(&mut self, generation: Generation) -> Result<Vec<u8>, BottomError> {
-        let size = self.limits.super_bytes as usize;
+        let size = self.limits.super_bytes.widen_to::<usize>();
         let free = match self.plant.has(BottomPlant::FreeMapTrusted) {
             true => {
                 let now = self.free_runs();
@@ -785,9 +788,9 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             .saturating_add(free.len().saturating_mul(16));
         let bytes = self.files.iter().map(|it| &it.name).chain(self.dirs.iter())
             .fold(fixed, |n, name| n.saturating_add(2).saturating_add(name.as_str().len()));
-        self.high.table_bytes = self.high.table_bytes.max(bytes as u64);
+        self.high.table_bytes = self.high.table_bytes.max(bytes.widen_to::<u64>());
         if bytes > size - DIGEST {
-            return Err(BottomError::TableFull { device: self.device.share(), bytes: bytes as u64, super_bytes: self.limits.super_bytes });
+            return Err(BottomError::TableFull { device: self.device.share(), bytes: bytes.widen_to::<u64>(), super_bytes: self.limits.super_bytes });
         }
         // Effect::WriteAt's bytes are blaze-core's process-heap vector.
         let mut slot = Vec::new();
@@ -797,8 +800,9 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         slot.extend_from_slice(&MAGIC);
         slot.extend_from_slice(&generation.0.to_le_bytes());
         for n in [self.files.len(), self.dirs.len(), free.len(), 0] {
-            let count = u32::try_from(n).map_err(|_| BottomError::TableFull {
-                device: self.device.share(), bytes: bytes as u64, super_bytes: self.limits.super_bytes,
+            let count = u32::try_from(n).map_err(|why| BottomError::Inner {
+                device: self.device.share(), what: "encoding superblock row count",
+                why: IoError(format!("{n} rows: {why}")),
             })?;
             slot.extend_from_slice(&count.to_le_bytes());
         }
@@ -837,26 +841,27 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         let (files, dirs, free) = (r.u32()?, r.u32()?, r.u32()?);
         // Even a correctly digested slot must prove its counts before allocating.
         let minimum = u64::from(files) * 35 + u64::from(dirs) * 3 + u64::from(free) * 16;
-        if r.u32()? != 0 || minimum > (body - r.at) as u64 || generation == Generation::EMPTY {
+        if r.u32()? != 0 || minimum > (body - r.at).widen_to::<u64>() || generation == Generation::EMPTY {
             return None;
         }
         // The decoded rows can be wider than their wire representation.
-        if core::alloc::Layout::array::<Placed>(files as usize).is_err()
-            || core::alloc::Layout::array::<FileName>(dirs as usize).is_err()
+        if core::alloc::Layout::array::<Placed>(files.widen_to::<usize>()).is_err()
+            || core::alloc::Layout::array::<FileName>(dirs.widen_to::<usize>()).is_err()
         {
             return None;
         }
-        let mut runs = Vec::with_capacity_in(files as usize, self.alloc);
+        let owner = blaze_own::Erased::new(&self.alloc);
+        let mut runs = crate::scratch_vec::<Run>(files.widen_to::<usize>(), owner.handle());
         let mut head = Head {
             generation,
-            files: Vec::with_capacity_in(files as usize, self.alloc),
-            dirs: Vec::with_capacity_in(dirs as usize, self.alloc),
-            free: Vec::with_capacity_in(free as usize, self.alloc),
+            files: Vec::with_capacity_in(files.widen_to::<usize>(), self.alloc),
+            dirs: Vec::with_capacity_in(dirs.widen_to::<usize>(), self.alloc),
+            free: Vec::with_capacity_in(free.widen_to::<usize>(), self.alloc),
         };
         for _ in 0..files {
             let name = r.name()?;
             let (at, cap, len, modified_ns) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-            if len > cap || len > isize::MAX as u64 || cap == 0 || at < self.limits.data_start().get()
+            if len > cap || len > (usize::MAX >> 1).widen_to::<u64>() || cap == 0 || at < self.limits.data_start().get()
                 || at % self.limits.align != 0 || cap % self.limits.align != 0
                 || at.checked_add(cap)? > self.limits.device_bytes
                 || head.files.last().is_some_and(|prev| prev.name.as_str() >= name.as_str())
@@ -864,7 +869,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                 return None;
             }
             let run = Run { at: DeviceAt(at), cap };
-            runs.push(run);
+            with (alloc = owner.handle()) { runs.push(run); }
             head.files.push(Placed { name, run, len, modified_ns, mapped: false });
         }
         runs.sort_unstable_by_key(|run| run.at);
@@ -935,7 +940,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn start(&mut self, effect: Effect) {
-        if let Some(name) = Self::names(&effect).into_iter().flatten().find(|name| name.as_str().len() > u16::MAX as usize) {
+        if let Some(name) = Self::names(&effect).into_iter().flatten().find(|name| name.as_str().len() > usize::from(u16::MAX)) {
             return self.answer(effect.tag(), Done::Failed(IoError(format!("{name}: name exceeds superblock length field"))));
         }
         if self.is_busy(&effect) {
@@ -1044,7 +1049,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn write_at(&mut self, file: FileName, at: u64, bytes: Vec<u8>, done: Done, tag: Tag) {
-        let (Ok(offset), Some(need)) = (usize::try_from(at), at.checked_add(bytes.len() as u64).filter(|n| *n <= isize::MAX as u64)) else {
+        let (Ok(offset), Some(need)) = (usize::try_from(at), at.checked_add(bytes.len().widen_to::<u64>()).filter(|n| *n <= (usize::MAX >> 1).widen_to::<u64>())) else {
             return self.answer(tag, Done::Failed(IoError(format!("{file}: write of {} bytes at {at} exceeds addressable size", bytes.len()))));
         };
         let found = self.placed(&file).map(|p| (p.run, p.len));
@@ -1086,7 +1091,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn truncate(&mut self, file: FileName, len: u64, tag: Tag) {
-        let (Ok(size), true) = (usize::try_from(len), len <= isize::MAX as u64) else {
+        let (Ok(size), true) = (usize::try_from(len), len <= (usize::MAX >> 1).widen_to::<u64>()) else {
             return self.answer(tag, Done::Failed(IoError(format!("{file}: length {len} exceeds addressable size"))));
         };
         let found = self.placed(&file).map(|p| (p.run, p.len));
@@ -1127,7 +1132,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn write_whole(&mut self, file: FileName, bytes: Vec<u8>, durable: bool, tag: Tag) {
-        let len = bytes.len() as u64;
+        let len = bytes.len().widen_to::<u64>();
         match self.alloc(&file, len) {
             Ok(run) => {
                 let change = Change::Placed { run, len };
@@ -1150,7 +1155,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         let need = match &edit {
             Edit::At { at, bytes } => *at + bytes.len(),
             Edit::Len(len) => *len,
-        } as u64;
+        }.widen_to::<u64>();
         // A mapped extent is immutable even across shrink and regrowth.
         let capacity = if need <= run.cap { run.cap } else { need.max(run.cap.saturating_mul(2)) };
         let minimum = len.max(need);
@@ -1401,7 +1406,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             },
             Then::Moving { file, to, expected, edit, done: then, flip } => match done {
                 Done::Read(mut bytes) => {
-                    if bytes.len() as u64 != expected {
+                    if bytes.len().widen_to::<u64>() != expected {
                         self.reserved.retain(|it| *it != to);
                         return self.answer(op.outer, Done::Failed(IoError(format!("{file}: moving {expected} bytes read {}", bytes.len()))));
                     }
@@ -1416,11 +1421,11 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                                 return self.answer(op.outer, Done::Failed(IoError(format!("{file}: invalid move range {at}..{end}"))));
                             };
                             dest.copy_from_slice(&new);
-                            bytes.len() as u64
+                            bytes.len().widen_to::<u64>()
                         }
                         Edit::Len(len) => {
                             bytes.resize(len, 0);
-                            len as u64
+                            len.widen_to::<u64>()
                         }
                     };
                     let change = Change::Placed { run: to, len };
@@ -1547,7 +1552,7 @@ impl Reader<'_> {
     }
 
     fn name(&mut self) -> Option<FileName> {
-        let len = u16::from_le_bytes(*crate::prefix::<2>(self.take(2)?)?) as usize;
+        let len = usize::from(u16::from_le_bytes(*crate::prefix::<2>(self.take(2)?)?));
         // A slot's digest passed, so a name that is not UTF-8 is a slot OverBlock did not
         // write: `decode` reads it as no head (its `None`), as every other malformed field.
         FileName::new(super::utf8(self.take(len)?)?)
@@ -1556,9 +1561,9 @@ impl Reader<'_> {
 
 fn put_name(slot: &mut Vec<u8>, name: &FileName, device: &FileName) -> Result<(), BottomError> {
     let spelled = name.as_str().as_bytes();
-    let len = u16::try_from(spelled.len()).map_err(|_| BottomError::Inner {
+    let len = u16::try_from(spelled.len()).map_err(|why| BottomError::Inner {
         device: device.share(), what: "encoding superblock name",
-        why: IoError(format!("{name}: name exceeds superblock length field")),
+        why: IoError(format!("{name}: {} bytes exceed superblock length field: {why}", spelled.len())),
     })?;
     slot.extend_from_slice(&len.to_le_bytes());
     slot.extend_from_slice(spelled);

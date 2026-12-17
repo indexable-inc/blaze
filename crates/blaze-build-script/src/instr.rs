@@ -51,6 +51,17 @@ pub enum SearchKind {
 }
 
 impl SearchKind {
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Dependency => 1,
+            Self::Crate => 2,
+            Self::Native => 3,
+            Self::Framework => 4,
+            Self::All => 5,
+        }
+    }
+
     pub fn from_u8(byte: u8) -> Option<SearchKind> {
         Some(match byte {
             0 => SearchKind::Unspecified,
@@ -366,12 +377,13 @@ pub fn lines(output: &[u8], limits: OutputLimits) -> Result<Lines<'_>, OutputErr
     if output.len() > limits.output {
         return Err(OutputError::TooLarge { len: output.len(), limit: limits.output });
     }
-    for (at, line) in output.split(newline as fn(&u8) -> bool).enumerate() {
+    let split: fn(&u8) -> bool = newline;
+    for (at, line) in output.split(split).enumerate() {
         if line.len() > limits.line {
             return Err(OutputError::LineTooLong { line: at + 1, len: line.len(), limit: limits.line });
         }
     }
-    Ok(Lines { rest: output.split(newline as fn(&u8) -> bool).enumerate() })
+    Ok(Lines { rest: output.split(split).enumerate() })
 }
 
 fn newline(byte: &u8) -> bool {

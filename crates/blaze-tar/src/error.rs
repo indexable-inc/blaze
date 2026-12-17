@@ -23,7 +23,7 @@ pub enum PathWhy {
     /// A component reserved for repository metadata.
     Repository,
     /// Not UTF-8: cargo's names are, and a path is handed out as text.
-    NotUtf8,
+    NotUtf8(core::str::Utf8Error),
     /// Longer than the caller allows.
     TooLong { len: u32, most: u32 },
     /// A path the writer was given that is not already in normal form (`a//b`, `./a`, `a/`).
@@ -160,7 +160,7 @@ impl fmt::Display for PathWhy {
             PathWhy::Backslash => f.write_str("holds a backslash"),
             PathWhy::Newline => f.write_str("holds a newline"),
             PathWhy::Repository => f.write_str("contains a reserved `.git` component"),
-            PathWhy::NotUtf8 => f.write_str("is not UTF-8"),
+            PathWhy::NotUtf8(error) => write!(f, "is not UTF-8: {error}"),
             PathWhy::TooLong { len, most } => write!(f, "is {len} bytes long, past the most allowed, {most}"),
             PathWhy::NotNormal => f.write_str("is not in normal form (no empty or `.` components, no trailing `/`)"),
         }

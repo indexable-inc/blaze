@@ -215,7 +215,7 @@ fn every_allocation_failure_preserves_the_prefix_and_releases_all_storage() {
             for i in 0..32u8 {
                 let inserted = with alloc = erased.handle() { tree.insert_unique(row(i, 1)) };
                 if let Err(error) = inserted {
-                    assert_eq!(error, HeatError::Allocation);
+                    assert!(matches!(error, HeatError::Allocation(_)));
                     let before = select(&[1; 32][..usize::from(i)], ParetoConfig::DEFAULT);
                     let after = tree.select_pareto(ParetoConfig::DEFAULT, base).unwrap();
                     assert_eq!(tree.leaves.len(), usize::from(i));

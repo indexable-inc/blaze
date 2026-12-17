@@ -57,7 +57,6 @@ pub use crate::format_report_formatter::{FormatReportFormatter, FormatReportForm
 
 pub use crate::rustfmt_diff::{ModifiedChunk, ModifiedLines};
 
-#[macro_use]
 mod utils;
 
 pub mod ast;
@@ -94,6 +93,7 @@ mod parse;
 mod patterns;
 mod range;
 mod release_channel;
+use release_channel::is_nightly_channel;
 mod reorder;
 mod rewrite;
 pub(crate) mod rustfmt_diff;
@@ -626,7 +626,9 @@ impl<'b, T: Write + 'b> Drop for Session<'b, T> {
             return; // format already reported the header failure
         }
         if let Err(error) = self.finish_output() {
-            let _ = writeln!(io::stderr(), "Error finishing formatter output: {error}");
+            if let Err(report) = writeln!(io::stderr(), "Error finishing formatter output: {error}") {
+                blaze_trace::warn!("formatter output failed: {error}, stderr failed: {report}");
+            }
         }
     }
 }

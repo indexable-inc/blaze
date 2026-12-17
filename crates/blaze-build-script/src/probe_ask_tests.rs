@@ -131,6 +131,7 @@ fn probe_ask_a_type_error_is_never_accepted_and_what_blaze_decides_is_exact() {
     assert_eq!(decide(&c, b"#![feature(a, a)]\n"), Decided::Open(Open::Attribute { at: 0 }), "a name twice is left");
     assert_eq!(decide(&c, b"/// doc\n"), Decided::Open(Open::Items { at: 0 }));
     assert_eq!(decide(&c, b"/* open"), Decided::Open(Open::Text));
+    assert!(matches!(decide(&c, b"// \xff"), Decided::Open(Open::Utf8(source)) if source.valid_up_to() == 3));
     // A flag it does not model leaves the probe.
     let deny = compile(&["--crate-type=lib", "-D", "warnings", "-"], alloc);
     assert_eq!(decide(&deny, b""), Decided::Open(Open::Flag));

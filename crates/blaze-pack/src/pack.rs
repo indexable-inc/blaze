@@ -39,7 +39,7 @@ use core::fmt;
 use core::ops::Deref;
 
 use blaze_ids::LtHash16;
-use blaze_own::{Alloc, AllocFailure, Bump, Int as _, Vec};
+use blaze_own::{Alloc, AllocFailure, Bump, DropWith, Int as _, LinearGuard, Vec, cap, replace_linear};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 use blaze_zstd::{
     CompressOpts, Level, ZstdDict, ZstdEncoder, ZstdError, ZstdLimits, decompress_in,
@@ -250,6 +250,7 @@ pub enum PackRefused {
     Form { why: &'static str },
     Integer { field: &'static str, cause: core::num::TryFromIntError },
     PathEncoding(core::str::Utf8Error),
+    FileEncoding(core::str::Utf8Error),
     Zstd { operation: &'static str, cause: ZstdError },
     /// The record's BLAKE3 is not its bytes'.
     Digest,
@@ -287,6 +288,7 @@ impl Show for PackRefused {
             PackRefused::Form { why } => out.str("not a record: ").str(why),
             PackRefused::Integer { field, cause } => out.str(field).str(" overflow: ").put_display(cause),
             PackRefused::PathEncoding(cause) => out.str("not a record: a path that is not UTF-8: ").put_display(cause),
+            PackRefused::FileEncoding(cause) => out.str("file contents are not UTF-8: ").put_display(cause),
             PackRefused::Zstd { operation, cause } => out.str(operation).str(": ").put_display(cause),
             PackRefused::Digest => out.str("a record whose BLAKE3 is not its bytes'"),
             PackRefused::NotTheSource => out.str("a record of other sources than the lock's"),
@@ -438,21 +440,33 @@ impl Sink for Fixed<'_> {
     }
 }
 
+// Keep teardown separate from Builder so finish can move the caller's sink out.
+struct IndexBuffers<'a> {
+    rows: cap::Vec<Row>,
+    paths: cap::Vec<u8>,
+    alloc: Alloc<'a>,
+}
+
+impl Drop for IndexBuffers<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rows, cap::Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.paths, cap::Vec::new()).drop_with(self.alloc);
+    }
+}
+
 /// A record being made: files added in the archive's order, their bytes written straight into
 /// the record, compressed in place as each file closes, then [`Builder::finish`].
 pub struct Builder<'a, S: Sink = Vec<u8, Alloc<'a>>> {
     kind: Kind,
     source: [u8; 32],
     limits: Limits,
-    rows: Vec<Row, Alloc<'a>>,
-    paths: Vec<u8, Alloc<'a>>,
+    index: IndexBuffers<'a>,
     /// Total uncompressed bytes across all files added so far (enforced against `limits.most_bytes`).
     raw_total: u64,
     /// Number of leading rows already hashed, validated, and compressed in place.
     sealed: usize,
     /// Declared byte count for the single open row, checked before sealing.
     declared_len: u64,
-    alloc: Alloc<'a>,
     encoder: Option<ZstdEncoder<Alloc<'a>>>,
     dict: Option<ZstdDict<Alloc<'a>>>,
     comp_buf: Vec<u8, Alloc<'a>>,
@@ -502,12 +516,10 @@ impl<'a, S: Sink> Builder<'a, S> {
             kind,
             source,
             limits,
-            rows: Vec::new_in(alloc),
-            paths: Vec::new_in(alloc),
+            index: IndexBuffers { rows: cap::Vec::new(), paths: cap::Vec::new(), alloc },
             raw_total: 0,
             sealed: 0,
             declared_len: 0,
-            alloc,
             encoder: None,
             dict: None,
             comp_buf: Vec::new_in(alloc),
@@ -523,12 +535,12 @@ impl<'a, S: Sink> Builder<'a, S> {
     /// Hashes, validates symlink containment, and compresses the most recently added file in place
     /// if not already sealed. Compressed bytes are only kept when strictly smaller than raw bytes.
     fn seal_last_file(&mut self) -> Result<(), PackRefused> {
-        if self.sealed >= self.rows.len() {
+        if self.sealed >= self.index.rows.len() {
             return Ok(());
         }
-        let idx = self.rows.len().saturating_sub(1);
+        let idx = self.index.rows.len().saturating_sub(1);
         let (path_at, path_len, mode, data_at, raw_len) = {
-            let Some(row) = self.rows.get(idx) else {
+            let Some(row) = self.index.rows.get(idx) else {
                 return Ok(());
             };
             (row.path_at, row.path_len, row.mode, row.data_at, row.raw_len)
@@ -544,7 +556,7 @@ impl<'a, S: Sink> Builder<'a, S> {
         let blake3 = {
             let raw = self.out.bytes().get(start..end).ok_or(PackRefused::Form { why: "file range outside buffer" })?;
             if mode == Mode::Link {
-                let path = path_at_len(&self.paths, path_at, path_len)?;
+                let path = path_at_len(&self.index.paths, path_at, path_len)?;
                 check_link(path, raw, self.limits.most_path)?;
             }
             if mode == Mode::Submodule && raw_usize != 20 {
@@ -560,7 +572,7 @@ impl<'a, S: Sink> Builder<'a, S> {
             let enc = match self.encoder.as_mut() {
                 Some(enc) => enc,
                 None => {
-                    let built = ZstdEncoder::try_new_in(self.alloc)
+                    let built = ZstdEncoder::try_new_in(self.index.alloc)
                         .map_err(|cause| PackRefused::zstd("pack encoder init failed", cause))?;
                     self.encoder.insert(built)
                 }
@@ -572,7 +584,7 @@ impl<'a, S: Sink> Builder<'a, S> {
                 let dict = match self.dict.as_ref() {
                     Some(d) => d,
                     None => {
-                        let built = ZstdDict::try_new_in(RUST_DICT, self.alloc)
+                        let built = ZstdDict::try_new_in(RUST_DICT, self.index.alloc)
                             .map_err(|cause| PackRefused::zstd("pack dictionary init failed", cause))?;
                         self.dict.insert(built)
                     }
@@ -594,12 +606,12 @@ impl<'a, S: Sink> Builder<'a, S> {
             }
         }
 
-        if let Some(row) = self.rows.get_mut(idx) {
+        if let Some(row) = self.index.rows.get_mut(idx) {
             row.blake3 = blake3;
             row.codec = codec;
             row.stored_len = stored_len;
         }
-        self.sealed = self.rows.len();
+        self.sealed = self.index.rows.len();
         Ok(())
     }
 
@@ -611,7 +623,7 @@ impl<'a, S: Sink> Builder<'a, S> {
 
     fn begin_with_room(&mut self, path: &str, mode: Mode, size: u64, room: usize) -> Result<(), PackRefused> {
         self.seal_last_file()?;
-        if u64::try_from(self.rows.len()).unwrap_or(u64::MAX) >= u64::from(self.limits.most_files) {
+        if u64::try_from(self.index.rows.len()).unwrap_or(u64::MAX) >= u64::from(self.limits.most_files) {
             return Err(PackRefused::FilesOver { most: self.limits.most_files });
         }
         let Ok(path_len) = u16::try_from(path.len()) else {
@@ -633,9 +645,11 @@ impl<'a, S: Sink> Builder<'a, S> {
         } else if room != 0 {
             self.out.room(room, false)?;
         }
-        self.paths.try_reserve(path.len()).map_err(PackRefused::Alloc)?;
-        self.rows.try_reserve(1).map_err(PackRefused::Alloc)?;
-        let path_at = u32::try_from(self.paths.len()).map_err(|cause| PackRefused::Integer { field: "path offset", cause })?;
+        with alloc = self.index.alloc {
+            self.index.paths.try_reserve(path.len()).map_err(PackRefused::Alloc)?;
+            self.index.rows.try_reserve(1).map_err(PackRefused::Alloc)?;
+        }
+        let path_at = u32::try_from(self.index.paths.len()).map_err(|cause| PackRefused::Integer { field: "path offset", cause })?;
         let row = Row {
             path_at,
             path_len,
@@ -646,8 +660,10 @@ impl<'a, S: Sink> Builder<'a, S> {
             raw_len: 0,
             blake3: [0; 32],
         };
-        self.paths.extend_from_slice(path.as_bytes());
-        self.rows.push(row);
+        with alloc = self.index.alloc {
+            self.index.paths.extend_from_slice(path.as_bytes());
+            self.index.rows.push(row);
+        }
         self.declared_len = size;
         Ok(())
     }
@@ -655,7 +671,7 @@ impl<'a, S: Sink> Builder<'a, S> {
     /// The next bytes of the file begun last.
     pub fn append(&mut self, bytes: &[u8]) -> Result<(), PackRefused> {
         // A failed begin may already have sealed and compressed the preceding row.
-        let Some(row) = self.rows.get_mut(self.sealed) else {
+        let Some(row) = self.index.rows.get_mut(self.sealed) else {
             return Err(PackRefused::Form { why: "file bytes without an open file" });
         };
         let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -691,7 +707,7 @@ impl<'a, S: Sink> Builder<'a, S> {
         self.begin_with_room(path, mode, size, size_usize)?;
         let at = self.out.len();
         self.out.zeros(size_usize)?;
-        if let Some(row) = self.rows.last_mut() {
+        if let Some(row) = self.index.rows.last_mut() {
             row.raw_len = size;
             row.stored_len = size;
         }
@@ -701,7 +717,7 @@ impl<'a, S: Sink> Builder<'a, S> {
 
     /// Files added so far, and their uncompressed bytes.
     pub fn counts(&self) -> (u32, u64) {
-        (u32::try_from(self.rows.len()).unwrap_or(u32::MAX), self.raw_total)
+        (u32::try_from(self.index.rows.len()).unwrap_or(u32::MAX), self.raw_total)
     }
 
     /// The record: every path checked by the listing's rules and every link's target held
@@ -710,30 +726,37 @@ impl<'a, S: Sink> Builder<'a, S> {
     pub fn finish(mut self) -> Result<S, PackRefused> {
         self.seal_last_file()?;
         // The listing's rules and its digest, over the files as the tree module knows them.
-        let mut entries: Vec<tree::TreeEntry<'_>, Alloc<'_>> =
-            Vec::try_with_capacity_in(self.rows.len().min(4096), self.alloc).map_err(PackRefused::Alloc)?;
-        for row in self.rows.iter() {
-            let path = path_at_len(&self.paths, row.path_at, row.path_len)?;
-            entries.try_push(tree::TreeEntry { path, kind: row.mode, blake3: Blake3(row.blake3), len: row.raw_len })
-                .map_err(|e| PackRefused::Alloc(e.why))?;
-        }
-        let listing = tree::listing_in(&mut entries, self.alloc).map_err(PackRefused::Tree)?;
-        let tree_digest = Blake3::of(listing.as_slice()).0;
-        drop(entries);
-        drop(listing);
-        let paths = &self.paths;
-        // Every range was validated above. Sorting only moves whole rows.
-        self.rows.sort_unstable_by_key(|row| path_bytes_at(paths, row.path_at, row.path_len));
+        let paths = &self.index.paths;
+        self.index.rows.sort_unstable_by_key(|row| path_bytes_at(paths, row.path_at, row.path_len));
+        let alloc = self.index.alloc;
+        let tree_digest = with alloc = alloc {
+            let mut entries = LinearGuard::new(
+                cap::Vec::try_with_capacity(self.index.rows.len().min(4096)).map_err(PackRefused::Alloc)?,
+                |v| v.drop_with(alloc),
+            );
+            for row in self.index.rows.iter() {
+                let path = path_at_len(&self.index.paths, row.path_at, row.path_len)?;
+                entries.try_push(tree::TreeEntry { path, kind: row.mode, blake3: Blake3(row.blake3), len: row.raw_len })
+                    .map_err(|e| PackRefused::Alloc(e.why))?;
+            }
+            tree::check_in(&entries, alloc).map_err(PackRefused::Tree)?;
+            let mut listing = blaze_ids::b3::Hasher::new();
+            listing.update(tree::HEADER.as_bytes());
+            for entry in entries.iter() {
+                tree::hash_entry(&mut listing, entry);
+            }
+            listing.finalize()
+        };
         let data_len = self.stored_data_len();
-        let tail = self
+        let tail = self.index
             .paths
             .len()
-            .checked_add(self.rows.len().checked_mul(ROW).ok_or(PackRefused::Form { why: "rows overflow" })?)
+            .checked_add(self.index.rows.len().checked_mul(ROW).ok_or(PackRefused::Form { why: "rows overflow" })?)
             .and_then(|n| n.checked_add(FOOTER))
             .ok_or(PackRefused::Form { why: "record size overflow" })?;
         self.out.room(tail, true)?;
-        self.out.extend(&self.paths)?;
-        for row in self.rows.iter() {
+        self.out.extend(&self.index.paths)?;
+        for row in self.index.rows.iter() {
             self.out.extend(&row.path_at.to_le_bytes())?;
             self.out.extend(&row.path_len.to_le_bytes())?;
             self.out.extend(&[mode_byte(row.mode), row.codec.byte()])?;
@@ -742,8 +765,8 @@ impl<'a, S: Sink> Builder<'a, S> {
             self.out.extend(&row.raw_len.to_le_bytes())?;
             self.out.extend(&row.blake3)?;
         }
-        let n_u32 = u32::try_from(self.rows.len()).map_err(|cause| PackRefused::Integer { field: "file count", cause })?;
-        let paths_u64 = u64::try_from(self.paths.len()).map_err(|cause| PackRefused::Integer { field: "paths length", cause })?;
+        let n_u32 = u32::try_from(self.index.rows.len()).map_err(|cause| PackRefused::Integer { field: "file count", cause })?;
+        let paths_u64 = u64::try_from(self.index.paths.len()).map_err(|cause| PackRefused::Integer { field: "paths length", cause })?;
         let header = self.out.bytes_mut().get_mut(..HEADER)
             .ok_or(PackRefused::Form { why: "header outside buffer" })?;
         let mut rest = header;
@@ -789,7 +812,7 @@ fn mode_byte(mode: Mode) -> u8 {
 /// Reject every parent step, including one at the start of a relative target.
 fn check_link(path: &str, target: &[u8], most: u16) -> Result<(), PackRefused> {
     let outside = || PackRefused::LinkOut { path: Cut::of(path.as_bytes()) };
-    let target = core::str::from_utf8(target).map_err(|_| outside())?;
+    let target = core::str::from_utf8(target).map_err(PackRefused::PathEncoding)?;
     if target.is_empty() || tree::bad_relative_path(target).is_some() {
         return Err(outside());
     }
@@ -1420,7 +1443,7 @@ impl<'b> PackView<'b> {
         let Some(bytes) = self.read_slice(path, bump)? else {
             return Ok(None);
         };
-        core::str::from_utf8(bytes).map(Some).map_err(|_| PackRefused::Form { why: "file contents are not UTF-8" })
+        core::str::from_utf8(bytes).map(Some).map_err(PackRefused::FileEncoding)
     }
 
     /// Reads the file at `path` into a [`Bump<'f>`] slice (convenience wrapper over [`Self::read_slice`]).

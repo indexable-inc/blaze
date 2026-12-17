@@ -480,7 +480,6 @@ mod batch_crc_and_presorted_tests {
     use blaze_ids::ContentId;
     use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
     use blaze_mem::Kept;
-    use blaze_own::Vec as OwnVec;
 
     use super::Path;
     use super::super::{Lent, LentError, Visibility, record_crc};
@@ -523,23 +522,23 @@ mod batch_crc_and_presorted_tests {
         let fast_lent = open_lent(Sim::new(101, Faults::default()), 1001, &frame);
 
         let index_tag = ReservedTag::Index.tag();
-        let mut owners: OwnVec<Key, _> = OwnVec::new_in(&frame);
-        let mut packed_bufs: OwnVec<OwnVec<u8, &blaze_mem::Frame>, _> = OwnVec::new_in(&frame);
-        let mut expected_beside: OwnVec<Key, _> = OwnVec::new_in(&frame);
+        let alloc = blaze_own::Alloc::of(&frame);
+        let mut owners = crate::scratch_vec(48, alloc);
+        let mut packed_bufs = crate::scratch_vec(48, alloc);
+        let mut expected_beside = crate::scratch_vec(48, alloc);
 
         // Cover empty (0 keys), single (1 key), and multi-key (up to 48 keys, with duplicates in
         // the unsorted input given to `index_beside`).
         for i in 0..48u32 {
             let owner = make_key("presorted owner", i);
-            owners.push(owner);
-            let mut raw_keys: OwnVec<Key, _> = OwnVec::new_in(&frame);
-            if i == 0 {
-                // empty
-            } else if i == 1 {
-                raw_keys.push(owner);
-            } else {
-                raw_keys.push(owner);
-                for j in 0..(i % 17 + 1) {
+            let mut raw_keys = crate::scratch_vec(0, alloc);
+            with (alloc = alloc) {
+                owners.push(owner);
+                if i != 0 {
+                    raw_keys.push(owner);
+                }
+                let children = if i < 2 { 0 } else { i % 17 + 1 };
+                for j in 0..children {
                     let k = make_key("presorted child", i * 100 + j);
                     raw_keys.push(k);
                     if j % 3 == 0 {
@@ -548,17 +547,16 @@ mod batch_crc_and_presorted_tests {
                 }
             }
             let ref_beside = ref_lent.index_beside(owner, &raw_keys).expect("ref index_beside");
-            expected_beside.push(ref_beside);
-
-            let mut sorted: OwnVec<Key, _> = OwnVec::with_capacity_in(raw_keys.len(), &frame);
-            sorted.extend_from_slice(&raw_keys);
-            sorted.sort_unstable();
-            sorted.dedup();
-            let mut packed: OwnVec<u8, _> = OwnVec::with_capacity_in(sorted.len() * 32, &frame);
-            for k in &sorted {
-                packed.extend_from_slice(&k.0.0);
+            raw_keys.sort_unstable();
+            raw_keys.dedup();
+            let mut packed = crate::scratch_vec(raw_keys.len() * 32, alloc);
+            with (alloc = alloc) {
+                expected_beside.push(ref_beside);
+                for k in raw_keys.iter() {
+                    packed.extend_from_slice(&k.0.0);
+                }
+                packed_bufs.push(packed);
             }
-            packed_bufs.push(packed);
         }
 
         // First two via single `index_beside_presorted`, rest via `index_beside_presorted_batch_par`
@@ -570,12 +568,12 @@ mod batch_crc_and_presorted_tests {
             let got = fast_lent.index_beside_presorted(beside, &packed_bufs[idx], crc).expect("single presorted");
             assert_eq!(got, expected_beside[idx]);
         }
-        let mut batch_items: OwnVec<(Key, &[u8], u32), _> = OwnVec::with_capacity_in(owners.len().saturating_sub(2), &frame);
+        let mut batch_items = crate::scratch_vec(owners.len().saturating_sub(2), alloc);
         for idx in 2..owners.len() {
             let beside = beside_key(owners[idx]);
             let bytes = packed_bufs[idx].as_slice();
             let crc = record_crc(&beside.0, index_tag, bytes);
-            batch_items.push((beside, bytes, crc));
+            with (alloc = alloc) { batch_items.push((beside, bytes, crc)); }
         }
         let shuffled = ShuffledPar::from_seed(4, 77);
         fast_lent.index_beside_presorted_batch_par(&batch_items, &shuffled).expect("batch presorted");
@@ -583,7 +581,7 @@ mod batch_crc_and_presorted_tests {
         // Commit both and compare every beside index record byte-for-byte!
         ref_lent.commit().expect("ref commit");
         fast_lent.commit().expect("fast commit");
-        for &beside in &expected_beside {
+        for &beside in expected_beside.iter() {
             let a = ref_lent.get(&beside).expect("ref get").expect("ref present");
             let b = fast_lent.get(&beside).expect("fast get").expect("fast present");
             assert_eq!(a.tag, b.tag);
@@ -595,9 +593,10 @@ mod batch_crc_and_presorted_tests {
         let bad_beside = beside_key(make_key("bad owner", 1));
         bstd::test::assert_err(fast_lent.index_beside_presorted(bad_beside, &[1u8; 31], record_crc(&bad_beside.0, index_tag, &[1u8; 31])));
         let dup_key = make_key("dup", 1);
-        let mut dup_bytes: OwnVec<u8, _> = OwnVec::with_capacity_in(64, &frame);
-        dup_bytes.extend_from_slice(&dup_key.0.0);
-        dup_bytes.extend_from_slice(&dup_key.0.0);
+        let mut dup_bytes = [0u8; 64];
+        for chunk in dup_bytes.chunks_exact_mut(32) {
+            chunk.copy_from_slice(&dup_key.0.0);
+        }
         bstd::test::assert_err(fast_lent.index_beside_presorted(bad_beside, &dup_bytes, record_crc(&bad_beside.0, index_tag, &dup_bytes)));
 
         // `TwoValues` conflict against already-committed beside index is refused cleanly.
@@ -617,20 +616,21 @@ mod batch_crc_and_presorted_tests {
         let shuffled = ShuffledPar::from_seed(4, 123);
 
         // Cold store fast path (zero committed segments): 64 records in one batch.
-        let mut keys: OwnVec<Key, _> = OwnVec::with_capacity_in(64, &frame);
-        let mut payloads: OwnVec<OwnVec<u8, &blaze_mem::Frame>, _> = OwnVec::with_capacity_in(64, &frame);
+        let alloc = blaze_own::Alloc::of(&frame);
+        let mut keys = crate::scratch_vec(64, alloc);
+        let mut payloads = crate::scratch_vec(64, alloc);
         for i in 0..64u32 {
-            keys.push(make_key("batch crc", i));
+            with (alloc = alloc) { keys.push(make_key("batch crc", i)); }
             let len = 64 + usize::try_from(i).unwrap_or(0);
-            let mut v: OwnVec<u8, _> = OwnVec::with_capacity_in(len, &frame);
+            let mut v = crate::scratch_vec(len, alloc);
             for j in 0..(64 + i) {
-                v.push(u8::try_from((i.wrapping_mul(31) ^ j) & 0xff).unwrap_or(0));
+                with (alloc = alloc) { v.push(u8::try_from((i.wrapping_mul(31) ^ j) & 0xff).unwrap_or(0)); }
             }
-            payloads.push(v);
+            with (alloc = alloc) { payloads.push(v); }
         }
-        let mut batch1: OwnVec<(Key, Tag, &[u8], u32), _> = OwnVec::with_capacity_in(64, &frame);
+        let mut batch1 = crate::scratch_vec(64, alloc);
         for (&k, p) in keys.iter().zip(payloads.iter()) {
-            batch1.push((k, TEST_TAG, p.as_slice(), record_crc(&k.0, TEST_TAG, p.as_slice())));
+            with (alloc = alloc) { batch1.push((k, TEST_TAG, p.as_slice(), record_crc(&k.0, TEST_TAG, p.as_slice()))); }
         }
         let (key, tag, bytes, crc) = batch1[1];
         let invalid = [batch1[0], (key, tag, bytes, crc ^ 1)];
@@ -660,31 +660,29 @@ mod batch_crc_and_presorted_tests {
         lent.commit_par(&shuffled).expect("commit 1");
         lent.map_all_for_maintenance().expect("map_all");
 
-        let mut new_keys: OwnVec<Key, _> = OwnVec::with_capacity_in(32, &frame);
-        let mut new_payloads: OwnVec<OwnVec<u8, &blaze_mem::Frame>, _> = OwnVec::with_capacity_in(32, &frame);
+        let mut new_keys = crate::scratch_vec(32, alloc);
+        let mut new_payloads = crate::scratch_vec(32, alloc);
         for i in 64..96u32 {
-            new_keys.push(make_key("batch crc", i));
-            let mut v: OwnVec<u8, _> = OwnVec::with_capacity_in(80, &frame);
-            v.resize(80, u8::try_from(i & 0xff).unwrap_or(0));
-            new_payloads.push(v);
+            with (alloc = alloc) { new_keys.push(make_key("batch crc", i)); }
+            let mut v = crate::scratch_vec(80, alloc);
+            with (alloc = alloc) { v.resize(80, u8::try_from(i & 0xff).unwrap_or(0)); }
+            with (alloc = alloc) { new_payloads.push(v); }
         }
-        let mut mixed: OwnVec<(Key, Tag, &[u8], u32), _> = OwnVec::with_capacity_in(64, &frame);
-        for i in 0..32usize {
-            mixed.push(batch1[i]);
-        }
-        for (k, p) in new_keys.iter().zip(new_payloads.iter()) {
-            mixed.push((*k, TEST_TAG, p.as_slice(), record_crc(&k.0, TEST_TAG, p.as_slice())));
+        let mut mixed = crate::scratch_vec(64, alloc);
+        with (alloc = alloc) {
+            mixed.extend_from_iter(batch1.iter().take(32).copied());
+            for (k, p) in new_keys.iter().zip(new_payloads.iter()) {
+                mixed.push((*k, TEST_TAG, p.as_slice(), record_crc(&k.0, TEST_TAG, p.as_slice())));
+            }
         }
         let before_same2 = lent.counts().puts_same;
         assert_eq!(lent.put_batch_with_crc(Namespace::LOCAL, &mixed, &shuffled).expect("warm par batch put"), 64);
         assert_eq!(lent.counts().puts_same - before_same2, 32, "32 committed records must deduplicate as Same");
 
         // Conflicting payload against committed segment under parallel probing must fail with `TwoValues`.
-        let mut clash_batch: OwnVec<(Key, Tag, &[u8], u32), _> = OwnVec::with_capacity_in(mixed.len(), &frame);
-        clash_batch.extend_from_slice(&mixed);
         let clash_bytes = b"conflicting-committed-payload";
-        clash_batch[15] = (keys[15], TEST_TAG, clash_bytes.as_slice(), record_crc(&keys[15].0, TEST_TAG, clash_bytes));
-        match lent.put_batch_with_crc(Namespace::LOCAL, &clash_batch, &shuffled) {
+        mixed[15] = (keys[15], TEST_TAG, clash_bytes.as_slice(), record_crc(&keys[15].0, TEST_TAG, clash_bytes));
+        match lent.put_batch_with_crc(Namespace::LOCAL, &mixed, &shuffled) {
             Err((15, LentError::TwoValues { .. })) => {}
             other => panic!("expected TwoValues at index 15 against committed segment, got {other:?}"),
         }

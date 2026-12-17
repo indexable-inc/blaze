@@ -31,7 +31,7 @@ use blaze_own::Alloc;
 use blaze_pins::CLANG_PATH;
 
 use crate::guarded::{GuardedString, GuardedVec};
-use crate::toolchain::{object, optional_string, scalar};
+use crate::toolchain::{PinWhy, object, optional_string, scalar};
 
 /// The mark's name, as reports and the origin's refusal print it.
 pub const MARK: &str = "host-tool";
@@ -149,6 +149,7 @@ pub enum HostToolError<'t> {
     NoRow { target: &'t str },
     /// `names` lists a tool with no object, or a field is missing.
     Malformed { target: &'t str, tool: &'t str, field: &'static str },
+    Invalid { target: &'t str, tool: &'t str, field: &'static str, source: PinWhy },
     /// `names` is not sorted, or holds a name twice.
     Unsorted { target: &'t str },
 }
@@ -158,6 +159,7 @@ impl core::fmt::Display for HostToolError<'_> {
         match self {
             HostToolError::NoRow { target } => write!(f, "{CLANG_PATH}: no `host_tools` row for {target} (D71)"),
             HostToolError::Malformed { target, tool, field } => write!(f, "{CLANG_PATH}: {target}'s host tool `{tool}` has no `{field}` of its form (D71)"),
+            HostToolError::Invalid { target, tool, field, source } => write!(f, "{CLANG_PATH}: {target}'s host tool `{tool}` field `{field}`: {source}"),
             HostToolError::Unsorted { target } => write!(f, "{CLANG_PATH}: {target}'s host tool `names` are not sorted and unique (D71)"),
         }
     }
@@ -194,8 +196,15 @@ fn parse_tools<'t, 'a>(
         // nm-row: the machine's program by its real path, or a program of the shelf; never both.
         // shelf-pins: the shelf program is named by its pinned row, which gives its shelf path;
         // no row (or a row that is not a program under `bin/`), no grant.
-        let machine = optional_string(body, "path").map_err(|()| malformed("path"))?;
-        let shelf = optional_string(body, "shelf").map_err(|()| malformed("shelf"))?;
+        let optional = |field: &'static str| optional_string(body, field).map_err(|source| {
+            if source == PinWhy::Shape {
+                malformed(field)
+            } else {
+                HostToolError::Invalid { target, tool: name, field, source }
+            }
+        });
+        let machine = optional("path")?;
+        let shelf = optional("shelf")?;
         let (path, place) = match (machine, shelf) {
             (Some(path), None) if grant_path(path) => (path, Place::Machine),
             (None, Some(program)) => match crate::shelf_pins::shelf_program(text, target, program) {
@@ -207,7 +216,7 @@ fn parse_tools<'t, 'a>(
         };
         // The variable naming it: upper case, one row's; a shelf row must have one (the shelf's
         // folder is never on `PATH`).
-        let env = optional_string(body, "env").map_err(|()| malformed("env"))?;
+        let env = optional("env")?;
         let env_whole = match env {
             None => place == Place::Machine,
             Some(var) => {

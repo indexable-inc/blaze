@@ -97,6 +97,28 @@
         "crates/blaze-format-core/src/verified.rs",
         "crates/blaze-format-core/src/writer.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Move internal record and aligned buffers to capability vectors",
+      "mechanism": "Guard writer and column tests, preserve the public Own buffer for callers, and use capability allocation for cursor, LEB and derived records. Replace scalar and offset macros, preserve allocation causes and locate invalid UTF-8. Source review only.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/offset.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
     }
   ],
   "open": [

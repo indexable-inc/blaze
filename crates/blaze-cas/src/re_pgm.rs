@@ -16,7 +16,7 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_int::Int;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::ops::Range;
@@ -32,18 +32,25 @@ const ROOT: usize = 8;
 pub enum Error {
     /// Keys must increase strictly.
     Unsorted { index: usize },
-    TooLarge,
-    Allocation,
+    TooLarge(core::num::TryFromIntError),
+    Allocation(AllocFailure),
     InvalidHeader,
     InvalidChecksum,
     InvalidLayout,
 }
 
 pub struct RePgm<A: Allocator> {
-    bytes: Vec<u8, A>,
+    bytes: Vec<u8>,
+    alloc: A,
     split: usize,
     len: usize,
     epsilon: u16,
+}
+
+impl<A: Allocator> Drop for RePgm<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, Vec::new()).drop_with(Erased::new(&self.alloc).handle());
+    }
 }
 
 /// A validated image, borrowing unaligned bytes in place.
@@ -83,12 +90,12 @@ impl Slope {
     }
 }
 
-fn hull_push<A: Allocator>(
-    hull: &mut Vec<Point, A>,
+fn hull_push(
+    hull: &mut Vec<Point>,
     cursor: &mut usize,
     point: Point,
     discard: Ordering,
-) -> Result<(), Error> {
+) -> Result<(), Error> using alloc: Alloc<'_> {
     while let [.., a, b] = hull.as_slice() {
         if a.slope(*b).cmp(b.slope(point)) == discard {
             break;
@@ -96,7 +103,7 @@ fn hull_push<A: Allocator>(
         hull.truncate(hull.len() - 1);
     }
     *cursor = (*cursor).min(hull.len().checked_sub(1).ok_or(Error::InvalidLayout)?);
-    hull.try_push(point).map_err(|_| Error::Allocation)
+    hull.try_push(point).map_err(|error| Error::Allocation(error.why))
 }
 
 fn tangent(hull: &[Point], cursor: &mut usize, point: Point, improve: Ordering) -> Result<Point, Error> {
@@ -114,21 +121,21 @@ fn tangent(hull: &[Point], cursor: &mut usize, point: Point, improve: Ordering) 
 
 /// The two supporting chords delimit the feasible cone. Each tangent advances
 /// along a hull, and every vertex removed from a hull is charged to its push.
-struct Cone<A: Allocator> {
-    upper: Vec<Point, A>,
-    lower: Vec<Point, A>,
+struct Cone {
+    upper: Vec<Point>,
+    lower: Vec<Point>,
     upper_cursor: usize,
     lower_cursor: usize,
     min: (Point, Point),
     max: (Point, Point),
 }
 
-impl<A: Allocator + Clone> Cone<A> {
-    fn new(alloc: A) -> Self {
+impl Cone {
+    fn new() -> Self {
         let point = Point { x: 0, y: 0 };
         Self {
-            upper: Vec::new_in(alloc.clone()),
-            lower: Vec::new_in(alloc),
+            upper: Vec::new(),
+            lower: Vec::new(),
             upper_cursor: 0,
             lower_cursor: 0,
             min: (point, point),
@@ -136,18 +143,18 @@ impl<A: Allocator + Clone> Cone<A> {
         }
     }
 
-    fn reset(&mut self, upper: Point, lower: Point) -> Result<(), Error> {
+    fn reset(&mut self, upper: Point, lower: Point) -> Result<(), Error> using alloc: Alloc<'_> {
         self.upper.clear();
         self.lower.clear();
         self.upper_cursor = 0;
         self.lower_cursor = 0;
         self.min = (upper, upper);
         self.max = (lower, lower);
-        self.upper.try_push(upper).map_err(|_| Error::Allocation)?;
-        self.lower.try_push(lower).map_err(|_| Error::Allocation)
+        self.upper.try_push(upper).map_err(|error| Error::Allocation(error.why))?;
+        self.lower.try_push(lower).map_err(|error| Error::Allocation(error.why))
     }
 
-    fn extend(&mut self, upper: Point, lower: Point) -> Result<bool, Error> {
+    fn extend(&mut self, upper: Point, lower: Point) -> Result<bool, Error> using alloc: Alloc<'_> {
         if self.min.0.x == self.min.1.x {
             self.min.1 = lower;
             self.max.1 = upper;
@@ -180,10 +187,10 @@ impl<A: Allocator + Clone> Cone<A> {
         Ok(Line {
             key: first.x,
             anchor: anchor.x,
-            run: if slope.rise > 0 { u64::try_from(slope.run).map_err(|_| Error::TooLarge)? } else { 1 },
-            rise: u32::try_from(slope.rise.max(0)).map_err(|_| Error::TooLarge)?,
-            anchor_rank: u32::try_from(anchor.y - i64::from(epsilon)).map_err(|_| Error::TooLarge)?,
-            rank: u32::try_from(first.y).map_err(|_| Error::TooLarge)?,
+            run: if slope.rise > 0 { u64::try_from(slope.run).map_err(Error::TooLarge)? } else { 1 },
+            rise: u32::try_from(slope.rise.max(0)).map_err(Error::TooLarge)?,
+            anchor_rank: u32::try_from(anchor.y - i64::from(epsilon)).map_err(Error::TooLarge)?,
+            rank: u32::try_from(first.y).map_err(Error::TooLarge)?,
         })
     }
 }
@@ -230,8 +237,8 @@ impl Line {
         })
     }
 
-    fn write<A: Allocator>(&self, bytes: &mut Vec<u8, A>) -> Result<(), Error> {
-        bytes.try_reserve(SEGMENT).map_err(|_| Error::Allocation)?;
+    fn write(&self, bytes: &mut Vec<u8>) -> Result<(), Error> using alloc: Alloc<'_> {
+        bytes.try_reserve(SEGMENT).map_err(Error::Allocation)?;
         bytes.extend_from_slice(&self.key.to_le_bytes());
         bytes.extend_from_slice(&self.anchor.to_le_bytes());
         bytes.extend_from_slice(&self.run.to_le_bytes());
@@ -247,7 +254,7 @@ impl Line {
         let at = i128::from(self.anchor_rank) + i128::from(epsilon)
             + (delta * i128::from(self.rise)).div_euclid(i128::from(self.run.max(1)));
         let at = at.saturate::<usize>();
-        let at = at.max(self.rank as usize).min(end.saturating_sub(1));
+        let at = at.max(blaze_int::idx(self.rank)).min(end.saturating_sub(1));
         // Between adjacent keys the monotone prediction is bounded by the
         // predictions at both keys. The predecessor contributes the extra
         // possible insertion rank at the exclusive end of the window.
@@ -255,13 +262,13 @@ impl Line {
     }
 }
 
-fn fit<A: Allocator + Clone>(
-    cone: &mut Cone<A>,
+fn fit(
+    cone: &mut Cone,
     len: usize,
     mut key_at: impl FnMut(usize, &[u8]) -> Option<u64>,
     epsilon: u16,
-    bytes: &mut Vec<u8, A>,
-) -> Result<usize, Error> {
+    bytes: &mut Vec<u8>,
+) -> Result<usize, Error> using alloc: Alloc<'_> {
     let mut first = Point { x: 0, y: 0 };
     let mut previous = 0;
     let mut segments = 0;
@@ -271,7 +278,7 @@ fn fit<A: Allocator + Clone>(
             return Err(Error::Unsorted { index: rank });
         }
         previous = x;
-        let point = Point { x, y: i64::try_from(rank).map_err(|_| Error::TooLarge)? };
+        let point = Point { x, y: i64::try_from(rank).map_err(Error::TooLarge)? };
         let upper = Point { x, y: point.y + i64::from(epsilon) };
         let lower = Point { x, y: point.y - i64::from(epsilon) };
         if rank == 0 || !cone.extend(upper, lower)? {
@@ -292,7 +299,7 @@ fn fit<A: Allocator + Clone>(
 
 fn stride(count: usize) -> usize {
     // ceil(sqrt(count)), rounded up to a power of two for cheap rank mapping.
-    1usize << ceil_ratio!(usize::BITS - (count - 1).leading_zeros(), 2)
+    1usize << crate::ceil_ratio_u32(usize::BITS - (count - 1).leading_zeros(), 2)
 }
 
 impl<A: Allocator + Clone> RePgm<A> {
@@ -313,27 +320,43 @@ impl<A: Allocator + Clone> RePgm<A> {
 
     pub(crate) fn try_build_by(
         len: usize,
-        mut key_at: impl FnMut(usize) -> Option<u64>,
+        key_at: impl FnMut(usize) -> Option<u64>,
         epsilon: u16,
         alloc: A,
     ) -> Result<Self, Error> {
-        let count = u32::try_from(len).map_err(|_| Error::TooLarge)?;
-        let mut bytes = Vec::try_with_capacity_in(HEADER, alloc.clone()).map_err(|_| Error::Allocation)?;
+        let erased = Erased::new(&alloc);
+        let (bytes, split) = with (alloc = erased.handle()) { Self::encode(len, key_at, epsilon) }?;
+        Ok(Self { bytes, alloc, split, len, epsilon })
+    }
+
+    fn encode(
+        len: usize,
+        mut key_at: impl FnMut(usize) -> Option<u64>,
+        epsilon: u16,
+    ) -> Result<(Vec<u8>, usize), Error> using alloc: Alloc<'_> {
+        let count = u32::try_from(len).map_err(Error::TooLarge)?;
+        let mut bytes = LinearGuard::new(
+            Vec::try_with_capacity(HEADER).map_err(Error::Allocation)?,
+            |v: Vec<u8>| v.drop_with(alloc),
+        );
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&count.to_le_bytes());
         bytes.extend_from_slice(&epsilon.to_le_bytes());
         bytes.extend_from_slice(&[0; HEADER - 14]);
-        let mut cone = Cone::new(alloc.clone());
-        let mut directory = Vec::new_in(alloc);
+        let mut cone = LinearGuard::new(Cone::new(), |cone: Cone| {
+            cone.upper.drop_with(alloc);
+            cone.lower.drop_with(alloc);
+        });
+        let mut directory = LinearGuard::new(Vec::new(), |v: Vec<(u32, u32)>| v.drop_with(alloc));
         if len != 0 {
             let mut start = HEADER;
             let mut size = fit(&mut cone, len, |i, _| key_at(i), epsilon, &mut bytes)?;
             let mut step = 1;
             loop {
                 directory.try_push((
-                    u32::try_from(size).map_err(|_| Error::TooLarge)?,
-                    u32::try_from(step).map_err(|_| Error::TooLarge)?,
-                )).map_err(|_| Error::Allocation)?;
+                    u32::try_from(size).map_err(Error::TooLarge)?,
+                    u32::try_from(step).map_err(Error::TooLarge)?,
+                )).map_err(|error| Error::Allocation(error.why))?;
                 if size <= ROOT {
                     break;
                 }
@@ -341,7 +364,7 @@ impl<A: Allocator + Clone> RePgm<A> {
                 let next = bytes.len();
                 size = fit(
                     &mut cone,
-                    ceil_ratio!(size, step),
+                    crate::ceil_ratio(size, step),
                     |i, image| u64_at(image, start + i * step * SEGMENT),
                     epsilon,
                     &mut bytes,
@@ -349,17 +372,17 @@ impl<A: Allocator + Clone> RePgm<A> {
                 start = next;
             }
         }
-        let layers = u16::try_from(directory.len()).map_err(|_| Error::TooLarge)?;
+        let layers = u16::try_from(directory.len()).map_err(Error::TooLarge)?;
         bytes.get_mut(14..16).ok_or(Error::InvalidHeader)?.copy_from_slice(&layers.to_le_bytes());
         let split = bytes.len();
-        bytes.try_reserve(directory.len() * DIRECTORY).map_err(|_| Error::Allocation)?;
-        for &(size, step) in &directory {
+        bytes.try_reserve(directory.len() * DIRECTORY).map_err(Error::Allocation)?;
+        for &(size, step) in directory.iter() {
             bytes.extend_from_slice(&size.to_le_bytes());
             bytes.extend_from_slice(&step.to_le_bytes());
         }
         let integrity = checksum(&bytes);
         bytes.get_mut(CHECKSUM_AT..HEADER).ok_or(Error::InvalidHeader)?.copy_from_slice(&integrity.to_le_bytes());
-        Ok(Self { bytes, split, len, epsilon })
+        Ok((LinearGuard::dismiss(bytes), split))
     }
 }
 
@@ -385,7 +408,7 @@ impl<'a> RePgmView<'a> {
         if bytes.len() < HEADER || crate::prefix::<8>(bytes) != Some(MAGIC) {
             return Err(Error::InvalidHeader);
         }
-        let len = usize::try_from(read_u32(bytes, 8).ok_or(Error::InvalidHeader)?).map_err(|_| Error::TooLarge)?;
+        let len = blaze_int::idx(read_u32(bytes, 8).ok_or(Error::InvalidHeader)?);
         let epsilon = u16::from_le_bytes(*crate::prefix(bytes.get(12..).ok_or(Error::InvalidHeader)?).ok_or(Error::InvalidHeader)?);
         let layers = usize::from(u16::from_le_bytes(*crate::prefix(bytes.get(14..).ok_or(Error::InvalidHeader)?).ok_or(Error::InvalidHeader)?));
         let split = bytes.len().checked_sub(layers * DIRECTORY)
@@ -409,8 +432,8 @@ impl<'a> RePgmView<'a> {
         let mut child = Layer { records: &[] };
         let mut domain = view.len;
         for (i, entry) in view.directory.chunks_exact(DIRECTORY).enumerate() {
-            let count = read_u32(entry, 0).ok_or(Error::InvalidLayout)? as usize;
-            let step = read_u32(entry, 4).ok_or(Error::InvalidLayout)? as usize;
+            let count = blaze_int::idx(read_u32(entry, 0).ok_or(Error::InvalidLayout)?);
+            let step = blaze_int::idx(read_u32(entry, 4).ok_or(Error::InvalidLayout)?);
             if i == 0 {
                 if step != 1 {
                     return Err(Error::InvalidLayout);
@@ -419,7 +442,7 @@ impl<'a> RePgmView<'a> {
                 if child.len() <= ROOT || step != stride(child.len()) {
                     return Err(Error::InvalidLayout);
                 }
-                domain = ceil_ratio!(child.len(), step);
+                domain = crate::ceil_ratio(child.len(), step);
             }
             if count == 0 || count > domain || (i + 1 == view.height() && count > ROOT) {
                 return Err(Error::InvalidLayout);
@@ -432,15 +455,15 @@ impl<'a> RePgmView<'a> {
             let layer = Layer { records };
             for j in 0..count {
                 let line = layer.read_line(j).ok_or(Error::InvalidLayout)?;
-                let rank = line.rank as usize;
+                let rank = blaze_int::idx(line.rank);
                 let end = layer.end(j, domain);
                 if (j == 0 && rank != 0) || rank >= end || end > domain
                     || (j + 1 < count && line.key >= layer.key(j + 1).ok_or(Error::InvalidLayout)?)
                     || line.run == 0 || line.anchor < line.key
                     || (j + 1 < count && line.anchor >= layer.key(j + 1).ok_or(Error::InvalidLayout)?)
-                    || line.anchor_rank < line.rank || line.anchor_rank as usize >= end
+                    || line.anchor_rank < line.rank || blaze_int::idx(line.anchor_rank) >= end
                     || (i != 0 && (Some(line.key) != child.key(rank * step)
-                        || Some(line.anchor) != child.key(line.anchor_rank as usize * step)))
+                        || Some(line.anchor) != child.key(blaze_int::idx(line.anchor_rank) * step)))
                 {
                     return Err(Error::InvalidLayout);
                 }
@@ -469,7 +492,7 @@ impl<'a> RePgmView<'a> {
         let mut rest = self.records;
         let mut parent: Option<(Layer<'_>, usize, usize)> = None;
         for entry in self.directory.rchunks_exact(DIRECTORY) {
-            let count = read_u32(entry, 0).ok_or(Error::InvalidLayout)? as usize;
+            let count = blaze_int::idx(read_u32(entry, 0).ok_or(Error::InvalidLayout)?);
             let size = count.checked_mul(SEGMENT).ok_or(Error::InvalidLayout)?;
             let start = rest.len().checked_sub(size).ok_or(Error::InvalidLayout)?;
             let (tail, records) = rest.split_at(start);
@@ -478,7 +501,7 @@ impl<'a> RePgmView<'a> {
                 return Ok(0..0);
             }
             let bracket = if let Some((above, index, step)) = parent {
-                let end = above.end(index, ceil_ratio!(count, step));
+                let end = above.end(index, crate::ceil_ratio(count, step));
                 layer.bracket(key, &above.read_line(index).ok_or(Error::InvalidLayout)?, end, step, self.epsilon)
             } else {
                 0..count
@@ -488,7 +511,7 @@ impl<'a> RePgmView<'a> {
             if start == 0 {
                 return Ok(line.window(key, layer.end(index, self.len), self.epsilon));
             }
-            let step = read_u32(entry, 4).ok_or(Error::InvalidLayout)? as usize;
+            let step = blaze_int::idx(read_u32(entry, 4).ok_or(Error::InvalidLayout)?);
             if step == 0 {
                 return Err(Error::InvalidLayout);
             }
@@ -546,7 +569,7 @@ impl Layer<'_> {
     }
 
     fn end(self, i: usize, domain: usize) -> usize {
-        self.read_line(i + 1).map_or(domain, |next| next.rank as usize)
+        self.read_line(i + 1).map_or(domain, |next| blaze_int::idx(next.rank))
     }
 
     fn bracket(self, key: u64, line: &Line, end: usize, step: usize, epsilon: u16) -> Range<usize> {
@@ -748,7 +771,7 @@ mod tests {
                     let parent = u32_at(entries, DIRECTORY) as usize;
                     let step = u32_at(entries, DIRECTORY + 4) as usize;
                     assert_eq!(step, stride(child));
-                    assert!(step > 1 && parent <= ceil_ratio!(child, step));
+                    assert!(step > 1 && parent <= crate::ceil_ratio(child, step));
                 }
             }
             metrics[i] = (bytes, height);

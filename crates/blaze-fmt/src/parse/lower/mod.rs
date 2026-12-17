@@ -39,7 +39,7 @@ pub(super) fn unsupported_syntax(kind: SyntaxKind) -> bool {
             | REGION_STMT | DEFER_EXPR | ERRDEFER_EXPR | DO_EXPR | WITH_EXPR
             | IN_REGION_TYPE | REFINED_TYPE | UNION_TYPE | RECORD_TYPE | REGEX_PAT
             | COMPTIME_KW | INLINE_KW | SPEC_KW | PROOF_KW | GHOST_KW
-            | QUESTION_COLON | PIPE_GT | REGEX_STRING | F_STRING
+            | QUESTION_COLON | REGEX_STRING | F_STRING
     )
 }
 

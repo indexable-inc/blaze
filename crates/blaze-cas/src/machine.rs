@@ -880,7 +880,7 @@ mod tests {
         CancelAction, DriveError, DriveOpts, GraceBudget, Machine, Stopped, drive, emit_lean,
         verify_graph,
     };
-    use blaze_own::{FixedString, Vec as OwnVec, testing::heap, with_brand};
+    use blaze_own::{FixedString, testing::heap, with_brand};
 
     use super::{
         CasPublishError, CasPublishOpts, CasPublishPlant, CasPublished, CasRecordPublishMachine,
@@ -990,10 +990,10 @@ mod tests {
         let alloc = h.alloc();
 
         // Multi-sector payload (2048 bytes = 4 sectors) so an unflushed crash tears visibly.
-        let mut payload = OwnVec::with_capacity_in(2048, alloc);
-        for i in 0..2048usize {
-            payload.push(((i.wrapping_mul(37)) ^ 0xA5) as u8);
-        }
+        let payload: [u8; 2048] = core::array::from_fn(|i| {
+            let [byte, ..] = (i.wrapping_mul(37) ^ 0xA5).to_le_bytes();
+            byte
+        });
         let key = Key(Hasher::new("cas publish test").update(payload.as_slice()).finish());
         let tmp = FileName::new("seg-0001.tmp").expect("valid tmp name");
         let final_name = FileName::new("seg-0001.obj").expect("valid final name");

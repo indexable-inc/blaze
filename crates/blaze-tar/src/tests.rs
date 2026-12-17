@@ -312,7 +312,10 @@ fn every_escape_is_refused() {
     }
     assert_eq!(refused(&[file(b"a/../../x")], LIMITS), Why::Path(PathWhy::Parent));
     assert_eq!(refused(&[file(b"a\\..\\x")], LIMITS), Why::Path(PathWhy::Backslash));
-    assert_eq!(refused(&[file(b"\xff")], LIMITS), Why::Path(PathWhy::NotUtf8));
+    assert!(matches!(
+        refused(&[file(b"a\xff")], LIMITS),
+        Why::Path(PathWhy::NotUtf8(error)) if error.valid_up_to() == 1
+    ));
     let short = Limits { most_path: 10, ..LIMITS };
     assert_eq!(refused(&[file(b"abcdefghijkl")], short), Why::Path(PathWhy::TooLong { len: 12, most: 10 }));
     // A pax path with a NUL in it.
@@ -416,6 +419,30 @@ fn writer_refuses_to_discard_data_and_keeps_pax_base_fields_valid() {
 }
 
 #[test]
+fn failed_growth_releases_pax_buffers_and_component_keys() {
+    use blaze_own::testing::every_failure;
+
+    let path = format!("Pkg/{}", "A".repeat(160));
+    let target = "target".repeat(20);
+    every_failure(&heap(), |alloc| {
+        let mut out = Vec::new_in(alloc);
+        crate::Writer::new().entry(&path, Make::Symlink { target: &target }, &[], &mut out)
+    }).expect("writer releases scratch on every refusal");
+
+    let archive = archive(&[
+        raw(b'L', b"long", b"", path.as_bytes()),
+        raw(b'K', b"link", b"", target.as_bytes()),
+        raw(b'2', b"base", b".", b""),
+    ]);
+    every_failure(&heap(), |alloc| {
+        let mut reader = crate::Reader::new_in(LIMITS, alloc);
+        let step = reader.step(&archive)?;
+        assert!(matches!(step.event, Some(Event::Entry(entry)) if entry.path == path.as_str()));
+        Ok::<(), Error>(())
+    }).expect("reader releases pending names and trie keys on every refusal");
+}
+
+#[test]
 fn metadata_must_have_one_unambiguous_consumer() {
     let short = Limits { most_path: 2, ..LIMITS };
     let too_long = PathWhy::TooLong { len: 4, most: 2 };
@@ -435,7 +462,7 @@ fn metadata_must_have_one_unambiguous_consumer() {
     assert_eq!(refused(&[pax(b"9 path=x\n")], LIMITS), Why::Truncated);
     assert_eq!(refused(&[pax(b"21 GNU.sparse.size=1\n"), file()], LIMITS), Why::Kind(b'S'));
     assert_eq!(refused(&[raw(b'5', b"d/", b"", b"x")], LIMITS), Why::Number(Field::Size));
-    assert_eq!(refused(&[pax(b"18446744073709551616 path=x\n"), file()], LIMITS), Why::PaxRecord);
+    assert_eq!(refused(&[pax(b"18446744073709551616 path=x\n"), file()], LIMITS), Why::Number(Field::Pax));
     let valid = archive(&[
         raw(b'g', b"global", b"", b"13 comment=x\n"),
         pax(b"9 path=x\n9 size=1\n"),
@@ -798,7 +825,7 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
                 | Why::LinksRefused
                 | Why::Path(
                     PathWhy::Empty | PathWhy::Absolute | PathWhy::Parent | PathWhy::Nul
-                    | PathWhy::Backslash | PathWhy::Newline | PathWhy::Repository | PathWhy::NotUtf8 | PathWhy::NotNormal,
+                    | PathWhy::Backslash | PathWhy::Newline | PathWhy::Repository | PathWhy::NotUtf8(_) | PathWhy::NotNormal,
                 )
                 | Why::Target(_)
                 | Why::TargetEscapes

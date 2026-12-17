@@ -40,6 +40,21 @@
         "crates/blaze-profile/src/generation.rs",
         "crates/blaze-profile/src/heat.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Preserve allocation and conversion errors across profile updates and decoding",
+      "mechanism": "Carry allocation failures through rollback and GC, name failed integer fields, retain UTF-8 offsets and distinguish heat traversal failures. Read fixed-width fields through one bounded array reader.",
+      "files": [
+        "crates/blaze-profile/src/dedup.rs",
+        "crates/blaze-profile/src/gc.rs",
+        "crates/blaze-profile/src/generation.rs",
+        "crates/blaze-profile/src/heat.rs",
+        "crates/blaze-profile/src/heat/tests.rs",
+        "crates/blaze-profile/src/wire.rs"
+      ]
     }
   ],
   "open": [],

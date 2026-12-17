@@ -231,7 +231,8 @@ fn the_record_round_trips_byte_for_byte() {
             let name = format!("f{}/x.rs", tape.below(5, "name"));
             let mut bytes = [0u8; 9];
             tape.fill(&mut bytes, "bytes");
-            let _ = out.add_file(&name, &bytes[..tape.index(10, "len")], FileLimits::DEFAULT, alloc);
+            let added = out.add_file(&name, &bytes[..tape.index(10, "len")], FileLimits::DEFAULT, alloc);
+            assert!(matches!(added, Ok(()) | Err(FileError::Twice)), "{added:?}");
         }
         while tape.more(3, "stored file") {
             let name = format!("f{}/lib.a", tape.below(5, "name"));
@@ -239,7 +240,8 @@ fn the_record_round_trips_byte_for_byte() {
             tape.fill(&mut sha256, "digest");
             let mode = if tape.coin("executable") { FileMode::Executable } else { FileMode::Plain };
             let len = tape.below(1 << 20, "len") << 12;
-            let _ = out.add_stored(&name, len, mode, sha256, FileLimits::DEFAULT, alloc);
+            let added = out.add_stored(&name, len, mode, sha256, FileLimits::DEFAULT, alloc);
+            assert!(matches!(added, Ok(()) | Err(FileError::Twice)), "{added:?}");
         }
         round_trip(&out);
     });
@@ -282,7 +284,7 @@ fn a_record_with_a_bad_kind_or_layout_is_refused() {
     // The kind byte follows the layout word, the `OUT_DIR` and four counts, then this
     // section's count.
     let at = 8 + 4 + OUT.len() + 4 * 4 + 4;
-    assert_eq!(bytes[at], SearchKind::Native as u8);
+    assert_eq!(bytes[at], SearchKind::Native.tag());
     bytes[at] = 9;
     assert_eq!(OutputsRef::open(&bytes).err(), Some(RecordError::Kind { at }));
     bytes[0] ^= 1;

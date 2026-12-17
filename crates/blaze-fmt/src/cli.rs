@@ -239,7 +239,7 @@ pub(crate) fn make_opts() -> Options {
         "Run in 'check' mode. Exits with 0 if input is formatted correctly. Exits \
          with 1 and prints a diff if formatting is required.",
     );
-    let is_nightly = crate::is_nightly_channel!();
+    let is_nightly = crate::is_nightly_channel();
     let emit_opts = if is_nightly {
         "[files|stdout|coverage|checkstyle|json]"
     } else {
@@ -620,7 +620,7 @@ fn determine_operation<'a>(
 
         return match topic.as_str() {
             "config" => Ok(Operation::Help(HelpOp::Config)),
-            "file-lines" if crate::is_nightly_channel!() => Ok(Operation::Help(HelpOp::FileLines)),
+            "file-lines" if crate::is_nightly_channel() => Ok(Operation::Help(HelpOp::FileLines)),
             _ => Err(OperationError::UnknownHelpTopic(topic)),
         };
     }
@@ -757,7 +757,7 @@ impl GetOptsOptions {
             return Err(OperationError::VerboseAndQuiet);
         }
 
-        let rust_nightly = crate::is_nightly_channel!();
+        let rust_nightly = crate::is_nightly_channel();
 
         if rust_nightly {
             options.unstable_features = matches.opt_present("unstable-features");

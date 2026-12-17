@@ -11,7 +11,7 @@ use blaze_ids::{
     ContentId,
     extent::{
         EXTENT_ENTRY_LEN, ExtentEntry, ExtentId, ExtentKind, ExtentManifestMode, ExtentRef, MANIFEST_HEADER_LEN,
-        ManifestHeader, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
+        ManifestError, ManifestHeader, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
     },
 };
 use blaze_int::{Cast, Int};
@@ -104,7 +104,7 @@ impl ExtentSpec {
         edge.copy_from_slice(&ExtentEntry { extent: self.extent, startup: false }.encode());
         header.copy_from_slice(&UnifiedExtentManifest::encode(
             ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, contract, edge,
-        ).map_err(|_| ExtentError::InvalidSpec)?);
+        ).map_err(manifest_error)?);
         Ok(out)
     }
 
@@ -139,8 +139,31 @@ impl ExtentSpec {
     }
 }
 
+// The public ExtentError is matched exhaustively by the CLI. Keep every distinct
+// BZEX01 failure in the existing Store channel, shared with directory frames.
+pub(super) const fn manifest_problem(why: ManifestError) -> &'static str {
+    match why {
+        ManifestError::Truncated => "truncated extent manifest",
+        ManifestError::Magic => "invalid extent manifest magic",
+        ManifestError::Mode => "invalid extent manifest mode",
+        ManifestError::Role => "invalid extent manifest role",
+        ManifestError::Reserved => "nonzero reserved extent manifest field",
+        ManifestError::Overflow => "extent manifest length overflow",
+        ManifestError::TableLength => "invalid extent manifest table length",
+        ManifestError::Startup => "invalid extent manifest startup flag",
+        ManifestError::Kind => "invalid extent manifest kind",
+        ManifestError::Alignment => "invalid extent manifest alignment",
+        ManifestError::RootMismatch => "extent manifest root mismatch",
+        ManifestError::TrailingBytes => "trailing extent manifest bytes",
+    }
+}
+
+fn manifest_error(why: ManifestError) -> ExtentError {
+    ExtentError::Store(StoreError::Other { what: manifest_problem(why) })
+}
+
 fn prefix_key(prefix: &[u8; PREFIX]) -> Result<Key, ExtentError> {
-    let header = ManifestHeader::parse(prefix).map_err(|_| ExtentError::CorruptEnvelope)?;
+    let header = ManifestHeader::parse(prefix).map_err(manifest_error)?;
     Ok(Key(ContentId(header.root)))
 }
 
@@ -148,7 +171,7 @@ fn prefix_key(prefix: &[u8; PREFIX]) -> Result<Key, ExtentError> {
 /// trailing zeroes in the record length and CRC so canonical packing keeps them.
 pub(super) fn record_len(payload_len: u64, multi: bool) -> Option<u32> {
     let len = EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>().checked_add(payload_len)?;
-    let len = if multi { ceil_ratio!(len, STORE_EXTENT_ALIGNMENT).checked_mul(STORE_EXTENT_ALIGNMENT)? } else { len };
+    let len = if multi { crate::ceil_ratio_u64(len, STORE_EXTENT_ALIGNMENT).checked_mul(STORE_EXTENT_ALIGNMENT)? } else { len };
     let Ok(len) = u32::try_from(len) else { return None };
     Some(len)
 }

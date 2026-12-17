@@ -48,7 +48,7 @@ impl Pos for BytePos {
         BytePos(u32::try_from(n).unwrap_or(u32::MAX))
     }
     fn to_usize(&self) -> usize {
-        self.0 as usize
+        usize::try_from(self.0).unwrap_or(usize::MAX)
     }
     fn from_u32(n: u32) -> BytePos {
         BytePos(n)
@@ -66,7 +66,7 @@ impl Pos for CharPos {
         self.0
     }
     fn from_u32(n: u32) -> CharPos {
-        CharPos(n as usize)
+        CharPos(BytePos(n).to_usize())
     }
     fn to_u32(&self) -> u32 {
         u32::try_from(self.0).unwrap_or(u32::MAX)
@@ -212,10 +212,6 @@ impl Span {
 
     pub fn from_expansion(self) -> bool {
         false
-    }
-
-    pub fn source_callsite(self) -> Span {
-        self
     }
 
     pub fn eq_ctxt(self, _other: Span) -> bool {

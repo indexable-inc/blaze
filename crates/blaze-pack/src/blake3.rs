@@ -26,7 +26,7 @@ impl Blake3 {
         let mut digits = [0; 64];
         let mut out = FixedString::new();
         // Exactly two digits per byte. FixedString retains any refusal in text().
-        let _ = out.try_push_str(blaze_hex::encode_array_str(&self.0, &mut digits));
+        blaze_text::Put::put_str(&mut out, blaze_hex::encode_array_str(&self.0, &mut digits));
         out
     }
 }

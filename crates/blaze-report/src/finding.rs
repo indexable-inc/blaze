@@ -156,22 +156,27 @@ impl CauseKind {
 
     /// The rule (of [`Area::Cli`]) whose words say a finding of this cause.
     pub const fn rule(self) -> u16 {
+        self.codes().1
+    }
+
+    // Keep the wire tag and its rule together, independent of enum layout.
+    const fn codes(self) -> (u8, u16) {
         match self {
-            CauseKind::Task => 35,
-            CauseKind::Panicked => 36,
-            CauseKind::StretchFilled => 37,
-            CauseKind::FrameUsedUp => 38,
-            CauseKind::Refused => 39,
-            CauseKind::PlanRefused => 40,
-            CauseKind::Silent => 41,
-            CauseKind::NotWhole => 42,
-            CauseKind::RefusedCall => 43,
-            CauseKind::BorrowsRefused => 44,
+            CauseKind::Task => (0, 35),
+            CauseKind::Panicked => (1, 36),
+            CauseKind::StretchFilled => (2, 37),
+            CauseKind::FrameUsedUp => (3, 38),
+            CauseKind::Refused => (4, 39),
+            CauseKind::PlanRefused => (5, 40),
+            CauseKind::Silent => (6, 41),
+            CauseKind::NotWhole => (7, 42),
+            CauseKind::RefusedCall => (8, 43),
+            CauseKind::BorrowsRefused => (9, 44),
         }
     }
 
     fn of_byte(byte: u8) -> Option<CauseKind> {
-        CauseKind::ALL.into_iter().find(|kind| *kind as u8 == byte)
+        CauseKind::ALL.get(usize::from(byte)).copied()
     }
 }
 
@@ -324,7 +329,7 @@ impl<'a> Finding<'a> {
             return Err(wrong_count(n));
         }
         let filled = args.get(..n).ok_or_else(|| wrong_count(n))?;
-        words::fill_args(out, row.headline, filled).map_err(|_| SayError::Write)
+        words::fill_args(out, row.headline, filled).map_err(|fmt::Error| SayError::Write)
     }
 
     /// The same finding with each text given by `keep`; a finding of its own arguments keeps
@@ -378,7 +383,7 @@ pub fn encode(subject: Subject<'_>, cause: Cause<'_>, put: &mut dyn FnMut(&[u8])
             text(put, name);
         }
     }
-    put(&[cause.kind() as u8]);
+    put(&[cause.kind().codes().0]);
     match cause {
         Cause::Task { error: words } | Cause::Refused { why: words } | Cause::PlanRefused { why: words } | Cause::NotWhole { why: words } | Cause::BorrowsRefused { why: words } | Cause::RefusedCall { call: words } => text(put, words),
         Cause::Panicked | Cause::Silent => {}
@@ -419,8 +424,13 @@ impl<'a> Reader<'a> {
         let mut b = [0u8; 4];
         b.copy_from_slice(self.take(4, what)?);
         let at = self.at;
-        let bytes = self.take(u32::from_le_bytes(b) as usize, what)?;
-        core::str::from_utf8(bytes).map_err(|_| DecodeError { at, what: "a text of a stored finding is not UTF-8" })
+        let len = usize::try_from(u32::from_le_bytes(b))
+            .map_err(|_overflow| DecodeError { at, what: "a stored text length exceeds address space" })?;
+        let bytes = self.take(len, what)?;
+        core::str::from_utf8(bytes).map_err(|error| DecodeError {
+            at: at + error.valid_up_to(),
+            what: "a text of a stored finding is not UTF-8",
+        })
     }
 }
 

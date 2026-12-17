@@ -71,6 +71,19 @@
         "crates/blaze-pack/src/plan.rs",
         "crates/blaze-pack/src/tree.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Move pack indexes and tree scratch space to capability vectors",
+      "mechanism": "Drop row and path buffers with the builder allocator. Guard temporary entries and folded paths, hash sorted entries directly, preserve encoding and index failures, and replace the row macro with a fixture function.",
+      "files": [
+        "crates/blaze-pack/src/blake3.rs",
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/plan.rs",
+        "crates/blaze-pack/src/tree.rs"
+      ]
     }
   ],
   "open": [],

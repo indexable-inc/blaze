@@ -299,7 +299,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
 
         let at_least_one_in_file_lines = items
             .iter()
-            .any(|item| !out_of_file_lines_range!(self, item.span));
+            .any(|item| !self.psess.outside_file_lines(self.config, item.span));
 
         if at_least_one_in_file_lines {
             let lo = first.span().lo();

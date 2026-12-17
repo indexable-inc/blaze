@@ -6,13 +6,9 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::Name;
 use blaze_id::ContentId;
-use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
+use blaze_own::{Alloc, DropWith, LenIdx, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
 
-/// A view's own table: on [`SharedAlloc`], so an [`AnswerView`] is `Sync` and a phase's workers
-/// read it at once.
-type Table<'a, T> = Vec<T, SharedAlloc<'a>>;
-
-use crate::bytes::{arr, put_u32, put_u64, u32_at, u64_at};
+use crate::bytes::{arr, len64, put_u32, put_u64, u32_at, u64_at};
 use crate::segment::{CellsView, DictView, OwedView, RowView, RowsBytes, RowsView, RunView, SegmentKind};
 use crate::{AnswerError, COMPACT_AT, CellDigest, CellNo, FORMAT, LinesKey, MAX_RUNS, MAX_SEGMENTS, MAX_SUMMARY, Plant, ROOT, ROOT_MAGIC, Serial, TaskId, TreeDigest};
 
@@ -34,7 +30,7 @@ pub struct SegmentRef {
 impl SegmentRef {
     /// The reference a root holds for `bytes` of `kind`.
     pub fn of(kind: SegmentKind, bytes: &[u8]) -> SegmentRef {
-        SegmentRef { kind, len: bytes.len() as u64, id: ContentId::of(SEGMENT_DOMAIN, bytes) }
+        SegmentRef { kind, len: len64(bytes.len()), id: ContentId::of(SEGMENT_DOMAIN, bytes) }
     }
 }
 
@@ -64,17 +60,17 @@ impl<'a> RootView<'a> {
         if format != FORMAT {
             return Err(AnswerError::Format { segment: ROOT, found: format });
         }
-        let summary_len = u32_at(bytes, ROOT_HEAD - 4) as usize;
+        let summary_len = u32_at(bytes, ROOT_HEAD - 4).to_usize();
         if summary_len > MAX_SUMMARY {
-            return Err(AnswerError::Cap { what: "summary bytes", cap: MAX_SUMMARY as u64 });
+            return Err(AnswerError::Cap { what: "summary bytes", cap: len64(MAX_SUMMARY) });
         }
         let at = ROOT_HEAD + summary_len;
         if bytes.len() < at + 4 {
             return Err(AnswerError::RootShort { at: bytes.len() });
         }
-        let count = u32_at(bytes, at) as usize;
+        let count = u32_at(bytes, at).to_usize();
         if count > MAX_SEGMENTS {
-            return Err(AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 });
+            return Err(AnswerError::Cap { what: "segments a root", cap: len64(MAX_SEGMENTS) });
         }
         let end = at + 4 + count * ROOT_ENTRY;
         if bytes.len() < end {
@@ -86,14 +82,13 @@ impl<'a> RootView<'a> {
         let entries = bytes.get(at + 4..end).ok_or(AnswerError::RootShort { at: bytes.len() })?;
         let mut runs = 0;
         let mut whole = 0u16;
-        for (i, entry) in entries.chunks_exact(ROOT_ENTRY).enumerate() {
-            let segment = u32::try_from(i).map_err(|_| AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 })?;
+        for (segment, entry) in (0u32..).zip(entries.chunks_exact(ROOT_ENTRY)) {
             let found = *entry.first().ok_or(AnswerError::RootShort { at: bytes.len() })?;
             let kind = SegmentKind::from_u8(found).ok_or(AnswerError::SegmentKind { segment, found })?;
             if kind.is_run() {
                 runs += 1;
                 if runs > MAX_RUNS {
-                    return Err(AnswerError::Cap { what: "runs a root", cap: MAX_RUNS as u64 });
+                    return Err(AnswerError::Cap { what: "runs a root", cap: len64(MAX_RUNS) });
                 }
             }
             if kind.is_whole() {
@@ -104,10 +99,9 @@ impl<'a> RootView<'a> {
                 whole |= bit;
             }
         }
-        for (i, entry) in entries.chunks_exact(ROOT_ENTRY).enumerate() {
+        for (segment, entry) in (0u32..).zip(entries.chunks_exact(ROOT_ENTRY)) {
             let len = u64_at(entry, 1);
-            if len < crate::segment::HEAD as u64 || isize::try_from(len).is_err() {
-                let segment = u32::try_from(i).map_err(|_| AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 })?;
+            if len < len64(crate::segment::HEAD) || isize::try_from(len).is_err() {
                 return Err(AnswerError::SegmentSize { segment, section: "directory length" });
             }
         }
@@ -260,17 +254,8 @@ pub struct AnswerView<'a> {
     tree: TreeDigest,
     lines: LinesKey,
     summary: &'a [u8],
-    segments: Table<'a, SegmentRef>,
-    /// Oldest first: id order. Each with its index in the root's list.
-    dicts: Table<'a, (u32, DictView<'a>)>,
-    /// Newest first, as the root lists them.
-    rows: Table<'a, (u32, RowsView<'a>)>,
+    tables: LinearGuard<ViewTables<'a>, for<'b> fn(ViewTables<'b>)>,
     row_totals: RowsBytes,
-    cells: Table<'a, (u32, CellsView<'a>)>,
-    runs: Table<'a, (u32, RunView<'a>)>,
-    /// The file plans' runs and the findings' runs, newest first.
-    plans: Table<'a, (u32, RunView<'a>)>,
-    findings: Table<'a, (u32, RunView<'a>)>,
     /// The one owed tasks segment and the one owed cells segment, when the root lists one.
     owed: Option<(u32, OwedView<'a>)>,
     owed_cells: Option<(u32, CellsView<'a>)>,
@@ -279,22 +264,50 @@ pub struct AnswerView<'a> {
     plant: Plant,
 }
 
+// One shared allocator keeps the view Sync and releases partially opened tables.
+#[blaze::linear]
+struct ViewTables<'a> {
+    alloc: SharedAlloc<'a>,
+    segments: CapVec<SegmentRef>,
+    /// Oldest first: id order. Each with its index in the root's list.
+    dicts: CapVec<(u32, DictView<'a>)>,
+    /// Newest first, as the root lists them.
+    rows: CapVec<(u32, RowsView<'a>)>,
+    cells: CapVec<(u32, CellsView<'a>)>,
+    runs: CapVec<(u32, RunView<'a>)>,
+    /// The file plans' runs and the findings' runs, newest first.
+    plans: CapVec<(u32, RunView<'a>)>,
+    findings: CapVec<(u32, RunView<'a>)>,
+}
+
 impl<'a> AnswerView<'a> {
     /// The answer before any request: serial 0, no task, no cell, no segment.
     pub fn empty(plant: Plant, alloc: SharedAlloc<'a>) -> AnswerView<'a> {
+        fn release(#[blaze::consumes] tables: ViewTables<'_>) {
+            let ViewTables { alloc, segments, dicts, rows, cells, runs, plans, findings } = tables;
+            let alloc = alloc.local();
+            (segments, dicts).drop_with(alloc);
+            (rows, cells).drop_with(alloc);
+            (runs, (plans, findings)).drop_with(alloc);
+        }
+        let tables = ViewTables {
+            alloc,
+            segments: CapVec::new(),
+            dicts: CapVec::new(),
+            rows: CapVec::new(),
+            cells: CapVec::new(),
+            runs: CapVec::new(),
+            plans: CapVec::new(),
+            findings: CapVec::new(),
+        };
+        let release: for<'b> fn(ViewTables<'b>) = release;
         AnswerView {
             serial: Serial(0),
             tree: TreeDigest::default(),
             lines: LinesKey::default(),
             summary: &[],
-            segments: Vec::new_in(alloc),
-            dicts: Vec::new_in(alloc),
-            rows: Vec::new_in(alloc),
+            tables: LinearGuard::new(tables, release),
             row_totals: RowsBytes::default(),
-            cells: Vec::new_in(alloc),
-            runs: Vec::new_in(alloc),
-            plans: Vec::new_in(alloc),
-            findings: Vec::new_in(alloc),
             owed: None,
             owed_cells: None,
             tasks: 0,
@@ -322,16 +335,17 @@ impl<'a> AnswerView<'a> {
         alloc: SharedAlloc<'a>,
     ) -> Result<AnswerView<'a>, AnswerError> {
         let mut view = AnswerView::empty(plant, alloc);
+        let alloc = alloc.local();
         view.serial = parsed.serial;
         view.tree = parsed.tree;
         view.lines = parsed.lines;
         view.summary = parsed.summary;
         let mut newest_allowed = parsed.serial;
         let mut kinds = 0u16;
-        for (i, one) in parsed.segments().enumerate() {
-            let segment = u32::try_from(i).map_err(|_| AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 })?;
+        for (segment, one) in (0u32..).zip(parsed.segments()) {
+            let i = segment.to_usize();
             let Some(bytes) = fetch(&one) else { return Err(AnswerError::MissingSegment { segment, id: one.id }) };
-            let found = bytes.len() as u64;
+            let found = len64(bytes.len());
             if found != one.len {
                 return Err(AnswerError::SegmentLength { segment, expected: one.len, found });
             }
@@ -350,7 +364,7 @@ impl<'a> AnswerView<'a> {
                 // Cells delta records moves in its own request. Reusing an earlier
                 // generation could make a stale reader stand after a move back.
                 if kinds & (1u16 << SegmentKind::Cells.as_u8()) != 0 {
-                    if let Some((previous, cells)) = view.cells.last() {
+                    if let Some((previous, cells)) = view.tables.cells.last() {
                         if let Some(at) = cells.all().position(|(_, moved)| moved != newest_allowed) {
                             return Err(AnswerError::Bounds { segment: *previous, section: "cell validity generation", at });
                         }
@@ -364,24 +378,26 @@ impl<'a> AnswerView<'a> {
                 return Err(AnswerError::Unsorted { segment, section: "duplicate kind at serial", at: i });
             }
             kinds |= bit;
-            match one.kind {
-                SegmentKind::Dict => view.dicts.push((segment, DictView::open(bytes, segment)?)),
-                SegmentKind::Rows => {
-                    let rows = RowsView::open(bytes, segment)?;
-                    view.row_totals = view.row_totals.checked_add(rows.bytes())?;
-                    view.rows.push((segment, rows));
+            with (alloc = alloc) {
+                match one.kind {
+                    SegmentKind::Dict => view.tables.dicts.push((segment, DictView::open(bytes, segment)?)),
+                    SegmentKind::Rows => {
+                        let rows = RowsView::open(bytes, segment)?;
+                        view.row_totals = view.row_totals.checked_add(rows.bytes())?;
+                        view.tables.rows.push((segment, rows));
+                    }
+                    SegmentKind::Cells => view.tables.cells.push((segment, CellsView::open(bytes, SegmentKind::Cells, segment)?)),
+                    SegmentKind::Run => view.tables.runs.push((segment, RunView::open(bytes, SegmentKind::Run, segment)?)),
+                    SegmentKind::Plans => view.tables.plans.push((segment, RunView::open(bytes, SegmentKind::Plans, segment)?)),
+                    SegmentKind::Findings => view.tables.findings.push((segment, RunView::open(bytes, SegmentKind::Findings, segment)?)),
+                    SegmentKind::Owed => view.owed = Some((segment, OwedView::open(bytes, segment)?)),
+                    SegmentKind::OwedCells => view.owed_cells = Some((segment, CellsView::open(bytes, SegmentKind::OwedCells, segment)?)),
                 }
-                SegmentKind::Cells => view.cells.push((segment, CellsView::open(bytes, SegmentKind::Cells, segment)?)),
-                SegmentKind::Run => view.runs.push((segment, RunView::open(bytes, SegmentKind::Run, segment)?)),
-                SegmentKind::Plans => view.plans.push((segment, RunView::open(bytes, SegmentKind::Plans, segment)?)),
-                SegmentKind::Findings => view.findings.push((segment, RunView::open(bytes, SegmentKind::Findings, segment)?)),
-                SegmentKind::Owed => view.owed = Some((segment, OwedView::open(bytes, segment)?)),
-                SegmentKind::OwedCells => view.owed_cells = Some((segment, CellsView::open(bytes, SegmentKind::OwedCells, segment)?)),
+                view.tables.segments.push(one);
             }
-            view.segments.push(one);
         }
-        view.dicts.reverse();
-        for (segment, dict) in view.dicts.iter() {
+        view.tables.dicts.reverse();
+        for (segment, dict) in view.tables.dicts.iter() {
             if dict.first_task != view.tasks {
                 return Err(AnswerError::IdGap { segment: *segment, section: "tasks", expected: view.tasks, found: dict.first_task });
             }
@@ -426,7 +442,7 @@ impl<'a> AnswerView<'a> {
 
     /// The live segments, newest first: what the next root lists after its own.
     pub fn segments(&self) -> &[SegmentRef] {
-        &self.segments
+        &self.tables.segments
     }
 
     /// How many task ids the dictionary has given out: ids are `0..tasks`.
@@ -441,11 +457,11 @@ impl<'a> AnswerView<'a> {
 
     /// The runs of every run kind (reverse index, plans, findings): what [`MAX_RUNS`] caps.
     pub(crate) fn run_count(&self) -> usize {
-        self.runs.len() + self.plans.len() + self.findings.len()
+        self.tables.runs.len() + self.tables.plans.len() + self.tables.findings.len()
     }
 
     pub fn health(&self) -> Health {
-        let (segments, runs) = (self.segments.len(), self.run_count());
+        let (segments, runs) = (self.tables.segments.len(), self.run_count());
         match segments >= COMPACT_AT || runs >= MAX_RUNS / 2 {
             true => Health::CompactionDue { segments, runs },
             false => Health::Fine,
@@ -455,14 +471,14 @@ impl<'a> AnswerView<'a> {
     /// The runs of `kind` ([`SegmentKind::is_run`]), newest first.
     pub(crate) fn runs(&self, kind: SegmentKind) -> impl Iterator<Item = &RunView<'a>> {
         let list = match kind {
-            SegmentKind::Plans => &self.plans,
-            SegmentKind::Findings => &self.findings,
+            SegmentKind::Plans => &self.tables.plans,
+            SegmentKind::Findings => &self.tables.findings,
             SegmentKind::Run
             | SegmentKind::Dict
             | SegmentKind::Rows
             | SegmentKind::Cells
             | SegmentKind::Owed
-            | SegmentKind::OwedCells => &self.runs,
+            | SegmentKind::OwedCells => &self.tables.runs,
         };
         list.iter().map(|(_, run)| run)
     }
@@ -485,37 +501,37 @@ impl<'a> AnswerView<'a> {
 
     /// The tasks `file`'s plan lists, ascending: every plans run's entries for the file, summed.
     pub fn file_tasks<'m>(&self, file: TaskId, alloc: Alloc<'m>) -> Result<Vec<TaskId, Alloc<'m>>, AnswerError> {
-        with (alloc = alloc) { summed(SegmentKind::Plans, &self.plans, file.0) }
+        with (alloc = alloc) { summed(SegmentKind::Plans, &self.tables.plans, file.0) }
     }
 
     /// The tasks whose row made findings or failed, ascending: every findings run, summed.
     pub fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<Vec<TaskId, Alloc<'m>>, AnswerError> {
-        with (alloc = alloc) { summed(SegmentKind::Findings, &self.findings, 0) }
+        with (alloc = alloc) { summed(SegmentKind::Findings, &self.tables.findings, 0) }
     }
 
     /// The id of the task `name`.
     pub fn task(&self, name: &Name) -> Option<TaskId> {
-        self.dicts.iter().find_map(|(_, dict)| dict.find_task(name))
+        self.tables.dicts.iter().find_map(|(_, dict)| dict.find_task(name))
     }
 
     fn dict_of_task(&self, task: TaskId) -> Option<&DictView<'a>> {
-        let at = self.dicts.partition_point(|(_, dict)| dict.first_task + dict.tasks <= task.0);
-        self.dicts.get(at).map(|(_, dict)| dict).filter(|dict| dict.first_task <= task.0 && task.0 < dict.first_task + dict.tasks)
+        let at = self.tables.dicts.partition_point(|(_, dict)| dict.first_task + dict.tasks <= task.0);
+        self.tables.dicts.get(at).map(|(_, dict)| dict).filter(|dict| dict.first_task <= task.0 && task.0 < dict.first_task + dict.tasks)
     }
 
     fn dict_of_cell(&self, cell: CellNo) -> Option<&DictView<'a>> {
-        let at = self.dicts.partition_point(|(_, dict)| dict.first_cell + dict.cells <= cell.0);
-        self.dicts.get(at).map(|(_, dict)| dict).filter(|dict| dict.first_cell <= cell.0 && cell.0 < dict.first_cell + dict.cells)
+        let at = self.tables.dicts.partition_point(|(_, dict)| dict.first_cell + dict.cells <= cell.0);
+        self.tables.dicts.get(at).map(|(_, dict)| dict).filter(|dict| dict.first_cell <= cell.0 && cell.0 < dict.first_cell + dict.cells)
     }
 
     /// The name of `task`.
     pub fn name(&self, task: TaskId) -> Option<Name> {
-        self.dict_of_task(task).and_then(|dict| dict.name((task.0 - dict.first_task) as usize))
+        self.dict_of_task(task).and_then(|dict| dict.name((task.0 - dict.first_task).to_usize()))
     }
 
     /// The number of the cell `cell` of the task `definer`.
     pub fn cell_of(&self, definer: TaskId, cell: &Cell) -> Option<CellNo> {
-        self.dicts.iter().find_map(|(_, dict)| dict.find_cell(definer, cell))
+        self.tables.dicts.iter().find_map(|(_, dict)| dict.find_cell(definer, cell))
     }
 
     /// The number of the engine's `CellId { of, cell }`.
@@ -525,7 +541,7 @@ impl<'a> AnswerView<'a> {
 
     /// The definer and the cell of `cell`.
     pub fn cell_key(&self, cell: CellNo) -> Option<(TaskId, Cell)> {
-        self.dict_of_cell(cell).and_then(|dict| dict.cell((cell.0 - dict.first_cell) as usize))
+        self.dict_of_cell(cell).and_then(|dict| dict.cell((cell.0 - dict.first_cell).to_usize()))
     }
 
     /// The task that defines `cell`.
@@ -536,7 +552,7 @@ impl<'a> AnswerView<'a> {
     /// The task's row today: the newest segment that has the task decides, a tombstone meaning
     /// none.
     pub fn row(&self, task: TaskId) -> Option<RowView<'_>> {
-        for (_, seg) in self.rows.iter() {
+        for (_, seg) in self.tables.rows.iter() {
             if self.plant != Plant::TombstoneIgnored && seg.retires(task) {
                 return None;
             }
@@ -550,12 +566,12 @@ impl<'a> AnswerView<'a> {
     /// Every row of the task still in a segment, newest first, past tombstones: older versions
     /// live until compaction.
     pub(crate) fn versions(&self, task: TaskId) -> impl Iterator<Item = RowView<'_>> {
-        self.rows.iter().filter_map(move |(_, seg)| seg.find(task).and_then(|i| seg.row(i)))
+        self.tables.rows.iter().filter_map(move |(_, seg)| seg.find(task).and_then(|i| seg.row(i)))
     }
 
     /// The request `cell` last moved in; [`Serial`] 0 when it never did.
     pub fn moved(&self, cell: CellNo) -> Serial {
-        self.cells.iter().find_map(|(_, cells)| cells.find(cell)).unwrap_or(Serial(0))
+        self.tables.cells.iter().find_map(|(_, cells)| cells.find(cell)).unwrap_or(Serial(0))
     }
 
     /// What `cell` holds today: its definer's row's define entry, else absent.
@@ -567,7 +583,7 @@ impl<'a> AnswerView<'a> {
     /// cell, summed per task (at most [`MAX_RUNS`] runs, each a binary search). A sum other than
     /// 0 or 1 is [`AnswerError::ReadersSum`].
     pub fn readers<'m>(&self, cell: CellNo, alloc: Alloc<'m>) -> Result<Vec<TaskId, Alloc<'m>>, AnswerError> {
-        with (alloc = alloc) { summed(SegmentKind::Run, &self.runs, cell.0) }
+        with (alloc = alloc) { summed(SegmentKind::Run, &self.tables.runs, cell.0) }
     }
 
     /// Whether `task`'s row reads `cell`, and the fields compared: the task's signed entries under
@@ -577,7 +593,7 @@ impl<'a> AnswerView<'a> {
     /// [`AnswerError::ReadersSum`].
     pub fn reads_cell(&self, cell: CellNo, task: TaskId) -> Result<(bool, u32), AnswerError> {
         let (mut sum, mut compared) = (0i32, 0u32);
-        for (_, run) in self.runs.iter() {
+        for (_, run) in self.tables.runs.iter() {
             let (sign, probes) = run.sign_of(cell, task);
             sum += sign;
             compared = compared.saturating_add(probes);
@@ -604,17 +620,17 @@ impl<'a> AnswerView<'a> {
 
     /// Check search indexes, dictionary identity, references and signed posting histories.
     pub fn verify(&self) -> Result<(), AnswerError> {
-        for (i, (segment, dict)) in self.dicts.iter().enumerate() {
+        for (i, (segment, dict)) in self.tables.dicts.iter().enumerate() {
             dict.verify(*segment)?;
             if i > 0 {
-                let older = self.dicts.get(..i).ok_or(AnswerError::Bounds { segment: *segment, section: "dictionary", at: i })?;
-                for at in 0..dict.tasks as usize {
+                let older = self.tables.dicts.get(..i).ok_or(AnswerError::Bounds { segment: *segment, section: "dictionary", at: i })?;
+                for at in 0..dict.tasks.to_usize() {
                     let name = dict.name(at).ok_or(AnswerError::Bounds { segment: *segment, section: "dictionary name", at })?;
                     if older.iter().any(|(_, old)| old.find_task(&name).is_some()) {
                         return Err(AnswerError::Unsorted { segment: *segment, section: "duplicate task name", at });
                     }
                 }
-                for at in 0..dict.cells as usize {
+                for at in 0..dict.cells.to_usize() {
                     let (task, cell) = dict.cell(at).ok_or(AnswerError::Bounds { segment: *segment, section: "dictionary cell", at })?;
                     if older.iter().any(|(_, old)| old.find_cell(task, &cell).is_some()) {
                         return Err(AnswerError::Unsorted { segment: *segment, section: "duplicate cell key", at });
@@ -622,7 +638,7 @@ impl<'a> AnswerView<'a> {
                 }
             }
         }
-        for (segment, rows) in self.rows.iter() {
+        for (segment, rows) in self.tables.rows.iter() {
             rows.verify(*segment, self.tasks, self.cell_count)?;
             for i in 0..rows.len() {
                 let row = rows.row(i).ok_or(AnswerError::Bounds { segment: *segment, section: "reads", at: i })?;
@@ -633,16 +649,16 @@ impl<'a> AnswerView<'a> {
                 }
             }
         }
-        for (segment, cells) in self.cells.iter().chain(self.owed_cells.iter()) {
+        for (segment, cells) in self.tables.cells.iter().chain(self.owed_cells.iter()) {
             cells.verify(*segment)?;
             if let Some(at) = cells.all().position(|(cell, _)| cell.0 >= self.cell_count) {
                 return Err(AnswerError::Bounds { segment: *segment, section: "cell id", at });
             }
         }
         for (kind, runs, limit) in [
-            (SegmentKind::Run, &self.runs, self.cell_count),
-            (SegmentKind::Plans, &self.plans, self.tasks),
-            (SegmentKind::Findings, &self.findings, 1),
+            (SegmentKind::Run, &self.tables.runs, self.cell_count),
+            (SegmentKind::Plans, &self.tables.plans, self.tasks),
+            (SegmentKind::Findings, &self.tables.findings, 1),
         ] {
             for (i, (segment, run)) in runs.iter().enumerate().rev() {
                 run.verify(*segment)?;
@@ -674,7 +690,7 @@ impl<'a> AnswerView<'a> {
 impl RowsBytes {
     // Zero-width reads can exceed usize in aggregate even when their bytes fit.
     pub(crate) fn checked_add(self, other: Self) -> Result<Self, AnswerError> {
-        let cap = AnswerError::Cap { what: "row totals", cap: usize::MAX as u64 };
+        let cap = AnswerError::Cap { what: "row totals", cap: len64(usize::MAX) };
         Ok(Self {
             rows: self.rows.checked_add(other.rows).ok_or(cap)?,
             fixed: self.fixed.checked_add(other.fixed).ok_or(cap)?,
@@ -699,7 +715,7 @@ fn summed<'m>(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32) -> Resul
         CapVec::with_capacity(runs.len().min(MAX_RUNS)),
         |v: CapVec<_>| v.drop_with(alloc),
     );
-    let cap = AnswerError::Cap { what: "runs a root", cap: MAX_RUNS as u64 };
+    let cap = AnswerError::Cap { what: "runs a root", cap: len64(MAX_RUNS) };
     if runs.len() > MAX_RUNS {
         return Err(cap);
     }
@@ -810,8 +826,10 @@ fn dictionary_extensions_cannot_reassign_names_or_cells() {
     for (add_name, section) in [(true, "duplicate task name"), (false, "duplicate cell key")] {
         let next = make(1, add_name);
         let mut view = AnswerView::empty(Plant::None, heap.shared());
-        view.dicts.push((1, DictView::open(&first, 1).unwrap()));
-        view.dicts.push((0, DictView::open(&next, 0).unwrap()));
+        with (alloc = alloc) {
+            view.tables.dicts.push((1, DictView::open(&first, 1).unwrap()));
+            view.tables.dicts.push((0, DictView::open(&next, 0).unwrap()));
+        }
         assert_eq!(view.verify(), Err(AnswerError::Unsorted { segment: 0, section, at: 0 }));
     }
 }
@@ -831,11 +849,11 @@ fn later_addition_cannot_hide_an_initial_removal() {
     let remove = make(-1, 1);
     let mut view = AnswerView::empty(Plant::None, heap.shared());
     view.tasks = 1;
-    view.runs.push((0, RunView::open(&add, kind, 0).unwrap()));
+    with (alloc = alloc) { view.tables.runs.push((0, RunView::open(&add, kind, 0).unwrap())); }
     assert_eq!(view.verify(), Err(AnswerError::Bounds { segment: 0, section: "run key or task", at: 0 }));
     view.cell_count = 1;
     assert_eq!(view.verify(), Ok(()));
-    view.runs.push((1, RunView::open(&remove, kind, 1).unwrap()));
+    with (alloc = alloc) { view.tables.runs.push((1, RunView::open(&remove, kind, 1).unwrap())); }
     assert_eq!(view.verify(), Err(AnswerError::ReadersSum { kind, cell: CellNo(0), task: TaskId(0), sum: -1 }));
 }
 
@@ -875,7 +893,9 @@ fn a_row_cannot_define_another_tasks_cell() {
     let mut view = AnswerView::empty(Plant::None, heap.shared());
     view.tasks = 2;
     view.cell_count = 1;
-    view.dicts.push((1, DictView::open(&names, 1).unwrap()));
-    view.rows.push((0, RowsView::open(&bytes, 0).unwrap()));
+    with (alloc = alloc) {
+        view.tables.dicts.push((1, DictView::open(&names, 1).unwrap()));
+        view.tables.rows.push((0, RowsView::open(&bytes, 0).unwrap()));
+    }
     assert_eq!(view.verify(), Err(AnswerError::NotDefiner { task: TaskId(1), cell: CellNo(0) }));
 }

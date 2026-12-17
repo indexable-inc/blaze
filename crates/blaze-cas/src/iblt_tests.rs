@@ -6,17 +6,19 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn keys(start: u32, count: u32, salt: u32) -> Vec<Digest, Alloc<'static>> {
-    let mut keys = Vec::new_in(alloc());
+fn keys(start: u32, count: u32, salt: u32) -> impl core::ops::DerefMut<Target = cap::Vec<Digest>> {
+    let mut keys = crate::scratch_vec(blaze_int::idx(count), alloc());
     for i in start..start + count {
         let word = (u64::from(salt) << 32) | u64::from(i);
-        keys.push(ContentId::of("blaze rateless IBLT test digest", &word.to_le_bytes()).0);
+        let digest = ContentId::of("blaze rateless IBLT test digest", &word.to_le_bytes()).0;
+        with (alloc = alloc()) { keys.push(digest); }
     }
     keys
 }
 
 fn same_keys(got: &[Digest], want: &[Digest]) {
-    let mut sorted = Vec::from_slice_in(want, alloc());
+    let mut sorted = crate::scratch_vec(want.len(), alloc());
+    with (alloc = alloc()) { sorted.extend_from_slice(want); }
     sorted.sort_unstable();
     assert_eq!(got, sorted.as_slice());
 }
@@ -30,7 +32,7 @@ fn exchange(
     let mut sender = Encoder::new(remote, alloc()).unwrap();
     let mut receiver = Reconciler::new(local, alloc()).unwrap();
     let mut sent = 0;
-    let mut symbols = Vec::new_in(alloc());
+    let mut symbols = crate::scratch_vec(0, alloc());
     let mut bytes = Vec::new_in(alloc());
     while !receiver.is_complete() {
         let n = chunk();
@@ -38,7 +40,7 @@ fn exchange(
         symbols.clear();
         bytes.clear();
         for _ in 0..n {
-            symbols.push(sender.next_symbol().unwrap());
+            with (alloc = alloc()) { symbols.push(sender.next_symbol().unwrap()); }
         }
         encode_batch(&symbols, &mut bytes).unwrap();
         let batch = Batch::decode(&bytes, n).unwrap();
@@ -63,7 +65,7 @@ fn iblt_exact_difference_and_symbol_overhead() {
         let mut local = keys(0, overlap + local_only, 0);
         let mut remote = keys(0, overlap, 0);
         let remote_tail = keys(overlap + local_only, remote_only, 0);
-        remote.extend_from_slice(&remote_tail);
+        with (alloc = alloc()) { remote.extend_from_slice(&remote_tail); }
         local.reverse();
         let result = exchange(&local, &remote, delta as usize, || 1);
         same_keys(&result.local_only, &local[..local_only as usize]);
@@ -112,25 +114,27 @@ fn iblt_set_difference_ignores_input_order_and_duplicates() {
     let universe = [[0; 32], [1; 32], [2; 32], [3; 32]];
     for local_mask in 0u32..16 {
         for remote_mask in 0u32..16 {
-            let mut local = Vec::new_in(alloc());
-            let mut remote = Vec::new_in(alloc());
-            let mut local_only = Vec::new_in(alloc());
-            let mut remote_only = Vec::new_in(alloc());
-            for (index, key) in universe.iter().copied().enumerate() {
-                let bit = 1 << index;
-                let in_local = local_mask & bit != 0;
-                let in_remote = remote_mask & bit != 0;
-                if in_local {
-                    local.push(key);
-                    local.push(key);
-                }
-                if in_remote {
-                    remote.push(key);
-                }
-                match (in_local, in_remote) {
-                    (true, false) => local_only.push(key),
-                    (false, true) => remote_only.push(key),
-                    _ => {}
+            let mut local = crate::scratch_vec(0, alloc());
+            let mut remote = crate::scratch_vec(0, alloc());
+            let mut local_only = crate::scratch_vec(0, alloc());
+            let mut remote_only = crate::scratch_vec(0, alloc());
+            with (alloc = alloc()) {
+                for (index, key) in universe.iter().copied().enumerate() {
+                    let bit = 1 << index;
+                    let in_local = local_mask & bit != 0;
+                    let in_remote = remote_mask & bit != 0;
+                    if in_local {
+                        local.push(key);
+                        local.push(key);
+                    }
+                    if in_remote {
+                        remote.push(key);
+                    }
+                    match (in_local, in_remote) {
+                        (true, false) => local_only.push(key),
+                        (false, true) => remote_only.push(key),
+                        _ => {}
+                    }
                 }
             }
             local.reverse();
@@ -218,7 +222,7 @@ fn iblt_simulated_overlap_chunking_and_faults() {
         let local = keys(0, overlap + deleted, salt);
         let mut remote = keys(0, overlap, salt);
         let remote_tail = keys(overlap + deleted, added, salt);
-        remote.extend_from_slice(&remote_tail);
+        with (alloc = alloc()) { remote.extend_from_slice(&remote_tail); }
         let diff = exchange(&local, &remote, (added + deleted) as usize, || tape.int_in(1..=16usize, "stream batch size"));
         same_keys(&diff.local_only, &local[overlap as usize..]);
         same_keys(&diff.remote_only, &remote_tail);

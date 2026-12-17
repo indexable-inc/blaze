@@ -33,7 +33,7 @@ pub(crate) fn lex_token_trees(
     strip_tokens: StripTokens,
 ) -> Result<TokenStream, LexError> {
     // Both Cursor's token lengths and every absolute span endpoint must fit.
-    if src.len() > (u32::MAX - start_pos.0) as usize {
+    if start_pos.checked_add(src.len()).is_none() {
         return Err(LexError {
             span: Span::with_root_ctxt(start_pos, start_pos),
             message: "source exceeds the byte position range".to_owned(),
@@ -231,7 +231,7 @@ impl<'src> Lexer<'src> {
                     // Both lexers rewind to the end of the identifier. Repeated `cr#"" `
                     // can scan to EOF at every prefix. Charge the actual bytes scanned
                     // before letting rust-analyzer repeat that work on the same file.
-                    let Some(remaining) = self.legacy_scan_budget.checked_sub(token.len as usize)
+                    let Some(remaining) = self.legacy_scan_budget.checked_sub(BytePos(token.len).to_usize())
                     else {
                         let span = self.mk_sp(start, self.pos);
                         self.err(span, "pre-2021 C string rescans exceed the formatter limit");

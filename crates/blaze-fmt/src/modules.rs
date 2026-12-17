@@ -249,7 +249,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
 
     fn visit_cfg_items(
         &mut self,
-        parsed: Result<Vec<ast::Item>, &'static str>,
+        parsed: Result<Vec<ast::Item>, String>,
     ) -> Result<(), ModuleResolutionError> {
         match parsed {
             Ok(items) => {

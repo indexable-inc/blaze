@@ -60,7 +60,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         let second = if large { range.end } else { range.start };
         let mut tail = vec![0; len - second];
         let (key, desc) = if large {
-            let (left, right) = data.split_at(round_up!(ceil_ratio!(data.len(), 2), 4096));
+            let (left, right) = data.split_at(crate::round_up(crate::ceil_ratio(data.len(), 2), 4096));
             let pieces = [
                 (STORE_EXTENT_ALIGNMENT, left.to_vec()),
                 (STORE_EXTENT_ALIGNMENT + left.len().widen_to::<u64>(), right.to_vec()),

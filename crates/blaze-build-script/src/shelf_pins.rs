@@ -52,6 +52,7 @@ pub enum ShelfPinError<'t> {
     /// A row is there but `field` is missing or not of its form (`names` unsorted, a `member`
     /// with no top folder or outside [`SHELF_MEMBERS`], a `sha256` not 64 hex digits).
     Malformed { target: &'t str, program: &'t str, field: &'static str },
+    BadDigest { target: &'t str, program: &'t str, error: blaze_hex::DecodeError },
     /// The extracted member's SHA-256 is not its row's: it is not placed.
     Differs { target: &'t str, member: &'t str, want: [u8; 32], got: [u8; 32] },
 }
@@ -71,6 +72,7 @@ impl core::fmt::Display for ShelfPinError<'_> {
             ShelfPinError::Malformed { target, program, field } => {
                 write!(f, "{CLANG_PATH}: {target}'s shelf program `{program}` has no `{field}` of its form (shelf-pins)")
             }
+            ShelfPinError::BadDigest { target, program, error } => write!(f, "{CLANG_PATH}: {target} shelf program {program} sha256: {error}"),
             ShelfPinError::Differs { target, member, want, got } => write!(
                 f,
                 "{member}: sha256 {} after extraction, but {CLANG_PATH}'s `shelf_programs` for {target} pins {}: it is not placed on the shelf (shelf-pins)",
@@ -124,7 +126,7 @@ fn program_row<'t>(row: &'t str, target: &'t str, program: &'t str) -> Result<Sh
     let member = scalar(body, "member").ok_or(malformed("member"))?;
     let shelf_path = member_path(member, program).ok_or(malformed("member"))?;
     let hex = scalar(body, "sha256").ok_or(malformed("sha256"))?;
-    let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|_| malformed("sha256"))?;
+    let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|error| ShelfPinError::BadDigest { target, program, error })?;
     Ok(ShelfProgram { name: program, member, shelf_path, sha256 })
 }
 

@@ -76,9 +76,9 @@ impl<T: Record> Verified<T> {
         const { T::VERIFIED };
         debug_assert!(prefix.len() >= size_of::<T>());
         // SAFETY: `Verified<T>` is `#[repr(transparent)]` over `[u8]` (its other field is a
-        // zero-sized marker), so a pointer to `[u8]` is one to it with the same length; the
-        // reference borrows `prefix`.
-        unsafe { &*(prefix as *const [u8] as *const Verified<T>) }
+        // zero-sized marker), so the references have identical layout and slice metadata.
+        // The result keeps the lifetime of `prefix`, whose contents the caller has verified.
+        unsafe { core::mem::transmute::<&[u8], &Verified<T>>(prefix) }
     }
 
     /// The `T`, borrowed for as long as the buffer is. An associated function, not a method,
@@ -213,16 +213,15 @@ impl<T: Record, const N: usize> Verified<[T; N]> {
 
 impl<R: Declared> Verified<R> {
     /// The field of type `F` at byte `OFFSET` of the record, as a proof: what the
-    /// [`crate::field!`] macro calls, naming the field. `ty` only names `F` and is never
+    /// [`crate::field!`] macro calls, naming the field. `_ty` only names `F` and is never
     /// called; the field is found by `OFFSET`, which reflection checks at compile time is a
     /// field of `R` of type `F`, so no reference of the caller's stands for it.
     /// An associated function, as [`Verified::get`] is.
     #[inline(always)]
     pub fn field<F: Record, const OFFSET: usize>(
         this: &Verified<R>,
-        ty: fn(&R) -> &F,
+        _ty: fn(&R) -> &F,
     ) -> &Verified<F> {
-        let _ = ty;
         const { R::VERIFIED };
         const { FieldAt::<R, F, OFFSET>::FOUND.assert() };
         // SAFETY: reflection found a field of `R` of type `F` at `OFFSET`, so it ends

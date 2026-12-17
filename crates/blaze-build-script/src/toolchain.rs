@@ -35,13 +35,45 @@ pub struct ClangPin<'t> {
     pub sha256: [u8; 32],
 }
 
+/// The specific reason a pin field could not be used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PinWhy {
+    Shape,
+    Duplicate { at: usize },
+    Json(blaze_json::Error),
+    Digest(blaze_hex::DecodeError),
+    SizeOverflow,
+}
+
+impl PinWhy {
+    fn size(error: core::num::ParseIntError) -> Self {
+        if error.kind() == &core::num::IntErrorKind::PosOverflow {
+            Self::SizeOverflow
+        } else {
+            Self::Shape
+        }
+    }
+}
+
+impl core::fmt::Display for PinWhy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Shape => f.write_str("missing or invalid value"),
+            Self::Duplicate { at } => write!(f, "duplicate field at byte {at}"),
+            Self::Json(error) => write!(f, "{error}"),
+            Self::Digest(error) => write!(f, "{error}"),
+            Self::SizeOverflow => f.write_str("size exceeds u64"),
+        }
+    }
+}
+
 /// A pin table that does not say what is asked of it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PinError<'t> {
     /// No row for the target.
     NoRow { target: &'t str },
     /// The row is there but `field` is missing or not of its form.
-    Malformed { target: &'t str, field: &'static str },
+    Malformed { target: &'t str, field: &'static str, why: PinWhy },
     /// The target's C library headers are not pinned (`null`): no native script runs there.
     NoSysroot { target: &'t str },
     /// The table's top-level `version` is missing or not `<major>.<rest>` with a numeric major:
@@ -53,7 +85,7 @@ impl core::fmt::Display for PinError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             PinError::NoRow { target } => write!(f, "{CLANG_PATH}: no pinned C toolchain for {target} (D69): its native build scripts cannot run"),
-            PinError::Malformed { target, field } => write!(f, "{CLANG_PATH}: {target}'s row has no `{field}` of its form (D69)"),
+            PinError::Malformed { target, field, why } => write!(f, "{CLANG_PATH}: {target} field {field}: {why} (D69)"),
             PinError::NoSysroot { target } => write!(
                 f,
                 "{CLANG_PATH}: no sysroot pinned for {target}: its C library headers (a glibc sysroot by digest, D69) are not fetched yet, so no native build script runs there"
@@ -69,81 +101,90 @@ impl core::fmt::Display for PinError<'_> {
 /// One direct field of a pin table. Scan through EOF so a duplicate or a
 /// malformed suffix cannot turn an incomplete lookup into a grant. Key and
 /// scalar strings must be borrowable verbatim (no JSON escapes).
-fn pin_field<'t>(text: &'t str, key: &str, from: usize) -> Result<Option<(&'t str, usize)>, ()> {
+fn pin_field<'t>(text: &'t str, key: &str, from: usize) -> Result<Option<(&'t str, usize)>, PinWhy> {
     use blaze_json::{Event, Limits, Reader};
 
     // The reader's inline stack holds 1024 levels. Pin tables use fewer than ten.
     let scratch = blaze_own::Inline::<0>::new();
     let limits = Limits { most_depth: 64, ..Limits::SHIPPED };
-    let mut reader = Reader::new_in(text.as_bytes(), limits, &scratch).map_err(|_| ())?;
+    let mut reader = Reader::new_in(text.as_bytes(), limits, &scratch).map_err(PinWhy::Json)?;
     let mut found = None;
-    while let Some(item) = reader.next().map_err(|_| ())? {
+    while let Some(item) = reader.next().map_err(PinWhy::Json)? {
         if let Event::Key(field) = item.event {
-            if reader.depth() != 1 || field.as_plain().ok_or(())? != key || item.at < from {
+            if reader.depth() != 1 || field.as_plain().ok_or(PinWhy::Shape)? != key || item.at < from {
                 continue;
             }
             if found.is_some() {
-                return Err(());
+                return Err(PinWhy::Duplicate { at: item.at });
             }
-            let value = reader.next().map_err(|_| ())?.ok_or(())?;
+            let value = reader.next().map_err(PinWhy::Json)?.ok_or(PinWhy::Shape)?;
             let start = value.at;
             let end = match value.event {
                 Event::StartMap => loop {
-                    let next = reader.next().map_err(|_| ())?.ok_or(())?;
+                    let next = reader.next().map_err(PinWhy::Json)?.ok_or(PinWhy::Shape)?;
                     if reader.depth() == 1 {
                         break next.at + 1;
                     }
                 },
-                Event::Text(s) => start + s.as_plain().ok_or(())?.len() + 2,
+                Event::Text(s) => start + s.as_plain().ok_or(PinWhy::Shape)?.len() + 2,
                 Event::Int(_) if text.as_bytes().get(start).is_some_and(u8::is_ascii_digit) => {
-                    start + text.get(start..).ok_or(())?.bytes().take_while(u8::is_ascii_digit).count()
+                    start + text.get(start..).ok_or(PinWhy::Shape)?.bytes().take_while(u8::is_ascii_digit).count()
                 }
                 Event::Null => start + 4,
-                Event::Int(_) | Event::Bool(_) | Event::Float(_) | Event::StartList | Event::EndList | Event::EndMap | Event::Key(_) => return Err(()),
+                Event::Int(_) | Event::Bool(_) | Event::Float(_) | Event::StartList | Event::EndList | Event::EndMap | Event::Key(_) => return Err(PinWhy::Shape),
             };
-            found = Some((text.get(start..end).ok_or(())?, start));
+            found = Some((text.get(start..end).ok_or(PinWhy::Shape)?, start));
         }
     }
     Ok(found)
 }
 
 pub(crate) fn object<'t>(text: &'t str, key: &str, from: usize) -> Option<(&'t str, usize)> {
-    match pin_field(text, key, from) {
-        Ok(Some((body, at))) if body.starts_with('{') => Some((body, at)),
-        Ok(Some(_) | None) | Err(()) => None,
+    match pin_object(text, key, from) {
+        Ok(value) => value,
+        Err(_) => None,
+    }
+}
+
+fn pin_object<'t>(text: &'t str, key: &str, from: usize) -> Result<Option<(&'t str, usize)>, PinWhy> {
+    match pin_field(text, key, from)? {
+        Some((body, at)) if body.starts_with('{') => Ok(Some((body, at))),
+        Some(_) => Err(PinWhy::Shape),
+        None => Ok(None),
     }
 }
 
 /// Optional grants must distinguish an absent field from a malformed field.
-pub(crate) fn optional_string<'t>(body: &'t str, key: &str) -> Result<Option<&'t str>, ()> {
-    pin_field(body, key, 0)?.map(|(raw, _)| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(())).transpose()
+pub(crate) fn optional_string<'t>(body: &'t str, key: &str) -> Result<Option<&'t str>, PinWhy> {
+    pin_field(body, key, 0)?.map(|(raw, _)| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(PinWhy::Shape)).transpose()
 }
 
 /// Required plain string. Callers report the missing or malformed field.
 pub(crate) fn scalar<'t>(body: &'t str, key: &str) -> Option<&'t str> {
     match optional_string(body, key) {
         Ok(value) => value,
-        Err(()) => None,
+        Err(_) => None,
     }
 }
 
 /// `target`'s pinned archive in the table `text` ([`blaze_pins::CLANG_JSON`]).
 pub fn clang_pin<'t>(text: &'t str, target: &'t str) -> Result<ClangPin<'t>, PinError<'t>> {
-    let malformed = |field| PinError::Malformed { target, field };
-    let release = scalar(text, "release").ok_or(malformed("release"))?;
-    let (targets, _) = object(text, "targets", 0).ok_or(PinError::NoRow { target })?;
-    let (row, _) = object(targets, target, 0).ok_or(PinError::NoRow { target })?;
-    let name = scalar(row, "name").ok_or(malformed("name"))?;
+    let invalid = |field, why| PinError::Malformed { target, field, why };
+    let malformed = |field| invalid(field, PinWhy::Shape);
+    let release = optional_string(text, "release").map_err(|why| invalid("release", why))?.ok_or(malformed("release"))?;
+    let (targets, _) = pin_object(text, "targets", 0).map_err(|why| invalid("targets", why))?.ok_or(PinError::NoRow { target })?;
+    let (row, _) = pin_object(targets, target, 0).map_err(|why| invalid("targets", why))?.ok_or(PinError::NoRow { target })?;
+    let name = optional_string(row, "name").map_err(|why| invalid("name", why))?.ok_or(malformed("name"))?;
     if matches!(name, "" | "." | "..") || name.contains(['/', '\\', ':']) || name.chars().any(char::is_control) {
         return Err(malformed("name"));
     }
-    let (size, _) = pin_field(row, "size", 0).map_err(|_| malformed("size"))?.ok_or(malformed("size"))?;
-    let size = size.parse::<u64>().map_err(|_| malformed("size"))?;
+    let (size, _) = pin_field(row, "size", 0).map_err(|why| invalid("size", why))?.ok_or(malformed("size"))?;
+    let size = size.parse::<u64>().map_err(|error| invalid("size", PinWhy::size(error)))?;
     if size == 0 {
         return Err(malformed("size"));
     }
-    let hex = scalar(row, "sha256").ok_or(malformed("sha256"))?;
-    let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|_| malformed("sha256"))?;
+    let hex = optional_string(row, "sha256").map_err(|why| invalid("sha256", why))?.ok_or(malformed("sha256"))?;
+    let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|error| invalid("sha256", PinWhy::Digest(error)))?;
     if !release.starts_with("https://") {
         return Err(malformed("release"));
     }
@@ -374,15 +415,16 @@ pub enum Sysroot {
 /// `target`'s sysroot row: `"macos-sdk"`, `"linux-host"`, a 64-hex digest, or `null`
 /// ([`PinError::NoSysroot`]).
 pub fn sysroot<'t>(text: &'t str, target: &'t str) -> Result<Sysroot, PinError<'t>> {
-    let (rows, _) = object(text, "sysroots", 0).ok_or(PinError::NoSysroot { target })?;
-    let malformed = PinError::Malformed { target, field: "sysroots" };
-    match pin_field(rows, target, 0).map_err(|_| malformed)? {
+    let invalid = |why| PinError::Malformed { target, field: "sysroots", why };
+    let (rows, _) = pin_object(text, "sysroots", 0).map_err(invalid)?.ok_or(PinError::NoSysroot { target })?;
+    let malformed = invalid(PinWhy::Shape);
+    match pin_field(rows, target, 0).map_err(invalid)? {
         None | Some(("null", _)) => Err(PinError::NoSysroot { target }),
         Some(("\"macos-sdk\"", _)) => Ok(Sysroot::MacosSdk),
         Some(("\"linux-host\"", _)) => Ok(Sysroot::LinuxHost),
         Some((raw, _)) => {
             let hex = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(malformed)?;
-            let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|_| malformed)?;
+            let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|error| invalid(PinWhy::Digest(error)))?;
             Ok(Sysroot::Pinned { sha256 })
         }
     }
@@ -413,13 +455,14 @@ pub struct CrossSysrootPin<'t> {
 
 /// Reads `target`'s `"cross_sysroots"` row from `text` ([`blaze_pins::CLANG_JSON`]).
 pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysrootPin<'t>, PinError<'t>> {
-    let malformed = |field| PinError::Malformed { target, field };
-    let (rows, _) = object(text, "cross_sysroots", 0).ok_or(PinError::NoSysroot { target })?;
-    let (row, _) = object(rows, target, 0).ok_or(PinError::NoSysroot { target })?;
-    let env_var = scalar(row, "env_var").ok_or(malformed("env_var"))?;
-    let rel_dir = scalar(row, "rel_dir").ok_or(malformed("rel_dir"))?;
-    let format = scalar(row, "format").ok_or(malformed("format"))?;
-    let marker = scalar(row, "marker").ok_or(malformed("marker"))?;
+    let invalid = |field, why| PinError::Malformed { target, field, why };
+    let malformed = |field| invalid(field, PinWhy::Shape);
+    let (rows, _) = pin_object(text, "cross_sysroots", 0).map_err(|why| invalid("cross_sysroots", why))?.ok_or(PinError::NoSysroot { target })?;
+    let (row, _) = pin_object(rows, target, 0).map_err(|why| invalid("cross_sysroots", why))?.ok_or(PinError::NoSysroot { target })?;
+    let env_var = optional_string(row, "env_var").map_err(|why| invalid("env_var", why))?.ok_or(malformed("env_var"))?;
+    let rel_dir = optional_string(row, "rel_dir").map_err(|why| invalid("rel_dir", why))?.ok_or(malformed("rel_dir"))?;
+    let format = optional_string(row, "format").map_err(|why| invalid("format", why))?.ok_or(malformed("format"))?;
+    let marker = optional_string(row, "marker").map_err(|why| invalid("marker", why))?.ok_or(malformed("marker"))?;
     if !env_var.chars().eq(pinned_sysroot_env_chars(target)) {
         return Err(malformed("env_var"));
     }
@@ -429,7 +472,7 @@ pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysr
     if !crate::outputs::valid_output_name(marker) || marker.contains(':') || marker.chars().any(char::is_control) {
         return Err(malformed("marker"));
     }
-    let raw = |field| pin_field(row, field, 0).map(|value| value.map(|(text, _)| text)).map_err(|_| malformed(field));
+    let raw = |field| pin_field(row, field, 0).map(|value| value.map(|(text, _)| text)).map_err(|why| invalid(field, why));
     let string = |field| match raw(field)? {
         None | Some("null") => Ok(None),
         Some(value) => value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map(Some).ok_or(malformed(field)),
@@ -441,13 +484,13 @@ pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysr
     };
     let size = match raw("size")? {
         None | Some("null") => None,
-        Some(s) => Some(s.parse::<u64>().map_err(|_| malformed("size"))?),
+        Some(s) => Some(s.parse::<u64>().map_err(|error| invalid("size", PinWhy::size(error)))?),
     };
     let sha256 = match string("sha256")? {
         None => None,
         Some(hex) => Some(
             blaze_hex::decode_array::<32>(hex.as_bytes())
-                .map_err(|_| malformed("sha256"))?,
+                .map_err(|error| invalid("sha256", PinWhy::Digest(error)))?,
         ),
     };
     if url.is_some() != size.is_some() || size == Some(0) {

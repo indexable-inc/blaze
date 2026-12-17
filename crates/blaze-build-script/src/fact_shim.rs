@@ -31,6 +31,7 @@
 
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
+use blaze_own::blaze_int::{Cast, Narrowed, idx, len32};
 use crate::guarded::{GuardedString, GuardedVec};
 
 use crate::{
@@ -90,6 +91,9 @@ const FIELDS: [&str; 3] = ["clang_version_text", "macos_product_version", "macos
 /// Why the pins file, probe RPC frame, or log cannot be read: each names the part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShimError {
+    Utf8 { field: &'static str, at: usize, source: core::str::Utf8Error },
+    Length { field: &'static str, source: Narrowed },
+    PinsLengthOverflow { field: &'static str },
     /// The pins file does not start with either head.
     PinsHead,
     /// A field of the pins file is missing, out of order, or its length is wrong.
@@ -113,6 +117,9 @@ pub enum ShimError {
 impl core::fmt::Display for ShimError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            ShimError::Utf8 { field, at, source } => write!(f, "fact shim {field} at byte {at}: {source}"),
+            ShimError::Length { field, source } => write!(f, "fact shim {field} length: {source}"),
+            ShimError::PinsLengthOverflow { field } => write!(f, "fact shim pin `{field}` length exceeds usize"),
             ShimError::PinsHead => write!(f, "the fact shim's {PINS_FILE} file has no `blaze fact pins` head (D112)"),
             ShimError::PinsField { field } => write!(f, "the fact shim's {PINS_FILE} file: field `{field}` is missing or malformed (D112)"),
             ShimError::PinsTrailing => write!(f, "the fact shim's {PINS_FILE} file has bytes after its last field (D112)"),
@@ -157,19 +164,18 @@ pub fn decode_probes<'b, 'a>(bytes: &'b [u8]) -> Result<(&'b str, GuardedVec<'a,
     let rest = bytes.strip_prefix(PROBES_HEAD).ok_or(ShimError::Probes)?;
     let nl = rest.iter().position(|&b| b == b'\n').ok_or(ShimError::Probes)?;
     let host_bytes = rest.get(..nl).ok_or(ShimError::Probes)?;
-    let host = core::str::from_utf8(host_bytes).map_err(|_| ShimError::Probes)?;
-    let after_host = rest.get(nl + 1..).ok_or(ShimError::Probes)?;
-    let count_bytes: [u8; 4] = after_host.get(..4).and_then(|s| s.try_into().ok()).ok_or(ShimError::Probes)?;
-    let count = usize::try_from(u32::from_le_bytes(count_bytes)).map_err(|_| ShimError::Probes)?;
-    let body = after_host.get(4..).ok_or(ShimError::Probes)?;
+    let host = core::str::from_utf8(host_bytes)
+        .map_err(|source| ShimError::Utf8 { field: "probe host", at: PROBES_HEAD.len(), source })?;
+    let mut body = rest.get(nl + 1..).ok_or(ShimError::Probes)?;
+    let count = read_u32(&mut body, ShimError::Probes)?;
     let expected = count.checked_mul(33).ok_or(ShimError::Probes)?;
     if body.len() != expected || !probe_host(host, count) {
         return Err(ShimError::Probes);
     }
     let mut rows: GuardedVec<'a, Row> = GuardedVec::with_capacity(count);
-    for chunk in body.chunks_exact(33) {
-        let key: [u8; 32] = chunk.get(..32).and_then(|s| s.try_into().ok()).ok_or(ShimError::Probes)?;
-        let accepted = match chunk.get(32).copied() {
+    for mut chunk in body.chunks_exact(33) {
+        let key = read_array(&mut chunk, ShimError::Probes)?;
+        let accepted = match chunk.first().copied() {
             Some(0) => false,
             Some(1) => true,
             Some(_) | None => return Err(ShimError::Probes),
@@ -365,7 +371,8 @@ fn decimal(n: usize, out: &mut GuardedString<'_>) {
         place *= 10;
     }
     while place != 0 {
-        out.push(char::from(b'0' + (n / place % 10) as u8));
+        // The remainder is a single decimal digit.
+        out.push(char::from(b'0' + Cast::<usize, u8>::truncate(n / place % 10)));
         place /= 10;
     }
 }
@@ -384,7 +391,13 @@ pub fn decode_pins(text: &str) -> Result<Option<Pins<'_>>, ShimError> {
         if name != field {
             return Err(bad);
         }
-        let len: usize = len.parse().map_err(|_| bad)?;
+        let len = len.parse::<usize>().map_err(|error| {
+            if error.kind() == &core::num::IntErrorKind::PosOverflow {
+                ShimError::PinsLengthOverflow { field }
+            } else {
+                bad
+            }
+        })?;
         *slot = after.get(..len).ok_or(bad)?;
         rest = after.get(len..).and_then(|r| r.strip_prefix('\n')).ok_or(bad)?;
     }
@@ -430,13 +443,18 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
     };
     let refuse = |why: core::fmt::Arguments<'_>, subject| -> Reply<'a> {
         use core::fmt::Write;
-        let mut stderr = GuardedString::new_in(alloc);
-        let _ = write!(stderr, "{SHIM_NAME}: `{name}");
+        let mut stderr = GuardedString::from_str_in(SHIM_NAME, alloc);
+        stderr.push_str(": `");
+        stderr.push_str(name);
         for arg in args {
             stderr.push(' ');
             stderr.push_str(arg);
         }
-        let _ = writeln!(stderr, "` refused (D112 interim, rule 3): {why}");
+        stderr.push_str("` refused (D112 interim, rule 3): ");
+        if stderr.write_fmt(why).is_err() {
+            stderr.push_str(" [could not format refusal]");
+        }
+        stderr.push('\n');
         Reply { code: REFUSED_CODE, stdout: GuardedString::new_in(alloc), stderr, answered: false, subject }
     };
     let Some(fact) = question else {
@@ -485,7 +503,8 @@ pub fn log_entries<'l, 'a>(log: &'l [u8], alloc: Alloc<'a>) -> Result<GuardedVec
             _ => return Err(bad),
         };
         let end = body.iter().position(|b| *b == 0).ok_or(bad)?;
-        let subject = core::str::from_utf8(body.get(..end).ok_or(bad)?).map_err(|_| bad)?;
+        let subject = core::str::from_utf8(body.get(..end).ok_or(bad)?)
+            .map_err(|source| ShimError::Utf8 { field: "log subject", at: log.len() - body.len(), source })?;
         out.push((answered, subject));
         rest = body.get(end + 1..).ok_or(bad)?;
     }
@@ -512,19 +531,12 @@ pub fn encode_rpc_ready(ready: &RpcReady, out: &mut GuardedVec<'_, u8>) {
 
 /// Decodes [`RpcReady`] written by [`encode_rpc_ready`].
 pub fn decode_rpc_ready(bytes: &[u8]) -> Result<RpcReady, ShimError> {
-    let rest = bytes.strip_prefix(RPC_READY_HEAD).ok_or(ShimError::RpcReady)?;
+    let mut rest = bytes.strip_prefix(RPC_READY_HEAD).ok_or(ShimError::RpcReady)?;
     if rest.len() != RPC_TOKEN_LEN + 8 {
         return Err(ShimError::RpcReady);
     }
-    let token: [u8; RPC_TOKEN_LEN] = rest
-        .get(..RPC_TOKEN_LEN)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcReady)?;
-    let timeout_bytes: [u8; 8] = rest
-        .get(RPC_TOKEN_LEN..RPC_TOKEN_LEN + 8)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcReady)?;
-    let timeout_ms = u64::from_le_bytes(timeout_bytes);
+    let token = read_array(&mut rest, ShimError::RpcReady)?;
+    let timeout_ms = u64::from_le_bytes(read_array(&mut rest, ShimError::RpcReady)?);
     if timeout_ms == 0 {
         return Err(ShimError::RpcReady);
     }
@@ -550,7 +562,7 @@ pub fn encode_rpc_doorbell(token: &[u8; RPC_TOKEN_LEN], id: &str, out: &mut Guar
     if !valid_rpc_id(id) {
         return Err(ShimError::RpcDoorbell);
     }
-    let id_len = u8::try_from(id.len()).map_err(|_| ShimError::RpcDoorbell)?;
+    let id_len = Cast::<usize, u8>::narrow(id.len()).map_err(|source| ShimError::Length { field: "doorbell id", source })?;
     out.push(DOORBELL_PROBE);
     out.extend_from_slice(token);
     out.push(id_len);
@@ -586,12 +598,10 @@ pub fn decode_rpc_doorbell(buf: &[u8]) -> Result<Option<(RpcDoorbell<'_>, usize)
     if buf.get(total - 1) != Some(&b'\n') {
         return Err(ShimError::RpcDoorbell);
     }
-    let token: [u8; RPC_TOKEN_LEN] = buf
-        .get(1..1 + RPC_TOKEN_LEN)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcDoorbell)?;
+    let mut frame = buf.get(1..).ok_or(ShimError::RpcDoorbell)?;
+    let token = read_array(&mut frame, ShimError::RpcDoorbell)?;
     let id_bytes = buf.get(header_len..header_len + id_len).ok_or(ShimError::RpcDoorbell)?;
-    let id = core::str::from_utf8(id_bytes).map_err(|_| ShimError::RpcDoorbell)?;
+    let id = core::str::from_utf8(id_bytes).map_err(|source| ShimError::Utf8 { field: "doorbell id", at: header_len, source })?;
     if !valid_rpc_id(id) {
         return Err(ShimError::RpcDoorbell);
     }
@@ -609,16 +619,21 @@ pub struct ProbeRpcRequest<'a, 'b> {
 }
 
 fn push_bytes_u32(bytes: &[u8], out: &mut GuardedVec<'_, u8>) -> Result<(), ShimError> {
-    let len = u32::try_from(bytes.len()).map_err(|_| ShimError::RpcRequest)?;
+    let len = len32(bytes.len()).map_err(|source| ShimError::Length { field: "request payload", source })?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(bytes);
     Ok(())
 }
 
-fn read_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<usize, ShimError> {
-    let raw: [u8; 4] = cur.get(..4).and_then(|s| s.try_into().ok()).ok_or(err)?;
-    *cur = cur.get(4..).ok_or(err)?;
-    usize::try_from(u32::from_le_bytes(raw)).map_err(|_| err)
+fn read_array<const N: usize>(cur: &mut &[u8], err: ShimError) -> Result<[u8; N], ShimError> {
+    let mut bytes = [0; N];
+    bytes.copy_from_slice(cur.get(..N).ok_or(err)?);
+    *cur = cur.get(N..).ok_or(err)?;
+    Ok(bytes)
+}
+
+fn read_u32(cur: &mut &[u8], err: ShimError) -> Result<usize, ShimError> {
+    Ok(idx(u32::from_le_bytes(read_array(cur, err)?)))
 }
 
 fn read_bytes_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<&'b [u8], ShimError> {
@@ -628,9 +643,10 @@ fn read_bytes_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<&'b [u8], Sh
     Ok(bytes)
 }
 
-fn read_str_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<&'b str, ShimError> {
-    let bytes = read_bytes_u32(cur, err)?;
-    core::str::from_utf8(bytes).map_err(|_| err)
+fn read_str_u32<'b>(cur: &mut &'b [u8], total: usize, field: &'static str) -> Result<&'b str, ShimError> {
+    let bytes = read_bytes_u32(cur, ShimError::RpcRequest)?;
+    let at = total - cur.len() - bytes.len();
+    core::str::from_utf8(bytes).map_err(|source| ShimError::Utf8 { field, at, source })
 }
 
 /// Encodes a probe RPC request into `out`.
@@ -660,12 +676,12 @@ pub fn encode_probe_rpc_request(
     out.extend_from_slice(RPC_REQ_MAGIC);
     out.extend_from_slice(token);
     out.push(u8::from(stdout_read));
-    let argc = u32::try_from(args.len()).map_err(|_| ShimError::RpcRequest)?;
+    let argc = len32(args.len()).map_err(|source| ShimError::Length { field: "arguments", source })?;
     out.extend_from_slice(&argc.to_le_bytes());
     for arg in args {
         push_bytes_u32(arg.as_bytes(), out)?;
     }
-    let envc = u32::try_from(env.len()).map_err(|_| ShimError::RpcRequest)?;
+    let envc = len32(env.len()).map_err(|source| ShimError::Length { field: "environment", source })?;
     out.extend_from_slice(&envc.to_le_bytes());
     for (k, v) in env {
         push_bytes_u32(k.as_bytes(), out)?;
@@ -683,11 +699,7 @@ pub fn decode_probe_rpc_request<'a, 'b>(
         return Err(ShimError::RpcRequest);
     }
     let mut cur = bytes.strip_prefix(RPC_REQ_MAGIC).ok_or(ShimError::RpcRequest)?;
-    let token: [u8; RPC_TOKEN_LEN] = cur
-        .get(..RPC_TOKEN_LEN)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcRequest)?;
-    cur = cur.get(RPC_TOKEN_LEN..).ok_or(ShimError::RpcRequest)?;
+    let token = read_array(&mut cur, ShimError::RpcRequest)?;
     let stdout_read = match cur.first().copied() {
         Some(0) => false,
         Some(1) => true,
@@ -700,7 +712,7 @@ pub fn decode_probe_rpc_request<'a, 'b>(
     }
     let mut args = GuardedVec::with_capacity_in(argc, alloc);
     for _ in 0..argc {
-        args.push(read_str_u32(&mut cur, ShimError::RpcRequest)?);
+        args.push(read_str_u32(&mut cur, bytes.len(), "argument")?);
     }
     let envc = read_u32(&mut cur, ShimError::RpcRequest)?;
     if envc > MAX_RPC_ENV || envc > cur.len().saturating_sub(4) / 8 {
@@ -708,8 +720,8 @@ pub fn decode_probe_rpc_request<'a, 'b>(
     }
     let mut env = GuardedVec::with_capacity_in(envc, alloc);
     for _ in 0..envc {
-        let k = read_str_u32(&mut cur, ShimError::RpcRequest)?;
-        let v = read_str_u32(&mut cur, ShimError::RpcRequest)?;
+        let k = read_str_u32(&mut cur, bytes.len(), "environment key")?;
+        let v = read_str_u32(&mut cur, bytes.len(), "environment value")?;
         env.push((k, v));
     }
     let snippet = read_bytes_u32(&mut cur, ShimError::RpcRequest)?;
@@ -738,8 +750,8 @@ pub fn encode_probe_rpc_response(resp: &ProbeRpcResponse<'_>, out: &mut GuardedV
     if size > MAX_RPC_RES_BYTES {
         return Err(ShimError::RpcResponse);
     }
-    let out_len = u32::try_from(resp.stdout.len()).map_err(|_| ShimError::RpcResponse)?;
-    let err_len = u32::try_from(resp.stderr.len()).map_err(|_| ShimError::RpcResponse)?;
+    let out_len = len32(resp.stdout.len()).map_err(|source| ShimError::Length { field: "stdout", source })?;
+    let err_len = len32(resp.stderr.len()).map_err(|source| ShimError::Length { field: "stderr", source })?;
     out.extend_from_slice(RPC_RES_MAGIC);
     out.push(u8::from(resp.answered));
     out.extend_from_slice(&resp.code.to_le_bytes());
@@ -764,22 +776,9 @@ pub fn decode_probe_rpc_response(bytes: &[u8]) -> Result<ProbeRpcResponse<'_>, S
         Some(_) | None => return Err(ShimError::RpcResponse),
     };
     cur = cur.get(1..).ok_or(ShimError::RpcResponse)?;
-    let code_bytes: [u8; 4] = cur
-        .get(..4)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcResponse)?;
-    let code = i32::from_le_bytes(code_bytes);
-    cur = cur.get(4..).ok_or(ShimError::RpcResponse)?;
-    let probe_key: [u8; 32] = cur
-        .get(..32)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcResponse)?;
-    cur = cur.get(32..).ok_or(ShimError::RpcResponse)?;
-    let digest: [u8; 32] = cur
-        .get(..32)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcResponse)?;
-    cur = cur.get(32..).ok_or(ShimError::RpcResponse)?;
+    let code = i32::from_le_bytes(read_array(&mut cur, ShimError::RpcResponse)?);
+    let probe_key = read_array(&mut cur, ShimError::RpcResponse)?;
+    let digest = read_array(&mut cur, ShimError::RpcResponse)?;
     let stdout = read_bytes_u32(&mut cur, ShimError::RpcResponse)?;
     let stderr = read_bytes_u32(&mut cur, ShimError::RpcResponse)?;
     if !cur.is_empty() {
@@ -837,6 +836,10 @@ mod tests {
         let entries = log_entries(&log, alloc).expect("a whole log");
         assert_eq!(&*entries, &[(true, "sw_vers\n-productVersion"), (false, "sw_vers\n-productVersion")]);
         assert_eq!(log_entries(b"xsw_vers\0", alloc).err(), Some(ShimError::LogEntry { at: 0 }));
+        assert!(matches!(
+            log_entries(b"aok\0rbad\xff\0", alloc).err(),
+            Some(ShimError::Utf8 { field: "log subject", at: 5, source }) if source.valid_up_to() == 3
+        ));
         println!("fact shim: sw_vers answered 27.0.1; no pins: 127 by name");
     }
 

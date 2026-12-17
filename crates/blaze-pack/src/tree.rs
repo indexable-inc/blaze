@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, AllocFailure, BTreeMap, FixedString, String, Vec, btree::Entry};
+use blaze_own::{Alloc, AllocFailure, BTreeMap, DropWith, FixedString, LinearGuard, String, Vec, btree::Entry, cap};
 use blaze_text::{Put, Show, Writes as _};
 
 use crate::{Blake3, Cut};
@@ -77,7 +77,7 @@ impl Show for TreeProblem {
                 out.str("the tree's ").show(under).str(" is under ").show(path).str(", which is a file");
             }
             TreeProblem::Alloc(failure) => {
-                let _ = blaze_text::PutDisplay::put_display(out, failure);
+                blaze_text::PutDisplay::put_display(out, failure);
             }
         }
     }
@@ -185,11 +185,17 @@ pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), T
     // Intern components in listing order. The first conflicting entry determines the
     // diagnostic, including which descendant established a directory before a file.
     // Fold once per path and borrow keys from that storage, even for deep paths.
-    let mut folded = Vec::try_with_capacity_in(entries.len().min(4096), alloc).map_err(TreeProblem::Alloc)?;
-    for entry in entries {
-        folded.try_push(fold_in(entry.path, alloc).map_err(TreeProblem::Alloc)?)
-            .map_err(|e| TreeProblem::Alloc(e.why))?;
-    }
+    let folded = with alloc = alloc {
+        let mut folded = LinearGuard::new(
+            cap::Vec::try_with_capacity(entries.len().min(4096)).map_err(TreeProblem::Alloc)?,
+            move |v| v.drop_with(alloc),
+        );
+        for entry in entries {
+            folded.try_push(fold_in(entry.path, alloc).map_err(TreeProblem::Alloc)?)
+                .map_err(|e| TreeProblem::Alloc(e.why))?;
+        }
+        folded
+    };
     let mut names = BTreeMap::new_in(alloc);
     for (entry, key) in entries.iter().zip(folded.iter()) {
         let path = entry.path;
@@ -283,7 +289,7 @@ pub enum ParseProblem {
 
 impl Show for ParseProblem {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        let _ = blaze_text::PutDisplay::put_display(out, self);
+        blaze_text::PutDisplay::put_display(out, self);
     }
 }
 
@@ -309,7 +315,10 @@ pub fn parse_in<'p, 'a>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<TreeEntry<'p>, Alloc<'a>>, ParseProblem> {
     let text = core::str::from_utf8(bytes)
-        .map_err(|_| ParseProblem::Line { line: 0, why: "is not UTF-8" })?;
+        .map_err(|error| ParseProblem::Line {
+            line: 0,
+            why: if error.error_len().is_some() { "contains invalid UTF-8" } else { "ends in incomplete UTF-8" },
+        })?;
     let body = text.strip_prefix(HEADER).ok_or(ParseProblem::NoHeader)?;
     let mut entries: Vec<TreeEntry<'p>, Alloc<'a>> = Vec::new_in(alloc);
     for (at, line) in body.split_terminator('\n').enumerate() {
@@ -331,7 +340,9 @@ pub fn parse_in<'p, 'a>(
         {
             return Err(refused("has no length in decimal digits with no leading zero"));
         }
-        let len: u64 = len.parse().map_err(|_| refused("has a length past 64 bits"))?;
+        let len = len.bytes().try_fold(0u64, |n, digit| {
+            n.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        }).ok_or(refused("has a length past 64 bits"))?;
         if kind == Kind::Submodule && len != 20 {
             return Err(refused("is a submodule whose length is not 20 bytes"));
         }
@@ -362,10 +373,16 @@ mod tests {
         TreeEntry { path, kind: Kind::File, blake3: Blake3([0xab; 32]), len: 0 }
     }
 
-    macro_rules! row {
-        ($kind:literal, $rest:literal) => {
-            concat!($kind, " ", "abababababababababababababababababababababababababababababababab", " ", $rest)
-        };
+    fn listing(rows: &[(&str, &str)]) -> FixedString<512> {
+        let mut out = FixedString::new();
+        out.put_str("blaze tree 3\n");
+        for &(kind, rest) in rows {
+            out.put_str(kind);
+            out.put_str(" abababababababababababababababababababababababababababababababab ");
+            out.put_str(rest);
+        }
+        out.text().expect("fixture fits");
+        out
     }
 
     #[test]
@@ -381,8 +398,8 @@ mod tests {
             TreeEntry { kind: Kind::Exec, len: u64::MAX, ..file("d/é") },
         ];
         let bytes = listing_in(&mut entries, alloc).unwrap();
-        let expected = concat!("blaze tree 3\n", row!("file", "0  a b\t\r\n"), row!("link", "1 d/l\n"),
-            row!("exec", "18446744073709551615 d/é\n"), row!("submodule", "20 v8\n"));
+        let expected = listing(&[("file", "0  a b\t\r\n"), ("link", "1 d/l\n"),
+            ("exec", "18446744073709551615 d/é\n"), ("submodule", "20 v8\n")]);
         assert_eq!(bytes.as_slice(), expected.as_bytes());
         let mut parsed = parse_in(&bytes, alloc).unwrap();
         assert_eq!(parsed.as_slice(), &entries[..]);
@@ -392,7 +409,7 @@ mod tests {
 
     #[test]
     fn parse_and_relist_propagate_allocation_failures() {
-        let bytes = concat!("blaze tree 3\n", row!("file", "0 é/a\n"), row!("file", "0 é/b\n"));
+        let bytes = listing(&[("file", "0 é/a\n"), ("file", "0 é/b\n")]);
         blaze_own::testing::every_failure(&blaze_own::testing::heap().alloc(), |allocator| {
             let erased = blaze_own::Erased::new(allocator);
             let alloc = erased.handle();
@@ -418,20 +435,24 @@ mod tests {
         }
         for text in [
             "blaze tree 3\n\n", "blaze tree 3\ndir\n", "blaze tree 3\nfile\n",
-            concat!("blaze tree 3\n", row!("file", "1\n")),
-            concat!("blaze tree 3\n", row!("file", " a\n")),
-            concat!("blaze tree 3\n", row!("file", "+1 a\n")),
-            concat!("blaze tree 3\n", row!("file", "01 a\n")),
-            concat!("blaze tree 3\n", row!("file", "18446744073709551616 a\n")),
-            concat!("blaze tree 3\n", row!("submodule", "19 a\n")),
-            concat!("blaze tree 3\n", row!("file", "1 ../a\n")),
-            concat!("blaze tree 3\n", row!("file", "1 a")),
         ] {
             assert!(matches!(parse_in(text.as_bytes(), alloc), Err(ParseProblem::Line { line: 2, .. })), "{text:?}");
         }
         for text in [
-            concat!("blaze tree 3\n", row!("file", "1 b\n"), row!("file", "1 a\n")),
-            concat!("blaze tree 3\n", row!("file", "1 a\n"), row!("file", "1 a\n")),
+            listing(&[("file", "1\n")]),
+            listing(&[("file", " a\n")]),
+            listing(&[("file", "+1 a\n")]),
+            listing(&[("file", "01 a\n")]),
+            listing(&[("file", "18446744073709551616 a\n")]),
+            listing(&[("submodule", "19 a\n")]),
+            listing(&[("file", "1 ../a\n")]),
+            listing(&[("file", "1 a")]),
+        ] {
+            assert!(matches!(parse_in(text.as_bytes(), alloc), Err(ParseProblem::Line { line: 2, .. })), "{text:?}");
+        }
+        for text in [
+            listing(&[("file", "1 b\n"), ("file", "1 a\n")]),
+            listing(&[("file", "1 a\n"), ("file", "1 a\n")]),
         ] {
             assert!(matches!(parse_in(text.as_bytes(), alloc), Err(ParseProblem::Line { line: 3, .. })));
         }
@@ -447,12 +468,12 @@ mod tests {
         for (a, b) in [("a", "a"), ("ß", "SS"), ("é/a", "e\u{301}/b"), ("a/ﬀ", "a/ff")] {
             assert!(matches!(listing_in(&mut [file(a), file(b)], alloc), Err(TreeProblem::Twice { .. })));
         }
-        let aliases = concat!("blaze tree 3\n", row!("file", "0 Z\n"), row!("file", "0 s\n"),
-            row!("file", "0 z\n"), row!("file", "0 ſ\n"));
+        let aliases = listing(&[("file", "0 Z\n"), ("file", "0 s\n"),
+            ("file", "0 z\n"), ("file", "0 ſ\n")]);
         assert!(matches!(parse_in(aliases.as_bytes(), alloc),
             Err(ParseProblem::Tree(TreeProblem::Twice { path })) if path.bytes() == b"z"));
-        let nested = concat!("blaze tree 3\n", row!("file", "0 SS/a!\n"), row!("file", "0 SS/a/b\n"),
-            row!("link", "1 ß\n"));
+        let nested = listing(&[("file", "0 SS/a!\n"), ("file", "0 SS/a/b\n"),
+            ("link", "1 ß\n")]);
         assert!(matches!(parse_in(nested.as_bytes(), alloc),
             Err(ParseProblem::Tree(TreeProblem::Under { path, under }))
                 if path.bytes() == "ß".as_bytes() && under.bytes() == b"SS/a!"));

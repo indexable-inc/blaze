@@ -55,12 +55,12 @@ pub fn built_key(script_out: ContentId, toolchain: &Toolchain<'_>, pinned: Pinne
         .id(&crate::c_tasks::compiler_key(toolchain, blaze_own::planted::NoPlant))
         .part(&pinned.source)
         .part(&pinned.files)
-        .update(&(demand.len() as u64).to_le_bytes());
+        .update(&crate::wire_len(demand.len()).to_le_bytes());
     for name in demand {
         hasher.part(name.as_bytes());
     }
     // After the demand's count and parts: no demand list ends where this begins.
-    hasher.update(&(deps.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(deps.len()).to_le_bytes());
     for (guest, digest) in deps {
         hasher.part(guest.as_bytes()).part(digest);
     }

@@ -1678,24 +1678,25 @@ fn run_commit_keys_recheck(tape: &Tape, control: CommitKeysRecheckPlant) -> Reco
     writer.release_lease();
 
     let mut batch = Batch::new(Namespace::LOCAL);
-    let mut lent_records = blaze_own::Vec::new_in(&frame);
-    if use_lent {
-        lent_records.push(LentRecord {
+    let lent_records;
+    let records_slice: &[LentRecord<'_>] = if use_lent {
+        lent_records = [LentRecord {
             key: fresh_leaf,
             namespace: Namespace::LOCAL,
             tag: TAG,
             bytes: fresh_bytes.as_slice(),
             crc: record_crc(&fresh_leaf.0, TAG, fresh_bytes.as_slice()),
             refresh: false,
-        });
+        }];
+        &lent_records
     } else {
         batch
             .put(fresh_leaf, TAG, fresh_bytes.as_slice())
             .map_err(|why| recovery_error("batch put fresh leaf", why.into_store(TAG)))?;
-    }
+        &[]
+    };
     let batch_refs: [&Batch; 1] = [&batch];
     let batches_slice: &[&Batch] = if use_lent { &[] } else { &batch_refs };
-    let records_slice: &[LentRecord<'_>] = if use_lent { lent_records.as_slice() } else { &[] };
 
     let mut fx: EffectList = Default::default();
     writer
@@ -1980,6 +1981,7 @@ fn the_oracle_catches_phase_commit_dropping_relied_reads() {
 
 #[derive(Debug)]
 enum HostileFaultBroken {
+    Recovery { doing: &'static str, why: RecoveryBroken },
     TornPullAdopted,
     CorruptSegmentServed { id: u32 },
     RottedScrubMissed,
@@ -2003,6 +2005,7 @@ impl fmt::Display for HostileFaultBroken {
             HostileFaultBroken::PlainStoreMismatch { id } => {
                 write!(f, "PlainStore Ribbon-accelerated read returned wrong bytes for record {id}")
             }
+            HostileFaultBroken::Recovery { doing, why } => write!(f, "{doing}: {why}"),
             HostileFaultBroken::Store { doing, why } => write!(f, "{doing}: {why}"),
             HostileFaultBroken::BadHistory(what) => write!(f, "{what}"),
         }
@@ -2192,6 +2195,13 @@ fn hostile_err(doing: &'static str, why: StoreError) -> Broken<HostileFaultBroke
     Broken::Oracle(HostileFaultBroken::Store { doing, why })
 }
 
+fn hostile_recovery(doing: &'static str, error: Broken<RecoveryBroken>) -> Broken<HostileFaultBroken> {
+    match error {
+        Broken::Oracle(why) => Broken::Oracle(HostileFaultBroken::Recovery { doing, why }),
+        Broken::Harness(why) => Broken::Harness(why),
+    }
+}
+
 fn hostile_bad(what: &'static str) -> Broken<HostileFaultBroken> {
     Broken::Oracle(HostileFaultBroken::BadHistory(what))
 }
@@ -2311,7 +2321,7 @@ fn run_hostile_proof_and_fault_dst(
     let mut fx = Vec::new_in(Global);
     w1.commit(&[], sim.wall_ns(), &mut fx).map_err(|why| hostile_err("start w1 commit", why))?;
     run_until_with(&mut sim, &mut w1, &mut fx, &[], &[], |e| matches!(e, Effect::Barrier { .. } | Effect::Sync { .. }))
-        .map_err(|_| hostile_bad("w1 did not reach barrier"))?;
+        .map_err(|why| hostile_recovery("w1 did not reach barrier", why))?;
     let reorder = recovery_fault(
         swarm,
         tape,
@@ -2320,7 +2330,7 @@ fn run_hostile_proof_and_fault_dst(
     );
     reorder
         .apply(&mut GcFaultTarget::PausedCommit { sim: &mut sim, later: &mut w2 }, tape)
-        .map_err(|_| hostile_bad("reordered sync failed"))?;
+        .map_err(|why| hostile_recovery("reordered sync failed", why))?;
     settle(&mut sim, &mut w1, &mut fx, "finish w1 commit", hostile_err, hostile_bad)?;
     match w1.take_committed() {
         Some(Ok(_)) => {}
@@ -2386,7 +2396,7 @@ fn run_hostile_proof_and_fault_dst(
     );
     torn_fault
         .apply(&mut GcFaultTarget::Segment { sim: &mut sim, file: &torn_file }, tape)
-        .map_err(|_| hostile_bad("torn tail fault failed"))?;
+        .map_err(|why| hostile_recovery("torn tail fault failed", why))?;
 
     // Inject index-offset rot in sealed `rot_seg_id`: clear the low 40 offset bits of entry 0 so
     // `entry.at == 0 < HEADER` (must be caught by `Verified::scrub_entry` without panicking).
@@ -2445,7 +2455,7 @@ fn run_hostile_proof_and_fault_dst(
         return Err(hostile_bad("could not start eviction slice"));
     }
     run_until_with(&mut sim, &mut boot2, &mut fx, &[], &[], |e| matches!(e, Effect::Lock { .. }))
-        .map_err(|_| hostile_bad("eviction did not reach flip lock"))?;
+        .map_err(|why| hostile_recovery("eviction did not reach flip lock", why))?;
     let crash = recovery_fault(
         swarm,
         tape,
@@ -2454,7 +2464,7 @@ fn run_hostile_proof_and_fault_dst(
     );
     crash
         .apply(&mut GcFaultTarget::GcFlip { sim: &mut sim, effects: &mut fx }, tape)
-        .map_err(|_| hostile_bad("crash mid gc failed"))?;
+        .map_err(|why| hostile_recovery("crash mid gc failed", why))?;
     drop(boot2);
 
     let mut boot3 = open_plain(&mut sim, 7, 3, true, Plant::None)?;

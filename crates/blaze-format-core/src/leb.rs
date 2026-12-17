@@ -15,13 +15,11 @@
 //! BMI2 `pext`, which is slow on AMD before Zen 3). The encode is the same steps backwards and
 //! one 8-byte store. docs/plan/design/bottom.md section 13 gives the bound.
 //!
-//! The writers append to `blaze_own::Vec<u8, A>` in the caller's allocator ([`write_u64_in`],
-//! [`write_i64_in`]); the `alloc` feature keeps the deprecated forms over `alloc`'s `Vec<u8>`
-//! for the callers not yet ported.
+//! The writers append to the caller's capability vector using the same allocator as teardown.
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
-use core::alloc::Allocator;
+use blaze_own::{Alloc, blaze_int::idx, cap::Vec};
 use core::fmt;
 
 /// The most bytes a 64-bit value takes.
@@ -44,6 +42,12 @@ pub enum LebError {
     Truncated,
     /// The number is longer than its type allows, or its value past it.
     Overflow,
+}
+
+impl From<core::num::TryFromIntError> for LebError {
+    fn from(_error: core::num::TryFromIntError) -> Self {
+        Self::Overflow
+    }
 }
 
 impl LebError {
@@ -131,132 +135,42 @@ const fn encode(value: u64, len: usize, signed: bool) -> [u8; MAX_LEN] {
     [a, b, c, d, e, f, g, h, ninth, tenth]
 }
 
-/// What the writers append to: blaze's own `blaze_own::Vec<u8, A>`, and `alloc`'s `Vec<u8>`
-/// until its callers pass an allocator. Private: one body per writer, two buffers under it.
-trait Bytes {
-    fn filled(&self) -> usize;
-    fn room(&self) -> usize;
-    fn push_byte(&mut self, byte: u8);
-    fn append_slice(&mut self, bytes: &[u8]);
-    fn cut(&mut self, len: usize);
-}
-
-// to remove: callers pass an allocator (bstd move); the `alloc` feature's, deprecated.
-#[cfg(feature = "alloc")]
-impl Bytes for alloc::vec::Vec<u8> {
-    #[inline]
-    fn filled(&self) -> usize {
-        self.len()
-    }
-    #[inline]
-    fn room(&self) -> usize {
-        self.capacity()
-    }
-    #[inline]
-    fn push_byte(&mut self, byte: u8) {
-        self.push(byte);
-    }
-    #[inline]
-    fn append_slice(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-    #[inline]
-    fn cut(&mut self, len: usize) {
-        self.truncate(len);
-    }
-}
-
-impl<A: Allocator> Bytes for blaze_own::Vec<u8, A> {
-    #[inline]
-    fn filled(&self) -> usize {
-        self.len()
-    }
-    #[inline]
-    fn room(&self) -> usize {
-        self.capacity()
-    }
-    #[inline]
-    fn push_byte(&mut self, byte: u8) {
-        self.push(byte);
-    }
-    #[inline]
-    fn append_slice(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-    #[inline]
-    fn cut(&mut self, len: usize) {
-        self.truncate(len);
-    }
-}
-
 /// Appends the first `len` of `bytes`: one 8-byte store when the vector has room for 8, so a
 /// vector sized exactly never grows for it.
 #[inline]
-fn append<B: Bytes>(out: &mut B, bytes: &[u8; MAX_LEN], len: usize) {
-    if len <= 8 && out.room() - out.filled() >= 8 {
-        let start = out.filled();
+fn append(out: &mut Vec<u8>, bytes: &[u8; MAX_LEN], len: usize) using alloc: Alloc<'_> {
+    if len <= 8 && out.capacity() - out.len() >= 8 {
+        let start = out.len();
         let [a, b, c, d, e, f, g, h, ..] = *bytes;
-        out.append_slice(&[a, b, c, d, e, f, g, h]);
-        out.cut(start + len);
+        out.extend_from_slice(&[a, b, c, d, e, f, g, h]);
+        out.truncate(start + len);
     } else if let Some(slice) = bytes.get(..len) {
-        out.append_slice(slice);
+        out.extend_from_slice(slice);
     }
 }
 
+/// Appends a u64 value in LEB128 form.
 #[inline]
-fn push_u64<B: Bytes>(out: &mut B, value: u64) {
+pub fn write_u64_in(out: &mut Vec<u8>, value: u64) using alloc: Alloc<'_> {
     if value < 0x80 {
         let [low, ..] = value.to_le_bytes();
-        out.push_byte(low);
+        out.push(low);
         return;
     }
     let len = len_u64(value);
     append(out, &encode(value, len, false), len);
 }
 
+/// Appends an i64 value in LEB128 form.
 #[inline]
-fn push_i64<B: Bytes>(out: &mut B, value: i64) {
+pub fn write_i64_in(out: &mut Vec<u8>, value: i64) using alloc: Alloc<'_> {
     if (-64..64).contains(&value) {
         let [low, ..] = value.to_le_bytes();
-        out.push_byte(low & 0x7f);
+        out.push(low & 0x7f);
         return;
     }
     let len = len_i64(value);
     append(out, &encode(u64::from_le_bytes(value.to_le_bytes()), len, true), len);
-}
-
-/// DEPRECATED (the `alloc` feature): appends `value` unsigned to a vector on the global heap.
-/// [`write_u64_in`] replaces it.
-// to remove: callers pass an allocator (bstd move): they hold a `blaze_own::Vec` and call
-// [`write_u64_in`].
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn write_u64(out: &mut alloc::vec::Vec<u8>, value: u64) {
-    push_u64(out, value);
-}
-
-/// DEPRECATED (the `alloc` feature): appends `value` signed to a vector on the global heap.
-/// [`write_i64_in`] replaces it.
-// to remove: callers pass an allocator (bstd move): they hold a `blaze_own::Vec` and call
-// [`write_i64_in`].
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn write_i64(out: &mut alloc::vec::Vec<u8>, value: i64) {
-    push_i64(out, value);
-}
-
-/// Appends `value` unsigned to `out`, a vector in the caller's allocator: the same bytes as
-/// `write_u64`.
-#[inline]
-pub fn write_u64_in<A: Allocator>(out: &mut blaze_own::Vec<u8, A>, value: u64) {
-    push_u64(out, value);
-}
-
-/// Appends `value` signed to `out`, a vector in the caller's allocator: the same bytes as
-/// `write_i64`.
-#[inline]
-pub fn write_i64_in<A: Allocator>(out: &mut blaze_own::Vec<u8, A>, value: i64) {
-    push_i64(out, value);
 }
 
 /// Writes `value` unsigned at the start of `place`, touching only the bytes it takes, and says
@@ -349,7 +263,7 @@ fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
     let ends = !word & STOPS;
     if ends != 0 {
         let stop = ends.trailing_zeros();
-        return Ok((compact(word & (u64::MAX >> (63 - stop))), usize::try_from(stop / 8 + 1).map_err(|_| LebError::Overflow)?));
+        return Ok((compact(word & (u64::MAX >> (63 - stop))), idx(stop / 8 + 1)));
     }
     let low = compact(word);
     let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
@@ -364,12 +278,12 @@ fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
 
 /// A value in `rest`, fewer than 8 bytes: its bits, its length, and its bit count.
 #[inline]
-fn decode_short(rest: &[u8]) -> Result<(u64, usize, u32), LebError> {
+fn decode_short(rest: &[u8]) -> Result<(u64, usize, usize), LebError> {
     let mut value = 0;
     for (at, &byte) in rest.iter().enumerate() {
         value |= u64::from(byte & 0x7f) << (7 * at);
         if byte < 0x80 {
-            return Ok((value, at + 1, 7 * (u32::try_from(at).map_err(|_| LebError::Overflow)? + 1)));
+            return Ok((value, at + 1, 7 * (at + 1)));
         }
     }
     Err(LebError::Truncated)
@@ -394,7 +308,7 @@ fn decode_i64(rest: &[u8]) -> Result<(i64, usize), LebError> {
         let len = stop / 8 + 1;
         let unused = 64 - 7 * len;
         let value = compact(word & (u64::MAX >> (63 - stop)));
-        return Ok((i64::from_le_bytes((value << unused).to_le_bytes()) >> unused, usize::try_from(len).map_err(|_| LebError::Overflow)?));
+        return Ok((i64::from_le_bytes((value << unused).to_le_bytes()) >> unused, idx(len)));
     }
     let low = compact(word);
     let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
@@ -430,7 +344,10 @@ pub fn read_i64(bytes: &[u8], at: &mut usize) -> Result<i64, LebError> {
 #[inline]
 pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
     let (value, len) = decode_u64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let value = u32::try_from(value).ok().filter(|_| len <= PADDED).ok_or(LebError::Overflow)?;
+    if len > PADDED {
+        return Err(LebError::Overflow);
+    }
+    let value = u32::try_from(value)?;
     *at += len;
     Ok(value)
 }
@@ -439,7 +356,10 @@ pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
 #[inline]
 pub fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
     let (value, len) = decode_i64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let value = i32::try_from(value).ok().filter(|_| len <= PADDED).ok_or(LebError::Overflow)?;
+    if len > PADDED {
+        return Err(LebError::Overflow);
+    }
+    let value = i32::try_from(value)?;
     *at += len;
     Ok(value)
 }
@@ -457,7 +377,7 @@ pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
                 [_, _] => return Err(LebError::Overflow),
                 _ => return Err(LebError::Truncated),
             },
-            ends => usize::try_from(ends.trailing_zeros() / 8 + 1).map_err(|_| LebError::Overflow)?,
+            ends => idx(ends.trailing_zeros() / 8 + 1),
         },
         None => rest.iter().position(|&byte| byte < 0x80).ok_or(LebError::Truncated)? + 1,
     };

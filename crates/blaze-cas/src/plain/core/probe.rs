@@ -750,7 +750,7 @@ mod tests {
         let mut bytes = Vec::new_in(Global);
         let record = RecordRef { key: ContentId([1; 32]), tag: Tag(1) };
         let desc = seal_segment(Namespace::LOCAL, &[(record, b"tail")], &mut bytes).expect("segment");
-        let mut seg = Segment::of(&desc, bytes.len() as u64);
+        let mut seg = Segment::of(&desc, u64::try_from(bytes.len()).expect("segment length fits"));
         seg.boot = 1;
         seg.generation = 1;
         assert_eq!(store.boot.proof(&seg), ProofKind::Check);

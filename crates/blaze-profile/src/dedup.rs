@@ -397,7 +397,7 @@ impl CodeRecordInput<'_> {
         if len > MAX_CODE_RECORD_BYTES {
             return Err(ProfileError::PayloadTooLarge { len });
         }
-        u32::try_from(len).map_err(|_| ProfileError::PayloadTooLarge { len })
+        u32::try_from(len).map_err(|cause| ProfileError::RecordInteger { field: "payload length", cause })
     }
 }
 
@@ -526,7 +526,9 @@ pub struct DedupStats {
 /// Exhaustive, lossless errors for every failure mode in `blaze-profile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileError {
-    AllocFailed,
+    AllocFailed(AllocFailure),
+    NameBitOverflow(core::num::TryFromIntError),
+    RecordInteger { field: &'static str, cause: core::num::TryFromIntError },
     InvalidName,
     InvalidTargetTriple,
     InvalidTargetChip,
@@ -566,7 +568,8 @@ pub enum ProfileError {
     WireTruncated,
     WireTrailingBytes { remaining: usize },
     WireLimitExceeded,
-    WireInvalidUtf8,
+    WireInteger { field: &'static str, cause: core::num::TryFromIntError },
+    WireInvalidUtf8 { at: usize, cause: core::str::Utf8Error },
     WireInvalidBool { byte: u8 },
     WireRecordHashMismatch { expected: CodeRecordHash, actual: CodeRecordHash },
     WireManifestHashMismatch { expected: AppHash, actual: AppHash },
@@ -588,15 +591,15 @@ pub enum ProfileError {
 
 impl From<AllocFailure> for ProfileError {
     #[inline]
-    fn from(_: AllocFailure) -> Self {
-        Self::AllocFailed
+    fn from(cause: AllocFailure) -> Self {
+        Self::AllocFailed(cause)
     }
 }
 
 impl<T: Copy> From<Refused<T>> for ProfileError {
     #[inline]
-    fn from(_: Refused<T>) -> Self {
-        Self::AllocFailed
+    fn from(refused: Refused<T>) -> Self {
+        Self::AllocFailed(refused.why)
     }
 }
 
@@ -909,8 +912,7 @@ impl<'id> SharedCodeRegistry<'id> {
             if seen.contains_key(&record_hash) {
                 return Err(ProfileError::DuplicateRecordInManifest { record_hash });
             }
-            seen.try_insert(brand, record_hash, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            seen.try_insert(brand, record_hash, ())?;
 
             // Verify-once cryptographic integrity check.
             let actual_digest = record_payload_digest(identity.target_chip, input.payload);
@@ -927,7 +929,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 let page = self.read_verified_page(existing_id).ok_or(ProfileError::SlabOverflow)?;
                 let existing_digest = page.payload_digest();
                 let existing_len = u32::try_from(page.bytes().len())
-                    .map_err(|_| ProfileError::SlabOverflow)?;
+                    .map_err(|cause| ProfileError::RecordInteger { field: "existing payload length", cause })?;
                 if existing_digest != actual_digest
                     || page.identity() != identity
                     || existing_len != byte_len
@@ -1099,8 +1101,8 @@ impl<'id> SharedCodeRegistry<'id> {
                     }
                 };
 
-                if self.payload_slab.try_extend_from_slice(input.payload).is_err()
-                    || self.key_slab.try_extend_from_slice(identity.mono_args).is_err()
+                if let Err(cause) = self.payload_slab.try_extend_from_slice(input.payload)
+                    .and_then(|()| self.key_slab.try_extend_from_slice(identity.mono_args))
                 {
                     self.rollback_partial_install(
                         prev_pages_len,
@@ -1109,7 +1111,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         incremented_existing.as_slice(),
                         reused_slots.as_slice(),
                     );
-                    return Err(ProfileError::AllocFailed);
+                    return Err(ProfileError::AllocFailed(cause));
                 }
                 let chip_off = match u32::try_from(self.key_slab.len()) {
                     Ok(v) => v,
@@ -1124,11 +1126,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         return Err(ProfileError::SlabOverflow);
                     }
                 };
-                if self
-                    .key_slab
-                    .try_extend_from_slice(identity.target_chip.as_bytes())
-                    .is_err()
-                {
+                if let Err(cause) = self.key_slab.try_extend_from_slice(identity.target_chip.as_bytes()) {
                     self.rollback_partial_install(
                         prev_pages_len,
                         prev_slab_len,
@@ -1136,7 +1134,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         incremented_existing.as_slice(),
                         reused_slots.as_slice(),
                     );
-                    return Err(ProfileError::AllocFailed);
+                    return Err(ProfileError::AllocFailed(cause));
                 }
 
                 let make_row = |slot_epoch| -> PageColumns {
@@ -1152,7 +1150,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 };
                 if let Some(slot_id) = self.free_slots.pop() {
                     let idx = slot_id.index();
-                    if self.by_hash.try_insert(brand, rec_ref.record_hash, slot_id).is_err() {
+                    if let Err(refused) = self.by_hash.try_insert(brand, rec_ref.record_hash, slot_id) {
                         self.free_slots.push(slot_id);
                         self.rollback_partial_install(
                             prev_pages_len,
@@ -1161,7 +1159,7 @@ impl<'id> SharedCodeRegistry<'id> {
                             incremented_existing.as_slice(),
                             reused_slots.as_slice(),
                         );
-                        return Err(ProfileError::AllocFailed);
+                        return Err(ProfileError::AllocFailed(refused.why));
                     }
                     self.pages.set(idx, make_row(slot_id.epoch()));
                     self.live.set(idx, true);
@@ -1181,9 +1179,9 @@ impl<'id> SharedCodeRegistry<'id> {
                         }
                     };
                     let page_id = SharedPageId::new(raw_id, 1);
-                    if self.pages.try_push(make_row(page_id.epoch())).is_err()
-                        || self.live.try_push(brand, true).is_err()
-                        || self.by_hash.try_insert(brand, rec_ref.record_hash, page_id).is_err()
+                    if let Err(cause) = self.pages.try_push(make_row(page_id.epoch())).map_err(|e| e.why)
+                        .and_then(|()| self.live.try_push(brand, true))
+                        .and_then(|()| self.by_hash.try_insert(brand, rec_ref.record_hash, page_id).map_err(|e| e.why))
                     {
                         self.rollback_partial_install(
                             prev_pages_len,
@@ -1192,7 +1190,7 @@ impl<'id> SharedCodeRegistry<'id> {
                             incremented_existing.as_slice(),
                             reused_slots.as_slice(),
                         );
-                        return Err(ProfileError::AllocFailed);
+                        return Err(ProfileError::AllocFailed(cause));
                     }
                 }
             }
@@ -1216,9 +1214,9 @@ impl<'id> SharedCodeRegistry<'id> {
                 incremented_existing.as_slice(),
                 reused_slots.as_slice(),
             );
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
-        if self.app_index.try_insert(brand, root_hash, app_slot).is_err() {
+        if let Err(refused) = self.app_index.try_insert(brand, root_hash, app_slot) {
             if let Some(m) = self.apps.pop() {
                 m.drop_with(alloc);
             }
@@ -1229,7 +1227,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 incremented_existing.as_slice(),
                 reused_slots.as_slice(),
             );
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
 
         self.dedup_hits = self.dedup_hits.saturating_add(batch_dedup_hits);
@@ -1288,9 +1286,9 @@ impl<'id> SharedCodeRegistry<'id> {
         let byte_len = CodeRecordInput { identity, expected_payload_digest, payload }
             .validate_lengths()?;
         let mono_len = u32::try_from(mono_args.len())
-            .map_err(|_| ProfileError::MonoArgsTooLarge { len: mono_args.len() })?;
+            .map_err(|cause| ProfileError::RecordInteger { field: "mono argument length", cause })?;
         let chip_len = u32::try_from(target_chip.len())
-            .map_err(|_| ProfileError::InvalidTargetChip)?;
+            .map_err(|cause| ProfileError::RecordInteger { field: "target chip length", cause })?;
 
         // Recompute key identity BEFORE inserting into hash table (prevents forged keys & hash flooding).
         let actual_record_hash = compute_code_record_hash(identity);
@@ -1314,10 +1312,10 @@ impl<'id> SharedCodeRegistry<'id> {
             });
         }
 
-        let raw_id = u32::try_from(self.pages.len()).map_err(|_| ProfileError::PageTableOverflow)?;
+        let raw_id = u32::try_from(self.pages.len()).map_err(|cause| ProfileError::RecordInteger { field: "page index", cause })?;
         let payload_off =
-            u32::try_from(self.payload_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
-        let mono_off = u32::try_from(self.key_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
+            u32::try_from(self.payload_slab.len()).map_err(|cause| ProfileError::RecordInteger { field: "payload offset", cause })?;
+        let mono_off = u32::try_from(self.key_slab.len()).map_err(|cause| ProfileError::RecordInteger { field: "argument offset", cause })?;
         let final_slab = self
             .payload_slab
             .len()
@@ -1347,7 +1345,7 @@ impl<'id> SharedCodeRegistry<'id> {
         let prev_key = self.key_slab.len();
         let page_id = SharedPageId::new(raw_id, 1);
         let chip_off = u32::try_from(self.key_slab.len() + mono_args.len())
-            .map_err(|_| ProfileError::SlabOverflow)?;
+            .map_err(|cause| ProfileError::RecordInteger { field: "chip offset", cause })?;
         let meta = PageMeta {
             context,
             payload: SlabSpan { offset: payload_off, len: byte_len },
@@ -1358,22 +1356,19 @@ impl<'id> SharedCodeRegistry<'id> {
         };
         let row: PageColumns = (record_hash, actual_digest, def_hash, meta);
 
-        if self.payload_slab.try_extend_from_slice(payload).is_err()
-            || self.key_slab.try_extend_from_slice(mono_args).is_err()
-            || self
-                .key_slab
-                .try_extend_from_slice(target_chip.as_bytes())
-                .is_err()
-            || self.pages.try_push(row).is_err()
-            || self.live.try_push(brand, true).is_err()
-            || self.by_hash.try_insert(brand, record_hash, page_id).is_err()
+        if let Err(cause) = self.payload_slab.try_extend_from_slice(payload)
+            .and_then(|()| self.key_slab.try_extend_from_slice(mono_args))
+            .and_then(|()| self.key_slab.try_extend_from_slice(target_chip.as_bytes()))
+            .and_then(|()| self.pages.try_push(row).map_err(|e| e.why))
+            .and_then(|()| self.live.try_push(brand, true))
+            .and_then(|()| self.by_hash.try_insert(brand, record_hash, page_id).map_err(|e| e.why))
         {
             let _ = self.by_hash.remove(&record_hash);
             self.pages.truncate(prev_pages);
             self.live.truncate(prev_pages);
             self.payload_slab.truncate(prev_slab);
             self.key_slab.truncate(prev_key);
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(cause));
         }
 
         Ok(page_id)
@@ -1421,8 +1416,7 @@ impl<'id> SharedCodeRegistry<'id> {
                     record_hash: rec.record_hash,
                 });
             }
-            seen.try_insert(brand, rec.record_hash, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            seen.try_insert(brand, rec.record_hash, ())?;
             let Some(page_id) = self.by_hash.get(&rec.record_hash).copied() else {
                 return Err(ProfileError::WireMissingReferencedRecord {
                     record_hash: rec.record_hash,
@@ -1462,13 +1456,13 @@ impl<'id> SharedCodeRegistry<'id> {
         let app_slot = self.apps.len();
         if let Err(refused) = self.apps.try_push(manifest) {
             refused.value.drop_with(alloc);
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
-        if self.app_index.try_insert(brand, actual_root, app_slot).is_err() {
+        if let Err(refused) = self.app_index.try_insert(brand, actual_root, app_slot) {
             if let Some(m) = self.apps.pop() {
                 m.drop_with(alloc);
             }
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
 
         let app = self.apps.as_slice().get(app_slot).ok_or(ProfileError::WireTruncated)?;
@@ -1581,17 +1575,13 @@ impl<'id> SharedCodeRegistry<'id> {
             if seen_dead_apps.contains_key(&app_hash) {
                 continue;
             }
-            seen_dead_apps
-                .try_insert(brand, app_hash, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            seen_dead_apps.try_insert(brand, app_hash, ())?;
             if let Some(manifest) = self.resolve_app(&app_hash) {
                 for rec in manifest.code_records {
                     if let Some(cnt) = dropped_refs.get_mut(&rec.record_hash) {
                         *cnt = cnt.saturating_add(1);
                     } else {
-                        dropped_refs
-                            .try_insert(brand, rec.record_hash, 1u32)
-                            .map_err(|_| ProfileError::AllocFailed)?;
+                        dropped_refs.try_insert(brand, rec.record_hash, 1u32)?;
                     }
                 }
             }
@@ -1623,9 +1613,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 if meta.app_ref_count != drop_cnt {
                     return Err(ProfileError::CannotReclaimLiveRecord { record_hash: rec_hash });
                 }
-                dead_map
-                    .try_insert(brand, rec_hash, ())
-                    .map_err(|_| ProfileError::AllocFailed)?;
+                dead_map.try_insert(brand, rec_hash, ())?;
                 dead_slots.try_push((page_id, rec_hash))?;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(u64::from(meta.payload.len));
             }
@@ -1679,11 +1667,11 @@ impl<'id> SharedCodeRegistry<'id> {
             }
             let meta = metas.get(idx).ok_or(ProfileError::SlabOverflow)?;
             let plen =
-                usize::try_from(meta.payload.len).map_err(|_| ProfileError::SlabOverflow)?;
+                usize::try_from(meta.payload.len).map_err(|cause| ProfileError::RecordInteger { field: "payload length", cause })?;
             let mlen =
-                usize::try_from(meta.mono_args.len).map_err(|_| ProfileError::SlabOverflow)?;
+                usize::try_from(meta.mono_args.len).map_err(|cause| ProfileError::RecordInteger { field: "mono argument length", cause })?;
             let clen =
-                usize::try_from(meta.target_chip.len).map_err(|_| ProfileError::SlabOverflow)?;
+                usize::try_from(meta.target_chip.len).map_err(|cause| ProfileError::RecordInteger { field: "target chip length", cause })?;
             live_payload_total = live_payload_total
                 .checked_add(plen)
                 .ok_or(ProfileError::SlabOverflow)?;
@@ -1726,13 +1714,13 @@ impl<'id> SharedCodeRegistry<'id> {
                 .ok_or(ProfileError::SlabOverflow)?;
 
             let new_p_off = u32::try_from(new_payload_slab.len())
-                .map_err(|_| ProfileError::SlabOverflow)?;
+                .map_err(|cause| ProfileError::RecordInteger { field: "new payload offset", cause })?;
             let new_m_off =
-                u32::try_from(new_key_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
+                u32::try_from(new_key_slab.len()).map_err(|cause| ProfileError::RecordInteger { field: "new argument offset", cause })?;
             new_payload_slab.try_extend_from_slice(p_slice)?;
             new_key_slab.try_extend_from_slice(m_slice)?;
             let new_c_off =
-                u32::try_from(new_key_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
+                u32::try_from(new_key_slab.len()).map_err(|cause| ProfileError::RecordInteger { field: "new chip offset", cause })?;
             new_key_slab.try_extend_from_slice(c_slice)?;
 
             new_offsets.try_push((idx, new_p_off, new_m_off, new_c_off))?;

@@ -135,16 +135,19 @@ enum Visit {
 }
 
 impl Report {
-    fn walk<'a, A: core::alloc::Allocator + 'a>(
+    fn walk<'a>(
         &'a self,
-        alloc: A,
+        alloc: blaze_own::Alloc<'a>,
     ) -> impl Iterator<Item = (Visit, &'a Report, usize)> + 'a {
-        let mut parents = blaze_own::Vec::new_in(alloc);
+        use blaze_own::{DropWith, LinearGuard, cap};
+        let mut parents = LinearGuard::new(cap::Vec::new(), move |stack| stack.drop_with(alloc));
         let mut current = Some((self, self.causes.iter()));
         let rest = core::iter::from_fn(move || {
             let (report, mut causes) = current.take()?;
             if let Some(cause) = causes.next() {
-                parents.push((report, causes));
+                with alloc = alloc {
+                    parents.push((report, causes));
+                }
                 current = Some((cause, cause.causes.iter()));
                 Some((Visit::Enter, cause, parents.len()))
             } else {
@@ -261,7 +264,8 @@ impl Report {
 
     /// [`Report::flat`] at the end of `out`.
     pub fn flat_into(&self, out: &mut String) {
-        for (visit, report, depth) in self.walk(std::alloc::Global) {
+        let scratch = blaze_own::Erased::new(std::alloc::Global);
+        for (visit, report, depth) in self.walk(scratch.handle()) {
             if let Visit::Enter = visit {
                 if depth != 0 {
                     out.push_str("\n  caused by: ");
@@ -420,9 +424,9 @@ impl Text {
 
 /// `n` in decimal at the end of `out`.
 fn push_number(out: &mut String, n: u64) {
-    use core::fmt::Write as _;
-    // Writing to a String cannot fail.
-    let _ = write!(out, "{n}");
+    use blaze_text::Writes;
+    let mut digits = blaze_own::FixedString::<20>::new();
+    out.push_str(digits.int(n).as_str());
 }
 
 /// One typed part of a [`Text`].
@@ -509,6 +513,6 @@ impl Blocks {
 
     /// Whether a rendering leaves some of them unnamed.
     pub fn more(&self) -> bool {
-        self.count > self.notable.len().min(NAMED) as u64
+        self.count > u64::try_from(self.notable.len().min(NAMED)).unwrap_or(u64::MAX)
     }
 }

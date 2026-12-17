@@ -27,7 +27,7 @@ use crate::parse::session::ParseSess;
 use crate::rewrite::{Rewrite, RewriteContext};
 use crate::shape::{Indent, Shape};
 use crate::skip::{SkipContext, is_skip_attr};
-use crate::source_map::{LineRangeUtils, SpanUtils};
+use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::stmt::Stmt;
 use crate::utils::{
@@ -108,6 +108,14 @@ impl<'a> Drop for FmtVisitor<'a> {
 }
 
 impl<'b, 'a: 'b> FmtVisitor<'a> {
+    fn skip_outside_file_lines(&mut self, span: Span) -> bool {
+        if !self.psess.outside_file_lines(self.config, span) {
+            return false;
+        }
+        self.push_rewrite(span, None);
+        true
+    }
+
     fn set_parent_context(&mut self, context: &'a RewriteContext<'_>) {
         self.parent_context = Some(context);
     }
@@ -124,8 +132,8 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         debug!("visit_stmt: {}", self.psess.span_to_debug_info(stmt.span()));
 
         // Preserve original source snippet if the statement isn't in the selected file lines.
-        if out_of_file_lines_range!(self, stmt.span()) {
-            let stmt_span = source!(self, stmt.span());
+        if self.psess.outside_file_lines(self.config, stmt.span()) {
+            let stmt_span = stmt.span();
             self.push_str(self.snippet(mk_sp(self.last_pos, stmt_span.hi())));
             self.last_pos = stmt_span.hi();
             return;
@@ -252,7 +260,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         }
 
         let rest_span = self.next_span(b.span.hi());
-        if out_of_file_lines_range!(self, rest_span) {
+        if self.psess.outside_file_lines(self.config, rest_span) {
             self.push_str(self.snippet(rest_span));
             self.block_indent = self.block_indent.block_unindent(self.config);
         } else {
@@ -260,7 +268,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             let missing_span = self.next_span(b.span.hi() - brace_compensation);
             self.close_block(missing_span, self.unindent_comment_on_closing_brace(b));
         }
-        self.last_pos = source!(self, b.span).hi();
+        self.last_pos = b.span.hi();
     }
 
     fn close_block(&mut self, span: Span, unindent_comment: bool) {
@@ -418,7 +426,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         };
 
         if let Some((fn_str, fn_brace_style)) = rewrite {
-            self.format_missing_with_indent(source!(self, s).lo());
+            self.format_missing_with_indent(s.lo());
 
             if let Some(rw) = self.single_line_fn(&fn_str, block, inner_attrs) {
                 self.push_str(&rw);
@@ -434,16 +442,18 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 }
                 FnBraceStyle::None => (),
             }
-            self.last_pos = source!(self, block.span).lo();
+            self.last_pos = block.span.lo();
         } else {
-            self.format_missing(source!(self, block.span).lo());
+            self.format_missing(block.span.lo());
         }
 
         self.visit_block(block, inner_attrs, true)
     }
 
     pub(crate) fn visit_item(&mut self, item: &ast::Item) {
-        skip_out_of_file_lines_range_visitor!(self, item.span);
+        if self.skip_outside_file_lines(item.span) {
+            return;
+        }
 
         // This is where we bail out if there is a skip attribute. This is only
         // complex in the module case. It is complex because the module could be
@@ -539,14 +549,14 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     self.visit_enum(ident, &item.vis, def, generics, item.span);
                 }
                 ast::ItemKind::Mod(safety, ident, ref mod_kind) => {
-                    self.format_missing_with_indent(source!(self, item.span).lo());
+                    self.format_missing_with_indent(item.span.lo());
                     self.format_mod(mod_kind, safety, &item.vis, item.span, ident, attrs);
                 }
                 ast::ItemKind::MacCall(ref mac) => {
                     self.visit_mac(mac, MacroPosition::Item);
                 }
                 ast::ItemKind::ForeignMod(ref foreign_mod) => {
-                    self.format_missing_with_indent(source!(self, item.span).lo());
+                    self.format_missing_with_indent(item.span.lo());
                     self.format_foreign_mod(foreign_mod, item.span);
                 }
                 ast::ItemKind::Static(ref s) => {
@@ -679,7 +689,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         };
         // TODO(calebcartwright): Not sure the skip spans are correct
         let skip_span = ai.span;
-        skip_out_of_file_lines_range_visitor!(self, ai.span);
+        if self.skip_outside_file_lines(ai.span) {
+            return;
+        }
 
         if self.visit_attrs(&ai.attrs, ast::AttrStyle::Outer) {
             self.push_skipped_with_span(ai.attrs.as_slice(), skip_span, skip_span);
@@ -748,7 +760,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     fn visit_mac(&mut self, mac: &ast::MacCall, pos: MacroPosition) {
-        skip_out_of_file_lines_range_visitor!(self, mac.span());
+        if self.skip_outside_file_lines(mac.span()) {
+            return;
+        }
 
         // 1 = ;
         let shape = self.shape().saturating_sub_width(1);
@@ -794,11 +808,11 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             let snippet = self.snippet(span);
             self.push_str(snippet.trim());
         }
-        self.last_pos = source!(self, span).hi();
+        self.last_pos = span.hi();
     }
 
     pub(crate) fn push_rewrite(&mut self, span: Span, rewrite: Option<String>) {
-        self.format_missing_with_indent(source!(self, span).lo());
+        self.format_missing_with_indent(span.lo());
         self.push_rewrite_inner(span, rewrite);
     }
 
@@ -808,7 +822,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         item_span: Span,
         main_span: Span,
     ) {
-        self.format_missing_with_indent(source!(self, item_span).lo());
+        self.format_missing_with_indent(item_span.lo());
         // do not take into account the lines with attributes as part of the skipped range
         let attrs_end = attrs
             .iter()
@@ -926,7 +940,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         };
 
         let span = mk_sp(first.span.lo(), last.span.hi());
-        if out_of_file_lines_range!(self, span) {
+        if self.psess.outside_file_lines(self.config, span) {
             return false;
         }
 
@@ -1005,9 +1019,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 BraceStyle::PreferSameLine | BraceStyle::SameLineWhere => self.push_str(" {"),
             }
             // Hackery to account for the closing }.
-            let mod_lo = self.snippet_provider.span_after(source!(self, s), "{");
+            let mod_lo = self.snippet_provider.span_after(s, "{");
             let body_snippet =
-                self.snippet(mk_sp(mod_lo, source!(self, inner_span).hi() - BytePos(1)));
+                self.snippet(mk_sp(mod_lo, inner_span.hi() - BytePos(1)));
             let body_snippet = body_snippet.trim();
             if body_snippet.is_empty() {
                 self.push_str("}");
@@ -1019,10 +1033,10 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 let missing_span = self.next_span(inner_span.hi() - BytePos(1));
                 self.close_block(missing_span, false);
             }
-            self.last_pos = source!(self, inner_span).hi();
+            self.last_pos = inner_span.hi();
         } else {
             self.push_str(";");
-            self.last_pos = source!(self, s).hi();
+            self.last_pos = s.hi();
         }
     }
 
@@ -1048,7 +1062,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     return;
                 }
 
-                if out_of_file_lines_range!(self, span) {
+                if self.psess.outside_file_lines(self.config, span) {
                     return;
                 }
                 self.last_pos = pos;

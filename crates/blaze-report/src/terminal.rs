@@ -419,28 +419,38 @@ pub fn write_osc_progress(
     if !enabled {
         return Ok(());
     }
+    out.write_str(progress_sequence(progress, tmux).as_str())
+}
+
+// At most 12 bytes for OSC 9;4 and 10 more for the tmux envelope.
+fn progress_sequence(progress: Progress, tmux: bool) -> blaze_own::FixedString<22> {
+    use blaze_text::Writes;
+    let mut out = blaze_own::FixedString::<22>::new();
     if tmux {
-        out.write_str("\x1bPtmux;\x1b")?;
+        out.str("\x1bPtmux;\x1b");
     }
+    out.str("\x1b]9;4;");
     match progress {
-        Progress::Clear => out.write_str("\x1b]9;4;0\x07")?,
-        Progress::Normal(pct) => write!(out, "\x1b]9;4;1;{}\x07", pct.min(100))?,
-        Progress::Error(pct) => write!(out, "\x1b]9;4;2;{}\x07", pct.min(100))?,
-        Progress::Indeterminate => out.write_str("\x1b]9;4;3\x07")?,
-        Progress::Paused(pct) => write!(out, "\x1b]9;4;4;{}\x07", pct.min(100))?,
-    }
+        Progress::Clear => out.str("0"),
+        Progress::Normal(pct) => out.str("1;").int(pct.min(100)),
+        Progress::Error(pct) => out.str("2;").int(pct.min(100)),
+        Progress::Indeterminate => out.str("3"),
+        Progress::Paused(pct) => out.str("4;").int(pct.min(100)),
+    };
+    out.str("\x07");
     if tmux {
-        out.write_str("\x1b\\")?;
+        out.str("\x1b\\");
     }
-    Ok(())
+    out
 }
 
 impl Terminal {
     /// The sequence that shows `progress`, at the end of `out`; nothing where the terminal shows
     /// no bar. The caller limits how often (a few a second at most).
     pub fn progress_into(&self, out: &mut String, progress: Progress) {
-        // Formatting primitive percentages and literals into a String is infallible.
-        let _ = write_osc_progress(out, progress, self.progress, self.tmux);
+        if self.progress {
+            out.push_str(progress_sequence(progress, self.tmux).as_str());
+        }
     }
 
     /// Whether a command that ended (`failed`, after `took_secs`) says so as a notification.

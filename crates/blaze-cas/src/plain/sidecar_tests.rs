@@ -18,8 +18,8 @@ use blaze_core::{
 };
 use blaze_ids::{ContentId, crc32c};
 use blaze_keyed::kind::{Namespace, Tag};
-use blaze_mem::{Frame, Kept};
-use blaze_own::{Share, Vec as OwnedVec};
+use blaze_mem::Frame;
+use blaze_own::{FixedVec, Share};
 use blaze_sim::{Config, Tape};
 
 use super::{
@@ -27,7 +27,7 @@ use super::{
     driven::{Cut, Driven},
     lazy_tests::cfg,
     lent::Lent,
-    sidecar::{FLAG_SEALED_ACCEL, RECORD_HEADER, SIDECAR_ALLOC},
+    sidecar::{FLAG_SEALED_ACCEL, RECORD_HEADER},
     test_root,
 };
 use crate::Key;
@@ -38,20 +38,18 @@ fn key(n: u32) -> Key {
     Key(ContentId::of("plain sidecar test key", &n.to_le_bytes()))
 }
 
-fn value(n: u32) -> OwnedVec<u8, Kept> {
+fn value(n: u32) -> FixedVec<u8, 347> {
     let len = 48 + (n as usize * 29) % 300;
-    let mut out = OwnedVec::with_capacity_in(len, SIDECAR_ALLOC);
+    let mut out = FixedVec::new();
     for i in 0..len {
-        out.push((n as usize).wrapping_mul(19).wrapping_add(i) as u8);
+        out.push((n as usize).wrapping_mul(19).wrapping_add(i) as u8).expect("48 plus at most 299 bytes");
     }
     out
 }
 
-fn read_bytes(d: &mut Driven<Sim, &Frame>, k: &Key) -> Option<OwnedVec<u8, Kept>> {
+fn read_bytes<'a>(d: &'a mut Driven<Sim, &Frame>, k: &Key) -> Option<&'a [u8]> {
     let found = d.get(k).expect("get succeeds")?;
-    let mut out = OwnedVec::new_in(SIDECAR_ALLOC);
-    out.extend_from_slice(d.got(found).bytes);
-    Some(out)
+    Some(d.got(found).bytes)
 }
 
 fn field(bytes: &[u8], at: usize) -> u32 {
@@ -71,7 +69,7 @@ fn records(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
             + field(bytes, 48) as usize
             + rows
             + field(bytes, 52) as usize;
-        let end = round_up!(raw_end, 16);
+        let end = crate::round_up(raw_end, 16);
         assert_eq!(
             field(bytes, 60),
             crc32c::extend(crc32c::crc32c(&bytes[..60]), &bytes[RECORD_HEADER..raw_end])
@@ -131,7 +129,7 @@ fn root_filter_hashing_tracks_distinct_keys_across_commits_and_reopen() {
     reset_root_filter_digest_calls();
     let mut reopened = Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root).unwrap();
     assert_eq!(root_filter_digest_calls(), 17);
-    assert_eq!(read_bytes(&mut reopened, &key(0)), Some(value(0)));
+    assert_eq!(read_bytes(&mut reopened, &key(0)), Some(value(0).as_slice()));
 }
 
 #[test]
@@ -203,7 +201,7 @@ fn ribbon_maps_alongside_the_head_and_uses_less_space_than_a_twelve_bit_filter()
     assert_eq!(field(filter, 40), count);
     assert_eq!(field(filter, 56), 0);
     assert!(commit.next().is_none());
-    let bloom_bytes = ceil_ratio!(count as usize * 12, 8);
+    let bloom_bytes = crate::ceil_ratio(count as usize * 12, 8);
     assert!(bytes.len() * 4 <= bloom_bytes * 3, "the framed commit filter must save at least 25%");
     store.seal_foreground().expect("seal");
     assert!(!store.driver().exists(&legacy), "seal must use Ribbon");
@@ -286,7 +284,7 @@ fn sidecar_skips_non_matching_segments_and_root_hint_maps_two_without_sidecar() 
         );
 
         // Reading a key in the tiny 2-record segment maps at most 2 more segments.
-        assert_eq!(read_bytes(&mut r, &checkpoint_key), Some(value(900_003)));
+        assert_eq!(read_bytes(&mut r, &checkpoint_key), Some(value(900_003).as_slice()));
         let (mapped_hit, _) = r.mapped_of_named();
         assert!(mapped_hit <= mapped_absent + 2, "hit mapped too many segments: {mapped_hit}");
         r.into_driver()
@@ -344,7 +342,7 @@ fn first_hit_on_a_parked_run_schedules_its_missing_filter() {
     sim.delete(&file);
 
     let mut next = Driven::with(sim, "/sim".as_ref(), cfg(1, 2, &root), &root).unwrap();
-    assert_eq!(read_bytes(&mut next, &key(1)), Some(value(1)));
+    assert_eq!(read_bytes(&mut next, &key(1)), Some(value(1).as_slice()));
     assert!(next.core().fully_checked().contains(&id));
     next.put(key(2), Namespace::LOCAL, TAG, &value(2)).unwrap();
     next.commit_with(&[]).unwrap();
@@ -363,12 +361,10 @@ fn sidecar_backfills_existing_store_and_survives_compaction() {
             .expect("writer opens");
     // Deliberately keep all 40+ segments separate to verify Ribbon backfill across many segments.
     w.disable_auto_merge();
-    let mut all_keys = OwnedVec::new_in(SIDECAR_ALLOC);
     for seg in 0..40u32 {
         for j in 0..10u32 {
             let id = seg * 10 + j + 1;
             w.put(key(id), Namespace::LOCAL, TAG, &value(id)).unwrap();
-            all_keys.push(id);
         }
         w.commit_with(&[]).unwrap();
     }
@@ -385,7 +381,6 @@ fn sidecar_backfills_existing_store_and_survives_compaction() {
         Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root).expect("writer2 opens");
     w2.disable_auto_merge();
     w2.put(key(9999), Namespace::LOCAL, TAG, &value(9999)).unwrap();
-    all_keys.push(9999);
     w2.commit_with(&[]).unwrap();
     w2.seal_foreground().unwrap();
 
@@ -406,7 +401,7 @@ fn sidecar_backfills_existing_store_and_survives_compaction() {
     // Compact the store and verify every key is still found through both `Driven` and `Snapshot`.
     let mut c =
         Driven::with(sim, "/sim".as_ref(), cfg(3, 1, &root), &root).expect("compactor opens");
-    let _ = c.compact_foreground(8).unwrap();
+    c.compact_foreground(8).expect("compact the backfilled store");
     c.seal_foreground().unwrap();
     let sim_after = c.into_driver();
 
@@ -416,7 +411,7 @@ fn sidecar_backfills_existing_store_and_survives_compaction() {
         &root,
     );
     let snap = lent.snapshot_in(&root).expect("snapshot succeeds");
-    for &id in &all_keys {
+    for id in (1..=400u32).chain(core::iter::once(9999)) {
         let k = key(id);
         let want = value(id);
         assert_eq!(
@@ -461,7 +456,7 @@ fn seal_backfills_a_deleted_sidecar_for_an_already_sealed_segment() {
     let mut reader =
         Driven::with(sim, "/sim".as_ref(), cfg(2, 2, &root), &root).expect("open with Ribbon");
     assert_eq!(reader.mapped_of_named(), (0, 1));
-    assert_eq!(read_bytes(&mut reader, &key(25)), Some(value(25)));
+    assert_eq!(read_bytes(&mut reader, &key(25)), Some(value(25).as_slice()));
     let probes = reader.core().sealed_index_probes();
     assert_eq!(probes.re_pgm_hits, 1);
     assert_eq!(probes.cold_rebuilds, 0);
@@ -497,8 +492,7 @@ fn corrupt_or_truncated_sidecar_is_never_trusted_and_plant_is_caught() {
 
     // Flip the planes, leaving every field needed to parse a Ribbon filter intact. All-zero
     // planes would accept every key because Ribbon's equations are homogeneous.
-    let mut corrupt = OwnedVec::new_in(SIDECAR_ALLOC);
-    corrupt.extend_from_slice(&original);
+    let mut corrupt = original.clone();
     let mut at = 0usize;
     for record in records(&original) {
         let body = at + RECORD_HEADER;
@@ -574,7 +568,7 @@ fn sidecar_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
         let root = test_root();
         let seed = tape.int_in(1..=u64::MAX, "seed");
         let mut sim = Sim::new(seed, Faults::default());
-        let mut model = OwnedVec::new_in(SIDECAR_ALLOC);
+        let mut model = FixedVec::<u32, 60>::new();
         let mut next_id = 1u32;
         let mut actor = 1u64;
         let mut boot = 1u64;
@@ -591,25 +585,27 @@ fn sidecar_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
             let mut w =
                 Driven::with(sim, "/sim".as_ref(), durable_cfg(actor, boot), &root).expect("open");
             let puts = tape.int_in(1..=6u32, "puts");
-            let mut batch_ids = OwnedVec::new_in(SIDECAR_ALLOC);
+            let first_id = next_id;
             for _ in 0..puts {
                 let id = next_id;
                 next_id += 1;
                 let v = value(id);
                 w.put(key(id), Namespace::LOCAL, TAG, &v).unwrap();
-                batch_ids.push(id);
             }
             let do_cut = tape.int_in(0..=3u32, "cut_coin") == 0;
-            if do_cut {
-                let after = tape.int_in(0..=14u32, "cut_after");
-                w.cut(Some(Cut::After(after)));
-            }
-            let committed = w.commit_with(&[]);
-            w.cut(None);
+            let committed = {
+                // Only the commit may be cut, never the following compaction or seal.
+                let mut writer = bstd::safety::ScopeGuard::new(&mut w, |writer| writer.cut(None));
+                if do_cut {
+                    let after = tape.int_in(0..=14u32, "cut_after");
+                    writer.cut(Some(Cut::After(after)));
+                }
+                writer.commit_with(&[])
+            };
             let cut_hit = match committed {
                 Ok(_) => {
-                    for id in batch_ids {
-                        model.push(id);
+                    for id in first_id..next_id {
+                        model.push(id).expect("at most ten rounds of six puts");
                     }
                     if tape.int_in(0..=2u32, "compact_coin") == 0 {
                         w.compact_foreground(2).expect("compact after a completed commit");
@@ -633,7 +629,7 @@ fn sidecar_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
                     .expect("verify open"),
                 &root,
             );
-            for &id in &model {
+            for &id in model.iter() {
                 let want = value(id);
                 let got = lent
                     .get(&key(id))
@@ -642,7 +638,7 @@ fn sidecar_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
                 assert_eq!(got.bytes, want.as_slice(), "lent bytes mismatch for key {id}");
             }
             let snap = lent.snapshot_in(&root).expect("snapshot");
-            for &id in &model {
+            for &id in model.iter() {
                 let want = value(id);
                 let got = snap
                     .get_proved(&key(id))
@@ -677,7 +673,7 @@ fn short_ribbon_append_leaves_the_committed_keys_readable() {
         .expect("open with torn sidecar tail");
     assert_eq!(reader.mapped_of_named(), (0, 2));
     for n in 1..=2 {
-        assert_eq!(read_bytes(&mut reader, &key(n)), Some(value(n)));
+        assert_eq!(read_bytes(&mut reader, &key(n)), Some(value(n).as_slice()));
     }
     let lent = Lent::new(reader, &root);
     let snapshot = lent.snapshot_in(&root).expect("snapshot");
@@ -729,7 +725,7 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
         // Reboot (boot = 2): sealed segment is proved by seal with 0 full checks!
         let mut r =
             Driven::with(sim, "/sim".as_ref(), cfg(2, 2, &root), &root).expect("reboot open");
-        assert_eq!(read_bytes(&mut r, &key(1)), Some(value(1)));
+        assert_eq!(read_bytes(&mut r, &key(1)), Some(value(1).as_slice()));
         assert_eq!(
             r.core().proved_by_seal().len(),
             1,
@@ -766,8 +762,7 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
         w.seal_foreground().expect("seal");
         let mut sim = w.into_driver();
         // Append > 128 KiB of valid framed dead-segment sidecar records so `needs_compact` triggers.
-        let mut bloated = OwnedVec::new_in(SIDECAR_ALLOC);
-        bloated.extend_from_slice(&sim.contents(&sidecar_file));
+        let mut bloated = sim.contents(&sidecar_file);
         for _ in 0..16 {
             bloated.extend_from_slice(&dead_record);
         }
@@ -1039,11 +1034,11 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
 
         let mut check =
             Driven::with(sim, "/sim".as_ref(), cfg(4, 1, &root), &root).expect("final open");
-        assert_eq!(read_bytes(&mut check, &concurrent_key), Some(value(777_001)));
+        assert_eq!(read_bytes(&mut check, &concurrent_key), Some(value(777_001).as_slice()));
         for seg in 0..6u32 {
             for j in 0..8u32 {
                 let id = seg * 10 + j + 1;
-                assert_eq!(read_bytes(&mut check, &key(id)), Some(value(id)));
+                assert_eq!(read_bytes(&mut check, &key(id)), Some(value(id).as_slice()));
             }
         }
     }

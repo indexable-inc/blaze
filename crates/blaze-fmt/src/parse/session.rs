@@ -36,6 +36,11 @@ pub(crate) struct ParseSess {
 }
 
 impl ParseSess {
+    pub(crate) fn outside_file_lines(&self, config: &Config, span: Span) -> bool {
+        let lines = config.file_lines();
+        !lines.is_all() && !lines.intersects(&self.lookup_line_range(span))
+    }
+
     pub(crate) fn new(config: &Config) -> Result<ParseSess, ErrorKind> {
         let ignore_path_set = match IgnorePathSet::from_ignore_list(&config.ignore()) {
             Ok(ignore_path_set) => Arc::new(ignore_path_set),
