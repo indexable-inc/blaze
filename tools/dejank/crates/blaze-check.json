@@ -74,6 +74,17 @@
         "crates/blaze-check/src/rt.rs",
         "crates/blaze-check/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P1",
+      "summary": "Replace three pointer address reads in memory tracking, thread locals and pointer CAS coverage.",
+      "mechanism": "Use pointer casts for address identity and derive the comparison pointer from null with a wrapping byte offset. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-check/src/cell.rs",
+        "crates/blaze-check/src/tests.rs",
+        "crates/blaze-check/src/thread.rs"
+      ]
     }
   ],
   "open": [],

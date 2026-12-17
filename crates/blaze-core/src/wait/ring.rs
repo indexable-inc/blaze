@@ -156,9 +156,9 @@ fn u32_usize(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-/// Converts a pointer address (`usize`) to `u64` for kernel ABI structs without `as` casts.
+/// Converts a pointer address to the 64-bit field used by the kernel ABI.
 fn ptr_u64<T>(pointer: *const T) -> u64 {
-    u64::try_from(pointer.addr()).unwrap_or(0)
+    pointer as u64
 }
 
 /// How a waiting `io_uring_enter` passes its deadline and signal mask to the kernel, chosen once

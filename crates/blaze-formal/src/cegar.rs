@@ -419,6 +419,12 @@ fn verify_branded<'id>(
             }
         }
 
+        // A genuine witness survives truncation, but a spurious one cannot
+        // reset the exhausted frontier budget by starting another iteration.
+        if let Some(limit_err) = truncated_limit {
+            return Err(limit_err);
+        }
+
         // 5. Spurious counterexample -> Craig-style interpolant extraction & refinement!
         if iteration >= system.config.max_refinements {
             return Err(CegarError::RefinementLimitExceeded { iterations: iteration });

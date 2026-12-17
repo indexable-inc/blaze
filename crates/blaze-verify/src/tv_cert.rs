@@ -999,10 +999,16 @@ const fn swap_cmp(op: CmpOp) -> CmpOp {
 
 fn lower_atomic_cmp(
     ir: &VerifyIr<'_>,
+    scope: AssumeScope,
     op: CmpOp,
     lhs: ExprId,
     rhs: ExprId,
 ) -> Result<Option<AssumeAtom>, TvCertError> {
+    // Assignment and loop havoc can invalidate every entry range. Only equality
+    // survives reduction of arbitrary post-state integers to 64-bit words.
+    if scope == AssumeScope::PostCallEnsures && op != CmpOp::Eq {
+        return Ok(None);
+    }
     let left = ir.expr(lhs)?;
     let right = ir.expr(rhs)?;
     let (a, op, term) = if let Expr::Var(a) = left {
@@ -1071,10 +1077,20 @@ fn lower_var_cmp_affine(
     } else {
         return Ok(None);
     };
-    let Some(unsigned) = common_cmp_unsigned(ir.var_info(lhs)?.sort, ir.var_info(rhs)?.sort)
+    let rhs_sort = ir.var_info(rhs)?.sort;
+    let Some(unsigned) = common_cmp_unsigned(ir.var_info(lhs)?.sort, rhs_sort)
     else {
         return Ok(None);
     };
+    // The comparison is mathematical. Do not publish a word-sized hint if
+    // adding the offset can wrap at either end of the declared range.
+    let (Some(lo), Some(hi)) = rhs_sort.bounds() else { return Ok(None) };
+    let domain = if unsigned { IntSort::U64 } else { IntSort::I64 };
+    if !lo.checked_add(offset).is_some_and(|v| domain.contains(v))
+        || !hi.checked_add(offset).is_some_and(|v| domain.contains(v))
+    {
+        return Ok(None);
+    }
     Ok(Some(AssumeAtom::VarCmpVarOffset {
         cond: cmp_to_tv_cond(op, unsigned),
         lhs,
@@ -1094,6 +1110,20 @@ pub fn lower_pred_to_assume_hints(
     witness: AssumeWitness,
     out: &mut [Option<AssumeHint>],
 ) -> Result<AssumeLowerReport, TvCertError> {
+    let mut budget = StepBudget::new(ir.limits().max_steps);
+    let result = lower_pred_into(ir, pred, scope, witness, out, &mut budget);
+    out[result.as_ref().map_or(0, |report| report.emitted)..].fill(None);
+    result
+}
+
+fn lower_pred_into(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    scope: AssumeScope,
+    witness: AssumeWitness,
+    out: &mut [Option<AssumeHint>],
+    budget: &mut StepBudget,
+) -> Result<AssumeLowerReport, TvCertError> {
     let expected = match scope {
         AssumeScope::EntryRequires => witness.requires,
         AssumeScope::PostCallEnsures => witness.ensures,
@@ -1101,7 +1131,6 @@ pub fn lower_pred_to_assume_hints(
     if expected != Some(ProofDigest::predicate(ir, pred)?) {
         return Err(TvCertError::WitnessMismatch);
     }
-    let mut budget = StepBudget::new(ir.limits().max_steps);
     let mut stack = [(PredId(0), false); MAX_PRED_STACK];
     let mut sp: usize = 0;
     stack[0] = (pred, false);
@@ -1156,7 +1185,7 @@ pub fn lower_pred_to_assume_hints(
             }
             (Pred::Cmp { op, lhs, rhs }, neg) => {
                 let eff_op = if neg { op.negate() } else { op };
-                match lower_atomic_cmp(ir, eff_op, lhs, rhs)? {
+                match lower_atomic_cmp(ir, scope, eff_op, lhs, rhs)? {
                     Some(atom) => {
                         if emitted >= out.len() {
                             return Err(TvCertError::HintBufferTooSmall { limit: out.len() });
@@ -1188,33 +1217,30 @@ pub fn lower_contract_to_assume_hints(
     witness: AssumeWitness,
     out: &mut [Option<AssumeHint>],
 ) -> Result<AssumeLowerReport, TvCertError> {
-    let signature = crate::proof_db::SpecDigest::from_ir_contract(ir, contract.requires, contract.ensures)?;
-    if witness.contract != Some(signature) {
-        return Err(TvCertError::WitnessMismatch);
-    }
-    let req = lower_pred_to_assume_hints(
-        ir,
-        contract.requires,
-        AssumeScope::EntryRequires,
-        witness,
-        out,
-    )?;
-    let ens = lower_pred_to_assume_hints(
-        ir,
-        contract.ensures,
-        AssumeScope::PostCallEnsures,
-        witness,
-        &mut out[req.emitted..],
-    )?;
-    let limit = ir.limits().max_steps;
-    let steps_used = req.steps_used.checked_add(ens.steps_used)
-        .ok_or(TvCertError::StepBudgetExhausted { used: u32::MAX, limit })?;
-    if steps_used > limit {
-        return Err(TvCertError::StepBudgetExhausted { used: steps_used, limit });
-    }
-    let skipped_non_atomic = req.skipped_non_atomic.checked_add(ens.skipped_non_atomic)
-        .ok_or(TvCertError::StepBudgetExhausted { used: steps_used, limit: ir.limits().max_steps })?;
-    Ok(AssumeLowerReport { emitted: req.emitted + ens.emitted, skipped_non_atomic, steps_used })
+    let result = (|| {
+        let signature = crate::proof_db::SpecDigest::from_ir_contract(
+            ir, contract.requires, contract.ensures,
+        )?;
+        if witness.contract != Some(signature) {
+            return Err(TvCertError::WitnessMismatch);
+        }
+        let mut budget = StepBudget::new(ir.limits().max_steps);
+        let req = lower_pred_into(
+            ir, contract.requires, AssumeScope::EntryRequires, witness, out, &mut budget,
+        )?;
+        let ens = lower_pred_into(
+            ir, contract.ensures, AssumeScope::PostCallEnsures, witness,
+            &mut out[req.emitted..], &mut budget,
+        )?;
+        // Each visit charges the shared budget before incrementing either count.
+        Ok(AssumeLowerReport {
+            emitted: req.emitted + ens.emitted,
+            skipped_non_atomic: req.skipped_non_atomic + ens.skipped_non_atomic,
+            steps_used: budget.used(),
+        })
+    })();
+    out[result.as_ref().map_or(0, |report| report.emitted)..].fill(None);
+    result
 }
 
 /// End-to-end live verifier + `Op::Assume` lowering pipeline: verifies `contract` with
@@ -1226,13 +1252,19 @@ pub fn verify_contract_and_lower_assumes<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     out: &mut [Option<AssumeHint>],
 ) -> Result<(Verdict<'id>, Option<AssumeLowerReport>), TvCertError> {
-    let verdict = verify_contract(ir, contract, alloc)?;
+    let verdict = verify_contract(ir, contract, alloc).map_err(|err| {
+        out.fill(None);
+        TvCertError::IrError(err)
+    })?;
     let report = match &verdict {
         Verdict::Proved(proof) => {
             let witness = proof.assume_witness();
             Some(lower_contract_to_assume_hints(ir, contract, witness, out)?)
         }
-        Verdict::Counterexample { .. } | Verdict::Unknown { .. } => None,
+        Verdict::Counterexample { .. } | Verdict::Unknown { .. } => {
+            out.fill(None);
+            None
+        }
     };
     Ok((verdict, report))
 }
@@ -1426,6 +1458,52 @@ mod tests {
             emit_transval_cert(&bad_reg_cert, 1024, &mut buf),
             Err(TvCertError::InvalidRegister { reg: 31 })
         );
+    }
+
+    #[test]
+    fn assume_hints_require_word_bounds_at_the_point_of_use() {
+        let erased = Erased::new(Counting::new(TestHeap));
+        BrandedAlloc::scope(Alloc::of(&erased), |alloc| {
+            let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
+            let i = ir.add_var("i", IntSort::U64, alloc).expect("index");
+            let n = ir.add_var("n", IntSort::U64, alloc).expect("length");
+            let idx = ir.var(i, alloc).expect("i");
+            let len = ir.var(n, alloc).expect("n");
+            let one = ir.const_int(1, alloc).expect("one");
+            let plus = ir.add(len, one, alloc).expect("n + 1");
+            let minus = ir.sub(len, one, alloc).expect("n - 1");
+            for rhs in [plus, minus] {
+                assert_eq!(
+                    lower_atomic_cmp(&ir, AssumeScope::EntryRequires, CmpOp::Lt, idx, rhs),
+                    Ok(None),
+                );
+            }
+
+            // The mathematical postcondition holds, but -1 <u 1 is false.
+            let negative = ir.const_int(-1, alloc).expect("negative");
+            let body = ir.assign(i, negative, alloc).expect("assign");
+            let req = ir.lt(idx, len, alloc).expect("i < n");
+            let ens = ir.lt(idx, one, alloc).expect("i < 1");
+            let contract = ir.make_contract("set_negative", req, ens, body, alloc).expect("contract");
+            let mut hints = [None; 2];
+            let (verdict, report) = verify_contract_and_lower_assumes(
+                &mut ir, &contract, alloc, &mut hints,
+            ).expect("lower");
+            assert_eq!(report.expect("proved").emitted, 1);
+            assert_eq!(hints[0].expect("entry").scope(), AssumeScope::EntryRequires);
+            assert!(hints[1].is_none());
+            verdict.free(alloc);
+
+            let both = ir.and(req, req, alloc).expect("conjunction");
+            let contract = ir.make_contract("two_requires", both, ens, body, alloc).expect("contract");
+            assert!(matches!(
+                verify_contract_and_lower_assumes(&mut ir, &contract, alloc, &mut hints[..1]),
+                Err(TvCertError::HintBufferTooSmall { limit: 1 })
+            ));
+            assert!(hints[0].is_none());
+            ir.free(alloc);
+        });
+        erased.inner().assert_empty();
     }
 
     #[test]

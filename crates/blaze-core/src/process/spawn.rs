@@ -204,7 +204,7 @@ impl Plan {
         }
         bytes.push(0);
         // Offsets into `bytes` until it is whole, then pointers.
-        let offset = ptr::without_provenance::<core::ffi::c_char>;
+        let offset = |at: usize| ptr::null::<core::ffi::c_char>().wrapping_add(at);
         // alloc: once per spawn, the arguments as the system takes them.
         let mut argv = Vec::with_capacity(program.args.len() + 2);
         let name = arg0.unwrap_or(program.program.as_os_str());
@@ -237,7 +237,7 @@ impl Plan {
         let dir = push(&mut bytes, &[program.dir.as_os_str().as_bytes()], "its directory")?;
         let base = bytes.as_ptr().cast::<core::ffi::c_char>();
         for pointer in argv.iter_mut().chain(envp.iter_mut()) {
-            *pointer = base.wrapping_add(pointer.addr());
+            *pointer = base.wrapping_add(*pointer as usize);
         }
         argv.push(ptr::null());
         envp.push(ptr::null());

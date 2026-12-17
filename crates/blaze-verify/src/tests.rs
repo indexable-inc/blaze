@@ -338,6 +338,10 @@ fn proof_call_cannot_assume_a_forged_postcondition() {
         env.add_lemma_contract(ir, lemma, &[], truth, truth, None, alloc)?;
         let call = ir.proof_call(lemma, &[], truth, lie, 1, alloc)?;
         let caller = ir.make_contract("caller", truth, lie, call, alloc)?;
+        assert_eq!(
+            verify_contract(ir, &caller, alloc).map(|v| v.free(alloc)),
+            Err(VerifyError::InvalidSpecDef { func: lemma }),
+        );
         let result = LinearGuard::new(
             verify_contract_with_specs(ir, &caller, env, ProveBudget::DEFAULT, alloc)?,
             |v: SpecVerdict<'_>| v.free(alloc),
@@ -345,6 +349,52 @@ fn proof_call_cannot_assume_a_forged_postcondition() {
         assert!(matches!(&result.verdict, Verdict::Counterexample {
             failing_vc: Some(VcObligation { kind: VcKind::Postcondition, .. }), ..
         }), "{:?}", result.verdict);
+        Ok(())
+    });
+}
+
+#[test]
+fn proof_bodies_cannot_change_the_hypotheses_or_diverge() {
+    check_specs(|ir, env, alloc| {
+        let symbol = ir.add_func("invalid_proof", FuncArity::UNARY, alloc)?;
+        let param = ir.add_var("n", IntSort::Nat, alloc)?;
+        let n = ir.var(param, alloc)?;
+        let zero = ir.const_int(0, alloc)?;
+        let truth = ir.pred_true(alloc)?;
+        let lie = ir.pred_false(alloc)?;
+        let assume = ir.assume_stmt(lie, alloc)?;
+        let proof = ir.make_contract_full(
+            "invalid_proof", FnMode::Proof, &[param], truth, lie, assume, None, Some(symbol), alloc,
+        )?;
+        let budget = ProveBudget::DEFAULT;
+        let result = LinearGuard::new(
+            verify_contract_with_specs(ir, &proof, env, budget, alloc)?,
+            |v: SpecVerdict<'_>| v.free(alloc),
+        );
+        assert!(result.verdict.is_counterexample());
+
+        let body = ir.assign(param, zero, alloc)?;
+        let ensures = ir.eq(n, zero, alloc)?;
+        let changed = crate::FnContract { body, ensures, ..proof };
+        assert!(matches!(
+            verify_contract_with_specs(ir, &changed, env, budget, alloc).map(|v| v.free(alloc)),
+            Err(VerifyError::InvalidVar { var, .. }) if var == param
+        ));
+
+        let nop = ir.nop(alloc)?;
+        let binding = bind_mut_borrow_prophecy(ir, param, alloc)?.with_invariant(lie);
+        let borrowed = crate::FnContract { body: nop, ..proof };
+        assert!(matches!(
+            generate_vcs_with_prophecies(ir, &borrowed, &[binding], alloc).map(|v| v.free(alloc)),
+            Err(VerifyError::InvalidVar { var, .. }) if var == param
+        ));
+
+        let body = ir.while_loop(truth, truth, nop, alloc)?;
+        let looping = crate::FnContract { body, ..proof };
+        assert_eq!(
+            verify_contract_with_specs(ir, &looping, env, budget, alloc).map(|v| v.free(alloc)),
+            Err(VerifyError::MissingDecreases { func: symbol }),
+        );
         Ok(())
     });
 }
@@ -1074,6 +1124,24 @@ fn nonlinear_and_budget_exhaustion_return_unknown_never_proved() {
                 v.free(alloc);
             });
             assert!(matches!(&*verdict, Verdict::Unknown { reason: UnknownReason::NonLinear, .. }));
+        }
+
+        // The negated goal has a finite upper endpoint outside i128.
+        {
+            let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+                v.free(alloc);
+            });
+            let x = ir.add_var("x", IntSort::U64, alloc).unwrap();
+            let y = ir.add_var("y", IntSort::U64, alloc).unwrap();
+            let x = ir.var(x, alloc).unwrap();
+            let y = ir.var(y, alloc).unwrap();
+            let max = ir.const_int(i128::MAX, alloc).unwrap();
+            let zero = ir.const_int(0, alloc).unwrap();
+            let product = ir.mul(max, y, alloc).unwrap();
+            let sum = ir.add(x, product, alloc).unwrap();
+            let goal = ir.ge(sum, zero, alloc).unwrap();
+            let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
+            assert!(matches!(&*verdict, Verdict::Unknown { reason: UnknownReason::WeightOverflow, .. }));
         }
 
         // Tight step budget -> `Unknown(StepBudgetExhausted)`.

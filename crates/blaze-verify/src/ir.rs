@@ -276,9 +276,11 @@ pub enum Stmt {
     NonOverflowCheck { expr: ExprId, min: i128, max: i128, label: u32 },
     /// Explicit assertion obligation.
     Assert { pred: PredId, label: u32 },
-    /// Trusted assumption (e.g., proven callee postcondition or pattern-type refinement).
+    /// Trusted in executable code (e.g., a proven callee postcondition or refinement).
+    /// A proof body must establish this predicate before exporting a lemma.
     Assume { pred: PredId },
-    /// A proof call with contracts instantiated at the call site.
+    /// A proof call. VC generation instantiates the registered contract,
+    /// never trusting caller-supplied predicates as proof of a lemma.
     Call {
         callee: FuncSymId,
         args_start: u32,
@@ -931,15 +933,19 @@ impl<'id> VerifyIr<'id> {
         pool_slice(self.contract_params.as_slice(), contract.params_start, contract.params_len)
     }
 
-    pub(crate) fn validate_contract(&self, contract: &FnContract) -> Result<(), VerifyError> {
+    pub(crate) fn validate_contract(
+        &self,
+        contract: &FnContract,
+        checks: &mut StepBudget,
+    ) -> Result<(), VerifyError> {
         let params = self.contract_params(contract);
         let expected = usize::from(contract.params_len);
         if params.len() != expected {
             return Err(VerifyError::SubstitutionArity { params: expected, args: params.len() });
         }
-        let mut checks = StepBudget::new(self.limits.max_steps);
         for (i, &param) in params.iter().enumerate() {
-            let cost = u32::try_from(i).map_err(|_| VerifyError::TooManyArguments { count: expected })?;
+            // Include the parameter itself as well as the preceding duplicate checks.
+            let cost = u32::try_from(i + 1).map_err(|_| VerifyError::TooManyArguments { count: expected })?;
             checks.charge(cost).map_err(|(used, limit)| VerifyError::StepBudgetExhausted { used, limit })?;
             if params[..i].contains(&param) {
                 return Err(VerifyError::InvalidVar { var: param, count: self.var_count() });
@@ -1157,6 +1163,8 @@ impl<'id> VerifyIr<'id> {
             self.expr(expr)?;
         }
         let start = u32::try_from(self.app_args.len()).map_err(|_| VerifyError::AllocFailure)?;
+        // Every cursor into the list, including resumed argument walks, is a u32.
+        start.checked_add(u32::from(len)).ok_or(VerifyError::AllocFailure)?;
         with alloc = *alloc.alloc() { self.app_args.try_extend_from_slice(args) }
             .map_err(|_| VerifyError::AllocFailure)?;
         Ok((start, len))

@@ -125,9 +125,9 @@ impl HybridVerifyingKey {
                 got: bytes.len(),
             });
         }
-        let (&ed25519, pq_slice) = bytes.split_first_chunk::<ED25519_PK_LEN>().ok_or(
-            HybridSigError::InvalidLength { expected: HYBRID_SIG_PK_LEN, got: bytes.len() },
-        )?;
+        let (classical, pq_slice) = bytes.split_at(ED25519_PK_LEN);
+        let mut ed25519 = [0; ED25519_PK_LEN];
+        ed25519.copy_from_slice(classical);
         blaze_ed25519::VerifyingKey::decode(&ed25519).map_err(|_| HybridSigError::Ed25519Invalid)?;
         let mldsa65 = MlDsa65PublicKey::from_bytes(pq_slice)?;
         Ok(Self { ed25519, mldsa65 })

@@ -574,9 +574,9 @@ fn pack_bytes() -> Vec<u8> {
     let block = crate::DIRECT_ALIGN as usize;
     let mut bytes = Vec::new();
     for fill in [b'a', b'b', b'c'] {
-        bytes.extend(core::iter::repeat_n(fill, block));
+        bytes.extend(core::iter::repeat(fill).take(block));
     }
-    bytes.extend(core::iter::repeat_n(b'd', 100));
+    bytes.extend(core::iter::repeat(b'd').take(100));
     bytes
 }
 

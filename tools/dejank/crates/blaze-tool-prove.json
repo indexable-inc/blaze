@@ -48,6 +48,15 @@
       "files": [
         "crates/blaze-tool-prove/src/prove_command.rs"
       ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P0",
+      "summary": "Prove shift counts in their own type before converting them to the operand width.",
+      "mechanism": "Compare the full count against the actual left operand width and refuse ambiguous count arithmetic. Reviewed nonzero and signed minimum guards for division and remainder. No Stage-0 replacements. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
     }
   ],
   "open": [],

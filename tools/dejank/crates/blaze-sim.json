@@ -61,6 +61,15 @@
         "crates/blaze-sim/src/guided.rs",
         "crates/blaze-sim/src/scaling.rs"
       ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P1",
+      "summary": "Make repeated byte and character generators compatible with Stage-0.",
+      "mechanism": "Replace both repeat_n calls with repeat().take() while preserving the exact generated length. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-sim/src/edge_text.rs"
+      ]
     }
   ],
   "open": [

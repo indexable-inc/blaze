@@ -304,7 +304,7 @@ impl<T: 'static> LocalKey<T> {
 
     /// The running model thread's value, made on its first use.
     fn local(&'static self, init: impl FnOnce() -> T) -> Local<T> {
-        let key = core::ptr::from_ref(self).addr();
+        let key = self as *const Self as usize;
         let found = rt::with(|rt| {
             let th = &rt.threads[rt.current()];
             if th.dropping_locals {

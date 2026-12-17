@@ -861,6 +861,9 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                     }
                 }
                 CicUnOp::Neg => {
+                    if expected_ty.is_none() && self.is_int_literal(arg) {
+                        return None;
+                    }
                     let inner =
                         self.lower_expr(arg, expected_ty, in_requires, path_cond, depth + 1)?;
                     match inner {
@@ -901,6 +904,9 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
 
                 let then_is_lit = self.is_int_literal(then_val);
                 let else_is_lit = self.is_int_literal(else_val);
+                if expected_ty.is_none() && then_is_lit && else_is_lit {
+                    return None;
+                }
                 let (tv, ev) = if then_is_lit && !else_is_lit {
                     let ev =
                         self.lower_expr(else_val, expected_ty, in_requires, else_pc, depth + 1)?;
@@ -995,7 +1001,14 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         {
             return None;
         }
-        let (lv, rv) = if lhs_is_lit && !rhs_is_lit {
+        let shift = matches!(op, CicBinOp::Shl | CicBinOp::Shr);
+        let (lv, rv) = if shift {
+            // A shift count has its own integer type. In particular, never
+            // widen literal-only count arithmetic to the type of the LHS.
+            let lv = self.lower_expr(lhs, operand_hint, in_requires, path_cond, depth + 1)?;
+            let rv = self.lower_expr(rhs, None, in_requires, path_cond, depth + 1)?;
+            (lv, rv)
+        } else if lhs_is_lit && !rhs_is_lit {
             let rv = self.lower_expr(rhs, operand_hint, in_requires, path_cond, depth + 1)?;
             let lv = self.lower_expr(lhs, Some(rv.cic_ty()), in_requires, path_cond, depth + 1)?;
             (lv, rv)
@@ -1038,10 +1051,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                 LoweredBv::Bv { id: li, width: lw, signed: ls },
                 LoweredBv::Bv { id: ri, width: rw, signed: rs },
             ) => {
-                if lw != rw {
-                    return None;
-                }
-                if !matches!(op, CicBinOp::Shl | CicBinOp::Shr) && ls != rs {
+                if !shift && (lw != rw || ls != rs) {
                     return None;
                 }
 
@@ -1066,18 +1076,36 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                                 | CicExpr::Trap | CicExpr::Ub => return None,
                             }
                         } else {
-                            let width = self.b.bv_const(u64::from(lw), rw);
-                            let valid = self.b.cmp(BvCmp::Ult, ri, width);
+                            // Retain every count bit until the range check. Extend
+                            // narrow signed counts so even -1i1 fails the unsigned test.
+                            let count = if rw >= 8 {
+                                ri
+                            } else if rs {
+                                self.b.bv_sext(ri, 8)
+                            } else {
+                                self.b.bv_zext(ri, 8)
+                            };
+                            let width = self.b.bv_const(u64::from(lw), rw.max(8));
+                            let valid = self.b.cmp(BvCmp::Ult, count, width);
                             self.record_safety_goal(path_cond, valid);
                             with alloc = self.alloc { self.branch_conds.push((path_cond, valid)) };
                         }
-                        if op == CicBinOp::Shl {
+                        let amount = if rw < lw {
+                            self.b.bv_zext(ri, lw)
+                        } else if rw > lw {
+                            self.b.bv_trunc(ri, lw)
+                        } else {
+                            ri
+                        };
+                        let shift_op = if op == CicBinOp::Shl {
                             BvBinOp::Shl
                         } else if ls {
                             BvBinOp::AShr
                         } else {
                             BvBinOp::LShr
-                        }
+                        };
+                        let id = self.b.bv_bin(shift_op, li, amount);
+                        return Some(LoweredBv::Bv { id, width: lw, signed: ls });
                     }
                     CicBinOp::Div | CicBinOp::Rem => {
                         let zero = self.b.bv_const(0, rw);
@@ -10826,6 +10854,11 @@ fn negate(x: i8) -> i8 { -x }
 fn shift(x: i8, k: i8) -> i8 { x >> k }
 fn quotient(x: i8) -> i8 { x / -1 }
 fn remainder(x: i8) -> i8 { x % -1 }
+fn unsigned_div(x: u8, d: u8) -> u8 { x / d }
+fn unsigned_rem(x: u8, d: u8) -> u8 { x % d }
+fn crosses_zero(x: i8, d: i8) -> i8 {
+    if d >= -1 && d <= 1 { 1 / d } else { x }
+}
 fn unused(x: u8) -> u8 { let _ = x + 1; return x; }
 fn eager(x: u8) -> u8 { let y = x + 1; if x < 255 { y } else { x } }
 fn safe_shift(x: i8, k: i8) -> i8 {
@@ -10835,12 +10868,28 @@ fn safe_rem(x: i8, d: i8) -> i8 {
     if d == 0 || d == -1 { 0 } else { x % d }
 }
 "#);
-        assert_eq!(reports.len(), 8);
+        assert_eq!(reports.len(), 11);
         for (index, report) in reports.as_slice().iter().enumerate() {
             assert_eq!(report.kind, ObligationKind::OverflowSafety);
-            let expected = if index < 6 { ProveStatus::Refuted } else { ProveStatus::Proved };
+            let expected = if index < 9 { ProveStatus::Refuted } else { ProveStatus::Proved };
             assert_eq!(report.status, expected, "{}", report.item.0.as_str());
         }
+    }
+
+    #[test]
+    fn shift_counts_keep_their_own_width_until_checked() {
+        let reports = prove_fixture("shift_width.rs", r#"
+#![deny(blaze::implicit_overflow)]
+fn wide(x: u8, k: u16) -> u8 { if k == 256 { x << k } else { x } }
+fn negative(x: u16, k: i8) -> u16 { if k == -1 { x >> k } else { x } }
+fn guarded(x: u16, k: i8) -> u16 { if k >= 0 && k < 16 { x >> k } else { x } }
+fn lost_width(x: u16) -> u16 { x << ((255u8 + 1) % 2) }
+"#);
+        assert_eq!(reports.len(), 4);
+        assert_eq!(reports[0].status, ProveStatus::Refuted);
+        assert_eq!(reports[1].status, ProveStatus::Refuted);
+        assert_eq!(reports[2].status, ProveStatus::Proved);
+        assert_eq!(reports[3].status, ProveStatus::Refused);
     }
 
     #[test]

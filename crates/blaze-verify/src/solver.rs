@@ -836,14 +836,13 @@ fn solve_query_planted<'id>(
         match ctx.expand_tableau_task(task, &mut queue, alloc) {
             TaskOutcome::Unsat | TaskOutcome::Expanded => {}
             TaskOutcome::Sat(model) => return Ok(QueryAnswer::Counterexample(model)),
-            TaskOutcome::Unknown(reason) => {
-                if saw_unknown.is_none()
-                    || matches!(reason, UnknownReason::BranchBudgetExhausted { .. }
-                        | UnknownReason::StepBudgetExhausted { .. })
-                {
-                    saw_unknown = Some(reason);
-                }
+            // Only incomplete theories are refinable. A later hard failure
+            // must survive even when a prior branch was already incomplete.
+            TaskOutcome::Unknown(reason @ (UnknownReason::NonLinear
+                | UnknownReason::NonDifferenceIncomplete)) => {
+                saw_unknown.get_or_insert(reason);
             }
+            TaskOutcome::Unknown(reason) => return Err(reason),
         }
     }
 
@@ -979,7 +978,13 @@ impl<'alloc> TermTable<'alloc> {
                             Expr::Ite { .. } | Expr::Bool(_) => {
                                 return Err(UnknownReason::NonDifferenceIncomplete);
                             }
-                            Expr::App { .. } => {
+                            Expr::App { func, .. } => {
+                                // Integer congruence treats applications as total.
+                                // It cannot certify partial machine operations or
+                                // their bit widths, even for a reflexive equality.
+                                if crate::vc::is_bitvector_func_name(ir.func_name(func)) {
+                                    return Err(UnknownReason::NonDifferenceIncomplete);
+                                }
                                 if self.application(expr).is_some() {
                                     continue;
                                 }
@@ -1455,65 +1460,51 @@ impl Interval {
         Interval { lo: Some(c), hi: Some(c) }
     }
 
-    fn neg(self) -> Interval {
-        Interval {
-            lo: self.hi.and_then(|h| h.checked_neg()),
-            hi: self.lo.and_then(|l| l.checked_neg()),
-        }
-    }
-
-    fn add(self, other: Interval) -> Interval {
-        let lo = match (self.lo, other.lo) {
-            (Some(a), Some(b)) => a.checked_add(b),
-            (None, None | Some(_)) | (Some(_), None) => None,
+    // None denotes an unbounded endpoint only. Preserve finite endpoint
+    // overflow as a hard failure even if the other endpoint refutes a branch.
+    fn add(self, other: Interval) -> Result<Interval, UnknownReason> {
+        let sum = |a: Option<i128>, b: Option<i128>| {
+            a.zip(b).map(|(x, y)| x.checked_add(y).ok_or(UnknownReason::WeightOverflow)).transpose()
         };
-        let hi = match (self.hi, other.hi) {
-            (Some(a), Some(b)) => a.checked_add(b),
-            (None, None | Some(_)) | (Some(_), None) => None,
+        Ok(Interval { lo: sum(self.lo, other.lo)?, hi: sum(self.hi, other.hi)? })
+    }
+
+    fn sub(self, other: Interval) -> Result<Interval, UnknownReason> {
+        let diff = |a: Option<i128>, b: Option<i128>| {
+            a.zip(b).map(|(x, y)| x.checked_sub(y).ok_or(UnknownReason::WeightOverflow)).transpose()
         };
-        Interval { lo, hi }
+        Ok(Interval { lo: diff(self.lo, other.hi)?, hi: diff(self.hi, other.lo)? })
     }
 
-    fn sub(self, other: Interval) -> Interval {
-        self.add(other.neg())
-    }
-
-    fn scale(self, c: i128) -> Interval {
+    fn scale(self, c: i128) -> Result<Interval, UnknownReason> {
         if c == 0 {
-            Interval::exact(0)
-        } else if c > 0 {
-            Interval {
-                lo: self.lo.and_then(|l| l.checked_mul(c)),
-                hi: self.hi.and_then(|h| h.checked_mul(c)),
-            }
-        } else {
-            Interval {
-                lo: self.hi.and_then(|h| h.checked_mul(c)),
-                hi: self.lo.and_then(|l| l.checked_mul(c)),
-            }
+            return Ok(Interval::exact(0));
         }
+        let scaled = |bound: Option<i128>| {
+            bound.map(|x| x.checked_mul(c).ok_or(UnknownReason::WeightOverflow)).transpose()
+        };
+        let (lo, hi) = if c > 0 { (self.lo, self.hi) } else { (self.hi, self.lo) };
+        Ok(Interval { lo: scaled(lo)?, hi: scaled(hi)? })
     }
 
-    fn mul(self, other: Interval) -> Interval {
-        match (self.lo, self.hi, other.lo, other.hi) {
+    fn mul(self, other: Interval) -> Result<Interval, UnknownReason> {
+        let product = |x: i128, y| x.checked_mul(y).ok_or(UnknownReason::WeightOverflow);
+        Ok(match (self.lo, self.hi, other.lo, other.hi) {
             (Some(a), Some(b), Some(c), Some(d)) => {
-                let (Some(p1), Some(p2), Some(p3), Some(p4)) =
-                    (a.checked_mul(c), a.checked_mul(d), b.checked_mul(c), b.checked_mul(d))
-                else {
-                    return Interval::TOP;
-                };
+                let (p1, p2, p3, p4) =
+                    (product(a, c)?, product(a, d)?, product(b, c)?, product(b, d)?);
                 let lo = p1.min(p2).min(p3).min(p4);
                 let hi = p1.max(p2).max(p3).max(p4);
                 Interval { lo: Some(lo), hi: Some(hi) }
             }
             (Some(a), None, Some(c), None) if a >= 0 && c >= 0 => {
-                Interval { lo: a.checked_mul(c), hi: None }
+                Interval { lo: Some(product(a, c)?), hi: None }
             }
             (None, None | Some(_), None | Some(_), None | Some(_))
             | (Some(_), None, None | Some(_), None | Some(_))
             | (Some(_), Some(_), None, None | Some(_))
             | (Some(_), Some(_), Some(_), None) => Interval::TOP,
-        }
+        })
     }
 }
 
@@ -1777,11 +1768,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         if affine.len == 0 {
             return Ok(if diseq { rhs != 0 } else { rhs >= 0 });
         }
-        // Avoid taking the unrepresentable absolute value of MIN in gcd_coeffs.
-        if affine.active_terms().iter().any(|&(_, c)| c == i128::MIN) {
-            return Err(UnknownReason::WeightOverflow);
-        }
-        let g = gcd_coeffs(affine.active_terms());
+        let g = gcd_coeffs(affine.active_terms())?;
         if g > 1 {
             if diseq && rhs.rem_euclid(g) != 0 {
                 return Ok(true);
@@ -1839,7 +1826,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         // The graph already decides pure difference pairs. Only materialize
         // graph rows when there is a general equality to substitute.
         let general_count = rows.len();
-        for pass in 0..MAX_AFFINE_TERMS {
+        // The inline term cap applies to a single row. A system can need
+        // more pivots, so stop only at a fixpoint or a charged failure.
+        let mut graph_pending = true;
+        loop {
             let mut pivot = None;
             for (i, left) in rows.as_slice().iter().enumerate() {
                 self.charge(1)?;
@@ -1853,10 +1843,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                     let opposite = left.lhs.active_terms().iter()
                         .zip(right.lhs.active_terms())
-                        .all(|(&(a, x), &(b, y))| a == b && x.checked_add(y) == Some(0));
+                        .all(|(&(a, x), &(b, y))| a == b && x.checked_neg() == Some(y));
                     if opposite {
-                        // Only the sign matters, so saturation preserves this test.
-                        let gap = left.rhs.saturating_add(right.rhs);
+                        let gap = left.rhs.checked_add(right.rhs)
+                            .ok_or(UnknownReason::WeightOverflow)?;
                         if gap < 0 {
                             return Ok(false);
                         }
@@ -1873,7 +1863,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             let Some((term, unit, eq, bound)) = pivot else { break };
             let mut rest = eq;
             rest.add_term(term, -unit)?;
-            if pass == 0 {
+            if graph_pending {
+                graph_pending = false;
                 let edges = state.edges.as_slice().iter().map(|e| (e.from, e.to, e.weight, false));
                 let diseqs = state.diseqs.as_slice().iter().map(|d| (d.from, d.to, d.diff, true));
                 for (from, to, rhs, diseq) in edges.chain(diseqs) {
@@ -1975,10 +1966,11 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     let u = dq.from.index();
                     let v = dq.to.index();
                     if scc[u] == scc[v] {
-                        if let Some(actual) = dist[v].checked_sub(dist[u]) {
-                            if actual == dq.diff {
-                                return TaskOutcome::Unsat;
-                            }
+                        let Some(actual) = dist[v].checked_sub(dist[u]) else {
+                            return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
+                        };
+                        if actual == dq.diff {
+                            return TaskOutcome::Unsat;
                         }
                     }
                     d_idx += 1;
@@ -2072,7 +2064,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
         // Check candidate model (and extremal interval models) against ALL general constraints
         // and self-verify against `self.root_pred`.
-        if self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice()) {
+        let Some(satisfied) = self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice()) else {
+            return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
+        };
+        if satisfied {
             match self.build_and_verify_model(vals.as_slice(), alloc) {
                 Ok(Some(model)) => return TaskOutcome::Sat(model),
                 Ok(None) => {}
@@ -2091,7 +2086,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             while gi < state.generals.len() {
                 if let GeneralLit::LinearNe { affine, rhs_val } = state.generals[gi] {
                     // Evaluate under current vals; if violated, split `aff <= rhs-1` vs `-aff <= -(rhs+1)`.
-                    if eval_affine(affine, vals.as_slice()) == Some(rhs_val) {
+                    let Some(value) = eval_affine(affine, vals.as_slice()) else {
+                        return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
+                    };
+                    if value == rhs_val {
                         let Some(hi_b) = rhs_val.checked_sub(1) else {
                             return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
                         };
@@ -2222,7 +2220,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             let e = edges[ei];
             let u = e.from.index();
             let v = e.to.index();
-            if dist[u].checked_add(e.weight) == Some(dist[v]) {
+            if dist[u].checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)? == dist[v] {
                 tight_count = tight_count.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
                 fwd_deg[u + 1] += 1;
                 rev_deg[v + 1] += 1;
@@ -2260,7 +2258,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             let e = edges[ei];
             let u = e.from.index();
             let v = e.to.index();
-            if dist[u].checked_add(e.weight) == Some(dist[v]) {
+            if dist[u].checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)? == dist[v] {
                 let fp = usize::try_from(fwd_cur[u]).map_err(|_| UnknownReason::AllocFailure)?;
                 fwd_adj[fp] = e.to;
                 fwd_cur[u] += 1;
@@ -2375,8 +2373,13 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut i = 0;
         while i < n {
             let ti = self.terms.get(TermId::from_index(i));
+            if !matches!(ti, Term::Len(_) | Term::App { .. }) {
+                i += 1;
+                continue;
+            }
             let mut j = i + 1;
             while j < n {
+                self.charge(1)?;
                 let tj = self.terms.get(TermId::from_index(j));
                 let congruent = match (ti, tj) {
                     (Term::Len(va), Term::Len(vb)) => {
@@ -2440,7 +2443,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             self.charge(1)?;
             match state.generals[gi] {
                 GeneralLit::LinearLe { affine, rhs_bound } => {
-                    let iv = eval_affine_interval(affine, intervals.as_slice());
+                    let iv = eval_affine_interval(affine, intervals.as_slice())?;
                     if let Some(lo) = iv.lo {
                         if lo > rhs_bound {
                             return Ok(IntervalOutcome::Unsat);
@@ -2455,9 +2458,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         while k < active.len() {
                             if k != j {
                                 let (tk, ck) = active[k];
-                                let term_iv = intervals[tk.index()].scale(ck);
+                                let term_iv = intervals[tk.index()].scale(ck)?;
                                 rest_lo = match (rest_lo, term_iv.lo) {
-                                    (Some(acc), Some(tlo)) => acc.checked_add(tlo),
+                                    (Some(acc), Some(tlo)) => Some(acc.checked_add(tlo)
+                                        .ok_or(UnknownReason::WeightOverflow)?),
                                     (None, None | Some(_)) | (Some(_), None) => None,
                                 };
                                 if rest_lo.is_none() {
@@ -2467,50 +2471,31 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                             k += 1;
                         }
                         if let Some(rlo) = rest_lo {
-                            if let Some(rem) = rhs_bound.checked_sub(rlo) {
-                                let (tj, cj) = active[j];
-                                let cur = intervals[tj.index()];
-                                if cj > 0 {
-                                    let new_hi = rem.div_euclid(cj);
-                                    if cur.hi.map_or(true, |h| new_hi < h) {
-                                        state
-                                            .edges
-                                            .try_push(DiffEdge {
-                                                from: ZERO_TERM,
-                                                to: tj,
-                                                weight: new_hi,
-                                            })
-                                            .map_err(|_| UnknownReason::AllocFailure)?;
-                                        tightened = true;
-                                    }
-                                } else if cj < 0 {
-                                    let neg_cj =
-                                        cj.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
-                                    let q = rem.div_euclid(neg_cj);
-                                    if let Some(new_lo) = q.checked_neg() {
-                                        if cur.lo.map_or(true, |l| new_lo > l) {
-                                            let w = new_lo
-                                                .checked_neg()
-                                                .ok_or(UnknownReason::WeightOverflow)?;
-                                            state
-                                                .edges
-                                                .try_push(DiffEdge {
-                                                    from: tj,
-                                                    to: ZERO_TERM,
-                                                    weight: w,
-                                                })
-                                                .map_err(|_| UnknownReason::AllocFailure)?;
-                                            tightened = true;
-                                        }
-                                    }
-                                }
+                            let rem = rhs_bound.checked_sub(rlo).ok_or(UnknownReason::WeightOverflow)?;
+                            let (tj, cj) = active[j];
+                            let cur = intervals[tj.index()];
+                            // A negative coefficient yields -t <= floor(rem / -cj).
+                            // Keep the quotient as the edge weight in either direction.
+                            let magnitude = cj.checked_abs().ok_or(UnknownReason::WeightOverflow)?;
+                            let weight = rem.checked_div_euclid(magnitude)
+                                .ok_or(UnknownReason::WeightOverflow)?;
+                            let (from, to, improves) = if cj > 0 {
+                                (ZERO_TERM, tj, cur.hi.map_or(true, |h| weight < h))
+                            } else {
+                                let lo = weight.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
+                                (tj, ZERO_TERM, cur.lo.map_or(true, |l| lo > l))
+                            };
+                            if improves {
+                                state.edges.try_push(DiffEdge { from, to, weight })
+                                    .map_err(|_| UnknownReason::AllocFailure)?;
+                                tightened = true;
                             }
                         }
                         j += 1;
                     }
                 }
                 GeneralLit::LinearNe { affine, rhs_val } => {
-                    let iv = eval_affine_interval(affine, intervals.as_slice());
+                    let iv = eval_affine_interval(affine, intervals.as_slice())?;
                     if iv.lo == Some(rhs_val) && iv.hi == Some(rhs_val) {
                         return Ok(IntervalOutcome::Unsat);
                     }
@@ -2518,7 +2503,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 GeneralLit::NonLinear { op, lhs, rhs } => {
                     let il = self.eval_expr_interval(lhs, intervals.as_slice(), 0)?;
                     let ir_iv = self.eval_expr_interval(rhs, intervals.as_slice(), 0)?;
-                    let diff = il.sub(ir_iv);
+                    let diff = il.sub(ir_iv)?;
                     let unsat = match op {
                         CmpOp::Lt => diff.lo.is_some_and(|l| l >= 0),
                         CmpOp::Le => diff.lo.is_some_and(|l| l > 0),
@@ -2569,12 +2554,11 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 self.charge(1)?;
                 let e = edges[ei];
                 if let Some(du) = hi[e.from.index()] {
-                    if let Some(cand) = du.checked_add(e.weight) {
-                        let dst = &mut hi[e.to.index()];
-                        if dst.map_or(true, |cur| cand < cur) {
-                            *dst = Some(cand);
-                            changed = true;
-                        }
+                    let cand = du.checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
+                    let dst = &mut hi[e.to.index()];
+                    if dst.map_or(true, |cur| cand < cur) {
+                        *dst = Some(cand);
+                        changed = true;
                     }
                 }
                 ei += 1;
@@ -2594,12 +2578,11 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 self.charge(1)?;
                 let e = edges[ei];
                 if let Some(dv) = neg_lo[e.to.index()] {
-                    if let Some(cand) = dv.checked_add(e.weight) {
-                        let dst = &mut neg_lo[e.from.index()];
-                        if dst.map_or(true, |cur| cand < cur) {
-                            *dst = Some(cand);
-                            changed = true;
-                        }
+                    let cand = dv.checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
+                    let dst = &mut neg_lo[e.from.index()];
+                    if dst.map_or(true, |cur| cand < cur) {
+                        *dst = Some(cand);
+                        changed = true;
                     }
                 }
                 ei += 1;
@@ -2614,7 +2597,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         out.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
         let mut k = 0;
         while k < n {
-            let lo = neg_lo[k].and_then(|nl| nl.checked_neg());
+            let lo = neg_lo[k].map(|nl| nl.checked_neg().ok_or(UnknownReason::WeightOverflow))
+                .transpose()?;
             out.try_push(Interval { lo, hi: hi[k] }).map_err(|_| UnknownReason::AllocFailure)?;
             k += 1;
         }
@@ -2639,18 +2623,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 Expr::Len(v) => bounds(terms.find_term(Term::Len(v)))?,
                 Expr::App { .. } => bounds(terms.application(id))?,
                 Expr::Ite { .. } | Expr::Bool(_) => return Err(missing),
-                Expr::Neg(_) => values.pop().ok_or(missing)?.neg(),
+                Expr::Neg(_) => values.pop().ok_or(missing)?.scale(-1)?,
                 Expr::Add(..) => {
                     let rhs = values.pop().ok_or(missing)?;
-                    values.pop().ok_or(missing)?.add(rhs)
+                    values.pop().ok_or(missing)?.add(rhs)?
                 }
                 Expr::Sub(..) => {
                     let rhs = values.pop().ok_or(missing)?;
-                    values.pop().ok_or(missing)?.sub(rhs)
+                    values.pop().ok_or(missing)?.sub(rhs)?
                 }
                 Expr::Mul(..) => {
                     let rhs = values.pop().ok_or(missing)?;
-                    values.pop().ok_or(missing)?.mul(rhs)
+                    values.pop().ok_or(missing)?.mul(rhs)?
                 }
             };
             Ok(Some(result))
@@ -2667,7 +2651,13 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
     ) -> Result<Option<(TermId, TermId)>, UnknownReason> {
         let value = |t: TermId| vals.get(t.index()).copied().ok_or(UnknownReason::NonDifferenceIncomplete);
         for (i, &ti) in self.terms.terms.as_slice().iter().enumerate() {
+            if !matches!(ti, Term::Len(_) | Term::App { .. }) {
+                continue;
+            }
             for (j, &tj) in self.terms.terms.as_slice().iter().enumerate().skip(i + 1) {
+                self.budget.charge(1).map_err(|(used, limit)| {
+                    UnknownReason::StepBudgetExhausted { used, limit }
+                })?;
                 if value(TermId::from_index(i))? != value(TermId::from_index(j))? {
                     match (ti, tj) {
                         (Term::Len(va), Term::Len(vb)) => {
@@ -2794,33 +2784,19 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         TaskOutcome::Expanded
     }
 
-    fn model_satisfies_generals(&self, vals: &[i128], generals: &[GeneralLit]) -> bool {
-        let mut i = 0;
-        while i < generals.len() {
-            match generals[i] {
-                GeneralLit::LinearLe { affine, rhs_bound } => {
-                    let Some(v) = eval_affine(affine, vals) else {
-                        return false;
-                    };
-                    if v > rhs_bound {
-                        return false;
-                    }
-                }
-                GeneralLit::LinearNe { affine, rhs_val } => {
-                    let Some(v) = eval_affine(affine, vals) else {
-                        return false;
-                    };
-                    if v == rhs_val {
-                        return false;
-                    }
-                }
-                GeneralLit::NonLinear { .. } => {
-                    // Checked via full `ir.eval_pred(root_pred, &model)` in `build_and_verify_model`.
-                }
+    fn model_satisfies_generals(&self, vals: &[i128], generals: &[GeneralLit]) -> Option<bool> {
+        for &lit in generals {
+            let satisfied = match lit {
+                GeneralLit::LinearLe { affine, rhs_bound } => eval_affine(affine, vals)? <= rhs_bound,
+                GeneralLit::LinearNe { affine, rhs_val } => eval_affine(affine, vals)? != rhs_val,
+                // Nonlinear terms are rechecked by build_and_verify_model.
+                GeneralLit::NonLinear { .. } => true,
+            };
+            if !satisfied {
+                return Some(false);
             }
-            i += 1;
         }
-        true
+        Some(true)
     }
 
     fn probe_extremal_models(
@@ -2863,13 +2839,25 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             if !all_finite {
                 continue;
             }
-            if !self.vals_satisfy_edges(vals.as_slice(), state.edges.as_slice()) {
-                continue;
-            }
-            if !self.plant_ignore_diseq
-                && !self.vals_satisfy_diseqs(vals.as_slice(), state.diseqs.as_slice())
-            {
-                continue;
+            let candidate = || {
+                for edge in state.edges.as_slice() {
+                    if vals[edge.to.index()].checked_sub(vals[edge.from.index()])? > edge.weight {
+                        return Some(false);
+                    }
+                }
+                if !self.plant_ignore_diseq {
+                    for dq in state.diseqs.as_slice() {
+                        if vals[dq.to.index()].checked_sub(vals[dq.from.index()])? == dq.diff {
+                            return Some(false);
+                        }
+                    }
+                }
+                self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice())
+            };
+            match candidate() {
+                None => return Some(TaskOutcome::Unknown(UnknownReason::WeightOverflow)),
+                Some(false) => continue,
+                Some(true) => {}
             }
             if !self.plant_skip_congruence {
                 match self.find_congruence_model_conflict(vals.as_slice(), scc) {
@@ -2878,9 +2866,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     Err(reason) => return Some(TaskOutcome::Unknown(reason)),
                 }
             }
-            if !self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice()) {
-                continue;
-            }
             match self.build_and_verify_model(vals.as_slice(), alloc) {
                 Ok(Some(model)) => return Some(TaskOutcome::Sat(model)),
                 Ok(None) => {}
@@ -2888,36 +2873,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             }
         }
         None
-    }
-
-    fn vals_satisfy_edges(&self, vals: &[i128], edges: &[DiffEdge]) -> bool {
-        let mut i = 0;
-        while i < edges.len() {
-            let e = edges[i];
-            let Some(diff) = vals[e.to.index()].checked_sub(vals[e.from.index()]) else {
-                return false;
-            };
-            if diff > e.weight {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    fn vals_satisfy_diseqs(&self, vals: &[i128], diseqs: &[DiffDiseq]) -> bool {
-        let mut i = 0;
-        while i < diseqs.len() {
-            let dq = diseqs[i];
-            let Some(diff) = vals[dq.to.index()].checked_sub(vals[dq.from.index()]) else {
-                return false;
-            };
-            if diff == dq.diff {
-                return false;
-            }
-            i += 1;
-        }
-        true
     }
 
     /// Builds a sorted, deterministic [`Model`] from `vals` and **self-verifies** that
@@ -3052,38 +3007,30 @@ fn eval_affine(affine: AffineExpr, vals: &[i128]) -> Option<i128> {
     Some(acc)
 }
 
-fn eval_affine_interval(affine: AffineExpr, intervals: &[Interval]) -> Interval {
+fn eval_affine_interval(affine: AffineExpr, intervals: &[Interval]) -> Result<Interval, UnknownReason> {
     let mut acc = Interval::exact(affine.constant);
     let active = affine.active_terms();
     let mut i = 0;
     while i < active.len() {
         let (tid, c) = active[i];
-        acc = acc.add(intervals[tid.index()].scale(c));
+        acc = acc.add(intervals[tid.index()].scale(c)?)?;
         i += 1;
     }
-    acc
+    Ok(acc)
 }
 
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    a = a.saturating_abs();
-    b = b.saturating_abs();
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-fn gcd_coeffs(terms: &[(TermId, i128)]) -> i128 {
+fn gcd_coeffs(terms: &[(TermId, i128)]) -> Result<i128, UnknownReason> {
     let mut g = 0i128;
-    let mut i = 0;
-    while i < terms.len() {
-        g = gcd_i128(g, terms[i].1);
-        if g == 1 {
-            return 1;
+    for &(_, coefficient) in terms {
+        // Validate every coefficient even after the common divisor reaches one.
+        let mut b = coefficient.checked_abs().ok_or(UnknownReason::WeightOverflow)?;
+        if g != 1 {
+            while b != 0 {
+                let remainder = g % b;
+                g = b;
+                b = remainder;
+            }
         }
-        i += 1;
     }
-    g
+    Ok(g)
 }

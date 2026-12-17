@@ -90,6 +90,27 @@ fn qtt_semiring_and_lattice_laws_hold_exhaustively() {
 }
 
 #[test]
+fn repeated_uses_stay_unrestricted_and_a_truncated_body_cannot_pass() {
+    let mut usage = Qty::One;
+    for _ in 0..(crate::MAX_QTT_STMTS * crate::MAX_QTT_CALL_ARGS) {
+        usage = usage.add(Qty::One);
+        assert_eq!(usage, Qty::Many);
+    }
+
+    let mut ir = QttIr::new("full_body");
+    let binding = BindingId(0);
+    ir.add_param(QttParam { id: binding, name: "token", qty: Qty::One, byte_size: 8 }).unwrap();
+    ir.push_stmt(QttStmt::Consume { binding }).unwrap();
+    for _ in 1..crate::MAX_QTT_STMTS {
+        ir.push_stmt(QttStmt::Nop).unwrap();
+    }
+    assert_eq!(check_qtt(&ir).unwrap().linear_bindings, 1);
+    assert_eq!(ir.push_stmt(QttStmt::Consume { binding }), Err(QttError::CapacityExceeded));
+    assert_eq!(check_qtt(&ir), Err(QttError::CapacityExceeded));
+    assert_eq!(erase_ghost(&ir), Err(QttError::CapacityExceeded));
+}
+
+#[test]
 fn ghost_leak_to_runtime_rejected_on_branch_return_store_and_call() {
     // 1. Leak into runtime `if` branch condition.
     let mut ir_branch = QttIr::new("leak_branch");
@@ -1199,6 +1220,29 @@ fn lexicographic_suffix_matters_only_on_remaining_cycles() {
 }
 
 #[test]
+fn final_measure_and_highest_graph_bit_cannot_hide_a_weak_cycle() {
+    let mut graph = TermGraph::new();
+    let decreases = MeasureSpec::from_slice(&[MeasureDomain::Nat; crate::MAX_MEASURE_ARITY]).unwrap();
+    for idx in 0..crate::MAX_TERM_FUNCS {
+        graph.add_func(FuncTermDecl {
+            id: FuncId(u16::try_from(idx).unwrap()),
+            name: "total",
+            mode: FnMode::Proof,
+            decreases,
+            has_unbounded_loop: false,
+        }).unwrap();
+    }
+    let last = FuncId(u16::try_from(crate::MAX_TERM_FUNCS - 1).unwrap());
+    let mut rels = [(MeasureRel::Leq, true); crate::MAX_MEASURE_ARITY];
+    rels[crate::MAX_MEASURE_ARITY - 1] = (MeasureRel::StrictLt, true);
+    graph.add_call(CallEdgeSpec::with_measures(last, last, &rels).unwrap()).unwrap();
+    assert_eq!(check_termination(&graph).unwrap().cyclic_total_fns_proved, 1);
+    rels[crate::MAX_MEASURE_ARITY - 1] = (MeasureRel::Leq, true);
+    graph.add_call(CallEdgeSpec::with_measures(last, last, &rels).unwrap()).unwrap();
+    assert_eq!(check_termination(&graph), Err(TerminationError::NonDecreasingCycle { func_id: last }));
+}
+
+#[test]
 fn measure_derivation_rejects_dangling_assumptions_and_exhausted_arena() {
     let mut arena = PredArena::new();
     let caller = LinExpr::constant(-1);
@@ -1239,6 +1283,24 @@ fn integral_bounds_round_down_and_large_intervals_remain_reachable() {
         ),
         Ok(DischargeResult::Proved(ProofStep::IntervalArithmetic))
     );
+}
+
+#[test]
+fn proved_disjunct_cannot_mask_overflow_in_power_of_two_scaling() {
+    let mut arena = PredArena::new();
+    let x = LinExpr::var(VarId(0));
+    let y = LinExpr::var(VarId(1));
+    let base = x.add_expr(&y.scale(i128::MAX).unwrap()).unwrap();
+    let assumption = arena.is_pow2(base).unwrap();
+    let known = arena.alloc(&RefPred::True).unwrap();
+    // Matching the x coefficient requires doubling the base's maximal y coefficient.
+    let candidate = arena.is_pow2(x.scale(2).unwrap().add_expr(&y).unwrap()).unwrap();
+    let goal = arena.or(known, candidate).unwrap();
+    let result = discharge(&arena, &[assumption], goal, &VarNames::new()).unwrap();
+    let DischargeResult::NeedsLeanObligation(lean) = result else {
+        panic!("expected overflow to invalidate the disjunction");
+    };
+    assert_eq!(lean.reason, LeanReason::SolverCapacityFallback);
 }
 
 #[test]

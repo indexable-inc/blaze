@@ -279,6 +279,25 @@
         "crates/blaze-core/src/watch.rs",
         "crates/blaze-core/src/wheel.rs"
       ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P1",
+      "summary": "Replace remaining Stage-0 calls in process, event, journal and simulation code.",
+      "mechanism": "Preserve cleanup with map_err at eight sites, share a checked record reader for ten field splits, use repeat().take() nine times, and use casts for nine pointer address reads and two exposed-provenance constructors. Use wrapping_add from null for the spawn offset. Keep seven Resolved::addr calls. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-core/src/create_process.rs",
+        "crates/blaze-core/src/interrupt/fault.rs",
+        "crates/blaze-core/src/iocp.rs",
+        "crates/blaze-core/src/journal.rs",
+        "crates/blaze-core/src/kqueue.rs",
+        "crates/blaze-core/src/process/spawn.rs",
+        "crates/blaze-core/src/sim.rs",
+        "crates/blaze-core/src/tests.rs",
+        "crates/blaze-core/src/uring.rs",
+        "crates/blaze-core/src/wait/ring.rs",
+        "crates/blaze-core/src/world/threads.rs"
+      ]
     }
   ],
   "open": [],

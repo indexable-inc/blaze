@@ -1691,8 +1691,14 @@ impl SolverContext {
                 return true;
             }
             // Power-of-two scaling: `goal_expr == k * base` where `k` is a positive power of two.
-            if exact_positive_ratio(goal_expr, &base).is_some_and(is_const_pow2) {
-                return true;
+            match is_pow2_multiple(goal_expr, &base) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => {
+                    // A later fact or disjunct must not mask arithmetic exhaustion.
+                    self.overflowed.set(true);
+                    return false;
+                }
             }
             idx += 1;
         }
@@ -1755,21 +1761,18 @@ fn ctx_fallback_reason(ctx: &SolverContext, default_reason: LeanReason) -> LeanR
     }
 }
 
-/// If `target == k * base` for some integer `k > 0`, returns `Some(k)`.
-fn exact_positive_ratio(target: &LinExpr, base: &LinExpr) -> Option<i128> {
+/// Check `target == k * base` for a positive power of two `k`.
+fn is_pow2_multiple(target: &LinExpr, base: &LinExpr) -> Result<bool, RefineError> {
     if target.len != base.len || base.len == 0 {
-        return None;
+        return Ok(false);
     }
     let c_base = base.coeffs[0];
     let c_target = target.coeffs[0];
-    if c_base == 0 || c_target.checked_rem(c_base) != Some(0) {
-        return None;
+    if c_target.checked_rem(c_base).ok_or(RefineError::ArithmeticOverflow)? != 0 {
+        return Ok(false);
     }
-    let k = c_target.checked_div(c_base)?;
-    if k <= 0 {
-        return None;
-    }
-    if base.scale(k) == Ok(*target) { Some(k) } else { None }
+    let k = c_target.checked_div(c_base).ok_or(RefineError::ArithmeticOverflow)?;
+    Ok(is_const_pow2(k) && base.scale(k)? == *target)
 }
 
 // ---------------------------------------------------------------------------

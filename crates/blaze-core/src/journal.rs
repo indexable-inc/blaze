@@ -195,6 +195,12 @@ pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFLNK: u32 = 0o120000;
 
+/// Read one complete field from a journal or OS record, allowing unaligned offsets.
+pub(crate) fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    let Ok(field) = bytes.get(at..)?.get(..N)?.try_into() else { return None };
+    Some(field)
+}
+
 impl Stamp {
     /// Of a name with nothing there.
     pub const GONE: Stamp = Stamp { ino: 0, size: 0, mtime_ns: 0, ctime_ns: 0, dev: 0, mode: 0 };
@@ -255,18 +261,13 @@ impl Stamp {
 
     /// Of [`Stamp::encode`]'s bytes, read in place; `None` when fewer than `BYTES`.
     pub fn decode(bytes: &[u8]) -> Option<Stamp> {
-        let (ino, rest) = bytes.split_first_chunk::<8>()?;
-        let (size, rest) = rest.split_first_chunk::<8>()?;
-        let (mtime, rest) = rest.split_first_chunk::<8>()?;
-        let (ctime, rest) = rest.split_first_chunk::<8>()?;
-        let (dev, rest) = rest.split_first_chunk::<8>()?;
         Some(Stamp {
-            ino: u64::from_le_bytes(*ino),
-            size: u64::from_le_bytes(*size),
-            mtime_ns: u64::from_le_bytes(*mtime),
-            ctime_ns: u64::from_le_bytes(*ctime),
-            dev: u64::from_le_bytes(*dev),
-            mode: u32::from_le_bytes(*rest.split_first_chunk::<4>()?.0),
+            ino: u64::from_le_bytes(word(bytes, 0)?),
+            size: u64::from_le_bytes(word(bytes, 8)?),
+            mtime_ns: u64::from_le_bytes(word(bytes, 16)?),
+            ctime_ns: u64::from_le_bytes(word(bytes, 24)?),
+            dev: u64::from_le_bytes(word(bytes, 32)?),
+            mode: u32::from_le_bytes(word(bytes, 40)?),
         })
     }
 }
@@ -326,19 +327,16 @@ impl Cursor {
 
     /// Of [`Cursor::encode`]'s bytes; `None` for fewer than `BYTES` or an unknown kind.
     pub fn decode(bytes: &[u8]) -> Option<Cursor> {
-        let (&kind, rest) = bytes.split_first()?;
-        let (first, rest) = rest.split_first_chunk::<8>()?;
-        let tail = rest.split_first_chunk::<16>()?.0;
-        let (second, last) = tail.split_first_chunk::<8>()?;
-        let first = u64::from_le_bytes(*first);
-        let second = u64::from_le_bytes(*second);
-        Some(match kind {
+        let bytes = bytes.get(..Self::BYTES)?;
+        let first = u64::from_le_bytes(word(bytes, 1)?);
+        let second = u64::from_le_bytes(word(bytes, 9)?);
+        Some(match bytes[0] {
             0 => Cursor::None,
-            1 => Cursor::FsEvents { event: first, volume: *tail },
+            1 => Cursor::FsEvents { event: first, volume: word(bytes, 9)? },
             2 => Cursor::Usn {
                 volume: first,
                 journal: second,
-                next: i64::from_le_bytes(*last.split_first_chunk::<8>()?.0),
+                next: i64::from_le_bytes(word(bytes, 17)?),
             },
             3 => Cursor::Sim { journal: first, next: second },
             _ => return None,
@@ -499,6 +497,7 @@ mod tests {
         stamp.encode(&mut bytes);
         assert_eq!(bytes.len(), Stamp::BYTES);
         assert_eq!(Stamp::decode(&bytes), Some(stamp));
+        assert_eq!(Stamp::decode(&bytes[..Stamp::BYTES - 1]), None);
         assert!(stamp.is_file() && stamp.executable() && !stamp.is_dir());
         assert!(Stamp::GONE.is_gone());
         let cursors = [
@@ -512,6 +511,7 @@ mod tests {
             cursor.encode(&mut bytes);
             assert_eq!(bytes.len(), Cursor::BYTES);
             assert_eq!(Cursor::decode(&bytes), Some(cursor));
+            assert_eq!(Cursor::decode(&bytes[..Cursor::BYTES - 1]), None);
         }
         assert_eq!(Cursor::decode(&[9; Cursor::BYTES]), None);
         assert_eq!(Cursor::decode(&[0; 3]), None);

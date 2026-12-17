@@ -57,12 +57,6 @@ mod watch;
 
 pub(crate) use self::stamp::{entries, stamps};
 
-/// Read one complete field from a Windows record, allowing unaligned offsets.
-fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    let Ok(field) = bytes.get(at..)?.get(..N)?.try_into() else { return None };
-    Some(field)
-}
-
 use std::{
     cell::UnsafeCell,
     collections::VecDeque,
@@ -104,6 +98,7 @@ use crate::{
     descriptors::Descriptors,
     handoff::Wake,
     journal::barrier::{At, Barrier, Decision},
+    journal::word,
     wait::{self, Clock as _, Deadline, Monotonic},
     wheel::{self, Wheel},
 };

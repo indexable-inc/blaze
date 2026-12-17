@@ -3197,7 +3197,7 @@ mod tests {
     fn a_ring_offset_past_its_mapping_is_refused() {
         let map = anonymous(4096).unwrap();
         let last: *mut u32 = map.checked_at(4092).unwrap();
-        assert_eq!(last.addr() - map.at.addr(), 4092);
+        assert_eq!(last as usize - map.at as usize, 4092);
         assert!(map.checked_at::<u32>(4096).is_err());
         assert!(map.checked_at::<u32>(1).is_err());
     }

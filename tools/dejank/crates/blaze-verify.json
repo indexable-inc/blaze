@@ -61,6 +61,20 @@
         "crates/blaze-verify/src/laws.rs",
         "crates/blaze-verify/src/solver.rs"
       ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P0",
+      "summary": "Fail closed on arithmetic overflow, unjustified lemma assumptions, invalid BV64 shifts and exhausted proof work.",
+      "mechanism": "Propagate checked interval, affine, difference and model failures. Charge equality elimination, congruence and VC walks. Require registered proof calls, immutable proof parameters, justified assumptions and terminating proofs. Bind borrow snapshots simultaneously. Keep machine operators out of integer congruence and reject invalid shift counts in SMT. Suppress unsafe word comparisons and discard failed assumption output. No Stage-0 replacements. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-verify/src/ir.rs",
+        "crates/blaze-verify/src/smtlib2.rs",
+        "crates/blaze-verify/src/solver.rs",
+        "crates/blaze-verify/src/tests.rs",
+        "crates/blaze-verify/src/tv_cert.rs",
+        "crates/blaze-verify/src/vc.rs"
+      ]
     }
   ],
   "open": [],
