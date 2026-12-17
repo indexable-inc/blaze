@@ -171,6 +171,19 @@
         "crates/blaze-repl/src/pipeline.rs",
         "crates/blaze-repl/src/session_wire.rs"
       ]
+    },
+    {
+      "lane": "H413",
+      "severity": "P2",
+      "summary": "Recognize Blaze pipe and postfix match expressions during staging.",
+      "mechanism": "Tokenize |> as one operator. Detect open literals, comments and delimiters as well as missing operands and match arms. Distinguish incomplete cells from session limits and keep Rust expressions out of relational dispatch. Track direct pipe inputs as call arguments and preserve source in value and binding wrappers. Mount cell modules under defs in an anonymous const without declarative macros. Use explicit alloc paths and edition-specific checked output, including the completion marker appended by blaze-tool-repl.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/syntax.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -191,6 +204,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static review retained Value list encoders and public API types. Cursor traversal preserves indexed errors and guards release partially decoded lists.",
     "H361 static audit found no allow attributes. The generated crate-local __blaze_declare_cells macro must emit module items inside defs so separately compiled cells can access private definitions. Remaining discards ignore replaced entries, popped values, unused cell parameters or replay output.",
-    "H392 Preserved option diagnostics and unified session paths. Kept cap storage, blaze-data wire containers and externally used session path signatures. The generated cell macro emits modules. No blaze-std dependency."
+    "H392 Preserved option diagnostics and unified session paths. Kept cap storage, blaze-data wire containers and externally used session path signatures. The generated cell macro emits modules. No blaze-std dependency.",
+    "H413 ReplSession defaults to blaze-2026.11 and accepts explicit 2024. The interactive CellBalance reader in blaze-tool-repl is separate from the core continuation query and remains unchanged."
   ]
 }

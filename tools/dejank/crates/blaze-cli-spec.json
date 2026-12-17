@@ -88,6 +88,15 @@
       "files": [
         "crates/blaze-cli-spec/src/man_parser.rs"
       ]
+    },
+    {
+      "lane": "H413",
+      "severity": "P2",
+      "summary": "Default repl and eval to blaze-2026.11.",
+      "mechanism": "Set the shared edition option default, show pipe and postfix match examples and test the explicit 2024 override on both commands.",
+      "files": [
+        "crates/blaze-cli-spec/src/blaze_app.rs"
+      ]
     }
   ],
   "open": [],
@@ -106,6 +115,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 reviewed all nine source files. Vectors, strings and tree indexes already use blaze_own::cap. No legacy container wrappers, allow attributes or lossy map_err calls were found.",
     "H361 static audit. No macro definitions or allow attributes. Compact counts fit the 20-byte FixedString and the writer records overflow. The scanner discard appears only in a regression comment.",
-    "H392 Man summaries use bstd truncation. Kept the help parser's tab, newline and backspace handling because terminal sanitization removes them. Containers already use cap. CLI and tool callers retain their public signatures."
+    "H392 Man summaries use bstd truncation. Kept the help parser's tab, newline and backspace handling because terminal sanitization removes them. Containers already use cap. CLI and tool callers retain their public signatures.",
+    "H413 The default applies per invocation, including named sessions. No Pack 3–4 helper fits this no_std parser with default features disabled. The help parser needs tabs, newlines and overstrike handling that terminal sanitization would remove."
   ]
 }

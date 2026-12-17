@@ -123,6 +123,9 @@ fn tools_list_exposes_exactly_two_tools() {
         assert!(eval_desc.as_str().contains("blaze-tab"), "{}", eval_desc.as_str());
         assert!(eval_desc.as_str().contains("fixpoint"), "{}", eval_desc.as_str());
         assert!(eval_desc.as_str().contains("BuildSpec"), "{}", eval_desc.as_str());
+        for feature in ["blaze-2026.11", "|>", ".match"] {
+            assert!(eval_desc.as_str().contains(feature));
+        }
 
         for tool in [t0, t1] {
             let Some(Value::Map(schema)) = tool.get("inputSchema") else {
@@ -176,17 +179,22 @@ fn tools_call_blaze_eval_happy_and_error_paths() {
     with alloc = erased.handle() {
         let mut core = McpCore::new();
 
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"bad\u0000input","edition":"2024"}}}"#),
+            ERR_INVALID_PARAMS,
+            Some("control character"),
+        );
         let step = core.step(
-            br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"1 + 2"}}}"#,
+            br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"(x\n  |> f(_, 2)).match { Some(v) => v, None => 0 }"}}}"#,
         );
         match step {
             Step::CallEval { id, code, reset, edition } => {
                 let expected_id = RequestId::Int(Int::from_u64(10));
                 assert_eq!(id, expected_id);
                 expected_id.free();
-                assert_eq!(code.as_str(), "1 + 2");
+                assert_eq!(code.as_str(), "(x\n  |> f(_, 2)).match { Some(v) => v, None => 0 }");
                 assert!(!reset);
-                assert_eq!(edition, None);
+                assert_eq!(edition, Some(ReplEdition::default()));
                 id.free();
                 code.free();
             }
@@ -195,6 +203,7 @@ fn tools_call_blaze_eval_happy_and_error_paths() {
             }
         }
 
+        let mut core = McpCore::with_version("test");
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":"ev-2","method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"let x = 7;","reset":true,"edition":"2024"}}}"#,
         );
@@ -211,6 +220,12 @@ fn tools_call_blaze_eval_happy_and_error_paths() {
                 panic!("expected CallEval, got {step:?}")
             }
         }
+
+        let next = core.step(
+            br#"{"jsonrpc":"2.0","id":"ev-3","method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"x"}}}"#,
+        );
+        assert!(matches!(&next, Step::CallEval { edition: None, .. }));
+        next.free();
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"1","bogus":true}}}"#,
@@ -457,7 +472,7 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
         let err_eval = EvalResponse {
             ok: false,
             turn: 2,
-            value: None,
+            value: Some(CompactString::from_str("partial")),
             stdout: CompactString::new(),
             stderr: CompactString::from_str(stderr),
             diagnostics: diags,
@@ -465,6 +480,14 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
         };
         let eval_text = format_eval_summary_in(&err_eval);
         assert!(eval_text.as_str().contains("error[E0308]: mismatched types"));
+        let id = RequestId::Int(Int::from_u64(2));
+        let result = encode_tool_result_in(&id, eval_text.as_str(), &err_eval.to_value(&counting), !err_eval.ok);
+        assert!(result.as_str().contains(r#""isError":true,"structuredContent":{"diagnostics":["#));
+        assert!(result.as_str().contains(r#""code":"E0308""#));
+        assert!(result.as_str().contains(r#""ok":false"#));
+        assert!(result.as_str().contains(r#""value":"partial""#));
+        result.free();
+        id.free();
         eval_text.free();
         err_eval.drop_with(erased.handle());
 
@@ -504,6 +527,30 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
         let summary = format_rpc_summary_in(&rpc_failed);
         assert_eq!(summary.as_str(), "failed (exit_code=-2147483648)");
         summary.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn warning_only_eval_failure_keeps_the_driver_error() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for stderr in ["worker exited\n", "worker exited\nwarning: unused variable\n"] {
+            let failed = EvalResponse {
+                ok: false,
+                turn: 1,
+                value: None,
+                stdout: CompactString::from_str("partial"),
+                stderr: CompactString::from_str(stderr),
+                diagnostics: parse_blaze_diagnostics("warning: unused variable"),
+                wall_ms: 1,
+            };
+            let summary = format_eval_summary_in(&failed);
+            assert_eq!(summary.as_str(), "partial\nworker exited\nwarning: unused variable");
+            summary.free();
+            failed.drop_with(erased.handle());
+        }
     }
     counting.assert_empty();
 }

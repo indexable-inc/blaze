@@ -199,6 +199,8 @@ impl fmt::Debug for Step<'_> {
 pub struct McpCore {
     server_version: &'static str,
     initialized: bool,
+    // After the first valid eval the driver owns the edition, including :edition changes.
+    initial_edition: Option<ReplEdition>,
 }
 
 impl Default for McpCore {
@@ -210,12 +212,12 @@ impl Default for McpCore {
 impl McpCore {
     /// Create a new MCP protocol core using the crate's version.
     pub const fn new() -> Self {
-        Self { server_version: DEFAULT_SERVER_VERSION, initialized: false }
+        Self::with_version(DEFAULT_SERVER_VERSION)
     }
 
     /// Create a new MCP protocol core reporting a custom `server_version`.
     pub const fn with_version(server_version: &'static str) -> Self {
-        Self { server_version, initialized: false }
+        Self { server_version, initialized: false, initial_edition: Some(ReplEdition::Blaze2026_11) }
     }
 
     /// Whether the client has completed MCP initialization (`initialize` or `notifications/initialized`).
@@ -454,7 +456,7 @@ impl McpCore {
     }
 
     fn handle_tools_call<'a>(
-        &self,
+        &mut self,
         id: RequestId,
         params: Option<&Value<Alloc<'a>>>,
     ) -> Step<'a> using alloc: Alloc<'a> {
@@ -501,7 +503,7 @@ impl McpCore {
         };
 
         match tool_name {
-            "blaze_eval" => decode_eval_tool_call(id, args_val),
+            "blaze_eval" => decode_eval_tool_call(id, args_val, &mut self.initial_edition),
             "blaze_rpc" => decode_rpc_tool_call(id, args_val),
             other => {
                 let msg = format_in!(
@@ -519,6 +521,7 @@ impl McpCore {
 fn decode_eval_tool_call<'a>(
     id: RequestId,
     args_val: &Value<Alloc<'a>>,
+    initial_edition: &mut Option<ReplEdition>,
 ) -> Step<'a> using alloc: Alloc<'a> {
     let cursor = Cursor::root(args_val, alloc);
     let parsed = cursor.fields(|f| {
@@ -541,12 +544,9 @@ fn decode_eval_tool_call<'a>(
                 id.free();
                 return Step::Reply(reply);
             }
-            Step::CallEval {
-                id,
-                code: CompactString::from_str(code),
-                reset,
-                edition,
-            }
+            // Consume the initial default even when the first turn explicitly selects 2024.
+            let edition = edition.or(initial_edition.take());
+            Step::CallEval { id, code: CompactString::from_str(code), reset, edition }
         }
         Err(err) => {
             let msg = format_in!(alloc, "invalid `blaze_eval` arguments: {err}");
@@ -751,7 +751,12 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     let mut edition_prop = Map::new_in(alloc.clone());
     insert_str(&mut edition_prop, "type", "string", &alloc);
     edition_prop.insert(DataString::from_str_in("enum", alloc.clone()), Value::List(ed_enum));
-    insert_str(&mut edition_prop, "description", "Optional REPL edition override.", &alloc);
+    insert_str(
+        &mut edition_prop,
+        "description",
+        "New sessions default to blaze-2026.11. Omit to keep the current edition or select 2024 for standard Rust.",
+        &alloc,
+    );
 
     let mut props = Map::new_in(alloc.clone());
     props.insert(DataString::from_str_in("code", alloc.clone()), Value::Map(code_prop));
@@ -772,7 +777,7 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     insert_str(
         &mut tool,
         "description",
-        "Primary typed Blaze workflow interface: evaluate relational pipelines over workspace `crates` (`rdeps`/`deps`/`changed`/`fixpoint`/`reachable_from`/`sccs`/`inspect`) with single-batch `BuildSpec` actions (`jit|precompiled|bundle|standalone`) and persistent JIT Rust/bstd variables, returning compact `blaze-tab` output for relational tables and typed values/diagnostics for Rust expressions.",
+        "Evaluate persistent Rust/bstd snippets or workspace `crates` pipelines (`rdeps`, `deps`, `changed`, `fixpoint`, `reachable_from`, `sccs`, `inspect`) with `BuildSpec` actions. The default blaze-2026.11 edition supports pipes (`x |> f(_, 2)`) and postfix matching (`x.match { Some(v) => v, None => 0 }`). Returns `blaze-tab` tables or typed values and diagnostics.",
         &alloc,
     );
     tool.insert(DataString::from_str_in("inputSchema", alloc), Value::Map(schema));
@@ -1087,20 +1092,32 @@ pub fn format_eval_summary_in(resp: &EvalResponse) -> String using alloc: Alloc<
             out.push('\n');
         }
     }
-    if let Some(val) = &resp.value {
-        out.push_str(val.as_str());
-    } else if !resp.ok {
-        if !resp.diagnostics.is_empty() {
-            for d in resp.diagnostics.iter() {
-                append_diagnostic(
-                    &mut out, d.severity, d.code.as_ref().map(|s| s.as_str()), d.message.as_str(),
-                );
-            }
-        } else if !resp.stderr.is_empty() {
-            out.push_str(resp.stderr.as_str().trim());
-        } else {
-            out.push_str("evaluation failed");
+    if !resp.ok {
+        let mut reported = "".lines();
+        if !resp.diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
+            let reason = resp.stderr.as_str().trim();
+            out.push_str(if reason.is_empty() { "evaluation failed" } else { reason });
+            // The driver also parses stderr into diagnostics in source order.
+            // Walk the lines once, even for a frame full of warnings.
+            reported = reason.lines();
         }
+        for d in resp.diagnostics.iter() {
+            let code = d.code.as_ref().map(|s| s.as_str());
+            let message = d.message.as_str();
+            let already_shown = reported.any(|line| {
+                let Some(parsed) = parse_single_diag_line(line.trim()) else {
+                    return false;
+                };
+                let same = &parsed == d;
+                parsed.free();
+                same
+            });
+            if !already_shown {
+                append_diagnostic(&mut out, d.severity, code, message);
+            }
+        }
+    } else if let Some(val) = &resp.value {
+        out.push_str(val.as_str());
     } else if out.is_empty() {
         out.push_str("()");
     }

@@ -314,11 +314,12 @@ pub(crate) struct Tok<'a> {
 pub(crate) struct TokenIter<'a> {
     src: &'a str,
     pos: usize,
+    unterminated: bool,
 }
 
 impl<'a> TokenIter<'a> {
     pub(crate) const fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self { src, pos: 0, unterminated: false }
     }
 
     fn bytes(&self) -> &'a [u8] {
@@ -354,6 +355,7 @@ impl<'a> TokenIter<'a> {
                 }
                 if depth > 0 {
                     self.pos = b.len();
+                    self.unterminated = true;
                 }
                 continue;
             }
@@ -374,6 +376,7 @@ impl<'a> TokenIter<'a> {
             }
             self.pos += 1;
         }
+        self.unterminated = quote == b'"';
     }
 
     fn try_scan_raw_string(&mut self, start: usize) -> Option<Tok<'a>> {
@@ -415,6 +418,7 @@ impl<'a> TokenIter<'a> {
             p += 1;
         }
         self.pos = b.len();
+        self.unterminated = true;
         Some(Tok { kind: TokKind::Literal, text: self.src.get(start..b.len())?, start })
     }
 }
@@ -478,7 +482,7 @@ impl<'a> Iterator for TokenIter<'a> {
 
         if ch == b'\'' {
             if b.get(start + 1) == Some(&b'\\') {
-                self.pos = start + 2;
+                self.pos = start + 1;
                 self.scan_quoted_string(b'\'');
                 return Some(Tok {
                     kind: TokKind::Literal,
@@ -586,6 +590,7 @@ impl<'a> Iterator for TokenIter<'a> {
                 | ">="
                 | "&&"
                 | "||"
+                | "|>"
                 | "+="
                 | "-="
                 | "*="
@@ -640,6 +645,87 @@ pub(crate) fn canonical_token_text(src: &str) -> CompactString using alloc: Allo
 // ---------------------------------------------------------------------------
 // Snippet classification
 // ---------------------------------------------------------------------------
+
+/// Whether a cell still needs a closing delimiter, string, comment, pipe operand or match arms.
+/// Inspect significant tokens only, so comments can follow an unfinished operator.
+pub fn needs_continuation(raw: &str) -> bool {
+    let src = raw.trim_start();
+    if src.starts_with(':') && !src.starts_with("::") {
+        return false;
+    }
+    // Submit mismatches for compiler diagnostics. Keep counting deeper nesting
+    // without growing the stack or dropping a trailing operator.
+    let mut closers = [0u8; 256];
+    let mut depth = 0usize;
+    let (mut previous, mut last) = ("", "");
+    let mut tokens = TokenIter::new(src);
+    for token in tokens.by_ref() {
+        match token.kind {
+            TokKind::OpenDelim => {
+                if let Some(slot) = closers.get_mut(depth) {
+                    *slot = match token.text {
+                        "(" => b')',
+                        "[" => b']',
+                        "{" => b'}',
+                        _ => return false,
+                    };
+                }
+                depth += 1;
+            }
+            TokKind::CloseDelim => {
+                let Some(index) = depth.checked_sub(1) else { return false };
+                if closers.get(index).is_some_and(|expected| {
+                    Some(expected) != token.text.as_bytes().first()
+                }) {
+                    return false;
+                }
+                depth = index;
+            }
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
+        }
+        (previous, last) = (last, token.text);
+    }
+    tokens.unterminated || depth != 0 || last == "|>"
+        || (last == "match" && matches!(previous, "." | "|>"))
+}
+
+#[cfg(test)]
+#[test]
+fn continuation_distinguishes_open_literals_and_comments_from_operators() {
+    for raw in ["x /* /* |> */", "\"x.match {", "r#\"a\" |>", r"'\\' |>", r"'\\'.match"] {
+        assert!(needs_continuation(raw), "{raw}");
+    }
+    for raw in [
+        "([)", "x.match_foo()", "|| > 0", "x.match { _ => y.match { _ => 1 } };",
+        "x.match { _ => y } |> f", "r#\"a\" |>\"#", "x /* /* |> */ */",
+    ] {
+        assert!(!needs_continuation(raw), "{raw}");
+    }
+    for raw in ["x.match_foo()", "x.matchλ()", "|| > 0", "x |/**/> f", "x /* .match */"] {
+        assert!(!has_outer_blaze_operator(TokenIter::new(raw)), "{raw}");
+    }
+}
+
+/// A pipe or postfix match can change the type of the outer expression.
+/// Leave operators in constructor arguments to the nested expression.
+pub(crate) fn has_outer_blaze_operator<'a>(tokens: impl Iterator<Item = Tok<'a>>) -> bool {
+    let mut depth = 0usize;
+    let mut dot = false;
+    let mut arms = false;
+    for token in tokens {
+        if depth == 0 && (token.text == "|>" || (arms && token.text == "{")) {
+            return true;
+        }
+        arms = depth == 0 && dot && token.text == "match";
+        match token.kind {
+            TokKind::OpenDelim => depth += 1,
+            TokKind::CloseDelim => depth = depth.saturating_sub(1),
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
+        }
+        dot = token.text == ".";
+    }
+    arms
+}
 
 /// Split a multi-statement or multi-item REPL input into top-level executable units at
 /// delimiter-depth 0 (after `;` and after item-closing `}`), while keeping control-flow blocks
@@ -1093,6 +1179,7 @@ fn infer_rhs_type_hint_str<'a>(toks: &[Tok<'a>], known_type_names: &[&str]) -> &
         let is_known = known_type_names.contains(&head);
         if (is_pascal || is_known)
             && toks.get(1).is_some_and(|next| matches!(next.text, "{" | "(" | "::"))
+            && !has_outer_blaze_operator(toks.iter().copied())
         {
             return head;
         }
@@ -1227,6 +1314,9 @@ pub fn infer_var_accesses(
 }
 
 fn is_non_value_ident_position(toks: &[Tok<'_>], i: usize) -> bool {
+    if toks.get(i).is_some_and(|tok| matches!(tok.text, "_" | "match")) {
+        return true;
+    }
     let next = toks.get(i + 1).map(|t| t.text);
     if let Some(prev) = i.checked_sub(1).and_then(|j| toks.get(j)).map(|t| t.text) {
         if next == Some(":") && matches!(prev, "{" | ",") {
@@ -1261,6 +1351,14 @@ fn classify_occurrence(
     }
     if is_assignment_target(toks, links, i) {
         return VarAccess::BorrowMut;
+    }
+    // A bare pipe input is a direct call argument, including when the
+    // destination is a placeholder. A stage in `x |> f |> g` is a callee.
+    if matches!(prev, None | Some("(" | "{" | "[" | "," | ";" | "=" | "=>" | "return"))
+        && toks.get(i + 1).is_some_and(|t| t.text == "|>")
+        && !toks.get(i + 2).is_some_and(|t| t.text == "match")
+    {
+        return VarAccess::Move;
     }
     if is_consuming_method(toks, i) || is_direct_move_call_arg(toks, links.get(i).copied().flatten(), i) {
         return VarAccess::Move;

@@ -81,6 +81,16 @@
         "crates/blaze-api/src/build_spec.rs",
         "crates/blaze-api/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H413",
+      "severity": "P2",
+      "summary": "Distinguish API writer errors from output allocation failures.",
+      "mechanism": "Implement Display and Error for ApiEncodeError. Replay each of the eleven capability encoders with FailAt refusing the final copy, and cover non-finite JSON, compile mode and typed error round-trips.",
+      "files": [
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -100,6 +110,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static audit preserved public request, response, spec, argv and wire types. Scoped scratch is guarded on success and duplicate-name rejection.",
     "H361 static audit. No macro definitions, allow attributes or ignored let bindings. Repository search found no callers of EmitMode::from_compile_mode. The forward conversion is still used.",
-    "H392 Six JSON encoders now return capability strings and five TAB encoders propagate errors. Target and query construction, build conversion and validation are fallible. Kept RPC JSON and argv signatures used by blaze-cli, blaze-tool-mcp and blaze-tool-repl, plus allocator-bound wire fields. No blaze-std dependency."
+    "H392 Six JSON encoders now return capability strings and five TAB encoders propagate errors. Target and query construction, build conversion and validation are fallible. Kept RPC JSON and argv signatures used by blaze-cli, blaze-tool-mcp and blaze-tool-repl, plus allocator-bound wire fields. No blaze-std dependency.",
+    "H413 The refusal tests target cap::String output. The upstream ToValue scratch allocations remain infallible. The RPC wire schema is unchanged."
   ]
 }

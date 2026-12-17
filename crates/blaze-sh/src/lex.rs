@@ -435,17 +435,26 @@ impl<'s> Lexer<'s> {
             }
 
             // `:rs ` or `:rs\t` REPL shorthand at statement start.
-            if self.at_stmt_start && self.matches_rs_shorthand() {
+            if self.at_stmt_start && rs_shorthand(self.src, self.pos) {
                 let start = self.pos;
                 self.pos += 3; // consume `:rs`
                 self.skip_hws();
                 let code_start = self.pos;
-                while let Some(c) = self.peek() {
-                    if c == b'\n' || c == b'\r' {
-                        break;
-                    }
-                    self.pos += 1;
-                }
+                self.pos = match scan_rust_cell(self.src, RustStart::Line(code_start)) {
+                    RustBlockScan::Closed { body_end, .. } => body_end,
+                    RustBlockScan::Unclosed => return Err(ShellError::new(
+                        ErrorKind::Lex, Span::from_usize(start, self.bytes.len()),
+                        "incomplete `:rs` cell", alloc,
+                    )),
+                    RustBlockScan::Mismatch(at) => return Err(ShellError::new(
+                        ErrorKind::Lex, Span::from_usize(at, at + 1),
+                        "mismatched closing delimiter in Rust cell", alloc,
+                    )),
+                    RustBlockScan::DepthExceeded(at) => return Err(ShellError::new(
+                        ErrorKind::Budget, Span::from_usize(start, at),
+                        "maximum nesting depth exceeded inside `:rs` cell", alloc,
+                    )),
+                };
                 let code_slice = self.text(code_start, self.pos, alloc)?.trim();
                 let code = Scoped::new(String::from_str(code_slice), alloc);
                 tokens.push(Token {
@@ -467,13 +476,6 @@ impl<'s> Lexer<'s> {
         }
 
         Ok(tokens)
-    }
-
-    fn matches_rs_shorthand(&self) -> bool {
-        if !self.src.get(self.pos..).is_some_and(|s| s.starts_with(":rs")) {
-            return false;
-        }
-        matches!(self.peek_at(3), Some(b' ' | b'\t'))
     }
 
     fn lex_one<'a>(&mut self) -> Result<Token<'a>, ShellError<'a>> using alloc: Alloc<'a> {
@@ -1013,7 +1015,7 @@ impl<'s> Lexer<'s> {
                 }
                 if self.bytes.get(probe) == Some(&b'{') {
                     let brace_open = probe;
-                    match scan_rust_braced_block(self.src, brace_open) {
+                    match scan_rust_cell(self.src, RustStart::Brace(brace_open)) {
                         RustBlockScan::Closed { body_start, body_end, close_end } => {
                             self.pos = close_end;
                             let code = Scoped::new(
@@ -1033,11 +1035,17 @@ impl<'s> Lexer<'s> {
                                 alloc,
                             ));
                         }
+                        RustBlockScan::Mismatch(at) => {
+                            return Err(ShellError::new(
+                                ErrorKind::Lex, Span::from_usize(at, at + 1),
+                                "mismatched closing delimiter in Rust cell", alloc,
+                            ));
+                        }
                         RustBlockScan::DepthExceeded(at) => {
                             return Err(ShellError::new(
                                 ErrorKind::Budget,
                                 Span::from_usize(start, at),
-                                "maximum brace nesting depth exceeded inside `rust { ... }` block",
+                                "maximum nesting depth exceeded inside `rust { ... }` block",
                                 alloc,
                             ));
                         }
@@ -1084,7 +1092,22 @@ fn parse_f64_clean(s: &str) -> Option<f64> {
     if val.is_finite() { Some(val) } else { None }
 }
 
-/// Result of scanning a balanced `{ ... }` block of raw Rust source.
+fn rs_shorthand(src: &str, pos: usize) -> bool {
+    src.get(pos..).is_some_and(|s| s.starts_with(":rs ") || s.starts_with(":rs\t"))
+}
+
+fn starts_match_keyword(src: &str) -> bool {
+    src.strip_prefix("match").is_some_and(|tail| {
+        !tail.chars().next().is_some_and(|c| c == '_' || c.is_alphanumeric())
+    })
+}
+
+enum RustStart {
+    Brace(usize),
+    Line(usize),
+}
+
+/// Result of scanning a raw Rust cell.
 enum RustBlockScan {
     Closed {
         body_start: usize,
@@ -1092,29 +1115,52 @@ enum RustBlockScan {
         close_end: usize,
     },
     Unclosed,
+    Mismatch(usize),
     DepthExceeded(usize),
 }
 
 const MAX_RUST_BRACE_DEPTH: usize = 256;
 
-/// Scan balanced `{ ... }` raw Rust source starting at the opening `{` (`open_pos`),
+/// Scan a braced cell or a logical `:rs` line,
 /// respecting Rust comments (`//`, nested `/* ... */`), normal/byte/raw strings,
 /// char literals (`'{'`, `'\''`, `'\u{7b}'`), and lifetimes (`'a`, `'static`).
-fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
+fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
     let bytes = src.as_bytes();
-    if bytes.get(open_pos) != Some(&b'{') {
-        return RustBlockScan::Unclosed;
-    }
-    let body_start = open_pos + 1;
+    let (body_start, line) = match start {
+        RustStart::Brace(open) => (open + 1, false),
+        RustStart::Line(pos) => (pos, true),
+    };
     let mut i = body_start;
-    let mut depth: usize = 1;
+    let mut depth = usize::from(!line);
+    // A closing bracket must never discharge an open brace (or vice versa).
+    let mut expected = [b'}'; MAX_RUST_BRACE_DEPTH];
+    let mut needs_rhs = false;
+    let mut after_dot = false;
 
     while let Some(&b) = bytes.get(i) {
+        if line && b.is_ascii_whitespace() {
+            if matches!(b, b'\n' | b'\r') && depth == 0 && !needs_rhs {
+                if let Some(next) = src.get(i..).map(str::trim_start).filter(|s| {
+                    // A shell field path such as `.match.name` is a separate command.
+                    s.starts_with("|>") || s.strip_prefix(".match").is_some_and(|rest| {
+                        let rest = rest.trim_start();
+                        rest.is_empty() || rest.starts_with('{')
+                            || rest.starts_with("//") || rest.starts_with("/*")
+                    })
+                }) {
+                    i = src.len() - next.len();
+                    continue;
+                }
+                return RustBlockScan::Closed { body_start, body_end: i, close_end: i };
+            }
+            i += 1;
+            continue;
+        }
 
         // Line comment `// ...`
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < bytes.len() && bytes.get(i) != Some(&b'\n') {
+            while i < bytes.len() && !matches!(bytes.get(i), Some(b'\n' | b'\r')) {
                 i += 1;
             }
             continue;
@@ -1142,6 +1188,25 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
                 return RustBlockScan::Unclosed;
             }
             continue;
+        }
+
+        // Only significant Rust tokens decide whether a shorthand line continues.
+        if line {
+            if b == b'|' && bytes.get(i + 1) == Some(&b'>') {
+                needs_rhs = true;
+                after_dot = false;
+                i += 2;
+                continue;
+            }
+            // A pipe can also supply the scrutinee directly: `x |> match { ... }`.
+            if (after_dot || needs_rhs) && src.get(i..).is_some_and(starts_match_keyword) {
+                needs_rhs = true;
+                after_dot = false;
+                i += 5;
+                continue;
+            }
+            needs_rhs = false;
+            after_dot = b == b'.';
         }
 
         // Raw Rust string: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
@@ -1206,7 +1271,8 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
         if b == b'\'' {
             if bytes.get(i + 1) == Some(&b'\\') {
                 // Escaped char literal: scan until closing `'` (bounded to 16 bytes for `\u{10FFFF}`).
-                let mut p = i + 2;
+                // Skip the escaped byte, including an escaped backslash or apostrophe.
+                let mut p = i + 3;
                 let limit = (i + 20).min(bytes.len());
                 let mut found = false;
                 while p < limit {
@@ -1241,18 +1307,26 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
             continue;
         }
 
-        if b == b'{' {
-            if depth >= MAX_RUST_BRACE_DEPTH {
+        if matches!(b, b'{' | b'(' | b'[') {
+            let Some(slot) = expected.get_mut(depth) else {
                 return RustBlockScan::DepthExceeded(i);
-            }
+            };
+            *slot = match b {
+                b'(' => b')',
+                b'[' => b']',
+                _ => b'}',
+            };
             depth += 1;
             i += 1;
             continue;
         }
 
-        if b == b'}' {
+        if matches!(b, b'}' | b')' | b']') {
+            if depth == 0 || expected.get(depth - 1) != Some(&b) {
+                return RustBlockScan::Mismatch(i);
+            }
             depth -= 1;
-            if depth == 0 {
+            if depth == 0 && !line {
                 return RustBlockScan::Closed {
                     body_start,
                     body_end: i,
@@ -1266,13 +1340,18 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
         i += 1;
     }
 
-    RustBlockScan::Unclosed
+    if line && depth == 0 && !needs_rhs {
+        RustBlockScan::Closed { body_start, body_end: i, close_end: i }
+    } else {
+        RustBlockScan::Unclosed
+    }
 }
 
 /// Returns `true` if `src` is syntactically incomplete and should continue onto a new line
 /// in the interactive shell editor:
 /// - unclosed `{`, `[`, or `(`,
 /// - unclosed `"..."`, `'...'`, `r#'...'#`, or `rust { ... }`,
+/// - unfinished `:rs` delimiters, `|>` or postfix `.match`,
 /// - or ends with a trailing `|` or `\` (ignoring trailing spaces/tabs/comments).
 pub fn is_incomplete(src: &str) -> bool {
     // Once full, the editor must submit the input so the lexer can diagnose it.
@@ -1283,8 +1362,8 @@ pub fn is_incomplete(src: &str) -> bool {
 enum IncompleteScan {
     Complete(usize),
     NeedMore,
-    // More input cannot fix a depth violation. Let the lexer report it.
-    Budget,
+    // More input cannot fix a mismatched delimiter or depth violation.
+    Invalid,
 }
 
 fn is_incomplete_inner(src: &str, start: usize, depth: usize) -> IncompleteScan {
@@ -1353,14 +1432,12 @@ fn is_incomplete_inner(src: &str, start: usize, depth: usize) -> IncompleteScan 
             continue;
         }
 
-        // `:rs ` / `:rs\t` at statement start: consumes to end of line.
-        if at_stmt_start
-            && src.get(i..).is_some_and(|s| s.starts_with(":rs"))
-            && matches!(bytes.get(i + 3), Some(b' ' | b'\t'))
-        {
-            while i < limit && bytes.get(i) != Some(&b'\n') && bytes.get(i) != Some(&b'\r') {
-                i += 1;
-            }
+        if at_stmt_start && rs_shorthand(src, i) {
+            i = match scan_rust_cell(src, RustStart::Line(i + 3)) {
+                RustBlockScan::Closed { close_end, .. } => close_end,
+                RustBlockScan::Unclosed => return IncompleteScan::NeedMore,
+                RustBlockScan::Mismatch(_) | RustBlockScan::DepthExceeded(_) => return IncompleteScan::Invalid,
+            };
             trailing_pipe = false;
             trailing_backslash = false;
             at_stmt_start = false;
@@ -1391,7 +1468,7 @@ fn is_incomplete_inner(src: &str, start: usize, depth: usize) -> IncompleteScan 
         // Double-quoted string (`"..."` or `$"..."`)
         if b == b'"' || (b == b'$' && bytes.get(i + 1) == Some(&b'"')) {
             if depth >= MAX_LEX_DEPTH {
-                return IncompleteScan::Budget;
+                return IncompleteScan::Invalid;
             }
             trailing_pipe = false;
             trailing_backslash = false;
@@ -1411,7 +1488,7 @@ fn is_incomplete_inner(src: &str, start: usize, depth: usize) -> IncompleteScan 
                     match is_incomplete_inner(src, i + 1, depth + 1) {
                         IncompleteScan::Complete(end) => i = end + 1,
                         IncompleteScan::NeedMore => return IncompleteScan::NeedMore,
-                        IncompleteScan::Budget => return IncompleteScan::Budget,
+                        IncompleteScan::Invalid => return IncompleteScan::Invalid,
                     }
                 } else if bytes.get(i) == Some(&b'"') {
                     i += 1;
@@ -1436,7 +1513,7 @@ fn is_incomplete_inner(src: &str, start: usize, depth: usize) -> IncompleteScan 
                 p += 1;
             }
             if hashes > MAX_RAW_HASHES {
-                return IncompleteScan::Budget;
+                return IncompleteScan::Invalid;
             }
             if hashes > 0 && p < limit && bytes.get(p) == Some(&b'\'') {
                 trailing_pipe = false;
@@ -1488,14 +1565,14 @@ fn is_incomplete_inner(src: &str, start: usize, depth: usize) -> IncompleteScan 
                     probe += 1;
                 }
                 if probe < limit && bytes.get(probe) == Some(&b'{') {
-                    match scan_rust_braced_block(src, probe) {
+                    match scan_rust_cell(src, RustStart::Brace(probe)) {
                         RustBlockScan::Closed { close_end, .. } => {
                             i = close_end;
                         }
                         RustBlockScan::Unclosed => {
                             return IncompleteScan::NeedMore;
                         }
-                        RustBlockScan::DepthExceeded(_) => return IncompleteScan::Budget,
+                        RustBlockScan::Mismatch(_) | RustBlockScan::DepthExceeded(_) => return IncompleteScan::Invalid,
                     }
                 }
             }
@@ -1650,11 +1727,7 @@ fn highlight_range(
             continue;
         }
 
-        // `:rs ` / `:rs\t` at statement start
-        if at_stmt_start
-            && src.get(i..).is_some_and(|s| s.starts_with(":rs"))
-            && matches!(bytes.get(i + 3), Some(b' ' | b'\t'))
-        {
+        if at_stmt_start && rs_shorthand(src, i) {
             out.push(HighlightSpan {
                 kind: HighlightKind::Keyword,
                 span: Span::from_usize(i, i + 3),
@@ -1664,9 +1737,11 @@ fn highlight_range(
                 i += 1;
             }
             let code_start = i;
-            while i < limit && bytes.get(i) != Some(&b'\n') && bytes.get(i) != Some(&b'\r') {
-                i += 1;
-            }
+            i = match scan_rust_cell(src, RustStart::Line(code_start)) {
+                RustBlockScan::Closed { close_end, .. } => close_end,
+                RustBlockScan::Mismatch(at) => at + 1,
+                RustBlockScan::Unclosed | RustBlockScan::DepthExceeded(_) => limit,
+            };
             if code_start < i {
                 out.push(HighlightSpan {
                     kind: HighlightKind::RustCode,
@@ -1935,7 +2010,7 @@ fn highlight_range(
                             kind: HighlightKind::Punct,
                             span: Span::from_usize(probe, probe + 1),
                         });
-                        match scan_rust_braced_block(src, probe) {
+                        match scan_rust_cell(src, RustStart::Brace(probe)) {
                             RustBlockScan::Closed { body_start, body_end, close_end } => {
                                 if body_start < body_end {
                                     out.push(HighlightSpan {
@@ -1948,6 +2023,13 @@ fn highlight_range(
                                     span: Span::from_usize(body_end, close_end),
                                 });
                                 i = close_end;
+                            }
+                            RustBlockScan::Mismatch(at) => {
+                                out.push(HighlightSpan {
+                                    kind: HighlightKind::Error,
+                                    span: Span::from_usize(at, at + 1),
+                                });
+                                i = at + 1;
                             }
                             RustBlockScan::Unclosed | RustBlockScan::DepthExceeded(_) => {
                                 if probe + 1 < limit {

@@ -93,6 +93,16 @@
         "crates/blaze-mcp/src/lib.rs",
         "crates/blaze-mcp/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H413",
+      "severity": "P2",
+      "summary": "Select the initial Blaze edition and surface failed evaluations even with partial output.",
+      "mechanism": "Apply the default only on the first valid blaze_eval call and document |> and .match. On failure, show error diagnostics or driver stderr even when a partial value exists. Match diagnostics against stderr in source order to avoid repeating warnings.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -112,6 +122,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static audit retained DataVec for wire lists and DataString for blaze-data and blaze-json boundaries. Public signatures are unchanged.",
     "H361 static audit. JSON-RPC dispatch and response encoding contain no macro definitions, allow attributes or ignored let bindings. Retained the public request ID ownership API.",
-    "H392 Removed unused RequestId::clone_in, updated the Target constructor caller and retained the writer failure category. DataVec and DataString serve blaze-data and blaze-json. Kept externally used stdio APIs. No blaze-std dependency."
+    "H392 Removed unused RequestId::clone_in, updated the Target constructor caller and retained the writer failure category. DataVec and DataString serve blaze-data and blaze-json. Kept externally used stdio APIs. No blaze-std dependency.",
+    "H413 An explicit 2024 selection wins. Later omitted editions preserve the session setting. Structured tool errors retain diagnostics and partial values."
   ]
 }

@@ -50,7 +50,7 @@ use crate::runs::{
     analyze_ab_table, detect_changepoints_table, parse_kpis_table, parse_run_last_table,
     parse_run_spans_table, rank_bottlenecks_table,
 };
-use crate::syntax::{Tok, TokKind, TokenIter};
+use crate::syntax::{Tok, TokKind, TokenIter, has_outer_blaze_operator};
 
 /// Magic header for versioned `.blzrepl` persistent session snapshots.
 pub const SNAPSHOT_MAGIC: &str = "BLZREPL1";
@@ -884,9 +884,9 @@ pub fn is_pipeline_snippet(
     raw: &str,
     env: &PipelineEnv,
 ) -> bool using alloc: Alloc<'_> {
-    // Detection runs before staging limits. Inspect only the prefix and keep
+    // Detection runs before staging limits. Check the prefix first and keep
     // malformed nested `let` chains off both the stack and the heap.
-    let mut toks = TokenIter::new(raw);
+    let mut toks = TokenIter::new(raw).peekable();
     let mut rhs = false;
     while let Some(first) = toks.next() {
         if rhs && first.kind == TokKind::Punct {
@@ -896,11 +896,13 @@ pub fn is_pipeline_snippet(
             return false;
         }
         if first.text != "let" {
-            return matches!(first.text, "crates" | "edges" | "fixpoint" | "reachable_from")
+            let pipeline = matches!(first.text, "crates" | "edges" | "fixpoint" | "reachable_from")
                 || (rhs && matches!(first.text, "BuildSpec" | "TestSpec" | "CheckSpec"))
                 || (matches!(first.text, "store" | "runs")
-                    && toks.next().is_some_and(|t| t.kind == TokKind::Punct && t.text == "."))
+                    && toks.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == "."))
                 || env.get(first.text).is_some();
+            // A Rust binding can have the same name as a relational source.
+            return pipeline && !has_outer_blaze_operator(toks);
         }
         if !toks.any(|t| t.kind == TokKind::Punct && t.text == "=") {
             return false;
