@@ -1,8 +1,8 @@
 {
   "crate": "blaze-swiss",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3945,
+  "wave": 3,
+  "last_pr": 4044,
   "fixed": [
     {
       "pr": 3919,
@@ -19,6 +19,17 @@
       "summary": "Terminate misses on full and tombstone-only tables without overwriting a live append-only tag.",
       "mechanism": "Bound lookup and vacancy search to one traversal. Lookup reports absence on exhaustion. Insertion requires a real empty slot and fails explicitly if none exists. Regression cases include a live 0x80 tag after wraparound.",
       "files": ["crates/blaze-swiss/src/lib.rs"]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Bound control masks and spin backoff.",
+      "mechanism": "Limit masks to eight slots and clamp backoff to at most 31 doublings.",
+      "files": [
+        "crates/blaze-swiss/src/lib.rs",
+        "crates/blaze-swiss/src/sync.rs"
+      ]
     }
   ],
   "open": [],
@@ -30,6 +41,7 @@
   "conclusions": [
     "H85 traced the seven-slot append-only arena and six-slot Index. Both copy full slots during growth, including tag 0x80. Only deleting tables reserve that tag through live_tag.",
     "Index grows at three quarters occupancy, caps insertions during growth at seven eighths and rechecks the log under the writer lock. Dropping an unpublished growth clears the growth flag.",
-    "Static review found no remaining P0 or P1 issue in this pair."
+    "Static review found no remaining P0 or P1 issue in this pair.",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-columns",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3945,
+  "wave": 3,
+  "last_pr": 4044,
   "fixed": [
     {
       "pr": 3919,
@@ -48,6 +48,25 @@
         "crates/blaze-columns/src/lib.rs",
         "crates/blaze-columns/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Reject oversized columns and malformed offsets.",
+      "mechanism": "Check layout sums, table products and encoded lengths before allocation. Bound varint reads and Elias-Fano selections.",
+      "files": [
+        "crates/blaze-columns/src/elias_fano.rs",
+        "crates/blaze-columns/src/enc/bits.rs",
+        "crates/blaze-columns/src/enc/ef.rs",
+        "crates/blaze-columns/src/enc/front.rs",
+        "crates/blaze-columns/src/enc/fsst.rs",
+        "crates/blaze-columns/src/enc/ids.rs",
+        "crates/blaze-columns/src/enc/ints.rs",
+        "crates/blaze-columns/src/enc/strs.rs",
+        "crates/blaze-columns/src/factored_tree.rs",
+        "crates/blaze-columns/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -59,6 +78,7 @@
   "conclusions": [
     "H85 static inspection found no further P0 or P1 defect. Packed reads use little-endian bytes without assuming base alignment. Offset views verify lengths, padding, select samples, monotonicity and the inclusive maximum.",
     "FactoredTree uses checked u32 positions and sorts wide branch records after each root. Its recursive encoder consumes stack proportional to tree depth.",
-    "Encoder scratch uses blaze-own guards with the allocating context. Neither blaze-radix nor blaze-sort is a direct dependency."
+    "Encoder scratch uses blaze-own guards with the allocating context. Neither blaze-radix nor blaze-sort is a direct dependency.",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
   ]
 }

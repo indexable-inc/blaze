@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cap",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3945,
+  "wave": 3,
+  "last_pr": 4044,
   "fixed": [
     {
       "pr": 3919,
@@ -62,6 +62,7 @@
   },
   "conclusions": [
     "blaze-cap and blaze-keyed have no direct dependency. The capability decoder verifies the digest of its canonical payload independently of keyed memo records.",
-    "Static review found no remaining BrandedAlloc::new call in blaze-cap. Existing negative controls exercise all four planted faults under cfg(test)."
+    "Static review found no remaining BrandedAlloc::new call in blaze-cap. Existing negative controls exercise all four planted faults under cfg(test).",
+    "H180 (#4044) adversarial review found no production panics, overflows, unchecked indexing, Stage-0 traps or finite-enum wildcards. No changes needed."
   ]
 }

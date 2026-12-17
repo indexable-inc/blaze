@@ -1,8 +1,8 @@
 {
   "crate": "blaze-radix",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3945,
+  "wave": 3,
+  "last_pr": 4044,
   "fixed": [
     {
       "pr": 3919,
@@ -35,6 +35,17 @@
       "summary": "Honor the once-per-item cached-key contract on singleton slices.",
       "mechanism": "Evaluate the sole key before returning, matching blaze-sort's sort_by_key_in. Require the existing stable owned-item regression to observe exactly n calls at every size including zero and one.",
       "files": ["crates/blaze-radix/src/lib.rs", "crates/blaze-radix/src/tests.rs"]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Reject inconsistent scatter and CSR inputs.",
+      "mechanism": "Discard incomplete scatters before permuting items and detect row counts that change between CSR walks.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -45,6 +56,7 @@
   },
   "conclusions": [
     "H85 static review found consistent sign-bit bias and high-first tuple packing across the two sorting APIs. Float total ordering is provided by blaze-sort.",
-    "The 256- and 2048-bucket plans preserve stable chunk order. Serial counters widen beyond u32 capacity. Scratch uses typed Vec storage with standard allocation failure behavior."
+    "The 256- and 2048-bucket plans preserve stable chunk order. Serial counters widen beyond u32 capacity. Scratch uses typed Vec storage with standard allocation failure behavior.",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
   ]
 }

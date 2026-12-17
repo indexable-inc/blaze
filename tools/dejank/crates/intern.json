@@ -1,8 +1,8 @@
 {
   "crate": "intern",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3945,
+  "wave": 3,
+  "last_pr": 4044,
   "fixed": [
     {
       "pr": 3919,
@@ -47,6 +47,23 @@
       "summary": "Reject oversized symbol concatenations before allocating a buffer.",
       "mechanism": "Use checked addition for joined lengths and enforce the u32 record bound before selecting stack or heap storage.",
       "files": ["crates/intern/src/concat.rs"]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Prevent record size overflow and ID reuse.",
+      "mechanism": "Bound shard counts, validate joined lengths and layouts before allocation, and leave exhausted ID counters at MAX.",
+      "files": [
+        "crates/intern/src/arena.rs",
+        "crates/intern/src/concat.rs",
+        "crates/intern/src/space.rs",
+        "crates/intern/src/symbol.rs",
+        "crates/intern/src/symbol/symbols.rs",
+        "crates/intern/src/sync.rs",
+        "crates/intern/src/table.rs",
+        "crates/intern/src/typed.rs"
+      ]
     }
   ],
   "open": [],
@@ -58,6 +75,7 @@
   "conclusions": [
     "H85 traced keyed hashes through shard selection, power-of-two groups, tag matching and equality. The append-only arena stays at most half full and preserves cached hashes and live 0x80 tags during growth.",
     "Readers acquire the table and control word before reading a slot. Published values remain in place for the process lifetime. Typed pointer sharing requires Sync.",
-    "Static review found no remaining P0 or P1 issue in this pair."
+    "Static review found no remaining P0 or P1 issue in this pair.",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
   ]
 }
