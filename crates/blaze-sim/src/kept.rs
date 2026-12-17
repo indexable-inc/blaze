@@ -9,7 +9,7 @@
 //!
 //! A crate keeps those lines in `sim-kept.tapes` beside its `Cargo.toml`: text, one tape a line,
 //! `#` comment lines and blank lines allowed. The file is an input of the build, never read at
-//! run time (rule 75): [`sim_kept!`](crate::sim_kept) expands to its `include_str!` at the call
+//! run time. Pass `include_str!` to [`File::embedded`] at the call
 //! site, and [`check_kept`] replays this test's lines FIRST, in file order, before any search. A
 //! line that does not parse fails the test naming its line. The `v<n>` of a line is its tape's
 //! format: the version of the draws that read it ([`PRIMITIVES`]). A line of another version is
@@ -56,7 +56,7 @@ pub const KEEP: &str = "blaze-sim keep: ";
 /// The most characters of the failure's first line a report writes as the line's why.
 const WHY_MOST: usize = 160;
 
-/// A crate's kept lines, compiled in: what [`sim_kept!`](crate::sim_kept) gives.
+/// A crate's compiled-in `sim-kept.tapes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct File {
     /// The text of the crate's `sim-kept.tapes`.
@@ -68,6 +68,12 @@ pub struct File {
 }
 
 impl File {
+    /// Embed the package's kept tapes, for example from a crate root in `src/lib.rs`:
+    /// `File::embedded(env!("CARGO_PKG_NAME"), include_str!("../sim-kept.tapes"))`.
+    pub const fn embedded(crate_name: &'static str, body: &'static str) -> File {
+        Self::new(body, crate_name)
+    }
+
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
@@ -80,21 +86,6 @@ impl File {
     pub fn lines(self) -> Lines {
         Lines { file: self, rest: self.text.lines().enumerate() }
     }
-}
-
-/// The calling crate's `sim-kept.tapes` (beside its `Cargo.toml`), compiled in as a
-/// [`kept::File`](crate::kept::File). The file has to exist: an empty one, or one of comment
-/// lines, keeps nothing.
-///
-/// `const KEPT: blaze_sim::kept::File = blaze_sim::sim_kept!();`
-#[macro_export]
-macro_rules! sim_kept {
-    () => {
-        $crate::kept::File::new(
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/sim-kept.tapes")),
-            env!("CARGO_PKG_NAME"),
-        )
-    };
 }
 
 /// One kept line, parsed; it borrows the file's text.
@@ -421,7 +412,7 @@ pub(crate) fn keep_lines(
     match write_line(out, place, PRIMITIVES, values, DATE_TO_FILL, &failed.failure.text) {
         Ok(()) => write!(
             out,
-            "\n  add it to {FILE_NAME} beside the Cargo.toml of the crate holding {}, with today's date for {DATE_TO_FILL}, and replay it first with `blaze_sim::check_kept(config, blaze_sim::sim_kept!(), body)`",
+            "\n  add it to {FILE_NAME} beside the Cargo.toml of the crate holding {}, with today's date for {DATE_TO_FILL}, and pass the file from `blaze_sim::kept::File::embedded` to `blaze_sim::check_kept(config, kept, body)`",
             at.file()
         ),
         Err(LineRefused::Write(error)) => Err(error),
@@ -462,8 +453,8 @@ impl fmt::Display for Test<'_> {
     }
 }
 
-/// `check` with this test's kept failures replayed FIRST (piece S3): the lines of `kept` (from
-/// [`sim_kept!`](crate::sim_kept), the crate's `sim-kept.tapes` compiled in) whose test path is
+/// `check` with this test's kept failures replayed first. Lines from
+/// [the embedded file](File::embedded) whose test path is
 /// this test's, the one `report` names it by, each run alone on its tape in file order; then
 /// `check(config, body)`, the search (which ends in `check_given`), with what the person or the
 /// runner gave. A kept tape that does not pass panics with `kept tape replayed first: case <k> of
@@ -706,7 +697,5 @@ fn say_refused(refusal: KeptRefusal) {
     println!("{refusal}");
 }
 
-// Declared after `sim_kept!` so the tests name it by textual scope: `crate::sim_kept!` is refused
-// inside the crate ("macro-expanded `macro_export` macros ... cannot be referred to by absolute paths").
 #[cfg(test)]
 mod tests;

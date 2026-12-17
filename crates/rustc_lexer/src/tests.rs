@@ -1,6 +1,6 @@
 use alloc::{fmt::format, string::String};
 
-use test_utils::{Expect, expect};
+use test_utils::expect_text;
 
 use super::*;
 
@@ -195,19 +195,20 @@ fn test_valid_shebang() {
     assert_eq!(strip_shebang(input), None);
 }
 
-fn check_lexing(src: &str, frontmatter_allowed: FrontmatterAllowed, expect: Expect) {
-    let actual: String = tokenize(src, frontmatter_allowed)
+fn token_text(src: &str, frontmatter_allowed: FrontmatterAllowed) -> String {
+    tokenize(src, frontmatter_allowed)
         .map(|token| format(format_args!("{token:?}\n")))
-        .collect();
-    expect.assert_eq(&actual)
+        .collect()
 }
 
 #[test]
 fn smoke_test() {
-    check_lexing(
+    let actual = token_text(
         "/* my source file */ fn main() { println!(\"zebra\"); }\n",
         FrontmatterAllowed::No,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: BlockComment { doc_style: None, terminated: true }, len: 20 }
             Token { kind: Whitespace, len: 1 }
             Token { kind: Ident, len: 2 }
@@ -227,13 +228,14 @@ fn smoke_test() {
             Token { kind: Whitespace, len: 1 }
             Token { kind: CloseBrace, len: 1 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn comment_flavors() {
-    check_lexing(
+    let actual = token_text(
         r"
 // line
 //// line as well
@@ -246,7 +248,9 @@ fn comment_flavors() {
 /*! inner doc block */
 ",
         FrontmatterAllowed::No,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: Whitespace, len: 1 }
             Token { kind: LineComment { doc_style: None }, len: 7 }
             Token { kind: Whitespace, len: 1 }
@@ -266,62 +270,63 @@ fn comment_flavors() {
             Token { kind: Whitespace, len: 1 }
             Token { kind: BlockComment { doc_style: Some(Inner), terminated: true }, len: 22 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn nested_block_comments() {
-    check_lexing(
-        "/* /* */ */'a'",
-        FrontmatterAllowed::No,
-        expect![[r#"
+    let actual = token_text("/* /* */ */'a'", FrontmatterAllowed::No);
+    expect_text(
+        r#"
             Token { kind: BlockComment { doc_style: None, terminated: true }, len: 11 }
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 3 }, len: 3 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn characters() {
-    check_lexing(
-        "'a' ' ' '\\n'",
-        FrontmatterAllowed::No,
-        expect![[r#"
+    let actual = token_text("'a' ' ' '\\n'", FrontmatterAllowed::No);
+    expect_text(
+        r#"
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 3 }, len: 3 }
             Token { kind: Whitespace, len: 1 }
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 3 }, len: 3 }
             Token { kind: Whitespace, len: 1 }
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 4 }, len: 4 }
-        "#]],
+        "#,
+        &actual,
     );
 }
 
 #[test]
 fn lifetime() {
-    check_lexing(
-        "'abc",
-        FrontmatterAllowed::No,
-        expect![[r#"
+    let actual = token_text("'abc", FrontmatterAllowed::No);
+    expect_text(
+        r#"
             Token { kind: Lifetime { starts_with_number: false }, len: 4 }
-        "#]],
+        "#,
+        &actual,
     );
 }
 
 #[test]
 fn raw_string() {
-    check_lexing(
-        "r###\"\"#a\\b\x00c\"\"###",
-        FrontmatterAllowed::No,
-        expect![[r#"
+    let actual = token_text("r###\"\"#a\\b\x00c\"\"###", FrontmatterAllowed::No);
+    expect_text(
+        r#"
             Token { kind: Literal { kind: RawStr { n_hashes: Some(3) }, suffix_start: 17 }, len: 17 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn literal_suffixes() {
-    check_lexing(
+    let actual = token_text(
         r####"
 'a'
 b'a'
@@ -337,7 +342,9 @@ r###"raw"###suffix
 br###"raw"###suffix
 "####,
         FrontmatterAllowed::No,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: Whitespace, len: 1 }
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 3 }, len: 3 }
             Token { kind: Whitespace, len: 1 }
@@ -363,13 +370,14 @@ br###"raw"###suffix
             Token { kind: Whitespace, len: 1 }
             Token { kind: Literal { kind: RawByteStr { n_hashes: Some(3) }, suffix_start: 13 }, len: 19 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn frontmatter_allowed() {
-    check_lexing(
+    let actual = token_text(
         r#"
 ---cargo
 [dependencies]
@@ -379,7 +387,9 @@ clap = "4"
 fn main() {}
 "#,
         FrontmatterAllowed::Yes,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: Whitespace, len: 1 }
             Token { kind: Frontmatter { has_invalid_preceding_whitespace: false, invalid_infostring: false }, len: 38 }
             Token { kind: Whitespace, len: 2 }
@@ -392,13 +402,14 @@ fn main() {}
             Token { kind: OpenBrace, len: 1 }
             Token { kind: CloseBrace, len: 1 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn frontmatter_disallowed() {
-    check_lexing(
+    let actual = token_text(
         r#"
 ---cargo
 [dependencies]
@@ -408,7 +419,9 @@ clap = "4"
 fn main() {}
 "#,
         FrontmatterAllowed::No,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: Whitespace, len: 1 }
             Token { kind: Minus, len: 1 }
             Token { kind: Minus, len: 1 }
@@ -438,6 +451,7 @@ fn main() {}
             Token { kind: OpenBrace, len: 1 }
             Token { kind: CloseBrace, len: 1 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }

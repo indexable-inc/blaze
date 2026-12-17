@@ -832,73 +832,166 @@ fn column_ref<T>(
     Slice::between_as(field_at, start, len)
 }
 
+// record! guarantees repr(C) without padding. Advance in declaration order.
+struct ColumnRefs {
+    root: u64,
+    offset: usize,
+}
+
+impl ColumnRefs {
+    fn next<T>(&mut self, start: u64, values: &[T]) -> Option<Slice<T>> {
+        let field = column_ref(self.root, self.offset, start, values.len()).ok()?;
+        self.offset += core::mem::size_of_val(&field);
+        Some(field)
+    }
+}
+
+fn write_column<P: WriterIn, T: Record>(out: &mut Writer<P>, values: &[T]) {
+    out.pad(8);
+    out.push_slice(values);
+}
+
 impl ZirFile {
+    fn plan_record(&self, start: u64) -> Option<ZirRecord> {
+        let mut end = usize::try_from(start).ok()?;
+        let tags = plan_column(&mut end, &self.tags, 8)?;
+        let flags = plan_column(&mut end, &self.flags, 8)?;
+        let data = plan_column(&mut end, &self.data, 8)?;
+        let extra = plan_column(&mut end, &self.extra, 8)?;
+        let item_kind = plan_column(&mut end, &self.item_kind, 8)?;
+        let item_flags = plan_column(&mut end, &self.item_flags, 8)?;
+        let item_metadata = plan_column(&mut end, &self.item_metadata, 8)?;
+        let item_parent = plan_column(&mut end, &self.item_parent, 8)?;
+        let item_bp_bytes = plan_column(&mut end, &self.item_bp_bytes, 8)?;
+        let item_name = plan_column(&mut end, &self.item_name, 8)?;
+        let item_disambig = plan_column(&mut end, &self.item_disambig, 8)?;
+        let item_sig_range = plan_column(&mut end, &self.item_sig_range, 8)?;
+        let item_body_range = plan_column(&mut end, &self.item_body_range, 8)?;
+        let item_sig_hash = plan_column(&mut end, &self.item_sig_hash, 8)?;
+        let item_body_hash = plan_column(&mut end, &self.item_body_hash, 8)?;
+        let inst_span_delta = plan_column(&mut end, &self.inst_span_delta, 8)?;
+        let span_overflow = plan_column(&mut end, &self.span_overflow, 8)?;
+        let span_overflow_inst = plan_column(&mut end, &self.span_overflow_inst, 8)?;
+        let inst_item = plan_column(&mut end, &self.inst_item, 8)?;
+        let item_file_starts = plan_column(&mut end, &self.item_file_starts, 8)?;
+        let line_starts = plan_column(&mut end, &self.line_starts, 8)?;
+        let strings = plan_column(&mut end, &self.strings, 8)?;
+        let raw_tokens = plan_column(&mut end, &self.raw_tokens, 8)?;
+        let token_ranges = plan_column(&mut end, &self.token_ranges, 8)?;
+        let inst_tokens = plan_column(&mut end, &self.inst_tokens, 8)?;
+        let item_tokens = plan_column(&mut end, &self.item_tokens, 8)?;
+        let item_sig_tokens = plan_column(&mut end, &self.item_sig_tokens, 8)?;
+        let hygiene = plan_column(&mut end, &self.hygiene, 8)?;
+        let token_inputs = plan_column(&mut end, &self.token_inputs, 8)?;
+        let token_contexts = plan_column(&mut end, &self.token_contexts, 8)?;
+        let origin_map = plan_column(&mut end, &self.origin_map, 8)?;
+        let holes = plan_column(&mut end, &self.holes, 8)?;
+        // Embedded buffers require stricter alignment even when empty.
+        let surface_bytes = self.surface_bytes();
+        let surface_record = plan_column(&mut end, surface_bytes, blaze_format::ALIGN)?;
+        let surface_names = plan_column(&mut end, &self.surface_names, 8)?;
+        let root = blaze_format::zero_copy::align_up(end, 8).ok()?;
+        let end = root.checked_add(core::mem::size_of::<ZirRecord>())?;
+        let padded = blaze_format::zero_copy::align_up(end, blaze_format::ALIGN).ok()?;
+        isize::try_from(padded).ok()?;
+
+        let settings = u32::from(crate::syntax::edition_byte(self.edition))
+            | (u32::from(self.extensions.bits()) << 8)
+            | if self.verification.is_enabled() { VERIFICATION } else { 0 }
+            | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 };
+        let mut refs = ColumnRefs {
+            root: u64::try_from(root).ok()?,
+            offset: core::mem::size_of_val(&MAGIC)
+                + core::mem::size_of_val(&settings)
+                + core::mem::size_of_val(&self.source_len),
+        };
+        Some(ZirRecord {
+            magic: MAGIC,
+            settings,
+            source_len: self.source_len,
+            tags: refs.next(tags, &self.tags)?,
+            flags: refs.next(flags, &self.flags)?,
+            data: refs.next(data, &self.data)?,
+            extra: refs.next(extra, &self.extra)?,
+            item_kind: refs.next(item_kind, &self.item_kind)?,
+            item_flags: refs.next(item_flags, &self.item_flags)?,
+            item_metadata: refs.next(item_metadata, &self.item_metadata)?,
+            item_parent: refs.next(item_parent, &self.item_parent)?,
+            item_bp_bytes: refs.next(item_bp_bytes, &self.item_bp_bytes)?,
+            item_name: refs.next(item_name, &self.item_name)?,
+            item_disambig: refs.next(item_disambig, &self.item_disambig)?,
+            item_sig_range: refs.next(item_sig_range, &self.item_sig_range)?,
+            item_body_range: refs.next(item_body_range, &self.item_body_range)?,
+            item_sig_hash: refs.next(item_sig_hash, &self.item_sig_hash)?,
+            item_body_hash: refs.next(item_body_hash, &self.item_body_hash)?,
+            inst_span_delta: refs.next(inst_span_delta, &self.inst_span_delta)?,
+            span_overflow: refs.next(span_overflow, &self.span_overflow)?,
+            span_overflow_inst: refs.next(span_overflow_inst, &self.span_overflow_inst)?,
+            inst_item: refs.next(inst_item, &self.inst_item)?,
+            item_file_starts: refs.next(item_file_starts, &self.item_file_starts)?,
+            line_starts: refs.next(line_starts, &self.line_starts)?,
+            strings: refs.next(strings, &self.strings)?,
+            raw_tokens: refs.next(raw_tokens, &self.raw_tokens)?,
+            token_ranges: refs.next(token_ranges, &self.token_ranges)?,
+            inst_tokens: refs.next(inst_tokens, &self.inst_tokens)?,
+            item_tokens: refs.next(item_tokens, &self.item_tokens)?,
+            item_sig_tokens: refs.next(item_sig_tokens, &self.item_sig_tokens)?,
+            hygiene: refs.next(hygiene, &self.hygiene)?,
+            token_inputs: refs.next(token_inputs, &self.token_inputs)?,
+            token_contexts: refs.next(token_contexts, &self.token_contexts)?,
+            origin_map: refs.next(origin_map, &self.origin_map)?,
+            holes: refs.next(holes, &self.holes)?,
+            surface_record: refs.next(surface_record, surface_bytes)?,
+            surface_digest: self.surface_digest,
+            surface_names: {
+                refs.offset += core::mem::size_of_val(&self.surface_digest);
+                refs.next(surface_names, &self.surface_names)?
+            },
+        })
+    }
+
     /// Write the flat columns to a fresh writer and return the root offset for `Writer::finish`.
     /// Use `blaze_format::to_bytes` to supply the schema and finish in one call.
     /// Persist cannot return errors. Emit a short, invalid root on wire overflow
     /// so finish succeeds and admission always refuses the result.
     pub fn encode_flat_aligned<P: WriterIn>(&self, out: &mut Writer<P>) -> u64 {
-        // One column order for layout and emission. Embedded buffers have stricter
-        // alignment than ordinary ZIR columns, including when they are empty.
-        macro_rules! columns {
-            ($($name:ident),+ $(,)?) => {{
-                let plan = || -> Option<ZirRecord> {
-                    let mut end = usize::try_from(out.next::<u8>()).ok()?;
-                    $(let $name = plan_column(&mut end, &self.$name, 8)?;)+
-                    let surface_bytes = self.surface_bytes();
-                    let surface_record = plan_column(&mut end, surface_bytes, blaze_format::ALIGN)?;
-                    let surface_names = plan_column(&mut end, &self.surface_names, 8)?;
-                    let root = blaze_format::zero_copy::align_up(end, 8).ok()?;
-                    let end = root.checked_add(core::mem::size_of::<ZirRecord>())?;
-                    let padded = blaze_format::zero_copy::align_up(end, blaze_format::ALIGN).ok()?;
-                    isize::try_from(padded).ok()?;
-                    let at = u64::try_from(root).ok()?;
-                    let mut record = ZirRecord {
-                        magic: MAGIC,
-                        settings: u32::from(crate::syntax::edition_byte(self.edition)) | (u32::from(self.extensions.bits()) << 8)
-                            | if self.verification.is_enabled() { VERIFICATION } else { 0 }
-                            | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 },
-                        source_len: self.source_len,
-                        $($name: Slice::EMPTY,)+
-                        surface_record: Slice::EMPTY,
-                        surface_digest: self.surface_digest,
-                        surface_names: Slice::EMPTY,
-                    };
-                    // record! guarantees repr(C) without padding. Walk fields in declaration order.
-                    let mut offset = core::mem::size_of_val(&record.magic)
-                        + core::mem::size_of_val(&record.settings)
-                        + core::mem::size_of_val(&record.source_len);
-                    $(
-                        record.$name = column_ref(at, offset, $name, self.$name.len()).ok()?;
-                        offset += core::mem::size_of_val(&record.$name);
-                    )+
-                    record.surface_record = column_ref(at, offset, surface_record, surface_bytes.len()).ok()?;
-                    offset += core::mem::size_of_val(&record.surface_record)
-                        + core::mem::size_of_val(&record.surface_digest);
-                    record.surface_names = column_ref(at, offset, surface_names, self.surface_names.len()).ok()?;
-                    Some(record)
-                };
-                let Some(root) = plan() else { return out.push(b"UNFITZIR") };
-                let surface_bytes = self.surface_bytes();
-                $(
-                    out.pad(8);
-                    out.push_slice(&self.$name);
-                )+
-                out.push_buffer(surface_bytes);
-                out.pad(8);
-                out.push_slice(&self.surface_names);
-                out.pad(8);
-                out.push(&root)
-            }};
-        }
-        columns!(
-            tags, flags, data, extra, item_kind, item_flags, item_metadata, item_parent,
-            item_bp_bytes, item_name, item_disambig, item_sig_range, item_body_range,
-            item_sig_hash, item_body_hash, inst_span_delta, span_overflow, span_overflow_inst,
-            inst_item, item_file_starts, line_starts, strings, raw_tokens, token_ranges,
-            inst_tokens, item_tokens, item_sig_tokens, hygiene, token_inputs, token_contexts,
-            origin_map, holes,
-        )
+        let Some(root) = self.plan_record(out.next::<u8>()) else { return out.push(b"UNFITZIR") };
+        write_column(out, &self.tags);
+        write_column(out, &self.flags);
+        write_column(out, &self.data);
+        write_column(out, &self.extra);
+        write_column(out, &self.item_kind);
+        write_column(out, &self.item_flags);
+        write_column(out, &self.item_metadata);
+        write_column(out, &self.item_parent);
+        write_column(out, &self.item_bp_bytes);
+        write_column(out, &self.item_name);
+        write_column(out, &self.item_disambig);
+        write_column(out, &self.item_sig_range);
+        write_column(out, &self.item_body_range);
+        write_column(out, &self.item_sig_hash);
+        write_column(out, &self.item_body_hash);
+        write_column(out, &self.inst_span_delta);
+        write_column(out, &self.span_overflow);
+        write_column(out, &self.span_overflow_inst);
+        write_column(out, &self.inst_item);
+        write_column(out, &self.item_file_starts);
+        write_column(out, &self.line_starts);
+        write_column(out, &self.strings);
+        write_column(out, &self.raw_tokens);
+        write_column(out, &self.token_ranges);
+        write_column(out, &self.inst_tokens);
+        write_column(out, &self.item_tokens);
+        write_column(out, &self.item_sig_tokens);
+        write_column(out, &self.hygiene);
+        write_column(out, &self.token_inputs);
+        write_column(out, &self.token_contexts);
+        write_column(out, &self.origin_map);
+        write_column(out, &self.holes);
+        out.push_buffer(self.surface_bytes());
+        write_column(out, &self.surface_names);
+        out.pad(8);
+        out.push(&root)
     }
 }
 

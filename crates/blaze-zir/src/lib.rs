@@ -224,50 +224,260 @@ impl Hole {
     }
 }
 
-// Keep the wire discriminants and both conversion directions in one place.
-macro_rules! byte_enum {
-    ($(#[$attr:meta])* $name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
-        $(#[$attr])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(u8)]
-        pub enum $name { $($variant = $value),+ }
-
-        impl $name {
-            pub const fn byte(self) -> u8 {
-                match self { $(Self::$variant => $value),+ }
-            }
-
-            pub fn from_byte(value: u8) -> Option<Self> {
-                match value { $($value => Some(Self::$variant),)+ _ => None }
-            }
-        }
-    };
+/// Hot tags are exactly one byte. `Syntax` preserves less common parser constructs with
+/// their exact `SyntaxKind` in `data`; consumers never have to reparse them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ZirTag {
+    Token = 0,
+    Syntax = 1,
+    Item = 2,
+    Mod = 3,
+    Use = 4,
+    Glob = 5,
+    MacroCall = 6,
+    Attr = 7,
+    CfgGate = 8,
+    FnSig = 9,
+    AdtSig = 10,
+    TraitSig = 11,
+    ImplHead = 12,
+    Block = 13,
+    MatchArm = 14,
+    Closure = 15,
+    Async = 16,
+    UsingClause = 17,
+    Refine = 18,
+    Machine = 19,
+    Bind = 20,
+    Name = 21,
+    Literal = 22,
+    Call = 23,
+    Binary = 24,
+    Unary = 25,
+    Return = 26,
+    If = 27,
+    Loop = 28,
+    Match = 29,
+    Borrow = 30,
+    Field = 31,
+    Index = 32,
+    Assign = 33,
+    Await = 34,
+    LazyBody = 35,
+    Pattern = 36,
+    Array = 37,
+    Slice = 38,
+    Range = 39,
+    Try = 40,
+    PointerType = 41,
+    Cast = 42,
+    Capability = 43,
+    Generic = 44,
+    Where = 45,
+    MatchGuard = 46,
+    MethodCall = 47,
+    Receiver = 48,
+    Tuple = 49,
+    Record = 50,
+    RecordField = 51,
+    PatternField = 52,
 }
 
-byte_enum! {
-    /// Hot tags are exactly one byte. `Syntax` preserves less common parser constructs with
-    /// their exact `SyntaxKind` in `data`; consumers never have to reparse them.
-    ZirTag {
-        Token = 0, Syntax = 1, Item = 2, Mod = 3, Use = 4,
-        Glob = 5, MacroCall = 6, Attr = 7, CfgGate = 8, FnSig = 9,
-        AdtSig = 10, TraitSig = 11, ImplHead = 12, Block = 13, MatchArm = 14,
-        Closure = 15, Async = 16, UsingClause = 17, Refine = 18, Machine = 19,
-        Bind = 20, Name = 21, Literal = 22, Call = 23, Binary = 24,
-        Unary = 25, Return = 26, If = 27, Loop = 28, Match = 29,
-        Borrow = 30, Field = 31, Index = 32, Assign = 33, Await = 34,
-        LazyBody = 35, Pattern = 36, Array = 37, Slice = 38, Range = 39,
-        Try = 40, PointerType = 41, Cast = 42, Capability = 43, Generic = 44,
-        Where = 45, MatchGuard = 46, MethodCall = 47, Receiver = 48, Tuple = 49,
-        Record = 50, RecordField = 51, PatternField = 52,
+impl ZirTag {
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Token => 0,
+            Self::Syntax => 1,
+            Self::Item => 2,
+            Self::Mod => 3,
+            Self::Use => 4,
+            Self::Glob => 5,
+            Self::MacroCall => 6,
+            Self::Attr => 7,
+            Self::CfgGate => 8,
+            Self::FnSig => 9,
+            Self::AdtSig => 10,
+            Self::TraitSig => 11,
+            Self::ImplHead => 12,
+            Self::Block => 13,
+            Self::MatchArm => 14,
+            Self::Closure => 15,
+            Self::Async => 16,
+            Self::UsingClause => 17,
+            Self::Refine => 18,
+            Self::Machine => 19,
+            Self::Bind => 20,
+            Self::Name => 21,
+            Self::Literal => 22,
+            Self::Call => 23,
+            Self::Binary => 24,
+            Self::Unary => 25,
+            Self::Return => 26,
+            Self::If => 27,
+            Self::Loop => 28,
+            Self::Match => 29,
+            Self::Borrow => 30,
+            Self::Field => 31,
+            Self::Index => 32,
+            Self::Assign => 33,
+            Self::Await => 34,
+            Self::LazyBody => 35,
+            Self::Pattern => 36,
+            Self::Array => 37,
+            Self::Slice => 38,
+            Self::Range => 39,
+            Self::Try => 40,
+            Self::PointerType => 41,
+            Self::Cast => 42,
+            Self::Capability => 43,
+            Self::Generic => 44,
+            Self::Where => 45,
+            Self::MatchGuard => 46,
+            Self::MethodCall => 47,
+            Self::Receiver => 48,
+            Self::Tuple => 49,
+            Self::Record => 50,
+            Self::RecordField => 51,
+            Self::PatternField => 52,
+        }
+    }
+
+    pub fn from_byte(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Token),
+            1 => Some(Self::Syntax),
+            2 => Some(Self::Item),
+            3 => Some(Self::Mod),
+            4 => Some(Self::Use),
+            5 => Some(Self::Glob),
+            6 => Some(Self::MacroCall),
+            7 => Some(Self::Attr),
+            8 => Some(Self::CfgGate),
+            9 => Some(Self::FnSig),
+            10 => Some(Self::AdtSig),
+            11 => Some(Self::TraitSig),
+            12 => Some(Self::ImplHead),
+            13 => Some(Self::Block),
+            14 => Some(Self::MatchArm),
+            15 => Some(Self::Closure),
+            16 => Some(Self::Async),
+            17 => Some(Self::UsingClause),
+            18 => Some(Self::Refine),
+            19 => Some(Self::Machine),
+            20 => Some(Self::Bind),
+            21 => Some(Self::Name),
+            22 => Some(Self::Literal),
+            23 => Some(Self::Call),
+            24 => Some(Self::Binary),
+            25 => Some(Self::Unary),
+            26 => Some(Self::Return),
+            27 => Some(Self::If),
+            28 => Some(Self::Loop),
+            29 => Some(Self::Match),
+            30 => Some(Self::Borrow),
+            31 => Some(Self::Field),
+            32 => Some(Self::Index),
+            33 => Some(Self::Assign),
+            34 => Some(Self::Await),
+            35 => Some(Self::LazyBody),
+            36 => Some(Self::Pattern),
+            37 => Some(Self::Array),
+            38 => Some(Self::Slice),
+            39 => Some(Self::Range),
+            40 => Some(Self::Try),
+            41 => Some(Self::PointerType),
+            42 => Some(Self::Cast),
+            43 => Some(Self::Capability),
+            44 => Some(Self::Generic),
+            45 => Some(Self::Where),
+            46 => Some(Self::MatchGuard),
+            47 => Some(Self::MethodCall),
+            48 => Some(Self::Receiver),
+            49 => Some(Self::Tuple),
+            50 => Some(Self::Record),
+            51 => Some(Self::RecordField),
+            52 => Some(Self::PatternField),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    ItemKind {
-        Fn = 0, Struct = 1, Enum = 2, Union = 3, Trait = 4,
-        Impl = 5, Mod = 6, Use = 7, Const = 8, Static = 9,
-        Type = 10, MacroDef = 11, MacroCall = 12, ExternBlock = 13, ExternCrate = 14,
-        Variant = 15, Field = 16, MacroRules = 17, TraitAlias = 18, Machine = 19,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ItemKind {
+    Fn = 0,
+    Struct = 1,
+    Enum = 2,
+    Union = 3,
+    Trait = 4,
+    Impl = 5,
+    Mod = 6,
+    Use = 7,
+    Const = 8,
+    Static = 9,
+    Type = 10,
+    MacroDef = 11,
+    MacroCall = 12,
+    ExternBlock = 13,
+    ExternCrate = 14,
+    Variant = 15,
+    Field = 16,
+    MacroRules = 17,
+    TraitAlias = 18,
+    Machine = 19,
+}
+
+impl ItemKind {
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Fn => 0,
+            Self::Struct => 1,
+            Self::Enum => 2,
+            Self::Union => 3,
+            Self::Trait => 4,
+            Self::Impl => 5,
+            Self::Mod => 6,
+            Self::Use => 7,
+            Self::Const => 8,
+            Self::Static => 9,
+            Self::Type => 10,
+            Self::MacroDef => 11,
+            Self::MacroCall => 12,
+            Self::ExternBlock => 13,
+            Self::ExternCrate => 14,
+            Self::Variant => 15,
+            Self::Field => 16,
+            Self::MacroRules => 17,
+            Self::TraitAlias => 18,
+            Self::Machine => 19,
+        }
+    }
+
+    pub fn from_byte(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Fn),
+            1 => Some(Self::Struct),
+            2 => Some(Self::Enum),
+            3 => Some(Self::Union),
+            4 => Some(Self::Trait),
+            5 => Some(Self::Impl),
+            6 => Some(Self::Mod),
+            7 => Some(Self::Use),
+            8 => Some(Self::Const),
+            9 => Some(Self::Static),
+            10 => Some(Self::Type),
+            11 => Some(Self::MacroDef),
+            12 => Some(Self::MacroCall),
+            13 => Some(Self::ExternBlock),
+            14 => Some(Self::ExternCrate),
+            15 => Some(Self::Variant),
+            16 => Some(Self::Field),
+            17 => Some(Self::MacroRules),
+            18 => Some(Self::TraitAlias),
+            19 => Some(Self::Machine),
+            _ => None,
+        }
     }
 }
 

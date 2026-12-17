@@ -42,7 +42,7 @@ fn round_trips(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 /// The invariant: `parse(print(values))` is `values` with its trailing zeros cut.
 #[test]
 fn print_then_parse_is_the_values_cut() {
-    crate::check(Config::cases(300), |tape| round_trips(tape, Plant::None));
+    crate::check_prop(Config::cases(300), |tape| round_trips(tape, Plant::None));
 }
 
 #[test]

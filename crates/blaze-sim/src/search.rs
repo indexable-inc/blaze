@@ -333,9 +333,8 @@ impl core::fmt::Display for Broke {
     }
 }
 
-/// One part of a [`broke!`](crate::broke) message, written on demand: the closure the macro
-/// builds over each argument.
-#[doc(hidden)]
+/// One message fragment for [`Broke::oracle_parts`] or [`Broke::harness_parts`].
+/// Each closure writes to the same output, once, in slice order.
 pub type SaidPart<'a> = &'a dyn Fn(&mut dyn blaze_text::Put);
 
 #[doc(hidden)]
@@ -371,18 +370,28 @@ pub fn said(parts: &[SaidPart<'_>]) -> String {
 #[macro_export]
 macro_rules! broke {
     (oracle: $($part:expr),+ $(,)?) => {
-        $crate::Broke::Oracle($crate::search::said(&[
+        $crate::Broke::oracle_parts(&[
             $(&|o: &mut dyn $crate::search::__Put| $crate::search::__Show::show(&$part, o)),+
-        ]))
+        ])
     };
     (harness: $($part:expr),+ $(,)?) => {
-        $crate::Broke::Harness($crate::search::said(&[
+        $crate::Broke::harness_parts(&[
             $(&|o: &mut dyn $crate::search::__Put| $crate::search::__Show::show(&$part, o)),+
-        ]))
+        ])
     };
 }
 
 impl Broke {
+    /// Build a finding from writers, e.g. `Broke::oracle_parts(&[&|out| out.put_str("lost row")])`.
+    pub fn oracle_parts(parts: &[SaidPart<'_>]) -> Self {
+        Self::Oracle(said(parts))
+    }
+
+    /// Build a harness failure from the same ordered writers as [`Self::oracle_parts`].
+    pub fn harness_parts(parts: &[SaidPart<'_>]) -> Self {
+        Self::Harness(said(parts))
+    }
+
     /// The oracle's finding from text already written, a blaze-own `String<A>` (blaze-text's
     /// `text_in(alloc, |out| ..)`) or a `&str`, in place of `Broke::Oracle(format!(..))`, which
     /// goes through `core::fmt`. Cost: one copy of the text into the failure's own `String`,

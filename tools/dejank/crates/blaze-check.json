@@ -151,6 +151,15 @@
         "crates/blaze-check/src/path/schedules.rs",
         "crates/blaze-check/src/explore/search/tests.rs"
       ]
+    },
+    {
+      "lane": "H506",
+      "summary": "Inlined __thread_local_inner! into thread_local! and exposed blaze_check::thread_local_slot.",
+      "mechanism": "The public const function replaces the hidden LocalKey::__new constructor. Both initializer forms share one expansion that pairs native TLS with the model initializer. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-check/src/lib.rs",
+        "crates/blaze-check/src/thread.rs"
+      ]
     }
   ],
   "open": [],
@@ -165,6 +174,7 @@
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932).",
     "H312 safe-by-default audit hardened 17 concurrency-checker modules while preserving finding-unwind diagnostic reporting (static review only).",
     "H373 removed scheduler, memory, coroutine and test casts while preserving the model checker interfaces.",
-    "H441 leaves thread_local! and __thread_local_inner! for blaze-reclaim. The checker uses std threads, collections and unwind-based findings. Builder::check and History::record/check have workspace callers. No public stored Vec signature or numeric cast found."
+    "H441 leaves thread_local! and __thread_local_inner! for blaze-reclaim. The checker uses std threads, collections and unwind-based findings. Builder::check and History::record/check have workspace callers. No public stored Vec signature or numeric cast found.",
+    "H506 found no external callers of __thread_local_inner! and removed it. Only thread_local! remains. blaze-reclaim has three invocations under cfg(blaze_check), one each in crates/blaze-reclaim/src/model.rs:234 (direct), crates/blaze-reclaim/src/sync.rs:24 (imported) and crates/blaze-reclaim/src/lib.rs:206 (via sync)."
   ]
 }

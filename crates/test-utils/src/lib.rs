@@ -1,8 +1,8 @@
 //! Testing utilities for the crates that came from rust-analyzer (parser, syntax, rustc_lexer,
 //! blaze-fmt, blaze-graph), each a dev-dependency only; no shipped binary reaches this crate.
 //!
-//! * Snapshot tests: [`expect!`] and [`expect_file!`] ([`expect`]).
-//! * Rich text comparison, which outputs a diff: [`assert_eq_text!`].
+//! * Snapshot tests: [`expect_text`] and [`expect_file_at`] in the [`mod@expect`] module.
+//! * Rich text comparison, which outputs a diff: [`assert_eq_text_fn`].
 //! * A range marked by two `$0` markers in a fixture string: [`extract_range`].
 //! * The workspace root ([`repo_root`]), the benchmarks' inputs ([`bench_fixture`]) and a
 //!   benchmark's timer ([`bench`]).
@@ -24,36 +24,56 @@ use blaze_text_size::{TextRange, TextSize};
 
 pub use crate::diff::{Chunk, diff as __diff};
 
-pub use crate::expect::{Expect, ExpectFile};
+pub use crate::expect::{Expect, ExpectFile, expect_file_at, expect_text};
 
 const CURSOR_MARKER: &str = "$0";
 
-/// Asserts that two strings are equal, otherwise displays a rich diff between them.
-///
-/// The diff shows changes from the "original" left string to the "actual" right string.
-///
-/// All arguments starting from and including the 3rd one are passed to
-/// `eprintln!()` macro in case of text inequality.
+/// Compares text exactly, including whitespace, and reports differences at the caller.
+#[track_caller]
+pub fn assert_eq_text_fn(expected: &str, actual: &str) {
+    if expected != actual {
+        assert_eq_text_impl(expected, actual, None);
+    }
+}
+
+/// Shared failure path for the function and exported macro.
+#[doc(hidden)]
+#[cold]
+#[track_caller]
+#[expect(clippy::print_stderr, reason = "text diffs belong on stderr")]
+pub fn assert_eq_text_impl(left: &str, right: &str, context: Option<core::fmt::Arguments<'_>>) -> ! {
+    eprintln!("Text differs at {}", core::panic::Location::caller());
+    if left.trim() == right.trim() {
+        eprintln!("Left:\n{left:?}\n\nRight:\n{right:?}\n\nWhitespace difference\n");
+    } else {
+        eprintln!(
+            "Left:\n{}\n\nRight:\n{}\n\nDiff:\n{}\n",
+            format_diff(vec![Chunk::Equal(left)]),
+            format_diff(vec![Chunk::Equal(right)]),
+            format_diff(__diff(left, right)),
+        );
+    }
+    if let Some(context) = context {
+        eprintln!("{context}");
+    }
+    panic!("text differs");
+}
+
+/// Like [`assert_eq_text_fn`], with optional formatting arguments evaluated only on failure.
 #[macro_export]
 macro_rules! assert_eq_text {
-    ($left:expr, $right:expr) => {
-        $crate::assert_eq_text!($left, $right,)
+    ($left:expr, $right:expr $(,)?) => {
+        $crate::assert_eq_text_fn(&$left, &$right)
     };
-    ($left:expr, $right:expr, $($tt:tt)*) => {{
+    ($left:expr, $right:expr, $($tt:tt)+) => {{
         let left = $left;
         let right = $right;
         if left != right {
-            if left.trim() == right.trim() {
-                std::eprintln!("Left:\n{:?}\n\nRight:\n{:?}\n\nWhitespace difference\n", left, right);
-            } else {
-                let diff = $crate::__diff(&left, &right);
-                std::eprintln!("Left:\n{}\n\nRight:\n{}\n\nDiff:\n{}\n",
-                    $crate::format_diff(std::vec![$crate::Chunk::Equal(&left)]),
-                    $crate::format_diff(std::vec![$crate::Chunk::Equal(&right)]),
-                    $crate::format_diff(diff));
-            }
-            std::eprintln!($($tt)*);
-            panic!("text differs");
+            $crate::assert_eq_text_impl(
+                &left,
+                &right,
+                ::core::option::Option::Some(::core::format_args!($($tt)+)),
+            );
         }
     }};
 }
@@ -169,6 +189,19 @@ pub fn bench(label: &'static str) -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_assertions_accept_borrowed_strings() {
+        let expected = String::from("  λ  ");
+        assert_eq_text_fn(&expected, "  λ  ");
+        expect_text(&expected, "  λ  ");
+    }
+
+    #[test]
+    #[should_panic(expected = "text differs")]
+    fn exact_comparison_reports_whitespace_changes() {
+        assert_eq_text_fn("λ", "λ\n");
+    }
 
     #[test]
     fn marker_offsets_count_bytes_and_do_not_rescan_joined_text() {
