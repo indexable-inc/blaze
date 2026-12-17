@@ -478,6 +478,74 @@ impl Meta {
 }
 
 
+/// Replace a whole file beneath `dir`. A single-component path uses `dir` itself.
+/// On Linux and macOS the native world's root must exist. The worker creates
+/// missing subdirectories and an exclusive sibling, syncs its bytes, closes
+/// it, renames it over the destination and syncs the parent. Other drivers
+/// own the same operation through [`Effect::Write`]. Windows requires a
+/// portable name for the directory and file to exclude device aliases and
+/// alternate data streams. The Windows IOCP driver removes its temporary file
+/// on ordinary errors but can leave it behind on panic. A failed directory
+/// sync or stopped wait can be reported after the new name has become visible.
+pub fn write_atomic(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, data: &[u8]) -> Result<(), FsError> {
+    let name = dir.beneath(path);
+    #[cfg(target_os = "windows")]
+    crate::path::SafeRelPath::parse(name.as_str()).map_err(|err| driver_error(FsOp::Publish, &name, &err))?;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if dir.io.is_native_driver() {
+        let root = dir.io.native_root_dir()
+            .ok_or_else(|| FsError::new(FsOp::Publish, &name, FsKind::NoRootDescriptor))?;
+        return publish_native(cx, dir, crate::rt::IoRoot::Pinned(&root), &name, data, true);
+    }
+
+    // The simulation's whole-file effect creates missing parents directly.
+    // Check the entire path, including a narrowed directory's own prefix.
+    if dir.io.is_sim() {
+        let root = Fs::new(dir.io.share()).root();
+        match root.check_confined_leaf(cx, FsOp::Publish, &name, &Path::of(name.share()))? {
+            Some(EntryKind::File | EntryKind::Gone | EntryKind::Link) => {}
+            Some(EntryKind::Dir) => return Err(FsError::new(FsOp::Publish, &name, FsKind::IsADirectory)),
+            Some(EntryKind::Other | EntryKind::Unknown) | None => {
+                return Err(FsError::new(FsOp::Publish, &name, FsKind::Confined(Confined::NotADirectory)));
+            }
+        }
+    }
+    let len = u64::try_from(data.len()).map_err(|err| driver_error(FsOp::Publish, &name, &err))?;
+    within(&dir.io, dir.quota.as_deref(), FsOp::Publish, &name, len, || {
+        // alloc: the driver owns the payload until the effect completes.
+        let bytes = data.to_vec();
+        let file = name.share();
+        match call(&dir.io, cx, FsOp::Publish, &name, |tag| Effect::Write { file, bytes, tag })? {
+            Done::Written => {
+                dir.io.waited_for_device();
+                dir.io.names_synced();
+                Ok(())
+            }
+            done => Err(unexpected(FsOp::Publish, &name, done)),
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_native(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    root: crate::rt::IoRoot<'_>,
+    name: &FileName,
+    data: &[u8],
+    synced: bool,
+) -> Result<(), FsError> {
+    let len = u64::try_from(data.len()).map_err(|err| driver_error(FsOp::Publish, name, &err))?;
+    within(&dir.io, dir.quota.as_deref(), FsOp::Publish, name, len, || {
+        dir.io.stamp_native_publish(name, data, synced);
+        crate::rt::publish_off_thread(cx, root, name.as_str(), data, synced).map_err(|err| match err {
+            crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, name, FsKind::Stopped(s)),
+            crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, name, &msg),
+        })
+    })
+}
+
 /// An exclusive file lock acquired through [`Dir::lock_exclusive`]: call [`FileLock::unlock`] on
 /// the result-bearing path so unlock failures surface as typed [`FsError`]s; `Drop` performs a
 /// bounded fallback unlock only if the lock was dropped early (e.g. on error/unwind).
@@ -579,10 +647,7 @@ impl FileLock {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             FileLockKind::Native(native) => {
                 let name = self.dir.beneath(path);
-                crate::rt::publish_under_lock_off_thread(cx, native, name.as_str(), whole, false).map_err(|err| match err {
-                    crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
-                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
-                })
+                publish_native(cx, &self.dir, crate::rt::IoRoot::Locked(native), &name, whole, false)
             }
         }
     }
@@ -596,10 +661,7 @@ impl FileLock {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             FileLockKind::Native(native) => {
                 let name = self.dir.beneath(path);
-                crate::rt::publish_under_lock_off_thread(cx, native, name.as_str(), whole, true).map_err(|err| match err {
-                    crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
-                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
-                })
+                publish_native(cx, &self.dir, crate::rt::IoRoot::Locked(native), &name, whole, true)
             }
         }
     }

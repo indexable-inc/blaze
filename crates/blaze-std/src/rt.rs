@@ -1162,6 +1162,7 @@ enum RtIgnore {
     AttemptSignalPark,
     ReaperWait,
     ReaperUnlock,
+    UnwindUnlink,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1176,6 +1177,9 @@ impl crate::error::Why for RtIgnore {
             }
             RtIgnore::ReaperUnlock => {
                 "reaper-unlock: retired lock fd already closed; unlock failure cannot be reported to dropped owner"
+            }
+            RtIgnore::UnwindUnlink => {
+                "unwind-unlink: the publishing worker is unwinding and cannot return an unlink error"
             }
         }
     }
@@ -3036,56 +3040,34 @@ fn open_existing_file_beneath_no_symlink(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn create_exclusive_file_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, blaze_sys::Errno> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::CLOSE_ON_EXEC;
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(flags, 0o600, resolve);
-    let bytes = leaf.as_bytes();
-    if bytes.is_empty() || bytes.len() >= 256 || bytes.contains(&0) {
-        return Err(blaze_sys::Errno::Inval);
-    }
-    let mut buf = [0u8; 256];
-    let Some(dst) = buf.get_mut(..bytes.len()) else {
-        return Err(blaze_sys::Errno::Inval);
-    };
-    dst.copy_from_slice(bytes);
-    let Some(slice) = buf.get(..=bytes.len()) else {
-        return Err(blaze_sys::Errno::Inval);
-    };
-    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(slice) else {
-        return Err(blaze_sys::Errno::Inval);
-    };
-    retry_intr(|| openat2(parent, blaze_sys::Path::new(cstr), &how))
-}
-
-#[cfg(target_os = "macos")]
-fn create_exclusive_file_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    leaf: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, blaze_sys::Errno> {
-    use blaze_sys::posix::io::{OpenFlags, openat};
-    let flags = locked_open_flags() | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
-    let bytes = leaf.as_bytes();
-    if bytes.is_empty() || bytes.len() >= 256 || bytes.contains(&0) {
-        return Err(blaze_sys::Errno::Inval);
-    }
-    let mut buf = [0u8; 256];
-    let Some(dst) = buf.get_mut(..bytes.len()) else {
-        return Err(blaze_sys::Errno::Inval);
-    };
-    dst.copy_from_slice(bytes);
-    let Some(slice) = buf.get(..=bytes.len()) else {
-        return Err(blaze_sys::Errno::Inval);
-    };
-    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(slice) else {
-        return Err(blaze_sys::Errno::Inval);
-    };
-    retry_intr(|| openat(parent, blaze_sys::Path::new(cstr), flags, 0o600))
+) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
+    with_component_cstr(leaf, |path| {
+        #[cfg(target_os = "linux")]
+        let opened = {
+            use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
+            let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::CLOSE_ON_EXEC;
+            let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
+            let how = OpenHow::new(flags, 0o600, resolve);
+            retry_intr(|| openat2(parent, path, &how))
+        };
+        #[cfg(target_os = "macos")]
+        let opened = {
+            use blaze_sys::posix::io::{OpenFlags, openat};
+            let flags = locked_open_flags() | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
+            retry_intr(|| openat(parent, path, flags, 0o600))
+        };
+        match opened {
+            Ok(fd) => Ok(Some(fd)),
+            // A single leaf beneath an open parent can only encounter a
+            // symlink at the candidate itself. Leave that name untouched.
+            Err(blaze_sys::Errno::Exist | blaze_sys::Errno::Loop) => Ok(None),
+            Err(errno) => Err(lock_err_errno(LockStep::OpenTemp, errno)),
+        }
+    })
 }
 
 /// Planted bug for deterministic interleaving tests of [`LockedIoHandshake`].
@@ -3153,10 +3135,29 @@ impl<R: Send + 'static> LockedIoHandshake<R> {
     }
 }
 
+/// A locked operation must keep its lock alive until completion. A standalone
+/// publish only needs the pinned root and the same bounded worker pool.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy)]
+pub(crate) enum IoRoot<'a> {
+    Locked(&'a NativeLock),
+    Pinned(&'a blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<'a> IoRoot<'a> {
+    fn directory(self) -> &'a blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>> {
+        match self {
+            Self::Locked(lock) => &lock.root_dir,
+            Self::Pinned(root) => root,
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_locked_io_off_thread<R, F>(
     cx: &crate::cx::Cx,
-    lock: &NativeLock,
+    root: IoRoot<'_>,
     op: F,
 ) -> Result<R, NativeLockErr>
 where
@@ -3172,15 +3173,18 @@ where
     if let Err(stopped) = cx.stopped_by(cx.io().now()) {
         return Err(NativeLockErr::Stopped(stopped));
     }
-    let Some(locked_fd) = lock.fd.as_ref() else {
-        return Err(lock_err_static(LockFault::AlreadyUnlocked));
+    let locked_fd = match root {
+        IoRoot::Locked(lock) => Some(lock.fd.as_ref().ok_or_else(|| lock_err_static(LockFault::AlreadyUnlocked))?),
+        IoRoot::Pinned(_) => None,
     };
     let prev = ACTIVE_LOCKED_IO.fetch_add(1, Ordering::AcqRel);
     if prev >= MAX_LOCK_WORKERS {
         ACTIVE_LOCKED_IO.fetch_sub(1, Ordering::AcqRel);
         return Err(lock_err_static(LockFault::LockedIoWorkersFull));
     }
-    locked_fd.in_flight.fetch_add(1, Ordering::AcqRel);
+    if let Some(fd) = locked_fd {
+        fd.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
 
     // Panic-only safety net: on normal completion `disarm_for_handshake()` drops `locked` and
     // transfers counter decrement + completion publication to `LockedIoHandshake::complete_with_hook`.
@@ -3211,15 +3215,15 @@ where
     }
 
     // The world's heap (D120): the worker may outlive this call holding them.
-    let alloc = lock.root_dir.alloc;
+    let alloc = root.directory().alloc;
     let signal = blaze_own::Arc::new_in(AttemptSignal::new(), alloc);
     let cancelled = blaze_own::Arc::new_in(AtomicBool::new(false), alloc);
-    let slot: blaze_own::Arc<AtomicSlot<Result<R, LockIoError>>, blaze_own::SharedAlloc<'static>> =
+    let slot: blaze_own::Arc<AtomicSlot<std::thread::Result<Result<R, LockIoError>>>, blaze_own::SharedAlloc<'static>> =
         blaze_own::Arc::new_in(AtomicSlot::empty(), alloc);
 
-    let root_w = blaze_own::Share::share(&lock.root_dir);
-    let locked_w = blaze_own::Share::share(locked_fd);
-    let in_flight_w = blaze_own::Share::share(&locked_fd.in_flight);
+    let root_w = blaze_own::Share::share(root.directory());
+    let locked_w = locked_fd.map(blaze_own::Share::share);
+    let in_flight_w = locked_fd.map(|fd| blaze_own::Share::share(&fd.in_flight));
     let signal_w = blaze_own::Share::share(&signal);
     let cancelled_w = blaze_own::Share::share(&cancelled);
     let slot_w = blaze_own::Share::share(&slot);
@@ -3227,9 +3231,17 @@ where
     let spawned = self::std::thread::Builder::new()
         .name(self::std::string::String::from("bstd-locked-io"))
         .spawn(move || {
-            let mut guards = WorkerGuards { locked: Some(locked_w), signal: blaze_own::Share::share(&signal_w), armed: true };
-            let res = op(&root_w, &cancelled_w);
+            let mut guards = WorkerGuards { locked: locked_w, signal: blaze_own::Share::share(&signal_w), armed: true };
+            // Publish an unwind through the same handshake. Waking an empty
+            // slot alone would strand a caller with no deadline.
+            let res = catch_unwind(core::panic::AssertUnwindSafe(|| op(&root_w, &cancelled_w)));
             guards.disarm_for_handshake();
+            let Some(in_flight_w) = in_flight_w else {
+                ACTIVE_LOCKED_IO.fetch_sub(1, Ordering::AcqRel);
+                slot_w.put(res);
+                signal_w.notify();
+                return;
+            };
             let handshake = LockedIoHandshake::new(
                 in_flight_w,
                 &ACTIVE_LOCKED_IO,
@@ -3240,14 +3252,19 @@ where
             handshake.complete_with_hook(res, || {});
         });
     if spawned.is_err() {
-        locked_fd.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if let Some(fd) = locked_fd {
+            fd.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
         ACTIVE_LOCKED_IO.fetch_sub(1, Ordering::AcqRel);
         return Err(lock_err_static(LockFault::LockedIoSpawnFailed));
     }
 
     loop {
         if let Some(res) = slot.take() {
-            return res.map_err(NativeLockErr::Driver);
+            return match res {
+                Ok(result) => result.map_err(NativeLockErr::Driver),
+                Err(payload) => resume_unwind(payload),
+            };
         }
         if let Err(stopped) = cx.stopped_by(cx.io().now()) {
             cancelled.store(true, Ordering::Release);
@@ -3271,7 +3288,7 @@ pub(crate) fn read_bounded_under_lock_off_thread<'a>(
 ) -> Result<NativeBoundedRead<'a>, NativeLockErr> {
     // In the world's heap: the worker that reads it may outlive this call.
     let rel_owned = blaze_own::String::from_str_in(rel, lock.root_dir.alloc);
-    let shared = run_locked_io_off_thread(cx, lock, move |root_dir, cancelled| {
+    let shared = run_locked_io_off_thread(cx, IoRoot::Locked(lock), move |root_dir, cancelled| {
         read_bounded_under_lock_sync(root_dir, rel_owned.as_str(), max_bytes, single_read_plant, cancelled)
             .map_err(LockIoError::from)
     })?;
@@ -3398,24 +3415,27 @@ fn sync_dir_for_publish(
     }
 }
 
-/// Atomically publishes `whole` at `rel` strictly beneath `lock.root_dir.fd()` on a bounded
-/// off-thread worker that honors `cx` deadline/cancellation, sharing the exact opened directory
-/// inode holding the flock. When `synced` is `true`, syncs file bytes before rename and parent
-/// directory after; when `false`, performs no device sync (`Durable::No`).
+/// Atomically publishes `whole` beneath the pinned root on a bounded worker
+/// honoring `cx` cancellation. Synced writes flush the file before rename
+/// and the parent directory afterwards.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn publish_under_lock_off_thread(
+pub(crate) fn publish_off_thread(
     cx: &crate::cx::Cx,
-    lock: &NativeLock,
+    root: IoRoot<'_>,
     rel: &str,
     whole: &[u8],
     synced: bool,
 ) -> Result<(), NativeLockErr> {
     // In the world's heap: the worker that writes them may outlive this call.
-    let alloc = lock.root_dir.alloc;
+    let alloc = root.directory().alloc;
     let rel_owned = blaze_own::String::from_str_in(rel, alloc);
     let mut whole_owned = blaze_own::Vec::with_capacity_in(whole.len(), alloc);
     whole_owned.extend_from_slice(whole);
-    run_locked_io_off_thread(cx, lock, move |root_dir, cancelled| {
+    let verify_root = matches!(root, IoRoot::Pinned(_));
+    run_locked_io_off_thread(cx, root, move |root_dir, cancelled| {
+        if verify_root {
+            root_dir.opened_and_verified()?;
+        }
         publish_under_lock_sync(root_dir, rel_owned.as_str(), whole_owned.as_slice(), synced, cancelled)
     })
 }
@@ -3446,6 +3466,9 @@ fn publish_under_lock_sync(
         }
         let cur = owned_dir.as_ref().map_or(root_fd, |d| d.fd());
         let next = open_dir_beneath_no_symlink(cur, part)?;
+        // A child may have just been created here or by a concurrent
+        // writer. Sync its name before releasing the parent descriptor.
+        sync_dir_for_publish(cur, synced)?;
         owned_dir = Some(next);
     }
     let Some(leaf_name) = leaf else {
@@ -3455,82 +3478,80 @@ fn publish_under_lock_sync(
     let pid = self::std::process::id();
     // `.tmp.<u32>.<u64>` is at most 36 bytes: the name is made in place, never on a heap.
     let mut tmp_buf = [0u8; 64];
-    let mut tmp_len = 0usize;
-    let mut tmp_fd: Option<blaze_sys::posix::io::OwnedFd> = None;
     for _ in 0..64u32 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = machine::fmt_into(&mut tmp_buf, format_args!(".tmp.{pid}.{seq}"));
-        tmp_len = name.len();
-        match create_exclusive_file_beneath_no_symlink(parent_fd, name) {
-            Ok(fd) => {
-                tmp_fd = Some(fd);
-                break;
-            }
-            Err(blaze_sys::Errno::Exist) => continue,
-            Err(errno) => return Err(lock_err_errno(LockStep::OpenTemp, errno).into()),
+        // A caller may itself be publishing a temporary-looking name.
+        if name.eq_ignore_ascii_case(leaf_name) {
+            continue;
         }
-    }
-    let Some(fd) = tmp_fd else {
-        return Err(LockFault::TempNamesTaken.into());
-    };
-    let tmp_name = tmp_buf.get(..tmp_len).and_then(|it| core::str::from_utf8(it).ok()).ok_or(LockFault::BadComponent)?;
-    let unlink_tmp = |name: &str| -> Result<(), LockFault> {
-        with_component_cstr(name, |cpath| {
-            blaze_sys::posix::proc::unlink_at(
-                parent_fd,
-                cpath,
-                blaze_sys::posix::proc::Unlink::File,
-            )
-            .map_err(|e| lock_err_errno(LockStep::UnlinkTemp, e))
-        })
-    };
-    let mut written = 0usize;
-    while written < whole.len() {
-        if cancelled.load(Ordering::Acquire) {
+        let Some(fd) = create_exclusive_file_beneath_no_symlink(parent_fd, name)? else { continue };
+        let mut guard = TempFileGuard { parent: parent_fd, name: Some(name) };
+        let publish = || -> Result<(), LockFault> {
+            let mut remaining = whole;
+            while !remaining.is_empty() {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(LockFault::Cancelled(LockedOp::Publish));
+                }
+                let n = retry_intr(|| blaze_sys::posix::io::write(fd.fd(), remaining))
+                    .map_err(|errno| lock_err_errno(LockStep::WriteTemp, errno))?;
+                if n == 0 {
+                    return Err(LockFault::ZeroByteWrite);
+                }
+                remaining = remaining.get(n..)
+                    .ok_or_else(|| lock_err_errno(LockStep::WriteTemp, blaze_sys::Errno::Overflow))?;
+            }
+            sync_file_for_publish(fd.fd(), synced)?;
             drop(fd);
-            let cleanup = unlink_tmp(tmp_name);
-            return Err(combine_io_and_cleanup(LockFault::Cancelled(LockedOp::Publish), cleanup));
-        }
-        let Some(chunk) = whole.get(written..) else {
-            break;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LockFault::CancelledBeforeRename);
+            }
+            with_component_cstr(name, |from| {
+                with_component_cstr(leaf_name, |to| {
+                    retry_intr(|| blaze_sys::posix::proc::rename_at(parent_fd, from, parent_fd, to))
+                        .map_err(|e| lock_err_errno(LockStep::Rename, e))
+                })
+            })
         };
-        match blaze_sys::posix::io::write(fd.fd(), chunk) {
-            Ok(0) => {
-                drop(fd);
-                let cleanup = unlink_tmp(tmp_name);
-                return Err(combine_io_and_cleanup(LockFault::ZeroByteWrite, cleanup));
-            }
-            Ok(n) => written += n,
-            Err(blaze_sys::Errno::Intr) => continue,
-            Err(errno) => {
-                drop(fd);
-                let cleanup = unlink_tmp(tmp_name);
-                return Err(combine_io_and_cleanup(lock_err_errno(LockStep::WriteTemp, errno), cleanup));
-            }
+        if let Err(error) = publish() {
+            return Err(combine_io_and_cleanup(error, guard.cleanup()));
+        }
+        guard.defuse();
+        return sync_dir_for_publish(parent_fd, synced).map_err(LockIoError::from);
+    }
+    Err(LockFault::TempNamesTaken.into())
+}
+
+/// Armed only after an exclusive open. Normal failures report any unlink
+/// error alongside the original failure. Unwinding still attempts the unlink.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct TempFileGuard<'a> {
+    parent: blaze_sys::Fd,
+    name: Option<&'a str>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl TempFileGuard<'_> {
+    fn defuse(&mut self) {
+        self.name = None;
+    }
+
+    fn cleanup(&mut self) -> Result<(), LockFault> {
+        let Some(name) = self.name.take() else { return Ok(()) };
+        with_component_cstr(name, |path| {
+            retry_intr(|| blaze_sys::posix::proc::unlink_at(self.parent, path, blaze_sys::posix::proc::Unlink::File))
+                .map_err(|e| lock_err_errno(LockStep::UnlinkTemp, e))
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup() {
+            crate::error::ignored(error, RtIgnore::UnwindUnlink);
         }
     }
-    if let Err(err) = sync_file_for_publish(fd.fd(), synced) {
-        drop(fd);
-        let cleanup = unlink_tmp(tmp_name);
-        return Err(combine_io_and_cleanup(err, cleanup));
-    }
-    drop(fd);
-    if cancelled.load(Ordering::Acquire) {
-        let cleanup = unlink_tmp(tmp_name);
-        return Err(combine_io_and_cleanup(LockFault::CancelledBeforeRename, cleanup));
-    }
-    let renamed = with_component_cstr(tmp_name, |from_cpath| {
-        with_component_cstr(leaf_name, |to_cpath| {
-            blaze_sys::posix::proc::rename_at(parent_fd, from_cpath, parent_fd, to_cpath)
-                .map_err(|e| lock_err_errno(LockStep::Rename, e))
-        })
-    });
-    if let Err(err) = renamed {
-        let cleanup = unlink_tmp(tmp_name);
-        return Err(combine_io_and_cleanup(err, cleanup));
-    }
-    sync_dir_for_publish(parent_fd, synced)?;
-    Ok(())
 }
 
 // How the containers only Rust's `std` has hold their type arguments, for `bstd::own`'s walk
@@ -3578,6 +3599,29 @@ mod darwin_open_tests;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn temporary_cleanup_only_removes_a_name_we_created() {
+        use super::{NativeRootDir, TempFileGuard, create_exclusive_file_beneath_no_symlink, std};
+
+        let disk = blaze_core::temp::TempDir::for_test("bstd-exclusive-");
+        let root = NativeRootDir::open(disk.path(), blaze_own::testing::heap().shared()).expect("pin root");
+        let parent = root.opened_fd().expect("root exists");
+        std::fs::write(disk.join("existing"), b"keep").expect("existing file");
+        std::os::unix::fs::symlink("existing", disk.join("link")).expect("plant symlink");
+        for taken in ["existing", "link"] {
+            assert!(create_exclusive_file_beneath_no_symlink(parent, taken).expect("collision").is_none());
+        }
+        assert_eq!(std::fs::read(disk.join("link")).expect("unchanged link").as_slice(), b"keep");
+        {
+            let fd = create_exclusive_file_beneath_no_symlink(parent, "owned").expect("create").expect("fresh");
+            let _guard = TempFileGuard { parent, name: Some("owned") };
+            drop(fd);
+            assert!(disk.join("owned").is_file());
+        }
+        assert_eq!(std::fs::read_dir(disk.path()).expect("list root").count(), 2);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stalled_lock_publication_allows_cancellation_and_worker_cleanup() {

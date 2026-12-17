@@ -1755,6 +1755,26 @@ impl Io {
         self.lock_urgent().changed.get(name).copied().unwrap_or(0)
     }
 
+    /// A pinned-root worker bypasses effect submission. Invalidate earlier
+    /// flush proofs at dispatch just as a stamped whole-file write would.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn stamp_native_publish(&self, name: &FileName, data: &[u8], synced: bool) {
+        let mut world = self.lock_urgent();
+        // Only a recorded trace needs an owned payload. The worker owns the
+        // real write, so stamp the operation without submitting it twice.
+        // alloc: a test's recorded bytes.
+        let bytes = if world.record { data.to_vec() } else { Vec::new() };
+        // clone: the stamped effect's file name, a refcount.
+        let file = name.clone();
+        drop(fast::stamp(&mut world, |tag| {
+            if synced {
+                Effect::Write { file, bytes, tag }
+            } else {
+                Effect::WriteUnsynced { file, bytes, tag }
+            }
+        }));
+    }
+
     /// A number no other call of this world was given: a tag's, taken for a name made beside
     /// another (a publish's temporary file).
     pub(crate) fn fresh(&self) -> u64 {

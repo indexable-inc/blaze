@@ -222,3 +222,58 @@ fn write_synced(cx: &Cx, dir: &Dir<ReadWrite>, at: &Path, bytes: &[u8]) -> Resul
 fn path(raw: &str) -> Path {
     Path::new(raw).expect("a test's path is relative and plain")
 }
+
+#[test]
+fn atomic_write_survives_crash_after_create_replace_and_truncate() {
+    let io = world(333, Plant::None);
+    let cx = root(&io);
+    let dir = io.need_fs().expect("fs").root();
+    let target = path("state");
+    let large = [0xa5u8; 8193];
+    let limited = dir.quota(1);
+    let error = crate::fs::write_atomic(&cx, &limited, &target, &large).expect_err("exceeds quota");
+    assert!(matches!(error.kind, crate::fs::FsKind::OverQuota(_)));
+    assert!(dir.stat(&cx, &target).expect("look for refused file").is_none());
+    for bytes in [b"first".as_slice(), large.as_slice(), b"".as_slice()] {
+        crate::fs::write_atomic(&cx, &dir, &target, bytes).expect("publish state");
+        assert!(io.crash());
+        let mut read = cx.bytes();
+        dir.read_all(&cx, &target, &mut read).expect("state survives crash");
+        assert_eq!(read.as_slice(), bytes);
+    }
+    let child = path("state/child");
+    assert!(crate::fs::write_atomic(&cx, &dir, &child, b"blocked").is_err());
+    assert!(crate::fs::write_atomic(&cx, &dir.subdir(&target), &path("child"), b"blocked").is_err());
+    assert!(dir.stat(&cx, &child).expect("look for refused child").is_none());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn atomic_write_replaces_the_name_and_cleans_up_failed_rename() {
+    use crate::fs::write_atomic;
+
+    let disk = blaze_core::temp::TempDir::for_test("bstd-write-atomic-");
+    let io = crate::test::native(disk.path()).expect("native world");
+    let cx = root(&io);
+    let dir = io.need_fs().expect("fs").root();
+    let target = path("state");
+    write_atomic(&cx, &dir, &target, b"old").expect("create");
+    // A truncate in place would also change this second name for the old inode.
+    std::fs::hard_link(disk.join("state"), disk.join("before")).expect("link old state");
+    let large = [0x5au8; 8193];
+    write_atomic(&cx, &dir, &target, &large).expect("replace");
+    assert_eq!(std::fs::read(disk.join("before")).expect("old state").as_slice(), b"old");
+    assert_eq!(std::fs::read(disk.join("state")).expect("new state").as_slice(), large.as_slice());
+
+    std::fs::create_dir(disk.join("nested")).expect("make parent");
+    write_atomic(&cx, &dir, &path("nested/empty"), b"").expect("empty nested file");
+    assert!(std::fs::read(disk.join("nested/empty")).expect("empty file").is_empty());
+    assert!(write_atomic(&cx, &dir, &path("nested"), b"blocked").is_err());
+    assert!(disk.join("nested/empty").is_file());
+    assert_eq!(dir.own_entries(&cx).expect("list root").len(), 3);
+    let nested = dir.entries(&cx, &path("nested")).expect("list nested").expect("nested still exists");
+    assert_eq!(nested.len(), 1);
+    std::os::unix::fs::symlink("nested", disk.join("alias")).expect("plant directory link");
+    assert!(write_atomic(&cx, &dir, &path("alias/empty"), b"redirected").is_err());
+    assert!(std::fs::read(disk.join("nested/empty")).expect("unchanged target").is_empty());
+}
