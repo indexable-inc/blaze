@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
 
+use core::num::NonZeroU8;
 use core::ops::Range;
 
 use blaze_ids::b3;
@@ -134,22 +135,29 @@ impl Default for InterpConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PointerByte {
-    alloc: u32,
     offset: i64,
+    alloc: u32,
     byte: u8,
-    width: u8,
+    // A stored pointer always has width. Zero encodes absent provenance.
+    width: NonZeroU8,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<Option<PointerByte>>() == 16);
 
 struct Buffer {
     base: u64,
-    alive: bool,
     bytes: Vec<u8>,
     states: Vec<ByteState>,
     provenance: Vec<Option<PointerByte>>,
+    alive: bool,
     readonly: bool,
     is_stack_slot: bool,
     is_static_data: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Buffer>() == 88);
 
 struct ExclusiveSlice {
     alloc: AllocId,
@@ -434,7 +442,7 @@ impl Buffer {
                     if let Some(p) = tag {
                         hash.update(&p.alloc.to_le_bytes());
                         hash.update(&p.offset.to_le_bytes());
-                        hash.update(&[p.byte, p.width]);
+                        hash.update(&[p.byte, p.width.get()]);
                     }
                 }
             }
@@ -731,6 +739,7 @@ impl EvalMem {
         let id = self.queue_data(view, reference, data_bufs, &mut pending, alloc)?;
         let width = view.head.ptr_bits;
         let ptr_len = crate::index(width) / 8;
+        let tag_width = NonZeroU8::new(bounded(u8::try_from(width))?).ok_or(EvalOutcome::OutOfBounds)?;
         while let Some((data, owner)) = pending.pop() {
             for reloc in view.data_relocs_of(data) {
                 let target = self.queue_data(view, RefId(reloc.target), data_bufs, &mut pending, alloc)?;
@@ -748,7 +757,7 @@ impl EvalMem {
                 for (byte, tag) in tags.iter_mut().enumerate() {
                     *tag = Some(PointerByte { alloc: target, offset,
                         byte: bounded(u8::try_from(byte))?,
-                        width: bounded(u8::try_from(width))?,
+                        width: tag_width,
                     });
                 }
             }
@@ -798,7 +807,7 @@ impl EvalMem {
             let provenance = buf.provenance.as_slice().get(range.clone()).ok_or(EvalOutcome::OutOfBounds)?;
             if let Some(&Some(first)) = provenance.first() {
                 if provenance.iter().enumerate().all(|(byte, p)| {
-                    p.is_some_and(|tag| usize::from(tag.byte) == byte && u32::from(tag.width) == bits
+                    p.is_some_and(|tag| usize::from(tag.byte) == byte && u32::from(tag.width.get()) == bits
                         && tag.alloc == first.alloc && tag.offset == first.offset)
                 }) {
                     return Ok(SimVal::Ptr { alloc: first.alloc, offset: first.offset });
@@ -850,7 +859,8 @@ impl EvalMem {
         let ptr = match value {
             SimVal::Ptr { alloc, offset } if matches!(bits, 32 | 64) => {
                 write_bits(&mut bytes, 0, bits, u128::from(self.ptr_addr(alloc, offset)))?;
-                (alloc != u32::MAX).then_some((alloc, offset))
+                let width = NonZeroU8::new(bounded(u8::try_from(bits))?).ok_or(EvalOutcome::OutOfBounds)?;
+                (alloc != u32::MAX).then_some((alloc, offset, width))
             }
             SimVal::Vec { bytes: data, init_mask, .. } => {
                 if byte_mask(range.len()) & !init_mask != 0 {
@@ -875,11 +885,11 @@ impl EvalMem {
         buf.states.as_mut_slice().get_mut(range.clone()).ok_or(EvalOutcome::OutOfBounds)?.fill(state);
         let tags = buf.provenance.as_mut_slice().get_mut(range.clone()).ok_or(EvalOutcome::OutOfBounds)?;
         for (byte, tag) in tags.iter_mut().enumerate() {
-            *tag = if let Some((alloc, offset)) = ptr {
+            *tag = if let Some((alloc, offset, width)) = ptr {
                 Some(PointerByte {
                     alloc, offset,
                     byte: bounded(u8::try_from(byte))?,
-                    width: bounded(u8::try_from(bits))?,
+                    width,
                 })
             } else {
                 None

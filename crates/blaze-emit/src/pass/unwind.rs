@@ -30,6 +30,7 @@
 //! The literal-word form refuses all of it by name: it places no unwind entry.
 
 use core::alloc::Allocator;
+use core::num::NonZeroU32;
 use blaze_own::{Erased, cap::Vec};
 
 use blaze_code::unwind::{Action, Frame, INST, Row};
@@ -47,8 +48,12 @@ use crate::{
 #[derive(Clone, Copy)]
 struct Call {
     at: u32,
-    landing: Option<Block>,
+    /// One-based block index. Zero is reserved for calls without a landing.
+    landing: Option<NonZeroU32>,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<Call>() == 8);
 
 /// The rows a function's calls make, kept in the record form's `Form`.
 #[blaze::linear]
@@ -59,13 +64,14 @@ pub(crate) struct Rows<A: Allocator> {
     /// The resolved rows, in the order of their calls.
     rows: Vec<Row>,
     pub(super) alloc: Erased<A>,
-    /// The block being lowered ([`Pass::block_entry`]).
-    current: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Rows<blaze_own::Alloc<'static>>>() == 88);
 
 impl<A: Allocator> Rows<A> {
     pub(crate) fn new_in(alloc: A) -> Rows<A> {
-        Rows { calls: Vec::new(), cleanup: Vec::new(), rows: Vec::new(), alloc: Erased::new(alloc), current: 0 }
+        Rows { calls: Vec::new(), cleanup: Vec::new(), rows: Vec::new(), alloc: Erased::new(alloc) }
     }
 }
 
@@ -143,13 +149,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         Ok(())
     }
 
-    /// At each block's first byte: the block is noted for its calls' rows; a landing block's one
-    /// parameter, the exception pointer the unwinder put in `x0`, is stored to its cell.
-    pub(super) fn block_entry(&mut self, block: Block) {
+    /// At a landing block's first byte, store the exception pointer from `x0` to its cell.
+    pub(super) fn block_entry(&mut self) {
         let view = self.view;
-        if let Some(form) = self.record.as_deref_mut() {
-            form.unwind.current = block.index();
-        }
+        let block = self.block;
         if view.block_kind(block).is_landing() {
             // `sp` as at the call, lower when it had stacked arguments: put back first
             // (pass/stack.rs); `x0` is untouched by it.
@@ -175,8 +178,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let Some(form) = self.record.as_deref_mut() else { return };
         let rows = &mut form.unwind;
         let landing = match blocks {
-            Some((_, landing)) => Some(landing),
-            None => match rows.cleanup.get(rows.current) {
+            Some((_, landing)) => {
+                let Some(index) = landing.0.checked_add(1).and_then(NonZeroU32::new) else {
+                    self.fail(EmitError::Record { why: "unwind landing block outside the function" });
+                    return;
+                };
+                Some(index)
+            }
+            None => match rows.cleanup.get(self.block.index()) {
                 Some(true) => return,
                 Some(false) => None,
                 None => {
@@ -224,7 +233,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         for call in rows.calls.iter() {
             let row = match call.landing {
                 None => Row { start: call.at, len: INST, landing: 0, action: Action::Continue },
-                Some(block) => {
+                Some(index) => {
+                    let block = Block(index.get() - 1);
                     let action = match view.block_kind(block) {
                         BlockKind::Cleanup => Action::Cleanup,
                         BlockKind::Catch => Action::Catch,

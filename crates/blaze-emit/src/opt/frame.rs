@@ -24,11 +24,16 @@ impl BelowFramePointer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FrameLayout {
-    pub(super) stack_drop: StackDrop,
-    pub(super) below_fp: BelowFramePointer,
-    pub(super) unwind_frame: Option<Frame>,
-    // Includes the FP/LR record. Only the constructors can assemble a layout.
-    pair_count: u16,
+    stack_drop: StackDrop,
+    unwind_frame: Option<Frame>,
+}
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<FrameLayout>() == 8);
+
+fn frame_pairs(frame: Frame) -> u32 {
+    // Include the FP/LR record.
+    1 + frame.x_pairs.count_ones() + frame.d_pairs.count_ones()
 }
 
 impl FrameLayout {
@@ -39,33 +44,41 @@ impl FrameLayout {
     pub(super) fn leaf(stack_drop: u32) -> Self {
         Self {
             stack_drop: StackDrop(stack_drop),
-            below_fp: BelowFramePointer(stack_drop),
             unwind_frame: None,
-            pair_count: 0,
         }
     }
 
     pub(super) fn framed(unwind_frame: Frame, local_bytes: u32, align_pad: u32) -> Option<Self> {
         // A set bit outside the ABI banks would count a pair the prologue never pushes.
         unwind_frame.word().ok()?;
-        let pair_count = 1 + unwind_frame.x_pairs.count_ones() + unwind_frame.d_pairs.count_ones();
-        let saved_pair_bytes = pair_count * 16;
+        let saved_pair_bytes = frame_pairs(unwind_frame) * 16;
         let stack_drop = local_bytes.checked_add(saved_pair_bytes)?.checked_add(align_pad)?;
         Some(Self {
             stack_drop: StackDrop(stack_drop),
-            below_fp: BelowFramePointer(stack_drop - 16),
             unwind_frame: Some(unwind_frame),
-            pair_count: u16::try_from(pair_count).ok()?,
         })
     }
 
+    pub(super) fn stack_drop(self) -> StackDrop {
+        self.stack_drop
+    }
+
+    pub(super) fn unwind_frame(self) -> Option<Frame> {
+        self.unwind_frame
+    }
+
+    pub(super) fn below_fp(self) -> BelowFramePointer {
+        let bytes = self.stack_drop.bytes();
+        BelowFramePointer(if self.unwind_frame.is_some() { bytes - 16 } else { bytes })
+    }
+
     pub(super) fn pair_count(self) -> u32 {
-        u32::from(self.pair_count)
+        self.unwind_frame.map_or(0, frame_pairs)
     }
 
     /// The epilogue restores SP here before popping pairs. Leaves have no FP/LR record.
-    pub(super) fn saved_below_fp(self) -> u16 {
-        self.pair_count.saturating_sub(1) * 16
+    pub(super) fn saved_below_fp(self) -> u32 {
+        self.pair_count().saturating_sub(1) * 16
     }
 }
 
@@ -81,7 +94,7 @@ mod tests {
             let layout = FrameLayout::leaf(bytes);
             assert_eq!(layout.unwind_frame, None);
             assert_eq!(layout.stack_drop.bytes(), bytes);
-            assert_eq!(layout.below_fp.bytes(), bytes);
+            assert_eq!(layout.below_fp().bytes(), bytes);
             assert_eq!(layout.pair_count(), 0);
             assert_eq!(layout.saved_below_fp(), 0);
         }
@@ -97,9 +110,9 @@ mod tests {
                     let layout = must_some_msg(FrameLayout::framed(frame, locals, pad), "valid frame");
                     assert_eq!(layout.unwind_frame, Some(frame));
                     assert_eq!(layout.pair_count(), saved + 1);
-                    assert_eq!(u32::from(layout.saved_below_fp()), saved * 16);
-                    assert_eq!(layout.below_fp.bytes(), locals + saved * 16 + pad);
-                    assert_eq!(layout.stack_drop.bytes(), layout.below_fp.bytes() + 16);
+                    assert_eq!(layout.saved_below_fp(), saved * 16);
+                    assert_eq!(layout.below_fp().bytes(), locals + saved * 16 + pad);
+                    assert_eq!(layout.stack_drop.bytes(), layout.below_fp().bytes() + 16);
                 }
             }
         }

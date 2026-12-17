@@ -5,6 +5,13 @@ use crate::{
     algo::skip_trivia_token,
     ast::{self, BinaryOp, Expr, HasArgList, RangeItem},
 };
+use crate::ast::Expr::{
+    ArrayExpr, AsmExpr, AwaitExpr, BecomeExpr, BinExpr, BlockExpr, BreakExpr, CallExpr, CastExpr,
+    CfgPredExpr, ClosureExpr, ContinueExpr, FieldExpr, ForExpr, FormatArgsExpr, IfExpr,
+    IncludeBytesExpr, IndexExpr, LetExpr, Literal, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
+    OffsetOfExpr, ParenExpr, PathExpr, PrefixExpr, RangeExpr, RecordExpr, RefExpr, ReturnExpr,
+    TryExpr, TupleExpr, UnderscoreExpr, UnsafeBinderCastExpr, WhileExpr, YeetExpr, YieldExpr,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub enum ExprPrecedence {
@@ -77,7 +84,11 @@ pub enum Fixity {
 
 // A single row per binary operator keeps its precedence and Pratt powers in sync.
 pub(crate) fn binary_precedence(op: Option<BinaryOp>) -> (ExprPrecedence, (u8, u8)) {
-    use ast::{ArithOp::*, BinaryOp::*, LogicOp::*};
+    use ast::{
+        ArithOp::{Add, BitAnd, BitOr, BitXor, Div, Mul, Rem, Shl, Shr, Sub},
+        BinaryOp::{ArithOp, Assignment, CmpOp, Coalesce, LogicOp, Pipe},
+        LogicOp::{And, Or},
+    };
     use ExprPrecedence as P;
 
     match op {
@@ -162,8 +173,6 @@ impl Expr {
 
     /// Returns left and right so-called "binding powers" of this expression.
     fn binding_power(&self) -> (u8, u8) {
-        use Expr::*;
-
         match self {
             // (0, 0)   -- paren-like/nullary
             // (0, N)   -- prefix
@@ -226,8 +235,6 @@ impl Expr {
 
     /// Returns true if self is one of `return`, `break`, `continue` or `yield` with **no associated value**.
     pub fn is_ret_like_with_no_value(&self) -> bool {
-        use Expr::*;
-
         match self {
             ReturnExpr(e) => e.expr().is_none(),
             BreakExpr(e) => e.expr().is_none(),
@@ -250,8 +257,6 @@ impl Expr {
         &self,
         mut place: syntax_tree::TextRange,
     ) -> bool {
-        use Expr::*;
-
         let mut current = self.clone();
         loop {
             match current {
@@ -335,8 +340,6 @@ impl Expr {
     }
 
     fn needs_parens_in_stmt(&self, stmt: Option<&ast::Stmt>) -> bool {
-        use Expr::*;
-
         // Prevent false-positives in cases like `fn x() -> u8 { ({ 0 } + 1) }`,
         // `{ { 0 } + 1 }` won't parse -- `{ 0 }` would be parsed as a self-contained stmt,
         // leaving `+ 1` as a parse error.
@@ -385,8 +388,6 @@ impl Expr {
     /// parens or other delimiters, e.g., `X { y: 1 }`, `X { y: 1 }.method()`, `foo == X { y: 1 }` and
     /// `X { y: 1 } == foo` all do, but `(X { y: 1 }) == foo` does not.
     fn contains_exterior_struct_lit(&self) -> bool {
-        use Expr::*;
-
         let mut worklist = blaze_mem::scratch::Scratch::new();
         let worklist = worklist.take();
         let mut next = Some(self.clone());
@@ -539,7 +540,6 @@ impl Expr {
         parent: &Self,
         place_of: &SyntaxNode,
     ) -> bool {
-        use Expr::*;
         use syntax_tree::TextSize;
 
         // Replacement cannot cross the parent's operator. Comparing in the

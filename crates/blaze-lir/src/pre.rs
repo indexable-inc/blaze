@@ -113,38 +113,35 @@ enum ExprVal {
     Phi(u32),
 }
 
-/// One pending rewrite patch targeting a newly emitted expression `Def` or `Phi`.
+const _: () = assert!(core::mem::size_of::<ExprVal>() == 8);
+
+/// One pending phi argument targeting a newly emitted expression `Def` or `Phi`.
 #[derive(Clone, Copy)]
 struct PreFixup {
-    /// Position in `func.extra` (when `is_extra`) or instruction index in `func.data`.
+    /// Position in `func.extra`.
     pos: usize,
-    is_extra: bool,
     /// Index into `active_exprs`.
     active_idx: usize,
     /// Which node's `Def` or `Phi` provides the value.
     source: ExprVal,
 }
 
-/// Description of one terminator edge in the original CFG.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PreFixup>() == 24);
+
+/// Original terminator edge, also retained for virtual edge-split blocks.
 #[derive(Clone, Copy)]
 struct RawEdge {
     src: u32,
     dst: u32,
     ordinal: u32,
-    has_args: bool,
+    /// Zero for bare block references. Even an empty target argument list
+    /// starts after the two words for the destination and argument count.
     args_start: u32,
     args_len: u32,
 }
 
-/// Description of one virtual edge-split block in `G'`.
-#[derive(Clone, Copy)]
-struct VirtualEdge {
-    src: u32,
-    dst: u32,
-    ordinal: u32,
-    args_start: u32,
-    args_len: u32,
-}
+const _: () = assert!(core::mem::size_of::<RawEdge>() == 20);
 
 #[inline]
 fn to_idx(v: u32) -> usize {
@@ -488,7 +485,6 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
                     src: b,
                     dst,
                     ordinal: NONE,
-                    has_args: false,
                     args_start: 0,
                     args_len: 0,
                 });
@@ -517,7 +513,6 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
                         src: b,
                         dst,
                         ordinal: NONE,
-                        has_args: false,
                         args_start: 0,
                         args_len: 0,
                     });
@@ -543,7 +538,6 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
                         src: b,
                         dst,
                         ordinal,
-                        has_args: true,
                         args_start,
                         args_len: n,
                     });
@@ -564,7 +558,6 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
                             src: b,
                             dst,
                             ordinal: NONE,
-                            has_args: false,
                             args_start: 0,
                             args_len: 0,
                         });
@@ -595,7 +588,6 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
                             src: b,
                             dst,
                             ordinal,
-                            has_args: true,
                             args_start,
                             args_len: n,
                         });
@@ -629,18 +621,21 @@ fn bit_set(bits: &mut [u64], words_per_node: usize, node: usize, expr: usize) {
 /// removed it aliases this input, at which point we can shorten the edge.
 #[derive(Clone, Copy)]
 struct PhiAlias {
-    parent: ExprVal,
     depth: usize,
-    started: bool,
+    /// Unvisited at usize::MAX. A started cursor is at most the length
+    /// of the incoming u32 slice, which cannot reach that sentinel.
     cursor: usize,
+    parent: ExprVal,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PhiAlias>() == 24);
 
 impl PhiAlias {
     const EMPTY: Self = Self {
-        parent: ExprVal::Unresolved,
         depth: 0,
-        started: false,
-        cursor: 0,
+        cursor: usize::MAX,
+        parent: ExprVal::Unresolved,
     };
 }
 
@@ -724,10 +719,10 @@ fn collapse_phis<'a>(
             continue;
         }
         let Some(alias) = aliases.get_mut(root) else { return false };
-        if alias.started {
+        if alias.cursor != usize::MAX {
             continue;
         }
-        alias.started = true;
+        alias.cursor = 0;
         work.push(root);
         while let Some(&n) = work.last() {
             let incoming: &[u32] = preds(n);
@@ -760,10 +755,10 @@ fn collapse_phis<'a>(
                 ExprVal::Phi(id) => {
                     let next: usize = to_idx(id);
                     let Some(alias) = aliases.get_mut(next) else { return false };
-                    if alias.started {
+                    if alias.cursor != usize::MAX {
                         work.clear();
                     } else {
-                        alias.started = true;
+                        alias.cursor = 0;
                         work.push(next);
                     }
                 }
@@ -835,7 +830,7 @@ fn pre_round<A: Allocator + Copy>(
         let term_rewritable = matches!(term_op, Op::Jump | Op::Br | Op::Switch);
         for edge in raw_edges.get(before..).unwrap_or(&[]) {
             let dst_i = to_idx(edge.dst);
-            if !edge.has_args || !term_rewritable {
+            if edge.args_start == 0 || !term_rewritable {
                 set_at(&mut targets_only, dst_i, false);
             }
             if let Some(c) = in_edge_count.get_mut(dst_i) {
@@ -847,7 +842,7 @@ fn pre_round<A: Allocator + Copy>(
     // 3. Build virtual CFG `G'` by inserting a virtual edge block for every splittable critical
     //    edge `(src, ord) -> dst` where `src` has >= 2 outgoing edges, `dst` has >= 2 incoming
     //    edges, `targets_only[dst]`, and `src`'s terminator is `Br` or `Switch`.
-    let mut virt_edges: GuardedVec<'_, VirtualEdge> = scratch_vec(0, grant);
+    let mut virt_edges: GuardedVec<'_, RawEdge> = scratch_vec(0, grant);
     let mut raw_edge_virt = guard_filled(raw_edges.len(), NONE, grant);
 
     for (ei, edge) in raw_edges.iter().enumerate() {
@@ -855,20 +850,14 @@ fn pre_round<A: Allocator + Copy>(
         let dst_i = to_idx(edge.dst);
         let term = view.terminator(Block(edge.src));
         let term_op = view.op(term);
-        let is_splittable = edge.has_args
+        let is_splittable = edge.args_start != 0
             && matches!(term_op, Op::Br | Op::Switch)
             && at(&out_edge_count, src_i, 0) >= 2
             && at(&in_edge_count, dst_i, 0) >= 2
             && at(&targets_only, dst_i, false);
         if is_splittable {
             let v_node = u32_of(blocks.saturating_add(virt_edges.len()));
-            virt_edges.push(VirtualEdge {
-                src: edge.src,
-                dst: edge.dst,
-                ordinal: edge.ordinal,
-                args_start: edge.args_start,
-                args_len: edge.args_len,
-            });
+            virt_edges.push(*edge);
             set_at(&mut raw_edge_virt, ei, v_node);
         }
     }
@@ -2001,7 +1990,7 @@ fn pre_round<A: Allocator + Copy>(
                 );
                 let pos = func.extra.len();
                 func.extra.push(0);
-                pre_fixups.push(PreFixup { pos, is_extra: true, active_idx: ai, source: src });
+                pre_fixups.push(PreFixup { pos, active_idx: ai, source: src });
             }
         }
         func.ops.push(Op::Jump.to_byte());
@@ -2043,11 +2032,7 @@ fn pre_round<A: Allocator + Copy>(
         if resolved == NONE {
             return Err(SimplifyError::Refused { inst: 0, what: "an unresolved PRE phi argument" });
         }
-        if pf.is_extra {
-            set_at(&mut func.extra, pf.pos, resolved);
-        } else {
-            set_at(&mut func.data, pf.pos, resolved);
-        }
+        set_at(&mut func.extra, pf.pos, resolved);
     }
 
     // Post-rebuild completeness invariant: every original instruction (including value-producing
@@ -2160,12 +2145,7 @@ fn emit_terminator_with_pre<A: Allocator>(
                     );
                     let pos = func.extra.len();
                     func.extra.push(0);
-                    pre_fixups.push(PreFixup {
-                        pos,
-                        is_extra: true,
-                        active_idx: ai,
-                        source: src_val,
-                    });
+                    pre_fixups.push(PreFixup { pos, active_idx: ai, source: src_val });
                 }
             }
         }

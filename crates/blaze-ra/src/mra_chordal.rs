@@ -38,19 +38,21 @@ const ACTIVE_CAPACITY: usize = 30;
 
 struct Bank {
     mask: u32,
-    shift: u32,
     // Ascending runs preserve the caller's exact scratch preference.
     // Each run is one mask, including sparse runs with reserved holes.
-    runs: [u32; 32],
-    count: usize,
+    runs: [u32; ACTIVE_CAPACITY - 1],
+    shift: u8,
+    count: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<Bank>() == 124);
 
 impl Bank {
     fn new(pools: &RegPools, kind: RegBank) -> Self {
         let mut bank = Self {
             mask: 0,
             shift: if kind == RegBank::Gpr { 0 } else { 32 },
-            runs: [0; 32],
+            runs: [0; ACTIVE_CAPACITY - 1],
             count: 0,
         };
         // At most 29 distinct registers, so even descending order fits.
@@ -77,7 +79,7 @@ impl Bank {
     fn preferred(&self, available: u32, used: u32) -> Option<u8> {
         let reuse = available & used;
         let candidates = if reuse != 0 { reuse } else { available };
-        for &run in self.runs.iter().take(self.count) {
+        for &run in self.runs.iter().take(usize::from(self.count)) {
             let choices = run & candidates;
             if choices != 0 {
                 let [hw, ..] = choices.trailing_zeros().to_le_bytes();
@@ -116,29 +118,32 @@ fn list_index(i: usize) -> Result<u32, MRaError> {
 }
 
 struct Active {
-    vertices: [usize; ACTIVE_CAPACITY],
-    len: usize,
+    len: u32,
+    // Keep the event's vertex ID until indexing the graph or metadata.
+    vertices: [u32; ACTIVE_CAPACITY],
 }
 
+const _: () = assert!(core::mem::size_of::<Active>() == 124);
+
 impl Active {
-    fn vertices(&self) -> &[usize] {
-        self.vertices.get(..self.len).unwrap_or_default()
+    fn vertices(&self) -> &[u32] {
+        self.vertices.get(..to_idx(self.len)).unwrap_or_default()
     }
 
-    fn remove(&mut self, vertex: usize) {
+    fn remove(&mut self, vertex: u32) {
         if let Some(at) = self.vertices().iter().position(|&v| v == vertex) {
             self.len -= 1;
-            let last = slice_at(&self.vertices, self.len, NONE);
+            let last = slice_at(&self.vertices, to_idx(self.len), u32::MAX);
             slice_set(&mut self.vertices, at, last);
         }
     }
 
-    fn insert(&mut self, vertex: usize) -> Result<(), MRaError> {
+    fn insert(&mut self, vertex: u32) -> Result<(), MRaError> {
         // Phase 3 merges overlapping and adjacent segments of each vertex.
         if self.vertices().contains(&vertex) {
             return Err(MRaError::FunctionTooLarge);
         }
-        let slot = self.vertices.get_mut(self.len).ok_or(MRaError::FunctionTooLarge)?;
+        let slot = self.vertices.get_mut(to_idx(self.len)).ok_or(MRaError::FunctionTooLarge)?;
         *slot = vertex;
         self.len += 1;
         Ok(())
@@ -148,17 +153,17 @@ impl Active {
 fn sweep(
     heads: &[u32],
     events: &[Event],
-    mut start: impl FnMut(&mut Active, usize, u32) -> Result<(), MRaError>,
+    mut start: impl FnMut(&mut Active, u32, u32) -> Result<(), MRaError>,
 ) -> Result<(), MRaError> {
-    let mut active = Active { vertices: [NONE; ACTIVE_CAPACITY], len: 0 };
+    let mut active = Active { vertices: [u32::MAX; ACTIVE_CAPACITY], len: 0 };
     for (bucket, &head) in heads.iter().enumerate() {
         let mut next = head;
         while let Some(event) = events.get(to_idx(next)) {
             if bucket % 2 == 0 {
-                active.remove(to_idx(event.vertex));
+                active.remove(event.vertex);
                 next = event.next_end;
             } else {
-                start(&mut active, to_idx(event.vertex), list_index(bucket / 2)?)?;
+                start(&mut active, event.vertex, list_index(bucket / 2)?)?;
                 next = event.next_start;
             }
         }
@@ -576,21 +581,21 @@ fn cap_pressure(
 ) -> Result<(), MRaError> {
     let mut masks = [0; ACTIVE_CAPACITY];
     sweep(heads, events, |active, v, point| {
-        if slice_at(loc, v, AllocLoc::Unassigned) != AllocLoc::Unassigned {
+        if slice_at(loc, to_idx(v), AllocLoc::Unassigned) != AllocLoc::Unassigned {
             return Ok(());
         }
         active.insert(v)?;
         for (&u, mask) in active.vertices().iter().zip(masks.iter_mut()) {
-            *mask = bank.allowed(*meta.get(u).ok_or(MRaError::FunctionTooLarge)?);
+            *mask = bank.allowed(*meta.get(to_idx(u)).ok_or(MRaError::FunctionTooLarge)?);
         }
-        let witness = pressure_witness(masks.get(..active.len).unwrap_or_default());
+        let witness = pressure_witness(masks.get(..to_idx(active.len)).unwrap_or_default());
         if witness != 0 {
             let (victim, info) = active.vertices().iter().copied().enumerate()
                 .filter(|&(i, _)| witness & (1u32 << i) != 0)
-                .filter_map(|(_, u)| meta.get(u).map(|&m| (u, m)))
-                .min_by_key(|&(u, m)| (spill_priority(m, uses.at(u, point)), u))
+                .filter_map(|(_, u)| meta.get(to_idx(u)).map(|&m| (u, m)))
+                .min_by_key(|&(u, m)| (spill_priority(m, uses.at(to_idx(u), point)), u))
                 .ok_or(MRaError::FunctionTooLarge)?;
-            spill(info, loc.get_mut(victim).ok_or(MRaError::FunctionTooLarge)?, spills)?;
+            spill(info, loc.get_mut(to_idx(victim)).ok_or(MRaError::FunctionTooLarge)?, spills)?;
             active.remove(victim);
             stats.spills_inserted += 1;
         }
@@ -603,11 +608,11 @@ fn interference<const PLANT_SKIP_CONFLICT_EDGE: bool>(
 ) -> Result<(), MRaError> using alloc: Alloc<'_> {
     let mut planted = None;
     sweep(heads, events, |active, v, _point| {
-        if slice_at(loc, v, AllocLoc::Unassigned) != AllocLoc::Unassigned {
+        if slice_at(loc, to_idx(v), AllocLoc::Unassigned) != AllocLoc::Unassigned {
             return Ok(());
         }
         active.insert(v)?;
-        for &u in active.vertices().iter().take(active.len - 1) {
+        for &u in active.vertices().iter().take(to_idx(active.len) - 1) {
             let pair = (u.min(v), u.max(v));
             if PLANT_SKIP_CONFLICT_EDGE {
                 if !*planted_any {
@@ -618,7 +623,7 @@ fn interference<const PLANT_SKIP_CONFLICT_EDGE: bool>(
                     continue;
                 }
             }
-            out.push((pair.0, pair.1, ()));
+            out.push((to_idx(pair.0), to_idx(pair.1), ()));
         }
         Ok(())
     })

@@ -21,6 +21,8 @@ use crate::{AstNode, SyntaxNode, syntax_node::RustLanguage};
 /// A "pointer" to a [`SyntaxNode`], via location in the source code.
 pub type SyntaxNodePtr = syntax_tree::ast::SyntaxNodePtr<RustLanguage>;
 
+const _: () = assert!(core::mem::size_of::<SyntaxNodePtr>() == 12);
+
 /// Like [`SyntaxNodePtr`], but remembers the type of node.
 pub struct AstPtr<N: AstNode> {
     raw: SyntaxNodePtr,

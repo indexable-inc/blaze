@@ -626,38 +626,39 @@ impl core::error::Error for DirectIselError {}
 // Per-Value Compact State & Deferred Fixups
 // -----------------------------------------------------------------------------
 
-const CONST_NONE: u8 = 0;
-const CONST_INT: u8 = 1;
-const CONST_FP: u8 = 2;
+/// A value has one origin. A deferred definition can also have a materialized
+/// register, and a wide overflow result carries its flag in that register.
+#[derive(Clone, Copy)]
+enum ValPayload {
+    Empty,
+    Int { lo: u64, hi: u64 },
+    Fp(u64),
+    Pair(VReg, VReg),
+    CallReturns(u32),
+    Deferred(u32),
+}
 
 /// One compact per-`Value` record replacing LIR's 9 op columns + `InstSelSoa` +
 /// `InstLowerSoa` completely.
 #[derive(Clone, Copy)]
 struct ValEntry {
-    ty: Ty,
-    const_kind: u8,
-    index_uxtw: bool,
+    payload: ValPayload,
     vreg: u32,
-    i128_pair: (u32, u32),
-    call_ret_off: u32,
-    deferred: u32,
-    const_bits: u64,
-    const_hi: u64,
+    ty: Ty,
+    index_uxtw: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ValEntry>() == 32);
 
 impl ValEntry {
     #[inline]
     const fn empty(ty: Ty) -> Self {
         Self {
-            ty,
-            const_kind: CONST_NONE,
-            index_uxtw: false,
+            payload: ValPayload::Empty,
             vreg: NONE_U32,
-            i128_pair: (NONE_U32, NONE_U32),
-            call_ret_off: NONE_U32,
-            deferred: NONE_U32,
-            const_bits: 0,
-            const_hi: 0,
+            ty,
+            index_uxtw: false,
         }
     }
 }
@@ -1018,19 +1019,20 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn get_const_u64(&self, val: Value) -> Option<u64> {
-        self.columns.vals.get(val.index()).and_then(|e| (e.const_kind == CONST_INT && e.ty != Ty::I128).then_some(e.const_bits))
+        let entry = self.columns.vals.get(val.index())?;
+        let ValPayload::Int { lo, .. } = entry.payload else { return None };
+        (entry.ty != Ty::I128).then_some(lo)
     }
 
     /// Allocates the canonical low/high GPR representation used by parameters and calls.
     fn alloc_i128_pair(&mut self, val: Value) -> (VReg, VReg) {
-        let pair = self.columns.vals.get(val.index()).map_or((NONE_U32, NONE_U32), |entry| entry.i128_pair);
-        if pair.0 != NONE_U32 {
-            return (VReg(pair.0), VReg(pair.1));
+        if let Some(ValPayload::Pair(lo, hi)) = self.columns.vals.get(val.index()).map(|e| e.payload) {
+            return (lo, hi);
         }
         let lo = self.mfunc.alloc_vreg(VRegClass::Gpr64);
         let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
         if let Some(dst_entry) = self.columns.vals.get_mut(val.index()) {
-            dst_entry.i128_pair = (lo.0, hi.0);
+            dst_entry.payload = ValPayload::Pair(lo, hi);
         } else {
             self.fail(Self::missing_value(val));
         }
@@ -1043,7 +1045,7 @@ impl<'a> DirectFastIselSink<'a> {
                 && self.mfunc.vreg_class().get(to_idx(hi.0)) == Some(&VRegClass::Gpr64)
             {
                 if let Some(dst_entry) = self.columns.vals.get_mut(val.index()) {
-                    dst_entry.i128_pair = (lo.0, hi.0);
+                    dst_entry.payload = ValPayload::Pair(lo, hi);
                 } else {
                     self.fail(Self::missing_value(val));
                 }
@@ -1061,8 +1063,8 @@ impl<'a> DirectFastIselSink<'a> {
             self.fail(Self::missing_value(val));
             return (MReg::XZR, MReg::XZR);
         };
-        if entry.i128_pair.0 != NONE_U32 {
-            return (MReg::V(VReg(entry.i128_pair.0)), MReg::V(VReg(entry.i128_pair.1)));
+        if let ValPayload::Pair(lo, hi) = entry.payload {
+            return (MReg::V(lo), MReg::V(hi));
         }
         if entry.vreg != NONE_U32 {
             // This conversion is at the use site and may not dominate another consumer.
@@ -1074,7 +1076,7 @@ impl<'a> DirectFastIselSink<'a> {
             return (MReg::V(dst.0), MReg::V(dst.1));
         }
         // Uninit has an arbitrary but stable zero representation, just as scalar Uninit.
-        let (lo, hi) = if entry.const_kind == CONST_INT { (entry.const_bits, entry.const_hi) } else { (0, 0) };
+        let (lo, hi) = if let ValPayload::Int { lo, hi } = entry.payload { (lo, hi) } else { (0, 0) };
         let mut materialize = |bits| {
             if allow_xzr && bits == 0 { MReg::XZR }
             else { MReg::V(emit_materialize_int_const(&mut self.mfunc, bits, true)) }
@@ -1321,7 +1323,7 @@ impl<'a> DirectFastIselSink<'a> {
             self.fail(Self::missing_value(b));
             return;
         };
-        let const_k = (be.const_kind == CONST_INT).then_some(be.const_bits & 127);
+        let const_k = if let ValPayload::Int { lo, .. } = be.payload { Some(lo & 127) } else { None };
         let br = if matches!(op, Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev)
             || (matches!(op, Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr) && const_k.is_some())
         {
@@ -1343,8 +1345,7 @@ impl<'a> DirectFastIselSink<'a> {
             self.fail(Self::missing_value(val));
             return;
         };
-        entry.const_kind = CONST_INT;
-        entry.const_bits = bits & bit_mask(int_bits(entry.ty));
+        entry.payload = ValPayload::Int { lo: bits & bit_mask(int_bits(entry.ty)), hi: 0 };
         self.folded_imms += 1;
     }
 
@@ -1382,7 +1383,7 @@ impl<'a> DirectFastIselSink<'a> {
         };
         with alloc = self.columns.alloc { self.columns.deferred_defs.push(DeferredDef { class, anchor, block: self.cur_mblk, recipe, dst: None }); }
         if let Some(dst_entry) = self.columns.vals.get_mut(val.index()) {
-            dst_entry.deferred = index;
+            dst_entry.payload = ValPayload::Deferred(index);
         } else {
             self.fail(Self::missing_value(val));
         }
@@ -1390,7 +1391,8 @@ impl<'a> DirectFastIselSink<'a> {
 
     fn deferred_here(&self, val: Value) -> Option<DeferredRecipe> {
         let entry = self.columns.vals.get(val.index())?;
-        let def = self.columns.deferred_defs.get(to_idx(entry.deferred))?;
+        let ValPayload::Deferred(index) = entry.payload else { return None };
+        let def = self.columns.deferred_defs.get(to_idx(index))?;
         (def.block == self.cur_mblk).then_some(def.recipe)
     }
 
@@ -1448,9 +1450,8 @@ impl<'a> DirectFastIselSink<'a> {
             super::misel::emit_i128_pack_raw(&mut self.mfunc, dst, pair);
             return MReg::V(dst);
         }
-        if entry.deferred != NONE_U32 {
-            let index = to_idx(entry.deferred);
-            let Some(def) = self.columns.deferred_defs.get_mut(index) else {
+        if let ValPayload::Deferred(index) = entry.payload {
+            let Some(def) = self.columns.deferred_defs.get_mut(to_idx(index)) else {
                 self.fail(DirectIselError::Tier(TierError::Refused {
                     tier: TierName::Optimizer, inst: Some(val.0), what: "missing deferred definition",
                 }));
@@ -1466,18 +1467,18 @@ impl<'a> DirectFastIselSink<'a> {
             }
             return MReg::V(dst);
         }
-        if entry.const_kind == CONST_INT {
-            if allow_xzr && entry.const_bits == 0 {
+        if let ValPayload::Int { lo, .. } = entry.payload {
+            if allow_xzr && lo == 0 {
                 return MReg::XZR;
             }
             let wide = int_bits(entry.ty) == 64;
-            return MReg::V(emit_materialize_int_const(&mut self.mfunc, entry.const_bits, wide));
+            return MReg::V(emit_materialize_int_const(&mut self.mfunc, lo, wide));
         }
-        if entry.const_kind == CONST_FP {
+        if let ValPayload::Fp(bits) = entry.payload {
             self.uses_fp = true;
             return MReg::V(emit_materialize_fp_const(
                 &mut self.mfunc,
-                entry.const_bits,
+                bits,
                 entry.ty == Ty::F64,
             ));
         }
@@ -1827,8 +1828,7 @@ impl<'a> DirectFastIselSink<'a> {
         let one_bits = if double { 1.0f64.to_bits() } else { u64::from(1.0f32.to_bits()) };
         if exponent == 0 {
             let result = self.columns.vals.get_mut(val.index())?;
-            result.const_kind = CONST_FP;
-            result.const_bits = one_bits;
+            result.payload = ValPayload::Fp(one_bits);
             return Some(());
         }
         let x = self.get_val(Value(x), false);
@@ -2141,10 +2141,7 @@ impl<'a> DirectFastIselSink<'a> {
             }
         } else {
             // Compound multi-return (`Op::Project` reads individual members).
-            let ret_base = u32_of(self.columns.call_ret_vregs.len()).unwrap_or(u32::MAX);
-            if let Some(slot) = self.columns.vals.get_mut(val.index()) {
-                slot.call_ret_off = ret_base;
-            }
+            self.bind_call_returns(val);
             let mut gr: u8 = 0;
             let mut fr: u8 = 0;
             let mut ret_copies = LinearGuard::new(cap::Vec::<(MReg, MReg)>::new(), |v| v.drop_with(alloc));
@@ -2232,11 +2229,22 @@ impl<'a> DirectFastIselSink<'a> {
         true
     }
 
-    fn alloc_pair_results(&mut self, val: Value, v0_cls: VRegClass, v1_cls: VRegClass) -> (VReg, VReg) {
-        let base = u32_of(self.columns.call_ret_vregs.len()).unwrap_or(u32::MAX);
+    fn bind_call_returns(&mut self, val: Value) {
+        let Some(base) = u32_of(self.columns.call_ret_vregs.len()).filter(|&n| n != NONE_U32) else {
+            self.fail(DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer, what: "call return offset",
+            }));
+            return;
+        };
         if let Some(slot) = self.columns.vals.get_mut(val.index()) {
-            slot.call_ret_off = base;
+            slot.payload = ValPayload::CallReturns(base);
+        } else {
+            self.fail(Self::missing_value(val));
         }
+    }
+
+    fn alloc_pair_results(&mut self, val: Value, v0_cls: VRegClass, v1_cls: VRegClass) -> (VReg, VReg) {
+        self.bind_call_returns(val);
         let v0 = self.mfunc.alloc_vreg(v0_cls);
         let v1 = self.mfunc.alloc_vreg(v1_cls);
         with alloc = self.columns.alloc {
@@ -2969,7 +2977,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         if ty == Ty::I128 {
                             if let Some(hi) = hi {
                                 if let Some(dst_entry) = self.columns.vals.get_mut(val.index()) {
-                                    dst_entry.i128_pair = (existing.0, hi.0);
+                                    dst_entry.payload = ValPayload::Pair(existing, hi);
                                 } else {
                                     self.fail(Self::missing_value(val));
                                 }
@@ -3017,9 +3025,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     u64::from(data) & bit_mask(bits)
                 };
                 if let Some(slot) = self.columns.vals.get_mut(val.index()) {
-                    slot.const_kind = CONST_INT;
-                    slot.const_bits = c;
-                    slot.const_hi = if ty == Ty::I128 && data.cast_signed() < 0 { u64::MAX } else { 0 };
+                    let hi = if ty == Ty::I128 && data.cast_signed() < 0 { u64::MAX } else { 0 };
+                    slot.payload = ValPayload::Int { lo: c, hi };
                 }
             }
 
@@ -3028,12 +3035,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let w1 = extra.get(1).copied().unwrap_or(0);
                 let c = u64::from(w0) | (u64::from(w1) << 32);
                 if let Some(slot) = self.columns.vals.get_mut(val.index()) {
-                    slot.const_kind = CONST_INT;
-                    slot.const_bits = c;
-                    if ty == Ty::I128 {
-                        slot.const_hi = u64::from(extra.get(2).copied().unwrap_or(0))
-                            | (u64::from(extra.get(3).copied().unwrap_or(0)) << 32);
-                    }
+                    let hi = if ty == Ty::I128 {
+                        u64::from(extra.get(2).copied().unwrap_or(0))
+                            | (u64::from(extra.get(3).copied().unwrap_or(0)) << 32)
+                    } else { 0 };
+                    slot.payload = ValPayload::Int { lo: c, hi };
                 }
             }
 
@@ -3315,15 +3321,13 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Null => {
                 if let Some(slot) = self.columns.vals.get_mut(val.index()) {
-                    slot.const_kind = CONST_INT;
-                    slot.const_bits = 0;
+                    slot.payload = ValPayload::Int { lo: 0, hi: 0 };
                 }
             }
 
             Op::Fconst => {
                 if let Some(slot) = self.columns.vals.get_mut(val.index()) {
-                    slot.const_kind = CONST_FP;
-                    slot.const_bits = u64::from(data);
+                    slot.payload = ValPayload::Fp(u64::from(data));
                 }
             }
 
@@ -3331,8 +3335,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let w0 = extra.first().copied().unwrap_or(0);
                 let w1 = extra.get(1).copied().unwrap_or(0);
                 if let Some(slot) = self.columns.vals.get_mut(val.index()) {
-                    slot.const_kind = CONST_FP;
-                    slot.const_bits = u64::from(w0) | (u64::from(w1) << 32);
+                    slot.payload = ValPayload::Fp(u64::from(w0) | (u64::from(w1) << 32));
                 }
             }
 
@@ -3349,10 +3352,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         return;
                     };
                     dst.vreg = src.vreg;
-                    dst.i128_pair = src.i128_pair;
-                    dst.const_kind = src.const_kind;
-                    dst.const_bits = src.const_bits;
-                    dst.const_hi = src.const_hi;
+                    dst.payload = src.payload;
                     return;
                 }
                 let ar = self.get_val(Value(data), false);
@@ -4540,11 +4540,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     self.fail(Self::missing_value(src));
                     return;
                 };
-                if entry.i128_pair.0 != NONE_U32 && entry.ty.compound_row().is_some() {
+                if matches!(entry.payload, ValPayload::Pair(..)) && entry.ty.compound_row().is_some() {
                     match field {
                         0 => {
                             if let Some(dst) = self.columns.vals.get_mut(val.index()) {
-                                dst.i128_pair = entry.i128_pair;
+                                dst.payload = entry.payload;
                             } else {
                                 self.fail(Self::missing_value(val));
                             }
@@ -4556,11 +4556,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     return;
                 }
-                let base = self.columns.vals.get(src.index()).map_or(NONE_U32, |e| e.call_ret_off);
-                if base == NONE_U32 {
+                let ValPayload::CallReturns(base) = entry.payload else {
                     self.fail_unsupported(op, val, "project of non-multi-return source");
                     return;
-                }
+                };
                 let Some(&v) = self.columns.call_ret_vregs.get(to_idx(base) + field) else {
                     self.fail_unsupported(op, val, "project field out of bounds");
                     return;
@@ -4981,7 +4980,7 @@ impl<'a> DirectFastIselSink<'a> {
                 reloads: traffic.reloads,
                 spill_slots: mra_out.stats.spill_slots_used,
                 spill_bytes: mra_out.spill_bytes,
-                frame_bytes: frame_info.layout.stack_drop.bytes(),
+                frame_bytes: frame_info.layout.stack_drop().bytes(),
                 freed_on_last_use: traffic.freed_on_last_use,
                 recycled_spill_slots: traffic.recycled_spill_slots,
                 folded_addrs: self.folded_addrs,

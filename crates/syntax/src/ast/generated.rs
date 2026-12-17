@@ -6,11 +6,11 @@ pub(crate) mod tokens;
 
 use crate::{
     AstNode,
-    SyntaxKind::{self, *},
+    SyntaxKind::{self, EXPR_STMT, LET_STMT},
     SyntaxNode,
 };
 
-pub(crate) use nodes::*;
+use nodes::{ExprStmt, Item, LetStmt, Stmt};
 
 // Stmt is the only nested enum, so it's easier to just hand-write it
 impl AstNode for Stmt {

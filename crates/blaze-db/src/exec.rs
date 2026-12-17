@@ -184,8 +184,10 @@ struct ScopeTable<A: Allocator> {
 struct RowScope<A: Allocator> {
     tables: CapVec<ScopeTable<A>>,
     alloc: A,
-    total_cols: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<RowScope<Alloc<'static>>>() == 32);
 
 impl<A: Allocator> Drop for ScopeTable<A> {
     fn drop(&mut self) {
@@ -203,7 +205,7 @@ impl<A: Allocator> Drop for RowScope<A> {
 
 impl<A: Allocator + Copy> RowScope<A> {
     fn empty(alloc: A) -> Self {
-        Self { tables: CapVec::new(), alloc, total_cols: 0 }
+        Self { tables: CapVec::new(), alloc }
     }
 
     fn push_table(
@@ -211,8 +213,9 @@ impl<A: Allocator + Copy> RowScope<A> {
         table: &CatalogTable<A>,
         alias: Option<&str>,
     ) -> Result<(), DbError> {
-        let offset = self.total_cols;
-        let total_cols = offset.checked_add(table.columns.len()).ok_or(DbError::IntegerOverflow)?;
+        // Each table's end is checked before insertion, including the final table.
+        let offset = self.tables.as_slice().last().map_or(0, |st| st.offset + st.col_names.len());
+        offset.checked_add(table.columns.len()).ok_or(DbError::IntegerOverflow)?;
         let qual = alias.unwrap_or(table.name.as_str());
         let mut slot = ScopeTable {
             qualifier: String::try_from_str_in(qual, self.alloc)?,
@@ -227,7 +230,6 @@ impl<A: Allocator + Copy> RowScope<A> {
             }
             self.tables.try_push(slot)?;
         }
-        self.total_cols = total_cols;
         Ok(())
     }
 

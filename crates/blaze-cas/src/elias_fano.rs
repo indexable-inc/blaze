@@ -68,34 +68,41 @@ pub struct EliasFanoView<'a> {
 
 #[derive(Clone, Copy)]
 struct Layout {
-    width: usize,
-    low_bits: usize,
-    high_bits: usize,
     stride: u64,
+    // A block has at most 128 values, 63 low bits per value and 3*128 high bits.
+    high_bits: u16,
+    count: u8,
+    width: u8,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Layout>() == 16);
 
 impl Layout {
     // n is in 1..=128; span/n bounds the high part even for u64::MAX.
     fn new(span: u64, n: usize, uniform: bool) -> Option<Self> {
+        let Ok(count) = u8::try_from(n) else { return None };
         if span == 0 || uniform {
             let stride = if uniform { span / (n - 1).widen_to::<u64>() } else { 0 };
-            return Some(Self { width: 0, low_bits: 0, high_bits: 0, stride });
+            return Some(Self { stride, high_bits: 0, count, width: 0 });
         }
         let quotient = span / n.widen_to::<u64>();
-        let width = if quotient == 0 { 0 } else { 63 - blaze_int::idx(quotient.leading_zeros()) };
-        let high_bits = match (span >> width).narrow::<usize>() {
-            Ok(high) => high.checked_add(n)?,
-            Err(Narrowed { .. }) => return None,
-        };
-        Some(Self { width, low_bits: n * width, high_bits, stride: 0 })
+        let Ok(width) = u8::try_from(63u32.saturating_sub(quotient.leading_zeros())) else { return None };
+        let Ok(high) = u16::try_from(span >> width) else { return None };
+        let high_bits = high.checked_add(u16::from(count))?;
+        Some(Self { stride: 0, high_bits, count, width })
+    }
+
+    fn low_bits(self) -> usize {
+        usize::from(self.count) * usize::from(self.width)
     }
 
     fn low_bytes(self) -> usize {
-        crate::ceil_ratio(self.low_bits, 8)
+        crate::ceil_ratio(self.low_bits(), 8)
     }
 
     fn bytes(self) -> usize {
-        self.low_bytes() + crate::ceil_ratio(self.high_bits, 8)
+        self.low_bytes() + crate::ceil_ratio(usize::from(self.high_bits), 8)
     }
 }
 
@@ -238,7 +245,7 @@ impl<A: Allocator> EliasFano<A> {
                 let (low, high) = bytes.get_mut(cursor..cursor + layout.bytes()).ok_or(Error::InvalidLayout)?.split_at_mut(layout.low_bytes());
                 for (i, value) in block.iter().enumerate() {
                     let delta = (*value).into() - base;
-                    write_low(low, layout.width, i, delta)?;
+                    write_low(low, usize::from(layout.width), i, delta)?;
                     let bit = (delta >> layout.width).narrow::<usize>().map_err(Error::Narrow)? + i;
                     *high.get_mut(bit / 8).ok_or(Error::InvalidLayout)? |= 1 << (bit % 8);
                 }
@@ -260,48 +267,53 @@ impl<A: Allocator> EliasFano<A> {
 
 struct BlockView<'a> {
     base: u64,
-    count: usize,
     layout: Layout,
     low: &'a [u8],
     high: &'a [u8],
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<BlockView<'static>>() == 56);
+
 impl BlockView<'_> {
     fn select(&self, index: usize) -> Option<u64> {
-        if index >= self.count {
+        if index >= usize::from(self.layout.count) {
             return None;
         }
         if self.high.is_empty() {
             return self.base.checked_add(self.layout.stride.checked_mul(index.widen_to::<u64>())?);
         }
         let upper = select_high(self.high, index)?.checked_sub(index)?;
-        self.base.checked_add(((upper.widen_to::<u64>()) << self.layout.width) | low_at(self.low, self.layout.width, index)?)
+        let width = usize::from(self.layout.width);
+        self.base.checked_add(((upper.widen_to::<u64>()) << width) | low_at(self.low, width, index)?)
     }
 
     fn validate(&self, last: u64) -> Result<(), Error> {
-        if !zero_padding(self.low, self.layout.low_bits) || !zero_padding(self.high, self.layout.high_bits) {
+        if !zero_padding(self.low, self.layout.low_bits()) || !zero_padding(self.high, usize::from(self.layout.high_bits)) {
             return Err(Error::InvalidLayout);
         }
         if self.high.is_empty() {
             return Ok(());
         }
         let span = u128::from(last - self.base);
-        let stride = uniform_stride(last - self.base, self.count);
+        let count = usize::from(self.layout.count);
+        let width = usize::from(self.layout.width);
+        let stride = uniform_stride(last - self.base, count);
         let mut uniform = stride.is_some();
         let mut rank = 0;
         let mut previous = 0;
         for (i, chunk) in self.high.chunks(8).enumerate() {
             let mut word = read_word(chunk);
             while word != 0 {
-                if rank == self.count {
+                if rank == count {
                     return Err(Error::InvalidValues);
                 }
                 let position = i * 64 + blaze_int::idx(word.trailing_zeros());
                 let upper = position - rank;
                 // Hostile high bits may exceed u64 after shifting. Validate in
                 // u128 before narrowing or adding the base, never wrapping.
-                let delta = ((upper.widen_to::<u128>()) << self.layout.width)
-                    | u128::from(low_at(self.low, self.layout.width, rank).ok_or(Error::InvalidLayout)?);
+                let delta = ((upper.widen_to::<u128>()) << width)
+                    | u128::from(low_at(self.low, width, rank).ok_or(Error::InvalidLayout)?);
                 if delta > span || delta < previous || (rank == 0 && delta != 0) {
                     return Err(Error::InvalidValues);
                 }
@@ -311,7 +323,7 @@ impl BlockView<'_> {
                 word &= word - 1;
             }
         }
-        if rank != self.count || previous != span || uniform {
+        if rank != count || previous != span || uniform {
             return Err(Error::InvalidValues);
         }
         Ok(())
@@ -354,7 +366,7 @@ impl<'a> EliasFanoView<'a> {
             let end = cursor.checked_add(layout.bytes()).ok_or(Error::TooLarge)?;
             let body = bytes.get(payload..).and_then(|body| body.get(cursor..end)).ok_or(Error::InvalidLayout)?;
             let (low, high) = body.split_at(layout.low_bytes());
-            BlockView { base, count, layout, low, high }.validate(last)?;
+            BlockView { base, layout, low, high }.validate(last)?;
             cursor = end;
             previous = last;
         }
@@ -394,7 +406,7 @@ impl<'a> EliasFanoView<'a> {
             Err(Narrowed { .. }) => return None,
         };
         let (low, high) = self.bytes.get(start..start.checked_add(layout.bytes())?)?.split_at(layout.low_bytes());
-        Some(BlockView { base, count, layout, low, high })
+        Some(BlockView { base, layout, low, high })
     }
 
     /// O(1): examine only the containing block, with at most six high words.
@@ -426,7 +438,7 @@ impl<'a> EliasFanoView<'a> {
         let b = left;
         let block = self.block(b)?;
         left = 0;
-        right = block.count;
+        right = usize::from(block.layout.count);
         while left < right {
             let mid = left + (right - left) / 2;
             if block.select(mid)? < target {

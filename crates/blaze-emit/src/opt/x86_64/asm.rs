@@ -43,6 +43,7 @@ use blaze_lir::{
     func::{AsmOperandKind, AsmPieceRec, AsmRec, RefId, RefKind},
 };
 use blaze_own::{Alloc, cap};
+use core::num::NonZeroU8;
 use crate::pass::scratch_vec;
 use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError};
 
@@ -99,6 +100,7 @@ impl AsmEffects {
 
 /// The most operands one block may have here: one general register each.
 const OPERANDS_MOST: usize = 16;
+const _: () = assert!(OPERANDS_MOST <= 255);
 
 /// The registers a `reg` (or `reg_byte`) operand takes, in order: the caller-saved ones.
 const REG_POOL: [XReg; 9] = [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11];
@@ -117,25 +119,32 @@ enum Class {
 /// One operand, placed.
 #[derive(Clone, Copy, Debug)]
 struct Placed {
+    /// The value it takes in, for `in`, `inout` and `inlateout`.
+    input: Option<u32>,
     reg: XReg,
     /// A class operand's class (a placeholder may name it); `None` for an explicit register or `sym`.
     class: Option<Class>,
-    /// Index into `Block::syms` for a `sym` operand; `None` for register operands.
-    sym: Option<u32>,
-    /// The value it takes in, for `in`, `inout` and `inlateout`.
-    input: Option<u32>,
-    /// Its member of the result, for `out`, `lateout`, `inout` and `inlateout`.
-    member: Option<u32>,
+    /// One-based index into `Block::syms` for a `sym` operand.
+    sym: Option<NonZeroU8>,
+    /// One-based result member for `out`, `lateout`, `inout` and `inlateout`.
+    member: Option<NonZeroU8>,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<Placed>() == 12);
 
 /// A block's operands, placed, in operand order, and how many outputs it has.
 struct Block {
-    pure: bool,
     placed: [Option<Placed>; OPERANDS_MOST],
-    syms: [Option<RefId>; OPERANDS_MOST],
-    sym_count: u32,
-    outputs: u32,
+    /// Only the prefix ending at `sym_count` contains valid references.
+    syms: [RefId; OPERANDS_MOST],
+    sym_count: u8,
+    outputs: u8,
+    pure: bool,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<Block>() == 260);
 
 /// The register explicit operand `name` names, or why it is refused.
 fn explicit(name: &[u8]) -> Result<XReg, &'static str> {
@@ -165,12 +174,12 @@ fn class(name: &[u8]) -> Result<Class, &'static str> {
 }
 
 /// The type of member `k` of `asm` instruction `inst`'s result of `outputs` outputs.
-fn member_ty(view: &View<'_>, inst: usize, k: u32, outputs: u32) -> Option<Ty> {
+fn member_ty(view: &View<'_>, inst: usize, k: u8, outputs: u8) -> Option<Ty> {
     let ty = ty_at(view.tys, inst);
     match outputs {
         0 => None,
         1 => (k == 0).then_some(ty),
-        _ => view.members(ty).get(to_idx(k)).map(|&t| Ty(t)),
+        _ => view.members(ty).get(usize::from(k)).map(|&t| Ty(t)),
     }
 }
 
@@ -202,7 +211,7 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
     let mut block = Block {
         pure: rec.options & AsmRec::PURE != 0,
         placed: [None; OPERANDS_MOST],
-        syms: [None; OPERANDS_MOST],
+        syms: [RefId(0); OPERANDS_MOST],
         sym_count: 0,
         outputs: 0,
     };
@@ -217,15 +226,14 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
                 if RefKind::from_word(ref_rec.kind) != Some(RefKind::Func) {
                     return Err("a non-function `sym` operand of an x86-64 `asm!`");
                 }
-                let sym_idx = block.sym_count;
                 let sym_slot = block
                     .syms
-                    .get_mut(to_idx(sym_idx))
+                    .get_mut(usize::from(block.sym_count))
                     .ok_or("too many `sym` operands in an x86-64 `asm!` block")?;
-                *sym_slot = Some(ref_id);
+                *sym_slot = ref_id;
                 block.sym_count += 1;
                 let slot = block.placed.get_mut(i).ok_or("an `asm!` operand past the block's operands")?;
-                *slot = Some(Placed { reg: u8::MAX, class: None, sym: Some(sym_idx), input: None, member: None });
+                *slot = Some(Placed { reg: u8::MAX, class: None, sym: NonZeroU8::new(block.sym_count), input: None, member: None });
                 continue;
             }
             AsmOperandKind::Label => return Err("a `label` operand of an x86-64 `asm!`"),
@@ -251,7 +259,7 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
         let member = match kind.gives() {
             true => {
                 block.outputs += 1;
-                Some(block.outputs - 1)
+                NonZeroU8::new(block.outputs)
             }
             false => None,
         };
@@ -394,14 +402,13 @@ fn render_and_assemble<'a>(
                         return Err(refused(inst, "a template modifier on a `sym` operand of an x86-64 `asm!`"));
                     }
                     text.0.extend_from_slice(b"$sym");
-                    let mut digits = [0u8; 10];
+                    let mut digits = [0u8; 3];
                     let mut nd = 0usize;
-                    let mut v = sym_idx;
+                    let mut v = sym_idx.get() - 1;
                     loop {
-                        if let (Ok(d), Some(slot)) = (u8::try_from(v % 10), digits.get_mut(nd)) {
-                            *slot = b'0' + d;
-                            nd += 1;
-                        }
+                        let slot = digits.get_mut(nd).ok_or(refused(inst, "an oversized x86-64 `sym` index"))?;
+                        *slot = b'0' + v % 10;
+                        nd += 1;
                         v /= 10;
                         if v == 0 {
                             break;
@@ -431,9 +438,9 @@ fn render_and_assemble<'a>(
     for site in sym_sites.as_slice() {
         let ref_id = block
             .syms
-            .get(to_idx(site.sym))
+            .get(..usize::from(block.sym_count))
+            .and_then(|syms| syms.get(to_idx(site.sym)))
             .copied()
-            .flatten()
             .ok_or(refused(inst, "a `$sym` reference past the `asm!` block's `sym` operands"))?;
         let rec = view.reference(ref_id);
         let target = resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, out, inst)?;
@@ -512,7 +519,8 @@ pub(super) fn emit<'a>(
     // 4. Outputs.
     let loc = at_loc(ctx.loc_of, inst);
     for p in block.placed.iter().flatten() {
-        let Some(k) = p.member else { continue };
+        let Some(member) = p.member else { continue };
+        let k = member.get() - 1;
         let ty = member_ty(view, inst, k, block.outputs).ok_or(refused(inst, "an `asm!` output past its result's members"))?;
         let fp = is_fp_ty(ty);
         if fp.is_none() && ty.bits(64) < 64 {
@@ -520,7 +528,7 @@ pub(super) fn emit<'a>(
         }
         match (loc, fp) {
             (X64Loc::None, _) => {}
-            (X64Loc::AsmSpill(s), _) => x64::store_disp(&mut (&mut *code, alloc), 8, p.reg, RSP, spill_off(ctx.spill_base, s + k)),
+            (X64Loc::AsmSpill(s), _) => x64::store_disp(&mut (&mut *code, alloc), 8, p.reg, RSP, spill_off(ctx.spill_base, s + u32::from(k))),
             (X64Loc::Gpr(r), None) if r != p.reg => x64::mov_rr(&mut (&mut *code, alloc), true, r, p.reg),
             (X64Loc::Gpr(_), None) => {}
             (X64Loc::GprSpill(s) | X64Loc::XmmSpill(s), _) => {

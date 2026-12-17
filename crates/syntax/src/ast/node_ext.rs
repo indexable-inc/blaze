@@ -21,7 +21,10 @@ use super::{GenericParam, RangeItem, RangeOp};
 
 /// Direct child holding inner attributes. Functions and source files are handled separately.
 pub(crate) fn inner_attr_list(kind: SyntaxKind) -> Option<SyntaxKind> {
-    use SyntaxKind::*;
+    use SyntaxKind::{
+        ASSOC_ITEM_LIST, BLOCK_EXPR, EXTERN_BLOCK, EXTERN_ITEM_LIST, IMPL, ITEM_LIST,
+        MATCH_ARM_LIST, MATCH_EXPR, MODULE, STMT_LIST, TRAIT,
+    };
     if kind == EXTERN_BLOCK {
         Some(EXTERN_ITEM_LIST)
     } else if kind == MATCH_EXPR {

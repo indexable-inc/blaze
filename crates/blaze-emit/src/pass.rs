@@ -205,12 +205,16 @@ pub(super) enum VaStart {
 
 /// Digital search tree over (place, kind). Each descent consumes one bit of
 /// the key, so even adversarial sparse places take at most 36 branches. Node
-/// zero is the root and never a child. Only requested words consume space.
+/// zero is the root and never a child. Each node reserves an eight-byte word
+/// in code addressed by u32 byte offsets, so child indices fit in u32.
 struct PoolNode {
     key: u64,
     index: u32,
-    children: [usize; 2],
+    children: [u32; 2],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PoolNode>() == 24);
 
 /// Tag zero is reserved for function fixups, a different pool from relocations.
 fn word_key(to: RelocTo) -> u64 {
@@ -720,7 +724,7 @@ pub(crate) fn run<A: Allocator>(
         let Ok(id) = u32::try_from(block) else { return Err(bounds) };
         let block_id = Block(id);
         pass.block = block_id;
-        pass.block_entry(block_id);
+        pass.block_entry();
         let next = if block + 1 < view.blocks() { Some(id.checked_add(1).ok_or(bounds)?) } else { None };
         let range = view.block(block_id);
         for inst in view.params(block_id).end..range.end {
@@ -1230,10 +1234,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let [left, right] = &mut entry.children;
                 let child = if bits & 1 == 0 { left } else { right };
                 if *child == 0 {
-                    *child = fresh;
+                    let Ok(index) = u32::try_from(fresh) else {
+                        self.fail(EmitError::TooLarge { what: "a literal pool index outside the u32 range" });
+                        return next;
+                    };
+                    *child = index;
                     break;
                 }
-                node = *child;
+                node = idx(*child);
                 bits >>= 1;
             }
         }

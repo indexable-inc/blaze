@@ -1003,8 +1003,6 @@ fn analyze_loop_recurrences<'a>(
 /// remaining-use counts (`rem_uses`) in strictly `O(N)` per-window cleanup time.
 struct SsaLiveness<'a> {
     alloc: Alloc<'a>,
-    num_vregs: usize,
-    num_vwords: usize,
     /// Bitmask of `VReg`s belonging to the GPR register bank (`Gpr32` / `Gpr64`).
     gpr_mask: Vec<u64>,
     /// Bitmask of `VReg`s belonging to the FP/SIMD register bank (`Fp32` / `Fp64` / `Vec128`).
@@ -1013,14 +1011,17 @@ struct SsaLiveness<'a> {
     block_live_out_v: Vec<u64>,
     /// Current backward live `VReg` bitset while scanning a block from bottom to top (`num_vwords`).
     cur_live_v: Vec<u64>,
-    // Keep full counts until the query so removals after saturation stay exact.
-    cur_live_gpr: u32,
-    cur_live_fp: u32,
     /// Remaining uses in the active window (+1 sentinel if live-out of window), indexed by `VReg.0`.
     rem_uses: Vec<u16>,
     /// Currently-live flag for `VReg`s touched in the active window, indexed by `VReg.0`.
     vreg_live: Vec<bool>,
+    // Keep full counts until the query so removals after saturation stay exact.
+    cur_live_gpr: u32,
+    cur_live_fp: u32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<SsaLiveness<'static>>() == 160);
 
 impl Drop for SsaLiveness<'_> {
     fn drop(&mut self) {
@@ -1134,8 +1135,6 @@ impl<'a> SsaLiveness<'a> {
         let vreg_live = with alloc = alloc { scratch_vec(Vec::from_elem(false, num_vregs)) };
         Some(Self {
             alloc,
-            num_vregs,
-            num_vwords,
             gpr_mask: gpr_mask.into_vec(),
             fp_mask: fp_mask.into_vec(),
             block_live_out_v: block_live_out_v.into_vec(),
@@ -1181,8 +1180,9 @@ impl<'a> SsaLiveness<'a> {
 
     /// Initializes `cur_live_v` to the `live_out_v` set at the bottom of block `b_idx`.
     fn init_block(&mut self, b_idx: usize) {
-        let base = b_idx.saturating_mul(self.num_vwords);
-        let end = base.saturating_add(self.num_vwords);
+        let num_vwords = self.cur_live_v.len();
+        let base = b_idx.saturating_mul(num_vwords);
+        let end = base.saturating_add(num_vwords);
         self.cur_live_gpr = 0;
         self.cur_live_fp = 0;
         if let Some(src) = self.block_live_out_v.get(base..end) {
@@ -1251,7 +1251,7 @@ impl<'a> SsaLiveness<'a> {
         for ci in window {
             for &v in ci.regs.vreg_uses_slice() {
                 let vi = to_idx(v);
-                if vi < self.num_vregs && !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
+                if !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
                     set(&mut self.vreg_live, vi, true);
                     if let Some(slot) = self.rem_uses.get_mut(vi) {
                         *slot = slot.saturating_add(1);
@@ -1260,7 +1260,7 @@ impl<'a> SsaLiveness<'a> {
             }
             for &v in ci.regs.vreg_defs_slice() {
                 let vi = to_idx(v);
-                if vi < self.num_vregs && !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
+                if !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
                     set(&mut self.vreg_live, vi, true);
                     if let Some(slot) = self.rem_uses.get_mut(vi) {
                         *slot = slot.saturating_add(1);
@@ -1327,14 +1327,16 @@ struct WindowCtx<'a> {
     pure_height: &'a [u16; WINDOW_MAX],
     rec_height: &'a [u16; WINDOW_MAX],
     pure_rec_height: &'a [u16; WINDOW_MAX],
-    len: usize,
+    target: &'a TargetModel,
+    followed_by_cbz_rt: Option<MReg>,
     is_ssa: bool,
     followed_by_flag_branch: bool,
-    followed_by_cbz_rt: Option<MReg>,
     pipe_caps: [u8; 4],
     issue_width: u8,
-    target: TargetModel,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<WindowCtx<'static>>() == 96);
 
 /// Exact simulated execution cost of a complete window schedule (lexicographically minimized).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -1376,7 +1378,7 @@ fn effective_ready_at(
 }
 
 /// Simulates exact Apple M5 / Graviton 5 issue-cycle makespan, loop-carried recurrence
-/// completion cycle, and macro-op fusion count for a candidate topological `order[0..ctx.len]`.
+/// completion cycle, and macro-op fusion count for a candidate topological `order[0..ctx.ops.len()]`.
 fn simulate_schedule_cost(ctx: &WindowCtx<'_>, order: &[usize]) -> ScheduleCost {
     let mut ready_at = [0u16; WINDOW_MAX];
     let mut cycle = 0u16;
@@ -1387,7 +1389,7 @@ fn simulate_schedule_cost(ctx: &WindowCtx<'_>, order: &[usize]) -> ScheduleCost 
     let mut max_rec_done = 0u16;
     let mut fused_pairs = 0u8;
 
-    for (step, &u) in order.iter().enumerate().take(ctx.len) {
+    for (step, &u) in order.iter().enumerate().take(ctx.ops.len()) {
         let fused_adrp = fuses_adrp_with_prev(ctx, prev_op_idx, u);
         let eff_ready = effective_ready_at(ctx, prev_op_idx, u, at(&ready_at, u, 0u16), cycle);
         let u_info = at(ctx.info, u, InstInfo::EMPTY);
@@ -1426,7 +1428,7 @@ fn simulate_schedule_cost(ctx: &WindowCtx<'_>, order: &[usize]) -> ScheduleCost 
             max_rec_done = done_c;
         }
 
-        if step + 1 == ctx.len && ctx.target.macro_fuse_cmp_br {
+        if step + 1 == ctx.ops.len() && ctx.target.macro_fuse_cmp_br {
             let tail_fused = ctx.ops.get(u).is_some_and(|op| {
                 (ctx.followed_by_flag_branch && is_cmp_br_fusible(op))
                     || (!ctx.is_ssa
@@ -1462,18 +1464,19 @@ fn simulate_schedule_cost(ctx: &WindowCtx<'_>, order: &[usize]) -> ScheduleCost 
 struct BeamState {
     ready: u128,
     scheduled: u128,
-    pred_rem: [u8; BEAM_MAX_LEN],
     ready_at: [u16; BEAM_MAX_LEN],
-    order: [u8; BEAM_MAX_LEN],
     cycle: u16,
     max_completion: u16,
     max_rec_done: u16,
+    pred_rem: [u8; BEAM_MAX_LEN],
+    order: [u8; BEAM_MAX_LEN],
     rem_pipe_ops: [u8; 4],
     pipe_used: [u8; 4],
     issued_in_cycle: u8,
     fused_pairs: u8,
-    prev_op_idx: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<BeamState>() == 432);
 
 impl BeamState {
     const EMPTY: Self = Self {
@@ -1489,7 +1492,6 @@ impl BeamState {
         pipe_used: [0; 4],
         issued_in_cycle: 0,
         fused_pairs: 0,
-        prev_op_idx: NO_LOCAL_OP,
     };
 }
 
@@ -1520,16 +1522,17 @@ impl BeamRank {
 fn select_beam_candidates(
     ctx: &WindowCtx<'_>,
     state: &BeamState,
+    prev_op_idx: u8,
 ) -> ([u8; MAX_BEAM_BRANCH], usize) {
     let mut out = [0u8; MAX_BEAM_BRANCH];
 
     // If the previous op was `adrp` and its fusible `addlo12`/`ldr` consumer is ready, glue it!
-    if !ctx.is_ssa && ctx.target.macro_fuse_adrp_add && state.prev_op_idx != NO_LOCAL_OP {
+    if !ctx.is_ssa && ctx.target.macro_fuse_adrp_add && prev_op_idx != NO_LOCAL_OP {
         let mut scan = state.ready;
         while scan != 0 {
             let u = to_idx(scan.trailing_zeros());
             scan &= scan - 1;
-            if fuses_adrp_with_prev(ctx, state.prev_op_idx, u) {
+            if fuses_adrp_with_prev(ctx, prev_op_idx, u) {
                 set(&mut out, 0, u8_of(u));
                 return (out, 1);
             }
@@ -1725,10 +1728,16 @@ fn select_beam_candidates(
 
 /// Advances a [`BeamState`] by issuing instruction `u` at position `step`, using the exact same
 /// per-pipe dispatch and macro-op fusion timing model as [`simulate_schedule_cost`].
-fn advance_beam_state(ctx: &WindowCtx<'_>, mut state: BeamState, u: usize, step: usize) -> BeamState {
-    let fused_adrp = fuses_adrp_with_prev(ctx, state.prev_op_idx, u);
+fn advance_beam_state(
+    ctx: &WindowCtx<'_>,
+    mut state: BeamState,
+    u: usize,
+    step: usize,
+    prev_op_idx: u8,
+) -> BeamState {
+    let fused_adrp = fuses_adrp_with_prev(ctx, prev_op_idx, u);
     let eff_ready =
-        effective_ready_at(ctx, state.prev_op_idx, u, at(&state.ready_at, u, 0u16), state.cycle);
+        effective_ready_at(ctx, prev_op_idx, u, at(&state.ready_at, u, 0u16), state.cycle);
     let u_info = at(ctx.info, u, InstInfo::EMPTY);
     let p_idx = u_info.pipe.index();
     let extra_decode: u8 = if fused_adrp { 0 } else { 1 };
@@ -1769,7 +1778,7 @@ fn advance_beam_state(ctx: &WindowCtx<'_>, mut state: BeamState, u: usize, step:
         state.max_rec_done = done_c;
     }
 
-    if step + 1 == ctx.len && ctx.target.macro_fuse_cmp_br {
+    if step + 1 == ctx.ops.len() && ctx.target.macro_fuse_cmp_br {
         let tail_fused = ctx.ops.get(u).is_some_and(|op| {
             (ctx.followed_by_flag_branch && is_cmp_br_fusible(op))
                 || (!ctx.is_ssa
@@ -1784,7 +1793,6 @@ fn advance_beam_state(ctx: &WindowCtx<'_>, mut state: BeamState, u: usize, step:
     let u_bit = 1u128 << u;
     state.ready &= !u_bit;
     state.scheduled |= u_bit;
-    state.prev_op_idx = u8_of(u);
 
     let mut smask = at(ctx.succs, u, 0u128);
     let raw_mask = at(ctx.is_raw, u, 0u128);
@@ -1807,7 +1815,7 @@ fn advance_beam_state(ctx: &WindowCtx<'_>, mut state: BeamState, u: usize, step:
 
 /// Computes an admissible lower-bound [`BeamRank`] combining critical-path latency of ready
 /// instructions and per-pipe throughput capacity of all remaining unscheduled instructions.
-fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_u: usize) -> BeamRank {
+fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_op: u8) -> BeamRank {
     let mut est_ms = state.max_completion;
     let mut est_rec = state.max_rec_done;
 
@@ -1817,9 +1825,9 @@ fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_u: usize) -> B
         let r = to_idx(scan.trailing_zeros());
         scan &= scan - 1;
         let eff_r =
-            effective_ready_at(ctx, state.prev_op_idx, r, at(&state.ready_at, r, 0u16), state.cycle);
+            effective_ready_at(ctx, last_op, r, at(&state.ready_at, r, 0u16), state.cycle);
         let mut e = if eff_r > state.cycle { eff_r } else { state.cycle };
-        if e == state.cycle && !fuses_adrp_with_prev(ctx, state.prev_op_idx, r) {
+        if e == state.cycle && !fuses_adrp_with_prev(ctx, last_op, r) {
             let p = at(ctx.info, r, InstInfo::EMPTY).pipe.index();
             if state.issued_in_cycle >= ctx.issue_width
                 || at(&state.pipe_used, p, 0u8) >= at(&ctx.pipe_caps, p, 1u8)
@@ -1868,7 +1876,7 @@ fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_u: usize) -> B
         cycle: state.cycle,
         max_completion: state.max_completion,
         neg_fused: u8::MAX.saturating_sub(state.fused_pairs),
-        last_op: u8_of(last_u),
+        last_op,
     }
 }
 
@@ -1878,11 +1886,11 @@ fn beam_search_window(
     ctx: &WindowCtx<'_>,
     init_pred_rem: &[u8; WINDOW_MAX],
 ) -> Option<([usize; WINDOW_MAX], ScheduleCost)> {
-    if ctx.is_ssa || ctx.len > BEAM_MAX_LEN {
+    if ctx.is_ssa || ctx.ops.len() > BEAM_MAX_LEN {
         return None;
     }
     let mut init = BeamState::EMPTY;
-    for u in 0..ctx.len {
+    for u in 0..ctx.ops.len() {
         let pr = at(init_pred_rem, u, 0u8);
         set(&mut init.pred_rem, u, pr);
         if pr == 0 {
@@ -1896,7 +1904,7 @@ fn beam_search_window(
     set(&mut beam, 0, init);
     let mut beam_len = 1usize;
 
-    for step in 0..ctx.len {
+    for step in 0..ctx.ops.len() {
         let mut next_beam = [BeamState::EMPTY; MAX_BEAM_STATES];
         let mut next_rank = [BeamRank::MAX; MAX_BEAM_STATES];
         let mut next_len = 0usize;
@@ -1905,11 +1913,12 @@ fn beam_search_window(
             if state.ready == 0 {
                 continue;
             }
-            let (cands, cand_len) = select_beam_candidates(ctx, &state);
+            let prev_op_idx = state.order.get(..step)?.last().copied().unwrap_or(NO_LOCAL_OP);
+            let (cands, cand_len) = select_beam_candidates(ctx, &state, prev_op_idx);
             for &cand_u in cands.get(..cand_len).unwrap_or(&[]) {
                 let u = usize::from(cand_u);
-                let cand_state = advance_beam_state(ctx, state, u, step);
-                let cand_rank = compute_beam_rank(ctx, &cand_state, u);
+                let cand_state = advance_beam_state(ctx, state, u, step, prev_op_idx);
+                let cand_rank = compute_beam_rank(ctx, &cand_state, cand_u);
 
                 // Deduplicate identical `scheduled` subsets so all 4 beam slots stay distinct.
                 let mut dup_idx = usize::MAX;
@@ -1968,10 +1977,10 @@ fn beam_search_window(
 
     for state in beam.iter().take(beam_len) {
         let mut ord = [0usize; WINDOW_MAX];
-        for (i, &op_u8) in state.order.iter().enumerate().take(ctx.len) {
+        for (i, &op_u8) in state.order.iter().enumerate().take(ctx.ops.len()) {
             set(&mut ord, i, usize::from(op_u8));
         }
-        let cost = simulate_schedule_cost(ctx, ord.get(..ctx.len).unwrap_or(&[]));
+        let cost = simulate_schedule_cost(ctx, ord.get(..ctx.ops.len()).unwrap_or(&[]));
         if best_cost.map_or(true, |bc| cost < bc) {
             best_cost = Some(cost);
             best_order = ord;
@@ -1999,7 +2008,8 @@ fn schedule_window(
     target: TargetModel,
     stats: &mut MSchedStats,
 ) {
-    let len = w_end - w_start;
+    let Some(ops) = func.ops.get(w_start..w_end) else { return };
+    let len = ops.len();
     if len < 2 || len > WINDOW_MAX {
         return;
     }
@@ -2134,7 +2144,7 @@ fn schedule_window(
     if !func.is_ssa && target.macro_fuse_adrp_add {
         for a in 0..len.saturating_sub(1) {
             let b = a + 1;
-            if func.ops.get(w_start + a).zip(func.ops.get(w_start + b))
+            if ops.get(a).zip(ops.get(b))
                 .is_some_and(|(op_a, op_b)| is_adrp_fusion_pair(op_a, op_b))
             {
                 let a_bit = 1u128 << a;
@@ -2156,7 +2166,7 @@ fn schedule_window(
     let flag_lock = last_flag_writer.filter(|&f| {
         target.macro_fuse_cmp_br
             && followed_by_flag_branch
-            && func.ops.get(w_start + f).is_some_and(is_cmp_br_fusible)
+            && ops.get(f).is_some_and(is_cmp_br_fusible)
             && at(&succs, f, 0u128) == 0
     });
     let cbz_lock = followed_by_cbz_rt.filter(|_| !func.is_ssa && target.macro_fuse_cmp_br);
@@ -2173,7 +2183,7 @@ fn schedule_window(
         }
     } else if let Some(rt) = cbz_lock {
         let last = len - 1;
-        if func.ops.get(w_start + last).is_some_and(|op| is_cbz_fusible(op, rt))
+        if ops.last().is_some_and(|op| is_cbz_fusible(op, rt))
             && at(&succs, last, 0u128) == 0
         {
             let last_bit = 1u128 << last;
@@ -2199,40 +2209,36 @@ fn schedule_window(
         let mut mem_base = [None; WINDOW_MAX];
         let mut mem_mask = 0u128;
         let mut store_mask = 0u128;
-        for j in 0..len {
-            if let Some(op) = func.ops.get(w_start + j) {
-                if let Some(base) = mem_base_vreg(op) {
-                    set(&mut mem_base, j, Some(base));
-                    mem_mask |= 1u128 << j;
-                    if matches!(*op, MOp::Str { .. } | MOp::Stp { .. }) {
-                        store_mask |= 1u128 << j;
-                    }
+        for (j, op) in ops.iter().enumerate() {
+            if let Some(base) = mem_base_vreg(op) {
+                set(&mut mem_base, j, Some(base));
+                mem_mask |= 1u128 << j;
+                if matches!(*op, MOp::Str { .. } | MOp::Stp { .. }) {
+                    store_mask |= 1u128 << j;
                 }
             }
         }
         if mem_mask != 0 {
-            for i in 0..len {
-                if let Some(op) = func.ops.get(w_start + i) {
-                    let (b0, b1) = ssa_ptr_step_bases(op);
-                    if b0.is_none() && b1.is_none() {
-                        continue;
+            for (i, op) in ops.iter().enumerate() {
+                let (b0, b1) = ssa_ptr_step_bases(op);
+                if b0.is_none() && b1.is_none() {
+                    continue;
+                }
+                let succ_i = at(&succs, i, 0u128);
+                let mut peers = 0u128;
+                let mut scan = mem_mask & !(1u128 << i);
+                while scan != 0 {
+                    let j = to_idx(scan.trailing_zeros());
+                    scan &= scan - 1;
+                    let mb = at(&mem_base, j, None);
+                    let matches_base = (b0.is_some() && mb == b0) || (b1.is_some() && mb == b1);
+                    if ((succ_i >> j) & 1) == 0 && matches_base {
+                        peers |= 1u128 << j;
                     }
-                    let succ_i = at(&succs, i, 0u128);
-                    let mut peers = 0u128;
-                    let mut scan = mem_mask & !(1u128 << i);
-                    while scan != 0 {
-                        let j = to_idx(scan.trailing_zeros());
-                        scan &= scan - 1;
-                        let mb = at(&mem_base, j, None);
-                        let matches_base = (b0.is_some() && mb == b0) || (b1.is_some() && mb == b1);
-                        if ((succ_i >> j) & 1) == 0 && matches_base {
-                            peers |= 1u128 << j;
-                        }
-                    }
-                    if peers != 0 {
-                        set(&mut ptr_step_mem_peers, i, peers);
-                        set(&mut ptr_step_store_peers, i, peers & store_mask);
-                    }
+                }
+                if peers != 0 {
+                    set(&mut ptr_step_mem_peers, i, peers);
+                    set(&mut ptr_step_store_peers, i, peers & store_mask);
                 }
             }
         }
@@ -2250,7 +2256,7 @@ fn schedule_window(
     let init_pred_rem = pred_rem;
 
     let ctx = WindowCtx {
-        ops: func.ops.get(w_start..w_end).unwrap_or(&[]),
+        ops,
         info: &info,
         succs: &succs,
         is_raw: &is_raw,
@@ -2258,13 +2264,12 @@ fn schedule_window(
         pure_height: &pure_height,
         rec_height: &rec_height,
         pure_rec_height: &pure_rec_height,
-        len,
         is_ssa: func.is_ssa,
         followed_by_flag_branch,
         followed_by_cbz_rt,
         pipe_caps,
         issue_width,
-        target,
+        target: &target,
     };
 
     let (mut cur_gpr_live, mut cur_fp_live) = if let Some(ssa) = ssa_live.as_deref_mut() {
@@ -2387,7 +2392,7 @@ fn schedule_window(
                 if let Some(ssa) = ssa_live.as_deref() {
                     for &v in u_info.regs.vreg_uses_slice() {
                         let vi = to_idx(v);
-                        if vi < ssa.num_vregs && at(&ssa.rem_uses, vi, 0u16) == 1 {
+                        if at(&ssa.rem_uses, vi, 0u16) == 1 {
                             if let Some(&cls) = func.vreg_class().get(vi) {
                                 if cls.is_gpr() {
                                     gpr_kills = gpr_kills.saturating_add(1);
@@ -2399,13 +2404,11 @@ fn schedule_window(
                     }
                     for &v in u_info.regs.vreg_defs_slice() {
                         let vi = to_idx(v);
-                        if vi < ssa.num_vregs {
-                            if let Some(&cls) = func.vreg_class().get(vi) {
-                                if cls.is_gpr() {
-                                    gpr_defs = gpr_defs.saturating_add(1);
-                                } else if cls.is_fp_or_vec() {
-                                    fp_defs = fp_defs.saturating_add(1);
-                                }
+                        if let Some(&cls) = func.vreg_class().get(vi) {
+                            if cls.is_gpr() {
+                                gpr_defs = gpr_defs.saturating_add(1);
+                            } else if cls.is_fp_or_vec() {
+                                fp_defs = fp_defs.saturating_add(1);
                             }
                         }
                     }
@@ -2545,14 +2548,9 @@ fn schedule_window(
         if let Some(ssa) = ssa_live.as_deref_mut() {
             for &v in best_info.regs.vreg_uses_slice() {
                 let vi = to_idx(v);
-                if vi < ssa.num_vregs {
-                    let new_rem = if let Some(slot) = ssa.rem_uses.get_mut(vi) {
-                        *slot = slot.saturating_sub(1);
-                        *slot
-                    } else {
-                        u16::MAX
-                    };
-                    if new_rem == 0 && at(&ssa.vreg_live, vi, false) {
+                if let Some(slot) = ssa.rem_uses.get_mut(vi) {
+                    *slot = slot.saturating_sub(1);
+                    if *slot == 0 && at(&ssa.vreg_live, vi, false) {
                         set(&mut ssa.vreg_live, vi, false);
                         if let Some(&cls) = func.vreg_class().get(vi) {
                             if cls.is_gpr() {
@@ -2566,8 +2564,7 @@ fn schedule_window(
             }
             for &v in best_info.regs.vreg_defs_slice() {
                 let vi = to_idx(v);
-                if vi < ssa.num_vregs
-                    && at(&ssa.rem_uses, vi, 0u16) > 0
+                if at(&ssa.rem_uses, vi, 0u16) > 0
                     && !at(&ssa.vreg_live, vi, true)
                 {
                     set(&mut ssa.vreg_live, vi, true);
@@ -3694,7 +3691,6 @@ mod tests {
             pure_height: &zeros,
             rec_height: &zeros,
             pure_rec_height: &zeros,
-            len,
             is_ssa: func.is_ssa,
             followed_by_flag_branch: w_end < b_end && is_flag_cond_branch(&func.ops[w_end]),
             followed_by_cbz_rt: if w_end < b_end {
@@ -3709,7 +3705,7 @@ mod tests {
                 target.mul_pipes.max(1),
             ],
             issue_width: target.decode_width.max(1),
-            target,
+            target: &target,
         };
         let mut identity = [0usize; WINDOW_MAX];
         for (i, slot) in identity.iter_mut().enumerate().take(len) {

@@ -92,8 +92,6 @@ pub(super) enum Placed {
 pub(super) struct Data<'s, A: Allocator> {
     /// Data and functions, by id ascending (ids are taken from `Memory::next` as placed).
     pub(super) fixed: crate::GuardedVec<'s, Alloc>,
-    /// `Memory::bytes[..end]` are the data's bytes; the stack slots' follow.
-    pub(super) end: usize,
     /// Each placed allocation's id, by what it is.
     placed: Map<Placed, u32, FixedState, A>,
     /// The function each `Kind::Func { at }` names.
@@ -104,7 +102,6 @@ impl<'s, A: Allocator + Clone> Data<'s, A> {
     pub(super) fn new_in(alloc: A, grant: blaze_own::Alloc<'s>) -> Data<'s, A> {
         Data {
             fixed: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
-            end: 0,
             placed: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             funcs: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
         }
@@ -274,18 +271,22 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         if self.memory.reserve_bytes(bytes.len()).is_none() {
             return Err(self.refuse(inst, "a datum exceeding the evaluator's memory capacity"));
         }
-        let start = self.memory.data.end;
+        // Data ends at the first stack slot, or at the end of memory if there are none.
+        let start = self.memory.allocs.as_slice().first()
+            .map_or(self.memory.bytes.len(), |slot| crate::index(slot.start));
+        let Ok(start) = u32::try_from(start) else {
+            return Err(self.refuse(inst, "a datum offset beyond u32"));
+        };
         // Inserted at `start`: appended, then rotated into place (`splice` needs a nightly
         // allocator bound `A` does not carry).
         self.memory.bytes.extend_from_iter(bytes.iter().copied().map(Byte::Plain));
-        let Some(tail) = self.memory.bytes.get_mut(start..).filter(|tail| tail.len() >= bytes.len()) else {
+        let Some(tail) = self.memory.bytes.get_mut(crate::index(start)..).filter(|tail| tail.len() >= bytes.len()) else {
             return Err(self.refuse(inst, "a datum beyond the backing store"));
         };
         tail.rotate_right(bytes.len());
         for slot in self.memory.allocs.iter_mut() {
-            slot.start += bytes.len();
+            slot.start += size;
         }
-        self.memory.data.end += bytes.len();
         let Ok(align) = u8::try_from(align) else {
             return Err(self.refuse(inst, "a datum alignment beyond u8"));
         };
@@ -307,7 +308,7 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         if offset.checked_add(width).map_or(true, |end| end > crate::index(alloc.size)) {
             return Err(self.refuse(inst, "a relocation past its datum's bytes"));
         }
-        let first = alloc.start + offset;
+        let first = crate::index(alloc.start) + offset;
         let Some(bytes) = self.memory.bytes.get_mut(first..).and_then(|tail| tail.get_mut(..width)) else {
             return Err(self.refuse(inst, "a relocation beyond the backing store"));
         };
@@ -332,7 +333,7 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         if offset.checked_add(4).map_or(true, |end| end > crate::index(alloc.size)) {
             return Err(self.refuse(inst, "a source position past its datum's bytes"));
         }
-        let first = alloc.start + offset;
+        let first = crate::index(alloc.start) + offset;
         let Some(bytes) = self.memory.bytes.get_mut(first..).and_then(|tail| tail.get_mut(..4)) else {
             return Err(self.refuse(inst, "a source position beyond the backing store"));
         };

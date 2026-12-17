@@ -66,20 +66,16 @@ pub const fn int_bits(ty: Ty) -> u32 {
 /// AAPCS64 stacked-argument cursor (`Os::MacOs` uses natural size/align; `Os::Linux` uses 8B slots).
 #[derive(Clone, Copy)]
 pub struct StackArgCursor {
-    os: Os,
     next: u32,
 }
 
-impl StackArgCursor {
-    #[inline]
-    const fn new(os: Os) -> Self {
-        Self { os, next: 0 }
-    }
+const _: () = assert!(core::mem::size_of::<StackArgCursor>() == 4);
 
+impl StackArgCursor {
     // The access type carries the register bank and width independently of
     // slot padding. Both selectors map it to a machine memory operand.
-    fn place(&mut self, ty: Ty) -> Option<(u32, Ty)> {
-        let apple = self.os == Os::MacOs;
+    fn place(&mut self, ty: Ty, os: Os) -> Option<(u32, Ty)> {
+        let apple = os == Os::MacOs;
         let slot = FpAbiTarget::Aapcs64 { apple }.stack_slot(natural(ty)?);
         let off = align_up_u32(self.next, slot)?;
         self.next = off.checked_add(slot)?;
@@ -197,25 +193,29 @@ impl ArgumentReject {
 /// Signature order determines register assignment, stack slots and caller copies.
 #[derive(Clone, Copy)]
 pub struct AbiWalk {
-    os: Os,
-    internal_fast: bool,
-    next_gpr: u8,
-    next_fp: u8,
-    has_sret: bool,
     pub stack: StackArgCursor,
     // Some(0) still needs a pointer for a zero-length byval copy.
     pub byval_bytes: Option<u32>,
+    os: Os,
+    next_gpr: u8,
+    next_fp: u8,
+    flags: u8,
 }
 
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<AbiWalk>() == 16);
+
 impl AbiWalk {
+    const INTERNAL_FAST: u8 = 1;
+    const HAS_SRET: u8 = 2;
+
     pub const fn new(os: Os, internal_fast: bool) -> Self {
         Self {
             os,
-            internal_fast,
+            flags: if internal_fast { Self::INTERNAL_FAST } else { 0 },
             next_gpr: 0,
             next_fp: 0,
-            has_sret: false,
-            stack: StackArgCursor::new(os),
+            stack: StackArgCursor { next: 0 },
             byval_bytes: None,
         }
     }
@@ -237,14 +237,14 @@ impl AbiWalk {
         let ty = Ty(p.ty);
         match ParamKind::from_byte(p.kind).ok_or(ArgumentReject::InvalidKind)? {
             ParamKind::Sret => {
-                if self.has_sret || ty != Ty::PTR {
+                if self.flags & Self::HAS_SRET != 0 || ty != Ty::PTR {
                     return Err(ArgumentReject::InvalidSret);
                 }
-                self.has_sret = true;
+                self.flags |= Self::HAS_SRET;
                 Ok(ArgumentPlan::Sret)
             }
             ParamKind::Byval => {
-                if self.internal_fast {
+                if self.flags & Self::INTERNAL_FAST != 0 {
                     return Err(ArgumentReject::FastByval);
                 }
                 if ty != Ty::PTR {
@@ -272,19 +272,20 @@ impl AbiWalk {
     }
 
     fn next_arg(&mut self, ty: Ty) -> Option<AbiLoc> {
+        let internal_fast = self.flags & Self::INTERNAL_FAST != 0;
         if ty == Ty::I128 || is_scalar_int_or_ptr(ty) {
-            let cap = if self.internal_fast {
+            let cap = if internal_fast {
                 u8::try_from(INTERNAL_FAST_GPR_ARGS.len()).ok()?
             } else {
                 8
             };
-            let even_pair = !self.internal_fast && self.os != Os::MacOs;
+            let even_pair = !internal_fast && self.os != Os::MacOs;
             let mut next = self.next_gpr;
             let loc = match take_arg_gpr(&mut next, cap, ty, even_pair) {
                 Some((lo, Some(hi))) => AbiLoc::GprPair(lo, hi),
                 Some((reg, None)) => AbiLoc::Gpr(reg),
                 None => {
-                    let (off, access) = self.stack.place(ty)?;
+                    let (off, access) = self.stack.place(ty, self.os)?;
                     if ty == Ty::I128 { AbiLoc::Stack128 { off } } else { AbiLoc::Stack { off, access } }
                 }
             };
@@ -292,17 +293,17 @@ impl AbiWalk {
             Some(loc)
         } else if is_scalar_fp(ty) || (ty.form() == Form::Vector && ty.bits(64) <= 128 && ty.lanes() <= 16) {
             // Direct selection also admits short vectors. They share the FP bank.
-            let cap = if self.internal_fast { INTERNAL_FAST_FP_ARGS.len() } else { 8 };
+            let cap = if internal_fast { INTERNAL_FAST_FP_ARGS.len() } else { 8 };
             let idx = usize::from(self.next_fp);
             if idx < cap {
                 self.next_fp += 1;
                 return Some(AbiLoc::Fp(*INTERNAL_FAST_FP_ARGS.get(idx)?));
             }
             if is_vec128(ty) || (ty.is_vector() && ty.lane() == Ty::I1) {
-                let (off, access) = self.stack.place(Ty::I128)?;
+                let (off, access) = self.stack.place(Ty::I128, self.os)?;
                 return Some(AbiLoc::Stack { off, access });
             }
-            let (off, access) = self.stack.place(if ty.is_vector() { Ty::F64 } else { ty })?;
+            let (off, access) = self.stack.place(if ty.is_vector() { Ty::F64 } else { ty }, self.os)?;
             Some(AbiLoc::Stack { off, access })
         } else {
             None

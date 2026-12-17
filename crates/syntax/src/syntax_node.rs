@@ -28,6 +28,12 @@ impl Language for RustLanguage {
 
 pub type SyntaxNode = syntax_tree::SyntaxNode<RustLanguage>;
 pub type SyntaxToken = syntax_tree::SyntaxToken<RustLanguage>;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<SyntaxNode>() == 16);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<SyntaxToken>() == 16);
+
 pub type SyntaxElement = syntax_tree::SyntaxElement<RustLanguage>;
 pub type SyntaxNodeChildren = syntax_tree::SyntaxNodeChildren<RustLanguage>;
 pub type SyntaxElementChildren = syntax_tree::SyntaxElementChildren<RustLanguage>;

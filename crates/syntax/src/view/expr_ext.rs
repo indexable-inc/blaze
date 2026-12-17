@@ -3,7 +3,10 @@
 
 use crate::{
     SyntaxError,
-    SyntaxKind::{self, *},
+    SyntaxKind::{
+        self, BYTE, BYTE_STRING, CHAR, C_STRING, FALSE_KW, FLOAT_NUMBER, F_STRING, INT_NUMBER,
+        RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING, TRUE_KW,
+    },
     ast::expr_ext::{
         binary_details, first_two, is_block_like, is_full_range, leading_token,
         pipe_has_placeholder, range_details, standalone_block, unary_op,

@@ -35,8 +35,12 @@ pub enum AbiLocation {
     Gpr(u8),
     GprPair(u8, u8),
     Fp { index: u8, width: RegWidth },
-    Stack { offset: u32, bytes: u32, align: u32 },
+    /// Scalar slots occupy 1, 2, 4, 8 or 16 bytes and align to their size.
+    Stack { offset: u32, bytes: u8 },
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<AbiLocation>() == 8);
 
 #[blaze::linear]
 pub struct FpSignature {
@@ -160,7 +164,8 @@ pub fn classify_fp_sig(target: FpAbiTarget, params: &[Ty], returns: &[Ty]) -> Op
             let bytes = target.stack_slot(size);
             let offset = stack_bytes.checked_add(bytes - 1)? & !(bytes - 1);
             stack_bytes = offset.checked_add(bytes)?;
-            AbiLocation::Stack { offset, bytes, align: bytes }
+            let Ok(bytes) = u8::try_from(bytes) else { return None };
+            AbiLocation::Stack { offset, bytes }
         };
         args.push(loc);
     }
@@ -526,8 +531,12 @@ mod tests {
 
     fn disjoint(locations: &[AbiLocation]) -> bool {
         for (i, &loc) in locations.iter().enumerate() {
-            if let AbiLocation::Stack { offset, align, .. } = loc {
-                if offset % align != 0 {
+            if let AbiLocation::Stack { offset, bytes } = loc {
+                if !bytes.is_power_of_two()
+                    || bytes > 16
+                    || offset % u32::from(bytes) != 0
+                    || offset.checked_add(u32::from(bytes)).is_none()
+                {
                     return false;
                 }
             }
@@ -538,8 +547,9 @@ mod tests {
                 | (AbiLocation::GprPair(b, c), AbiLocation::Gpr(a)) => a == b || a == c,
                 (AbiLocation::GprPair(a, b), AbiLocation::GprPair(c, d)) =>
                     a == c || a == d || b == c || b == d,
-                (AbiLocation::Stack { offset: a, bytes: n, .. }, AbiLocation::Stack { offset: b, bytes: m, .. }) =>
-                    a < b + m && b < a + n,
+                (AbiLocation::Stack { offset: a, bytes: n }, AbiLocation::Stack { offset: b, bytes: m }) =>
+                    u64::from(a) < u64::from(b) + u64::from(m)
+                        && u64::from(b) < u64::from(a) + u64::from(n),
                 (AbiLocation::Gpr(_) | AbiLocation::GprPair(..), AbiLocation::Fp { .. } | AbiLocation::Stack { .. })
                 | (AbiLocation::Fp { .. }, AbiLocation::Gpr(_) | AbiLocation::GprPair(..) | AbiLocation::Stack { .. })
                 | (AbiLocation::Stack { .. }, AbiLocation::Gpr(_) | AbiLocation::GprPair(..) | AbiLocation::Fp { .. }) => false,
@@ -574,9 +584,9 @@ mod tests {
             for (index, (&arg, width)) in (0u8..).zip([1, 2, 4, 5, 6, 7, 8, 9].iter().zip(widths)) {
                 assert_eq!(sig.params[arg], AbiLocation::Fp { index, width });
             }
-            assert_eq!(sig.params[10], AbiLocation::Stack { offset: 0, bytes: half_slot, align: half_slot });
-            assert_eq!(sig.params[11], AbiLocation::Stack { offset: half_slot, bytes: half_slot, align: half_slot });
-            assert_eq!(sig.params[12], AbiLocation::Stack { offset: 16, bytes: 16, align: 16 });
+            assert_eq!(sig.params[10], AbiLocation::Stack { offset: 0, bytes: half_slot });
+            assert_eq!(sig.params[11], AbiLocation::Stack { offset: u32::from(half_slot), bytes: half_slot });
+            assert_eq!(sig.params[12], AbiLocation::Stack { offset: 16, bytes: 16 });
             assert_eq!(sig.returns.as_slice(), &[AbiLocation::Fp { index: 0, width: RegWidth::Bits128 }]);
             assert_eq!(sig.stack_bytes, 32);
             assert!(disjoint(&sig.params));
@@ -584,7 +594,7 @@ mod tests {
             sig.params[2] = sig.params[1];
             assert!(!disjoint(&sig.params));
             sig.params[2] = original;
-            sig.params[12] = AbiLocation::Stack { offset: 20, bytes: 16, align: 16 };
+            sig.params[12] = AbiLocation::Stack { offset: 20, bytes: 16 };
             assert!(!disjoint(&sig.params));
         }
     }

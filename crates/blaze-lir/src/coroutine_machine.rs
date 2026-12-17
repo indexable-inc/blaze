@@ -841,18 +841,19 @@ fn extract_edges<A: Allocator>(
 
     // A suspend's point number is its rank in the sorted list. Resolve it once per block,
     // including when several states can step to the same suspension.
-    let mut point_at = try_filled(blocks, None, scratch)?;
+    // A representable count keeps every zero-based rank strictly below NONE.
+    index_word(suspends.len())?;
+    let mut point_at = try_filled(blocks, NONE, scratch)?;
     for (rank, s) in suspends.iter().enumerate() {
-        *point_at.get_mut(crate::index(s.block)).ok_or(CoroutineError::TooLarge)? = Some(to_u32(rank));
+        *point_at.get_mut(crate::index(s.block)).ok_or(CoroutineError::TooLarge)? = index_word(rank)?;
     }
     let mut visit = |from, resume, cancel| {
         walk_edges(view, resume, from, Path::Step(&point_at), &mut seen, &mut work, &mut edges)?;
         walk_edges(view, cancel, from, Path::Cancel, &mut seen, &mut work, &mut edges)
     };
     visit(None, 0, shape.unresumed.0)?;
-    for s in suspends {
-        let point = *point_at.get(crate::index(s.block)).ok_or(CoroutineError::TooLarge)?;
-        visit(point, s.resume, s.cancel)?;
+    for (rank, s) in suspends.iter().enumerate() {
+        visit(Some(index_word(rank)?), s.resume, s.cancel)?;
     }
 
     edges.sort_unstable();
@@ -862,7 +863,7 @@ fn extract_edges<A: Allocator>(
 
 #[derive(Clone, Copy)]
 enum Path<'a> {
-    Step(&'a [Option<u32>]),
+    Step(&'a [u32]),
     Cancel,
 }
 
@@ -885,7 +886,8 @@ fn walk_edges<A: Allocator>(
         let term = view.terminator(Block(b));
         let edge = match path {
             Path::Step(point_at) => {
-                if let Some(point) = *point_at.get(crate::index(b)).ok_or(CoroutineError::TooLarge)? {
+                let point = *point_at.get(crate::index(b)).ok_or(CoroutineError::TooLarge)?;
+                if point != NONE {
                     Some((MachineEdgeKind::Suspend, Some(point)))
                 } else if view.op(term) == Op::Return {
                     Some((MachineEdgeKind::Return, None))

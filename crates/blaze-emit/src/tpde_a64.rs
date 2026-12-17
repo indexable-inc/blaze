@@ -1177,8 +1177,12 @@ impl MoveLoc {
 #[derive(Clone, Copy, Default)]
 struct CopyLocation {
     source: Option<MoveLoc>,
-    readers: usize,
+    // At most one reader per destination, bounded by 32 GPRs and FRAME_LIMIT / 8 spills.
+    readers: u32,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<CopyLocation>() == 12);
 
 #[derive(Clone, Copy, Debug)]
 enum ResolvedAddr {
@@ -1200,11 +1204,13 @@ struct BranchFixup {
 struct RegSlot {
     /// Currently resident `VReg` index, or [`NONE`] when free.
     val: u32,
-    /// `true` iff this register holds the sole up-to-date value (must flush before eviction/call).
-    dirty: bool,
     /// Monotonic touch counter for LRU eviction when all 15 caller-saved regs are occupied.
     last_touch: u32,
+    /// `true` iff this register holds the sole up-to-date value (must flush before eviction/call).
+    dirty: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<RegSlot>() == 12);
 
 impl RegSlot {
     const EMPTY: Self = Self { val: NONE, dirty: false, last_touch: 0 };
@@ -1215,26 +1221,26 @@ impl RegSlot {
 /// φs, cycle-safe parallel copies, single-pass branch fixups, and `bzcode10` sealing.
 pub struct DirectEncodeSink<'a> {
     machine: Machine,
-    emit_frame: bool,
     out: Emitted<'a>,
-    /// Byte offset of the 2-word prologue `sub sp` placeholder (when `emit_frame == true`).
-    frame_patch_at: u32,
-    /// Number of callee-saved register pairs saved in the prologue (`0..=2`).
-    saved_pairs: u8,
-    /// Count of pinned loop-header φs reported in [`TpdeStats`].
-    pinned_loop_phis: u32,
-    /// Number of declared virtual registers (pre-seeded from `plan`, grown on `alloc_vreg`).
-    vreg_count: usize,
-    /// Allocator that owns the two buffers moved in from the liveness plan.
-    plan_alloc: Alloc<'a>,
     /// Per-`VReg` remaining use count (`u32::MAX` = untracked / conservative live-to-block-end).
     rem_uses: ScratchVecGuard<'a, u32>,
-    /// Per-`VReg` pinned callee-saved GPR (`19..=22`), or [`NONE_REG`].
+    /// Per-`VReg` pinned callee-saved GPR (`19..=22`), or [`NONE_REG`]. Its length
+    /// is the declared register count, seeded by the plan and grown by `push_vreg_slot`.
     pinned_reg: ScratchVecGuard<'a, u8>,
     /// Per-`VReg` current caller-saved GPR (`0..=14`), or [`NONE_REG`].
     val_reg: ScratchVecGuard<'a, u8>,
     /// Per-`VReg` canonical 8-byte stack spill offset from `SP`, or [`NONE`].
     spill_off: ScratchVecGuard<'a, u32>,
+    /// Per-`MBlock` byte offset in `out.code` (`NONE` until `begin_block`).
+    block_at: ScratchVecGuard<'a, u32>,
+    /// Linear list of branch fixups patched once on `finish`.
+    fixups: ScratchVecGuard<'a, BranchFixup>,
+    /// Only touched destinations are visited. The dense register/spill table
+    /// grows monotonically and is empty again after every parallel copy.
+    moves: ScratchVecGuard<'a, MoveLoc>,
+    copy_locations: ScratchVecGuard<'a, CopyLocation>,
+    /// Currently open block, if any.
+    cur_block: Option<MBlock>,
     /// Byte offset from `SP` where spill slots start (8-byte aligned above `stack_bytes`).
     spill_base: u32,
     /// Number of 8-byte spill slots allocated so far.
@@ -1243,17 +1249,17 @@ pub struct DirectEncodeSink<'a> {
     regs: [RegSlot; 16],
     /// Monotonic LRU tick.
     tick: u32,
-    /// Per-`MBlock` byte offset in `out.code` (`NONE` until `begin_block`).
-    block_at: ScratchVecGuard<'a, u32>,
-    /// Currently open block, if any.
-    cur_block: Option<MBlock>,
-    /// Linear list of branch fixups patched once on `finish`.
-    fixups: ScratchVecGuard<'a, BranchFixup>,
-    /// Only touched destinations are visited. The dense register/spill table
-    /// grows monotonically and is empty again after every parallel copy.
-    moves: ScratchVecGuard<'a, MoveLoc>,
-    copy_locations: ScratchVecGuard<'a, CopyLocation>,
+    /// Byte offset of the 2-word prologue `sub sp` placeholder (when `emit_frame == true`).
+    frame_patch_at: u32,
+    /// Count of pinned loop-header φs reported in [`TpdeStats`].
+    pinned_loop_phis: u32,
+    /// Number of callee-saved register pairs saved in the prologue (`0..=2`).
+    saved_pairs: u8,
+    emit_frame: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DirectEncodeSink<'static>>() == 992);
 
 impl<'a> DirectEncodeSink<'a> {
     /// Creates a new zero-MIR [`DirectEncodeSink`], emitting the standard ARM64 prologue up
@@ -1288,8 +1294,6 @@ impl<'a> DirectEncodeSink<'a> {
             frame_patch_at: 0,
             saved_pairs,
             pinned_loop_phis,
-            vreg_count,
-            plan_alloc,
             rem_uses,
             pinned_reg,
             val_reg: guard_scratch(cap::Vec::from_elem(NONE_REG, vreg_count), alloc),
@@ -1516,21 +1520,22 @@ impl<'a> DirectEncodeSink<'a> {
 
     fn ensure_vreg_slot(&mut self, v: VReg) {
         let need = to_idx(v.0).saturating_add(1);
-        while self.vreg_count < need {
-            self.push_vreg_slot();
+        while self.pinned_reg.len() < need {
+            self.push_vreg_slot(u32::MAX);
         }
     }
 
-    fn push_vreg_slot(&mut self) {
-        with alloc = self.plan_alloc {
-            self.rem_uses.0.push(u32::MAX);
+    fn push_vreg_slot(&mut self, uses: u32) {
+        with alloc = self.rem_uses.allocator() {
+            self.rem_uses.0.push(uses);
+        };
+        with alloc = self.pinned_reg.allocator() {
             self.pinned_reg.0.push(NONE_REG);
         };
         with alloc = self.out.allocator() {
             self.val_reg.0.push(NONE_REG);
             self.spill_off.0.push(NONE);
         };
-        self.vreg_count += 1;
     }
 
     fn emit_mov_imm(&mut self, rd: Reg, imm: u64, wide: bool) {
@@ -1709,7 +1714,7 @@ impl<'a> DirectEncodeSink<'a> {
                 MReg::P(PReg::Sp | PReg::Xzr | PReg::V(_) | PReg::Nzcv) => NONE_REG,
                 MReg::V(v) => {
                     let vi = to_idx(v.0);
-                    if vi >= self.vreg_count {
+                    if vi >= self.pinned_reg.len() {
                         NONE_REG
                     } else {
                         let pinned = *self.pinned_reg.as_slice().get(vi).ok_or(INVALID_SLOT)?;
@@ -2143,24 +2148,14 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
     type Error = TierError;
 
     #[inline]
-    fn alloc_vreg(&mut self, _class: VRegClass) -> VReg {
-        let id = u32::try_from(self.vreg_count).unwrap_or(u32::MAX);
-        self.push_vreg_slot();
-        VReg(id)
+    fn alloc_vreg(&mut self, class: VRegClass) -> VReg {
+        self.alloc_temp_vreg(class, u32::MAX)
     }
 
     #[inline]
     fn alloc_temp_vreg(&mut self, _class: VRegClass, uses: u32) -> VReg {
-        let id = u32::try_from(self.vreg_count).unwrap_or(u32::MAX);
-        with alloc = self.plan_alloc {
-            self.rem_uses.0.push(uses);
-            self.pinned_reg.0.push(NONE_REG);
-        };
-        with alloc = self.out.allocator() {
-            self.val_reg.0.push(NONE_REG);
-            self.spill_off.0.push(NONE);
-        };
-        self.vreg_count += 1;
+        let id = u32::try_from(self.pinned_reg.len()).unwrap_or(u32::MAX);
+        self.push_vreg_slot(uses);
         VReg(id)
     }
 
@@ -2228,7 +2223,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         for &(_, src) in pairs {
             if let MReg::V(v) = src {
                 let vi = to_idx(v.0);
-                if vi < self.vreg_count {
+                if vi < self.pinned_reg.len() {
                     let uses = self.rem_uses.as_mut_slice().get_mut(vi).ok_or(INVALID_SLOT)?;
                     if *uses == u32::MAX {
                         continue;
@@ -2289,7 +2284,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         for &(dst, src) in pairs {
             if let MReg::V(v) = src {
                 let vi = to_idx(v.0);
-                if vi < self.vreg_count && *self.rem_uses.as_slice().get(vi).ok_or(INVALID_SLOT)? == 0 && *self.pinned_reg.as_slice().get(vi).ok_or(INVALID_SLOT)? == NONE_REG {
+                if vi < self.pinned_reg.len() && *self.rem_uses.as_slice().get(vi).ok_or(INVALID_SLOT)? == 0 && *self.pinned_reg.as_slice().get(vi).ok_or(INVALID_SLOT)? == NONE_REG {
                     let r = *self.val_reg.as_slice().get(vi).ok_or(INVALID_SLOT)?;
                     if r != NONE_REG {
                         *self.regs.get_mut(usize::from(r)).ok_or(INVALID_SLOT)? = RegSlot::EMPTY;

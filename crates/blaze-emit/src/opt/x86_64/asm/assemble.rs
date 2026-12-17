@@ -26,6 +26,7 @@
 
 use blaze_code::ByteSink;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+use core::num::NonZeroUsize;
 use crate::pass::scratch_vec;
 
 use super::super::super::enc_x64::{self as x64, Cc, FpControlMem, XReg};
@@ -286,10 +287,20 @@ fn u8_trim(s: &[u8]) -> &[u8] {
 
 /// A numeric label may be redefined. Backward jumps use its last definition,
 /// while the next definition drains only this label's chain of forward jumps.
+/// Both the code offset and the forward-chain indices are one-based.
 struct LocalLabel {
-    last: Option<usize>,
-    pending: Option<usize>,
+    last: Option<NonZeroUsize>,
+    pending: Option<NonZeroUsize>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LocalLabel>() == 16);
+
+/// Displacement offset and one-based previous site for the same label.
+type ForwardSite = (usize, Option<NonZeroUsize>);
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ForwardSite>() == 16);
 
 /// Assembler state across all statements of one template (for local numeric labels & `sym` sites).
 struct State<'b, S: ByteSink> {
@@ -298,8 +309,7 @@ struct State<'b, S: ByteSink> {
     code: &'b mut S,
     sym_sites: &'b mut cap::Vec<SymSite>,
     labels: &'b mut cap::BTreeMap<u32, LocalLabel>,
-    /// Each site stores its displacement offset and previous site for the same label.
-    forward: &'b mut cap::Vec<(usize, Option<usize>)>,
+    forward: &'b mut cap::Vec<ForwardSite>,
 }
 
 impl<S: ByteSink> State<'_, S> {
@@ -322,10 +332,11 @@ impl<S: ByteSink> State<'_, S> {
 
     fn define_label(&mut self, num: u32) -> Result<(), &'static str> using alloc: Alloc<'_> {
         let here = self.code.bytes_mut().len();
-        let old = self.labels.insert(num, LocalLabel { last: Some(here), pending: None });
+        let last = here.checked_add(1).and_then(NonZeroUsize::new).ok_or("x86-64 label offset overflow")?;
+        let old = self.labels.insert(num, LocalLabel { last: Some(last), pending: None });
         let mut pending = old.and_then(|label| label.pending);
         while let Some(i) = pending {
-            let &(disp_at, previous) = self.forward.get(i).ok_or("invalid x86-64 forward label index")?;
+            let &(disp_at, previous) = self.forward.get(i.get() - 1).ok_or("invalid x86-64 forward label index")?;
             self.patch_rel32(disp_at, here)?;
             pending = previous;
         }
@@ -334,7 +345,8 @@ impl<S: ByteSink> State<'_, S> {
 
     fn branch_local(&mut self, disp_at: usize, num: u32, forward: bool) -> Result<(), &'static str> using alloc: Alloc<'_> {
         if forward {
-            let index = self.forward.len();
+            let index = self.forward.len().checked_add(1).and_then(NonZeroUsize::new)
+                .ok_or("x86-64 forward label index overflow")?;
             let previous = if let Some(label) = self.labels.get_mut(&num) {
                 label.pending.replace(index)
             } else {
@@ -349,7 +361,7 @@ impl<S: ByteSink> State<'_, S> {
                 .get(&num)
                 .and_then(|label| label.last)
                 .ok_or("an undefined backward local label in an x86-64 `asm!` template")?;
-            self.patch_rel32(disp_at, target)
+            self.patch_rel32(disp_at, target.get() - 1)
         }
     }
 

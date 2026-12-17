@@ -1573,7 +1573,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         // The unwind record describes one canonical prologue at function entry. It cannot
         // describe a frame whose presence varies by path.
         let shrink_wrap =
-            if !has_osr_loops && frame_info.layout.unwind_frame.is_none() && !sel.has_dyn_alloca
+            if !has_osr_loops && frame_info.layout.unwind_frame().is_none() && !sel.has_dyn_alloca
                 && sel.most_slot_align <= 16
             {
                 shrink_wrap_mfunc(&mut sel.mfunc, alloc)
@@ -3905,12 +3905,13 @@ struct DeferredOsrStore {
 struct DeferredEdgeSplit {
     split_blk: MBlock,
     target_blk: MBlock,
-    copy_start: u32,
+    // Both flat buffers are consumed in split order, including empty ranges.
     copy_len: u16,
-    osr_store_start: u32,
     osr_store_len: u16,
     emit_osr_poll: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<DeferredEdgeSplit>() == 16);
 
 #[derive(Clone, Copy)]
 enum CallCallee {
@@ -8599,13 +8600,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         stores: &[DeferredOsrStore],
         emit_osr_poll: bool,
     ) -> Result<(), TierError> {
-        let copy_start = u32_of(self.deferred_pairs.len())
-            .ok_or_else(|| refuse(None, "deferred copy offset exceeds u32"))?;
         let Ok(copy_len) = u16::try_from(pairs.len()) else {
             return Err(refuse(None, "parallel copies on a block edge exceed u16"));
         };
-        let osr_store_start = u32_of(self.deferred_osr_stores.len())
-            .ok_or_else(|| refuse(None, "deferred OSR store offset exceeds u32"))?;
         let Ok(osr_store_len) = u16::try_from(stores.len()) else {
             return Err(refuse(None, "OSR stores on a block edge exceed u16"));
         };
@@ -8614,9 +8611,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         self.deferred_splits.push(self.balloc, DeferredEdgeSplit {
             split_blk,
             target_blk,
-            copy_start,
             copy_len,
-            osr_store_start,
             osr_store_len,
             emit_osr_poll,
         });
@@ -13176,14 +13171,14 @@ fn select_mfunc_ssa<'a>(
     // instruction's code, nor are the trap blocks after them).
     sel.origin.mark(sel.mfunc.ops.len(), NONE_U32);
     let n_splits = sel.deferred_splits.len();
+    let mut os = 0usize;
+    let mut ps = 0usize;
     for si in 0..n_splits {
-        let Some(&sp) = sel.deferred_splits.get(si) else {
-            continue;
-        };
+        let sp = *sel.deferred_splits.get(si)
+            .ok_or_else(|| refuse(None, "missing deferred split"))?;
         sel.mfunc.begin_block(sp.split_blk);
         sel.cur_blk = sp.split_blk;
         sel.live_cmp = None;
-        let os = to_idx(sp.osr_store_start);
         let oe = os.checked_add(usize::from(sp.osr_store_len))
             .filter(|&end| end <= sel.deferred_osr_stores.len())
             .ok_or_else(|| refuse(None, "invalid deferred OSR store range"))?;
@@ -13192,12 +13187,14 @@ fn select_mfunc_ssa<'a>(
                 .ok_or_else(|| refuse(None, "missing deferred OSR store"))?;
             sel.emit_store_osr_cell(st.cell_off, st.src, st.ty);
         }
+        os = oe;
         if sp.copy_len != 0 {
-            let ps = to_idx(sp.copy_start);
-            let pairs = ps.checked_add(usize::from(sp.copy_len))
-                .and_then(|end| sel.deferred_pairs.get(ps..end))
+            let end = ps.checked_add(usize::from(sp.copy_len))
+                .ok_or_else(|| refuse(None, "deferred parallel copy offset overflow"))?;
+            let pairs = sel.deferred_pairs.get(ps..end)
                 .ok_or_else(|| refuse(None, "invalid deferred parallel copy range"))?;
             emit_parallel_copy(&mut sel.mfunc, pairs)?;
+            ps = end;
         }
         if sp.emit_osr_poll {
             sel.emit_osr_poll()?;
@@ -13559,17 +13556,24 @@ pub(super) fn bind_call_clobbers<'a>(
 // -----------------------------------------------------------------------------
 
 pub(super) struct FrameOut {
-    pub(super) layout: FrameLayout,
     pub(super) final_clobbers: CallClobbers,
+    pub(super) layout: FrameLayout,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<FrameOut>() == 16);
 
 #[derive(Clone, Copy)]
 struct SaveEntry {
-    first: MReg,
-    second: Option<MReg>,
     off: u32,
+    // The width already selects the register bank.
+    first: u8,
+    second: Option<u8>,
     size: MemSize,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<SaveEntry>() == 8);
 
 fn save_reg(size: MemSize, number: u8) -> MReg {
     if size == MemSize::X64 { MReg::gpr(number) } else { MReg::vec(number) }
@@ -13591,9 +13595,9 @@ fn layout_saves(
         }
         let mut remaining = regs.iter().copied();
         while let Some(r) = remaining.next() {
-            let second = remaining.next().map(|n| save_reg(size, n));
+            let second = remaining.next();
             with alloc = entries.allocator() {
-                entries.0.push(SaveEntry { first: save_reg(size, r), second, off: cursor, size });
+                entries.0.push(SaveEntry { first: r, second, off: cursor, size });
             }
             cursor = cursor
                 .checked_add(if second.is_some() { step.saturating_mul(2) } else { step })
@@ -13774,6 +13778,8 @@ fn push_frame_pair(
 
 fn emit_save_entries(func: &mut MFunc<'_>, entries: &[SaveEntry], restore: bool) {
     for &SaveEntry { first, second, off, size } in entries {
+        let first = save_reg(size, first);
+        let second = second.map(|n| save_reg(size, n));
         if let (Some(r), Some(offset)) = (second, fits_pair_off(off, size)) {
             push_frame_pair(func, first, r, size, Some(offset), restore);
             continue;
@@ -13976,8 +13982,9 @@ pub(super) fn insert_prologue_epilogue<'a>(
         }
         (FrameLayout::leaf(local_bytes), local_bytes, final_clobbers)
     };
-    let total_drop = layout.stack_drop.bytes();
-    let saved_below_fp = layout.saved_below_fp();
+    let total_drop = layout.stack_drop().bytes();
+    let saved_below_fp = u16::try_from(layout.saved_below_fp())
+        .map_err(|_| TierError::TooLarge { tier: TIER, what: "saved register area" })?;
 
     // Leaf and unwind frames use the same entry placeholders and tail-call exits.
     let exit_count = func.ops.iter().enumerate()
@@ -14007,7 +14014,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
         if ord_pos == 0 {
             // A caller may leave up to 4080 bytes untouched below its last probe.
             // A leaf without the FP/LR push must touch its first 16 bytes too.
-            let remaining = if let Some(frame) = &layout.unwind_frame {
+            let remaining = if let Some(frame) = &layout.unwind_frame() {
                 emit_unwind_pairs(&mut framed, frame, false);
                 local_bytes
             } else if local_bytes > 16 {
@@ -14110,7 +14117,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                 } else if local_bytes > 0 {
                     push_sp_adjust(&mut framed, false, local_bytes);
                 }
-                if let Some(frame) = &layout.unwind_frame {
+                if let Some(frame) = &layout.unwind_frame() {
                     emit_unwind_pairs(&mut framed, frame, true);
                 }
             }
@@ -14838,8 +14845,8 @@ pub(super) fn build_emitted<'a>(
 ) -> Result<Emitted<'a>, TierError> {
     let mut out = Emitted::new_in(alloc);
     // The record stores bytes below FP separately from the compact unwind descriptor.
-    out.frame = layout.below_fp.bytes();
-    out.unwind_frame = layout.unwind_frame;
+    out.frame = layout.below_fp().bytes();
+    out.unwind_frame = layout.unwind_frame();
     blaze_own::swap_linear(&mut out.targets, &mut targets.targets.0);
     blaze_own::swap_linear(&mut out.names, &mut targets.names.0);
     blaze_own::swap_linear(&mut out.text, &mut targets.text.0);

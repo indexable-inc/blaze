@@ -145,6 +145,33 @@
         "crates/syntax/src/view/expr_ext.rs",
         "crates/syntax/src/view/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H529",
+      "severity": "P2",
+      "summary": "Shrink incremental edit state and pin syntax handles",
+      "mechanism": "Track old and new ranges with checked TextSize arithmetic. Remove the running shift, borrowed insert slice and duplicate edit constructor. Pin Group, Edit, SyntaxNode, SyntaxToken and SyntaxNodePtr. Replace wildcard imports and reexports and remove numeric casts in the tree example.",
+      "files": [
+        "crates/syntax/examples/trees.rs",
+        "crates/syntax/src/ast.rs",
+        "crates/syntax/src/ast/expr_ext.rs",
+        "crates/syntax/src/ast/generated.rs",
+        "crates/syntax/src/ast/generated/nodes.rs",
+        "crates/syntax/src/ast/generated/tokens.rs",
+        "crates/syntax/src/ast/node_ext.rs",
+        "crates/syntax/src/ast/operators.rs",
+        "crates/syntax/src/ast/prec.rs",
+        "crates/syntax/src/parsing/reparsing.rs",
+        "crates/syntax/src/ptr.rs",
+        "crates/syntax/src/syntax_node.rs",
+        "crates/syntax/src/view.rs",
+        "crates/syntax/src/view/expr_ext.rs",
+        "crates/syntax/src/view/generated.rs",
+        "crates/syntax/src/view/generated/nodes.rs",
+        "crates/syntax/src/view/generated/tokens.rs",
+        "crates/syntax/src/view/prec.rs"
+      ]
     }
   ],
   "open": [],
@@ -174,6 +201,7 @@
     "H449 Migrated all 8 workspace root calls to test_utils::repo_root. Reduced macro definitions from 19 to 11 and numeric, character and pointer casts from 16 to 0, excluding parser fixtures. Removed match_ast after finding no workspace callers. Remaining blockers include 10 node and token schema macros, expression_precedence, SmolStr's Deref in small_str.rs, production unwrap in lib.rs and expect in view.rs, unchecked indexing in parsing/reparsing.rs and validation.rs, and std dependencies including Vec. Static review only, no compilation or tests.",
     "H490 Static review of PR #4323 and current sources. Share comment attachment rules with the parser, retain the supplied source on equal-byte reparses and bump TREE_VERSION to 7. Validate only complete literal bodies, reject escaped final character delimiters, distinguish full ranges from incomplete inclusive ranges and preserve jump parentheses before methods and await. Added owned and borrowed regressions. Hand-built tokenless literals still require the fallible literal_details path. Adding a DoExpr variant would break exhaustive callers. No compilation or test execution.",
     "H502 Expanded the 10 node and token schema macros into plain Rust for owned ASTs and borrowed views. Replaced expression_precedence with methods, bringing all 11 macro_rules! definitions to zero. Removed unwrap, expect, unwrap_err and expect_err calls from production and test code. Static review only. No compilation or tests ran.",
-    "H513 Replaced token macros with explicit SyntaxKind variants. Added effect rows and mixed call arguments to the AST and borrowed views while preserving positional ArgList::args. Bumped TREE_VERSION to 8. Static review only. No compilation or tests ran."
+    "H513 Replaced token macros with explicit SyntaxKind variants. Added effect rows and mixed call arguments to the AST and borrowed views while preserving positional ArgList::args. Bumped TREE_VERSION to 8. Static review only. No compilation or tests ran.",
+    "H529 In the default 64-bit rustc layout, Group shrinks from 24 to 16 bytes and Edit from 72 to 56. Unchanged gaps translate successive edits and enclosing ranges without signed shifts. In the default 64-bit rustc layout, SyntaxNode and SyntaxToken remain 16 bytes and SyntaxNodePtr remains 12. No public signature or stored image changes. Static review only."
   ]
 }

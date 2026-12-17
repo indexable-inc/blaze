@@ -1,6 +1,6 @@
 {
   "crate": "blaze-db",
-  "lane": "H493",
+  "lane": "H529",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
@@ -150,6 +150,18 @@
         "crates/blaze-db/src/record.rs",
         "crates/blaze-db/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H529",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Separate clock metadata from aligned page images and shrink delete and row-scope state",
+      "mechanism": "Two fixed SmallVec columns replace 8192-byte cache slots with a 2-byte tagged PBA and a 4096-byte image. Preserve second chances and guard the first allocation during the second. Carry only the underflow predicate across recursive deletes and derive SQL table offsets from the last table. Pin cache, traversal, deletion and scope layouts.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/exec.rs",
+        "crates/blaze-db/src/pager.rs"
+      ]
     }
   ],
   "open": [],
@@ -159,6 +171,7 @@
     "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] embedded SQL/B+Tree engine over BlockDriver; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940). H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
+    "H529 static review only. In the 64-bit rustc layout, the 64-slot default saves 262016 bytes of array payload while keeping the clock header at 48 bytes. Added an unexecuted replacement, high-address and invalidation regression test. No public or persisted layout changes.",
     "H460 static audit and edits only. No local builds, checks or tests ran. No external workspace callers of #4292's database APIs were found. Joins, DISTINCT and GROUP BY use hash lookups and preserve encounter order for output.",
     "Pager-owned TxState machine prevents post-commit rollback corruption (#3824) and partial-mutation rollback-only state prevents half-applied transactions (#3890).",
     "Format v2 authenticates every persisted page pointer (superblock catalog root, bitmap, catalog chain, table/index roots, B+Tree internal children) with (pba, expected_txg, blake3_tag), loudly rejecting same-address stale-LBA page replay as corruption (#3911).",

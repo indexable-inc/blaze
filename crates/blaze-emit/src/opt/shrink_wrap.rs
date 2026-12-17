@@ -4,7 +4,7 @@ use core::ops::Range;
 
 use blaze_own::{Alloc, cap::Vec};
 
-use crate::{ScratchVecGuard, scalar::vec_filled, scratch_vec};
+use crate::{ScratchVecGuard, scalar::{to_idx, vec_filled}, scratch_vec};
 
 use super::edge_csel::{explicit_phys_masks, raw_cfg_or_layout_dependent, retarget};
 use super::mfunc::{
@@ -238,28 +238,45 @@ fn prologue<'a>(
     Some((bounds.start..pos, mirror, saved))
 }
 
+// Kahn traversal consumes the predecessor counts before rebuilding assigns preheaders.
+#[derive(Clone, Copy, Default)]
+enum BlockVisit {
+    #[default]
+    Unseen,
+    Pending(u32),
+    Preheader(MBlock),
+}
+
 #[derive(Clone, Copy, Default)]
 struct BlockState {
-    reachable: bool,
-    pending_preds: usize,
+    visit: BlockVisit,
     clean: bool,
     early_ret: bool,
     prefix: bool,
     direct_save: bool,
-    preheader: Option<MBlock>,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<BlockState>() == 12);
 
 // Every deferred definition must dominate every exit from entry. Its source
 // survives the verified prologue (only SP and FP are written there).
 #[derive(Default)]
 struct EntryCopies {
     insts: [usize; a64_abi::CALLEE_SAVED_GPRS.len()],
-    len: usize,
     dsts: u64,
     srcs: u64,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<EntryCopies>() == 96);
+
 impl EntryCopies {
+    // Each deferred copy defines a different callee-saved register.
+    fn len(&self) -> usize {
+        to_idx(self.dsts.count_ones())
+    }
+
     fn defer(&mut self, func: &MFunc<'_>, i: usize) -> bool {
         // Exclude IP0/IP1 (veneer scratch), platform X18, and all frame and saved registers.
         let Some(&MOp::Mov {
@@ -278,16 +295,16 @@ impl EntryCopies {
         {
             return false;
         }
-        let Some(slot) = self.insts.get_mut(self.len) else { return false };
+        let len = self.len();
+        let Some(slot) = self.insts.get_mut(len) else { return false };
         *slot = i;
-        self.len += 1;
         self.dsts |= 1 << dst;
         self.srcs |= 1 << src;
         true
     }
 
     fn insts(&self) -> &[usize] {
-        self.insts.get(..self.len).unwrap_or_default()
+        self.insts.get(..self.len()).unwrap_or_default()
     }
 
     // Only substitute ordinary GPR reads. A W copy clears the upper half,
@@ -432,14 +449,16 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
     let mut reachable = scratch_vec(Vec::with_capacity(n_blocks));
     reachable.0.push(entry);
     let mut copies = EntryCopies::default();
-    blocks.get_mut(index(entry))?.reachable = true;
+    blocks.get_mut(index(entry))?.visit = BlockVisit::Pending(0);
     let mut cursor = 0;
     while let Some(&block) = reachable.as_slice().get(cursor) {
         cursor += 1;
         for &succ in func.block_succs(block) {
             let state = blocks.get_mut(index(succ))?;
-            if !state.reachable {
-                state.reachable = true;
+            if matches!(state.visit, BlockVisit::Unseen) {
+                // Predecessor CSR offsets are u32.
+                let Ok(count) = u32::try_from(func.block_preds(succ).len()) else { return None };
+                state.visit = BlockVisit::Pending(count);
                 reachable.0.push(succ);
             }
         }
@@ -464,7 +483,6 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
             }
         }
         let state = blocks.get_mut(index(block))?;
-        state.pending_preds = func.block_preds(block).len();
         state.early_ret = ret;
         let mut before_branch = block == entry;
         state.clean = (body_start..range.end).all(|i| {
@@ -491,8 +509,9 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
         }
         for &succ in func.block_succs(block) {
             let state = blocks.get_mut(index(succ))?;
-            state.pending_preds = state.pending_preds.saturating_sub(1);
-            if state.pending_preds == 0 && state.clean {
+            let BlockVisit::Pending(count) = &mut state.visit else { return None };
+            *count = count.saturating_sub(1);
+            if *count == 0 && state.clean {
                 clean.0.push(succ);
             }
         }
@@ -551,7 +570,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
     let preheader_count = preheader_targets.len();
     let extra_insts = direct_saves
         .saturating_add(preheader_count)
-        .saturating_mul(save.len().saturating_add(copies.len))
+        .saturating_mul(save.len().saturating_add(copies.len()))
         .saturating_add(preheader_count)
         .saturating_add(func.block_order.len());
     if u32::try_from(n_blocks.checked_add(preheader_count)?).is_err()
@@ -565,7 +584,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
         rebuilt.new_block(align);
     }
     for &block in preheader_targets.as_slice() {
-        blocks.get_mut(index(block))?.preheader = Some(rebuilt.new_block(false));
+        blocks.get_mut(index(block))?.visit = BlockVisit::Preheader(rebuilt.new_block(false));
         stats.preheaders_inserted = stats.preheaders_inserted.saturating_add(1);
     }
     let mut active = EntryCopies::default();
@@ -596,14 +615,14 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
             let mut changed = false;
             falls_through &= !op.is_unconditional_terminator();
             if state.prefix {
-                if block == entry && copies.insts().get(active.len) == Some(&i) {
+                if block == entry && copies.insts().get(active.len()) == Some(&i) {
                     // Reads before this definition still see the caller's register.
                     if !active.defer(func, i) {
                         return None;
                     }
                     continue;
                 }
-                if active.len != 0 {
+                if active.dsts != 0 {
                     let (uses, defs) = explicit_phys_masks(&op, &func.copy_pairs);
                     if uses & active.dsts != 0 {
                         if func.flags.get(i)?.contains(MInstFlags::PINNED)
@@ -628,8 +647,8 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
                         return None;
                     }
                 }
-                if let Some(preheader) =
-                    op.branch_target().and_then(|b| blocks.get(index(b))?.preheader)
+                if let Some(BlockVisit::Preheader(preheader)) =
+                    op.branch_target().and_then(|b| blocks.get(index(b))).map(|s| s.visit)
                 {
                     op = retarget(op, preheader);
                     changed = true;
@@ -641,8 +660,8 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
             }
         }
         if state.prefix && falls_through {
-            if let Some(target) =
-                func.block_order.get(pos + 1).and_then(|&b| blocks.get(index(b))?.preheader)
+            if let Some(BlockVisit::Preheader(target)) =
+                func.block_order.get(pos + 1).and_then(|&b| blocks.get(index(b))).map(|s| s.visit)
             {
                 rebuilt.try_push_inst(MOp::B { target }, BRANCH)?;
             }
@@ -650,7 +669,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
         rebuilt.end_block(block);
     }
     for &target in preheader_targets.as_slice() {
-        let preheader = blocks.get(index(target))?.preheader?;
+        let BlockVisit::Preheader(preheader) = blocks.get(index(target))?.visit else { return None };
         rebuilt.begin_block(preheader);
         for i in prologue_insts() {
             rebuilt.copy_inst_from(func, i)?;

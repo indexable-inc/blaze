@@ -18,14 +18,21 @@ use super::{
 };
 
 struct BlockFacts {
-    kind: BlockKind,
+    // Each edge to a non-landing block supplies a signature, possibly empty.
+    // The predecessor count distinguishes an empty signature from no edges.
+    first_arguments: Range<usize>,
+    successors: Range<u32>,
     first_value: u32,
     parameters: u32,
-    successors: Range<usize>,
-    first_arguments: Option<Range<usize>>,
     predecessor_count: u32,
+    kind: BlockKind,
     has_return_edge: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<BlockFacts>() == 40);
+
+const TOO_MANY_EDGES: &str = "more control-flow edges than a u32 counts";
 
 struct CrossBlockUse {
     defining: Block,
@@ -147,12 +154,12 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         } else {
             with alloc = self.alloc.handle() {
                 self.blocks.push(BlockFacts {
-                    kind,
+                    first_arguments: 0..0,
+                    successors: 0..0,
                     first_value: NONE,
                     parameters: 0,
-                    successors: 0..0,
-                    first_arguments: None,
                     predecessor_count: 0,
+                    kind,
                     has_return_edge: false,
                 });
             }
@@ -271,7 +278,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             }
         }
         facts.first_value = first;
-        let edge_start = self.successors.len();
+        let edge_start = u32::try_from(self.successors.len()).map_err(|_| func(TOO_MANY_EDGES))?;
         facts.successors = edge_start..edge_start;
         with alloc = self.alloc.handle() { self.layout.push(id) };
         self.params_open = true;
@@ -509,7 +516,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                     return;
                 }
                 if u32::try_from(self.successors.len()).map_or(true, |n| n == NONE) {
-                    result = Err("more control-flow edges than a u32 counts");
+                    result = Err(TOO_MANY_EDGES);
                     return;
                 }
                 let Some(count) = target.predecessor_count.checked_add(1) else {
@@ -521,8 +528,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 match edge.kind {
                     EdgeKind::Plain(args) if !landing => {
                         let types = args.iter().map(|arg| self.tys.get(arg.index()).copied());
-                        if let Some(range) = &target.first_arguments {
-                            let Some(expected) = self.argument_types.get(range.clone()) else {
+                        if count > 1 {
+                            let Some(expected) = self.argument_types.get(target.first_arguments.clone()) else {
                                 result = Err("missing argument types for a block");
                                 return;
                             };
@@ -538,7 +545,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                                 };
                                 with alloc = self.alloc.handle() { self.argument_types.push(ty) };
                             }
-                            target.first_arguments = Some(start..self.argument_types.len());
+                            target.first_arguments = start..self.argument_types.len();
                         }
                     }
                     EdgeKind::Plain(_) => {
@@ -549,10 +556,10 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                         if !ty.is_none() {
                             with alloc = self.alloc.handle() { self.edge_definitions.push((val, edge.to)) };
                         }
-                        result = require_no_arguments(target, self.argument_types.len());
+                        result = require_no_arguments(target);
                     }
                     EdgeKind::Label if !landing => {
-                        result = require_no_arguments(target, self.argument_types.len());
+                        result = require_no_arguments(target);
                     }
                     EdgeKind::Unwind if landing => {}
                     EdgeKind::Normal | EdgeKind::Label | EdgeKind::Unwind | EdgeKind::Suspend => {
@@ -562,7 +569,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             });
             result?;
             self.blocks.get_mut(current.index()).ok_or("an undeclared current block")?
-                .successors.end = self.successors.len();
+                .successors.end = u32::try_from(self.successors.len()).map_err(|_| TOO_MANY_EDGES)?;
             self.ended = true;
         }
         Ok(())
@@ -607,10 +614,10 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                     "a landing block whose parameters are not the one exception pointer",
                 ));
             }
-            if let Some(range) = &facts.first_arguments {
-                if self.argument_types.get(range.clone()) != Some(params) {
-                    return Err(block(ordinal, "arguments that are not their block's parameters"));
-                }
+            if !facts.kind.is_landing() && facts.predecessor_count != 0
+                && self.argument_types.get(facts.first_arguments.clone()) != Some(params)
+            {
+                return Err(block(ordinal, "arguments that are not their block's parameters"));
             }
             if facts.has_return_edge && facts.predecessor_count != 1 {
                 return Err(block(ordinal, "a return edge to a block with another predecessor"));
@@ -627,8 +634,13 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 self.blocks.len(),
                 entry.0,
                 |id, emit| {
-                    let Some(edges) = self.blocks.get(Block(id).index())
-                        .and_then(|facts| self.successors.get(facts.successors.clone())) else {
+                    let Some(edges) = self.blocks.get(Block(id).index()).and_then(|facts| {
+                        let range = &facts.successors;
+                        let (Ok(start), Ok(end)) = (offset(range.start), offset(range.end)) else {
+                            return None;
+                        };
+                        self.successors.get(start..end)
+                    }) else {
                         complete = false;
                         return;
                     };
@@ -773,14 +785,10 @@ fn check_native_signature(tables: &LirTablesView<'_>) -> Result {
     Ok(())
 }
 
-fn require_no_arguments(
-    target: &mut BlockFacts,
-    point: usize,
-) -> core::result::Result<(), &'static str> {
-    if target.first_arguments.as_ref().is_some_and(|range| !range.is_empty()) {
+fn require_no_arguments(target: &BlockFacts) -> core::result::Result<(), &'static str> {
+    if !target.first_arguments.is_empty() {
         return Err("edges disagreeing on their block's parameter types");
     }
-    target.first_arguments = Some(point..point);
     Ok(())
 }
 

@@ -172,6 +172,13 @@ pub struct CustomCallPlan {
     pub pinned_globals: cap::Vec<PinnedReg>,
 }
 
+const _: () = assert!(core::mem::size_of::<CallConvKind>() == 1);
+const _: () = assert!(core::mem::size_of::<PinnedReg>() == 4);
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<ArgSlot>() == 8);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CustomCallPlan>() == 128);
+
 impl<'a> DropWith<Alloc<'a>> for CustomCallPlan {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
@@ -1169,8 +1176,8 @@ fn compute_fp_avoidance_order(fns: &[AbiFnInput<'_>], callers: &[usize]) -> ([u8
 /// Decoded direct call site within a caller's LIR `View`.
 #[derive(Clone, Copy)]
 struct DirectCallSite<'a> {
-    place: u32,
     args: &'a [u32],
+    place: u32,
 }
 
 /// Extracts `(entry_param_start, entry_param_end)` instruction index range of `Block(0)`.
@@ -1553,18 +1560,22 @@ fn compute_scc_pinned_params(
                 };
                 let Some(&src_node) = source_nodes.get(src) else { return 0 };
                 if src_node != node_count {
-                    let Some((from, to)) = fn_scc.get(caller).zip(fn_scc.get(callee)) else { return 0 };
-                    edges.push(balloc, (src_node, dst, from == to));
+                    edges.push(balloc, (src_node, dst));
                 }
             }
         }
     }
 
     // Union all valid internal pass-through edges into equivalence classes.
-    for &(src_node, dst_node, same_scc) in edges.iter() {
+    for &(src_node, dst_node) in edges.iter() {
         let src_ok = flags.get(src_node).is_some_and(|f| f.has(PinFlags::VALID));
         let dst_ok = flags.get(dst_node).is_some_and(|f| f.has(PinFlags::VALID));
         if src_ok && dst_ok {
+            // Each endpoint already identifies its function. Only valid edges need SCC membership.
+            let Some(src) = nodes.get(src_node) else { return 0 };
+            let Some(dst) = nodes.get(dst_node) else { return 0 };
+            let Some((from, to)) = fn_scc.get(src.fn_idx).zip(fn_scc.get(dst.fn_idx)) else { return 0 };
+            let same_scc = from == to;
             uf_union(parents, src_node, dst_node);
             if let Some(f) = flags.get_mut(src_node) {
                 f.set(PinFlags::HAS_SCC_OR_CHAIN_EDGE);

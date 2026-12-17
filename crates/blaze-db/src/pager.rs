@@ -20,7 +20,7 @@
 use core::alloc::Allocator;
 
 use blaze_int::Int;
-use blaze_own::{Alloc, Erased, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::{SmallVec, Vec}};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use bstd::digest::Blake3;
 use bstd::storage::{
@@ -380,43 +380,56 @@ fn decode_bitmap_page(expected: PageRef, block: &Block4K) -> Result<&[u8], DbErr
         .ok_or(DbError::CorruptPage { page: expected_pba, reason: "truncated bitmap" })
 }
 
-/// One slot of the single-owner bounded clock page cache.
+/// Only bitmap and data pages (2..MAX_BITMAP_BLOCKS) enter the cache.
+/// Zero is vacant. The high bit gives a resident page a second chance.
 #[derive(Clone)]
-struct CacheSlot {
-    pba: u64,
-    block: Block4K,
-    referenced: bool,
-    occupied: bool,
-}
+struct CacheSlot(u16);
+
+const _: () = assert!(MAX_BITMAP_BLOCKS <= 1 << 15);
+const _: () = assert!(core::mem::size_of::<CacheSlot>() == 2);
 
 impl CacheSlot {
-    const EMPTY: Self =
-        Self { pba: 0, block: Block4K::ZERO, referenced: false, occupied: false };
+    const EMPTY: Self = Self(0);
+    const REFERENCED: u16 = 1 << 15;
+
+    fn matches(&self, pba: u64) -> bool {
+        self.0 != 0 && u64::from(self.0 & !Self::REFERENCED) == pba
+    }
 }
 
 /// Single-owner bounded clock-replacement page cache (zero `Arc<Mutex>`).
 struct ClockCache {
-    slots: Vec<CacheSlot>,
     hand: usize,
     hits: u64,
     misses: u64,
+    // Fixed, equal lengths. Interleaving metadata with 4 KiB-aligned images
+    // would double their stride and touch a different page for every probe.
+    slots: SmallVec<CacheSlot>,
+    blocks: SmallVec<Block4K>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ClockCache>() == 48);
 
 impl ClockCache {
     fn new(capacity: usize) -> Result<Self, DbError> using alloc: Alloc<'_> {
         // The cache cannot contain more distinct pages than the volume bitmap.
         let max_pages = usize::try_from(MAX_BITMAP_BLOCKS)?;
         let cap = capacity.clamp(1, max_pages);
-        let slots = Vec::try_from_elem(CacheSlot::EMPTY, cap)?;
-        Ok(Self { slots, hand: 0, hits: 0, misses: 0 })
+        let slots = LinearGuard::new(
+            SmallVec::try_from_elem(CacheSlot::EMPTY, cap)?,
+            |v: SmallVec<CacheSlot>| v.drop_with(alloc),
+        );
+        let blocks = SmallVec::try_from_elem(Block4K::ZERO, cap)?;
+        Ok(Self { slots: LinearGuard::dismiss(slots), blocks, hand: 0, hits: 0, misses: 0 })
     }
 
     fn get(&mut self, pba: u64) -> Option<Block4K> {
-        for slot in self.slots.as_mut_slice() {
-            if slot.occupied && slot.pba == pba {
-                slot.referenced = true;
+        for (slot, block) in self.slots.iter_mut().zip(self.blocks.iter()) {
+            if slot.matches(pba) {
+                slot.0 |= CacheSlot::REFERENCED;
                 self.hits = self.hits.saturating_add(1);
-                return Some(slot.block);
+                return Some(*block);
             }
         }
         self.misses = self.misses.saturating_add(1);
@@ -424,10 +437,10 @@ impl ClockCache {
     }
 
     fn insert(&mut self, pba: u64, block: Block4K) {
-        for slot in self.slots.as_mut_slice() {
-            if slot.occupied && slot.pba == pba {
-                slot.block = block;
-                slot.referenced = true;
+        for (slot, image) in self.slots.iter_mut().zip(self.blocks.iter_mut()) {
+            if slot.matches(pba) {
+                *image = block;
+                slot.0 |= CacheSlot::REFERENCED;
                 return;
             }
         }
@@ -441,22 +454,23 @@ impl ClockCache {
             let Some(slot) = self.slots.get_mut(idx) else {
                 return;
             };
-            if !slot.occupied || !slot.referenced {
-                slot.pba = pba;
-                slot.block = block;
-                slot.referenced = true;
-                slot.occupied = true;
+            if slot.0 & CacheSlot::REFERENCED == 0 {
+                let Some(image) = self.blocks.get_mut(idx) else {
+                    return;
+                };
+                *image = block;
+                // Every insertion uses a validated PBA below MAX_BITMAP_BLOCKS.
+                slot.0 = pba.truncate_to::<u16>() | CacheSlot::REFERENCED;
                 return;
             }
-            slot.referenced = false;
+            slot.0 &= !CacheSlot::REFERENCED;
         }
     }
 
     fn invalidate(&mut self, pba: u64) {
         for slot in self.slots.as_mut_slice() {
-            if slot.occupied && slot.pba == pba {
-                slot.occupied = false;
-                slot.referenced = false;
+            if slot.matches(pba) {
+                *slot = CacheSlot::EMPTY;
                 return;
             }
         }
@@ -605,6 +619,7 @@ impl<A: Allocator + Copy> Drop for PagerBuffers<A> {
             self.working_bitmap.clear_and_free();
             self.committed_bitmap.clear_and_free();
             self.cache.slots.clear_and_free();
+            self.cache.blocks.clear_and_free();
         }
     }
 }
@@ -1009,7 +1024,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     pub fn driver_mut(&mut self) -> &mut D {
         // The borrower can change any physical block, including ones already cached.
         for slot in self.buffers.cache.slots.as_mut_slice() {
-            slot.occupied = false;
+            *slot = CacheSlot::EMPTY;
         }
         &mut self.driver
     }
@@ -1609,11 +1624,36 @@ fn read_u64_le(src: &[u8], off: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BITMAP_DATA_BYTES, DriverRef, PageRef, Pager, Superblock, encode_bitmap_page, set_bitmap_bit,
+        BITMAP_DATA_BYTES, DriverRef, MAX_BITMAP_BLOCKS, PageRef, Pager, Superblock,
+        encode_bitmap_page, set_bitmap_bit,
     };
     use blaze_own::testing::TestHeap;
-    use bstd::storage::{Lba, SimBlockVol};
+    use bstd::storage::{BLOCK_SIZE, Block4K, Lba, SimBlockVol};
     use crate::{DbError, must_ok};
+
+    #[test]
+    fn clock_tags_track_images_through_replacement_and_invalidation() {
+        let mut disk = SimBlockVol::<8, 4>::new();
+        let mut pager =
+            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 2, TestHeap), "format");
+        let cache = &mut pager.buffers.cache;
+        let high = MAX_BITMAP_BLOCKS - 1;
+        let a = Block4K([1; BLOCK_SIZE]);
+        let b = Block4K([2; BLOCK_SIZE]);
+        cache.insert(high, a);
+        assert!(cache.get(high) == Some(a));
+        cache.insert(3, b);
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3) == Some(b));
+        assert!(cache.get(high) == Some(a));
+        cache.insert(high, b);
+        assert!(cache.get(high) == Some(b));
+        cache.invalidate(high);
+        assert!(cache.get(high).is_none());
+        assert!(cache.get(0).is_none());
+        let _ = pager.driver_mut();
+        assert!(pager.buffers.cache.get(3).is_none());
+    }
 
     #[test]
     fn committed_page_cannot_be_retired_twice() {

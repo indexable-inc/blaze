@@ -31,7 +31,7 @@ use alloc::{alloc::Global, vec::Vec};
 use core::alloc::Allocator;
 use core::hash::BuildHasher;
 
-use blaze_own::{Alloc, Erased, cap};
+use blaze_own::{Alloc, Erased, FixedVec, cap};
 use blaze_format::SpanRef;
 use blaze_hash::{FixedState, Map, MapOpts};
 
@@ -1514,8 +1514,8 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         }
         let (data, extra, fixups): (u32, &[u32], &[u32]) = match op.info().layout {
             Layout::None => (0u32, &[], &[]),
-            Layout::Data(_) => (words.first_word(), &[], &[]),
-            Layout::Extra(_) => (0u32, words.extra_slice(), words.fixups_slice()),
+            Layout::Data(_) => (words.extra.as_slice().first().copied().unwrap_or(0), &[], &[]),
+            Layout::Extra(_) => (0u32, words.extra.as_slice(), words.fixups.as_slice()),
         };
         let tables_view = self.tables.view();
         self.sink.push_op_with_tables(
@@ -2257,16 +2257,48 @@ enum Check {
 const INLINE_EXTRA_CAP: usize = 32;
 const INLINE_FIXUP_CAP: usize = 8;
 
+/// Only one representation owns the initialized prefix, even after a spill.
+enum WordBuf<'a, const N: usize> {
+    Inline(FixedVec<u32, N>),
+    Spill(crate::GuardedVec<'a, u32>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<WordBuf<'static, INLINE_EXTRA_CAP>>() == 144);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<WordBuf<'static, INLINE_FIXUP_CAP>>() == 48);
+
+impl<'a, const N: usize> WordBuf<'a, N> {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(words) => words.as_slice(),
+            Self::Spill(words) => words.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, word: u32, alloc: Alloc<'a>) {
+        match self {
+            Self::Inline(words) => {
+                if let Err(value) = words.try_push(word) {
+                    let mut spill = crate::scratch_vec(N * 2, alloc);
+                    spill.extend_from_slice(words.as_slice());
+                    spill.push(value);
+                    *self = Self::Spill(spill);
+                }
+            }
+            Self::Spill(words) => words.push(word),
+        }
+    }
+}
+
 /// Stack-buffered operand staging for one instruction (zero heap allocations for <= 32 operand
 /// words and <= 8 block targets; spills to `Vec` only on huge switches/calls).
 struct Words<'a> {
+    extra: WordBuf<'a, INLINE_EXTRA_CAP>,
+    fixups: WordBuf<'a, INLINE_FIXUP_CAP>,
     error: Option<BuildError>,
-    inline_extra: [u32; INLINE_EXTRA_CAP],
-    extra_len: usize,
-    spill_extra: Option<crate::GuardedVec<'a, u32>>,
-    inline_fixups: [u32; INLINE_FIXUP_CAP],
-    fixups_len: usize,
-    spill_fixups: Option<crate::GuardedVec<'a, u32>>,
     alloc: Alloc<'a>,
 }
 
@@ -2274,63 +2306,20 @@ impl<'a> Words<'a> {
     #[inline]
     fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
+            extra: WordBuf::Inline(FixedVec::new()),
+            fixups: WordBuf::Inline(FixedVec::new()),
             error: None,
-            inline_extra: [0; INLINE_EXTRA_CAP],
-            extra_len: 0,
-            spill_extra: None,
-            inline_fixups: [0; INLINE_FIXUP_CAP],
-            fixups_len: 0,
-            spill_fixups: None,
             alloc,
         }
     }
 
     #[inline]
-    fn extra_count(&self) -> usize {
-        match &self.spill_extra {
-            Some(v) => v.len(),
-            None => self.extra_len,
-        }
-    }
-
-    #[inline]
-    fn first_word(&self) -> u32 {
-        self.extra_slice().first().copied().unwrap_or(0)
-    }
-
-    #[inline]
-    fn extra_slice(&self) -> &[u32] {
-        match &self.spill_extra {
-            Some(v) => v.as_slice(),
-            None => self.inline_extra.get(..self.extra_len).unwrap_or(&[]),
-        }
-    }
-
-    #[inline]
-    fn fixups_slice(&self) -> &[u32] {
-        match &self.spill_fixups {
-            Some(v) => v.as_slice(),
-            None => self.inline_fixups.get(..self.fixups_len).unwrap_or(&[]),
-        }
-    }
-
-    #[inline]
     fn word(&mut self, word: u32) {
-        if let Some(v) = &mut self.spill_extra {
-            if v.len() >= crate::index(u32::MAX) {
-                let _first_error = self.error.get_or_insert(BuildError::Full { table: "extra" });
-                return;
-            }
-            v.push(word);
-        } else if let Some(slot) = self.inline_extra.get_mut(self.extra_len) {
-            *slot = word;
-            self.extra_len += 1;
-        } else {
-            let mut v = crate::scratch_vec(INLINE_EXTRA_CAP * 2, self.alloc);
-            v.extend_from_slice(&self.inline_extra);
-            v.push(word);
-            self.spill_extra = Some(v);
+        if self.extra.as_slice().len() >= crate::index(u32::MAX) {
+            let _first_error = self.error.get_or_insert(BuildError::Full { table: "extra" });
+            return;
         }
+        self.extra.push(word, self.alloc);
     }
 
     #[inline]
@@ -2354,21 +2343,11 @@ impl<'a> Words<'a> {
 
     #[inline]
     fn block(&mut self, block: Block) {
-        let Ok(pos) = u32::try_from(self.extra_count()) else {
+        let Ok(pos) = u32::try_from(self.extra.as_slice().len()) else {
             let _first_error = self.error.get_or_insert(BuildError::Full { table: "extra" });
             return;
         };
-        if let Some(v) = &mut self.spill_fixups {
-            v.push(pos);
-        } else if let Some(slot) = self.inline_fixups.get_mut(self.fixups_len) {
-            *slot = pos;
-            self.fixups_len += 1;
-        } else {
-            let mut v = crate::scratch_vec(INLINE_FIXUP_CAP * 2, self.alloc);
-            v.extend_from_slice(&self.inline_fixups);
-            v.push(pos);
-            self.spill_fixups = Some(v);
-        }
+        self.fixups.push(pos, self.alloc);
         self.word(block.0);
     }
 
@@ -2394,6 +2373,20 @@ mod ptr_width_tests {
         func::{BlockKind, Conv},
         ty::Ty,
     };
+
+    #[test]
+    fn spilling_operands_preserves_block_fixups() {
+        let mut words = super::Words::new_in(blaze_own::testing::heap().alloc());
+        for value in 0u32..24 {
+            words.word(value);
+        }
+        for target in 24u32..36 {
+            words.block(super::Block(target));
+        }
+        assert!(words.error.is_none());
+        assert!(words.extra.as_slice().iter().copied().eq(0u32..36));
+        assert!(words.fixups.as_slice().iter().copied().eq(24u32..36));
+    }
 
     /// A pointer width with no LIR integer type is refused by `finish`, naming the width.
     /// Removing the `BuildError::PtrWidth` arm in `Builder::new_in` (the old route typed
