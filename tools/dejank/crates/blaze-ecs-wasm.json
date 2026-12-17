@@ -1,7 +1,7 @@
 {
   "crate": "blaze-ecs-wasm",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4083,
   "fixed": [
     {
@@ -76,6 +76,7 @@
     "Miri-grade unsafe audit (H121): eliminated WasmAlloc header-provenance UB and raw handle reconstruction, added aligned free-list reuse, and documented all remaining unsafe C-ABI boundaries with SAFETY proofs (source-only review pending runtime/Miri execution).",
     "H230 (#4083) audited WASM linear-memory bounds/ABI safety, shader determinism, cross-crate signature parity against blaze-ecs::ui, and Stage-0 compatibility; hardened aligned allocation bounds before memory growth (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Round WASM page growth without div_ceil. Compute the checked growth once and add one page to the quotient only for a nonzero remainder. Reviewed lib.rs.",
-    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests."
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
+    "H279 (P2) Replaced five raw pointer addr calls in lib.rs with usize casts for free-list alignment, deallocation and handle decoding. Handle lookup reuses the token bits for the slot and generation. Static review only. No builds or tests ran."
   ]
 }

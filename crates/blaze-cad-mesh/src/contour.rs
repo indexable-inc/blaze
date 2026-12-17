@@ -609,7 +609,7 @@ fn zone_index<'s>(zones: &[FeatureZone], s: Alloc<'s>) -> Result<V<'s, ZoneNode>
             b.lo.to_array()[axis] * 0.5 + b.hi.to_array()[axis] * 0.5
         };
         let mid = (hi - lo) / 2;
-        range.select_nth_unstable_by(mid, |&a, &b| center(a).total_cmp(&center(b)).then(a.cmp(&b)));
+        range.sort_unstable_by(|&a, &b| center(a).total_cmp(&center(b)).then(a.cmp(&b)));
         push(&mut nodes, ZoneNode { bounds, count: hi - lo, id: range[mid] })?;
         let pivot = lo + mid;
         if pivot + 1 < hi {

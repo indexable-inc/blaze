@@ -251,7 +251,7 @@ fn build_bvh<T>(
             }
 
             if count <= BVH_LEAF_SIZE {
-                // Selection fixes the partition, not its internal order.
+                // Visit leaf items in index order regardless of the split axis.
                 indices.as_mut_slice()[start..end].sort_unstable();
                 nodes.as_mut_slice()[idx(node_idx)] = BvhNode {
                     min: bmin,
@@ -275,7 +275,7 @@ fn build_bvh<T>(
                 2usize
             };
 
-            indices.as_mut_slice()[start..end].select_nth_unstable_by(count / 2, |&a, &b| {
+            indices.as_mut_slice()[start..end].sort_unstable_by(|&a, &b| {
                 let (alo, ahi) = bounds(&items[idx(a)]);
                 let (blo, bhi) = bounds(&items[idx(b)]);
                 let ca = (alo[axis] + ahi[axis]) * 0.5;

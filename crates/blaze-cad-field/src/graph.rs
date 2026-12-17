@@ -1753,7 +1753,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// `s` under a general affine map: a bound, divided by the inverse's Frobenius norm.
     pub fn affine<K: Ex>(&mut self, s: Solid<K>, o: AffineOpts<'_>) -> Result<Solid<Bound>, CadError> {
         self.check(s.id)?;
-        let grid = |v: f64| core::f64::math::round(v * crate::placement::LINEAR_GRID.recip()) as i64;
+        let grid = |v: f64| core::f64::math::round(v * (1.0 / crate::placement::LINEAR_GRID)) as i64;
         let mut key = [0i64; 12];
         let mut rows = [[0.0; 3]; 3];
         for i in 0..3 {

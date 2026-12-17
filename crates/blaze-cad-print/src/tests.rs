@@ -460,7 +460,7 @@ fn check6_thin_wall_mesh_and_sdf_integration() {
             .graph()
             .cuboid(BoxOpts { size: [Length::mm(20.0), Length::mm(width), Length::mm(20.0)], .. })
             .expect("cuboid");
-        let (_, part) = model.add(PartOpts { solid, name, .. }).expect("add");
+        let (_, part) = model.add(PartOpts { solid, name }).expect("add");
         let sdf = audit_min_wall_sdf(model.graph_ref(), &part, material_profile(MaterialId::Pla), heap()).expect("sdf");
         assert_eq!(sdf.severity, expected, "{name}");
     }

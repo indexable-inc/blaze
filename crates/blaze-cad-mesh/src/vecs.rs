@@ -118,7 +118,8 @@ pub(crate) struct Half {
 /// Every half-edge of `triangles` over `spot`, sorted by edge then triangle; a triangle side whose
 /// two ends are one spot is left out (the verifier names such a triangle before it asks).
 pub(crate) fn halves<'s>(triangles: &[[u32; 3]], spot: &[u32], scratch: Alloc<'s>) -> Result<V<'s, Half>, AllocFailure> {
-    let mut out: V<'s, Half> = Vec::try_with_capacity_in(triangles.as_flattened().len(), scratch)?;
+    // Three corners per triangle fit in usize because the slice holds 12 bytes per triangle.
+    let mut out: V<'s, Half> = Vec::try_with_capacity_in(triangles.len() * 3, scratch)?;
     for (t, tri) in triangles.iter().enumerate() {
         for slot in 0..3u8 {
             let a = spot[at(tri[usize::from(slot)])];
@@ -212,7 +213,7 @@ pub(crate) fn adjacency<'s>(triangles: &[[u32; 3]], vertices: u32, scratch: Allo
         start[v + 1] += start[v];
     }
     let mut fill = copied(&start, scratch)?;
-    let mut tris = filled(triangles.as_flattened().len(), 0u32, scratch)?;
+    let mut tris = filled(triangles.len() * 3, 0u32, scratch)?;
     for (t, tri) in triangles.iter().enumerate() {
         for &v in tri {
             tris[at(fill[at(v)])] = len32(t);

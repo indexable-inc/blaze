@@ -2366,7 +2366,7 @@ fn helical_thread_pitch_periodicity_and_lead_chamfer() {
     // Exact axial pitch periodicity away from end caps.
     let pitch_m = pitch.as_m();
     for ang_deg in [0.0f64, 45.0, 120.0, 235.0] {
-        let (s, c) = blaze_math::sin_cos(ang_deg.to_radians());
+        let (s, c) = blaze_math::sin_cos(ang_deg * (core::f64::consts::PI / 180.0));
         let r = 0.0046;
         let v0 = eval_point(&t, Vec3::new(r * c, r * s, -pitch_m), &mut sc);
         let v1 = eval_point(&t, Vec3::new(r * c, r * s, 0.0), &mut sc);

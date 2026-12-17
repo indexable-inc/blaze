@@ -72,7 +72,7 @@ pub(crate) fn tipsify<'s>(view: &MeshView<'_>, k: u32, s: Alloc<'s>) -> Result<V
     }
     let mut stamp = filled(at(n), 0u64, s)?;
     let mut emitted = filled(tris.len(), false, s)?;
-    let mut dead_end: V<'_, u32> = Vec::try_with_capacity_in(tris.as_flattened().len(), s)?;
+    let mut dead_end: V<'_, u32> = Vec::try_with_capacity_in(adj.tris.len(), s)?;
     let mut touched: V<'_, u32> = Vec::new_in(s);
     let mut order: V<'s, u32> = Vec::try_with_capacity_in(tris.len(), s)?;
     let k64 = u64::from(k);

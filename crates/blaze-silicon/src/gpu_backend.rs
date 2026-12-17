@@ -787,10 +787,10 @@ impl Drop for MetalGpuBackend {
 impl Handler<GpuDispatchNeed> for MetalGpuBackend {
     type Error = GpuError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: GpuDispatchNeed,
-        deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
     ) -> Result<Out, Self::Error> {
         let outcome = {
             let mut state = self.state.lock();
