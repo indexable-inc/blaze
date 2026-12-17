@@ -11,6 +11,7 @@ use blaze_own::{Alloc, cap::Vec};
 use crate::guarded::{GuardedVec, guard};
 
 use crate::{
+    BlazeEdition,
     builtin::stringified,
     cfg::{CfgPredicateError, cfg_predicate_with_version_hook},
     def::{MacroDefinition, ProcKind},
@@ -33,6 +34,13 @@ pub trait ExpandCx {
     /// Whether `#![feature(cfg_version)]` is active in the crate the call is in (RFC 2523).
     fn cfg_version_enabled(&self) -> bool {
         false
+    }
+
+    /// The Blaze edition of the calling crate, if any (`Some(BlazeEdition::Blaze2026_11)`+
+    /// denies Rust `macro_rules!`, `macro`, and user proc macros; `None` means a legacy
+    /// Rust 2015–2024 crate where Rust macros remain permitted).
+    fn blaze_edition(&self) -> Option<BlazeEdition> {
+        None
     }
 
     /// The file `path` names, as written in the call, from the file of the call.

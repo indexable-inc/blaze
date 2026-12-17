@@ -97,6 +97,19 @@ pub enum Filetype {
     SymbolicLink = 7,
 }
 
+impl Filetype {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::BlockDevice => 1,
+            Self::CharacterDevice => 2,
+            Self::Directory => 3,
+            Self::RegularFile => 4,
+            Self::SymbolicLink => 7,
+        }
+    }
+}
+
 /// Descriptor type and granted rights.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fdstat {
@@ -244,7 +257,7 @@ pub(crate) fn read_bytes(bytes: &[u8], pos: &mut u64, into: &mut [u8]) -> Answer
     let n = into.len().min(rest.len());
     let (Some(dst), Some(src)) = (into.get_mut(..n), rest.get(..n)) else { return Ok(Err(Errno::INVAL)) };
     dst.copy_from_slice(src);
-    *pos += n as u64;
+    *pos += crate::wire_len(n);
     Ok(Ok(n))
 }
 

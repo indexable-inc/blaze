@@ -351,7 +351,7 @@ fn rpc_token_for(folder: &str, checker_id: &ContentId) -> [u8; RPC_TOKEN_LEN] {
 // so a FIFO cannot strand the parent in open() or a subsequent join().
 fn read_child_file(path: &str, cap: usize) -> std::io::Result<std::vec::Vec<u8>> {
     let (file, meta) = crate::include_reads::open_artifact(Path::new(path))?;
-    if meta.len() > cap as u64 {
+    if meta.len() > crate::wire_len(cap) {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
     }
     crate::include_reads::read_bytes(file, &meta)
@@ -485,9 +485,9 @@ impl ProbeRpcServer {
         let req_wake = open_fifo_rw_nonblock(&req_fifo_path).map_err(files(&req_fifo_path))?;
 
         let token = rpc_token_for(&run.folder, &probes.id().0);
-        let timeout_ms = u64::try_from(deadline.as_millis().max(1)).map_err(|_| NativeFactsError::Files {
+        let timeout_ms = u64::try_from(deadline.as_millis().max(1)).map_err(|e| NativeFactsError::Files {
             path: req_fifo_path.clone(),
-            why: "probe RPC timeout exceeds the wire format".to_owned(),
+            why: format!("probe RPC timeout {deadline:?} exceeds the wire format: {e}"),
         })?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);

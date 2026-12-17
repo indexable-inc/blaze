@@ -158,6 +158,15 @@ pub enum HoleOf {
 }
 
 impl HoleOf {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            Self::Line => 0,
+            Self::Column => 1,
+            Self::File => 2,
+            Self::ModulePath => 3,
+        }
+    }
+
     pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Line),
@@ -620,7 +629,7 @@ impl<'a> Expansion<'a> {
         out.put(&crate::tokens::index(self.holes.len()).to_be_bytes());
         for hole in self.holes.iter() {
             out.put(&hole.token.to_be_bytes());
-            out.put(&[hole.of as u8]);
+            out.put(&[hole.of.byte()]);
         }
         self.reads.encode(out);
         out.put(&crate::tokens::index(self.diagnostics.len()).to_be_bytes());

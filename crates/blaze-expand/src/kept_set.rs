@@ -39,13 +39,14 @@
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::{
     atoms::{ATOM, Atoms, AtomsBuilder, AtomsError},
     error::Table,
     expansion::Expansion,
-    kept::{AskedIter, KeptEntry, KeptError, u32_at},
+    kept::{AskedIter, KeptEntry, KeptError, narrow, oom, u32_at},
     key::CallKey,
     limit::check_table,
     record::{COLUMNS, RecordColumn, RecordError, ctx_of, edition_of, token_of},
@@ -88,6 +89,25 @@ pub enum SetColumn {
     Arm,
 }
 
+impl SetColumn {
+    fn idx(self) -> usize {
+        match self {
+            Self::Asked => 0,
+            Self::Tokens => 1,
+            Self::Ctxs => 2,
+            Self::Contexts => 3,
+            Self::Origins => 4,
+            Self::Nested => 5,
+            Self::Holes => 6,
+            Self::Reads => 7,
+            Self::ReadText => 8,
+            Self::Diagnostics => 9,
+            Self::Notes => 10,
+            Self::Arm => 11,
+        }
+    }
+}
+
 const COLS: usize = 12;
 const KEY: usize = 32;
 const ID: usize = 32;
@@ -106,22 +126,10 @@ const VERBATIM: [(SetColumn, RecordColumn); 9] = [
     (SetColumn::Arm, RecordColumn::Arm),
 ];
 
-fn wide(value: u32) -> usize {
-    value as usize
-}
-
 /// How many 32-byte keys a context node with `flags` holds: its outer mark's (bit 0), its
 /// crate's, its module's (bit 5), as the expansion record writes them.
 fn keys_of(flags: u8) -> usize {
     usize::from(flags & 1) + 1 + usize::from(flags >> 5 & 1)
-}
-
-fn oom<E>(_: E) -> KeptError {
-    KeptError::OutOfMemory
-}
-
-fn narrow(value: usize) -> Result<u32, KeptError> {
-    u32::try_from(value).map_err(|_| KeptError::TooLarge)
 }
 
 /// A set read in place: its sections checked once by [`KeptSet::open`]; nothing is decoded
@@ -241,9 +249,9 @@ impl<'k> KeptSet<'k> {
         if index >= self.count {
             return Err(invalid);
         }
-        let end = |at: usize| u32_at(self.rows, (at * COLS + column as usize) * 4).map(wide);
+        let end = |at: usize| u32_at(self.rows, (at * COLS + column.idx()) * 4).map(wide);
         let start = if index == 0 { 0 } else { end(index - 1)? };
-        let bytes = *self.columns.get(column as usize).ok_or(invalid)?;
+        let bytes = *self.columns.get(column.idx()).ok_or(invalid)?;
         bytes.get(start..end(index)?).ok_or(invalid)
     }
 
@@ -396,9 +404,7 @@ impl<'k> SetEntry<'k> {
         let mut rest: [&[u8]; COLUMNS] = [&[]; COLUMNS];
         for (set_column, record_column) in VERBATIM {
             if set_column != SetColumn::Ctxs {
-                let slot = rest.get_mut(record_column as usize)
-                    .ok_or_else(|| bad(record_column, self.index, "unknown record column"))?;
-                *slot = range(set_column, record_column)?;
+                *record_column.select(&mut rest) = range(set_column, record_column)?;
             }
         }
         Expansion::read_after_tokens(rest, stream, alloc)
@@ -456,11 +462,11 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
     let (asked, asked_count) = match source {
         SetSource::Entry(bytes) => {
             let entry = KeptEntry::open(bytes)?;
-            let columns = entry.columns();
-            let column = |col: RecordColumn| columns.get(col as usize).copied().ok_or_else(|| bad("unknown record column"));
-            let words = column(RecordColumn::Tokens)?;
-            let (lens, text) = (column(RecordColumn::TextLens)?, column(RecordColumn::Text)?);
-            let suffixes = column(RecordColumn::Suffixes)?;
+            let mut columns = entry.columns();
+            let mut column = |col: RecordColumn| *col.select(&mut columns);
+            let words = column(RecordColumn::Tokens);
+            let (lens, text) = (column(RecordColumn::TextLens), column(RecordColumn::Text));
+            let suffixes = column(RecordColumn::Suffixes);
             if words.len() % 4 != 0 {
                 return Err(bad("an entry's token entries cut off"));
             }
@@ -490,7 +496,7 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
             if len_at != lens.len() || text_at != text.len() || suffix_at != suffixes.len() {
                 return Err(bad("an entry's token texts or suffixes past its tokens"));
             }
-            let contexts = column(RecordColumn::Contexts)?;
+            let contexts = column(RecordColumn::Contexts);
             let mut at = 0usize;
             while at < contexts.len() {
                 check_table::<CtxNode>(uses.nodes.0.len() - nodes_before, 1, Table::Contexts)
@@ -508,7 +514,7 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
                 }
             }
             for (place, (_, record_column)) in verbatim.iter_mut().zip(VERBATIM) {
-                *place = column(record_column)?;
+                *place = column(record_column);
             }
             let (asked, count) = entry.asked().raw();
             (asked, narrow(count)?)
@@ -697,7 +703,7 @@ pub fn write_set_planted<'b>(
     // Pre-size every output column in one exact pass to prevent 12-way interleaved bump-arena doubling.
     let mut col_caps = [0u32; COLS];
     let mut add = |column: SetColumn, bytes: usize| -> Result<(), KeptError> {
-        let cap = col_caps.get_mut(column as usize).ok_or(KeptError::TooLarge)?;
+        let cap = col_caps.get_mut(column.idx()).ok_or(KeptError::TooLarge)?;
         *cap = cap.checked_add(narrow(bytes)?).ok_or(KeptError::TooLarge)?;
         Ok(())
     };
@@ -727,7 +733,7 @@ pub fn write_set_planted<'b>(
     for cap in col_caps {
         total = total.checked_add(wide(cap)).ok_or(KeptError::TooLarge)?;
     }
-    if total > isize::MAX as usize {
+    if isize::try_from(total).is_err() {
         return Err(KeptError::TooLarge);
     }
     let mut columns: [Guarded<'b, CapVec<u8>>; COLS] = core::array::from_fn(|_| guard(CapVec::new(), alloc));
@@ -741,16 +747,16 @@ pub fn write_set_planted<'b>(
     let mut nodes = node_uses.0.iter();
     let mut context_ids = key_ids.iter();
     for (index, shape) in shapes.iter().enumerate() {
-        let asked = &mut columns.get_mut(SetColumn::Asked as usize).ok_or(KeptError::TooLarge)?.0;
+        let asked = &mut columns.get_mut(SetColumn::Asked.idx()).ok_or(KeptError::TooLarge)?.0;
         asked.try_extend_from_slice(&shape.asked_count.to_le_bytes()).map_err(oom)?;
         asked.try_extend_from_slice(shape.asked).map_err(oom)?;
-        let tokens = &mut columns.get_mut(SetColumn::Tokens as usize).ok_or(KeptError::TooLarge)?.0;
+        let tokens = &mut columns.get_mut(SetColumn::Tokens.idx()).ok_or(KeptError::TooLarge)?.0;
         for _ in 0..shape.tokens {
             let id = *token_ids.next().ok_or(KeptError::Short { what: "token ids" })?;
             let atom = built.ids.get(wide(id)).ok_or(KeptError::Table { what: "an invalid token id", index })?;
             tokens.try_extend_from_slice(&atom.to_le_bytes()).map_err(oom)?;
         }
-        let contexts = &mut columns.get_mut(SetColumn::Contexts as usize).ok_or(KeptError::TooLarge)?.0;
+        let contexts = &mut columns.get_mut(SetColumn::Contexts.idx()).ok_or(KeptError::TooLarge)?.0;
         for _ in 0..shape.nodes {
             let &(parent, flags) = nodes.next().ok_or(KeptError::Short { what: "context nodes" })?;
             put_leb(contexts, parent)?;
@@ -761,11 +767,11 @@ pub fn write_set_planted<'b>(
             }
         }
         for (bytes, (set_column, _)) in shape.verbatim.iter().zip(VERBATIM) {
-            columns.get_mut(set_column as usize).ok_or(KeptError::TooLarge)?.0.try_extend_from_slice(bytes).map_err(oom)?;
+            columns.get_mut(set_column.idx()).ok_or(KeptError::TooLarge)?.0.try_extend_from_slice(bytes).map_err(oom)?;
         }
         for (column, bytes) in columns.iter().enumerate() {
             let mut end = bytes.0.len();
-            if plant == SetPlant::RowOffByOne && index == 0 && column == SetColumn::Tokens as usize {
+            if plant == SetPlant::RowOffByOne && index == 0 && column == SetColumn::Tokens.idx() {
                 end += 4;
             }
             rows.0.try_extend_from_slice(&narrow(end)?.to_le_bytes()).map_err(oom)?;

@@ -481,7 +481,7 @@ pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> 
     for (rel_bytes, path) in files.iter() {
         let at = core::str::from_utf8(rel_bytes.as_slice())
             .map(str::to_owned)
-            .map_err(|_| io_err(path, IoError::new(ErrorKind::InvalidData, "non-UTF-8 path in package_files; use package_files_digest_in")))?;
+            .map_err(|error| io_err(path, IoError::new(ErrorKind::InvalidData, format!("non-UTF-8 path in package_files; use package_files_digest_in: {error}"))))?;
         out.push((at, read(path).map_err(|e| io_err(path, e))?));
     }
     Ok(out)

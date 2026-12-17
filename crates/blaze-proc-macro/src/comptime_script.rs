@@ -421,9 +421,9 @@ impl<'g, 'a> TracedGrantSlices<'g, 'a> {
             mounts.push(Mount { spelling: backing.out_mount.0.as_bytes(), root: OUT_ROOT });
 
             for (idx, (mount, label)) in backing.deps.iter().enumerate() {
-                let root_id = RootId::from_index(usize::from(FIRST_DEP_ROOT) + idx).map_err(|_| ComptimeScriptError::Grants {
+                let root_id = RootId::from_index(usize::from(FIRST_DEP_ROOT) + idx).map_err(|error| ComptimeScriptError::Grants {
                     package: String::new(),
-                    why: format!("too many dependency mounts ({})", backing.deps.len()),
+                    why: format!("too many dependency mounts ({}): {error:?}", backing.deps.len()),
                 })?;
                 roots.push(Root { name: label.0.as_str(), kind: RootKind::Tree { tree: Digest([0; 32]) } });
                 mounts.push(Mount { spelling: mount.0.as_bytes(), root: root_id });
@@ -648,7 +648,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         let (reply, seen, answer) = match found {
             None => (LookupValue::Absent, Seen::Absent, None),
             Some(Node::File(bytes)) => {
-                let seen = Seen::File { digest: Digest(blaze_ids::b3::hash(&bytes)), len: bytes.len() as u64 };
+                let seen = Seen::File { digest: Digest(blaze_ids::b3::hash(&bytes)), len: crate::wire_len(bytes.len()) };
                 let answer = file_answer(&bytes);
                 (LookupValue::File(bytes.into_owned()), seen, Some(answer))
             }
@@ -656,7 +656,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 let words = pack_dir_words(&entries);
                 let names = core::str::from_utf8(&words).map_err(|e| invalid(e.to_string()))?;
                 let digest = blaze_roots::listing_digest(names.split_terminator('\0'))
-                    .map_err(|_| invalid("directory entries are not in canonical order".to_owned()))?;
+                    .map_err(|error| invalid(format!("directory entries are not in canonical order at {}", error.at)))?;
                 let answer = listing_answer(entries.iter().map(|(name, kind)| (name.as_slice(), *kind == Filetype::Directory)));
                 (LookupValue::Dir(words), Seen::Listing { digest }, Some(answer))
             }
@@ -685,28 +685,28 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         alloc: Alloc<'_>,
     ) -> Result<SpawnReply, ComptimeScriptError> {
         self.spawns = self.spawns.saturating_add(1);
-        let program = core::str::from_utf8(program_bytes).map_err(|_| ComptimeScriptError::SpawnRefused {
+        let program = core::str::from_utf8(program_bytes).map_err(|error| ComptimeScriptError::SpawnRefused {
             package: self.package.to_owned(),
             program: String::from_utf8_lossy(program_bytes).into_owned(),
             args: Vec::new(),
-            why: "program name is not UTF-8".to_owned(),
+            why: format!("program name is not UTF-8: {error}"),
         })?;
         let mut args_owned: Vec<String> = Vec::new();
         for arg in args_words.iter() {
-            let text = core::str::from_utf8(arg).map_err(|_| ComptimeScriptError::SpawnRefused {
+            let text = core::str::from_utf8(arg).map_err(|error| ComptimeScriptError::SpawnRefused {
                 package: self.package.to_owned(),
                 program: program.to_owned(),
                 args: args_owned.clone(),
-                why: "argument is not UTF-8".to_owned(),
+                why: format!("argument is not UTF-8: {error}"),
             })?;
             args_owned.push(text.to_owned());
         }
         let args_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-        let cwd = core::str::from_utf8(cwd_bytes).map_err(|_| ComptimeScriptError::SpawnRefused {
+        let cwd = core::str::from_utf8(cwd_bytes).map_err(|error| ComptimeScriptError::SpawnRefused {
             package: self.package.to_owned(),
             program: program.to_owned(),
             args: args_owned.clone(),
-            why: "cwd is not UTF-8".to_owned(),
+            why: format!("cwd is not UTF-8: {error}"),
         })?;
         let package = self.package;
         let refused = |why: String| ComptimeScriptError::SpawnRefused {
@@ -1018,14 +1018,14 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         let output_limits = OutputLimits { line: addressable(limits.line)?, output: addressable(limits.output)? };
         let mut outputs = Outputs::read(&done.output, shown_out, output_limits, alloc)
             .map_err(|error| ComptimeScriptError::Output { package: self.package.to_owned(), error })?;
-        let file_limits = FileLimits { bytes: limits.out_dir_bytes, files: limits.out_dir_files as usize };
+        let file_limits = FileLimits { bytes: limits.out_dir_bytes, files: crate::wide(limits.out_dir_files) };
         for file in done.files.iter() {
             if file.dir {
                 continue;
             }
-            let name = core::str::from_utf8(&file.path).map_err(|_| ComptimeScriptError::OutFileName {
+            let name = core::str::from_utf8(&file.path).map_err(|error| ComptimeScriptError::OutFileName {
                 package: self.package.to_owned(),
-                why: "path is not UTF-8".to_owned(),
+                why: format!("path is not UTF-8: {error}"),
             })?;
             outputs.add_file(name, &file.data, file_limits, alloc).map_err(|error| ComptimeScriptError::OutFile {
                 package: self.package.to_owned(),
@@ -1551,7 +1551,8 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         if self.context.driver.spawns >= 256 {
             return Err(BailReason::Command);
         }
-        let mut room = WireLimits::SHIPPED.most_words as usize;
+        let most_words = crate::wide(WireLimits::SHIPPED.most_words);
+        let mut room = most_words;
         for arg in args {
             room = room.checked_sub(arg.len()).and_then(|n| n.checked_sub(1)).ok_or(BailReason::Command)?;
         }
@@ -1565,7 +1566,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         {
             return Err(BailReason::Command);
         }
-        let mut argv = Vec::with_capacity(WireLimits::SHIPPED.most_words as usize - room);
+        let mut argv = Vec::with_capacity(most_words - room);
         for word in words {
             if word.contains('\0') {
                 return Err(BailReason::Command);
@@ -1575,7 +1576,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         }
         // Match the guest's lexical chdir resolution, without touching a host directory.
         let mut folder = PathBuf::from(self.cwd.as_str());
-        let most_path = WireLimits::SHIPPED.most_name as usize;
+        let most_path = crate::wide(WireLimits::SHIPPED.most_name);
         if let Some(raw) = cwd {
             if raw.is_empty() || raw.contains('\0') || raw.len() > most_path || !cfg!(unix) {
                 return Err(BailReason::Command);
@@ -1794,7 +1795,7 @@ unsafe extern "C" fn inproc_script_frame_trampoline(
         *reply_ptr_out = core::ptr::null();
         *reply_len_out = 0;
     }
-    if req_len == 0 || req_ptr.is_null() || req_len > (WireLimits::SHIPPED.most_frame as usize).saturating_add(4) {
+    if req_len == 0 || req_ptr.is_null() || req_len > crate::wide(WireLimits::SHIPPED.most_frame).saturating_add(4) {
         return -1;
     }
     let Some(handler) = handler else { return -1 };
@@ -2225,10 +2226,10 @@ fn spawn_confined_child(
         package: package.to_owned(),
         why: "Seatbelt SBPL profile lacks a NUL terminator".to_owned(),
     })?;
-    let profile_text = core::str::from_utf8(profile_bytes).map_err(|_| {
+    let profile_text = core::str::from_utf8(profile_bytes).map_err(|error| {
         ComptimeScriptError::Confinement {
             package: package.to_owned(),
-            why: "Seatbelt SBPL profile is not UTF-8".to_owned(),
+            why: format!("Seatbelt SBPL profile is not UTF-8: {error}"),
         }
     })?;
 
@@ -2300,7 +2301,7 @@ fn spawn_confined_child(
         .bits();
     let add_path = |path_str: &str, access: u64, optional: bool| -> Result<(), ComptimeScriptError> {
         let c_path = std::ffi::CString::new(path_str)
-            .map_err(|_| confine_err(format!("path `{path_str}` contains interior NUL")))?;
+            .map_err(|error| confine_err(format!("path `{path_str}` contains interior NUL at {}", error.nul_position())))?;
         let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
         let (fd, is_dir) = match openat(CWD, blaze_sys::Path::new(&c_path), flags.with(OpenFlags::DIRECTORY), 0) {
             Ok(fd) => (fd, true),

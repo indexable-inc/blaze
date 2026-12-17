@@ -4,29 +4,21 @@
 //! be read as this one. The module record's key names the toolchain, and the bootstrap builder
 //! refuses a toolchain whose bridge sources differ from these.
 
-macro_rules! sources {
-    ($($name:literal),* $(,)?) => {
-        /// Each file of the bridge, by its name, with its text.
-        pub(crate) const SOURCES: &[(&str, &str)] = &[
-            $(($name, include_str!(concat!("../../../library/proc_macro/src/bridge/", $name))),)*
-        ];
-    };
-}
-
-sources!(
-    "arena.rs",
-    "buffer.rs",
-    "client.rs",
-    "closure.rs",
-    "fxhash.rs",
-    "handle.rs",
-    "mod.rs",
-    "panic_message.rs",
-    "rpc.rs",
-    "selfless_reify.rs",
-    "server.rs",
-    "symbol.rs",
-);
+/// Each file of the bridge, by its name, with its text.
+pub(crate) const SOURCES: &[(&str, &str)] = &[
+    ("arena.rs", include_str!("../../../library/proc_macro/src/bridge/arena.rs")),
+    ("buffer.rs", include_str!("../../../library/proc_macro/src/bridge/buffer.rs")),
+    ("client.rs", include_str!("../../../library/proc_macro/src/bridge/client.rs")),
+    ("closure.rs", include_str!("../../../library/proc_macro/src/bridge/closure.rs")),
+    ("fxhash.rs", include_str!("../../../library/proc_macro/src/bridge/fxhash.rs")),
+    ("handle.rs", include_str!("../../../library/proc_macro/src/bridge/handle.rs")),
+    ("mod.rs", include_str!("../../../library/proc_macro/src/bridge/mod.rs")),
+    ("panic_message.rs", include_str!("../../../library/proc_macro/src/bridge/panic_message.rs")),
+    ("rpc.rs", include_str!("../../../library/proc_macro/src/bridge/rpc.rs")),
+    ("selfless_reify.rs", include_str!("../../../library/proc_macro/src/bridge/selfless_reify.rs")),
+    ("server.rs", include_str!("../../../library/proc_macro/src/bridge/server.rs")),
+    ("symbol.rs", include_str!("../../../library/proc_macro/src/bridge/symbol.rs")),
+];
 
 macro_rules! bridge_methods {
     ($($method:ident => $name:literal),+ $(,)?) => {
@@ -81,7 +73,7 @@ bridge_methods! {
 
 impl Method {
     pub fn of(tag: u8) -> Option<Method> {
-        METHODS.get(tag as usize).map(|it| it.0)
+        METHODS.get(usize::from(tag)).map(|it| it.0)
     }
 }
 

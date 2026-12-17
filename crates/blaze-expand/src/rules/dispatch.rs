@@ -1,6 +1,7 @@
 //! First-token postings. Each hash slot names the first arm with that exact key.
 //! Links use arm + 1 so zero ends a list and also marks a vacant hash slot.
 
+use crate::atoms::wide;
 use blaze_own::{Alloc, cap::Vec};
 use crate::guarded::{Guarded, guard};
 
@@ -18,6 +19,16 @@ enum Key<'a> {
     Punct(char),
     Group(Delim),
     Close(Delim),
+}
+
+impl Style {
+    fn byte(self) -> u8 {
+        match self {
+            Self::FnLike => 0,
+            Self::Attr => 1,
+            Self::Derive => 2,
+        }
+    }
 }
 
 impl<'a> Key<'a> {
@@ -45,15 +56,15 @@ impl<'a> Key<'a> {
     }
 
     fn hash(self, style: Style) -> u64 {
-        let seed = 0x9e37_79b9_7f4a_7c15 ^ ((style as u64) << 8);
+        let seed = 0x9e37_79b9_7f4a_7c15 ^ (u64::from(style.byte()) << 8);
         match self {
             Self::Any => seed,
             Self::Empty => seed ^ 1,
             Self::Ident(name) => name.hash(seed ^ 2),
             Self::Literal(body, suffix) => suffix.hash(hash_bytes(seed ^ 3, body.as_bytes())),
             Self::Punct(ch) => hash_bytes(seed ^ 4, &u32::from(ch).to_le_bytes()),
-            Self::Group(delim) => seed ^ (5 + delim as u64),
-            Self::Close(delim) => seed ^ (9 + delim as u64),
+            Self::Group(delim) => seed ^ (5 + u64::from(delim.byte())),
+            Self::Close(delim) => seed ^ (9 + u64::from(delim.byte())),
         }
     }
 }
@@ -111,7 +122,7 @@ impl<'a> Index<'a> {
         self.styles = 0;
         // Prepending in reverse makes both lists strictly increasing without a sort.
         for (idx, arm) in arms.iter().enumerate().rev() {
-            let style = arm.style as usize;
+            let style = usize::from(arm.style.byte());
             self.styles |= 1 << style;
             let slot = self.slot(def, arms, arm.style, Key::of(def, arm.first));
             let id = index(idx + 1);
@@ -128,7 +139,7 @@ impl<'a> Index<'a> {
     }
 
     pub(super) fn has(&self, style: Style) -> bool {
-        self.styles & (1 << style as usize) != 0
+        self.styles & (1 << usize::from(style.byte())) != 0
     }
 
     pub(super) fn candidates(
@@ -145,7 +156,7 @@ impl<'a> Index<'a> {
         };
         let invisible = key == Key::Group(Delim::Invisible);
         let fixed = if invisible {
-            self.invisible.get(style as usize).copied().unwrap_or(0)
+            self.invisible.get(usize::from(style.byte())).copied().unwrap_or(0)
         } else {
             self.heads.0.get(self.slot(def, arms, style, key)).copied().unwrap_or(0)
         };
@@ -169,11 +180,11 @@ pub(super) struct Candidates<'a> {
 impl Candidates<'_> {
     pub(super) fn next(&mut self) -> Option<usize> {
         if self.fixed == 0 || (self.any != 0 && self.any < self.fixed) {
-            let idx = self.any.checked_sub(1)? as usize;
+            let idx = wide(self.any.checked_sub(1)?);
             self.any = self.links.get(idx)?.next;
             Some(idx)
         } else {
-            let idx = (self.fixed - 1) as usize;
+            let idx = wide(self.fixed - 1);
             let link = self.links.get(idx)?;
             self.fixed = if self.invisible { link.invisible } else { link.next };
             Some(idx)

@@ -1,6 +1,7 @@
 //! A borrowed view of the call. Delimiter validation indexes the groups once, and fragment
 //! parses build parser words only for the windows they read.
 
+use crate::atoms::wide;
 use crate::frame::Frame;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
@@ -34,8 +35,8 @@ struct Position {
 }
 
 fn record_pair(positions: &mut [Position], open: u32, close: u32) -> Option<()> {
-    positions.get_mut(open as usize)?.close = close;
-    positions.get_mut(close as usize)?.suffix = 0;
+    positions.get_mut(wide(open))?.close = close;
+    positions.get_mut(wide(close))?.suffix = 0;
     Some(())
 }
 
@@ -85,22 +86,23 @@ impl<'c, 'f> View<'c, 'f> {
     ) -> Result<View<'c, 'f>, ExpandError> using alloc: Alloc<'f> {
         let input = call.input();
         let args = call.attr_args();
-        let extra = match call.kind {
-            CallKind::Attr { .. } => 4 + args.map_or(0, TokenStream::len) as u64,
-            CallKind::FnLike { .. } | CallKind::Derive { .. } => 0,
-        };
         // Each stream fits separately. A combined attribute view must fit as well.
-        let Ok(len) = u32::try_from(input.len() as u64 + extra) else {
+        let total = match call.kind {
+            CallKind::Attr { .. } => input.len().checked_add(4)
+                .and_then(|n| n.checked_add(args.map_or(0, TokenStream::len))),
+            CallKind::FnLike { .. } | CallKind::Derive { .. } => Some(input.len()),
+        };
+        let Some(len) = total.and_then(|n| u32::try_from(n).ok()) else {
             call.check()?;
             return Err(ExpandError::Stream {
                 stream: None,
                 error: StreamError::TooLarge { table: Table::Tokens },
             });
         };
-        crate::limit::check_table::<Position>(0, len as usize, Table::Tokens)?;
+        crate::limit::check_table::<Position>(0, wide(len), Table::Tokens)?;
         let input_start = (len - crate::tokens::index(input.len())).saturating_sub(1);
         let row = Position { close: super::NONE, suffix: 1 };
-        let mut positions = guard(CapVec::from_elem(row, len as usize), alloc);
+        let mut positions = guard(CapVec::from_elem(row, wide(len)), alloc);
         // Check the input first, even though the arguments precede it in the logical view.
         // Answers are validated in order too, but are never visible to the matcher.
         let mut invalid = None;
@@ -160,9 +162,9 @@ impl<'c, 'f> View<'c, 'f> {
 
     pub(crate) fn remaining(&self, level: Level) -> usize {
         let suffix = |at: u32| {
-            self.positions.0.get(at as usize).map_or(0, |pos| pos.suffix)
+            self.positions.0.get(wide(at)).map_or(0, |pos| pos.suffix)
         };
-        if level.is_empty() { 0 } else { suffix(level.at).saturating_sub(suffix(level.end)) as usize }
+        if level.is_empty() { 0 } else { wide(suffix(level.at).saturating_sub(suffix(level.end))) }
     }
 
     fn src(&self, at: u32) -> Src {
@@ -188,7 +190,7 @@ impl<'c, 'f> View<'c, 'f> {
             Src::Args(i) => (self.args?, i),
             Src::Made => return None,
         };
-        Some((stream, stream.tokens().get(i as usize)?))
+        Some((stream, stream.tokens().get(wide(i))?))
     }
 
     pub(crate) fn kind(&self, at: u32) -> TokenKind {
@@ -202,7 +204,7 @@ impl<'c, 'f> View<'c, 'f> {
 
     /// The close of the group opened at `at`.
     pub(crate) fn close_of(&self, at: u32) -> u32 {
-        self.positions.0.get(at as usize).map_or(self.len, |pos| pos.close.min(self.len))
+        self.positions.0.get(wide(at)).map_or(self.len, |pos| pos.close.min(self.len))
     }
 
     /// The inside of the group opened at `at`.
@@ -303,7 +305,7 @@ impl<'c, 'f> View<'c, 'f> {
             let mut storage = blaze_own::replace_linear(&mut self.window, guard(CapVec::new(), alloc));
             let window = &mut storage.0;
             window.clear();
-            window.reserve((to - from) as usize + Tokens::PAD);
+            window.reserve(wide(to - from) + Tokens::PAD);
             words_range(from, to, self.len(), |at| (self.kind(at), self.text(at), self.edition(at)),
                 |word| window.push(word), |_| {});
             for _ in 0..Tokens::PAD {
@@ -569,7 +571,7 @@ pub(crate) fn consumed(output: &parser::Output) -> usize {
     output
         .iter()
         .map(|step| match step {
-            Step::Token { n_input_tokens, .. } => n_input_tokens as usize,
+            Step::Token { n_input_tokens, .. } => usize::from(n_input_tokens),
             Step::FloatSplit { .. } => 1,
             Step::Enter { .. } | Step::Exit | Step::Error { .. } => 0,
         })
@@ -674,7 +676,7 @@ fn words_range<'s>(
                 let syntax = literal_kind(kind);
                 let mut word = plain(syntax);
                 if syntax == SyntaxKind::FLOAT_NUMBER
-                    && text.len().checked_sub(suffix_len as usize)
+                    && text.len().checked_sub(wide(suffix_len))
                         .and_then(|end| text.get(..end))
                         .map_or(false, |number| !number.ends_with('.'))
                 {

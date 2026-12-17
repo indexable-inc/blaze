@@ -55,7 +55,7 @@ pub(crate) struct Decoded {
 /// key, value) each, cwd (u8 has, string, empty without), stdin, stdout mode u8, stderr mode u8;
 /// numbers u32 LE, strings length-first.
 pub(crate) fn decode_full(bytes: &[u8]) -> Result<Decoded, Malformed> {
-    if bytes.len() as u64 > crate::record::MAX_RECORD {
+    if crate::wire_len(bytes.len()) > crate::record::MAX_RECORD {
         return Err(Malformed::Invalid("oversized spawn request"));
     }
     let ends = |err: cursor::Error| Malformed::EndsAt(err.at);
@@ -593,7 +593,7 @@ pub(crate) fn classify_probe_cwd<'a>(cwd_override: &str, mount: &str, out_dir: &
 impl ScriptSandbox {
     /// The reply the shim reads: code i32 LE, then stdout and stderr each u32 length-first.
     fn set_reply(&mut self, code: i32, stdout: &[u8], stderr: &[u8]) -> Result<(), Stop> {
-        if stdout.len().saturating_add(stderr.len()).saturating_add(12) as u64 > crate::record::MAX_RECORD {
+        if crate::wire_len(stdout.len().saturating_add(stderr.len()).saturating_add(12)) > crate::record::MAX_RECORD {
             return Err(self.refuse(Refusal::Output("spawn reply exceeds record limit".to_owned())));
         }
         self.reply.clear();
@@ -1017,10 +1017,10 @@ impl ScriptSandbox {
                         Some(None) => {
                             return Err(self.refuse(Refusal::Path(format!("the spawned `{program}` wrote {path}, which is a folder of OUT_DIR"))));
                         }
-                        Some(Some(old)) => Some(old.len() as u64),
+                        Some(Some(old)) => Some(crate::wire_len(old.len())),
                         None => None,
                     };
-                    let new = bytes.len() as u64;
+                    let new = crate::wire_len(bytes.len());
                     self.grow(new.saturating_sub(old.unwrap_or(0)))?;
                     if old.is_none() {
                         self.count_file(rel)?;
@@ -1033,7 +1033,7 @@ impl ScriptSandbox {
                         if self.out_file_open(rel) {
                             return Err(self.refuse(Refusal::Path(format!("the spawned `{program}` removed {path}, which the script still has open"))));
                         }
-                        let len = old.len() as u64;
+                        let len = crate::wire_len(old.len());
                         self.out.edit().remove(rel);
                         self.out_bytes -= len;
                     }

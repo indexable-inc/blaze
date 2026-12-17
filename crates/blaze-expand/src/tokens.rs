@@ -9,6 +9,7 @@
 
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
+use crate::atoms::wide;
 use crate::guarded::{Guarded, guard};
 use crate::literal::Buf;
 use crate::limit::check_table;
@@ -45,7 +46,7 @@ pub enum Delim {
 }
 
 impl Delim {
-    fn byte(self) -> u8 {
+    pub(crate) fn byte(self) -> u8 {
         match self {
             Delim::Paren => 0,
             Delim::Brace => 1,
@@ -156,8 +157,8 @@ impl Text {
     /// The text in `table` when this range is a whole `str` of it; `None` past its end or off
     /// a character's boundary. For a table from outside (a proc macro's), never trusted.
     pub fn get(self, table: &[u8]) -> Option<&str> {
-        let at = self.at as usize;
-        let bytes = table.get(at..at.checked_add(self.len as usize)?)?;
+        let at = wide(self.at);
+        let bytes = table.get(at..at.checked_add(wide(self.len))?)?;
         core::str::from_utf8(bytes).ok()
     }
 }
@@ -176,8 +177,8 @@ pub(crate) fn push_text(
 
 pub(crate) fn text_range(start: usize, len: usize, which: Table) -> Result<Text, StreamError> {
     let too_large = StreamError::TooLarge { table: which };
-    let at = u32::try_from(start).map_err(|_| too_large)?;
-    let len = u32::try_from(len).map_err(|_| too_large)?;
+    let at = which.index(start)?;
+    let len = which.index(len)?;
     at.checked_add(len).ok_or(too_large)?;
     Ok(Text { at, len })
 }
@@ -268,12 +269,12 @@ impl Ctx {
 
     /// The root context of `edition`: a token no expansion made.
     pub const fn root(edition: Edition) -> Ctx {
-        Ctx(edition as u32)
+        Ctx(u32::from_le_bytes([edition.byte(), 0, 0, 0]))
     }
 
     /// The edition of a root context.
     pub fn root_edition(self) -> Option<Edition> {
-        Edition::ALL.get(self.0 as usize).copied()
+        Edition::ALL.get(wide(self.0)).copied()
     }
 
     /// The index in its stream's context table, for a context that is not a root.
@@ -414,7 +415,7 @@ impl<'a> Ident<'a> {
 
     /// Only a literal's suffix is an identifier. The stream validates its boundary.
     pub(crate) fn literal(text: &'a str, suffix_len: u32) -> (&'a str, Self) {
-        let Some(at) = text.len().checked_sub(suffix_len as usize) else { return (text, Self("")) };
+        let Some(at) = text.len().checked_sub(wide(suffix_len)) else { return (text, Self("")) };
         match (text.get(..at), text.get(at..)) {
             (Some(body), Some(suffix)) => (body, Self(suffix)),
             (None, _) | (_, None) => (text, Self("")),
@@ -450,7 +451,7 @@ pub(crate) fn row_slot(slots: &[u32], hash: u64, equal: impl Fn(usize) -> bool) 
     let Ok(mut slot) = usize::try_from(hash & bits) else { return slots.len() };
     for _ in 0..slots.len() {
         let Some(row) = slots.get(slot).and_then(|v| v.checked_sub(1)) else { return slot };
-        if equal(row as usize) {
+        if equal(wide(row)) {
             return slot;
         }
         slot = (slot + 1) & mask;
@@ -673,7 +674,7 @@ impl<'a> TokenStream<'a> {
     /// the token's range. Out-of-bounds or misaligned ranges yield empty text.
     pub fn text_of(&self, token: &Token) -> &str {
         let table = self.tables.0.text.as_str();
-        let (at, len) = (token.text.at as usize, token.text.len as usize);
+        let (at, len) = (wide(token.text.at), wide(token.text.len));
         at.checked_add(len).and_then(|end| table.get(at..end))
             .unwrap_or_default()
     }
@@ -705,7 +706,7 @@ impl<'a> TokenStream<'a> {
 
     /// The node of a context that is not a root.
     pub fn node(&self, ctx: Ctx) -> Option<CtxNode> {
-        ctx.node().and_then(|at| self.contexts().get(at as usize)).copied()
+        ctx.node().and_then(|at| self.contexts().get(wide(at))).copied()
     }
 
     /// The edition a token of `ctx` is read in: its innermost mark's edition (including
@@ -857,7 +858,7 @@ impl<'a> TokenStream<'a> {
                 TokenKind::Open(_) => open.0.push(index(at)),
                 TokenKind::Close(delim) => {
                     let Some(start) = open.0.pop() else { return Some(index(at)) };
-                    if self.tokens().get(start as usize).map(|t| t.kind) != Some(TokenKind::Open(delim)) {
+                    if self.tokens().get(wide(start)).map(|t| t.kind) != Some(TokenKind::Open(delim)) {
                         return Some(index(at));
                     }
                     pair(start, index(at));
@@ -975,7 +976,7 @@ impl<'a> TokenStream<'a> {
         ctx: Ctx,
     ) -> Result<(), StreamError> {
         kind.check_text(head, tail)?;
-        if matches!(ctx.node(), Some(at) if at as usize >= self.contexts().len()) {
+        if matches!(ctx.node(), Some(at) if wide(at) >= self.contexts().len()) {
             return Err(StreamError::NoSuchContext { ctx: ctx.0 });
         }
         let len = head.len().checked_add(tail.len()).ok_or(StreamError::TooLarge { table: Table::Text })?;
@@ -984,7 +985,7 @@ impl<'a> TokenStream<'a> {
         // token before extending either table, including for atom and proc-macro input.
         if let TokenKind::Literal { suffix_len, .. } = kind {
             let invalid = StreamError::TooLarge { table: Table::Text };
-            let start = len.checked_sub(suffix_len as usize).ok_or(invalid)?;
+            let start = len.checked_sub(wide(suffix_len)).ok_or(invalid)?;
             let boundary = if start <= head.len() {
                 head.is_char_boundary(start)
             } else {
@@ -1043,7 +1044,7 @@ impl<'a> TokenStream<'a> {
 
     /// The context `node`: an equal one of the table, or a new one.
     pub fn context(&mut self, node: CtxNode) -> Result<Ctx, StreamError> {
-        if matches!(node.parent.node(), Some(at) if at as usize >= self.contexts().len()) {
+        if matches!(node.parent.node(), Some(at) if wide(at) >= self.contexts().len()) {
             return Err(StreamError::NoSuchContext { ctx: node.parent.0 });
         }
         let alloc = self.allocator();
@@ -1070,10 +1071,7 @@ impl<'a> TokenStream<'a> {
             return Ctx::of_node(at);
         }
         check_table::<CtxNode>(rows.len(), 1, Table::Contexts)?;
-        let ctx = Ctx::of_node(
-            u32::try_from(rows.len())
-                .map_err(|_| StreamError::TooLarge { table: Table::Contexts })?,
-        )?;
+        let ctx = Ctx::of_node(Table::Contexts.index(rows.len())?)?;
         with alloc = alloc {
             tables.contexts.push(node);
         }
@@ -1096,7 +1094,7 @@ impl<'a> TokenStream<'a> {
                 return Err(StreamError::NoSuchContext { ctx: cur.0 });
             }
             let node =
-                *from.contexts().get(node_at as usize).ok_or(StreamError::NoSuchContext { ctx: cur.0 })?;
+                *from.contexts().get(wide(node_at)).ok_or(StreamError::NoSuchContext { ctx: cur.0 })?;
             with alloc = alloc {
                 marks.0.push(node.mark);
             }
@@ -1182,7 +1180,7 @@ impl<'a> TokenStream<'a> {
                 ids.0.reserve_exact(self.contexts().len());
                 for mut node in self.contexts().iter().copied() {
                     if let Some(at) = node.parent.node() {
-                        let Some(&parent) = ids.0.get(at as usize) else { return };
+                        let Some(&parent) = ids.0.get(wide(at)) else { return };
                         node.parent = parent;
                     }
                     if node.mark.of == MarkOf::This {
@@ -1195,7 +1193,7 @@ impl<'a> TokenStream<'a> {
             // Every token context was checked on insertion, and ids has one
             // row per original context. Root contexts keep their numbering.
             for token in self.tables.0.tokens.iter_mut() {
-                if let Some(&ctx) = token.ctx.node().and_then(|at| ids.0.get(at as usize)) {
+                if let Some(&ctx) = token.ctx.node().and_then(|at| ids.0.get(wide(at))) {
                     token.ctx = ctx;
                 }
             }
@@ -1421,8 +1419,7 @@ fn lex_placed_in<'a>(
                 token
             };
             let (lit, text, suffix) = literal_parts(source).ok_or(refused)?;
-            let suffix_len = u32::try_from(suffix.len())
-                .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
+            let suffix_len = Table::Text.index(suffix.len())?;
             let kind = TokenKind::Literal { kind: lit, suffix_len, spacing: Spacing::Alone };
             out.push_joined(kind, text, suffix, ctx)?;
             last = Some((out.len() - 1, offset));
@@ -1531,7 +1528,7 @@ fn literal_parts(text: &str) -> Option<(LitKind, &str, &str)> {
             1 + usize::from(raw(n_hashes)),
         ),
     };
-    let suffix_start = suffix_start as usize;
+    let suffix_start = wide(suffix_start);
     let suffix = text.get(suffix_start..)?;
     let inside = text.get(start..suffix_start.checked_sub(end)?)?;
     Some((lit, inside, if suffix == "_" { "" } else { suffix }))

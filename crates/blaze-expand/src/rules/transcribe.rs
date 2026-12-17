@@ -1,6 +1,7 @@
 //! The transcriber: an arm's template operations run on an explicit stack, each token written
 //! straight into the expansion with its origin, its context made once per source context.
 
+use crate::atoms::wide;
 use crate::frame::Frame;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
@@ -178,7 +179,7 @@ fn memo_ctx(
     let invalid = ExpandError::ForeignOrigin { origin };
     let cell = scratch.slots.0.get_mut(slot).ok_or(StreamError::TooLarge { table: Table::Contexts })?;
     if let Some(row) = cell.checked_sub(1) {
-        scratch.last = row as usize;
+        scratch.last = wide(row);
         return Ok(memo.get(scratch.last).ok_or(invalid)?.ctx);
     }
     let ctx = out.ctx_for(origin)?;
@@ -334,7 +335,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
         let top = scratch.stack.0.last_mut().ok_or(Bound::Invalid)?;
         let (at, end) = (top.at, top.end);
         if at < end {
-            let op = *program.ops.get(at as usize).ok_or(Bound::Invalid)?;
+            let op = *program.ops.get(wide(at)).ok_or(Bound::Invalid)?;
             top.at += 1;
             let e = match op {
                 Op::Tok(tok) => {
@@ -398,7 +399,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         && Some(end) == at.checked_add(2)
                         && scratch.stack.0.len() < DEPTH_BOUND
                     {
-                        if let Some(&Op::Var { binder, .. }) = program.ops.get((at + 1) as usize) {
+                        if let Some(&Op::Var { binder, .. }) = program.ops.get(wide(at + 1)) {
                             if let Some((run, len)) = tt_run(bindings, &scratch.nesting.0, binder) {
                                 if kind == RepKind::ZeroOrOne && len > 1 {
                                     return Ok(Ok(Some(too_many_optional())));
@@ -412,7 +413,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         }
                     }
                     scratch.stack.0.last_mut().ok_or(Bound::Invalid)?.at = end;
-                    let ops = program.ops.get((at + 1) as usize..end as usize).ok_or(Bound::Invalid)?;
+                    let ops = program.ops.get(wide(at + 1)..wide(end)).ok_or(Bound::Invalid)?;
                     engine.budget.charge(u64::from(end - at))?;
                     // Sizing visits every concat element even for a zero-length repeat.
                     for op in ops {
@@ -445,7 +446,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                 }
                 Op::Var { binder, name, .. } => {
                     let next = if at + 1 < end {
-                        Some(*program.ops.get((at + 1) as usize).ok_or(Bound::Invalid)?)
+                        Some(*program.ops.get(wide(at + 1)).ok_or(Bound::Invalid)?)
                     } else {
                         None
                     };
@@ -461,14 +462,14 @@ pub(crate) fn transcribe<'f, B: Copying>(
                 Op::Index { depth } => {
                     let nesting = &scratch.nesting.0;
                     // The definition reader maps oversized depths to u32::MAX.
-                    let index = nesting.iter().rev().nth(depth as usize).map_or(0, |state| state.idx);
+                    let index = nesting.iter().rev().nth(wide(depth)).map_or(0, |state| state.idx);
                     if let Err(error) = integer(scratch, out, index) {
                         return Ok(Err(error));
                     }
                     None
                 }
                 Op::Len { depth } => {
-                    let Some(state) = scratch.nesting.0.iter().rev().nth(depth as usize) else {
+                    let Some(state) = scratch.nesting.0.iter().rev().nth(wide(depth)) else {
                         return Ok(Ok(Some(CallError::Binding(SITE, Msg::Static(
                             "metavariable expression `${len}` depth exceeds repetition nesting",
                         )))));
@@ -528,7 +529,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                 state.idx += 1;
                 if state.idx < state.len {
                     if sep != NONE {
-                        let sep = *program.seps.get(sep as usize).ok_or(Bound::Invalid)?;
+                        let sep = *program.seps.get(wide(sep)).ok_or(Bound::Invalid)?;
                         if let Err(error) = separator(engine, scratch, out, sep) {
                             return Ok(Err(error));
                         }
@@ -649,14 +650,14 @@ fn integer(scratch: &mut Scratch<'_>, out: &mut Out<'_, '_>, value: u32) -> Resu
     let mut rest = value;
     loop {
         at = at.checked_sub(1).ok_or(invalid)?;
-        *digits.get_mut(at).ok_or(invalid)? = b'0' + u8::try_from(rest % 10).map_err(|_| invalid)?;
+        *digits.get_mut(at).ok_or(invalid)? = *b"0123456789".get(wide(rest % 10)).ok_or(invalid)?;
         rest /= 10;
         if rest == 0 {
             break;
         }
     }
     let kind = TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, spacing: Spacing::Alone };
-    let digits = core::str::from_utf8(digits.get(at..).ok_or(invalid)?).map_err(|_| invalid)?;
+    let digits = core::str::from_utf8(digits.get(at..).ok_or(invalid)?).ok().ok_or(invalid)?;
     push(scratch, out, kind, WholeText::of(digits), SITE)
 }
 
@@ -761,7 +762,7 @@ fn repeat_len<B: Values>(
             | Op::Count { binder, name, .. } => constrain(binder, name)?,
             Op::Concat { start, len, .. } => {
                 let end = start.checked_add(len).ok_or(CallError::LimitExceeded)?;
-                let elems = concat.get(start as usize..end as usize).ok_or(CallError::LimitExceeded)?;
+                let elems = concat.get(wide(start)..wide(end)).ok_or(CallError::LimitExceeded)?;
                 for &elem in elems {
                     if let ConcatElem::Var { binder, name } = elem {
                         constrain(binder, name)?;
@@ -943,7 +944,7 @@ fn concat<'f, B: Values>(
     let mut text = blaze_own::replace_linear(&mut scratch.text, Buf::new_in(Alloc::of(engine.frame)));
     text.clear();
     let end = start.checked_add(len).ok_or(Bound::Invalid)?;
-    let elems = engine.program.concat.get(start as usize..end as usize).ok_or(Bound::Invalid)?;
+    let elems = engine.program.concat.get(wide(start)..wide(end)).ok_or(Bound::Invalid)?;
     for &elem in elems {
         let piece = match elem {
             ConcatElem::Ident(tok) => def.text(tok),
@@ -994,7 +995,7 @@ fn concat<'f, B: Values>(
             }
         };
         // One reference can append a large captured token on every iteration.
-        engine.budget.charge(piece.len() as u64)?;
+        engine.budget.charge(u64::try_from(piece.len()).unwrap_or(u64::MAX))?;
         text.push_str(piece);
     }
     // Composition can cross element boundaries (e.g. two Hangul jamo).
@@ -1019,7 +1020,7 @@ fn concat<'f, B: Values>(
 fn unsuffixed(kind: TokenKind, text: &str) -> Result<&str, Bound> {
     match kind {
         TokenKind::Literal { suffix_len, .. } => {
-            let end = text.len().checked_sub(suffix_len as usize).ok_or(Bound::Invalid)?;
+            let end = text.len().checked_sub(wide(suffix_len)).ok_or(Bound::Invalid)?;
             text.get(..end).ok_or(Bound::Invalid)
         }
         TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_)

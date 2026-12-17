@@ -3,13 +3,15 @@
 use blaze_own::Alloc;
 
 use crate::{
+    BlazeEdition,
+    atoms::wide,
     builtin,
     call::Call,
     cx::{ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, ProcCall, ProcDiagnostic},
     def::{BuiltinAttr, LocalInner, MacroDefinition, MacroKind, ProcKind},
     derive,
-    error::{ExpandError, Stream, StreamError, Table, Unbuilt},
-    expansion::{Diagnostic, Expanded, Expansion, TokenOrigin, PathScope},
+    error::{ExpandError, ForbiddenMacroKind, Stream, StreamError, Table, Unbuilt},
+    expansion::{Diagnostic, Expanded, Expansion, NestedKind, PathScope, TokenOrigin},
     global_allocator, nested, rules,
     tokens::{Ctx, CtxNode, Delim, Spacing, Text, TokenKind, Transparency},
 };
@@ -29,6 +31,42 @@ impl<'d> Prepared<'d> {
     pub(crate) fn rules_program(&self) -> Option<&rules::Program<'d>> {
         self.program.as_ref()
     }
+}
+
+/// Whether the calling crate forbids Rust declarative and procedural macros.
+pub const fn denies_rust_macros(blaze_edition: Option<BlazeEdition>) -> bool {
+    match blaze_edition {
+        Some(edition) => edition.denies_macros(),
+        None => false,
+    }
+}
+
+/// Check the caller's edition before compiling or invoking a definition.
+pub fn check_macro_allowed(
+    def: &MacroDefinition<'_>,
+    blaze_edition: Option<BlazeEdition>,
+) -> Result<(), ExpandError> {
+    let Some(edition) = blaze_edition.filter(|e| e.denies_macros()) else {
+        return Ok(());
+    };
+    let kind = match def.kind() {
+        MacroKind::Rules => ForbiddenMacroKind::MacroRules,
+        MacroKind::Macro2 => ForbiddenMacroKind::Macro2,
+        MacroKind::ProcMacro { kind, .. } => ForbiddenMacroKind::ProcMacro(kind),
+        MacroKind::BuiltinFn(_) | MacroKind::BuiltinAttr(_) | MacroKind::BuiltinDerive(_) => {
+            return Ok(());
+        }
+    };
+    Err(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind })
+}
+
+/// Prepare a definition for a known calling edition, refusing forbidden macros up front.
+pub fn prepare_for_edition<'d>(
+    def: &'d MacroDefinition<'_>,
+    blaze_edition: Option<BlazeEdition>,
+) -> Result<Prepared<'d>, ExpandError> {
+    check_macro_allowed(def, blaze_edition)?;
+    prepare(def)
 }
 
 /// Compiles a declarative definition's rules; other kinds have nothing to prepare. A definition
@@ -53,7 +91,9 @@ pub fn expand<'a>(
     cx: &impl ExpandCx,
     alloc: Alloc<'a>,
 ) -> Result<Expanded<'a>, ExpandError> {
-    expand_prepared(&prepare(def)?, call, cx, alloc)
+    let edition = cx.blaze_edition();
+    let prepared = prepare_for_edition(def, edition)?;
+    expand_allowed(&prepared, call, cx, alloc, edition)
 }
 
 /// [`expand`] of a definition [`prepare`]d once for many calls.
@@ -62,6 +102,19 @@ pub fn expand_prepared<'a>(
     call: &Call<'_>,
     cx: &impl ExpandCx,
     alloc: Alloc<'a>,
+) -> Result<Expanded<'a>, ExpandError> {
+    let edition = cx.blaze_edition();
+    check_macro_allowed(prepared.def, edition)?;
+    expand_allowed(prepared, call, cx, alloc, edition)
+}
+
+/// Use the same edition for checking the definition and any definitions in its output.
+fn expand_allowed<'a>(
+    prepared: &Prepared<'_>,
+    call: &Call<'_>,
+    cx: &impl ExpandCx,
+    alloc: Alloc<'a>,
+    blaze_edition: Option<BlazeEdition>,
 ) -> Result<Expanded<'a>, ExpandError> {
     let def = prepared.def;
     if def.body().has_own_marks() {
@@ -99,7 +152,7 @@ pub fn expand_prepared<'a>(
         }
         MacroKind::ProcMacro { kind, .. } => proc_macro(kind, &mut out, cx)?,
     }
-    out.finish()
+    out.finish(blaze_edition)
 }
 
 /// A proc macro's call, run by the context.
@@ -119,12 +172,11 @@ fn proc_macro(
     let call = ProcCall { kind, input: out.call.input(), attr_args: out.call.attr_args(), file, call_path };
     let produced = cx.run_proc_macro(out.def, call, out.alloc)?;
     let (tokens, origins) = (produced.tokens.len(), produced.origins.len());
-    let len = u32::try_from(produced.text.len())
-        .map_err(|_| StreamError::TooLarge { table: Table::Notes })?;
+    let len = Table::Notes.index(produced.text.len())?;
     if tokens != origins {
         return Err(ExpandError::ProcMacroOutput {
             tokens: crate::tokens::index(tokens),
-            origins: u32::try_from(origins).map_err(|_| StreamError::TooLarge { table: Table::Tokens })?,
+            origins: Table::Tokens.index(origins)?,
         });
     }
     if let Some(token) = produced.tokens.unbalanced() {
@@ -167,8 +219,8 @@ fn proc_macro(
 /// or one made; never the definition's.
 fn proc_origin(call: &Call<'_>, origin: TokenOrigin) -> Result<(), ExpandError> {
     let given = match origin {
-        TokenOrigin::Input(i) => (i as usize) < call.input().len(),
-        TokenOrigin::AttrArgs(i) => call.attr_args().map_or(false, |args| (i as usize) < args.len()),
+        TokenOrigin::Input(i) => wide(i) < call.input().len(),
+        TokenOrigin::AttrArgs(i) => call.attr_args().map_or(false, |args| wide(i) < args.len()),
         TokenOrigin::Def(_) | TokenOrigin::Params(_) => false,
         TokenOrigin::Made(_) => true,
     };
@@ -227,23 +279,23 @@ impl<'a> Out<'_, 'a> {
         let ctx = match origin {
             TokenOrigin::Input(at) => {
                 let input = call.input();
-                let token = input.tokens().get(at as usize).ok_or(foreign)?;
+                let token = input.tokens().get(wide(at)).ok_or(foreign)?;
                 tokens.import_ctx(input, token.ctx)?
             }
             TokenOrigin::AttrArgs(at) => {
                 let args = call.attr_args().ok_or(foreign)?;
-                let token = args.tokens().get(at as usize).ok_or(foreign)?;
+                let token = args.tokens().get(wide(at)).ok_or(foreign)?;
                 tokens.import_ctx(args, token.ctx)?
             }
             TokenOrigin::Def(at) => {
                 let body = def.body();
-                let token = body.tokens().get(at as usize).ok_or(foreign)?;
+                let token = body.tokens().get(wide(at)).ok_or(foreign)?;
                 let parent = tokens.import_ctx(body, token.ctx)?;
                 tokens.context(CtxNode { parent, mark: def.mark(def.transparency()) })?
             }
             TokenOrigin::Params(at) => {
                 let params = def.params().ok_or(foreign)?;
-                let token = params.tokens().get(at as usize).ok_or(foreign)?;
+                let token = params.tokens().get(wide(at)).ok_or(foreign)?;
                 let parent = tokens.import_ctx(params, token.ctx)?;
                 tokens.context(CtxNode { parent, mark: def.mark(def.transparency()) })?
             }
@@ -279,8 +331,7 @@ impl<'a> Out<'_, 'a> {
             },
             TokenOrigin::Input(_) | TokenOrigin::AttrArgs(_) | TokenOrigin::Made(_) => return Ok(None),
         };
-        let idx = usize::try_from(at).map_err(|_| ExpandError::ForeignOrigin { origin })?;
-        let token = src.tokens().get(idx).ok_or(ExpandError::ForeignOrigin { origin })?;
+        let token = src.tokens().get(wide(at)).ok_or(ExpandError::ForeignOrigin { origin })?;
         if src.non_transparent_mark(token.ctx).is_some() {
             return Ok(Some(self.exp.tokens.import_ctx(src, token.ctx)?));
         }
@@ -376,7 +427,7 @@ impl<'a> Out<'_, 'a> {
 
     /// The expansion: with an error ([`Diagnostic::is_error`]), no tokens (the call's error is all it makes); else
     /// its nested calls listed.
-    fn finish(mut self) -> Result<Expanded<'a>, ExpandError> {
+    fn finish(mut self, blaze_edition: Option<BlazeEdition>) -> Result<Expanded<'a>, ExpandError> {
         if self.exp.diagnostics.iter().any(Diagnostic::is_error) {
             self.exp.tokens.clear();
             self.exp.origins.truncate(0);
@@ -385,15 +436,190 @@ impl<'a> Out<'_, 'a> {
         }
         let calls = &mut self.exp.nested;
         nested::visit_calls(&self.exp.tokens, |call| calls.push(call));
+        // A builtin such as `include!` can introduce a forbidden definition.
+        if let Some(edition) = blaze_edition.filter(|e| e.denies_macros()) {
+            if let Some(kind) = calls.iter().find_map(|call| match call.kind {
+                NestedKind::MacroRules => Some(ForbiddenMacroKind::MacroRules),
+                NestedKind::Macro2 => Some(ForbiddenMacroKind::Macro2),
+                NestedKind::FnLike => None,
+            }) {
+                return Err(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind });
+            }
+        }
         if self.def.at().local_inner == LocalInner::Yes {
             for call in calls.iter_mut() {
                 let single = call.path.end - call.path.start == 1;
-                let from_def = matches!(self.exp.origins.get(call.path.start as usize), Some(TokenOrigin::Def(_)));
+                let from_def = matches!(self.exp.origins.get(wide(call.path.start)), Some(TokenOrigin::Def(_)));
                 if single && from_def {
                     call.scope = PathScope::DefCrate;
                 }
             }
         }
         Ok(Expanded::Expansion(self.exp))
+    }
+}
+
+#[cfg(test)]
+mod edition_policy_tests {
+    use core::{cell::Cell, fmt::Write};
+
+    use blaze_id::{ContentId, CrateItemKey};
+    use blaze_own::{Alloc, testing::heap};
+
+    use crate::{
+        BlazeEdition, BuiltinDerive, BuiltinFn, Call, CallSite, DefAt, DefSite, DeriveFacts,
+        Edition, ExpandCx, ExpandError, Expanded, Export, ForbiddenMacroKind, GuardedString,
+        GuardedVec, HostError, IncludeAs, Included, LocalInner, MacroDefinition, Place, PlaceOf,
+        ProcCall, ProcKind, Produced, Reads, TokenOrigin, TokenStream, Transparency, expand,
+        expand_prepared, lex, prepare_for_edition,
+    };
+
+    const SITE: CallSite = CallSite::root(Edition::E2024);
+
+    fn at() -> DefAt {
+        DefAt {
+            site: DefSite { krate: CrateItemKey(ContentId([1; 32])), module: None },
+            edition: SITE.edition,
+            export: Export::Local,
+            local_inner: LocalInner::No,
+            transparency: None,
+        }
+    }
+
+    struct Cx {
+        edition: Option<BlazeEdition>,
+        ran: Cell<bool>,
+    }
+
+    impl ExpandCx for Cx {
+        fn blaze_edition(&self) -> Option<BlazeEdition> { self.edition }
+        fn env(&self, _: &str) -> Result<Option<&str>, HostError> { Ok(None) }
+        fn cfg(&self, _: &TokenStream<'_>) -> Result<bool, HostError> { Ok(false) }
+        fn place(&self, _: PlaceOf) -> Result<Place<'_>, HostError> { Ok(Place::Text("lib.rs")) }
+
+        fn include(&self, path: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {
+            assert_eq!(how, IncludeAs::Tokens);
+            Ok(match path {
+                "rules.rs" => Included::Bytes(b"macro_rules! hidden { () => {} }"),
+                "macro.rs" => Included::Bytes(b"macro hidden() {}"),
+                _ => Included::Missing,
+            })
+        }
+
+        fn run_proc_macro<'a>(
+            &self,
+            _: &MacroDefinition<'_>,
+            _: ProcCall<'_>,
+            alloc: Alloc<'a>,
+        ) -> Result<Produced<'a>, HostError> {
+            self.ran.set(true);
+            let tokens = lex("Made", SITE.edition, alloc).expect("proc output");
+            with alloc = alloc {
+                let mut origins = GuardedVec::empty();
+                origins.push(TokenOrigin::Made(Transparency::Transparent));
+                Ok(Produced {
+                    tokens,
+                    origins,
+                    reads: Reads::new_in(alloc),
+                    diagnostics: GuardedVec::empty(),
+                    text: GuardedVec::empty(),
+                })
+            }
+        }
+    }
+
+    fn clean(result: Result<Expanded<'_>, ExpandError>) {
+        assert!(matches!(result, Ok(Expanded::Expansion(exp))
+            if !exp.tokens.is_empty() && exp.diagnostics.is_empty()));
+    }
+
+    #[test]
+    fn rust_2024_macros_expand_only_for_legacy_callers_even_when_already_prepared() {
+        let alloc = heap().alloc();
+        let rules = || lex("() => { Made }", SITE.edition, alloc).expect("rules");
+        let proc_def = |kind| {
+            MacroDefinition::proc_macro(at().site.krate, kind, "make", &[], at(), alloc).expect("proc")
+        };
+        let args = TokenStream::new_in(alloc);
+        let item = lex("struct Input;", SITE.edition, alloc).expect("item");
+        let bang = Call::fn_like(&args, SITE);
+        let derive = Call::derive(&item, DeriveFacts::PLAIN, SITE);
+        let attr = Call::attr(None, &item, SITE);
+        use ForbiddenMacroKind::{Macro2, MacroRules, ProcMacro};
+        for (def, call, kind, construct) in [
+            (MacroDefinition::rules(rules(), at()), &bang, MacroRules, "macro_rules!"),
+            (MacroDefinition::macro2(None, rules(), at()), &bang, Macro2, "`macro`"),
+            (proc_def(ProcKind::FnLike), &bang, ProcMacro(ProcKind::FnLike), "function-like"),
+            (proc_def(ProcKind::Derive), &derive, ProcMacro(ProcKind::Derive), "#[derive(...)]"),
+            (proc_def(ProcKind::Attr), &attr, ProcMacro(ProcKind::Attr), "proc-macro attribute"),
+        ] {
+            let legacy = Cx { edition: None, ran: Cell::new(false) };
+            let prepared = prepare_for_edition(&def, None).expect("Rust 2024");
+            clean(expand(&def, call, &legacy, alloc));
+            assert_eq!(legacy.ran.get(), matches!(kind, ProcMacro(_)));
+
+            for edition in [BlazeEdition::Blaze2026_11, BlazeEdition::Blaze2027] {
+                let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
+                let expected = ExpandError::MacrosForbiddenInBlazeEdition { edition, kind };
+                assert_eq!(prepare_for_edition(&def, Some(edition)).err(), Some(expected));
+                assert_eq!(expand(&def, call, &cx, alloc).err(), Some(expected));
+                assert_eq!(expand_prepared(&prepared, call, &cx, alloc).err(), Some(expected));
+                assert!(!cx.ran.get());
+
+                let mut message = GuardedString::new_in(alloc);
+                write!(message, "{expected}").expect("display");
+                for hint in [
+                    edition.manifest(), construct, "#[blaze::reflect]", "inline for", "comptime fn(...) -> type",
+                ] {
+                    assert!(message.as_str().contains(hint), "{}", message.as_str());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blaze_keeps_compiler_functions_and_derives() {
+        let alloc = heap().alloc();
+        let cx = Cx { edition: Some(BlazeEdition::Blaze2026_11), ran: Cell::new(false) };
+        for which in [BuiltinFn::Stringify, BuiltinFn::Concat] {
+            let def = MacroDefinition::builtin_fn(which, at(), alloc);
+            let args = lex(r#""a", "b""#, SITE.edition, alloc).expect("literals");
+            clean(expand(&def, &Call::fn_like(&args, SITE), &cx, alloc));
+        }
+        let copy = MacroDefinition::builtin_derive(BuiltinDerive::Copy, at(), alloc);
+        let item = lex("struct Value;", SITE.edition, alloc).expect("item");
+        clean(expand(&copy, &Call::derive(&item, DeriveFacts::PLAIN, SITE), &cx, alloc));
+    }
+
+    #[test]
+    fn include_cannot_introduce_declarative_macros_in_blaze() {
+        let alloc = heap().alloc();
+        let edition = BlazeEdition::Blaze2026_11;
+        let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
+        let def = MacroDefinition::builtin_fn(BuiltinFn::Include, at(), alloc);
+        for (path, expression, kind) in [
+            (r#""rules.rs""#, r#"concat!("rules", ".rs")"#, ForbiddenMacroKind::MacroRules),
+            (r#""macro.rs""#, r#"concat!("macro", ".rs")"#, ForbiddenMacroKind::Macro2),
+        ] {
+            let input = lex(path, SITE.edition, alloc).expect("path");
+            let call = Call::fn_like(&input, SITE);
+            clean(expand(&def, &call, &Cx { edition: None, ran: Cell::new(false) }, alloc));
+            assert_eq!(
+                expand(&def, &call, &cx, alloc).err(),
+                Some(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind }),
+            );
+            let nested = lex(expression, SITE.edition, alloc).expect("nested call");
+            let mut eager = Call::fn_like(&nested, SITE);
+            assert!(matches!(
+                expand(&def, &eager, &cx, alloc),
+                Ok(Expanded::NeedsExpanded(calls)) if calls.len() == 1
+            ));
+            let answers = [&input];
+            eager.eager.answers = &answers;
+            assert_eq!(
+                expand(&def, &eager, &cx, alloc).err(),
+                Some(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind }),
+            );
+        }
     }
 }

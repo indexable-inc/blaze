@@ -18,6 +18,7 @@
 //!   `transcribe::join_prev`'s decision (the run's first token is joined by the caller);
 //! - after each fragment, [`set_last_alone`], as the token-by-token writer does after each.
 
+use crate::atoms::wide;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
@@ -91,7 +92,7 @@ pub(super) fn source_key(out: &Out<'_, '_>, origin: TokenOrigin) -> Result<(u8, 
         TokenOrigin::Params(at) => (3, out.def.params().ok_or(foreign)?, at),
         TokenOrigin::Made(transparency) => return Ok((4 + transparency.byte(), 0)),
     };
-    let token = stream.tokens().get(at as usize).ok_or(foreign)?;
+    let token = stream.tokens().get(wide(at)).ok_or(foreign)?;
     Ok((role, token.ctx.raw()))
 }
 
@@ -144,7 +145,7 @@ pub(super) fn joint(out: &Out<'_, '_>, a: TokenOrigin, b: TokenOrigin) -> bool {
         return false;
     }
     let tokens = stream.tokens();
-    let (Some(ti), Some(tj)) = (tokens.get(i as usize), tokens.get(j as usize)) else {
+    let (Some(ti), Some(tj)) = (tokens.get(wide(i)), tokens.get(wide(j))) else {
         return false;
     };
     ti.kind.spacing() != Spacing::Alone
@@ -184,7 +185,7 @@ pub(super) fn copy_frags(
             true => toks.end.saturating_sub(1),
             false => toks.end,
         };
-        let n = end.saturating_sub(toks.at) as usize;
+        let n = wide(end.saturating_sub(toks.at));
         out.exp.tokens.try_reserve(n, 0)?;
         out.exp.origins.try_reserve(n, crate::error::Table::Tokens)?;
         for at in toks.at..end {

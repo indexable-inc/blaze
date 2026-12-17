@@ -102,7 +102,7 @@ fn u32_at(bytes: &[u8], at: usize) -> usize {
     let Some(&[a, b, c, d, ..]) = bytes.get(at..) else {
         return usize::MAX;
     };
-    u32::from_le_bytes([a, b, c, d]) as usize
+    crate::wide(u32::from_le_bytes([a, b, c, d]))
 }
 
 /// A 64-bit place at `at`: `usize::MAX` (inside no table) when this machine's addresses do
@@ -301,7 +301,7 @@ fn list_into(out: &mut Vec<u8>, reads: &Reads<'_>) -> Result<(), usize> {
 /// [`CrateResults::insert`]). `Err`: the index of a read whose answer a list does not hold,
 /// before any piece of that read is handed out.
 fn list_pieces(reads: &Reads<'_>, mut out: impl FnMut(&[u8])) -> Result<(), usize> {
-    let count = u32::try_from(reads.list().len()).map_err(|_| u32::MAX as usize)?;
+    let count = u32::try_from(reads.list().len()).map_err(|_| crate::wide(u32::MAX))?;
     out(&count.to_le_bytes());
     for (at, read) in reads.list().iter().enumerate() {
         let subject = reads.subject(read);
@@ -333,7 +333,7 @@ fn row_lengths(produced: &Produced<'_>) -> Result<(usize, usize), usize> {
     let mut list = 0usize;
     list_pieces(&produced.reads, |piece| list = list.saturating_add(piece.len()))?;
     let answer = answer_len(produced);
-    if list.saturating_add(answer) as u64 > super::MAX_RECORD {
+    if crate::wire_len(list.saturating_add(answer)) > super::MAX_RECORD {
         return Err(count);
     }
     Ok((list, answer))
@@ -353,7 +353,7 @@ pub fn row_bytes(produced: &Produced<'_>) -> Result<Vec<u8>, usize> {
 
 /// Every read needs at least a subject length and an answer tag.
 fn read_count(c: &mut Cursor<'_>) -> Result<usize, Corrupt> {
-    let count = c.u32("the read count")? as usize;
+    let count = crate::wide(c.u32("the read count")?);
     if count > MAX_READS || count > c.bytes.len() / 5 {
         return Err(Corrupt("the read count"));
     }
@@ -440,7 +440,7 @@ fn dense_head<'b>(c: &mut Cursor<'b>) -> Result<(u32, u32, &'b [u8]), Corrupt> {
     if runs > count || (count != 0 && runs == 0) {
         return Err(Corrupt("the origin run count"));
     }
-    let rows = (count as usize).checked_mul(blaze_expand::atoms::ROW).ok_or(Corrupt("the token count"))?;
+    let rows = crate::wide(count).checked_mul(blaze_expand::atoms::ROW).ok_or(Corrupt("the token count"))?;
     Ok((count, runs, c.take(rows, "the token rows")?))
 }
 
@@ -476,23 +476,23 @@ fn loosen(atoms: &Atoms<'_>, answer: &[u8]) -> Result<Vec<u8>, Corrupt> {
     // Measure the repeated atom text, not the compressed ids. Count, kind,
     // text length and origin occupy 4 + 17 * count bytes before the tail.
     let too_large = Corrupt("the expanded answer length");
-    let mut len = (count as usize).checked_mul(17).and_then(|n| n.checked_add(4)).ok_or(too_large.clone())?;
-    for id in rows.chunks_exact(blaze_expand::atoms::ROW) {
-        let id = u32::from_le_bytes(id.try_into().map_err(|_| Corrupt("token row width"))?);
+    let mut len = crate::wide(count).checked_mul(17).and_then(|n| n.checked_add(4)).ok_or(too_large.clone())?;
+    for &row in rows.as_chunks::<{ blaze_expand::atoms::ROW }>().0 {
+        let id = u32::from_le_bytes(row);
         let (_, text) = atoms.atom(id).ok_or(Corrupt("a token row past the table's atoms"))?;
         len = len.checked_add(text.len()).ok_or(too_large.clone())?;
     }
     let mut tail = Cursor { bytes: c.bytes };
     read_runs(&mut tail, count, runs, |_, _, _, _| Ok(()))?;
     len = len.checked_add(tail.bytes.len()).ok_or(too_large.clone())?;
-    if len as u64 > super::MAX_RECORD {
+    if crate::wire_len(len) > super::MAX_RECORD {
         return Err(too_large);
     }
     let mut out = Vec::new();
     out.try_reserve_exact(len).map_err(|_| Corrupt("no room for the expanded answer"))?;
     out.extend_from_slice(&count.to_le_bytes());
-    for id in rows.chunks_exact(blaze_expand::atoms::ROW) {
-        let id = u32::from_le_bytes(id.try_into().map_err(|_| Corrupt("token row width"))?);
+    for &row in rows.as_chunks::<{ blaze_expand::atoms::ROW }>().0 {
+        let id = u32::from_le_bytes(row);
         let (kind, text) = atoms.atom(id).ok_or(Corrupt("a token row past the table's atoms"))?;
         out.extend_from_slice(&token_bytes(kind));
         out.extend_from_slice(&u32::try_from(text.len()).map_err(|_| Corrupt("atom text length"))?.to_le_bytes());
@@ -610,9 +610,9 @@ fn kept_part<'r>(bytes: &'r [u8], old: Option<&Atoms<'_>>, remap: &mut [u32], bu
     let mut c = Cursor { bytes };
     let (count, runs, rows) = dense_head(&mut c)?;
     let first_id = ids.len();
-    for id in rows.chunks_exact(blaze_expand::atoms::ROW) {
-        let id = u32::from_le_bytes(id.try_into().map_err(|_| Corrupt("token row width"))?);
-        let slot = remap.get_mut(id as usize).ok_or(past.clone())?;
+    for &row in rows.as_chunks::<{ blaze_expand::atoms::ROW }>().0 {
+        let id = u32::from_le_bytes(row);
+        let slot = remap.get_mut(crate::wide(id)).ok_or(past.clone())?;
         if *slot == u32::MAX {
             let (kind, text) = old.and_then(|old| old.atom(id)).ok_or(past.clone())?;
             *slot = builder.intern(kind, text).map_err(|_| Undense::Atoms)?;
@@ -762,7 +762,7 @@ fn file_of(krate: &ContentId, old: Option<&Result<Atoms<'_>, Corrupt>>, rows: &m
     let (atom_count, text_len) = (word("atoms", built.atoms.len() / ATOM)?, word("bytes of atom text", built.text.len())?);
     let overflow = || RecordError::Table { krate: *krate, what: "table byte budget exceeded" };
     let answer_len = |part: &Part<'_>| {
-        let bytes = (part.tokens as usize).checked_mul(blaze_expand::atoms::ROW)
+        let bytes = crate::wide(part.tokens).checked_mul(blaze_expand::atoms::ROW)
             .and_then(|n| n.checked_add(8))
             .and_then(|n| n.checked_add(tail_bytes(part, &made)?.len())).ok_or_else(overflow)?;
         word("bytes of one answer", bytes)
@@ -777,9 +777,9 @@ fn file_of(krate: &ContentId, old: Option<&Result<Atoms<'_>, Corrupt>>, rows: &m
     }
     let mut bytes = answer_at.checked_add(SEAL_LEN).ok_or_else(overflow)?;
     for part in &parts {
-        bytes = bytes.checked_add(answer_len(part)? as usize).ok_or_else(overflow)?;
+        bytes = bytes.checked_add(crate::wide(answer_len(part)?)).ok_or_else(overflow)?;
     }
-    if bytes as u64 > super::MAX_TABLE {
+    if crate::wire_len(bytes) > super::MAX_TABLE {
         return Err(overflow());
     }
     let mut out = Vec::new();
@@ -797,12 +797,12 @@ fn file_of(krate: &ContentId, old: Option<&Result<Atoms<'_>, Corrupt>>, rows: &m
         out.extend_from_slice(&word("list index", index)?.to_le_bytes());
         let len = answer_len(part)?;
         out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(answer_at as u64).to_le_bytes());
-        answer_at += len as usize;
+        out.extend_from_slice(&crate::wire_len(answer_at).to_le_bytes());
+        answer_at += crate::wide(len);
     }
     let mut at = data_at;
     for list in &lists {
-        out.extend_from_slice(&(at as u64).to_le_bytes());
+        out.extend_from_slice(&crate::wire_len(at).to_le_bytes());
         out.extend_from_slice(&word("bytes of one read list", list.len())?.to_le_bytes());
         out.extend_from_slice(list.get(..4).ok_or(RecordError::Table { krate: *krate, what: "short read list" })?);
         at += list.len();
@@ -815,9 +815,9 @@ fn file_of(krate: &ContentId, old: Option<&Result<Atoms<'_>, Corrupt>>, rows: &m
     for part in &parts {
         out.extend_from_slice(&part.tokens.to_le_bytes());
         out.extend_from_slice(&part.runs.to_le_bytes());
-        let end = part.ids.checked_add(part.tokens as usize).ok_or_else(overflow)?;
+        let end = part.ids.checked_add(crate::wide(part.tokens)).ok_or_else(overflow)?;
         for id in ids.get(part.ids..end).ok_or_else(overflow)? {
-            let atom = built.ids.get(*id as usize).ok_or(RecordError::Table { krate: *krate, what: "invalid atom id" })?;
+            let atom = built.ids.get(crate::wide(*id)).ok_or(RecordError::Table { krate: *krate, what: "invalid atom id" })?;
             out.extend_from_slice(&atom.to_le_bytes());
         }
         out.extend_from_slice(tail_bytes(part, &made).ok_or_else(overflow)?);
@@ -852,7 +852,7 @@ fn read_whole(store: &DirStore, krate: &ContentId) -> Result<Option<Whole>, File
     let boot = store.files.boot;
     let mut vouched = false;
     if let (true, Some(boot)) = (single, &boot) {
-        if let Held::Whole(said) = store.files.read(&whole_file(krate), (boot.0.len() + SEAL_LEN) as u64)? {
+        if let Held::Whole(said) = store.files.read(&whole_file(krate), crate::wire_len(boot.0.len() + SEAL_LEN))? {
             vouched = said.strip_prefix(boot.0.as_slice()) == Some(seal);
         }
     }
@@ -1067,7 +1067,7 @@ impl CrateResults {
         let at = pending.rows.len();
         pending.rows.push(New { key: base, list, answer });
         pending.index.insert(key, at);
-        self.pending_rows.store(pending.rows.len() as u64, Ordering::Release);
+        self.pending_rows.store(crate::wire_len(pending.rows.len()), Ordering::Release);
         Ok(())
     }
 

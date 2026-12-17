@@ -100,7 +100,12 @@ impl ReadSet {
         out.extend_from_slice(MAGIC);
         put_size(&mut out, self.entries.len());
         for ((scope, path), digest) in &self.entries {
-            out.push(*scope as u8);
+            out.push(match scope {
+                Scope::Package => 0,
+                Scope::Workspace => 1,
+                Scope::External => 2,
+                Scope::Pack => 3,
+            });
             put_size(&mut out, path.len());
             out.extend_from_slice(path.as_bytes());
             out.push(u8::from(digest.is_some()));
@@ -259,7 +264,9 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
 }
 
 fn array<const N: usize>(bytes: &mut &[u8]) -> io::Result<[u8; N]> {
-    take(bytes, N)?.try_into().map_err(|_| invalid("short include field"))
+    let (value, rest) = bytes.split_first_chunk::<N>().ok_or_else(|| invalid("truncated include manifest"))?;
+    *bytes = rest;
+    Ok(*value)
 }
 
 fn byte(bytes: &mut &[u8]) -> io::Result<u8> {
@@ -277,7 +284,7 @@ fn size(bytes: &mut &[u8], limit: usize) -> io::Result<usize> {
 
 fn name<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a str> {
     let n = size(bytes, MAX_PATH)?;
-    std::str::from_utf8(take(bytes, n)?).map_err(|_| invalid("non-UTF-8 include path"))
+    std::str::from_utf8(take(bytes, n)?).map_err(|error| invalid(format!("non-UTF-8 include path: {error}")))
 }
 
 fn validate_root(root: &str) -> io::Result<()> {
@@ -327,7 +334,7 @@ pub fn verify_sidecar(dir: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let meta = regular(&file)?;
-    if meta.len() > MAX_LOCAL as u64 {
+    if meta.len() > crate::wire_len(MAX_LOCAL) {
         return Err(invalid("oversized include sidecar"));
     }
     verify_local(&read_bytes(file, &meta)?)
@@ -483,7 +490,7 @@ fn child(dir: &File, name: &std::ffi::OsStr, directory: bool) -> io::Result<File
     use std::os::fd::{AsRawFd, FromRawFd};
     use blaze_sys::posix::io::{OpenFlags, openat};
     use std::os::unix::ffi::OsStrExt;
-    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| invalid("NUL in include name"))?;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|error| invalid(format!("NUL in include name: {error}")))?;
     let flags = OpenFlags::READ | OpenFlags::NO_FOLLOW | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
     let flags = if directory { flags | OpenFlags::DIRECTORY } else { flags };
     let fd = openat(blaze_sys::Fd::new(dir.as_raw_fd()), blaze_sys::Path::new(&name), flags, 0)
@@ -610,7 +617,7 @@ mod publication {
             *info.name.get_mut(index).ok_or_else(|| invalid("publication name too long"))? = unit;
             info.bytes += 2;
         }
-        let size = u32::try_from(core::mem::size_of::<Rename>()).map_err(|_| invalid("oversized rename information"))?;
+        let size = u32::try_from(core::mem::size_of::<Rename>()).map_err(|error| invalid(format!("oversized rename information: {error}")))?;
         // SAFETY: FILE_RENAME_INFO has this C layout. Its counted UTF-16 leaf
         // fits in the inline array, and both handles remain live across the call.
         unsafe {
@@ -632,7 +639,7 @@ mod publication {
         let (mut temp, entry) = loop {
             let part = format!(".part.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
             #[cfg(unix)]
-            let entry = std::ffi::CString::new(part).map_err(|_| io_error(invalid("invalid staging name")))?;
+            let entry = std::ffi::CString::new(part).map_err(|error| io_error(invalid(format!("invalid staging name: {error}"))))?;
             #[cfg(unix)]
             let opened = {
                 use std::os::fd::FromRawFd;
@@ -662,7 +669,7 @@ mod publication {
                 leaf(&name).map_err(&io_error)?;
                 #[cfg(unix)]
                 {
-                    let to = std::ffi::CString::new(name).map_err(|_| io_error(invalid("invalid publication name")))?;
+                    let to = std::ffi::CString::new(name).map_err(|error| io_error(invalid(format!("invalid publication name: {error}"))))?;
                     blaze_sys::posix::proc::rename_at(fd(dir), blaze_sys::Path::new(&entry), fd(dir), blaze_sys::Path::new(&to))
                         .map_err(|e| io_error(errno(e)))?;
                 }

@@ -343,9 +343,10 @@ pub struct Listed {
 /// `TMPPREFIX=<OUT_DIR>/.blaze-tmp/zsh` for zsh heredocs, Issue #723). Skipped by output walks
 /// and removed after the script exits so temp files never pollute stored build-script outputs.
 pub(crate) const BLAZE_TMP_DIR: &str = ".blaze-tmp";
-const MAX_TREE_ENTRIES: usize = 1 << 18;
+const TREE_ENTRY_BITS: u32 = 18;
+const MAX_TREE_ENTRIES: usize = 1 << TREE_ENTRY_BITS;
 const TREE_LIMITS: bstd::fs::WalkLimits = bstd::fs::WalkLimits {
-    folders: 32768, entries: MAX_TREE_ENTRIES as u64, depth: 64,
+    folders: 32768, entries: 1 << TREE_ENTRY_BITS, depth: 64,
 };
 
 /// Workspace walk. Skip generated trees and VCS metadata at every level.
@@ -390,7 +391,7 @@ pub(crate) fn list_files(
 ) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
     let io = root.world();
     let failed = |why: std::string::String| NativeScriptError::Files { folder: folder.to_owned(), why };
-    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
+    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|e| failed(e.to_string()))?;
     // `folder` is one build script's `OUT_DIR` (or a folder of the command's own work): the
     // walk enters every folder of it. The limits fit the largest outputs met (a C library's
     // objects and generated headers: a few thousand files in a few dozen folders) with room,
@@ -688,9 +689,9 @@ fn store_out_dir_checked<'a>(
             return Err(NativeScriptError::NotAFile { folder: out_dir.to_owned(), name: file.name.clone(), kind: file.kind });
         }
         let named = |why: std::string::String| failed(format!("{}: {why}", file.name));
-        let from = bstd::path::Path::new(&file.name).map_err(|_| named("invalid OUT_DIR entry".to_owned()))?;
+        let from = bstd::path::Path::new(&file.name).map_err(|e| named(e.to_string()))?;
         stored.bytes = stored.bytes.checked_add(file.len).ok_or_else(|| named("output byte count overflow".to_owned()))?;
-        let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).map_err(|_| named("its world stopped".to_owned()))?;
+        let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).map_err(|e| named(e.to_string()))?;
         tail.clear();
         let mut scan = |data: &[u8]| -> Result<(), NativeScriptError> {
             let host = with alloc = alloc {
@@ -756,7 +757,7 @@ fn store_out_dir_checked<'a>(
             scan(snapshot.as_slice())?;
             let digest = blaze_sha256::digest(snapshot.as_slice());
             let leaf = blaze_hex::Hex(&digest).to_string();
-            let to = bstd::path::Path::new(&leaf).map_err(|_| named("invalid digest name".to_owned()))?;
+            let to = bstd::path::Path::new(&leaf).map_err(|e| named(e.to_string()))?;
             let present = dest.stat(&cx, &to).map_err(|e| named(e.to_string()))?.is_some();
             if present {
                 let mut existing = cx.bytes();
@@ -791,7 +792,6 @@ mod stored_tests {
     use blaze_build_script::outputs::OutputsRef;
     use blaze_build_script::toolchain::{CInputs, Shelf, Sysroot, c_env, map_paths};
     use blaze_ids::ContentId;
-    use blaze_own::Vec;
     use blaze_own::cap::String as CapString;
 
     use crate::guarded::{Scratch, guard};
@@ -1462,7 +1462,8 @@ mod stored_tests {
         let roots = blaze_roots::Roots::new(&built.roots).expect("Roots::new must accept 301 roots");
         let mounts = blaze_roots::Mounts::new(&built.mounts, Some(b"/tmp/out"), &roots)
             .expect("Mounts::new must accept 301 mounts");
-        let mut rel = Vec::new_in(alloc);
+        // Mounts::resolve requires an allocator-bearing output vector.
+        let mut rel = blaze_own::Vec::new_in(alloc);
         assert!(
             mounts.resolve(b"/usr/include/sysroot-299/bits.h", 4096, &mut rel)
                 == Ok(blaze_roots::RootId(299))
@@ -1536,8 +1537,8 @@ mod stored_tests {
 pub(crate) fn remove(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str, name: &str) -> Result<(), NativeScriptError> {
     let io = root.world();
     let failed = |why: std::string::String| NativeScriptError::Files { folder: folder.to_owned(), why };
-    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
-    let path = bstd::path::Path::new(name).map_err(|_| failed(format!("{name}: not a relative path")))?;
+    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|e| failed(e.to_string()))?;
+    let path = bstd::path::Path::new(name).map_err(|e| failed(e.to_string()))?;
     root.remove(&cx, &path, Durable::No).map_err(|e| failed(format!("{name}: {e}")))
 }
 
@@ -1835,8 +1836,8 @@ fn collect_outputs(
         if injected_md && file.kind == bstd::fs::EntryKind::File && file.name.ends_with(".d") && file.len <= 16 * 1024 * 1024 {
             let name = file.name.as_str();
             let failed = |why: std::string::String| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: format!("{name}: {why}") };
-            let cx = world.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
-            let path = bstd::path::Path::new(name).map_err(|_| failed("not a relative path".to_owned()))?;
+            let cx = world.cx(Duration::from_secs(60), TASK_FRAME).map_err(|e| failed(e.to_string()))?;
+            let path = bstd::path::Path::new(name).map_err(|e| failed(e.to_string()))?;
             let mut bytes = Bytes::new_in(cx.frame(), "a native build script's dependency file");
             // Probe one byte past the listed length so a growing file cannot
             // bypass the inspection limit or be parsed as a truncated rule.
@@ -2287,7 +2288,7 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     let deadline = Deadline::after(driver_clock.now().since_start(), script.deadline);
     let cx = world
         .cx(script.deadline.saturating_add(Duration::from_secs(60)), TASK_FRAME)
-        .map_err(|_| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: "its world stopped".to_owned() })?;
+        .map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: e.to_string() })?;
     let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: driver_clock });
     let most_stream = u32::try_from(script.limits.output)
         .map_err(|_| NativeScriptError::Output { program: program(), why: format!("an output limit of {} bytes is past what a stream keeps (4 GiB)", script.limits.output) })?;
@@ -2411,8 +2412,8 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         let sys_root = subdir_for_abs(script.fs_root, c.sysroot)
             .map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;
         for (under, digest) in headers.iter_mut() {
-            let sys_cx = world.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: "its world stopped".to_owned() })?;
-            let path = bstd::path::Path::new(under).map_err(|_| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: format!("{under}: not a relative path") })?;
+            let sys_cx = world.cx(Duration::from_secs(60), TASK_FRAME).map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: e.to_string() })?;
+            let path = bstd::path::Path::new(under).map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: e.to_string() })?;
             let mut bytes = Bytes::new_in(sys_cx.frame(), "a sysroot header a native script's compile read");
             sys_root.read_all(&sys_cx, &path, &mut bytes).map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: format!("{under}: {e}") })?;
             *digest = blaze_sha256::digest(bytes.as_slice());

@@ -686,15 +686,15 @@ fn find<'p>(producers: &[(&str, &'p DepProducer)], links: &str) -> Result<&'p De
 /// and bytes, in sorted order.
 fn content_id(mounts: &[Mounted]) -> ContentId {
     let mut hasher = Hasher::new("blaze build-script links mount content 1");
-    hasher.update(&(mounts.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(mounts.len()).to_le_bytes());
     for mount in mounts {
-        hasher.update(&(mount.parts.len() as u64).to_le_bytes());
+        hasher.update(&crate::wire_len(mount.parts.len()).to_le_bytes());
         for part in &mount.parts {
             hasher.part(part.as_bytes());
         }
         match &mount.served {
             Served::Keyed { files, submodules } => {
-                hasher.update(&[1]).update(&(files.len() as u64).to_le_bytes());
+                hasher.update(&[1]).update(&crate::wire_len(files.len()).to_le_bytes());
                 for (path, bytes) in files.iter() {
                     hasher.part(path.as_bytes()).part(bytes);
                 }
@@ -707,11 +707,11 @@ fn content_id(mounts: &[Mounted]) -> ContentId {
                 }
             }
             Served::Stored { inline, stored } => {
-                hasher.update(&[3]).update(&(inline.len() as u64).to_le_bytes());
+                hasher.update(&[3]).update(&crate::wire_len(inline.len()).to_le_bytes());
                 for (path, bytes) in inline.iter() {
                     hasher.part(path.as_bytes()).part(bytes);
                 }
-                hasher.update(&(stored.len() as u64).to_le_bytes());
+                hasher.update(&crate::wire_len(stored.len()).to_le_bytes());
                 for (path, digest) in stored.iter() {
                     hasher.part(path.as_bytes()).update(digest);
                 }
@@ -787,7 +787,7 @@ impl ScriptSandbox {
     /// `path_filestat_get` under a mount.
     pub(super) fn dep_stat(&mut self, mount: usize, rel: String) -> Answer<Filestat> {
         Ok(match self.dep_node(mount, rel, super::NodeRead::Stat)? {
-            Some(Node::File(bytes)) => Ok(filestat(Filetype::RegularFile, bytes.len() as u64)),
+            Some(Node::File(bytes)) => Ok(filestat(Filetype::RegularFile, crate::wire_len(bytes.len()))),
             Some(Node::Folder(_)) => Ok(filestat(Filetype::Directory, 0)),
             None => Err(Errno::NOENT),
         })

@@ -123,7 +123,7 @@ pub fn fetched_tree<A: core::alloc::Allocator + Copy>(
         return Ok((tree, ScriptRoot::package()));
     };
     let root = ScriptRoot::git(dir).map_err(|error| FetchedTreeError::RepoDir { dir: error.dir.to_owned() })?;
-    if populated.len() > remaining.most_files as usize {
+    if populated.len() > crate::wide(remaining.most_files) {
         return Err(FetchedTreeError::Decode { path: dir.to_owned(), why: blaze_fetch::PackRefused::FilesOver { most: remaining.most_files } });
     }
     let (mut files, mut unfilled) = record_rows(view, "", alloc, &mut remaining)?;
@@ -416,7 +416,7 @@ impl TreeRead {
             (Self::File, Node::Folder(_)) => Some(NOT_A_FILE),
             (Self::Listing, Node::Folder(entries)) => Some(listing_digest(entries)),
             (Self::Listing, Node::File(_)) => Some(NOT_A_FOLDER),
-            (Self::Stat, Node::File(bytes)) => Some(stat_answer(false, bytes.len() as u64)),
+            (Self::Stat, Node::File(bytes)) => Some(stat_answer(false, crate::wire_len(bytes.len()))),
             (Self::Stat, Node::Folder(_)) => Some(stat_answer(true, 0)),
         }
     }
@@ -546,7 +546,7 @@ impl Tree {
                         if real.as_path() == root.path() && !served_at_root(root, crate::sandbox::os_bytes(&name))? {
                             continue;
                         }
-                        if entries.len() >= MAX_DIRECTORY_ENTRIES {
+                        if entries.len() >= crate::wide(MAX_DIRECTORY_ENTRIES) {
                             return Err(fault("list", std::io::Error::new(std::io::ErrorKind::InvalidData, format!("directory exceeds {MAX_DIRECTORY_ENTRIES} entries"))));
                         }
                         let kind = entry.file_type().map_err(|error| fault("stat a directory entry of", error))?;
@@ -922,7 +922,7 @@ fn listing_digest(entries: &[(Vec<u8>, Filetype)]) -> ContentId {
 }
 
 fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
-    let mut bytes = vec![filetype as u8];
+    let mut bytes = vec![filetype.byte()];
     bytes.extend_from_slice(&size.to_le_bytes());
     file_answer(&bytes)
 }
@@ -953,7 +953,7 @@ pub fn listing_answer<'e>(entries: impl IntoIterator<Item = (&'e [u8], bool)>) -
     let mut names = blaze_ids::Hasher::new(READ_DOMAIN);
     for (name, is_dir) in entries {
         let kind = if is_dir { Filetype::Directory } else { Filetype::RegularFile };
-        names.update(name).update(&[0, kind as u8]);
+        names.update(name).update(&[0, kind.byte()]);
     }
     names.finish()
 }
@@ -1093,7 +1093,7 @@ impl ScriptSandbox {
                 Some(bytes) => {
                     let digest = blaze_build_script::outputs::snap_digest(bytes);
                     if !self.c_held.contains_key(&digest) {
-                        self.c_held_bytes += bytes.len() as u64;
+                        self.c_held_bytes += crate::wire_len(bytes.len());
                         if self.c_held_bytes > limit {
                             over = Some(name.as_str());
                             break;
@@ -1195,7 +1195,7 @@ impl ScriptSandbox {
         if at == ROOT_FD {
             return Ok(path.to_vec());
         }
-        let opened = at.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(at as usize)).and_then(Option::as_ref);
+        let opened = at.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(crate::wide(at))).and_then(Option::as_ref);
         match opened {
             Some(Opened::Ro { entries: Some(_), folder, .. }) => {
                 let len = folder.len().checked_add(1).and_then(|n| n.checked_add(path.len())).ok_or(Errno::OVERFLOW)?;
@@ -1278,7 +1278,7 @@ impl ScriptSandbox {
                 Some(Some(_)) if self.out_file_open(&rel) => Ok(Err(Errno::NOTSUP)),
                 Some(_) => {
                     if let Some(Some(bytes)) = self.out.edit().remove(&rel) {
-                        self.out_bytes -= bytes.len() as u64;
+                        self.out_bytes -= crate::wire_len(bytes.len());
                     }
                     Ok(Ok(()))
                 }
@@ -1341,7 +1341,7 @@ impl ScriptSandbox {
             }
         }
         if let Some(Some(old)) = self.out.edit().insert(to, Some(bytes)) {
-            self.out_bytes -= old.len() as u64;
+            self.out_bytes -= crate::wire_len(old.len());
         }
         Ok(Ok(()))
     }
@@ -1353,8 +1353,8 @@ impl ScriptSandbox {
             Some(Opened::Out { write: false, .. } | Opened::Ro { .. }) | None => return Ok(Err(Errno::BADF)),
         };
         let Some(Some(file)) = self.out.get(&path) else { return Ok(Err(Errno::BADF)) };
-        let now = file.len() as u64;
-        if size > isize::MAX as u64 { return Ok(Err(Errno::FBIG)); }
+        let now = crate::wire_len(file.len());
+        if isize::try_from(size).is_err() { return Ok(Err(Errno::FBIG)); }
         let Ok(new_len) = usize::try_from(size) else { return Ok(Err(Errno::FBIG)) };
         self.grow(size.saturating_sub(now))?;
         if let Some(Some(bytes)) = self.out.edit().get_mut(&path) {
@@ -1366,7 +1366,7 @@ impl ScriptSandbox {
 
     pub(crate) fn count_file(&mut self, rel: &str) -> Result<(), Stop> {
         let limit = self.script.limits.out_dir_files;
-        if self.out.len() > limit as usize {
+        if self.out.len() > crate::wide(limit) {
             return Err(self.refuse(Refusal::OutDir(format!("made {rel} in OUT_DIR, past its limit of {limit} files and folders"))));
         }
         Ok(())
@@ -1383,7 +1383,7 @@ impl ScriptSandbox {
 
     pub(crate) fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), Stop> {
         let limits = self.script.limits;
-        if self.stdout.len().checked_add(bytes.len()).map_or(true, |n| n > isize::MAX as usize || n as u64 > limits.output) {
+        if self.stdout.len().checked_add(bytes.len()).map_or(true, |n| isize::try_from(n).is_err() || crate::wire_len(n) > limits.output) {
             return Err(self.refuse(Refusal::Output(format!("printed more than {} bytes", limits.output))));
         }
         for &byte in bytes {
@@ -1638,7 +1638,7 @@ impl ScriptSandbox {
         struct Request<'a>(&'a mut String, u64);
         impl core::fmt::Write for Request<'_> {
             fn write_str(&mut self, part: &str) -> core::fmt::Result {
-                self.1 = self.1.checked_sub(part.len() as u64).ok_or(core::fmt::Error)?;
+                self.1 = self.1.checked_sub(crate::wire_len(part.len())).ok_or(core::fmt::Error)?;
                 self.0.try_reserve(part.len()).map_err(|_| core::fmt::Error)?;
                 self.0.push_str(part);
                 Ok(())
@@ -1967,8 +1967,8 @@ impl GitFiles for GitView<'_> {
         true
     }
 
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut blaze_own::cap::Vec<u8>) -> bool using alloc: Alloc<'_> {
-        let Ok(len) = usize::try_from(len) else { return false };
+    fn read_range(&mut self, rel: &str, at: u64, raw_len: u64, into: &mut blaze_own::cap::Vec<u8>) -> bool using alloc: Alloc<'_> {
+        let Ok(len) = usize::try_from(raw_len) else { return false };
         let tree: &Tree = self.tree;
         match tree {
             Tree::Dir(root) => {
@@ -1983,11 +1983,11 @@ impl GitFiles for GitView<'_> {
                     }
                 };
                 let start = into.len();
-                if len as u64 > MAX_INPUT_BYTES {
+                if raw_len > MAX_INPUT_BYTES {
                     self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                     return false;
                 }
-                if at.checked_add(len as u64).map_or(true, |end| end > meta.len()) {
+                if at.checked_add(raw_len).map_or(true, |end| end > meta.len()) {
                     return false;
                 }
                 if into.try_reserve(len).is_err() {
@@ -2129,7 +2129,7 @@ impl GitFiles for GitView<'_> {
                 }
             }
             Tree::Mem { .. } => match self.tree.node(rel) {
-                Ok(Some(Node::File(bytes))) => Some(git::FileStat { kind: git::FileKind::File, size: bytes.len() as u64, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
+                Ok(Some(Node::File(bytes))) => Some(git::FileStat { kind: git::FileKind::File, size: crate::wire_len(bytes.len()), mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
                 Ok(Some(Node::Folder(_))) => Some(git::FileStat { kind: git::FileKind::Dir, size: 0, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
                 Ok(None) => None,
                 Err(_) => {
@@ -2170,7 +2170,7 @@ impl GitFiles for GitView<'_> {
             };
             let start = into.len();
             for entry in dir {
-                if into.len() - start >= MAX_DIRECTORY_ENTRIES {
+                if into.len() - start >= crate::wide(MAX_DIRECTORY_ENTRIES) {
                     self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                     return;
                 }
@@ -2261,10 +2261,10 @@ impl System for ScriptSandbox {
         };
         let Some(Some(file)) = self.out.get(&path) else { return Ok(Err(Errno::BADF)) };
         if bytes.is_empty() { return Ok(Ok(0)); }
-        let len = file.len() as u64;
+        let len = crate::wire_len(file.len());
         let start = if append { len } else { pos };
-        let Some(end) = start.checked_add(bytes.len() as u64) else { return Ok(Err(Errno::OVERFLOW)) };
-        if end > isize::MAX as u64 { return Ok(Err(Errno::FBIG)); }
+        let Some(end) = start.checked_add(crate::wire_len(bytes.len())) else { return Ok(Err(Errno::OVERFLOW)) };
+        if isize::try_from(end).is_err() { return Ok(Err(Errno::FBIG)); }
         let (Ok(lo), Ok(hi)) = (usize::try_from(start), usize::try_from(end)) else { return Ok(Err(Errno::FBIG)) };
         self.grow(end.saturating_sub(len))?;
         if let Some(Some(file)) = self.out.edit().get_mut(&path) {
@@ -2314,11 +2314,11 @@ impl System for ScriptSandbox {
         Ok(match fd {
             0..=2 => Ok(filestat(Filetype::CharacterDevice, 0)),
             ROOT_FD => Ok(filestat(Filetype::Directory, 0)),
-            _ => match fd.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(at as usize)).and_then(Option::as_ref) {
+            _ => match fd.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(crate::wide(at))).and_then(Option::as_ref) {
                 Some(Opened::Ro { entries: Some(_), .. }) => Ok(filestat(Filetype::Directory, 0)),
-                Some(Opened::Ro { bytes, .. }) => Ok(filestat(Filetype::RegularFile, bytes.len() as u64)),
+                Some(Opened::Ro { bytes, .. }) => Ok(filestat(Filetype::RegularFile, crate::wire_len(bytes.len()))),
                 Some(Opened::Out { path, .. }) => match self.out.get(path.as_str()) {
-                    Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, bytes.len() as u64)),
+                    Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, crate::wire_len(bytes.len()))),
                     Some(None) => Ok(filestat(Filetype::Directory, 0)),
                     None => Err(Errno::NOENT),
                 },
@@ -2401,7 +2401,7 @@ impl System for ScriptSandbox {
                 if create {
                     self.out.edit().insert(rel, Some(Vec::new()));
                 } else if let Some(Some(bytes)) = self.out.edit().get_mut(&rel) {
-                    self.out_bytes -= bytes.len() as u64;
+                    self.out_bytes -= crate::wire_len(bytes.len());
                     bytes.clear();
                 }
                 Ok(Ok(fd))
@@ -2423,7 +2423,7 @@ impl System for ScriptSandbox {
                 };
                 self.record_node(rel, NodeRead::Stat, found.as_ref());
                 let found = match found {
-                    Some(Node::File(bytes)) => Some((Filetype::RegularFile, bytes.len() as u64)),
+                    Some(Node::File(bytes)) => Some((Filetype::RegularFile, crate::wire_len(bytes.len()))),
                     Some(Node::Folder(_)) => Some((Filetype::Directory, 0)),
                     None => None,
                 };
@@ -2432,7 +2432,7 @@ impl System for ScriptSandbox {
             Place::Above(_) | Place::Ancestor(_) => Ok(Ok(filestat(Filetype::Directory, 0))),
             Place::Dep { mount, rel } => self.dep_stat(mount, rel),
             Place::Out(rel) => Ok(match self.out.get(&rel) {
-                Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, bytes.len() as u64)),
+                Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, crate::wire_len(bytes.len()))),
                 Some(None) => Ok(filestat(Filetype::Directory, 0)),
                 None => Err(Errno::NOENT),
             }),

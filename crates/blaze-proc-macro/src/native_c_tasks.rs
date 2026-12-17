@@ -726,7 +726,7 @@ fn worker<'b>(
     let spawner = world.need_host().and_then(|host| host.spawner()).map_err(|missing| missing.capability.to_owned())?;
     let clock = world.need_clock().map_err(|missing| missing.capability.to_owned())?;
     let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: world.need_clock().map_err(|missing| missing.capability.to_owned())? });
-    let cx = world.cx(Duration::MAX, bstd::mem::TASK_FRAME).map_err(|_| "the worker's world stopped".to_owned())?;
+    let cx = world.cx(Duration::MAX, bstd::mem::TASK_FRAME).map_err(|e| format!("the worker's world stopped: {e}"))?;
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|e| format!("no frame for a compile worker: {e:?}"))?;
     let erased = blaze_own::Erased::new(&frame);
     let frame_alloc = erased.handle();
@@ -860,7 +860,7 @@ pub fn tree_tools<'a>(package: &str, host: &'static str, shelf: &str, bump: blaz
 pub fn tree_tools_digest(trees: &TreeTools<'_>) -> [u8; 32] {
     let mut hasher = blaze_ids::Hasher::new("native_c_tasks tree tools 1");
     hasher.part(TREE_RUNNER.as_bytes()).part(trees.os_build.as_bytes());
-    hasher.update(&(trees.keys.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(trees.keys.len()).to_le_bytes());
     for key in trees.keys {
         hasher.part(key.name.as_bytes()).part(&key.digest).update(&[u8::from(key.runs_out_dir)]);
     }
@@ -1110,16 +1110,16 @@ fn build_tree_mounts<'a, 'b>(
     let mut root_list = Scratch::with_capacity(count);
     let mut mounts = Scratch::with_capacity(count);
     for (at, (folder, digest)) in read_roots.iter().enumerate() {
-        let id = RootId::from_index(at).map_err(|_| fail(&["too many folders read by a process tree"]))?;
+        let id = RootId::from_index(at).map_err(|e| fail(&["too many folders read by a process tree: ", &format!("{e:?}")]))?;
         root_list.push(Root { name: "a folder a process tree reads", kind: RootKind::Tree { tree: Digest(*digest) } });
         mounts.push(Mount { spelling: folder.0.as_bytes(), root: id });
     }
     if let Some(ext_dir) = external_cfg_dir {
-        let id = RootId::from_index(root_list.len()).map_err(|_| fail(&["too many folders read by a process tree"]))?;
+        let id = RootId::from_index(root_list.len()).map_err(|e| fail(&["too many folders read by a process tree: ", &format!("{e:?}")]))?;
         root_list.push(Root { name: "a process tree's staged clang config dir", kind: RootKind::Tree { tree: Digest(key.0) } });
         mounts.push(Mount { spelling: ext_dir.as_bytes(), root: id });
     }
-    let output = RootId::from_index(root_list.len()).map_err(|_| fail(&["too many folders read by a process tree"]))?;
+    let output = RootId::from_index(root_list.len()).map_err(|e| fail(&["too many folders read by a process tree: ", &format!("{e:?}")]))?;
     root_list.push(Root { name: "a process tree's folder", kind: RootKind::Output });
     mounts.push(Mount { spelling: output_folder.as_bytes(), root: output });
     Ok((root_list, mounts, output))
@@ -1235,10 +1235,10 @@ impl TreeRunner for ShelfTree<'_> {
                 let staged_ld = with alloc = alloc { joined(&[linux_cfg_stage_dir, "/ld.lld"]) };
                 #[cfg(unix)]
                 symlink(shelf_lld.0.as_str(), staged_ld.0.as_str())
-                    .map_err(|_| fail(&[staged_ld.0.as_str(), ": could not link ld.lld to shelf lld"]))?;
+                    .map_err(|e| fail(&[staged_ld.0.as_str(), ": could not link ld.lld to shelf lld: ", &e.to_string()]))?;
                 #[cfg(not(unix))]
                 std::fs::hard_link(shelf_lld.0.as_str(), staged_ld.0.as_str())
-                    .map_err(|_| fail(&[staged_ld.0.as_str(), ": could not link ld.lld to shelf lld"]))?;
+                    .map_err(|e| fail(&[staged_ld.0.as_str(), ": could not link ld.lld to shelf lld: ", &e.to_string()]))?;
                 with alloc = alloc { held.push(scratch_text(staged_ld.0.as_str())); }
                 Some(staged_ld)
             }
@@ -1325,7 +1325,7 @@ impl TreeRunner for ShelfTree<'_> {
         let spawner = world.need_host().and_then(|host| host.spawner()).map_err(|missing| fail(&["the tree's world has no ", missing.capability]))?;
         let clock = world.need_clock().map_err(|missing| fail(&["the tree's world has no ", missing.capability]))?;
         let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: world.need_clock().map_err(|missing| fail(&["the tree's world has no ", missing.capability]))? });
-        let cx = world.cx(TREE_DEADLINE.saturating_add(Duration::from_secs(60)), bstd::mem::TASK_FRAME).map_err(|_| fail(&["the tree's world stopped"]))?;
+        let cx = world.cx(TREE_DEADLINE.saturating_add(Duration::from_secs(60)), bstd::mem::TASK_FRAME).map_err(|e| fail(&["the tree's world stopped: ", &e.to_string()]))?;
         let ends = clock.now().since_start().saturating_add(TREE_DEADLINE);
         let path = host_tools::path_folders(self.tools.tools, alloc);
         let path_value = with alloc = alloc {
@@ -1444,7 +1444,7 @@ impl TreeRunner for ShelfTree<'_> {
                 env
             };
 
-            let roots = Roots::new(&root_list).map_err(|_| fail(&["the roots of a process tree were refused"]))?;
+            let roots = Roots::new(&root_list).map_err(|e| fail(&["the roots of a process tree were refused: ", &format!("{e:?}")]))?;
             let now = clock.now().since_start();
             let left = ends.saturating_sub(now);
             if left.is_zero() {
@@ -2016,6 +2016,7 @@ mod tree_spelling_tests {
         let roots = Roots::new(&root_list).expect("Roots::new must accept >255 roots");
         let mounted = blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/many"), &roots)
             .expect("Mounts::new must accept >255 mounts");
+        // Mounts::resolve requires an allocator-bearing output vector.
         let mut rel = blaze_own::Vec::new_in(alloc);
         let resolved = mounted.resolve(b"/sysroot/dir-0299/header.h", 4096, &mut rel)
             .expect("resolve 300th folder");

@@ -421,7 +421,7 @@ fn read_bounded<'a>(path: &str) -> io::Result<Scratch<'a, u8>> using alloc: Allo
     if expected_len > MAX_SDK_FILE_BYTES {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
-    let cap = usize::try_from(expected_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    let cap = usize::try_from(expected_len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut out = Scratch::with_capacity(cap);
     stream_file(file, &meta, |chunk| out.extend_from_slice(chunk))?;
     Ok(out)
@@ -830,9 +830,9 @@ fn resolve_linux_sysroot_inner<'a>(
                     error,
                 })?;
                 sha.update(b"D");
-                sha.update(&u64::try_from(prefix.0.len()).unwrap_or(u64::MAX).to_le_bytes());
+                sha.update(&crate::wire_len(prefix.0.len()).to_le_bytes());
                 sha.update(prefix.0.as_bytes());
-                sha.update(&u64::try_from(listed.len()).unwrap_or(u64::MAX).to_le_bytes());
+                sha.update(&crate::wire_len(listed.len()).to_le_bytes());
                 let mut sub_dirs = Scratch::new();
                 for (name_s, kind) in listed.iter() {
                     let name = name_s.0.as_str();
@@ -847,7 +847,7 @@ fn resolve_linux_sysroot_inner<'a>(
                     match kind {
                         SysrootEntryKind::File => {
                             sha.update(b"F");
-                            sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                            sha.update(&crate::wire_len(name.len()).to_le_bytes());
                             sha.update(name.as_bytes());
                             hash_regular(sha, full.0.as_str()).map_err(|error| NativeSettingError::NoSdk {
                                 path: GuardedString::from_str_in(full.0.as_str(), alloc),
@@ -862,7 +862,7 @@ fn resolve_linux_sysroot_inner<'a>(
                                 });
                             }
                             sha.update(b"S");
-                            sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                            sha.update(&crate::wire_len(name.len()).to_le_bytes());
                             sha.update(name.as_bytes());
                             let mut next_anc = Scratch::with_capacity(ancestors.len() + 1);
                             for a in ancestors.iter() {
@@ -878,7 +878,7 @@ fn resolve_linux_sysroot_inner<'a>(
                         }
                         SysrootEntryKind::Link => {
                             sha.update(b"L");
-                            sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                            sha.update(&crate::wire_len(name.len()).to_le_bytes());
                             sha.update(name.as_bytes());
                             let raw_link_os = fs::read_link(full.0.as_str())
                                 .map_err(|error| NativeSettingError::NoSdk { path: GuardedString::from_str_in(full.0.as_str(), alloc), error })?;
@@ -893,7 +893,7 @@ fn resolve_linux_sysroot_inner<'a>(
                                     normalize_symlink_target(raw_link, real_target.0.as_str(), known_roots.as_slice());
                                 sha.update(b"T");
                                 sha.update(target_tag);
-                                sha.update(&u64::try_from(target_spelling.len()).unwrap_or(u64::MAX).to_le_bytes());
+                                sha.update(&crate::wire_len(target_spelling.len()).to_le_bytes());
                                 sha.update(target_spelling.as_bytes());
                                 if !is_under_dir(real_target.0.as_str(), root_real.0.as_str()) {
                                     push_unique_str(external_reads, real_target.0.as_str());
@@ -918,7 +918,7 @@ fn resolve_linux_sysroot_inner<'a>(
                                     normalize_symlink_target(raw_link, real_target.0.as_str(), known_roots.as_slice());
                                 sha.update(b"T");
                                 sha.update(target_tag);
-                                sha.update(&u64::try_from(target_spelling.len()).unwrap_or(u64::MAX).to_le_bytes());
+                                sha.update(&crate::wire_len(target_spelling.len()).to_le_bytes());
                                 sha.update(target_spelling.as_bytes());
                                 if !is_under_dir(real_target.0.as_str(), root_real.0.as_str()) {
                                     push_unique_str(external_reads, real_target.0.as_str());
@@ -944,7 +944,7 @@ fn resolve_linux_sysroot_inner<'a>(
                         }
                         SysrootEntryKind::Other => {
                             sha.update(b"O");
-                            sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                            sha.update(&crate::wire_len(name.len()).to_le_bytes());
                             sha.update(name.as_bytes());
                         }
                     }
@@ -1017,7 +1017,7 @@ fn resolve_linux_sysroot_inner<'a>(
                         if stat_meta(full.0.as_str()).map_or(false, |m| m.is_file()) {
                             let real_file = resolved_probe(full.0.as_str())?;
                             sha.update(b"F");
-                            sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                            sha.update(&crate::wire_len(name.len()).to_le_bytes());
                             sha.update(name.as_bytes());
                             hash_regular(&mut sha, real_file.0.as_str())
                                 .map_err(|error| NativeSettingError::NoSdk { path: GuardedString::from_str_in(full.0.as_str(), alloc), error })?;
@@ -1061,7 +1061,7 @@ fn resolve_linux_sysroot_inner<'a>(
         if let Some(dyn_linker) = sdk_dynamic_linker.as_ref() {
             let loader_name = dyn_linker.as_str().rsplit('/').next().unwrap_or("");
             sha.update(b"dyn\0");
-            sha.update(&u64::try_from(loader_name.len()).unwrap_or(u64::MAX).to_le_bytes());
+            sha.update(&crate::wire_len(loader_name.len()).to_le_bytes());
             sha.update(loader_name.as_bytes());
             hash_regular(&mut sha, dyn_linker.as_str())
                 .map_err(|error| NativeSettingError::NoSdk { path: GuardedString::from_str_in(dyn_linker.as_str(), alloc), error })?;

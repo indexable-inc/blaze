@@ -213,6 +213,42 @@
         "crates/blaze-expand/src/tokens.rs",
         "crates/blaze-expand/src/writes.rs"
       ]
+    },
+    {
+      "lane": "H370",
+      "severity": "P1",
+      "summary": "Refuse Rust macros for callers reporting Blaze 2026.11 or later",
+      "mechanism": "Check the calling edition before preparation and prepared dispatch, and reject declarative definitions in expanded tokens. Preserve compiler builtins and default callers without a Blaze edition to legacy Rust behavior. Add policy tests, replace the matcher push macro, make numeric conversions explicit and consolidate stream errors. Static source review only. No builds, tests or compiler checks ran.",
+      "files": [
+        "crates/blaze-expand/src/atoms.rs",
+        "crates/blaze-expand/src/body.rs",
+        "crates/blaze-expand/src/builtin.rs",
+        "crates/blaze-expand/src/cfg.rs",
+        "crates/blaze-expand/src/cx.rs",
+        "crates/blaze-expand/src/derive.rs",
+        "crates/blaze-expand/src/error.rs",
+        "crates/blaze-expand/src/expand.rs",
+        "crates/blaze-expand/src/expansion.rs",
+        "crates/blaze-expand/src/extent.rs",
+        "crates/blaze-expand/src/item.rs",
+        "crates/blaze-expand/src/kept.rs",
+        "crates/blaze-expand/src/kept_set.rs",
+        "crates/blaze-expand/src/lib.rs",
+        "crates/blaze-expand/src/literal.rs",
+        "crates/blaze-expand/src/origin_column.rs",
+        "crates/blaze-expand/src/record.rs",
+        "crates/blaze-expand/src/rules/copy.rs",
+        "crates/blaze-expand/src/rules/dispatch.rs",
+        "crates/blaze-expand/src/rules/failure.rs",
+        "crates/blaze-expand/src/rules/input.rs",
+        "crates/blaze-expand/src/rules/linear.rs",
+        "crates/blaze-expand/src/rules/matcher.rs",
+        "crates/blaze-expand/src/rules/mod.rs",
+        "crates/blaze-expand/src/rules/transcribe.rs",
+        "crates/blaze-expand/src/token_record.rs",
+        "crates/blaze-expand/src/tokens.rs",
+        "crates/blaze-expand/src/writes.rs"
+      ]
     }
   ],
   "open": [],

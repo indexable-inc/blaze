@@ -35,6 +35,7 @@
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{Alloc, LinearGuard};
 use blaze_own::cap::Vec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::error::LexError;
@@ -259,7 +260,7 @@ pub fn text_origin(origin: TokenOrigin, input: InputIndex<'_>) -> TextOrigin {
     match origin {
         TokenOrigin::Input(at) => match input {
             InputIndex::AsWritten => TextOrigin::Input(at),
-            InputIndex::Aligned(map) => match map.get(at as usize).copied().flatten() {
+            InputIndex::Aligned(map) => match map.get(wide(at)).copied().flatten() {
                 Some(written) => TextOrigin::Input(written),
                 None => TextOrigin::InputRewritten,
             },
@@ -410,7 +411,7 @@ impl<'a> OriginColumn<'a> {
                 continue;
             }
             previous = Some((start, end));
-            column.push(start as usize, end as usize, TextOrigin::Input(place32(i)?), mark_at(start))?;
+            column.push(wide(start), wide(end), TextOrigin::Input(place32(i)?), mark_at(start))?;
         }
         Ok(column)
     }
@@ -473,8 +474,8 @@ impl<'s> OriginsRef<'s> {
     /// The column at the start of `bytes`, and the bytes after it.
     pub fn open(bytes: &'s [u8]) -> Result<(OriginsRef<'s>, &'s [u8]), ColumnError> {
         let header = ColumnError::Short { len: bytes.len(), want: HEAD };
-        let count = u32_at(bytes, 0).ok_or(header)? as usize;
-        let mark_count = u32_at(bytes, 4).ok_or(header)? as usize;
+        let count = wide(u32_at(bytes, 0).ok_or(header)?);
+        let mark_count = wide(u32_at(bytes, 4).ok_or(header)?);
         let short = ColumnError::Short { len: bytes.len(), want: usize::MAX };
         let marks_end = mark_count.checked_mul(MARK).and_then(|n| n.checked_add(HEAD)).ok_or(short)?;
         let want = count.checked_mul(ROW).and_then(|n| n.checked_add(marks_end)).ok_or(short)?;
@@ -506,7 +507,7 @@ impl<'s> OriginsRef<'s> {
                 return Err(ColumnError::Tag { row: place32(i)?, tag });
             }
             let index = u32_at(row, 16).ok_or(short)?;
-            if index != NO_MARK && index as usize >= mark_count {
+            if index != NO_MARK && wide(index) >= mark_count {
                 return Err(ColumnError::MarkIndex { row: place32(i)?, index });
             }
         }
@@ -546,7 +547,7 @@ impl<'s> OriginsRef<'s> {
             return None;
         }
         // Checked by `open`: the index is in the table and its mark reads.
-        let at = (index as usize).checked_mul(MARK)?;
+        let at = wide(index).checked_mul(MARK)?;
         TextMark::from_bytes(self.marks.get(at..at.checked_add(MARK)?)?)
     }
 }

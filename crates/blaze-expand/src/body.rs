@@ -22,6 +22,7 @@
 use blaze_id::ContentId;
 use blaze_ids::Hasher;
 use blaze_own::{Alloc, cap::{String, Vec}};
+use crate::atoms::wide;
 use crate::guarded::{GuardedVec, guard};
 
 use crate::origin_column::TextMark;
@@ -105,10 +106,10 @@ pub(crate) fn emit_words(
     push_at: impl FnMut(u32),
 ) -> usize {
     let tokens = stream.tokens();
-    crate::rules::words_of(
+    wide(crate::rules::words_of(
         crate::tokens::index(tokens.len()),
         |at| {
-            let Some(token) = tokens.get(at as usize) else {
+            let Some(token) = tokens.get(wide(at)) else {
                 // A missing word must parse as ERROR, never a valid identifier.
                 let error = TokenKind::Literal { kind: LitKind::Err, suffix_len: 0, spacing: crate::Spacing::Alone };
                 return (error, "", crate::Edition::E2024);
@@ -117,7 +118,7 @@ pub(crate) fn emit_words(
         },
         push_word,
         push_at,
-    ) as usize
+    ))
 }
 
 /// Hash domain shared by [`local_hygiene`] and [`crate::TextMark::local_hygiene`].
@@ -346,7 +347,7 @@ pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut
             Delim::Invisible => "",
         }),
         TokenKind::Literal { kind, suffix_len, .. } => {
-            let Some(split) = text.len().checked_sub(suffix_len as usize) else { return put(text) };
+            let Some(split) = text.len().checked_sub(wide(suffix_len)) else { return put(text) };
             let (Some(body), Some(suffix)) = (text.get(..split), text.get(split..)) else { return put(text) };
             if matches!(kind, LitKind::StrRaw(n) | LitKind::DocStrRaw(n) if !raw_str_fits(n, body)) {
                 put("\"");

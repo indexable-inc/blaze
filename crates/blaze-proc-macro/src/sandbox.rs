@@ -36,7 +36,7 @@ use crate::vfs::{self, filestat, Answer, Dirent, Errno, Fdstat, Filestat, Filety
 use crate::package_env::{EnvAnswer, EnvRefused, PackageEnv};
 
 // Live package reads use the same ceilings as fetched packages.
-pub(crate) const MAX_DIRECTORY_ENTRIES: usize = blaze_fetch::unpack::Limits::REAL.pack.most_files as usize;
+pub(crate) const MAX_DIRECTORY_ENTRIES: u32 = blaze_fetch::unpack::Limits::REAL.pack.most_files;
 pub(crate) const MAX_INPUT_BYTES: u64 = blaze_fetch::unpack::Limits::REAL.most_inflated;
 
 pub(crate) fn read_input(file: fs::File, meta: &fs::Metadata) -> std::io::Result<Vec<u8>> {
@@ -363,7 +363,7 @@ impl Files {
                 }
                 if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(rel)) {
                     let (_, bytes) = files.get(at).ok_or_else(|| format!("invalid listing index for {rel}"))?;
-                    return Ok(Some(Found::File(bytes.len() as u64)));
+                    return Ok(Some(Found::File(crate::wire_len(bytes.len()))));
                 }
                 Ok((rel.is_empty() || Files::under(files, rel).next().is_some()).then_some(Found::Folder))
             }
@@ -505,7 +505,7 @@ impl Package {
 fn env_names_digest(names: &[String]) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
     for name in names {
-        hasher.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes());
+        hasher.update(&crate::wire_len(name.len()).to_le_bytes()).update(name.as_bytes());
     }
     hasher.finish()
 }
@@ -570,7 +570,7 @@ fn collect_complete_listing<T>(
     let mut entries = Vec::new();
     for entry in dir {
         let entry = entry?;
-        if entries.len() >= MAX_DIRECTORY_ENTRIES {
+        if entries.len() >= crate::wide(MAX_DIRECTORY_ENTRIES) {
             return Err(Error::new(ErrorKind::InvalidData, format!("directory exceeds {MAX_DIRECTORY_ENTRIES} entries")));
         }
         entries.push(inspect(entry)?);
@@ -600,7 +600,7 @@ fn listing_digest(canon: &Path, entries: &CompleteListing) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
     hasher.update(os_bytes(canon.as_os_str())).update(&[0]);
     for (name, filetype) in entries.as_slice() {
-        hasher.update(name).update(&[0, *filetype as u8]);
+        hasher.update(name).update(&[0, filetype.byte()]);
     }
     hasher.finish()
 }
@@ -608,7 +608,7 @@ fn listing_digest(canon: &Path, entries: &CompleteListing) -> ContentId {
 /// What a stat is answered by: the type and the size.
 fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
-    hasher.update(&[filetype as u8]).update(&size.to_le_bytes());
+    hasher.update(&[filetype.byte()]).update(&size.to_le_bytes());
     hasher.finish()
 }
 
@@ -625,7 +625,7 @@ fn virtual_link_len(top: &Path, mount: &str, path: &Path) -> Result<u64, Error> 
         }
         None => return Ok(0),
     };
-    Ok(len as u64)
+    Ok(crate::wire_len(len))
 }
 
 fn stat_of(path: &Path, follow: bool, top: &Path, mount: &str, rel: &Path) -> Result<Option<Found>, String> {
@@ -1192,7 +1192,7 @@ impl System for Sandbox {
 
     fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Answer<u64> {
         let Some(file) = vfs::opened(&mut self.files, fd) else { return Ok(Err(Errno::BADF)) };
-        vfs::seek(&mut file.pos, file.bytes.len() as u64, offset, whence)
+        vfs::seek(&mut file.pos, crate::wire_len(file.bytes.len()), offset, whence)
     }
 
     fn fd_stat(&mut self, fd: u32) -> Answer<Filestat> {
@@ -1201,7 +1201,7 @@ impl System for Sandbox {
             ROOT_FD => Ok(filestat(Filetype::Directory, 0)),
             _ => match vfs::opened(&mut self.files, fd) {
                 Some(file) if file.dir.is_some() => Ok(filestat(Filetype::Directory, 0)),
-                Some(file) => Ok(filestat(Filetype::RegularFile, file.bytes.len() as u64)),
+                Some(file) => Ok(filestat(Filetype::RegularFile, crate::wire_len(file.bytes.len()))),
                 None => Err(Errno::BADF),
             },
         })
@@ -1455,7 +1455,7 @@ mod dir_fd_tests {
     use std::os::unix::fs::symlink;
 
     use blaze_expand::ProcLimit;
-    use blaze_own::{Alloc, Vec as OwnVec};
+    use crate::guarded::Scratch;
     use crate::vfs::{Errno, Filetype, Open, ROOT_FD, System};
 
     #[cfg(unix)]
@@ -1475,34 +1475,35 @@ mod dir_fd_tests {
     };
     const WRITE_ONLY: Open = Open { dirflags: 1, oflags: 1, rights_base: 1 << 6, rights_inheriting: 0, fdflags: 0 };
 
-    fn read_all(sandbox: &mut Sandbox, fd: u32) -> OwnVec<u8, Alloc<'static>> {
-        let mut out = OwnVec::new_in(blaze_own::testing::heap().alloc());
+    type Entry = (Scratch<'static, u8>, Filetype);
+
+    fn read_all(sandbox: &mut Sandbox, fd: u32) -> Scratch<'static, u8> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = with alloc = alloc { Scratch::new() };
         let mut buf = [0u8; 64];
         loop {
             match sandbox.read(fd, &mut buf) {
                 Ok(Ok(0)) => return out,
                 Ok(Ok(n)) => {
-                    for &b in &buf[..n] {
-                        out.push(b);
-                    }
+                    with alloc = alloc { out.extend_from_slice(&buf[..n]); }
                 }
                 other => panic!("unexpected read result: {other:?}"),
             }
         }
     }
 
-    fn collect_dir_entries(sandbox: &mut Sandbox, fd: u32) -> OwnVec<(OwnVec<u8, Alloc<'static>>, Filetype), Alloc<'static>> {
+    fn collect_dir_entries(sandbox: &mut Sandbox, fd: u32) -> Scratch<'static, Entry> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut out = OwnVec::new_in(alloc);
+        let mut out = with alloc = alloc { Scratch::new() };
         let mut cookie = 0u64;
         loop {
             match sandbox.dir_entry(fd, cookie) {
                 Ok(Ok(Some(ent))) => {
-                    let mut name = OwnVec::new_in(alloc);
-                    for &b in ent.name {
-                        name.push(b);
+                    with alloc = alloc {
+                        let mut name = Scratch::new();
+                        name.extend_from_slice(ent.name);
+                        out.push((name, ent.filetype));
                     }
-                    out.push((name, ent.filetype));
                     cookie += 1;
                 }
                 Ok(Ok(None)) => return out,
@@ -1512,8 +1513,8 @@ mod dir_fd_tests {
         }
     }
 
-    fn assert_entries(actual: &[(OwnVec<u8, Alloc<'static>>, Filetype)], expected: &[(&[u8], Filetype)]) {
-        assert_eq!(actual.len(), expected.len(), "entries mismatch: {actual:?} vs {expected:?}");
+    fn assert_entries(actual: &[Entry], expected: &[(&[u8], Filetype)]) {
+        assert_eq!(actual.len(), expected.len(), "expected entries: {expected:?}");
         for ((name, ft), (exp_name, exp_ft)) in actual.iter().zip(expected.iter()) {
             assert_eq!(name.as_slice(), *exp_name);
             assert_eq!(ft, exp_ft);
@@ -1664,8 +1665,8 @@ mod dir_fd_tests {
             .expect("not stopped")
             .expect("parts dir opens");
         let entries = collect_dir_entries(&mut sandbox, dir_fd);
-        assert!(entries.iter().any(|(name, ft)| name.as_slice() == b"a.rs" && *ft == Filetype::RegularFile));
-        assert!(entries.iter().any(|(name, ft)| name.as_slice() == b"sub" && *ft == Filetype::Directory));
+        assert!(entries.as_slice().iter().any(|(name, ft)| name.as_slice() == b"a.rs" && *ft == Filetype::RegularFile));
+        assert!(entries.as_slice().iter().any(|(name, ft)| name.as_slice() == b"sub" && *ft == Filetype::Directory));
 
         // Child file: path_stat + open relative to dir_fd
         let a_stat = sandbox.path_stat(dir_fd, b"a.rs", false).expect("not stopped").expect("a.rs stat");
@@ -1743,11 +1744,12 @@ mod dir_fd_tests {
         // Opening `/package/.` via ROOT_FD opens the package root (folder == "").
         let root_fd = sandbox.open(ROOT_FD, b"/package/.", READ_ONLY).expect("not stopped").expect("package/. opens");
         let root_entries = collect_dir_entries(&mut sandbox, root_fd);
-        assert_entries(root_entries.as_slice(), &[(b"Cargo.toml", Filetype::RegularFile), (b"src", Filetype::Directory)]);
+        let expected: &[(&[u8], Filetype)] = &[(b"Cargo.toml", Filetype::RegularFile), (b"src", Filetype::Directory)];
+        assert_entries(root_entries.as_slice(), expected);
 
         // Opening and statting "." relative to the root dir fd (empty folder).
         let dot_root_fd = sandbox.open(root_fd, b".", READ_ONLY).expect("not stopped").expect("root_fd . opens");
-        assert_eq!(collect_dir_entries(&mut sandbox, dot_root_fd), root_entries);
+        assert_entries(collect_dir_entries(&mut sandbox, dot_root_fd).as_slice(), expected);
         let dot_root_stat = sandbox.path_stat(root_fd, b".", true).expect("not stopped").expect("root_fd . stat");
         assert_eq!(dot_root_stat.filetype, Filetype::Directory);
 
@@ -2016,8 +2018,8 @@ mod dir_fd_tests {
 
         // `fd_readdir` listing also reports symlinks as `SymbolicLink`, not `Directory`/`RegularFile`.
         let entries = collect_dir_entries(&mut sandbox, dir_fd);
-        assert!(entries.iter().any(|(n, ft)| n.as_slice() == b"dir_link" && *ft == Filetype::SymbolicLink), "{entries:?}");
-        assert!(entries.iter().any(|(n, ft)| n.as_slice() == b"dangling" && *ft == Filetype::SymbolicLink), "{entries:?}");
+        assert!(entries.as_slice().iter().any(|(n, ft)| n.as_slice() == b"dir_link" && *ft == Filetype::SymbolicLink));
+        assert!(entries.as_slice().iter().any(|(n, ft)| n.as_slice() == b"dangling" && *ft == Filetype::SymbolicLink));
 
         // Directory symlink: follow=false -> SymbolicLink (`lstat:`), follow=true -> Directory (`stat:`).
         let lstat_dir = sandbox.path_stat(dir_fd, b"dir_link", false).expect("not stopped").expect("dir_link lstat");

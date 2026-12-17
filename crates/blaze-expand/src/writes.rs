@@ -55,6 +55,7 @@
 
 use blaze_own::{Alloc, LinearGuard};
 use blaze_own::cap::Vec as CapVec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, guard};
 
 use crate::def::{BuiltinAttr, BuiltinFn, LocalInner, MacroContent, MacroDefinition, MacroKind};
@@ -277,13 +278,13 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
                 };
                 let local_inner = def.at().local_inner == LocalInner::Yes;
                 for arm in program.arms.iter() {
-                    let mut frags = guard(CapVec::<Option<Frag>>::from_elem(None, arm.binders as usize), alloc);
-                    let mut at = arm.locs as usize;
+                    let mut frags = guard(CapVec::<Option<Frag>>::from_elem(None, wide(arm.binders)), alloc);
+                    let mut at = wide(arm.locs);
                     while let Some(loc) = program.locs.get(at) {
                         match *loc {
                             Loc::Eof => break,
                             Loc::Var { binder, kind, .. } => {
-                                if let Some(place) = frags.0.get_mut(binder as usize) {
+                                if let Some(place) = frags.0.get_mut(wide(binder)) {
                                     *place = kind;
                                 } else {
                                     out.set_any(AnyWhy::UnknownVar);
@@ -619,7 +620,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
     fn atoms_into(&self, from: u32, to: u32, depth: usize, out: &mut MacroWrites<'d, 'a>, atoms: &mut CapVec<Atom>) using alloc: Alloc<'_> {
         let mut storage = guard(CapVec::<(usize, usize, usize)>::new(), alloc);
         let stack = &mut storage.0;
-        stack.push((from as usize, to as usize, depth));
+        stack.push((wide(from), wide(to), depth));
         while let Some((at, to, d)) = stack.last_mut() {
             if *d > MOST_WALK_DEPTH {
                 out.set_any(AnyWhy::Depth);
@@ -662,15 +663,15 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                         return;
                     };
                     atoms.push(Atom::Group { delim, from, to: end });
-                    *at = end as usize;
+                    *at = wide(end);
                 }
                 Op::Repeat { end, sep, .. } => {
-                    if sep != NONE && matches!(self.p.seps.get(sep as usize), Some(Sep::Ident(_) | Sep::Literal(_))) {
+                    if sep != NONE && matches!(self.p.seps.get(wide(sep)), Some(Sep::Ident(_) | Sep::Literal(_))) {
                         out.set_any(AnyWhy::Separator);
                     }
                     let next_d = *d + 1;
-                    *at = end as usize;
-                    stack.push((cur + 1, end as usize, next_d));
+                    *at = wide(end);
+                    stack.push((cur + 1, wide(end), next_d));
                 }
                 Op::Ignore { .. } => {
                     *at = cur + 1;
@@ -688,7 +689,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
     }
 
     fn frag(&self, binder: u32) -> Result<Option<Frag>, ()> {
-        match self.frags.get(binder as usize) {
+        match self.frags.get(wide(binder)) {
             Some(frag) => Ok(*frag),
             None => Err(()),
         }
@@ -988,7 +989,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
             has_vars: false,
             made: false,
         };
-        let Some(ops) = self.p.ops.get(from as usize..to as usize) else {
+        let Some(ops) = self.p.ops.get(wide(from)..wide(to)) else {
             out.set_any(AnyWhy::Depth);
             return Some(end);
         };

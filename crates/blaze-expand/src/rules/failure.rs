@@ -2,6 +2,7 @@
 //! the furthest any got, the token there and what the arm expected (rustc's
 //! `failed_to_match_macro`). Run only for a call that fails, so a call that expands pays nothing.
 
+use crate::atoms::wide;
 use core::fmt::{self, Write as _};
 
 use super::{
@@ -69,7 +70,7 @@ impl Tracker {
     }
 
     pub(crate) fn before_loc(&mut self, program: &Program<'_>, dot: u32, sep_matched: bool, last: bool) {
-        if self.remaining.is_none() || (last && program.locs.get(dot as usize) != Some(&Loc::Eof)) {
+        if self.remaining.is_none() || (last && program.locs.get(wide(dot)) != Some(&Loc::Eof)) {
             self.remaining = Some(Seen { dot, sep_matched });
         }
     }
@@ -318,7 +319,7 @@ fn write_def_puncts(f: &mut fmt::Formatter<'_>, def: Def<'_>, at: DefTok, len: u
 impl fmt::Display for Describe<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let def = self.def;
-        match *self.program.locs.get(self.seen.dot as usize).ok_or(fmt::Error)? {
+        match *self.program.locs.get(wide(self.seen.dot)).ok_or(fmt::Error)? {
             Loc::Literal(tok) => write_def_literal(f, def, tok),
             Loc::Ident(tok) => write_ident(f, def.text(tok), raw_of(def.kind(tok)), def.edition(tok)),
             Loc::Crate(tok) => write_ident(f, "$crate", Raw::No, def.edition(tok)),
@@ -331,11 +332,11 @@ impl fmt::Display for Describe<'_, '_> {
             Loc::Close(delim) => f.write_str(delimiter_descr(delim, true)),
             Loc::RepStart(_) => f.write_str("sequence start"),
             Loc::RepEnd(rep) => {
-                let rep = self.program.reps.get(rep as usize).ok_or(fmt::Error)?;
+                let rep = self.program.reps.get(wide(rep)).ok_or(fmt::Error)?;
                 if rep.sep == NONE || self.seen.sep_matched {
                     return f.write_str("sequence end");
                 }
-                match *self.program.seps.get(rep.sep as usize).ok_or(fmt::Error)? {
+                match *self.program.seps.get(wide(rep.sep)).ok_or(fmt::Error)? {
                     Sep::Literal(tok) => write_def_literal(f, def, tok),
                     Sep::Ident(tok) => {
                         write_ident(f, def.text(tok), raw_of(def.kind(tok)), def.edition(tok))

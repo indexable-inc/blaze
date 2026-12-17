@@ -808,7 +808,7 @@ impl HermeticClangProbe {
         let mut dir = self.work_base_dir.share();
         for seg in self.work_rel.as_str().split('/').filter(|s| !s.is_empty()) {
             let rel = bstd::path::Path::new(seg)
-                .map_err(|_| own_fmt(format_args!("invalid c-probe work dir segment `{seg}`"), alloc))?;
+                .map_err(|e| own_fmt(format_args!("invalid c-probe work dir segment `{seg}`: {e}"), alloc))?;
             dir = match dir.make_dir(cx, &rel, bstd::fs::Durable::No) {
                 Ok(sub) => sub,
                 Err(e) if e.kind == bstd::fs::FsKind::Exists => dir.subdir(&rel),
@@ -872,7 +872,7 @@ impl HermeticClangProbe {
                     .map_err(|e| fail(own_fmt(format_args!("{e}"), alloc)))?;
                 }
                 let clang_rel = bstd::path::Path::new(prog.shelf_path)
-                    .map_err(|_| fail(own_fmt(format_args!("invalid shelf path `{}`", prog.shelf_path), alloc)))?;
+                    .map_err(|e| fail(own_fmt(format_args!("invalid shelf path `{}`: {e}", prog.shelf_path), alloc)))?;
                 let mut hasher = blaze_sha256::Sha256::new();
                 let exec = bstd::procs::hermetic::VerifiedExec::open_and_seal(
                     vcx,
@@ -1280,7 +1280,7 @@ impl HermeticClangProbe {
                     Some(created)
                 }
             })
-            .map_err(|_stopped| GuardedString::from_str_in("c-probe root reader stopped", alloc))?;
+            .map_err(|e| own_fmt(format_args!("c-probe root reader stopped: {e}"), alloc))?;
         chosen.ok_or_else(|| GuardedString::from_str_in("c-probe root reader unavailable", alloc))
     }
 
@@ -1348,7 +1348,7 @@ impl HermeticClangProbe {
                 let cx = self
                     .io
                     .cx(probe_rem, bstd::mem::TASK_FRAME)
-                    .map_err(|_| own_fmt(format_args!("c-probe context stopped {stage}"), alloc))?;
+                    .map_err(|e| own_fmt(format_args!("c-probe context stopped {stage}: {e}"), alloc))?;
                 Ok((cx, probe_rem))
             }
         }
@@ -1441,7 +1441,7 @@ impl ProbeAnswerer for HermeticClangProbe {
         let cx = self
             .elf_record_io()
             .cx(self.deadline, bstd::mem::TASK_FRAME)
-            .map_err(|_| GuardedString::from_str_in("c-probe strategy id context stopped", alloc))?;
+            .map_err(|e| own_fmt(format_args!("c-probe strategy id context stopped: {e}"), alloc))?;
         self.live_strategy_id(&cx, alloc)
     }
 
@@ -1499,7 +1499,7 @@ impl HermeticClangProbe {
             };
             let local_name = placeholder_filename(spelled.as_str());
             let file_rel = bstd::path::Path::new(local_name.0.as_str())
-                .map_err(|_| own_fmt(format_args!("invalid probe input `{}`", local_name.0.as_str()), alloc))?;
+                .map_err(|e| own_fmt(format_args!("invalid probe input `{}`: {e}", local_name.0.as_str()), alloc))?;
             let host_file = format_scratch(alloc, format_args!("{task_real}/{}", local_name.0.as_str()));
             task_dir
                 .publish(stage_cx, &file_rel, bstd::fs::Content::bytes(bytes), bstd::fs::Durable::No)
@@ -1568,14 +1568,14 @@ impl HermeticClangProbe {
         roots_vec.push(Root { name: "clang shelf", kind: RootKind::Tree { tree: Digest(self.shelf_digest) } });
         mounts_vec.push(Mount { spelling: self.shelf_dir.as_bytes(), root: RootId(0) });
         if let (Some(sdk_dir), Some(sdk_digest)) = (sdk_str, self.sdk_digest) {
-            let id = RootId::from_index(roots_vec.len()).map_err(|_| GuardedString::from_str_in("too many roots", alloc))?;
+            let id = RootId::from_index(roots_vec.len()).map_err(|e| own_fmt(format_args!("too many roots: {e:?}"), alloc))?;
             roots_vec.push(Root { name: "sdk", kind: RootKind::Tree { tree: Digest(sdk_digest) } });
             mounts_vec.push(Mount { spelling: sdk_dir.as_bytes(), root: id });
         }
-        let out_id = RootId::from_index(roots_vec.len()).map_err(|_| GuardedString::from_str_in("too many roots", alloc))?;
+        let out_id = RootId::from_index(roots_vec.len()).map_err(|e| own_fmt(format_args!("too many roots: {e:?}"), alloc))?;
         roots_vec.push(Root { name: "c-probe output", kind: RootKind::Output });
         mounts_vec.push(Mount { spelling: task_real.as_bytes(), root: out_id });
-        let roots = Roots::new(roots_vec.as_slice()).map_err(|_| GuardedString::from_str_in("c-probe roots refused", alloc))?;
+        let roots = Roots::new(roots_vec.as_slice()).map_err(|e| own_fmt(format_args!("c-probe roots refused: {e:?}"), alloc))?;
 
         let spawner = self
             .io
@@ -1639,8 +1639,10 @@ impl HermeticClangProbe {
             Exit::Signaled(sig) => return Err(own_fmt(format_args!("c-probe clang-23 killed by signal {sig}"), alloc)),
         };
 
-        let raw_out = core::str::from_utf8(ran.stdout.as_slice()).map_err(|_| GuardedString::from_str_in("c-probe stdout is not UTF-8", alloc))?;
-        let raw_err = core::str::from_utf8(ran.stderr.as_slice()).map_err(|_| GuardedString::from_str_in("c-probe stderr is not UTF-8", alloc))?;
+        let raw_out = core::str::from_utf8(ran.stdout.as_slice())
+            .map_err(|e| own_fmt(format_args!("c-probe stdout is not UTF-8: {e}"), alloc))?;
+        let raw_err = core::str::from_utf8(ran.stderr.as_slice())
+            .map_err(|e| own_fmt(format_args!("c-probe stderr is not UTF-8: {e}"), alloc))?;
 
         // Normalize host paths back to canonical placeholders (longest match first) while escaping
         // literal `$` -> `$$` so literal `$OUT_DIR`/`$IN0.c` in Clang output round-trip verbatim
@@ -1734,7 +1736,7 @@ using alloc: Alloc<'a>
         let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir_name = format_scratch(alloc, format_args!("p-{pid}-{wall:x}-{seq}"));
         let task_rel = bstd::path::Path::new(dir_name.0.as_str())
-            .map_err(|_| own_fmt(format_args!("invalid c-probe task dir `{}`", dir_name.0.as_str()), alloc))?;
+            .map_err(|e| own_fmt(format_args!("invalid c-probe task dir `{}`: {e}", dir_name.0.as_str()), alloc))?;
         match work_root.make_dir(cx, &task_rel, bstd::fs::Durable::No) {
             Ok(dir) => return Ok((dir_name, task_rel, dir)),
             Err(e) if e.kind == bstd::fs::FsKind::Exists => continue,
@@ -1813,6 +1815,8 @@ mod tests {
     use blaze_build_script::facts::{CcProbeSubject, cc_probe_subject, parse_cc_probe_subject};
     use blaze_build_script::guarded::{GuardedString, GuardedVec};
     use blaze_build_script::toolchain::clang_pin;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use blaze_own::ToOwnedIn;
     use blaze_pins::CLANG_JSON;
 
     #[cfg(target_os = "linux")]
@@ -2850,7 +2854,8 @@ mod tests {
             let mut core: ReaperCore<(usize, bool)> =
                 ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant, blaze_own::testing::heap().shared());
             // Active simulated workers: `(item_id, permanently_wedged)`.
-            let mut workers = blaze_own::Vec::new_in(blaze_own::testing::heap().shared());
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut workers = with alloc = alloc { crate::guarded::Scratch::new() };
             let mut reaped = 0usize;
             let mut stuck_total = 0usize;
             let mut retired = 0usize;
@@ -2858,7 +2863,7 @@ mod tests {
             // overflow queueing (`MAX_WORKERS + 12` concurrent retirements) and transient spawn
             // failures are guaranteed to execute on every seed.
             let spawn_item = |core: &mut ReaperCore<(usize, bool)>,
-                                  workers: &mut blaze_own::Vec<(usize, bool), blaze_own::SharedAlloc<'static>>,
+                                  workers: &mut super::Vec<(usize, bool)>,
                                   item: (usize, bool),
                                   fail_spawn: bool|
              -> Result<(), &'static str> {
@@ -2867,9 +2872,11 @@ mod tests {
                         if fail_spawn {
                             core.on_spawn_failed(first);
                         } else {
-                            workers.push(first);
-                            while let Some(extra) = core.take_spawnable() {
-                                workers.push(extra);
+                            with alloc = alloc {
+                                workers.push(first);
+                                while let Some(extra) = core.take_spawnable() {
+                                    workers.push(extra);
+                                }
                             }
                         }
                     }
@@ -2933,7 +2940,9 @@ mod tests {
             // Recover any items queued during earlier transient spawn failures once OS thread
             // spawn succeeds again (`take_spawnable`).
             while let Some(item) = core.take_spawnable() {
-                workers.push(item);
+                with alloc = alloc {
+                    workers.push(item);
+                }
             }
             // Drain all remaining non-wedged workers and verify every non-wedged item was reaped
             // even while permanently wedged mounts remain blocked in their own workers.
@@ -4053,26 +4062,26 @@ mod tests {
                 ctime_nsec: 123_456,
             };
             let shared = blaze_own::testing::heap().shared();
-            let mut interp = blaze_own::Vec::new_in(shared);
-            interp.extend_from_slice(b"/lib/ld-linux-aarch64.so.1");
-            let mut runpath = blaze_own::Vec::new_in(shared);
-            runpath.extend_from_slice(b"/nix/store/demo-clang-closure/lib");
+            // InodeRecord owns shared byte buffers. Copy only at the record boundary.
             // Span > 1 KiB (multiple simulated disk sectors) so unsynced/direct writes tear on power cuts.
-            let mut needed = blaze_own::Vec::new_in(shared);
-            for j in 0..48usize {
-                let s = std::format!("libprobe_sim_{idx}_{j:02}.so.1\0");
-                needed.extend_from_slice(s.as_bytes());
-            }
+            let needed = with alloc = shared.local() {
+                let mut bytes = crate::guarded::Scratch::new();
+                for j in 0..48usize {
+                    let s = std::format!("libprobe_sim_{idx}_{j:02}.so.1\0");
+                    bytes.extend_from_slice(s.as_bytes());
+                }
+                bytes
+            };
             let tag = u8::try_from((idx * 19 + 3) & 0xff).unwrap_or(1);
             InodeRecord {
                 stamp: st,
                 digest: Some((u64::try_from(st.size).unwrap_or(0), [tag; 32])),
                 e_machine: 183,
                 has_dyn: true,
-                interp,
-                runpath: Some(runpath),
+                interp: b"/lib/ld-linux-aarch64.so.1".as_slice().to_owned_in(shared),
+                runpath: Some(b"/nix/store/demo-clang-closure/lib".as_slice().to_owned_in(shared)),
                 rpath: None,
-                needed_blob: needed,
+                needed_blob: needed.as_slice().to_owned_in(shared),
             }
         };
 
@@ -4206,22 +4215,23 @@ mod tests {
                     ctime_nsec: 1,
                 };
                 let shared = blaze_own::testing::heap().shared();
-                let mut interp = blaze_own::Vec::new_in(shared);
-                interp.extend_from_slice(b"/lib/ld-linux-aarch64.so.1");
-                let mut needed = blaze_own::Vec::new_in(shared);
-                for j in 0..32u32 {
-                    let s = std::format!("libsim_{idx}_{j:02}.so.1\0");
-                    needed.extend_from_slice(s.as_bytes());
-                }
+                let needed = with alloc = shared.local() {
+                    let mut bytes = crate::guarded::Scratch::new();
+                    for j in 0..32u32 {
+                        let s = std::format!("libsim_{idx}_{j:02}.so.1\0");
+                        bytes.extend_from_slice(s.as_bytes());
+                    }
+                    bytes
+                };
                 InodeRecord {
                     stamp: st,
                     digest: Some((u64::try_from(st.size).unwrap_or(0), [u8::try_from(idx & 0xff).unwrap_or(1); 32])),
                     e_machine: 183,
                     has_dyn: true,
-                    interp,
+                    interp: b"/lib/ld-linux-aarch64.so.1".as_slice().to_owned_in(shared),
                     runpath: None,
                     rpath: None,
-                    needed_blob: needed,
+                    needed_blob: needed.as_slice().to_owned_in(shared),
                 }
             };
 

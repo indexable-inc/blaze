@@ -17,6 +17,7 @@ use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind;
 
+use crate::atoms::wide;
 use crate::{
     call::{AlsoCopy, CallSite, Constness, DeriveFacts},
     cfg::{CfgAttrError, CfgPredicateError, cfg_attr_ranges, cfg_predicate_at_with_version},
@@ -318,7 +319,7 @@ impl<'a> ItemAttrs<'a> {
             for range in metas.0.iter() {
                 // A nested cfg_attr survives cfg_attr_ranges only if malformed.
                 // Materialize the full replacement before reporting its error.
-                let inner = attr.peel_invisible(range.start as usize..range.end as usize);
+                let inner = attr.peel_invisible(wide(range.start)..wide(range.end));
                 if outcome.is_ok() && meta_name(&attr, &inner) == "cfg_attr" {
                     outcome = Err(ItemAttrsError::CfgAttr { token: index(out.len()), error: CfgAttrError::NotCfgAttr });
                 }
@@ -353,13 +354,13 @@ impl<'a> ItemAttrs<'a> {
     /// in the macro's input; [`AttrCall::derives_taken`] counts its paths for the caller.
     pub fn attr_call(&self, attr: Range<u32>) -> Result<AttrCall<'a>, StreamError> {
         let alloc = self.item.allocator();
-        let (start, end) = (attr.start as usize, attr.end as usize);
+        let (start, end) = (wide(attr.start), wide(attr.end));
         if start >= end || outer_attr(&self.item, start)? != Some(end - 1) {
             return Err(StreamError::MalformedAttribute { token: attr.start });
         }
         let tokens = attr_copy(&self.item, start, end - 1, meta_at(&self.item, start + 1, end - 1))?;
         let (path_range, args) = match attr_call(&tokens) {
-            Some((path, Some(r))) => (Some(path), Some(tokens.copy_in(r.start as usize..r.end as usize, alloc)?)),
+            Some((path, Some(r))) => (Some(path), Some(tokens.copy_in(wide(r.start)..wide(r.end), alloc)?)),
             Some((path, None)) => (Some(path), None),
             None => (None, None),
         };
@@ -406,11 +407,11 @@ impl<'a> ItemAttrs<'a> {
     /// ([`crate::same_path`]), so an item of a file's text and one an expansion wrote are found
     /// alike, a `$crate` head held as one token, as a `$` then `crate`, or rendered `crate`.
     pub fn attr_is(&self, attr: Range<u32>, path: &TokenStream<'_>) -> bool {
-        if attr.end as usize > self.item.len() || attr.end.saturating_sub(attr.start) < 3 {
+        if wide(attr.end) > self.item.len() || attr.end.saturating_sub(attr.start) < 3 {
             return false;
         }
         // `#`, `[`, then the path (inside the invisible groups that are all of a `$m:meta`).
-        let meta = meta_at(&self.item, attr.start as usize + 1, attr.end as usize - 1);
+        let meta = meta_at(&self.item, wide(attr.start) + 1, wide(attr.end) - 1);
         let start = meta.start;
         match crate::attr_path::path_end(&self.item, start) {
             Some(end) if end <= meta.end => crate::attr_path::same_path(&self.item, start..end, path, 0..path.len()),
@@ -439,7 +440,7 @@ impl<'a> ItemAttrs<'a> {
             };
             if let Some((constness, paths)) = derive {
                 for p in paths.iter() {
-                    let tokens = attr.copy_in(p.start as usize..p.end as usize, alloc)?;
+                    let tokens = attr.copy_in(wide(p.start)..wide(p.end), alloc)?;
                     uses.push(DeriveUse { path: path_text(&attr, p.clone(), alloc)?, tokens, constness });
                 }
             }
@@ -572,7 +573,7 @@ fn path_text<'a>(attr: &TokenStream<'_>, path: Range<u32>, alloc: Alloc<'a>) -> 
     let mut out = crate::GuardedString::new_in(alloc);
     let mut scratch = crate::GuardedString::new_in(alloc);
     for at in path {
-        let token = attr.tokens().get(at as usize).ok_or(StreamError::MalformedAttribute { token: at })?;
+        let token = attr.tokens().get(wide(at)).ok_or(StreamError::MalformedAttribute { token: at })?;
         match token.kind {
             TokenKind::Punct { char, .. } => out.push_char(char),
             TokenKind::Ident { .. } => out.push_str(Ident(attr.text_of(token)).nfc(&mut scratch)),
@@ -588,7 +589,7 @@ fn push_attr(out: &mut TokenStream<'_>, attr: &TokenStream<'_>, meta: Range<u32>
     out.push_from(attr, 0)?;
     out.push_from(attr, 1)?;
     for m in meta {
-        out.push_from(attr, m as usize)?;
+        out.push_from(attr, wide(m))?;
     }
     out.push_from(attr, attr.len() - 1)
 }
@@ -689,7 +690,7 @@ fn derive_input<'a, E>(
                     let meta = metas.0.get(i).ok_or_else(malformed)?;
                     // Read a forwarded `$m:meta` inside its wrappers. Keep the
                     // original range, including wrappers, for inert attributes.
-                    let inner = copy.peel_invisible(meta.start as usize..meta.end as usize);
+                    let inner = copy.peel_invisible(wide(meta.start)..wide(meta.end));
                     if derive_meta(&copy, index(inner.start)..index(inner.end)).is_some() {
                         continue;
                     }

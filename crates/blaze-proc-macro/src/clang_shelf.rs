@@ -58,7 +58,7 @@ const UNPACK_POLL_STEP: Duration = Duration::from_millis(50);
 const TAR_PROBE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Maximum stderr/stdout bytes kept from a `tar --version` probe (rule 18).
-const MAX_TAR_STDERR_BYTES: usize = 8 * 1024;
+const MAX_TAR_STDERR_BYTES: u64 = 8 * 1024;
 
 /// Maximum symlink resolution hops allowed when extracting dangling symlink targets from a
 /// verified LLVM archive (rule 18).
@@ -479,10 +479,10 @@ fn probe_tar_flavor(tar_bin: &str) -> TarFlavor {
     }
     let mut out = std::vec::Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.by_ref().take(MAX_TAR_STDERR_BYTES as u64).read_to_end(&mut out);
+        let _ = stdout.by_ref().take(MAX_TAR_STDERR_BYTES).read_to_end(&mut out);
     }
     if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.by_ref().take(MAX_TAR_STDERR_BYTES as u64).read_to_end(&mut out);
+        let _ = stderr.by_ref().take(MAX_TAR_STDERR_BYTES).read_to_end(&mut out);
     }
     let text = std::string::String::from_utf8_lossy(&out);
     if text.contains("GNU tar") {

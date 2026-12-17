@@ -23,6 +23,16 @@
 #[doc(hidden)]
 pub use bstd;
 
+/// A wire offset that cannot fit the host lies beyond every valid slice.
+pub(crate) fn wide(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Host lengths saturate above every supported record limit.
+pub(crate) fn wire_len(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
 // Without `runtime`: a module's identity and key, the module store's lookup, the expansion
 // record's key and lookup.
 pub mod comptime_patch;
