@@ -41,16 +41,6 @@ const fn round_up_u64(size: u64, unit: u64) -> u64 {
     ceil_ratio_u64(size, unit) * unit
 }
 
-/// Keep scratch storage paired with the allocator used for growth, including on early returns.
-fn scratch_vec<'a, T>(
-    capacity: usize,
-    alloc: blaze_own::Alloc<'a>,
-) -> blaze_own::LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + 'a> {
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
-    let values = with (alloc = alloc) { Vec::with_capacity(capacity) };
-    LinearGuard::new(values, move |v| v.drop_with(alloc))
-}
-
 fn prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
     Some(blaze_own::pod::must_from_bytes(bytes.get(..N)?))
 }

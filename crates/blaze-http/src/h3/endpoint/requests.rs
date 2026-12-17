@@ -12,7 +12,7 @@ use core::{fmt, time::Duration};
 use core::net::SocketAddr;
 
 use blaze_h1::valid_authority;
-use blaze_own::{DropWith, FixedString, LinearGuard, SharedAlloc, String, Vec, cap::BTreeMap, replace_linear};
+use blaze_own::{FixedString, SharedAlloc, String, Vec, cap::BTreeMap, replace_linear};
 use blaze_quic::{ConnectionError, Dir, Side, StreamId, TransportErrorCode};
 
 use crate::Scratch;
@@ -293,9 +293,10 @@ pub(super) struct Requests<'a> {
 
 impl Drop for Requests<'_> {
     fn drop(&mut self) {
-        let grant = self.grant.local();
-        let _gets = LinearGuard::new(replace_linear(&mut self.gets, BTreeMap::new()), |v| v.drop_with(grant));
-        replace_linear(&mut self.served, BTreeMap::new()).drop_with(grant);
+        with alloc = self.grant.local() {
+            let _gets = replace_linear(&mut self.gets, BTreeMap::new());
+            let _served = replace_linear(&mut self.served, BTreeMap::new());
+        }
     }
 }
 

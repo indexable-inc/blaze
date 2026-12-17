@@ -8,6 +8,7 @@ use core::alloc::Allocator;
 
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::ContentId;
+use blaze_own::{DropWith, Erased, cap};
 
 use super::{
     extent::ExtentLoc,
@@ -25,7 +26,7 @@ pub(super) struct Location {
 
 pub(crate) struct ExtentDirectory<A: Allocator + Clone> {
     by_key: Map<[u8; 32], (Location, usize), BuildKeyHasher, A>,
-    by_segment: Map<[u8; 32], Vec<Key, A>, BuildKeyHasher, A>,
+    by_segment: Map<[u8; 32], cap::Vec<Key>, BuildKeyHasher, A>,
     positions: Map<u64, (ContentId, usize), BuildKeyHasher, A>,
     /// A negative lookup proves absence only for an entirely indexed generation.
     /// A non-tail edit can leave stale slots before retirement catches up.
@@ -33,6 +34,12 @@ pub(crate) struct ExtentDirectory<A: Allocator + Clone> {
     pub(super) bytes: usize,
     pub(super) synced_head: Option<(u64, [u8; 32])>,
     pub(super) repair: bool,
+}
+
+impl<A: Allocator + Clone> Drop for ExtentDirectory<A> {
+    fn drop(&mut self) {
+        self.clear_segments();
+    }
 }
 
 impl<A: Allocator + Clone> ExtentDirectory<A> {
@@ -97,10 +104,20 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = (Key, ExtentLoc)> + '_ {
+        // The returned iterator owns its buffer, including when a caller stops early.
         let mut keys = Vec::new_in(self.by_key.allocator().clone());
         keys.extend(self.by_key.iter().map(|(&key, _)| Key(ContentId(key))));
         keys.sort_unstable();
         keys.into_iter().filter_map(move |key| self.by_key.get(&key.0.0).map(|(location, _)| (key, location.loc)))
+    }
+
+    // Map drops its entries in place. Release each reverse list with the same
+    // allocator borrowed for growth before the directory loses the lists.
+    fn clear_segments(&mut self) {
+        let owner = Erased::new(self.by_key.allocator());
+        for (_, keys) in self.by_segment.drain() {
+            keys.drop_with(owner.handle());
+        }
     }
 
     pub(super) fn insert(&mut self, key: Key, loc: ExtentLoc, checked: bool) {
@@ -117,27 +134,27 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
                 if keys.get(slot) != Some(&key) {
                     return None;
                 }
-                keys.swap_remove(slot);
+                keys.remove_swap(slot);
                 if let Some(moved) = keys.get(slot) {
                     self.by_key.get_mut(&moved.0.0)?.1 = slot;
                 }
                 Some(keys.is_empty())
             });
             match removed {
-                Some(true) => { self.by_segment.remove(&digest); }
+                Some(true) => self.remove_segment_keys(&digest),
                 Some(false) => {}
                 None => {
                     self.by_key.clear();
-                    self.by_segment.clear();
+                    self.clear_segments();
                     self.synced_head = None;
                     self.repair = true;
                 }
             }
         }
-        let alloc = self.by_key.allocator();
-        let keys = self.by_segment.entry(loc.segment_digest.0).or_insert_with(|| Vec::new_in(alloc.clone()));
+        let keys = self.by_segment.entry(loc.segment_digest.0).or_insert_with(cap::Vec::new);
         self.by_key.insert(key.0.0, (Location { loc, checked }, keys.len()));
-        keys.push(key);
+        let owner = Erased::new(self.by_key.allocator());
+        with alloc = owner.handle() { keys.push(key); }
     }
 
     pub(super) fn retire(&mut self, digest: ContentId) {
@@ -146,10 +163,15 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
             self.positions.remove(&id);
             self.complete_positions = false;
         }
-        if let Some(keys) = self.by_segment.remove(&digest.0) {
-            for key in keys {
+        self.remove_segment_keys(&digest.0);
+    }
+
+    fn remove_segment_keys(&mut self, digest: &[u8; 32]) {
+        if let Some(keys) = self.by_segment.remove(digest) {
+            for key in keys.iter() {
                 self.by_key.remove(&key.0.0);
             }
+            keys.drop_with(Erased::new(self.by_key.allocator()).handle());
         }
     }
 

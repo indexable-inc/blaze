@@ -14,7 +14,7 @@ use blaze_ids::{
 };
 use blaze_keyed::exec::RecordRef;
 use blaze_mem::Frame;
-use blaze_own::Share;
+use blaze_own::{Alloc, Share, cap};
 use bstd::{io::Io, telemetry::{Brief, Field}};
 
 use super::{
@@ -138,32 +138,34 @@ fn mixed_tier_merge_keeps_extents_together_and_aligned() {
     let ordinary = Key(ContentId([18; 32]));
     must_ok(w.put(ordinary, NS, Tag(1), b"ordinary"), "put ordinary record");
     must_ok(w.commit_with(&[]), "commit records");
-    let mut keys = Vec::new_in(&root);
-    for n in [0usize, 1, 15, 16, 16_383, 16_384, 16_385] {
-        let bytes = vec![0x44; n];
-        let s = spec(ExtentFamily::CodeRecord, &bytes);
-        keys.push((must_ok(w.admit_extent(NS, s, &bytes), "admit extent").key(), n));
+    with alloc = Alloc::of(&root) {
+        let mut keys = cap::Vec::new();
+        for n in [0usize, 1, 15, 16, 16_383, 16_384, 16_385] {
+            let bytes = vec![0x44; n];
+            let s = spec(ExtentFamily::CodeRecord, &bytes);
+            keys.push((must_ok(w.admit_extent(NS, s, &bytes), "admit extent").key(), n));
+        }
+        assert!(must_ok(w.fold_tiered_slice(), "fold tier"));
+        must_ok(w.commit_with(&[]), "commit records");
+        must_ok(w.map_all_for_maintenance(), "map segments");
+        let (id, _) = must_some(w.core().segments().into_iter().find(|&(_, count)| count > 1), "merged run");
+        let (_, bytes) = must_some(w.core().segment(id), "merged segment");
+        let run = must_ok(check_segment(must_some(bytes, "mapped run")), "check merged run");
+        assert!(run.count > 1);
+        assert!(must_ok(w.scrub(), "scrub store").is_empty());
+        let mut reader = open(w.into_driver(), 1, 1, &root);
+        let found = must_some(must_ok(reader.get(&ordinary), "read ordinary record"), "ordinary record present");
+        assert_eq!(reader.got(found).bytes, b"ordinary");
+        let mut beyond_first = false;
+        for &(key, n) in keys.iter() {
+            let got = must_some(must_ok(reader.get_extent(key), "read extent"), "extent present");
+            beyond_first |= got.file_offset > STORE_EXTENT_ALIGNMENT;
+            assert_eq!(got.file_offset % STORE_EXTENT_ALIGNMENT, 0);
+            assert_eq!(got.bytes.len(), n);
+            assert!(got.verify_bytes());
+        }
+        assert!(beyond_first);
     }
-    assert!(must_ok(w.fold_tiered_slice(), "fold tier"));
-    must_ok(w.commit_with(&[]), "commit records");
-    must_ok(w.map_all_for_maintenance(), "map segments");
-    let (id, _) = must_some(w.core().segments().into_iter().find(|&(_, count)| count > 1), "merged run");
-    let (_, bytes) = must_some(w.core().segment(id), "merged segment");
-    let run = must_ok(check_segment(must_some(bytes, "mapped run")), "check merged run");
-    assert!(run.count > 1);
-    assert!(must_ok(w.scrub(), "scrub store").is_empty());
-    let mut reader = open(w.into_driver(), 1, 1, &root);
-    let found = must_some(must_ok(reader.get(&ordinary), "read ordinary record"), "ordinary record present");
-    assert_eq!(reader.got(found).bytes, b"ordinary");
-    let mut beyond_first = false;
-    for (key, n) in keys {
-        let got = must_some(must_ok(reader.get_extent(key), "read extent"), "extent present");
-        beyond_first |= got.file_offset > STORE_EXTENT_ALIGNMENT;
-        assert_eq!(got.file_offset % STORE_EXTENT_ALIGNMENT, 0);
-        assert_eq!(got.bytes.len(), n);
-        assert!(got.verify_bytes());
-    }
-    assert!(beyond_first);
 }
 
 #[test]

@@ -8,7 +8,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{DropWith, Erased, LinearGuard, cap::Vec, replace_linear, swap_linear};
+use blaze_own::{Alloc, Erased, LinearGuard, cap::Vec, replace_linear, swap_linear};
 
 use crate::{
     AlgebraError, ExprGraph, ExprId, Op, VarId, canonical_f64_bits, det_tanh, u32_to_usize,
@@ -162,19 +162,17 @@ pub struct EGraph<A: Allocator + Copy> {
 
 impl<A: Allocator + Copy> Drop for EGraph<A> {
     fn drop(&mut self) {
-        let storage = &self.alloc;
-        // Keep the other buffers and unvisited classes guarded if deallocation unwinds.
-        let _constants = LinearGuard::new(replace_linear(&mut self.const_val, Vec::new()), |v| {
-            v.drop_with_fn(storage, drop);
-        });
-        let _parents = LinearGuard::new(replace_linear(&mut self.parent, Vec::new()), |v| {
-            v.drop_with_fn(storage, drop);
-        });
-        let mut classes = LinearGuard::new(replace_linear(&mut self.classes, Vec::new()), |v| {
-            v.drop_with_fn(storage, |nodes| nodes.drop_with_fn(storage, drop));
-        });
-        while let Some(nodes) = classes.pop() {
-            nodes.drop_with_fn(storage, drop);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            let _constants = replace_linear(&mut self.const_val, Vec::new());
+            let _parents = replace_linear(&mut self.parent, Vec::new());
+            // Unvisited classes still need per-list cleanup if deallocation unwinds.
+            let mut classes = LinearGuard::new(replace_linear(&mut self.classes, Vec::new()), |v| {
+                v.drop_with_alloc_elems(storage.handle());
+            });
+            while let Some(nodes) = classes.pop() {
+                nodes.free();
+            }
         }
     }
 }
@@ -280,11 +278,11 @@ impl<A: Allocator + Copy> EGraph<A> {
         }
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
-            let mut list = crate::scratch(self.alloc);
+            let mut list = Vec::new();
             list.push(canon);
             self.classes.reserve(1);
             self.parent.push(cid.0);
-            self.classes.push(LinearGuard::dismiss(list));
+            self.classes.push(list);
             self.const_val.push(canon.as_const());
         }
         self.hashcons.insert(canon, cid);
@@ -319,39 +317,38 @@ impl<A: Allocator + Copy> EGraph<A> {
             (keep_idx, merge_len)
         };
         let storage = Erased::new(self.alloc);
-        let Some(grow) = self.classes.get_mut_at(grow_idx) else { return false };
-        with alloc = storage.handle() { grow.reserve(add_len); }
-        let Some(parent) = self.parent.get_mut(merge_idx) else { return false };
-        *parent = keep.0;
-        let merge_const = self.const_val.get(merge_idx).copied().flatten();
-        if let Some(keep_c) = self.const_val.get_mut(keep_idx).filter(|slot| slot.is_none()) {
-            *keep_c = merge_const;
+        with alloc = storage.handle() {
+            let Some(grow) = self.classes.get_mut_at(grow_idx) else { return false };
+            grow.reserve(add_len);
+            let Some(parent) = self.parent.get_mut(merge_idx) else { return false };
+            *parent = keep.0;
+            let merge_const = self.const_val.get(merge_idx).copied().flatten();
+            if let Some(keep_c) = self.const_val.get_mut(keep_idx).filter(|slot| slot.is_none()) {
+                *keep_c = merge_const;
+            }
+            // Keep the minimum representative but move only the smaller node list.
+            // Hashconsing already guarantees unique raw nodes across classes.
+            let Some(slot) = self.classes.get_mut_at(merge_idx) else { return false };
+            let mut src = replace_linear(slot, Vec::new());
+            let Some(dst) = self.classes.get_mut_at(keep_idx) else {
+                return false;
+            };
+            if dst.len() < src.len() {
+                swap_linear(dst, &mut src);
+            }
+            dst.extend_from_slice(src.as_slice());
+            src.clear();
+            let Some(slot) = self.classes.get_mut_at(merge_idx) else {
+                return false;
+            };
+            let _placeholder = replace_linear(slot, src);
+            true
         }
-        // Keep the minimum representative but move only the smaller node list.
-        // Hashconsing already guarantees unique raw nodes across classes.
-        let Some(slot) = self.classes.get_mut_at(merge_idx) else { return false };
-        let mut src = replace_linear(slot, Vec::new());
-        let Some(dst) = self.classes.get_mut_at(keep_idx) else {
-            src.drop_with(storage.handle());
-            return false;
-        };
-        if dst.len() < src.len() {
-            swap_linear(dst, &mut src);
-        }
-        with alloc = storage.handle() { dst.extend_from_slice(src.as_slice()); }
-        src.clear();
-        let Some(slot) = self.classes.get_mut_at(merge_idx) else {
-            src.drop_with(storage.handle());
-            return false;
-        };
-        let placeholder = replace_linear(slot, src);
-        placeholder.drop_with(storage.handle());
-        true
     }
 
     /// Deterministic hashcons congruence closure: re-canonicalizes every live e-class in
     /// class-id order and merges any two classes whose canonicalized e-nodes collide in `hashcons`.
-    fn rebuild(&mut self, budget: &mut RewriteBudget) -> Result<(), AlgebraError> {
+    fn rebuild(&mut self, budget: &mut RewriteBudget) -> Result<(), AlgebraError> using alloc: Alloc<'_> {
         let mut changed = true;
         // A merge can invalidate the parent keys built in this pass. Only
         // report success after a pass with no merges, even for deep DAGs.
@@ -365,15 +362,14 @@ impl<A: Allocator + Copy> EGraph<A> {
                 self.find_mut(EClassId(usize_to_u32(cid)));
             }
             self.hashcons.clear();
-            let storage = Erased::new(self.alloc);
-            let mut merges = crate::scratch(self.alloc);
+            let mut merges = Vec::new();
 
             for cid in 0..nclasses {
                 if !self.is_canonical_cid(cid) {
                     continue;
                 }
                 let root = EClassId(usize_to_u32(cid));
-                let mut dedup = crate::scratch(self.alloc);
+                let mut dedup = Vec::new();
                 let len = self.class_len(root);
                 for i in 0..len {
                     let Some(raw) = self.class_node(root, i) else {
@@ -383,15 +379,15 @@ impl<A: Allocator + Copy> EGraph<A> {
                     if let Some(&prev) = self.hashcons.get(&c) {
                         let prev_root = self.find(prev);
                         if prev_root != root {
-                            with alloc = storage.handle() { merges.push((prev_root, root)) };
+                            merges.push((prev_root, root));
                         }
                     } else {
                         self.hashcons.insert(c, root);
-                        with alloc = storage.handle() { dedup.push(c) };
+                        dedup.push(c);
                     }
                 }
                 if let Some(slot) = self.classes.get_mut(cid) {
-                    swap_linear(slot, &mut *dedup);
+                    swap_linear(slot, &mut dedup);
                 }
             }
             for &(a, b) in merges.iter() {
@@ -427,14 +423,13 @@ impl<A: Allocator + Copy> EGraph<A> {
         &mut self,
         opts: SimplifyOpts,
         budget: &mut RewriteBudget,
-    ) -> Result<bool, AlgebraError> {
+    ) -> Result<bool, AlgebraError> using alloc: Alloc<'_> {
         let SimplifyOpts { max_enodes, mode, cost_model, .. } = opts;
         let fast = mode == RewriteMode::FastMath;
         let fuse_fma = fast && matches!(cost_model, CostModel::CpuFma | CostModel::GpuTranscendental);
-        let storage = Erased::new(self.alloc);
-        let mut pending_unions = crate::scratch(self.alloc);
+        let mut pending_unions = Vec::new();
         let mut queue = |from, to| {
-            with alloc = storage.handle() { pending_unions.push((from, to)) };
+            with alloc = alloc { pending_unions.push((from, to)) };
         };
         let nclasses = self.classes.len();
 
@@ -922,10 +917,10 @@ impl<A: Allocator + Copy> EGraph<A> {
     }
 
     /// Compute minimum tree-cost e-node for every live e-class via Bellman-Ford relaxation.
-    fn compute_best(&self, model: CostModel, best: &mut [Option<ENode>]) -> Result<(), AlgebraError> {
+    fn compute_best(&self, model: CostModel, best: &mut [Option<ENode>]) -> Result<(), AlgebraError> using alloc: Alloc<'_> {
         let n = self.classes.len();
         let inf = u32::MAX / 4;
-        let mut costs = crate::filled_table(n, inf, self.alloc)?;
+        let mut costs = crate::filled_table(n, inf)?;
         let cost_of = |costs: &[u32], id: EClassId| -> u32 {
             costs.get(u32_to_usize(self.find(id).0)).copied().unwrap_or(inf)
         };
@@ -982,16 +977,15 @@ impl<A: Allocator + Copy> EGraph<A> {
         best: &[Option<ENode>],
         g: &mut ExprGraph<A>,
         memo: &mut [Option<ExprId>],
-    ) -> Option<ExprId> {
+    ) -> Option<ExprId> using alloc: Alloc<'_> {
         enum Frame {
             Enter(EClassId),
             Build { idx: usize, node: ENode },
         }
 
-        let storage = Erased::new(self.alloc);
-        let mut frames = crate::scratch(self.alloc);
-        let mut vals = crate::scratch(self.alloc);
-        with alloc = storage.handle() { frames.push(Frame::Enter(root)) };
+        let mut frames = Vec::new();
+        let mut vals = Vec::new();
+        frames.push(Frame::Enter(root));
 
         while let Some(frame) = frames.pop() {
             match frame {
@@ -999,7 +993,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     let r = self.find(id);
                     let idx = u32_to_usize(r.0);
                     if let Some(hit) = memo.get(idx).copied().flatten() {
-                        with alloc = storage.handle() { vals.push(hit) };
+                        vals.push(hit);
                         continue;
                     }
                     // Positive node costs strictly decrease along every selected edge.
@@ -1011,14 +1005,14 @@ impl<A: Allocator + Copy> EGraph<A> {
                             if let Some(slot) = memo.get_mut(idx) {
                                 *slot = Some(eid);
                             }
-                            with alloc = storage.handle() { vals.push(eid) };
+                            vals.push(eid);
                         }
                         ENode::Var(v) => {
                             let eid = g.intern(Op::Var(v));
                             if let Some(slot) = memo.get_mut(idx) {
                                 *slot = Some(eid);
                             }
-                            with alloc = storage.handle() { vals.push(eid) };
+                            vals.push(eid);
                         }
                         ENode::Neg(a)
                         | ENode::Sin(a)
@@ -1029,29 +1023,23 @@ impl<A: Allocator + Copy> EGraph<A> {
                         | ENode::Sqrt(a)
                         | ENode::Tanh(a)
                         | ENode::Abs(a) => {
-                            with alloc = storage.handle() {
-                                frames.push(Frame::Build { idx, node });
-                                frames.push(Frame::Enter(a));
-                            }
+                            frames.push(Frame::Build { idx, node });
+                            frames.push(Frame::Enter(a));
                         }
                         ENode::Add(a, b)
                         | ENode::Sub(a, b)
                         | ENode::Mul(a, b)
                         | ENode::Div(a, b)
                         | ENode::Pow(a, b) => {
-                            with alloc = storage.handle() {
-                                frames.push(Frame::Build { idx, node });
-                                frames.push(Frame::Enter(b));
-                                frames.push(Frame::Enter(a));
-                            }
+                            frames.push(Frame::Build { idx, node });
+                            frames.push(Frame::Enter(b));
+                            frames.push(Frame::Enter(a));
                         }
                         ENode::Select(a, b, c) | ENode::Fma(a, b, c) => {
-                            with alloc = storage.handle() {
-                                frames.push(Frame::Build { idx, node });
-                                frames.push(Frame::Enter(c));
-                                frames.push(Frame::Enter(b));
-                                frames.push(Frame::Enter(a));
-                            }
+                            frames.push(Frame::Build { idx, node });
+                            frames.push(Frame::Enter(c));
+                            frames.push(Frame::Enter(b));
+                            frames.push(Frame::Enter(a));
                         }
                     }
                 }
@@ -1136,7 +1124,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     if let Some(slot) = memo.get_mut(idx) {
                         *slot = Some(eid);
                     }
-                    with alloc = storage.handle() { vals.push(eid) };
+                    vals.push(eid);
                 }
             }
         }
@@ -1156,23 +1144,78 @@ pub fn expr_cost_with<A: Allocator + Copy>(
     model: CostModel,
 ) -> Result<u32, AlgebraError> {
     let n = g.root_len(root)?;
-    let mut memo = crate::filled_table(n, None, g.alloc())?;
-    let dummy = EClassId(0);
-    let get_c = |memo: &[Option<u32>], e: ExprId| -> u32 {
-        memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(0)
-    };
     let storage = Erased::new(g.alloc());
-    let mut stack = crate::scratch(g.alloc());
-    with alloc = storage.handle() { stack.push((root, false)) };
-    while let Some((id, ready)) = stack.pop() {
-        let idx = u32_to_usize(id.0);
-        if memo.get(idx).copied().flatten().is_some() {
-            continue;
-        }
-        let op = g.node(id)?;
-        if !ready {
-            match op {
-                Op::Const(_) | Op::Var(_) => {}
+    with alloc = storage.handle() {
+        let mut memo = crate::filled_table(n, None)?;
+        let dummy = EClassId(0);
+        let get_c = |memo: &[Option<u32>], e: ExprId| -> u32 {
+            memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(0)
+        };
+        let mut stack = Vec::new();
+        stack.push((root, false));
+        while let Some((id, ready)) = stack.pop() {
+            let idx = u32_to_usize(id.0);
+            if memo.get(idx).copied().flatten().is_some() {
+                continue;
+            }
+            let op = g.node(id)?;
+            if !ready {
+                match op {
+                    Op::Const(_) | Op::Var(_) => {}
+                    Op::Neg(a)
+                    | Op::Sin(a)
+                    | Op::Cos(a)
+                    | Op::Tan(a)
+                    | Op::Exp(a)
+                    | Op::Ln(a)
+                    | Op::Sqrt(a)
+                    | Op::Tanh(a)
+                    | Op::Abs(a) => {
+                        stack.push((id, true));
+                        stack.push((a, false));
+                        continue;
+                    }
+                    Op::Add(a, b)
+                    | Op::Sub(a, b)
+                    | Op::Mul(a, b)
+                    | Op::Div(a, b)
+                    | Op::Pow(a, b) => {
+                        stack.push((id, true));
+                        stack.push((b, false));
+                        stack.push((a, false));
+                        continue;
+                    }
+                    Op::Select(c, t, e) | Op::Fma(c, t, e) => {
+                        stack.push((id, true));
+                        stack.push((e, false));
+                        stack.push((t, false));
+                        stack.push((c, false));
+                        continue;
+                    }
+                }
+            }
+            let base = match op {
+                Op::Const(_) => ENode::Const(0).op_cost(model),
+                Op::Var(v) => ENode::Var(v).op_cost(model),
+                Op::Neg(_) => ENode::Neg(dummy).op_cost(model),
+                Op::Add(_, _) => ENode::Add(dummy, dummy).op_cost(model),
+                Op::Sub(_, _) => ENode::Sub(dummy, dummy).op_cost(model),
+                Op::Mul(_, _) => ENode::Mul(dummy, dummy).op_cost(model),
+                Op::Div(_, _) => ENode::Div(dummy, dummy).op_cost(model),
+                Op::Pow(_, _) => ENode::Pow(dummy, dummy).op_cost(model),
+                Op::Sin(_) => ENode::Sin(dummy).op_cost(model),
+                Op::Cos(_) => ENode::Cos(dummy).op_cost(model),
+                Op::Tan(_) => ENode::Tan(dummy).op_cost(model),
+                Op::Exp(_) => ENode::Exp(dummy).op_cost(model),
+                Op::Ln(_) => ENode::Ln(dummy).op_cost(model),
+                Op::Sqrt(_) => ENode::Sqrt(dummy).op_cost(model),
+                Op::Tanh(_) => ENode::Tanh(dummy).op_cost(model),
+                Op::Abs(_) => ENode::Abs(dummy).op_cost(model),
+                Op::Select(_, _, _) => ENode::Select(dummy, dummy, dummy).op_cost(model),
+                Op::Fma(_, _, _) => ENode::Fma(dummy, dummy, dummy).op_cost(model),
+            };
+            let c = match op {
+                Op::Const(_) | Op::Var(_) => base,
                 Op::Neg(a)
                 | Op::Sin(a)
                 | Op::Cos(a)
@@ -1181,84 +1224,25 @@ pub fn expr_cost_with<A: Allocator + Copy>(
                 | Op::Ln(a)
                 | Op::Sqrt(a)
                 | Op::Tanh(a)
-                | Op::Abs(a) => {
-                    with alloc = storage.handle() {
-                        stack.push((id, true));
-                        stack.push((a, false));
-                    }
-                    continue;
-                }
+                | Op::Abs(a) => base.saturating_add(get_c(memo.as_slice(), a)),
                 Op::Add(a, b)
                 | Op::Sub(a, b)
                 | Op::Mul(a, b)
                 | Op::Div(a, b)
-                | Op::Pow(a, b) => {
-                    with alloc = storage.handle() {
-                        stack.push((id, true));
-                        stack.push((b, false));
-                        stack.push((a, false));
-                    }
-                    continue;
-                }
-                Op::Select(c, t, e) | Op::Fma(c, t, e) => {
-                    with alloc = storage.handle() {
-                        stack.push((id, true));
-                        stack.push((e, false));
-                        stack.push((t, false));
-                        stack.push((c, false));
-                    }
-                    continue;
-                }
+                | Op::Pow(a, b) => base
+                    .saturating_add(get_c(memo.as_slice(), a))
+                    .saturating_add(get_c(memo.as_slice(), b)),
+                Op::Select(c, t, e) | Op::Fma(c, t, e) => base
+                    .saturating_add(get_c(memo.as_slice(), c))
+                    .saturating_add(get_c(memo.as_slice(), t))
+                    .saturating_add(get_c(memo.as_slice(), e)),
+            };
+            if let Some(slot) = memo.get_mut(idx) {
+                *slot = Some(c);
             }
         }
-        let base = match op {
-            Op::Const(_) => ENode::Const(0).op_cost(model),
-            Op::Var(v) => ENode::Var(v).op_cost(model),
-            Op::Neg(_) => ENode::Neg(dummy).op_cost(model),
-            Op::Add(_, _) => ENode::Add(dummy, dummy).op_cost(model),
-            Op::Sub(_, _) => ENode::Sub(dummy, dummy).op_cost(model),
-            Op::Mul(_, _) => ENode::Mul(dummy, dummy).op_cost(model),
-            Op::Div(_, _) => ENode::Div(dummy, dummy).op_cost(model),
-            Op::Pow(_, _) => ENode::Pow(dummy, dummy).op_cost(model),
-            Op::Sin(_) => ENode::Sin(dummy).op_cost(model),
-            Op::Cos(_) => ENode::Cos(dummy).op_cost(model),
-            Op::Tan(_) => ENode::Tan(dummy).op_cost(model),
-            Op::Exp(_) => ENode::Exp(dummy).op_cost(model),
-            Op::Ln(_) => ENode::Ln(dummy).op_cost(model),
-            Op::Sqrt(_) => ENode::Sqrt(dummy).op_cost(model),
-            Op::Tanh(_) => ENode::Tanh(dummy).op_cost(model),
-            Op::Abs(_) => ENode::Abs(dummy).op_cost(model),
-            Op::Select(_, _, _) => ENode::Select(dummy, dummy, dummy).op_cost(model),
-            Op::Fma(_, _, _) => ENode::Fma(dummy, dummy, dummy).op_cost(model),
-        };
-        let c = match op {
-            Op::Const(_) | Op::Var(_) => base,
-            Op::Neg(a)
-            | Op::Sin(a)
-            | Op::Cos(a)
-            | Op::Tan(a)
-            | Op::Exp(a)
-            | Op::Ln(a)
-            | Op::Sqrt(a)
-            | Op::Tanh(a)
-            | Op::Abs(a) => base.saturating_add(get_c(memo.as_slice(), a)),
-            Op::Add(a, b)
-            | Op::Sub(a, b)
-            | Op::Mul(a, b)
-            | Op::Div(a, b)
-            | Op::Pow(a, b) => base
-                .saturating_add(get_c(memo.as_slice(), a))
-                .saturating_add(get_c(memo.as_slice(), b)),
-            Op::Select(c, t, e) | Op::Fma(c, t, e) => base
-                .saturating_add(get_c(memo.as_slice(), c))
-                .saturating_add(get_c(memo.as_slice(), t))
-                .saturating_add(get_c(memo.as_slice(), e)),
-        };
-        if let Some(slot) = memo.get_mut(idx) {
-            *slot = Some(c);
-        }
+        Ok(get_c(memo.as_slice(), root))
     }
-    Ok(get_c(memo.as_slice(), root))
 }
 
 fn insert_expr<A: Allocator + Copy>(
@@ -1266,13 +1250,12 @@ fn insert_expr<A: Allocator + Copy>(
     root: ExprId,
     eg: &mut EGraph<A>,
     memo: &mut Vec<Option<EClassId>>,
-) -> Result<EClassId, AlgebraError> {
+) -> Result<EClassId, AlgebraError> using alloc: Alloc<'_> {
     let get_cid = |memo: &[Option<EClassId>], e: ExprId| -> EClassId {
         memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(EClassId(0))
     };
-    let storage = Erased::new(g.alloc());
-    let mut stack = crate::scratch(g.alloc());
-    with alloc = storage.handle() { stack.push((root, false)) };
+    let mut stack = Vec::new();
+    stack.push((root, false));
     while let Some((id, ready)) = stack.pop() {
         let idx = u32_to_usize(id.0);
         if memo.get(idx).copied().flatten().is_some() {
@@ -1291,10 +1274,8 @@ fn insert_expr<A: Allocator + Copy>(
                 | Op::Sqrt(a)
                 | Op::Tanh(a)
                 | Op::Abs(a) => {
-                    with alloc = storage.handle() {
-                        stack.push((id, true));
-                        stack.push((a, false));
-                    }
+                    stack.push((id, true));
+                    stack.push((a, false));
                     continue;
                 }
                 Op::Add(a, b)
@@ -1302,20 +1283,16 @@ fn insert_expr<A: Allocator + Copy>(
                 | Op::Mul(a, b)
                 | Op::Div(a, b)
                 | Op::Pow(a, b) => {
-                    with alloc = storage.handle() {
-                        stack.push((id, true));
-                        stack.push((b, false));
-                        stack.push((a, false));
-                    }
+                    stack.push((id, true));
+                    stack.push((b, false));
+                    stack.push((a, false));
                     continue;
                 }
                 Op::Select(c, t, e) | Op::Fma(c, t, e) => {
-                    with alloc = storage.handle() {
-                        stack.push((id, true));
-                        stack.push((e, false));
-                        stack.push((t, false));
-                        stack.push((c, false));
-                    }
+                    stack.push((id, true));
+                    stack.push((e, false));
+                    stack.push((t, false));
+                    stack.push((c, false));
                     continue;
                 }
             }
@@ -1464,15 +1441,12 @@ impl<A: Allocator + Copy> EGraph<A> {
         class_id: EClassId,
         out: &mut Vec<Subst>,
         budget: &mut RewriteBudget,
-    ) -> Result<(), AlgebraError> {
-        let storage = Erased::new(self.alloc);
-        let mut goal_pool = crate::scratch(self.alloc);
-        let mut work = crate::scratch(self.alloc);
-        let mut scratch = crate::scratch(self.alloc);
-        with alloc = storage.handle() {
-            goal_pool.push((pat_idx, class_id));
-            work.push(([None; MAX_PAT_VARS], 1));
-        }
+    ) -> Result<(), AlgebraError> using alloc: Alloc<'_> {
+        let mut goal_pool = Vec::new();
+        let mut work = Vec::new();
+        let mut scratch = Vec::new();
+        goal_pool.push((pat_idx, class_id));
+        work.push(([None; MAX_PAT_VARS], 1));
 
         while let Some((cur_subst, n_goals)) = work.pop() {
             if out.len() >= MAX_MATCHES_PER_CLASS {
@@ -1480,7 +1454,7 @@ impl<A: Allocator + Copy> EGraph<A> {
             }
             budget.charge(1)?;
             if n_goals == 0 {
-                with alloc = storage.handle() { out.push(cur_subst) };
+                out.push(cur_subst);
                 continue;
             }
             let Some((p_idx, c_id)) = goal_pool.pop() else {
@@ -1502,7 +1476,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     };
                     match bound {
                         Some(prev) if self.find(prev) == cid => {
-                            with alloc = storage.handle() { work.push((cur_subst, rem)) };
+                            work.push((cur_subst, rem));
                         }
                         Some(_) => {
                             goal_pool.truncate(base);
@@ -1512,13 +1486,13 @@ impl<A: Allocator + Copy> EGraph<A> {
                             if let Some(slot) = next.get_mut(vi) {
                                 *slot = Some(cid);
                             }
-                            with alloc = storage.handle() { work.push((next, rem)) };
+                            work.push((next, rem));
                         }
                     }
                 }
                 PatNode::Const(bits) => {
                     if self.const_of(cid).map(canonical_f64_bits) == Some(bits) {
-                        with alloc = storage.handle() { work.push((cur_subst, rem)) };
+                        work.push((cur_subst, rem));
                     } else {
                         goal_pool.truncate(base);
                     }
@@ -1532,7 +1506,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     scratch.clear();
                     for j in 0..rem {
                         if let Some(&g) = goal_pool.get(base + j) {
-                            with alloc = storage.handle() { scratch.push(g) };
+                            scratch.push(g);
                         }
                     }
                     goal_pool.truncate(base);
@@ -1548,32 +1522,26 @@ impl<A: Allocator + Copy> EGraph<A> {
                             | (PatNode::Tanh(pa), ENode::Tanh(ea))
                             | (PatNode::Abs(pa), ENode::Abs(ea)) = (node_pat, enode) {
                             budget.charge(rem)?;
-                            with alloc = storage.handle() {
-                                goal_pool.extend_from_slice(scratch.as_slice());
-                                goal_pool.push((pa, ea));
-                                work.push((cur_subst, rem + 1));
-                            }
+                            goal_pool.extend_from_slice(scratch.as_slice());
+                            goal_pool.push((pa, ea));
+                            work.push((cur_subst, rem + 1));
                         } else if let (PatNode::Add(pa, pb), ENode::Add(ea, eb))
                             | (PatNode::Sub(pa, pb), ENode::Sub(ea, eb))
                             | (PatNode::Mul(pa, pb), ENode::Mul(ea, eb))
                             | (PatNode::Div(pa, pb), ENode::Div(ea, eb))
                             | (PatNode::Pow(pa, pb), ENode::Pow(ea, eb)) = (node_pat, enode) {
                             budget.charge(rem)?;
-                            with alloc = storage.handle() {
-                                goal_pool.extend_from_slice(scratch.as_slice());
-                                goal_pool.push((pb, eb));
-                                goal_pool.push((pa, ea));
-                                work.push((cur_subst, rem + 2));
-                            }
+                            goal_pool.extend_from_slice(scratch.as_slice());
+                            goal_pool.push((pb, eb));
+                            goal_pool.push((pa, ea));
+                            work.push((cur_subst, rem + 2));
                         } else if let (PatNode::Fma(pa, pb, pc), ENode::Fma(ea, eb, ec)) = (node_pat, enode) {
                             budget.charge(rem)?;
-                            with alloc = storage.handle() {
-                                goal_pool.extend_from_slice(scratch.as_slice());
-                                goal_pool.push((pc, ec));
-                                goal_pool.push((pb, eb));
-                                goal_pool.push((pa, ea));
-                                work.push((cur_subst, rem + 3));
-                            }
+                            goal_pool.extend_from_slice(scratch.as_slice());
+                            goal_pool.push((pc, ec));
+                            goal_pool.push((pb, eb));
+                            goal_pool.push((pa, ea));
+                            work.push((cur_subst, rem + 3));
                         }
                     }
                 }
@@ -1589,20 +1557,19 @@ impl<A: Allocator + Copy> EGraph<A> {
         subst: &Subst,
         results: &mut [Option<EClassId>],
         max_enodes: usize,
-    ) -> Option<EClassId> {
+    ) -> Option<EClassId> using alloc: Alloc<'_> {
         results.fill(None);
-        let storage = Erased::new(self.alloc);
-        let mut stack = crate::scratch(self.alloc);
-        with alloc = storage.handle() { stack.push((root, false)) };
+        let mut stack = Vec::new();
+        stack.push((root, false));
         while let Some((idx, ready)) = stack.pop() {
             if results.get(idx).copied().flatten().is_some() {
                 continue;
             }
             let &node = pat.get(idx)?;
             if !ready {
-                with alloc = storage.handle() { stack.push((idx, true)) };
+                stack.push((idx, true));
                 for child in node.children().into_iter().rev().flatten() {
-                    with alloc = storage.handle() { stack.push((child, false)) };
+                    stack.push((child, false));
                 }
                 continue;
             }
@@ -1659,12 +1626,11 @@ impl<A: Allocator + Copy> EGraph<A> {
         rules: &[RewriteRule<'_>],
         max_enodes: usize,
         budget: &mut RewriteBudget,
-    ) -> Result<bool, AlgebraError> {
+    ) -> Result<bool, AlgebraError> using alloc: Alloc<'_> {
         if rules.is_empty() || self.total_enodes >= max_enodes {
             return Ok(false);
         }
-        let storage = Erased::new(self.alloc);
-        let mut pending = crate::scratch(self.alloc);
+        let mut pending = Vec::new();
         let nclasses = self.classes.len();
         budget.charge(rules.len())?;
         for rule in rules {
@@ -1679,8 +1645,8 @@ impl<A: Allocator + Copy> EGraph<A> {
             }
             let lhs_root = rule.lhs.len() - 1;
             let rhs_root = rule.rhs.len() - 1;
-            let mut results = crate::filled_table(rule.rhs.len(), None, self.alloc)?;
-            let mut matches = crate::scratch(self.alloc);
+            let mut results = crate::filled_table(rule.rhs.len(), None)?;
+            let mut matches = Vec::new();
             budget.charge(nclasses)?;
             for cid in 0..nclasses {
                 if self.total_enodes >= max_enodes {
@@ -1700,7 +1666,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     if let Some(rhs_cid) = self.instantiate_pat(
                         rule.rhs, rhs_root, subst, results.as_mut_slice(), max_enodes,
                     ) {
-                        with alloc = storage.handle() { pending.push((me, rhs_cid)) };
+                        pending.push((me, rhs_cid));
                     }
                 }
             }
@@ -1749,56 +1715,59 @@ pub fn simplify_with_rules<A: Allocator + Copy>(
     let cost_before = expr_cost_with(g, root, opts.cost_model)?;
     let n = g.root_len(root)?;
     let mut eg = EGraph::new_in(g.alloc());
-    let mut memo = crate::filled_table(n, None, g.alloc())?;
-    let root_cid = insert_expr(g, root, &mut eg, &mut memo)?;
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() {
+        let mut memo = crate::filled_table(n, None)?;
+        let root_cid = insert_expr(g, root, &mut eg, &mut memo)?;
 
-    let mut budget = RewriteBudget::new(eg.total_enodes);
-    let mut iterations = 0usize;
-    for _ in 0..opts.max_iters {
-        iterations += 1;
-        let builtin_changed = eg.saturate_once(opts, &mut budget)?;
-        let custom_changed = eg.apply_custom_rules(custom_rules, opts.max_enodes, &mut budget)?;
-        if !builtin_changed && !custom_changed {
-            break;
-        }
-    }
-
-    // A false equality contaminates every parent through congruence. Keep the original DAG
-    // when real-algebra rewrites encounter a known pole, non-finite value or conflicting facts.
-    let invalid = eg.classes.iter().enumerate().any(|(idx, nodes)| {
-        nodes.iter().any(|&node| match node {
-            ENode::Const(bits) => {
-                let v = f64::from_bits(bits);
-                !v.is_finite() || !eg.is_const(EClassId(usize_to_u32(idx)), v)
+        let mut budget = RewriteBudget::new(eg.total_enodes);
+        let mut iterations = 0usize;
+        for _ in 0..opts.max_iters {
+            iterations += 1;
+            let builtin_changed = eg.saturate_once(opts, &mut budget)?;
+            let custom_changed = eg.apply_custom_rules(custom_rules, opts.max_enodes, &mut budget)?;
+            if !builtin_changed && !custom_changed {
+                break;
             }
-            // Both signed zeros are poles, even though they have distinct keys.
-            ENode::Div(_, b) => eg.const_of(b) == Some(0.0),
-            ENode::Ln(a) => eg.const_of(a).is_some_and(|v| v <= 0.0),
-            ENode::Sqrt(a) => eg.const_of(a).is_some_and(|v| v < 0.0),
-            ENode::Var(_) | ENode::Neg(_) | ENode::Add(..) | ENode::Sub(..) | ENode::Mul(..)
-            | ENode::Pow(..) | ENode::Sin(_) | ENode::Cos(_) | ENode::Tan(_) | ENode::Exp(_)
-            | ENode::Tanh(_) | ENode::Abs(_) | ENode::Select(..) | ENode::Fma(..) => false,
-        })
-    });
-    let extracted = if invalid {
-        root
-    } else {
-        let mut best = crate::filled_table(eg.classes.len(), None, eg.alloc)?;
-        eg.compute_best(opts.cost_model, best.as_mut_slice())?;
-        let mut extracted_ids = crate::filled_table(best.len(), None, g.alloc())?;
-        eg.extract_into(root_cid, best.as_slice(), g, extracted_ids.as_mut_slice()).unwrap_or(root)
-    };
-    let cost_after = expr_cost_with(g, extracted, opts.cost_model)?;
-    let chosen = if cost_after <= cost_before { extracted } else { root };
-    let final_cost = cost_after.min(cost_before);
+        }
 
-    Ok((
-        chosen,
-        SimplifyStats {
-            iterations,
-            total_enodes: eg.total_enodes,
-            cost_before,
-            cost_after: final_cost,
-        },
-    ))
+        // A false equality contaminates every parent through congruence. Keep the original DAG
+        // when real-algebra rewrites encounter a known pole, non-finite value or conflicting facts.
+        let invalid = eg.classes.iter().enumerate().any(|(idx, nodes)| {
+            nodes.iter().any(|&node| match node {
+                ENode::Const(bits) => {
+                    let v = f64::from_bits(bits);
+                    !v.is_finite() || !eg.is_const(EClassId(usize_to_u32(idx)), v)
+                }
+                // Both signed zeros are poles, even though they have distinct keys.
+                ENode::Div(_, b) => eg.const_of(b) == Some(0.0),
+                ENode::Ln(a) => eg.const_of(a).is_some_and(|v| v <= 0.0),
+                ENode::Sqrt(a) => eg.const_of(a).is_some_and(|v| v < 0.0),
+                ENode::Var(_) | ENode::Neg(_) | ENode::Add(..) | ENode::Sub(..) | ENode::Mul(..)
+                | ENode::Pow(..) | ENode::Sin(_) | ENode::Cos(_) | ENode::Tan(_) | ENode::Exp(_)
+                | ENode::Tanh(_) | ENode::Abs(_) | ENode::Select(..) | ENode::Fma(..) => false,
+            })
+        });
+        let extracted = if invalid {
+            root
+        } else {
+            let mut best = crate::filled_table(eg.classes.len(), None)?;
+            eg.compute_best(opts.cost_model, best.as_mut_slice())?;
+            let mut extracted_ids = crate::filled_table(best.len(), None)?;
+            eg.extract_into(root_cid, best.as_slice(), g, extracted_ids.as_mut_slice()).unwrap_or(root)
+        };
+        let cost_after = expr_cost_with(g, extracted, opts.cost_model)?;
+        let chosen = if cost_after <= cost_before { extracted } else { root };
+        let final_cost = cost_after.min(cost_before);
+
+        Ok((
+            chosen,
+            SimplifyStats {
+                iterations,
+                total_enodes: eg.total_enodes,
+                cost_before,
+                cost_after: final_cost,
+            },
+        ))
+    }
 }

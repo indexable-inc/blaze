@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, AllocFailure, BTreeMap, DropWith, FixedString, LinearGuard, String, Vec, btree::Entry, cap};
+use blaze_own::{Alloc, AllocFailure, BTreeMap, FixedString, String, Vec, btree::Entry, cap};
 use blaze_text::{Put, Show, Writes as _};
 
 use crate::{Blake3, Cut};
@@ -188,62 +188,59 @@ pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), T
     // Intern components in listing order. The first conflicting entry determines the
     // diagnostic, including which descendant established a directory before a file.
     // Fold once per path and borrow keys from that storage, even for deep paths.
-    let folded = with alloc = alloc {
-        let mut folded = LinearGuard::new(
-            cap::Vec::try_with_capacity(entries.len().min(4096)).map_err(TreeProblem::Alloc)?,
-            move |v| v.drop_with(alloc),
-        );
+    with alloc = alloc {
+        let mut folded = cap::Vec::try_with_capacity(entries.len().min(4096))
+            .map_err(TreeProblem::Alloc)?;
         for entry in entries {
             folded.try_push(fold_in(entry.path, alloc).map_err(TreeProblem::Alloc)?)
                 .map_err(|e| TreeProblem::Alloc(e.why))?;
         }
-        folded
-    };
-    let mut names = BTreeMap::new_in(alloc);
-    for (entry, key) in entries.iter().zip(folded.iter()) {
-        let path = entry.path;
-        let mut parent = None;
-        let mut start = 0;
-        // NFD and full case folding preserve every slash.
-        for (part, spelling) in key.as_str().split('/').zip(path.split('/')) {
-            let end = start + spelling.len();
-            let file = end == path.len();
-            let id = names.len();
-            match names.entry((parent, part)) {
-                Entry::Vacant(slot) => {
-                    let name = if file { Name::File(path) } else { Name::Dir { id, spelling, descendant: path } };
-                    slot.try_insert(name).map_err(|e| TreeProblem::Alloc(e.why))?;
-                    parent = Some(id);
+        let mut names = BTreeMap::new_in(alloc);
+        for (entry, key) in entries.iter().zip(folded.iter()) {
+            let path = entry.path;
+            let mut parent = None;
+            let mut start = 0;
+            // NFD and full case folding preserve every slash.
+            for (part, spelling) in key.as_str().split('/').zip(path.split('/')) {
+                let end = start + spelling.len();
+                let file = end == path.len();
+                let id = names.len();
+                match names.entry((parent, part)) {
+                    Entry::Vacant(slot) => {
+                        let name = if file { Name::File(path) } else { Name::Dir { id, spelling, descendant: path } };
+                        slot.try_insert(name).map_err(|e| TreeProblem::Alloc(e.why))?;
+                        parent = Some(id);
+                    }
+                    Entry::Occupied(slot) => match slot.get() {
+                        Name::File(existing) if !file => {
+                            return Err(TreeProblem::Under {
+                                path: Cut::of(existing.as_bytes()),
+                                under: Cut::of(path.as_bytes()),
+                            });
+                        }
+                        Name::Dir { descendant, .. } if file => {
+                            return Err(TreeProblem::Under {
+                                path: Cut::of(path.as_bytes()),
+                                under: Cut::of(descendant.as_bytes()),
+                            });
+                        }
+                        Name::Dir { id, spelling: previous, .. } if *previous == spelling => {
+                            parent = Some(*id);
+                        }
+                        Name::File(_) | Name::Dir { .. } => {
+                            let prefix = path.as_bytes().get(..end).ok_or_else(|| TreeProblem::Path {
+                                path: Cut::of(path.as_bytes()),
+                                why: "has an invalid component boundary",
+                            })?;
+                            return Err(TreeProblem::Twice { path: Cut::of(prefix) });
+                        }
+                    },
                 }
-                Entry::Occupied(slot) => match slot.get() {
-                    Name::File(existing) if !file => {
-                        return Err(TreeProblem::Under {
-                            path: Cut::of(existing.as_bytes()),
-                            under: Cut::of(path.as_bytes()),
-                        });
-                    }
-                    Name::Dir { descendant, .. } if file => {
-                        return Err(TreeProblem::Under {
-                            path: Cut::of(path.as_bytes()),
-                            under: Cut::of(descendant.as_bytes()),
-                        });
-                    }
-                    Name::Dir { id, spelling: previous, .. } if *previous == spelling => {
-                        parent = Some(*id);
-                    }
-                    Name::File(_) | Name::Dir { .. } => {
-                        let prefix = path.as_bytes().get(..end).ok_or_else(|| TreeProblem::Path {
-                            path: Cut::of(path.as_bytes()),
-                            why: "has an invalid component boundary",
-                        })?;
-                        return Err(TreeProblem::Twice { path: Cut::of(prefix) });
-                    }
-                },
+                start = end + 1;
             }
-            start = end + 1;
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The canonical `blaze tree 3` listing of `entries` (sorted by path first), allocated in `alloc`.

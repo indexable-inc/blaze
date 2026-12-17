@@ -1,10 +1,27 @@
 {
   "crate": "blaze-format",
+  "lane": "H555",
   "status": "clean",
   "edition_2026_11_ready": false,
   "wave": 2,
   "last_pr": 3906,
   "fixed": [
+    {
+      "lane": "H555",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Expand six records and migrate codec scratch buffers and tests to capability vectors.",
+      "mechanism": "Use checked reflected offsets and the original version, field schemas and nested Fields layout for all 15 fields. Share the capability writer fixture with format-core. Remove the unused stored-allocator Put implementation and compare capability writes with std. FrameOutput writes directly into caller-owned or capability buffers.",
+      "files": [
+        "crates/blaze-format/src/cursor.rs",
+        "crates/blaze-format/src/cursor/tests.rs",
+        "crates/blaze-format/src/lib.rs",
+        "crates/blaze-format/src/own_tests.rs",
+        "crates/blaze-format/src/placed_tests.rs",
+        "crates/blaze-format/src/tests.rs",
+        "crates/blaze-format/src/wire_codec.rs"
+      ]
+    },
     {
       "lane": "H529",
       "severity": "P2",
@@ -83,7 +100,7 @@
     },
     {
       "severity": "P2",
-      "summary": "Migrate wire codec output buffers, associated scratch paths and round-trip tests together.",
+      "summary": "Migrate the remaining encode_payload and decode_payload output parameters with blaze-remote.",
       "files": [
         "crates/blaze-format/src/wire_codec.rs"
       ],
@@ -94,16 +111,6 @@
         "crates/blaze-remote/src/wire_segment.rs:539",
         "crates/blaze-remote/src/wire_segment.rs:802"
       ]
-    },
-    {
-      "severity": "P3",
-      "summary": "Retained the public blaze_own::Vec<u8, A> Put adapter and its differential tests. No external workspace call site was found.",
-      "files": [
-        "crates/blaze-format/src/cursor.rs",
-        "crates/blaze-format/src/cursor/tests.rs",
-        "crates/blaze-format/src/own_tests.rs"
-      ],
-      "blocked_by": "Retiring the adapter requires replacing its stored-allocator LEB128 comparisons. Separately, WriterIn for Own<A> still returns this vector in crates/blaze-format-core/src/writer.rs:58."
     }
   ],
   "placement": {
@@ -112,6 +119,7 @@
     "notes": "Thin facade over blaze-format-core plus BZWC01 wire_codec, zero_copy, and cursor modules; Wave-2 and cross-crate tuple audit complete."
   },
   "conclusions": [
+    "H555 static review only. Both wire APIs used by blaze-remote retain their signatures. CheckedCodeFrame::decode_into and rans4_encode_into now use capability vectors. No builds or tests ran.",
     "H529 static audit on 64-bit targets: Reader and FlatSectionDir each go from 32 to 24 bytes, FlatSectionWriter from 40 to 32. Public signatures and serialized layouts are unchanged. No builds or tests ran.",
     "BZWC01 wire_codec enforces pre-allocation bounds, verifies BLAKE3 digests once, and propagates aligned-copy allocation failures cleanly via WireCodecError::Alloc (#3884, #3906).",
     "Cross-crate tuple audit across (blaze-cas, blaze-format-core, blaze-format) confirmed consistent BLAZEV2\\0/BZWC01/BLPS magics, 16-byte alignment, ZST slice invariants, and domain-separated digests with zero remaining P0/P1 issues (#3906)."

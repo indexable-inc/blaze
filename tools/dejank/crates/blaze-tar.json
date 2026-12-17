@@ -1,12 +1,23 @@
 {
   "crate": "blaze-tar",
-  "lane": "H493",
+  "lane": "H555",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Scope tar header scratch to the active allocator and migrate test archives to capability vectors.",
+      "mechanism": "Share writer transitions and reservation checks across caller-owned output and capability buffers. Scope normalized names and PAX records under using alloc for automatic teardown. Retain a public output fixture to inject failures across all writer methods. Static review only.",
+      "files": [
+        "crates/blaze-tar/src/tests.rs",
+        "crates/blaze-tar/src/write.rs"
+      ]
+    },
     {
       "pr": 3881,
       "lane": "H18",

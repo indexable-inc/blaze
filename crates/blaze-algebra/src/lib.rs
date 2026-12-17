@@ -41,7 +41,7 @@ use core::fmt;
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use blaze_hash::{FixedState, Map, MapOpts, OrderSet, OrderSetOpts};
-use blaze_own::{Erased, LinearGuard, String as OwnString, Vec as OwnVec, cap, replace_linear};
+use blaze_own::{Alloc, Erased, String as OwnString, cap, replace_linear};
 
 pub use comptime::{ConstExpr, ConstGraph};
 pub use diff::{
@@ -266,11 +266,6 @@ fn expansion_budget(n: usize) -> impl FnMut(usize) -> Result<(), AlgebraError> {
     }
 }
 
-/// Keep a copy of the allocation grant in the cleanup closure on every exit.
-fn scratch<T, A: Allocator + Copy>(alloc: A) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>)> {
-    LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(&alloc, drop))
-}
-
 fn table_limit<T>(len: usize) -> Result<usize, AlgebraError> {
     let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<T>().max(1);
     if len > limit {
@@ -279,35 +274,11 @@ fn table_limit<T>(len: usize) -> Result<usize, AlgebraError> {
     Ok(limit)
 }
 
-fn filled_table<T: Copy, A: Allocator + Copy>(
-    len: usize,
-    value: T,
-    alloc: A,
-) -> Result<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>)>, AlgebraError> {
+fn filled_table<T: Copy>(len: usize, value: T) -> Result<cap::Vec<T>, AlgebraError>
+using alloc: Alloc<'_> {
     let limit = table_limit::<T>(len)?;
-    let mut table = scratch(alloc);
-    let storage = Erased::new(alloc);
-    with alloc = storage.handle() {
-        let Ok(()) = table.try_reserve_exact(len.min(INITIAL_CAPACITY)) else {
-            return Err(AlgebraError::SaturationBoundHit { limit });
-        };
-        for _ in 0..len {
-            let Ok(()) = table.try_push(value) else {
-                return Err(AlgebraError::SaturationBoundHit { limit });
-            };
-        }
-    }
-    Ok(table)
-}
-
-/// Public result tables carry the caller's allocator beyond the sweep.
-fn output_table<T: Copy, A: Allocator + Copy>(
-    len: usize,
-    value: T,
-    alloc: A,
-) -> Result<OwnVec<T, A>, AlgebraError> {
-    let limit = table_limit::<T>(len)?;
-    let Ok(mut table) = OwnVec::try_with_capacity_in(len.min(INITIAL_CAPACITY), alloc) else {
+    let mut table = cap::Vec::new();
+    let Ok(()) = table.try_reserve_exact(len.min(INITIAL_CAPACITY)) else {
         return Err(AlgebraError::SaturationBoundHit { limit });
     };
     for _ in 0..len {
@@ -696,146 +667,286 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     /// Results use the same NaN and signed-zero policy as [`canonical_f64_bits`].
     pub fn eval(&self, root: ExprId, env: &[f64]) -> Result<f64, AlgebraError> {
         let n = self.root_len(root)?;
-        let mut cache = filled_table(n, None::<f64>, self.alloc)?;
-        let get_v = |cache: &[Option<f64>], e: ExprId| -> f64 {
-            cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(f64::NAN)
-        };
-        // State: 0 = visit, 1 = evaluate op (or select condition), 2 = finalize select branch.
         let storage = Erased::new(self.alloc);
-        let mut stack = scratch::<(ExprId, u8), _>(self.alloc);
-        with alloc = storage.handle() { stack.push((root, 0)); }
-        while let Some((id, state)) = stack.pop() {
-            let idx = u32_to_usize(id.0);
-            if cache.get(idx).copied().flatten().is_some() {
-                continue;
-            }
-            let op = self.node(id)?;
-            if state == 0 {
-                match op {
-                    Op::Const(bits) => {
-                        if let Some(slot) = cache.get_mut(idx) {
-                            *slot = Some(f64::from_bits(bits));
-                        }
-                    }
-                    Op::Var(v) => {
-                        let val = *env
-                            .get(u32_to_usize(v.0))
-                            .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
-                        if let Some(slot) = cache.get_mut(idx) {
-                            *slot = Some(val);
-                        }
-                    }
-                    Op::Neg(a)
-                    | Op::Sin(a)
-                    | Op::Cos(a)
-                    | Op::Tan(a)
-                    | Op::Exp(a)
-                    | Op::Ln(a)
-                    | Op::Sqrt(a)
-                    | Op::Tanh(a)
-                    | Op::Abs(a) => {
-                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 1), (a, 0)]); }
-                    }
-                    Op::Add(a, b)
-                    | Op::Sub(a, b)
-                    | Op::Mul(a, b)
-                    | Op::Div(a, b)
-                    | Op::Pow(a, b) => {
-                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 1), (b, 0), (a, 0)]); }
-                    }
-                    Op::Select(c, _, _) => {
-                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 1), (c, 0)]); }
-                    }
-                    Op::Fma(a, b, c) => {
-                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 1), (c, 0), (b, 0), (a, 0)]); }
-                    }
+        with alloc = storage.handle() {
+            let mut cache = filled_table(n, None::<f64>)?;
+            let get_v = |cache: &[Option<f64>], e: ExprId| -> f64 {
+                cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(f64::NAN)
+            };
+            // State: 0 = visit, 1 = evaluate op (or select condition), 2 = finalize select branch.
+            let mut stack = cap::Vec::<(ExprId, u8)>::new();
+            stack.push((root, 0));
+            while let Some((id, state)) = stack.pop() {
+                let idx = u32_to_usize(id.0);
+                if cache.get(idx).copied().flatten().is_some() {
+                    continue;
                 }
-                continue;
-            }
-            if state == 1 {
-                if let Op::Select(c, t, e) = op {
-                    let branch = if get_v(&cache, c) > 0.0 { t } else { e };
-                    if let Some(hit) = cache.get(u32_to_usize(branch.0)).copied().flatten() {
-                        if let Some(slot) = cache.get_mut(idx) {
-                            *slot = Some(hit);
+                let op = self.node(id)?;
+                if state == 0 {
+                    match op {
+                        Op::Const(bits) => {
+                            if let Some(slot) = cache.get_mut(idx) {
+                                *slot = Some(f64::from_bits(bits));
+                            }
                         }
-                    } else {
-                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 2), (branch, 0)]); }
+                        Op::Var(v) => {
+                            let val = *env
+                                .get(u32_to_usize(v.0))
+                                .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
+                            if let Some(slot) = cache.get_mut(idx) {
+                                *slot = Some(val);
+                            }
+                        }
+                        Op::Neg(a)
+                        | Op::Sin(a)
+                        | Op::Cos(a)
+                        | Op::Tan(a)
+                        | Op::Exp(a)
+                        | Op::Ln(a)
+                        | Op::Sqrt(a)
+                        | Op::Tanh(a)
+                        | Op::Abs(a) => {
+                            stack.extend_from_slice(&[(id, 1), (a, 0)]);
+                        }
+                        Op::Add(a, b)
+                        | Op::Sub(a, b)
+                        | Op::Mul(a, b)
+                        | Op::Div(a, b)
+                        | Op::Pow(a, b) => {
+                            stack.extend_from_slice(&[(id, 1), (b, 0), (a, 0)]);
+                        }
+                        Op::Select(c, _, _) => {
+                            stack.extend_from_slice(&[(id, 1), (c, 0)]);
+                        }
+                        Op::Fma(a, b, c) => {
+                            stack.extend_from_slice(&[(id, 1), (c, 0), (b, 0), (a, 0)]);
+                        }
                     }
                     continue;
                 }
-            }
-            let val = match op {
-                Op::Const(bits) => f64::from_bits(bits),
-                Op::Var(v) => *env
-                    .get(u32_to_usize(v.0))
-                    .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?,
-                Op::Neg(a) => -get_v(&cache, a),
-                Op::Add(a, b) => get_v(&cache, a) + get_v(&cache, b),
-                Op::Sub(a, b) => get_v(&cache, a) - get_v(&cache, b),
-                Op::Mul(a, b) => get_v(&cache, a) * get_v(&cache, b),
-                Op::Div(a, b) => get_v(&cache, a) / get_v(&cache, b),
-                Op::Pow(a, b) => blaze_math::pow(get_v(&cache, a), get_v(&cache, b)),
-                Op::Sin(a) => blaze_math::sin(get_v(&cache, a)),
-                Op::Cos(a) => blaze_math::cos(get_v(&cache, a)),
-                Op::Tan(a) => blaze_math::tan(get_v(&cache, a)),
-                Op::Exp(a) => blaze_math::exp(get_v(&cache, a)),
-                Op::Ln(a) => blaze_math::ln(get_v(&cache, a)),
-                Op::Sqrt(a) => blaze_math::sqrt(get_v(&cache, a)),
-                Op::Tanh(a) => det_tanh(get_v(&cache, a)),
-                Op::Abs(a) => blaze_math::abs(get_v(&cache, a)),
-                Op::Select(c, t, e) => {
-                    let branch = if get_v(&cache, c) > 0.0 { t } else { e };
-                    get_v(&cache, branch)
+                if state == 1 {
+                    if let Op::Select(c, t, e) = op {
+                        let branch = if get_v(&cache, c) > 0.0 { t } else { e };
+                        if let Some(hit) = cache.get(u32_to_usize(branch.0)).copied().flatten() {
+                            if let Some(slot) = cache.get_mut(idx) {
+                                *slot = Some(hit);
+                            }
+                        } else {
+                            stack.extend_from_slice(&[(id, 2), (branch, 0)]);
+                        }
+                        continue;
+                    }
                 }
-                Op::Fma(a, b, c) => blaze_math::mul_add(
-                    get_v(&cache, a),
-                    get_v(&cache, b),
-                    get_v(&cache, c),
-                ),
-            };
-            if let Some(slot) = cache.get_mut(idx) {
-                *slot = Some(val);
+                let val = match op {
+                    Op::Const(bits) => f64::from_bits(bits),
+                    Op::Var(v) => *env
+                        .get(u32_to_usize(v.0))
+                        .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?,
+                    Op::Neg(a) => -get_v(&cache, a),
+                    Op::Add(a, b) => get_v(&cache, a) + get_v(&cache, b),
+                    Op::Sub(a, b) => get_v(&cache, a) - get_v(&cache, b),
+                    Op::Mul(a, b) => get_v(&cache, a) * get_v(&cache, b),
+                    Op::Div(a, b) => get_v(&cache, a) / get_v(&cache, b),
+                    Op::Pow(a, b) => blaze_math::pow(get_v(&cache, a), get_v(&cache, b)),
+                    Op::Sin(a) => blaze_math::sin(get_v(&cache, a)),
+                    Op::Cos(a) => blaze_math::cos(get_v(&cache, a)),
+                    Op::Tan(a) => blaze_math::tan(get_v(&cache, a)),
+                    Op::Exp(a) => blaze_math::exp(get_v(&cache, a)),
+                    Op::Ln(a) => blaze_math::ln(get_v(&cache, a)),
+                    Op::Sqrt(a) => blaze_math::sqrt(get_v(&cache, a)),
+                    Op::Tanh(a) => det_tanh(get_v(&cache, a)),
+                    Op::Abs(a) => blaze_math::abs(get_v(&cache, a)),
+                    Op::Select(c, t, e) => {
+                        let branch = if get_v(&cache, c) > 0.0 { t } else { e };
+                        get_v(&cache, branch)
+                    }
+                    Op::Fma(a, b, c) => blaze_math::mul_add(
+                        get_v(&cache, a),
+                        get_v(&cache, b),
+                        get_v(&cache, c),
+                    ),
+                };
+                if let Some(slot) = cache.get_mut(idx) {
+                    *slot = Some(val);
+                }
             }
+            cache
+                .get(u32_to_usize(root.0))
+                .copied()
+                .flatten()
+                .map(canonical_f64)
+                .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
         }
-        cache
-            .get(u32_to_usize(root.0))
-            .copied()
-            .flatten()
-            .map(canonical_f64)
-            .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
     }
 
     /// Substitute `var := replacement` across `root`, returning a new interned [`ExprId`].
     pub fn substitute(&mut self, root: ExprId, var: VarId, replacement: ExprId) -> Result<ExprId, AlgebraError> {
         self.node(replacement)?;
         let n = self.root_len(root)?;
-        let mut cache = filled_table(n, None::<ExprId>, self.alloc)?;
-        let get_s = |cache: &[Option<ExprId>], e: ExprId| -> ExprId {
-            cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(e)
-        };
         let storage = Erased::new(self.alloc);
-        let mut stack = scratch::<(ExprId, bool), _>(self.alloc);
-        with alloc = storage.handle() { stack.push((root, false)); }
-        while let Some((id, ready)) = stack.pop() {
-            let idx = u32_to_usize(id.0);
-            if cache.get(idx).copied().flatten().is_some() {
-                continue;
+        with alloc = storage.handle() {
+            let mut cache = filled_table(n, None::<ExprId>)?;
+            let get_s = |cache: &[Option<ExprId>], e: ExprId| -> ExprId {
+                cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(e)
+            };
+            let mut stack = cap::Vec::<(ExprId, bool)>::new();
+            stack.push((root, false));
+            while let Some((id, ready)) = stack.pop() {
+                let idx = u32_to_usize(id.0);
+                if cache.get(idx).copied().flatten().is_some() {
+                    continue;
+                }
+                let op = self.node(id)?;
+                if !ready {
+                    match op {
+                        Op::Const(_) => {
+                            if let Some(slot) = cache.get_mut(idx) {
+                                *slot = Some(id);
+                            }
+                        }
+                        Op::Var(v) => {
+                            let out = if v == var { replacement } else { id };
+                            if let Some(slot) = cache.get_mut(idx) {
+                                *slot = Some(out);
+                            }
+                        }
+                        Op::Neg(a)
+                        | Op::Sin(a)
+                        | Op::Cos(a)
+                        | Op::Tan(a)
+                        | Op::Exp(a)
+                        | Op::Ln(a)
+                        | Op::Sqrt(a)
+                        | Op::Tanh(a)
+                        | Op::Abs(a) => {
+                            stack.extend_from_slice(&[(id, true), (a, false)]);
+                        }
+                        Op::Add(a, b)
+                        | Op::Sub(a, b)
+                        | Op::Mul(a, b)
+                        | Op::Div(a, b)
+                        | Op::Pow(a, b) => {
+                            stack.extend_from_slice(&[(id, true), (b, false), (a, false)]);
+                        }
+                        Op::Select(a, b, c) | Op::Fma(a, b, c) => {
+                            stack.extend_from_slice(&[(id, true), (c, false), (b, false), (a, false)]);
+                        }
+                    }
+                    continue;
+                }
+                let out = match op {
+                    Op::Const(_) => id,
+                    Op::Var(v) => if v == var { replacement } else { id },
+                    Op::Neg(a) => {
+                        let sa = get_s(&cache, a);
+                        self.neg(sa)
+                    }
+                    Op::Add(a, b) => {
+                        let sa = get_s(&cache, a);
+                        let sb = get_s(&cache, b);
+                        self.add(sa, sb)
+                    }
+                    Op::Sub(a, b) => {
+                        let sa = get_s(&cache, a);
+                        let sb = get_s(&cache, b);
+                        self.sub(sa, sb)
+                    }
+                    Op::Mul(a, b) => {
+                        let sa = get_s(&cache, a);
+                        let sb = get_s(&cache, b);
+                        self.mul(sa, sb)
+                    }
+                    Op::Div(a, b) => {
+                        let sa = get_s(&cache, a);
+                        let sb = get_s(&cache, b);
+                        self.div(sa, sb)
+                    }
+                    Op::Pow(a, b) => {
+                        let sa = get_s(&cache, a);
+                        let sb = get_s(&cache, b);
+                        self.pow(sa, sb)
+                    }
+                    Op::Sin(a) => {
+                        let sa = get_s(&cache, a);
+                        self.sin(sa)
+                    }
+                    Op::Cos(a) => {
+                        let sa = get_s(&cache, a);
+                        self.cos(sa)
+                    }
+                    Op::Tan(a) => {
+                        let sa = get_s(&cache, a);
+                        self.tan(sa)
+                    }
+                    Op::Exp(a) => {
+                        let sa = get_s(&cache, a);
+                        self.exp(sa)
+                    }
+                    Op::Ln(a) => {
+                        let sa = get_s(&cache, a);
+                        self.ln(sa)
+                    }
+                    Op::Sqrt(a) => {
+                        let sa = get_s(&cache, a);
+                        self.sqrt(sa)
+                    }
+                    Op::Tanh(a) => {
+                        let sa = get_s(&cache, a);
+                        self.tanh(sa)
+                    }
+                    Op::Abs(a) => {
+                        let sa = get_s(&cache, a);
+                        self.abs(sa)
+                    }
+                    Op::Select(c, t, e) => {
+                        let sc = get_s(&cache, c);
+                        let st = get_s(&cache, t);
+                        let se = get_s(&cache, e);
+                        self.select(sc, st, se)
+                    }
+                    Op::Fma(a, b, c) => {
+                        let sa = get_s(&cache, a);
+                        let sb = get_s(&cache, b);
+                        let sc = get_s(&cache, c);
+                        self.fma(sa, sb, sc)
+                    }
+                };
+                if let Some(slot) = cache.get_mut(idx) {
+                    *slot = Some(out);
+                }
             }
-            let op = self.node(id)?;
-            if !ready {
+            cache
+                .get(u32_to_usize(root.0))
+                .copied()
+                .flatten()
+                .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
+        }
+    }
+
+    /// True if `var` occurs anywhere inside the DAG rooted at `root`.
+    pub fn contains_var(&self, root: ExprId, var: VarId) -> bool {
+        let Ok(n) = self.root_len(root) else { return false };
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            let mut seen = cap::Vec::new();
+            seen.reserve_exact(n.min(INITIAL_CAPACITY));
+            for _ in 0..n {
+                seen.push(false);
+            }
+            let mut stack = cap::Vec::<ExprId>::new();
+            stack.push(root);
+            while let Some(cur) = stack.pop() {
+                let idx = u32_to_usize(cur.0);
+                if seen.get(idx).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let Some(s) = seen.get_mut(idx) {
+                    *s = true;
+                }
+                let Ok(op) = self.node(cur) else { continue };
                 match op {
-                    Op::Const(_) => {
-                        if let Some(slot) = cache.get_mut(idx) {
-                            *slot = Some(id);
-                        }
-                    }
-                    Op::Var(v) => {
-                        let out = if v == var { replacement } else { id };
-                        if let Some(slot) = cache.get_mut(idx) {
-                            *slot = Some(out);
-                        }
-                    }
+                    Op::Var(v) if v == var => return true,
+                    Op::Const(_) | Op::Var(_) => {}
                     Op::Neg(a)
                     | Op::Sin(a)
                     | Op::Cos(a)
@@ -844,153 +955,17 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                     | Op::Ln(a)
                     | Op::Sqrt(a)
                     | Op::Tanh(a)
-                    | Op::Abs(a) => {
-                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, true), (a, false)]); }
+                    | Op::Abs(a) => stack.push(a),
+                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
+                        stack.extend_from_slice(&[a, b]);
                     }
-                    Op::Add(a, b)
-                    | Op::Sub(a, b)
-                    | Op::Mul(a, b)
-                    | Op::Div(a, b)
-                    | Op::Pow(a, b) => {
-                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, true), (b, false), (a, false)]); }
-                    }
-                    Op::Select(a, b, c) | Op::Fma(a, b, c) => {
-                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, true), (c, false), (b, false), (a, false)]); }
+                    Op::Select(c, t, e) | Op::Fma(c, t, e) => {
+                        stack.extend_from_slice(&[c, t, e]);
                     }
                 }
-                continue;
             }
-            let out = match op {
-                Op::Const(_) => id,
-                Op::Var(v) => if v == var { replacement } else { id },
-                Op::Neg(a) => {
-                    let sa = get_s(&cache, a);
-                    self.neg(sa)
-                }
-                Op::Add(a, b) => {
-                    let sa = get_s(&cache, a);
-                    let sb = get_s(&cache, b);
-                    self.add(sa, sb)
-                }
-                Op::Sub(a, b) => {
-                    let sa = get_s(&cache, a);
-                    let sb = get_s(&cache, b);
-                    self.sub(sa, sb)
-                }
-                Op::Mul(a, b) => {
-                    let sa = get_s(&cache, a);
-                    let sb = get_s(&cache, b);
-                    self.mul(sa, sb)
-                }
-                Op::Div(a, b) => {
-                    let sa = get_s(&cache, a);
-                    let sb = get_s(&cache, b);
-                    self.div(sa, sb)
-                }
-                Op::Pow(a, b) => {
-                    let sa = get_s(&cache, a);
-                    let sb = get_s(&cache, b);
-                    self.pow(sa, sb)
-                }
-                Op::Sin(a) => {
-                    let sa = get_s(&cache, a);
-                    self.sin(sa)
-                }
-                Op::Cos(a) => {
-                    let sa = get_s(&cache, a);
-                    self.cos(sa)
-                }
-                Op::Tan(a) => {
-                    let sa = get_s(&cache, a);
-                    self.tan(sa)
-                }
-                Op::Exp(a) => {
-                    let sa = get_s(&cache, a);
-                    self.exp(sa)
-                }
-                Op::Ln(a) => {
-                    let sa = get_s(&cache, a);
-                    self.ln(sa)
-                }
-                Op::Sqrt(a) => {
-                    let sa = get_s(&cache, a);
-                    self.sqrt(sa)
-                }
-                Op::Tanh(a) => {
-                    let sa = get_s(&cache, a);
-                    self.tanh(sa)
-                }
-                Op::Abs(a) => {
-                    let sa = get_s(&cache, a);
-                    self.abs(sa)
-                }
-                Op::Select(c, t, e) => {
-                    let sc = get_s(&cache, c);
-                    let st = get_s(&cache, t);
-                    let se = get_s(&cache, e);
-                    self.select(sc, st, se)
-                }
-                Op::Fma(a, b, c) => {
-                    let sa = get_s(&cache, a);
-                    let sb = get_s(&cache, b);
-                    let sc = get_s(&cache, c);
-                    self.fma(sa, sb, sc)
-                }
-            };
-            if let Some(slot) = cache.get_mut(idx) {
-                *slot = Some(out);
-            }
+            false
         }
-        cache
-            .get(u32_to_usize(root.0))
-            .copied()
-            .flatten()
-            .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
-    }
-
-    /// True if `var` occurs anywhere inside the DAG rooted at `root`.
-    pub fn contains_var(&self, root: ExprId, var: VarId) -> bool {
-        let Ok(n) = self.root_len(root) else { return false };
-        let mut seen = scratch(self.alloc);
-        let storage = Erased::new(self.alloc);
-        with alloc = storage.handle() {
-            seen.reserve_exact(n.min(INITIAL_CAPACITY));
-            for _ in 0..n {
-                seen.push(false);
-            }
-        }
-        let mut stack = scratch::<ExprId, _>(self.alloc);
-        with alloc = storage.handle() { stack.push(root); }
-        while let Some(cur) = stack.pop() {
-            let idx = u32_to_usize(cur.0);
-            if seen.get(idx).copied().unwrap_or(true) {
-                continue;
-            }
-            if let Some(s) = seen.get_mut(idx) {
-                *s = true;
-            }
-            let Ok(op) = self.node(cur) else { continue };
-            match op {
-                Op::Var(v) if v == var => return true,
-                Op::Const(_) | Op::Var(_) => {}
-                Op::Neg(a)
-                | Op::Sin(a)
-                | Op::Cos(a)
-                | Op::Tan(a)
-                | Op::Exp(a)
-                | Op::Ln(a)
-                | Op::Sqrt(a)
-                | Op::Tanh(a)
-                | Op::Abs(a) => with alloc = storage.handle() { stack.push(a); },
-                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
-                    with alloc = storage.handle() { stack.extend_from_slice(&[a, b]); }
-                }
-                Op::Select(c, t, e) | Op::Fma(c, t, e) => {
-                    with alloc = storage.handle() { stack.extend_from_slice(&[c, t, e]); }
-                }
-            }
-        }
-        false
     }
 }
 

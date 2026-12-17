@@ -1,11 +1,22 @@
 {
   "crate": "blaze-lock",
   "status": "clean",
-  "lane": "H463",
+  "lane": "H555",
   "edition_2026_11_ready": false,
   "wave": 6,
   "last_pr": 4126,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Scope the stall walk and test vectors to their allocators and name graph test imports explicitly.",
+      "mechanism": "Share the snapshot loop across the public buffer and cap::Vec test buffers, releasing the registry lock before reservation. Use automatic DropWith for the walk path and test rows. Keep rollback guards for waits, owner stamps and mutex restoration. Preserve the public types used by blaze-core.",
+      "files": [
+        "crates/blaze-lock/src/graph.rs",
+        "crates/blaze-lock/src/stall.rs"
+      ]
+    },
     {
       "pr": 3950,
       "lane": "H36",
@@ -131,6 +142,7 @@
     "H393 kept graph::snapshot_into, stall::analyze_in and Stall::Deadlock.cycle vector types for blaze-core/src/lock_tests.rs. No macros, allow attributes or blaze-std dependency. Static review only.",
     "H425 source audit only. blaze-core lock_tests names the snapshot and stall result vector types. Preserved those APIs and the public deadlock cycle. The private walk uses cap::Vec. No macro_rules! or CompletionV1.",
     "H463 static audit. No numeric or pointer casts, macro_rules!, allow attributes or mem::forget remain. Scoped expect(unsafe_code) is recognized by blaze-lint. The four public guards still implement Deref and three implement DerefMut, including the Guard required by blaze_hash::shared::ShardLock. Hosted unwind builds need Rust std::thread::panicking and tests need Rust threads, synchronization, collections and catch_unwind. The manifest has only workspace dependencies and no std feature. No builds or tests ran.",
-    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and removed all 32 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**. Static and adversarial diff review only; no local builds or tests ran."
+    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and removed all 32 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**. Static and adversarial diff review only; no local builds or tests ran.",
+    "H555 static review only. Graph tests exercise the shared snapshot loop with cap::Vec. The remaining three guard constructions restore synchronization state."
   ]
 }

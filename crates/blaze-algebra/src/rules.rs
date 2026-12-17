@@ -7,7 +7,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec, text::format_into};
+use blaze_own::{Alloc, AllocFailure, Erased, String as OwnString, cap, text::format_into};
 
 use crate::{PatNode, RewriteMode, RewriteRule};
 
@@ -294,19 +294,18 @@ pub const DERIV_RULES: &[DerivRule] = &[
     },
 ];
 
-/// Filter [`STANDARD_REWRITE_RULES`] by [`RewriteMode`] into an allocated `OwnVec<RewriteRule>`
+/// Filter [`STANDARD_REWRITE_RULES`] by [`RewriteMode`] into a `cap::Vec<RewriteRule>`
 /// ready to pass directly to [`crate::simplify_with_rules`].
-pub fn standard_rewrite_rules<A: Allocator + Copy>(
+pub fn standard_rewrite_rules(
     mode: RewriteMode,
-    alloc: A,
-) -> OwnVec<RewriteRule<'static>, A> {
-    let mut out = OwnVec::with_capacity_in(STANDARD_REWRITE_RULES.len(), alloc);
+) -> Result<cap::Vec<RewriteRule<'static>>, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = cap::Vec::try_with_capacity(STANDARD_REWRITE_RULES.len())?;
     for rule in STANDARD_REWRITE_RULES {
         if mode == RewriteMode::FastMath || rule.mode == RewriteMode::IeeeExact {
-            out.push(rule.as_rewrite());
+            out.try_push(rule.as_rewrite()).map_err(|refused| refused.why)?;
         }
     }
-    out
+    Ok(out)
 }
 
 fn max_pat_var(pat: &[PatNode]) -> Option<u8> {
@@ -336,12 +335,12 @@ fn fmt_pat_lean<A: Allocator + Copy>(
     // A shared subterm can have exponentially many paths from the root. Bind each
     // repeated non-leaf once, in postorder. Names are local to this side of the
     // equality and disjoint from pattern variables x0, x1, ...
-    let mut uses = crate::scratch::<u8, _>(alloc);
+    let mut uses = cap::Vec::<u8>::new();
     uses.reserve_exact(pat.len().min(crate::INITIAL_CAPACITY));
     for _ in pat {
         uses.push(0u8);
     }
-    let mut stack = crate::scratch::<LeanFmtStep, _>(alloc);
+    let mut stack = cap::Vec::<LeanFmtStep>::new();
     stack.push(LeanFmtStep::Node(root));
     for (idx, &node) in pat.iter().enumerate().rev() {
         if idx != root && uses.as_slice().get(idx) == Some(&0) {

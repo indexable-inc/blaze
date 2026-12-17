@@ -18,7 +18,7 @@
 use core::{alloc::Allocator, cell::RefCell, fmt};
 
 use blaze_own::{
-    DropWith, Erased, LinearGuard, String, Vec, cap,
+    Erased, String, Vec, cap,
     planted::{NoPlant, Planted, Plants},
 };
 
@@ -107,35 +107,33 @@ impl<T, A: Allocator> Decoded<T, A> {
             return out;
         }
         let mut path = String::new_in(alloc.clone());
-        let storage = Erased::new(&alloc);
-        let scratch = storage.handle();
-        let mut stack = LinearGuard::new(cap::Vec::<(&Map<A>, usize, usize)>::new(), move |v| v.drop_with(scratch));
-        with alloc = scratch {
+        let output = &alloc;
+        let storage = Erased::new(output);
+        with alloc = storage.handle() {
+            let mut stack = cap::Vec::<(&Map<A>, usize, usize)>::new();
             stack.push((&self.unknown, 0, 0));
-        }
-        while let Some((map, idx, saved_len)) = stack.last_mut() {
-            if let Some((key, val)) = map.entry_at(*idx) {
-                *idx += 1;
-                let before_len = path.len();
-                let has_prefix = before_len > 0;
-                if write_step(&mut path, Step::Key(key), has_prefix).is_err() {
-                    path.truncate(before_len);
-                    path.push_str("<could not format key>");
-                }
-                if let Value::Map(sub) = val {
-                    if !sub.is_empty() {
-                        with alloc = scratch {
-                            stack.push((sub, 0, before_len));
-                        }
-                        continue;
+            while let Some((map, idx, saved_len)) = stack.last_mut() {
+                if let Some((key, val)) = map.entry_at(*idx) {
+                    *idx += 1;
+                    let before_len = path.len();
+                    let has_prefix = before_len > 0;
+                    if write_step(&mut path, Step::Key(key), has_prefix).is_err() {
+                        path.truncate(before_len);
+                        path.push_str("<could not format key>");
                     }
+                    if let Value::Map(sub) = val {
+                        if !sub.is_empty() {
+                            stack.push((sub, 0, before_len));
+                            continue;
+                        }
+                    }
+                    out.push(String::from_str_in(path.as_str(), output.clone()));
+                    path.truncate(before_len);
+                } else {
+                    let restore = *saved_len;
+                    stack.pop();
+                    path.truncate(restore);
                 }
-                out.push(String::from_str_in(path.as_str(), alloc.clone()));
-                path.truncate(before_len);
-            } else {
-                let restore = *saved_len;
-                stack.pop();
-                path.truncate(restore);
             }
         }
         out
@@ -203,10 +201,8 @@ pub fn decode_lossy<T: FromValueLossy<A>, A: Allocator + Clone>(
 struct LossyState<A: Allocator> {
     /// Field names asked for, in order asked.
     asked: Asked<A>,
-    /// Preserved unknown sub-maps merged up from nested lossy struct reads.
-    nested_unknown: Map<A>,
-    /// Dotted paths of defaulted fields (both at this level and from nested structs).
-    defaulted: Vec<String<A>, A>,
+    /// Accumulate the output metadata while the reader is still constructing its value.
+    metadata: Decoded<(), A>,
 }
 
 /// A map being read as a struct inside [`Cursor::fields_lossy`]: required fields are strict,
@@ -228,8 +224,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
             map,
             state: RefCell::new(LossyState {
                 asked: Asked::new(alloc.clone()),
-                nested_unknown: Map::new_in(alloc.clone()),
-                defaulted: Vec::new_in(alloc),
+                metadata: Decoded::exact((), alloc),
             }),
         })
     }
@@ -240,7 +235,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
 
     fn record_defaulted(&self, key: &str) {
         let path = self.cursor.at().key(key).render_in(self.cursor.alloc().clone());
-        self.state.borrow_mut().defaulted.push(path);
+        self.state.borrow_mut().metadata.defaulted.push(path);
     }
 
     /// Merges a child [`Decoded`]'s `unknown` and `defaulted` into this struct's accumulator
@@ -250,17 +245,17 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
         let alloc = self.cursor.alloc().clone();
         let mut state = self.state.borrow_mut();
         if !child.unknown.is_empty() {
-            if let Some(Value::Map(existing)) = state.nested_unknown.get_mut(key) {
+            if let Some(Value::Map(existing)) = state.metadata.unknown.get_mut(key) {
                 merge_unknown_into(existing, &child.unknown, alloc.clone());
             } else {
-                state.nested_unknown.insert(
+                state.metadata.unknown.insert(
                     String::from_str_in(key, alloc),
                     Value::Map(child.unknown),
                 );
             }
         }
         for path in child.defaulted {
-            state.defaulted.push(path);
+            state.metadata.defaulted.push(path);
         }
         child.value
     }
@@ -366,45 +361,40 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     }
 
     fn finish<T>(self, value: T, plant: impl Planted<LossyPlant>) -> Decoded<T, A> {
-        let alloc = self.cursor.alloc().clone();
+        let output = self.cursor.alloc();
         let mut state = self.state.into_inner();
-        let storage = Erased::new(self.cursor.alloc());
-        let scratch = storage.handle();
-        let mut pending = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(scratch));
+        let storage = Erased::new(output);
+        let mut unknown = Map::new_in(output.clone());
+        with alloc = storage.handle() {
+            let mut pending = cap::Vec::new();
 
-        for (key, val) in self.map.iter() {
-            if !state.asked.contains(key) {
-                if !plant.has(LossyPlant::DropUnknownFields) {
-                    let entry = (String::from_str_in(key, alloc.clone()), val.copy_in(alloc.clone()));
-                    with alloc = scratch {
+            for (key, val) in self.map.iter() {
+                if !state.asked.contains(key) {
+                    if !plant.has(LossyPlant::DropUnknownFields) {
+                        let entry = (String::from_str_in(key, output.clone()), val.copy_in(output.clone()));
                         pending.push(entry);
                     }
-                }
-            } else if let Some(child) = state.nested_unknown.get_mut(key) {
-                let moved = core::mem::replace(child, Value::Null);
-                let name = String::from_str_in(key, alloc.clone());
-                with alloc = scratch {
+                } else if let Some(child) = state.metadata.unknown.get_mut(key) {
+                    let moved = core::mem::replace(child, Value::Null);
+                    let name = String::from_str_in(key, output.clone());
                     pending.push((name, moved));
                 }
             }
-        }
-        // Preserve any nested unknown entry merged under a key not directly in `self.map`.
-        for (key, val) in state.nested_unknown.iter() {
-            if !self.map.contains_key(key) {
-                let entry = (String::from_str_in(key, alloc.clone()), val.copy_in(alloc.clone()));
-                with alloc = scratch {
+            // Preserve any nested unknown entry merged under a key not directly in `self.map`.
+            for (key, val) in state.metadata.unknown.iter() {
+                if !self.map.contains_key(key) {
+                    let entry = (String::from_str_in(key, output.clone()), val.copy_in(output.clone()));
                     pending.push(entry);
                 }
             }
+            unknown.append_disjoint(&mut pending);
         }
-        let mut unknown = Map::new_in(alloc);
-        unknown.append_disjoint(&mut pending);
 
         if plant.has(LossyPlant::DropDefaultedPath) {
-            drop(state.defaulted.pop());
+            drop(state.metadata.defaulted.pop());
         }
 
-        Decoded { value, unknown, defaulted: state.defaulted }
+        Decoded { value, unknown, defaulted: state.metadata.defaulted }
     }
 }
 
@@ -458,38 +448,34 @@ pub fn merge_unknown_into_planted<A: Allocator + Clone>(
     if unknown.is_empty() {
         return;
     }
-    let storage = Erased::new(&alloc);
-    let scratch = storage.handle();
-    let mut stack = LinearGuard::new(cap::Vec::<(&mut Map<A>, &Map<A>)>::new(), move |v| v.drop_with(scratch));
-    with alloc = scratch {
+    let output = &alloc;
+    let storage = Erased::new(output);
+    with alloc = storage.handle() {
+        let mut stack = cap::Vec::<(&mut Map<A>, &Map<A>)>::new();
         stack.push((map, unknown));
-    }
-    // append_disjoint drains this buffer, so every level can reuse its capacity.
-    let mut pending = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(scratch));
-    while let Some((dst, src)) = stack.pop() {
-        let existing = dst.len();
-        for (key, src_val) in src.iter() {
-            if !dst.contains_key(key) {
-                let entry = (String::from_str_in(key, alloc.clone()), src_val.copy_in(alloc.clone()));
-                with alloc = scratch {
+        // append_disjoint drains this buffer, so every level can reuse its capacity.
+        let mut pending = cap::Vec::new();
+        while let Some((dst, src)) = stack.pop() {
+            let existing = dst.len();
+            for (key, src_val) in src.iter() {
+                if !dst.contains_key(key) {
+                    let entry = (String::from_str_in(key, output.clone()), src_val.copy_in(output.clone()));
                     pending.push(entry);
+                } else if plant.has(LossyPlant::OverwriteOnMerge)
+                    && !matches!((dst.get(key), src_val), (Some(Value::Map(_)), Value::Map(_)))
+                {
+                    dst.insert(
+                        String::from_str_in(key, output.clone()),
+                        src_val.copy_in(output.clone()),
+                    );
                 }
-            } else if plant.has(LossyPlant::OverwriteOnMerge)
-                && !matches!((dst.get(key), src_val), (Some(Value::Map(_)), Value::Map(_)))
-            {
-                dst.insert(
-                    String::from_str_in(key, alloc.clone()),
-                    src_val.copy_in(alloc.clone()),
-                );
             }
-        }
-        dst.append_disjoint(&mut pending);
-        // Only descend into entries that already existed in `dst` before the inserts above.
-        for (key, dst_val) in Map::values_mut(dst).take(existing) {
-            if let Value::Map(dst_child) = dst_val {
-                if let Some(Value::Map(src_child)) = src.get(key) {
-                    if !src_child.is_empty() {
-                        with alloc = scratch {
+            dst.append_disjoint(&mut pending);
+            // Only descend into entries that already existed in `dst` before the inserts above.
+            for (key, dst_val) in Map::values_mut(dst).take(existing) {
+                if let Value::Map(dst_child) = dst_val {
+                    if let Some(Value::Map(src_child)) = src.get(key) {
+                        if !src_child.is_empty() {
                             stack.push((dst_child, src_child));
                         }
                     }

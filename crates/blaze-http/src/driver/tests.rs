@@ -25,7 +25,9 @@ use blaze_core::{
     sim::{Faults, Sim},
     wait::Deadline,
 };
-use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque, testing::heap, text::format};
+use blaze_own::{
+    Alloc, Arc, BTreeMap, DropWith, SharedAlloc, String, VecDeque, cap::Vec, replace_linear, testing::heap, text::format,
+};
 use blaze_sim::{Broke, Config as SimConfig, Tape};
 
 use super::{
@@ -98,11 +100,13 @@ fn shared(waker: Waker) -> Arc<Shared, SharedAlloc<'static>> {
 }
 
 /// The body the scripted server answers a path of `len` with.
-fn body_of(len: usize) -> Vec<u8, SharedAlloc<'static>> {
-    (0..len).map(|i| {
+fn body_of(len: usize) -> Vec<u8> using alloc: Alloc<'_> {
+    let mut body = Vec::with_capacity(len);
+    for i in 0..len {
         let [low, ..] = (i.wrapping_mul(31) ^ len).to_le_bytes();
-        low
-    }).collect_in(a())
+        body.push(low);
+    }
+    body
 }
 
 /// What one of the server's effects was.
@@ -115,7 +119,7 @@ enum Did {
 
 /// One connection the server accepted.
 struct Peer {
-    asked: Vec<u8, SharedAlloc<'static>>,
+    asked: Vec<u8>,
     sending: bool,
     /// Each a `std` vector: what `Effect::Send` carries.
     queue: VecDeque<std::vec::Vec<u8>, SharedAlloc<'static>>,
@@ -123,9 +127,15 @@ struct Peer {
     hang: bool,
 }
 
+impl Drop for Peer {
+    fn drop(&mut self) {
+        replace_linear(&mut self.asked, Vec::new()).drop_with(a().local());
+    }
+}
+
 impl Peer {
     fn new() -> Peer {
-        Peer { asked: Vec::new_in(a()), sending: false, queue: VecDeque::new_in(a()), hang: false }
+        Peer { asked: Vec::new(), sending: false, queue: VecDeque::new_in(a()), hang: false }
     }
 }
 
@@ -137,7 +147,15 @@ struct Server {
     tags: BTreeMap<u64, Did, SharedAlloc<'static>>,
     peers: BTreeMap<Conn, Peer, SharedAlloc<'static>>,
     /// Each path answered, with the body sent for it.
-    sent: BTreeMap<Text, Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+    sent: BTreeMap<Text, Vec<u8>, SharedAlloc<'static>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        while let Some((_, body)) = self.sent.pop_first() {
+            body.drop_with(a().local());
+        }
+    }
 }
 
 impl Server {
@@ -182,14 +200,20 @@ impl Server {
             _ => return None,
         };
         let len: usize = parts.next()?.parse().ok()?;
-        let body = body_of(len);
-        let head = format(a(), core::format_args!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"));
-        let sent = if cut { &body[..len / 2] } else { &body[..] };
-        let mut bytes = std::vec::Vec::new();
-        bytes.extend_from_slice(head.as_bytes());
-        bytes.extend_from_slice(sent);
-        self.sent.insert(String::from_str_in(path, a()), Vec::from_slice_in(sent, a()));
-        Some((bytes, cut))
+        with alloc = a().local() {
+            let mut sent = body_of(len);
+            if cut {
+                sent.truncate(len / 2);
+            }
+            let head = format(a(), core::format_args!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"));
+            let mut bytes = std::vec::Vec::new();
+            bytes.extend_from_slice(head.as_bytes());
+            bytes.extend_from_slice(&sent);
+            if let Some(previous) = self.sent.insert(String::from_str_in(path, a()), sent) {
+                previous.drop_with(a().local());
+            }
+            Some((bytes, cut))
+        }
     }
 
     fn complete(&mut self, completion: Finished, effects: &mut std::vec::Vec<Effect>) {
@@ -206,18 +230,21 @@ impl Server {
                 let tag = self.tag(Did::Hangup);
                 effects.push(Effect::Hangup { conn, tag });
             }
-            (Did::Recv(conn), NetDone::Read(bytes)) => {
-                let mut answers: Vec<Text, SharedAlloc<'static>> = Vec::new_in(a());
+            (Did::Recv(conn), NetDone::Read(bytes)) => with alloc = a().local() {
+                let mut answers = Vec::new();
                 if let Some(peer) = self.peers.get_mut(&conn) {
                     peer.asked.extend_from_slice(&bytes);
                     while let Some(end) = peer.asked.windows(4).position(|it| it == b"\r\n\r\n") {
-                        let head: Vec<u8, SharedAlloc<'static>> = peer.asked.drain(..end + 4).collect_in(a());
-                        let line = core::str::from_utf8(&head).unwrap_or("");
+                        let consumed = end + 4;
+                        let head = must_some(peer.asked.get(..consumed), "complete request header");
+                        let line = core::str::from_utf8(head).unwrap_or("");
                         answers.push(String::from_str_in(line.split(' ').nth(1).unwrap_or(""), a()));
+                        peer.asked.copy_within(consumed.., 0);
+                        peer.asked.truncate(peer.asked.len() - consumed);
                     }
                 }
-                for path in answers {
-                    if let Some((bytes, cut)) = self.answer(&path) {
+                for path in answers.iter() {
+                    if let Some((bytes, cut)) = self.answer(path) {
                         if let Some(peer) = self.peers.get_mut(&conn) {
                             peer.queue.push_back(bytes);
                             peer.hang |= cut;
@@ -226,7 +253,7 @@ impl Server {
                 }
                 self.pump(conn, effects);
                 self.recv(conn, effects);
-            }
+            },
             (Did::Send(conn), NetDone::Sent(_)) => {
                 let hang = match self.peers.get_mut(&conn) {
                     Some(peer) => {
@@ -271,7 +298,7 @@ impl Server {
 #[derive(Debug)]
 struct Seen {
     status: Option<u16>,
-    body: Vec<u8, SharedAlloc<'static>>,
+    body: Vec<u8>,
     /// How many times it ended (`Done`, `Failed`, `TimedOut`).
     ends: u32,
     done: bool,
@@ -280,15 +307,21 @@ struct Seen {
     after_end: bool,
 }
 
+impl Drop for Seen {
+    fn drop(&mut self) {
+        replace_linear(&mut self.body, Vec::new()).drop_with(a().local());
+    }
+}
+
 impl Seen {
     fn new() -> Seen {
-        Seen { status: None, body: Vec::new_in(a()), ends: 0, done: false, ended_at: None, after_end: false }
+        Seen { status: None, body: Vec::new(), ends: 0, done: false, ended_at: None, after_end: false }
     }
 }
 
 /// The requests one run asks: paths of the scripted server, by origin.
-fn requests() -> Vec<(Text, Text), SharedAlloc<'static>> {
-    let mut asked = Vec::new_in(a());
+fn requests() -> Vec<(Text, Text)> using alloc: Alloc<'_> {
+    let mut asked = Vec::new();
     for (i, len) in [0usize, 10, 70_000, 200_000].into_iter().enumerate() {
         asked.push((
             format(a(), core::format_args!("http://127.0.0.1:8080/n/{len}/{i}")),
@@ -301,7 +334,7 @@ fn requests() -> Vec<(Text, Text), SharedAlloc<'static>> {
 }
 
 /// One run under `seed`: the requests asked at once, driven to their ends, then the oracle.
-fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
+fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> using alloc: Alloc<'_> {
     let faulty = faults.fail_one_in != 0;
     let mut sim = Sim::new(seed, faults);
     sim.name("origin.test", &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
@@ -332,7 +365,7 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
             match told {
                 Told::Event(Event::Head { status, .. }) => it.status = Some(status),
                 Told::Event(Event::Body { bytes, .. }) => {
-                    it.body.extend_from_slice(&bytes);
+                    with alloc = a().local() { it.body.extend_from_slice(&bytes) };
                     core.consumed(id, bytes.len());
                 }
                 Told::Event(Event::Done { .. }) => it.done = true,
@@ -405,8 +438,8 @@ fn faults(fail_one_in: u32) -> Faults {
 #[test]
 fn every_request_ends_once_by_its_deadline_with_the_servers_bytes() {
     for seed in 0..SEEDS {
-        must_ok(run(seed, faults(0), Plant::None), "run without faults");
-        must_ok(run(seed, faults(16), Plant::None), "run with faults");
+        must_ok(with alloc = a().local() { run(seed, faults(0), Plant::None) }, "run without faults");
+        must_ok(with alloc = a().local() { run(seed, faults(16), Plant::None) }, "run with faults");
     }
 }
 
@@ -414,7 +447,9 @@ fn every_request_ends_once_by_its_deadline_with_the_servers_bytes() {
 /// the oracle sees it fail (or end short) where it should be done.
 #[test]
 fn the_oracle_catches_a_dropped_completion() {
-    let caught = (0..SEEDS).filter(|seed| run(*seed, faults(0), Plant::DropCompletion { nth: 1 + seed % 3 }).is_err()).count();
+    let caught = (0..SEEDS).filter(|seed| {
+        with alloc = a().local() { run(*seed, faults(0), Plant::DropCompletion { nth: 1 + seed % 3 }).is_err() }
+    }).count();
     assert!(caught > 0, "a dropped receive completion went unseen under {SEEDS} seeds");
 }
 
@@ -422,7 +457,9 @@ fn the_oracle_catches_a_dropped_completion() {
 /// clock reaches no deadline it was not given), and the oracle says so.
 #[test]
 fn the_oracle_catches_a_deadline_never_armed() {
-    let caught = (0..SEEDS).filter(|seed| run(*seed, faults(0), Plant::NoDeadline).is_err()).count();
+    let caught = (0..SEEDS).filter(|seed| {
+        with alloc = a().local() { run(*seed, faults(0), Plant::NoDeadline).is_err() }
+    }).count();
     assert_eq!(u64::try_from(caught), Ok(SEEDS), "a deadline never armed went unseen");
 }
 
@@ -464,34 +501,36 @@ fn a_request_asked_after_a_long_wait_is_timed_from_its_start() {
         assert!(asked_at >= waited, "seed {seed}: the wait ended at {asked_at:?}");
         // Asked before the loop's next step, as a driver thread reads its inbox.
         core.ask(RequestId(0), Request::get(&url, a()), None);
-        let mut told = Vec::new_in(a());
-        for _ in 0..TURNS_MOST {
-            core.step(sim.now(), &mut effects);
-            while let Some(it) = core.next_told() {
-                told.push((sim.now(), it));
+        with alloc = a().local() {
+            let mut told = Vec::new();
+            for _ in 0..TURNS_MOST {
+                core.step(sim.now(), &mut effects);
+                while let Some(it) = core.next_told() {
+                    told.push((sim.now(), it));
+                }
+                if core.requests() == 0 {
+                    break;
+                }
+                sim.submit(&mut effects);
+                sim.poll(&mut done, core.deadline());
+                for completion in done.drain(..) {
+                    assert!(core.owns(completion.tag), "seed {seed}: {completion:?} is no effect of the loop's");
+                    core.complete(completion);
+                }
             }
-            if core.requests() == 0 {
-                break;
-            }
-            sim.submit(&mut effects);
-            sim.poll(&mut done, core.deadline());
-            for completion in done.drain(..) {
-                assert!(core.owns(completion.tag), "seed {seed}: {completion:?} is no effect of the loop's");
-                core.complete(completion);
-            }
+            let [(when, Told::Event(Event::Failed { request: RequestId(0), error }))] = &told[..] else {
+                panic!("seed {seed}: the request told {told:?}, not one failure");
+            };
+            assert!(
+                matches!(
+                    &error.kind,
+                    Kind::Io { step: Step::Connect, host, port: 9, why }
+                        if host.as_str() == "127.0.0.1" && said(why).contains("refused") && said(why).contains(refused_said.as_str())
+                ),
+                "seed {seed}: the request failed with {error:?}, not the refused connect"
+            );
+            assert!(*when < asked_at + SLACK, "seed {seed}: the refusal came at {when:?}, asked at {asked_at:?}");
         }
-        let [(when, Told::Event(Event::Failed { request: RequestId(0), error }))] = &told[..] else {
-            panic!("seed {seed}: the request told {told:?}, not one failure");
-        };
-        assert!(
-            matches!(
-                &error.kind,
-                Kind::Io { step: Step::Connect, host, port: 9, why }
-                    if host.as_str() == "127.0.0.1" && said(why).contains("refused") && said(why).contains(refused_said.as_str())
-            ),
-            "seed {seed}: the request failed with {error:?}, not the refused connect"
-        );
-        assert!(*when < asked_at + SLACK, "seed {seed}: the refusal came at {when:?}, asked at {asked_at:?}");
     }
 }
 
@@ -548,42 +587,44 @@ fn requests_past_the_bound_wait_and_an_askers_deadline_ends_one() {
     let within = Duration::from_secs(1);
     core.ask(RequestId(0), Request::get("http://127.0.0.1:8080/silent/0", a()), Some(within));
     core.ask(RequestId(1), Request::get("http://127.0.0.1:8080/n/3/1", a()), None);
-    let mut told = Vec::new_in(a());
-    let mut done = std::vec::Vec::new();
-    for _ in 0..TURNS_MOST {
-        core.step(sim.now(), &mut effects);
-        while let Some(it) = core.next_told() {
-            if let Told::Event(Event::Body { request, bytes }) = &it {
-                core.consumed(*request, bytes.len());
+    with alloc = a().local() {
+        let mut told = Vec::new();
+        let mut done = std::vec::Vec::new();
+        for _ in 0..TURNS_MOST {
+            core.step(sim.now(), &mut effects);
+            while let Some(it) = core.next_told() {
+                if let Told::Event(Event::Body { request, bytes }) = &it {
+                    core.consumed(*request, bytes.len());
+                }
+                told.push((sim.now(), it));
             }
-            told.push((sim.now(), it));
-        }
-        if core.requests() == 0 {
-            break;
-        }
-        sim.submit(&mut effects);
-        sim.poll(&mut done, core.deadline());
-        for completion in done.drain(..) {
-            if core.owns(completion.tag) {
-                core.complete(completion);
-            } else {
-                server.complete(completion, &mut effects);
+            if core.requests() == 0 {
+                break;
+            }
+            sim.submit(&mut effects);
+            sim.poll(&mut done, core.deadline());
+            for completion in done.drain(..) {
+                if core.owns(completion.tag) {
+                    core.complete(completion);
+                } else {
+                    server.complete(completion, &mut effects);
+                }
             }
         }
+        let first = must_some(
+            told.iter().position(|(_, it)| matches!(it, Told::TimedOut(RequestId(0)))),
+            "the first request timed out",
+        );
+        let (when, _) = &told[first];
+        assert!(*when >= within && *when < within + SLACK, "timed out at {when:?}");
+        let second = must_some(
+            told.iter().position(|(_, it)| matches!(it, Told::Event(Event::Head { request: RequestId(1), .. }))),
+            "the second was answered",
+        );
+        assert!(second > first, "the second started before the first ended: the bound was not held");
+        assert!(told.iter().any(|(_, it)| matches!(it, Told::Event(Event::Done { request: RequestId(1) }))));
+        assert_eq!(told.iter().filter(|(_, it)| matches!(it, Told::TimedOut(_))).count(), 1);
     }
-    let first = must_some(
-        told.iter().position(|(_, it)| matches!(it, Told::TimedOut(RequestId(0)))),
-        "the first request timed out",
-    );
-    let (when, _) = &told[first];
-    assert!(*when >= within && *when < within + SLACK, "timed out at {when:?}");
-    let second = must_some(
-        told.iter().position(|(_, it)| matches!(it, Told::Event(Event::Head { request: RequestId(1), .. }))),
-        "the second was answered",
-    );
-    assert!(second > first, "the second started before the first ended: the bound was not held");
-    assert!(told.iter().any(|(_, it)| matches!(it, Told::Event(Event::Done { request: RequestId(1) }))));
-    assert_eq!(told.iter().filter(|(_, it)| matches!(it, Told::TimedOut(_))).count(), 1);
 }
 
 // --- `serve`, the driver thread's loop, under the simulation's waker -----------------------
@@ -702,74 +743,77 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
         };
         (gap, asked)
     });
-    let mut posted = Vec::new_in(a());
-    let mut at = Duration::ZERO;
-    for (key, (gap, what)) in (0u64..).zip(asked.iter()) {
-        at += *gap;
-        if *gap > TIMEOUT {
-            tape.reached("a request was posted after an idle past its timeout");
-        }
-        let url = match what {
-            Asked::Answered { len } => format(a(), core::format_args!("http://127.0.0.1:8080/n/{len}/{key}")),
-            Asked::Refused => format(a(), core::format_args!("http://127.0.0.1:{REFUSED}/r/{key}")),
-        };
-        // clone: the shared inbox, the answer's sender and the address, for the other thread's act
-        let (posting, to, asking) = (Arc::clone(&shared), to.clone(), url.clone());
-        sim.wake_at(at, move || {
-            let asker = Asker::Collect { key, to: super::CollectTo::Direct(to), head: None, body: Vec::new_in(a()) };
-            posting.inbox.post(Message::Ask { id: RequestId(key), request: Request::get(&asking, a()), within: None, asker });
-        });
-        posted.push((at, *what, url));
-    }
-    drop(to);
-    // Every request has ended by then, its timeout and the simulation's latency past its post.
-    let stop_at = at + TIMEOUT + SLACK * 2;
-    // clone: the shared inbox, for the act that stops the loop
-    let stopping = Arc::clone(&shared);
-    sim.wake_at(stop_at, move || stopping.inbox.post(Message::Stop));
-    // A sleep of the loop's own past the stop: with every wake lost, the loop still turns, reads
-    // the stop and returns, so a lost wake is a late request the oracle names, never a hang.
-    let (woke, _sleeping) = chan::bounded(1);
-    shared.inbox.post(Message::Sleep { after: stop_at + TIMEOUT * 3, woke });
-    let mut core = Loop::new(client(), 0, IN_FLIGHT_MOST);
-    if fault == Fault::StaleClock {
-        core.plant(Plant::StaleClock);
-    }
-    let mut timed = Timed { sim: &mut sim, from: &from, ended: BTreeMap::new_in(a()), twice: None };
-    serve(&mut timed, core, &shared);
-    timed.stamp();
-    let Timed { ended, twice, .. } = timed;
-    if let Some(key) = twice {
-        return Err(Broke::Oracle(std::format!("request {key} told two ends")));
-    }
-    if sim.wakes_landed().parked > 0 {
-        tape.reached("a wake landed while the loop was parked");
-    }
-    let server = server.lock();
-    for (i, (at, what, url)) in (0u64..).zip(posted.iter()) {
-        let Some((when, fetched)) = ended.get(&i) else {
-            return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, never ended: {LATE}")));
-        };
-        if *when > *at + TIMEOUT + SLACK {
-            return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?}: {LATE}")));
-        }
-        match (what, fetched) {
-            (Asked::Answered { len }, Fetched::Answered { status: 200, body, .. })
-                if server.sent.get(format(a(), core::format_args!("/n/{len}/{i}")).as_str()) == Some(body) =>
-            {
-                tape.reached("a request was answered");
+    with alloc = a().local() {
+        let mut posted = Vec::new();
+        let mut at = Duration::ZERO;
+        for (key, (gap, what)) in (0u64..).zip(asked.iter()) {
+            at += *gap;
+            if *gap > TIMEOUT {
+                tape.reached("a request was posted after an idle past its timeout");
             }
-            (Asked::Refused, Fetched::Failed(error))
-                if matches!(&error.kind, Kind::Io { step: Step::Connect, port: REFUSED, why, .. } if said(why).contains("refused")) =>
-            {
-                tape.reached("a request was refused");
+            let url = match what {
+                Asked::Answered { len } => format(a(), core::format_args!("http://127.0.0.1:8080/n/{len}/{key}")),
+                Asked::Refused => format(a(), core::format_args!("http://127.0.0.1:{REFUSED}/r/{key}")),
+            };
+            // clone: the shared inbox, the answer's sender and the address, for the other thread's act
+            let (posting, to, asking) = (Arc::clone(&shared), to.clone(), url.clone());
+            sim.wake_at(at, move || {
+                let asker = Asker::Collect { key, to: super::CollectTo::Direct(to), response: None };
+                posting.inbox.post(Message::Ask { id: RequestId(key), request: Request::get(&asking, a()), within: None, asker });
+            });
+            posted.push((at, *what, url));
+        }
+        drop(to);
+        // Every request has ended by then, its timeout and the simulation's latency past its post.
+        let stop_at = at + TIMEOUT + SLACK * 2;
+        // clone: the shared inbox, for the act that stops the loop
+        let stopping = Arc::clone(&shared);
+        sim.wake_at(stop_at, move || stopping.inbox.post(Message::Stop));
+        // A sleep of the loop's own past the stop: with every wake lost, the loop still turns, reads
+        // the stop and returns, so a lost wake is a late request the oracle names, never a hang.
+        let (woke, _sleeping) = chan::bounded(1);
+        shared.inbox.post(Message::Sleep { after: stop_at + TIMEOUT * 3, woke });
+        let mut core = Loop::new(client(), 0, IN_FLIGHT_MOST);
+        if fault == Fault::StaleClock {
+            core.plant(Plant::StaleClock);
+        }
+        let mut timed = Timed { sim: &mut sim, from: &from, ended: BTreeMap::new_in(a()), twice: None };
+        serve(&mut timed, core, &shared);
+        timed.stamp();
+        let Timed { ended, twice, .. } = timed;
+        if let Some(key) = twice {
+            return Err(Broke::Oracle(std::format!("request {key} told two ends")));
+        }
+        if sim.wakes_landed().parked > 0 {
+            tape.reached("a wake landed while the loop was parked");
+        }
+        let server = server.lock();
+        for (i, (at, what, url)) in (0u64..).zip(posted.iter()) {
+            let Some((when, fetched)) = ended.get(&i) else {
+                return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, never ended: {LATE}")));
+            };
+            if *when > *at + TIMEOUT + SLACK {
+                return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?}: {LATE}")));
             }
-            (Asked::Answered { .. } | Asked::Refused, Fetched::Answered { .. } | Fetched::Failed(_) | Fetched::TimedOut) => {
-                return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?} in {fetched:?}: {WRONG}")));
+            match (what, fetched) {
+                (Asked::Answered { len }, Fetched::Answered { status: 200, body, .. })
+                    if server.sent.get(format(a(), core::format_args!("/n/{len}/{i}")).as_str())
+                        .map(|sent| sent.as_slice()) == Some(body.as_slice()) =>
+                {
+                    tape.reached("a request was answered");
+                }
+                (Asked::Refused, Fetched::Failed(error))
+                    if matches!(&error.kind, Kind::Io { step: Step::Connect, port: REFUSED, why, .. } if said(why).contains("refused")) =>
+                {
+                    tape.reached("a request was refused");
+                }
+                (Asked::Answered { .. } | Asked::Refused, Fetched::Answered { .. } | Fetched::Failed(_) | Fetched::TimedOut) => {
+                    return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?} in {fetched:?}: {WRONG}")));
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The invariant: every request posted to `serve`'s inbox at virtual time t, with a wake of its
@@ -851,7 +895,7 @@ fn silent_run(seed: u64, plant: Plant) -> Option<(Duration, Fetched<'static>)> {
     let mut sim = Sim::new(seed, faults(0));
     let shared = served(&mut sim, TIMEOUT * 3, TIMEOUT * 4);
     let (to, from) = chan::unbounded::<(u64, Fetched<'static>)>();
-    let asker = Asker::Collect { key: 0, to: super::CollectTo::Direct(to), head: None, body: Vec::new_in(a()) };
+    let asker = Asker::Collect { key: 0, to: super::CollectTo::Direct(to), response: None };
     let request = Request::get("http://127.0.0.1:8080/silent/0", a());
     shared.inbox.post(Message::Ask { id: RequestId(0), request, within: None, asker });
     let mut core = Loop::new(client(), 0, IN_FLIGHT_MOST);
@@ -875,18 +919,21 @@ fn collecting_a_full_window_resumes_reads_before_poll() {
     let [Effect::Send { .. }, Effect::Recv { tag, .. }, ..] = &effects[..] else { panic!("no receive") };
     // A single receive can deliver a window of decoded bytes before the last
     // chunk. The next receive depends on the collector's acknowledgement.
-    let mut zipped = Vec::new_in(a());
-    must_ok(
-        blaze_deflate::gzip(&body_of(crate::WINDOW), blaze_deflate::Level::Default, a(), &mut zipped),
-        "compress a window of test data",
-    );
-    let head = format(a(), core::format_args!(
-        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", zipped.len()
-    ));
     let mut wire = std::vec::Vec::new();
-    wire.extend_from_slice(head.as_bytes());
-    wire.extend_from_slice(&zipped);
-    wire.extend_from_slice(b"\r\n");
+    with alloc = a().local() {
+        let mut zipped = blaze_own::Vec::new_in(a());
+        let plain = body_of(crate::WINDOW);
+        must_ok(
+            blaze_deflate::gzip(&plain, blaze_deflate::Level::Default, a(), &mut zipped),
+            "compress a window of test data",
+        );
+        let head = format(a(), core::format_args!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", zipped.len()
+        ));
+        wire.extend_from_slice(head.as_bytes());
+        wire.extend_from_slice(&zipped);
+        wire.extend_from_slice(b"\r\n");
+    };
     assert!(wire.len() <= super::RECV_MOST);
     core.complete(Finished { tag: *tag, done: Done::Read(wire) });
     effects.clear();
@@ -924,19 +971,25 @@ fn a_request_through_the_stepped_driver_is_read_whole_through_its_answer() {
     for seed in 0..SERVED_SEEDS {
         let mut sim = Sim::new(seed, faults(0));
         let mut answer = asked_through_serve(&mut sim, "http://127.0.0.1:8080/n/10/0");
-        let (mut status, mut body, mut done) = (None, Vec::new_in(a()), false);
-        while !done {
-            match answer.next(THERE) {
-                Ok(Some(Event::Head { status: it, .. })) => status = Some(it),
-                Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
-                Ok(Some(Event::Done { .. })) => done = true,
-                other @ (Ok(Some(Event::Failed { .. }) | None) | Err(Unanswered::TimedOut { .. })) => {
-                    panic!("seed {seed}: the answer read {other:?} before its end")
+        with alloc = a().local() {
+            let mut status = None;
+            let mut body = Vec::new();
+            let mut done = false;
+            while !done {
+                match answer.next(THERE) {
+                    Ok(Some(Event::Head { status: it, .. })) => status = Some(it),
+                    Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
+                    Ok(Some(Event::Done { .. })) => done = true,
+                    other @ (Ok(Some(Event::Failed { .. }) | None) | Err(Unanswered::TimedOut { .. })) => {
+                        panic!("seed {seed}: the answer read {other:?} before its end")
+                    }
                 }
             }
+            let expected = body_of(10);
+            assert_eq!(status, Some(200), "seed {seed}");
+            assert_eq!(body, expected, "seed {seed}");
+            assert!(matches!(answer.next(THERE), Ok(None)), "seed {seed}: the answer read past its end");
         }
-        assert_eq!((status, body), (Some(200), body_of(10)), "seed {seed}");
-        assert!(matches!(answer.next(THERE), Ok(None)), "seed {seed}: the answer read past its end");
     }
 }
 
@@ -975,22 +1028,25 @@ fn a_peer_that_closes_mid_response_is_the_typed_error() {
     for seed in 0..SERVED_SEEDS {
         let mut sim = Sim::new(seed, faults(0));
         let mut answer = asked_through_serve(&mut sim, "http://127.0.0.1:8080/cut/1000/0");
-        let mut body = Vec::new_in(a());
-        let failed = loop {
-            match answer.next(THERE) {
-                Ok(Some(Event::Head { status: 200, .. })) => {}
-                Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
-                Ok(Some(Event::Failed { error, .. })) => break error,
-                other @ (Ok(Some(Event::Head { .. } | Event::Done { .. }) | None) | Err(Unanswered::TimedOut { .. })) => {
-                    panic!("seed {seed}: the answer read {other:?}, not the failure of a body cut short")
+        with alloc = a().local() {
+            let mut body = Vec::new();
+            let failed = loop {
+                match answer.next(THERE) {
+                    Ok(Some(Event::Head { status: 200, .. })) => {}
+                    Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
+                    Ok(Some(Event::Failed { error, .. })) => break error,
+                    other @ (Ok(Some(Event::Head { .. } | Event::Done { .. }) | None) | Err(Unanswered::TimedOut { .. })) => {
+                        panic!("seed {seed}: the answer read {other:?}, not the failure of a body cut short")
+                    }
                 }
-            }
-        };
-        assert!(
-            matches!(&failed.kind, Kind::Io { step: Step::Body, host, port: 8080, .. } if host.as_str() == "127.0.0.1"),
-            "seed {seed}: it failed with {failed:?}"
-        );
-        assert!(body.len() <= 500 && body_of(1000).starts_with(&body), "seed {seed}: it read {} bytes of the half sent", body.len());
+            };
+            assert!(
+                matches!(&failed.kind, Kind::Io { step: Step::Body, host, port: 8080, .. } if host.as_str() == "127.0.0.1"),
+                "seed {seed}: it failed with {failed:?}"
+            );
+            let expected = body_of(1000);
+            assert!(body.len() <= 500 && expected.starts_with(&body), "seed {seed}: it read {} bytes of the half sent", body.len());
+        }
     }
 }
 

@@ -8,7 +8,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
-use blaze_own::{Alloc, DropWith, LinearGuard, String, cap};
+use blaze_own::{Alloc, String, cap};
 
 use crate::{Limits, ReadError, WriteError, WriteOptions, read, write, write_into};
 
@@ -84,8 +84,7 @@ pub fn write_typed_with<'a, T: ToValue<Alloc<'a>> + ?Sized>(
     options: WriteOptions,
 ) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
     let v = value.to_value(alloc);
-    let storage = alloc;
-    let mut text = LinearGuard::new(cap::String::new(), move |text| text.drop_with(storage));
+    let mut text = cap::String::new();
     write_into(&v, &mut text, options)?;
-    Ok(LinearGuard::dismiss(text))
+    Ok(text)
 }

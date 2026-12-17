@@ -7,7 +7,7 @@ use core::fmt;
 use core::iter::repeat_n;
 
 use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
-use blaze_own::{Alloc, CollectIn, DropWith, LinearGuard, String, Vec, cap};
+use blaze_own::{Alloc, DropWith, String, Vec, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
@@ -26,25 +26,41 @@ fn heap() -> Alloc<'static> {
 type V = Value<Alloc<'static>>;
 
 /// A plain struct for the typed shortcuts.
-struct Run<A: Allocator> {
-    suite: String<A>,
+struct Run<'a> {
+    suite: String<Alloc<'a>>,
     timeout: u32,
-    ids: Option<Vec<u64, A>>,
+    ids: Option<cap::Vec<u64>>,
 }
 
-impl<A: Allocator + Clone> FromValue<A> for Run<A> {
-    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        if let Some(ids) = self.ids.take() {
+            ids.drop_with(*self.suite.allocator());
+        }
+    }
+}
+
+impl<'a> FromValue<Alloc<'a>> for Run<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
         c.fields(|f| {
-            Ok(Self {
-                suite: f.take("suite")?,
-                timeout: f.take("timeout")?,
-                ids: f.take_opt("ids")?,
-            })
+            let suite = f.take("suite")?;
+            let timeout = f.take("timeout")?;
+            let ids = match f.cursor_opt("ids")? {
+                Some(field) if !field.is_null() => with alloc = *c.alloc() {
+                    let mut ids = cap::Vec::new();
+                    for index in 0..field.list()?.len() {
+                        ids.push(field.index(index)?.get::<u64>()?);
+                    }
+                    Some(ids)
+                },
+                Some(_) | None => None,
+            };
+            Ok(Self { suite, timeout, ids })
         })
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Run<A> {
+impl<A: Allocator + Clone> ToValue<A> for Run<'_> {
     fn to_value(&self, alloc: A) -> Value<A> {
         Value::record(alloc)
             .field("suite", &self.suite)
@@ -81,15 +97,18 @@ fn some<T>(value: Option<T>) -> T {
 fn typed_shortcuts_read_strictly_and_write() {
     use crate::{FromJsonError, from_slice_in, to_string_of_in};
 
-    let read = |bytes: &[u8]| from_slice_in::<Run<Alloc<'static>>, Alloc<'static>>(bytes, Limits::SHIPPED, heap());
+    let read = |bytes: &[u8]| from_slice_in::<Run<'static>, Alloc<'static>>(bytes, Limits::SHIPPED, heap());
     let run = ok(read(br#"{"suite": "unit", "timeout": 30}"#));
     let a = heap();
-    let compact = ok(with alloc = a { crate::to_string(&run) });
-    let compact = LinearGuard::new(compact, |s: cap::String| s.drop_with(a));
-    let pretty = ok(with alloc = a { crate::to_string_pretty(&run) });
-    let pretty = LinearGuard::new(pretty, |s: cap::String| s.drop_with(a));
-    assert_eq!(compact.as_str(), ok(to_string_of_in(&run, WriteOptions::COMPACT, a)).as_str());
-    assert_eq!(pretty.as_str(), ok(to_string_of_in(&run, WriteOptions::PRETTY, a)).as_str());
+    with alloc = a {
+        let compact = ok(crate::to_string(&run));
+        let pretty = ok(crate::to_string_pretty(&run));
+        assert_eq!(compact.as_str(), ok(to_string_of_in(&run, WriteOptions::COMPACT, a)).as_str());
+        assert_eq!(pretty.as_str(), ok(to_string_of_in(&run, WriteOptions::PRETTY, a)).as_str());
+    };
+    let populated = ok(read(br#"{"suite":"unit","timeout":30,"ids":[1,2]}"#));
+    assert_eq!(populated.ids.as_ref().map(|ids| ids.as_slice()), Some([1, 2].as_slice()));
+    assert!(matches!(read(br#"{"suite":"unit","timeout":30,"ids":[1,false]}"#), Err(FromJsonError::Shape(_))));
     assert_eq!((run.suite.as_str(), run.timeout, run.ids.is_none()), ("unit", 30, true));
     assert_eq!(ok(to_string_of_in(&run, WriteOptions::COMPACT, heap())).as_str(), r#"{"suite":"unit","timeout":30}"#);
     assert_eq!(
@@ -143,8 +162,7 @@ fn values_read_as_written() {
         .entry("c", V::empty_array(heap()))
         .build();
     assert_eq!(v, expected);
-    let keys = some(v.as_map()).iter().map(|(k, _)| k).collect_in(heap());
-    assert_eq!(keys.as_slice(), ["a", "b", "c"], "the text's order");
+    assert!(some(v.as_map()).iter().map(|(k, _)| k).eq(["a", "b", "c"]), "the text order");
     assert_eq!(read("0"), V::Int(Int::from_u64(0)));
     assert_eq!(read("-0.0").as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
     assert_eq!(read("1E+2").as_f64(), Some(100.0));
@@ -409,7 +427,7 @@ fn custom_base64_symbols_cannot_break_json_strings() {
     const NUL: Alphabet = Alphabet::new(b"\0BCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
     // Symbols 0, 1, 2, 0 followed by a full chunk boundary and a padded tail.
     let bytes = [0, 16, 128].into_iter().chain([0; 46]);
-    let value = V::Bytes(blaze_own::Vec::from_iter_in(bytes, heap()));
+    let value = V::Bytes(Vec::from_iter_in(bytes, heap()));
     let options = |alphabet: &'static Alphabet| WriteOptions {
         bytes: BytesAs::Base64(Engine::new(alphabet, Padding::Padded)),
         ..WriteOptions::COMPACT
@@ -457,24 +475,26 @@ fn what_json_cannot_say_is_refused_by_path() {
 fn the_reader_streams_events() {
     let text = br#"{"a": [1, "x\n"], "b": "y"}"#;
     let mut reader = ok(Reader::new_in(text, Limits::SHIPPED, heap()));
-    let mut seen = Vec::new_in(heap());
-    while let Some(item) = ok(reader.next()) {
-        let shown = match item.event {
-            Event::Key(k) | Event::Text(k) => {
-                let suffix = if k.as_plain().is_some() { "" } else { "*" };
-                blaze_own::text::format(heap(), core::format_args!("{}:{}{suffix}", item.at, k.raw()))
-            }
-            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) |
-            Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => {
-                blaze_own::text::format(heap(), core::format_args!("{}:{:?}", item.at, item.event))
-            }
-        };
-        seen.push(shown);
-    }
-    assert_eq!(
-        seen.as_slice(),
-        ["0:StartMap", "1:a", "6:StartList", "7:Int(Int(NonNegative(1)))", "10:x\\n*", "15:EndList", "18:b", "23:y", "26:EndMap"]
-    );
+    with alloc = heap() {
+        let mut seen = cap::Vec::new();
+        while let Some(item) = ok(reader.next()) {
+            let shown = match item.event {
+                Event::Key(k) | Event::Text(k) => {
+                    let suffix = if k.as_plain().is_some() { "" } else { "*" };
+                    blaze_own::text::format(heap(), core::format_args!("{}:{}{suffix}", item.at, k.raw()))
+                }
+                Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) |
+                Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => {
+                    blaze_own::text::format(heap(), core::format_args!("{}:{:?}", item.at, item.event))
+                }
+            };
+            seen.push(shown);
+        }
+        assert_eq!(
+            seen.as_slice(),
+            ["0:StartMap", "1:a", "6:StartList", "7:Int(Int(NonNegative(1)))", "10:x\\n*", "15:EndList", "18:b", "23:y", "26:EndMap"]
+        );
+    };
 }
 
 #[test]
@@ -509,7 +529,7 @@ fn draw_value(tape: &Tape, depth: u32) -> V {
         4 => Value::Text(String::from_str_in(&tape.text(0..=8, "text"), heap())),
         5 => {
             let items = tape.vec(0..=4, "list", |t| draw_value(t, depth - 1));
-            Value::List(blaze_own::Vec::from_iter_in(items, heap()))
+            V::array_from(items, heap())
         }
         _ => {
             let mut map = Map::new_in(heap());
@@ -523,11 +543,11 @@ fn draw_value(tape: &Tape, depth: u32) -> V {
 
 /// `value` as JSON in `options`, through the planted writer.
 fn written(value: &V, options: WriteOptions, plant: impl Planted<JsonPlant>) -> Result<TestString, Broken<TripBroken>> {
-    let a = heap();
-    let out = with alloc = a { to_string_planted(value, options, plant) }
-        .map_err(|e| Broken::Harness(blaze_own::text::format(heap(), core::format_args!("{e}")).as_str().into()))?;
-    let out = LinearGuard::new(out, |s: cap::String| s.drop_with(a));
-    Ok(String::from_str_in(out.as_str(), heap()))
+    with alloc = heap() {
+        let out = to_string_planted(value, options, plant)
+            .map_err(|e| Broken::Harness(blaze_own::text::format(heap(), core::format_args!("{e}")).as_str().into()))?;
+        Ok(String::from_str_in(out.as_str(), heap()))
+    }
 }
 
 /// read(write(v)) == v in both styles, and the events copied through the writer give the

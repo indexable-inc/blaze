@@ -25,16 +25,18 @@ pub fn to_vec_in<A: Allocator, B: Allocator + Copy>(value: &Value<A>, alloc: B) 
 /// `value`'s deterministic CBOR appended to `out`; the walk's stack and each map's key order
 /// are kept in `scratch`. Every `Value` has a CBOR form, so this cannot fail.
 pub fn write_into<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Value<A>, out: &mut Vec<u8, B>, scratch: S) {
-    write_into_planted(value, out, scratch, NoPlant);
+    write_into_planted(value, scratch, NoPlant, |head, payload| {
+        head.append(out, payload);
+    });
 }
 
-/// [`write_into`] with its plant seam: `plant` is [`NoPlant`] where it ships and a
+/// Send each encoded head and payload to `append`. Pass [`NoPlant`] in production and a
 /// [`CborPlant`] under the round trip's control (D165).
-pub fn write_into_planted<A: Allocator, B: Allocator, S: Allocator + Clone>(
+pub fn write_into_planted<A: Allocator, S: Allocator + Clone>(
     value: &Value<A>,
-    out: &mut Vec<u8, B>,
     scratch: S,
     plant: impl Planted<CborPlant>,
+    mut append: impl FnMut(Head, &[u8]),
 ) {
     // A text key's encoding is its length's head then its bytes, and heads grow with the
     // length: the encodings' bytewise order is the shorter key first, then bytes.
@@ -43,7 +45,7 @@ pub fn write_into_planted<A: Allocator, B: Allocator, S: Allocator + Clone>(
         true => Order::Sorted,
     };
     for (head, payload) in chunks(value, order, scratch) {
-        head.append(out, payload);
+        append(head, payload);
     }
 }
 

@@ -330,15 +330,15 @@ impl Verified {
 
     /// The caller's explicit ask, never a read's: every record's CRC-32C evaluated against its
     /// bytes as they lie now, naming each that changed on the disk after its proof was made.
-    /// Findings go to `out`, the caller's list in its allocator.
-    pub(crate) fn scrub_into<B: Allocator>(&self, out: &mut Vec<Corrupt, B>) {
-        self.scrub_from(0, u64::MAX, out);
+    /// Report findings in index order.
+    pub(crate) fn scrub_into(&self, report: impl FnMut(Corrupt)) {
+        self.scrub_from(0, u64::MAX, report);
     }
 
     /// [`Verified::scrub_into`] from entry `from`, stopping after the entry that takes the payload
     /// bytes walked to `budget` or more (at least one entry): the background pass's slice
-    /// (store-next.md). Findings go to `out`; returns the next entry and the bytes walked.
-    pub(crate) fn scrub_from<B: Allocator>(&self, from: usize, budget: u64, out: &mut Vec<Corrupt, B>) -> (usize, u64) {
+    /// (store-next.md). Returns the next entry and the bytes walked.
+    pub(crate) fn scrub_from(&self, from: usize, budget: u64, mut report: impl FnMut(Corrupt)) -> (usize, u64) {
         let run = self.run();
         let count = self.seg.count.widen_to::<usize>();
         let mut walked = 0u64;
@@ -347,23 +347,22 @@ impl Verified {
             if i > from && walked >= budget {
                 break;
             }
-            let len = self.scrub_entry(row, out);
+            let len = self.scrub_entry(row, &mut report);
             walked = walked.saturating_add(u64::from(len)).saturating_add(ENTRY.widen_to::<u64>());
             i += 1;
         }
         (i, walked)
     }
 
-    /// One entry of the index checked against its payload's CRC-32C, a finding to `out` when
-    /// it fails.
-    fn scrub_entry<B: Allocator>(&self, row: &[u8], out: &mut Vec<Corrupt, B>) -> u32 {
+    /// Check one index entry against its payload's CRC-32C and report any failure.
+    fn scrub_entry(&self, row: &[u8], report: &mut impl FnMut(Corrupt)) -> u32 {
         let entry = match Entry::decode(row) {
             Ok(entry) => entry,
             Err(what) => {
                 // The row is exactly ENTRY bytes. Even a damaged place leaves the
                 // key and declared length available for reporting and accounting.
                 let raw = Entry::read(row);
-                out.push(Corrupt { key: Key(raw.key), pack: self.file.share(), what: CorruptWhy::Entry(what) });
+                report(Corrupt { key: Key(raw.key), pack: self.file.share(), what: CorruptWhy::Entry(what) });
                 return raw.len;
             }
         };
@@ -373,7 +372,7 @@ impl Verified {
             && entry.at % ALIGN == 0
             && entry.at.checked_add(u64::from(entry.len)).is_some_and(|end| end <= self.seg.index_at);
         let Some(payload) = self.checked_payload(&entry).filter(|_| valid_span) else {
-            out.push(Corrupt {
+            report(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),
                 what: CorruptWhy::Entry("a rotted index entry's payload span lies outside the segment's payload area"),
@@ -381,7 +380,7 @@ impl Verified {
             return entry.len;
         };
         if record_crc(&entry.key, entry.tag, payload) != entry.crc {
-            out.push(Corrupt {
+            report(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),
                 what: CorruptWhy::Crc { len: entry.len, at: entry.at, crc: entry.crc },
@@ -417,18 +416,20 @@ mod tests {
         );
         assert_eq!(bytes.len(), swapped.len());
         let at = must_ok(usize::try_from(desc.index_at), "index offset");
-        let mut duplicate = bytes.clone();
-        duplicate.copy_within(at..at + 32, at + ENTRY);
-        let mut overlap = bytes.clone();
-        overlap.copy_within(at + 32..at + 40, at + ENTRY + 32);
-        for boot in [Boot(1), Boot(2)] {
-            let prove = |data: &[u8]| {
-                let file = must_some(FileName::new("seg"), "segment file name");
-                Verified::from_row(Unverified::new(seg, file, Mapping::copy(data)), boot)
-            };
-            assert!(matches!(prove(&bytes), Ok(Ok(_))));
-            for bad in [&swapped, &duplicate, &overlap] {
-                assert!(matches!(prove(bad), Err(StoreError::Layout { .. })));
+        with (alloc = super::sidecar::SIDECAR_OWNER.handle()) {
+            let mut duplicate = blaze_own::cap::Vec::from_slice(bytes.as_slice());
+            duplicate.copy_within(at..at + 32, at + ENTRY);
+            let mut overlap = blaze_own::cap::Vec::from_slice(bytes.as_slice());
+            overlap.copy_within(at + 32..at + 40, at + ENTRY + 32);
+            for boot in [Boot(1), Boot(2)] {
+                let prove = |data: &[u8]| {
+                    let file = must_some(FileName::new("seg"), "segment file name");
+                    Verified::from_row(Unverified::new(seg, file, Mapping::copy(data)), boot)
+                };
+                assert!(matches!(prove(&bytes), Ok(Ok(_))));
+                for bad in [swapped.as_slice(), duplicate.as_slice(), overlap.as_slice()] {
+                    assert!(matches!(prove(bad), Err(StoreError::Layout { .. })));
+                }
             }
         }
     }

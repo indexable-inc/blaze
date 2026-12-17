@@ -9,9 +9,9 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{Erased, String, Vec, cap, replace_linear};
+use blaze_own::{Erased, String, cap, replace_linear};
 
-use crate::{Map, Step, Value, path::write_step};
+use crate::{ArrayBuilder, Map, Step, Value, path::write_step};
 use crate::map::{INITIAL_ITEMS, MapBuildError, MapBuilder};
 
 /// The order a walk visits a map's entries in.
@@ -44,9 +44,15 @@ pub enum Visit<'v, A: Allocator> {
     EndMap(usize),
 }
 
-enum Frame<'v, A: Allocator> {
-    List { items: &'v Vec<Value<A>, A>, next: usize },
-    Map { map: &'v Map<A>, next: usize },
+enum Container<'v, A: Allocator> {
+    List(&'v [Value<A>]),
+    Map(&'v Map<A>),
+}
+
+// Keep the shared cursor outside the enum so a null slice pointer can tag a map.
+struct Frame<'v, A: Allocator> {
+    container: Container<'v, A>,
+    next: usize,
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
@@ -89,11 +95,13 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
     pub fn path_after<W: fmt::Write + ?Sized>(&self, out: &mut W, mut before: bool) -> fmt::Result {
         // In length-first order the permutation stack concatenates the open maps in path order.
         let mut perm = 0usize;
-        for frame in self.stack.as_slice() {
-            let step = match frame {
-                Frame::List { next: 0, .. } | Frame::Map { next: 0, .. } => continue,
-                Frame::List { next, .. } => Step::Index(*next - 1),
-                Frame::Map { map, next } => {
+        for Frame { container, next } in self.stack.as_slice() {
+            if *next == 0 {
+                continue;
+            }
+            let step = match container {
+                Container::List(_) => Step::Index(*next - 1),
+                Container::Map(map) => {
                     let (key, _) = self.entry(*map, perm, *next - 1).ok_or(fmt::Error)?;
                     if self.order == Order::LengthFirst {
                         perm += map.len();
@@ -119,7 +127,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
         match value {
             Value::List(list) => {
                 with alloc = storage.handle() {
-                    self.stack.push(Frame::List { items: list, next: 0 });
+                    self.stack.push(Frame { container: Container::List(list.as_slice()), next: 0 });
                 }
                 Visit::StartList(list.as_slice())
             }
@@ -135,7 +143,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
                         let (_, indices) = self.indices.as_mut_slice().split_at_mut(perm);
                         indices.sort_unstable_by_key(|&i| map.entry_at(i).map(|(key, _)| (key.len(), key)));
                     }
-                    self.stack.push(Frame::Map { map, next: 0 });
+                    self.stack.push(Frame { container: Container::Map(map), next: 0 });
                 }
                 Visit::StartMap(map)
             }
@@ -153,9 +161,10 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
             return Some(self.open(value));
         }
         let order = self.order;
-        let (visit, pending) = match self.stack.as_mut_slice().last_mut()? {
-            Frame::List { items, next } => {
-                let items: &'v Vec<Value<A>, A> = *items;
+        let Frame { container, next } = self.stack.as_mut_slice().last_mut()?;
+        let (visit, pending) = match container {
+            Container::List(items) => {
+                let items: &'v [Value<A>] = *items;
                 match items.get(*next) {
                     Some(item) => {
                         *next += 1;
@@ -164,7 +173,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
                     None => (Visit::EndList(items.len()), None),
                 }
             }
-            Frame::Map { map, next } => {
+            Container::Map(map) => {
                 let map: &'v Map<A> = *map;
                 let entry = match order {
                     Order::Insertion => map.entry_at(*next),
@@ -186,7 +195,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
         match pending {
             Some(value) => self.pending = Some(value),
             None => {
-                if let Some(Frame::Map { map, .. }) = self.stack.pop() {
+                if let Some(Frame { container: Container::Map(map), .. }) = self.stack.pop() {
                     if order == Order::LengthFirst {
                         self.indices.truncate(self.indices.len() - map.len());
                     }
@@ -197,8 +206,8 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
     }
 }
 
-enum Open<A: Allocator> {
-    List(Vec<Value<A>, A>),
+enum Open<A: Allocator + Clone> {
+    List(ArrayBuilder<A>),
     /// A map and the key whose value is due, if one is.
     Map(MapBuilder<A>, Option<String<A>>),
 }
@@ -263,7 +272,7 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
         match self.open.as_mut_slice().last_mut() {
             None => self.root = Root::Whole(value),
             Some(Open::List(list)) => {
-                if list.try_push(value).is_err() {
+                if list.try_push_value(value).is_err() {
                     self.root = Root::AllocFailed;
                 }
             }
@@ -281,7 +290,7 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
 
     pub fn start_list(&mut self, capacity: usize) {
         if self.value_due() {
-            let list = Vec::try_with_capacity_in(capacity.min(INITIAL_ITEMS), self.alloc.clone());
+            let list = ArrayBuilder::try_with_capacity(capacity.min(INITIAL_ITEMS), self.alloc.clone());
             self.start(list.map(Open::List));
         }
     }
@@ -355,7 +364,7 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
             return;
         }
         let value = match self.open.pop() {
-            Some(Open::List(list)) => Value::List(list),
+            Some(Open::List(list)) => list.build(),
             Some(Open::Map(map, None)) => match map.finish() {
                 Ok(map) => Value::Map(map),
                 Err(error) => {

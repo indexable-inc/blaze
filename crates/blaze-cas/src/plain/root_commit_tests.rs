@@ -17,6 +17,7 @@ use blaze_core::{
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::Frame;
+use blaze_own::{Alloc, cap};
 
 use super::{
     core::{PlainConfig, TAGS},
@@ -74,13 +75,15 @@ fn process(sim: Sim, n: u64, plant: LentPlant, root: &Frame) -> Store<'_> {
 
 /// One command: the records of `range` put, the root `last` set to name them, one commit.
 fn command(lent: &Store<'_>, range: core::ops::Range<u32>) -> Result<(), super::lent::LentError> {
-    let mut keys = Vec::new();
-    for n in range {
-        lent.put(&key(n), Namespace::LOCAL, TAG, &value(n))?;
-        keys.push(key(n));
+    with alloc = Alloc::of(*lent.alloc()) {
+        let mut keys = cap::Vec::new();
+        for n in range {
+            lent.put(&key(n), Namespace::LOCAL, TAG, &value(n))?;
+            keys.push(key(n));
+        }
+        lent.root(ROOT, &keys)?;
+        lent.commit().map(|_| ())
     }
-    lent.root(ROOT, &keys)?;
-    lent.commit().map(|_| ())
 }
 
 #[test]
@@ -152,12 +155,14 @@ fn one_edit_commits_only_the_new_leaf_index_and_root() {
         for (slot, index) in indexes.iter_mut().enumerate() {
             let start = must_ok(u32::try_from(slot), "slot") * width;
             let count = if slot == 0 { 1 } else { width };
-            let mut keys = Vec::new_in(&root);
-            for n in start..start + count {
-                must_ok(store.put(key(n), Namespace::LOCAL, TAG, &value(n)), "put leaf");
-                keys.push(key(n));
+            with alloc = Alloc::of(&root) {
+                let mut keys = cap::Vec::with_capacity(blaze_int::idx(count));
+                for n in start..start + count {
+                    must_ok(store.put(key(n), Namespace::LOCAL, TAG, &value(n)), "put leaf");
+                    keys.push(key(n));
+                }
+                *index = must_ok(store.index(&keys), "index");
             }
-            *index = must_ok(store.index(&keys), "index");
         }
         let standing = must_ok(store.root_through("shared", &indexes[1..], ROOT_LIFE_NS), "shared root");
         let original = must_ok(store.root_through(ROOT, &indexes, ROOT_LIFE_NS), "root");

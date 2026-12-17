@@ -6,6 +6,27 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use allocator-scoped capability vectors for traversal scratch space and test models.",
+      "mechanism": "Scope pointer, field, lossy decoding and copy stacks to their allocator. Build lists directly in ArrayBuilder and accumulate lossy metadata in Decoded. Compare test iterators directly or use capability vectors with owned failure diagnostics. Retain explicit teardown for the boxed capability vector.",
+      "files": [
+        "crates/blaze-data/src/builder.rs",
+        "crates/blaze-data/src/frame_types_tests.rs",
+        "crates/blaze-data/src/lossy.rs",
+        "crates/blaze-data/src/lossy_tests.rs",
+        "crates/blaze-data/src/path.rs",
+        "crates/blaze-data/src/pointer.rs",
+        "crates/blaze-data/src/reflect.rs",
+        "crates/blaze-data/src/std_types.rs",
+        "crates/blaze-data/src/tests.rs",
+        "crates/blaze-data/src/traits.rs",
+        "crates/blaze-data/src/value.rs",
+        "crates/blaze-data/src/walk.rs"
+      ]
+    },
+    {
+      "pr": null,
       "lane": "H546",
       "severity": "P2",
       "summary": "Save eight bytes per path link, cursor, walk frame, pointer decoder and parsed JSONPath step on 64-bit targets.",
@@ -179,6 +200,7 @@
     "notes": "Canonical format-neutral Value/Cursor/Reflect/Map data model shared by 40+ workspace crates; single-crate and (blaze-state, blaze-data) tuple audits complete (#3909, #3935)."
   },
   "conclusions": [
+    "H555 static review only. Public vector payloads, typed conversions and the blaze-state JSONPath result keep their allocator-bearing representation. No builds or tests ran.",
     "H546 static review only on 64-bit targets. At goes from 40 to 32 bytes, Cursor with blaze_own::Alloc from 64 to 56, walk Frame from 32 to 24, UnescapedBytes from 32 to 24, Selector from 40 to 32 and its enclosing PathStep from 48 to 40. No internal macro calls remained outside the exported definitions and documentation. Public signatures are unchanged. No builds or tests ran.",
     "Map equality is order-independent, Value float equality preserves bit patterns including -0.0 vs +0.0, and CBOR canonicalizes NaNs; archived unknown-field metadata in blaze-state aligns with these semantics (#3935).",
     "Strict decoding, nested cursor validation, lossy child unknown-field rejection, bounded JSONPath queues, iterative Value clone, and non-allocating drop are verified by construction (#3909, #3935).",

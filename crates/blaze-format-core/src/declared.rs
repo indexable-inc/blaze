@@ -114,8 +114,9 @@ pub struct Reflected<S>(core::marker::PhantomData<S>);
 impl<S: 'static> Reflected<S> {
     pub const COUNT: usize = TypeId::of::<S>().fields(0);
 
-    /// A missing field must fail the declaration before its offset enters the schema.
-    pub(crate) const fn checked_offset<const N: usize>(name: &str) -> usize {
+    /// Use with `N = Self::COUNT` in a record's schema constants. A missing field
+    /// must fail the declaration before its offset enters the schema.
+    pub const fn checked_offset<const N: usize>(name: &str) -> usize {
         let offset = Self::offset::<N>(name);
         assert!(offset != usize::MAX, "missing reflected field");
         offset

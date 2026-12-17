@@ -97,6 +97,8 @@ mod schema;
 mod verified;
 mod writer;
 #[cfg(test)]
+mod test_writer;
+#[cfg(test)]
 mod verified_tests;
 #[cfg(test)]
 mod writer_tests;

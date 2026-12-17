@@ -67,11 +67,12 @@ impl<A: Allocator + Clone> Plain<A> {
 
         self.reset_commit();
         self.direct_extent = Some((key, loc));
-        if self.cfg.reads.contains(&seg.namespace) {
-            let store_alloc = blaze_own::Erased::new(&self.alloc);
-            with (alloc = store_alloc.handle()) {
+        let owner = blaze_own::Erased::new(&self.alloc);
+        with alloc = owner.handle() {
+            if self.cfg.reads.contains(&seg.namespace) {
                 self.committed_in_commit.push((seg.namespace, key.0));
             }
+            self.pending_extents.push((key, loc));
         }
 
         let mut roots = self.alloc_vec();
@@ -80,7 +81,6 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let mut segs = self.alloc_vec();
         segs.push(ReadySegment { seg, file: self.segment_file(seg.id), written: true, staged: Some(temp) });
-        self.pending_extents.push((key, loc));
         self.start_flip(Change::Commit { scope: CommitScope::PayloadsOnly, segs, started_ns, roots }, effects);
     }
 }

@@ -21,7 +21,7 @@ use core::net::SocketAddr;
 use std::time::Instant;
 
 use blaze_own::{
-    DropWith, FixedString, FixedVec, LinearGuard, SharedAlloc, String, Vec,
+    FixedString, FixedVec, SharedAlloc, String, Vec,
     cap::{self, BTreeMap, VecDeque},
     replace_linear,
 };
@@ -275,11 +275,12 @@ pub struct Endpoint<'a> {
 
 impl Drop for Endpoint<'_> {
     fn drop(&mut self) {
-        let grant = self.alloc.local();
-        let _conns = LinearGuard::new(replace_linear(&mut self.conns, BTreeMap::new()), |v| v.drop_with(grant));
-        let _handles = LinearGuard::new(replace_linear(&mut self.handles, BTreeMap::new()), |v| v.drop_with(grant));
-        let _transmits = LinearGuard::new(replace_linear(&mut self.transmits, VecDeque::new()), |v| v.drop_with(grant));
-        replace_linear(&mut self.events, VecDeque::new()).drop_with(grant);
+        with alloc = self.alloc.local() {
+            let _conns = replace_linear(&mut self.conns, BTreeMap::new());
+            let _handles = replace_linear(&mut self.handles, BTreeMap::new());
+            let _transmits = replace_linear(&mut self.transmits, VecDeque::new());
+            let _events = replace_linear(&mut self.events, VecDeque::new());
+        }
     }
 }
 
@@ -300,11 +301,12 @@ impl<'a> Cx<'_, 'a> {
 
 impl Drop for Conn<'_> {
     fn drop(&mut self) {
-        let grant = self.alloc.local();
-        let _name = LinearGuard::new(replace_linear(&mut self.server_name, cap::String::new()), |v| v.drop_with(grant));
-        let _streams = LinearGuard::new(replace_linear(&mut self.streams, BTreeMap::new()), |v| v.drop_with(grant));
-        let _sessions = LinearGuard::new(replace_linear(&mut self.sessions, BTreeMap::new()), |v| v.drop_with(grant));
-        replace_linear(&mut self.acking, BTreeMap::new()).drop_with(grant);
+        with alloc = self.alloc.local() {
+            let _name = replace_linear(&mut self.server_name, cap::String::new());
+            let _streams = replace_linear(&mut self.streams, BTreeMap::new());
+            let _sessions = replace_linear(&mut self.sessions, BTreeMap::new());
+            let _acking = replace_linear(&mut self.acking, BTreeMap::new());
+        }
     }
 }
 
@@ -730,24 +732,23 @@ impl<'a> Endpoint<'a> {
         name: &str,
         connect: Option<Connect<'a>>,
     ) -> Result<ConnId, Error<'a>> {
-        let alloc = self.alloc;
+        let shared = self.alloc;
         let Some(client) = self.client.as_mut() else {
             let step = if connect.is_some() { Step::Connect } else { Step::Config };
-            return Err(error(alloc, Some(to), step, format_args!("this endpoint was made without a ClientConfig")));
+            return Err(error(shared, Some(to), step, format_args!("this endpoint was made without a ClientConfig")));
         };
         let step = if connect.is_some() { Step::Connect } else { Step::Handshake };
-        let (seed, now) = handshake(alloc, to, step)?;
+        let (seed, now) = handshake(shared, to, step)?;
         let (config, pin_check) = client.connection()?;
-        let copied = with alloc = alloc.local() { cap::String::try_from_str(name) };
-        let server_name = LinearGuard::new(
-            copied.map_err(|why| error(alloc, Some(to), step, format_args!("cannot store server name: {why:?}")))?,
-            |v| v.drop_with(alloc.local()),
-        );
-        let ticket = client.tickets.take(name);
-        let (handle, quic) = self.quic
-            .connect(self.now, config, to, name, ticket.as_ref().map(|it| it.data()), seed, now)
-            .map_err(|why| error(alloc, Some(to), Step::Handshake, format_args!("{why}")))?;
-        self.add(handle, quic, to, LinearGuard::dismiss(server_name), Side::Client, connect, pin_check)
+        with alloc = shared.local() {
+            let server_name = cap::String::try_from_str(name)
+                .map_err(|why| error(shared, Some(to), step, format_args!("cannot store server name: {why:?}")))?;
+            let ticket = client.tickets.take(name);
+            let (handle, quic) = self.quic
+                .connect(self.now, config, to, name, ticket.as_ref().map(|it| it.data()), seed, now)
+                .map_err(|why| error(shared, Some(to), Step::Handshake, format_args!("{why}")))?;
+            self.add(handle, quic, to, server_name, Side::Client, connect, pin_check)
+        }
     }
 
     fn add(

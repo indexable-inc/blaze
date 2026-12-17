@@ -5,9 +5,9 @@
 use core::alloc::Allocator;
 use core::{cmp::Ordering, fmt, ops::ControlFlow};
 
-use blaze_own::{Erased, LinearGuard, String, Vec, cap};
+use blaze_own::{Erased, String, Vec, cap};
 
-use crate::{Map, Order, Visit, Walk, map::MapCopy};
+use crate::{ArrayBuilder, Map, Order, Visit, Walk, map::MapCopy};
 
 /// An integer as written: any `u64` or any `i64`, one representation per number (a
 /// non-negative one is always held as `u64`), so equality is the numbers' equality.
@@ -158,8 +158,8 @@ pub enum Value<A: Allocator> {
     Map(Map<A>),
 }
 
-enum CopyFrame<'v, A: Allocator, B: Allocator> {
-    List(&'v [Value<A>], Vec<Value<B>, B>),
+enum CopyFrame<'v, A: Allocator, B: Allocator + Clone> {
+    List(&'v [Value<A>], ArrayBuilder<B>),
     Map(MapCopy<'v, A, B>, &'v str),
 }
 
@@ -369,67 +369,63 @@ impl<A: Allocator> Value<A> {
 
     /// A deep copy into `alloc`, walked without recursion (its stack in `alloc` too).
     pub fn copy_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let storage = Erased::new(&alloc);
-        let scratch = storage.handle();
-        let mut open = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<CopyFrame<'_, A, B>>| {
-            v.drop_with_fn(scratch, drop);
-        });
-        let mut next = self;
-        // Each frame owns the copied prefix and the continuation for its pending child.
-        'descend: loop {
-            let mut value = match next {
-                Value::Null => Value::Null,
-                Value::Bool(b) => Value::Bool(*b),
-                Value::Int(n) => Value::Int(*n),
-                Value::Float(f) => Value::Float(*f),
-                Value::Text(text) => Value::Text(String::from_str_in(text.as_str(), alloc.clone())),
-                Value::Bytes(bytes) => {
-                    let mut out = Vec::with_capacity_in(bytes.len(), alloc.clone());
-                    out.extend_from_slice(bytes.as_slice());
-                    Value::Bytes(out)
-                }
-                Value::List(list) => {
-                    let out = Vec::with_capacity_in(list.len(), alloc.clone());
-                    if let Some((first, rest)) = list.as_slice().split_first() {
-                        with alloc = scratch { open.push(CopyFrame::List(rest, out)); }
-                        next = first;
-                        continue;
-                    }
-                    Value::List(out)
-                }
-                Value::Map(map) => match MapCopy::new_in(map, alloc.clone()).next_entry() {
-                    ControlFlow::Continue((prefix, key, child)) => {
-                        with alloc = scratch { open.push(CopyFrame::Map(prefix, key)); }
-                        next = child;
-                        continue;
-                    }
-                    ControlFlow::Break(out) => Value::Map(out),
-                },
-            };
-            loop {
-                value = match open.pop() {
-                    None => return value,
-                    Some(CopyFrame::List(rest, mut list)) => {
-                        list.push(value);
-                        if let Some((child, tail)) = rest.split_first() {
-                            with alloc = scratch { open.push(CopyFrame::List(tail, list)); }
-                            next = child;
-                            continue 'descend;
+        let owner = &alloc;
+        let storage = Erased::new(owner);
+        with alloc = storage.handle() {
+            let mut open = cap::Vec::<CopyFrame<'_, A, B>>::new();
+            let mut next = self;
+            // Each frame owns the copied prefix and the continuation for its pending child.
+            'descend: loop {
+                let mut value = match next {
+                    Value::Null => Value::Null,
+                    Value::Bool(b) => Value::Bool(*b),
+                    Value::Int(n) => Value::Int(*n),
+                    Value::Float(f) => Value::Float(*f),
+                    Value::Text(text) => Value::Text(String::from_str_in(text.as_str(), owner.clone())),
+                    Value::Bytes(bytes) => Value::Bytes(Vec::from_slice_in(bytes.as_slice(), owner.clone())),
+                    Value::List(list) => {
+                        let out = ArrayBuilder::with_capacity(list.len(), owner.clone());
+                        if let Some((first, rest)) = list.as_slice().split_first() {
+                            open.push(CopyFrame::List(rest, out));
+                            next = first;
+                            continue;
                         }
-                        Value::List(list)
+                        out.build()
                     }
-                    Some(CopyFrame::Map(mut prefix, key)) => {
-                        prefix.push(key, value);
-                        match prefix.next_entry() {
-                            ControlFlow::Continue((prefix, key, child)) => {
-                                with alloc = scratch { open.push(CopyFrame::Map(prefix, key)); }
+                    Value::Map(map) => match MapCopy::new_in(map, owner.clone()).next_entry() {
+                        ControlFlow::Continue((prefix, key, child)) => {
+                            open.push(CopyFrame::Map(prefix, key));
+                            next = child;
+                            continue;
+                        }
+                        ControlFlow::Break(out) => Value::Map(out),
+                    },
+                };
+                loop {
+                    value = match open.pop() {
+                        None => return value,
+                        Some(CopyFrame::List(rest, mut list)) => {
+                            list.push_value(value);
+                            if let Some((child, tail)) = rest.split_first() {
+                                open.push(CopyFrame::List(tail, list));
                                 next = child;
                                 continue 'descend;
                             }
-                            ControlFlow::Break(out) => Value::Map(out),
+                            list.build()
                         }
-                    }
-                };
+                        Some(CopyFrame::Map(mut prefix, key)) => {
+                            prefix.push(key, value);
+                            match prefix.next_entry() {
+                                ControlFlow::Continue((prefix, key, child)) => {
+                                    open.push(CopyFrame::Map(prefix, key));
+                                    next = child;
+                                    continue 'descend;
+                                }
+                                ControlFlow::Break(out) => Value::Map(out),
+                            }
+                        }
+                    };
+                }
             }
         }
     }

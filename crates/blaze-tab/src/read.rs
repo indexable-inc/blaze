@@ -8,7 +8,7 @@
 use core::ops::Range;
 
 use blaze_data::{Build, Int, Step, Value};
-use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, Vec, cap, replace_linear};
+use blaze_own::{Alloc, DropWith, Int as _, String, Vec, cap, replace_linear};
 
 use crate::{
     Duplicates, Expected, Limits, ReadError, What, append_path_step, is_bare_key_cont, is_bare_start, is_bare_value_cont,
@@ -476,7 +476,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                     if len > Limits::MOST_HEADER_BYTES {
                         return Err(self.err(inner_pos, What::TooLarge { len, most: Limits::MOST_HEADER_BYTES }));
                     }
-                    self.open_table(inner_pos)
+                    with alloc = *self.build.alloc() { self.open_table(inner_pos) }
                 } else {
                     self.at += 1;
                     self.build.start_list(0);
@@ -491,8 +491,8 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Ok(())
             }
             Some(b'0') if self.bytes().get(at..at + 3) == Some(b"0x[") => {
-                let bytes = self.parse_hex_bytes()?;
-                self.build.value(Value::Bytes(bytes));
+                let value = self.parse_hex_bytes()?;
+                self.build.value(value);
                 self.finish_value();
                 Ok(())
             }
@@ -612,10 +612,9 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
     }
 
-    fn open_table(&mut self, inner_lbracket: usize) -> Result<(), ReadError<Alloc<'a>>> {
+    fn open_table(&mut self, inner_lbracket: usize) -> Result<(), ReadError<Alloc<'a>>> using alloc: Alloc<'a> {
         self.at = inner_lbracket + 1;
-        let alloc = *self.build.alloc();
-        let mut seen = LinearGuard::new(cap::BTreeSet::new(), move |set| set.drop_with(alloc));
+        let mut seen = cap::BTreeSet::new();
         let start = self.headers.len();
 
         loop {
@@ -631,15 +630,13 @@ impl<'t, 'a> Parser<'t, 'a> {
                     }
                     let col = self.parse_key(Expected::ColumnName)?;
                     let offset = self.names.len();
-                    with alloc = alloc { self.names.push_str(col.as_str()) };
-                    let inserted = with alloc = alloc { seen.insert(col) };
+                    self.names.push_str(col.as_str());
+                    let inserted = seen.insert(col);
                     if !inserted {
                         let name = self.names.as_str().get(offset..).ok_or_else(|| self.err(col_at, What::Utf8))?;
                         return Err(self.err_with_key(col_at, name, What::DuplicateColumn));
                     }
-                    with alloc = alloc {
-                        self.headers.push(offset..self.names.len());
-                    };
+                    self.headers.push(offset..self.names.len());
                 }
             }
         }
@@ -655,7 +652,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         self.at += 1;
 
         self.build.start_list(0);
-        with alloc = alloc { self.frames.push(Frame::Table { first_col: start, row_index: 0 }) };
+        self.frames.push(Frame::Table { first_col: start, row_index: 0 });
         Ok(())
     }
 
@@ -690,9 +687,10 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     /// Parses `0x[...]` hex byte literal; optional spaces, tabs, newlines, and `_` allowed inside.
-    fn parse_hex_bytes(&mut self) -> Result<Vec<u8, Alloc<'a>>, ReadError<Alloc<'a>>> {
+    fn parse_hex_bytes(&mut self) -> Result<Value<Alloc<'a>>, ReadError<Alloc<'a>>> {
         let start = self.at;
         self.at += 3; // consume `0x[`
+        // Decode directly into the owned Value::Bytes payload.
         let mut out = Vec::new_in(*self.build.alloc());
         let mut high: Option<u8> = None;
 
@@ -704,7 +702,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                         return Err(self.err(start, What::OddHexBytes));
                     }
                     self.at += 1;
-                    return Ok(out);
+                    return Ok(Value::Bytes(out));
                 }
                 Some(b'_') => {
                     self.at += 1;
@@ -1024,19 +1022,15 @@ impl<'t, 'a> Parser<'t, 'a> {
         if is_float {
             let raw = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
             let parsed = if has_underscore {
-                let alloc = *self.build.alloc();
-                let mut clean = LinearGuard::new(
-                    with alloc = alloc { cap::String::with_capacity(raw.len().min(4096)) },
-                    move |text| text.drop_with(alloc),
-                );
-                with alloc = alloc {
+                with alloc = *self.build.alloc() {
+                    let mut clean = cap::String::with_capacity(raw.len().min(4096));
                     for ch in raw.chars() {
                         if ch != '_' {
                             clean.push(ch);
                         }
                     }
-                };
-                clean.as_str().parse::<f64>()
+                    clean.as_str().parse::<f64>()
+                }
             } else {
                 raw.parse::<f64>()
             };

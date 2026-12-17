@@ -533,26 +533,23 @@ fn put_one(out: &mut impl Put, write: &Write, written: usize) {
     }
 }
 
-/// The capability sink writes, for any mix of calls, exactly the bytes the
-/// stored-allocator sinks write: `std`'s `Vec<u8>` (cursor.rs) and blaze-own's `Vec<u8, A>`
-/// (own.rs, here over the same arena downgraded). A fresh sink per call, as callers make them.
+/// Lend the arena buffer anew for each write and compare every prefix with the std sink.
 #[test]
-fn the_arena_sink_writes_what_the_vec_sinks_write() {
+fn the_arena_sink_writes_what_the_std_sink_writes() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let writes = tape.vec(0..=31, "writes", write);
         blaze_own::testing::with_arena(|arena| {
             let mut reference = Vec::new();
-            let mut own = blaze_own::Vec::new_in(arena.alloc());
-            let mut frame = blaze_own::cap::Vec::<u8>::new();
-            for write in &writes {
-                let written = reference.len();
-                put_one(&mut reference, write, written);
-                put_one(&mut own, write, written);
-                put_one(&mut (&mut frame, arena.alloc()), write, written);
-                assert_eq!(own.as_slice(), &reference[..], "{write:?}");
-                assert_eq!(frame.as_slice(), &reference[..], "{write:?}");
+            let handle = arena.alloc();
+            with alloc = handle {
+                let mut frame = blaze_own::cap::Vec::<u8>::new();
+                for write in &writes {
+                    let written = reference.len();
+                    put_one(&mut reference, write, written);
+                    put_one(&mut (&mut frame, handle), write, written);
+                    assert_eq!(frame.as_slice(), &reference[..], "{write:?}");
+                }
             }
-            frame.drop_in_bump();
         });
     });
 }

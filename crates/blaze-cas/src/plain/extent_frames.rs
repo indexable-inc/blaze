@@ -371,9 +371,9 @@ fn delta_replay_rejects_concurrent_same_size_checkpoint_and_unlinked_tail() {
     assert!(!replay_delta(&unlinked[from..], (1, [1; 32]), 3, [3; 32], reject));
 
     // Full replay from byte 0 recovers both gen 2's checkpoint row and gen 3's delta row.
-    let mut recovered = Vec::new();
-    assert!(replay(&disk, 3, [3; 32], |k, l| recovered.push((k, l))));
-    assert_eq!(recovered, vec![(k2, l2), (k3, l3)]);
+    let mut expected = [(k2, l2), (k3, l3)].into_iter();
+    assert!(replay(&disk, 3, [3; 32], |k, l| assert_eq!(expected.next(), Some((k, l)))));
+    assert_eq!(expected.next(), None);
 
     // An unlinked intermediate frame in a delta tail must also be rejected.
     let mut broken_chain = encode_delta(2, [2; 32], Some((1, [1; 32])), core::iter::once((k2, l2)));
@@ -382,7 +382,7 @@ fn delta_replay_rejects_concurrent_same_size_checkpoint_and_unlinked_tail() {
 
     // Legitimate chained delta from (1, [1; 32]) -> (2, [2; 32]) succeeds on delta fast path.
     let delta = encode_delta(2, [2; 32], Some((1, [1; 32])), core::iter::once((k2, l2)));
-    let mut fast = Vec::new();
-    assert!(replay_delta(&delta, (1, [1; 32]), 2, [2; 32], |k, l| fast.push((k, l))));
-    assert_eq!(fast, vec![(k2, l2)]);
+    let mut expected = Some((k2, l2));
+    assert!(replay_delta(&delta, (1, [1; 32]), 2, [2; 32], |k, l| assert_eq!(expected.take(), Some((k, l)))));
+    assert_eq!(expected, None);
 }

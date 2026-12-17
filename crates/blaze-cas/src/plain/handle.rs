@@ -24,14 +24,14 @@ use std::{alloc::Global, sync::Arc, thread::ThreadId};
 
 use blaze_core::{Driver, Mapping, Native, SharedMap, lock::Lock};
 use blaze_int::Int;
-use blaze_own::{CachePadded, Share};
+use blaze_own::{CachePadded, Erased, Share, cap};
 use blaze_keyed::{
     kind::{Key as KeyOf, Kind, Namespace, Tag},
     store::{Compacted, ENTRY, Generation, HEADER, Holder, Put, Read, RootRef, SegmentId, Store, StoreError, TwoValues},
 };
 
 use super::{
-    core::{Batch, Held, MachineNeedles, PutError, machine_in},
+    core::{Held, MachineNeedles, PutError, machine_in},
     driven::Driven,
     format::{self, Entry, Segment},
     settings::Settings,
@@ -193,61 +193,64 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         let core = writer.core();
         let generation = Generation(core.generation());
         let rows = core.named_rows();
-        let mut live_ids = Vec::with_capacity_in(rows.len(), Global);
-        live_ids.extend(rows.iter().filter(|it| it.local && !core.is_segment_dropped(it.id)).map(|it| it.digest));
-        live_ids.sort_unstable();
-        let is_live = |seg: &Segment| live_ids.binary_search(&seg.digest).is_ok();
-        let from = self.len.load(Ordering::Relaxed);
-        let table = self.table.pin();
-        for at in from..core.mapped_count() {
-            let proved = core.try_mapped_at(at).ok_or(StoreError::Unfinished { what: "refreshing the mapped segment table" })?;
-            let seg = *proved.seg();
-            let sidecar = core.sidecar_ref_for(&seg);
-            // A prior refresh may have unwound before publishing len. Never
-            // retire an entry that find_pass already lent, even on failure.
-            let inserted = table.try_insert(
-                at,
-                Mapped {
-                    seg,
-                    map: proved.mapping().share(),
-                    proof: proved.proof(generation),
-                    sidecar,
-                    live: AtomicBool::new(is_live(&seg)),
-                },
-            );
-            if let Err(occupied) = inserted {
-                let what = if occupied.current.seg.digest == occupied.not_inserted.seg.digest {
-                    "duplicate segment in the insert-only mapping table"
-                } else {
-                    "conflicting segment digests in the insert-only mapping table"
-                };
-                return Err(StoreError::Other { what });
-            }
-        }
-        // A replacement may itself be an old, resurrected mapping. Activate all
-        // such rows before retiring anything, just as for newly inserted rows.
-        let mut retired = Vec::new_in(Global);
-        for at in 0..from {
-            if let Some(mapped) = table.get(&at) {
-                let want = is_live(&mapped.seg);
-                if mapped.live.load(Ordering::Relaxed) != want {
-                    if want {
-                        mapped.live.store(true, Ordering::Release);
+        let owner = Erased::new(Global);
+        with (alloc = owner.handle()) {
+            let mut live_ids = cap::Vec::with_capacity(rows.len());
+            live_ids.extend_from_iter(rows.iter().filter(|it| it.local && !core.is_segment_dropped(it.id)).map(|it| it.digest));
+            live_ids.sort_unstable();
+            let is_live = |seg: &Segment| live_ids.binary_search(&seg.digest).is_ok();
+            let from = self.len.load(Ordering::Relaxed);
+            let table = self.table.pin();
+            for at in from..core.mapped_count() {
+                let proved = core.try_mapped_at(at).ok_or(StoreError::Unfinished { what: "refreshing the mapped segment table" })?;
+                let seg = *proved.seg();
+                let sidecar = core.sidecar_ref_for(&seg);
+                // A prior refresh may have unwound before publishing len. Never
+                // retire an entry that find_pass already lent, even on failure.
+                let inserted = table.try_insert(
+                    at,
+                    Mapped {
+                        seg,
+                        map: proved.mapping().share(),
+                        proof: proved.proof(generation),
+                        sidecar,
+                        live: AtomicBool::new(is_live(&seg)),
+                    },
+                );
+                if let Err(occupied) = inserted {
+                    let what = if occupied.current.seg.digest == occupied.not_inserted.seg.digest {
+                        "duplicate segment in the insert-only mapping table"
                     } else {
-                        retired.push(mapped);
+                        "conflicting segment digests in the insert-only mapping table"
+                    };
+                    return Err(StoreError::Other { what });
+                }
+            }
+            // A replacement may itself be an old, resurrected mapping. Activate all
+            // such rows before retiring anything, just as for newly inserted rows.
+            let mut retired = cap::Vec::new();
+            for at in 0..from {
+                if let Some(mapped) = table.get(&at) {
+                    let want = is_live(&mapped.seg);
+                    if mapped.live.load(Ordering::Relaxed) != want {
+                        if want {
+                            mapped.live.store(true, Ordering::Release);
+                        } else {
+                            retired.push(mapped);
+                        }
                     }
                 }
             }
-        }
-        self.generation.store(core.generation(), Ordering::Release);
-        self.len.store(core.mapped_count(), Ordering::Release);
-        if !retired.is_empty() {
-            self.table_epoch.fetch_add(1, Ordering::Release);
-            for mapped in retired {
-                mapped.live.store(false, Ordering::Release);
+            self.generation.store(core.generation(), Ordering::Release);
+            self.len.store(core.mapped_count(), Ordering::Release);
+            if !retired.is_empty() {
+                self.table_epoch.fetch_add(1, Ordering::Release);
+                for mapped in retired.iter() {
+                    mapped.live.store(false, Ordering::Release);
+                }
             }
+            Ok(())
         }
-        Ok(())
     }
 
     /// The segment and entry of `key` in `spaces`, newest first within each namespace; no
@@ -424,62 +427,67 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         // Each lane's batches, moved out for this commit and kept readable by its worker; a
         // lane's lock is held for the swap only, so its worker puts on into a fresh batch.
         let lanes = self.lanes.pin();
-        let mut ordered = Vec::new_in(Global);
-        ordered.extend(lanes.iter());
-        ordered.sort_unstable_by_key(|&(id, _)| *id);
-        if ordered.iter().any(|(_, lane)| lane.lock().flushing.is_some()) {
-            return Err(StoreError::Busy { phase: "finishing a previous lane commit" });
-        }
-        let mut taken = Vec::new_in(Global);
-        for (_, lane) in ordered {
-            let mut state = lane.lock();
-            if !state.holds() {
-                continue;
+        let owner = Erased::new(Global);
+        with (alloc = owner.handle()) {
+            let mut ordered = cap::Vec::new();
+            ordered.extend_from_iter(lanes.iter());
+            ordered.sort_unstable_by_key(|&(id, _)| *id);
+            if ordered.iter().any(|(_, lane)| lane.lock().flushing.is_some()) {
+                return Err(StoreError::Busy { phase: "finishing a previous lane commit" });
             }
-            let mut fresh = Vec::with_capacity_in(self.writes.len(), Global);
-            fresh.extend(self.writes.iter().map(|it| Held::new(*it)));
-            let open = core::mem::replace(&mut state.open, fresh);
-            let flushing = Arc::new_in(open, Global);
-            state.flushing = Some(Arc::clone(&flushing));
-            taken.push((lane, flushing));
-        }
-        let mut batches: Vec<&Batch> = Vec::new_in(Global);
-        for (_, held) in &taken {
-            batches.extend(held.iter().map(|it| it.batch()).filter(|it| !it.is_empty()));
-        }
-        let outcome = writer.commit_with(&batches);
-        drop(batches);
-        let publication = if outcome.is_ok() {
-            // Publish both the table and the retry signal before any lane can miss its batch.
-            self.refresh(&writer).map(|()| {
-                self.released.fetch_add(1, Ordering::Release);
-            })
-        } else {
-            Ok(())
-        };
-        let mut restore = Ok(());
-        for (lane, flushing) in taken {
-            let mut state = lane.lock();
-            state.flushing = None;
-            if outcome.is_err() || publication.is_err() {
-                // Given back, ahead of the puts made while the commit ran.
-                match Arc::try_unwrap(flushing) {
-                    Ok(mut back) => {
-                        for (back, since) in back.iter_mut().zip(state.open.iter()) {
-                            back.absorb(since);
+            let mut taken = cap::Vec::new();
+            for &(_, lane) in ordered.iter() {
+                let mut state = lane.lock();
+                if !state.holds() {
+                    continue;
+                }
+                let mut fresh = Vec::with_capacity_in(self.writes.len(), Global);
+                fresh.extend(self.writes.iter().map(|it| Held::new(*it)));
+                let open = core::mem::replace(&mut state.open, fresh);
+                let flushing = Arc::new_in(open, Global);
+                state.flushing = Some(Arc::clone(&flushing));
+                taken.push((lane, flushing));
+            }
+            let outcome = {
+                let mut batches = cap::Vec::new();
+                for (_, held) in taken.iter() {
+                    batches.extend_from_iter(held.iter().map(|it| it.batch()).filter(|it| !it.is_empty()));
+                }
+                writer.commit_with(&batches)
+            };
+            let publication = if outcome.is_ok() {
+                // Publish both the table and the retry signal before any lane can miss its batch.
+                self.refresh(&writer).map(|()| {
+                    self.released.fetch_add(1, Ordering::Release);
+                })
+            } else {
+                Ok(())
+            };
+            let mut restore = Ok(());
+            taken.reverse();
+            while let Some((lane, flushing)) = taken.pop() {
+                let mut state = lane.lock();
+                state.flushing = None;
+                if outcome.is_err() || publication.is_err() {
+                    // Given back, ahead of the puts made while the commit ran.
+                    match Arc::try_unwrap(flushing) {
+                        Ok(mut back) => {
+                            for (back, since) in back.iter_mut().zip(state.open.iter()) {
+                                back.absorb(since);
+                            }
+                            state.open = back;
                         }
-                        state.open = back;
-                    }
-                    Err(shared) => {
-                        state.flushing = Some(shared);
-                        restore = Err(StoreError::Other { what: "a failed commit still has a shared lane batch" });
+                        Err(shared) => {
+                            state.flushing = Some(shared);
+                            restore = Err(StoreError::Other { what: "a failed commit still has a shared lane batch" });
+                        }
                     }
                 }
             }
+            restore?;
+            publication?;
+            outcome.map(|it| Generation(it.generation))
         }
-        restore?;
-        publication?;
-        outcome.map(|it| Generation(it.generation))
     }
 
     /// The writer, for what the trait does not cover (pull, publish, scrub).
@@ -577,9 +585,12 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         // The lanes' puts first, so the compaction's commit holds only its root.
         self.commit_lanes()?;
         let mut writer = self.writer.lock();
-        let mut keys = Vec::with_capacity_in(roots.len(), Global);
-        keys.extend(roots.iter().map(|it| Key(it.key)));
-        writer.root("compact", &keys)?;
+        let owner = Erased::new(Global);
+        with (alloc = owner.handle()) {
+            let mut keys = cap::Vec::with_capacity(roots.len());
+            keys.extend_from_iter(roots.iter().map(|it| Key(it.key)));
+            writer.root("compact", &keys)?;
+        }
         writer.core_mut().set_cap(cap);
         writer.commit_with(&[])?;
         // Each slice replaces at least one segment, so one a segment (and one to say there is
@@ -691,8 +702,9 @@ mod tests {
                     });
                 }
                 drop(ready);
-                let workers: Vec<mpsc::Sender<()>> = workers.into_iter().collect();
-                assert_eq!(workers.len(), 2);
+                let mut waiting = workers.into_iter();
+                let workers = [must_some(waiting.next(), "first worker"), must_some(waiting.next(), "second worker")];
+                assert!(waiting.next().is_none());
                 must_ok(store.commit_lanes(), "commit both lanes");
                 for published in workers {
                     must_ok(published.send(()), "reader waiting");

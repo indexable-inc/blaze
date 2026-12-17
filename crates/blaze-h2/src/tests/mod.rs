@@ -21,6 +21,26 @@ mod frames;
 mod hpack_props;
 mod hpack_rfc;
 
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(r: Result<T, E>, msg: &str) -> T {
+    match r {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(o: Option<T>, msg: &str) -> T {
+    let Some(value) = o else { panic!("missing {msg}") };
+    value
+}
+
+#[track_caller]
+fn refused<T, E>(r: Result<T, E>) -> E {
+    let Err(error) = r else { panic!("expected input to be refused") };
+    error
+}
+
 /// The allocator every test passes in.
 pub(crate) fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
@@ -77,10 +97,10 @@ fn request_targets_and_authority_agree_in_both_directions() {
     for &(method, path, authority, valid) in cases {
         let head = RequestHead { method, path: Some(path), scheme: Some(b"https"), authority: Some(authority), fields: &[] };
         let mut wire = Fields::new_in(alloc());
-        wire.push(b":method", method, false).unwrap();
-        wire.push(b":scheme", b"https", false).unwrap();
-        wire.push(b":path", path, false).unwrap();
-        wire.push(b":authority", authority, false).unwrap();
+        ok(wire.push(b":method", method, false), "append wire field");
+        ok(wire.push(b":scheme", b"https", false), "append wire field");
+        ok(wire.push(b":path", path, false), "append wire field");
+        ok(wire.push(b":authority", authority, false), "append wire field");
         assert_eq!(head::check_request(&wire).is_ok(), valid);
         assert_eq!(head::check_outgoing_request(&head).is_ok(), valid);
     }
@@ -96,12 +116,12 @@ fn request_targets_and_authority_agree_in_both_directions() {
     };
     assert!(head::check_outgoing_request(&request).is_err());
     let urn = RequestHead { scheme: Some(b"urn"), path: Some(b"example:thing"), ..request };
-    head::check_outgoing_request(&urn).unwrap();
+    ok(head::check_outgoing_request(&urn), "head check outgoing request");
     let mut wire = Fields::new_in(alloc());
-    wire.push(b":method", b"GET", false).unwrap();
-    wire.push(b":scheme", b"urn", false).unwrap();
-    wire.push(b":path", b"example:thing", false).unwrap();
-    head::check_request(&wire).unwrap();
+    ok(wire.push(b":method", b"GET", false), "append wire field");
+    ok(wire.push(b":scheme", b"urn", false), "append wire field");
+    ok(wire.push(b":path", b"example:thing", false), "append wire field");
+    ok(head::check_request(&wire), "head check request");
     let request = RequestHead { fields: core::slice::from_ref(&host), ..request };
     assert!(head::check_outgoing_request(&request).is_ok());
     let request = RequestHead { authority: Some(b"example.org"), ..request };
@@ -120,11 +140,11 @@ fn request_targets_and_authority_agree_in_both_directions() {
         let head = RequestHead { authority: Some(authority), fields: &fields, ..request };
         assert_eq!(head::check_outgoing_request(&head).is_ok(), valid);
         let mut wire = Fields::new_in(alloc());
-        wire.push(b":method", b"GET", false).unwrap();
-        wire.push(b":scheme", b"https", false).unwrap();
-        wire.push(b":path", b"/", false).unwrap();
-        wire.push(b":authority", authority, false).unwrap();
-        wire.push(b"host", host, false).unwrap();
+        ok(wire.push(b":method", b"GET", false), "append wire field");
+        ok(wire.push(b":scheme", b"https", false), "append wire field");
+        ok(wire.push(b":path", b"/", false), "append wire field");
+        ok(wire.push(b":authority", authority, false), "append wire field");
+        ok(wire.push(b"host", host, false), "append wire field");
         assert_eq!(head::check_request(&wire).is_ok(), valid);
     }
 }
@@ -144,32 +164,32 @@ fn framing_fields_obey_the_section_context() {
         Field::new(b":status", b"200"),
     ] {
         let mut wire = Fields::new_in(alloc());
-        wire.push(field.name, field.value, false).unwrap();
-        let rejected = head::check_outgoing_trailers(&[field]).unwrap_err();
+        ok(wire.push(field.name, field.value, false), "append wire field");
+        let rejected = refused(head::check_outgoing_trailers(&[field]));
         assert_eq!(head::check_trailers(&wire), Err(rejected.why));
     }
 
     let mut wire = Fields::new_in(alloc());
-    wire.push(b":status", b"200", false).unwrap();
-    wire.push(b"content-length", b"2", false).unwrap();
-    assert_eq!(head::check_response(&wire).unwrap().content_length, Some(2));
-    wire.push(b"content-length", b"3", false).unwrap();
+    ok(wire.push(b":status", b"200", false), "append wire field");
+    ok(wire.push(b"content-length", b"2", false), "append wire field");
+    assert_eq!(ok(head::check_response(&wire), "check response").content_length, Some(2));
+    ok(wire.push(b"content-length", b"3", false), "append wire field");
     assert_eq!(head::check_response(&wire), Err(HeadWhy::ContentLength));
     let length = Field::new(b"content-length", b"2");
     let conflict = [length, Field::new(b"content-length", b"3")];
     let response = ResponseHead { status: 200, fields: &conflict };
-    assert_eq!(head::check_outgoing_response(&response).unwrap_err().index, Some(1));
+    assert_eq!(refused(head::check_outgoing_response(&response)).index, Some(1));
     for status in [103, 204, 205] {
         let response = ResponseHead { status, fields: &[length] };
-        assert_eq!(head::check_outgoing_response(&response).unwrap_err().why, HeadWhy::ContentLength);
+        assert_eq!(refused(head::check_outgoing_response(&response)).why, HeadWhy::ContentLength);
     }
     let response = ResponseHead { status: 200, fields: &[Field::new(b"te", b"trailers")] };
-    assert_eq!(head::check_outgoing_response(&response).unwrap_err().why, HeadWhy::ConnectionSpecific);
-    head::check_outgoing_response(&ResponseHead { status: 304, fields: &[length] }).unwrap();
+    assert_eq!(refused(head::check_outgoing_response(&response)).why, HeadWhy::ConnectionSpecific);
+    ok(head::check_outgoing_response(&ResponseHead { status: 304, fields: &[length] }), "head check outgoing response");
     let zero = Field::new(b"content-length", b"0");
-    head::check_outgoing_response(&ResponseHead { status: 205, fields: &[zero] }).unwrap();
+    ok(head::check_outgoing_response(&ResponseHead { status: 205, fields: &[zero] }), "head check outgoing response");
     let list = Field::new(b"content-length", b"2, 2");
-    assert_eq!(head::check_outgoing_fields(&[list]).unwrap_err().why, HeadWhy::ContentLength);
+    assert_eq!(refused(head::check_outgoing_fields(&[list])).why, HeadWhy::ContentLength);
 }
 
 #[test]
@@ -187,10 +207,10 @@ fn representation_and_trailer_fields_belong_in_the_head() {
         Field::new(b"if-unmodified-since", b"Sun, 06 Nov 1994 08:49:37 GMT"),
         Field::new(b"if-range", b"\"v1\""),
     ] {
-        head::check_outgoing_fields(&[field]).unwrap();
-        assert_eq!(head::check_outgoing_trailers(&[field]).unwrap_err().why, HeadWhy::ForbiddenTrailer);
+        ok(head::check_outgoing_fields(&[field]), "head check outgoing fields");
+        assert_eq!(refused(head::check_outgoing_trailers(&[field])).why, HeadWhy::ForbiddenTrailer);
         let mut trailers = Fields::new_in(alloc());
-        trailers.push(field.name, field.value, false).unwrap();
+        ok(trailers.push(field.name, field.value, false), "append trailer");
         assert_eq!(head::check_trailers(&trailers), Err(HeadWhy::ForbiddenTrailer));
     }
 }
@@ -220,23 +240,23 @@ fn repeated_singletons_fail_before_delivery_or_encoding() {
             path: Some(b"/"),
             fields: &fields,
         };
-        let fault = head::check_outgoing_request(&request).unwrap_err();
+        let fault = refused(head::check_outgoing_request(&request));
         assert_eq!(fault.index, Some(2));
         assert_eq!(fault.why, why);
-        assert_eq!(head::check_outgoing_trailers(&fields).unwrap_err().why, trailer_why);
+        assert_eq!(refused(head::check_outgoing_trailers(&fields)).why, trailer_why);
         assert_eq!(head::check_outgoing_response(&ResponseHead { status: 200, fields: &fields }), Err(fault));
         let mut req = Fields::new_in(alloc());
-        req.push(b":method", b"GET", false).unwrap();
-        req.push(b":scheme", b"https", false).unwrap();
-        req.push(b":authority", b"example.org", false).unwrap();
-        req.push(b":path", b"/", false).unwrap();
+        ok(req.push(b":method", b"GET", false), "append request field");
+        ok(req.push(b":scheme", b"https", false), "append request field");
+        ok(req.push(b":authority", b"example.org", false), "append request field");
+        ok(req.push(b":path", b"/", false), "append request field");
         let mut res = Fields::new_in(alloc());
-        res.push(b":status", b"200", false).unwrap();
+        ok(res.push(b":status", b"200", false), "append response field");
         let mut trailers = Fields::new_in(alloc());
         for item in fields {
-            req.push(item.name, item.value, false).unwrap();
-            res.push(item.name, item.value, false).unwrap();
-            trailers.push(item.name, item.value, false).unwrap();
+            ok(req.push(item.name, item.value, false), "append request field");
+            ok(res.push(item.name, item.value, false), "append response field");
+            ok(trailers.push(item.name, item.value, false), "append trailer");
         }
         assert_eq!(head::check_request(&req), Err(why));
         assert_eq!(head::check_response(&res), Err(why));
@@ -256,21 +276,21 @@ fn te_allows_only_trailers_across_request_field_lines() {
         path: Some(b"/"),
         fields: &fields,
     };
-    head::check_outgoing_request(&request).unwrap();
+    ok(head::check_outgoing_request(&request), "head check outgoing request");
     let invalid = [Field::new(b"te", b"trailers"), Field::new(b"te", b"gzip")];
-    let fault = head::check_outgoing_request(&RequestHead { fields: &invalid, ..request }).unwrap_err();
+    let fault = refused(head::check_outgoing_request(&RequestHead { fields: &invalid, ..request }));
     assert_eq!(fault.index, Some(1));
     assert_eq!(fault.why, HeadWhy::TeNotTrailers);
     let mut wire = Fields::new_in(alloc());
-    wire.push(b":method", b"GET", false).unwrap();
-    wire.push(b":scheme", b"https", false).unwrap();
-    wire.push(b":authority", b"example.org", false).unwrap();
-    wire.push(b":path", b"/", false).unwrap();
-    wire.push(b"te", b"trailers", false).unwrap();
-    head::check_request(&wire).unwrap();
-    wire.push(b"te", b"Trailers", false).unwrap();
-    head::check_request(&wire).unwrap();
-    wire.push(b"te", b"gzip", false).unwrap();
+    ok(wire.push(b":method", b"GET", false), "append wire field");
+    ok(wire.push(b":scheme", b"https", false), "append wire field");
+    ok(wire.push(b":authority", b"example.org", false), "append wire field");
+    ok(wire.push(b":path", b"/", false), "append wire field");
+    ok(wire.push(b"te", b"trailers", false), "append wire field");
+    ok(head::check_request(&wire), "head check request");
+    ok(wire.push(b"te", b"Trailers", false), "append wire field");
+    ok(head::check_request(&wire), "head check request");
+    ok(wire.push(b"te", b"gzip", false), "append wire field");
     assert_eq!(head::check_request(&wire), Err(fault.why));
     assert_eq!(head::check_regular(b"te", b"trailers,\tTrailers"), Ok(()));
     assert_eq!(head::check_regular(b"te", b"trailers, gzip"), Err(HeadWhy::TeNotTrailers));
@@ -290,19 +310,19 @@ fn pseudo_fields_are_unique_before_regular_fields_and_absent_in_trailers() {
     let response = [(Field::new(b":status", b"200"), Pseudo::Status)];
     for (field, which) in request.into_iter().chain(response) {
         let mut wire = Fields::new_in(alloc());
-        wire.push(b"x", b"ok", false).unwrap();
-        wire.push(field.name, field.value, false).unwrap();
+        ok(wire.push(b"x", b"ok", false), "append wire field");
+        ok(wire.push(field.name, field.value, false), "append wire field");
         assert_eq!(head::check_trailers(&wire), Err(HeadWhy::PseudoInTrailers));
         let prefix = if which == Pseudo::Status { response.as_slice() } else { request.as_slice() };
         for late in [false, true] {
             wire.clear();
             for (header, _) in prefix {
-                wire.push(header.name, header.value, false).unwrap();
+                ok(wire.push(header.name, header.value, false), "append wire field");
             }
             if late {
-                wire.push(b"x", b"ok", false).unwrap();
+                ok(wire.push(b"x", b"ok", false), "append wire field");
             }
-            wire.push(field.name, field.value, false).unwrap();
+            ok(wire.push(field.name, field.value, false), "append wire field");
             let result = if which == Pseudo::Status { head::check_response(&wire) } else { head::check_request(&wire) };
             let why = if late { HeadWhy::PseudoAfterRegular } else { HeadWhy::PseudoTwice { which } };
             assert_eq!(result, Err(why));
@@ -332,11 +352,11 @@ fn regular_field_boundaries_match_in_both_directions() {
         (Field::new(b"content-length", b"18446744073709551616"), HeadWhy::ContentLength),
     ] {
         let mut wire = Fields::new_in(alloc());
-        wire.push(b":status", b"200", false).unwrap();
-        wire.push(field.name, field.value, false).unwrap();
+        ok(wire.push(b":status", b"200", false), "append wire field");
+        ok(wire.push(field.name, field.value, false), "append wire field");
         assert_eq!(head::check_response(&wire), Err(why));
         let response = ResponseHead { status: 200, fields: core::slice::from_ref(&field) };
-        assert_eq!(head::check_outgoing_response(&response).unwrap_err().why, why);
+        assert_eq!(refused(head::check_outgoing_response(&response)).why, why);
     }
     let length = Field::new(b"content-length", b"18446744073709551615");
     let response = ResponseHead { status: 200, fields: &[length] };

@@ -12,13 +12,13 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec as CapVec};
+use blaze_own::{Alloc, Erased, cap::Vec as CapVec};
 use blaze_sim::{Broke, Config, Tape};
 use core::mem::{align_of, size_of};
 
 use crate::declared::{ByteEnum, Declared, Fields, FromByte, Layout, Reflected, Verdict, assert_declared};
 use crate::planted::{self, Plant};
-use crate::writer_tests::TestHeap;
+use crate::test_writer::TestHeap;
 use crate::{
     ColumnError, FormatError, HEADER_LEN, Offset, Part, Record, Rel, SchemaHash, Slice,
     Text, Unfit, Verified, WordTable, Writer, WriterOpts, bytes_of_slice, must_ok, must_some, open,
@@ -621,13 +621,15 @@ impl Declared for ArrayNode {
 fn check_columns<R: Record>(
     bytes: &[u8], buffer: &[u8], alloc: Alloc<'_>, expected: &[WordTable],
 ) -> Result<(), ColumnError> {
-    let mut rows = LinearGuard::new(CapVec::new(), |rows: CapVec<WordTable>| rows.drop_with(alloc));
-    R::columns(bytes, buffer, &mut |table: WordTable| {
-        with alloc = alloc {
-            rows.try_push(table).map_err(|refused| ColumnError::Alloc(refused.why))
-        }
-    })?;
-    assert_eq!(rows.as_slice(), expected);
+    with alloc = alloc {
+        let mut rows = CapVec::<WordTable>::new();
+        R::columns(bytes, buffer, &mut |table: WordTable| {
+            with alloc = alloc {
+                rows.try_push(table).map_err(|refused| ColumnError::Alloc(refused.why))
+            }
+        })?;
+        assert_eq!(rows.as_slice(), expected);
+    }
     Ok(())
 }
 

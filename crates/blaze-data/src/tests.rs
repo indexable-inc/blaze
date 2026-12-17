@@ -3,7 +3,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::{Alloc, String, Vec, planted::Planted, text::format};
+use blaze_own::{Alloc, String, Vec, cap, planted::Planted, replace_linear, text::format};
 use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 
 use crate::test_support::{err, ok, some};
@@ -96,10 +96,10 @@ fn builders_cover_the_shapes_the_tree_uses() {
     assert!(some(v.get("none")).is_null());
     assert_eq!(some(v.get("dynamic")), &"yes");
     assert_eq!(some(v.get("op")), &"text");
-    let keys = Vec::from_iter_in(some(v.as_map()).iter().map(|(k, _)| k), heap());
-    assert_eq!(keys, ["ph", "pid", "name", "args", "none", "dynamic", "nested", "op"], "insertion order");
-    let sorted = Vec::from_iter_in(some(v.as_map()).sorted().map(|(k, _)| k), heap());
-    assert_eq!(sorted, ["args", "dynamic", "name", "nested", "none", "op", "ph", "pid"]);
+    let map = some(v.as_map());
+    let keys = ["ph", "pid", "name", "args", "none", "dynamic", "nested", "op"];
+    assert!(map.iter().map(|(k, _)| k).eq(keys), "insertion order");
+    assert!(map.sorted().map(|(k, _)| k).eq(["args", "dynamic", "name", "nested", "none", "op", "ph", "pid"]));
     assert!(Value::<Heap>::Null.is_null());
     let pair = Value::array_from([1, 2,].map(|n| Value::from_in(&n, heap())), heap());
     assert_eq!(pair.as_list().map(<[_]>::len), Some(2), "a trailing comma");
@@ -135,8 +135,7 @@ fn mutable_builders_return_containers_and_skip_absent_updates() {
 
 #[test]
 fn debug_is_cbor_diagnostic_notation() {
-    let mut bytes = Vec::new_in(heap());
-    bytes.extend_from_slice(&[0, 255]);
+    let bytes = Vec::from_slice_in(&[0, 255], heap());
     let list = Value::array(heap()).item(&1).item(&2.5).value(Value::Null).item("q\"").build();
     let mut v = Value::object_from([("a", list), ("z", Value::empty_object(heap()))], heap());
     some(v.as_map_mut()).insert(text("b"), Value::Bytes(bytes));
@@ -162,7 +161,15 @@ fn integers_are_exact_and_floats_compare_by_bits() {
 struct Run {
     suite: String<Heap>,
     timeout_minutes: u32,
-    ids: Vec<String<Heap>, Heap>,
+    ids: cap::Vec<String<Heap>>,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        with alloc = heap() {
+            replace_linear(&mut self.ids, cap::Vec::new()).free();
+        }
+    }
 }
 
 impl FromValue<Heap> for Run {
@@ -170,8 +177,18 @@ impl FromValue<Heap> for Run {
         c.fields(|f| {
             let suite = f.take("suite")?;
             let timeout_minutes = f.take_opt("timeout_minutes")?.unwrap_or(300);
-            let ids = f.take_opt("ids")?.unwrap_or_else(|| Vec::new_in(heap()));
-            Ok(Run { suite, timeout_minutes, ids })
+            with alloc = heap() {
+                let mut ids = cap::Vec::new();
+                if let Some(field) = f.cursor_opt("ids")? {
+                    if !field.is_null() {
+                        field.each(|item| {
+                            with alloc = heap() { ids.push(item.get::<String<Heap>>()?); }
+                            Ok::<(), ShapeError<Heap>>(())
+                        })?;
+                    }
+                }
+                Ok(Run { suite, timeout_minutes, ids })
+            }
         })
     }
 }
@@ -184,7 +201,9 @@ fn read(v: &Value<Heap>) -> Result<Run, String<Heap>> {
 fn typed_reading_names_the_path() {
     let suite = || Value::record(heap()).field("suite", "uv");
     let run = ok(read(&suite().field("ids", &["a"]).build()));
-    assert_eq!(run, Run { suite: text("uv"), timeout_minutes: 300, ids: Vec::from_array_in([text("a")], heap()) });
+    assert_eq!(run.suite, "uv");
+    assert_eq!(run.timeout_minutes, 300);
+    assert_eq!(run.ids.as_slice(), &[text("a")]);
     assert_eq!(err(read(&Value::from_in(&[1], heap()))), "the value: expected map, found list");
     assert_eq!(err(read(&Value::empty_object(heap()))), "suite: missing");
     assert_eq!(
@@ -333,7 +352,7 @@ fn deep(n: usize) -> Value<Heap> {
     let mut v = Value::Null;
     for i in 0..n {
         v = if i % 2 == 0 {
-            Value::List(Vec::from_array_in([v], heap()))
+            Value::array_from([v], heap())
         } else {
             let mut map = Map::new_in(heap());
             map.insert(text("k"), v);
@@ -368,15 +387,17 @@ fn length_first_paths_follow_the_open_maps() {
         .entry("a", Value::array_from([child], heap()))
         .build();
     let mut walk = crate::Walk::new_in(&doc, crate::Order::LengthFirst, heap());
-    let mut paths = Vec::new_in(heap());
-    while let Some(visit) = walk.next() {
-        if let crate::Visit::Leaf(_) = visit {
-            let mut path = String::new_in(heap());
-            ok(walk.path_into(&mut path));
-            paths.push(path);
+    with alloc = heap() {
+        let mut paths = cap::Vec::new();
+        while let Some(visit) = walk.next() {
+            if let crate::Visit::Leaf(_) = visit {
+                let mut path = String::new_in(heap());
+                ok(walk.path_into(&mut path));
+                paths.push(path);
+            }
         }
+        assert_eq!(paths.as_slice(), &[text("a[0].b"), text("a[0].long"), text("last")]);
     }
-    assert_eq!(paths.as_slice(), &[text("a[0].b"), text("a[0].long"), text("last")]);
 }
 
 /// The most containers open at once, walked.
@@ -416,7 +437,7 @@ fn nested_map_clone_preserves_entries_and_sorted_index() {
     map.insert(text("a"), Value::Bool(false));
     // Reinserting by key would collapse this pair and lose its sorted order.
     map.insert_planted(text("a"), Value::Null, DataPlant::DuplicateOnHit);
-    let original = Value::List(Vec::from_array_in([Value::Map(map)], heap()));
+    let original = Value::array_from([Value::Map(map)], heap());
     let copy = original.clone();
     let source = some(some(original.at(0)).as_map());
     let cloned = some(some(copy.at(0)).as_map());
@@ -487,9 +508,9 @@ enum MapBroken {
     /// A remove handed back another value than the model's.
     RemoveDiffers { key: &'static str, got: Option<u64>, want: Option<u64> },
     /// The sorted view is not the model's entries.
-    SortedDiffers { sorted: Vec<(String<Heap>, u64), Heap>, want: Vec<(String<Heap>, u64), Heap> },
+    SortedDiffers { sorted: String<Heap>, want: String<Heap> },
     /// Insertion order is not the order the model first saw the keys in.
-    OrderDiffers { order: Vec<String<Heap>, Heap>, want: Vec<String<Heap>, Heap> },
+    OrderDiffers { order: String<Heap>, want: String<Heap> },
     /// A lookup is not the model's.
     GetDiffers { key: &'static str },
 }
@@ -501,10 +522,10 @@ impl fmt::Display for MapBroken {
                 write!(f, "remove {key:?} gave {got:?}, unlike the model's {want:?}")
             }
             MapBroken::SortedDiffers { sorted, want } => {
-                write!(f, "the sorted view {sorted:?} differs from the model {want:?}")
+                write!(f, "the sorted view {sorted} differs from the model {want}")
             }
             MapBroken::OrderDiffers { order, want } => {
-                write!(f, "insertion order {order:?} differs from the model {want:?}")
+                write!(f, "insertion order {order} differs from the model {want}")
             }
             MapBroken::GetDiffers { key } => write!(f, "get {key:?} differs from the model"),
         }
@@ -518,33 +539,43 @@ fn map_agrees(tape: &Tape, plant: impl Planted<DataPlant>) -> Result<(), Broken<
     let mut map = Map::new_in(heap());
     let mut model = keys.map(|key| (key, None::<u64>));
     model.sort_unstable();
-    let mut first_seen = Vec::<&str, Heap>::new_in(heap());
-    let ops = tape.vec(0..=24, "ops", |t| (t.coin("remove"), *t.one_of(&keys, "key"), t.range(0..100, "n")));
-    for (remove, key, n) in ops {
-        let (_, slot) = some(model.iter_mut().find(|(k, _)| *k == key));
-        if remove {
-            let got = map.remove(key).and_then(|v| v.as_u64());
-            let want = slot.take();
-            if got != want {
-                return Err(Broken::Oracle(MapBroken::RemoveDiffers { key, got, want }));
-            }
-            first_seen.retain(|k| *k != key);
-        } else {
-            map.insert_planted(text(key), Value::Int(Int::from_u64(n)), plant);
-            if slot.replace(n).is_none() {
-                first_seen.push(key);
+    with alloc = heap() {
+        let mut first_seen = cap::Vec::<&str>::new();
+        let ops = tape.vec(0..=24, "ops", |t| (t.coin("remove"), *t.one_of(&keys, "key"), t.range(0..100, "n")));
+        for (remove, key, n) in ops {
+            let (_, slot) = some(model.iter_mut().find(|(k, _)| *k == key));
+            if remove {
+                let got = map.remove(key).and_then(|v| v.as_u64());
+                let want = slot.take();
+                if got != want {
+                    return Err(Broken::Oracle(MapBroken::RemoveDiffers { key, got, want }));
+                }
+                first_seen.retain_mut(|k| *k != key);
+            } else {
+                map.insert_planted(text(key), Value::Int(Int::from_u64(n)), plant);
+                if slot.replace(n).is_none() {
+                    first_seen.push(key);
+                }
             }
         }
-    }
-    let sorted = Vec::from_iter_in(map.sorted().map(|(k, v)| (text(k), v.as_u64().unwrap_or(u64::MAX))), heap());
-    let want = Vec::from_iter_in(model.iter().filter_map(|(k, v)| v.map(|n| (text(k), n))), heap());
-    if sorted != want {
-        return Err(Broken::Oracle(MapBroken::SortedDiffers { sorted, want }));
-    }
-    let order = Vec::from_iter_in(map.iter().map(|(k, _)| text(k)), heap());
-    let want = Vec::from_iter_in(first_seen.iter().map(|k| text(k)), heap());
-    if order != want {
-        return Err(Broken::Oracle(MapBroken::OrderDiffers { order, want }));
+        let mut sorted = cap::Vec::new();
+        sorted.extend_from_iter(map.sorted().map(|(k, v)| (k, v.as_u64().unwrap_or(u64::MAX))));
+        let mut want = cap::Vec::new();
+        want.extend_from_iter(model.iter().filter_map(|(k, v)| v.map(|n| (*k, n))));
+        if sorted != want {
+            return Err(Broken::Oracle(MapBroken::SortedDiffers {
+                sorted: format(heap(), format_args!("{sorted:?}")),
+                want: format(heap(), format_args!("{want:?}")),
+            }));
+        }
+        let mut order = cap::Vec::new();
+        order.extend_from_iter(map.iter().map(|(k, _)| k));
+        if order != first_seen {
+            return Err(Broken::Oracle(MapBroken::OrderDiffers {
+                order: format(heap(), format_args!("{order:?}")),
+                want: format(heap(), format_args!("{first_seen:?}")),
+            }));
+        }
     }
     for (key, want) in model {
         if map.get(key).and_then(Value::as_u64) != want {

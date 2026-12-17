@@ -27,7 +27,7 @@ use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
 use blaze_keyed::store::{Holder, Put, StoreError, TwoValues};
 use blaze_mem::Kept;
-use blaze_own::{AllocFailure, Arc, DropWith, Erased, LinearGuard, cap::Vec as CapVec, replace_linear};
+use blaze_own::{AllocFailure, Arc, DropWith, Erased, cap::Vec as CapVec, replace_linear};
 
 use super::arena::{Arena, ArenaCaps, ArenaMemError, ArenaView, RunEntry, Visibility};
 use super::core::{CommitDurability, CommitScope, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, ReadProbeHit, Renewed, Report, Sliced};
@@ -840,16 +840,15 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             } else {
                 let need = crate::ceil_ratio(len, 16);
                 let alloc = inner.buffers.alloc.handle();
-                with (alloc = alloc) { inner.buffers.kept_held.try_reserve(1) }.map_err(allocation)?;
-                let copy = with (alloc = alloc) { CapVec::<Block>::try_with_capacity(need) }.map_err(allocation)?;
-                let mut copy = LinearGuard::new(copy, |v: CapVec<Block>| v.drop_with(alloc));
-                for part in got.bytes.chunks(16) {
-                    let mut block = Block([0; 16]);
-                    block.0.get_mut(..part.len()).ok_or_else(|| missing("copying a held block"))?.copy_from_slice(part);
-                    with (alloc = alloc) { copy.push(block); }
-                }
                 with (alloc = alloc) {
-                    inner.buffers.kept_held.push(KeptChunk { blocks: LinearGuard::dismiss(copy), accounted: true });
+                    inner.buffers.kept_held.try_reserve(1).map_err(allocation)?;
+                    let mut copy = CapVec::<Block>::try_with_capacity(need).map_err(allocation)?;
+                    for part in got.bytes.chunks(16) {
+                        let mut block = Block([0; 16]);
+                        block.0.get_mut(..part.len()).ok_or_else(|| missing("copying a held block"))?.copy_from_slice(part);
+                        copy.push(block);
+                    }
+                    inner.buffers.kept_held.push(KeptChunk { blocks: copy, accounted: true });
                 }
                 inner.counts.held_bytes += need.widen_to::<u64>() * 16;
                 let copy = inner.buffers.kept_held.last().and_then(|held| block_bytes(&held.blocks, len))
@@ -993,83 +992,83 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let empty_store = inner.store.core().is_empty_for_reads();
         let scratch = Erased::new(&self.alloc);
         let alloc = scratch.handle();
-        let par_hits = if !empty_store && inner.store.core().whole() && items.len() >= 32 && par.workers() > 1 {
-            let mut keys = crate::scratch_vec::<Key>(0, alloc);
-            with (alloc = alloc) { keys.try_reserve_exact(items.len()) }.map_err(|why| (0, allocation(why)))?;
-            with (alloc = alloc) { keys.extend_from_iter(items.iter().map(|row| row.0)); }
-            let hits = inner
-                .store
-                .core()
-                .probe_reads_batch_par(&keys, par, alloc)
-                .map_err(|why| (0, stopped("probing committed segments for a put batch")(why)))?;
-            Some(hits)
-        } else {
-            None
-        };
-        inner.puts.try_reserve(items.len()).map_err(|why| (0, allocation(why)))?;
-        with (alloc = inner.buffers.alloc.handle()) { inner.buffers.order.try_reserve(items.len()) }
-            .map_err(|why| (0, allocation(why)))?;
-        for (idx, &(key, tag, bytes, crc)) in items.iter().enumerate() {
-            inner.counts.puts += 1;
-            if let Some(at) = inner.puts.get(&key.0.0).copied() {
-                let kept = at.bytes(&inner.buffers.chunks, &inner.buffers.shared).map_err(|why| (idx, why))?;
-                if kept == bytes && at.namespace == namespace && at.tag == tag {
-                    inner.counts.puts_same += 1;
-                    continue;
-                }
-                let held = Held { namespace: at.namespace, tag: at.tag, bytes: kept, own: true };
-                return Err((idx, held.against(&key, namespace, tag, &[bytes])));
-            }
-            if !empty_store {
-                if let Some(ref hits) = par_hits {
-                    match hits.get(idx).copied().flatten() {
-                        None => {}
-                        Some(ReadProbeHit::Held(ns)) => {
-                            if let Some(got) = inner.store.core().held_get(ns, &key) {
-                                if got.bytes == bytes && got.tag == tag {
-                                    inner.counts.puts_same += 1;
-                                    continue;
-                                }
-                                let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
-                                return Err((idx, held.against(&key, namespace, tag, &[bytes])));
-                            }
-                        }
-                        Some(ReadProbeHit::Mapped(map_idx, entry)) => {
-                            let mapped = inner.store.core().try_mapped_at(map_idx)
-                                .ok_or_else(|| (idx, missing("reading a mapped batch hit")))?;
-                            let kept = mapped.payload(&entry);
-                            if entry.tag == tag && entry.len.widen_to::<usize>() == bytes.len() && entry.crc == crc && kept == bytes {
-                                inner.store.core_mut().note_relied_mapped(map_idx, key.0, entry.tag);
-                                inner.counts.puts_same += 1;
-                                continue;
-                            }
-                            let held = Held { namespace: mapped.seg().namespace, tag: entry.tag, bytes: kept, own: false };
-                            return Err((idx, held.against(&key, namespace, tag, &[bytes])));
-                        }
-                    }
-                } else if let Some(found) = inner
+        with (alloc = alloc) {
+            let par_hits = if !empty_store && inner.store.core().whole() && items.len() >= 32 && par.workers() > 1 {
+                let mut keys = CapVec::try_with_capacity(items.len()).map_err(|why| (0, allocation(why)))?;
+                keys.extend_from_iter(items.iter().map(|row| row.0));
+                inner
                     .store
-                    .get(&key)
-                    .map_err(|why| (idx, stopped("checking a put against the store")(why)))?
-                {
-                    let got = inner.store.got(found);
-                    if got.bytes == bytes && got.tag == tag {
+                    .core()
+                    .probe_reads_batch_par(&keys, par, alloc)
+                    .map_err(|why| (0, stopped("probing committed segments for a put batch")(why)))?
+            } else {
+                CapVec::new()
+            };
+            inner.puts.try_reserve(items.len()).map_err(|why| (0, allocation(why)))?;
+            with (alloc = inner.buffers.alloc.handle()) { inner.buffers.order.try_reserve(items.len()) }
+                .map_err(|why| (0, allocation(why)))?;
+            for (idx, &(key, tag, bytes, crc)) in items.iter().enumerate() {
+                inner.counts.puts += 1;
+                if let Some(at) = inner.puts.get(&key.0.0).copied() {
+                    let kept = at.bytes(&inner.buffers.chunks, &inner.buffers.shared).map_err(|why| (idx, why))?;
+                    if kept == bytes && at.namespace == namespace && at.tag == tag {
                         inner.counts.puts_same += 1;
                         continue;
                     }
-                    let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                    let held = Held { namespace: at.namespace, tag: at.tag, bytes: kept, own: true };
                     return Err((idx, held.against(&key, namespace, tag, &[bytes])));
                 }
+                if !empty_store {
+                    if let Some(hit) = par_hits.get(idx) {
+                        match *hit {
+                            None => {}
+                            Some(ReadProbeHit::Held(ns)) => {
+                                if let Some(got) = inner.store.core().held_get(ns, &key) {
+                                    if got.bytes == bytes && got.tag == tag {
+                                        inner.counts.puts_same += 1;
+                                        continue;
+                                    }
+                                    let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                                    return Err((idx, held.against(&key, namespace, tag, &[bytes])));
+                                }
+                            }
+                            Some(ReadProbeHit::Mapped(map_idx, entry)) => {
+                                let mapped = inner.store.core().try_mapped_at(map_idx)
+                                    .ok_or_else(|| (idx, missing("reading a mapped batch hit")))?;
+                                let kept = mapped.payload(&entry);
+                                if entry.tag == tag && entry.len.widen_to::<usize>() == bytes.len() && entry.crc == crc && kept == bytes {
+                                    inner.store.core_mut().note_relied_mapped(map_idx, key.0, entry.tag);
+                                    inner.counts.puts_same += 1;
+                                    continue;
+                                }
+                                let held = Held { namespace: mapped.seg().namespace, tag: entry.tag, bytes: kept, own: false };
+                                return Err((idx, held.against(&key, namespace, tag, &[bytes])));
+                            }
+                        }
+                    } else if let Some(found) = inner
+                        .store
+                        .get(&key)
+                        .map_err(|why| (idx, stopped("checking a put against the store")(why)))?
+                    {
+                        let got = inner.store.got(found);
+                        if got.bytes == bytes && got.tag == tag {
+                            inner.counts.puts_same += 1;
+                            continue;
+                        }
+                        let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                        return Err((idx, held.against(&key, namespace, tag, &[bytes])));
+                    }
+                }
+                let (place, block, len) = self
+                    .copy_in_with_crc(inner, &key, tag, &[bytes], Some(crc))
+                    .map_err(|err| (idx, err))?;
+                let at = PutAt { place, block, len, tag, namespace, refresh: false, order: inner.buffers.order.len() };
+                inner.puts.insert(key.0.0, at);
+                with (alloc = inner.buffers.alloc.handle()) { inner.buffers.order.push(key.0.0); }
+                inner.uncommitted_bytes += bytes.len().widen_to::<u64>();
             }
-            let (place, block, len) = self
-                .copy_in_with_crc(inner, &key, tag, &[bytes], Some(crc))
-                .map_err(|err| (idx, err))?;
-            let at = PutAt { place, block, len, tag, namespace, refresh: false, order: inner.buffers.order.len() };
-            inner.puts.insert(key.0.0, at);
-            with (alloc = inner.buffers.alloc.handle()) { inner.buffers.order.push(key.0.0); }
-            inner.uncommitted_bytes += bytes.len().widen_to::<u64>();
+            Ok(items.len())
         }
-        Ok(items.len())
     }
 
     /// The concatenation of `parts` copied into the arena, within a chunk's capacity (`lend`'s
@@ -1479,31 +1478,29 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let PutBuffers { chunks, shared, order, alloc, .. } = buffers;
         let from = (*committed).min(upto);
         let alloc = alloc.handle();
-        let mut records = crate::scratch_vec::<LentRecord<'_>>(0, alloc);
-        with (alloc = alloc) { records.try_reserve_exact(upto - from) }.map_err(allocation)?;
-        let pending = order.get(from..upto).ok_or_else(|| missing("reading the pending put order"))?;
-        for (i, key) in pending.iter().enumerate() {
-            let Some(at) = puts.get(key).filter(|at| at.order == from + i) else { continue };
-            let key = Key(ContentId(*key));
-            let bytes = at.bytes(chunks, shared)?;
-            let crc = match at.place {
-                Place::Chunk(_) => record_crc(&key.0, at.tag, bytes),
-                Place::Shared { crc, .. } => crc,
-            };
-            with (alloc = alloc) {
+        with (alloc = alloc) {
+            let mut records = CapVec::<LentRecord<'_>>::try_with_capacity(upto - from).map_err(allocation)?;
+            let pending = order.get(from..upto).ok_or_else(|| missing("reading the pending put order"))?;
+            for (i, key) in pending.iter().enumerate() {
+                let Some(at) = puts.get(key).filter(|at| at.order == from + i) else { continue };
+                let key = Key(ContentId(*key));
+                let bytes = at.bytes(chunks, shared)?;
+                let crc = match at.place {
+                    Place::Chunk(_) => record_crc(&key.0, at.tag, bytes),
+                    Place::Shared { crc, .. } => crc,
+                };
                 records.push(LentRecord { key, tag: at.tag, namespace: at.namespace, crc, bytes, refresh: at.refresh });
             }
+            #[cfg(test)]
+            if self.plant == LentPlant::PointerFirst && records.iter().any(|it| it.tag == ReservedTag::Pointer.tag()) {
+                // The planted bug: the pointers laid apart, for a commit before their targets'.
+                let mut first = CapVec::try_with_capacity(records.len()).map_err(allocation)?;
+                first.extend_from_iter(records.iter().filter(|it| it.tag == ReservedTag::Pointer.tag()).copied());
+                records.retain_mut(|it| it.tag != ReservedTag::Pointer.tag());
+                store.commit_records_par(&[], &first, par).map_err(stopped("committing the pointers first (planted)"))?;
+            }
+            store.commit_scoped_par(scope, &[], &records, par).map_err(stopped("committing"))
         }
-        #[cfg(test)]
-        if self.plant == LentPlant::PointerFirst && records.iter().any(|it| it.tag == ReservedTag::Pointer.tag()) {
-            // The planted bug: the pointers laid apart, for a commit before their targets'.
-            let mut first = crate::scratch_vec::<LentRecord<'_>>(0, alloc);
-            with (alloc = alloc) { first.try_reserve_exact(records.len()) }.map_err(allocation)?;
-            with (alloc = alloc) { first.extend_from_iter(records.iter().filter(|it| it.tag == ReservedTag::Pointer.tag()).copied()); }
-            records.retain_mut(|it| it.tag != ReservedTag::Pointer.tag());
-            store.commit_records_par(&[], &first, par).map_err(stopped("committing the pointers first (planted)"))?;
-        }
-        store.commit_scoped_par(scope, &[], &records, par).map_err(stopped("committing"))
     }
 
     /// `Visibility::InArena`: seal a run per slab from the puts since the last take and
@@ -1519,36 +1516,35 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         let from = inner.sealed.max(inner.committed);
         let alloc = inner.buffers.alloc.handle();
-        let mut entries = crate::scratch_vec::<RunEntry>(0, alloc);
-        let count = inner.buffers.order.len().saturating_sub(from);
-        with (alloc = alloc) { entries.try_reserve_exact(count) }.map_err(allocation)?;
-        for (i, key) in inner.buffers.order.iter().enumerate().skip(from) {
-            let Some(at) = inner.puts.get(key).filter(|at| at.order == i) else { continue };
-            if let Place::Shared { slab, .. } = at.place {
-                if *inner.buffers.shared_pending.get(slab.widen_to::<usize>()).ok_or_else(|| missing("checking pending puts"))? != 0 {
-                    with (alloc = alloc) {
+        with (alloc = alloc) {
+            let count = inner.buffers.order.len().saturating_sub(from);
+            let mut entries = CapVec::<RunEntry>::try_with_capacity(count).map_err(allocation)?;
+            for (i, key) in inner.buffers.order.iter().enumerate().skip(from) {
+                let Some(at) = inner.puts.get(key).filter(|at| at.order == i) else { continue };
+                if let Place::Shared { slab, .. } = at.place {
+                    if *inner.buffers.shared_pending.get(slab.widen_to::<usize>()).ok_or_else(|| missing("checking pending puts"))? != 0 {
                         entries.push(RunEntry { slab, key: *key, block: at.block, len: at.len, tag: at.tag, namespace: at.namespace });
                     }
                 }
             }
+            entries.sort_unstable_by(|a, b| a.slab.cmp(&b.slab).then_with(|| a.key.cmp(&b.key)));
+            // Finish slabs in creation order. On failure each successful slab is already closed
+            // to puts and skipped by a retry, with the newest slab still pending.
+            let mut rest = entries.as_slice();
+            while let Some(first) = rest.first() {
+                let slab = first.slab.widen_to::<usize>();
+                let count = rest.iter().take_while(|entry| entry.slab == first.slab).count();
+                let (run, tail) = rest.split_at(count);
+                let pending = inner.buffers.shared_pending.get_mut(slab).ok_or_else(|| missing("closing pending puts"))?;
+                inner.buffers.shared.get(slab).ok_or_else(|| missing("sealing a shared slab"))?.seal(run)?;
+                *pending = 0;
+                rest = tail;
+            }
+            // A slab with only superseded pointers can have pending puts but no run entries.
+            inner.buffers.shared_pending.fill(0);
+            inner.sealed = inner.buffers.order.len();
+            ArenaView::of_slabs(&inner.buffers.shared, shared)
         }
-        entries.sort_unstable_by(|a, b| a.slab.cmp(&b.slab).then_with(|| a.key.cmp(&b.key)));
-        // Finish slabs in creation order. On failure each successful slab is already closed
-        // to puts and skipped by a retry, with the newest slab still pending.
-        let mut rest = entries.as_slice();
-        while let Some(first) = rest.first() {
-            let slab = first.slab.widen_to::<usize>();
-            let count = rest.iter().take_while(|entry| entry.slab == first.slab).count();
-            let (run, tail) = rest.split_at(count);
-            let pending = inner.buffers.shared_pending.get_mut(slab).ok_or_else(|| missing("closing pending puts"))?;
-            inner.buffers.shared.get(slab).ok_or_else(|| missing("sealing a shared slab"))?.seal(run)?;
-            *pending = 0;
-            rest = tail;
-        }
-        // A slab with only superseded pointers can have pending puts but no run entries.
-        inner.buffers.shared_pending.fill(0);
-        inner.sealed = inner.buffers.order.len();
-        ArenaView::of_slabs(&inner.buffers.shared, shared)
     }
 
     /// Every segment mapped and every parked one checked (probe.rs): restricted to explicit
@@ -1901,12 +1897,14 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if inner.buffers.kept_arenas.capacity() > 16 && inner.buffers.kept_arenas.len() <= 16 {
             // Preserve the live snapshot owners and release the oversized metadata block.
             let kept = &mut inner.buffers.kept_arenas;
-            let mut compact = crate::scratch_vec::<Arc<Arena, Kept>>(kept.len(), alloc);
-            while let Some(arena) = kept.pop() {
-                with (alloc = alloc) { compact.push(arena); }
+            with (alloc = alloc) {
+                let mut compact = CapVec::with_capacity(kept.len());
+                while let Some(arena) = kept.pop() {
+                    compact.push(arena);
+                }
+                compact.reverse();
+                replace_linear(kept, compact).drop_with(alloc);
             }
-            compact.reverse();
-            replace_linear(kept, LinearGuard::dismiss(compact)).drop_with(alloc);
         }
         while let Some(chunk) = inner.buffers.kept_held.pop() {
             if chunk.accounted {

@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use blaze_own::{BTreeMap, String, Vec, planted::Planted, text::format};
+use blaze_own::{BTreeMap, String, cap, planted::Planted, text::format};
 use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 
 use crate::{
@@ -289,8 +289,7 @@ fn strict_vs_lossy_missing_required_defaulted_and_unknown_fields() {
     assert!(!decoded.is_exact());
     assert!(!decoded.has_unknown());
     assert!(decoded.has_defaulted());
-    let defaulted = Vec::from_iter_in(decoded.defaulted.iter().map(String::as_str), heap());
-    assert_eq!(defaulted, ["font_size", "theme.bold"]);
+    assert!(decoded.defaulted.iter().map(String::as_str).eq(["font_size", "theme.bold"]));
 
     // Unknown extra fields are refused in strict mode, preserved in `unknown` in lossy mode.
     let future = || Value::array(heap()).item(&1).item(&2).item(&3).build();
@@ -314,8 +313,7 @@ fn strict_vs_lossy_missing_required_defaulted_and_unknown_fields() {
             .build_map()
     );
     let paths = decoded.unknown_paths(heap());
-    let path_strs = Vec::from_iter_in(paths.iter().map(String::as_str), heap());
-    assert_eq!(path_strs, ["future_top", "theme.accent"]);
+    assert!(paths.iter().map(String::as_str).eq(["future_top", "theme.accent"]));
 
     // Exact document reports `is_exact() == true`.
     let exact = v1()
@@ -351,8 +349,7 @@ fn evolving_schema_v1_to_v2_downgrade_and_reupgrade_zero_data_loss() {
     let upgraded = ok(decode_lossy::<ConfigV2, _>(&Cursor::root(&v1_disk, heap())));
     assert!(!upgraded.has_unknown());
     assert!(upgraded.has_defaulted());
-    let defaulted = Vec::from_iter_in(upgraded.defaulted.iter().map(String::as_str), heap());
-    assert_eq!(defaulted, ["telemetry", "theme.accent", "theme.shader"]);
+    assert!(upgraded.defaulted.iter().map(String::as_str).eq(["telemetry", "theme.accent", "theme.shader"]));
 
     // Step 3: User configures V2-only features and writes the V2 document to disk.
     let v2_config = ConfigV2 {
@@ -564,22 +561,23 @@ fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
     assert!(isolated.has_degraded());
     assert!(!isolated.is_all_ok());
 
-    let healthy = Vec::from_iter_in(isolated.ok_items().map(|b| b.command.as_str()), heap());
-    assert_eq!(healthy, ["cargo check", "git status"]);
+    assert!(isolated.ok_items().map(|b| b.command.as_str()).eq(["cargo check", "git status"]));
 
-    let degraded = Vec::from_iter_in(isolated.degraded_items(), heap());
-    assert_eq!(degraded.len(), 2);
-    assert_eq!(degraded[0].0, 1);
-    assert_eq!(shown(degraded[0].1), "blocks[1].exit_code: expected integer, found text");
-    assert_eq!(*degraded[0].2, broken());
+    let mut degraded = isolated.degraded_items();
+    let first = some(degraded.next());
+    let second = some(degraded.next());
+    assert!(degraded.next().is_none());
+    assert_eq!(first.0, 1);
+    assert_eq!(shown(first.1), "blocks[1].exit_code: expected integer, found text");
+    assert_eq!(*first.2, broken());
 
-    assert_eq!(degraded[1].0, 3);
-    assert_eq!(degraded[1].1.shape, Shape::UnknownVariant);
+    assert_eq!(second.0, 3);
+    assert_eq!(second.1.shape, Shape::UnknownVariant);
     assert_eq!(
-        shown(degraded[1].1),
+        shown(second.1),
         r#"blocks[3].version: unknown variant "v99" (did you mean "v1"?); known: "v1""#
     );
-    assert_eq!(*degraded[1].2, future());
+    assert_eq!(*second.2, future());
 
     // Composes with `decode_lossy` directly too (preserving per-item `Decoded` with full `[i]` paths).
     let blocks = Value::array(heap())
@@ -596,8 +594,7 @@ fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
         ItemOutcome::Ok(decoded) => {
             assert_eq!(decoded.value.command, "ls");
             assert_eq!(decoded.value.exit_code, 0);
-            let defaulted = Vec::from_iter_in(decoded.defaulted.iter().map(String::as_str), heap());
-            assert_eq!(defaulted, ["blocks[0].exit_code"]);
+            assert!(decoded.defaulted.iter().map(String::as_str).eq(["blocks[0].exit_code"]));
             assert_eq!(decoded.unknown.get("future_meta"), Some(&Value::Int(Int::from_u64(42))));
         }
         ItemOutcome::Degraded { .. } => panic!("block 0 should decode lossily"),
@@ -642,9 +639,9 @@ struct SimDoc {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum LossyBroken {
     /// `Decoded::unknown` did not match the model's exact unknown sub-map.
-    UnknownMismatch { got_keys: Vec<String<Heap>, Heap>, want_keys: Vec<String<Heap>, Heap> },
+    UnknownMismatch { got_keys: String<Heap>, want_keys: String<Heap> },
     /// `Decoded::defaulted` did not match the model's exact list of defaulted dotted paths.
-    DefaultedMismatch { got: Vec<String<Heap>, Heap>, want: Vec<String<Heap>, Heap> },
+    DefaultedMismatch { got: String<Heap>, want: String<Heap> },
     /// `is_exact` / `has_unknown` / `has_defaulted` disagreed with `unknown` and `defaulted`.
     FlagsMismatch,
     /// Round-tripping through `merge_unknown_into_planted` lost an unknown field.
@@ -657,10 +654,10 @@ impl fmt::Display for LossyBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LossyBroken::UnknownMismatch { got_keys, want_keys } => {
-                write!(f, "unknown mismatch: got {got_keys:?}, want {want_keys:?}")
+                write!(f, "unknown mismatch: got {got_keys}, want {want_keys}")
             }
             LossyBroken::DefaultedMismatch { got, want } => {
-                write!(f, "defaulted mismatch: got {got:?}, want {want:?}")
+                write!(f, "defaulted mismatch: got {got}, want {want}")
             }
             LossyBroken::FlagsMismatch => write!(f, "Decoded helper flags disagreed with contents"),
             LossyBroken::MergeLostUnknown { key } => {
@@ -700,28 +697,15 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
     // Build nested input map.
     let mut nested_map = Map::new_in(heap());
     nested_map.insert(text("req_n"), Value::Int(Int::from_u64(7)));
-    let mut want_defaulted = Vec::new_in(heap());
-    if top_opt_x != 2 {
-        want_defaulted.push(text("opt_x"));
-    }
-    if top_opt_y != 2 {
-        want_defaulted.push(text("opt_y"));
-    }
     if nested_opt_a == 1 {
         nested_map.insert(text("opt_a"), Value::Null);
     } else if nested_opt_a == 2 {
         nested_map.insert(text("opt_a"), Value::Int(Int::from_u64(11)));
     }
-    if nested_opt_a != 2 {
-        want_defaulted.push(text("nested.opt_a"));
-    }
     if nested_opt_b == 1 {
         nested_map.insert(text("opt_b"), Value::Null);
     } else if nested_opt_b == 2 {
         nested_map.insert(text("opt_b"), Value::Int(Int::from_u64(22)));
-    }
-    if nested_opt_b != 2 {
-        want_defaulted.push(text("nested.opt_b"));
     }
     for (&k, &v) in &nested_extras {
         nested_map.insert(text(k), Value::Int(Int::from_u64(v)));
@@ -789,22 +773,42 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
         want_unknown.insert(text(k), val);
     }
     if decoded.unknown != want_unknown {
-        let got_keys = Vec::from_iter_in(decoded.unknown.sorted().map(|(k, _)| text(k)), heap());
-        let want_keys = Vec::from_iter_in(want_unknown.sorted().map(|(k, _)| text(k)), heap());
-        return Err(Broken::Oracle(LossyBroken::UnknownMismatch { got_keys, want_keys }));
+        with alloc = heap() {
+            let mut got_keys = cap::Vec::new();
+            got_keys.extend_from_iter(decoded.unknown.sorted().map(|(k, _)| k));
+            let mut want_keys = cap::Vec::new();
+            want_keys.extend_from_iter(want_unknown.sorted().map(|(k, _)| k));
+            return Err(Broken::Oracle(LossyBroken::UnknownMismatch {
+                got_keys: format(heap(), format_args!("{got_keys:?}")),
+                want_keys: format(heap(), format_args!("{want_keys:?}")),
+            }));
+        }
     }
 
     // Oracle 2: Exact dotted paths in `defaulted`.
-    if decoded.defaulted != want_defaulted {
-        return Err(Broken::Oracle(LossyBroken::DefaultedMismatch {
-            got: decoded.defaulted,
-            want: want_defaulted,
-        }));
-    }
+    let want_has_defaulted = with alloc = heap() {
+        let mut want_defaulted = cap::Vec::new();
+        for (state, path) in [
+            (top_opt_x, "opt_x"),
+            (top_opt_y, "opt_y"),
+            (nested_opt_a, "nested.opt_a"),
+            (nested_opt_b, "nested.opt_b"),
+        ] {
+            if state != 2 {
+                want_defaulted.push(path);
+            }
+        }
+        if !decoded.defaulted.iter().map(String::as_str).eq(want_defaulted.iter().copied()) {
+            return Err(Broken::Oracle(LossyBroken::DefaultedMismatch {
+                got: format(heap(), format_args!("{:?}", decoded.defaulted)),
+                want: format(heap(), format_args!("{want_defaulted:?}")),
+            }));
+        }
+        !want_defaulted.is_empty()
+    };
 
     // Oracle 3: Helper flags.
     let want_has_unknown = !want_unknown.is_empty();
-    let want_has_defaulted = !want_defaulted.is_empty();
     if decoded.has_unknown() != want_has_unknown
         || decoded.has_defaulted() != want_has_defaulted
         || decoded.is_exact() != (!want_has_unknown && !want_has_defaulted)
@@ -907,7 +911,8 @@ fn deep_merge_and_unknown_paths_run_without_recursion() {
         let mut dst = some(dst_val.into_map());
         let src = some(src_val.into_map());
 
-        let decoded = Decoded { value: (), unknown: src.copy_in(heap()), defaulted: blaze_own::Vec::new_in(heap()) };
+        let mut decoded = Decoded::exact((), heap());
+        decoded.unknown = src.copy_in(heap());
         let paths = decoded.unknown_paths(heap());
         assert_eq!(paths.len(), 1);
         assert!(paths[0].as_str().ends_with(".extra"));

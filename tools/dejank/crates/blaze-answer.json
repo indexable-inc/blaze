@@ -1,12 +1,24 @@
 {
   "crate": "blaze-answer",
-  "lane": "H546",
+  "lane": "H555",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3940,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use allocator-scoped cleanup for answer encoding, commit scratch buffers and tests.",
+      "mechanism": "Stream summed tasks into the caller-facing result vectors. Keep capability vectors and builders inside their allocator scopes and retain guards for the three owners that escape those scopes, including nested write buffers.",
+      "files": [
+        "crates/blaze-answer/src/answer.rs",
+        "crates/blaze-answer/src/commit.rs",
+        "crates/blaze-answer/src/segment.rs"
+      ]
+    },
     {
       "pr": null,
       "lane": "H546",

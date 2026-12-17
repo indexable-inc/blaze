@@ -15,7 +15,7 @@ use std::{
 use blaze_core::{Completion, Driver, Done, Effect, FileName, LockMode, Native, Tag as EffectTag, wait::Deadline};
 use blaze_ids::ContentId;
 use blaze_int::Int;
-use blaze_own::Share;
+use blaze_own::{Erased, Share, cap};
 use blaze_keyed::{
     exec::RecordRef,
     kind::{Namespace, Tag},
@@ -151,86 +151,89 @@ impl Source for LocalDir {
             }
             Ok(entries) => entries,
         };
-        let mut digests: Vec<(ContentId, u64)> = Vec::new_in(Global);
-        for entry in entries {
-            let entry = entry.map_err(|e| StoreError::Io {
-                doing: "reading an entry of a local source's directory",
-                file: StoreFile::Directory,
-                error: format!("{}: {e}", self.dir.display()),
-            })?;
-            let name = entry.file_name();
-            if let Some(stem) = name.to_str().and_then(|it| it.strip_suffix(".seg")) {
-                let digest = match blaze_hex::decode_array::<32>(stem.as_bytes()) {
-                    Ok(bytes) => ContentId(bytes),
-                    Err(
-                        blaze_hex::DecodeError::Length { .. }
-                        | blaze_hex::DecodeError::NotADigit { .. }
-                        | blaze_hex::DecodeError::OddLength { .. }
-                        | blaze_hex::DecodeError::OutputTooSmall(..),
-                    ) => continue,
-                };
-                let len = entry
-                    .metadata()
-                    .map_err(|e| StoreError::Io {
-                        doing: "stating a local source's segment",
-                        file: StoreFile::Segment { id: format::segment_id(&digest) },
-                        error: format!("{}: {e}", entry.path().display()),
-                    })?
-                    .len();
-                digests.push((digest, len));
+        let owner = Erased::new(Global);
+        with (alloc = owner.handle()) {
+            let mut digests = cap::Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|e| StoreError::Io {
+                    doing: "reading an entry of a local source's directory",
+                    file: StoreFile::Directory,
+                    error: format!("{}: {e}", self.dir.display()),
+                })?;
+                let name = entry.file_name();
+                if let Some(stem) = name.to_str().and_then(|it| it.strip_suffix(".seg")) {
+                    let digest = match blaze_hex::decode_array::<32>(stem.as_bytes()) {
+                        Ok(bytes) => ContentId(bytes),
+                        Err(
+                            blaze_hex::DecodeError::Length { .. }
+                            | blaze_hex::DecodeError::NotADigit { .. }
+                            | blaze_hex::DecodeError::OddLength { .. }
+                            | blaze_hex::DecodeError::OutputTooSmall(..),
+                        ) => continue,
+                    };
+                    let len = entry
+                        .metadata()
+                        .map_err(|e| StoreError::Io {
+                            doing: "stating a local source's segment",
+                            file: StoreFile::Segment { id: format::segment_id(&digest) },
+                            error: format!("{}: {e}", entry.path().display()),
+                        })?
+                        .len();
+                    digests.push((digest, len));
+                }
             }
-        }
-        // By digest, so the answer does not depend on the directory's order.
-        digests.sort_unstable();
-        for (digest, len) in digests {
-            let segment = SegmentId(digest);
-            SegmentLen::new(len).map_err(|why| StoreError::Wire { what: "a local source's segment length", why })?;
-            let seg_id = format::segment_id(&digest);
-            let seg_path = self.path(&digest, "seg");
-            // Open the segment descriptor once per segment instead of re-opening on header, footer,
-            // and every `find_ranged` bisection `pread`.
-            let file = std::fs::File::open(&seg_path).map_err(|e| StoreError::Io {
-                doing: "opening a local source's segment",
-                file: StoreFile::Segment { id: seg_id },
-                error: format!("{}: {e}", seg_path.display()),
-            })?;
-            let read_file = |at: u64, out: &mut [u8]| -> Result<(), StoreError> {
-                file_read_exact_at(&file, out, at).map_err(|e| StoreError::Io {
-                    doing: "reading a local source's segment",
+            // By digest, so the answer does not depend on the directory's order.
+            digests.sort_unstable();
+            for &(digest, len) in digests.iter() {
+                let segment = SegmentId(digest);
+                SegmentLen::new(len).map_err(|why| StoreError::Wire { what: "a local source's segment length", why })?;
+                let seg_id = format::segment_id(&digest);
+                let seg_path = self.path(&digest, "seg");
+                // Open the segment descriptor once per segment instead of re-opening on header, footer,
+                // and every `find_ranged` bisection `pread`.
+                let file = std::fs::File::open(&seg_path).map_err(|e| StoreError::Io {
+                    doing: "opening a local source's segment",
                     file: StoreFile::Segment { id: seg_id },
-                    error: format!("{} at byte {at} ({} bytes): {e}", seg_path.display(), out.len()),
-                })
-            };
-            let mut head = [0u8; HEADER];
-            let mut foot = [0u8; FOOTER];
-            read_file(0, &mut head)?;
-            read_file(len - FOOTER.widen_to::<u64>(), &mut foot)?;
-            let Some(described) = format::describe(&head, &foot, len) else {
-                return Err(StoreError::Layout { segment, what: "a local source's file is not a plain segment of this format", at: 0 });
-            };
-            if described.namespace != namespace {
-                continue;
-            }
-            let reference = SegmentRef::new(segment, len, described.index_at, described.count).map_err(|why| StoreError::Wire { what: "a local source's segment", why })?;
-            for (key, slot) in keys.iter().zip(found.iter_mut()) {
-                if slot.is_some() {
+                    error: format!("{}: {e}", seg_path.display()),
+                })?;
+                let read_file = |at: u64, out: &mut [u8]| -> Result<(), StoreError> {
+                    file_read_exact_at(&file, out, at).map_err(|e| StoreError::Io {
+                        doing: "reading a local source's segment",
+                        file: StoreFile::Segment { id: seg_id },
+                        error: format!("{} at byte {at} ({} bytes): {e}", seg_path.display(), out.len()),
+                    })
+                };
+                let mut head = [0u8; HEADER];
+                let mut foot = [0u8; FOOTER];
+                read_file(0, &mut head)?;
+                read_file(len - FOOTER.widen_to::<u64>(), &mut foot)?;
+                let Some(described) = format::describe(&head, &foot, len) else {
+                    return Err(StoreError::Layout { segment, what: "a local source's file is not a plain segment of this format", at: 0 });
+                };
+                if described.namespace != namespace {
                     continue;
                 }
-                let index_at = described.index_at;
-                let hit = format::find_ranged(segment, described.count, &key.key, |at, out| read_file(index_at + at, out))?;
-                if let Some((_, entry)) = hit {
-                    if entry.at < HEADER.widen_to::<u64>() || entry.at.checked_add(u64::from(entry.len)).map_or(true, |end| end > index_at) {
-                        return Err(StoreError::Layout { segment, what: "a local source's record is outside the payload area", at: entry.at });
+                let reference = SegmentRef::new(segment, len, described.index_at, described.count).map_err(|why| StoreError::Wire { what: "a local source's segment", why })?;
+                for (key, slot) in keys.iter().zip(found.iter_mut()) {
+                    if slot.is_some() {
+                        continue;
                     }
-                    if entry.tag != key.tag {
-                        // A read of kind `key.tag` met another kind's record (rule 21).
-                        return Err(StoreError::TwoValues(TwoValues { key: key.key, tag: key.tag, len: None, held_tag: entry.tag, held_len: u64::from(entry.len), held: Holder::Committed, differs_at: None }));
+                    let index_at = described.index_at;
+                    let hit = format::find_ranged(segment, described.count, &key.key, |at, out| read_file(index_at + at, out))?;
+                    if let Some((_, entry)) = hit {
+                        if entry.at < HEADER.widen_to::<u64>() || entry.at.checked_add(u64::from(entry.len)).map_or(true, |end| end > index_at) {
+                            return Err(StoreError::Layout { segment, what: "a local source's record is outside the payload area", at: entry.at });
+                        }
+                        if entry.tag != key.tag {
+                            // A read of kind `key.tag` met another kind's record (rule 21).
+                            return Err(StoreError::TwoValues(TwoValues { key: key.key, tag: key.tag, len: None, held_tag: entry.tag, held_len: u64::from(entry.len), held: Holder::Committed, differs_at: None }));
+                        }
+                        *slot = Some(Located { segment: reference, at: entry.at, len: entry.len });
                     }
-                    *slot = Some(Located { segment: reference, at: entry.at, len: entry.len });
                 }
             }
+            Ok(())
         }
-        Ok(())
     }
 
     fn fetch_into(&mut self, segment: &SegmentRef, range: Range<u64>, out: &mut [u8]) -> Result<(), StoreError> {
@@ -569,13 +572,16 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if self.core.report().lost.is_empty() || self.core.keeps_holed_root() {
             return Ok(());
         }
-        let holed = self.core.holed_roots();
-        if holed.is_empty() {
-            return Ok(());
-        }
-        for name in holed.iter() {
-            blaze_trace::warn!(target: "blaze_cas::plain", root = %name, "a root reached a record lost in a power cut: dropped before any reader saw it (D200); what it named is made again as on a first run");
-            self.core.unroot(name);
+        let owner = Erased::new(self.core.alloc().clone());
+        with alloc = owner.handle() {
+            let holed = self.core.holed_roots();
+            if holed.is_empty() {
+                return Ok(());
+            }
+            for name in holed.iter() {
+                blaze_trace::warn!(target: "blaze_cas::plain", root = %name, "a root reached a record lost in a power cut: dropped before any reader saw it (D200); what it named is made again as on a first run");
+                self.core.unroot(name);
+            }
         }
         self.commit_with_par(&[], par)?;
         Ok(())
@@ -1453,47 +1459,45 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         }
         // What is held is asked of every row, not of the mapped ones alone.
         self.map_all_for_maintenance()?;
-        let alloc = self.core.alloc().clone();
-        let owner = blaze_own::Erased::new(&alloc);
-        let scratch = owner.handle();
-        let mut missing = crate::scratch_vec::<RecordRef>(0, scratch);
-        with (alloc = scratch) { missing.try_reserve_exact(keys.len()) }.map_err(|e| StoreError::Io {
-            doing: "allocating missing fetch records", file: StoreFile::Directory, error: format!("{} records: {e}", keys.len()),
-        })?;
-        for ask in keys {
-            match self.core.get_in(&[namespace], &Key(ask.key)) {
-                None => with (alloc = scratch) { missing.push(*ask) },
-                Some(got) if got.tag != ask.tag => return Err(StoreError::TwoValues(TwoValues {
-                    key: ask.key, tag: ask.tag, len: None, held_tag: got.tag, held_len: got.bytes.len().widen_to::<u64>(),
-                    held: if self.core.held_get(namespace, &Key(ask.key)).is_some() { Holder::ThisProcess } else { Holder::Committed },
-                    differs_at: None,
-                })),
-                Some(_) => {}
-            }
+        let output_alloc = self.core.alloc().clone();
+        let owner = Erased::new(&output_alloc);
+        with (alloc = owner.handle()) {
+            let segments = {
+                let mut missing = cap::Vec::try_with_capacity(keys.len()).map_err(|e| StoreError::Io {
+                    doing: "allocating missing fetch records", file: StoreFile::Directory, error: format!("{} records: {e}", keys.len()),
+                })?;
+                for ask in keys {
+                    match self.core.get_in(&[namespace], &Key(ask.key)) {
+                        None => missing.push(*ask),
+                        Some(got) if got.tag != ask.tag => return Err(StoreError::TwoValues(TwoValues {
+                            key: ask.key, tag: ask.tag, len: None, held_tag: got.tag, held_len: got.bytes.len().widen_to::<u64>(),
+                            held: if self.core.held_get(namespace, &Key(ask.key)).is_some() { Holder::ThisProcess } else { Holder::Committed },
+                            differs_at: None,
+                        })),
+                        Some(_) => {}
+                    }
+                }
+                missing.sort_unstable_by_key(|it| (it.key, it.tag.0));
+                if missing.windows(2).any(|pair| matches!(pair, [a, b] if a.key == b.key && a.tag != b.tag)) {
+                    return Err(StoreError::Other { what: "one fetch requested different record kinds under the same key" });
+                }
+                missing.dedup();
+                if missing.is_empty() {
+                    return Ok(Vec::new_in(output_alloc.clone()));
+                }
+                let mut found = cap::Vec::try_with_capacity(missing.len()).map_err(|e| StoreError::Io {
+                    doing: "allocating fetch locations", file: StoreFile::Directory, error: format!("{} locations: {e}", missing.len()),
+                })?;
+                found.resize(missing.len(), None);
+                source.find(namespace, &missing, &mut found)?;
+                fetch_segments(&found)?
+            };
+            let mut wanted = cap::Vec::try_with_capacity(segments.len()).map_err(|e| StoreError::Io {
+                doing: "allocating fetch references", file: StoreFile::Directory, error: format!("{} segments: {e}", segments.len()),
+            })?;
+            wanted.extend_from_iter(segments.into_values());
+            self.pull(source, verifier, namespace, &wanted)
         }
-        missing.sort_unstable_by_key(|it| (it.key, it.tag.0));
-        if missing.windows(2).any(|pair| matches!(pair, [a, b] if a.key == b.key && a.tag != b.tag)) {
-            return Err(StoreError::Other { what: "one fetch requested different record kinds under the same key" });
-        }
-        missing.dedup();
-        if missing.is_empty() {
-            return Ok(Vec::new_in(alloc.clone()));
-        }
-        let mut found = crate::scratch_vec::<Option<Located>>(0, scratch);
-        with (alloc = scratch) { found.try_reserve_exact(missing.len()) }.map_err(|e| StoreError::Io {
-            doing: "allocating fetch locations", file: StoreFile::Directory, error: format!("{} locations: {e}", missing.len()),
-        })?;
-        with (alloc = scratch) { found.resize(missing.len(), None); }
-        source.find(namespace, &missing, &mut found)?;
-        let segments = fetch_segments(&found)?;
-        drop(found);
-        drop(missing);
-        let mut wanted = crate::scratch_vec::<SegmentRef>(0, scratch);
-        with (alloc = scratch) { wanted.try_reserve_exact(segments.len()) }.map_err(|e| StoreError::Io {
-            doing: "allocating fetch references", file: StoreFile::Directory, error: format!("{} segments: {e}", segments.len()),
-        })?;
-        with (alloc = scratch) { wanted.extend_from_iter(segments.into_values()); }
-        self.pull(source, verifier, namespace, &wanted)
     }
 
     /// Fetches whole segments a source names (a bundle: std for a toolchain, target and cfg
@@ -2156,13 +2160,20 @@ mod sota10_commit_floor_tests {
             let mut seg_write_unsynced = 0u32;
             let mut seg_truncate = 0u32;
             let mut seg_write_at = 0u32;
-            let mut written_seg_bytes: std::vec::Vec<u8> = std::vec::Vec::new();
+            // Check the one write against seal_segment before submitting its buffer.
+            let refs = [
+                (RecordRef { key: k0.0, tag: TAG }, &buf0[..]),
+                (RecordRef { key: k1.0, tag: TAG }, &buf1[..]),
+            ];
+            let mut expected = Vec::new_in(&root);
+            let described = must_ok(format::seal_segment(Namespace::LOCAL, &refs, &mut expected), "seal_segment");
+            assert_eq!(described.count, 2);
             loop {
                 for eff in &effects {
                     match eff {
                         Effect::WriteUnsynced { file, bytes, .. } if file.as_str().contains("/seg-") => {
                             seg_write_unsynced += 1;
-                            written_seg_bytes.extend_from_slice(bytes);
+                            assert_eq!(bytes.as_slice(), expected.as_slice(), "coalesced small segment must match seal_segment byte-for-byte");
                         }
                         Effect::Truncate { file, .. } if file.as_str().contains("/seg-") => seg_truncate += 1,
                         Effect::WriteAt { file, .. } if file.as_str().contains("/seg-") => seg_write_at += 1,
@@ -2204,15 +2215,6 @@ mod sota10_commit_floor_tests {
             let committed = must_ok(must_some(plain.take_committed(), "settled"), "commit ok");
             assert_eq!(committed.segments.len(), 1);
 
-            // Verify byte-for-byte equality against `format::seal_segment`.
-            let refs = [
-                (RecordRef { key: k0.0, tag: TAG }, &buf0[..]),
-                (RecordRef { key: k1.0, tag: TAG }, &buf1[..]),
-            ];
-            let mut expected = Default::default();
-            let described = must_ok(format::seal_segment(Namespace::LOCAL, &refs, &mut expected), "seal_segment");
-            assert_eq!(described.count, 2);
-            assert_eq!(written_seg_bytes.as_slice(), expected.as_slice(), "coalesced small segment must match seal_segment byte-for-byte");
             let mut check = must_ok(Driven::with(sim, Path::new("/sim"), make_cfg(2, 2, true, Liveness::Everything, u64::MAX, &root), &root), "reopen");
             assert!(must_ok(check.scrub(), "scrub").is_empty());
             let g0 = must_some(must_ok(check.get(&k0), "get 0"), "present 0");
@@ -2507,6 +2509,7 @@ mod par_commit_and_open_dst_tests {
     };
     use blaze_core::sim::{Faults, Sim};
     use blaze_mem::Frame;
+    use blaze_own::{Alloc, Erased, cap};
 
     const TAG: Tag = Tag(1);
 
@@ -2534,13 +2537,8 @@ mod par_commit_and_open_dst_tests {
         Key(ContentId::of("sota12 par dst key", &n.to_le_bytes()))
     }
 
-    fn payload_bytes(seed: u32, len: usize, root: &Frame) -> Vec<u8, &Frame> {
-        let mut out = Vec::with_capacity_in(len, root);
-        for i in 0..len {
-            let b = seed.to_le_bytes()[0].wrapping_mul(37).wrapping_add(i.to_le_bytes()[0].wrapping_mul(13));
-            out.push(b);
-        }
-        out
+    fn payload_bytes<const N: usize>(seed: u32) -> [u8; N] {
+        core::array::from_fn(|i| seed.to_le_bytes()[0].wrapping_mul(37).wrapping_add(i.to_le_bytes()[0].wrapping_mul(13)))
     }
 
     /// Runs a multi-segment workload exercising EVERY parallel CAS seam:
@@ -2557,7 +2555,7 @@ mod par_commit_and_open_dst_tests {
         sim_seed: u64,
         par: &P,
         root: &'a Frame,
-    ) -> (Driven<Sim, &'a Frame>, Vec<u64, &'a Frame>, std::vec::Vec<u8>) {
+    ) -> (Driven<Sim, &'a Frame>, cap::Vec<u64>, std::vec::Vec<u8>) using alloc: Alloc<'_> {
         let mut store = must_ok(Driven::with_par(
             Sim::new(sim_seed, Faults::default()),
             Path::new("/sim"),
@@ -2583,10 +2581,10 @@ mod par_commit_and_open_dst_tests {
         // intra-batch duplicates (exercising parallel TwoValues + SkipSame + seal_entries_par).
         let mut batch2a = Batch::new(Namespace::LOCAL);
         let mut batch2b = Batch::new(Namespace::LOCAL);
-        let mut root_keys: Vec<Key, &Frame> = Vec::with_capacity_in(64, root);
+        let mut root_keys = cap::Vec::with_capacity(64);
         for i in 0..40u32 {
             let key = k(10_000 + i);
-            let buf = payload_bytes(10_000 + i, 8192, root);
+            let buf = payload_bytes::<8192>(10_000 + i);
             must_ok(batch2a.put(key, TAG, buf.as_slice()), "batch2a new");
             if i < 8 {
                 must_ok(batch2b.put(key, TAG, buf.as_slice()), "batch2b intra-batch dup");
@@ -2604,7 +2602,7 @@ mod par_commit_and_open_dst_tests {
         assert_eq!(c2.segments.len(), 1);
 
         // Commit 3: pin an indexed root and a direct root referencing both segments.
-        let mut indexes = Vec::with_capacity_in(16, root);
+        let mut indexes = cap::Vec::with_capacity(16);
         for keys in root_keys.chunks(4) {
             indexes.push(must_ok(store.index(keys), "index"));
         }
@@ -2612,7 +2610,7 @@ mod par_commit_and_open_dst_tests {
         must_ok(store.root_for("par.answer", &[k(0), k(10_000)], ROOT_LIFE_NS), "root_for");
         let c3 = must_ok(store.commit_with_par(&[], par), "commit 3 roots");
 
-        let mut seg_ids = Vec::with_capacity_in(3, root);
+        let mut seg_ids = cap::Vec::with_capacity(3);
         seg_ids.extend_from_slice(&c1.segments);
         seg_ids.extend_from_slice(&c2.segments);
         seg_ids.extend_from_slice(&c3.segments);
@@ -2638,7 +2636,7 @@ mod par_commit_and_open_dst_tests {
         let g1 = must_some(must_ok(reopened.get(&k(4199)), "get k(4199)"), "present");
         assert_eq!(reopened.got(g1).bytes.len(), 64);
         let g2 = must_some(must_ok(reopened.get(&k(10_039)), "get k(10_039)"), "present");
-        let want2 = payload_bytes(10_039, 8192, root);
+        let want2 = payload_bytes::<8192>(10_039);
         assert_eq!(reopened.got(g2).bytes, want2.as_slice());
 
         (reopened, seg_ids, ribbon)
@@ -2647,64 +2645,55 @@ mod par_commit_and_open_dst_tests {
     #[test]
     fn shuffled_par_matches_serial_bit_for_bit_across_large_commits_ribbon_roots_and_cold_reopen() {
         let root = test_root();
-        let (serial_store, serial_segs, serial_ribbon) = run_workload(4242, &Serial, &root);
-        let serial_gen = serial_store.core().generation();
-        let serial_roots = serial_store.core().roots();
-        let serial_mapped_count = serial_store.core().mapped_count();
-        let mut serial_indexes: Vec<Vec<u8, &Frame>, &Frame> = Vec::with_capacity_in(serial_mapped_count, &root);
-        let mut serial_seg_bytes: Vec<Vec<u8, &Frame>, &Frame> = Vec::with_capacity_in(serial_mapped_count, &root);
-        for i in 0..serial_mapped_count {
-            let mapped = serial_store.core().mapped_at(i);
-            let mut run_copy = Vec::with_capacity_in(mapped.run().len(), &root);
-            run_copy.extend_from_slice(mapped.run());
-            serial_indexes.push(run_copy);
-            let mut bytes_copy = Vec::with_capacity_in(mapped.bytes().len(), &root);
-            bytes_copy.extend_from_slice(mapped.bytes());
-            serial_seg_bytes.push(bytes_copy);
-        }
-        let serial_sim = serial_store.into_driver();
-        let ribbon_file = must_some(FileName::new("plain/ribbon"), "ribbon name");
-        let legacy_file = must_some(FileName::new("plain/bloom"), "legacy name");
-        let head_file = must_some(FileName::new("plain/head"), "head name");
-        let serial_head = serial_sim.contents(&head_file);
-        assert!(serial_ribbon.starts_with(b"BLPR"), "Ribbon sidecar must be written");
-        assert!(!serial_sim.exists(&legacy_file));
+        let owner = Erased::new(&root);
+        with (alloc = owner.handle()) {
+            let (mut serial_store, serial_segs, serial_ribbon) = run_workload(4242, &Serial, &root);
+            let serial_gen = serial_store.core().generation();
+            let serial_roots = serial_store.core().roots();
+            let serial_mapped_count = serial_store.core().mapped_count();
+            let ribbon_file = must_some(FileName::new("plain/ribbon"), "ribbon name");
+            let legacy_file = must_some(FileName::new("plain/bloom"), "legacy name");
+            let head_file = must_some(FileName::new("plain/head"), "head name");
+            let serial_head = serial_store.driver().contents(&head_file);
+            assert!(serial_ribbon.starts_with(b"BLPR"), "Ribbon sidecar must be written");
+            assert!(!serial_store.driver().exists(&legacy_file));
 
-        for shuffle_seed in 0..4u64 {
-            let par = ShuffledPar::from_seed(8, 0x507a_1200 + shuffle_seed);
-            let (par_store, par_segs, par_ribbon) = run_workload(4242, &par, &root);
-            assert_eq!(par_segs.as_slice(), serial_segs.as_slice(), "seed {shuffle_seed}: segment IDs must match Serial");
-            assert_eq!(par_store.core().generation(), serial_gen, "seed {shuffle_seed}: generation must match Serial");
-            assert_eq!(par_store.core().roots(), serial_roots, "seed {shuffle_seed}: roots must match Serial");
-            assert_eq!(par_store.core().mapped_count(), serial_mapped_count, "seed {shuffle_seed}: mapped count must match Serial");
+            for shuffle_seed in 0..4u64 {
+                let par = ShuffledPar::from_seed(8, 0x507a_1200 + shuffle_seed);
+                let (par_store, par_segs, par_ribbon) = run_workload(4242, &par, &root);
+                assert_eq!(par_segs.as_slice(), serial_segs.as_slice(), "seed {shuffle_seed}: segment IDs must match Serial");
+                assert_eq!(par_store.core().generation(), serial_gen, "seed {shuffle_seed}: generation must match Serial");
+                assert_eq!(par_store.core().roots(), serial_roots, "seed {shuffle_seed}: roots must match Serial");
+                assert_eq!(par_store.core().mapped_count(), serial_mapped_count, "seed {shuffle_seed}: mapped count must match Serial");
 
-            for i in 0..serial_mapped_count {
-                let mapped = par_store.core().mapped_at(i);
-                assert_eq!(mapped.run(), serial_indexes[i].as_slice(), "seed {shuffle_seed} seg {i}: index bytes must match Serial bit-for-bit");
-                assert_eq!(mapped.bytes(), serial_seg_bytes[i].as_slice(), "seed {shuffle_seed} seg {i}: segment bytes must match Serial bit-for-bit");
-            }
+                for i in 0..serial_mapped_count {
+                    let mapped = par_store.core().mapped_at(i);
+                    assert_eq!(mapped.run(), serial_store.core().mapped_at(i).run(), "seed {shuffle_seed} seg {i}: index bytes must match Serial bit-for-bit");
+                    assert_eq!(mapped.bytes(), serial_store.core().mapped_at(i).bytes(), "seed {shuffle_seed} seg {i}: segment bytes must match Serial bit-for-bit");
+                }
 
-            let par_sim = par_store.into_driver();
-            for &id in serial_segs.iter() {
-                let seg_name = must_some(FileName::new(&format!("plain/seg-{id:016x}")), "seg name");
+                let par_sim = par_store.into_driver();
+                for &id in serial_segs.iter() {
+                    let seg_name = must_some(FileName::new(&format!("plain/seg-{id:016x}")), "seg name");
+                    assert_eq!(
+                        par_sim.contents(&seg_name),
+                        serial_store.driver().contents(&seg_name),
+                        "seed {shuffle_seed}: on-disk segment {id:016x} must match Serial bit-for-bit",
+                    );
+                }
                 assert_eq!(
-                    par_sim.contents(&seg_name),
-                    serial_sim.contents(&seg_name),
-                    "seed {shuffle_seed}: on-disk segment {id:016x} must match Serial bit-for-bit",
+                    par_ribbon,
+                    serial_ribbon,
+                    "seed {shuffle_seed}: Ribbon sidecar must match Serial bit-for-bit",
+                );
+                assert_eq!(par_sim.contents(&ribbon_file), serial_store.driver().contents(&ribbon_file));
+                assert!(!par_sim.exists(&legacy_file));
+                assert_eq!(
+                    par_sim.contents(&head_file),
+                    serial_head,
+                    "seed {shuffle_seed}: head file must match Serial bit-for-bit",
                 );
             }
-            assert_eq!(
-                par_ribbon,
-                serial_ribbon,
-                "seed {shuffle_seed}: Ribbon sidecar must match Serial bit-for-bit",
-            );
-            assert_eq!(par_sim.contents(&ribbon_file), serial_sim.contents(&ribbon_file));
-            assert!(!par_sim.exists(&legacy_file));
-            assert_eq!(
-                par_sim.contents(&head_file),
-                serial_head,
-                "seed {shuffle_seed}: head file must match Serial bit-for-bit",
-            );
         }
     }
 
@@ -2721,24 +2710,25 @@ mod par_commit_and_open_dst_tests {
             ), "open");
             let mut base = Batch::new(Namespace::LOCAL);
             for i in 0..64u32 {
-                let buf = payload_bytes(i, 128, &root);
+                let buf = payload_bytes::<128>(i);
                 must_ok(base.put(k(i), TAG, buf.as_slice()), "base put");
             }
             must_ok(store.commit_with(&[&base]), "base commit");
             store
         };
 
+        let mut sorted_keys: [(Key, u32); 48] = core::array::from_fn(|i| {
+            let id = must_ok(u32::try_from(i), "key index");
+            (k(id), id)
+        });
+        sorted_keys.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
+
         // Case A: multiple Committed collisions + a later ThisProcess collision -> first sorted key wins.
         let build_case_a = || -> (Batch, Batch) {
-            let mut sorted_keys: Vec<(Key, u32), &Frame> = Vec::with_capacity_in(48, &root);
-            for i in 0..48u32 {
-                sorted_keys.push((k(i), i));
-            }
-            sorted_keys.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
             let mut b1 = Batch::new(Namespace::LOCAL);
             let mut b2 = Batch::new(Namespace::LOCAL);
             for (pos, &(key, id)) in sorted_keys.iter().enumerate() {
-                let mut buf = payload_bytes(id, 128, &root);
+                let mut buf = payload_bytes::<128>(id);
                 if pos == 5 || pos == 22 || pos == 41 {
                     buf[pos % 128] ^= 0xff;
                 }
@@ -2769,15 +2759,10 @@ mod par_commit_and_open_dst_tests {
 
         // Case B: ThisProcess collision at sorted index 3 BEFORE Committed collisions at 12 and 35.
         let build_case_b = || -> (Batch, Batch) {
-            let mut sorted_keys: Vec<(Key, u32), &Frame> = Vec::with_capacity_in(48, &root);
-            for i in 0..48u32 {
-                sorted_keys.push((k(i), i));
-            }
-            sorted_keys.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
             let mut b1 = Batch::new(Namespace::LOCAL);
             let mut b2 = Batch::new(Namespace::LOCAL);
             for (pos, &(key, id)) in sorted_keys.iter().enumerate() {
-                let mut buf = payload_bytes(id, 128, &root);
+                let mut buf = payload_bytes::<128>(id);
                 if pos == 12 || pos == 35 {
                     buf[pos % 128] ^= 0xff;
                 }

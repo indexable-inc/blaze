@@ -5,8 +5,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Build, Int, Map, Value};
-use blaze_own::{Erased, LinearGuard, String, Vec, cap};
+use blaze_data::{ArrayBuilder, Build, Int, Map, Value};
+use blaze_own::{Erased, String, cap};
 
 use crate::doc::{Document, Item, Kind};
 
@@ -27,9 +27,9 @@ impl Document<'_, '_> {
     }
 }
 
-enum Container<B: Allocator> {
+enum Container<B: Allocator + Clone> {
     Table(Map<B>),
-    Array(Vec<Value<B>, B>),
+    Array(ArrayBuilder<B>),
 }
 
 fn put<B: Allocator + Clone>(map: &mut Map<B>, key: &str, value: Value<B>, alloc: &B) {
@@ -64,61 +64,65 @@ impl Item<'_, '_, '_> {
 
     /// This node and all under it as a value in `alloc`; the walk's stack is in `alloc` too.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let erased = Erased::new(&alloc);
-        let scratch = erased.handle();
-        let mut stack = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(scratch, drop));
-        let mut item = *self;
-        loop {
-            let mut value = match item.kind() {
-                Kind::Table | Kind::Array => {
-                    let container = if item.is_table() {
-                        Container::Table(item.table_in(alloc.clone()))
-                    } else {
-                        Container::Array(Vec::with_capacity_in(item.len().min(32), alloc.clone()))
-                    };
-                    let mut children = item.children();
-                    if let Some(first) = children.next() {
-                        with alloc = scratch { stack.push((item, children, container)); }
-                        item = first;
-                        continue;
-                    }
-                    match container {
-                        Container::Table(map) => Value::Map(map),
-                        Container::Array(list) => Value::List(list),
-                    }
-                }
-                Kind::String => Value::Text(String::from_str_in(item.string_payload(), alloc.clone())),
-                Kind::Integer => Value::Int(Int::from_i64(item.integer_payload())),
-                Kind::Float => Value::Float(f64::from_bits(item.payload())),
-                Kind::Bool => Value::Bool(item.payload() != 0),
-                Kind::Datetime => {
-                    let mut text = String::new_in(alloc.clone());
-                    if let Some(dt) = item.as_datetime() {
-                        blaze_own::text::format_into(&mut text, core::format_args!("{dt}"));
-                    } else if let Some(raw) = item.doc.text().get(item.span()) {
-                        text.push_str(raw);
-                    }
-                    Value::Text(text)
-                }
-            };
+        let owner = alloc;
+        let erased = Erased::new(&owner);
+        with alloc = erased.handle() {
+            let mut stack = cap::Vec::new();
+            let mut item = *self;
             loop {
-                let Some((parent, mut children, mut container)) = stack.pop() else {
-                    return value;
+                let mut value = match item.kind() {
+                    Kind::Table | Kind::Array => {
+                        let container = if item.is_table() {
+                            Container::Table(item.table_in(owner.clone()))
+                        } else {
+                            Container::Array(ArrayBuilder::with_capacity(item.len().min(32), owner.clone()))
+                        };
+                        let mut children = item.children();
+                        if let Some(first) = children.next() {
+                            stack.push((item, children, container));
+                            item = first;
+                            continue;
+                        }
+                        match container {
+                            Container::Table(map) => Value::Map(map),
+                            Container::Array(list) => list.build(),
+                        }
+                    }
+                    Kind::String => Value::Text(String::from_str_in(item.string_payload(), owner.clone())),
+                    Kind::Integer => Value::Int(Int::from_i64(item.integer_payload())),
+                    Kind::Float => Value::Float(f64::from_bits(item.payload())),
+                    Kind::Bool => Value::Bool(item.payload() != 0),
+                    Kind::Datetime => {
+                        let mut text = String::new_in(owner.clone());
+                        if let Some(dt) = item.as_datetime() {
+                            blaze_own::text::format_into(&mut text, core::format_args!("{dt}"));
+                        } else if let Some(raw) = item.doc.text().get(item.span()) {
+                            text.push_str(raw);
+                        }
+                        Value::Text(text)
+                    }
                 };
-                match &mut container {
-                    Container::Table(map) => put(map, item.key(), value, &alloc),
-                    Container::Array(list) => list.push(value),
+                loop {
+                    let Some((parent, mut children, mut container)) = stack.pop() else {
+                        return value;
+                    };
+                    match &mut container {
+                        Container::Table(map) => put(map, item.key(), value, &owner),
+                        Container::Array(list) => {
+                            list.push_value(value);
+                        }
+                    }
+                    if let Some(next) = children.next() {
+                        stack.push((parent, children, container));
+                        item = next;
+                        break;
+                    }
+                    item = parent;
+                    value = match container {
+                        Container::Table(map) => Value::Map(map),
+                        Container::Array(list) => list.build(),
+                    };
                 }
-                if let Some(next) = children.next() {
-                    with alloc = scratch { stack.push((parent, children, container)); }
-                    item = next;
-                    break;
-                }
-                item = parent;
-                value = match container {
-                    Container::Table(map) => Value::Map(map),
-                    Container::Array(list) => Value::List(list),
-                };
             }
         }
     }

@@ -90,14 +90,13 @@ impl<'m> Effects<'m> {
 
     fn push_segment(&mut self, kind: SegmentKind, #[blaze::consumes] bytes: Vec<u8>) {
         let buffers = &mut *self.buffers;
-        let alloc = buffers.alloc;
-        // Keep ownership until neither table can fail to grow.
-        let bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
-        let at = SegmentRef::of(kind, &bytes);
-        with (alloc = alloc) {
+        with alloc = buffers.alloc {
+            // Own the bytes locally until neither table can fail to grow.
+            let segment = bytes;
+            let at = SegmentRef::of(kind, &segment);
             buffers.writes.reserve(1);
             buffers.segments.push(at);
-            buffers.writes.push(Write::Segment { at, bytes: LinearGuard::dismiss(bytes) });
+            buffers.writes.push(Write::Segment { at, bytes: segment });
         }
     }
 
@@ -252,39 +251,37 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     /// The owed cells from this request on, whole, each with the request it moved in. Not given:
     /// the last answer's stand.
     pub fn owe_cells(&mut self, cells: &[(CellNo, Serial)]) -> Result<(), AnswerError> {
-        let alloc = self.buffers.alloc;
-        let mut sorted = LinearGuard::new(
-            with alloc = alloc { Vec::with_capacity(cells.len().min(4096)) },
-            |v: Vec<(u32, u64)>| v.drop_with(alloc),
-        );
-        for (i, (cell, at)) in cells.iter().enumerate() {
-            if cell.0 >= self.cells() {
-                return Err(AnswerError::UnknownCell { cell: *cell });
+        with alloc = self.buffers.alloc {
+            let mut sorted = Vec::with_capacity(cells.len().min(4096));
+            for (i, (cell, at)) in cells.iter().enumerate() {
+                if cell.0 >= self.cells() {
+                    return Err(AnswerError::UnknownCell { cell: *cell });
+                }
+                if at.0 == 0 || *at > self.serial {
+                    return Err(AnswerError::Bounds { segment: crate::ROOT, section: "owed cell movement serial", at: i });
+                }
+                sorted.push((cell.0, at.0));
             }
-            if at.0 == 0 || *at > self.serial {
-                return Err(AnswerError::Bounds { segment: crate::ROOT, section: "owed cell movement serial", at: i });
+            sorted.sort_unstable();
+            for (prev, next) in sorted.iter().zip(sorted.iter().skip(1)) {
+                if prev.0 == next.0 {
+                    return Err(AnswerError::OwedTwice { cell: CellNo(next.0) });
+                }
             }
-            with alloc = alloc { sorted.push((cell.0, at.0)); }
-        }
-        sorted.sort_unstable();
-        for (prev, next) in sorted.iter().zip(sorted.iter().skip(1)) {
-            if prev.0 == next.0 {
-                return Err(AnswerError::OwedTwice { cell: CellNo(next.0) });
+            if let Some(old) = replace_linear(&mut self.buffers.owed_cells, Some(sorted)) {
+                old.free();
             }
+            Ok(())
         }
-        if let Some(old) = replace_linear(&mut self.buffers.owed_cells, Some(LinearGuard::dismiss(sorted))) {
-            old.drop_with(alloc);
-        }
-        Ok(())
     }
 
     /// The owed tasks after this request, ascending: the last's under this request's changes.
     fn owed_after(&self) -> Vec<u32> using alloc: Alloc<'_> {
-        let mut out = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
+        let mut out = Vec::new();
         out.extend_from_iter(self.last.owed().map(|task| task.0).filter(|task| !self.owed.contains_key(task)));
         out.extend_from_iter(self.owed.iter().filter(|(_, owed)| **owed).map(|(task, _)| *task));
         out.sort_unstable();
-        LinearGuard::dismiss(out)
+        out
     }
 
     pub fn serial(&self) -> Serial {
@@ -392,77 +389,66 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                 return Err(AnswerError::UnknownCell { cell: *cell });
             }
         }
-        let alloc = self.buffers.alloc;
-        let mut sorted = LinearGuard::new(
-            with alloc = alloc { Vec::from_slice(defines) },
-            |v: Vec<(CellNo, CellDigest)>| v.drop_with(alloc),
-        );
-        sorted.sort_unstable_by_key(|(cell, _)| *cell);
-        let mut previous = None;
-        for &(cell, _) in sorted.iter() {
-            if previous.replace(cell) == Some(cell) {
-                return Err(AnswerError::DefinedTwice { task, cell });
-            }
-            if self.definer(cell)? != task {
-                return Err(AnswerError::NotDefiner { task, cell });
-            }
-        }
-        let name = if task.0 < self.buffers.dict.first_task {
-            self.last.name(task).ok_or(AnswerError::UnknownTask { task })?
-        } else {
-            self.buffers.dict.name(task).ok_or(AnswerError::UnknownTask { task })?
-        };
-        let last = self.last;
-        let old = last.row(task);
-        self.replace_reads(task, old, reads)?;
-        for (cell, digest) in sorted.iter() {
-            let was = old.and_then(|row| row.digest_of(*cell)).unwrap_or(CellDigest::ABSENT);
-            if was != *digest {
-                self.moves(task, *cell, *digest);
-            }
-        }
-        if let Some(old) = old {
-            for (cell, was) in old.defines() {
-                if was != CellDigest::ABSENT && sorted.binary_search_by_key(&cell, |(c, _)| *c).is_err() {
-                    self.moves(task, cell, CellDigest::ABSENT);
+        with alloc = self.buffers.alloc {
+            let mut sorted = Vec::from_slice(defines);
+            sorted.sort_unstable_by_key(|(cell, _)| *cell);
+            let mut previous = None;
+            for &(cell, _) in sorted.iter() {
+                if previous.replace(cell) == Some(cell) {
+                    return Err(AnswerError::DefinedTwice { task, cell });
+                }
+                if self.definer(cell)? != task {
+                    return Err(AnswerError::NotDefiner { task, cell });
                 }
             }
-        }
-        let (base, top) = reads.iter().fold((u32::MAX, 0u32), |(lo, hi), cell| (lo.min(cell.0), hi.max(cell.0)));
-        let base = if reads.is_empty() { 0 } else { base };
-        let width = if reads.is_empty() { 0 } else { bits(top - base) };
-        let mut packed = LinearGuard::new(
-            with alloc = alloc { Vec::with_capacity(4 + packed_bytes(reads.len(), width)) },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
-        with alloc = alloc {
+            let name = if task.0 < self.buffers.dict.first_task {
+                self.last.name(task).ok_or(AnswerError::UnknownTask { task })?
+            } else {
+                self.buffers.dict.name(task).ok_or(AnswerError::UnknownTask { task })?
+            };
+            let last = self.last;
+            let old = last.row(task);
+            self.replace_reads(task, old, reads)?;
+            for (cell, digest) in sorted.iter() {
+                let was = old.and_then(|row| row.digest_of(*cell)).unwrap_or(CellDigest::ABSENT);
+                if was != *digest {
+                    self.moves(task, *cell, *digest);
+                }
+            }
+            if let Some(old) = old {
+                for (cell, was) in old.defines() {
+                    if was != CellDigest::ABSENT && sorted.binary_search_by_key(&cell, |(c, _)| *c).is_err() {
+                        self.moves(task, cell, CellDigest::ABSENT);
+                    }
+                }
+            }
+            let (base, top) = reads.iter().fold((u32::MAX, 0u32), |(lo, hi), cell| (lo.min(cell.0), hi.max(cell.0)));
+            let base = if reads.is_empty() { 0 } else { base };
+            let width = if reads.is_empty() { 0 } else { bits(top - base) };
+            let mut packed = Vec::with_capacity(4 + packed_bytes(reads.len(), width));
             packed.extend_from_slice(&base.to_le_bytes());
             pack(&mut packed, reads.iter().map(|cell| cell.0), base, width);
-        }
-        let meta = read_count | (width << 24);
-        let head = RowHead {
-            task: task.0,
-            key: row.key.0.0,
-            out: row.out.0,
-            serial: from.0,
-            file: row.file.0,
-            stage: row.stage,
-            flags: row.flags.0,
-            wave: row.wave,
-            source: row.source.0,
-            findings: row.findings,
-            record: row.record.0.0,
-        };
-        with alloc = alloc {
+            let meta = read_count | (width << 24);
+            let head = RowHead {
+                task: task.0,
+                key: row.key.0.0,
+                out: row.out.0,
+                serial: from.0,
+                file: row.file.0,
+                stage: row.stage,
+                flags: row.flags.0,
+                wave: row.wave,
+                source: row.source.0,
+                findings: row.findings,
+                record: row.record.0.0,
+            };
             self.buffers.rows.push(head, meta, &packed, sorted.iter().map(|(cell, digest)| (cell.0, digest.0)));
-        }
-        with alloc = alloc {
             if row.record != Key::default() {
                 self.buffers.records.push((name, row.record));
             }
             self.index(task, old, Some((row.file, row.flags, row.findings)));
+            Ok(())
         }
-        Ok(())
     }
 
     /// Retire `task` with a tombstone, remove its reader postings and move its defines to absent.
@@ -484,11 +470,11 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     }
 
     fn distinct(cells: impl Iterator<Item = CellNo>) -> Vec<CellNo> using alloc: Alloc<'_> {
-        let mut out = LinearGuard::new(Vec::new(), |v: Vec<CellNo>| v.drop_with(alloc));
+        let mut out = Vec::new();
         out.extend_from_iter(cells);
         out.sort_unstable();
         out.dedup();
-        LinearGuard::dismiss(out)
+        out
     }
 
     /// Rows preserve order and repetitions. Each distinct cell has just one posting per reader.
@@ -499,38 +485,31 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         if old.is_some_and(|row| row.reads().eq(new.iter().copied())) {
             return Ok(());
         }
-        let alloc = self.buffers.alloc;
-        let was = LinearGuard::new(
-            with alloc = alloc { Self::distinct(old.into_iter().flat_map(|row| {
+        with alloc = self.buffers.alloc {
+            let was = Self::distinct(old.into_iter().flat_map(|row| {
                 // A zero-width list stores one base even for 2^24 - 1 reads.
                 // Only one copy participates in the reverse index.
                 let reads = row.reads();
                 let count = if row.packed().1.len() == 4 { 1 } else { reads.len() };
                 reads.take(count)
-            })) },
-            |v: Vec<CellNo>| v.drop_with(alloc),
-        );
-        let now = LinearGuard::new(
-            with alloc = alloc { Self::distinct(new.iter().copied()) },
-            |v: Vec<CellNo>| v.drop_with(alloc),
-        );
-        let mut added = now.iter().copied().peekable();
-        for cell in was.iter().copied() {
-            while let Some(next) = added.next_if(|next| *next < cell) {
-                with alloc = alloc { self.buffers.entries.push((next.0, task.0, 1)); }
+            }));
+            let now = Self::distinct(new.iter().copied());
+            let mut added = now.iter().copied().peekable();
+            for cell in was.iter().copied() {
+                while let Some(next) = added.next_if(|next| *next < cell) {
+                    self.buffers.entries.push((next.0, task.0, 1));
+                }
+                if added.next_if_eq(&cell).is_some() {
+                    continue;
+                }
+                if self.plant == Plant::LastReaderRemovalDropped && self.last.readers(cell, self.buffers.alloc)?.as_slice() == [task] {
+                    continue;
+                }
+                self.buffers.entries.push((cell.0, task.0, -1));
             }
-            if added.next_if_eq(&cell).is_some() {
-                continue;
-            }
-            if self.plant == Plant::LastReaderRemovalDropped && self.last.readers(cell, alloc)?.as_slice() == [task] {
-                continue;
-            }
-            with alloc = alloc { self.buffers.entries.push((cell.0, task.0, -1)); }
-        }
-        with alloc = alloc {
             self.buffers.entries.extend_from_iter(added.map(|cell| (cell.0, task.0, 1)));
+            Ok(())
         }
-        Ok(())
     }
 
     /// `cell` moves in this request though no define of it changed: a row this request put saw
@@ -562,49 +541,45 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         let serial = self.serial;
         let mut effects = Effects::new(serial, *lines, alloc);
         swap_linear(&mut effects.buffers.records, &mut self.buffers.records);
-        let buffers = &mut *self.buffers;
-        for (kind, entries) in [(SegmentKind::Run, &mut buffers.entries), (SegmentKind::Plans, &mut buffers.plans), (SegmentKind::Findings, &mut buffers.findings)] {
-            let run = with (alloc = alloc) { encode_run(kind, entries, RunSums::Request, self.plant, serial)? };
-            if let Some(run) = run {
-                effects.push_segment(kind, run);
+        with alloc = alloc {
+            let buffers = &mut *self.buffers;
+            for (kind, entries) in [(SegmentKind::Run, &mut buffers.entries), (SegmentKind::Plans, &mut buffers.plans), (SegmentKind::Findings, &mut buffers.findings)] {
+                let run = encode_run(kind, entries, RunSums::Request, self.plant, serial)?;
+                if let Some(run) = run {
+                    effects.push_segment(kind, run);
+                }
             }
-        }
-        if !self.moved.is_empty() {
-            let mut moved = LinearGuard::new(
-                with alloc = alloc { Vec::with_capacity(self.moved.len().min(4096)) },
-                |v: Vec<(u32, u64)>| v.drop_with(alloc),
-            );
-            with alloc = alloc { moved.extend_from_iter(self.moved.iter().map(|(cell, at)| (*cell, *at))); }
-            effects.push_segment(SegmentKind::Cells, with (alloc = alloc) { encode_cells(SegmentKind::Cells, &moved, serial)? });
-        }
-        // The whole sets: written when they changed, the last's then dropped from the root; an
-        // emptied set is an empty segment, so it shadows the last's.
-        let owed = LinearGuard::new(with alloc = alloc { self.owed_after() }, |v: Vec<u32>| v.drop_with(alloc));
-        if !owed.iter().copied().eq(self.last.owed().map(|task| task.0)) {
-            effects.push_segment(SegmentKind::Owed, with (alloc = alloc) { encode_owed(&owed, serial)? });
-        }
-        if let Some(cells) = self.buffers.owed_cells.as_ref() {
-            let changed = !cells.iter().copied().eq(self.last.owed_cells().map(|(cell, at)| (cell.0, at.0)));
-            let dropped = self.plant == Plant::OwedCellsEmptyDropped && cells.is_empty();
-            if changed && !dropped {
-                effects.push_segment(SegmentKind::OwedCells, with (alloc = alloc) { encode_cells(SegmentKind::OwedCells, cells, serial)? });
+            if !self.moved.is_empty() {
+                let mut moved = Vec::with_capacity(self.moved.len().min(4096));
+                moved.extend_from_iter(self.moved.iter().map(|(cell, at)| (*cell, *at)));
+                effects.push_segment(SegmentKind::Cells, encode_cells(SegmentKind::Cells, &moved, serial)?);
             }
-        }
-        if !self.buffers.rows.is_empty() {
-            let bytes = LinearGuard::new(
-                with (alloc = alloc) { self.buffers.rows.encode(serial)? },
-                |v: Vec<u8>| v.drop_with(alloc),
-            );
-            // Zero-width read lists can exceed a 32-bit count across otherwise valid segments.
-            if usize::BITS == 32 {
-                let rows = crate::segment::RowsView::open(&bytes, 0)?;
-                self.last.rows_bytes().checked_add(rows.bytes())?;
+            // The whole sets: written when they changed, the last's then dropped from the root; an
+            // emptied set is an empty segment, so it shadows the last's.
+            let owed = self.owed_after();
+            if !owed.iter().copied().eq(self.last.owed().map(|task| task.0)) {
+                effects.push_segment(SegmentKind::Owed, encode_owed(&owed, serial)?);
             }
-            effects.push_segment(SegmentKind::Rows, LinearGuard::dismiss(bytes));
-        }
-        if self.buffers.dict.tasks() > 0 || self.buffers.dict.cells() > 0 {
-            DictBuilder::check_size(self.buffers.dict.tasks(), self.buffers.dict.cells())?;
-            effects.push_segment(SegmentKind::Dict, with (alloc = alloc) { self.buffers.dict.encode(serial) });
+            if let Some(cells) = self.buffers.owed_cells.as_ref() {
+                let changed = !cells.iter().copied().eq(self.last.owed_cells().map(|(cell, at)| (cell.0, at.0)));
+                let dropped = self.plant == Plant::OwedCellsEmptyDropped && cells.is_empty();
+                if changed && !dropped {
+                    effects.push_segment(SegmentKind::OwedCells, encode_cells(SegmentKind::OwedCells, cells, serial)?);
+                }
+            }
+            if !self.buffers.rows.is_empty() {
+                let bytes = self.buffers.rows.encode(serial)?;
+                // Zero-width read lists can exceed a 32-bit count across otherwise valid segments.
+                if usize::BITS == 32 {
+                    let rows = crate::segment::RowsView::open(&bytes, 0)?;
+                    self.last.rows_bytes().checked_add(rows.bytes())?;
+                }
+                effects.push_segment(SegmentKind::Rows, bytes);
+            }
+            if self.buffers.dict.tasks() > 0 || self.buffers.dict.cells() > 0 {
+                DictBuilder::check_size(self.buffers.dict.tasks(), self.buffers.dict.cells())?;
+                effects.push_segment(SegmentKind::Dict, self.buffers.dict.encode(serial));
+            }
         }
         let refs = &mut effects.buffers.segments;
         let replaced = refs.iter().filter(|one| one.kind.is_whole()).fold(0u16, |mask, one| mask | (1 << one.kind.as_u8()));
@@ -631,74 +606,74 @@ pub fn compact<'m>(last: &AnswerView<'_>, plant: Plant, alloc: Alloc<'m>) -> Res
     DictBuilder::check_size(last.tasks(), last.cells())?;
     let serial = last.serial();
     let mut effects = Effects::new(serial, last.lines(), alloc);
-    let mut dict = LinearGuard::new(DictBuilder::new(0, 0), |d: DictBuilder| d.drop_with(alloc));
-    let mut rows = LinearGuard::new(RowsBuilder::new(), |r: RowsBuilder| r.drop_with(alloc));
-    for t in 0..last.tasks() {
-        let task = TaskId(t);
-        let name = last.name(task).ok_or(AnswerError::UnknownTask { task })?;
-        with alloc = alloc { dict.push_task(name); }
-        let Some(row) = last.row(task) else { continue };
-        let head = RowHead {
-            task: t,
-            key: row.key().0.0,
-            out: row.out().0,
-            serial: row.serial().0,
-            file: row.file().0,
-            stage: row.stage(),
-            flags: row.flags().0,
-            wave: row.wave(),
-            source: row.source().0,
-            findings: row.findings(),
-            record: if plant == Plant::RecordDropped { [0; 32] } else { row.record().0.0 },
-        };
-        let (meta, packed) = row.packed();
-        with alloc = alloc {
+    with alloc = alloc {
+        let mut dict = DictBuilder::new(0, 0);
+        let mut rows = RowsBuilder::new();
+        for t in 0..last.tasks() {
+            let task = TaskId(t);
+            let name = last.name(task).ok_or(AnswerError::UnknownTask { task })?;
+            dict.push_task(name);
+            let Some(row) = last.row(task) else { continue };
+            let head = RowHead {
+                task: t,
+                key: row.key().0.0,
+                out: row.out().0,
+                serial: row.serial().0,
+                file: row.file().0,
+                stage: row.stage(),
+                flags: row.flags().0,
+                wave: row.wave(),
+                source: row.source().0,
+                findings: row.findings(),
+                record: if plant == Plant::RecordDropped { [0; 32] } else { row.record().0.0 },
+            };
+            let (meta, packed) = row.packed();
             let record = Key(ContentId(head.record));
             if record != Key::default() {
                 effects.buffers.records.push((name, record));
             }
             rows.push(head, meta, packed, row.defines().map(|(cell, digest)| (cell.0, digest.0)));
         }
-    }
-    let mut moved = LinearGuard::new(Vec::new(), |v: Vec<(u32, u64)>| v.drop_with(alloc));
-    for c in 0..last.cells() {
-        let cell = CellNo(c);
-        let (definer, key) = last.cell_key(cell).ok_or(AnswerError::UnknownCell { cell })?;
-        with alloc = alloc { dict.push_cell(definer, key); }
-        let at = last.moved(cell);
-        if at.0 > 0 {
-            with alloc = alloc { moved.push((c, at.0)); }
+        let mut moved = Vec::new();
+        for c in 0..last.cells() {
+            let cell = CellNo(c);
+            let (definer, key) = last.cell_key(cell).ok_or(AnswerError::UnknownCell { cell })?;
+            dict.push_cell(definer, key);
+            let at = last.moved(cell);
+            if at.0 > 0 {
+                moved.push((c, at.0));
+            }
         }
-    }
-    let mut entries = LinearGuard::new(Vec::new(), |v: Vec<(u32, u32, i32)>| v.drop_with(alloc));
-    for kind in [SegmentKind::Run, SegmentKind::Plans, SegmentKind::Findings] {
-        entries.clear();
-        for run in last.runs(kind) {
-            with alloc = alloc { entries.extend_from_iter(run.all()); }
+        let mut entries = Vec::new();
+        for kind in [SegmentKind::Run, SegmentKind::Plans, SegmentKind::Findings] {
+            entries.clear();
+            for run in last.runs(kind) {
+                entries.extend_from_iter(run.all());
+            }
+            let run = encode_run(kind, &mut entries, RunSums::Whole, plant, serial)?;
+            if let Some(run) = run {
+                effects.push_segment(kind, run);
+            }
         }
-        let run = with (alloc = alloc) { encode_run(kind, &mut entries, RunSums::Whole, plant, serial)? };
-        if let Some(run) = run {
-            effects.push_segment(kind, run);
+        if !moved.is_empty() {
+            effects.push_segment(SegmentKind::Cells, encode_cells(SegmentKind::Cells, &moved, serial)?);
         }
-    }
-    if !moved.is_empty() {
-        effects.push_segment(SegmentKind::Cells, with (alloc = alloc) { encode_cells(SegmentKind::Cells, &moved, serial)? });
-    }
-    let mut owed = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
-    with alloc = alloc { owed.extend_from_iter(last.owed().map(|task| task.0)); }
-    if !owed.is_empty() {
-        effects.push_segment(SegmentKind::Owed, with (alloc = alloc) { encode_owed(&owed, serial)? });
-    }
-    let mut owed_cells = LinearGuard::new(Vec::new(), |v: Vec<(u32, u64)>| v.drop_with(alloc));
-    with alloc = alloc { owed_cells.extend_from_iter(last.owed_cells().map(|(cell, at)| (cell.0, at.0))); }
-    if !owed_cells.is_empty() {
-        effects.push_segment(SegmentKind::OwedCells, with (alloc = alloc) { encode_cells(SegmentKind::OwedCells, &owed_cells, serial)? });
-    }
-    if !rows.is_empty() {
-        effects.push_segment(SegmentKind::Rows, with (alloc = alloc) { rows.encode(serial)? });
-    }
-    if dict.tasks() > 0 || dict.cells() > 0 {
-        effects.push_segment(SegmentKind::Dict, with (alloc = alloc) { dict.encode(serial) });
+        let mut owed = Vec::new();
+        owed.extend_from_iter(last.owed().map(|task| task.0));
+        if !owed.is_empty() {
+            effects.push_segment(SegmentKind::Owed, encode_owed(&owed, serial)?);
+        }
+        let mut owed_cells = Vec::new();
+        owed_cells.extend_from_iter(last.owed_cells().map(|(cell, at)| (cell.0, at.0)));
+        if !owed_cells.is_empty() {
+            effects.push_segment(SegmentKind::OwedCells, encode_cells(SegmentKind::OwedCells, &owed_cells, serial)?);
+        }
+        if !rows.is_empty() {
+            effects.push_segment(SegmentKind::Rows, rows.encode(serial)?);
+        }
+        if dict.tasks() > 0 || dict.cells() > 0 {
+            effects.push_segment(SegmentKind::Dict, dict.encode(serial));
+        }
     }
     Ok(effects.finish(&last.tree(), last.summary(), plant))
 }
@@ -708,7 +683,7 @@ mod tests {
     use blaze_drive::cells::Cell;
     use blaze_drive::key::{Key, Kind, Name};
     use blaze_id::ContentId;
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+    use blaze_own::cap::Vec;
 
     use super::{Commit, Effects, RowIn, Write};
     use crate::segment::RunView;
@@ -838,44 +813,44 @@ mod tests {
         let producer = must_ok(first.task(Name { kind: Kind::BodyCheck, subject: ContentId([1; 32]) }), "register task");
         let reader = must_ok(first.task(Name { kind: Kind::BodyCheck, subject: ContentId([2; 32]) }), "register task");
         let row = input(reader);
-        let mut reads = LinearGuard::new(Vec::new(), |v: Vec<CellNo>| v.drop_with(alloc));
         with alloc = alloc {
+            let mut reads = Vec::new();
             reads.extend_from_iter((0..UNCHANGED + 2).map(|i| {
                 must_ok(first.cell(producer, Cell(u128::from(i).to_le_bytes())), "register producer cell")
             }));
-        }
-        let removed = reads[0];
-        let added = must_some(reads.pop(), "spare cell");
-        must_ok(first.put_row(reader, &row, &reads, &[]), "write row");
-        let base = must_ok(first.finish(&TreeDigest([1; 32]), &[], &LinesKey([0; 32])), "finish commit");
-        let last = must_ok(AnswerView::open(base.root(), |at| segment(&base, at.id), Plant::None, heap.shared()), "open answer");
-        reads.reverse();
-        let mut reorder = Commit::new(&last, Plant::None, alloc);
-        must_ok(reorder.put_row(reader, &row, &reads, &[]), "write row");
-        let reordered = must_ok(reorder.finish(&TreeDigest([2; 32]), &[], &LinesKey([0; 32])), "finish commit");
-        assert!(reordered.written_run().is_none(), "observation order leaves posting membership unchanged");
+            let removed = reads[0];
+            let added = must_some(reads.pop(), "spare cell");
+            must_ok(first.put_row(reader, &row, &reads, &[]), "write row");
+            let base = must_ok(first.finish(&TreeDigest([1; 32]), &[], &LinesKey([0; 32])), "finish commit");
+            let last = must_ok(AnswerView::open(base.root(), |at| segment(&base, at.id), Plant::None, heap.shared()), "open answer");
+            reads.reverse();
+            let mut reorder = Commit::new(&last, Plant::None, alloc);
+            must_ok(reorder.put_row(reader, &row, &reads, &[]), "write row");
+            let reordered = must_ok(reorder.finish(&TreeDigest([2; 32]), &[], &LinesKey([0; 32])), "finish commit");
+            assert!(reordered.written_run().is_none(), "observation order leaves posting membership unchanged");
 
-        *must_some(reads.last_mut(), "last read") = added;
-        let mut next = Commit::new(&last, Plant::None, alloc);
-        must_ok(next.put_row(reader, &row, &reads, &[]), "write row");
-        let edited = must_ok(next.finish(&TreeDigest([2; 32]), &[], &LinesKey([0; 32])), "finish commit");
-        let run = must_some(edited.written_run(), "postings for changed membership");
-        let changes = must_ok(RunView::open(run, SegmentKind::Run, 0), "open postings");
-        assert!(changes.all().eq([(removed.0, reader.0, -1), (added.0, reader.0, 1)]));
-        let reopened = must_ok(
-            AnswerView::open(
-                edited.root(),
-                |at| segment(&edited, at.id).or_else(|| segment(&base, at.id)),
-                Plant::None,
-                heap.shared(),
-            ),
-            "reopen edited answer",
-        );
-        assert!(must_some(reopened.row(reader), "committed row").reads().eq(reads.iter().copied()));
-        assert_eq!(must_ok(reopened.readers(added, alloc), "read postings").as_slice(), &[reader]);
-        let mut moved = Commit::new(&reopened, Plant::None, alloc);
-        must_ok(moved.put_row(producer, &row, &[], &[(removed, CellDigest::of(&ContentId([7; 32])))]), "write row");
-        assert!(moved.moved().eq([removed]));
-        assert!(must_ok(reopened.readers(removed, alloc), "read postings").is_empty(), "moving the removed producer schedules no reader");
+            *must_some(reads.last_mut(), "last read") = added;
+            let mut next = Commit::new(&last, Plant::None, alloc);
+            must_ok(next.put_row(reader, &row, &reads, &[]), "write row");
+            let edited = must_ok(next.finish(&TreeDigest([2; 32]), &[], &LinesKey([0; 32])), "finish commit");
+            let run = must_some(edited.written_run(), "postings for changed membership");
+            let changes = must_ok(RunView::open(run, SegmentKind::Run, 0), "open postings");
+            assert!(changes.all().eq([(removed.0, reader.0, -1), (added.0, reader.0, 1)]));
+            let reopened = must_ok(
+                AnswerView::open(
+                    edited.root(),
+                    |at| segment(&edited, at.id).or_else(|| segment(&base, at.id)),
+                    Plant::None,
+                    heap.shared(),
+                ),
+                "reopen edited answer",
+            );
+            assert!(must_some(reopened.row(reader), "committed row").reads().eq(reads.iter().copied()));
+            assert_eq!(must_ok(reopened.readers(added, alloc), "read postings").as_slice(), &[reader]);
+            let mut moved = Commit::new(&reopened, Plant::None, alloc);
+            must_ok(moved.put_row(producer, &row, &[], &[(removed, CellDigest::of(&ContentId([7; 32])))]), "write row");
+            assert!(moved.moved().eq([removed]));
+            assert!(must_ok(reopened.readers(removed, alloc), "read postings").is_empty(), "moving the removed producer schedules no reader");
+        }
     }
 }

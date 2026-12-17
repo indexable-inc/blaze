@@ -4,66 +4,14 @@
 
 use core::mem::size_of;
 
-use blaze_own::{AllocFailure, Inline, cap::Vec as CapVec, testing::heap};
+use blaze_own::{AllocFailure, Inline, testing::heap};
 
 use crate::declared::{Fields, Reflected, assert_declared};
+use crate::test_writer::{TestBytes, TestHeap};
 use crate::{
     AlignedIn, FormatError, Own, Part, Persist, Placed, Record, Rel, RelSpan, SchemaHash, Slice, Str,
     WriteBuffer, Writer, WriterIn, WriterOpts, must_ok, open, open_as, schema, schema_of, to_bytes,
 };
-
-/// These writers always grow and release their buffers on the same test heap.
-pub(crate) struct TestHeap;
-
-pub(crate) struct TestBytes(CapVec<u8>);
-
-impl WriterIn for TestHeap {
-    type Buffer = TestBytes;
-
-    fn buffer(self, capacity: usize) -> TestBytes {
-        with alloc = heap().alloc() { TestBytes(CapVec::with_capacity(capacity)) }
-    }
-}
-
-impl TestBytes {
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-impl Drop for TestBytes {
-    fn drop(&mut self) {
-        with alloc = heap().alloc() { self.0.clear_and_free() }
-    }
-}
-
-impl WriteBuffer for TestBytes {
-    type In = TestHeap;
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    fn reserve(&mut self, additional: usize) {
-        with alloc = heap().alloc() { self.0.reserve(additional) }
-    }
-
-    fn extend_from_slice(&mut self, bytes: &[u8]) {
-        with alloc = heap().alloc() { self.0.extend_from_slice(bytes) }
-    }
-
-    fn resize(&mut self, len: usize, fill: u8) {
-        with alloc = heap().alloc() { self.0.resize(len, fill) }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.0.as_mut_slice()
-    }
-}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -148,6 +96,7 @@ fn note() -> Note {
 /// at 56, the text at 72, the root at 80 (aligned to 8), the end padded to 112.
 fn pinned() -> TestBytes {
     let mut bytes = TestHeap.buffer(112);
+    assert!(bytes.capacity() >= 112);
     bytes.extend_from_slice(b"BLAZEV2\0");
     bytes.extend_from_slice(&Note::SCHEMA.0.0);
     bytes.extend_from_slice(&112u64.to_le_bytes());

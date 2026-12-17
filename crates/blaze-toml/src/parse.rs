@@ -125,7 +125,7 @@ impl<'t, 'id> Document<'t, 'id> {
         let mut doc = LinearGuard::new(
             Document {
                 text,
-                nodes: Nodes::new(),
+                nodes: Nodes::new(alloc.brand()),
                 arena: CompactString::new(),
                 datetimes: CompactVec::new(),
                 index: CompactVec::new(),
@@ -149,7 +149,7 @@ impl<'t, 'id> Document<'t, 'id> {
                     next_sibling: NONE,
                 },
             )
-            .map_err(|refused| Error { at: 0, what: What::Memory(refused.why) })?;
+            .map_err(|why| Error { at: 0, what: What::Memory(why) })?;
         let erased = Erased::new(alloc.alloc());
         let parser = Parser {
             doc: &mut *doc,
@@ -536,7 +536,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                     next_sibling: NONE,
                 },
             )
-            .map_err(|refused| Error { at: widen(span.start), what: What::Memory(refused.why) })?;
+            .map_err(|why| Error { at: widen(span.start), what: What::Memory(why) })?;
         let parent = widen(parent);
         let row = nodes.get(parent).ok_or(bound)?;
         let keyed = *row.kind == Kind::Table;

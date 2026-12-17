@@ -368,12 +368,14 @@ fn recover_unroot_holed(
     let mut recovered = open_proc(sim, next_id, boot, durable, u64::MAX, true, plant, root)?;
     let had_lost = !recovered.report().lost.is_empty();
     if had_lost {
-        let holed = recovered.holed_roots();
-        if !holed.is_empty() {
-            for name in holed.iter() {
-                recovered.unroot(name);
+        with alloc = blaze_own::Alloc::of(root) {
+            let holed = recovered.holed_roots();
+            if !holed.is_empty() {
+                for name in holed.iter() {
+                    recovered.unroot(name);
+                }
+                commit_ok(sim, &mut recovered, "unroot holed fate groups")?;
             }
-            commit_ok(sim, &mut recovered, "unroot holed fate groups")?;
         }
     }
     Ok(had_lost)

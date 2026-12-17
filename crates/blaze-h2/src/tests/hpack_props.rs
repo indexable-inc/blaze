@@ -10,7 +10,7 @@
 
 use alloc::{format, vec::Vec};
 
-use crate::Buffer;
+use blaze_own::cap;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::alloc;
@@ -75,13 +75,15 @@ fn round_trip(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let drawn = tape.vec(0..=20, "fields", draw_field);
         let fields: Vec<Field<'_>> =
             drawn.iter().map(|d| Field { name: &d.name, value: &d.value, sensitive: d.sensitive }).collect();
-        let mut block = Buffer::new_in(alloc());
-        with alloc = block.alloc() { encoder.encode(fields.iter().copied(), block.vec_mut()) }
-            .map_err(|e| Broke::Harness(format!("encode: {e}")))?;
         let mut got = Fields::new_in(alloc());
-        decoder
-            .decode(block.as_slice(), &mut got, u32::MAX)
-            .map_err(|e| Broke::Oracle(format!("fields differ: block {k} refused: {e:?}")))?;
+        with alloc = alloc() {
+            let mut block = cap::Vec::new();
+            encoder.encode(fields.iter().copied(), &mut block)
+                .map_err(|e| Broke::Harness(format!("encode: {e}")))?;
+            decoder
+                .decode(block.as_slice(), &mut got, u32::MAX)
+                .map_err(|e| Broke::Oracle(format!("fields differ: block {k} refused: {e:?}")))?;
+        }
         let got: Vec<Field<'_>> = got.iter().collect();
         if got != fields {
             return Err(Broke::Oracle(format!("fields differ in block {k}: {} decoded, {} sent", got.len(), fields.len())));

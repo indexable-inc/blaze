@@ -10,7 +10,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{AllocFailure, CloneIn, Erased, cap, replace_linear};
+use blaze_own::{AllocFailure, CloneIn, Erased, LinearGuard, cap, replace_linear};
 
 use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, expr_cost, u32_to_usize};
 
@@ -961,12 +961,14 @@ pub fn expr_to_poly<A: Allocator + Copy>(
     root: ExprId,
 ) -> Result<Option<Poly<A>>, AlgebraError> {
     let n = g.root_len(root)?;
-    let alloc = g.alloc();
     let limit = crate::table_limit::<Option<Option<Poly<A>>>>(n)?;
-    let storage = Erased::new(alloc);
-    let mut cache = crate::scratch::<Option<Option<Poly<A>>>, _>(alloc);
-    let mut stack = crate::scratch::<(ExprId, bool), _>(alloc);
+    let storage = Erased::new(g.alloc());
     with alloc = storage.handle() {
+        // Poly owns allocations. Preserve the cache's reverse teardown order.
+        let mut cache = LinearGuard::new(cap::Vec::<Option<Option<Poly<A>>>>::new(), |v| {
+            v.drop_with_fn(storage.handle(), drop);
+        });
+        let mut stack = cap::Vec::<(ExprId, bool)>::new();
         let Ok(()) = cache.try_reserve_exact(n.min(crate::INITIAL_CAPACITY)) else {
             return Err(AlgebraError::SaturationBoundHit { limit });
         };
@@ -976,15 +978,13 @@ pub fn expr_to_poly<A: Allocator + Copy>(
             };
         }
         stack.push((root, false));
-    }
-    while let Some((id, ready)) = stack.pop() {
-        let idx = u32_to_usize(id.0);
-        if matches!(cache.get(idx), Some(Some(_))) {
-            continue;
-        }
-        let op = g.node(id)?;
-        if !ready {
-            with alloc = storage.handle() {
+        while let Some((id, ready)) = stack.pop() {
+            let idx = u32_to_usize(id.0);
+            if matches!(cache.get(idx), Some(Some(_))) {
+                continue;
+            }
+            let op = g.node(id)?;
+            if !ready {
                 match op {
                     Op::Const(bits) => {
                         let res = Rat::from_f64_exact(f64::from_bits(bits))
@@ -1039,65 +1039,65 @@ pub fn expr_to_poly<A: Allocator + Copy>(
                         }
                     }
                 }
+                continue;
             }
-            continue;
-        }
-        fn get_p<'c, A: Allocator + Copy>(
-            cache: &'c [Option<Option<Poly<A>>>],
-            e: ExprId,
-        ) -> Option<&'c Poly<A>> {
-            cache
-                .get(u32_to_usize(e.0))
-                .and_then(Option::as_ref)
-                .and_then(Option::as_ref)
-        }
-        let res: Option<Poly<A>> = match op {
-            Op::Neg(a) => get_p(&cache, a).and_then(|pa| pa.neg().ok()),
-            Op::Add(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => pa.add(pb).ok(),
-                (None, _) | (Some(_), None) => None,
-            },
-            Op::Sub(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => pa.sub(pb).ok(),
-                (None, _) | (Some(_), None) => None,
-            },
-            Op::Mul(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => pa.mul(pb).ok(),
-                (None, _) | (Some(_), None) => None,
-            },
-            Op::Div(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => pb.as_const().and_then(|c| pa.divide_by(c).ok()),
-                (None, _) | (Some(_), None) => None,
-            },
-            Op::Pow(a, b) => {
-                if let Some(exp_f) = g.node(b)?.as_const() {
-                    if let Some(exp_u) = (0..=MAX_POLY_DEGREE).find(|&k| f64::from(k) == exp_f) {
-                        get_p(&cache, a).and_then(|pa| pa.pow_u32(exp_u).ok())
+            fn get_p<'c, A: Allocator + Copy>(
+                cache: &'c [Option<Option<Poly<A>>>],
+                e: ExprId,
+            ) -> Option<&'c Poly<A>> {
+                cache
+                    .get(u32_to_usize(e.0))
+                    .and_then(Option::as_ref)
+                    .and_then(Option::as_ref)
+            }
+            let res: Option<Poly<A>> = match op {
+                Op::Neg(a) => get_p(&cache, a).and_then(|pa| pa.neg().ok()),
+                Op::Add(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
+                    (Some(pa), Some(pb)) => pa.add(pb).ok(),
+                    (None, _) | (Some(_), None) => None,
+                },
+                Op::Sub(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
+                    (Some(pa), Some(pb)) => pa.sub(pb).ok(),
+                    (None, _) | (Some(_), None) => None,
+                },
+                Op::Mul(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
+                    (Some(pa), Some(pb)) => pa.mul(pb).ok(),
+                    (None, _) | (Some(_), None) => None,
+                },
+                Op::Div(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
+                    (Some(pa), Some(pb)) => pb.as_const().and_then(|c| pa.divide_by(c).ok()),
+                    (None, _) | (Some(_), None) => None,
+                },
+                Op::Pow(a, b) => {
+                    if let Some(exp_f) = g.node(b)?.as_const() {
+                        if let Some(exp_u) = (0..=MAX_POLY_DEGREE).find(|&k| f64::from(k) == exp_f) {
+                            get_p(&cache, a).and_then(|pa| pa.pow_u32(exp_u).ok())
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
                 }
+                Op::Fma(a, b, c) => match (get_p(&cache, a), get_p(&cache, b), get_p(&cache, c)) {
+                    (Some(pa), Some(pb), Some(pc)) => {
+                        pa.mul(pb).ok().and_then(|ab| ab.add(pc).ok())
+                    }
+                    (None, _, _) | (Some(_), None, _) | (Some(_), Some(_), None) => None,
+                },
+                Op::Const(_) | Op::Var(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_)
+                | Op::Exp(_) | Op::Ln(_) | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_)
+                | Op::Select(_, _, _) => None,
+            };
+            if let Some(slot) = cache.get_mut(idx) {
+                *slot = Some(res);
             }
-            Op::Fma(a, b, c) => match (get_p(&cache, a), get_p(&cache, b), get_p(&cache, c)) {
-                (Some(pa), Some(pb), Some(pc)) => {
-                    pa.mul(pb).ok().and_then(|ab| ab.add(pc).ok())
-                }
-                (None, _, _) | (Some(_), None, _) | (Some(_), Some(_), None) => None,
-            },
-            Op::Const(_) | Op::Var(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_)
-            | Op::Exp(_) | Op::Ln(_) | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_)
-            | Op::Select(_, _, _) => None,
-        };
-        if let Some(slot) = cache.get_mut(idx) {
-            *slot = Some(res);
         }
+        Ok(cache
+            .get_mut(u32_to_usize(root.0))
+            .and_then(Option::take)
+            .flatten())
     }
-    Ok(cache
-        .get_mut(u32_to_usize(root.0))
-        .and_then(Option::take)
-        .flatten())
 }
 
 /// Emit a canonical [`Poly`] back into [`ExprGraph`] as a clean sum of monomials.

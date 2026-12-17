@@ -16,9 +16,9 @@
 use core::time::Duration;
 use alloc::{vec, vec::Vec};
 
-use crate::Buffer;
+use blaze_own::cap;
 
-use super::{alloc, bytes, cat, hex};
+use super::{alloc, bytes, cat, hex, ok, some};
 use crate::{
     Connection, ErrorCode, Event, H2Error, HeadFault, HeadWhy, Instant, Limits, Refusal, ResetBy, Rule, StreamId,
     frame::{self, FrameKind, PREFACE, flags},
@@ -37,22 +37,24 @@ fn fault_of<T: core::fmt::Debug>(result: Result<T, H2Error>) -> (ErrorCode, Rule
 
 /// A frame header alone.
 fn raw(len: u32, kind: FrameKind, flags: u8, stream: u32) -> Vec<u8> {
-    let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() { frame::write_header(out.vec_mut(), len, kind, flags, StreamId(stream)).unwrap(); }
-    bytes(out.as_slice())
+    with alloc = alloc() {
+        let mut out = cap::Vec::new();
+        ok(frame::write_header(&mut out, len, kind, flags, StreamId(stream)), "frame write header");
+        bytes(out.as_slice())
+    }
 }
 
 /// A server that has read a client preface with empty SETTINGS (it owes one ack).
 fn server_ready(limits: Limits) -> Connection<'static> {
-    let mut server = Connection::server(limits, Instant::ZERO, alloc()).unwrap();
-    server.received(&cat(&[PREFACE, &hex("000000 04 00 00000000")]), Instant::ZERO).unwrap();
+    let mut server = ok(Connection::server(limits, Instant::ZERO, alloc()), "create server");
+    ok(server.received(&cat(&[PREFACE, &hex("000000 04 00 00000000")]), Instant::ZERO), "server receive");
     server
 }
 
 /// A client that has read a server's empty SETTINGS, with its own first bytes taken.
 fn client_ready(limits: Limits) -> Connection<'static> {
-    let mut client = Connection::client(limits, Instant::ZERO, alloc()).unwrap();
-    client.received(&hex("000000 04 00 00000000"), Instant::ZERO).unwrap();
+    let mut client = ok(Connection::client(limits, Instant::ZERO, alloc()), "create client");
+    ok(client.received(&hex("000000 04 00 00000000"), Instant::ZERO), "client receive");
     drain(&mut client);
     client
 }
@@ -65,7 +67,7 @@ fn drain(conn: &mut Connection<'_>) -> Vec<u8> {
         if n == 0 {
             return all;
         }
-        all.extend_from_slice(buf.get(..n).unwrap());
+        all.extend_from_slice(some(buf.get(..n), "slice bounds"));
     }
 }
 
@@ -95,15 +97,15 @@ fn get(path: &'static [u8]) -> RequestHead<'static> {
 #[test]
 fn rapid_reset_is_stopped_at_its_budget() {
     let limits = Limits { peer_resets: 10, ..Limits::DEFAULT };
-    let mut server = Connection::server(limits, Instant::ZERO, alloc()).unwrap();
-    let mut client = Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
+    let mut server = ok(Connection::server(limits, Instant::ZERO, alloc()), "create server");
+    let mut client = ok(Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()), "create client");
     for k in 1..=11u32 {
-        let id = client.request(&get(b"/"), false).unwrap();
+        let id = ok(client.request(&get(b"/"), false), "client request");
         assert_eq!(id, StreamId(2 * k - 1));
-        client.reset(id, ErrorCode::CANCEL).unwrap();
+        ok(client.reset(id, ErrorCode::CANCEL), "client reset");
         let result = server.received(&drain(&mut client), Instant::ZERO);
         if k <= 10 {
-            result.unwrap();
+            ok(result, "receive within limit");
         } else {
             assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::RapidReset { most: 10 }));
         }
@@ -118,14 +120,14 @@ fn rapid_reset_is_stopped_at_its_budget() {
 #[test]
 fn rapid_reset_budget_refills_with_time() {
     let limits = Limits { peer_resets: 10, peer_resets_window: Duration::from_secs(10), ..Limits::DEFAULT };
-    let mut server = Connection::server(limits, Instant::ZERO, alloc()).unwrap();
-    let mut client = Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
+    let mut server = ok(Connection::server(limits, Instant::ZERO, alloc()), "create server");
+    let mut client = ok(Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()), "create client");
     // Ten at once, then one a second for a minute: never over.
     for k in 0..70u64 {
-        let id = client.request(&get(b"/"), false).unwrap();
-        client.reset(id, ErrorCode::CANCEL).unwrap();
+        let id = ok(client.request(&get(b"/"), false), "client request");
+        ok(client.reset(id, ErrorCode::CANCEL), "client reset");
         let at = Instant::ZERO.after(Duration::from_secs(k.saturating_sub(9)));
-        server.received(&drain(&mut client), at).unwrap();
+        ok(server.received(&drain(&mut client), at), "server receive");
     }
 }
 
@@ -135,11 +137,11 @@ fn rapid_reset_budget_refills_with_time() {
 fn a_continuation_flood_is_stopped_at_its_count() {
     let mut server = server_ready(Limits::DEFAULT);
     let piece = [0u8; 100];
-    server.received(&cat(&[&raw(100, FrameKind::Headers, 0, 1), &piece]), Instant::ZERO).unwrap();
+    ok(server.received(&cat(&[&raw(100, FrameKind::Headers, 0, 1), &piece]), Instant::ZERO), "server receive");
     for k in 1..=33u32 {
         let result = server.received(&cat(&[&raw(100, FrameKind::Continuation, 0, 1), &piece]), Instant::ZERO);
         if k <= 32 {
-            result.unwrap();
+            ok(result, "receive within limit");
         } else {
             assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::ContinuationsOverCap { most: 32 }));
         }
@@ -150,9 +152,9 @@ fn a_continuation_flood_is_stopped_at_its_count() {
 #[test]
 fn empty_continuations_are_stopped_at_the_same_count() {
     let mut server = server_ready(Limits::DEFAULT);
-    server.received(&raw(0, FrameKind::Headers, 0, 1), Instant::ZERO).unwrap();
+    ok(server.received(&raw(0, FrameKind::Headers, 0, 1), Instant::ZERO), "server receive");
     for _ in 0..32 {
-        server.received(&raw(0, FrameKind::Continuation, 0, 1), Instant::ZERO).unwrap();
+        ok(server.received(&raw(0, FrameKind::Continuation, 0, 1), Instant::ZERO), "server receive");
     }
     let result = server.received(&raw(0, FrameKind::Continuation, 0, 1), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::ContinuationsOverCap { most: 32 }));
@@ -164,11 +166,11 @@ fn empty_continuations_are_stopped_at_the_same_count() {
 fn a_continuation_flood_is_stopped_at_its_bytes() {
     let mut server = server_ready(Limits { continuations: 1000, ..Limits::DEFAULT });
     let piece = vec![0u8; 16_384];
-    server.received(&cat(&[&raw(16_384, FrameKind::Headers, 0, 1), &piece]), Instant::ZERO).unwrap();
+    ok(server.received(&cat(&[&raw(16_384, FrameKind::Headers, 0, 1), &piece]), Instant::ZERO), "server receive");
     for k in 1..=4 {
         let result = server.received(&cat(&[&raw(16_384, FrameKind::Continuation, 0, 1), &piece]), Instant::ZERO);
         if k <= 3 {
-            result.unwrap();
+            ok(result, "receive within limit");
         } else {
             assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::HeaderBlockOverCap { most: 65_536 }));
         }
@@ -182,14 +184,14 @@ fn a_settings_flood_is_stopped_at_the_acks_owed() {
     let mut server = server_ready(Limits::DEFAULT);
     let empty = hex("000000 04 00 00000000");
     for _ in 2..=16 {
-        server.received(&empty, Instant::ZERO).unwrap();
+        ok(server.received(&empty, Instant::ZERO), "server receive");
     }
     let result = server.received(&empty, Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::AcksOverCap { most: 16 }));
 
     let mut server = server_ready(Limits::DEFAULT);
     for _ in 0..100 {
-        server.received(&empty, Instant::ZERO).unwrap();
+        ok(server.received(&empty, Instant::ZERO), "server receive");
         drain(&mut server);
     }
 }
@@ -200,7 +202,7 @@ fn a_ping_flood_is_stopped_at_the_acks_owed() {
     let mut server = server_ready(Limits::DEFAULT);
     let ping = cat(&[&hex("000008 06 00 00000000"), b"floodfld"]);
     for _ in 1..=15 {
-        server.received(&ping, Instant::ZERO).unwrap();
+        ok(server.received(&ping, Instant::ZERO), "server receive");
     }
     let result = server.received(&ping, Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::AcksOverCap { most: 16 }));
@@ -210,21 +212,21 @@ fn a_ping_flood_is_stopped_at_the_acks_owed() {
 /// move. The stream is reset with CANCEL at `stall_timeout` (30 s), and only the RST is sent.
 #[test]
 fn a_zero_window_stall_is_reset_at_its_deadline() {
-    let mut client = Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
+    let mut client = ok(Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()), "create client");
     drain(&mut client);
     let server_says = cat(&[&hex("000006 04 00 00000000 0004 00000000"), &hex("000000 04 01 00000000")]);
-    client.received(&server_says, Instant::ZERO).unwrap();
+    ok(client.received(&server_says, Instant::ZERO), "client receive");
     let head = RequestHead { method: b"POST", ..get(b"/upload") };
-    let id = client.request(&head, false).unwrap();
-    assert_eq!(client.send_body(id, b"hello", true).unwrap(), 0);
+    let id = ok(client.request(&head, false), "client request");
+    assert_eq!(ok(client.send_body(id, b"hello", true), "send body"), 0);
     let deadline = Instant::ZERO.after(Duration::from_secs(30));
     assert_eq!(client.next_deadline(), Some(deadline));
     drain(&mut client);
     assert!(resets(&mut client).is_empty());
 
-    client.timed_out(Instant::from_nanos(deadline.nanos() - 1)).unwrap();
+    ok(client.timed_out(Instant::from_nanos(deadline.nanos() - 1)), "client timed out");
     assert!(resets(&mut client).is_empty());
-    client.timed_out(deadline).unwrap();
+    ok(client.timed_out(deadline), "client timed out");
     let told = resets(&mut client);
     assert_eq!(told, [(id, ErrorCode::CANCEL, ResetBy::Us { frame: None, rule: Rule::SendStalled })]);
     assert_eq!(drain(&mut client), hex("000004 03 00 00000001 00000008"));
@@ -235,10 +237,10 @@ fn a_zero_window_stall_is_reset_at_its_deadline() {
 /// A peer that never acknowledges our SETTINGS: SETTINGS_TIMEOUT at `settings_timeout`.
 #[test]
 fn an_unanswered_settings_ends_the_connection_at_its_deadline() {
-    let mut client = Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
+    let mut client = ok(Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()), "create client");
     let deadline = Instant::ZERO.after(Duration::from_secs(10));
     assert_eq!(client.next_deadline(), Some(deadline));
-    client.timed_out(Instant::from_nanos(deadline.nanos() - 1)).unwrap();
+    ok(client.timed_out(Instant::from_nanos(deadline.nanos() - 1)), "client timed out");
     let result = client.timed_out(deadline);
     assert_eq!(fault_of(result), (ErrorCode::SETTINGS_TIMEOUT, Rule::SettingsTimeout));
     assert!(drain(&mut client).ends_with(&hex("000008 07 00 00000000 00000000 00000004")));
@@ -250,23 +252,27 @@ fn an_unanswered_settings_ends_the_connection_at_its_deadline() {
 #[test]
 fn a_header_list_bomb_resets_its_stream_and_keeps_hpack_whole() {
     let mut client = client_ready(Limits { header_list: 16 << 10, ..Limits::DEFAULT });
-    let first = client.request(&get(b"/a"), true).unwrap();
+    let first = ok(client.request(&get(b"/a"), true), "client request");
     let mut block = cat(&[&hex("40 06"), b"x-bomb", &hex("7f a1 1e")]);
     block.extend_from_slice(&[b'a'; 4000]);
     block.extend_from_slice(&[0xbe; 1000]);
     assert!(block.len() < 5100);
-    let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() { frame::write_headers(out.vec_mut(), first, &block, true, 16_384).unwrap(); }
-    client.received(&bytes(out.as_slice()), Instant::ZERO).unwrap();
+    with alloc = alloc() {
+        let mut out = cap::Vec::new();
+        ok(frame::write_headers(&mut out, first, &block, true, 16_384), "frame write headers");
+        ok(client.received(out.as_slice(), Instant::ZERO), "client receive");
+    }
     let rule = Rule::HeaderListOverCap { most: 16 << 10 };
     let by = ResetBy::Us { frame: Some(FrameKind::Headers), rule };
     assert_eq!(resets(&mut client), [(first, ErrorCode::ENHANCE_YOUR_CALM, by)]);
     assert_eq!(client.decoder().table().len(), 1);
 
-    let second = client.request(&get(b"/b"), true).unwrap();
-    let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() { frame::write_headers(out.vec_mut(), second, &hex("88 be"), true, 16_384).unwrap(); }
-    client.received(&bytes(out.as_slice()), Instant::ZERO).unwrap();
+    let second = ok(client.request(&get(b"/b"), true), "client request");
+    with alloc = alloc() {
+        let mut out = cap::Vec::new();
+        ok(frame::write_headers(&mut out, second, &hex("88 be"), true, 16_384), "frame write headers");
+        ok(client.received(out.as_slice(), Instant::ZERO), "client receive");
+    }
     let mut seen = false;
     while let Some(event) = client.poll_event() {
         if let Event::Headers { stream, fields, end } = event {
@@ -283,7 +289,7 @@ fn a_header_list_bomb_resets_its_stream_and_keeps_hpack_whole() {
 #[test]
 fn a_push_promise_is_refused() {
     let mut client = client_ready(Limits::DEFAULT);
-    client.request(&get(b"/"), true).unwrap();
+    ok(client.request(&get(b"/"), true), "client request");
     let result = client.received(&hex("000004 05 04 00000001 00000002"), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::PROTOCOL_ERROR, Rule::PushRefused));
 }
@@ -291,7 +297,7 @@ fn a_push_promise_is_refused() {
 /// A server may not send ENABLE_PUSH = 1 (section 6.5.2).
 #[test]
 fn enable_push_to_a_client_is_refused() {
-    let mut client = Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
+    let mut client = ok(Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()), "create client");
     let result = client.received(&hex("000006 04 00 00000000 0002 00000001"), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::PROTOCOL_ERROR, Rule::SettingsValue { id: 2, value: 1 }));
 }
@@ -340,13 +346,15 @@ fn malformed_fields_are_not_sent() {
 #[test]
 fn a_malformed_response_resets_its_stream() {
     let mut client = client_ready(Limits::DEFAULT);
-    let id = client.request(&get(b"/"), true).unwrap();
+    let id = ok(client.request(&get(b"/"), true), "client request");
     // The request's own HEADERS frame is not what this test is about.
     drain(&mut client);
     let block = cat(&[&hex("88 00 0a"), b"connection", &hex("05"), b"close"]);
-    let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() { frame::write_headers(out.vec_mut(), id, &block, true, 16_384).unwrap(); }
-    client.received(&bytes(out.as_slice()), Instant::ZERO).unwrap();
+    with alloc = alloc() {
+        let mut out = cap::Vec::new();
+        ok(frame::write_headers(&mut out, id, &block, true, 16_384), "frame write headers");
+        ok(client.received(out.as_slice(), Instant::ZERO), "client receive");
+    }
     let rule = Rule::Malformed(HeadWhy::ConnectionSpecific);
     let by = ResetBy::Us { frame: Some(FrameKind::Headers), rule };
     assert_eq!(resets(&mut client), [(id, ErrorCode::PROTOCOL_ERROR, by)]);
@@ -357,11 +365,11 @@ fn a_malformed_response_resets_its_stream() {
 #[test]
 fn data_requires_a_final_response_even_after_continue() {
     let mut client = client_ready(Limits::DEFAULT);
-    let first = client.request(&get(b"/"), true).unwrap();
-    let second = client.request(&get(b"/"), true).unwrap();
+    let first = ok(client.request(&get(b"/"), true), "client request");
+    let second = ok(client.request(&get(b"/"), true), "client request");
     // Literal :status 100 on the second stream only.
-    client.received(&hex("000005 01 04 00000003 08 03 313030"), Instant::ZERO).unwrap();
-    client.received(&hex("000001 00 00 00000001 61 000001 00 01 00000003 62"), Instant::ZERO).unwrap();
+    ok(client.received(&hex("000005 01 04 00000003 08 03 313030"), Instant::ZERO), "client receive");
+    ok(client.received(&hex("000001 00 00 00000001 61 000001 00 01 00000003 62"), Instant::ZERO), "client receive");
     let rule = Rule::Malformed(HeadWhy::PseudoMissing { which: Pseudo::Status });
     let by = ResetBy::Us { frame: Some(FrameKind::Data), rule };
     assert_eq!(resets(&mut client), [(first, ErrorCode::PROTOCOL_ERROR, by), (second, ErrorCode::PROTOCOL_ERROR, by)]);
@@ -372,7 +380,7 @@ fn data_requires_a_final_response_even_after_continue() {
 #[test]
 fn opening_stream_three_closes_skipped_stream_one() {
     let mut server = server_ready(Limits::DEFAULT);
-    server.received(&hex("000006 01 05 00000003 828784 01 01 61"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000006 01 05 00000003 828784 01 01 61"), Instant::ZERO), "server receive");
     assert_eq!(server.stream_state(StreamId(3)), Some(crate::State::HalfClosedRemote));
     let result = server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::PROTOCOL_ERROR, Rule::StreamIdOrder { id: 1, highest: 3 }));
@@ -382,7 +390,7 @@ fn opening_stream_three_closes_skipped_stream_one() {
 fn self_dependent_headers_consume_the_stream_id() {
     let mut server = server_ready(Limits::DEFAULT);
     drain(&mut server);
-    server.received(&hex("00000b 01 25 00000001 00000001 00 828784 01 01 61"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("00000b 01 25 00000001 00000001 00 828784 01 01 61"), Instant::ZERO), "server receive");
     assert_eq!(drain(&mut server), hex("000004 03 00 00000001 00000001"));
     let result = server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::PROTOCOL_ERROR, Rule::StreamIdOrder { id: 1, highest: 1 }));
@@ -392,12 +400,12 @@ fn self_dependent_headers_consume_the_stream_id() {
 fn the_local_stream_limit_applies_even_without_a_peer_limit() {
     let mut client = client_ready(Limits { conn_window: 65_535, concurrent_streams: 1, ..Limits::DEFAULT });
     assert_eq!(client.peer_settings().max_concurrent_streams, None);
-    let first = client.request(&get(b"/"), true).unwrap();
+    let first = ok(client.request(&get(b"/"), true), "client request");
     for open in 1u32..1024 {
         if let Err(error) = client.request(&get(b"/"), true) {
             assert_eq!(error, H2Error::Refused(Refusal::StreamsFull { most: open }));
-            client.reset(first, ErrorCode::CANCEL).unwrap();
-            client.request(&get(b"/"), true).unwrap();
+            ok(client.reset(first, ErrorCode::CANCEL), "client reset");
+            ok(client.request(&get(b"/"), true), "client request");
             return;
         }
     }
@@ -407,10 +415,10 @@ fn the_local_stream_limit_applies_even_without_a_peer_limit() {
 #[test]
 fn unread_closed_requests_do_not_consume_concurrency() {
     let mut server = server_ready(Limits { concurrent_streams: 1, ..Limits::DEFAULT });
-    server.received(&hex("000006 01 04 00000001 828784 01 01 61 000001 00 01 00000001 78"), Instant::ZERO).unwrap();
-    server.respond(StreamId(1), &ResponseHead { status: 200, fields: &[] }, true).unwrap();
+    ok(server.received(&hex("000006 01 04 00000001 828784 01 01 61 000001 00 01 00000001 78"), Instant::ZERO), "server receive");
+    ok(server.respond(StreamId(1), &ResponseHead { status: 200, fields: &[] }, true), "server respond");
     assert_eq!(server.stream_state(StreamId(1)), Some(crate::State::Closed));
-    server.received(&hex("000006 01 05 00000003 828784 01 01 61"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000006 01 05 00000003 828784 01 01 61"), Instant::ZERO), "server receive");
     assert_eq!(server.stream_state(StreamId(3)), Some(crate::State::HalfClosedRemote));
     let mut byte = [0];
     assert_eq!(server.read(StreamId(1), &mut byte), Ok(1));
@@ -421,19 +429,19 @@ fn unread_closed_requests_do_not_consume_concurrency() {
 fn in_flight_trailers_after_refusal_or_goaway_still_update_hpack() {
     for goaway in [false, true] {
         let mut server = server_ready(Limits { concurrent_streams: 1, ..Limits::DEFAULT });
-        server.received(&hex("000006 01 04 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+        ok(server.received(&hex("000006 01 04 00000001 828784 01 01 61"), Instant::ZERO), "server receive");
         if goaway {
-            server.go_away(ErrorCode::NO_ERROR).unwrap();
+            ok(server.go_away(ErrorCode::NO_ERROR), "server go away");
         }
         drain(&mut server);
-        server.received(&hex("000006 01 04 00000003 828784 01 01 61"), Instant::ZERO).unwrap();
+        ok(server.received(&hex("000006 01 04 00000003 828784 01 01 61"), Instant::ZERO), "server receive");
         if goaway {
             assert_eq!(server.pending_out(), 0);
         } else {
             assert_eq!(drain(&mut server), hex("000004 03 00 00000003 00000007"));
         }
         // Insert x: y on ignored stream 3, then reference it in stream 1's trailers.
-        server.received(&hex("000005 01 05 00000003 40 01 78 01 79 000001 01 05 00000001 be"), Instant::ZERO).unwrap();
+        ok(server.received(&hex("000005 01 05 00000003 40 01 78 01 79 000001 01 05 00000001 be"), Instant::ZERO), "server receive");
         assert_eq!(server.stream_state(StreamId(3)), None);
         assert_eq!(server.stream_state(StreamId(1)), Some(crate::State::HalfClosedRemote));
         assert_eq!(server.pending_out(), 0);
@@ -443,10 +451,10 @@ fn in_flight_trailers_after_refusal_or_goaway_still_update_hpack() {
 #[test]
 fn a_partial_read_keeps_the_last_byte_of_a_completed_response() {
     let mut client = client_ready(Limits::DEFAULT);
-    let id = client.request(&get(b"/"), true).unwrap();
+    let id = ok(client.request(&get(b"/"), true), "client request");
     let prefix = vec![b'a'; 16_383];
     let response = cat(&[&hex("000001 01 04 00000001 88 004000 00 01 00000001"), &prefix, b"z"]);
-    client.received(&response, Instant::ZERO).unwrap();
+    ok(client.received(&response, Instant::ZERO), "client receive");
     assert_eq!(client.buffered(), 16_384);
 
     let mut body = vec![0; prefix.len()];
@@ -464,13 +472,13 @@ fn a_partial_read_keeps_the_last_byte_of_a_completed_response() {
 #[test]
 fn a_late_reset_preserves_the_completed_response() {
     let mut client = client_ready(Limits::DEFAULT);
-    let id = client.request(&get(b"/"), true).unwrap();
-    client.received(&hex("000001 01 04 00000001 88 000002 00 01 00000001 6162"), Instant::ZERO).unwrap();
+    let id = ok(client.request(&get(b"/"), true), "client request");
+    ok(client.received(&hex("000001 01 04 00000001 88 000002 00 01 00000001 6162"), Instant::ZERO), "client receive");
     assert_eq!(client.stream_state(id), Some(crate::State::Closed));
-    client.received(&hex("000004 03 00 00000001 00000008"), Instant::ZERO).unwrap();
+    ok(client.received(&hex("000004 03 00 00000001 00000008"), Instant::ZERO), "client receive");
     assert!(resets(&mut client).is_empty());
     let mut body = [0; 2];
-    assert_eq!(client.read(id, &mut body).unwrap(), 2);
+    assert_eq!(ok(client.read(id, &mut body), "read body"), 2);
     assert_eq!(&body, b"ab");
     assert_eq!(client.stream_state(id), None);
 }
@@ -478,9 +486,9 @@ fn a_late_reset_preserves_the_completed_response() {
 #[test]
 fn each_initial_window_setting_must_fit_in_order() {
     let mut client = client_ready(Limits::DEFAULT);
-    let id = client.request(&get(b"/"), false).unwrap();
-    client.received(&hex("000004 08 00 00000001 7fff0000"), Instant::ZERO).unwrap();
-    assert_eq!(client.stream_windows(id).unwrap().0, 0x7fff_ffff);
+    let id = ok(client.request(&get(b"/"), false), "client request");
+    ok(client.received(&hex("000004 08 00 00000001 7fff0000"), Instant::ZERO), "client receive");
+    assert_eq!(some(client.stream_windows(id), "stream windows").0, 0x7fff_ffff);
     // Raise the initial window by one, then restore it in the same SETTINGS frame.
     let result = client.received(&hex("00000c 04 00 00000000 0004 00010000 0004 0000ffff"), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow));
@@ -489,16 +497,16 @@ fn each_initial_window_setting_must_fit_in_order() {
 #[test]
 fn a_reduced_window_must_recover_past_zero_to_wake_a_writer() {
     let mut client = client_ready(Limits::DEFAULT);
-    let id = client.request(&get(b"/"), false).unwrap();
+    let id = ok(client.request(&get(b"/"), false), "client request");
     assert_eq!(client.send_body(id, b"ab", false), Ok(2));
-    client.received(&hex("000006 04 00 00000000 0004 00000000"), Instant::ZERO).unwrap();
-    assert_eq!(client.stream_windows(id).unwrap().0, -2);
+    ok(client.received(&hex("000006 04 00 00000000 0004 00000000"), Instant::ZERO), "client receive");
+    assert_eq!(some(client.stream_windows(id), "stream windows").0, -2);
     assert_eq!(client.send_body(id, b"c", true), Ok(0));
     assert!(matches!(client.poll_event(), Some(Event::Settings(_))));
-    client.received(&hex("000004 08 00 00000001 00000002"), Instant::ZERO).unwrap();
-    assert_eq!(client.stream_windows(id).unwrap().0, 0);
+    ok(client.received(&hex("000004 08 00 00000001 00000002"), Instant::ZERO), "client receive");
+    assert_eq!(some(client.stream_windows(id), "stream windows").0, 0);
     assert!(client.poll_event().is_none());
-    client.received(&hex("000004 08 00 00000001 00000001"), Instant::ZERO).unwrap();
+    ok(client.received(&hex("000004 08 00 00000001 00000001"), Instant::ZERO), "client receive");
     assert!(matches!(client.poll_event(), Some(Event::Writable { stream }) if stream == id));
     assert_eq!(client.send_body(id, b"c", true), Ok(1));
     assert_eq!(client.stream_state(id), Some(crate::State::HalfClosedLocal));
@@ -512,7 +520,7 @@ fn refused_body_and_trailers_leave_the_declared_length_recoverable() {
     let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::ContentLength }));
     assert_eq!(client.request(&head, true), Err(error));
     assert_eq!(client.pending_out(), 0);
-    let id = client.request(&head, false).unwrap();
+    let id = ok(client.request(&head, false), "client request");
     assert_eq!(id, StreamId(1));
     assert_eq!(client.send_body(id, b"a", false), Ok(1));
     drain(&mut client);
@@ -523,26 +531,26 @@ fn refused_body_and_trailers_leave_the_declared_length_recoverable() {
     assert_eq!(client.stream_windows(id), windows);
     assert_eq!(client.pending_out(), 0);
     assert_eq!(client.send_body(id, b"b", false), Ok(1));
-    client.send_trailers(id, &[]).unwrap();
+    ok(client.send_trailers(id, &[]), "client send trailers");
     assert_eq!(client.stream_state(id), Some(crate::State::HalfClosedLocal));
 }
 
 #[test]
 fn trailers_cannot_replace_a_head_etag() {
     let mut server = server_ready(Limits::DEFAULT);
-    server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO), "server receive");
     let id = StreamId(1);
     let fields = [Field::new(b"etag", b"\"a\"")];
-    server.respond(id, &ResponseHead { status: 200, fields: &fields }, false).unwrap();
+    ok(server.respond(id, &ResponseHead { status: 200, fields: &fields }, false), "server respond");
     let fault = HeadFault { index: Some(0), why: HeadWhy::RepeatedField };
     assert_eq!(server.send_trailers(id, &fields), Err(H2Error::Refused(Refusal::Head(fault))));
-    server.send_trailers(id, &[Field::new(b"x", b"ok")]).unwrap();
+    ok(server.send_trailers(id, &[Field::new(b"x", b"ok")]), "server send trailers");
 
     let mut client = client_ready(Limits::DEFAULT);
-    let id = client.request(&get(b"/"), true).unwrap();
+    let id = ok(client.request(&get(b"/"), true), "client request");
     // :status 200, etag "a", then the same etag in trailers (HPACK name index 34).
-    client.received(&hex("000007 01 04 00000001 88 0f 13 03 226122"), Instant::ZERO).unwrap();
-    client.received(&hex("000006 01 05 00000001 0f 13 03 226122"), Instant::ZERO).unwrap();
+    ok(client.received(&hex("000007 01 04 00000001 88 0f 13 03 226122"), Instant::ZERO), "client receive");
+    ok(client.received(&hex("000006 01 05 00000001 0f 13 03 226122"), Instant::ZERO), "client receive");
     let rule = Rule::Malformed(HeadWhy::RepeatedField);
     let by = ResetBy::Us { frame: Some(FrameKind::Headers), rule };
     assert_eq!(resets(&mut client), [(id, ErrorCode::PROTOCOL_ERROR, by)]);
@@ -551,9 +559,9 @@ fn trailers_cannot_replace_a_head_etag() {
 #[test]
 fn reset_content_has_no_body_even_without_a_length() {
     let mut server = server_ready(Limits::DEFAULT);
-    server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO), "server receive");
     let id = StreamId(1);
-    server.respond(id, &ResponseHead { status: 205, fields: &[] }, false).unwrap();
+    ok(server.respond(id, &ResponseHead { status: 205, fields: &[] }, false), "server respond");
     let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::ContentLength }));
     assert_eq!(server.send_body(id, b"x", true), Err(error));
     assert_eq!(server.send_body(id, b"", true), Ok(0));
@@ -562,11 +570,11 @@ fn reset_content_has_no_body_even_without_a_length() {
 #[test]
 fn a_response_must_send_the_length_it_declares() {
     let mut server = server_ready(Limits::DEFAULT);
-    server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO), "server receive");
     let id = StreamId(1);
     let fields = [Field::new(b"content-length", b"2")];
     let head = ResponseHead { status: 200, fields: &fields };
-    server.respond(id, &head, false).unwrap();
+    ok(server.respond(id, &head, false), "server respond");
     let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::ContentLength }));
     assert_eq!(server.send_body(id, b"a", true), Err(error));
     assert_eq!(server.send_body(id, b"ab", true), Ok(2));
@@ -576,24 +584,24 @@ fn a_response_must_send_the_length_it_declares() {
 #[test]
 fn informational_responses_cannot_end_the_stream_or_start_the_body() {
     let mut server = server_ready(Limits::DEFAULT);
-    server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO), "server receive");
     let id = StreamId(1);
     let hints = ResponseHead { status: 103, fields: &[] };
     let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::InformationalEnd }));
     assert_eq!(server.respond(id, &hints, true), Err(error));
-    server.respond(id, &hints, false).unwrap();
+    ok(server.respond(id, &hints, false), "server respond");
     let before = H2Error::Refused(Refusal::HeadFirst { stream: id });
     assert_eq!(server.send_body(id, b"x", true), Err(before));
     assert_eq!(server.send_trailers(id, &[]), Err(before));
-    server.respond(id, &ResponseHead { status: 200, fields: &[] }, false).unwrap();
+    ok(server.respond(id, &ResponseHead { status: 200, fields: &[] }, false), "server respond");
     assert_eq!(server.send_body(id, b"x", true), Ok(1));
     assert_eq!(server.stream_state(id), None);
 }
 
 #[test]
 fn successful_connect_stops_applying_request_length_to_tunnel_bytes() {
-    let mut client = Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
-    let mut server = Connection::server(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
+    let mut client = ok(Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()), "create client");
+    let mut server = ok(Connection::server(Limits::DEFAULT, Instant::ZERO, alloc()), "create server");
     let request_fields = [Field::new(b"content-length", b"0")];
     let request = RequestHead {
         method: b"CONNECT",
@@ -602,20 +610,20 @@ fn successful_connect_stops_applying_request_length_to_tunnel_bytes() {
         path: None,
         fields: &request_fields,
     };
-    let id = client.request(&request, false).unwrap();
-    server.received(&drain(&mut client), Instant::ZERO).unwrap();
+    let id = ok(client.request(&request, false), "client request");
+    ok(server.received(&drain(&mut client), Instant::ZERO), "server receive");
     let fields = [Field::new(b"content-length", b"1")];
     let head = ResponseHead { status: 200, fields: &fields };
     let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::ContentLength }));
     assert_eq!(server.respond(id, &head, false), Err(error));
-    server.respond(id, &ResponseHead { status: 200, fields: &[] }, false).unwrap();
+    ok(server.respond(id, &ResponseHead { status: 200, fields: &[] }, false), "server respond");
     assert_eq!(server.send_body(id, b"x", true), Ok(1));
-    client.received(&drain(&mut server), Instant::ZERO).unwrap();
+    ok(client.received(&drain(&mut server), Instant::ZERO), "client receive");
     let mut byte = [0];
     assert_eq!(client.read(id, &mut byte), Ok(1));
     assert_eq!(&byte, b"x");
     assert_eq!(client.send_body(id, b"y", true), Ok(1));
-    server.received(&drain(&mut client), Instant::ZERO).unwrap();
+    ok(server.received(&drain(&mut client), Instant::ZERO), "server receive");
     assert_eq!(server.read(id, &mut byte), Ok(1));
     assert_eq!(&byte, b"y");
     assert_eq!(server.stream_state(id), None);
@@ -633,7 +641,7 @@ fn repeated_goaway_cannot_grow_the_output_queue_indefinitely() {
         header_list: 128,
         ..Limits::DEFAULT
     });
-    client.go_away(ErrorCode::NO_ERROR).unwrap();
+    ok(client.go_away(ErrorCode::NO_ERROR), "client go away");
     assert!(client.pending_out() > 0);
     assert!((1..10_000).any(|_| client.go_away(ErrorCode::NO_ERROR).is_err()));
     let pending = client.pending_out();
@@ -646,16 +654,16 @@ fn partial_transmission_releases_each_completed_ack_and_reset() {
     let mut server = server_ready(Limits { pending_acks: 1, pending_resets: 1, ..Limits::DEFAULT });
     drain(&mut server);
     let settings = hex("000000 04 00 00000000");
-    server.received(&settings, Instant::ZERO).unwrap();
-    server.received(&hex("000000 01 05 00000001"), Instant::ZERO).unwrap();
+    ok(server.received(&settings, Instant::ZERO), "server receive");
+    ok(server.received(&hex("000000 01 05 00000001"), Instant::ZERO), "server receive");
     let mut ack = [0; 9];
     assert_eq!(server.transmit(&mut ack), 9);
     assert_eq!(&ack[..], hex("000000 04 01 00000000").as_slice());
-    server.received(&settings, Instant::ZERO).unwrap();
+    ok(server.received(&settings, Instant::ZERO), "server receive");
     let mut reset = [0; 13];
     assert_eq!(server.transmit(&mut reset), 13);
     assert_eq!(&reset[..], hex("000004 03 00 00000001 00000001").as_slice());
-    server.received(&hex("000000 01 05 00000003"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000000 01 05 00000003"), Instant::ZERO), "server receive");
     assert_eq!(drain(&mut server), hex("000000 04 01 00000000 000004 03 00 00000003 00000001"));
 }
 
@@ -663,9 +671,9 @@ fn partial_transmission_releases_each_completed_ack_and_reset() {
 fn pending_reset_capacity_returns_after_transmission() {
     let mut server = server_ready(Limits { pending_resets: 1, ..Limits::DEFAULT });
     // Each empty request head lacks :method and earns one RST_STREAM.
-    server.received(&hex("000000 01 05 00000001"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000000 01 05 00000001"), Instant::ZERO), "server receive");
     assert!(drain(&mut server).ends_with(&hex("000004 03 00 00000001 00000001")));
-    server.received(&hex("000000 01 05 00000003"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000000 01 05 00000003"), Instant::ZERO), "server receive");
     let result = server.received(&hex("000000 01 05 00000005"), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::ResetsOverCap { most: 1 }));
 }
@@ -678,14 +686,16 @@ fn polling_a_head_releases_its_decoded_queue_space() {
     assert!(matches!(client.poll_event(), Some(Event::Settings(_))));
     let block = cat(&[&hex("88 00 01 78 7f 81 ff 01"), &[b'a'; 32_768]]);
     for response in 1..=4 {
-        let id = client.request(&get(b"/"), true).unwrap();
-        let mut out = Buffer::new_in(alloc());
-        with alloc = out.alloc() { frame::write_headers(out.vec_mut(), id, &block, true, 16_384).unwrap(); }
-        let result = client.received(&bytes(out.as_slice()), Instant::ZERO);
+        let id = ok(client.request(&get(b"/"), true), "client request");
+        let result = with alloc = alloc() {
+            let mut out = cap::Vec::new();
+            ok(frame::write_headers(&mut out, id, &block, true, 16_384), "frame write headers");
+            client.received(out.as_slice(), Instant::ZERO)
+        };
         if response == 4 {
             assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::HeaderListOverCap { most }));
         } else {
-            result.unwrap();
+            ok(result, "receive within limit");
         }
         if response == 2 {
             assert!(matches!(client.poll_event(), Some(Event::Headers { stream: StreamId(1), .. })));
@@ -708,26 +718,26 @@ fn only_a_matching_transmitted_ping_releases_quota() {
     assert!(matches!(client.poll_event(), Some(Event::Settings(_))));
     let data = *b"12345678";
     let ack = cat(&[&hex("000008 06 01 00000000"), &data]);
-    client.ping(data).unwrap();
+    ok(client.ping(data), "client ping");
     assert_eq!(client.transmit(&mut [0; 16]), 16);
-    client.received(&ack, Instant::ZERO).unwrap();
+    ok(client.received(&ack, Instant::ZERO), "client receive");
     drain(&mut client);
-    client.received(&hex("000008 06 01 00000000 0000000000000000"), Instant::ZERO).unwrap();
+    ok(client.received(&hex("000008 06 01 00000000 0000000000000000"), Instant::ZERO), "client receive");
     assert!(client.poll_event().is_none());
     assert_eq!(client.ping(data), Err(H2Error::Refused(Refusal::PingsFull { most: 1 })));
-    client.received(&ack, Instant::ZERO).unwrap();
+    ok(client.received(&ack, Instant::ZERO), "client receive");
     assert!(matches!(client.poll_event(), Some(Event::Pong { data: got }) if got == data));
-    client.ping(data).unwrap();
+    ok(client.ping(data), "client ping");
 }
 
 #[test]
 fn control_replies_share_the_byte_budget() {
     for frame in ["000000 04 00 00000000", "000008 06 00 00000000 0000000000000000", "000004 08 00 00000001 00000000"] {
         let mut server = server_ready(Limits { out_buffer: 1, conn_window: 65_535, header_block: 6, ..Limits::DEFAULT });
-        server.received(&hex("000006 01 04 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+        ok(server.received(&hex("000006 01 04 00000001 828784 01 01 61"), Instant::ZERO), "server receive");
         drain(&mut server);
         for _ in 0..(65_542 / 17) {
-            server.go_away(ErrorCode::NO_ERROR).unwrap();
+            ok(server.go_away(ErrorCode::NO_ERROR), "server go away");
         }
         let result = server.received(&hex(frame), Instant::ZERO);
         assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::OutputOverCap { most: 65_542 }));
@@ -743,12 +753,12 @@ fn continuation_errors_do_not_wait_for_payloads() {
     ] {
         let mut server = server_ready(Limits::DEFAULT);
         if start {
-            server.received(&hex("000000 01 00 00000001"), Instant::ZERO).unwrap();
+            ok(server.received(&hex("000000 01 00 00000001"), Instant::ZERO), "server receive");
         }
         assert_eq!(fault_of(server.received(&hex(next), Instant::ZERO)), (ErrorCode::PROTOCOL_ERROR, rule));
     }
     let mut server = server_ready(Limits { header_block: 1, ..Limits::DEFAULT });
-    server.received(&hex("000001 01 00 00000001 82"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000001 01 00 00000001 82"), Instant::ZERO), "server receive");
     let result = server.received(&hex("000001 09 04 00000001"), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::HeaderBlockOverCap { most: 1 }));
 }
@@ -772,10 +782,10 @@ fn malformed_control_lengths_fail_from_the_header() {
 #[test]
 fn unread_closed_streams_still_validate_priority_and_window_update() {
     let mut client = client_ready(Limits::DEFAULT);
-    let id = client.request(&get(b"/"), true).unwrap();
+    let id = ok(client.request(&get(b"/"), true), "client request");
     drain(&mut client);
-    client.received(&hex("000001 01 04 00000001 88 000001 00 01 00000001 61"), Instant::ZERO).unwrap();
-    client.received(&hex("000004 08 00 00000001 80000000"), Instant::ZERO).unwrap();
+    ok(client.received(&hex("000001 01 04 00000001 88 000001 00 01 00000001 61"), Instant::ZERO), "client receive");
+    ok(client.received(&hex("000004 08 00 00000001 80000000"), Instant::ZERO), "client receive");
     assert_eq!(drain(&mut client), hex("000004 03 00 00000001 00000001"));
     assert_eq!(client.stream_state(id), Some(crate::State::Closed));
     assert_eq!(client.buffered(), 1);
@@ -791,13 +801,13 @@ fn reserved_window_bits_do_not_hide_zero_or_overflow() {
     ] {
         for stream in [0u32, 1] {
             let mut client = client_ready(Limits::DEFAULT);
-            let id = client.request(&get(b"/"), false).unwrap();
+            let id = ok(client.request(&get(b"/"), false), "client request");
             let update = cat(&[&hex("000004 08 00"), &(0x8000_0000 | stream).to_be_bytes(), &increment.to_be_bytes()]);
             let result = client.received(&update, Instant::ZERO);
             if stream == 0 {
                 assert_eq!(fault_of(result), (code, rule));
             } else {
-                result.unwrap();
+                ok(result, "receive within limit");
                 let by = ResetBy::Us { frame: Some(FrameKind::WindowUpdate), rule };
                 assert_eq!(resets(&mut client), [(id, code, by)]);
                 assert!(!client.is_closed());
@@ -810,11 +820,11 @@ fn reserved_window_bits_do_not_hide_zero_or_overflow() {
 #[test]
 fn goaway_and_empty_data_share_the_control_budget() {
     let mut server = server_ready(Limits::DEFAULT);
-    server.received(&hex("000006 01 04 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    ok(server.received(&hex("000006 01 04 00000001 828784 01 01 61"), Instant::ZERO), "server receive");
     // The initial SETTINGS consumed one token.
     let empty = hex("000000 00 00 00000001");
     for _ in 1..4096 {
-        server.received(&empty, Instant::ZERO).unwrap();
+        ok(server.received(&empty, Instant::ZERO), "server receive");
     }
     let result = server.received(&hex("000008 07 00 00000000 00000000 00000000"), Instant::ZERO);
     assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::ControlFlood { most: 4096 }));

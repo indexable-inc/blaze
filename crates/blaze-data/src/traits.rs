@@ -237,11 +237,7 @@ impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for Option<T> {
 
 impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for [T] {
     fn to_value(&self, alloc: A) -> Value<A> {
-        let mut list = Vec::with_capacity_in(self.len(), alloc.clone());
-        for item in self {
-            list.push(item.to_value(alloc.clone()));
-        }
-        Value::List(list)
+        Value::array_from(self.iter().map(|item| item.to_value(alloc.clone())), alloc.clone())
     }
 }
 

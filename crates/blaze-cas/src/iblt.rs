@@ -11,7 +11,7 @@ use core::fmt;
 
 use blaze_ids::{ContentId, crc32c};
 use blaze_int::{Int, Narrowed};
-use blaze_own::{Alloc, AllocFailure, BTreeSet, DropWith, Heap4, LinearGuard, Vec, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, BTreeSet, DropWith, Heap4, Vec, cap, replace_linear};
 
 /// A BLAKE3 digest.
 pub type Digest = [u8; 32];
@@ -278,15 +278,16 @@ pub struct Encoder<'a> {
 
 impl<'a> Encoder<'a> {
     pub fn new(keys: &[Digest], alloc: Alloc<'a>) -> Result<Self, Error> {
-        let keys = with (alloc = alloc) { cap::Vec::try_from_slice(keys) }.map_err(Error::Allocation)?;
-        let mut sorted = LinearGuard::new(keys, |v: cap::Vec<Digest>| v.drop_with(alloc));
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut schedule = Schedule::new(sorted.len(), alloc)?;
-        for &key in sorted.iter() {
-            schedule.add(CodedSymbol { count: 1, key_sum: key, hash_sum: hash_key(&key) }, RandomMapping::new(&key))?;
+        with alloc = alloc {
+            let mut sorted = cap::Vec::try_from_slice(keys).map_err(Error::Allocation)?;
+            sorted.sort_unstable();
+            sorted.dedup();
+            let mut schedule = Schedule::new(sorted.len(), alloc)?;
+            for &key in sorted.iter() {
+                schedule.add(CodedSymbol { count: 1, key_sum: key, hash_sum: hash_key(&key) }, RandomMapping::new(&key))?;
+            }
+            Ok(Self { schedule, index: 0 })
         }
-        Ok(Self { schedule, index: 0 })
     }
 
     pub fn next_symbol(&mut self) -> Result<CodedSymbol, Error> {

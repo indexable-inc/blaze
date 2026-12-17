@@ -73,17 +73,11 @@ fn slot(hash: u64, salt: u64, slots: usize) -> usize {
     reduce(mix(hash ^ salt), slots)
 }
 
-fn scratch<'a, T: Clone>(
-    len: usize,
-    value: T,
-    alloc: Alloc<'a>,
-) -> Option<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a>> {
-    let values = with (alloc = alloc) { Vec::try_from_elem(value, len) };
-    let out = match values {
-        Ok(out) => out,
-        Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
-    };
-    Some(LinearGuard::new(out, move |v: Vec<T>| v.drop_with(alloc)))
+fn scratch<T: Clone>(len: usize, value: T) -> Option<Vec<T>> using alloc: Alloc<'_> {
+    match Vec::try_from_elem(value, len) {
+        Ok(out) => Some(out),
+        Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => None,
+    }
 }
 
 impl<A: Allocator + Clone> PtrHash<A> {
@@ -104,26 +98,28 @@ impl<A: Allocator + Clone> PtrHash<A> {
         let (buckets, slots, remap_width) = sizes(n)?;
         let len = HEADER + buckets + (slots - keys.len()) * remap_width;
         let erased = Erased::new(&alloc);
-        let cx = erased.handle();
-        let mut bytes = scratch(len, 0u8, cx)?;
-        bytes.get_mut(..4)?.copy_from_slice(&n.to_le_bytes());
         let owner = Erased::new(alloc.clone());
-        let hash_alloc = owner.handle();
-        let hashes = with (alloc = hash_alloc) { Vec::try_with_capacity(keys.len()) };
-        let mut hashes = match hashes {
-            Ok(hashes) => LinearGuard::new(hashes, |v: Vec<(u64, u64)>| v.drop_with(hash_alloc)),
-            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
+        let (bytes, hashes, seed) = with alloc = erased.handle() {
+            let mut bytes = scratch(len, 0u8)?;
+            bytes.get_mut(..4)?.copy_from_slice(&n.to_le_bytes());
+            // Hashes escape with their allocator, independently of the table.
+            let hashes = with alloc = owner.handle() {
+                let mut hashes = match Vec::try_with_capacity(keys.len()) {
+                    Ok(hashes) => hashes,
+                    Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
+                };
+                hashes.extend_from_iter(keys.iter().map(key_hash));
+                hashes
+            };
+            let hashes = LinearGuard::new(hashes, move |v: Vec<(u64, u64)>| v.drop_with(owner.handle()));
+            let seed = if n == 0 {
+                0
+            } else {
+                Self::place(&mut bytes, &hashes, buckets, slots, remap_width)?
+            };
+            bytes.get_mut(4..8)?.copy_from_slice(&(MIXER_TAG | seed).to_le_bytes());
+            (bytes, hashes, seed)
         };
-        with (alloc = hash_alloc) { hashes.extend_from_iter(keys.iter().map(key_hash)); }
-        let seed = if n == 0 {
-            0
-        } else {
-            with (alloc = cx) { Self::place(&mut bytes, &hashes, buckets, slots, remap_width) }?
-        };
-        bytes.get_mut(4..8)?.copy_from_slice(&(MIXER_TAG | seed).to_le_bytes());
-        let hashes = LinearGuard::dismiss(hashes);
-        let hashes = LinearGuard::new(hashes, move |v: Vec<(u64, u64)>| v.drop_with(owner.handle()));
-        let bytes = LinearGuard::dismiss(bytes);
         Some((Self { bytes, alloc, n: keys.len(), slots, seed, buckets }, hashes))
     }
 
@@ -134,13 +130,13 @@ impl<A: Allocator + Clone> PtrHash<A> {
         slots: usize,
         remap_width: usize,
     ) -> Option<u32> using alloc: Alloc<'_> {
-        let mut members = scratch(hashes.len(), (0usize, 0u64), alloc)?;
-        let mut offsets = scratch(buckets + 1, 0usize, alloc)?;
-        let mut order = scratch(buckets, 0usize, alloc)?;
-        let mut owner = scratch(slots, EMPTY, alloc)?;
+        let mut members = scratch(hashes.len(), (0usize, 0u64))?;
+        let mut offsets = scratch(buckets + 1, 0usize)?;
+        let mut order = scratch(buckets, 0usize)?;
+        let mut owner = scratch(slots, EMPTY)?;
         // A displaced bucket is either queued or placed, never both.
         let mut pending = match Vec::try_with_capacity(buckets) {
-            Ok(pending) => LinearGuard::new(pending, |v: Vec<usize>| v.drop_with(alloc)),
+            Ok(pending) => pending,
             Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
         };
         let salts: [u64; 256] = core::array::from_fn(|i| mix(i.widen_to::<u64>()));

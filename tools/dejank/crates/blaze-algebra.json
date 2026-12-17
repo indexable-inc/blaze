@@ -1,11 +1,29 @@
 {
   "crate": "blaze-algebra",
+  "lane": "H555",
   "edition_2026_11_ready": true,
   "edition_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
+    {
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use allocator-scoped vectors for algebra results, scratch space and tests.",
+      "mechanism": "Share one fallible table builder, pass the active allocator through private sweeps and return capability vectors from the ten vector-producing APIs. Report rewrite-rule allocation failure. Keep explicit guards for nested e-class lists and reverse-order polynomial cache teardown.",
+      "files": [
+        "crates/blaze-algebra/src/diff.rs",
+        "crates/blaze-algebra/src/egraph.rs",
+        "crates/blaze-algebra/src/emit.rs",
+        "crates/blaze-algebra/src/interval.rs",
+        "crates/blaze-algebra/src/lib.rs",
+        "crates/blaze-algebra/src/poly.rs",
+        "crates/blaze-algebra/src/rules.rs",
+        "crates/blaze-algebra/src/solve.rs",
+        "crates/blaze-algebra/src/tests.rs"
+      ]
+    },
     {
       "lane": "H472",
       "severity": "P2",
@@ -151,6 +169,10 @@
     }
   ],
   "verification": [
+    {
+      "lane": "H555",
+      "summary": "Static review only. Found the bstd::algebra re-export and no external workspace calls to the migrated functions. Reviewed allocator lifetimes, moved values and error exits. No builds or tests ran."
+    },
     {
       "lane": "H520",
       "summary": "Static audit only. No glob imports, macro_rules! definitions, unwrap/expect calls or numeric as casts remain. All wildcard arms match integers. No builds or tests ran."

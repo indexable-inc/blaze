@@ -10,7 +10,7 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_data::{Map, Order, Step, Value, Visit, Walk, write_step};
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String, cap, cap::Vec, replace_linear};
+use blaze_own::{Alloc, DropWith, Erased, String, cap, cap::Vec, replace_linear};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 /// How [`write_document`] lays a document out.
@@ -468,65 +468,62 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
     options: DocumentOptions,
 ) -> Result<(), WriteError<B>> {
     let erased = Erased::new(out.allocator().clone());
-    let scratch = erased.handle();
-    let mut steps = LinearGuard::new(Vec::<Step<'_>>::new(), move |v| v.drop_with_fn(scratch, drop));
-    let mut stack = LinearGuard::new(Vec::new(), move |v| v.drop_with_fn(scratch, drop));
-    let root = Path { depth: 0 };
-    with alloc = scratch {
+    with alloc = erased.handle() {
+        let mut steps = Vec::<Step<'_>>::new();
+        let mut stack = Vec::new();
+        let root = Path { depth: 0 };
         plain(map, root, out, options, &mut steps)?;
         stack.push(Table { map, next: 0, element: 0 });
-    }
-    while let Some((top, parents)) = stack.as_mut_slice().split_last_mut() {
-        let table = *top;
-        let Some((key, value)) = table.map.entry_at(table.next) else {
-            // Each non-root table pushed a key followed by an optional array index.
-            if !parents.is_empty() && matches!(steps.pop(), Some(Step::Index(_))) {
-                steps.pop();
-            }
-            stack.pop();
-            continue;
-        };
-        let path = Path { depth: parents.len() + 1 };
-        let (child, array) = match entry(value, path, options, table.element) {
-            Entry::Plain => {
-                top.next += 1;
+        while let Some((top, parents)) = stack.as_mut_slice().split_last_mut() {
+            let table = *top;
+            let Some((key, value)) = table.map.entry_at(table.next) else {
+                // Each non-root table pushed a key followed by an optional array index.
+                if !parents.is_empty() && matches!(steps.pop(), Some(Step::Index(_))) {
+                    steps.pop();
+                }
+                stack.pop();
                 continue;
-            }
-            Entry::Table(child) => {
-                top.next += 1;
-                (child, false)
-            }
-            Entry::Tables(child) => match child {
-                None => {
+            };
+            let path = Path { depth: parents.len() + 1 };
+            let (child, array) = match entry(value, path, options, table.element) {
+                Entry::Plain => {
                     top.next += 1;
-                    top.element = 0;
                     continue;
                 }
-                Some(child) => {
-                    top.element += 1;
-                    (child, true)
+                Entry::Table(child) => {
+                    top.next += 1;
+                    (child, false)
                 }
-            },
-        };
-        with alloc = scratch { steps.push(Step::Key(key)); }
-        let header_due = match array {
-            true => true,
-            false => {
-                child.is_empty() || child.iter().any(|(_, v)| matches!(entry(v, path.child(), options, 0), Entry::Plain))
+                Entry::Tables(child) => match child {
+                    None => {
+                        top.next += 1;
+                        top.element = 0;
+                        continue;
+                    }
+                    Some(child) => {
+                        top.element += 1;
+                        (child, true)
+                    }
+                },
+            };
+            steps.push(Step::Key(key));
+            let header_due = match array {
+                true => true,
+                false => {
+                    child.is_empty() || child.iter().any(|(_, v)| matches!(entry(v, path.child(), options, 0), Entry::Plain))
+                }
+            };
+            if header_due {
+                header(out, steps.as_slice(), array);
             }
-        };
-        if header_due {
-            header(out, steps.as_slice(), array);
-        }
-        with alloc = scratch {
             if array {
                 steps.push(Step::Index(table.element));
             }
             plain(child, path, out, options, &mut steps)?;
             stack.push(Table { map: child, next: 0, element: 0 });
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// `[a.b]` or `[[a.b]]` for the table at `steps` (its keys; indices are not in a header).
