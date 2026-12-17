@@ -106,7 +106,8 @@ static EMPTY_STR: HeaderPrefix = HeaderPrefix { strong: AtomicU32::new(u32::MAX)
 /// Independent of `len`; matches the offset returned by [`Layout::extend`] in [`block_layout`].
 #[inline(always)]
 const fn data_offset<H, T, A>() -> usize {
-    size_of::<ThinArcHeader<H, A>>().next_multiple_of(align_of::<T>())
+    crate::raw::checked_align_up(size_of::<ThinArcHeader<H, A>>(), align_of::<T>())
+        .expect("valid ThinArc header layout")
 }
 
 /// Computes the combined `(layout, data_offset)` for a [`ThinArcHeader<H, A>`] followed by

@@ -4,7 +4,7 @@
 //! Each 32-byte stripe holds four little-endian lanes. Grouping bytes into arrays
 //! keeps the four accumulators independent and accepts any input alignment.
 
-use crate::Int;
+use crate::{Int, byte_cursor::read_u64_le_at};
 
 const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
 const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
@@ -42,19 +42,18 @@ const fn avalanche(mut h: u64) -> u64 {
 /// tail buffer.
 #[inline]
 pub fn xxhash64_stripes(v: &mut [u64; 4], data: &[u8]) -> usize {
-    let (lanes, _) = data.as_chunks::<8>();
-    let (stripes, _) = lanes.as_chunks::<4>();
     let [mut v1, mut v2, mut v3, mut v4] = *v;
 
-    for &[a, b, c, d] in stripes {
-        v1 = round(v1, u64::from_le_bytes(a));
-        v2 = round(v2, u64::from_le_bytes(b));
-        v3 = round(v3, u64::from_le_bytes(c));
-        v4 = round(v4, u64::from_le_bytes(d));
+    for stripe in data.chunks_exact(32) {
+        let lane = |at| read_u64_le_at(stripe, at).expect("complete XXH64 stripe");
+        v1 = round(v1, lane(0));
+        v2 = round(v2, lane(8));
+        v3 = round(v3, lane(16));
+        v4 = round(v4, lane(24));
     }
 
     *v = [v1, v2, v3, v4];
-    stripes.len() * 32
+    data.len() - data.len() % 32
 }
 
 /// Compute the canonical one-shot 64-bit xxHash (`XXH64`) of `data` with `seed`.
@@ -111,15 +110,11 @@ impl Xxh64 {
                 self.buf_len += bytes.len();
                 return self;
             }
-            if let Some((head, tail)) = bytes.split_at_checked(need) {
-                if let Some(dst) = self.buf.get_mut(self.buf_len..32) {
-                    dst.copy_from_slice(head);
-                }
-                let stripe = self.buf;
-                let _ = xxhash64_stripes(&mut self.v, &stripe);
-                self.buf_len = 0;
-                bytes = tail;
-            }
+            let (head, tail) = bytes.split_at(need);
+            self.buf[self.buf_len..].copy_from_slice(head);
+            let _ = xxhash64_stripes(&mut self.v, &self.buf);
+            self.buf_len = 0;
+            bytes = tail;
         }
 
         let consumed = xxhash64_stripes(&mut self.v, bytes);
@@ -157,15 +152,19 @@ impl Xxh64 {
         };
         h = h.wrapping_add(self.total_len);
 
-        let (words, mut rem) = tail.as_chunks::<8>();
-        for &word in words {
-            let k1 = round(0, u64::from_le_bytes(word));
+        let mut rem = tail;
+        while let Some(word) = read_u64_le_at(rem, 0) {
+            rem = &rem[8..];
+            let k1 = round(0, word);
             h = (h ^ k1)
                 .rotate_left(27)
                 .wrapping_mul(PRIME64_1)
                 .wrapping_add(PRIME64_4);
         }
-        if let Some((&word, rest)) = rem.split_first_chunk::<4>() {
+        if rem.len() >= 4 {
+            let (head, rest) = rem.split_at(4);
+            let mut word = [0u8; 4];
+            word.copy_from_slice(head);
             h = (h ^ u64::from(u32::from_le_bytes(word)).wrapping_mul(PRIME64_1))
                 .rotate_left(23)
                 .wrapping_mul(PRIME64_2)

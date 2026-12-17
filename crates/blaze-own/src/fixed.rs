@@ -362,7 +362,7 @@ unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
         }
         let top = self.top.get();
         let addr = self.base().addr() + top;
-        let aligned = addr.checked_next_multiple_of(layout.align()).ok_or(AllocError)?;
+        let aligned = crate::raw::checked_align_up(addr, layout.align()).ok_or(AllocError)?;
         let start = top + (aligned - addr);
         let end = start.checked_add(layout.size()).ok_or(AllocError)?;
         if end > BYTES {
@@ -391,7 +391,7 @@ unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
             return self.allocate(new);
         }
         let start = self.offset(ptr);
-        if self.is_newest(start, old.size()) && ptr.addr().get().is_multiple_of(new.align()) {
+        if self.is_newest(start, old.size()) && ptr.addr().get() % new.align() == 0 {
             let end = start.checked_add(new.size()).ok_or(AllocError)?;
             if end > BYTES {
                 return Err(AllocError);
@@ -420,7 +420,7 @@ unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
             }
             return self.allocate(new);
         }
-        if !ptr.addr().get().is_multiple_of(new.align()) {
+        if ptr.addr().get() % new.align() != 0 {
             let block = self.allocate(new)?;
             // SAFETY: the new block, above the top, holds `new.size() <= old.size()` bytes and
             // does not overlap the old one.
@@ -456,7 +456,7 @@ impl<const BYTES: usize> crate::alloc_ref::ExtendTop for &Inline<BYTES> {
         };
         #[cfg(not(test))]
         let newest = start.checked_add(old.size()) == Some(self.top.get());
-        if old.size() == 0 || !newest || !ptr.addr().get().is_multiple_of(new.align()) {
+        if old.size() == 0 || !newest || ptr.addr().get() % new.align() != 0 {
             return Ok(None);
         }
         match start.checked_add(new.size()) {

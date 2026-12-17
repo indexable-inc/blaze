@@ -4,6 +4,8 @@
 //! Use [`cap::Vec`], [`cap::String`], [`cap::Box`] and [`cap::Soa`] for sans-IO data.
 //! Their growing operations take `using alloc: Alloc<'_>`. A [`Provide`] implementation
 //! supplies the capability and [`DropWith`] releases storage through the same allocator.
+//! For statically checked allocator identity, pass the capability from [`BrandedAlloc::scope`]
+//! to [`cap::BrandedVecIdx`] and [`cap::BrandedBox`] for growth and teardown.
 //!
 //! The lower-level [`Vec`], [`String`] and [`Box`] store an explicit allocator and
 //! require it at construction. Keep these out of new `#![blaze::sans_io]` ADTs.

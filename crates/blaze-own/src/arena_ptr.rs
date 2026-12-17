@@ -138,7 +138,7 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
         let Some(with_guard) = capacity_bytes.checked_add(SLOT_ALIGN) else {
             return Err(overflow);
         };
-        let Some(total) = with_guard.checked_next_multiple_of(SLOT_ALIGN) else {
+        let Some(total) = crate::raw::checked_align_up(with_guard, SLOT_ALIGN) else {
             return Err(overflow);
         };
         if total > MAX_ARENA_BYTES {
@@ -203,7 +203,7 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
         }
         let align = layout.align().max(SLOT_ALIGN);
         let top = self.top.get();
-        let Some(start) = top.checked_next_multiple_of(align) else {
+        let Some(start) = crate::raw::checked_align_up(top, align) else {
             return Err(refused);
         };
         let Some(end) = start.checked_add(layout.size()) else {

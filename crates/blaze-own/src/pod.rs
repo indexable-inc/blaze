@@ -342,7 +342,7 @@ fn pod_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], CastEr
         (ptr::NonNull::<B>::dangling().as_ptr().cast_const(), a.len())
     } else {
         let byte_len = core::mem::size_of_val(a);
-        if !byte_len.is_multiple_of(size_of::<B>()) {
+        if byte_len % size_of::<B>() != 0 {
             return Err(CastError::OutputSliceWouldHaveSlop);
         }
         let ptr = a.as_ptr().cast::<B>();
@@ -367,7 +367,7 @@ fn pod_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> Result<&mut [B], CastError
         (ptr::NonNull::<B>::dangling().as_ptr(), a.len())
     } else {
         let byte_len = core::mem::size_of_val(a);
-        if !byte_len.is_multiple_of(size_of::<B>()) {
+        if byte_len % size_of::<B>() != 0 {
             return Err(CastError::OutputSliceWouldHaveSlop);
         }
         let ptr = a.as_mut_ptr().cast::<B>();

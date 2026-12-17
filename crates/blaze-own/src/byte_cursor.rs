@@ -3,8 +3,7 @@
 //! [`common_prefix_len`].
 //!
 //! Designed for high-throughput compression/decompression (`bstd::zstd`, `bstd::lz4`,
-//! `bstd::snappy`) and serializers using safe slice operations (`split_first_chunk`,
-//! `split_first_chunk_mut`, `split_last_chunk`, `split_at_mut_checked`, `from_le_bytes`,
+//! `bstd::snappy`) and serializers using safe slice operations (`get`, `split_at_mut`, `from_le_bytes`,
 //! `copy_from_slice`) with zero `unsafe` blocks.
 
 #![forbid(unsafe_code)]
@@ -667,11 +666,12 @@ impl<A: Allocator, const WINDOW_FULL: bool> SeqExecCtx<'_, '_, A, WINDOW_FULL> {
     }
 }
 
-/// Reads a little-endian `u64` starting at `bytes[pos..pos + 8]` using `split_first_chunk`.
+/// Reads a little-endian `u64` without overflowing `pos + 8`.
 #[inline(always)]
-fn read_u64_le_at(bytes: &[u8], pos: usize) -> Option<u64> {
+pub(crate) fn read_u64_le_at(bytes: &[u8], pos: usize) -> Option<u64> {
     let tail = bytes.get(pos..)?;
-    let (&chunk, _) = tail.split_first_chunk::<8>()?;
+    let mut chunk = [0u8; 8];
+    chunk.copy_from_slice(tail.get(..8)?);
     Some(u64::from_le_bytes(chunk))
 }
 
@@ -698,11 +698,11 @@ impl<'a> RevBitCursor<'a> {
         }
         let leading = last.leading_zeros();
         let n = bytes.len();
-        if let Some((_, &tail)) = bytes.split_last_chunk::<8>() {
+        if n >= 8 {
             Some(Self {
                 bytes,
                 pos: n - 8,
-                container: u64::from_le_bytes(tail),
+                container: read_u64_le_at(bytes, n - 8)?,
                 bits_consumed: leading + 1,
             })
         } else {
@@ -755,8 +755,8 @@ impl<'a> RevBitCursor<'a> {
                 let step = avail.truncate_to::<u32>();
                 self.bits_consumed = self.bits_consumed.saturating_sub(step * 8);
                 self.pos = 0;
-                if let Some((&head, _)) = self.bytes.split_first_chunk::<8>() {
-                    self.container = u64::from_le_bytes(head);
+                if let Some(head) = read_u64_le_at(self.bytes, 0) {
+                    self.container = head;
                 }
             }
             false
@@ -1051,15 +1051,13 @@ impl<'a> SliceWriter<'a> {
     /// clamping the advance to `8` if `adv > 8`.
     #[inline(always)]
     pub fn write_u64_le_adv(&mut self, word: u64, adv: usize) -> bool {
-        let Some((head, _)) = self.rest.split_first_chunk_mut::<8>() else {
+        let Some(head) = self.rest.get_mut(..8) else {
             return false;
         };
-        *head = word.to_le_bytes();
+        head.copy_from_slice(&word.to_le_bytes());
         let step = adv.min(8);
         let taken = core::mem::take(&mut self.rest);
-        if let Some((_, tail)) = taken.split_at_mut_checked(step) {
-            self.rest = tail;
-        }
+        self.rest = taken.split_at_mut(step).1;
         adv <= 8
     }
 
@@ -1076,29 +1074,16 @@ impl<'a> SliceWriter<'a> {
             return false;
         }
         let taken = core::mem::take(&mut self.rest);
-        if let Some((head, tail)) = taken.split_at_mut_checked(bytes.len()) {
-            head.copy_from_slice(bytes);
-            self.rest = tail;
-            true
-        } else {
-            false
-        }
+        let (head, tail) = taken.split_at_mut(bytes.len());
+        head.copy_from_slice(bytes);
+        self.rest = tail;
+        true
     }
 
     /// Write a fixed-size byte array, returning `false` without mutating if room is insufficient.
     #[inline(always)]
     pub fn write_array<const N: usize>(&mut self, bytes: [u8; N]) -> bool {
-        if self.rest.len() < N {
-            return false;
-        }
-        let taken = core::mem::take(&mut self.rest);
-        if let Some((head, tail)) = taken.split_first_chunk_mut::<N>() {
-            *head = bytes;
-            self.rest = tail;
-            true
-        } else {
-            false
-        }
+        self.write_slice(&bytes)
     }
 
     endian_writers! {
@@ -1395,7 +1380,7 @@ impl<'a> ScratchBuf<'a> {
 /// Fast 8-byte SWAR common-prefix length between `input[a..]` and `input[b..limit_end]`.
 ///
 /// Used by LZ77 compressors (`bstd::zstd`, `bstd::lz4`, `bstd::snappy`) to measure match length
-/// in 64-bit chunks using safe `split_first_chunk::<8>()`.
+/// in 64-bit chunks using checked little-endian reads.
 #[inline(always)]
 #[must_use]
 pub fn common_prefix_len(input: &[u8], a: usize, b: usize, limit_end: usize) -> usize {
@@ -1411,15 +1396,13 @@ pub fn common_prefix_len(input: &[u8], a: usize, b: usize, limit_end: usize) -> 
         return 0;
     };
     let mut len: usize = 0;
-    while let (Some((ca, ra)), Some((cb, rb))) =
-        (pa.split_first_chunk::<8>(), pb.split_first_chunk::<8>())
-    {
-        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+    while let (Some(ca), Some(cb)) = (read_u64_le_at(pa, 0), read_u64_le_at(pb, 0)) {
+        let diff = ca ^ cb;
         if diff != 0 {
             return len + (diff.trailing_zeros() >> 3).widen_to::<usize>();
         }
-        pa = ra;
-        pb = rb;
+        pa = &pa[8..];
+        pb = &pb[8..];
         len += 8;
     }
     for (&ba, &bb) in pa.iter().zip(pb.iter()) {

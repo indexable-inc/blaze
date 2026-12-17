@@ -1067,6 +1067,13 @@ impl<const N: usize> ReportBuf<N> {
         self.push_str(if v { "true" } else { "false" });
     }
 
+    fn push_func_name<'a>(&mut self, mut funcs: impl Iterator<Item = (u32, &'a str)>, id: u32) {
+        match funcs.find(|&(key, _)| key == id) {
+            Some((_, name)) => self.push_tab_text(name),
+            None => self.push_byte(b'_'),
+        }
+    }
+
     fn push_tab_text(&mut self, s: &str) {
         if is_bare_tab_ident(s) {
             self.push_str(s);
@@ -1182,10 +1189,7 @@ pub fn format_whole_opt_blaze_tab<const N: usize>(report: &WholeOptReport<'_>) -
             AbiBoundary::ExternC => "extern_c",
         };
         out.push_str("\n  [");
-        match lookup_abi_func_name(report.abi_funcs, plan.func_id) {
-            Some(fname) => out.push_tab_text(fname),
-            None => out.push_byte(b'_'),
-        }
+        out.push_func_name(report.abi_funcs.iter().map(|f| (f.func_id, f.name)), plan.func_id);
         out.push_byte(b' ');
         out.push_str(report.abi.target.as_str());
         out.push_byte(b' ');
@@ -1212,10 +1216,7 @@ pub fn format_whole_opt_blaze_tab<const N: usize>(report: &WholeOptReport<'_>) -
         out.push_str("\n  [");
         out.push_u64(u64::from(clone.clone_id));
         out.push_byte(b' ');
-        match lookup_spec_func_name(report.spec_funcs, clone.orig_func_id) {
-            Some(fname) => out.push_tab_text(fname),
-            None => out.push_byte(b'_'),
-        }
+        out.push_func_name(report.spec_funcs.iter().map(|f| (f.func_id, f.name)), clone.orig_func_id);
         out.push_byte(b' ');
         out.push_str(clone.boundary.as_str());
         out.push_byte(b' ');
@@ -1268,24 +1269,6 @@ pub fn format_whole_opt_blaze_tab<const N: usize>(report: &WholeOptReport<'_>) -
     out.push_str("]]\n");
 
     out
-}
-
-fn lookup_abi_func_name<'a>(funcs: &[FuncAbiSpec<'a>], func_id: u32) -> Option<&'a str> {
-    for f in funcs {
-        if f.func_id == func_id {
-            return Some(f.name);
-        }
-    }
-    None
-}
-
-fn lookup_spec_func_name<'a>(funcs: &[FuncSpecDecl<'a>], func_id: u32) -> Option<&'a str> {
-    for f in funcs {
-        if f.func_id == func_id {
-            return Some(f.name);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

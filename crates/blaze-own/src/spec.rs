@@ -152,7 +152,7 @@ impl Find for i8 {
         // SAFETY: `i8` and `u8` have one size and alignment and every bit pattern of either is a
         // value of both; two `i8`s are equal exactly when their bytes are.
         let bytes = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len()) };
-        blaze_memchr::memchr(needle.cast_unsigned(), bytes)
+        blaze_memchr::memchr(needle.to_ne_bytes()[0], bytes)
     }
 }
 

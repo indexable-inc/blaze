@@ -19,6 +19,8 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
+use crate::layout_policy::{self, SiteTraffic, TableLayoutChoice};
+
 /// Maximum number of fields supported per synthesized `TypeDecl`.
 pub const MAX_FIELDS: usize = 32;
 /// Maximum number of distinct profiled loops tracked per `TypeDecl`.
@@ -178,9 +180,7 @@ impl LayoutConfig {
     pub const fn apple_silicon_128b() -> Self {
         Self {
             cache_line_bytes: CACHE_LINE_128,
-            hot_threshold_bps: 1_000,
-            soa_touched_threshold_bps: 5_000,
-            min_soa_array_len: 16,
+            ..Self::standard_64b()
         }
     }
 }
@@ -393,6 +393,9 @@ pub struct CacheTrafficReport {
 /// Complete whole-program layout synthesis plan for a [`TypeDecl`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutPlan {
+    /// Logical table policy across all loops. The remaining plans cost individual
+    /// candidates under LayoutConfig, even when the site policy prefers another layout.
+    pub table_layout: TableLayoutChoice,
     pub orig_offsets: [u32; MAX_FIELDS],
     pub field_count: usize,
     pub hot_cold: HotColdPlan,
@@ -458,12 +461,8 @@ pub fn synthesize_layout(
                 });
             }
         }
-        let aligned = align_up(cursor, field.align)?;
-        *orig_offsets.get_mut(fi).ok_or(LayoutError::LayoutOverflow)? = aligned;
-        cursor = aligned.checked_add(field.byte_size).ok_or(LayoutError::LayoutOverflow)?;
-        if field.align > orig_align {
-            orig_align = field.align;
-        }
+        *orig_offsets.get_mut(fi).ok_or(LayoutError::LayoutOverflow)? =
+            place_field(&mut cursor, &mut orig_align, field)?;
     }
     let orig_struct_bytes = align_up(cursor, orig_align)?;
 
@@ -535,6 +534,7 @@ pub fn synthesize_layout(
     // 4. Partition fields into Hot vs Cold using PGO weights.
     let max_field_weight = field_weights.iter().copied().max().ok_or(LayoutError::EmptyType)?;
 
+    let mut site = SiteTraffic::new(max_field_weight);
     let mut is_hot = [false; MAX_FIELDS];
     let mut hot_indices = [0usize; MAX_FIELDS];
     let mut hot_len = 0usize;
@@ -543,16 +543,9 @@ pub fn synthesize_layout(
 
     let mut raw_hot_bytes = 0u32;
     for (idx, ((field, &w), hot)) in decl.fields.iter().zip(&field_weights).zip(&mut is_hot).enumerate() {
-        let qualifies_hot = if max_field_weight == 0 {
-            true
-        } else if w == 0 {
-            false
-        } else {
-            let lhs = u128::from(w).saturating_mul(10_000u128);
-            let rhs =
-                u128::from(max_field_weight).saturating_mul(u128::from(config.hot_threshold_bps));
-            lhs >= rhs
-        };
+        site = site.record(w);
+        let qualifies_hot = max_field_weight == 0
+            || layout_policy::is_hot(w, max_field_weight, u64::from(config.hot_threshold_bps));
         *hot = qualifies_hot;
         let (indices, len) = if qualifies_hot {
             raw_hot_bytes = raw_hot_bytes.checked_add(field.byte_size).ok_or(LayoutError::LayoutOverflow)?;
@@ -579,6 +572,12 @@ pub fn synthesize_layout(
 
     // 5. Build BitPackPlan over all bounded fields.
     let bit_pack = synthesize_bit_pack(decl.fields)?;
+    // Every 1..=4-bit field with a valid native representation is a packing
+    // candidate. Missing proofs and zero-width constants both rule out BitPacked.
+    let all_narrow = bit_pack.field_count == field_count
+        && bit_pack.fields_slice().iter().all(|f| layout_policy::narrow(u16::from(f.bit_width)));
+    let rows = usize::try_from(decl.array_len_hint).map_err(|_| LayoutError::LayoutOverflow)?;
+    let table_layout = site.choice(field_count, rows, all_narrow);
 
     // 6. Build SoaPlan by inspecting the hottest loop's touched struct fraction.
     let soa = synthesize_soa(
@@ -630,6 +629,7 @@ pub fn synthesize_layout(
     };
 
     Ok(LayoutPlan {
+        table_layout,
         orig_offsets,
         field_count,
         hot_cold,
@@ -735,6 +735,17 @@ fn order_by_affinity_clusters(
     Ok(())
 }
 
+fn place_field(
+    cursor: &mut u32,
+    max_align: &mut u32,
+    field: &FieldDecl<'_>,
+) -> Result<u32, LayoutError> {
+    let offset = align_up(*cursor, field.align)?;
+    *cursor = offset.checked_add(field.byte_size).ok_or(LayoutError::LayoutOverflow)?;
+    *max_align = (*max_align).max(field.align);
+    Ok(offset)
+}
+
 fn pack_field_subset(
     indices: &[usize],
     fields: &[FieldDecl<'_>],
@@ -744,15 +755,13 @@ fn pack_field_subset(
     let mut max_align = 1u32;
     for (i, &fi) in indices.iter().enumerate() {
         let f = fields.get(fi).ok_or(LayoutError::LayoutOverflow)?;
-        let aligned = align_up(cursor, f.align)?;
+        let aligned = place_field(&mut cursor, &mut max_align, f)?;
         let f_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
         *packed.get_mut(i).ok_or(LayoutError::LayoutOverflow)? = PackedField {
             field_idx: f_u16, offset: aligned, size: f.byte_size, align: f.align,
         };
-        cursor = aligned.checked_add(f.byte_size).ok_or(LayoutError::LayoutOverflow)?;
-        max_align = max_align.max(f.align);
     }
-    let total_size = if indices.is_empty() { 0 } else { align_up(cursor, max_align)? };
+    let total_size = align_up(cursor, max_align)?;
     Ok((packed, total_size, max_align))
 }
 
@@ -949,9 +958,6 @@ fn compute_cache_traffic(
     soa: &SoaPlan,
     cache_line_bytes: u32,
 ) -> Result<(CacheTrafficReport, u32), LayoutError> {
-    if !cache_line_bytes.is_power_of_two() || cache_line_bytes < 16 {
-        return Err(LayoutError::InvalidCacheLine { cache_line_bytes });
-    }
     // Map each field index to its new offset inside HotPart or ColdPart.
     let mut new_offsets = [0u32; MAX_FIELDS];
     for pf in hot_fields.iter().chain(cold_fields) {
@@ -1014,16 +1020,15 @@ fn compute_cache_traffic(
         }
     }
 
-    let (before_lines_per_iter, after_lines_per_iter) = if total_loop_weight == 0 {
-        (orig_struct_bytes.div_ceil(cache_line_bytes), hot_part_bytes.div_ceil(cache_line_bytes))
+    let (before, after, divisor) = if total_loop_weight == 0 {
+        (u128::from(orig_struct_bytes), u128::from(hot_part_bytes), u128::from(cache_line_bytes))
     } else {
-        let b = weighted_before_lines.div_ceil(total_loop_weight);
-        let a = weighted_after_lines.div_ceil(total_loop_weight);
-        (
-            u32::try_from(b).map_err(|_| LayoutError::LayoutOverflow)?,
-            u32::try_from(a).map_err(|_| LayoutError::LayoutOverflow)?,
-        )
+        (weighted_before_lines, weighted_after_lines, total_loop_weight)
     };
+    let lines = |sum| u32::try_from(crate::ceil_ratio(sum, divisor))
+        .map_err(|_| LayoutError::LayoutOverflow);
+    let before_lines_per_iter = lines(before)?;
+    let after_lines_per_iter = lines(after)?;
 
     let before_traffic_bytes_per_iter = before_lines_per_iter
         .checked_mul(cache_line_bytes).ok_or(LayoutError::LayoutOverflow)?;

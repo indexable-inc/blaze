@@ -642,10 +642,10 @@ pub fn synthesize_custom_abis(
             u64::try_from(base_moves.saturating_sub(custom_moves)).unwrap_or(u64::MAX);
         if edge_weight_sum > 0 {
             plan.baseline_spills_per_call =
-                u32::try_from(weighted_base_spills.div_ceil(edge_weight_sum))
+                u32::try_from(crate::ceil_ratio(weighted_base_spills, edge_weight_sum))
                     .unwrap_or(u32::MAX);
             plan.custom_spills_per_call =
-                u32::try_from(weighted_custom_spills.div_ceil(edge_weight_sum))
+                u32::try_from(crate::ceil_ratio(weighted_custom_spills, edge_weight_sum))
                     .unwrap_or(u32::MAX);
         }
         plan.estimated_spills_saved =

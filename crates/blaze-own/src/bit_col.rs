@@ -180,7 +180,7 @@ macro_rules! impl_bit_col {
                         additional: bits,
                     });
                 }
-                let words = $vec::<u64, u32>::try_with_capacity_in($arg, bits.div_ceil(64))?;
+                let words = $vec::<u64, u32>::try_with_capacity_in($arg, crate::raw::groups_for(bits, 64))?;
                 Ok(Self { words, len: 0 })
             }
 
@@ -205,7 +205,7 @@ macro_rules! impl_bit_col {
                     len: 0,
                     additional: len,
                 })?;
-                let word_count = len.div_ceil(64);
+                let word_count = crate::raw::groups_for(len, 64);
                 let fill = if val { !0u64 } else { 0u64 };
                 let mut words = $vec::<u64, u32>::try_from_elem_in($arg, fill, word_count)?;
                 let rem = len & 63;
@@ -335,7 +335,7 @@ macro_rules! impl_bit_col {
                 if new_len >= self.len as usize {
                     return;
                 }
-                let new_words = new_len.div_ceil(64);
+                let new_words = crate::raw::groups_for(new_len, 64);
                 self.words.truncate(new_words);
                 let rem = new_len & 63;
                 if rem != 0 {
@@ -513,7 +513,8 @@ macro_rules! impl_small_tag_col {
                         additional: tags,
                     });
                 }
-                let words = $vec::<u64, u32>::try_with_capacity_in($arg, tags.div_ceil(Self::TAGS_PER_WORD))?;
+                let count = crate::raw::groups_for(tags, Self::TAGS_PER_WORD);
+                let words = $vec::<u64, u32>::try_with_capacity_in($arg, count)?;
                 Ok(Self { words, len: 0 })
             }
 
@@ -668,7 +669,7 @@ macro_rules! impl_small_tag_col {
                 if new_len >= self.len as usize {
                     return;
                 }
-                let new_words = new_len.div_ceil(Self::TAGS_PER_WORD);
+                let new_words = crate::raw::groups_for(new_len, Self::TAGS_PER_WORD);
                 self.words.truncate(new_words);
                 let rem_lanes = new_len & Self::INDEX_MASK;
                 if rem_lanes != 0 {
@@ -782,7 +783,7 @@ mod tests {
                 }
                 assert_eq!(col.len(), n);
                 assert_eq!(col.is_empty(), n == 0);
-                assert_eq!(col.words().len(), n.div_ceil(64));
+                assert_eq!(col.words().len(), (n + 63) / 64);
 
                 for i in 0..n {
                     assert_eq!(col.get(i), Some(expected[i]), "n={n}, i={i}");
@@ -959,7 +960,7 @@ mod tests {
             for i in 0..200usize {
                 c1.push(alloc, (i & 1) as u8);
             }
-            assert_eq!(c1.words().len(), 200usize.div_ceil(64));
+            assert_eq!(c1.words().len(), 4);
             for i in 0..200usize {
                 assert_eq!(c1.get(i), Some((i & 1) as u8));
             }
@@ -971,7 +972,7 @@ mod tests {
                     c2.push(alloc, (i % 4) as u8);
                 }
                 assert_eq!(c2.len(), n);
-                assert_eq!(c2.words().len(), n.div_ceil(32));
+                assert_eq!(c2.words().len(), (n + 31) / 32);
                 for i in 0..n {
                     assert_eq!(c2.get(i), Some((i % 4) as u8), "2-bit n={n} i={i}");
                 }
@@ -1005,7 +1006,7 @@ mod tests {
                     c4.push(alloc, (i % 16) as u8);
                 }
                 assert_eq!(c4.len(), n);
-                assert_eq!(c4.words().len(), n.div_ceil(16));
+                assert_eq!(c4.words().len(), (n + 15) / 16);
                 for i in 0..n {
                     assert_eq!(c4.get(i), Some((i % 16) as u8), "4-bit n={n} i={i}");
                 }

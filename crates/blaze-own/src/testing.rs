@@ -444,7 +444,7 @@ pub struct Leaked {
     pub live_bytes: usize,
     /// The live blocks of lowest sequence number, up to four.
     pub first: [Option<Block>; 4],
-    /// How many wrong things were seen, and the first.
+    /// How many wrong things were seen (saturating at `usize::MAX`), and the first.
     pub wrong: usize,
     pub first_wrong: Option<Wrong>,
 }
@@ -562,7 +562,7 @@ impl<A: Allocator> Counting<A> {
             live_bytes: self.live_bytes(),
             first,
             wrong,
-            first_wrong: Wrong::from_code(self.first_wrong.load(Acquire)),
+            first_wrong: if wrong == 0 { None } else { Wrong::from_code(self.first_wrong.load(Acquire)) },
         })
     }
 
@@ -575,8 +575,17 @@ impl<A: Allocator> Counting<A> {
     }
 
     fn record(&self, wrong: Wrong) {
-        self.wrong.fetch_add(1, AcqRel);
+        // Publish the cause before the count. Even a losing writer acquires the
+        // winner's cause before releasing its count to an acquiring check().
         let _ = self.first_wrong.compare_exchange(0, wrong as u8, AcqRel, Acquire);
+        // Zero means no errors. Never wrap back to it and hide the first cause.
+        let mut count = self.wrong.load(Acquire);
+        while count < usize::MAX {
+            match self.wrong.compare_exchange_weak(count, count + 1, AcqRel, Acquire) {
+                Ok(_) => return,
+                Err(actual) => count = actual,
+            }
+        }
     }
 
     /// Writes a claimed slot's fields, then publishes `addr` (a block's, or [`FREE`]).
@@ -918,6 +927,32 @@ mod counting_tests {
     use core::alloc::{Allocator, Layout};
 
     use super::{Counting, TestHeap, Wrong};
+
+    #[test]
+    fn first_wrong_is_visible_with_its_count() {
+        let counting = Counting::new(TestHeap);
+        let layout = Layout::new::<u32>();
+        let block = counting.allocate(layout).unwrap();
+
+        // Pause the first writer after it claimed the cause, before it publishes
+        // a count. The live block makes check() return the diagnostic either way.
+        counting.first_wrong.store(Wrong::ZeroSize as u8, super::Release);
+        let pending = counting.check().unwrap_err();
+        assert_eq!((pending.wrong, pending.first_wrong), (0, None));
+
+        // Another writer loses the cause CAS and publishes the first count.
+        counting.record(Wrong::OtherLayout);
+        let seen = counting.check().unwrap_err();
+        assert_eq!((seen.wrong, seen.first_wrong), (1, Some(Wrong::ZeroSize)));
+        // SAFETY: the live block was allocated above with this layout.
+        unsafe { counting.deallocate(block.cast(), layout) };
+
+        counting.wrong.store(usize::MAX - 1, super::Release);
+        counting.record(Wrong::OtherLayout);
+        counting.record(Wrong::OtherLayout);
+        let saturated = counting.check().unwrap_err();
+        assert_eq!((saturated.wrong, saturated.first_wrong), (usize::MAX, Some(Wrong::ZeroSize)));
+    }
 
     #[cfg(miri)]
     #[test]

@@ -395,8 +395,8 @@ impl<T: ?Sized, A: Allocator> Arc<T, A> {
     {
         let alloc = this.alloc.clone();
         let mut seen = this.weak().load(Relaxed);
-        // Lock-free: a failed exchange means another thread changed the count, so some thread
-        // always progresses. The lock is held by `is_unique` for two instructions.
+        // Retry both contention and spurious weak-CAS failures. Only a successful
+        // acquire lets us pass the short weak-count lock held by `is_unique`.
         loop {
             if seen == usize::MAX {
                 hint::spin_loop();
@@ -471,7 +471,7 @@ impl<T: ?Sized, A: Allocator> Arc<T, A> {
 /// `repr(C)` places the last field.
 fn value_offset(align: usize) -> usize {
     let header = Layout::new::<Inner<()>>().size();
-    header.next_multiple_of(align)
+    crate::raw::checked_align_up(header, align).expect("valid Arc header layout")
 }
 
 /// The block of the value at `value`.
@@ -552,7 +552,7 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
     {
         let alloc = self.alloc.clone();
         let mut seen = self.strong().load(Relaxed);
-        // Lock-free, as `downgrade`.
+        // Retry spurious failures as in `downgrade`.
         loop {
             if seen == 0 {
                 return None;
