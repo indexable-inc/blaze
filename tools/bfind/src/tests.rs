@@ -20,7 +20,7 @@ use crate::format::{
     spill_filename,
 };
 use crate::gpu_search::{
-    emit_all_msl_text, extract_visual_descriptor, format_gpu_info, rank_similar_via_gpu,
+    extract_visual_descriptor, format_gpu_info, rank_similar_via_gpu,
     score_bm25_batch_via_gpu, screen_trigram_bloom_via_gpu,
 };
 use crate::ignore::{FileClass, IgnoreStack, classify_file, is_default_noise_dir};
@@ -47,6 +47,17 @@ use crate::tokenize::{MatchKind, TokenIter, canonical_stem_into, match_name_term
 
 fn test_alloc() -> SharedAlloc<'static> {
     Heap::process().shared()
+}
+
+#[test]
+fn group_counts_handle_empty_and_unrepresentable_sizes() {
+    use crate::ceil_div;
+    assert_eq!(ceil_div(0, 0), 0);
+    assert_eq!(ceil_div(1, 0), usize::MAX);
+    assert_eq!(ceil_div(usize::MAX, 1), usize::MAX);
+    assert_eq!(ceil_div(usize::MAX, 2), usize::MAX / 2 + 1);
+    assert_eq!(ceil_div(64, 64), 1);
+    assert_eq!(ceil_div(65, 64), 2);
 }
 
 fn s(text: &str, alloc: SharedAlloc<'static>) -> OwnString<SharedAlloc<'static>> {
@@ -416,6 +427,7 @@ fn ignore_rules_and_file_classifier() {
 fn structured_tab_json_and_cli_parsing() {
     let alloc = test_alloc();
     assert!((ln_f32(core::f32::consts::E) - 1.0).abs() < 1e-3);
+    assert!((ln_f32(f32::from_bits(1)) + 149.0 * core::f32::consts::LN_2).abs() < 1e-4);
     assert!(bm25_idf(10_000.0, 2.0) > bm25_idf(10_000.0, 500.0));
 
     let sf = spill_filename("post instagram story", "/Volumes/Projects", alloc);
@@ -1304,7 +1316,7 @@ fn bfind_gpu_kernels_cosine_bloom_bm25_and_msl_end_to_end() {
     assert!(bm25_scores[0] > bm25_scores[1]);
 
     // 4. MSL 2.4 shader emission & GPU info!
-    let msl = emit_all_msl_text(alloc);
+    let msl = bfind_gpu::emit_all_msl_in(alloc).expect("emit MSL");
     assert!(msl.as_str().contains("cosine_similarity_64"));
     assert!(msl.as_str().contains("trigram_bloom_filter"));
     assert!(msl.as_str().contains("bm25_batch_score"));
@@ -1362,12 +1374,12 @@ fn on_demand_per_chunk_merkle_verification_catches_corrupt_touched_chunk() {
     // while keeping JIT test runtime tiny: extract 5,000 trigrams ONCE and reuse across 480 files!
     let mut seed_text = std::vec::Vec::with_capacity(24_000);
     let alpha = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    'gen: for &a in alpha {
+    'generate: for &a in alpha {
         for &b in alpha {
             for &c in alpha {
                 seed_text.extend_from_slice(&[a, b, c, b' ']);
                 if seed_text.len() / 4 >= 5_000 {
-                    break 'gen;
+                    break 'generate;
                 }
             }
         }

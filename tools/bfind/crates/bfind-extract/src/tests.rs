@@ -222,6 +222,21 @@ build_all() {
 }
 
 #[test]
+fn code_extract_bounds_impl_trait_name_before_allocating() {
+    let alloc = test_alloc();
+    let mut src = OwnVec::new_in(alloc);
+    assert!(src.try_extend_from_slice(b"impl ").is_ok());
+    assert!(src.try_extend_from_slice(&[b'T'; 300]).is_ok());
+    assert!(src.try_extend_from_slice(b" for Target {}\nfn next() {}").is_ok());
+    let syms = extract_code_symbols(src.as_slice(), CodeLang::Rust, usize::MAX, alloc);
+    assert_eq!(syms.len(), 2);
+    assert!(syms.iter().any(|sym| {
+        sym.kind == SymbolKind::Impl && sym.name.as_str().as_bytes() == &[b'T'; 256]
+    }));
+    assert!(has_symbol(&syms, SymbolKind::Fn, "next", 2));
+}
+
+#[test]
 fn code_extract_respects_max_symbols_cap() {
     let alloc = test_alloc();
     let src = b"fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\n";
@@ -270,6 +285,18 @@ fn pdf_extract_uncompressed_metadata_pages_and_text_ops() {
     assert!(text.contains("Fast Search PDF"), "text was: {text:?}");
     assert!(text.contains("Line via quote"), "text was: {text:?}");
     assert!(text.contains("Line via double"), "text was: {text:?}");
+}
+
+#[test]
+fn pdf_nested_dictionary_and_incomplete_utf16_unit() {
+    let pdf = b"%PDF-1.7\n<< /Title <FEFF0041FF> >>\n\
+        << /Filter /DCTDecode /DecodeParms << /Predictor 1 >> >>\n\
+        stream\nBT (image) Tj ET\nendstream\n\
+        << >>\nstream\nBT (visible) Tj ET\nendstream\n";
+    let doc = extract_pdf(pdf, PdfLimits::standard(), test_alloc());
+    assert_eq!(doc.title.as_deref(), Some("A"));
+    assert_eq!(doc.text.as_str(), "visible\n");
+    assert!(doc.warnings.is_empty());
 }
 
 #[test]
@@ -333,6 +360,21 @@ fn pdf_bounds_and_invalid_inputs() {
 // ============================================================================
 // 3. MP4 / WebM / PNG / JPEG / Subtitle / Visual Descriptor tests
 // ============================================================================
+
+#[test]
+fn mp4_depth_limit_counts_parents_without_siblings() {
+    let alloc = test_alloc();
+    let mut nested = OwnVec::new_in(alloc);
+    for _ in 0..16 {
+        assert!(nested.try_extend_from_slice(b"\0\0\0\0moov").is_ok());
+    }
+    assert!(extract_mp4_metadata(nested.as_slice(), alloc).is_ok());
+    assert!(nested.try_extend_from_slice(b"\0\0\0\0moov").is_ok());
+    assert!(matches!(
+        extract_mp4_metadata(nested.as_slice(), alloc),
+        Err(MediaError::BoxLimitExceeded)
+    ));
+}
 
 fn push_bmff_box(dst: &mut OwnVec<u8, SharedAlloc<'static>>, fourcc: &[u8; 4], payload: &[u8]) {
     let total = (8usize + payload.len()).narrow_or_stop::<u32>();
@@ -545,6 +587,20 @@ fn push_png_chunk(dst: &mut OwnVec<u8, SharedAlloc<'static>>, kind: &[u8; 4], pa
 }
 
 #[test]
+fn png_corrupt_ztxt_reports_decompression_failure() {
+    let alloc = test_alloc();
+    let mut png = OwnVec::new_in(alloc);
+    assert!(png.try_extend_from_slice(b"\x89PNG\r\n\x1a\n").is_ok());
+    push_png_chunk(&mut png, b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0");
+    push_png_chunk(&mut png, b"zTXt", b"Author\0\0\x78\x9c\xff\xff");
+    push_png_chunk(&mut png, b"IEND", b"");
+    assert!(matches!(
+        extract_png_metadata(png.as_slice(), alloc),
+        Err(MediaError::DecompressFailed)
+    ));
+}
+
+#[test]
 fn png_extract_ihdr_text_itxt_and_ztxt() {
     let alloc = test_alloc();
     let mut png = OwnVec::new_in(alloc);
@@ -558,6 +614,13 @@ fn png_extract_ihdr_text_itxt_and_ztxt() {
 
     push_png_chunk(&mut png, b"tEXt", b"Author\0Blaze Renderer");
     push_png_chunk(&mut png, b"iTXt", b"Title\0\0\0en\0\0Sunset Diagram");
+
+    // Stored blocks exceed the output budget without hitting the ratio limit.
+    let mut oversized = OwnVec::new_in(alloc);
+    assert!(oversized.try_extend_from_slice(b"Comment\0\x01\0en\0\0").is_ok());
+    zlib(&[b'x'; 64 * 1024 + 1], Level::Store, alloc, &mut oversized)
+        .expect("encode oversized iTXt");
+    push_png_chunk(&mut png, b"iTXt", oversized.as_slice());
 
     // Compressed zTXt chunk using blaze-deflate
     let mut ztxt_payload = OwnVec::new_in(alloc);

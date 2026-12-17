@@ -970,24 +970,15 @@ pub fn collect_highlight_spans<'a>(
         .as_mut_slice()
         .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut merged: OwnVec<(usize, usize), SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = merged.try_reserve(spans.len());
-    let Some((&first, rest)) = spans.as_slice().split_first() else {
-        return spans;
-    };
-    let mut cur = first;
-    for &(s, e) in rest {
-        if s <= cur.1 {
-            if e > cur.1 {
-                cur.1 = e;
-            }
-        } else {
-            let _ = merged.try_push(cur);
-            cur = (s, e);
+    // Merge into the last retained span, including transitively overlapping hits.
+    spans.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    let _ = merged.try_push(cur);
-    merged
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+    spans
 }
 
 /// Writes `rel_path` with distinct styling for the parent directory prefix (`0..basename_start`)

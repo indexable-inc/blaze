@@ -107,9 +107,12 @@ fn with_cosine_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let norm_q_sq = IrExpr::Var("norm_q_sq");
     let norm_d_sq = IrExpr::Var("norm_d_sq");
 
-    let dot_qd_call = IrExpr::Call("dot", &[q, d]);
-    let dot_qq_call = IrExpr::Call("dot", &[q, q]);
-    let dot_dd_call = IrExpr::Call("dot", &[d, d]);
+    let qd = [q, d];
+    let qq = [q, q];
+    let dd = [d, d];
+    let dot_qd_call = IrExpr::Call("dot", &qd);
+    let dot_qq_call = IrExpr::Call("dot", &qq);
+    let dot_dd_call = IrExpr::Call("dot", &dd);
 
     let loop_body = [
         IrStmt::Let { name: "q", ty: Some(IrTy::Vec4), mutable: false, init: q_init },
@@ -133,8 +136,8 @@ fn with_cosine_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let d_ok = IrExpr::Binary(IrBinOp::Gt, &norm_d_sq, &eps);
     let both_ok = IrExpr::Binary(IrBinOp::And, &q_ok, &d_ok);
 
-    let inv_q = IrExpr::Call("rsqrt", &[norm_q_sq]);
-    let inv_d = IrExpr::Call("rsqrt", &[norm_d_sq]);
+    let inv_q = IrExpr::Call("rsqrt", core::slice::from_ref(&norm_q_sq));
+    let inv_d = IrExpr::Call("rsqrt", core::slice::from_ref(&norm_d_sq));
     let scaled_q = IrExpr::Binary(IrBinOp::Mul, &dot_qd, &inv_q);
     let cosine_val = IrExpr::Binary(IrBinOp::Mul, &scaled_q, &inv_d);
 
@@ -204,9 +207,11 @@ fn with_bloom_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
 
     let docs_len = IrExpr::BufferLen("docs");
     let doc_cap_init = IrExpr::Binary(IrBinOp::Div, &docs_len, &IrExpr::LitU32(2));
-    let min_out_doc = IrExpr::Call("min", &[out_len, doc_cap]);
+    let doc_bounds = [out_len, doc_cap];
+    let min_out_doc = IrExpr::Call("min", &doc_bounds);
     let param_docs = IrExpr::Field(&params, "y");
-    let doc_limit_init = IrExpr::Call("min", &[param_docs, min_out_doc]);
+    let doc_limits = [param_docs, min_out_doc];
+    let doc_limit_init = IrExpr::Call("min", &doc_limits);
 
     let oob_cond = IrExpr::Binary(IrBinOp::Ge, &doc_idx, &doc_limit);
     let early_ret = [IrStmt::Return(None)];
@@ -214,9 +219,11 @@ fn with_bloom_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let clauses_len = IrExpr::BufferLen("clauses");
     let clause_cap_init = IrExpr::Binary(IrBinOp::Div, &clauses_len, &IrExpr::LitU32(2));
     let clause_cap = IrExpr::Var("clause_cap");
-    let max_clauses = IrExpr::Call("min", &[IrExpr::LitU32(MAX_BLOOM_CLAUSES), clause_cap]);
+    let clause_bounds = [IrExpr::LitU32(MAX_BLOOM_CLAUSES), clause_cap];
+    let max_clauses = IrExpr::Call("min", &clause_bounds);
     let param_clauses = IrExpr::Field(&params, "x");
-    let clause_count_init = IrExpr::Call("min", &[param_clauses, max_clauses]);
+    let clause_limits = [param_clauses, max_clauses];
+    let clause_count_init = IrExpr::Call("min", &clause_limits);
     let clause_count = IrExpr::Var("clause_count");
 
     let d_base_init = IrExpr::Binary(IrBinOp::Mul, &doc_idx, &IrExpr::LitU32(2));
@@ -332,7 +339,8 @@ fn with_bm25_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
 
     let scores_len = IrExpr::BufferLen("scores");
     let stats_len = IrExpr::BufferLen("doc_stats");
-    let limit_init = IrExpr::Call("min", &[scores_len, stats_len]);
+    let bounds = [scores_len, stats_len];
+    let limit_init = IrExpr::Call("min", &bounds);
     let limit = IrExpr::Var("limit");
     let oob_cond = IrExpr::Binary(IrBinOp::Ge, &doc_idx, &limit);
     let early_ret = [IrStmt::Return(None)];
@@ -342,7 +350,8 @@ fn with_bm25_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let tf_exact_init = IrExpr::Field(&s, "x");
     let tf_prefix_init = IrExpr::Field(&s, "y");
     let s_z = IrExpr::Field(&s, "z");
-    let len_norm_init = IrExpr::Call("max", &[s_z, IrExpr::LitF32(BM25_LEN_NORM_EPS)]);
+    let norm_args = [s_z, IrExpr::LitF32(BM25_LEN_NORM_EPS)];
+    let len_norm_init = IrExpr::Call("max", &norm_args);
     let path_prior_init = IrExpr::Field(&s, "w");
 
     let idf_exact_init = IrExpr::Field(&params, "x");
@@ -362,20 +371,24 @@ fn with_bm25_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let k1_norm = IrExpr::Var("k1_norm");
     let score = IrExpr::Var("score");
 
-    let exact_cond = IrExpr::Binary(IrBinOp::Gt, &tf_exact, &IrExpr::LitF32(0.0));
+    let exact_positive = IrExpr::Binary(IrBinOp::Gt, &tf_exact, &IrExpr::LitF32(0.0));
     let exact_tf_k = IrExpr::Binary(IrBinOp::Mul, &tf_exact, &k1_plus_1);
     let exact_num = IrExpr::Binary(IrBinOp::Mul, &idf_exact, &exact_tf_k);
     let exact_den = IrExpr::Binary(IrBinOp::Add, &tf_exact, &k1_norm);
+    let exact_nonzero = IrExpr::Binary(IrBinOp::Ne, &exact_den, &IrExpr::LitF32(0.0));
+    let exact_cond = IrExpr::Binary(IrBinOp::And, &exact_positive, &exact_nonzero);
     let exact_term = IrExpr::Binary(IrBinOp::Div, &exact_num, &exact_den);
     let add_exact = [IrStmt::Assign {
         target: score,
         value: IrExpr::Binary(IrBinOp::Add, &score, &exact_term),
     }];
 
-    let prefix_cond = IrExpr::Binary(IrBinOp::Gt, &tf_prefix, &IrExpr::LitF32(0.0));
+    let prefix_positive = IrExpr::Binary(IrBinOp::Gt, &tf_prefix, &IrExpr::LitF32(0.0));
     let prefix_tf_k = IrExpr::Binary(IrBinOp::Mul, &tf_prefix, &k1_plus_1);
     let prefix_num = IrExpr::Binary(IrBinOp::Mul, &idf_prefix, &prefix_tf_k);
     let prefix_den = IrExpr::Binary(IrBinOp::Add, &tf_prefix, &k1_norm);
+    let prefix_nonzero = IrExpr::Binary(IrBinOp::Ne, &prefix_den, &IrExpr::LitF32(0.0));
+    let prefix_cond = IrExpr::Binary(IrBinOp::And, &prefix_positive, &prefix_nonzero);
     let prefix_term = IrExpr::Binary(IrBinOp::Div, &prefix_num, &prefix_den);
     let add_prefix = [IrStmt::Assign {
         target: score,
@@ -479,23 +492,33 @@ pub fn emit_all_msl(out: &mut dyn Write) -> fmt::Result {
     })
 }
 
+// String's ordinary fmt::Write uses infallible pushes. Preserve the emitter's
+// error channel when a fixed-size allocator cannot hold the shader.
+struct ShaderText<A: Allocator>(String<A>);
+
+impl<A: Allocator> Write for ShaderText<A> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.try_push_str(text).map_err(|_| fmt::Error)
+    }
+}
+
 /// Emits **MSL 2.4** for `kernel` into an explicitly-allocated [`blaze_own::String`].
 pub fn emit_kernel_msl_in<A: Allocator>(kernel: KernelId, alloc: A) -> Result<String<A>, fmt::Error> {
-    let mut s = String::new_in(alloc);
+    let mut s = ShaderText(String::new_in(alloc));
     emit_kernel_msl(kernel, &mut s)?;
-    Ok(s)
+    Ok(s.0)
 }
 
 /// Emits **WGSL** for `kernel` into an explicitly-allocated [`blaze_own::String`].
 pub fn emit_kernel_wgsl_in<A: Allocator>(kernel: KernelId, alloc: A) -> Result<String<A>, fmt::Error> {
-    let mut s = String::new_in(alloc);
+    let mut s = ShaderText(String::new_in(alloc));
     emit_kernel_wgsl(kernel, &mut s)?;
-    Ok(s)
+    Ok(s.0)
 }
 
 /// Emits the combined 3-kernel **MSL 2.4** library into an explicitly-allocated [`blaze_own::String`].
 pub fn emit_all_msl_in<A: Allocator>(alloc: A) -> Result<String<A>, fmt::Error> {
-    let mut s = String::new_in(alloc);
+    let mut s = ShaderText(String::new_in(alloc));
     emit_all_msl(&mut s)?;
-    Ok(s)
+    Ok(s.0)
 }

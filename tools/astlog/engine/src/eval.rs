@@ -576,7 +576,6 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         }
         loop {
             self.budget.charge(line, before.len().saturating_mul(16))?;
-            let delta_from = before.clone();
             let mut grew = false;
             for (relation, row) in staged.drain(..) {
                 if self.relations.get_mut(relation).and_then(|rel| rel.insert(row))
@@ -591,19 +590,17 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             if !grew {
                 return Ok(());
             }
+            let delta_from = before;
             before = self.relations.iter().map(|r| r.rows.len()).collect();
             for &rule in stratum {
                 let body = &self.rules.get(rule).ok_or_else(|| Error::Internal {
                     what: format!("missing rule {rule}"),
                 })?.body;
                 self.budget.charge(line, body.steps.len())?;
-                let positions: Vec<usize> = body.steps.iter()
-                    .enumerate()
-                    .filter(|(_, step)| matches!(step, Step::Scan { recursive: true, .. }))
-                    .map(|(at, _)| at)
-                    .collect();
-                for position in positions {
-                    self.run_rule(rule, Some(position), &delta_from, &before, &mut staged)?;
+                for (position, step) in body.steps.iter().enumerate() {
+                    if let Step::Scan { recursive: true, .. } = step {
+                        self.run_rule(rule, Some(position), &delta_from, &before, &mut staged)?;
+                    }
                 }
             }
         }
@@ -955,7 +952,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let row = regex.captures(&text).map(|groups| {
                     let mut row = Vec::new();
                     row.push(subject.clone());
-                    row.push(pattern.clone());
+                    row.push(pattern);
                     row.extend(groups.iter().skip(1).map(|group| {
                         Value::Text(Arc::from(group.map_or("", |it| it.as_str())))
                     }));

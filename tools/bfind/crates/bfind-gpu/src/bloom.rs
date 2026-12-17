@@ -51,16 +51,11 @@ const fn words_to_uvec4_pair(w: [u32; 8]) -> [UVec4; 2] {
 
 #[inline]
 fn pack_trigram_words_into(bytes: &[u8], words: &mut [u32; 8]) {
-    if bytes.len() < 3 {
-        return;
-    }
-    let mut i = 0usize;
-    let end = bytes.len() - 2;
-    while i < end {
-        let (bit0, bit1) = trigram_bits(bytes[i], bytes[i + 1], bytes[i + 2]);
+    for window in bytes.windows(3) {
+        let &[a, b, c] = window else { return };
+        let (bit0, bit1) = trigram_bits(a, b, c);
         set_bit_256(words, bit0);
         set_bit_256(words, bit1);
-        i += 1;
     }
 }
 
@@ -80,6 +75,8 @@ pub fn pack_trigram_bloom_256(bytes: &[u8]) -> [UVec4; 2] {
 pub fn pack_trigram_bloom_256_nul_separated(bytes: &[u8]) -> [UVec4; 2] {
     let mut words = [0u32; 8];
     let mut start = 0usize;
+    // memchr_iter yields strictly increasing indices into this same slice.
+    // Thus start <= nul_pos < bytes.len(), including adjacent separators.
     for nul_pos in blaze_memchr::memchr_iter(0, bytes) {
         pack_trigram_words_into(&bytes[start..nul_pos], &mut words);
         start = nul_pos + 1;

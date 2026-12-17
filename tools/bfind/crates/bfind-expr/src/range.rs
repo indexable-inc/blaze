@@ -78,7 +78,7 @@ impl<T: Copy + Ord> NumRange<T> {
     pub fn is_contradictory(&self) -> bool {
         match (self.min, self.max) {
             (Some(lo), Some(hi)) => lo > hi || (lo == hi && (!self.min_inclusive || !self.max_inclusive)),
-            _ => false,
+            (None, _) | (Some(_), None) => false,
         }
     }
 }
@@ -258,7 +258,7 @@ fn parse_scaled_u64(num_str: &str, unit_scale: u64) -> Option<u64> {
     if parts.next().is_some() {
         return None;
     }
-    if int_part.is_empty() && frac_part.is_none_or(|f| f.is_empty()) {
+    if int_part.is_empty() && matches!(frac_part, None | Some("")) {
         return None;
     }
 

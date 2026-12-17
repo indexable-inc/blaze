@@ -84,7 +84,7 @@ mod tests {
     #[test]
     fn truncates_cycles_and_large_unicode_messages() {
         assert_eq!(format(&Cycle), "loop: ".repeat(super::MAX_CAUSES) + "…");
-        let error = std::io::Error::other("界".repeat(super::MAX_BYTES));
+        let error = std::io::Error::new(std::io::ErrorKind::Other, "界".repeat(super::MAX_BYTES));
         let message = format(&error);
         assert!(message.ends_with('…'));
         assert!(message.len() <= super::MAX_BYTES + '…'.len_utf8());

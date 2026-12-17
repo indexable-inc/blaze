@@ -295,7 +295,7 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
         // Ranking boost hints.
         if let Some(c) = f.cursor_opt("boost")? {
             if !c.is_null() {
-                hints.boost = decode_boost_weights(&c, alloc)?;
+                hints.boost = decode_boost_weights(&c)?;
             }
         }
 
@@ -354,7 +354,9 @@ fn decode_branches<'a, A: Allocator + Clone>(
             let _ = out_or_exprs.try_push(dup_expr);
             Ok(())
         }),
-        _ => Err(LocalErr::Shape(cursor.expected(Kind::List))),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Text(_) => {
+            Err(LocalErr::Shape(cursor.expected(Kind::List)))
+        }
     }
 }
 
@@ -369,18 +371,17 @@ fn decode_single_branch<'a, A: Allocator + Clone>(
             return Err(expr_err(&terms_c, ParseError::EmptyQuery, alloc));
         }
         let expr = parse_query_str(terms_raw, alloc).map_err(|e| expr_err(&terms_c, e, alloc))?;
-        let dup_expr =
-            parse_query_str(terms_raw, alloc).map_err(|e| expr_err(&terms_c, e, alloc))?;
+        let dup_expr = expr.clone_in(alloc);
         let lang = match f.cursor_opt("lang")? {
             Some(lc) if !lc.is_null() => {
                 let l = lc.text()?.trim();
                 if l.is_empty() { None } else { Some(string_from_str(l, alloc)) }
             }
-            _ => None,
+            None | Some(_) => None,
         };
         let weight = match f.cursor_opt("weight")? {
             Some(wc) if !wc.is_null() => decode_positive_f32(&wc)?,
-            _ => 1.0,
+            None | Some(_) => 1.0,
         };
         Ok((
             QueryBranch { terms: string_from_str(terms_raw, alloc), expr, lang, weight },
@@ -406,7 +407,9 @@ fn decode_expr_list<'a, A: Allocator + Clone>(
             let _ = out.try_push(expr);
             Ok(())
         }),
-        _ => Err(LocalErr::Shape(cursor.expected(Kind::List))),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => {
+            Err(LocalErr::Shape(cursor.expected(Kind::List)))
+        }
     }
 }
 
@@ -426,7 +429,9 @@ fn decode_phrases<'a, A: Allocator + Clone>(
             let _ = out.try_push(expr);
             Ok(())
         }),
-        _ => Err(LocalErr::Shape(cursor.expected(Kind::List))),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {
+            Err(LocalErr::Shape(cursor.expected(Kind::List)))
+        }
     }
 }
 
@@ -453,15 +458,17 @@ fn decode_single_phrase<'a, A: Allocator + Clone>(
             }
             let slop: u16 = match f.cursor_opt("slop")? {
                 Some(sc) if !sc.is_null() => sc.get::<u16>()?,
-                _ => 0,
+                None | Some(_) => 0,
             };
             let boost: f32 = match f.cursor_opt("boost")? {
                 Some(bc) if !bc.is_null() => decode_positive_f32(&bc)?,
-                _ => 1.0,
+                None | Some(_) => 1.0,
             };
             Ok(QueryExpr::phrase(text, slop, boost, alloc))
         }),
-        _ => Err(LocalErr::Shape(cursor.expected(Kind::Text))),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) => {
+            Err(LocalErr::Shape(cursor.expected(Kind::Text)))
+        }
     }
 }
 
@@ -481,7 +488,9 @@ fn decode_regexes<'a, A: Allocator + Clone>(
             let _ = out.try_push(expr);
             Ok(())
         }),
-        _ => Err(LocalErr::Shape(cursor.expected(Kind::List))),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {
+            Err(LocalErr::Shape(cursor.expected(Kind::List)))
+        }
     }
 }
 
@@ -508,11 +517,13 @@ fn decode_single_regex<'a, A: Allocator + Clone>(
             }
             let case_insensitive = match f.cursor_opt("case_insensitive")? {
                 Some(ci) if !ci.is_null() => ci.bool()?,
-                _ => false,
+                None | Some(_) => false,
             };
             Ok(QueryExpr::Regex { pattern: string_from_str(pat, alloc), case_insensitive })
         }),
-        _ => Err(LocalErr::Shape(cursor.expected(Kind::Text))),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) => {
+            Err(LocalErr::Shape(cursor.expected(Kind::Text)))
+        }
     }
 }
 
@@ -535,7 +546,9 @@ fn decode_field_filter<'a, A: Allocator + Clone>(
                 Ok(())
             })?;
         }
-        _ => return Err(LocalErr::Shape(cursor.expected(Kind::List))),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => {
+            return Err(LocalErr::Shape(cursor.expected(Kind::List)))
+        }
     }
 
     if alts.is_empty() {
@@ -576,7 +589,10 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
             }
             Ok(QueryExpr::term(norm.as_str(), 0, 1.0, alloc))
         }
-        _ => {
+        FieldKind::Name | FieldKind::Dir | FieldKind::Path | FieldKind::Lang | FieldKind::Sym
+        | FieldKind::Fn | FieldKind::Struct | FieldKind::Enum | FieldKind::Trait | FieldKind::Impl
+        | FieldKind::Import | FieldKind::Def | FieldKind::Title | FieldKind::Author
+        | FieldKind::Codec | FieldKind::Transcript => {
             if trimmed.starts_with('/') || trimmed.starts_with('"') || trimmed.starts_with('~') {
                 parse_query_str(trimmed, alloc).map_err(|e| expr_err(cursor, e, alloc))
             } else {
@@ -588,7 +604,6 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
 
 fn decode_boost_weights<'a, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
-    _alloc: SharedAlloc<'a>,
 ) -> Result<BoostWeights, LocalErr<'a, A>> {
     let mut weights = BoostWeights::DEFAULT;
     cursor.fields::<(), LocalErr<'a, A>>(|f| {

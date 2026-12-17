@@ -19,7 +19,7 @@ enum Tag {
 /// One step of an edit script: `old[old]` and `new[new]` are equal (`Equal`, ranges of one
 /// length), `old[old]` goes (`Delete`, `new` empty at the place), or `new[new]` comes in
 /// (`Insert`, `old` empty at the place).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Op {
     tag: Tag,
     old: Range<usize>,
@@ -221,8 +221,9 @@ fn push(ops: &mut Vec<Op>, tag: Tag, old: Range<usize>, new: Range<usize>) {
     }
     if tag == Tag::Delete && ops.last().is_some_and(|last| last.tag == Tag::Insert) {
         let Some(insert) = ops.pop() else { return };
-        push(ops, Tag::Delete, old.clone(), insert.new.start..insert.new.start);
-        push(ops, Tag::Insert, old.end..old.end, insert.new);
+        let end = old.end;
+        push(ops, Tag::Delete, old, insert.new.start..insert.new.start);
+        push(ops, Tag::Insert, end..end, insert.new);
         return;
     }
     if let Some(last) = ops.last_mut().filter(|op| op.tag == tag) {
@@ -285,7 +286,7 @@ pub(crate) fn unified(
         }
         return;
     };
-    for hunk in hunks(&ops, context) {
+    for hunk in hunks(ops, context) {
         let (Some(first), Some(last)) = (hunk.first(), hunk.last()) else { continue };
         let old_range = HunkRange(first.old.start..last.old.end);
         let new_range = HunkRange(first.new.start..last.new.end);
@@ -295,9 +296,9 @@ pub(crate) fn unified(
         }
         for op in hunk {
             let (sign, lines) = match op.tag {
-                Tag::Equal => (' ', old_lines.get(op.old.clone())),
-                Tag::Delete => ('-', old_lines.get(op.old.clone())),
-                Tag::Insert => ('+', new_lines.get(op.new.clone())),
+                Tag::Equal => (' ', old_lines.get(op.old)),
+                Tag::Delete => ('-', old_lines.get(op.old)),
+                Tag::Insert => ('+', new_lines.get(op.new)),
             };
             let Some(lines) = lines else {
                 out.truncate(checkpoint);
@@ -320,9 +321,7 @@ fn render_line(out: &mut String, sign: char, line: &str) {
 
 /// The script cut into hunks: each change with up to `context` equal elements either side, and
 /// two changes in one hunk when at most `2 * context` equal elements part them.
-fn hunks(ops: &[Op], context: usize) -> Vec<Vec<Op>> {
-    // alloc: a copy of the script to trim, for one rendered diff.
-    let mut ops = ops.to_vec();
+fn hunks(mut ops: Vec<Op>, context: usize) -> Vec<Vec<Op>> {
     // Context before the first change and after the last: at most `context`.
     if let Some(first) = ops.first_mut().filter(|op| op.tag == Tag::Equal) {
         let cut = first.old.len().saturating_sub(context);

@@ -43,9 +43,16 @@ pub mod simd_scan;
 pub mod tokenize;
 
 /// Round a byte or item count up to whole groups without overflowing.
-/// Panics if `divisor` is zero.
+/// Empty input needs no groups. For nonempty input a zero group size
+/// cannot cover the input with any finite count, so saturate at `usize::MAX`.
 pub const fn ceil_div(value: usize, divisor: usize) -> usize {
-    value / divisor + if value % divisor == 0 { 0 } else { 1 }
+    if value == 0 {
+        0
+    } else if divisor == 0 {
+        usize::MAX
+    } else {
+        1 + (value - 1) / divisor
+    }
 }
 
 #[cfg(test)]

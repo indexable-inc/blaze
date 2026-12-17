@@ -7,6 +7,8 @@
 //! `driver.rs` handles parallel `getattrlistbulk`/`getdents64` + `pread` over `blaze-sys`, and
 //! this file handles only argv, index lifecycle routing, stdout/stderr, and overflow spill writing.
 
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
+
 mod driver;
 
 use std::env;
@@ -22,7 +24,7 @@ use bfind::format::{
     ColorSupport, IndexFreshness, OutputFormat, RenderMeta, render_output, render_spill_file,
     spill_filename,
 };
-use bfind::gpu_search::format_gpu_info;
+use bfind::gpu_search::try_format_gpu_info;
 use bfind::index::{IndexError, IndexView, hash_root_path, index_filename_for_hash};
 use bfind::rank::{
     CorpusStats, RankConfig, RankSignals, fuse_branches_rrf, rank_and_diversify,
@@ -85,7 +87,7 @@ fn main() -> ExitCode {
         }
         Ok(CliOutcome::Run(args)) => args,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "bfind: {}", err.message.as_str());
+            let _ = writeln!(io::stderr(), "bfind: {err}");
             return ExitCode::from(2);
         }
     };
@@ -101,8 +103,13 @@ fn main() -> ExitCode {
     }
 
     if cli.gpu_info {
-        let info = format_gpu_info(alloc);
-        return stdout_status(io::stdout().write_all(info.as_bytes()));
+        return match try_format_gpu_info(alloc) {
+            Ok(info) => stdout_status(io::stdout().write_all(info.as_bytes())),
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "bfind: cannot format GPU information: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let t0 = Instant::now();
@@ -486,7 +493,7 @@ fn main() -> ExitCode {
 
     // Inject any OOV Navboost-voted document not already returned by lexical search (0 cost if empty!).
     if !navboost_doc_ids.is_empty() {
-        if !cli.no_index && index_path.exists() {
+        let injected = if !cli.no_index && index_path.exists() {
             let storage = match map_index_storage(&index_path) {
                 Ok(st) => st,
                 Err(e) => {
@@ -514,7 +521,7 @@ fn main() -> ExitCode {
                 walk_cfg,
                 &mut candidates,
                 alloc,
-            );
+            )
         } else {
             inject_navboost_candidates(
                 &canonical_root,
@@ -525,7 +532,11 @@ fn main() -> ExitCode {
                 walk_cfg,
                 &mut candidates,
                 alloc,
-            );
+            )
+        };
+        if let Err(msg) = injected {
+            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            return ExitCode::FAILURE;
         }
     }
 
@@ -1045,17 +1056,18 @@ fn run_multi_branch_search(
             }
         };
 
-        if !navboost_doc_ids.is_empty() {
-            inject_navboost_candidates(
-                canonical_root,
-                rank_signals.root_prefix,
-                navboost_doc_ids,
-                &branch.compiled,
-                use_view,
-                walk_cfg,
-                &mut cands,
-                alloc,
-            );
+        if let Err(msg) = inject_navboost_candidates(
+            canonical_root,
+            rank_signals.root_prefix,
+            navboost_doc_ids,
+            &branch.compiled,
+            use_view,
+            walk_cfg,
+            &mut cands,
+            alloc,
+        ) {
+            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            return ExitCode::FAILURE;
         }
 
         // Preserve accurate corpus scan counts (max across branches rather than N-times sum!).

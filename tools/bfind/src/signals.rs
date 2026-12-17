@@ -21,9 +21,8 @@ use crate::format::OutputFormat;
 #[inline]
 pub fn doc_id_for_path(path: &str) -> DocId {
     let trimmed = trim_trailing_slashes(path);
-    let digest = blaze_blake3::hash(trimmed.as_bytes());
-    let raw = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
-    DocId(raw)
+    let [a, b, c, d, ..] = blaze_blake3::hash(trimmed.as_bytes());
+    DocId(u32::from_le_bytes([a, b, c, d]))
 }
 
 /// Deterministic [`DocId`] for `rel_path` under `root_prefix` (streaming, zero heap allocation).
@@ -47,9 +46,8 @@ pub fn doc_id_for_rel_path(root_prefix: &str, rel_path: &str) -> DocId {
         hasher.update(b"/");
     }
     hasher.update(rp.as_bytes());
-    let digest = hasher.finalize();
-    let raw = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
-    DocId(raw)
+    let [a, b, c, d, ..] = hasher.finalize();
+    DocId(u32::from_le_bytes([a, b, c, d]))
 }
 
 #[inline]

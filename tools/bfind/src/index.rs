@@ -489,8 +489,8 @@ pub struct FileRecord<'a> {
 pub enum ExtractOutcome {
     /// File had `<= MAX_TRIGRAMS_PER_FILE` distinct trigrams, all appended to `out`.
     Indexed(usize),
-    /// File exceeded `MAX_TRIGRAMS_PER_FILE`; partial trigrams were rolled back and caller should
-    /// mark this file as `always_scan`.
+    /// The file exceeded the trigram limit or storage ran out. Partial results
+    /// were rolled back and the caller should mark this file as `always_scan`.
     Overflow,
 }
 
@@ -518,118 +518,104 @@ impl TrigramExtractor {
         out: &mut OwnVec<u16, SharedAlloc<'_>>,
     ) -> ExtractOutcome {
         let start_len = out.len();
-        let mut run_len = 0u32;
-        let mut s1 = 0u16;
-        let mut s2 = 0u16;
-
-        for &b in bytes {
-            let sym = BYTE_TO_SYM[b as usize];
-            if sym < SYM_NONE {
-                let s0 = s1;
-                s1 = s2;
-                s2 = sym as u16;
-                run_len = run_len.saturating_add(1);
-                if run_len >= 3 {
-                    let id = s0 * (TRIGRAM_ALPHABET_LEN as u16 * TRIGRAM_ALPHABET_LEN as u16)
-                        + s1 * (TRIGRAM_ALPHABET_LEN as u16)
-                        + s2;
-                    let word = (id >> 6) as usize;
-                    let mask = 1u64 << (id & 63);
-                    if (self.bitset[word] & mask) == 0 {
-                        if out.len() - start_len >= MAX_TRIGRAMS_PER_FILE {
-                            self.clear_bits(out.as_slice(), start_len);
-                            out.truncate(start_len);
-                            return ExtractOutcome::Overflow;
-                        }
-                        if out.try_push(id).is_err() {
-                            self.clear_bits(out.as_slice(), start_len);
-                            out.truncate(start_len);
-                            return ExtractOutcome::Overflow;
-                        }
-                        self.bitset[word] |= mask;
-                    }
-                }
-            } else {
-                run_len = 0;
-            }
-        }
+        let mut overflow = !self.append_trigrams(bytes, out, start_len);
 
         // Cross-script diacritic/ligature folding: if the file contains non-ASCII UTF-8 (e.g. `café`),
         // also index the folded ASCII trigrams (`caf`, `afe`) using `blaze_search::normalize::for_each_token`
         // with zero heap allocations! Pure-ASCII files skip this completely.
-        if !bytes.is_ascii() {
+        if !overflow && !bytes.is_ascii() {
             // Match scan_cross_script_utf8 even when unrelated bytes are invalid UTF-8.
             for part in bytes.utf8_chunks() {
-                let mut overflow = false;
                 for_each_token(part.valid(), |tok, _, _, _| {
-                    if overflow || tok.len() < 3 {
-                        return;
-                    }
-                    let mut rlen = 0u32;
-                    let mut t1 = 0u16;
-                    let mut t2 = 0u16;
-                    for &b in tok.as_bytes() {
-                        let sym = BYTE_TO_SYM[b as usize];
-                        if sym < SYM_NONE {
-                            let t0 = t1;
-                            t1 = t2;
-                            t2 = sym as u16;
-                            rlen = rlen.saturating_add(1);
-                            if rlen >= 3 {
-                                let id = t0
-                                    * (TRIGRAM_ALPHABET_LEN as u16 * TRIGRAM_ALPHABET_LEN as u16)
-                                    + t1 * (TRIGRAM_ALPHABET_LEN as u16)
-                                    + t2;
-                                let word = (id >> 6) as usize;
-                                let mask = 1u64 << (id & 63);
-                                if (self.bitset[word] & mask) == 0 {
-                                    if out.len() - start_len >= MAX_TRIGRAMS_PER_FILE {
-                                        overflow = true;
-                                        return;
-                                    }
-                                    if out.try_push(id).is_err() {
-                                        overflow = true;
-                                        return;
-                                    }
-                                    self.bitset[word] |= mask;
-                                }
-                            }
-                        } else {
-                            rlen = 0;
-                        }
+                    if !overflow && tok.len() >= 3 {
+                        overflow = !self.append_trigrams(tok.as_bytes(), out, start_len);
                     }
                 });
                 if overflow {
-                    self.clear_bits(out.as_slice(), start_len);
-                    out.truncate(start_len);
-                    return ExtractOutcome::Overflow;
+                    break;
                 }
             }
         }
 
-        self.clear_bits(out.as_slice(), start_len);
-        ExtractOutcome::Indexed(out.len() - start_len)
+        // Only IDs appended here can index the bitset. Each is below 37^3.
+        for &id in out.iter().skip(start_len) {
+            self.bitset[(id >> 6) as usize] &= !(1u64 << (id & 63));
+        }
+        if overflow {
+            out.truncate(start_len);
+            ExtractOutcome::Overflow
+        } else {
+            ExtractOutcome::Indexed(out.len() - start_len)
+        }
     }
 
     #[inline]
-    fn clear_bits(&mut self, ids: &[u16], start: usize) {
-        for &id in ids.iter().skip(start) {
-            self.bitset[(id >> 6) as usize] &= !(1u64 << (id & 63));
-        }
+    fn append_trigrams(
+        &mut self,
+        bytes: &[u8],
+        out: &mut OwnVec<u16, SharedAlloc<'_>>,
+        start: usize,
+    ) -> bool {
+        visit_trigrams(bytes, &mut self.bitset, |id| {
+            if out.len() - start >= MAX_TRIGRAMS_PER_FILE || out.try_push(id).is_err() {
+                return Err(());
+            }
+            Ok(())
+        }).is_ok()
     }
 }
 
+// Each byte indexes a 256-entry table. Three base-37 digits fit in u16
+// and select a word below ceil(37^3 / 64) in the shared deduplication set.
+fn visit_trigrams<E>(
+    bytes: &[u8],
+    seen: &mut [u64; BITSET_WORDS],
+    mut push: impl FnMut(u16) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut run_len = 0u32;
+    let mut s1 = 0u16;
+    let mut s2 = 0u16;
+    for &b in bytes {
+        let sym = BYTE_TO_SYM[b as usize];
+        if sym == SYM_NONE {
+            run_len = 0;
+            continue;
+        }
+        let s0 = s1;
+        s1 = s2;
+        s2 = u16::from(sym);
+        run_len = run_len.saturating_add(1);
+        if run_len < 3 {
+            continue;
+        }
+        let radix = TRIGRAM_ALPHABET_LEN as u16;
+        let id = (s0 * radix + s1) * radix + s2;
+        let word = &mut seen[usize::from(id >> 6)];
+        let mask = 1u64 << (id & 63);
+        if *word & mask == 0 {
+            // Mark only committed IDs so a rejected append can be rolled back.
+            push(id)?;
+            *word |= mask;
+        }
+    }
+    Ok(())
+}
+
 /// Extracts distinct packed `u32` trigrams from a single lowercase query term.
+/// An allocation failure leaves no usable pruning keys.
 pub fn extract_term_trigrams<'a>(
     term_lower: &[u8],
     alloc: SharedAlloc<'a>,
 ) -> OwnVec<u32, SharedAlloc<'a>> {
     let mut out = OwnVec::new_in(alloc);
-    push_slice_trigrams(term_lower, &mut out, &mut [0; BITSET_WORDS]);
+    if push_slice_trigrams(term_lower, &mut out, &mut [0; BITSET_WORDS]).is_err() {
+        out.clear();
+    }
     out
 }
 
 /// Extracts recall-safe packed `u32` trigrams for a [`QueryTerm`].
+/// Returns no pruning keys if the complete list cannot be allocated.
 ///
 /// For case-insensitive compound identifiers (`ThisIsCool`, `this_is_cool`, `THIS_IS_COOL`,
 /// `this-is-cool`), extracts trigrams per identifier sub-token (`this` -> `thi`,`his`;
@@ -640,38 +626,38 @@ pub fn extract_query_term_trigrams<'a>(
     case_sensitive: bool,
     alloc: SharedAlloc<'a>,
 ) -> OwnVec<u32, SharedAlloc<'a>> {
-    if !case_sensitive && term.is_compound_ident {
-        let mut out = OwnVec::new_in(alloc);
-        let raw = term.bytes_raw();
-        let mut seen = [0; BITSET_WORDS];
-        for sp in TokenIter::new(raw) {
-            push_slice_trigrams(sp.slice(raw), &mut out, &mut seen);
-        }
-        return out;
+    match try_extract_query_term_trigrams(term, case_sensitive, alloc) {
+        Ok(keys) => keys,
+        Err(_) => OwnVec::new_in(alloc),
     }
-    extract_term_trigrams(term.bytes_lower(), alloc)
 }
 
-fn push_slice_trigrams(bytes: &[u8], out: &mut OwnVec<u32, SharedAlloc<'_>>, seen: &mut [u64; BITSET_WORDS]) {
-    if bytes.len() < 3 {
-        return;
-    }
-    for win in bytes.windows(3) {
-        let &[b0, b1, b2] = win else { return };
-        let s0 = BYTE_TO_SYM[b0 as usize];
-        let s1 = BYTE_TO_SYM[b1 as usize];
-        let s2 = BYTE_TO_SYM[b2 as usize];
-        if s0 < SYM_NONE && s1 < SYM_NONE && s2 < SYM_NONE {
-            let id = (usize::from(s0) * TRIGRAM_ALPHABET_LEN + usize::from(s1)) * TRIGRAM_ALPHABET_LEN
-                + usize::from(s2);
-            let word = &mut seen[id >> 6];
-            let mask = 1u64 << (id & 63);
-            if *word & mask == 0 {
-                *word |= mask;
-                let _ = out.try_push(dense_to_packed(id as u16));
-            }
+fn try_extract_query_term_trigrams<'a>(
+    term: &QueryTerm<'_>,
+    case_sensitive: bool,
+    alloc: SharedAlloc<'a>,
+) -> Result<OwnVec<u32, SharedAlloc<'a>>, IndexError> {
+    let mut out = OwnVec::new_in(alloc);
+    let mut seen = [0; BITSET_WORDS];
+    if !case_sensitive && term.is_compound_ident {
+        let raw = term.bytes_raw();
+        for sp in TokenIter::new(raw) {
+            push_slice_trigrams(sp.slice(raw), &mut out, &mut seen)?;
         }
+    } else {
+        push_slice_trigrams(term.bytes_lower(), &mut out, &mut seen)?;
     }
+    Ok(out)
+}
+
+fn push_slice_trigrams(
+    bytes: &[u8],
+    out: &mut OwnVec<u32, SharedAlloc<'_>>,
+    seen: &mut [u64; BITSET_WORDS],
+) -> Result<(), IndexError> {
+    visit_trigrams(bytes, seen, |id| {
+        out.try_push(dense_to_packed(id)).map_err(|_| IndexError::AllocFailed)
+    })
 }
 
 // ============================================================================
@@ -1555,7 +1541,7 @@ pub fn query_candidates_with_verified<'a>(
             .ok_or(IndexError::CorruptLayout("missing candidate clause"))?;
         *significant |= !term.is_stopword;
 
-        let trigrams = extract_query_term_trigrams(term, query.case_sensitive, alloc);
+        let trigrams = try_extract_query_term_trigrams(term, query.case_sensitive, alloc)?;
         if trigrams.is_empty() {
             *term_df = view.header.total_files_indexed;
             // Short stopwords (`"an"`, `"of"`, `"to"`) must not force a 500k full scan when
@@ -2675,11 +2661,10 @@ impl<'a> BucketTable<'a> {
         if s.len() > usize::from(u16::MAX) {
             return Err(IndexError::CorruptLayout("oversized project bucket"));
         }
-        let mut probe = OwnString::new_in(self.alloc);
-        probe.try_push_str(s).map_err(|_| IndexError::AllocFailed)?;
-        if self.map.get(&probe).is_some() {
+        if self.map.get(s).is_some() {
             return Ok(());
         }
+        let probe = OwnString::try_from_str_in(s, self.alloc).map_err(|_| IndexError::AllocFailed)?;
         let invalid = IndexError::CorruptLayout("bucket arena exceeds 4 GiB");
         let id = u32::try_from(self.offsets.len()).map_err(|_| IndexError::CorruptLayout("bucket_count"))?;
         let off = u32::try_from(self.bytes.len()).map_err(|_| invalid)?;
@@ -2693,9 +2678,7 @@ impl<'a> BucketTable<'a> {
     }
 
     fn lookup(&self, s: &str) -> Result<u32, IndexError> {
-        let mut probe = OwnString::new_in(self.alloc);
-        probe.try_push_str(s).map_err(|_| IndexError::AllocFailed)?;
-        self.map.get(&probe).copied().ok_or(IndexError::CorruptLayout("unknown bucket"))
+        self.map.get(s).copied().ok_or(IndexError::CorruptLayout("unknown bucket"))
     }
 }
 

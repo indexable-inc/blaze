@@ -538,7 +538,8 @@ fn eval_bool_expr_and_field_propagation() {
                 leaf.as_file_kind() == Some(doc.kind)
             }
             LeafPred::Range(RangeFilter::Size(r)) => r.matches(doc.size),
-            _ => false,
+            LeafPred::Term { .. } | LeafPred::Phrase { .. } | LeafPred::Regex { .. }
+            | LeafPred::Range(_) | LeafPred::SimilarTo { .. } => false,
         })
     };
 
@@ -718,6 +719,22 @@ fn edge_cases_near_modifiers_unicode_and_field_nesting() {
         "expected top-level must_not conjoined onto branch AST, got: {}",
         b_ast.as_str()
     );
+}
+
+#[test]
+fn unicode_escapes_and_oversized_operands() {
+    let alloc = test_alloc();
+    let expr = parse_query_str(r#"similar:"界\"面" /文\/字/i "α\"β""#, alloc).expect("escapes");
+    assert_eq!(explain_ast(&expr, alloc).as_str(), r#"(AND similar:"界\"面" /文\/字/i "α\"β")"#);
+    assert_eq!(
+        parse_query_str("界 NEAR/65536 β", alloc),
+        Err(ParseError::InvalidNearSlop { offset: "界 NEAR/".len() }),
+    );
+    assert_eq!(
+        parse_query_str("界 /文\\", alloc),
+        Err(ParseError::UnterminatedRegex { start_offset: "界 ".len() }),
+    );
+    assert_eq!(crate::parse_size_bytes("18446744073709551615tb"), None);
 }
 
 #[test]

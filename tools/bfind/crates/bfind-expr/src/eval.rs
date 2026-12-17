@@ -4,9 +4,7 @@
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 
-use crate::ast::{
-    FieldKind, FileKind, QueryExpr, pick_rarest_byte_index, string_from_str,
-};
+use crate::ast::{FieldKind, FileKind, QueryExpr, pick_rarest_byte_index};
 use crate::range::RangeFilter;
 
 /// Maximum DNF conjunction clauses expanded by [`extract_positive_terms`] (rule 18: bounded progress).
@@ -61,7 +59,8 @@ impl<'q, 'a> LeafPred<'q, 'a> {
     pub fn as_file_kind(&self) -> Option<FileKind> {
         match *self {
             Self::Term { field: Some(FieldKind::Kind), lower, .. } => FileKind::parse(lower),
-            _ => None,
+            Self::Term { .. } | Self::Phrase { .. } | Self::Regex { .. }
+            | Self::Range(_) | Self::SimilarTo { .. } => None,
         }
     }
 }
@@ -154,7 +153,7 @@ pub struct PositiveTerms<'a> {
     pub literals: OwnVec<PositiveLiteral<'a>, SharedAlloc<'a>>,
     /// Sorted, deduplicated 3-byte ASCII lowercase trigrams from exact (`fuzzy_max_dist == 0`) positive literals.
     pub trigrams: OwnVec<[u8; 3], SharedAlloc<'a>>,
-    /// Bounded DNF expansion (`Some(clauses)` when `clauses.len() <= MAX_DNF_CLAUSES`, else `None`):
+    /// Bounded DNF expansion (`None` if clause count or allocation capacity is exceeded):
     /// each clause is a sorted deduplicated list of indices into `literals` forming one positive conjunction.
     pub dnf_clauses: Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>>,
 }
@@ -225,49 +224,31 @@ fn collect_positive<'a>(
         // By De Morgan's law:
         //   positive AND  / negative OR  -> conjunction
         //   positive OR   / negative AND -> disjunction
-        QueryExpr::And(items) if !negated => collect_conjunction(
-            items.as_slice(),
-            active_field,
-            false,
-            on_required_spine,
-            alloc,
-            literals,
-            trigram_set,
-        ),
-        QueryExpr::Or(items) if negated => collect_conjunction(
-            items.as_slice(),
-            active_field,
-            true,
-            on_required_spine,
-            alloc,
-            literals,
-            trigram_set,
-        ),
-        QueryExpr::Or(items) if !negated => collect_disjunction(
-            items.as_slice(),
-            active_field,
-            false,
-            alloc,
-            literals,
-            trigram_set,
-        ),
-        QueryExpr::And(items) if negated => collect_disjunction(
-            items.as_slice(),
-            active_field,
-            true,
-            alloc,
-            literals,
-            trigram_set,
-        ),
+        QueryExpr::And(items) | QueryExpr::Or(items) => {
+            if matches!(expr, QueryExpr::And(_)) != negated {
+                collect_conjunction(
+                    items.as_slice(),
+                    active_field,
+                    negated,
+                    on_required_spine,
+                    alloc,
+                    literals,
+                    trigram_set,
+                )
+            } else {
+                collect_disjunction(items.as_slice(), active_field, negated, alloc, literals, trigram_set)
+            }
+        }
         QueryExpr::Term { lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost, .. } => {
             if negated {
-                return Some(trivial_true_dnf(alloc));
+                return trivial_true_dnf(alloc);
             }
+            let Ok(copy) = lower.try_clone_in(alloc) else { return None };
             let lit_idx = intern_literal(
                 literals,
                 PositiveLiteral {
                     field: active_field,
-                    lower: string_from_str(lower.as_str(), alloc),
+                    lower: copy,
                     anchor_idx: *anchor_idx,
                     anchor_lo: *anchor_lo,
                     anchor_hi: *anchor_hi,
@@ -275,31 +256,28 @@ fn collect_positive<'a>(
                     boost: *boost,
                     required: on_required_spine,
                 },
-            );
+            )?;
             if *fuzzy_max_dist == 0 {
                 add_trigrams(lower.as_bytes(), trigram_set);
             }
-            Some(single_literal_dnf(lit_idx, alloc))
+            single_literal_dnf(lit_idx, alloc)
         }
         QueryExpr::Phrase { words, raw_lower, boost, .. } => {
             if negated {
-                return Some(trivial_true_dnf(alloc));
+                return trivial_true_dnf(alloc);
             }
-            let mut clause = OwnVec::new_in(alloc);
+            let mut clause = Some(OwnVec::new_in(alloc));
             for w in words.iter() {
+                let Ok(lower) = w.try_clone_in(alloc) else { return None };
                 let bytes = w.as_bytes();
                 let anchor_idx = pick_rarest_byte_index(bytes);
                 let anchor_lo = bytes.get(anchor_idx).copied().unwrap_or(0);
-                let anchor_hi = if anchor_lo.is_ascii_lowercase() {
-                    anchor_lo - 32
-                } else {
-                    anchor_lo
-                };
+                let anchor_hi = anchor_lo.to_ascii_uppercase();
                 let lit_idx = intern_literal(
                     literals,
                     PositiveLiteral {
                         field: active_field,
-                        lower: string_from_str(w.as_str(), alloc),
+                        lower,
                         anchor_idx,
                         anchor_lo,
                         anchor_hi,
@@ -307,20 +285,24 @@ fn collect_positive<'a>(
                         boost: *boost,
                         required: on_required_spine,
                     },
-                );
-                push_unique_sorted(&mut clause, lit_idx);
+                )?;
+                // Only the DNF depends on successful clause construction.
+                clause = clause.and_then(|mut indices| {
+                    push_unique_sorted(&mut indices, lit_idx)?;
+                    Some(indices)
+                });
                 add_trigrams(bytes, trigram_set);
             }
             add_trigrams(raw_lower.as_bytes(), trigram_set);
             let mut dnf = OwnVec::new_in(alloc);
-            let _ = dnf.try_push(clause);
+            if dnf.try_push(clause?).is_err() {
+                return None;
+            }
             Some(dnf)
         }
         QueryExpr::Regex { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
-            Some(trivial_true_dnf(alloc))
+            trivial_true_dnf(alloc)
         }
-        // Exhaustive guard for the `if negated` / `if !negated` splits above.
-        QueryExpr::And(_) | QueryExpr::Or(_) => unreachable!(),
     }
 }
 
@@ -334,7 +316,7 @@ fn collect_conjunction<'a>(
     trigram_set: &mut Set<[u8; 3], FixedState, SharedAlloc<'a>>,
 ) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
     let mut acc: Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> =
-        Some(trivial_true_dnf(alloc));
+        trivial_true_dnf(alloc);
 
     for item in items {
         let child_dnf = collect_positive(
@@ -348,7 +330,7 @@ fn collect_conjunction<'a>(
         );
         acc = match (acc, child_dnf) {
             (Some(lhs), Some(rhs)) => cross_conjunction(&lhs, &rhs, alloc),
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
     }
 
@@ -377,17 +359,19 @@ fn collect_disjunction<'a>(
             trigram_set,
         );
         acc = match (acc, child_dnf) {
-            (Some(mut lhs), Some(rhs)) => {
+            (Some(lhs), Some(rhs)) => {
                 if lhs.len().saturating_add(rhs.len()) > MAX_DNF_CLAUSES {
                     None
                 } else {
-                    for clause in rhs {
-                        let _ = lhs.try_push(clause);
-                    }
-                    Some(lhs)
+                    rhs.into_iter().try_fold(lhs, |mut clauses, clause| {
+                        if clauses.try_push(clause).is_err() {
+                            return None;
+                        }
+                        Some(clauses)
+                    })
                 }
             }
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
     }
 
@@ -396,21 +380,27 @@ fn collect_disjunction<'a>(
 
 fn trivial_true_dnf<'a>(
     alloc: SharedAlloc<'a>,
-) -> OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>> {
+) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
     let mut dnf = OwnVec::new_in(alloc);
-    let _ = dnf.try_push(OwnVec::new_in(alloc));
-    dnf
+    if dnf.try_push(OwnVec::new_in(alloc)).is_err() {
+        return None;
+    }
+    Some(dnf)
 }
 
 fn single_literal_dnf<'a>(
     lit_idx: usize,
     alloc: SharedAlloc<'a>,
-) -> OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>> {
+) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
     let mut clause = OwnVec::new_in(alloc);
-    let _ = clause.try_push(lit_idx);
+    if clause.try_push(lit_idx).is_err() {
+        return None;
+    }
     let mut dnf = OwnVec::new_in(alloc);
-    let _ = dnf.try_push(clause);
-    dnf
+    if dnf.try_push(clause).is_err() {
+        return None;
+    }
+    Some(dnf)
 }
 
 fn cross_conjunction<'a>(
@@ -427,12 +417,14 @@ fn cross_conjunction<'a>(
         for rc in rhs {
             let mut merged = OwnVec::new_in(alloc);
             for &id in lc.iter() {
-                push_unique_sorted(&mut merged, id);
+                push_unique_sorted(&mut merged, id)?;
             }
             for &id in rc.iter() {
-                push_unique_sorted(&mut merged, id);
+                push_unique_sorted(&mut merged, id)?;
             }
-            let _ = out.try_push(merged);
+            if out.try_push(merged).is_err() {
+                return None;
+            }
         }
     }
     Some(out)
@@ -441,7 +433,7 @@ fn cross_conjunction<'a>(
 fn intern_literal<'a>(
     literals: &mut OwnVec<PositiveLiteral<'a>, SharedAlloc<'a>>,
     candidate: PositiveLiteral<'a>,
-) -> usize {
+) -> Option<usize> {
     if let Some((idx, existing)) = literals.iter_mut().enumerate().find(|(_, item)| {
         item.field == candidate.field
             && item.lower.as_str() == candidate.lower.as_str()
@@ -451,22 +443,23 @@ fn intern_literal<'a>(
         if candidate.boost > existing.boost {
             existing.boost = candidate.boost;
         }
-        return idx;
+        return Some(idx);
     }
     let idx = literals.len();
-    let _ = literals.try_push(candidate);
-    idx
+    if literals.try_push(candidate).is_err() {
+        return None;
+    }
+    Some(idx)
 }
 
-fn push_unique_sorted<'a>(vec: &mut OwnVec<usize, SharedAlloc<'a>>, val: usize) {
-    match vec.binary_search(&val) {
-        Ok(_) => {}
-        Err(pos) => {
-            if vec.try_push(val).is_ok() {
-                vec.as_mut_slice()[pos..].rotate_right(1);
-            }
+fn push_unique_sorted<'a>(vec: &mut OwnVec<usize, SharedAlloc<'a>>, val: usize) -> Option<()> {
+    if let Err(pos) = vec.binary_search(&val) {
+        // binary_search returns an insertion position in 0..=len.
+        if vec.try_insert_slice_shift(pos, &[val]).is_err() {
+            return None;
         }
     }
+    Some(())
 }
 
 fn add_trigrams<'a>(

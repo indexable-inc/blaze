@@ -2,7 +2,7 @@
 //!
 //! Sans-IO by construction: takes `&[&str]` and an explicit `Alloc`, zero ambient `env::args`.
 
-use core::fmt::Write as _;
+use core::fmt;
 
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::model::{ActorKind, EventKind};
@@ -95,7 +95,18 @@ pub enum CliOutcome<'a> {
 /// Typed CLI parse error.
 #[derive(Debug)]
 pub struct CliError<'a> {
+    /// Empty only if building the diagnostic itself ran out of memory.
     pub message: OwnString<SharedAlloc<'a>>,
+}
+
+impl fmt::Display for CliError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.message.is_empty() {
+            f.write_str("arguments: insufficient memory")
+        } else {
+            f.write_str(self.message.as_str())
+        }
+    }
 }
 
 pub const VERSION_STR: &str = "bfind 0.2.0 (blaze-search multi-signal + cross-script + BSG1 Navboost + SIMD BM25F)";
@@ -677,13 +688,15 @@ fn cli_alloc_err<'a>(alloc: SharedAlloc<'a>) -> CliError<'a> {
 }
 
 fn copy_arg<'a>(value: &str, alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, CliError<'a>> {
-    let mut text = OwnString::new_in(alloc);
-    text.try_push_str(value).map_err(|_| cli_alloc_err(alloc))?;
-    Ok(text)
+    OwnString::try_from_str_in(value, alloc).map_err(|_| cli_alloc_err(alloc))
 }
 
 fn cli_err<'a>(alloc: SharedAlloc<'a>, subject: &str, detail: &str) -> CliError<'a> {
     let mut message = OwnString::new_in(alloc);
-    let _ = write!(message, "{subject}: {detail}");
+    for part in [subject, ": ", detail] {
+        if message.try_push_str(part).is_err() {
+            return CliError { message: OwnString::new_in(alloc) };
+        }
+    }
     CliError { message }
 }

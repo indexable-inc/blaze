@@ -16,7 +16,7 @@ use blaze_search::signals::{
 use crate::ignore::FileClass;
 use crate::query::{MAX_TERMS, Query};
 use crate::signals::doc_id_for_rel_path;
-use crate::simd_scan::{ContentScan, Snippet};
+use crate::simd_scan::{ContentScan, Snippet, has_term_simd};
 use crate::tokenize::{
     MatchKind, TokenMatch, basename_stem, canonical_stem_into, default_project_bucket, find_literal,
     find_token_sequence_span, match_name_term_cased, split_path,
@@ -178,7 +178,7 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
             continue;
         }
         let hit = if !allow_fuzzy {
-            has_term_in_path_simd(rel_bytes, term, case_sensitive)
+            has_term_simd(rel_bytes, term, case_sensitive)
         } else if case_sensitive {
             let raw_b = term.bytes_raw();
             raw_b.get(term.anchor_idx).is_some_and(|&b| blaze_memchr::memchr(b, rel_bytes).is_some())
@@ -194,7 +194,7 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
 
     // Content-only hits must also respect path exclusions.
     for ex in query.excludes.iter() {
-        if has_term_in_path_simd(rel_bytes, ex, case_sensitive) {
+        if has_term_simd(rel_bytes, ex, case_sensitive) {
             let ex_bytes = if case_sensitive || ex.is_compound_ident {
                 ex.bytes_raw()
             } else {
@@ -342,16 +342,6 @@ fn match_segment_cross_script(seg: &str, stem: &str, needle: &str, is_cjk: bool)
         }
     });
     best
-}
-
-/// Fast SIMD rarest-byte-anchored substring check for paths (honoring `case_sensitive`).
-#[inline]
-fn has_term_in_path_simd(
-    haystack: &[u8],
-    term: &crate::query::QueryTerm<'_>,
-    case_sensitive: bool,
-) -> bool {
-    crate::simd_scan::has_term_simd(haystack, term, case_sensitive)
 }
 
 /// One raw candidate collected by a worker thread before corpus-wide IDF scoring.
@@ -1344,8 +1334,14 @@ pub fn ln_f32(x: f32) -> f32 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
-    let bits = x.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    // Shift even the smallest subnormal into the normal range before
+    // reconstructing the implicit leading bit of the significand.
+    let (bits, bias) = if x < f32::MIN_POSITIVE {
+        ((x * 8_388_608.0).to_bits(), 127 + 23)
+    } else {
+        (x.to_bits(), 127)
+    };
+    let exp = ((bits >> 23) & 0xff) as i32 - bias;
     // Normalize mantissa m into [1.0, 2.0).
     let m = f32::from_bits((bits & 0x007f_ffff) | (127 << 23));
     // Transform t = (m - 1) / (m + 1) in [0, 1/3) so ln(m) = 2 * (t + t^3/3 + t^5/5 + t^7/7).
