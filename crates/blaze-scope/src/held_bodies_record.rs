@@ -55,7 +55,7 @@ use blaze_own::cap::Vec;
 use crate::guarded::{GuardedVec, guard};
 use blaze_surface::RecordBytes;
 
-use crate::names_record::{find_row, key_at, le32};
+use crate::names_record::{find_row, key_at, le32, record_end};
 use crate::resolve::CrateNames;
 
 /// Magic bytes of a `HeldBodiesRecord`.
@@ -168,6 +168,7 @@ fn u32_of(n: usize, what: &'static str) -> Result<u32, HeldBodiesError> {
 }
 
 fn put_str(strings: &mut RecordBytes<'_>, s: &str, what: &'static str) -> Result<(u32, u32), HeldBodiesError> {
+    record_end(strings.len(), s.len(), 1).ok_or(HeldBodiesError::TooLarge { what: "HeldBodies strings" })?;
     let at = u32_of(strings.len(), "HeldBodies strings")?;
     let len = u32_of(s.len(), what)?;
     strings.extend_from_slice(s.as_bytes());
@@ -187,6 +188,9 @@ fn check_zeros(bytes: &[u8], start: usize, end: usize, what: &'static str) -> Re
 /// Encodes `rows` (in any order — sorted strictly by `key` before emission) into a deterministic
 /// 16-aligned `BZHB` v2 record buffer (Rule 25).
 pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Alloc<'b>) -> Result<RecordBytes<'b>, HeldBodiesError> {
+    let rows_off = HEADER;
+    // Both the header and each row occupy whole alignment units.
+    let strings_off = record_end(rows_off, rows.len(), ROW_WIDTH).ok_or(HeldBodiesError::TooLarge { what: "rows section" })?;
     let mut order = with alloc = alloc {
         let mut order = guard(Vec::with_capacity(rows.len()), alloc);
         order.0.extend_from_iter(0..rows.len());
@@ -202,7 +206,7 @@ pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Allo
         }
     }
 
-    let mut row_bytes = RecordBytes::with_capacity_in(rows.len().saturating_mul(ROW_WIDTH), alloc);
+    let mut row_bytes = RecordBytes::with_capacity_in(strings_off - rows_off, alloc);
     let mut strings = RecordBytes::new_in(alloc);
 
     for &i in order.iter() {
@@ -243,9 +247,8 @@ pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Allo
         }
     }
 
-    let rows_off = HEADER;
-    let strings_off = rows_off.checked_add(row_bytes.len()).ok_or(HeldBodiesError::TooLarge { what: "rows section" })?.next_multiple_of(ALIGN);
-    let total = strings_off.checked_add(strings.len()).ok_or(HeldBodiesError::TooLarge { what: "HeldBodies record" })?;
+    let total = strings_off.checked_add(strings.len()).filter(|&n| isize::try_from(n).is_ok())
+        .ok_or(HeldBodiesError::TooLarge { what: "HeldBodies record" })?;
 
     let row_count_u32 = u32_of(rows.len(), "row count")?;
     let rows_off_u32 = u32_of(rows_off, "rows offset")?;
@@ -345,8 +348,7 @@ impl Head {
         }
         let rows_bytes = row_count.checked_mul(ROW_WIDTH).ok_or(HeldBodiesError::Past { what: "rows", at: 40 })?;
         let rows_end = rows_off.checked_add(rows_bytes).filter(|&e| e <= bytes.len()).ok_or(HeldBodiesError::Past { what: "rows", at: 40 })?;
-        let expected_strings_off = rows_end.next_multiple_of(ALIGN);
-        if strings_off != expected_strings_off {
+        if rows_end.checked_next_multiple_of(ALIGN) != Some(strings_off) {
             return Err(HeldBodiesError::Layout { what: "strings_off", at: 52 });
         }
         check_zeros(bytes, rows_end, strings_off, "rows section pad")?;
@@ -506,8 +508,9 @@ impl<'a> HeldBodiesRecord<'a> {
         let slice = self.bytes.get(start..start.checked_add(len)?)?;
         match self.mode {
             CheckMode::Full => {
-                // SAFETY: `VerifiedHeldBodies::check` validated UTF-8 on every string range in
-                // these immutable `'a` bytes.
+                // SAFETY: at passes exactly the written range or a flagged
+                // included_dir range from an in-bounds row. Full checked each
+                // of those ranges with from_utf8 on the same immutable bytes.
                 Some(unsafe { core::str::from_utf8_unchecked(slice) })
             }
             CheckMode::HeaderOnly => core::str::from_utf8(slice).ok(),

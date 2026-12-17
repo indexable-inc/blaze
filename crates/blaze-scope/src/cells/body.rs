@@ -254,7 +254,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     loop {
         let seen = discovered.len();
         (tree.made)(&mut discovered);
-        let extra = c.unloaded(&mut discovered[seen..]);
+        let extra = c.unloaded(discovered.get_mut(seen..).ok_or(Unwritten::Rounds)?);
         if extra.is_empty() {
             break;
         }

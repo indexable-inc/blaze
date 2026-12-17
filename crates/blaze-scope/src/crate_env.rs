@@ -128,7 +128,8 @@ pub const CARGO_ALWAYS: &[&str] = &[
 /// does a binary's, so one (package, binary) is one path. The run side serves a launcher stub
 /// there (docs/plan/design/test.md piece 17); this is the one place the path is spelled.
 pub fn bin_exe<'b>(package: &str, name: &str, alloc: Alloc<'b>) -> GuardedString<'b> {
-    let mut out = GuardedString::with_capacity_in(BIN_EXE_ROOT.len() + package.len() + 1 + name.len(), alloc);
+    let capacity = (BIN_EXE_ROOT.len() + 1).saturating_add(package.len()).saturating_add(name.len());
+    let mut out = GuardedString::with_capacity_in(capacity, alloc);
     out.push_str(BIN_EXE_ROOT);
     out.push_str(package);
     out.push_str("/");
@@ -313,7 +314,7 @@ impl<'a> CrateEnv<'a> {
         // (name, value, the order it was given in): a later pair of one name wins.
         let mut given = guard(Vec::new(), alloc);
         let put_owned = |given: &mut Vec<Given<'a>>, name: GuardedString<'a>, value: GuardedString<'a>| {
-            let order = given.len() as u32;
+            let order = given.len();
             given.push((name, value, order));
         };
         let text = |s: &str| GuardedString::from_str_in(s, alloc);
@@ -725,7 +726,7 @@ impl<'a> PackageBins<'a> {
     }
 }
 
-type Given<'a> = (GuardedString<'a>, GuardedString<'a>, u32);
+type Given<'a> = (GuardedString<'a>, GuardedString<'a>, usize);
 
 fn collect_vars<'a>(given: &mut Vec<Given<'a>>) -> GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>
 using alloc: Alloc<'a> {

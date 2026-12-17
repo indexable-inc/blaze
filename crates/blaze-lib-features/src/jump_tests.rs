@@ -147,9 +147,8 @@ impl<'t> FeatureSources<'t> for One<'t> {
 }
 
 impl FeatureCfg for One<'_> {
-    fn eval(&self, _predicate: &str) -> Option<bool> {
-        // The generated items contain no cfg predicates.
-        None
+    fn eval(&self, predicate: &str) -> Option<bool> {
+        (predicate == "on").then_some(true)
     }
 }
 
@@ -158,6 +157,71 @@ fn scan_one<'t, 'a, J: Jump>(text: &'t str, alloc: Alloc<'a>) -> Result<Listed<'
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
     features.scan_with::<J, _, _>(&input, ROOT, &input)?;
     Ok(features.listed(alloc))
+}
+
+#[test]
+fn nested_cfg_attr_resumes_siblings_and_obeys_the_limit() {
+    let alloc = heap().alloc();
+    for depth in [super::MOST_DEPTH, super::MOST_DEPTH + 1] {
+        let mut source = GuardedString::from_str_in("#[", alloc);
+        for _ in 0..depth {
+            source.push_str("cfg_attr(on,");
+        }
+        source.push_str(r#"stable(feature="inner")"#);
+        for _ in 1..depth {
+            source.push(')');
+        }
+        source.push_str(r#",stable(feature="outer"))] fn f() {}"#);
+        let result = scan_one::<Vector>(&source, alloc);
+        if depth == super::MOST_DEPTH {
+            assert_eq!(result.expect("at limit").declared.as_slice(), &["inner", "outer"]);
+        } else {
+            assert!(matches!(result, Err(ScanError::TooDeep { .. })));
+        }
+    }
+}
+
+#[test]
+fn recursive_items_stop_on_cycles_and_deep_inline_modules() {
+    let alloc = heap().alloc();
+    for source in [r#"include!("lib.rs");"#, r#"#[path="lib.rs"] mod cycle;"#] {
+        assert!(matches!(scan_one::<Scalar>(source, alloc), Err(ScanError::TooDeep { .. })));
+    }
+    let mut source = GuardedString::new_in(alloc);
+    for _ in 0..=super::MOST_ITEM_DEPTH {
+        source.push_str("mod m {");
+    }
+    for _ in 0..=super::MOST_ITEM_DEPTH {
+        source.push('}');
+    }
+    assert!(matches!(scan_one::<Scalar>(&source, alloc), Err(ScanError::TooDeep { .. })));
+}
+
+#[test]
+fn invalid_search_offsets_are_lexical_errors() {
+    #[derive(Clone, Copy)]
+    struct Invalid;
+    impl Jump for Invalid {
+        fn byte(_: u8, _: &[u8]) -> Option<usize> {
+            Some(usize::MAX)
+        }
+        fn either(_: u8, _: u8, _: &[u8]) -> Option<usize> {
+            Some(1)
+        }
+    }
+    let alloc = heap().alloc();
+    for text in ["//comment", "/*comment*/", "\"é\"", "r\"raw\"", "'\\n'"] {
+        assert!(matches!(scan_one::<Invalid>(text, alloc), Err(ScanError::Text { .. })));
+    }
+}
+
+#[test]
+fn truncate_keeps_only_complete_characters() {
+    let mut text = GuardedString::from_str_in("aé", heap().alloc());
+    text.truncate(usize::MAX);
+    assert_eq!(text.as_str(), "aé");
+    text.truncate(2);
+    assert_eq!(text.as_str(), "a");
 }
 
 /// A drawn crate of those items, with doc comments of drawn length between them, lists the

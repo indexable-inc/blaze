@@ -344,6 +344,11 @@ pub fn body_scope_scratch<'a, S: SourceTexts<'a>>(
 ) -> Result<BodyScope<'a>, BodyScopeRefusal<'a>> {
     let c = tree.names();
     let at = body.src.key;
+    // Record-backed bodies have a u32 text_len already. A caller-created
+    // HeldBody must also fit the nested scanner's byte offsets.
+    if u32::try_from(body.src.text.len()).is_err() {
+        return Err(BodyScopeRefusal::Record { body: at, error: BuildError::TooLarge { table: "body text" } });
+    }
     let key = body_scope_key(c.key, &body);
     let solved = solve_held_body_scratch(tree, deps, input, source, body, sources, prepares, hook, bump).map_err(|error| BodyScopeRefusal::Undecided { body: at, error })?;
 
@@ -489,12 +494,13 @@ fn block_ordinals<'a>(
 ) -> Guarded<'a, Vec<(ItemKey, u32)>> using alloc: Alloc<'a> {
     let keys = crate::blocks::block_modules(krate, body, nested, alloc);
     let mut ordinals = guard(Vec::with_capacity(keys.len()), alloc);
-    let mut ordinal = 0u32;
     for &key in keys.iter().flatten() {
+        // The writer refuses the reserved value instead of aliasing a smaller ordinal.
+        let ordinal = u32::try_from(ordinals.0.len()).unwrap_or(u32::MAX);
         ordinals.0.push((key, ordinal));
-        ordinal += 1;
     }
     if !nested.head_calls.is_empty() {
+        let ordinal = u32::try_from(ordinals.0.len()).unwrap_or(u32::MAX);
         ordinals.0.push((crate::blocks::head_call_module(krate, body), ordinal));
     }
     ordinals.0.sort_unstable();
@@ -537,7 +543,9 @@ impl<'a> BodyScope<'a> {
             out.extend_from_slice(&count(scope.len()));
             // The scope's record starts at a multiple of `blaze_format::ALIGN` from the record's
             // start, so a reader of a record placed aligned reads it in place (view.rs).
-            out.resize(out.len().next_multiple_of(blaze_format::ALIGN), 0);
+            let aligned = out.len().checked_next_multiple_of(blaze_format::ALIGN)
+                .ok_or(BuildError::TooLarge { table: "BodyScope scope padding" })?;
+            out.resize(aligned, 0);
             out.extend_from_slice(&scope);
         }
         out.extend_from_slice(&count(self.impls.len()));

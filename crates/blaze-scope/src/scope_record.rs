@@ -61,7 +61,7 @@ use crate::crate_scope::RecordRead;
 use crate::facts::Name;
 use crate::guarded::{GuardedVec, dedup_sorted, guard};
 use crate::names::{VariantHit, variant_in};
-use crate::names_record::{VARIANT_ROW_WIDTH, Variants, VerifiedModules, find_row, key_at, le32, verify_module};
+use crate::names_record::{VARIANT_ROW_WIDTH, Variants, VerifiedModules, find_row, key_at, le32, record_end, verify_module};
 use crate::resolve::ResolveOpts;
 use crate::task::{MacroBody, MacroSrc, Par, Scratch, Variant};
 
@@ -254,13 +254,9 @@ fn word(out: &mut RecordBytes<'_>, n: usize, table: &'static str) -> Result<(), 
     Ok(())
 }
 
-fn pad(out: &mut RecordBytes<'_>) {
-    let to = out.len().next_multiple_of(ALIGN);
-    out.resize(to, 0);
-}
-
 /// `s` appended to the strings: its (at, length).
 fn put(strings: &mut RecordBytes<'_>, s: &str) -> Result<(u32, u32), BuildError> {
+    record_end(strings.len(), s.len(), 1).ok_or(BuildError::TooLarge { table: "CrateScope strings" })?;
     let at = u32_of(strings.len(), "CrateScope strings")?;
     let len = u32_of(s.len(), "a CrateScope string")?;
     strings.extend_from_slice(s.as_bytes());
@@ -276,8 +272,7 @@ fn scope_export_bloom(module: ItemKey, scope: &[u8], scratch: &mut Vec<u128>) ->
         let words = scope.len().div_ceil(16);
         scratch.clear();
         scratch.resize(words, 0u128);
-        // SAFETY: `scratch` holds `words * 16 >= scope.len()` initialized bytes aligned to 16.
-        let buf: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), words * 16) };
+        let buf = blaze_own::pod::as_bytes_slice_mut(scratch.as_mut_slice());
         buf[..scope.len()].copy_from_slice(scope);
         ScopeView::read(&buf[..scope.len()])
     };
@@ -311,7 +306,9 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
 /// Each mask belongs to the module at the same input index, before any reordering.
 /// Only an inner record has no declaration section payload (`None` versus `Some(&[])`).
 pub(crate) fn write_with_blooms<'b>(parts: &Parts<'_>, blooms: &[u128], declarations: Option<&[u8]>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
-    assert_eq!(parts.modules.len(), blooms.len());
+    if parts.modules.len() != blooms.len() {
+        return Err(BuildError::Disagrees { table: "CrateScope modules", what: "export bloom count" });
+    }
     with alloc = alloc { assemble(parts, |i| blooms[i], declarations) }
 }
 
@@ -335,12 +332,13 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
     let mut strings = RecordBytes::new_in(alloc);
     let name = put(&mut strings, parts.name)?;
 
-    let mut reach_keys = RecordBytes::with_capacity_in(reaches.len() * KEY, alloc);
+    let offsets = BuildError::TooLarge { table: "CrateScope offsets" };
+    let mut reach_keys = RecordBytes::with_capacity_in(record_end(0, reaches.len(), KEY).ok_or(offsets)?, alloc);
     for k in reaches.iter() {
         reach_keys.extend_from_slice(&k.0.0);
     }
 
-    let mut module_rows = RecordBytes::with_capacity_in(modules.len() * MODULE_ROW, alloc);
+    let mut module_rows = RecordBytes::with_capacity_in(record_end(0, modules.len(), MODULE_ROW).ok_or(offsets)?, alloc);
     let mut chain_keys = RecordBytes::new_in(alloc);
     let mut blob_len = 0usize;
     let mut chains = 0usize;
@@ -354,6 +352,7 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
             .ok_or(BuildError::TooLarge { table: "CrateScope blob" })?;
         match m.chain {
             Some(chain) => {
+                record_end(chain_keys.len(), chain.len(), KEY).ok_or(offsets)?;
                 word(&mut module_rows, chains, "CrateScope chain keys")?;
                 word(&mut module_rows, chain.len(), "a module's chain")?;
                 for k in chain {
@@ -369,11 +368,12 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
         module_rows.extend_from_slice(&bloom(i).to_le_bytes());
     }
 
-    let mut enum_rows = RecordBytes::with_capacity_in(enums.len() * ENUM_ROW, alloc);
+    let mut enum_rows = RecordBytes::with_capacity_in(record_end(0, enums.len(), ENUM_ROW).ok_or(offsets)?, alloc);
     let mut variant_rows = RecordBytes::new_in(alloc);
     let mut variants = 0usize;
     for &i in enums.iter() {
         let (owner, list) = parts.enums[i];
+        record_end(variant_rows.len(), list.len(), VARIANT_ROW).ok_or(offsets)?;
         enum_rows.extend_from_slice(&owner.0.0);
         word(&mut enum_rows, variants, "CrateScope variants")?;
         word(&mut enum_rows, list.len(), "an enum's variants")?;
@@ -387,7 +387,7 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
         variants += list.len();
     }
 
-    let mut macro_rows = RecordBytes::with_capacity_in(macros.len() * MACRO_ROW, alloc);
+    let mut macro_rows = RecordBytes::with_capacity_in(record_end(0, macros.len(), MACRO_ROW).ok_or(offsets)?, alloc);
     for &i in macros.iter() {
         let (def, m) = parts.macros[i];
         let name = put(&mut strings, m.name)?;
@@ -439,7 +439,6 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
         (&macro_rows, macros.len()),
         (&strings, strings.len()),
     ];
-    let offsets = BuildError::TooLarge { table: "CrateScope offsets" };
     let mut at = [0usize; SECTION_COUNT];
     let mut end = HEADER;
     for (i, (bytes, _)) in sections.iter().enumerate() {
@@ -449,8 +448,7 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
     at[BLOB] = end.checked_next_multiple_of(ALIGN).ok_or(offsets)?;
     let blob_count = u32_of(blob_len, SECTIONS[BLOB].0)?;
     at[DECLARATIONS] = at[BLOB].checked_add(blob_len).ok_or(offsets)?;
-    end = at[DECLARATIONS].checked_add(declarations.len()).filter(|n| *n <= isize::MAX as usize).ok_or(offsets)?;
-    u32_of(end, "CrateScope offsets")?;
+    end = record_end(at[DECLARATIONS], declarations.len(), 1).ok_or(offsets)?;
     let mut out = RecordBytes::with_capacity_in(end, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -476,7 +474,7 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
     out.resize(at[BLOB], 0);
     for ordinal in 0..modules.len() {
         out.extend_from_slice(modules[module_at(ordinal)].scope);
-        pad(&mut out);
+        out.resize(out.len().checked_next_multiple_of(ALIGN).ok_or(offsets)?, 0);
     }
     debug_assert_eq!(out.len(), at[DECLARATIONS]);
     out.extend_from_slice(declarations);
@@ -587,7 +585,7 @@ impl Head {
         for (i, &(table, width)) in SECTIONS.iter().enumerate() {
             let field = field_of(i);
             let (count, at) = (le32(bytes, field) as usize, le32(bytes, field + 4) as usize);
-            if at != end.next_multiple_of(ALIGN) {
+            if end.checked_next_multiple_of(ALIGN) != Some(at) {
                 // The section before ends elsewhere: its count (or this offset) is not the
                 // writer's. Named by the section whose rows end there, at its count's field.
                 return Err(match i {
@@ -686,7 +684,7 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
             return Err(RecordRead::Misplaced { table: "module scope", at: row + 32 });
         }
         let end = at.checked_add(len).filter(|e| *e <= blob_len).ok_or(RecordRead::Past { table: "module scope", at: row + 36 })?;
-        scope_end = end.next_multiple_of(ALIGN);
+        scope_end = end.checked_next_multiple_of(ALIGN).ok_or(RecordRead::Past { table: "module scope", at: row + 36 })?;
         if scope_end > blob_len {
             return Err(RecordRead::Past { table: "module scope", at: row + 36 });
         }
@@ -902,7 +900,9 @@ impl<'a> Verified<'a> {
         'a: 's,
     {
         let CheckMode::Lazy(_) = self.mode else { return self };
-        // SAFETY: DepRecord::view checks the exact exports row before publishing its bit.
+        // SAFETY: for_record checks the still-borrowed allocation, length and key.
+        // The distinct BZCS magic fixes the format. Only DepRecord::view publishes
+        // these private bits, after checking the corresponding exports scope.
         let words = unsafe { cache.for_record(self.bytes, self.head.key) };
         let Some(words) = words else { return self };
         Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(words) }
@@ -1032,8 +1032,9 @@ impl<'a> DepRecord<'a> {
         let slice = self.bytes.get(start..start.checked_add(len)?)?;
         match self.mode {
             CheckMode::Full => {
-                // SAFETY: `check` ran `str::from_utf8` on every string range in these same
-                // immutable `'a` bytes and it returned `Ok`.
+                // SAFETY: macro_at passes only the name and used text fields of
+                // a bounded macro row. check validated each of those exact byte
+                // ranges with from_utf8 on this immutable record.
                 Some(unsafe { core::str::from_utf8_unchecked(slice) })
             }
             CheckMode::Lazy(_) => core::str::from_utf8(slice).ok(),
@@ -1149,6 +1150,7 @@ impl<'a> DepRecord<'a> {
         if matches!(self.mode, CheckMode::Lazy(_)) {
             for k in 0..count {
                 let v = rows_at.checked_add(k.checked_mul(VARIANT_ROW)?)?;
+                flag(bytes, v + 40, "variant record flag").ok()?;
                 let at = le32(bytes, v + 32) as usize;
                 let len = le32(bytes, v + 36) as usize;
                 if at.checked_add(len).is_none_or(|end| end > strings_len) {

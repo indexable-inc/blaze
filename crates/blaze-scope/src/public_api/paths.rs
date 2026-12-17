@@ -241,8 +241,14 @@ fn resolve<'a>(
     path: &'a str,
     alloc: Alloc<'_>,
 ) -> Option<Result<(Resolved, usize), PathError>> {
+    // The parser only asks for segments borrowed from this path. Reject a
+    // mismatched expansion before treating any missing mark as an unmarked token.
+    if let Some(column) = marks {
+        crate::expansion_origins::offset_in(column.text, path)?;
+    }
     let mark = |segment: &'a str| {
-        marks?.mark_of(segment).expect("impl path token outside its expansion text")
+        let column = marks?;
+        column.mark_at(crate::expansion_origins::offset_in(column.text, segment)?)
     };
     let parsed = guard(parse_path_marked(path, names.key, &mark, alloc)?, alloc);
     let written = Written { kind: parsed.0.kind, segments: &parsed.0.segments };

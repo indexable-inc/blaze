@@ -103,6 +103,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         while end < attrs.others.len() && (at_once || attrs.derives_before[end] == upto) {
             end += 1;
         }
+        let Ok(answered_here) = u32::try_from(end) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "too many after-derive attributes");
+            return;
+        };
         self.derive_calls(idx, item, at, &attrs.derives[run..upto], whole);
         let place = self.call_in_text(idx, item, whole);
         let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
@@ -133,7 +137,6 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let call = self.key(self.owner, "kept after derive", KEEP_PATH);
         let pos = self.next_pos();
         with alloc = self.alloc { self.out.decls.0.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Keep }); }
-        let answered_here = u32::try_from(end).expect("an item's attributes are counted in u32");
         let src = CallSrc { module: self.module, owner: None, name: KEEP_PATH, input: whole, kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit: false, place, tokens, answered: answered_here, on: None };
         self.out.calls.push((call, src));
         if upto == attrs.derives.len() {
@@ -153,14 +156,16 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // Preserve first-use order independently of the membership index.
         let mut uses = guard(Vec::<(&'t str, u32)>::new(), alloc);
         let outline = self.outline;
-        let end = item.end.at();
-        let mut at = idx.at() + 1;
+        let end = item.end.0;
+        let mut at = idx.0.saturating_add(1);
         // A work list over the item's entries in order: a skipped entry is skipped with the
         // entries written inside it (`end`), no recursion.
         while at < end {
-            let index = ItemIndex(u32::try_from(at).expect("an outline's entries are counted in u32"));
-            let member = outline.item(index);
-            let past = member.end.at().max(at + 1);
+            let Some(member) = outline.items().get(ItemIndex(at).at()) else {
+                self.note(LowerNoteKind::ItemNotRead, item.range.start, "member outside fragment outline");
+                return;
+            };
+            let past = member.end.0.max(at + 1);
             if !matches!(member.detail, ItemDetail::Variant { .. } | ItemDetail::Field { .. }) {
                 at = past;
                 continue;

@@ -27,8 +27,14 @@ pub struct PublicApiSlice<'a> {
 
 impl CrateScope<'_> {
     /// Borrow the writer's result without decoding it or walking the crate again.
+    /// If the public record was replaced, an invalid layout yields no declarations
+    /// and iteration stops at the first malformed row. Use [`PublicApiSlice::read`]
+    /// to validate externally supplied bytes and obtain the precise error.
     pub fn public_api(&self) -> PublicApiSlice<'_> {
-        let rows = scope_record::declarations(&self.record).expect("writer produced invalid BZCS layout");
+        let rows = match scope_record::declarations(&self.record) {
+            Ok(rows) => rows,
+            Err(_) => &[],
+        };
         PublicApiSlice { bytes: &self.record, rows }
     }
 
@@ -54,10 +60,7 @@ impl<'a> PublicApiSlice<'a> {
 
     pub fn declarations(self) -> impl Iterator<Item = Declaration<'a>> {
         let mut rows = Cursor(self.rows);
-        core::iter::from_fn(move || {
-            if rows.0.is_empty() { return None }
-            Some(rows.declaration().expect("checked public declaration"))
-        })
+        core::iter::from_fn(move || rows.declaration()).fuse()
     }
 }
 
@@ -87,10 +90,7 @@ pub struct MemberView<'a> {
 impl<'a> Declaration<'a> {
     pub fn members(self) -> impl Iterator<Item = MemberView<'a>> {
         let mut members = Cursor(self.members);
-        core::iter::from_fn(move || {
-            if members.0.is_empty() { return None }
-            Some(members.member().expect("checked public member"))
-        })
+        core::iter::from_fn(move || members.member()).fuse()
     }
 }
 
@@ -106,8 +106,8 @@ struct Cursor<'a>(&'a [u8]);
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (head, tail) = self.0.split_at_checked(n)?;
-        self.0 = tail;
+        let head = self.0.get(..n)?;
+        self.0 = self.0.get(n..)?;
         Some(head)
     }
 
@@ -156,7 +156,9 @@ impl<'a> Cursor<'a> {
             | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::TraitAlias => {
                 bits == SELF && flags.is_empty()
             }
-            _ => false,
+            ItemKind::Module | ItemKind::Field | ItemKind::Variant | ItemKind::Use
+            | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall
+            | ItemKind::ExternCrate | ItemKind::ExternBlock | ItemKind::Error | ItemKind::Unhandled => false,
         };
         if !valid {
             return None;
@@ -196,7 +198,10 @@ pub(crate) fn validate(bytes: &[u8], base: usize) -> Result<(), RecordRead> {
                 ItemKind::Trait | ItemKind::Impl => matches!(member.kind, ItemKind::Function | ItemKind::TypeAlias | ItemKind::Const),
                 ItemKind::Struct | ItemKind::Union => member.kind == ItemKind::Field,
                 ItemKind::Enum => member.kind == ItemKind::Variant,
-                _ => false,
+                ItemKind::Function | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias
+                | ItemKind::TraitAlias | ItemKind::Module | ItemKind::Field | ItemKind::Variant
+                | ItemKind::Use | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall
+                | ItemKind::ExternCrate | ItemKind::ExternBlock | ItemKind::Error | ItemKind::Unhandled => false,
             };
             let can_provide = row.kind == ItemKind::Trait && matches!(member.kind, ItemKind::Function | ItemKind::Const);
             if !valid || member.provided && !can_provide {

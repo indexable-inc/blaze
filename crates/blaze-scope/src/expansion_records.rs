@@ -117,6 +117,12 @@ fn try_encode_col_delta(column: &[u8], out: &mut Vec<u8>) -> bool using alloc: A
     if want != column.len() {
         return false;
     }
+    // Four varints (five bytes each) and a tag per row. Keep the raw
+    // encoding when the transformed buffer could exceed a slice.
+    let room = (isize::MAX as usize).saturating_sub(out.len()).saturating_sub(marks_end);
+    if row_count > room / 21 {
+        return false;
+    }
     let Some(rows) = column.get(marks_end..) else {
         return false;
     };
@@ -447,7 +453,9 @@ impl<'s> ExpansionRecord<'s> {
     pub fn write_raw(text: &str, column: &[u8], out: &mut Vec<u8>) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
         let head = head_with_flags(text, column, FLAG_RAW)?;
         let padded = pad4(text.len());
-        out.reserve(RECORD_HEAD + padded + column.len());
+        let additional = RECORD_HEAD.checked_add(padded).and_then(|n| n.checked_add(column.len()))
+            .ok_or(ExpansionRecordsError::TooBig { what: "an expansion record", bytes: usize::MAX })?;
+        out.try_reserve(additional).map_err(|err| ExpansionRecordsError::Zstd(blaze_zstd::ZstdError::Alloc(err)))?;
         out.extend_from_slice(&head);
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(&ZEROS[..padded - text.len()]);
@@ -465,11 +473,15 @@ impl<'s> ExpansionRecord<'s> {
         comp_buf: &mut blaze_own::Vec<u8, Alloc<'a>>,
         out: &mut Vec<u8>,
     ) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
-        let pad = pad4(text.len()) - text.len();
-        let raw_len = text.len() + pad + column.len();
+        fits(text.len(), "an expansion's text")?;
+        fits(column.len(), "an expansion's column")?;
+        let padded = pad4(text.len());
+        let pad = padded - text.len();
+        let raw_len = padded.checked_add(column.len())
+            .ok_or(ExpansionRecordsError::TooBig { what: "an expansion payload", bytes: usize::MAX })?;
         if raw_len >= COMPRESS_MIN {
             raw_buf.clear();
-            raw_buf.reserve(raw_len);
+            raw_buf.try_reserve(raw_len).map_err(|err| ExpansionRecordsError::Zstd(blaze_zstd::ZstdError::Alloc(err)))?;
             raw_buf.extend_from_slice(text.as_bytes());
             if let Some(zeros) = ZEROS.get(..pad) {
                 raw_buf.extend_from_slice(zeros);
@@ -485,7 +497,8 @@ impl<'s> ExpansionRecord<'s> {
             if comp_buf.len() < raw_len {
                 let flag = if col_transformed { FLAG_ZSTD_COL } else { FLAG_ZSTD };
                 let head = head_with_flags(text, column, flag)?;
-                out.reserve(RECORD_HEAD + comp_buf.len());
+                out.try_reserve(RECORD_HEAD + comp_buf.len())
+                    .map_err(|err| ExpansionRecordsError::Zstd(blaze_zstd::ZstdError::Alloc(err)))?;
                 out.extend_from_slice(&head);
                 out.extend_from_slice(comp_buf.as_slice());
                 return Ok(());
@@ -692,13 +705,15 @@ pub fn compress_chunk<A: core::alloc::Allocator + Copy>(
     let mut raw_buf = guard(Vec::new(), scratch);
     let mut comp_buf = blaze_own::Vec::new_in(scratch);
     let mut tmp_out = guard(Vec::new(), scratch);
-    let mut out = blaze_own::Vec::with_capacity_in(chunk.len(), out_alloc);
+    let mut out = blaze_own::Vec::try_with_capacity_in(chunk.len(), out_alloc)
+        .map_err(|err| ExpansionRecordsError::Zstd(blaze_zstd::ZstdError::Alloc(err)))?;
     for &(text, column) in chunk {
         tmp_out.0.clear();
         let key = with alloc = scratch {
             compress_one(text, column, &mut encoder, &mut raw_buf.0, &mut comp_buf, &mut tmp_out.0)
         }?;
-        let mut owned = blaze_own::Vec::with_capacity_in(tmp_out.0.len(), out_alloc);
+        let mut owned = blaze_own::Vec::try_with_capacity_in(tmp_out.0.len(), out_alloc)
+            .map_err(|err| ExpansionRecordsError::Zstd(blaze_zstd::ZstdError::Alloc(err)))?;
         owned.extend_from_slice(&tmp_out.0);
         out.push((key, owned));
     }
@@ -809,7 +824,7 @@ fn fill_keys(calls: &mut [Call<'_>], alloc: Alloc<'_>) -> Result<(), ExpansionRe
     let mut count = 0;
     for at in 0..calls.len() {
         let (text, column) = (calls[at].text, calls[at].column);
-        if RECORD_HEAD + pad4(text.len()) + column.len() > SHORT_RECORD {
+        if RECORD_HEAD.saturating_add(pad4(text.len())).saturating_add(column.len()) > SHORT_RECORD {
             calls[at].key = key_of(text, column)?;
             continue;
         }

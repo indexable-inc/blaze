@@ -179,8 +179,9 @@ impl<'a> BodyScopeView<'a> {
                 c.take(1)?;
             }
             let len = c.count()?;
-            let pad = c.at.next_multiple_of(blaze_format::ALIGN) - c.at;
-            c.take(pad)?;
+            let aligned = c.at.checked_next_multiple_of(blaze_format::ALIGN)
+                .ok_or(BodyScopeReadError::Short { at: c.at })?;
+            c.take(aligned - c.at)?;
             let scope = ScopeView::read(c.take(len)?).map_err(|error| BodyScopeReadError::Scope { module, error })?;
             if scope.module() != module {
                 return Err(BodyScopeReadError::ScopeModule { module, found: scope.module() });

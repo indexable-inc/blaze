@@ -210,7 +210,10 @@ pub trait MemberRefusalOf {
     fn no_record(&self) -> Option<ItemKey> {
         match self.member_refusal() {
             Some(MemberRefusal::NoRecord { module }) => Some(module),
-            _ => None,
+            Some(MemberRefusal::Textual { .. } | MemberRefusal::Record { .. } | MemberRefusal::Scope { .. }
+                | MemberRefusal::NoGlobsCell { .. } | MemberRefusal::MacroExports { .. } | MemberRefusal::Ambiguous { .. }
+                | MemberRefusal::GlobSource { .. } | MemberRefusal::DecideCheck | MemberRefusal::TreeRecord { .. }
+                | MemberRefusal::TreeCrateRoot) | None => None,
         }
     }
 }
@@ -305,10 +308,11 @@ fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupReco
     }
     while let Some(t) = todo.0.pop() {
         let Some(r) = records.group_of(t) else { continue };
-        if reached.contains_key(&r.members[0]) || r.members.iter().any(|&m| inside(m)) {
+        let Some(&first) = r.members.first() else { continue };
+        if reached.contains_key(&first) || r.members.iter().any(|&m| inside(m)) {
             continue;
         }
-        reached.insert(r.members[0], r);
+        reached.insert(first, r);
         todo.0.extend_from_iter(r.cells_read.iter().map(|x| x.0).filter(|&u| !inside(u)));
     }
     // Backward: those that read `asked`, or a group already on the cycle; a round per group.
@@ -319,7 +323,7 @@ fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupReco
             if on.contains(&first) {
                 continue;
             }
-            let back = r.cells_read.iter().any(|x| inside(x.0) || records.group_of(x.0).is_some_and(|q| on.contains(&q.members[0])));
+            let back = r.cells_read.iter().any(|x| inside(x.0) || records.group_of(x.0).and_then(|q| q.members.first()).is_some_and(|m| on.contains(m)));
             if back {
                 on.insert(first);
                 grew = true;
@@ -384,7 +388,7 @@ pub enum EditError<'a, R> {
 /// The most groups one edit enters: each group and module of the crate a few times over (a
 /// group is entered again only when a cell it read moved since, and cells settle).
 pub fn most_entries(groups: usize, modules: usize) -> usize {
-    4 * (groups + modules) + 16
+    groups.saturating_add(modules).saturating_mul(4).saturating_add(16)
 }
 
 /// A planted bug of the tests: the control the oracle must catch.
@@ -420,7 +424,11 @@ impl<'a> Now<'a> {
         for &m in g.members.iter() {
             self.at.insert(m, slot);
         }
-        let first = g.members[0];
+        let Some(&first) = g.members.first() else {
+            // An empty group has no module through which it can be reached.
+            self.slots.push(None);
+            return slot;
+        };
         for &(_, cell, _) in g.cells_read.iter() {
             let alloc = self.alloc;
             let list = self.readers.entry(cell).or_insert_with(|| GuardedVec::new_in(alloc));
@@ -526,7 +534,9 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
     // cells the caller says moved.
     for g in edit.old.iter() {
         if g.members.iter().zip(g.own.iter()).any(|(m, o)| own_of(edit.own, *m) != Some(*o)) {
-            queue.insert(g.members[0]);
+            if let Some(&first) = g.members.first() {
+                queue.insert(first);
+            }
         }
     }
     for &(m, _) in edit.own.iter() {
@@ -633,8 +643,9 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
     }
     let mut groups: GuardedVec<'a, NameGroup<'a>> = GuardedVec::new_in(alloc);
     groups.extend(now.slots.iter().flatten().cloned());
-    groups.sort_unstable_by_key(|g| g.members[0]);
-    Ok(Edited { groups, entered, replaced: replaced_old.len() as u32 })
+    groups.sort_unstable_by_key(|g| g.members.first().copied());
+    let replaced = u32::try_from(replaced_old.len()).map_err(|_| EditError::TooManyEntries { most: u32::MAX as usize })?;
+    Ok(Edited { groups, entered, replaced })
 }
 
 /// Replaces the groups at `gone` by `got`: the cells whose value moved, each with its value now

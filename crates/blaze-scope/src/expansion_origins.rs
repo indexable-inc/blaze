@@ -43,10 +43,11 @@ pub struct CallInText {
 /// address arithmetic only: both are borrowed `str`s, compared as addresses, never read through.
 pub fn offset_in(text: &str, part: &str) -> Option<u32> {
     let (base, at) = (text.as_ptr() as usize, part.as_ptr() as usize);
-    if at < base || at + part.len() > base + text.len() {
+    let offset = at.checked_sub(base)?;
+    if offset.checked_add(part.len())? > text.len() {
         return None;
     }
-    u32::try_from(at - base).ok()
+    u32::try_from(offset).ok()
 }
 
 /// Why an expansion's origins could not be written or read (rule: blaze-scope expansion_origins.rs).
@@ -101,10 +102,6 @@ impl core::fmt::Display for OriginsError {
 
 const FIXED: usize = 4 + 4 + 32 + 4 * 6;
 
-fn pad4(n: usize) -> usize {
-    (n + 3) & !3
-}
-
 /// The origins' bytes for `call`'s expansion, in `alloc`.
 pub fn write_bytes<'a>(
     call: ItemKey,
@@ -127,8 +124,11 @@ pub fn write_bytes<'a>(
     };
     let name_len = u32::try_from(macro_name.len()).map_err(|_| OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: macro_name.len() } })?;
     with alloc = alloc {
+        let column_at = macro_name.len().checked_add(FIXED + 3)
+            .ok_or(OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: macro_name.len() } })? & !3;
         let capacity = column.rows().len().checked_mul(blaze_expand::origin_column::ROW)
-            .and_then(|rows| rows.checked_add(FIXED + pad4(macro_name.len()) + 8))
+            .and_then(|rows| rows.checked_add(column_at))
+            .and_then(|len| len.checked_add(8))
             .filter(|&len| len <= isize::MAX as usize)
             .ok_or(OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: column.rows().len() } })?;
         let mut out = guard(Vec::with_capacity(capacity), alloc);
@@ -139,7 +139,7 @@ pub fn write_bytes<'a>(
             out.0.extend_from_slice(&word.to_le_bytes());
         }
         out.0.extend_from_slice(macro_name.as_bytes());
-        out.0.resize(FIXED + pad4(macro_name.len()), 0);
+        out.0.resize(column_at, 0);
         column.write(&mut out.0).map_err(|error| OriginsError::Column { call: Some(call), error })?;
         Ok(GuardedVec::from_guard(out))
     }

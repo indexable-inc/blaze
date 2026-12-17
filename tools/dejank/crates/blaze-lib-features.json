@@ -3,7 +3,20 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H191",
+      "severity": "P1",
+      "summary": "Bound feature discovery and validate lexer and UTF-8 boundaries",
+      "mechanism": "Walk active cfg_attr lists iteratively and bound predicate nesting. Limit recursive file, module and cfg item walks to 64 levels. Validate Jump hits and raw string suffixes, check file and list bounds, and truncate GuardedString at a character boundary.",
+      "files": [
+        "crates/blaze-lib-features/src/buffers.rs",
+        "crates/blaze-lib-features/src/jump_tests.rs",
+        "crates/blaze-lib-features/src/lib.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -14,6 +27,7 @@
     "H172 extracted the scanner and pure tests from blaze-scope after #4006 separated its inputs.",
     "blaze-own supplies explicit allocation, blaze-memchr supplies vector searches and blaze-expand decodes Rust string literals with default features disabled.",
     "blaze-scope transfers FeatureNames storage into GuardedVec without copying. Both crate roots export the same GuardedString, so with_capacity_in, new_in, truncate, clear and push are public through both paths.",
-    "The scalar and vector tests compare both listings and scan errors. The blaze-scope test uses blaze-lib-features as a dependency, so ScanError needs PartialEq outside cfg(test)."
+    "The scalar and vector tests compare both listings and scan errors. The blaze-scope test uses blaze-lib-features as a dependency, so ScanError needs PartialEq outside cfg(test).",
+    "H191 retains forbid(unsafe_code). The scanner matches the Rust keyword in string literals. Iterative token and attribute walks retain the 512-level limit. Added regression tests for cycles, depth, invalid search offsets and UTF-8 truncation. Validation was source-only."
   ]
 }

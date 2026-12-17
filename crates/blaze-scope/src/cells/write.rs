@@ -66,7 +66,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     pub(super) fn written(&self, out: &mut ScopeBuilder<N>) -> Option<(ModId, u32)> using alloc: Alloc<'_> {
         let &m = self.by_key.get(&out.module)?;
         let md = &self.modules[m as usize];
-        if md.foreign || md.unread {
+        if md.foreign || md.unread || md.text == FragId::MAX {
             return None;
         }
         let mut unknown = 0u32;
@@ -92,7 +92,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                             }
                         }
                     }
-                    Some(Outcome::Outside) | None => unknown += 1,
+                    Some(Outcome::Outside) | None => unknown = unknown.saturating_add(1),
                     Some(Outcome::Failed(_) | Outcome::Glob(_) | Outcome::Called(_) | Outcome::Inert) => {}
                 }
             }
@@ -113,7 +113,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let it = &self.items[j as usize];
             let Some(&(source, vis)) = md.edges.get(&it.index) else {
                 if !matches!(it.outcome, Some(Outcome::Failed(_))) {
-                    unknown += 1;
+                    unknown = unknown.saturating_add(1);
                 }
                 continue;
             };
@@ -186,7 +186,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             ModuleDiagnostics { bad_extern: GuardedVec::new_in(alloc), bad_vis: GuardedVec::new_in(alloc) }
         };
         for &(key, name) in self.bad_extern.iter() {
-            ix.diagnostics.entry(self.by_key[&key]).or_insert_with(empty).bad_extern.push(name);
+            let &module = self.by_key.get(&key).ok_or(key)?;
+            ix.diagnostics.entry(module).or_insert_with(empty).bad_extern.push(name);
         }
         for (i, row) in self.bad_vis.iter().enumerate() {
             ix.diagnostics.entry(row.at.module).or_insert_with(empty).bad_vis.push(i);
@@ -249,7 +250,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut by_frag = GuardedVec::<(FragId, usize, TextualDef<N>)>::new_in(self.alloc);
         let text = self.modules[m as usize].text;
         stack.push((text, 0, 0, true));
-        for &(ns, name, def) in ix.explicit[text as usize].iter() {
+        for &(ns, name, def) in ix.explicit.get(text as usize)?.iter() {
             bind(ns, name, def, out);
         }
         while let Some(&(f, si, ui, own)) = stack.last() {
@@ -311,7 +312,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         }
                     }
                     // `written` counted the named imports and globs; an `as _` import here.
-                    Some(Outcome::Outside) | None if it.binds.is_none() && !it.glob => unknown += 1,
+                    Some(Outcome::Outside) | None if it.binds.is_none() && !it.glob => unknown = unknown.saturating_add(1),
                     Some(Outcome::Outside | Outcome::Glob(_) | Outcome::Called(_) | Outcome::Inert) | None => {}
                 }
                 // GlobVsExpanded at the use's first segment (`Cells::validate_expanded`).
@@ -340,7 +341,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 Slot::Mod(child, macro_use) => {
                     let c = &self.modules[child as usize];
                     if own {
-                        out.marks.push(TextualMark { child: c.key, len: out.textual.len() as u32 });
+                        let Ok(len) = u32::try_from(out.textual.len()) else {
+                            return Some((storage, u32::MAX));
+                        };
+                        out.marks.push(TextualMark { child: c.key, len });
                     }
                     if macro_use && !c.foreign && !c.unread && c.text != FragId::MAX {
                         stack.push((c.text, 0, 0, false));
@@ -349,7 +353,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         // flattened sequence as its record holds it; none held is unknown here.
                         match self.recorded_textual.get(&child) {
                             Some(r) => out.textual.extend_from_slice(&r.defs),
-                            None => unknown += 1,
+                            None => unknown = unknown.saturating_add(1),
                         }
                     }
                 }
@@ -370,7 +374,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                                     out.errors.push(ScopeError::Macro { call: at.key, path: path(c), segment: it.seg, why });
                                 }
                             }
-                            Some(Outcome::Outside) | None => unknown += 1,
+                            Some(Outcome::Outside) | None => unknown = unknown.saturating_add(1),
                             Some(Outcome::Called(_) | Outcome::Named(_) | Outcome::Glob(_) | Outcome::Inert) => {}
                         }
                         // GlobVsExpanded at the call path's first segment.
@@ -425,7 +429,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     match it.outcome {
                         Some(Outcome::Outside) => return "named_outside",
                         None => return "named_none",
-                        _ => {}
+                        Some(Outcome::Named(_) | Outcome::Glob(_) | Outcome::Failed(_) | Outcome::Called(_) | Outcome::Inert) => {}
                     }
                 }
             }
@@ -436,7 +440,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 return match it.outcome {
                     Some(Outcome::Outside) => "glob_outside",
                     None => "glob_none",
-                    _ => "glob_other",
+                    Some(Outcome::Named(_) | Outcome::Glob(_) | Outcome::Failed(_) | Outcome::Called(_) | Outcome::Inert) => "glob_other",
                 };
             }
         }
@@ -462,7 +466,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     match it.outcome {
                         Some(Outcome::Outside) => return "anon_outside",
                         None => return "anon_none",
-                        _ => {}
+                        Some(Outcome::Named(_) | Outcome::Glob(_) | Outcome::Failed(_) | Outcome::Called(_) | Outcome::Inert) => {}
                     }
                 }
                 continue;
@@ -486,7 +490,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                             match it.outcome {
                                 Some(Outcome::Outside) => return "call_outside",
                                 None => return "call_none",
-                                _ => {}
+                                Some(Outcome::Named(_) | Outcome::Glob(_) | Outcome::Failed(_) | Outcome::Called(_) | Outcome::Inert) => {}
                             }
                         }
                         if let Some(e) = it.expansion {

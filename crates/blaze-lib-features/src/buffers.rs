@@ -89,8 +89,15 @@ impl<'a> GuardedString<'a> {
         self.0.as_str()
     }
 
+    /// Keep at most `len` bytes, dropping an incomplete final character.
     #[inline]
-    pub fn truncate(&mut self, len: usize) {
+    pub fn truncate(&mut self, mut len: usize) {
+        if len >= self.0.len() {
+            return;
+        }
+        while !self.as_str().is_char_boundary(len) {
+            len -= 1;
+        }
         self.0.truncate(len);
     }
 

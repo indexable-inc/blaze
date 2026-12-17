@@ -119,7 +119,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let can = || ids.iter().copied().filter(move |&j| self.import_namespaces(j).contains(&ns));
         let binds = |j: ItemId| match &self.items[j as usize].outcome {
             Some(Outcome::Named(b)) => Some(b[ns_at(ns)].is_some()),
-            _ => None,
+            Some(Outcome::Glob(_) | Outcome::Failed(_) | Outcome::Outside | Outcome::Called(_) | Outcome::Inert) | None => None,
         };
         can().find(|&j| binds(j) == Some(true)).or_else(|| can().find(|&j| binds(j).is_none())).or_else(|| can().next())
     }
@@ -148,7 +148,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // the chain after encoding, even when there are more than 255 physical levels.
         let depth = self.modules[it.module as usize].depth;
         let steps = match self.up(it.module, n) {
-            Some(to) => depth - self.modules[to as usize].depth,
+            Some(to) => depth.checked_sub(self.modules[to as usize].depth).ok_or(BuildError::Disagrees { table: "links", what: "invalid ancestor depth" })?,
             None => depth,
         };
         match u8::try_from(steps) {
@@ -194,7 +194,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let scope = with alloc = alloc { self.scope(&ix, key) };
             let mut tables = with alloc = alloc { self.module_tables(m, &anon[m as usize]) }
                 .map_err(|error| TablesError { module: key, error })?;
-            tables.textual = scope.as_ref().and_then(|(s, _)| with alloc = alloc { textual_table(&s.0) });
+            if let Some((s, _)) = scope.as_ref() {
+                u32::try_from(s.0.textual.len()).map_err(|_| TablesError { module: key, error: BuildError::TooLarge { table: "textual" } })?;
+                tables.textual = with alloc = alloc { textual_table(&s.0) };
+            }
             visit(tables).map_err(|error| TablesError { module: key, error })?;
         }
         Ok(())
@@ -273,7 +276,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             match (md.edges.get(&it.index), it.outcome) {
                 (Some(&(source, _)), _) => imports.glob_source(self.modules[source as usize].key),
                 (None, Some(Outcome::Failed(why))) => imports.finding(it.index, it.seg, why),
-                (None, _) => imports.undecided(),
+                (None, None | Some(Outcome::Named(_) | Outcome::Glob(_) | Outcome::Outside | Outcome::Called(_) | Outcome::Inert)) => imports.undecided(),
             }
         }
         for &j in anon.iter() {

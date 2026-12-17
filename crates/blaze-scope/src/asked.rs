@@ -37,6 +37,8 @@ use crate::task::{Held, Lack, MacroBody, MacroSrc, Own, Records, answer};
 const MAGIC: [u8; 4] = *b"BZRL";
 /// 3: an incomplete walk cannot replay as a miss, even on the unchanged-exports fast path.
 const VERSION: u32 = 3;
+/// Tag and namespace with padding, name length, module key and answer digest.
+const QUESTION_BYTES: usize = 4 + 4 + 32 + 32;
 /// The domain every answer digest is hashed in; its context key is derived once.
 static ANSWER: Domain = Domain::new("blaze-scope question answer 2");
 
@@ -168,12 +170,12 @@ impl<'a> Asked<'a> {
     }
 
     pub(crate) fn push(&self, question: Question<'a>) {
-        let node: *mut AskedNode<'a> = self.alloc.alloc_val(AskedNode { question, next: ptr::null_mut() });
+        let node = self.alloc.alloc_val(AskedNode { question, next: ptr::null_mut() });
         let mut head = self.head.load(Ordering::Acquire);
         loop {
-            // SAFETY: `node` is this worker's alone until the exchange below publishes it.
-            unsafe { (*node).next = head };
-            match self.head.compare_exchange_weak(head, node, Ordering::Release, Ordering::Acquire) {
+            // Only a successful exchange publishes the node. Never touch it again then.
+            node.next = head;
+            match self.head.compare_exchange_weak(head, ptr::from_mut(node), Ordering::Release, Ordering::Acquire) {
                 Ok(_) => return,
                 Err(now) => head = now,
             }
@@ -186,7 +188,8 @@ impl<'a> Asked<'a> {
         let mut at = self.head.into_inner();
         while !at.is_null() {
             // SAFETY: every non-null pointer in the list is a published node of the arena `'a`,
-            // written before its `Release` publish; `self` is owned here, so no push races.
+            // written before its `Release` publish. The arena keeps each node aligned and live
+            // without reuse, and consuming `self` requires all worker borrows to have ended.
             let node = unsafe { &*at };
             out.push(node.question);
             at = node.next;
@@ -349,7 +352,12 @@ pub(crate) fn facts_digest(facts: CrateFacts<'_>, alloc: Alloc<'_>) -> ContentId
         Some(k) => h.update(&[1]).id(&k.0),
     };
     let feed = |h: &mut Hasher, keys: Reaches<'_>| {
-        h.update(&count(keys.len()).to_le_bytes());
+        // Preserve the record digest for all encodable counts. A larger in-memory
+        // set has an eight-byte prefix, distinct modulo the 32-byte key width.
+        match u32::try_from(keys.len()) {
+            Ok(n) => h.update(&n.to_le_bytes()),
+            Err(_) => h.update(&keys.len().to_le_bytes()),
+        };
         for k in keys.iter() {
             h.id(&k.0);
         }
@@ -382,6 +390,7 @@ fn crate_digest(dep: Dep<'_>, alloc: Alloc<'_>) -> ContentId {
 
 /// Encodes a read-list record containing only `handed` dependency exports digests (no granular
 /// questions), used when a crate's validity depends strictly on its exact dependency exports.
+/// Returns no bytes if the record cannot fit. Even a valid empty list has a header.
 pub fn encode_handed<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], alloc: Alloc<'b>) -> GuardedVec<'b, u8> {
     encode(here, handed, &[], alloc)
 }
@@ -403,19 +412,25 @@ fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked
     asked.0.sort_unstable();
     dedup_sorted(&mut asked.0);
     let asked = asked.0.as_slice();
-    let mut out = GuardedVec::with_capacity_in(48 + handed.len() * 64 + asked.len() * 80, alloc);
+    // Refuse the whole record before writing a header. A truncated question list
+    // could otherwise be accepted by the unchanged-exports fast path.
+    let Some((n_handed, n_asked, size)) = record_size(handed.len(), asked.len(), asked.iter().map(|q| q.name.len())) else {
+        return GuardedVec::new_in(alloc);
+    };
+    let mut out = GuardedVec::with_capacity_in(size, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&here.0.0);
-    out.extend_from_slice(&count(handed.len()).to_le_bytes());
+    out.extend_from_slice(&n_handed.to_le_bytes());
     for (key, digest) in handed.iter() {
         out.extend_from_slice(&key.0.0);
         out.extend_from_slice(&digest.0);
     }
-    out.extend_from_slice(&count(asked.len()).to_le_bytes());
+    out.extend_from_slice(&n_asked.to_le_bytes());
     for q in asked.iter() {
         out.extend_from_slice(&[q.kind as u8, q.ns, 0, 0]);
-        out.extend_from_slice(&count(q.name.len()).to_le_bytes());
+        let Ok(len) = u32::try_from(q.name.len()) else { return GuardedVec::new_in(alloc) };
+        out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&q.module.0.0);
         out.extend_from_slice(&q.answer.0);
         out.extend_from_slice(q.name.as_bytes());
@@ -423,8 +438,16 @@ fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked
     out
 }
 
-fn count(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or_else(|_| panic!("a read list of {n} entries is past u32 (rule 18: the cap)"))
+fn record_size(handed: usize, asked: usize, names: impl Iterator<Item = usize>) -> Option<(u32, u32, usize)> {
+    let (Ok(n_handed), Ok(n_asked)) = (u32::try_from(handed), u32::try_from(asked)) else { return None };
+    let mut size = 48usize.checked_add(handed.checked_mul(64)?)?.checked_add(asked.checked_mul(QUESTION_BYTES)?)?;
+    for len in names {
+        if u32::try_from(len).is_err() {
+            return None;
+        }
+        size = size.checked_add(len)?;
+    }
+    isize::try_from(size).is_ok().then_some((n_handed, n_asked, size))
 }
 
 /// Why a read list record was not read.
@@ -519,6 +542,10 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
             moved.push(key.prefix());
         }
     }
+    let n = r.u32("the question count")?;
+    if n > (bytes.len() - r.at) / QUESTION_BYTES {
+        return Err(ReadListError::Short("the questions"));
+    }
     // Version 2 has the same layout but used the miss tag for a failed Lookup.
     // Replay those questions once even if every handed digest stayed the same.
     if moved.is_empty() && version == VERSION as usize {
@@ -526,7 +553,6 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
     }
     let built = Built { crates: &slots, by_prefix: &by_prefix, asked: None };
     let check = Check { built: &built, alloc };
-    let n = r.u32("the question count")?;
     for _ in 0..n {
         let at = r.at;
         let head = r.take(4, "a question's kind")?;
@@ -538,7 +564,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
         let was = r.id("a question's answer")?;
         let at = r.at;
         let name = core::str::from_utf8(r.take(len, "a question's name")?).map_err(|_| ReadListError::NotUtf8 { at })?;
-        let prefix = module.0.0[..8].try_into().unwrap_or([0; 8]);
+        let prefix = module.crate_prefix();
         // Only a crate whose exports moved can answer otherwise; a lookup walks globs into any.
         if kind != Kind::Lookup && !moved.contains(&prefix) {
             continue;
@@ -760,12 +786,21 @@ mod dep_read_tests {
 
     #[test]
     fn replay_rejects_overflowing_ranges_and_impossible_counts() {
+        assert_eq!(record_size(1, 1, core::iter::once(5)), Some((1, 1, 189)));
+        assert!(record_size(usize::MAX, 0, core::iter::empty()).is_none());
+        assert!(record_size(0, usize::MAX, core::iter::empty()).is_none());
+        assert!(record_size(0, 1, core::iter::once(usize::MAX)).is_none());
         let mut cursor = Bytes { bytes: &[0], at: 1 };
         assert!(matches!(cursor.take(usize::MAX, "name"), Err(ReadListError::Short("name"))));
         assert_eq!(cursor.at, 1);
 
         let heap = blaze_own::testing::heap();
         let mut read = encode_handed(CrateItemKey(key(1, 0).0), &[], heap.alloc());
+        read[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            check(&read, &|_| panic!("no handed crates"), heap.alloc()),
+            Err(ReadListError::Short("the questions"))
+        ));
         read[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             check(&read, &|_| panic!("invalid count reached dependency lookup"), heap.alloc()),

@@ -42,7 +42,7 @@ use blaze_surface::{AttrKind, ItemDetail, RecordBytes};
 
 use crate::guarded::{GuardedVec, guard};
 use crate::resolve::CrateNames;
-use crate::task::{SplitTop, args, head, prelude_attr, strip_attr};
+use crate::task::{SplitTop, args, head, prelude_attr, skip_attr_trivia, strip_attr};
 
 pub const MAGIC: [u8; 4] = *b"BZTS";
 const VERSION: u32 = 1;
@@ -128,7 +128,10 @@ impl TestsRecordError {
             | TestsRecordError::TestAndBench { item }
             | TestsRecordError::NotAFreeFn { item }
             | TestsRecordError::Form { item, .. } => Some(*item),
-            _ => None,
+            TestsRecordError::NotATestUnit { .. } | TestsRecordError::TooBig { .. }
+            | TestsRecordError::NoOutline { .. } | TestsRecordError::Unaligned
+            | TestsRecordError::NotThisRecord | TestsRecordError::Short { .. }
+            | TestsRecordError::Row { .. } => None,
         }
     }
 }
@@ -315,7 +318,14 @@ fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecord
         }
     }
 
-    let of = |s: (u32, u32)| &strings[s.0 as usize..(s.0 + s.1) as usize];
+    // Check the complete string pool before adding any offset and length in the sort.
+    let strings_len = u32_of(strings.len(), "the strings")?;
+    let rows_end = found.0.len().checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
+        .ok_or(TestsRecordError::TooBig { what: "the rows" })?;
+    let padded = rows_end.checked_add(strings.len()).and_then(|n| n.checked_add(ALIGN - 1))
+        .map(|n| n & !(ALIGN - 1)).filter(|&n| n <= isize::MAX as usize)
+        .ok_or(TestsRecordError::TooBig { what: "the padded record" })?;
+    let of = |s: (u32, u32)| &strings[s.0 as usize..s.0 as usize + s.1 as usize];
     found.0.sort_unstable_by(|a, b| of(a.path).cmp(of(b.path)).then(a.key.cmp(&b.key)));
     let found = found.0.as_slice();
 
@@ -323,8 +333,8 @@ fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecord
     out.extend_from_slice(&MAGIC);
     put32(&mut out, VERSION);
     put32(&mut out, u32_of(found.len(), "a unit's tests")?);
-    put32(&mut out, u32_of(HEADER + found.len() * ROW, "the rows")?);
-    put32(&mut out, u32_of(strings.len(), "the strings")?);
+    put32(&mut out, u32_of(rows_end, "the rows")?);
+    put32(&mut out, strings_len);
     out.resize(KEY_AT, 0);
     out.extend_from_slice(&names.key.0.0);
     for t in found.iter() {
@@ -334,7 +344,7 @@ fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecord
         }
     }
     out.extend_from_slice(&strings);
-    out.resize(out.len().next_multiple_of(ALIGN), 0);
+    out.resize(padded, 0);
     Ok(TestsSection { bytes: out, refused, duplicated })
 }
 
@@ -343,7 +353,7 @@ fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecord
 /// an item that is no test.
 fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) -> Result<Option<(Found, bool)>, TestsRecordError> using alloc: Alloc<'_> {
     let key = &key;
-    let (it, at) = &names.tables.texts[key];
+    let (it, at) = names.tables.texts.get(key).ok_or(TestsRecordError::NoOutline { item: *key })?;
     let (text, outline) = names.outline_at(*at).ok_or(TestsRecordError::NoOutline { item: *key })?;
     let entry = outline.items().get(it.item.0 as usize).ok_or(TestsRecordError::NoOutline { item: *key })?;
     if !matches!(entry.detail, ItemDetail::Fn { .. }) {
@@ -352,7 +362,7 @@ fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) 
     {
         // What the function's attributes say, a true `cfg_attr`'s attributes in its place, in
         // order (a work list: the stack holds the attributes still to read, next on top).
-        let (mut test, mut bench) = (0u32, 0u32);
+        let (mut test, mut bench) = (false, false);
         let mut twice = false;
         let mut flags = 0u32;
         let (mut expected, mut reason) = ((0u32, 0u32), (0u32, 0u32));
@@ -364,8 +374,10 @@ fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) 
             }
             stack.push(strip_attr(entry.text(text, attr.range)));
             while let Some(content) = stack.pop() {
+                // head skips comments too. Slice the same text even if a comment contains UTF-8.
+                let content = skip_attr_trivia(content);
                 let path = head(content);
-                let rest = content[path.len()..].trim();
+                let rest = content.strip_prefix(path).ok_or(TestsRecordError::Form { item: *key, attr: "path" })?.trim();
                 match prelude_attr(path) {
                     "cfg_attr" => {
                         let mut parts = SplitTop::new(args(content));
@@ -383,12 +395,12 @@ fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) 
                     "unsafe" => stack.push(args(content).trim()),
                     // A bare name after a marker of its kind: rustc's duplicated attribute.
                     "test" => {
-                        twice |= test > 0 && path.trim() == "test";
-                        test += 1;
+                        twice |= test && path.trim() == "test";
+                        test = true;
                     }
                     "bench" => {
-                        twice |= bench > 0 && path.trim() == "bench";
-                        bench += 1;
+                        twice |= bench && path.trim() == "bench";
+                        bench = true;
                     }
                     "ignore" => {
                         flags |= IGNORE;
@@ -423,20 +435,21 @@ fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) 
                 }
             }
         }
-        if test + bench == 0 {
+        if !test && !bench {
             // Its `ignore` or `should_panic` strings, if any, are no test's: the caller takes
             // them back out.
             return Ok(None);
         }
-        if test > 0 && bench > 0 {
+        if test && bench {
             return Err(TestsRecordError::TestAndBench { item: *key });
         }
         if let Some(parent) = entry.parent {
-            if !matches!(outline.item(parent).detail, ItemDetail::Mod { .. }) {
+            let parent = outline.items().get(parent.at()).ok_or(TestsRecordError::NoOutline { item: *key })?;
+            if !matches!(parent.detail, ItemDetail::Mod { .. }) {
                 return Err(TestsRecordError::NotAFreeFn { item: *key });
             }
         }
-        if bench > 0 {
+        if bench {
             flags |= BENCH;
         }
         // `module::name`: the module's path without the crate's name before it.
@@ -587,7 +600,7 @@ impl<'a> TestsRecord<'a> {
         }
         match self.row(low)? {
             Some(found) if found.path == path => Ok(Some(found)),
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
     }
 }

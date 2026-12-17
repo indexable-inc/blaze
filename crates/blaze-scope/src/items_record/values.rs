@@ -123,7 +123,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>]) -> Result
         };
         spans.0.push((state, u32_of(start, "the value table's text")?, u32_of(text.len() - start, "a value row's text")?));
     }
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the value table")?;
     let count = u32_of(order.len(), "the value table's rows")?;
     for (&(item, attr, _), &(state, start, len)) in order.iter().zip(spans.0.iter()) {

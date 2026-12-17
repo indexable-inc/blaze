@@ -165,6 +165,10 @@ impl<'o> ModulesSide<'o> {
 
     /// The chain of `module` (a module a row is written in), itself first.
     pub fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
+        // The caller owns the public row vector and can truncate it.
+        if self.rows.len() != self.headers.len() {
+            return None;
+        }
         let i = self.chains.binary_search_by_key(&module, |c| self.rows[c.row as usize].module).ok()?;
         let start = if i == 0 { 0 } else { self.chains[i - 1].end };
         Some(&self.ancestors[start as usize..self.chains[i].end as usize])
@@ -508,19 +512,19 @@ impl BlocksTally {
     }
 
     pub fn add(&mut self, o: BlocksTally) {
-        self.crates += o.crates;
-        self.differ += o.differ;
-        self.failed += o.failed;
-        self.held += o.held;
-        self.solved += o.solved;
-        self.refused += o.refused;
-        self.modules_rows += o.modules_rows;
-        self.bodies_rows += o.bodies_rows;
-        self.only_modules += o.only_modules;
-        self.only_modules_refused += o.only_modules_refused;
-        self.only_bodies += o.only_bodies;
-        self.differ_rows += o.differ_rows;
-        self.modules_made += o.modules_made;
+        self.crates = self.crates.saturating_add(o.crates);
+        self.differ = self.differ.saturating_add(o.differ);
+        self.failed = self.failed.saturating_add(o.failed);
+        self.held = self.held.saturating_add(o.held);
+        self.solved = self.solved.saturating_add(o.solved);
+        self.refused = self.refused.saturating_add(o.refused);
+        self.modules_rows = self.modules_rows.saturating_add(o.modules_rows);
+        self.bodies_rows = self.bodies_rows.saturating_add(o.bodies_rows);
+        self.only_modules = self.only_modules.saturating_add(o.only_modules);
+        self.only_modules_refused = self.only_modules_refused.saturating_add(o.only_modules_refused);
+        self.only_bodies = self.only_bodies.saturating_add(o.only_bodies);
+        self.differ_rows = self.differ_rows.saturating_add(o.differ_rows);
+        self.modules_made = self.modules_made.saturating_add(o.modules_made);
     }
 
     /// Whether every crate ran and agreed.
@@ -535,7 +539,7 @@ impl fmt::Display for BlocksTally {
             f,
             "block scopes differential: {} of {} crate(s) differ, {} did not run; bodies held {}, solved {}, refused {}; impls modules {} bodies {}, only-modules {} (of refused bodies {}), only-bodies {}, differ {}; modules made for body solves: {}; bodies: {}",
             self.differ,
-            self.crates + self.failed,
+            self.crates.saturating_add(self.failed),
             self.failed,
             self.held,
             self.solved,

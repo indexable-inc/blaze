@@ -72,7 +72,7 @@ use crate::task::joined;
 use crate::task::ExpandPart;
 pub use crate::task::{AttrOrder, ProcExport};
 use crate::task::{Attrs, walk_rows};
-use crate::tree_record::{TreeEnum, TreeModule, TreeRecord};
+use crate::tree_record::{TreeEnum, TreeModule, TreeRecord, TreeRecordError};
 use crate::task::{ProcAttr, ProcDecls};
 use blaze_surface::ProcKind;
 use crate::{NameAnswer, Node, Passed, Resolved, ScopeFacts};
@@ -476,8 +476,9 @@ impl<'a> Tables<'a> {
             self.join_members(owner, list);
         }
         self.values.extend(values);
-        for (ord, entry) in proc_harness.into_iter().enumerate() {
-            self.proc_harness.push((at, ord as u32, entry));
+        // Each entry comes from a distinct item of this u32-indexed outline.
+        for (entry, ord) in proc_harness.into_iter().zip(0u32..) {
+            self.proc_harness.push((at, ord, entry));
         }
         self.ctors.extend(ctors.into_iter().map(|k| (k, ())));
         self.macros.extend(macros);
@@ -777,7 +778,8 @@ pub const EAGER_DEPTH: usize = 8;
 /// Why a module a macro wrote is not made.
 #[derive(Clone, Copy, Debug)]
 pub enum MadeNote<'a> {
-    /// More than [`MAX_MADE_MODULES`] in the crate.
+    /// More than [`MAX_MADE_MODULES`] in the crate, a nested module or block
+    /// past its depth limit, or a block whose offsets cannot fit in u32.
     TooMany,
     /// Its parent module has no place (no directory to find its file in).
     NoPlace,
@@ -1204,6 +1206,8 @@ impl<'a> Names<'a> {
         &self.crates
     }
 
+    /// Requires a crate index from this graph. For untrusted indices use
+    /// `names.crates().get(index)` before reading the edition or root.
     pub fn krate(&self, krate: usize) -> &'a CrateNames<'a> {
         self.crates[krate]
     }
@@ -1245,22 +1249,23 @@ impl<'a> Names<'a> {
 
     /// Every item with text of `krate`: its key, its module, its place.
     pub fn items(&self, krate: usize) -> impl Iterator<Item = (ItemKey, ItemKey, Place)> + '_ {
-        self.crates[krate].tables.texts.iter().map(move |(&key, (text, at))| (key, text.module, Place { krate, at: *at, item: text.item }))
+        self.crates.get(krate).into_iter().flat_map(|c| c.tables.texts.iter()).map(move |(&key, (text, at))| (key, text.module, Place { krate, at: *at, item: text.item }))
     }
 
     /// Every module of `krate`: the walked ones in walk order, then those macros wrote.
     pub fn modules(&self, krate: usize) -> impl Iterator<Item = ModuleAt<'_>> + '_ {
-        let c = self.crates[krate];
-        let walked = c.tree.modules.iter().map(move |m| ModuleAt {
-            origin: ModuleOrigin::Named,
-            key: m.key,
-            parent: m.parent.map(|p| c.tree.modules[p].key),
-            path: m.path.as_str(),
-            at: At::File(m.file),
-            item: m.item,
-        });
-        let made = c.made.iter().map(|(&key, m)| ModuleAt { origin: m.origin, key, parent: m.info.parent, path: m.path, at: m.at, item: m.item });
-        walked.chain(made)
+        self.crates.get(krate).into_iter().flat_map(|&c| {
+            let walked = c.tree.modules.iter().map(move |m| ModuleAt {
+                origin: ModuleOrigin::Named,
+                key: m.key,
+                parent: m.parent.map(|p| c.tree.modules[p].key),
+                path: m.path.as_str(),
+                at: At::File(m.file),
+                item: m.item,
+            });
+            let made = c.made.iter().map(|(&key, m)| ModuleAt { origin: m.origin, key, parent: m.info.parent, path: m.path, at: m.at, item: m.item });
+            walked.chain(made)
+        })
     }
 
     pub fn macro_src(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
@@ -1278,7 +1283,7 @@ impl<'a> Names<'a> {
     }
 
     pub fn notes(&self, krate: usize) -> &[NamesNote<'a>] {
-        &self.crates[krate].notes
+        self.crates.get(krate).map(|c| c.notes.as_slice()).unwrap_or(&[])
     }
 
     /// Best-effort probe for examples and external tests. `None` includes refused reads.
@@ -1356,7 +1361,7 @@ impl<'a> Names<'a> {
 
     fn resolved_item(&self, module: ItemKey, ns: Namespace, len: usize, found: crate::names::Resolved) -> Result<ItemAt<'a>, PathError> {
         let def = found.whole(len).ok_or(PathError { module, at: found.consumed, why: Why::NotAModule })?;
-        let krate = self.crate_of(def.key).ok_or(PathError { module, at: len - 1, why: Why::NotRead { module: def.key, layer: Unheld::Step } })?;
+        let krate = self.crate_of(def.key).ok_or(PathError { module, at: len.saturating_sub(1), why: Why::NotRead { module: def.key, layer: Unheld::Step } })?;
         let macro_src = match ns {
             Namespace::Macros => self.macro_src(def.key),
             Namespace::Types | Namespace::Values => None,
@@ -1377,7 +1382,7 @@ impl<'a> Names<'a> {
 
     pub(crate) fn definition_at(&self, found: ItemAt<'a>, shape: CallShape, alloc: Alloc<'a>) -> Result<MacroDefinition<'a>, MacroDefError<'a>> {
         let Some(src) = found.macro_src else { return Err(MacroDefError::NoSource { def: found.def, krate: found.krate }) };
-        let owner = self.crates[found.krate];
+        let owner = self.crates.get(found.krate).ok_or(MacroDefError::NoSource { def: found.def, krate: found.krate })?;
         definition_of(src, owner.key, owner.proc_key, owner.edition, shape, alloc).map_err(MacroDefError::Refused)
     }
 }
@@ -1723,11 +1728,14 @@ impl<'a> FileSet<'a> {
         FileSet { base, base_index: Some(base_index), files: GuardedVec::new_in(alloc), index: HashMap::new_in(alloc), alloc }
     }
 
-    fn add(&mut self, file: &'a SourceFile<'a>) -> u32 {
-        let at = u32::try_from(self.base.len() + self.files.len()).expect("a crate's files are counted in u32");
+    fn add(&mut self, file: &'a SourceFile<'a>) -> Result<u32, TreeRecordError> {
+        let at = self.base.len().checked_add(self.files.len())
+            .and_then(|i| u32::try_from(i).ok())
+            .filter(|&i| i != u32::MAX)
+            .ok_or(TreeRecordError::TooLong { what: "crate files" })?;
         self.files.push(file);
         self.index.insert(file.path, at);
-        at
+        Ok(at)
     }
 
     /// File `i`: the base's below its length, then this solve's own.
@@ -1827,21 +1835,22 @@ pub fn record_files_from_text<'a, 's>(
 }
 
 #[cfg(feature = "records")]
-fn record_paths<'a>(files: &'a [&'a SourceFile<'a>], bump: Bump<'a>) -> &'a FileIndex<'a> {
+fn record_paths<'a>(files: &'a [&'a SourceFile<'a>], bump: Bump<'a>) -> Result<&'a FileIndex<'a>, TreeRecordError> {
+    u32::try_from(files.len()).map_err(|_| TreeRecordError::TooLong { what: "record files" })?;
     // An arbitrary slice may reorder or subset the same files. Only reuse
     // the index for the precise, immutable snapshot that owns it.
     if let Some(paths) = files.last().and_then(|file| file.record_paths).filter(|paths| match paths.snapshot {
         Some(identity) => identity == (files.as_ptr().addr(), files.len()),
         None => files.len() == 1,
     }) {
-        return &paths.index;
+        return Ok(&paths.index);
     }
     // Standalone hosts built from CrateNames have no shared snapshot.
     let mut paths = FileIndex::with_capacity_in(files.len(), bump.alloc());
-    for (i, file) in files.iter().enumerate() {
-        paths.insert(file.path, u32::try_from(i).expect("a crate's files are counted in u32"));
+    for (file, i) in files.iter().zip(0u32..) {
+        paths.insert(file.path, i);
     }
-    bump.alloc_val(paths)
+    Ok(bump.alloc_val(paths))
 }
 
 #[cfg(all(test, feature = "records"))]
@@ -1853,19 +1862,19 @@ fn stretches_borrow_the_same_record_paths_only_for_the_original_slice() {
     let files = record_files_from_text(paths.len(), Edition::E2021, "/pkg", bump, |i| {
         Ok((paths[usize::try_from(i).expect("file index")], "fn f() {}"))
     }).expect("build file snapshot");
-    let index = record_paths(files, bump);
+    let index = record_paths(files, bump).expect("record paths");
     for _ in 0..100 {
-        assert!(core::ptr::eq(index, record_paths(files, bump)));
+        assert!(core::ptr::eq(index, record_paths(files, bump).expect("record paths")));
     }
     assert_eq!(index.get("/pkg/z.rs"), Some(&1));
     let reordered = [files[1], files[0], files[2]];
-    assert_eq!(record_paths(&reordered, bump).get("/pkg/z.rs"), Some(&0));
-    let suffix = record_paths(&files[1..], bump);
+    assert_eq!(record_paths(&reordered, bump).expect("record paths").get("/pkg/z.rs"), Some(&0));
+    let suffix = record_paths(&files[1..], bump).expect("record paths");
     assert_eq!(suffix.get("/pkg/lib.rs"), None);
     assert_eq!(suffix.get("/pkg/a.rs"), Some(&1));
     let other = record_files_from_text(1, Edition::E2021, "/pkg", bump, |_| Ok(("/pkg/a.rs", "")))
         .expect("independent snapshot");
-    assert_eq!(record_paths(other, bump).get("/pkg/a.rs"), Some(&0));
+    assert_eq!(record_paths(other, bump).expect("record paths").get("/pkg/a.rs"), Some(&0));
 }
 
 /// A record's bytes copied to blocks aligned as blaze-format reads them in place.
@@ -1920,10 +1929,10 @@ pub fn aligned<'a>(bytes: &[u8], alloc: Bump<'a>) -> &'a [u8] {
         block[..chunk.len()].copy_from_slice(chunk);
         Block(block)
     }));
-    // SAFETY: `Block` is `repr(C)` around `[u8; 16]`, so `blocks` is `16 * len` initialized
-    // bytes with no padding, borrowed for `'a` and never written again.
-    let all: &'a [u8] = unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), blocks.len() * 16) };
-    &all[..bytes.len()]
+    // SAFETY: repr(C, align(16)) Block holds exactly 16 initialized bytes.
+    // One arena slice contains ceil(bytes.len()/16) blocks, so the original
+    // length excludes only final padding. The slice stays immutable for 'a.
+    unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), bytes.len()) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2366,10 +2375,15 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     // The `link_name`/`export_name` values written as macro calls, each expanded at its item's
     // place over the finished names (crate::attr_values), by the host a call there has: its
     // file, its module's path, the crate's environment (and its build script's outputs).
-    let host_of = |site: &crate::attr_values::ValueSite<'a>| {
-        let file: &'a SourceFile<'a> = names.files.get(site.loc.file as usize).copied().unwrap_or_else(|| {
-            panic!("crate `{}`: a `#[{}]` value's file {} is none of the crate's {} files", input.name, site.attr, site.loc.file, names.files.len())
+    if names.tables.values.iter().any(|site| u32_to_usize(site.loc.file) >= names.files.len()) {
+        return Err(NamesError::TreeRecord {
+            krate: input.name,
+            error: TreeRecordError::Malformed { what: "attribute value file index" },
         });
+    }
+    // value_rows visits a sorted copy of exactly the sites checked above.
+    let host_of = |site: &crate::attr_values::ValueSite<'a>| {
+        let file = names.files[u32_to_usize(site.loc.file)];
         let in_body = names.made.get(&site.module).is_some_and(|it| it.in_body);
         Host {
             cfg: &names.cfg,
@@ -2578,8 +2592,9 @@ impl<'a> ReadTree<'a> {
     pub fn of(c: &'a CrateNames<'a>, bump: Bump<'a>) -> Result<ReadTree<'a>, crate::tree_record::TreeRecordError> {
         let alloc = bump.alloc();
         let mut files: FileIndex<'a> = HashMap::new_in(alloc);
-        for (i, f) in c.files.iter().enumerate() {
-            files.insert(f.path, u32::try_from(i).expect("a crate's files are counted in u32"));
+        u32::try_from(c.files.len()).map_err(|_| TreeRecordError::TooLong { what: "crate files" })?;
+        for (f, i) in c.files.iter().zip(0u32..) {
+            files.insert(f.path, i);
         }
         let files: &'a FileIndex<'a> = bump.alloc_val(files);
         Ok(ReadTree { names: c, record: TreeRecord::read(c.tree_record, alloc)?, files })
@@ -2636,7 +2651,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     let files = if whole_tree {
         let mut files = FileSet::new_in(alloc);
         for &f in c.files.iter() {
-            files.add(f);
+            files.add(f).map_err(|error| BodySolveError::TreeRecord { body: at, error })?;
         }
         files
     } else {
@@ -2745,6 +2760,9 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     macros.dedup();
     let questions = asked.take();
     let deps = crate::asked::encode(c.key, &[], &questions, alloc);
+    if deps.is_empty() {
+        return Err(BodySolveError::Dependencies { body: at, why: "dependency read list exceeds the record format" });
+    }
     let Run {
         files: _,
         tables,
@@ -2870,7 +2888,7 @@ impl<'a> RecordHost<'a> {
     ) -> Result<RecordHost<'a>, crate::tree_record::TreeRecordError> {
         let alloc = bump.alloc();
         let record = TreeRecord::read(tree_bytes, alloc)?;
-        let file_index = record_paths(files, bump);
+        let file_index = record_paths(files, bump)?;
         let expansion_reads = core::cell::RefCell::new(HashMap::new_in(alloc));
         Ok(RecordHost { names, items, tree: record, expansions, expansion_reads, files, file_index })
     }
@@ -3135,7 +3153,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     let files = if whole_tree {
         let mut files = FileSet::new_in(alloc);
         for &f in host.files.iter() {
-            files.add(f);
+            files.add(f).map_err(|error| BodySolveError::TreeRecord { body: at, error })?;
         }
         files
     } else {
@@ -3237,6 +3255,9 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     macros.dedup();
     let questions = asked.take();
     let deps = crate::asked::encode(krate_key, &[], &questions, alloc);
+    if deps.is_empty() {
+        return Err(BodySolveError::Dependencies { body: at, why: "dependency read list exceeds the record format" });
+    }
     let Run {
         files: _,
         tables,
@@ -3321,7 +3342,8 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let root_outline = root_outlines
         .pop()
         .ok_or(NamesError::OutlineCount { krate: input.name, files: 1, outlines: 0 })?;
-    let root_file = set.add(file_of(input.root, root_text, root_outline, input.shown_from, bump));
+    let root_file = set.add(file_of(input.root, root_text, root_outline, input.shown_from, bump))
+        .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
     let cfg_version = file_enables_feature(cfg, &set.at(usize::try_from(root_file).unwrap_or(0)).outline, root_text, "cfg_version", alloc);
     let cfg_with_version = if cfg_version {
         Some(Cfg::from_atoms(cfg.atoms(), alloc).with_cfg_version(true))
@@ -3361,7 +3383,8 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
             return Err(NamesError::OutlineCount { krate: input.name, files: read.len(), outlines: outlines.len() });
         }
         for (&(path, text), outlined) in read.iter().zip(outlines) {
-            set.add(file_of(path, text, outlined, input.shown_from, bump));
+            set.add(file_of(path, text, outlined, input.shown_from, bump))
+                .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
         }
     }
     let tree = walked.ok_or(NamesError::WalkUnbounded { krate: input.name })?;
@@ -3542,7 +3565,8 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
                 let outlined = file_outlines
                     .pop()
                     .ok_or(NamesError::OutlineCount { krate: input.name, files: 1, outlines: 0 })?;
-                set.add(file_of(m.file, text, outlined, input.shown_from, bump));
+                set.add(file_of(m.file, text, outlined, input.shown_from, bump))
+                    .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
             }
         }
     }
@@ -3655,7 +3679,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
         let found = with alloc = alloc {
             macros_by_module(&outside.tables.macros)
         };
-        if outside.at.iter().any(|&i| found.0.get(&tree.modules[i].key).copied().unwrap_or(0) != record.modules[i].macros) {
+        if outside.at.iter().any(|&i| found.0.get(&tree.modules[i].key).copied().unwrap_or(0) != u32_to_usize(record.modules[i].macros)) {
             // A module's macros moved under the record: its inputs moved.
             return Ok(None);
         }
@@ -3720,14 +3744,14 @@ fn members_moved<'a>(krate: CrateItemKey, tree: &Tree<'a, 'a>, low: &Lowering<'a
         if d.mods.len() != row.lines.len() || d.mods.iter().zip(row.lines.iter()).any(|(c, l)| (c.module, c.macro_use) != *l) {
             return true;
         }
-        let mut exported = 0u32;
+        let mut exported = 0usize;
         for r in d.macro_rules.iter().filter(|r| r.export) {
             exported += 1;
             if exports.binary_search(&(r.name, r.def, r.shapes)).is_err() {
                 return true;
             }
         }
-        if exported != row.exports {
+        if exported != u32_to_usize(row.exports) {
             return true;
         }
         // Its enums and their variants: what the record answers a solve that does not lower it.
@@ -3746,11 +3770,11 @@ fn members_moved<'a>(krate: CrateItemKey, tree: &Tree<'a, 'a>, low: &Lowering<'a
     let defined = with alloc = alloc {
         macros_by_module(&low.tables.macros)
     };
-    low.at.iter().any(|&i| defined.0.get(&tree.modules[i].key).copied().unwrap_or(0) != record.modules[i].macros)
+    low.at.iter().any(|&i| defined.0.get(&tree.modules[i].key).copied().unwrap_or(0) != u32_to_usize(record.modules[i].macros))
 }
 
 /// How many macros each module's own text defines, by the lowered macro table.
-fn macros_by_module<'a, 'b>(macros: &HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>) -> Guarded<'b, Map<ItemKey, u32>> using alloc: Alloc<'b> {
+fn macros_by_module<'a, 'b>(macros: &HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>) -> Guarded<'b, Map<ItemKey, usize>> using alloc: Alloc<'b> {
     let mut defined = guard(Map::new(), alloc);
     for m in macros.values() {
         *defined.0.entry(m.module).or_insert(0) += 1;
@@ -3788,7 +3812,7 @@ fn tree_record_of<'a>(
         };
         modules.push(TreeModule {
             key: m.key,
-            parent: m.parent.map(|p| p as u32),
+            parent: m.parent.map(u32::try_from).transpose().map_err(|_| TreeRecordError::TooLong { what: "module parent" })?,
             name: m.name,
             file: f.path,
             item: m.item.map(|it| it.0),
@@ -3800,15 +3824,17 @@ fn tree_record_of<'a>(
             lines,
             rows,
             file_attrs,
-            exports: exports as u32,
-            macros: defined.0.get(&m.key).copied().unwrap_or(0),
+            exports: u32::try_from(exports).map_err(|_| TreeRecordError::TooLong { what: "macro exports" })?,
+            macros: u32::try_from(defined.0.get(&m.key).copied().unwrap_or(0))
+                .map_err(|_| TreeRecordError::TooLong { what: "macro definitions" })?,
         });
     }
     let mut tree_enums: GuardedVec<'a, TreeEnum<'a>> = GuardedVec::new_in(alloc);
     for (i, m) in tree.modules.iter().enumerate() {
         if let Some((_, d)) = decls.get(&m.key) {
             for (key, variants) in module_enums(&d.0, enums) {
-                tree_enums.push(TreeEnum { key, module: i as u32, variants: GuardedVec::from_slice_in(variants, alloc) });
+                let module = u32::try_from(i).map_err(|_| TreeRecordError::TooLong { what: "enum module" })?;
+                tree_enums.push(TreeEnum { key, module, variants: GuardedVec::from_slice_in(variants, alloc) });
             }
         }
     }
@@ -4121,6 +4147,11 @@ enum BlocksAt {
 }
 
 fn body_writes(text: &str, scratch: Alloc<'_>) -> bool {
+    // Keep an oversized body for prepare_block to refuse. A failed scan
+    // cannot prove that a body has no nested items.
+    if u32::try_from(text.len()).is_err() {
+        return true;
+    }
     let nested = with alloc = scratch { blaze_zir::nested::scan(text) };
     nested.end == blaze_zir::nested::NestedEnd::Whole && nested.writes()
 }
@@ -4445,7 +4476,8 @@ impl<'a> RunFiles<'a> {
         } else {
             true
         };
-        let Ok(at) = u32::try_from(initial_len + added.len()) else { return None };
+        let Ok(at) = u32::try_from(initial_len.checked_add(added.len())?) else { return None };
+        if at == u32::MAX { return None }
         added.push(file);
         if publish {
             self.added_index.insert(shard, file.path, at);
@@ -4570,7 +4602,7 @@ impl<'a> RunTables<'a> {
                 rest.join_members(owner, list);
             }
             rest.values.extend(values);
-            for (ord, entry) in (0u32..).zip(proc_harness) {
+            for (entry, ord) in proc_harness.into_iter().zip(0u32..) {
                 rest.proc_harness.push((at, ord, entry));
             }
             rest.ctors.extend(ctors.into_iter().map(|k| (k, ())));
@@ -6841,7 +6873,9 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
     let mut prev: Option<TokenKind> = None;
     let mut at = 0;
     // The words written so far: `$crate` as `crate` is one, as `$crate` two (`$`, `crate`).
-    let mut word = 0u32;
+    // A single stream token can write two words. Only positions representable
+    // by the nested input map get an index, the others remain unplaced.
+    let mut word = 0usize;
     fn note_word<W: Extend<Option<u32>>>(words: &mut Option<&mut W>, at: Option<u32>) {
         if let Some(words) = words {
             words.extend(core::iter::once(at));
@@ -6849,8 +6883,8 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
     }
     // Groups open now; the depth a definition's body opened at while inside one; how far the
     // tokens read so far are into `macro_rules ! name` (1, 2, 3) or `macro name` (4, 5).
-    let mut depth = 0u32;
-    let mut in_def: Option<u32> = None;
+    let mut depth = 0usize;
+    let mut in_def: Option<usize> = None;
     let mut def_head = 0u8;
     // True while inside a 2.0 `macro name(...) { ... }` parameter list so the immediately
     // following `{ ... }` body continues the same definition.
@@ -6931,7 +6965,7 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
         }
         let bytes = body.as_bytes();
         let mut i = 0usize;
-        let mut nesting = 0u32;
+        let mut nesting = 0usize;
         while let Some(&b) = bytes.get(i) {
             if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
                 nesting += 1;
@@ -6986,10 +7020,9 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
                     prev = Some(TokenKind::Close(Delim::Bracket));
                 }
                 for k in 0..len {
-                    let w = word + u32::try_from(k).unwrap_or(0);
-                    note_word(&mut words, Some(w));
+                    note_word(&mut words, u32::try_from(word + k).ok());
                 }
-                word += u32::try_from(len).unwrap_or(0);
+                word += len;
                 at += len;
                 continue;
             }
@@ -7041,13 +7074,13 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
         }
         // A `$crate` is one word written as `crate`, two as `$crate` (`$`, `crate`).
         let crate_words = if in_def.is_some() { 2 } else { 1 };
-        note_word(&mut words, Some(word));
+        note_word(&mut words, u32::try_from(word).ok());
         let mut own = 1;
         match token.kind {
             TokenKind::Punct { char: '$', .. } if stream.dollar_crate_len(at) == Some(2) => {
                 at += 1;
                 // The pair's `crate`: the same word(s) as its `$`.
-                note_word(&mut words, Some(word));
+                note_word(&mut words, u32::try_from(word).ok());
                 own = crate_words;
                 root = crate_of(&mut out, dollar(at), in_def.is_some(), &mut def_crate_seen)?;
                 if let Some(rec) = token_rec.as_deref_mut() {
@@ -7081,8 +7114,18 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
                 }
             }
             TokenKind::Literal { kind, suffix_len, .. } => {
-                let split = text.len().saturating_sub(suffix_len as usize);
-                let (body, suffix) = text.split_at(split);
+                let split = text.len().checked_sub(u32_to_usize(suffix_len)).filter(|&i| text.is_char_boundary(i));
+                let (body, suffix) = match split {
+                    Some(i) => text.split_at(i),
+                    None => {
+                        // Malformed suffix metadata cannot describe a Rust suffix.
+                        // Keep the complete literal and require a fresh lex.
+                        if let Some(rec) = token_rec.as_deref_mut() {
+                            rec.needs_lex = true;
+                        }
+                        (text, "")
+                    }
+                };
                 match kind {
                     LitKind::Str => quoted(&mut out, "", 0, '"', body, suffix),
                     LitKind::StrRaw(n) | LitKind::DocStrRaw(n) if !blaze_expand::raw_str_fits(n, body) => {
@@ -7103,7 +7146,7 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
                     LitKind::Integer | LitKind::Float => {
                         // A proc macro can supply a negative number as a single stream
                         // literal. Source lexing sees the minus and the number separately.
-                        own = 1 + u32::from(text.starts_with('-'));
+                        own = 1 + usize::from(text.starts_with('-'));
                         out.push_str(text);
                     }
                     LitKind::Err => out.push_str(text),
@@ -7806,8 +7849,10 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // Its outline, input spans and origins must index the same physical bytes.
     // Match the lexer and BOM handling of blaze-expand's included_tokens.
     if let Some((_, source)) = included {
-        let raw = source.text.strip_prefix('\u{feff}').unwrap_or(source.text);
-        let prefix = u32::try_from(source.text.len() - raw.len()).expect("UTF-8 BOM length");
+        let (raw, prefix) = match source.text.strip_prefix('\u{feff}') {
+            Some(raw) => (raw, 3u32),
+            None => (source.text, 0u32),
+        };
         let spans = match blaze_expand::origin_column::input_places(raw, blaze_expand::origin_column::InputShape::Whole, call_of.site.edition, alloc) {
             Ok(spans) => spans,
             Err(error) => {
@@ -7830,8 +7875,13 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             // The renderer places a paired `$crate` once, at the dollar. Its root
             // must cover the keyword as well, including any intervening trivia.
             let first = u32_to_usize(token);
-            let last = first + expansion.tokens.dollar_crate_len(first).unwrap_or(1) - 1;
-            let (lo, hi) = (spans[first].0, spans[last].1);
+            let width = expansion.tokens.dollar_crate_len(first).unwrap_or(1);
+            let Some(range) = first.checked_add(width).and_then(|end| spans.get(first..end)) else {
+                note(ExpandNote::NestedInput { macro_name: mac.name, error: crate::nested_input::NestedInputError::TooLarge });
+                return None;
+            };
+            // dollar_crate_len returns one or two tokens for a recognized root.
+            let (lo, hi) = (range[0].0, range[width - 1].1);
             let (Some(lo), Some(hi)) = (prefix.checked_add(lo), prefix.checked_add(hi)) else {
                 note(ExpandNote::NestedInput { macro_name: mac.name, error: crate::nested_input::NestedInputError::TooLarge });
                 return None;
@@ -7843,7 +7893,11 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             }
             if let Some((index, _)) = roots.get_mut(root) {
                 if u32_to_usize(*index) == i {
-                    *index = u32::try_from(unique - 1).expect("a placed token index");
+                    let Ok(placed_index) = u32::try_from(unique - 1) else {
+                        note(ExpandNote::NestedInput { macro_name: mac.name, error: crate::nested_input::NestedInputError::TooLarge });
+                        return None;
+                    };
+                    *index = placed_index;
                     root += 1;
                 }
             }
@@ -8180,6 +8234,9 @@ fn prepare_block<'a, 'o>(
 ) -> Option<Result<PreparedBlock<'a, 'o>, NamesNote<'a>>> {
     use crate::expansion_origins::OriginsError;
 
+    if u32::try_from(body.text.len()).is_err() {
+        return Some(Err(NamesNote::Made { name: crate::blocks::BLOCK_MODULE, at: body.loc, note: MadeNote::TooMany }));
+    }
     let nested = with alloc = scratch { blaze_zir::nested::scan(body.text) };
     // An unbalanced body is the parser's error to report; nothing is read from it.
     // A block is a module when it holds an item that makes one (its head is made in the
@@ -8205,8 +8262,14 @@ fn prepare_block<'a, 'o>(
         let of = body.marks.ok_or(OriginsError::Rewritten { what: "a block's module text" })?;
         let call_part = call_part.ok_or(OriginsError::Unplaced { call })?;
         let at = crate::expansion_origins::offset_in(of.text, body.text).ok_or(OriginsError::InputNotInText { call })?;
-        let shifted = GuardedVec::from_iter_in(copies.iter().map(|c| crate::crate_roots::Copied { from: at + c.from, ..*c }), scratch);
         let column_error = |error| OriginsError::Column { call: Some(call), error };
+        let mut shifted = GuardedVec::with_capacity_in(copies.len(), scratch);
+        for c in copies.iter() {
+            let from = at.checked_add(c.from).ok_or_else(|| column_error(blaze_expand::origin_column::ColumnError::TooLarge {
+                at: u32_to_usize(at).saturating_add(u32_to_usize(c.from)),
+            }))?;
+            shifted.push(crate::crate_roots::Copied { from, ..*c });
+        }
         let column = crate::crate_roots::remap(of.column, &shifted, scratch).map_err(column_error)?;
         with alloc = scratch {
             let mut bytes = guard(Vec::from_slice(call_part), scratch);
@@ -8352,7 +8415,9 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
                     let of = body.tokens.or_else(|| deferred_tokens.map(render_tokens))?;
                     let at = crate::expansion_origins::offset_in(of.text, body.text)?;
                     let mut shifted: GuardedVec<'_, crate::crate_roots::Copied> = GuardedVec::with_capacity_in(copies.len(), scratch);
-                    shifted.extend(copies.iter().map(|c| crate::crate_roots::Copied { from: c.from + at, ..*c }));
+                    for c in copies.iter() {
+                        shifted.push(crate::crate_roots::Copied { from: c.from.checked_add(at)?, ..*c });
+                    }
                     Some(of.moved(text, &shifted, bump))
                 })
             };
@@ -8492,7 +8557,8 @@ impl<'a, 'w> EagerDriver<'_, 'a, 'w> {
                 None => (outer, nested, root.len()),
             };
             let Some(call) = calls.get(done) else { return Ok(root) };
-            let path = with alloc = alloc { eager_path_text(input, call.path.start, call.path.end) };
+            let path = with alloc = alloc { eager_path_text(input, call.path.start, call.path.end) }
+                .ok_or_else(|| self.refused("", EagerRefusal::Stream))?;
             if call.kind != NestedKind::FnLike {
                 return Err(self.refused(&path, EagerRefusal::NotACall));
             }
@@ -8539,15 +8605,15 @@ impl<'a, 'w> EagerDriver<'_, 'a, 'w> {
 }
 
 /// The path `stream`'s tokens `start..end` write, as source text (`a::b`).
-fn eager_path_text<'a>(stream: &TokenStream<'_>, start: u32, end: u32) -> GuardedString<'a> using alloc: Alloc<'a> {
+fn eager_path_text<'a>(stream: &TokenStream<'_>, start: u32, end: u32) -> Option<GuardedString<'a>> using alloc: Alloc<'a> {
     let mut out = GuardedString::new_in(alloc);
-    for at in start..end {
-        match stream.tokens()[at as usize].kind {
-            TokenKind::Ident { .. } => out.push_str(stream.text_at(at as usize)),
+    for token in stream.tokens().get(u32_to_usize(start)..u32_to_usize(end))? {
+        match token.kind {
+            TokenKind::Ident { .. } => out.push_str(stream.text_of(token)),
             TokenKind::Punct { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => out.push(':'),
         }
     }
-    out
+    Some(out)
 }
 
 /// The one home of a macro's definition as blaze-expand takes it, from its lowered source:
@@ -8749,14 +8815,14 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
     let alloc = base.alloc;
     let bump = base.bump;
     let top = parent;
-    let mut work: GuardedVec<'_, (ItemKey, ModMade<'a>, Made<'c, 'a>)> = GuardedVec::with_capacity_in(mods.len(), scratch);
-    work.extend(mods.iter().map(|m| (parent, *m, made)));
-    while let Some((parent, m, made)) = work.pop() {
+    let mut work: GuardedVec<'_, (ItemKey, ModMade<'a>, Made<'c, 'a>, usize)> = GuardedVec::with_capacity_in(mods.len(), scratch);
+    work.extend(mods.iter().map(|m| (parent, *m, made, 0)));
+    while let Some((parent, m, made, module_depth)) = work.pop() {
         let note = |note: MadeNote<'a>| run.note(NamesNote::Made { name: m.name, at: m.loc, note });
         if run.made.contains_key(shard_of_item_key(m.key), &m.key) {
             continue;
         }
-        if run.made.len() >= MAX_MADE_MODULES {
+        if module_depth >= crate::MAX_MODULE_DEPTH || run.made.len() >= MAX_MADE_MODULES {
             note(MadeNote::TooMany);
             continue;
         }
@@ -8893,7 +8959,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
         run.made.insert(m_shard, m.key, module);
         run.made_keys.lock().push(m.key);
         for inner in out.mods_made.iter() {
-            work.push((m.key, *inner, fragment_of));
+            work.push((m.key, *inner, fragment_of, module_depth + 1));
         }
         add_lowered(run, m.key, fragment_of.place, None, out);
     }
@@ -8904,6 +8970,9 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
 pub struct FrozenCrateNames<'a>(&'a CrateNames<'a>);
 
 impl<'a> FrozenCrateNames<'a> {
+    /// Borrow for section encoding only. On workers, read the existing slices
+    /// and supply worker-local scratch to encoders. Even cloning a GuardedVec
+    /// may allocate through the original, single-threaded frame.
     #[inline]
     pub fn get(self) -> &'a CrateNames<'a> {
         self.0
@@ -8918,9 +8987,13 @@ impl Clone for FrozenCrateNames<'_> {
     }
 }
 
-// SAFETY: `CrateNames` and every structure reachable from it after resolution completes contains
-// no interior mutability (`Cell`/`RefCell`/`OnceCell`/`UnsafeCell`); readers only borrow `&self`.
+// SAFETY: blaze-cli/src/names.rs lends this reference to scoped encoding jobs
+// after resolution. Their join precedes reset of the frame holding the tables.
+// Moving the borrow does not move an owner or transfer its drop obligation.
 unsafe impl Send for FrozenCrateNames<'_> {}
+// SAFETY: the section jobs use separate destination frames and share only
+// immutable table data. This relies on the get() restriction above: the public
+// CrateNames view itself cannot enforce that workers avoid the source allocator.
 unsafe impl Sync for FrozenCrateNames<'_> {}
 
 impl<'a> CrateNames<'a> {
@@ -8933,25 +9006,29 @@ impl<'a> CrateNames<'a> {
 
 #[cfg(feature = "parallel")]
 struct SharedPreparesInner<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> {
-    /// Lives inside `bump` (created by `Prepares::new_in`); dropped first in `Drop::drop`
-    /// before `bump` unmaps its backing region.
-    prepares: *const Prepares<'static>,
-    bump: blaze_own::Box<B, blaze_own::SharedAlloc<'static>>,
+    /// Created by `Prepares::new_unique_in` and dropped before the backing arena.
+    prepares: *mut Prepares<'static>,
+    /// Owns the storage until after Drop::drop finishes.
+    _bump: blaze_own::Box<B, blaze_own::SharedAlloc<'static>>,
 }
 
-// SAFETY: `Prepares<'static>` is `Sync` (internal mutexes) and `B: Send + Sync`.
+// SAFETY: moving the owner keeps both heap allocations fixed and transfers the
+// sole drop obligation. The backing allocator and its final drop are thread-safe.
 #[cfg(feature = "parallel")]
 unsafe impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Send for SharedPreparesInner<B> {}
+// SAFETY: shared access uses only the sharded locks and the Sync backing bump.
+// No worker may retain a handle into the arena past the stage's final Arc.
 #[cfg(feature = "parallel")]
 unsafe impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Sync for SharedPreparesInner<B> {}
 
 #[cfg(feature = "parallel")]
 impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Drop for SharedPreparesInner<B> {
     fn drop(&mut self) {
-        // SAFETY: `self.prepares` was allocated inside `self.bump`, which stays alive until
-        // after `Drop::drop` finishes, and this is the last `Arc` reference so no reader exists.
+        // SAFETY: new_unique_in supplied write provenance to the initialized value.
+        // The last Arc drops it exactly once after all stage workers have joined,
+        // before the backing bump releases the storage.
         unsafe {
-            core::ptr::drop_in_place(self.prepares.cast_mut());
+            core::ptr::drop_in_place(self.prepares);
         }
     }
 }
@@ -8972,16 +9049,18 @@ impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Shared
         // alongside `prepares`; its address never moves, and `Drop::drop` drops `prepares`
         // before `bump`.
         let bump_ref: &'static B = unsafe { &*core::ptr::from_ref(&*bump) };
-        let prepares: *const Prepares<'static> = core::ptr::from_ref(Prepares::new_in(Bump::of(bump_ref)));
-        Self(blaze_own::Arc::new_in(SharedPreparesInner { prepares, bump }, kept))
+        let prepares = core::ptr::from_mut(Prepares::new_unique_in(Bump::of(bump_ref)));
+        Self(blaze_own::Arc::new_in(SharedPreparesInner { prepares, _bump: bump }, kept))
     }
 
     pub fn share(&self) -> Self {
         Self(blaze_own::Share::share(&self.0))
     }
 
+    /// Stage-local cache. The erased arena lifetime is internal to the stage.
+    /// Retain an owner until all derived handles and compiled definitions are gone.
     pub fn prepares(&self) -> &Prepares<'static> {
-        // SAFETY: `self.0.prepares` is live inside `self.0.bump` for the lifetime of `&self`.
+        // SAFETY: `self.0.prepares` is live inside `self.0._bump` for the lifetime of `&self`.
         unsafe { &*self.0.prepares }
     }
 }
@@ -8990,12 +9069,10 @@ impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Shared
 /// [`ResolveOpts::parallel_bump`]. Workers publish each result into its input's slot.
 #[cfg(feature = "parallel")]
 pub struct ParMapWork<'a, F, T> {
-    f: *const F,
-    slots: *const core::cell::UnsafeCell<Option<T>>,
-    len: usize,
-    next: *const core::sync::atomic::AtomicUsize,
+    f: &'a F,
+    slots: &'a [core::cell::UnsafeCell<Option<T>>],
+    next: &'a core::sync::atomic::AtomicUsize,
     stride: usize,
-    _borrow: core::marker::PhantomData<&'a ()>,
 }
 
 #[cfg(feature = "parallel")]
@@ -9013,43 +9090,44 @@ impl<F, T> Clone for ParMapWork<'_, F, T> {
 // outputs into `parallel_bump`. Each index `0..len` is claimed atomically by at most one worker.
 #[cfg(feature = "parallel")]
 unsafe impl<F, T> Send for ParMapWork<'_, F, T> {}
+// SAFETY: copies of a map share the same monotone cursor. Its successful CAS
+// reserves disjoint slots, and the coordinator reads only after the scoped join.
 #[cfg(feature = "parallel")]
 unsafe impl<F, T> Sync for ParMapWork<'_, F, T> {}
 
 #[cfg(feature = "parallel")]
 impl<'a, F: Fn(usize) -> T, T> ParMapWork<'a, F, T> {
+    /// Use one private cursor for the entire slot array. Never reset it or reuse
+    /// the slots before joining. Concurrent calls to the closure and transfer of
+    /// results to the coordinator must be safe for the selected arena.
     pub fn new(
         f: &'a F,
         slots: &'a [core::cell::UnsafeCell<Option<T>>],
         next: &'a core::sync::atomic::AtomicUsize,
         stride: usize,
     ) -> Self {
-        Self {
-            f: core::ptr::from_ref(f),
-            slots: slots.as_ptr(),
-            len: slots.len(),
-            next: core::ptr::from_ref(next),
-            stride: stride.max(1),
-            _borrow: core::marker::PhantomData,
-        }
+        Self { f, slots, next, stride: stride.max(1) }
     }
 
     pub fn drain(self) {
-        // SAFETY: `self.next`, `self.f`, and `self.slots[..self.len]` are borrowed for `'a`, and
-        // each index `idx` is claimed exclusively by one worker via `fetch_add(self.stride)`.
-        let next = unsafe { &*self.next };
-        let f = unsafe { &*self.f };
+        use core::sync::atomic::Ordering::Relaxed;
+        // Saturate the cursor itself, even if a caller supplies usize::MAX
+        // as the stride. A wrapping fetch_add could claim the same slot twice.
         loop {
-            let start = next.fetch_add(self.stride, core::sync::atomic::Ordering::Relaxed);
-            if start >= self.len {
+            let start = self.next.load(Relaxed);
+            if start >= self.slots.len() {
                 break;
             }
-            let end = start.saturating_add(self.stride).min(self.len);
+            let end = start.saturating_add(self.stride).min(self.slots.len());
+            if self.next.compare_exchange_weak(start, end, Relaxed, Relaxed).is_err() {
+                continue;
+            }
             for idx in start..end {
-                let value = f(idx);
-                // SAFETY: `idx < self.len`, exclusively claimed by this worker.
+                let value = (self.f)(idx);
+                // SAFETY: the successful CAS exclusively owns [start, end) until
+                // the join. The live UnsafeCell supplies write provenance.
                 unsafe {
-                    *(*self.slots.add(idx)).get() = Some(value);
+                    *self.slots[idx].get() = Some(value);
                 }
             }
         }
@@ -9104,6 +9182,17 @@ pub(crate) mod parallel_determinism_tests {
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn map_cursor_stops_at_the_last_slot_even_with_a_maximal_stride() {
+        let slots = [UnsafeCell::new(None), UnsafeCell::new(None)];
+        let next = AtomicUsize::new(0);
+        let work = ParMapWork::new(&|i| i, &slots, &next, usize::MAX);
+        work.drain();
+        work.drain();
+        assert_eq!(next.load(Ordering::Relaxed), slots.len());
+        assert_eq!(slots.map(UnsafeCell::into_inner), [Some(0), Some(1)]);
+    }
+
     #[repr(C)]
     struct TestSharedBump {
         header: Header,
@@ -9131,15 +9220,19 @@ pub(crate) mod parallel_determinism_tests {
             self.root.allocate_zeroed(layout)
         }
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            // SAFETY: forward the caller's live Root allocation and unchanged layouts.
             unsafe { self.root.deallocate(ptr, layout) }
         }
         unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            // SAFETY: forward the caller's live Root allocation and unchanged layouts.
             unsafe { self.root.grow(ptr, old, new) }
         }
         unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            // SAFETY: forward the caller's live Root allocation and unchanged layouts.
             unsafe { self.root.grow_zeroed(ptr, old, new) }
         }
         unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            // SAFETY: forward the caller's live Root allocation and unchanged layouts.
             unsafe { self.root.shrink(ptr, old, new) }
         }
     }

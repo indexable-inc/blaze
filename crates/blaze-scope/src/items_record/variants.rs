@@ -79,11 +79,11 @@ impl<'a> VariantsCols<'a> {
 pub(super) fn append<'a, V>(
     out: &mut RecordBytes<'_>,
     enums: &HashMap<ItemKey, V, Alloc<'a>>,
+    total_variants: usize,
 ) -> Result<(), ItemsRecordError> using alloc: Alloc<'_>
 where
     V: core::ops::Deref<Target = [Variant<&'a str>]>,
 {
-    let total_variants: usize = enums.values().map(|v| v.len()).sum();
     let mut rows = guard(Vec::with_capacity(total_variants), alloc);
     for (owner, variants) in enums.iter() {
         for (index, v) in variants.iter().enumerate() {
@@ -92,7 +92,7 @@ where
     }
     let rows = rows.0.as_mut_slice();
     rows.sort_unstable();
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the variant table")?;
     let count = u32_of(rows.len(), "the variant table's rows")?;
     if !rows.is_empty() {
@@ -211,7 +211,7 @@ mod tests {
         out.resize(base_len, 0);
         let out_ptr = out.as_ptr();
         let out_cap = out.capacity();
-        with alloc = alloc { append(&mut out, &enums) }.expect("append variants");
+        with alloc = alloc { append(&mut out, &enums, COUNT) }.expect("append variants");
         assert_eq!(out.as_ptr(), out_ptr, "out must not reallocate for distinct 1-variant enums");
         assert_eq!(out.capacity(), out_cap, "out capacity must stay unchanged");
         assert!(out.len() <= base_len + bound, "encoded bytes must fit within encoded_len_bound");

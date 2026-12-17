@@ -335,7 +335,8 @@ fn side_toolchain<'a>(
         let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
             .map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
         let proc_macro_kind = row.kind == ToolchainKind::ProcMacro;
-        let base = numbered(TOOLCHAIN_PREFIX, u as u32, alloc);
+        let unit = u32::try_from(u).map_err(|_| UnitsError::NoTarget { triple: MACRO_TARGET })?;
+        let base = numbered(TOOLCHAIN_PREFIX, unit, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
         let mut root = GuardedString::from_str_in(base.as_str(), alloc);
         if !krate.dir.is_empty() && !row.root.starts_with(krate.dir) {
@@ -368,7 +369,7 @@ fn side_toolchain<'a>(
         let key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
         out.push(UnitCrate {
             name: krate.lib,
-            origin: Origin::Toolchain { unit: u as u32, krate: row.krate },
+            origin: Origin::Toolchain { unit, krate: row.krate },
             key: side_key(CrateItemKey(key.finish())),
             edition,
             implicit,

@@ -418,7 +418,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
             /// Its predicates' names are read with `target_` before them.
             target: bool,
             value: bool,
-            count: u32,
+            count: usize,
         }
         fn finish(frame: Frame) -> Option<bool> {
             match frame.op {
@@ -528,7 +528,10 @@ impl<'s, 'a> Cfg<'s, 'a> {
         loop {
             let content = match next.take() {
                 Some(it) => it,
-                None if stack.len() > base => stack.pop().expect("the stack is longer than its base"),
+                None if stack.len() > base => match stack.pop() {
+                    Some(it) => it,
+                    None => break,
+                },
                 None => break,
             };
             let content = unraw(skip_attr_trivia(content));
@@ -549,31 +552,31 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     }
                     CfgEval::UnstableCfgVersion => {
                         attrs.cfg_ok = false;
-                        attrs.cfg_unread += 1;
+                        attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                         attrs.cfg_version_gated = true;
                         stack.truncate(base);
                         break;
                     }
                     CfgEval::Unread => {
                         attrs.cfg_ok = false;
-                        attrs.cfg_unread += 1;
+                        attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                         stack.truncate(base);
                         break;
                     }
                 },
                 "cfg_attr" => {
-                    attrs.cfg_attrs += 1;
+                    attrs.cfg_attrs = attrs.cfg_attrs.saturating_add(1);
                     let mut parts = SplitTop::new(args(content));
                     let Some(predicate) = parts.next() else { continue };
                     let on = match self.eval_detail(predicate) {
                         CfgEval::Val(on) => on,
                         CfgEval::UnstableCfgVersion => {
-                            attrs.cfg_unread += 1;
+                            attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                             attrs.cfg_version_gated = true;
                             false
                         }
                         CfgEval::Unread => {
-                            attrs.cfg_unread += 1;
+                            attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                             false
                         }
                     };
@@ -1392,7 +1395,7 @@ pub fn args(content: &str) -> &str {
         }
         if bytes[i] == b'(' {
             let open = i;
-            let mut depth = 1u32;
+            let mut depth = 1usize;
             i += 1;
             while i < bytes.len() {
                 if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
@@ -1459,8 +1462,8 @@ pub struct SplitTop<'t> {
     text: &'t str,
     at: usize,
     start: usize,
-    paren_depth: u32,
-    angle_depth: u32,
+    paren_depth: usize,
+    angle_depth: usize,
 }
 
 impl<'t> SplitTop<'t> {
@@ -1732,8 +1735,11 @@ pub fn to_path_head(abs: bool, segments: &[&str], first_mark: Option<blaze_expan
         (Some("super"), Root::NotARoot) => {
             // The borrowed path walker can step through remaining `super` segments.
             // Only consume the steps actually represented by the head.
-            let n = segments.iter().take(usize::from(u8::MAX)).take_while(|it| **it == "super").count();
-            (PathKind::Super(n as u8), n)
+            let mut steps = 0u8;
+            while steps < u8::MAX && segments.get(usize::from(steps)) == Some(&"super") {
+                steps += 1;
+            }
+            (PathKind::Super(steps), usize::from(steps))
         }
         (Some(_) | None, Root::NotARoot) => (PathKind::Plain, 0),
     }
@@ -2018,7 +2024,7 @@ pub enum WalkNote<'t, 'a> {
     NeitherFile { at: Loc, name: &'t str, rs: GuardedString<'a>, mod_rs: GuardedString<'a> },
     /// A `#[path]` names a file the crate does not have.
     PathFileNotFound { at: Loc, path: GuardedString<'a> },
-    /// More than [`MOST_MODULES`] modules: the rest are not walked.
+    /// A cycle, more than [`MOST_MODULES`] modules or a branch past [`crate::MAX_MODULE_DEPTH`].
     TooManyModules { at: Loc },
     /// A `#[path = <macro call>]` that does not read to a string: the module is not walked.
     PathValueRefused { at: Loc, refusal: AttrValueRefusal<'t> },
@@ -2091,6 +2097,9 @@ pub fn walk_rows<'t, 'a: 't>(
     out: &mut GuardedVec<'a, WalkRow<'t>>,
     bump: Bump<'a>,
 ) -> Option<(bool, bool, bool)> {
+    if item.is_some_and(|idx| idx.at() >= o.items().len()) {
+        return None;
+    }
     let alloc = bump.alloc();
     // A file whose own `#![cfg]` is false has no `mod` lines to walk ([`walk`]).
     let own = item.is_none().then(|| {
@@ -2135,6 +2144,9 @@ impl Cfg<'_, '_> {
         &self, o: &Outline<'_>, text: &'t str, parent: Option<ItemIndex>, alloc: Alloc<'_>,
         mut visit: impl FnMut(&'t str, ItemIndex) -> Option<ItemIndex>,
     ) -> Option<ItemIndex> {
+        if parent.is_some_and(|idx| idx.at() >= o.items().len()) {
+            return None;
+        }
         for (at, child) in o.children(parent) {
             let ItemDetail::Mod { inline: true, .. } = child.detail else { continue };
             let Some(name) = child.name.map(|r| unraw(child.text(text, r))) else { continue };
@@ -2231,12 +2243,20 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
     // its `mod` lines not followed (turso's testing/stress/tests/shuttle_mvcc.rs,
     // `#![cfg(shuttle)]`, was walked and named `shuttle` unresolved, c1814).
     let mut at = if root_attrs.cfg_ok { 0 } else { tree.modules.len() };
+    // This is a breadth-first queue. Its tail at the start of each level
+    // bounds that level, even if #[path] repeatedly selects an ancestor.
+    let mut level_end = tree.modules.len();
+    let mut depth = 0usize;
     while at < tree.modules.len() {
+        if at == level_end {
+            depth += 1;
+            level_end = tree.modules.len();
+        }
         let m = &tree.modules[at];
         let (file, item, key) = (m.file, m.item, m.key);
         let o = files.outline(file);
         let text = files.text(file);
-        for (idx, child) in o.children(item) {
+        'children: for (idx, child) in o.children(item) {
             let ItemDetail::Mod { inline, .. } = child.detail else { continue };
             let mut attrs = item_attrs(cfg, o, child, text, alloc);
             if attrs.cfg_version_gated {
@@ -2256,7 +2276,7 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                     }
                 }
             }
-            if tree.modules.len() >= MOST_MODULES {
+            if depth >= crate::MAX_MODULE_DEPTH || tree.modules.len() >= MOST_MODULES {
                 tree.notes.push(WalkNote::TooManyModules { at: loc });
                 break;
             }
@@ -2381,6 +2401,19 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 tree.notes.push(WalkNote::PathFileNotFound { at: loc, path: target });
                 continue;
             };
+            // Repeating the same file and lookup directories on this branch
+            // would enqueue the same children forever. Siblings may share files.
+            let mut ancestor = Some(at);
+            while let Some(index) = ancestor {
+                let prior = &tree.modules[index];
+                if prior.item.is_none() && prior.file == cfile
+                    && prior.dir.as_str() == cdir.as_str() && prior.path_dir.as_str() == cpdir.as_str()
+                {
+                    tree.notes.push(WalkNote::TooManyModules { at: loc });
+                    continue 'children;
+                }
+                ancestor = prior.parent;
+            }
             let fattrs = file_attrs(cfg, files.outline(cfile), files.text(cfile), alloc);
             if fattrs.cfg_version_gated {
                 tree.notes.push(WalkNote::UnstableCfgVersion { at: Loc { file: cfile, offset: 0 } });
@@ -3162,6 +3195,10 @@ pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
     // The entries left to lower, each a run of siblings (`at..end`): an extern block's items
     // are lowered in its place, before its next sibling.
     let outline = fragment.outline;
+    if fragment.items.is_some_and(|idx| idx.at() >= outline.items().len()) {
+        low.note(LowerNoteKind::ItemNotRead, 0, "module outside fragment outline");
+        return low.out;
+    }
     if let Some(owner) = fragment.members_of {
         low.assoc(None, owner);
         return low.out;
@@ -3193,8 +3230,9 @@ pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
                 if matches!(child.detail, ItemDetail::Mod { inline: true, .. })
                     && ModuleOrigin::of_item(child, fragment.synthetic_blocks).is_block()
                 {
-                    let name = child.name.expect("a rendered block header has a name");
-                    low.seen.0.insert((fragment.owner, "mod", child.text(fragment.text, name)), 1);
+                    if let Some(name) = child.name {
+                        low.seen.0.insert((fragment.owner, "mod", child.text(fragment.text, name)), 1);
+                    }
                 }
             }
         }
@@ -3206,9 +3244,20 @@ pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
                 continue;
             }
             let at = run.0;
-            let item = &outline.items()[at];
+            let Some(item) = outline.items().get(at) else {
+                low.note(LowerNoteKind::ItemNotRead, 0, "item outside fragment outline");
+                break;
+            };
+            let Ok(index) = u32::try_from(at) else {
+                low.note(LowerNoteKind::ItemNotRead, item.range.start, "item index outside u32");
+                break;
+            };
+            if item.end.at() <= at || item.end.at() > run.1 {
+                low.note(LowerNoteKind::ItemNotRead, item.range.start, "invalid item subtree");
+                break;
+            }
             run.0 = item.end.at();
-            let idx = ItemIndex(u32::try_from(at).expect("an outline's entries are counted in u32"));
+            let idx = ItemIndex(index);
             if low.item(idx, item) {
                 runs.0.push(children_run(outline, Some(idx)));
             }
@@ -3316,8 +3365,14 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         if self.copies.is_some() {
             // Keep the slice indexed by the writer's marks and tokens. Carry its
             // physical start separately, including for a trimmed impl header.
-            let start = crate::expansion_origins::offset_in(self.text, body.text).expect("body in fragment");
-            let len = u32::try_from(body.text.len()).expect("body in outline");
+            let Some(start) = crate::expansion_origins::offset_in(self.text, body.text) else {
+                self.note(LowerNoteKind::ItemNotRead, item.range.start, "local body outside fragment");
+                return;
+            };
+            let Ok(len) = u32::try_from(body.text.len()) else {
+                self.note(LowerNoteKind::ItemNotRead, start, "local body too large");
+                return;
+            };
             let Some(from) = self.copied_offset(start, len) else {
                 self.note(LowerNoteKind::ItemNotRead, start, "local body crosses a block copy boundary");
                 return;
@@ -3470,6 +3525,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// extern block's).
     fn item(&mut self, idx: ItemIndex, item: &Item) -> bool {
         let text = self.text;
+        let Some(whole) = text.get(item.range.start as usize..item.range.end as usize) else {
+            self.note(LowerNoteKind::ItemNotRead, item.range.start, "item outside fragment text");
+            return false;
+        };
         let attrs = self.attrs(item);
         if attrs.cfg_version_gated {
             self.note(LowerNoteKind::UnstableCfgVersion, item.range.start, "cfg(version(..))");
@@ -3489,7 +3548,6 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let at = item.range.start;
         let name = item.name.map(|r| unraw(item.text(text, r)));
         let key = self.key(self.owner, kind_tag(item.detail.kind()), name.unwrap_or(""));
-        let whole = &text[item.range.start as usize..item.range.end as usize];
         // A procedural macro's function under another attribute macro (alloy-sol-macro's
         // `#[proc_macro] #[proc_macro_error] pub fn sol`) is declared from its text: the
         // Reference, "Procedural Macros": a proc-macro crate exports only its procedural
@@ -3558,6 +3616,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // keep call; the keep call's own fragment (`kept`) goes on from there, and once every
         // name is answered the item is lowered here with the derives written after the last.
         let answered = self.kept.map_or(0, |n| n as usize);
+        if answered > attrs.others.len() {
+            self.note(LowerNoteKind::ItemNotRead, at, "kept attribute count exceeds item attributes");
+            return false;
+        }
         let staged = derive_target && (after_derive || (!attrs.derives.is_empty() && !attrs.others.is_empty()));
         if staged && answered < attrs.others.len() && (self.kept.is_none() || self.order == AttrOrder::Written) {
             self.after_derive_takers(idx, item, &attrs, whole, answered);
@@ -3957,6 +4019,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let written_by = parent.is_none().then_some(self.owner);
         let mut members = GuardedVec::new_in(self.alloc);
         for (idx, item) in outline.children(parent) {
+            let Some(whole) = text.get(item.range.start as usize..item.range.end as usize) else {
+                self.note(LowerNoteKind::ItemNotRead, item.range.start, "member outside fragment text");
+                continue;
+            };
             let attrs = self.attrs(item);
             if attrs.cfg_version_gated {
                 self.note(LowerNoteKind::UnstableCfgVersion, item.range.start, "cfg(version(..))");
@@ -3965,7 +4031,6 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 continue;
             }
             let name = item.name.map(|r| unraw(item.text(text, r)));
-            let whole = &text[item.range.start as usize..item.range.end as usize];
             if let Some(path) = attrs.attr_macro {
                 // The item is the call's input: what it declares is the expansion's (any later
                 // attribute macros too, lowered from the expansion with `members_of = Some(parent_key)`).
@@ -4017,7 +4082,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
 /// The inside of a delimited token tree's text: `{ a }` gives ` a `.
 pub fn inside(text: &str) -> &str {
     let t = text.trim();
-    if t.len() >= 2 && matches!(t.as_bytes()[0], b'(' | b'[' | b'{') { &t[1..t.len() - 1] } else { t }
+    match (t.as_bytes().first(), t.as_bytes().last()) {
+        (Some(b'('), Some(b')')) | (Some(b'['), Some(b']')) | (Some(b'{'), Some(b'}')) => &t[1..t.len() - 1],
+        (Some(_) | None, Some(_) | None) => t,
+    }
 }
 
 /// The call shapes a macro's rules (`body`, inside its braces) are written for, as the pinned
@@ -4153,12 +4221,12 @@ pub fn crate_root<'t, 'a>(
 ) -> CrateRootBuilder<&'t str> {
     let attrs = input.attrs;
     let tree = input.tree;
-    let root = tree.modules[0].key;
+    let root = tree.modules.first().map_or_else(|| root_key(input.krate), |module| module.key);
     let prelude = match input.prelude_import {
         Some(PreludeImport { abs: false, segments, loc }) => {
             // `use prelude::rust_2024::*` at the root: a path of modules from the root.
             let mut at = 0usize;
-            let mut found = true;
+            let mut found = !tree.modules.is_empty();
             for segment in segments.iter() {
                 if *segment == "self" || *segment == "crate" {
                     continue;
@@ -4301,6 +4369,34 @@ pub fn crate_tools<'t, 'a>(root: &Attrs<'t, '_>, alloc: Alloc<'a>) -> GuardedVec
 #[cfg(test)]
 mod tests {
     use super::{Cfg, skip_attr_token_or_comment, use_leaves};
+
+    #[test]
+    fn inside_requires_matching_ascii_delimiters() {
+        assert_eq!(super::inside(" (é) "), "é");
+        assert_eq!(super::inside("(é"), "(é");
+        assert_eq!(super::inside("[é}"), "[é}");
+    }
+
+    #[test]
+    fn path_cycle_stops_before_enqueuing_the_root_again() {
+        const TEXT: &str = r#"#[path = "lib.rs"] mod cycle;"#;
+        struct Source(super::Outline<'static>);
+        impl super::Files<'static> for Source {
+            fn find(&self, path: &str) -> Option<u32> {
+                (path == "/src/lib.rs").then_some(0)
+            }
+            fn text(&self, _file: u32) -> &'static str { TEXT }
+            fn outline(&self, _file: u32) -> &super::Outline<'_> { &self.0 }
+        }
+        let bump = blaze_own::testing::bump();
+        let edition = super::Edition::E2021;
+        let files = Source(blaze_zir::file_items::outline(TEXT, edition, bump.alloc()));
+        let cfg = Cfg::from_atoms(&[], bump.alloc());
+        let krate = super::CrateItemKey(super::ContentId([1; 32]));
+        let tree = super::walk(&files, &cfg, krate, "root", 0, "/src", edition, bump);
+        assert_eq!(tree.modules.len(), 1);
+        assert!(matches!(tree.notes.as_slice(), [super::WalkNote::TooManyModules { .. }]));
+    }
 
     #[test]
     fn parent_steps_are_never_discarded() {

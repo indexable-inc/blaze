@@ -37,6 +37,15 @@ mod tests {
     use blaze_expand::origin_column::TextMark;
     use blaze_id::{ContentId, CrateItemKey};
 
+    #[test]
+    fn refuses_overflowing_copy_even_without_marks() {
+        let (column, _) = super::OriginsRef::open(&[0; 8]).expect("empty origin column");
+        for (from, to) in [(u32::MAX, 0), (0, u32::MAX)] {
+            let copy = super::Copied { from, to, len: 1 };
+            assert!(matches!(super::remap(column, &[copy], super::Alloc::global()), Err(super::ColumnError::TooLarge { .. })));
+        }
+    }
+
     /// The Reference, "Paths", "`$crate`" and "Macros By Example", "Hygiene": `$crate` names the
     /// defining crate; a `macro_rules!`'s plain `crate` the call's; the renderer's `crate` for
     /// another crate's `$crate` carries [`root_mark`] and reads as that crate. CONTROL: with a
@@ -180,7 +189,11 @@ pub struct Copied {
 pub fn remap<'a>(column: OriginsRef<'_>, copies: &[Copied], alloc: Alloc<'a>) -> Result<OriginColumn<'a>, ColumnError> {
     let mut out = OriginColumn::new_in(alloc);
     for copy in copies {
-        let end = copy.from.saturating_add(copy.len);
+        let copy_end = |start: u32| start.checked_add(copy.len).ok_or_else(|| ColumnError::TooLarge {
+            at: usize::try_from(u64::from(start) + u64::from(copy.len)).unwrap_or(usize::MAX),
+        });
+        let end = copy_end(copy.from)?;
+        copy_end(copy.to)?;
         // The first row at or after the slice's start.
         let (mut lo, mut hi) = (0usize, column.len());
         while lo < hi {
@@ -197,8 +210,10 @@ pub fn remap<'a>(column: OriginsRef<'_>, copies: &[Copied], alloc: Alloc<'a>) ->
             if row.end > end {
                 break;
             }
-            let shift = |at: u32| (at - copy.from + copy.to) as usize;
-            out.push(shift(row.start), shift(row.end), row.origin, row.mark)?;
+            // Both row endpoints lie in the copy and both copy ends fit u32.
+            let shift = |at: u32| usize::try_from(at - copy.from + copy.to)
+                .map_err(|_| ColumnError::TooLarge { at: usize::MAX });
+            out.push(shift(row.start)?, shift(row.end)?, row.origin, row.mark)?;
             i += 1;
         }
     }

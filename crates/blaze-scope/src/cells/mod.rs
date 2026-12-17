@@ -393,7 +393,7 @@ pub(crate) enum CellPlant {
 }
 
 type ModId = u32;
-type CellId = u32;
+type CellId = usize;
 type ItemId = u32;
 type FragId = u32;
 /// An explicit entry of a module: the definition, its visibility, what wrote it (an item or
@@ -852,7 +852,7 @@ struct MacroUseSlot<'a, N> {
     /// `#[macro_use] extern crate` entries; `None` for injected `std`/`core` or pre-loaded
     /// `CrateRoot` entries when root text is not read.
     order: Option<GuardedVec<'a, u32>>,
-    base_idx: u32,
+    base_idx: usize,
 }
 
 impl<N: PartialEq + AsRef<str>> MacroUseSlot<'_, N> {
@@ -1042,14 +1042,14 @@ enum GuessStep {
     Item(Option<Outcome>),
 }
 
-/// Sparse-touched dense table keyed by `u32` (`CellId` / `ItemId`): O(1) array lookup,
+/// Sparse-touched dense table keyed by `CellId` or `ItemId`: O(1) array lookup,
 /// O(|inserted|) `clear()`, and zero bump growth after warmup across thousands of small sinks.
-struct DenseMap<'a, V: Copy> {
+struct DenseMap<'a, K: Copy, V: Copy> {
     slots: GuardedVec<'a, Option<V>>,
-    touched: GuardedVec<'a, u32>,
+    touched: GuardedVec<'a, K>,
 }
 
-impl<'a, V: Copy> DenseMap<'a, V> {
+impl<'a, K: Copy + TryInto<usize>, V: Copy> DenseMap<'a, K, V> {
     fn new_in(alloc: Alloc<'a>) -> Self {
         DenseMap {
             slots: GuardedVec::new_in(alloc),
@@ -1058,19 +1058,19 @@ impl<'a, V: Copy> DenseMap<'a, V> {
     }
 
     #[inline]
-    fn get(&self, key: &u32) -> Option<&V> {
-        let i = usize::try_from(*key).ok()?;
+    fn get(&self, key: &K) -> Option<&V> {
+        let Ok(i) = (*key).try_into() else { return None };
         self.slots.get(i).and_then(Option::as_ref)
     }
 
     #[inline]
-    fn contains_key(&self, key: &u32) -> bool {
-        usize::try_from(*key).ok().and_then(|i| self.slots.get(i)).is_some_and(Option::is_some)
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
     }
 
     #[inline]
-    fn insert(&mut self, key: u32, value: V) -> Option<V> {
-        let Ok(i) = usize::try_from(key) else { return None };
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let Ok(i) = key.try_into() else { return None };
         if i >= self.slots.len() {
             self.slots.resize(i + 1, None);
         }
@@ -1090,8 +1090,10 @@ impl<'a, V: Copy> DenseMap<'a, V> {
     #[inline]
     fn clear(&mut self) {
         for &key in self.touched.iter() {
-            if let Some(slot) = usize::try_from(key).ok().and_then(|i| self.slots.get_mut(i)) {
-                *slot = None;
+            if let Ok(i) = key.try_into() {
+                if let Some(slot) = self.slots.get_mut(i) {
+                    *slot = None;
+                }
             }
         }
         self.touched.clear();
@@ -1099,8 +1101,8 @@ impl<'a, V: Copy> DenseMap<'a, V> {
 }
 
 struct Guess<'a> {
-    cells: DenseMap<'a, Option<Value>>,
-    items: DenseMap<'a, Option<Outcome>>,
+    cells: DenseMap<'a, CellId, Option<Value>>,
+    items: DenseMap<'a, ItemId, Option<Outcome>>,
     /// Non-zero monotonic epoch assigned when this guess is active for `Frag::guess_prev_live`.
     epoch: u32,
 }
@@ -1132,10 +1134,10 @@ enum QuietVertex {
 /// Active frame on the iterative on-demand Tarjan walk in [`Cells::run_quiet_point`].
 #[derive(Clone, Copy, Debug)]
 struct QuietFrame {
-    vid: u32,
-    stack_pos: u32,
-    edge_cursor: u32,
-    edge_end: u32,
+    vid: usize,
+    stack_pos: usize,
+    edge_cursor: usize,
+    edge_end: usize,
 }
 
 /// Reusable scratch buffers for [`Cells::quiet_point`]: generation-stamped arrays for O(1)
@@ -1150,8 +1152,8 @@ struct QuietScratch<'a> {
     visited_gen: GuardedVec<'a, u32>,
     on_stack_gen: GuardedVec<'a, u32>,
     passed_r1_gen: GuardedVec<'a, u32>,
-    index: GuardedVec<'a, u32>,
-    low: GuardedVec<'a, u32>,
+    index: GuardedVec<'a, usize>,
+    low: GuardedVec<'a, usize>,
     stack: GuardedVec<'a, QuietVertex>,
     frames: GuardedVec<'a, QuietFrame>,
     adj: GuardedVec<'a, QuietVertex>,
@@ -1220,7 +1222,7 @@ struct StallScratch<'a, N> {
     picked: GuardedVec<'a, (ItemId, Outcome)>,
     kept: GuardedVec<'a, (ItemId, Taken<N>)>,
     spared: GuardedVec<'a, ItemId>,
-    spared_set: DenseMap<'a, ()>,
+    spared_set: DenseMap<'a, ItemId, ()>,
     blocking: GuardedVec<'a, ItemId>,
 }
 
@@ -1533,7 +1535,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 Some(Outcome::Called(def)) => {
                     push(def.key.crate_prefix());
                 }
-                _ => {}
+                Some(Outcome::Failed(_) | Outcome::Outside | Outcome::Inert) | None => {}
             }
         }
         out.sort_unstable();
@@ -1593,7 +1595,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         let mut made: GuardedVec<'a, ModId> = GuardedVec::new_in(alloc);
         for &k in keys.iter() {
-            let id = self.modules.len() as ModId;
+            let id = self.next_module_id(k).ok_or_else(|| CellError::Facts {
+                module: k,
+                error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "module id limit", item: k }),
+            })?;
             self.by_key.insert(k, id);
             self.modules.push(Module {
                 // An unread module has none: nothing of its text is known.
@@ -1670,9 +1675,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// declares that no `mod` line of a text read names (a module an expansion of a module
     /// outside a one-group solve's members wrote, which no call here makes). It is filled from
     /// its own record when first read ([`Answered::Pending`]).
-    fn make_recorded_child(&mut self, parent: ModId, key: ItemKey, name: N) -> ModId {
+    fn make_recorded_child(&mut self, parent: ModId, key: ItemKey, name: N) -> Option<ModId> {
         let alloc = self.alloc;
-        let id = self.modules.len() as ModId;
+        let id = self.next_module_id(key)?;
         self.by_key.insert(key, id);
         self.modules.push(Module {
             key,
@@ -1705,7 +1710,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         });
         self.finish_ancestry(id);
         self.stats.modules += 1;
-        id
+        Some(id)
     }
 
     /// Marks each of the modules `ms` with no text read (outside a one-group solve's members)
@@ -1745,96 +1750,112 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// solve ([`Cells::member_refusal`], rule 3). Each module leaves `Pending` once, so the walk
     /// ends within the crate's modules.
     pub(crate) fn fill_pending(&mut self, m: ModId) {
-        let Some(outside) = self.outside else { return };
-        if self.modules[m as usize].answered != Answered::Pending {
-            return;
-        }
-        let alloc = self.alloc;
-        let mut todo: GuardedVec<'a, ModId> = GuardedVec::new_in(alloc);
-        todo.push(m);
-        while let Some(m) = todo.pop() {
-            if self.modules[m as usize].answered != Answered::Pending {
-                continue;
-            }
+        let mut work = GuardedVec::new_in(self.alloc);
+        self.fill_record(m, &mut work);
+        self.fill_globs(&mut work);
+    }
+
+    // A glob source may require an ancestor's bindings immediately. Queue that
+    // ancestor's globs on the same worklist so arbitrary chains use no recursion.
+    fn fill_globs(&mut self, work: &mut GuardedVec<'a, (ModId, GuardedVec<'a, blaze_surface::GlobEdge>)>) {
+        while let Some((m, globs)) = work.pop() {
             let module = self.modules[m as usize].key;
-            let mut f = Filled {
-                bindings: GuardedVec::new_in(alloc),
-                globs: GuardedVec::new_in(alloc),
-                macro_exports: false,
-                textual: None,
-                defs: GuardedVec::new_in(alloc),
-                marks: GuardedVec::new_in(alloc),
-            };
-            let globs = match outside.fill(module, &mut f) {
-                Ok(Some(globs)) => globs,
-                Ok(None) => {
-                    self.modules[m as usize].answered = Answered::NoRecord;
-                    continue;
-                }
-                Err(refusal) => {
-                    self.modules[m as usize].answered = Answered::NoRecord;
-                    self.member_refusal.get_or_insert(refusal);
-                    continue;
-                }
-            };
-            self.modules[m as usize].answered = Answered::Record(globs);
-            if f.macro_exports {
-                self.member_refusal.get_or_insert(edit::MemberRefusal::MacroExports { module });
-                continue;
-            }
-            for e in f.bindings.iter() {
-                if !matches!(e.binding.state, crate::BindingState::Determined) {
-                    self.member_refusal.get_or_insert(edit::MemberRefusal::Ambiguous { module });
-                    break;
-                }
-                self.modules[m as usize].explicit.insert((e.ns, e.name), (e.binding.def, e.binding.vis, e.binding.origin, FragId::MAX));
-            }
-            for (i, g) in f.globs.iter().enumerate() {
+            for (i, g) in globs.iter().enumerate() {
                 let src = match g.source.kind {
                     crate::DefKind::Enum => self.enum_at(g.source.key),
-                    _ => self.module_at(g.source.key),
+                    DefKind::Module | DefKind::Macro(_) | DefKind::Other | DefKind::Trait => self.module_with_work(g.source.key, work),
                 };
                 let Some(src) = src else {
                     self.member_refusal.get_or_insert(edit::MemberRefusal::GlobSource { module, source: g.source.key });
                     break;
                 };
-                self.modules[m as usize].edges.insert(i as u32, (src, g.vis));
-                todo.push(src);
+                let Ok(index) = u32::try_from(i) else {
+                    self.member_refusal.get_or_insert(edit::MemberRefusal::Scope { module });
+                    break;
+                };
+                self.modules[m as usize].edges.insert(index, (src, g.vis));
+                self.fill_record(src, work);
             }
-            if let Some(digest) = f.textual {
-                // Anonymous block marks bind no name and cannot carry #[macro_use].
-                // A named child written by an expansion still needs a known line.
-                let lines = self.modules[m as usize].lines.as_ref();
-                let macro_use = lines.filter(|lines| {
-                    let mut known = ABTreeSet::new_in(alloc);
-                    for line in lines.iter() {
-                        known.insert(line.0);
-                    }
-                    f.bindings.iter().all(|e| {
-                        e.binding.origin != Origin::Declared || e.binding.def.kind != DefKind::Module
-                            || known.contains(&e.binding.def.key)
-                    })
-                }).map(|lines| {
-                    let mut out = GuardedVec::new_in(alloc);
-                    out.extend(lines.iter().filter(|l| l.1).map(|l| l.0));
-                    out.sort_unstable();
-                    out
-                });
-                self.recorded_textual.insert(m, RecTextual { defs: f.defs, marks: f.marks, digest, macro_use });
+        }
+    }
+
+    fn fill_record(&mut self, m: ModId, work: &mut GuardedVec<'a, (ModId, GuardedVec<'a, blaze_surface::GlobEdge>)>) {
+        let Some(outside) = self.outside else { return };
+        if self.modules[m as usize].answered != Answered::Pending {
+            return;
+        }
+        let alloc = self.alloc;
+        let module = self.modules[m as usize].key;
+        let mut f = Filled {
+            bindings: GuardedVec::new_in(alloc),
+            globs: GuardedVec::new_in(alloc),
+            macro_exports: false,
+            textual: None,
+            defs: GuardedVec::new_in(alloc),
+            marks: GuardedVec::new_in(alloc),
+        };
+        let globs = match outside.fill(module, &mut f) {
+            Ok(Some(globs)) => globs,
+            Ok(None) => {
+                self.modules[m as usize].answered = Answered::NoRecord;
+                return;
             }
-            for e in f.bindings.iter() {
-                let d = e.binding.def;
-                // A child the outside places ([`Outside::chain`]: a body solve's finished
-                // scopes) is made when a lookup reaches it ([`Cells::reach_outside`]): a body
-                // that reads the root makes none of the root's other children.
-                if e.binding.origin == crate::Origin::Declared
-                    && d.kind == crate::DefKind::Module
-                    && !self.by_key.contains_key(&d.key)
-                    && outside.chain(d.key).is_none()
-                {
-                    self.make_recorded_child(m, d.key, e.name);
+            Err(refusal) => {
+                self.modules[m as usize].answered = Answered::NoRecord;
+                self.member_refusal.get_or_insert(refusal);
+                return;
+            }
+        };
+        self.modules[m as usize].answered = Answered::Record(globs);
+        if f.macro_exports {
+            self.member_refusal.get_or_insert(edit::MemberRefusal::MacroExports { module });
+            return;
+        }
+        for e in f.bindings.iter() {
+            if !matches!(e.binding.state, crate::BindingState::Determined) {
+                self.member_refusal.get_or_insert(edit::MemberRefusal::Ambiguous { module });
+                break;
+            }
+            self.modules[m as usize].explicit.insert((e.ns, e.name), (e.binding.def, e.binding.vis, e.binding.origin, FragId::MAX));
+        }
+        if let Some(digest) = f.textual {
+            // Anonymous block marks bind no name and cannot carry #[macro_use].
+            // A named child written by an expansion still needs a known line.
+            let lines = self.modules[m as usize].lines.as_ref();
+            let macro_use = lines.filter(|lines| {
+                let mut known = ABTreeSet::new_in(alloc);
+                for line in lines.iter() {
+                    known.insert(line.0);
+                }
+                f.bindings.iter().all(|e| {
+                    e.binding.origin != Origin::Declared || e.binding.def.kind != DefKind::Module
+                        || known.contains(&e.binding.def.key)
+                })
+            }).map(|lines| {
+                let mut out = GuardedVec::new_in(alloc);
+                out.extend(lines.iter().filter(|l| l.1).map(|l| l.0));
+                out.sort_unstable();
+                out
+            });
+            self.recorded_textual.insert(m, RecTextual { defs: f.defs, marks: f.marks, digest, macro_use });
+        }
+        for e in f.bindings.iter() {
+            let d = e.binding.def;
+            // A child the outside places ([`Outside::chain`]: a body solve's finished
+            // scopes) is made when a lookup reaches it ([`Cells::reach_outside`]): a body
+            // that reads the root makes none of the root's other children.
+            if e.binding.origin == crate::Origin::Declared
+                && d.kind == crate::DefKind::Module
+                && !self.by_key.contains_key(&d.key)
+                && outside.chain(d.key).is_none()
+            {
+                if self.make_recorded_child(m, d.key, e.name).is_none() {
+                    return;
                 }
             }
+        }
+        if !f.globs.is_empty() {
+            work.push((m, f.globs));
         }
     }
 
@@ -1936,7 +1957,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         root: entry.root,
                         only,
                         order: None,
-                        base_idx: u32::try_from(idx).unwrap_or(u32::MAX),
+                        base_idx: idx,
                     });
                 }
                 self.edition = r.head.edition;
@@ -1997,7 +2018,21 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// entries, imports, `macro_rules!` and calls. Its child modules are made already.
     fn read_fragment(&mut self, m: ModId, d: &DeclsBuilder<N>, up: Option<(FragId, u32)>) -> Result<FragId, CellError> {
         let alloc = self.alloc;
-        let fid = self.frags.len() as FragId;
+        let module = self.modules[m as usize].key;
+        let limit = |method: &'static str| CellError::Facts {
+            module, error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method, item: module }),
+        };
+        let fid = match FragId::try_from(self.frags.len()) {
+            Ok(id) if id != FragId::MAX => id,
+            Ok(_) | Err(_) => return Err(limit("fragment id limit")),
+        };
+        // Check each table once before using its ordinals, including the
+        // aggregate item ids and the one-based live-slot links.
+        let added = d.calls.len().saturating_add(d.uses.len());
+        let slots_len = d.mods.len().saturating_add(d.macro_rules.len()).saturating_add(d.calls.len());
+        for count in [d.items.len(), d.extern_crates.len(), self.items.len().saturating_add(added), slots_len] {
+            u32::try_from(count).map_err(|_| limit("fragment table limit"))?;
+        }
         let mut slots: GuardedVec<'a, (u32, Slot<N>)> = GuardedVec::new_in(alloc);
         for (k, it) in d.items.iter().enumerate() {
             self.add_declared(m, it.ns, it.name, it.def, &it.vis, fid, (vis::ORD_ITEM, k as u32))?;
@@ -2010,6 +2045,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let Some(&child) = self.by_key.get(&c.module) else {
                 return Err(CellError::Facts { module: c.module, error: SurfaceError::NoRecord { fact: "ModuleDecls", item: c.module } });
             };
+            // Every textual descent into a #[macro_use] child must move down
+            // the validated ancestry tree. An unread child has no text to visit.
+            let child_module = &self.modules[child as usize];
+            if c.macro_use && !child_module.unread && child_module.parent != Some(m) {
+                return Err(limit("macro_use child with inconsistent parent"));
+            }
             // A generated block has a textual position but binds no name in its parent.
             if !self.anonymous(child) {
                 self.add_declared(m, Namespace::Types, c.name, Def::module(c.module), &c.vis, fid, (vis::ORD_MOD, k as u32))?;
@@ -2063,7 +2104,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         root,
                         only: only.map(|names| GuardedVec::from_slice_in(names, alloc)),
                         order: Some(order),
-                        base_idx: u32::MAX,
+                        base_idx: usize::MAX,
                     });
                 }
             }
@@ -2098,6 +2139,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 self.stats.tool_attrs += 1;
                 continue;
             }
+            u32::try_from(c.path.segments.len()).map_err(|_| limit("macro path length"))?;
             let id = self.items.len() as ItemId;
             self.items.push(Item {
                 module: m,
@@ -2184,6 +2226,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         });
         for (k, u) in d.uses.iter().enumerate() {
             let at = vis::VisAt { module: m, frag: fid, ord: (vis::ORD_USE, k as u32) };
+            u32::try_from(u.path.segments.len()).map_err(|_| limit("import path length"))?;
             let id = self.items.len() as ItemId;
             let vis = self.written_vis(at, &u.vis);
             let (glob, binds) = match u.leaf {
@@ -2335,7 +2378,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     root,
                     only,
                     order: Some(order),
-                    base_idx: u32::MAX,
+                    base_idx: usize::MAX,
                 });
                 self.outer.macro_use_changed = true;
             }
@@ -2658,10 +2701,17 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// The module `key` of this crate, or of a dependency (made here once, its cells decided from
     /// the record); `None` when no dependency read here holds it (its record absent): unknown.
     fn module_at(&mut self, key: ItemKey) -> Option<ModId> {
+        let mut work = GuardedVec::new_in(self.alloc);
+        let found = self.module_with_work(key, &mut work);
+        self.fill_globs(&mut work);
+        found
+    }
+
+    fn module_with_work(&mut self, key: ItemKey, work: &mut GuardedVec<'a, (ModId, GuardedVec<'a, blaze_surface::GlobEdge>)>) -> Option<ModId> {
         if let Some(&m) = self.by_key.get(&key) {
             return Some(m);
         }
-        if let Some(m) = self.reach_outside(key) {
+        if let Some(m) = self.reach_outside(key, work) {
             return Some(m);
         }
         let found = self.foreign(key);
@@ -2681,7 +2731,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// then reads of the solve, as for any path through them. `None`: no outside places it,
     /// or a filled ancestor does not declare the next (the caller then refuses the module by
     /// name, rule 3). Bounded by the chain's length; each module leaves `Pending` once.
-    fn reach_outside(&mut self, key: ItemKey) -> Option<ModId> {
+    fn reach_outside(&mut self, key: ItemKey, work: &mut GuardedVec<'a, (ModId, GuardedVec<'a, blaze_surface::GlobEdge>)>) -> Option<ModId> {
         if key.crate_prefix() != self.krate.prefix() {
             return None;
         }
@@ -2692,19 +2742,16 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for i in (1..=made).rev() {
             let parent = self.by_key[&chain[i]];
             let child = chain[i - 1];
-            self.fill_pending(parent);
+            self.fill_record(parent, work);
             if self.by_key.contains_key(&child) {
                 continue;
             }
-            // A parent filled already, or being filled now (its bindings read, its globs being
-            // followed: libc's root reaching `unix` from its own `pub use unix::*;`), makes the
-            // children its record declares only after its globs: the one this reach needs is
-            // made here, by the name the parent's record declares it under.
+            // The parent record must declare the requested child.
             if !matches!(self.modules[parent as usize].answered, Answered::Record(_)) {
                 return None;
             }
             let name = self.modules[parent as usize].explicit.iter().find(|(_, e)| e.0.key == child && e.0.kind == DefKind::Module && e.2 == Origin::Declared).map(|(&(_, n), _)| n)?;
-            self.make_recorded_child(parent, child, name);
+            self.make_recorded_child(parent, child, name)?;
         }
         self.by_key.get(&key).copied()
     }
@@ -2717,7 +2764,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         if self.plant == CellPlant::DepIsOutside || !deps.has_module(key) {
             return None;
         }
-        Some(self.decided_module(key))
+        self.decided_module(key)
     }
 
     /// The enum `key` as a source of names (its variants), when its variants are held: this
@@ -2739,15 +2786,25 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         if !held {
             return None;
         }
-        let id = self.decided_module(key);
+        let id = self.decided_module(key)?;
         self.modules[id as usize].is_enum = true;
         Some(id)
     }
 
+    fn next_module_id(&mut self, key: ItemKey) -> Option<ModId> {
+        match ModId::try_from(self.modules.len()) {
+            Ok(id) if id != ModId::MAX => Some(id),
+            Ok(_) | Err(_) => {
+                self.member_refusal.get_or_insert(edit::MemberRefusal::Scope { module: key });
+                None
+            }
+        }
+    }
+
     /// A source of names whose cells are decided when made (a dependency's module, an enum):
     /// no text, items or growth here.
-    fn decided_module(&mut self, key: ItemKey) -> ModId {
-        let id = self.modules.len() as ModId;
+    fn decided_module(&mut self, key: ItemKey) -> Option<ModId> {
+        let id = self.next_module_id(key)?;
         let alloc = self.alloc;
         self.by_key.insert(key, id);
         self.modules.push(Module {
@@ -2778,7 +2835,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             answered: Answered::Text,
             lines: None,
         });
-        id
+        Some(id)
     }
 
     fn cell(&mut self, m: ModId, ns: Namespace, name: N, layer: Layer) -> CellId {
@@ -2796,7 +2853,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         // A module outside a one-group solve's members is filled when its first cell is made.
         self.fill_pending(m);
-        let id = self.cells.len() as CellId;
+        let id = self.cells.len();
         if self.modules[m as usize].answered == Answered::NoRecord && self.member_refusal.is_none() {
             // A one-group solve read a module it holds neither the text nor a record of.
             self.member_refusal = Some(edit::MemberRefusal::NoRecord { module: self.modules[m as usize].key });
@@ -3055,7 +3112,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                                     edges.push((x.0, x.1, has_lexical && idx == 0));
                                 }
                             }
-                            _ => {
+                            (Some(_), _) | (None, Some(_)) => {
                                 let Some(&i) = p.next() else { break };
                                 let it = &self.items[i as usize];
                                 if it.outcome.is_some() {
@@ -3066,7 +3123,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                                         if let Some(&s) = self.by_key.get(src) {
                                             let vis = match it.clamp {
                                                 Some(c) if self.plant != CellPlant::EnumGlobNotClamped => self.narrower(it.vis, c, m),
-                                                _ => it.vis,
+                                                Some(_) | None => it.vis,
                                             };
                                             edges.push((s, vis, has_lexical && it.index == 0));
                                         }
@@ -3216,7 +3273,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     self.stats.waiters += 1;
                     match w {
                         Node::Cell(c) => {
-                            if let Some(cell) = usize::try_from(c).ok().and_then(|ix| self.cells.get_mut(ix)) {
+                            if let Some(cell) = self.cells.get_mut(c) {
                                 cell.waiters.push(Node::Item(i));
                             }
                         }
@@ -3639,7 +3696,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             match o {
                 Some(Outcome::Named(b)) if found.is_none() => found = b[ns_at(ns)],
                 Some(Outcome::Outside) => outside = true,
-                _ => {}
+                Some(Outcome::Named(_) | Outcome::Glob(_) | Outcome::Failed(_) | Outcome::Called(_) | Outcome::Inert) | None => {}
             }
         }
         if let Some((def, vis)) = found {
@@ -3738,7 +3795,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // Sorted by CellId for deterministic iteration order identical to ABTreeMap::keys().
         w.members.sort_unstable();
         // Each value only rises (as in `fixpoint`), so the rounds are bounded.
-        let bound = 4 * w.members.len() + 4;
+        let bound = w.members.len().saturating_mul(4).saturating_add(4);
         let mut rounds = 0;
         loop {
             let mut changed = false;
@@ -3859,7 +3916,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 Value::Found(d, Visibility::Public) | Value::Ambiguous(d, Visibility::Public) => {
                     matches!(d.kind, DefKind::Macro(s) if s.in_macro_use_prelude())
                 }
-                _ => false,
+                Value::NotFound | Value::Outside
+                | Value::Found(_, Visibility::Crate(_) | Visibility::Restricted(_))
+                | Value::Ambiguous(_, Visibility::Crate(_) | Visibility::Restricted(_)) => false,
             };
             // A later import can shadow every earlier one. An unread root therefore
             // prevents choosing any earlier candidate, as in names::lexical.
@@ -4030,7 +4089,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // A call's name: a candidate of the wrong sub-namespace is ignored, here and outward.
         let sub = match self.items[me as usize].call {
             Some(at) if ns == Namespace::Macros && self.plant != CellPlant::SubNamespaceIgnored => Some(at.shape),
-            _ => None,
+            Some(_) | None => None,
         };
         let inner = match inner {
             Value::Found(d, _) if sub.is_some_and(|s| !same_sub(d, s)) => Value::NotFound,
@@ -4043,7 +4102,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         };
         let outer_def = match outer {
             Some(Value::Found(d, _) | Value::Ambiguous(d, _)) => Some(d),
-            _ => None,
+            Some(Value::Outside | Value::NotFound) | None => None,
         };
         match inner {
             Value::Found(d, v) | Value::Ambiguous(d, v) => {
@@ -4155,10 +4214,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 Some(o) if weak => {
                     // The scope binds nothing now and is at most weakly undecided: the lookup
                     // goes on outward and takes the first candidate, speculatively.
-                    let refused = match (o, ns) {
-                        (Value::Outside, _) => CellPlant::StallFailsOutside,
-                        (_, Namespace::Macros) => CellPlant::StallFailsOuterCall,
-                        (_, Namespace::Types | Namespace::Values) => CellPlant::StallFailsOuterPrefixCall,
+                    let refused = match o {
+                        Value::Outside => CellPlant::StallFailsOutside,
+                        Value::Found(..) | Value::Ambiguous(..) | Value::NotFound => match ns {
+                            Namespace::Macros => CellPlant::StallFailsOuterCall,
+                            Namespace::Types | Namespace::Values => CellPlant::StallFailsOuterPrefixCall,
+                        },
                     };
                     if self.plant == refused {
                         return Step::Wait(Node::Item(me));
@@ -4355,7 +4416,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     Outcome::Called(def)
                 }
             }
-            _ => Outcome::Failed(Unresolved::WrongMacroKind),
+            DefKind::Macro(_) | DefKind::Module | DefKind::Enum | DefKind::Trait | DefKind::Other => Outcome::Failed(Unresolved::WrongMacroKind),
         }
     }
 
@@ -4469,7 +4530,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let guess_epoch = guess.map_or(0, |g| g.epoch);
         let (mut f, mut end) = (frag, pos);
         self.textual_stack.clear();
-        loop {
+        // Each outward step leaves one expansion or module. Malformed block
+        // placements can form a cycle even with a valid module parent tree.
+        for _ in 0..self.frags.len() {
             // Every fragment the walk reads, its slots before the cut or all of them (one it
             // finds empty there is read too): groups.rs's textual cells.
             if let Some(log) = self.textual_log.as_mut() {
@@ -4496,7 +4559,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                             live_at(&mut cur.prev_live, cursor)
                         }
                     }
-                    _ => 0,
+                    Some(_) | None => 0,
                 };
                 if next_k == 0 {
                     self.textual_stack.pop();
@@ -4653,6 +4716,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 None => return Step::Done(None),
             }
         }
+        let module = self.modules[self.frags[frag as usize].module as usize].key;
+        self.member_refusal.get_or_insert(edit::MemberRefusal::Textual { module });
+        Step::Done(None)
     }
 
     /// `name!` by the textual sequence of module `p` as its record holds it (a module outside a
@@ -4795,7 +4861,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         self.fill_pending(m);
         match self.modules[m as usize].answered {
             Answered::NoRecord => edit::MemberRefusal::NoRecord { module },
-            _ => edit::MemberRefusal::Textual { module },
+            Answered::Pending | Answered::Text | Answered::Record(_) => edit::MemberRefusal::Textual { module },
         }
     }
 
@@ -4837,7 +4903,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             None => match self.call_ids.get(&owner) {
                 Some(&j) if self.items[j as usize].grown => self.items[j as usize].expansion,
                 Some(&j) if !guess.is_some_and(|g| g.items.contains_key(&j)) => return Step::Wait(Node::Item(j)),
-                _ => None,
+                Some(_) | None => None,
             },
         };
         let Some(f) = frag else { return Step::Done(None) };
@@ -4887,7 +4953,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     }
                     self.expand_queue.insert(i);
                 }
-                _ => self.grown(i),
+                Outcome::Named(_) | Outcome::Glob(_) | Outcome::Failed(_) | Outcome::Outside | Outcome::Inert => self.grown(i),
             }
             return;
         }
@@ -4947,7 +5013,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut keys: GuardedVec<'a, (ModId, u8, N)> = GuardedVec::new_in(self.alloc);
         for (id, c) in self.cells.iter().enumerate() {
             let k = (c.module, cell_slot(c.ns, c.layer), c.name);
-            map.insert(k, id as CellId);
+            map.insert(k, id);
             keys.push(k);
         }
         let n = keys.len();
@@ -4960,13 +5026,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let at = now();
         for r in 0..ROUNDS {
             for j in 0..n {
-                let k = &keys[(j * step + r) % n];
-                sum = sum.wrapping_add(u64::from(map.get(k).copied().unwrap_or(0)));
+                let k = &keys[j.wrapping_mul(step).wrapping_add(r) % n];
+                sum = sum.wrapping_add(map.get(k).copied().unwrap_or(0) as u64);
             }
         }
-        let spent = now() - at;
+        let spent = now().saturating_sub(at);
         core::hint::black_box(sum);
-        spent * 100 / (ROUNDS * n) as u64
+        spent.saturating_mul(100) / (n as u64).saturating_mul(ROUNDS as u64)
     }
 
     /// Runs every import and call of the crate to its decision; `expand` is the driver's hook that
@@ -5095,7 +5161,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 );
             Err(CellError::NotExpanded { call })
         })?;
-        Ok(usize::try_from(c).ok().and_then(|ix| self.cells.get(ix)).and_then(|cell| cell.value))
+        Ok(self.cells.get(c).and_then(|cell| cell.value))
     }
 
     /// Import `index` of fragment `frag`: a module's own text (by the module's key) or a call's
@@ -5206,7 +5272,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     #[inline]
     fn vertex_id(v: QuietVertex, cells_len: usize, items_len: usize) -> Option<usize> {
         match v {
-            QuietVertex::Node(Node::Cell(c)) => usize::try_from(c).ok().filter(|&i| i < cells_len),
+            QuietVertex::Node(Node::Cell(c)) => (c < cells_len).then_some(c),
             QuietVertex::Node(Node::Item(i)) => usize::try_from(i).ok().filter(|&x| x < items_len).map(|x| cells_len + x),
             QuietVertex::Hub(m) => usize::try_from(m).ok().map(|x| cells_len + items_len + x),
         }
@@ -5215,7 +5281,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     #[inline]
     fn is_undecided_node(&self, n: Node, cells_len: usize, items_len: usize) -> bool {
         match n {
-            Node::Cell(c) => usize::try_from(c).ok().is_some_and(|i| i < cells_len && self.cells[i].value.is_none()),
+            Node::Cell(c) => c < cells_len && self.cells[c].value.is_none(),
             Node::Item(i) => usize::try_from(i).ok().is_some_and(|x| x < items_len && self.items[x].outcome.is_none() && !self.items[x].deep),
         }
     }
@@ -5251,7 +5317,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         v: QuietVertex,
         vid: usize,
         epoch: u32,
-        next_idx: &mut u32,
+        next_idx: &mut usize,
         cells_len: usize,
         items_len: usize,
         q: &mut QuietScratch<'a>,
@@ -5262,9 +5328,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         q.index[vid] = idx;
         q.low[vid] = idx;
         q.on_stack_gen[vid] = epoch;
-        let stack_pos = u32::try_from(q.stack.len()).unwrap_or(u32::MAX);
+        let stack_pos = q.stack.len();
         q.stack.push(v);
-        let edge_start = u32::try_from(q.adj.len()).unwrap_or(u32::MAX);
+        let edge_start = q.adj.len();
         match v {
             QuietVertex::Node(n) => {
                 self.stats.quiet_nodes += 1;
@@ -5310,9 +5376,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
         }
-        let edge_end = u32::try_from(q.adj.len()).unwrap_or(u32::MAX);
-        let vid_u32 = u32::try_from(vid).unwrap_or(u32::MAX);
-        q.frames.push(QuietFrame { vid: vid_u32, stack_pos, edge_cursor: edge_start, edge_end });
+        let edge_end = q.adj.len();
+        q.frames.push(QuietFrame { vid, stack_pos, edge_cursor: edge_start, edge_end });
         false
     }
 
@@ -5321,7 +5386,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         while q.scan_cell < self.cells.len() {
             let at = q.scan_cell;
             if self.cells[at].value.is_none() {
-                return u32::try_from(at).ok().map(Node::Cell);
+                return Some(Node::Cell(at));
             }
             q.scan_cell += 1;
         }
@@ -5360,7 +5425,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 insert_range(&mut q.base_guess, &q.stack[stack_pos..prev]);
                 insert_range(&mut q.base_guess, &q.stack[q.guess_end..end]);
             }
-            _ => {
+            Some(_) | None => {
                 q.base_guess.clear();
                 insert_range(&mut q.base_guess, &q.stack[stack_pos..end]);
             }
@@ -5387,7 +5452,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         stack_pos: usize,
         q: &mut QuietScratch<'a>,
     ) -> Result<FeedOutcome, CellError> {
-        let new_start = u32::try_from(q.adj.len()).unwrap_or(u32::MAX);
+        let new_start = q.adj.len();
         for &on in q.discovered.iter() {
             if !self.is_undecided_node(on, cells_len, items_len) {
                 q.discovered.clear();
@@ -5405,7 +5470,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         q.discovered.clear();
-        let new_end = u32::try_from(q.adj.len()).unwrap_or(u32::MAX);
+        let new_end = q.adj.len();
         if new_end > new_start {
             if let Some(frame) = q.frames.last_mut() {
                 frame.edge_cursor = new_start;
@@ -5415,7 +5480,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         if q.low[vid] == q.index[vid] {
             let module = q.stack[stack_pos..].iter().find_map(|v| match *v {
-                QuietVertex::Node(Node::Cell(c)) => usize::try_from(c).ok().and_then(|i| self.cells.get(i)).map(|c| self.modules[c.module as usize].key),
+                QuietVertex::Node(Node::Cell(c)) => self.cells.get(c).map(|c| self.modules[c.module as usize].key),
                 QuietVertex::Node(Node::Item(i)) => usize::try_from(i).ok().and_then(|x| self.items.get(x)).map(|it| self.modules[it.module as usize].key),
                 QuietVertex::Hub(m) => usize::try_from(m).ok().and_then(|x| self.modules.get(x)).map(|md| md.key),
             }).unwrap_or_else(|| self.modules[self.root as usize].key);
@@ -5445,16 +5510,16 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let Some(start_vid) = Self::vertex_id(start_v, cells_len, items_len) else {
             return Ok(false);
         };
-        let mut next_idx = 0u32;
+        let mut next_idx = 0usize;
         if self.visit_quiet_vertex(start_v, start_vid, epoch, &mut next_idx, cells_len, items_len, q) {
             return Ok(true);
         }
 
         while let Some(top) = q.frames.last_mut() {
             if top.edge_cursor < top.edge_end {
-                let cursor = usize::try_from(top.edge_cursor).unwrap_or(q.adj.len());
+                let cursor = top.edge_cursor;
                 top.edge_cursor += 1;
-                let cur_vid = usize::try_from(top.vid).unwrap_or(0);
+                let cur_vid = top.vid;
                 let Some(&w) = q.adj.get(cursor) else { continue };
                 let Some(w_vid) = Self::vertex_id(w, cells_len, items_len) else { continue };
                 if q.visited_gen[w_vid] != epoch {
@@ -5466,8 +5531,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
                 continue;
             }
-            let vid = usize::try_from(top.vid).unwrap_or(0);
-            let stack_pos = usize::try_from(top.stack_pos).unwrap_or(0);
+            let vid = top.vid;
+            let stack_pos = top.stack_pos;
             if q.low[vid] == q.index[vid] {
                 // Candidate sink SCC: because no SCC has been popped yet in this quiet point, every
                 // visited vertex is still on `q.stack`, so any newly discovered outside wait is
@@ -5567,7 +5632,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             q.frames.pop();
             if let Some(parent) = q.frames.last() {
-                let p_vid = usize::try_from(parent.vid).unwrap_or(0);
+                let p_vid = parent.vid;
                 q.low[p_vid] = q.low[p_vid].min(q.low[vid]);
             }
         }
@@ -5606,7 +5671,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         guess.epoch = self.next_guess_epoch();
         // Each value only rises (nothing, found with a wider visibility, ambiguous), so the
         // rounds are bounded by a few per member.
-        let bound = 4 * members.len() + 4;
+        let bound = members.len().saturating_mul(4).saturating_add(4);
         let mut rounds = 0;
         loop {
             let mut changed = false;

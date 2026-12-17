@@ -105,12 +105,13 @@ pub enum Planted {
 /// One crate's kept expansions for one solve. Shared by the fill's threads: the lock is held
 /// for a push, never across an expansion.
 pub struct KeptExpansions<'k, 'a> {
-    keeps: bool,
     /// The expander whose expansions this set holds (decision D105): every key it files or
     /// finds is `kept_key(expander, call)`. `None` exactly when nothing is kept.
     expander: Option<ProducerId<Expander>>,
     earlier: Option<KeptSet<'k>>,
-    now: Lock<GuardedVec<'a, (CallKey, Now<'a>)>>,
+    // A damaged lazy entry invalidates the whole pending set. Resolve the call
+    // afresh, but surface the first error at record() before publishing anything.
+    now: Lock<Result<GuardedVec<'a, (CallKey, Now<'a>)>, KeptError>>,
     found: AtomicUsize,
     made: AtomicUsize,
     moved: AtomicUsize,
@@ -123,10 +124,9 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
     /// that keeps no expansions. No key is made for any call.
     pub fn none(alloc: Alloc<'a>) -> KeptExpansions<'k, 'a> {
         KeptExpansions {
-            keeps: false,
             expander: None,
             earlier: None,
-            now: Lock::new("names.kept_expansions.now", GuardedVec::new_in(alloc)),
+            now: Lock::new("names.kept_expansions.now", Ok(GuardedVec::new_in(alloc))),
             found: AtomicUsize::new(0),
             made: AtomicUsize::new(0),
             moved: AtomicUsize::new(0),
@@ -146,7 +146,7 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
             Some(Err(KeptError::OldForm)) | None => None,
             Some(Err(error)) => return Err(error),
         };
-        Ok(KeptExpansions { keeps: true, expander: Some(expander), earlier, ..KeptExpansions::none(alloc) })
+        Ok(KeptExpansions { expander: Some(expander), earlier, ..KeptExpansions::none(alloc) })
     }
 
     /// [`KeptExpansions::open`] with a planted bug, for the test that must catch it.
@@ -160,18 +160,14 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
     }
 
     /// The key `call`'s expansion is kept under: the call's key and this set's expander.
-    fn kept(&self, call: CallKey) -> CallKey {
-        match self.expander {
-            Some(expander) => blaze_expand::kept_key(expander, call),
-            // `keeps` is false: resolve.rs makes no call key, so nothing reaches here (rule 3:
-            // stop, naming it, rather than file a key without its producer).
-            None => panic!("a call's kept key was asked of a solve that keeps no expansions (D105, expansions.rs)"),
-        }
+    fn kept(&self, call: CallKey) -> Result<CallKey, KeptError> {
+        let expander = self.expander.ok_or(KeptError::Table { what: "a key without an expander", index: 0 })?;
+        Ok(blaze_expand::kept_key(expander, call))
     }
 
     /// Whether this solve keeps expansions at all: when not, no call's key is made.
     pub fn keeps(&self) -> bool {
-        self.keeps
+        self.expander.is_some()
     }
 
     pub(crate) fn planted(&self) -> Planted {
@@ -189,38 +185,54 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
     }
 
     fn push(&self, key: CallKey, now: Now<'a>) {
-        let key = self.kept(key);
-        self.now.lock().push((key, now));
+        let keyed = self.kept(key);
+        let mut pending = self.now.lock();
+        if let Ok(list) = &mut *pending {
+            match keyed {
+                Ok(key) => list.push((key, now)),
+                Err(error) => *pending = Err(error),
+            }
+        }
     }
 
     /// The earlier solve's entry under `key`, opened, with its index for [`Self::found`].
     pub(crate) fn find(&self, key: &CallKey) -> Result<Option<(usize, SetEntry<'k>)>, KeptError> {
         let Some(set) = self.earlier else { return Ok(None) };
-        match set.position(&self.kept(*key)) {
+        match set.position(&self.kept(*key)?) {
             Some(index) => Ok(Some((index, set.entry(index)?))),
             None => Ok(None),
         }
     }
 
-    /// Validate an earlier entry without touching this solve's set or counters.
+    /// Validate an earlier entry without counting a hit. A malformed entry
+    /// invalidates publication even when this worker retries the call serially.
     pub(crate) fn lookup<'b>(
         &self,
         key: CallKey,
-        name: &str,
+        _name: &str,
         cfg_atom: impl Fn(&str, Option<&str>) -> bool,
         hold: impl FnOnce(&Expansion<'_>) -> Option<bool>,
         alloc: Alloc<'b>,
     ) -> Lookup<'b> {
-        let Some((earlier_idx, entry)) = self.find(&key)
-            .unwrap_or_else(|e| panic!("the kept expansion of a call of `{name}` did not open: {e}"))
-        else {
-            return Lookup::Missing;
+        let invalid = |error| {
+            let mut pending = self.now.lock();
+            if pending.is_ok() {
+                *pending = Err(error);
+            }
+            Lookup::Moved
+        };
+        let (earlier_idx, entry) = match self.find(&key) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Lookup::Missing,
+            Err(error) => return invalid(error),
         };
         if !entry.asked().all(|asked| cfg_atom(asked.name, asked.value) == asked.answer) {
             return Lookup::Moved;
         }
-        let expansion = entry.expansion(alloc)
-            .unwrap_or_else(|e| panic!("the kept expansion of a call of `{name}` did not read: {e}"));
+        let expansion = match entry.expansion(alloc) {
+            Ok(expansion) => expansion,
+            Err(_) => return invalid(KeptError::Unreadable { key }),
+        };
         let held = if expansion.reads.list().is_empty() { Some(true) } else { hold(&expansion) };
         match held {
             Some(true) => Lookup::Found { earlier_idx, expansion },
@@ -276,14 +288,14 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
     /// the bytes are the same whatever order the fill's threads expanded in (rule 25). Two
     /// expansions under one key with different bytes are refused ([`KeptError::TwoValues`]).
     pub fn record<'b>(&self, alloc: Alloc<'b>) -> Result<blaze_expand::GuardedVec<'b, u8>, KeptError> {
-        let list = self.now.lock();
+        let pending = self.now.lock();
+        let list = pending.as_ref().map_err(|error| *error)?;
         let mut entries: GuardedVec<'b, (CallKey, SetSource<'_>)> = GuardedVec::with_capacity_in(list.len(), alloc);
         for &(key, now) in list.iter() {
             let source = match (now, self.earlier) {
                 (Now::Made(bytes), _) => SetSource::Entry(bytes),
-                (Now::Found(index), Some(set)) => SetSource::Kept(set.entry(index)?),
-                // `found` is told only an index `find` gave, of the earlier set.
-                (Now::Found(index), None) => panic!("a kept expansion found at index {index} of no earlier set"),
+                (Now::Found(index), Some(set)) if index < set.len() => SetSource::Kept(set.entry(index)?),
+                (Now::Found(index), Some(_) | None) => return Err(KeptError::EntryEnd { index }),
             };
             entries.push((key, source));
         }
@@ -297,6 +309,15 @@ const EXPANSION_DOMAIN: &str = "blaze-scope expansion text 1";
 /// The content id of an expansion's text, as an expansion row holds it.
 pub fn expansion_id(text: &str) -> ContentId {
     ContentId::of(EXPANSION_DOMAIN, text.as_bytes())
+}
+
+#[cfg(test)]
+#[test]
+fn a_missing_expander_refuses_the_whole_pending_set() {
+    let alloc = Alloc::global();
+    let kept = KeptExpansions::none(alloc);
+    kept.made(CallKey(ContentId::default()), &[]);
+    assert!(matches!(kept.record(alloc), Err(KeptError::Table { .. })));
 }
 
 #[cfg(all(feature = "records", feature = "parallel"))]

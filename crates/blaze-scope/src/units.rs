@@ -220,23 +220,29 @@ impl<'a> UnitCrates<'a> {
         if scripts.len() != self.crates.len() {
             return Err(UnitsError::ScriptsCount { crates: self.crates.len(), given: scripts.len() });
         }
-        let alloc = self.alloc;
-        let mut joined = 0;
-        for (c, record) in self.crates.iter_mut().zip(scripts) {
-            let Some(record) = *record else { continue };
+        // Refuse the whole batch before changing keys, cfgs or the remaining count.
+        let mut remaining = self.build_scripts;
+        for (c, record) in self.crates.iter().zip(scripts) {
+            if record.is_none() {
+                continue;
+            }
             if !c.build_script {
                 return Err(UnitsError::RecordWithoutScript { krate: c.name });
             }
             if c.script.is_some() {
                 return Err(UnitsError::ScriptJoinedTwice { krate: c.name });
             }
+            remaining = remaining.checked_sub(1).ok_or(UnitsError::RecordWithoutScript { krate: c.name })?;
+        }
+        let alloc = self.alloc;
+        for (c, record) in self.crates.iter_mut().zip(scripts) {
+            let Some(record) = *record else { continue };
             let (cfg, key) = script_joined(&c.cfg, c.key, record, alloc);
             c.cfg = cfg;
             c.key = key;
             c.script = Some(record);
-            joined += 1;
         }
-        self.build_scripts -= joined;
+        self.build_scripts = remaining;
         Ok(())
     }
 }
@@ -360,6 +366,20 @@ fn unit_crates_in<'a>(
     let macro_crates = macro_crate::MacroCrates::new(units, alloc);
     let target_kind = |u: &Unit<'_>| matches!(u.kind, UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_));
     for (at, u) in units.iter().enumerate() {
+        // UnitGraph and Lock are separate public inputs. Validate the dense
+        // indices once, before either side walks edges or reads package keys.
+        let invalid = |dep, dep_kind| UnitsError::DependencyNotKept {
+            krate: u.crate_name.as_str(), kind: kind_name(&u.kind), dep, dep_kind, dep_for_host: u.for_host,
+        };
+        if u32::try_from(at).is_err() {
+            return Err(invalid(u.name.as_str(), "unit outside the u32 index space"));
+        }
+        if u.package.index() >= lock.packages.len() {
+            return Err(invalid(u.name.as_str(), "package missing from the lock"));
+        }
+        if let Some(dep) = u.deps.iter().find(|d| d.unit.index() >= units.len()) {
+            return Err(invalid(dep.name.as_str(), "missing dependency"));
+        }
         // A member's test unit is a root too (the graph makes one only when tests are asked:
         // `Ask::tests`): left out, `--tests` solved no unit with `test` in its cfg. A member
         // proc macro's harness is one though it is a host unit.
@@ -548,7 +568,8 @@ fn toolchain_crates<'a>(
         let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
             .map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
         let proc_macro = row.kind == ToolchainKind::ProcMacro;
-        let base = numbered("/toolchain/", u as u32, alloc);
+        let unit = u32::try_from(u).map_err(|_| no_target())?;
+        let base = numbered("/toolchain/", unit, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
         let mut root = GuardedString::from_str_in(base.as_str(), alloc);
         if !krate.dir.is_empty() && !row.root.starts_with(krate.dir) {
@@ -583,7 +604,7 @@ fn toolchain_crates<'a>(
             cfg.push(("enable_unstable_features", None));
             test_crate = Some(at_of[u]);
         }
-        let id = Some(CrateId(at_of[u] as u32));
+        let id = Some(CrateId(u32::try_from(at_of[u]).map_err(|_| no_target())?));
         if !row.for_host {
             match krate.role {
                 Role::Core => sysroot.core = id,
@@ -597,7 +618,7 @@ fn toolchain_crates<'a>(
         let key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
         out.push(UnitCrate {
             name: krate.lib,
-            origin: Origin::Toolchain { unit: u as u32, krate: row.krate },
+            origin: Origin::Toolchain { unit, krate: row.krate },
             key: CrateItemKey(key.finish()),
             edition,
             implicit,

@@ -221,7 +221,9 @@ pub fn words_of<'b>(note: &ExpandNote<'_>, env: Option<&str>, alloc: Alloc<'b>) 
         ExpandNote::Expand { macro_name, error: ExpandError::Host(HostError { ask, why }) } => {
             let _ = match (ask, env) {
                 (HostAsk::Env, Some(name)) => write!(out, "`{macro_name}`: the variable `{name}` this build could not answer ({why:?})"),
-                _ => write!(out, "`{macro_name}`: its {ask:?} read ({why:?})"),
+                (HostAsk::Env, None) | (HostAsk::Cfg | HostAsk::Include | HostAsk::Place | HostAsk::ProcMacro, _) => {
+                    write!(out, "`{macro_name}`: its {ask:?} read ({why:?})")
+                }
             };
             RefusalKind::HostRead
         }

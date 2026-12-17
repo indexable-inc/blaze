@@ -55,8 +55,11 @@ pub trait FeatureCfg {
 /// The most files one crate's walk reads (rule 18): core with stdarch's `core_arch` is about
 /// 1,500.
 pub const MOST_FILES: usize = 100_000;
-/// The most nested a module, block or group may be.
+/// The most nested a group, field list or attribute may be.
 pub const MOST_DEPTH: usize = 512;
+// Item walks retain several frames per level (including file paths and cfg branches).
+// Keep the native stack budget separate from the iterative token stacks.
+const MOST_ITEM_DEPTH: usize = 64;
 
 /// The attributes that declare a library feature.
 pub const STABILITY: &[&str] = &["rustc_const_stable", "rustc_const_unstable", "rustc_default_body_unstable", "stable", "unstable"];
@@ -73,7 +76,7 @@ pub enum ScanError<'a> {
     /// A form the walk does not follow and that could hide a module: a `mod x;` in a macro's
     /// tokens, an `include!` of a computed path, a `cfg_select!` arm not in braces.
     Unfollowed { file: GuardedString<'a>, at: usize },
-    /// Nested past [`MOST_DEPTH`].
+    /// Nested past [`MOST_DEPTH`] or the smaller recursive item budget.
     TooDeep { file: GuardedString<'a>, at: usize },
     /// More than [`MOST_FILES`] files.
     TooManyFiles,
@@ -86,7 +89,7 @@ impl fmt::Display for ScanError<'_> {
             ScanError::Cfg { file, at } => write!(f, "library features: {file} byte {at}: a cfg predicate this does not read"),
             ScanError::Text { file, at } => write!(f, "library features: {file} byte {at}: a comment, string or group that does not close"),
             ScanError::Unfollowed { file, at } => write!(f, "library features: {file} byte {at}: a form that could hide a module (a `mod x;` in a macro's tokens, a computed include!, a cfg_select! arm without braces, a cfg_if! of another shape)"),
-            ScanError::TooDeep { file, at } => write!(f, "library features: {file} byte {at}: nested past {MOST_DEPTH}"),
+            ScanError::TooDeep { file, at } => write!(f, "library features: {file} byte {at}: nesting limit exceeded ({MOST_ITEM_DEPTH} item levels, {MOST_DEPTH} token levels)"),
             ScanError::TooManyFiles => write!(f, "library features: more than {MOST_FILES} files"),
         }
     }
@@ -272,12 +275,26 @@ fn ident_byte(b: u8) -> bool {
     ident_start(b) || b.is_ascii_digit()
 }
 
+// Jump is publicly implementable. Only an in-bounds ASCII delimiter can become a
+// token boundary. A miss advances to EOF, an invalid hit is a lexical error.
+#[inline]
+fn search_end(hay: &[u8], hit: Option<usize>, a: u8, b: u8) -> Option<usize> {
+    match hit {
+        Some(i) => {
+            let byte = *hay.get(i)?;
+            (byte == a || byte == b).then_some(i)
+        }
+        None => Some(hay.len()),
+    }
+}
+
 /// The closing quote of the string whose contents start at `at`: from one `\` or `"` to the
 /// next, a `\` taking the byte after it.
 fn quoted<J: Jump>(b: &[u8], mut at: usize) -> Option<usize> {
     while at < b.len() {
-        at += J::either(b'\\', b'"', &b[at..])?;
-        if b[at] == b'"' {
+        let hay = &b[at..];
+        at += search_end(hay, J::either(b'\\', b'"', hay), b'\\', b'"')?;
+        if *b.get(at)? == b'"' {
             return Some(at);
         }
         at += 2;
@@ -292,7 +309,8 @@ fn quote_or_lifetime<J: Jump>(b: &[u8], at: usize) -> Option<usize> {
     if c == b'\\' {
         let mut e = n + 2;
         if e < b.len() {
-            e += J::byte(b'\'', &b[e..]).unwrap_or(b.len() - e);
+            let hay = &b[e..];
+            e += search_end(hay, J::byte(b'\'', hay), b'\'', b'\'')?;
         }
         return (e < b.len()).then_some(e + 1);
     }
@@ -323,7 +341,8 @@ impl<'t, J: Jump> Lex<'t, J> {
                 at += 1;
             }
             if b[at..].starts_with(b"//") {
-                at += J::byte(b'\n', &b[at..]).unwrap_or(b.len() - at);
+                let hay = &b[at..];
+                at += search_end(hay, J::byte(b'\n', hay), b'\n', b'\n').ok_or(at)?;
             } else if b[at..].starts_with(b"/*") {
                 let start = at;
                 let mut depth = 0usize;
@@ -339,7 +358,8 @@ impl<'t, J: Jump> Lex<'t, J> {
                         }
                     } else if at < b.len() {
                         // Only a `/` or a `*` can open or close a comment: to the next one.
-                        at += 1 + J::either(b'/', b'*', &b[at + 1..]).unwrap_or(b.len() - at - 1);
+                        let hay = &b[at + 1..];
+                        at += 1 + search_end(hay, J::either(b'/', b'*', hay), b'/', b'*').ok_or(start)?;
                     } else {
                         return Err(start);
                     }
@@ -399,8 +419,12 @@ impl<'t, J: Jump> Lex<'t, J> {
                     let mut e = body;
                     loop {
                         // To the next `"`, then whether the hashes follow it.
-                        e += J::byte(b'"', &b[e..]).ok_or(start)?;
-                        if b.len() >= e + 1 + hashes && b[e + 1..e + 1 + hashes].iter().all(|h| *h == b'#') {
+                        let hay = &b[e..];
+                        e += search_end(hay, J::byte(b'"', hay), b'"', b'"').ok_or(start)?;
+                        if e == b.len() {
+                            return Err(start);
+                        }
+                        if hashes <= b.len() - e - 1 && b[e + 1..e + 1 + hashes].iter().all(|h| *h == b'#') {
                             break;
                         }
                         e += 1;
@@ -442,6 +466,7 @@ impl<'t, J: Jump> Lex<'t, J> {
 enum End {
     Comma,
     Close,
+    Nested(usize),
 }
 
 /// What an item's attributes say besides the features (which go to `pending`).
@@ -470,10 +495,10 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
     /// Every file resets both bases to its own parent. Only a flat `mod x;` in
     /// `x.rs` overrides the directory for child modules with `x/`.
     fn file(&mut self, file: GuardedString<'a>, child_dir: Option<&str>, depth: usize) -> R<'a, ()> {
-        self.out.files += 1;
-        if self.out.files > MOST_FILES {
+        if self.out.files >= MOST_FILES {
             return Err(ScanError::TooManyFiles);
         }
+        self.out.files += 1;
         let Some(text) = self.texts.read(&file) else {
             return Err(ScanError::Missing { path: file });
         };
@@ -620,7 +645,11 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                             None => return Err(ScanError::Cfg { file: d.file_in(self.alloc), at: open }),
                         }
                     }
-                    "cfg_attr" => self.cfg_attr(lex, d, open, st)?,
+                    "cfg_attr" => {
+                        if self.cfg_attr(lex, d, open)? {
+                            return Ok(End::Nested(open));
+                        }
+                    }
                     name if STABILITY.contains(&name) => {
                         let mut depth = 1usize;
                         let mut last = [Tok::Lit; 2];
@@ -656,13 +685,13 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
         }
     }
 
-    /// `cfg_attr(pred, attr, ..)` after its `(` (at `open`): the attributes when `pred` holds.
-    fn cfg_attr(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, open: usize, st: &mut Attrs<'a>) -> R<'a, ()> {
+    /// Leave the lexer at the first active attribute or skip the disabled list.
+    fn cfg_attr(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, open: usize) -> R<'a, bool> {
         let mut depth = 0usize;
         let comma = loop {
             let (at, tok) = self.want(lex, d)?;
             match tok {
-                Tok::Open(_) => depth += 1,
+                Tok::Open(_) => depth = self.deeper(d, at, depth)?,
                 Tok::Close(_) if depth == 0 => return Err(ScanError::Text { file: d.file_in(self.alloc), at }),
                 Tok::Close(_) => depth -= 1,
                 Tok::Punct(b',') if depth == 0 => break at,
@@ -670,14 +699,10 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
             }
         };
         match self.cfg.eval(&lex.text[open + 1..comma]) {
-            Some(true) => loop {
-                if let End::Close = self.meta(lex, d, st)? {
-                    return Ok(());
-                }
-            },
+            Some(true) => Ok(true),
             Some(false) => {
                 self.group(lex, d, false)?;
-                Ok(())
+                Ok(false)
             }
             None => Err(ScanError::Cfg { file: d.file_in(self.alloc), at: open }),
         }
@@ -695,14 +720,33 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
             }
             let Some((at, Tok::Open(b'['))) = self.next(&mut l, d)? else { return Ok(()) };
             *lex = l;
-            if let End::Comma = self.meta(lex, d, st)? {
-                return Err(ScanError::Text { file: d.file_in(self.alloc), at });
+            // Every active cfg_attr has the same continuation: after its closing
+            // parenthesis, finish the enclosing meta item. A count suffices.
+            let mut depth = 0;
+            let mut end = self.meta(lex, d, st)?;
+            loop {
+                end = match end {
+                    End::Nested(open) => {
+                        depth = self.deeper(d, open, depth)?;
+                        self.meta(lex, d, st)?
+                    }
+                    End::Comma if depth == 0 => return Err(ScanError::Text { file: d.file_in(self.alloc), at }),
+                    End::Comma => self.meta(lex, d, st)?,
+                    End::Close if depth == 0 => break,
+                    End::Close => {
+                        depth -= 1;
+                        self.rest_of_meta(lex, d)?
+                    }
+                };
             }
         }
     }
 
     /// The items of a module or a block up to its closer (consumed) or the file's end.
     fn items(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool, depth: usize) -> R<'a, ()> {
+        if depth > MOST_ITEM_DEPTH {
+            return Err(ScanError::TooDeep { file: d.file_in(self.alloc), at: lex.at });
+        }
         let mark = self.out.pending.len();
         let mut st = Attrs { on: true, path: None };
         self.attributes(lex, d, true, &mut st)?;
@@ -878,14 +922,9 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                 }
                 let (open, tok) = self.want(lex, d)?;
                 match (name, tok) {
-                    ("cfg_select", Tok::Open(b'{')) => {
-                        let depth = self.deeper(d, open, depth)?;
-                        self.cfg_select(lex, d, on, depth)?;
-                    }
-                    ("cfg_if", Tok::Open(b'{')) => {
-                        let depth = self.deeper(d, open, depth)?;
-                        self.cfg_if(lex, d, on, depth)?;
-                    }
+                    // The selected branch charges one level when it enters items.
+                    ("cfg_select", Tok::Open(b'{')) => self.cfg_select(lex, d, on, depth)?,
+                    ("cfg_if", Tok::Open(b'{')) => self.cfg_if(lex, d, on, depth)?,
                     ("include", Tok::Open(delimiter)) => self.include(lex, d, open, delimiter, on, depth)?,
                     (_, Tok::Open(_)) => {
                         self.group(lex, d, on)?;
@@ -927,7 +966,7 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
 
     /// Fields or variants up to the list's closer, each with its own attributes.
     fn list(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool, depth: usize) -> R<'a, ()> {
-        let mut stack = [(false, false); MOST_DEPTH + 1];
+        let mut stack = [(false, false); MOST_DEPTH];
         let mut sp = 0usize;
         let mut cur_on = on;
         let mut cur_depth = depth;
@@ -945,7 +984,8 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                             return Ok(());
                         }
                         sp -= 1;
-                        let &(prev_on, prev_elem) = stack.get(sp).unwrap_or(&(false, false));
+                        let &(prev_on, prev_elem) = stack.get(sp)
+                            .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at: open })?;
                         cur_on = prev_on;
                         element_on = prev_elem;
                         cur_depth -= 1;
@@ -953,9 +993,9 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                     Tok::Punct(b',') => continue 'elem,
                     Tok::Open(b'{' | b'(') => {
                         let next_depth = self.deeper(d, open, cur_depth)?;
-                        if let Some(slot) = stack.get_mut(sp) {
-                            *slot = (cur_on, element_on);
-                        }
+                        let slot = stack.get_mut(sp)
+                            .ok_or_else(|| ScanError::TooDeep { file: d.file_in(self.alloc), at: open })?;
+                        *slot = (cur_on, element_on);
                         sp += 1;
                         cur_on = element_on;
                         cur_depth = next_depth;

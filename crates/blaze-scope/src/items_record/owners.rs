@@ -35,7 +35,7 @@ pub(crate) const OWNED_ROW: usize = 8;
 /// whose header is written, and sets its count and offset in the header.
 pub(super) fn append(out: &mut RecordBytes<'_>, owned: &mut [(ItemKey, u32, u32)]) -> Result<(), ItemsRecordError> {
     owned.sort_unstable();
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the member owners section")?;
     let count = u32_of(owned.len(), "the member owners section's rows")?;
     for (_, owner, row) in owned.iter() {
@@ -137,7 +137,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
     /// crate (found by the key's first eight bytes; opened on first ask). `Ok(None)`: a key of
     /// no crate given, a crate with no record kept, or no named member under that key.
     pub fn member_owner(&self, member: ItemKey) -> Result<Option<(ItemKey, &'a str)>, ItemsRecordError> {
-        match self.of(member) {
+        match self.of(member)? {
             Some((_, r)) => r.member_owner(member),
             None => Ok(None),
         }

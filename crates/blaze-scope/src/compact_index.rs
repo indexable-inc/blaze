@@ -90,8 +90,17 @@ const ESCAPE: u8 = 255;
 const GROUP_BITS: u32 = 6;
 const GROUP: usize = 1 << GROUP_BITS;
 
+/// A compact table cannot represent these inputs within its slot and byte budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexError {
+    TooManyEntries,
+    ConflictingRows { item_id: u32 },
+    PlacementExhausted,
+}
+
 #[derive(Debug)]
 pub struct CompactSymbolIndex<'a> {
+    refusal: Option<IndexError>,
     seed: u64,
     pilots: GuardedVec<'a, u8>,
     prefixes: GuardedVec<'a, u32>,
@@ -196,10 +205,34 @@ impl<'a> CompactSymbolIndex<'a> {
     /// First occurrence of a name wins. Aliases of an item must agree on its row.
     /// Keep scratch separate from the finished columns when using a bump allocator.
     ///
-    /// Panics on conflicting rows, more than 2^31 inputs, or exhaustion of the
-    /// bounded seed search for a table within the 20-byte column budget.
+    /// A refused index answers no queries. Check [`Self::refusal`] or use
+    /// [`Self::try_build`] to distinguish it from a valid empty table.
     pub fn build(entries: &[CompactSymbolEntry], scratch: Alloc<'_>, out: Alloc<'a>) -> Self {
-        assert!(entries.len() <= DIRECT as usize, "compact symbol index exceeds 31-bit slots");
+        match Self::try_build(entries, scratch, out) {
+            Ok(index) => index,
+            Err(error) => Self {
+                refusal: Some(error),
+                seed: 0,
+                pilots: GuardedVec::new_in(out),
+                prefixes: GuardedVec::new_in(out),
+                seeds: GuardedVec::new_in(out),
+                fp8: GuardedVec::new_in(out),
+                verify16: GuardedVec::new_in(out),
+                item_ids: GuardedVec::new_in(out),
+                rows: GuardedVec::new_in(out),
+                dense_base: None,
+            },
+        }
+    }
+
+    pub fn refusal(&self) -> Option<IndexError> {
+        self.refusal
+    }
+
+    pub fn try_build(entries: &[CompactSymbolEntry], scratch: Alloc<'_>, out: Alloc<'a>) -> Result<Self, IndexError> {
+        if entries.len() > DIRECT as usize {
+            return Err(IndexError::TooManyEntries);
+        }
         let mut order = GuardedVec::with_capacity_in(entries.len(), scratch);
         order.extend(0..entries.len() as u32);
         order.sort_unstable_by_key(|&i| (entries[i as usize].key(), i));
@@ -212,7 +245,9 @@ impl<'a> CompactSymbolIndex<'a> {
         for pair in order.windows(2) {
             let a = &entries[pair[0] as usize];
             let b = &entries[pair[1] as usize];
-            assert!(a.item_id != b.item_id || a.row == b.row, "conflicting rows for one item id");
+            if a.item_id == b.item_id && a.row != b.row {
+                return Err(IndexError::ConflictingRows { item_id: a.item_id });
+            }
         }
 
         let count = (n as u64 * 5).div_ceil(16) as usize;
@@ -240,9 +275,12 @@ impl<'a> CompactSymbolIndex<'a> {
                 }
             }
             seed += 1;
-            assert!(seed < 64, "compact symbol placement exhausted 64 seeds");
+            if seed == 64 {
+                return Err(IndexError::PlacementExhausted);
+            }
         };
         let mut index = Self {
+            refusal: None,
             seed,
             pilots: GuardedVec::with_capacity_in(count, out),
             prefixes: GuardedVec::with_capacity_in(groups, out),
@@ -275,7 +313,7 @@ impl<'a> CompactSymbolIndex<'a> {
         for &i in row_order.iter() {
             index.rows.push(entries[i as usize].row);
         }
-        index
+        Ok(index)
     }
 
     fn pilot(&self, b: usize) -> u32 {
@@ -440,11 +478,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "conflicting rows for one item id")]
     fn aliases_cannot_disagree_on_the_row() {
         let alloc = Alloc::global();
         let alias = CompactSymbolEntry { item_id: 0, ..entry(1) };
-        CompactSymbolIndex::build(&[entry(0), alias], alloc, alloc);
+        let index = CompactSymbolIndex::build(&[entry(0), alias], alloc, alloc);
+        assert_eq!(index.refusal(), Some(IndexError::ConflictingRows { item_id: 0 }));
+        assert_eq!(index.row(0), None);
+        assert_eq!(index.lookup(alias.parent_mod, alias.name_sym, alias.ns), None);
     }
 
     #[test]

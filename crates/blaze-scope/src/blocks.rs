@@ -125,7 +125,7 @@ pub fn block_modules<'a>(krate: CrateItemKey, body: ItemKey, nested: &Nested<'_>
     let fragment = crate::task::key_of(krate, body, "blocks", "", 0);
     let mut keys: GuardedVec<'a, Option<ItemKey>> = GuardedVec::new_in(alloc);
     keys.resize(nested.blocks.len(), None);
-    let mut ordinal = 0u32;
+    let mut ordinal = 0usize;
     for (b, block) in nested.blocks.iter().enumerate() {
         if !written[b] {
             continue;
@@ -171,25 +171,23 @@ pub(crate) fn module_text_with_blocks<'a>(
         crate::expanded_blocks::render(text, nested, &written, crate::expanded_blocks::Outer::Module, copied, synthetic_blocks)
     };
     if !nested.head_calls.is_empty() {
-        let name_start = u32::try_from(out.len() + "mod ".len()).unwrap_or(u32::MAX);
+        let name_start = u32::try_from(out.len().saturating_add("mod ".len())).unwrap_or(u32::MAX);
         synthetic_blocks.push(name_start);
         let _ = writeln!(out, "mod {HEAD_BLOCK_MODULE} {{\nuse super::*;");
         for c in nested.head_calls.iter() {
+            let r = c.range;
+            let Some(call) = r.get(text) else { continue };
             crate::expanded_blocks::emit_cfg_attrs(text, c.attrs, &mut out, copied, alloc);
             crate::expanded_blocks::emit_cfg_attrs(text, c.elem_attrs, &mut out, copied, alloc);
-            let r = c.range;
-            if let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end)) {
-                let Some(call) = text.get(start..end) else { continue };
-                copied(crate::crate_roots::Copied {
-                    from: r.start,
-                    to: u32::try_from(out.len()).unwrap_or(u32::MAX),
-                    len: r.end.saturating_sub(r.start),
-                });
-                out.write_str(call).expect("writing to an owned string");
-                out.write_str(if call.ends_with('}') { "\n" } else { ";\n" }).expect("writing to an owned string");
-            }
+            copied(crate::crate_roots::Copied {
+                from: r.start,
+                to: u32::try_from(out.len()).unwrap_or(u32::MAX),
+                len: r.len(),
+            });
+            out.push_str(call);
+            out.push_str(if call.ends_with('}') { "\n" } else { ";\n" });
         }
-        out.write_str("}\n").expect("writing to an owned string");
+        out.push_str("}\n");
     }
     out
 }
@@ -203,6 +201,15 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let nested = with alloc = alloc { scan(text) };
         module_text_with_blocks(text, &nested, &mut |_| {}, &mut GuardedVec::new_in(alloc), alloc)
+    }
+
+    #[test]
+    fn mismatched_scan_ranges_never_copy_partial_characters() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let nested = with alloc = alloc { scan("fn f() { struct S; m!(); }") };
+        let mut copies = 0;
+        let _text = super::module_text("éééééééééééééé", &nested, &mut |_| copies += 1, alloc);
+        assert_eq!(copies, 0);
     }
 
     #[test]

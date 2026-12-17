@@ -107,6 +107,77 @@
         "crates/blaze-scope/src/tests/include_data.rs",
         "crates/blaze-scope/src/tests/include_roots.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H191",
+      "severity": "P1",
+      "summary": "Bound module and scope walks, reject malformed records and harden parallel work distribution",
+      "mechanism": "Detect ancestor module cycles, bound generated modules, follow pending glob dependencies with a shared worklist, and handle finite enum variants explicitly. Check byte offsets, alignment, record sizes, narrowing conversions, UTF-8 slices and graph indices. Propagate malformed record and kept expansion errors. Preserve exclusive provenance for cache destruction and claim parallel slots with a nonwrapping cursor.",
+      "files": [
+        "crates/blaze-scope/src/apart.rs",
+        "crates/blaze-scope/src/asked.rs",
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/blocks.rs",
+        "crates/blaze-scope/src/body_scope.rs",
+        "crates/blaze-scope/src/body_scope/impl_table.rs",
+        "crates/blaze-scope/src/body_scope/merged.rs",
+        "crates/blaze-scope/src/body_scope/view.rs",
+        "crates/blaze-scope/src/call_refusal.rs",
+        "crates/blaze-scope/src/cells/agree.rs",
+        "crates/blaze-scope/src/cells/body.rs",
+        "crates/blaze-scope/src/cells/decide.rs",
+        "crates/blaze-scope/src/cells/edit.rs",
+        "crates/blaze-scope/src/cells/groups.rs",
+        "crates/blaze-scope/src/cells/lazy.rs",
+        "crates/blaze-scope/src/cells/lazy_deps.rs",
+        "crates/blaze-scope/src/cells/made.rs",
+        "crates/blaze-scope/src/cells/mod.rs",
+        "crates/blaze-scope/src/cells/switch.rs",
+        "crates/blaze-scope/src/cells/tests.rs",
+        "crates/blaze-scope/src/cells/write.rs",
+        "crates/blaze-scope/src/compact_index.rs",
+        "crates/blaze-scope/src/crate_env.rs",
+        "crates/blaze-scope/src/crate_roots.rs",
+        "crates/blaze-scope/src/crate_scope.rs",
+        "crates/blaze-scope/src/expanded_blocks.rs",
+        "crates/blaze-scope/src/expansion_origins.rs",
+        "crates/blaze-scope/src/expansion_records.rs",
+        "crates/blaze-scope/src/expansions.rs",
+        "crates/blaze-scope/src/failed_call.rs",
+        "crates/blaze-scope/src/graph.rs",
+        "crates/blaze-scope/src/held_bodies_record.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/items_record/buckets.rs",
+        "crates/blaze-scope/src/items_record/grain.rs",
+        "crates/blaze-scope/src/items_record/owners.rs",
+        "crates/blaze-scope/src/items_record/sans_io.rs",
+        "crates/blaze-scope/src/items_record/values.rs",
+        "crates/blaze-scope/src/items_record/variants.rs",
+        "crates/blaze-scope/src/left_reads.rs",
+        "crates/blaze-scope/src/lib.rs",
+        "crates/blaze-scope/src/links.rs",
+        "crates/blaze-scope/src/names.rs",
+        "crates/blaze-scope/src/names/seam.rs",
+        "crates/blaze-scope/src/names_cells.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/nested_input.rs",
+        "crates/blaze-scope/src/package_path.rs",
+        "crates/blaze-scope/src/prepares.rs",
+        "crates/blaze-scope/src/public_api.rs",
+        "crates/blaze-scope/src/public_api/items.rs",
+        "crates/blaze-scope/src/public_api/paths.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/scope_record.rs",
+        "crates/blaze-scope/src/task/fill.rs",
+        "crates/blaze-scope/src/task/lower.rs",
+        "crates/blaze-scope/src/task/lower/helper_checks.rs",
+        "crates/blaze-scope/src/tests_record.rs",
+        "crates/blaze-scope/src/tree_record.rs",
+        "crates/blaze-scope/src/units.rs",
+        "crates/blaze-scope/src/units/macro_side.rs",
+        "crates/blaze-scope/src/waits_on.rs"
+      ]
     }
   ],
   "open": [
@@ -128,6 +199,18 @@
         "crates/blaze-scope/src/crate_env.rs"
       ],
       "blocked_by": null
+    },
+    {
+      "severity": "P0",
+      "summary": "Tie handles from SharedPrepares::prepares to the owning stage so the erased static lifetime cannot outlive the last owner. Migrate ParMapWork and CLI callers to enforce thread-safe closures and results and exclusive control of each slot array and cursor. Restrict FrozenCrateNames::get so worker threads cannot extract allocator handles that lack thread-safety guarantees.",
+      "files": [
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/prepares.rs",
+        "crates/blaze-scope/src/task/fill.rs",
+        "crates/blaze-cli/src/names/scope.rs",
+        "crates/blaze-cli/src/native_sysroot.rs"
+      ],
+      "blocked_by": null
     }
   ],
   "placement": {
@@ -139,8 +222,10 @@
     "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876).",
     "HeldBody::cut, ModuleOrigin, #[link] parsing, and caller-aware traits_exported_for landed in H27 (#3888).",
     "DepLookup failure preservation, TraitEntry shadowed-glob elimination, strict pub(in) alias rejection, complex impl/fn-ptr public_api traversal, cfg-aware Wasm imports, and scaling/directory hardening landed in H55 (#3928).",
-    "Additive surface::BodyAt placement APIs, nested include!/include_str!/include_bytes! path/coordinate/hygiene fidelity, and blaze-lib-features cut-line isolation landed in H96 (#4006); blaze-scope has zero remaining internal P0/P1s.",
+    "Additive surface::BodyAt placement APIs, nested include!/include_str!/include_bytes! path/coordinate/hygiene fidelity, and blaze-lib-features cut-line isolation landed in H96 (#4006).",
     "H172 removed names::traits_exported and Names::traits_exported after confirming zero callers. Bootstrap uses traits_exported_for and ladder owns a separate NamesSource method.",
-    "H172 extracted the scanner and its input-independent tests into blaze-lib-features. The scope adapter preserves scan, scan_by, scan_with and the GuardedVec listing fields."
+    "H172 extracted the scanner and its input-independent tests into blaze-lib-features. The scope adapter preserves scan, scan_by, scan_with and the GuardedVec listing fields.",
+    "H191 reviewed unsafe sites in source and tests. Production record readers, arena-backed storage and parallel workers still require unsafe code, so a crate-wide ban would fail. The public parallel APIs still rely on caller obligations. Compilation, tests and Miri were outside this lane.",
+    "CrateGraph::get, wave and externs require a valid CrateId from the same graph. Names::krate, edition and root require an in-range index from that resolution. These infallible accessors can panic on invalid indices."
   ]
 }

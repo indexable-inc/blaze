@@ -152,7 +152,23 @@ pub fn merged_key(names_key: ContentId, bodies: &[SurfaceBody]) -> ContentId {
 /// body's rows, sorted by impl key. Two rows under one key is a typed refusal (rule 21: a body's
 /// impl key is derived under its body's key, so none can equal another's).
 pub fn merged_rows<'o>(module_rows: &[ImplRow], bodies: &[&[ImplRow]], alloc: Alloc<'o>) -> Result<GuardedVec<'o, ImplRow>, MergeError> {
-    let mut rows = GuardedVec::with_capacity_in(module_rows.len() + bodies.iter().map(|b| b.len()).sum::<usize>(), alloc);
+    // Borrowed slices may alias. If their combined size cannot even be
+    // reserved, find the repeated key without allocating the claimed size.
+    let count = bodies.iter().try_fold(module_rows.len(), |n, b| n.checked_add(b.len()));
+    let limit = (isize::MAX as usize) / core::mem::size_of::<ImplRow>();
+    let capacity = match count {
+        Some(n) if n <= limit => n,
+        Some(_) | None => {
+            let mut seen = blaze_hash::HashSet::new_in(alloc);
+            for row in module_rows.iter().chain(bodies.iter().flat_map(|b| b.iter())) {
+                if !seen.insert(row.key) {
+                    return Err(MergeError::TwoRows { key: row.key });
+                }
+            }
+            seen.len()
+        }
+    };
+    let mut rows = GuardedVec::with_capacity_in(capacity, alloc);
     rows.extend_from_slice(module_rows);
     for b in bodies {
         rows.extend_from_slice(b);

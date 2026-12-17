@@ -37,7 +37,7 @@ pub fn pieces_of(outline: &Outline<'_>, item: &Item, text: &str) -> ItemPieces {
 /// Appends the grain section for `items` (the item rows' keys, in their order) to `out`, a
 /// record whose header is written, and sets its offset in the header.
 pub(super) fn append(out: &mut RecordBytes<'_>, names: &CrateNames<'_>, items: &[ItemKey]) -> Result<(), ItemsRecordError> {
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the item grain section")?;
     let expansion_count = items
         .iter()
@@ -147,7 +147,7 @@ impl<'a, L: super::LoadItems<'a>> super::RecordItems<'a, L> {
     /// Compare two snapshots of the same surface. Only the FileItems records carry the
     /// before and after body digests. Trivia can move a span without changing either digest.
     pub fn item_now_since(&self, key: ItemKey, before: &ItemsRecord<'_>) -> Result<Option<ItemNow<'a>>, ItemsRecordError> {
-        let Some((krate, record)) = self.of(key) else { return Ok(None) };
+        let Some((krate, record)) = self.of(key)? else { return Ok(None) };
         let Some(row) = record.item(key)? else { return Ok(None) };
         let at = row.text.ok_or(ItemsRecordError::NoPlace { key })?.at;
         let text = self.whole(krate, at)?;
