@@ -221,11 +221,12 @@ pub fn headers_payload(header: Header, payload: &[u8]) -> Result<(Option<Priorit
         return Err(Rule::Length { len: header.len });
     }
     let rest = unpad(header, payload)?;
-    let Some((five, fragment)) = rest.split_first_chunk::<5>() else {
+    let Some(five) = rest.first_chunk::<5>() else {
         // The mandatory fields fit before removing padding, so the padding overlaps priority.
         let &pad = payload.first().ok_or(Rule::Length { len: header.len })?;
         return Err(Rule::Padding { pad, len: header.len });
     };
+    let fragment = rest.get(5..).ok_or(Rule::Length { len: header.len })?;
     Ok((Some(parse_priority(*five)), fragment))
 }
 
@@ -302,9 +303,7 @@ pub fn write_headers(
     let mut first = true;
     loop {
         let take = rest.len().min(max);
-        let (piece, after) = rest.split_at_checked(take).ok_or(AllocFailure::CapacityOverflow {
-            what: "HTTP/2 field block fragment", len: rest.len(), additional: take,
-        })?;
+        let (piece, after) = rest.split_at(take);
         let last = after.is_empty();
         let mut f = if last { flags::END_HEADERS } else { 0 };
         let kind = if first {

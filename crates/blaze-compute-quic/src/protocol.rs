@@ -329,12 +329,21 @@ impl<'a> DropWith<Alloc<'a>> for TaskResultRecord {
 /// Untrusted until passed through [`verify_slice_response`] to obtain a
 /// [`VerifiedSliceResponse`].
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Eq)]
 pub struct SignedSliceResponse {
     pub slice_id: u64,
     pub records: Vec<TaskResultRecord>,
     pub worker_key_id: WorkerKeyId,
     pub auth_tag: AuthTag,
+}
+
+impl PartialEq for SignedSliceResponse {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_32(&self.auth_tag, &other.auth_tag)
+            & (self.slice_id == other.slice_id
+                && self.worker_key_id == other.worker_key_id
+                && self.records == other.records)
+    }
 }
 
 impl SignedSliceResponse {
@@ -424,9 +433,20 @@ pub fn sign_slice_response_keyed_blake3(
 /// Built-in `#![no_std]`, allocator-free keyed BLAKE3 MAC [`ResponseVerifier`] backed by a
 /// compact sorted [`Vec`] key table.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Eq)]
 pub struct KeyedBlake3Verifier {
     keys: Vec<(WorkerKeyId, Digest)>,
+}
+
+impl PartialEq for KeyedBlake3Verifier {
+    fn eq(&self, other: &Self) -> bool {
+        // Key identifiers and table sizes are public. Visit every paired secret.
+        let mut equal = self.keys.len() == other.keys.len();
+        for ((id, key), (other_id, other_key)) in self.keys.iter().zip(other.keys.iter()) {
+            equal &= (id == other_id) & ct_eq_32(key, other_key);
+        }
+        equal
+    }
 }
 
 impl KeyedBlake3Verifier {

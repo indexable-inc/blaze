@@ -1,8 +1,8 @@
 {
   "crate": "blaze-h1",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4057,
+  "wave": 4,
+  "last_pr": 4102,
   "fixed": [
     {
       "pr": 3913,
@@ -28,6 +28,20 @@
         "crates/blaze-h1/src/request.rs",
         "crates/blaze-h1/src/response.rs"
       ]
+    },
+    {
+      "pr": 4102,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Share authority validation and enforce HTTP/1.1 whitespace rules",
+      "mechanism": "Exported valid_authority from the redirect parser. Request and response field values admit HTAB while rejecting other ASCII controls. Added cases for malformed status lines, invalid fields and tabbed chunk extensions across input splits.",
+      "files": [
+        "crates/blaze-h1/src/lib.rs",
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -39,6 +53,7 @@
   "conclusions": [
     "Strict CRLF, chunked, and TE+CL request/response smuggling checks and terminal parser failure states close framing desync bugs by construction (#3913).",
     "Redirect scheme restrictions and HTTPS downgrade refusal enforce transport security invariants (#3913).",
-    "Production HTTP/1.1 request, response, and redirect paths hold zero panics, zero direct indexing, zero narrowing casts, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
+    "Production HTTP/1.1 request, response, and redirect paths hold zero panics, zero direct indexing, zero narrowing casts, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 allows tabs in field values while preserving strict status separators and header names."
   ]
 }

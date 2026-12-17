@@ -31,9 +31,8 @@
 //! caller has not read; sorted by identifier, so every walk is in one order on every machine.
 //! States move only through [`crate::stream::next`].
 //!
-//! **Caps** (rule 18, section 10.5): every count and buffer a peer can grow has a cap in
-//! [`Limits`]; passing one is a typed stream or connection error with the RFC's code, listed on
-//! each field of [`Limits`].
+//! **Caps** (rule 18, section 10.5): in addition to [`Limits`], a connection permits a burst
+//! of 4096 control and empty DATA frames, refilling by 4096 per second plus one per 8 KiB sent.
 
 #![blaze::sans_io]
 
@@ -156,6 +155,31 @@ impl Stream<'_> {
     }
 }
 
+const CONTROL_BURST: u16 = 4096;
+const SECOND_NS: u64 = 1_000_000_000;
+
+/// One frame costs `window` tokens. Keep partial refills between frames.
+struct FrameBudget {
+    tokens: u64,
+    refilled: Instant,
+}
+
+impl FrameBudget {
+    fn new(now: Instant, most: u16, window: u64) -> Self {
+        Self { tokens: u64::from(most).saturating_mul(window), refilled: now }
+    }
+
+    fn charge(&mut self, now: Instant, most: u16, window: u64) -> bool {
+        let elapsed = now.nanos().saturating_sub(self.refilled.nanos()).min(window);
+        self.refilled = self.refilled.max(now);
+        let rate = u64::from(most);
+        self.tokens = self.tokens.saturating_add(elapsed.saturating_mul(rate)).min(rate.saturating_mul(window));
+        let Some(left) = self.tokens.checked_sub(window) else { return false };
+        self.tokens = left;
+        true
+    }
+}
+
 /// One HTTP/2 connection's machine.
 pub struct Connection<'a> {
     role: Role,
@@ -211,9 +235,8 @@ pub struct Connection<'a> {
     acks_pending: ADeque<'a, usize>,
     resets_pending: ADeque<'a, usize>,
     pings_out: u16,
-    /// The rapid-reset budget, in units where one reset costs the window's nanoseconds.
-    reset_tokens: u64,
-    reset_refilled: Instant,
+    resets: FrameBudget,
+    controls: FrameBudget,
 
     events: ADeque<'a, Event<'a>>,
     settings_told: bool,
@@ -286,7 +309,6 @@ impl<'a> Connection<'a> {
 
     fn new(role: Role, limits: Limits, now: Instant, alloc: Alloc<'a>) -> Result<Connection<'a>, H2Error> {
         limits.check().map_err(Refusal::Limits)?;
-        let reset_tokens = u64::from(limits.peer_resets).saturating_mul(window_nanos(&limits));
         let mut conn = Connection {
             role,
             limits,
@@ -323,8 +345,8 @@ impl<'a> Connection<'a> {
             acks_pending: VecDeque::new_in(alloc),
             resets_pending: VecDeque::new_in(alloc),
             pings_out: 0,
-            reset_tokens,
-            reset_refilled: now,
+            resets: FrameBudget::new(now, limits.peer_resets, window_nanos(&limits)),
+            controls: FrameBudget::new(now, CONTROL_BURST, SECOND_NS),
             events: VecDeque::new_in(alloc),
             settings_told: false,
             queued_headers: 0,
@@ -625,6 +647,9 @@ impl<'a> Connection<'a> {
         }
         let taken = i64::from(count);
         self.conn_send = self.conn_send.saturating_sub(taken);
+        // Credit ordinary WINDOW_UPDATE traffic in proportion to actual DATA sent.
+        let earned = u64::from(count).saturating_mul(SECOND_NS) / 8192;
+        self.controls.tokens = self.controls.tokens.saturating_add(earned).min(u64::from(CONTROL_BURST) * SECOND_NS);
         let now = self.now;
         let s = self.streams.as_mut_slice().get_mut(i).ok_or_else(missing_stream)?;
         s.send_window = s.send_window.saturating_sub(taken);
@@ -1058,10 +1083,11 @@ impl<'a> Connection<'a> {
         if !self.inbuf.is_empty() {
             if self.inbuf.len() < HEADER_LEN {
                 let needed = HEADER_LEN.saturating_sub(self.inbuf.len());
-                let Some((prefix, rest)) = input.split_at_checked(needed) else {
+                if needed > input.len() {
                     with alloc = self.alloc { self.inbuf.try_extend_from_slice(input) }?;
                     return Ok(());
-                };
+                }
+                let (prefix, rest) = input.split_at(needed);
                 with alloc = self.alloc { self.inbuf.try_extend_from_slice(prefix) }?;
                 input = rest;
             }
@@ -1071,10 +1097,11 @@ impl<'a> Connection<'a> {
             let header = frame::parse_header(head);
             let total = self.frame_len(header)?;
             let needed = total.checked_sub(self.inbuf.len()).ok_or_else(|| bad_length(header))?;
-            let Some((prefix, rest)) = input.split_at_checked(needed) else {
+            if needed > input.len() {
                 with alloc = self.alloc { self.inbuf.try_extend_from_slice(input) }?;
                 return Ok(());
-            };
+            }
+            let (prefix, rest) = input.split_at(needed);
             with alloc = self.alloc { self.inbuf.try_extend_from_slice(prefix) }?;
             input = rest;
             let buf = core::mem::replace(&mut self.inbuf, Buffer::new_in(self.alloc));
@@ -1087,7 +1114,8 @@ impl<'a> Connection<'a> {
         while let Some(head) = input.first_chunk::<HEADER_LEN>() {
             let header = frame::parse_header(head);
             let total = self.frame_len(header)?;
-            let Some((frame, rest)) = input.split_at_checked(total) else { break };
+            if total > input.len() { break; }
+            let (frame, rest) = input.split_at(total);
             self.frame(header, frame.get(HEADER_LEN..).ok_or_else(|| bad_length(header))?)?;
             input = rest;
         }
@@ -1104,6 +1132,9 @@ impl<'a> Connection<'a> {
         }
         if self.block_stream.is_some_and(|open| h.kind != FrameKind::Continuation || h.stream != open) {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::ContinuationExpected));
+        }
+        if matches!(h.kind, FrameKind::Ping | FrameKind::Settings | FrameKind::WindowUpdate | FrameKind::Priority) {
+            self.charge_control(h)?;
         }
         match h.kind {
             FrameKind::Data => self.on_data(h, payload),
@@ -1126,12 +1157,23 @@ impl<'a> Connection<'a> {
         }
     }
 
+    fn charge_control(&mut self, h: Header) -> Result<(), H2Error> {
+        if !self.controls.charge(self.now, CONTROL_BURST, SECOND_NS) {
+            let rule = Rule::ControlFlood { most: CONTROL_BURST };
+            return Err(conn_fault(ErrorCode::ENHANCE_YOUR_CALM, Some(h.kind), h.stream, rule));
+        }
+        Ok(())
+    }
+
     fn on_data(&mut self, h: Header, payload: &[u8]) -> Result<(), H2Error> {
         let fault = |code, rule| conn_fault(code, Some(h.kind), h.stream, rule);
         if h.stream.is_zero() {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::StreamZero));
         }
         let body = frame::unpad(h, payload).map_err(|rule| fault(payload_error(rule), rule))?;
+        if body.is_empty() {
+            self.charge_control(h)?;
+        }
         // Section 6.9.1: "The entire DATA frame payload is included in flow control, including
         // the Pad Length and Padding fields if present."
         let len = h.len;
@@ -1473,7 +1515,7 @@ impl<'a> Connection<'a> {
         if self.is_idle(h.stream) {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::Idle));
         }
-        if !self.charge_reset() {
+        if !self.resets.charge(self.now, self.limits.peer_resets, window_nanos(&self.limits)) {
             return Err(fault(ErrorCode::ENHANCE_YOUR_CALM, Rule::RapidReset { most: self.limits.peer_resets }));
         }
         let code = ErrorCode(frame::checked_be32(payload, 0).map_err(|rule| fault(ErrorCode::FRAME_SIZE_ERROR, rule))?);
@@ -1485,20 +1527,6 @@ impl<'a> Connection<'a> {
             self.close_stream(i)?;
         }
         Ok(())
-    }
-
-    /// Takes one reset from the rapid-reset budget: `peer_resets` per window, refilled evenly.
-    fn charge_reset(&mut self) -> bool {
-        let window = window_nanos(&self.limits);
-        let most = u64::from(self.limits.peer_resets);
-        let elapsed = u64::try_from(self.now.since(self.reset_refilled).as_nanos()).unwrap_or(u64::MAX).min(window);
-        self.reset_tokens = self.reset_tokens.saturating_add(elapsed.saturating_mul(most)).min(most.saturating_mul(window));
-        self.reset_refilled = self.now;
-        if self.reset_tokens < window {
-            return false;
-        }
-        self.reset_tokens = self.reset_tokens.saturating_sub(window);
-        true
     }
 
     fn on_settings(&mut self, h: Header, payload: &[u8]) -> Result<(), H2Error> {
@@ -1536,7 +1564,7 @@ impl<'a> Connection<'a> {
         let rise = i64::from(peak.saturating_sub(self.peer.initial_window_size));
         if delta != 0 || rise != 0 {
             for s in self.streams.iter_mut().filter(|s| s.state != State::Closed) {
-                if s.send_window.saturating_add(rise) > i64::from(MAX_31) {
+                if s.send_window.checked_add(rise).is_none_or(|w| w > i64::from(MAX_31)) {
                     return Err(fault(ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow));
                 }
                 s.send_window = s.send_window.checked_add(delta)
@@ -1624,16 +1652,18 @@ impl<'a> Connection<'a> {
             if increment == 0 {
                 return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::WindowIncrementZero));
             }
-            let moved = self.conn_send.saturating_add(i64::from(increment));
-            if moved > i64::from(MAX_31) {
-                return Err(fault(ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow));
-            }
+            let moved = self.conn_send.checked_add(i64::from(increment))
+                .filter(|&w| w <= i64::from(MAX_31))
+                .ok_or_else(|| fault(ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow))?;
             let reopened = self.conn_send == 0;
             self.conn_send = moved;
             return if reopened { self.wake_all() } else { Ok(()) };
         }
         if self.is_idle(h.stream) {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::Idle));
+        }
+        if increment == 0 {
+            return self.stream_error(h.stream, ErrorCode::PROTOCOL_ERROR, h.kind, Rule::WindowIncrementZero);
         }
         let Some(named) = self.find(h.stream) else {
             // Closed: may come after our END_STREAM or RST_STREAM (section 5.1).
@@ -1642,16 +1672,12 @@ impl<'a> Connection<'a> {
         if self.streams.as_slice().get(named).ok_or_else(missing_stream)?.state == State::Closed {
             return Ok(());
         }
-        if increment == 0 {
-            return self.stream_error(h.stream, ErrorCode::PROTOCOL_ERROR, h.kind, Rule::WindowIncrementZero);
-        }
         let i = if plant::on(Plant::WindowUpdateWrongStream) { named.saturating_sub(1) } else { named };
         let s = self.streams.as_mut_slice().get_mut(i).ok_or_else(missing_stream)?;
-        let moved = s.send_window.saturating_add(i64::from(increment));
-        if moved > i64::from(MAX_31) {
+        let Some(moved) = s.send_window.checked_add(i64::from(increment)).filter(|&w| w <= i64::from(MAX_31)) else {
             let id = s.id;
             return self.stream_error(id, ErrorCode::FLOW_CONTROL_ERROR, h.kind, Rule::WindowOverflow);
-        }
+        };
         s.send_window = moved;
         self.wake(i)
     }

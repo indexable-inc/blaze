@@ -16,7 +16,7 @@ use crate::types::{
     TransportError, TransportErrorCode,
 };
 use crate::wire::{
-    LongPacketType, PacketHeader, QUIC_VERSION_1, inspect_packet, put_connection_close_transport,
+    LongPacketType, PacketHeader, QUIC_VERSION_1, StatelessResetToken, inspect_packet, put_connection_close_transport,
     write_long_packet,
 };
 
@@ -31,9 +31,17 @@ pub struct Endpoint<'a> {
     cids: CidSequence,
     next_handle: usize,
     cid_map: BTreeMap<ConnectionId, ConnectionHandle, SharedAlloc<'a>>,
-    handle_cids: BTreeMap<usize, (ConnectionId, Option<ConnectionId>), SharedAlloc<'a>>,
+    handle_cids: BTreeMap<usize, HandleRoutes, SharedAlloc<'a>>,
+    reset_routes: BTreeMap<(SocketAddr, [u8; 32]), ConnectionHandle, SharedAlloc<'a>>,
     seen_ticket_nonces: BTreeSet<[u8; 8], SharedAlloc<'a>>,
     alloc: SharedAlloc<'a>,
+}
+
+struct HandleRoutes {
+    local: ConnectionId,
+    original: Option<ConnectionId>,
+    remote: SocketAddr,
+    reset_key: Option<[u8; 32]>,
 }
 
 struct CidSequence {
@@ -76,6 +84,7 @@ impl<'a> Endpoint<'a> {
             next_handle: 0,
             cid_map: BTreeMap::new_in(alloc),
             handle_cids: BTreeMap::new_in(alloc),
+            reset_routes: BTreeMap::new_in(alloc),
             seen_ticket_nonces: BTreeSet::new_in(alloc),
             alloc,
         }
@@ -88,6 +97,7 @@ impl<'a> Endpoint<'a> {
 
     fn alloc_handle(
         &mut self,
+        remote: SocketAddr,
         local_cid: ConnectionId,
         orig_dcid: Option<ConnectionId>,
     ) -> Option<ConnectionHandle> {
@@ -108,7 +118,8 @@ impl<'a> Endpoint<'a> {
                 return None;
             }
         }
-        if self.handle_cids.try_insert(handle.0, (local_cid, orig_dcid)).is_err() {
+        let routes = HandleRoutes { local: local_cid, original: orig_dcid, remote, reset_key: None };
+        if self.handle_cids.try_insert(handle.0, routes).is_err() {
             self.cid_map.remove(&local_cid);
             if let Some(orig) = orig_dcid {
                 self.cid_map.remove(&orig);
@@ -161,7 +172,7 @@ impl<'a> Endpoint<'a> {
             ticket,
             self.alloc,
         )?;
-        let handle = self.alloc_handle(local_cid, None).ok_or(ConnectError::TooManyConnections)?;
+        let handle = self.alloc_handle(remote, local_cid, None).ok_or(ConnectError::TooManyConnections)?;
         Ok((handle, conn))
     }
 
@@ -173,10 +184,13 @@ impl<'a> Endpoint<'a> {
         remote: SocketAddr,
         datagram: &[u8],
     ) -> Option<DatagramEvent<'a>> {
-        // Discard malformed and oversized UDP datagrams before allocating routed copies.
-        let Ok(hdr) = inspect_packet(datagram, DEFAULT_CID_LEN) else { return None };
-        let dcid = match hdr {
-            PacketHeader::Long { dcid, .. } | PacketHeader::Short { dcid, .. } => dcid,
+        if datagram.len() > crate::wire::MAX_UDP_PAYLOAD {
+            return None;
+        }
+        let hdr = inspect_packet(datagram, DEFAULT_CID_LEN);
+        let route = match hdr {
+            Ok(PacketHeader::Long { dcid, .. } | PacketHeader::Short { dcid, .. }) => self.cid_map.get(&dcid),
+            Err(()) => None,
         };
         let copy_datagram = || {
             let mut bytes = Vec::new_in(self.alloc);
@@ -185,7 +199,13 @@ impl<'a> Endpoint<'a> {
                 Err(_) => None,
             }
         };
-        if let Some(&handle) = self.cid_map.get(&dcid) {
+        // A reset can be too short for header protection and has a random prefix.
+        // Prefer normal CID routing. Connection verifies the full token after
+        // packet processing fails, so a digest hit alone never closes a connection.
+        if let Some(&handle) = route.or_else(|| {
+            let token = StatelessResetToken::candidate(datagram)?;
+            self.reset_routes.get(&(remote, token.route_key()))
+        }) {
             return Some(DatagramEvent::ConnectionEvent(
                 handle,
                 ConnectionEvent::Datagram {
@@ -196,15 +216,16 @@ impl<'a> Endpoint<'a> {
             ));
         }
         // RFC 9000 §7.2 + §14.1: New connection requires QUIC v1 Initial, DCID >= 8 bytes, datagram >= 1200 bytes.
-        let PacketHeader::Long {
-            ty: LongPacketType::Initial, version: QUIC_VERSION_1, scid, ..
-        } = hdr else {
+        let Ok(PacketHeader::Long {
+            ty: LongPacketType::Initial, version: QUIC_VERSION_1, dcid, scid, ..
+        }) = hdr else {
             return None;
         };
         if dcid.len() < 8 || datagram.len() < 1200 {
             return None;
         }
         Some(DatagramEvent::NewConnection(Incoming {
+            refusal_budget: core::cell::Cell::new(Some(datagram.len().checked_mul(3)?)),
             now,
             remote,
             dcid,
@@ -222,6 +243,15 @@ impl<'a> Endpoint<'a> {
         now_unix_secs: u64,
         response_out: &mut Vec<u8, A>,
     ) -> Result<(ConnectionHandle, Connection<'a>), ConnectionRefused> {
+        if incoming.refusal_budget.get().is_none() {
+            return Err(ConnectionRefused {
+                cause: ConnectionError::TransportError(TransportError {
+                    code: TransportErrorCode::CONNECTION_REFUSED,
+                    reason: CloseReason::from_bytes(b"Initial already refused"),
+                }),
+                response: None,
+            });
+        }
         // An earlier Incoming with the same original DCID may already have been accepted.
         if self.cid_map.contains_key(&incoming.dcid) {
             return Err(ConnectionRefused {
@@ -313,7 +343,7 @@ impl<'a> Endpoint<'a> {
             }
         }
 
-        let handle = self.alloc_handle(local_cid, Some(incoming.dcid)).ok_or_else(|| {
+        let handle = self.alloc_handle(incoming.remote, local_cid, Some(incoming.dcid)).ok_or_else(|| {
             // No connection or early data escaped this failed admission.
             if let Some(nonce) = consumed_nonce {
                 self.seen_ticket_nonces.remove(&nonce);
@@ -330,12 +360,15 @@ impl<'a> Endpoint<'a> {
     }
 
     /// Refuse an [`Incoming`] connection by emitting an Initial `CONNECTION_CLOSE(CONNECTION_REFUSED)`.
-    /// A zero size means the response could not be allocated or encoded.
+    /// A zero size means the response was already issued or could not be sent.
     pub fn refuse<A: core::alloc::Allocator>(
         &mut self,
         incoming: &Incoming<'a>,
         response_out: &mut Vec<u8, A>,
     ) -> Transmit {
+        let Some(budget) = incoming.refusal_budget.get() else {
+            return Transmit { destination: incoming.remote, size: 0 };
+        };
         let start = response_out.len();
         let keys = derive_initial_keys(incoming.dcid.as_bytes(), false);
         let mut payload = Vec::new_in(self.alloc);
@@ -358,7 +391,12 @@ impl<'a> Endpoint<'a> {
             &keys.local,
             response_out,
         );
-        Transmit { destination: incoming.remote, size: response_out.len().saturating_sub(start) }
+        let Some(size) = response_out.len().checked_sub(start).filter(|&n| n != 0 && n <= budget) else {
+            response_out.truncate(start);
+            return Transmit { destination: incoming.remote, size: 0 };
+        };
+        incoming.refusal_budget.set(None);
+        Transmit { destination: incoming.remote, size }
     }
 
     /// Handle an [`EndpointEvent`] produced by a connection (CID routing cleanup & 0-RTT anti-replay).
@@ -369,12 +407,27 @@ impl<'a> Endpoint<'a> {
     ) -> Option<ConnectionEvent<'a>> {
         match event {
             EndpointEvent::Drained => {
-                if let Some((local_cid, orig_dcid)) = self.handle_cids.remove(&handle.0) {
-                    self.cid_map.remove(&local_cid);
-                    if let Some(orig) = orig_dcid {
+                if let Some(routes) = self.handle_cids.remove(&handle.0) {
+                    self.cid_map.remove(&routes.local);
+                    if let Some(orig) = routes.original {
                         self.cid_map.remove(&orig);
                     }
+                    if let Some(key) = routes.reset_key {
+                        self.reset_routes.remove(&(routes.remote, key));
+                    }
                 }
+                None
+            }
+            EndpointEvent::StatelessResetToken(token) => {
+                let routes = self.handle_cids.get_mut(&handle.0)?;
+                let key = token.route_key();
+                let route = (routes.remote, key);
+                if routes.reset_key.is_some() || self.reset_routes.contains_key(&route)
+                    || self.reset_routes.try_insert(route, handle).is_err()
+                {
+                    return Some(ConnectionEvent::ResetRouteFailed);
+                }
+                routes.reset_key = Some(key);
                 None
             }
             EndpointEvent::CheckTicketNonce(nonce) => {

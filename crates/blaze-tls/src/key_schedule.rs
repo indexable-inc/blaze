@@ -58,10 +58,18 @@ impl HashAlgorithm {
 }
 
 /// Public hash digest (32 or 48 bytes). Failed Finished derivation has length zero.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Digest(DigestBytes);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl PartialEq for Digest {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_bytes(self.as_bytes(), other.as_bytes()).declassify_bool()
+    }
+}
+
+impl Eq for Digest {}
+
+#[derive(Clone, Copy)]
 enum DigestBytes {
     Sha256([u8; 32]),
     Sha384([u8; 48]),
@@ -356,8 +364,11 @@ pub fn compute_finished_verify_data(
     base_traffic_secret: &SecretBytes,
     transcript_hash: &Digest,
 ) -> Digest {
+    if base_traffic_secret.len() != alg.hash_len() || transcript_hash.len() != alg.hash_len() {
+        return Digest(DigestBytes::Invalid);
+    }
     let mut finished_key = derive_secret(alg, base_traffic_secret.as_bytes(), b"finished", &[]);
-    if finished_key.len() == 0 || transcript_hash.len() == 0 {
+    if finished_key.len() != alg.hash_len() {
         return Digest(DigestBytes::Invalid);
     }
     let out = match alg {
@@ -384,9 +395,14 @@ pub fn verify_finished_mac(
     transcript_hash: &Digest,
     received_verify_data: &[u8],
 ) -> bool {
-    let expected = compute_finished_verify_data(alg, base_traffic_secret, transcript_hash);
-    expected.len() == alg.hash_len()
-        && ct_eq_bytes(expected.as_bytes(), received_verify_data).declassify_bool()
+    let mut expected = compute_finished_verify_data(alg, base_traffic_secret, transcript_hash);
+    let matches = ct_eq_bytes(expected.as_bytes(), received_verify_data).declassify_bool();
+    match &mut expected.0 {
+        DigestBytes::Sha256(bytes) => zeroize_bytes(bytes),
+        DigestBytes::Sha384(bytes) => zeroize_bytes(bytes),
+        DigestBytes::Invalid => return false,
+    }
+    matches
 }
 
 /// Derive the next application traffic secret for RFC 8446 §7.2 `KeyUpdate`:

@@ -11,6 +11,7 @@ use core::{fmt, time::Duration};
 // Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::` as a bare (std's) head.
 use core::net::SocketAddr;
 
+use blaze_h1::valid_authority;
 use blaze_own::{BTreeMap, SharedAlloc, String, Vec, format_in};
 use blaze_quic::{ConnectionError, Dir, Side, StreamId, TransportErrorCode};
 
@@ -50,11 +51,6 @@ fn valid_regular(name: &str, value: &str) -> bool {
         && valid_value(value)
         && !matches!(name, "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade")
         && (name != "te" || value.eq_ignore_ascii_case("trailers"))
-}
-
-fn valid_authority(authority: &str) -> bool {
-    !authority.is_empty()
-        && authority.bytes().all(|b| b.is_ascii_graphic() && !b"/?#@\\".contains(&b))
 }
 
 pub(super) fn valid_target(authority: &str, path: &str) -> bool {
@@ -939,17 +935,7 @@ impl<'a> Conn<'a> {
                     continue;
                 }
                 let Some(get) = self.reqs.gets.get_mut(&n) else { return };
-                let past = count > get.most.saturating_sub(get.body);
-                #[cfg(test)]
-                let past = past && self.reqs.plant != Plant::NoBodyBound;
-                if past {
-                    let error = request_error(alloc, peer, format_args!(
-                        "{}: the body ran past the {} bytes it may have",
-                        get.request.object(), get.most
-                    ));
-                    return self.end_get(n, RequestEnd::Failed(error), cx);
-                }
-                // Both counts are bounded by QUIC's stream offset and read window respectively.
+                // The entire DATA frame was checked against the body budget at its header.
                 if cx.events.len() >= super::EVENT_HIGH_WATER {
                     return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
                         format_args!("response event queue full"), cx);
@@ -1016,9 +1002,21 @@ impl<'a> Conn<'a> {
             if framing.data {
                 match self.side {
                     Side::Client => {
-                        if self.reqs.gets.get(&n).is_some_and(|it| it.head.is_none()) {
+                        let Some(get) = self.reqs.gets.get(&n) else { return };
+                        if get.head.is_none() {
                             return self.fail(code::H3_FRAME_UNEXPECTED, Step::Request,
                                 format_args!("DATA before final HEADERS on stream {id}"), cx);
+                        }
+                        // Reject an overlong frame before delivering even its first fragment.
+                        let past = get.body.checked_add(len).map_or(true, |end| end > get.most);
+                        #[cfg(test)]
+                        let past = past && self.reqs.plant != Plant::NoBodyBound;
+                        if past {
+                            let error = request_error(alloc, peer, format_args!(
+                                "{}: the body ran past the {} bytes it may have",
+                                get.request.object(), get.most
+                            ));
+                            return self.end_get(n, RequestEnd::Failed(error), cx);
                         }
                     }
                     Side::Server => {

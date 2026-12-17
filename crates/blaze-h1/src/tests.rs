@@ -362,7 +362,11 @@ fn ambiguous_framing_is_refused() {
 fn line_and_framing_errors_survive_every_split() {
     for (wire, why) in [
         ("HTTP/1.1 200 OK\n\r\n", Why::StatusLine),
+        ("HTTP/1.1 200\tOK\r\n\r\n", Why::StatusLine),
+        ("HTTP/1.1 200 O\x7fK\r\n\r\n", Why::StatusLine),
         ("HTTP/1.1 600 Invalid\r\n\r\n", Why::StatusLine),
+        ("HTTP/1.1 200 OK\r\nX\t: a\r\n\r\n", Why::HeaderLine),
+        ("HTTP/1.1 200 OK\r\nX: a\0b\r\n\r\n", Why::HeaderLine),
         ("HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n", Why::HeaderLine),
         ("HTTP/1.1 200 OK\r\nContent-Length: 0, 0\r\n\r\n", Why::ContentLength),
         ("HTTP/1.1 200 OK\r\nContent-Length: 1\r\ncontent-length: 01\r\n\r\nx", Why::ContentLength),
@@ -396,6 +400,10 @@ fn line_and_framing_errors_survive_every_split() {
     assert_eq!(parse(reset, &[], false).expect("empty reset").0, 205);
     let chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 ; x = \"a\\\"b\"\r\nx\r\n0\r\nX: a\r\nY: b\r\n\r\n";
     assert_eq!(parse(chunk, &[], false).expect("quoted extension").1, b"x");
+    let tabs = b"HTTP/1.1 200 All\tGood\r\nTransfer-Encoding:\tchunked\t\r\n\r\n1\t;\tx\t=\ty\r\nx\r\n0\r\n\r\n";
+    for cut in 0..=tabs.len() {
+        assert_eq!(parse(tabs, &[cut], false).expect("tab whitespace").1, b"x", "cut at {cut}");
+    }
     let limits = Limits { most_headers: 1, ..LIMITS };
     assert_eq!(parse_planted(limits, chunk, &[], false, NoPlant).map_err(|e| e.why), Err(Why::HeadersOver { most: 1 }));
 }
@@ -512,16 +520,19 @@ fn requests_are_written_in_one_order_and_checked() {
         target: "/pack/abc",
         host: "cache.example:8443",
         range: Some(Range { first: 10, last: Some(19) }),
-        headers: &[("User-Agent", "blaze"), ("Accept", "*/*")],
+        headers: &[("User-Agent", "blaze\tclient"), ("Accept", "*/*")],
         body_len: None,
         close: true,
     };
     write_request(&request, &mut out).expect("written");
     assert_eq!(
         &out[..],
-        &b"GET /pack/abc HTTP/1.1\r\nHost: cache.example:8443\r\nRange: bytes=10-19\r\nUser-Agent: blaze\r\nAccept: */*\r\nConnection: close\r\n\r\n"[..]
+        &b"GET /pack/abc HTTP/1.1\r\nHost: cache.example:8443\r\nRange: bytes=10-19\r\nUser-Agent: blaze\tclient\r\nAccept: */*\r\nConnection: close\r\n\r\n"[..]
     );
     let refuse = |r: Request<'_>| write_request(&r, &mut Vec::new_in(heap())).map_err(|e| e.why);
+    for value in ["a\0b", "a\x0bb", "a\x7fb"] {
+        assert_eq!(refuse(Request { headers: &[("X", value)], ..request }), Err(Why::HeaderValue { index: 0 }));
+    }
     assert_eq!(refuse(Request { headers: &[("X", "a\r\nInjected: 1")], ..request }), Err(Why::HeaderValue { index: 0 }));
     assert_eq!(refuse(Request { headers: &[("Bad Name", "a")], ..request }), Err(Why::HeaderName { index: 0 }));
     assert_eq!(refuse(Request { headers: &[("a", "b"), ("host", "evil")], ..request }), Err(Why::HeaderName { index: 1 }));
@@ -553,13 +564,14 @@ fn requests_are_written_in_one_order_and_checked() {
 /// A connection is kept only as RFC 9112 section 9.3 says.
 #[test]
 fn the_head_alone_is_taken_and_the_connection_kept_by_the_rules() {
-    let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+    let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX:\ta\tb\t\r\nContent-Length: 3\r\n\r\nabc";
     for cut in 1..bytes.len() {
         let mut r = parser(LIMITS, Method::Other);
         let first = r.feed_head(&bytes[..cut]).expect("a head");
         let second = r.feed_head(&bytes[first.consumed..]).expect("a head");
         assert_eq!(first.consumed + second.consumed, bytes.len() - 3, "cut at {cut}");
         assert!(r.has_head() && !second.done && r.content_length() == Some(3), "cut at {cut}");
+        assert_eq!(r.header("X"), Some(&b"a\tb"[..]));
         let mut out = Vec::new_in(heap());
         assert_eq!(r.feed(b"abc", &mut out).map(|it| it.done), Ok(true));
         assert_eq!(out.as_slice(), b"abc");

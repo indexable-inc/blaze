@@ -1,8 +1,8 @@
 {
   "crate": "blaze-compute-quic",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4057,
+  "wave": 4,
+  "last_pr": 4102,
   "fixed": [
     {
       "pr": 3913,
@@ -27,6 +27,17 @@
         "crates/blaze-compute-quic/src/scheduler.rs",
         "crates/blaze-compute-quic/src/unmanaged.rs"
       ]
+    },
+    {
+      "pr": 4102,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Discard stale scheduler sends and compare authentication data in constant time",
+      "mechanism": "Rechecked queued offers, task requests and blob shipments against cluster outcome, peer health, slice ownership and phase after each event. Used ct_eq_32 for authentication tags, verifier keys and output digests.",
+      "files": [
+        "crates/blaze-compute-quic/src/protocol.rs",
+        "crates/blaze-compute-quic/src/scheduler.rs"
+      ]
     }
   ],
   "open": [],
@@ -38,6 +49,7 @@
   "conclusions": [
     "Wire framing enforces checked aggregate lengths, exact trailing-byte consumption, and constant-time tag validation (#3913).",
     "Indexed heap-based LPT scheduler rolls back atomically on allocation failure and bounds registries/quarantine/deadlines (#3913).",
-    "All production modules hold zero panics, zero unchecked indexing/slicing, fallible bounded allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
+    "All production modules hold zero panics, zero unchecked indexing/slicing, fallible bounded allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 drops queued sends that no longer match a live slice and healthy peer."
   ]
 }

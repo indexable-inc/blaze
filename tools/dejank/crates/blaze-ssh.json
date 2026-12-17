@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ssh",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4057,
+  "wave": 4,
+  "last_pr": 4102,
   "fixed": [
     {
       "pr": 3913,
@@ -29,6 +29,17 @@
         "crates/blaze-ssh/src/lib.rs",
         "crates/blaze-ssh/src/proto.rs"
       ]
+    },
+    {
+      "pr": 4102,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Replace split_at_checked for Stage-0 compatibility",
+      "mechanism": "In known_hosts.rs a slice pattern reads the four-byte key length. In proto.rs the frame decoder bounds the split by available input and the cursor rejects truncated reads before split_at.",
+      "files": [
+        "crates/blaze-ssh/src/known_hosts.rs",
+        "crates/blaze-ssh/src/proto.rs"
+      ]
     }
   ],
   "open": [],
@@ -40,6 +51,7 @@
   "conclusions": [
     "BSH1 framing enforces incremental header validation, bounded buffering, exact payload consumption, and terminal codec errors (#3913).",
     "SSH config and known_hosts parsers bound Include depth/traversal, %h expansion, and run Unicode-safe linear-space glob matching (#3913).",
-    "All production paths hold zero panics, zero direct indexing, zero narrowing casts, bounded fallible allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
+    "All production paths hold zero panics, zero direct indexing, zero narrowing casts, bounded fallible allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 covers OpenSSH config and known_hosts plus BSH1 framing. This crate has no SSH transport KEX or AEAD layer."
   ]
 }

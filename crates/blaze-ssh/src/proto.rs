@@ -162,7 +162,7 @@ impl<'a> FrameCodec<'a> {
             }
             let need = target.checked_sub(have).ok_or(FrameError::Truncated)?;
             let n = need.min(bytes.len()).min(room);
-            let (part, rest) = bytes.split_at_checked(n).ok_or(FrameError::Truncated)?;
+            let (part, rest) = bytes.split_at(n);
             let result = with alloc = self.rx.alloc() { self.rx.data_mut().try_extend_from_slice(part) };
             result.map_err(|_| FrameError::PayloadTooLarge {
                 len: self.rx.len().saturating_add(n),
@@ -354,7 +354,10 @@ struct Cursor<'b> {
 
 impl<'b> Cursor<'b> {
     fn take(&mut self, n: usize) -> Result<&'b [u8], FrameError> {
-        let (s, rest) = self.data.split_at_checked(n).ok_or(FrameError::Truncated)?;
+        if n > self.data.len() {
+            return Err(FrameError::Truncated);
+        }
+        let (s, rest) = self.data.split_at(n);
         self.data = rest;
         Ok(s)
     }

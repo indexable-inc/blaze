@@ -230,7 +230,8 @@ impl<'a> CryptoSend<'a> {
     }
 
     fn queue_retransmit(&mut self, offset: usize, len: usize) -> Result<(), TransportErrorCode> {
-        let end = offset.saturating_add(len).min(self.next_send);
+        let end = offset.checked_add(len).filter(|&n| n <= self.next_send)
+            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
         if offset < end {
             queue_retransmit_range(&mut self.retransmit, (offset, end), (0, self.next_send))?;
         }
@@ -532,7 +533,8 @@ impl<'a> SendStreamState<'a> {
         if len > 0 {
             let start = offset.max(self.buf_base);
             let len = u64::try_from(len).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
-            let end = offset.saturating_add(len).min(self.next_send);
+            let end = offset.checked_add(len).filter(|&n| n <= self.next_send)
+                .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
             if end > start {
                 queue_retransmit_range(&mut self.retransmit, (start, end), (self.buf_base, self.next_send))?;
             }
@@ -751,8 +753,9 @@ impl<'a> RecvStreamState<'a> {
         if self.final_size.is_some() || self.reset_code.is_some() || self.stopped_code.is_some() {
             return None;
         }
-        let target = self.read_offset.saturating_add(self.window).min(crate::varint::VARINT_MAX);
-        if target.saturating_sub(self.max_stream_data) >= self.window.checked_div(2)?.max(1) {
+        let target = self.read_offset.checked_add(self.window)?.min(crate::varint::VARINT_MAX);
+        let increase = target.checked_sub(self.max_stream_data)?;
+        if increase > 0 && (target == crate::varint::VARINT_MAX || increase >= self.window.checked_div(2)?) {
             self.max_stream_data = target;
             Some(target)
         } else {
@@ -1603,6 +1606,10 @@ impl<'a> Connection<'a> {
                     self.endpoint_events.push_back(EndpointEvent::CheckTicketNonce(nonce));
                 }
             }
+            ConnectionEvent::ResetRouteFailed => {
+                self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR,
+                    b"stateless reset route registration failed");
+            }
             ConnectionEvent::TicketNonceResult { accepted } => {
                 if !self.pending_replay_check {
                     return;
@@ -1738,6 +1745,7 @@ impl<'a> Connection<'a> {
         }
 
         let mut datagram_cid = None;
+        let mut authenticated_short = false;
         let mut consumed_nonce: Option<[u8; 8]> = None;
         let mut slice = datagram;
         while !slice.is_empty() {
@@ -1771,7 +1779,7 @@ impl<'a> Connection<'a> {
                 // when a packet cannot be decrypted. This grants no validation.
                 if self.side == Side::Server && !self.addr_validated {
                     self.bytes_received_before_validation =
-                        self.bytes_received_before_validation.saturating_add(datagram.len());
+                        self.bytes_received_before_validation.checked_add(datagram.len())?;
                 }
             }
             let Some(packet) = slice.get(..pkt_end).filter(|p| !p.is_empty()) else { break };
@@ -2013,8 +2021,7 @@ impl<'a> Connection<'a> {
                                         break;
                                     }
                                 };
-                                // A server can initiate before HANDSHAKE_DONE reaches the client.
-                                if o.key_phase == self.one_rtt_key_phase
+                                if !self.handshake_confirmed || o.key_phase == self.one_rtt_key_phase
                                     || largest.is_some_and(|pn| o.pn <= pn)
                                 {
                                     self.close_transport(now, TransportErrorCode(0x0e),
@@ -2035,6 +2042,7 @@ impl<'a> Connection<'a> {
                             }
                         }
                     };
+                    authenticated_short = true;
                     // RFC 9001 §4.9.3: client Finished can overtake early data.
                     // Retire the server's read keys only after authenticating 1-RTT.
                     if self.side == Side::Server {
@@ -2063,6 +2071,15 @@ impl<'a> Connection<'a> {
             if !matches!(self.close_state, CloseState::Open) {
                 break;
             }
+        }
+        // RFC 9000 §10.3.1. A reset can carry a random destination CID.
+        // Never interpret authenticated ciphertext or ticket parameters as a reset.
+        if !authenticated_short && self.connected && matches!(self.close_state, CloseState::Open)
+            && self.peer_params.stateless_reset_token.is_some_and(|token| token.matches(datagram))
+        {
+            let deadline = now.saturating_add(self.pto_duration(true).saturating_mul(3));
+            self.close_state = CloseState::Draining { deadline };
+            self.emit_lost(ConnectionError::Reset);
         }
         consumed_nonce
     }
@@ -2305,6 +2322,7 @@ impl<'a> Connection<'a> {
                 Frame::HandshakeDone => {
                     if !self.handshake_confirmed {
                         self.handshake_confirmed = true;
+                        self.prepare_next_phase();
                         self.discard_space(PnSpaceId::Handshake as usize);
                     }
                 }
@@ -2592,8 +2610,10 @@ impl<'a> Connection<'a> {
         }
 
         if out.handshake_complete && !self.connected {
-            self.prepare_next_phase();
             self.connected = true;
+            if let Some(token) = self.peer_params.stateless_reset_token {
+                self.endpoint_events.push_back(EndpointEvent::StatelessResetToken(token));
+            }
             self.accepted_0rtt = out.early_data_accepted;
 
             // RFC 9001 §4.6.2: if client offered 0-RTT and server refused it, roll back ALL 0-RTT state as a unit!
@@ -2642,6 +2662,7 @@ impl<'a> Connection<'a> {
 
             if self.side == Side::Server {
                 self.handshake_confirmed = true;
+                self.prepare_next_phase();
                 self.queue_control(RetransmitControl::HandshakeDone);
                 if self.is_closed() {
                     return;
@@ -3128,19 +3149,38 @@ impl<'a> Connection<'a> {
                 self.local_transport.initial_max_streams_uni,
             ),
         };
-        *closed = closed.saturating_add(1);
-        let target = closed.saturating_add(init_limit).min(crate::wire::MAX_STREAM_COUNT);
-        if target.saturating_sub(*max_slot) >= init_limit.checked_div(2).unwrap_or(0).max(1) {
+        let Some(count) = closed.checked_add(1).filter(|&n| n <= crate::wire::MAX_STREAM_COUNT) else {
+            self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"closed stream count");
+            return;
+        };
+        *closed = count;
+        let Some(limit) = count.checked_add(init_limit) else {
+            self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"stream count limit");
+            return;
+        };
+        let target = limit.min(crate::wire::MAX_STREAM_COUNT);
+        let increase = target.saturating_sub(*max_slot);
+        if increase > 0 && (target == crate::wire::MAX_STREAM_COUNT || increase >= init_limit >> 1) {
             *max_slot = target;
             self.queue_control(RetransmitControl::MaxStreams { dir, limit: target });
         }
     }
 
     fn maybe_replenish_conn_window(&mut self, consumed: u64) {
-        self.total_consumed_data = self.total_consumed_data.saturating_add(consumed);
+        let Some(total) = self.total_consumed_data.checked_add(consumed)
+            .filter(|&n| n <= self.total_recv_data) else {
+            self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"consumed data");
+            return;
+        };
         let window = self.local_transport.initial_max_data;
-        let target = self.total_consumed_data.saturating_add(window).min(crate::varint::VARINT_MAX);
-        if target.saturating_sub(self.local_max_data) >= window.checked_div(2).unwrap_or(0).max(1) {
+        let Some(limit) = total.checked_add(window) else {
+            self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"connection window");
+            return;
+        };
+        self.total_consumed_data = total;
+        let target = limit.min(crate::varint::VARINT_MAX);
+        let increase = target.saturating_sub(self.local_max_data);
+        if increase > 0 && (target == crate::varint::VARINT_MAX || increase >= window >> 1) {
             self.local_max_data = target;
             self.queue_control(RetransmitControl::MaxData(target));
         }
@@ -3155,22 +3195,50 @@ impl<'a> Connection<'a> {
     pub fn poll_transmit<A: core::alloc::Allocator>(
         &mut self,
         now: Duration,
-        _max_datagrams: usize,
+        max_datagrams: usize,
         out: &mut Vec<u8, A>,
     ) -> Option<Transmit> {
-        let start = out.len();
-
-        // Every builder below emits at most 1200 bytes, including padding.
-        // Reserve the full packet before consuming any queued frames.
-        if _max_datagrams == 0 || (self.side == Side::Server && !self.addr_validated
-            && self.bytes_received_before_validation.saturating_mul(3)
-                .saturating_sub(self.bytes_sent_before_validation) < 1200)
-        {
+        if max_datagrams == 0 {
             return None;
         }
+        // RFC 9000 §8.1. Reserve a full packet before consuming queued frames,
+        // then charge only the bytes emitted, including ACKs, probes and closes.
+        let limit = if self.side == Side::Server && !self.addr_validated {
+            let limit = self.bytes_received_before_validation.checked_mul(3)?;
+            if self.bytes_sent_before_validation.checked_add(crate::DEFAULT_MAX_UDP_PAYLOAD)? > limit {
+                return None;
+            }
+            Some(limit)
+        } else {
+            None
+        };
         if out.try_reserve(crate::DEFAULT_MAX_UDP_PAYLOAD).is_err() {
             return None;
         }
+        let start = out.len();
+        let Some(tx) = self.emit_datagram(now, out) else {
+            out.truncate(start);
+            return None;
+        };
+        if let Some(limit) = limit {
+            let Some(total) = self.bytes_sent_before_validation.checked_add(tx.size)
+                .filter(|&n| n <= limit && out.len().checked_sub(start) == Some(tx.size))
+            else {
+                out.truncate(start);
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"amplification limit");
+                return None;
+            };
+            self.bytes_sent_before_validation = total;
+        }
+        Some(tx)
+    }
+
+    fn emit_datagram<A: core::alloc::Allocator>(
+        &mut self,
+        now: Duration,
+        out: &mut Vec<u8, A>,
+    ) -> Option<Transmit> {
+        let start = out.len();
 
         // RFC 9000 §10.2.3: the peer may have missed any part of our flight.
         // Send one datagram per available level, preserving the Initial padding
@@ -3251,10 +3319,6 @@ impl<'a> Connection<'a> {
             }
             let size = out.len().checked_sub(start).filter(|&n| n != 0)?;
             self.last_send = now;
-            if self.side == Side::Server && !self.addr_validated {
-                self.bytes_sent_before_validation =
-                    self.bytes_sent_before_validation.saturating_add(size);
-            }
             return Some(Transmit { destination: self.remote, size });
         }
 
@@ -3458,10 +3522,6 @@ impl<'a> Connection<'a> {
             }
         }
         self.last_send = now;
-        if self.side == Side::Server && !self.addr_validated {
-            self.bytes_sent_before_validation =
-                self.bytes_sent_before_validation.saturating_add(size);
-        }
         // RFC 9001 §4.9.1: Client discards Initial keys when sending its first Handshake packet.
         if ty == LongPacketType::Handshake && self.side == Side::Client && self.initial_keys.is_some()
         {
@@ -3728,15 +3788,15 @@ impl<'a> Connection<'a> {
             }
             self.pto_probes_remaining = self.pto_probes_remaining.saturating_sub(1);
         }
-        // The highest acknowledged PN belongs to the latest phase.
-        if send_ack && self.connected && self.next_one_rtt_keys.is_none() {
+        // An ACK for reordered old packets alone cannot authorize another update.
+        if send_ack && self.handshake_confirmed && self.next_one_rtt_keys.is_none()
+            && state.recv_ranges.last().is_some_and(|&(_, largest)| {
+                self.phase_bounds.current_min.is_some_and(|first| largest >= first)
+            })
+        {
             self.prepare_next_phase();
         }
         self.last_send = now;
-        if self.side == Side::Server && !self.addr_validated {
-            self.bytes_sent_before_validation =
-                self.bytes_sent_before_validation.saturating_add(size);
-        }
         Some(Transmit { destination: self.remote, size })
     }
 }
@@ -3904,10 +3964,8 @@ pub struct RecvStream<'c, 'a> {
 impl<'c, 'a> RecvStream<'c, 'a> {
     /// Open an ordered chunk reader over this receive stream.
     pub fn read(&'c mut self, _ordered: bool) -> Result<Chunks<'c, 'a>, ClosedStream> {
-        if !self.conn.recv_streams.contains_key(&self.id) {
-            return Err(ClosedStream);
-        }
-        Ok(Chunks { conn: self.conn, id: self.id, consumed: 0 })
+        let start = self.conn.recv_streams.get(&self.id).ok_or(ClosedStream)?.read_offset;
+        Ok(Chunks { conn: self.conn, id: self.id, start })
     }
 
     /// Ask the peer to stop sending on this stream (`STOP_SENDING`).
@@ -3942,7 +4000,7 @@ pub struct Chunk<'a> {
 pub struct Chunks<'c, 'a> {
     conn: &'c mut Connection<'a>,
     id: StreamId,
-    consumed: u64,
+    start: u64,
 }
 
 impl<'a> Chunks<'_, 'a> {
@@ -3958,10 +4016,7 @@ impl<'a> Chunks<'_, 'a> {
             self.conn.close_transport(self.conn.last_activity, TransportErrorCode::INTERNAL_ERROR, b"stream read buffer");
         }
         match result? {
-            Some(bytes) => {
-                self.consumed = self.consumed.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                Ok(Some(Chunk { bytes }))
-            }
+            Some(bytes) => Ok(Some(Chunk { bytes })),
             None => {
                 self.conn.maybe_replenish_peer_streams(self.id);
                 Ok(None)
@@ -3973,15 +4028,19 @@ impl<'a> Chunks<'_, 'a> {
     /// new flow-control frames were queued.
     pub fn finalize(self) -> bool {
         let mut sent_fc = false;
-        if let Some(new_limit) = self.conn.recv_streams.get_mut(&self.id)
-            .and_then(RecvStreamState::maybe_replenish_window)
-        {
+        let Some(st) = self.conn.recv_streams.get_mut(&self.id) else { return false };
+        // The reader borrows the stream exclusively. Only next_chunk advances this offset.
+        let Some(consumed) = st.read_offset.checked_sub(self.start) else {
+            self.conn.close_transport(self.conn.last_activity, TransportErrorCode::INTERNAL_ERROR, b"stream read offset");
+            return false;
+        };
+        if let Some(new_limit) = st.maybe_replenish_window() {
             self.conn.queue_control(RetransmitControl::MaxStreamData { id: self.id, limit: new_limit });
             sent_fc = true;
         }
-        if self.consumed > 0 {
+        if consumed > 0 {
             let prev = self.conn.local_max_data;
-            self.conn.maybe_replenish_conn_window(self.consumed);
+            self.conn.maybe_replenish_conn_window(consumed);
             sent_fc |= self.conn.local_max_data > prev;
         }
         sent_fc

@@ -30,7 +30,7 @@ use crate::error::{AlertDescription, HandshakeError, RecordError, TlsError};
 use crate::handshake::{
     AlpnList, EXT_ALPN, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY,
     EXT_PSK_KEY_EXCHANGE_MODES, EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME,
-    EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY,
+    EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY,
     HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_KEY_UPDATE, HT_SERVER_HELLO,
     MAX_ALPN_LEN, NamedGroup, ProtocolVersion, Reader, SeenExtensions, SignatureScheme,
     TLS_VERSION_13, TlsPolicy, Writer,
@@ -367,7 +367,8 @@ pub(crate) struct ParsedClientHello<'a> {
     pub(crate) suite: CipherSuite,
     pub(crate) offered_suites: [Option<CipherSuite>; 4],
     pub(crate) group: NamedGroup,
-    pub(crate) peer_key_share: &'a [u8],
+    // Only expose key material for a share covered by supported_groups.
+    peer_key_share: Option<&'a [u8]>,
     pub(crate) has_signature_algorithms: bool,
     offered_sig_schemes: u8,
     pub(crate) negotiated_alpn: Option<&'a [u8]>,
@@ -496,9 +497,8 @@ pub(crate) fn parse_client_hello<'a>(
     // Parse ClientHello extensions (rejecting duplicates per RFC 8446 §4.2).
     let mut seen_exts = SeenExtensions::new();
     let mut supports_tls13 = false;
-    let groups = server_groups_for_policy(policy);
-    let mut chosen_group = None;
-    let mut best_rank = groups.len();
+    let mut supported_groups = None;
+    let mut shares = None;
     let mut has_signature_algorithms = false;
     let mut offered_sig_schemes = 0u8;
     let mut negotiated_alpn: Option<&'a [u8]> = None;
@@ -556,31 +556,16 @@ pub(crate) fn parse_client_hello<'a>(
                 let mut kr = Reader::new(ext_data);
                 let list = kr.read_vec_u16("client_shares")?;
                 kr.expect_empty("key_share trailing")?;
-                // Track all 16-bit group codes, including unknown ones, in one linear pass.
-                let mut seen_groups = [0u8; 65536 / 8];
-                let mut lr = Reader::new(list);
-                while !lr.is_empty() {
-                    let gcode = lr.read_u16("key_share group")?;
-                    let share = lr.read_vec_u16("key_share bytes")?;
-                    let byte = gcode.checked_div(8).ok_or(HandshakeError::InvalidKeyShare)?;
-                    let slot = seen_groups
-                        .get_mut(usize::from(byte))
-                        .ok_or(HandshakeError::InvalidKeyShare)?;
-                    let bit = 1u8
-                        .checked_shl(u32::from(gcode % 8))
-                        .ok_or(HandshakeError::InvalidKeyShare)?;
-                    if *slot & bit != 0 {
-                        return Err(HandshakeError::MalformedMessage("duplicate key_share group").into());
-                    }
-                    *slot |= bit;
-                    if let Some(g) = NamedGroup::from_wire(gcode) {
-                        let mut preferred = groups.iter().take(best_rank);
-                        if let Some(rank) = preferred.position(|&wanted| wanted == g) {
-                            chosen_group = Some((g, share));
-                            best_rank = rank;
-                        }
-                    }
+                shares = Some(list);
+            }
+            EXT_SUPPORTED_GROUPS => {
+                let mut gr = Reader::new(ext_data);
+                let list = gr.read_vec_u16("supported_groups")?;
+                gr.expect_empty("supported_groups trailing")?;
+                if list.is_empty() || list.len() % 2 != 0 {
+                    return Err(HandshakeError::MalformedMessage("supported_groups len").into());
                 }
+                supported_groups = Some(list);
             }
             EXT_ALPN => {
                 let mut ar = Reader::new(ext_data);
@@ -728,6 +713,45 @@ pub(crate) fn parse_client_hello<'a>(
         });
     }
 
+    // Process shares after both extensions have been read, in either wire order.
+    let groups = server_groups_for_policy(policy);
+    let mut advertised = supported_groups.map(|list| list.chunks_exact(2));
+    let mut chosen_group = None;
+    let mut best_rank = groups.len();
+    // Track all 16-bit group codes, including unknown ones, in one linear pass.
+    let mut seen_groups = [0u8; 65536 / 8];
+    let mut lr = Reader::new(shares.ok_or(HandshakeError::MissingExtension(EXT_KEY_SHARE))?);
+    while !lr.is_empty() {
+        let gcode = lr.read_u16("key_share group")?;
+        let share = lr.read_vec_u16("key_share bytes")?;
+        if share.is_empty() {
+            return Err(HandshakeError::InvalidKeyShare.into());
+        }
+        let byte = gcode.checked_div(8).ok_or(HandshakeError::InvalidKeyShare)?;
+        let slot = seen_groups
+            .get_mut(usize::from(byte))
+            .ok_or(HandshakeError::InvalidKeyShare)?;
+        let bit = 1u8
+            .checked_shl(u32::from(gcode % 8))
+            .ok_or(HandshakeError::InvalidKeyShare)?;
+        if *slot & bit != 0 {
+            return Err(HandshakeError::MalformedMessage("duplicate key_share group").into());
+        }
+        *slot |= bit;
+        // RFC 8446 §4.2.8: shares form an ordered subset, including unknown codes.
+        if let Some(ref mut remaining) = advertised {
+            if !remaining.any(|code| code == gcode.to_be_bytes()) {
+                return Err(HandshakeError::InvalidKeyShare.into());
+            }
+        }
+        if let Some(g) = NamedGroup::from_wire(gcode) {
+            let mut preferred = groups.iter().take(best_rank);
+            if let Some(rank) = preferred.position(|&wanted| wanted == g) {
+                chosen_group = Some((g, share));
+                best_rank = rank;
+            }
+        }
+    }
     let (group, peer_key_share) = chosen_group.ok_or(HandshakeError::UnsupportedGroup(0))?;
 
     Ok(ParsedClientHello {
@@ -735,7 +759,7 @@ pub(crate) fn parse_client_hello<'a>(
         suite,
         offered_suites,
         group,
-        peer_key_share,
+        peer_key_share: supported_groups.map(|_| peer_key_share),
         offered_sig_schemes,
         has_signature_algorithms,
         negotiated_alpn,
@@ -749,18 +773,18 @@ pub(crate) fn parse_client_hello<'a>(
     })
 }
 
-/// Complete server-side ECDHE / PQ-hybrid key agreement against `peer_share`, writing the
+/// Complete server-side ECDHE / PQ-hybrid key agreement against the advertised peer share, writing the
 /// server's wire key share into `share_out` and the shared secret into `secret_out`.
 ///
 /// Returns `(server_share_len, shared_secret_len)`.
 pub(crate) fn server_key_agreement(
-    group: NamedGroup,
-    peer_share: &[u8],
+    parsed: &ParsedClientHello<'_>,
     entropy: &ServerEntropy,
     share_out: &mut [u8; MAX_SERVER_SHARE_LEN],
     secret_out: &mut [u8; 64],
 ) -> Result<(usize, usize), HandshakeError> {
-    match group {
+    let peer_share = parsed.peer_key_share.ok_or(HandshakeError::MissingExtension(EXT_SUPPORTED_GROUPS))?;
+    match parsed.group {
         NamedGroup::X25519 => {
             let client_pk: [u8; 32] =
                 peer_share.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
@@ -797,9 +821,7 @@ pub(crate) fn server_key_agreement(
             if peer_share.len() != MLKEM768_EK_LEN + 32 {
                 return Err(HandshakeError::InvalidKeyShare);
             }
-            let (ek_bytes, x_bytes) = peer_share
-                .split_at_checked(MLKEM768_EK_LEN)
-                .ok_or(HandshakeError::InvalidKeyShare)?;
+            let (ek_bytes, x_bytes) = peer_share.split_at(MLKEM768_EK_LEN);
             let ek = MlKem768EncapKey::from_bytes(ek_bytes)
                 .map_err(|_| HandshakeError::InvalidKeyShare)?;
             let client_x: [u8; 32] =
@@ -1365,8 +1387,7 @@ impl TlsServerConnection {
         let mut server_share = [0u8; MAX_SERVER_SHARE_LEN];
         let mut shared_secret = ZeroizeArray([0u8; 64]);
         let (share_len, ss_len) = server_key_agreement(
-            parsed.group,
-            parsed.peer_key_share,
+            &parsed,
             &entropy,
             &mut server_share,
             &mut shared_secret.0,

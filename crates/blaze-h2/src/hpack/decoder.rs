@@ -20,12 +20,15 @@ use super::{
 };
 use crate::{Buffer, head::Fields};
 
+/// Bound per-field metadata independently of the decoded byte budget.
+const MAX_FIELDS: usize = 256;
+
 /// What one block decoded to, beside the fields.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Decoded {
     /// The decoded list's size by section 4.1's accounting, all of it (past the cap too).
     pub list_size: u64,
-    /// Whether the list passed the cap: then only the fields before it were copied out.
+    /// Whether the list passed the byte or field count cap. Only the prefix was copied.
     pub over: bool,
 }
 
@@ -45,6 +48,7 @@ impl<'a> Decoder<'a> {
     /// A decoder whose table may be `allowed` bytes (the peer's encoder starts at it: RFC 9113
     /// section 6.5.2, SETTINGS_HEADER_TABLE_SIZE's initial value is 4096).
     pub fn new(allowed: u32, alloc: Alloc<'a>) -> Decoder<'a> {
+        let allowed = allowed.min(super::MAX_TABLE_SIZE);
         Decoder {
             table: Table::new(Side::Decoder, allowed, alloc),
             allowed,
@@ -62,6 +66,7 @@ impl<'a> Decoder<'a> {
     /// Our SETTINGS_HEADER_TABLE_SIZE took effect (the peer acknowledged it): a size update to
     /// at most `allowed` is owed first when it is below the table's maximum now.
     pub fn set_allowed(&mut self, allowed: u32) {
+        let allowed = allowed.min(super::MAX_TABLE_SIZE);
         if allowed < self.table.max() {
             self.update_owed = Some(self.update_owed.map_or(allowed, |old| old.min(allowed)));
         }
@@ -69,16 +74,16 @@ impl<'a> Decoder<'a> {
     }
 
     /// Decodes `block` into `out` (appended), copying fields while the list is at most
-    /// `most_list` bytes.
+    /// `most_list` bytes and at most 256 fields.
     pub fn decode(&mut self, block: &[u8], out: &mut Fields<'_>, most_list: u32) -> Result<Decoded, Halt> {
         let mut at = 0;
-        let mut fields_seen = false;
+        let mut fields_seen = 0usize;
         let mut updates = 0u8;
         let mut decoded = Decoded { list_size: 0, over: false };
         while let Some(&first) = block.get(at) {
             if first & 0x20 != 0 && first & 0xc0 == 0 {
                 // 001xxxxx: a dynamic table size update (section 6.3).
-                if fields_seen {
+                if fields_seen != 0 {
                     return Err(HpackFault::SizeUpdateLate.into());
                 }
                 updates += 1;
@@ -90,6 +95,10 @@ impl<'a> Decoder<'a> {
                 if size > most {
                     return Err(HpackFault::SizeOverMax { size, most }.into());
                 }
+                // Of two updates, the first must signal the smallest maximum.
+                if updates == 2 && self.table.max() > size {
+                    return Err(HpackFault::SizeOverMax { size: self.table.max(), most: size }.into());
+                }
                 self.table.set_max(size);
                 self.update_owed = None;
                 continue;
@@ -97,7 +106,10 @@ impl<'a> Decoder<'a> {
             if self.update_owed.is_some() {
                 return Err(HpackFault::SizeUpdateMissing.into());
             }
-            fields_seen = true;
+            fields_seen = fields_seen.saturating_add(1);
+            if fields_seen > MAX_FIELDS {
+                decoded.over = true;
+            }
             if first & 0x80 != 0 {
                 // 1xxxxxxx: an indexed field (section 6.1).
                 let index = get_int(block, &mut at, 7)?;
@@ -106,7 +118,7 @@ impl<'a> Decoder<'a> {
             } else {
                 let indexed = first & 0x40 != 0;
                 let never = !indexed && first & 0x10 != 0;
-                let remaining = u64::from(most_list).saturating_sub(decoded.list_size);
+                let remaining = if decoded.over { 0 } else { u64::from(most_list).saturating_sub(decoded.list_size) };
                 let table_limit = if indexed { u64::from(self.table.max()) } else { 0 };
                 let size = self.literal(block, &mut at, if indexed { 6 } else { 4 }, remaining.max(table_limit))?;
                 emit(out, &self.name, &self.value, never, size, most_list, &mut decoded)?;

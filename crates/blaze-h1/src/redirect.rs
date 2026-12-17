@@ -129,6 +129,11 @@ impl Endpoint<'_> {
     }
 }
 
+/// Whether an authority is accepted by the request writer as a Host field.
+pub fn valid_authority(authority: &str) -> bool {
+    endpoint(Origin { scheme: "http", authority }).is_some()
+}
+
 /// The Host field and URL authorities accept the same host and optional decimal port.
 /// Userinfo and encoded delimiters are outside that grammar.
 pub(crate) fn endpoint<'a>(origin: Origin<'a>) -> Option<Endpoint<'a>> {

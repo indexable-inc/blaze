@@ -462,6 +462,8 @@ pub enum Event<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EndpointEvent {
     Drained,
+    /// Register the authenticated server token for packets without a routable DCID.
+    StatelessResetToken(crate::wire::StatelessResetToken),
     /// Check & atomically reserve a 0-RTT ticket replay nonce for multi-packet PQ `ClientHello`.
     CheckTicketNonce([u8; 8]),
 }
@@ -469,6 +471,8 @@ pub enum EndpointEvent {
 /// Event routed from [`crate::Endpoint`] into a [`crate::Connection`].
 #[derive(Debug)]
 pub enum ConnectionEvent<'a> {
+    /// The endpoint could not register a unique route for the peer's reset token.
+    ResetRouteFailed,
     Datagram {
         now: Duration,
         remote: SocketAddr,
@@ -483,6 +487,8 @@ pub enum ConnectionEvent<'a> {
 /// Incoming new QUIC connection awaiting [`crate::Endpoint::accept`] or [`crate::Endpoint::refuse`].
 #[derive(Debug)]
 pub struct Incoming<'a> {
+    /// An Initial can fund one refusal or be transferred to a connection.
+    pub(crate) refusal_budget: core::cell::Cell<Option<usize>>,
     pub(crate) now: Duration,
     pub(crate) remote: SocketAddr,
     pub(crate) dcid: ConnectionId,

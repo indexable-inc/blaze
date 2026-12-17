@@ -48,7 +48,7 @@ pub enum HeaderFault {
     /// Its name is one the writer sets itself (`Host`, `Content-Length`, `Transfer-Encoding`,
     /// `Range`, `Connection`): it frames the body, keeps the connection, or is typed.
     Owned,
-    /// Its value has a CR, LF, NUL or other control byte, which would end the head early.
+    /// Its value has an ASCII control byte other than HTAB.
     ControlByte,
 }
 

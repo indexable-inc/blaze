@@ -243,9 +243,12 @@ pub fn unprotect_and_open(
 
     // Split header (AAD) and ciphertext + tag.
     let ct_end = packet.len().checked_sub(AEAD_TAG_LEN).ok_or(DecryptFailed)?;
-    let (ciphertext, tag) = packet.split_at_mut_checked(ct_end).ok_or(DecryptFailed)?;
+    if payload_start > ct_end {
+        return Err(DecryptFailed);
+    }
+    let (ciphertext, tag) = packet.split_at_mut(ct_end);
     let tag: &[u8; AEAD_TAG_LEN] = (&*tag).try_into().map_err(|_| DecryptFailed)?;
-    let (aad, body) = ciphertext.split_at_mut_checked(payload_start).ok_or(DecryptFailed)?;
+    let (aad, body) = ciphertext.split_at_mut(payload_start);
     keys.open_in_place(pn, aad, body, tag).map_err(|_| DecryptFailed)?;
     if body.is_empty() {
         return Err(OpenPacketError::ProtocolViolation);
@@ -397,8 +400,13 @@ fn seal_packet<A: core::alloc::Allocator>(
     for _ in 0..pad_len {
         out.push(0);
     }
-    let (prefix, body) = out.as_mut_slice().split_at_mut_checked(payload_start)?;
-    let tag = keys.seal_in_place(pn, prefix.get(start..)?, body);
+    if payload_start > out.len() {
+        return None;
+    }
+    let (prefix, body) = out.as_mut_slice().split_at_mut(payload_start);
+    let Ok(tag) = keys.try_seal_in_place(pn, prefix.get(start..)?, body) else {
+        return None;
+    };
     out.extend_from_slice(&tag);
 
     let sample = out.as_slice().get(payload_start..)?.first_chunk::<16>()?;
@@ -436,11 +444,57 @@ const TP_RETRY_SCID: u64 = 0x10;
 const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
 const MIN_ACTIVE_CID_LIMIT: u64 = 2;
 
+/// Reset authority for the server's initial connection ID (RFC 9000 §10.3).
+#[derive(Clone, Copy)]
+pub struct StatelessResetToken([u8; 16]);
+
+impl core::fmt::Debug for StatelessResetToken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("StatelessResetToken([REDACTED])")
+    }
+}
+
+impl PartialEq for StatelessResetToken {
+    fn eq(&self, other: &Self) -> bool {
+        let mut diff = 0u8;
+        for (&a, &b) in self.0.iter().zip(&other.0) {
+            diff |= core::hint::black_box(a ^ b);
+        }
+        diff == 0
+    }
+}
+
+impl Eq for StatelessResetToken {}
+
+impl StatelessResetToken {
+    // Route by digest so ordered map comparisons never inspect raw token prefixes.
+    pub(crate) fn route_key(&self) -> [u8; 32] {
+        let mut hash = blaze_sha256::Sha256::new();
+        hash.update(&self.0);
+        hash.finish()
+    }
+
+    pub(crate) fn candidate(packet: &[u8]) -> Option<Self> {
+        // A short header, at least 38 unpredictable bits and a full token.
+        if packet.len() < 21 || packet.first()? & 0xc0 != 0x40 {
+            return None;
+        }
+        let start = packet.len().checked_sub(16)?;
+        let Ok(token) = packet.get(start..)?.try_into() else { return None };
+        Some(Self(token))
+    }
+
+    pub(crate) fn matches(self, packet: &[u8]) -> bool {
+        Self::candidate(packet) == Some(self)
+    }
+}
+
 /// Decoded QUIC transport parameters (RFC 9000 §18.2).
 #[derive(Clone, Copy, Debug)]
 pub struct TransportParams {
     pub orig_dcid: Option<ConnectionId>,
     pub initial_scid: Option<ConnectionId>,
+    pub stateless_reset_token: Option<StatelessResetToken>,
     pub max_idle_timeout_ms: u64,
     pub max_udp_payload_size: u64,
     pub initial_max_data: u64,
@@ -460,6 +514,7 @@ impl Default for TransportParams {
         Self {
             orig_dcid: None,
             initial_scid: None,
+            stateless_reset_token: None,
             max_idle_timeout_ms: 0,
             max_udp_payload_size: 65_527,
             initial_max_data: 0,
@@ -549,6 +604,9 @@ impl TransportParams {
         if self.max_idle_timeout_ms > 0 {
             put_param_varint(out, &mut pos, TP_MAX_IDLE_TIMEOUT, self.max_idle_timeout_ms)?;
         }
+        if let Some(token) = self.stateless_reset_token {
+            put_param_bytes(out, &mut pos, TP_STATELESS_RESET_TOKEN, &token.0)?;
+        }
         put_param_varint(out, &mut pos, TP_MAX_UDP_PAYLOAD, self.max_udp_payload_size)?;
         put_param_varint(out, &mut pos, TP_INITIAL_MAX_DATA, self.initial_max_data)?;
         put_param_varint(
@@ -597,6 +655,7 @@ impl TransportParams {
         Ok(Self {
             orig_dcid: None,
             initial_scid: None,
+            stateless_reset_token: None,
             ack_delay_exponent: defaults.ack_delay_exponent,
             max_ack_delay_ms: defaults.max_ack_delay_ms,
             ..Self::decode(bytes)?
@@ -641,8 +700,10 @@ impl TransportParams {
             seen_count = seen_count.checked_add(1).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
             let len_u = usize::try_from(len.into_inner())
                 .map_err(|_| TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
-            let (val, rest) = bytes.split_at_checked(len_u)
-                .ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
+            if len_u > bytes.len() {
+                return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+            }
+            let (val, rest) = bytes.split_at(len_u);
             bytes = rest;
 
             let read_vi = |b: &[u8]| -> Result<u64, TransportErrorCode> {
@@ -663,9 +724,8 @@ impl TransportParams {
                 }
                 TP_MAX_IDLE_TIMEOUT => tp.max_idle_timeout_ms = read_vi(val)?,
                 TP_STATELESS_RESET_TOKEN => {
-                    if val.len() != 16 {
-                        return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
-                    }
+                    let token = val.try_into().map_err(|_| TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
+                    tp.stateless_reset_token = Some(StatelessResetToken(token));
                 }
                 TP_DISABLE_ACTIVE_MIGRATION => {
                     if !val.is_empty() {
@@ -774,13 +834,15 @@ impl TransportParams {
         match local_side {
             Side::Client => {
                 // Server MUST echo original_destination_connection_id matching client's initial DCID.
-                if self.orig_dcid != Some(expected_orig_dcid) {
+                if self.orig_dcid != Some(expected_orig_dcid)
+                    || (expected_peer_scid.is_empty() && self.stateless_reset_token.is_some())
+                {
                     return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
                 }
             }
             Side::Server => {
-                // Client MUST NOT send original_destination_connection_id.
-                if self.orig_dcid.is_some() {
+                // Both parameters are server-only.
+                if self.orig_dcid.is_some() || self.stateless_reset_token.is_some() {
                     return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
                 }
             }
@@ -1021,7 +1083,7 @@ pub fn decode_frame<'a, 'alloc>(
                 .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let data = take_bytes(&mut pos, len)?;
             let len = u64::try_from(data.len()).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            if len > VARINT_MAX.saturating_sub(offset) {
+            if !offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
                 return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
             }
             Ok((Frame::Crypto { offset, data }, pos))
@@ -1050,7 +1112,7 @@ pub fn decode_frame<'a, 'alloc>(
                 take_bytes(&mut pos, rem)?
             };
             let len = u64::try_from(data.len()).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            if len > VARINT_MAX.saturating_sub(offset) {
+            if !offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
                 return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
             }
             Ok((Frame::Stream { id, offset, fin, data }, pos))
@@ -1233,7 +1295,7 @@ pub fn put_ack<A: core::alloc::Allocator>(
 
 pub fn put_crypto<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, offset: u64, data: &[u8]) {
     let Ok(len) = u64::try_from(data.len()) else { return };
-    if offset > VARINT_MAX || len > VARINT_MAX.saturating_sub(offset) {
+    if !offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
         return;
     }
     append_frame(out, &[FRAME_CRYPTO, offset, len], data);
@@ -1247,7 +1309,7 @@ pub fn put_stream<A: core::alloc::Allocator>(
     data: &[u8],
 ) {
     let Ok(len) = u64::try_from(data.len()) else { return };
-    if offset > VARINT_MAX || len > VARINT_MAX.saturating_sub(offset) {
+    if !offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
         return;
     }
     // Always include OFF (when > 0) and LEN bit so multiple frames can share one packet.
