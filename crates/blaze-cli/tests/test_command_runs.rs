@@ -285,8 +285,8 @@ fn judge(said: &Said, failing: bool) -> Result<(), String> {
             .strip_prefix("FAILED fails after ")
             .and_then(|rest| rest.split_once(" s: panicked: "))
             .map(|(t, msg)| (t, msg));
-        let timed = time.is_some_and(|(t, msg)| {
-            t.split_once('.').is_some_and(|(s, ms)| {
+        let timed = time.map_or(false, |(t, msg)| {
+            t.split_once('.').map_or(false, |(s, ms)| {
                 !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && ms.len() == 3 && ms.bytes().all(|b| b.is_ascii_digit())
             }) && msg.contains("assertion `left == right` failed")
         });
@@ -659,10 +659,10 @@ fn only_dependent_test_refused(stdout: &str, code: Option<i32>) -> bool {
     instance_and_cause.contains("refused_callee")
         && instance_and_cause.contains(REFUSED)
         && lines.next() == Some("NOT RUN by cause: 1 tests, 1 causes")
-        && lines.next().is_some_and(|cause| cause.starts_with("  1 ") && cause.ends_with(": a_needs_callee"))
-        && lines.next().is_some_and(|summary| summary.starts_with(REFUSED_SUMMARY))
+        && lines.next().map_or(false, |cause| cause.starts_with("  1 ") && cause.ends_with(": a_needs_callee"))
+        && lines.next().map_or(false, |summary| summary.starts_with(REFUSED_SUMMARY))
         && lines.next().is_none()
-        && code.is_some_and(|status| status != 0)
+        && code.map_or(false, |status| status != 0)
 }
 
 #[test]
@@ -1134,7 +1134,7 @@ fn impure_clock() {
 
         let check_clock = |said: &Said, expected: &str| {
             let mut lines = said.stdout.lines().rev();
-            assert!(lines.next().is_some_and(clock_note), "{}", evidence("clock cache note", said));
+            assert!(lines.next().map_or(false, clock_note), "{}", evidence("clock cache note", said));
             assert_eq!(lines.next(), Some(expected), "{}", evidence(expected, said));
         };
 
