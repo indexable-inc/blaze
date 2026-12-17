@@ -108,6 +108,7 @@ impl<'a> Cover<'a> {
     /// Finds an irredundant cover between `lower` and `upper` (cleared first), in at most `most`
     /// steps and cubes; returns the cover's function. Inconsistent bounds
     /// have no cover within any budget and immediately exhaust that branch.
+    /// On failure no partially prefixed cubes are observable.
     pub fn compute(
         &mut self,
         arena: Arena<'a>,
@@ -120,6 +121,21 @@ impl<'a> Cover<'a> {
         self.lits.clear();
         self.frames.clear();
         self.results.clear();
+        let result = self.compute_into(arena, bdd, lower, upper, most);
+        if result.is_err() {
+            self.cubes.clear();
+        }
+        result
+    }
+
+    fn compute_into(
+        &mut self,
+        arena: Arena<'a>,
+        bdd: &mut PlantedBdd<'a, impl Planted<CondPlant>>,
+        lower: Cond,
+        upper: Cond,
+        most: u32,
+    ) -> Result<Cond, CondError> {
         bdd.check_edge(lower)?;
         bdd.check_edge(upper)?;
         let mut steps = 0u32;

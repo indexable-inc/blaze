@@ -91,17 +91,32 @@ struct SwitchIdentity<'a> {
 #[derive(PartialEq, Eq, Debug)]
 pub struct SwitchPlan<'a> {
     identity: SwitchIdentity<'a>,
+    changes: SwitchChanges<'a>,
     pub layer: LayerKind,
     pub platform: HostPlatform,
     pub target_system_blake3: SystemDigest,
     pub target_services_hash: Digest32,
     pub target_dotfiles_hash: Digest32,
+}
+
+/// Read-only view of the actions computed for a target. Callers may inspect
+/// these fields but cannot swap in actions from a different plan before verification.
+#[derive(PartialEq, Eq, Debug)]
+pub struct SwitchChanges<'a> {
     pub dotfiles: ArenaGuard<'a, DotfileChange<'a>>,
     pub services: ArenaGuard<'a, ServiceChange<'a>>,
     pub darwin_defaults: ArenaGuard<'a, DefaultChange<'a>>,
     pub linux_sysctls: ArenaGuard<'a, SysctlChange<'a>>,
     pub firewall: ArenaGuard<'a, FirewallChange>,
     pub bare_metal_changed: bool,
+}
+
+impl<'a> core::ops::Deref for SwitchPlan<'a> {
+    type Target = SwitchChanges<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.changes
+    }
 }
 
 impl<'a> SwitchPlan<'a> {
@@ -115,12 +130,14 @@ impl<'a> SwitchPlan<'a> {
             target_services_hash: identity.target_services_hash,
             target_dotfiles_hash: identity.target_dotfiles_hash,
             identity,
-            dotfiles: ArenaGuard::new(),
-            services: ArenaGuard::new(),
-            darwin_defaults: ArenaGuard::new(),
-            linux_sysctls: ArenaGuard::new(),
-            firewall: ArenaGuard::new(),
-            bare_metal_changed: false,
+            changes: SwitchChanges {
+                dotfiles: ArenaGuard::new(),
+                services: ArenaGuard::new(),
+                darwin_defaults: ArenaGuard::new(),
+                linux_sysctls: ArenaGuard::new(),
+                firewall: ArenaGuard::new(),
+                bare_metal_changed: false,
+            },
         }
     }
 
@@ -239,8 +256,8 @@ pub fn diff_home_specs<'a>(
     });
     let prev_dots = prev.map_or(&[][..], |h| h.dotfiles.as_slice());
     let prev_svcs = prev.map_or(&[][..], |h| h.services.as_slice());
-    with alloc = arena.alloc() { diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.dotfiles) }?;
-    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.services) }?;
+    with alloc = arena.alloc() { diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.changes.dotfiles) }?;
+    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.changes.services) }?;
 
     Ok(plan)
 }
@@ -253,6 +270,9 @@ pub fn diff_system_specs<'a>(
     next: &SystemSpec<'a>,
     arena: Arena<'a>,
 ) -> Result<SwitchPlan<'a>, EnvError> {
+    if let Some(spec) = &next.bare_metal {
+        spec.validate()?;
+    }
     // Host settings cannot be transferred or undone across different targets.
     let prev = prev.filter(|prior| prior.platform == next.platform);
     let mut packages = with alloc = arena.alloc() { layer_packages(next.packages.as_slice()) }?;
@@ -293,7 +313,7 @@ pub fn diff_system_specs<'a>(
 
     // 1. System services.
     let prev_svcs = prev.map_or(&[][..], |s| s.services.as_slice());
-    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.services) }?;
+    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.changes.services) }?;
 
     // 2. Composable embedded `HomeSpec` dotfiles + user services.
     let prev_home_dots = prev
@@ -303,7 +323,7 @@ pub fn diff_system_specs<'a>(
         .embedded_home
         .as_ref()
         .map_or(&[][..], |h| h.dotfiles.as_slice());
-    with alloc = arena.alloc() { diff_dotfiles(prev_home_dots, next_home_dots, &mut plan.dotfiles) }?;
+    with alloc = arena.alloc() { diff_dotfiles(prev_home_dots, next_home_dots, &mut plan.changes.dotfiles) }?;
 
     let prev_home_svcs = prev
         .and_then(|s| s.embedded_home.as_ref())
@@ -312,7 +332,7 @@ pub fn diff_system_specs<'a>(
         .embedded_home
         .as_ref()
         .map_or(&[][..], |h| h.services.as_slice());
-    with alloc = arena.alloc() { diff_services(prev_home_svcs, next_home_svcs, &mut plan.services) }?;
+    with alloc = arena.alloc() { diff_services(prev_home_svcs, next_home_svcs, &mut plan.changes.services) }?;
 
     // 3. macOS `defaults` (DarwinAarch64).
     let prev_defaults = prev.map_or(&[][..], |s| s.darwin_defaults.as_slice());
@@ -322,7 +342,7 @@ pub fn diff_system_specs<'a>(
         let same = old_defaults.as_slice().binary_search(&entry).is_ok();
         if !same {
             with alloc = arena.alloc() {
-                plan.darwin_defaults.append(DefaultChange::Set {
+                plan.changes.darwin_defaults.append(DefaultChange::Set {
                     domain: entry.domain,
                     key: entry.key,
                     value: entry.value,
@@ -335,7 +355,7 @@ pub fn diff_system_specs<'a>(
             .binary_search_by_key(&(old.domain, old.key), |e| (e.domain, e.key)).is_ok();
         if !kept {
             with alloc = arena.alloc() {
-                plan.darwin_defaults.append(DefaultChange::Delete { domain: old.domain, key: old.key })
+                plan.changes.darwin_defaults.append(DefaultChange::Delete { domain: old.domain, key: old.key })
             }?;
         }
     }
@@ -355,7 +375,7 @@ pub fn diff_system_specs<'a>(
         let same = old_sysctls.as_slice().binary_search(&entry).is_ok();
         if !same {
             with alloc = arena.alloc() {
-                plan.linux_sysctls.append(SysctlChange::Set { key: entry.key, value: entry.value })
+                plan.changes.linux_sysctls.append(SysctlChange::Set { key: entry.key, value: entry.value })
             }?;
         }
     }
@@ -367,20 +387,20 @@ pub fn diff_system_specs<'a>(
     for &entry in next.firewall_ports.as_slice() {
         if old_fw.as_slice().binary_search(&entry).is_err() {
             with alloc = arena.alloc() {
-                plan.firewall.append(FirewallChange::Allow(entry))
+                plan.changes.firewall.append(FirewallChange::Allow(entry))
             }?;
         }
     }
     for &old in prev_fw {
         if new_fw.as_slice().binary_search(&old).is_err() {
             with alloc = arena.alloc() {
-                plan.firewall.append(FirewallChange::Revoke(old))
+                plan.changes.firewall.append(FirewallChange::Revoke(old))
             }?;
         }
     }
 
     // 6. Bare-metal `blazeOS` hardware/root policy diff.
-    plan.bare_metal_changed = prev.and_then(|s| s.bare_metal) != next.bare_metal;
+    plan.changes.bare_metal_changed = prev.and_then(|s| s.bare_metal) != next.bare_metal;
 
     Ok(plan)
 }
@@ -498,9 +518,6 @@ impl<'a> GenerationLedger<'a> {
         }
         let gen_id = next_generation_id(self.records.len())?;
         let plan = verified.plan();
-        if plan.target_system_blake3.is_zero() || verified.lock_digest().is_zero() {
-            return Err(EnvError::GenerationUnverified { id: gen_id });
-        }
         let record = GenerationRecord {
             gen_id,
             parent_gen: self.current,
@@ -511,10 +528,28 @@ impl<'a> GenerationLedger<'a> {
             services_hash: plan.target_services_hash,
             dotfiles_hash: plan.target_dotfiles_hash,
         };
-        with alloc = arena.alloc() { self.records.append(record) }?;
+        self.append_record(record, arena)?;
         // Atomic single pointer flip AFTER record is durable in the ledger!
         self.current = Some(gen_id);
         Ok(record)
+    }
+
+    // Apply the same ancestry and identity rules to new and restored records.
+    fn append_record(&mut self, rec: GenerationRecord, arena: Arena<'a>) -> Result<(), EnvError> {
+        if rec.gen_id != next_generation_id(self.records.len())?
+            || rec.parent_gen.is_none() != self.records.is_empty()
+            || rec.parent_gen.is_some_and(|parent| parent >= rec.gen_id)
+            || rec.layer == LayerKind::Repo
+            || self.records.as_slice().first().is_some_and(|first| first.layer != rec.layer)
+        {
+            return Err(EnvError::InvalidLedger { what: "invalid generation sequence, layer or parent" });
+        }
+        if rec.system_blake3.is_zero() || rec.lock_digest.is_zero()
+            || rec.services_hash.is_zero() || rec.dotfiles_hash.is_zero()
+        {
+            return Err(EnvError::GenerationUnverified { id: rec.gen_id });
+        }
+        with alloc = arena.alloc() { self.records.append(rec) }
     }
 
     /// Instant O(1) rollback: flips `self.current` back to `target` (or `current.parent_gen`
@@ -613,7 +648,7 @@ pub fn decode_ledger<'a>(
     };
     let body = text.get(..prefix.len() + 1)
         .ok_or(EnvError::InvalidLedger { what: "missing `ledger_digest=` seal" })?;
-    let seal_raw = tail.trim_end_matches(['\r', '\n']);
+    let seal_raw = tail.strip_suffix('\n').unwrap_or(tail);
     let expected = Digest32::decode_hex(seal_raw)
         .ok_or(EnvError::InvalidLedger { what: "invalid 64-hex `ledger_digest`" })?;
     let actual = ledger_seal(body);
@@ -621,7 +656,7 @@ pub fn decode_ledger<'a>(
         return Err(EnvError::InvalidLedger { what: "tampered `BLZGEN01` ledger digest" });
     }
 
-    let mut lines = body.lines();
+    let mut lines = body.split_terminator('\n');
     if lines.next() != Some(GENERATION_MAGIC) {
         return Err(EnvError::InvalidLedger { what: "expected `BLZGEN01` magic header" });
     }
@@ -631,35 +666,22 @@ pub fn decode_ledger<'a>(
         .and_then(parse_u64)
         .ok_or(EnvError::InvalidLedger { what: "missing or invalid current generation" })?;
     let current = if active == 0 { None } else { Some(GenerationId(active)) };
-    let mut records: ArenaGuard<'a, GenerationRecord> = ArenaGuard::new();
+    let mut ledger = GenerationLedger::new();
 
     for raw in lines {
         if let Some(row) = raw.strip_prefix("gen=") {
-            if records.len() >= MAX_GENERATIONS {
+            if ledger.records.len() >= MAX_GENERATIONS {
                 return Err(EnvError::BoundsExceeded {
                     what: "generation ledger records",
                     limit: MAX_GENERATIONS,
                 });
             }
-            let rec = parse_gen_row(row)?;
-            // Exactly the histories commit_switch can create, including forks after rollback.
-            if rec.gen_id != next_generation_id(records.len())?
-                || rec.parent_gen.is_none() != records.is_empty()
-                || rec.parent_gen.is_some_and(|parent| parent >= rec.gen_id)
-                || rec.layer == LayerKind::Repo
-            {
-                return Err(EnvError::InvalidLedger { what: "invalid generation sequence or parent" });
-            }
-            if rec.system_blake3.is_zero() || rec.lock_digest.is_zero() {
-                return Err(EnvError::GenerationUnverified { id: rec.gen_id });
-            }
-            with alloc = arena.alloc() { records.append(rec) }?;
+            ledger.append_record(parse_gen_row(row)?, arena)?;
         } else {
             return Err(EnvError::InvalidLedger { what: "unrecognized `BLZGEN01` record line" });
         }
     }
 
-    let ledger = GenerationLedger { records, current };
     if let Some(id) = current {
         if ledger.get(id).is_none() {
             return Err(EnvError::GenerationNotFound { id });
@@ -667,6 +689,7 @@ pub fn decode_ledger<'a>(
     } else if !ledger.records.is_empty() {
         return Err(EnvError::InvalidLedger { what: "nonempty ledger has no current generation" });
     }
+    ledger.current = current;
     Ok(ledger)
 }
 
@@ -680,14 +703,14 @@ fn parse_gen_row(row: &str) -> Result<GenerationRecord, EnvError> {
         parse_u64(parts.next().ok_or(EnvError::InvalidLedger { what: "missing parent_gen" })?)
             .ok_or(EnvError::InvalidLedger { what: "invalid parent_gen" })?;
     let parent_gen = if parent_raw == 0 { None } else { Some(GenerationId(parent_raw)) };
-    let layer = LayerKind::parse(
-        parts.next().ok_or(EnvError::InvalidLedger { what: "missing layer" })?,
-    )
-    .ok_or(EnvError::InvalidLedger { what: "invalid layer" })?;
-    let platform = HostPlatform::parse(
-        parts.next().ok_or(EnvError::InvalidLedger { what: "missing platform" })?,
-    )
-    .ok_or(EnvError::InvalidLedger { what: "invalid platform" })?;
+    let label = parts.next().ok_or(EnvError::InvalidLedger { what: "missing layer" })?;
+    let layer = LayerKind::parse(label)
+        .filter(|layer| layer.as_str() == label)
+        .ok_or(EnvError::InvalidLedger { what: "invalid layer" })?;
+    let triple = parts.next().ok_or(EnvError::InvalidLedger { what: "missing platform" })?;
+    let platform = HostPlatform::parse(triple)
+        .filter(|platform| platform.triple() == triple)
+        .ok_or(EnvError::InvalidLedger { what: "invalid platform" })?;
     let system_blake3 = SystemDigest::decode_hex(
         parts.next().ok_or(EnvError::InvalidLedger { what: "missing system_blake3" })?,
     )
@@ -720,6 +743,9 @@ fn parse_gen_row(row: &str) -> Result<GenerationRecord, EnvError> {
 }
 
 fn parse_u64(raw: &str) -> Option<u64> {
+    if raw.len() > 1 && raw.starts_with('0') {
+        return None;
+    }
     let mut val: u64 = 0;
     let mut saw = false;
     for &b in raw.as_bytes() {

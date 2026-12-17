@@ -432,6 +432,9 @@ fn shell_escaping_prevents_injection_across_bash_zsh_and_fish() {
     assert!(is_valid_env_key("EDITOR"));
     assert!(is_valid_env_key("_BLAZE_1"));
     assert!(!is_valid_env_key("PATH"));
+    for key in ["PROMPT2", "RPS1", "PSVAR", "periodic_functions", "BASH_REMATCH"] {
+        assert!(!is_valid_env_key(key));
+    }
     assert!(!is_valid_env_key("BAD;KEY"));
     assert!(!is_valid_env_key("1STARTS_WITH_DIGIT"));
     assert!(!is_valid_env_key(""));
@@ -571,6 +574,17 @@ fn lockfile_canonical_round_trip_and_tampered_digest_refusal() {
     assert_eq!(decoded.lock_digest(), sealed.lock_digest());
     assert_eq!(decoded.lock(), sealed.lock());
     assert_eq!(decoded.lock().vars.as_slice()[0].value, "line1\nline2\\end");
+    for name in ["../tool", "org/../tool", "/tool", "tools\\tool", "C:/tool"] {
+        assert!(LockedPkg { name, ..pkg.as_locked() }.validate().is_err());
+    }
+    let empty_manifest = EnvLock {
+        layer: LayerKind::Repo,
+        manifest_digest: ManifestDigest::ZERO,
+        blaze_pin: sealed.lock().blaze_pin,
+        packages: ArenaGuard::new(),
+        vars: ArenaGuard::new(),
+    };
+    assert!(VerifiedEnvLock::seal(empty_manifest, arena).is_err());
 
     // Tamper 1 byte in the body (`14.1.0` -> `14.1.1`) -> MUST fail with `TamperedLockDigest`.
     let idx = encoded.find("14.1.0").expect("version present");
@@ -996,6 +1010,16 @@ fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
     assert_eq!(gen1.gen_id, GenerationId(1));
     assert_eq!(gen1.parent_gen, None);
     assert_eq!(ledger.current_id(), Some(GenerationId(1)));
+
+    let home = crate::HomeSpec::new().with_blaze("1");
+    let home_lock = make_lock_for_manifest(
+        LayerKind::Home, s1.platform, home.manifest_digest(), "1", b"blaze", &[], &[], arena,
+    );
+    let home_plan = diff_home_specs(s1.platform, None, &home, arena).expect("home plan");
+    let home_switch = VerifiedSwitch::verify(home_plan, &home_lock).expect("home switch");
+    assert!(ledger.commit_switch(arena, &home_switch).is_err());
+    assert_eq!(ledger.current_record(), Some(gen1));
+    assert_eq!(ledger.records().len(), 1);
 
     // Edit system spec for generation 2.
     let mut s2 = SystemSpec::new(HostPlatform::DarwinAarch64)

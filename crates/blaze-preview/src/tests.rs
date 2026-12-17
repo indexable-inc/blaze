@@ -99,6 +99,30 @@ fn preview_links_keep_labels_and_apply_html_url_policy() {
 }
 
 #[test]
+fn preview_destinations_follow_the_same_rules_in_markdown_and_html() {
+    let md = concat!(
+        "[docs](/docs?q=one&lang=en) [parent](../notes) [space](two words)\n\n",
+        "![logo](img/logo.png \"Logo\")\n\n",
+        "<p><a href=\"../notes\">other</a></p>\n\n",
+        "<img src=\"../logo.png\" alt=\"outside\">",
+    );
+    let doc = preview("README.md", md.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else {
+        panic!("expected rendered markdown");
+    };
+    let MdBlock::Paragraph { spans, .. } = &blocks[0] else { panic!("expected paragraph") };
+    assert_eq!(spans[0].href.as_deref(), Some("/docs?q=one&lang=en"));
+    for label in ["parent", "space", "other"] {
+        assert!(blocks.iter().any(|block| matches!(block, MdBlock::Paragraph { spans, .. }
+            if spans.iter().any(|span| span.text.as_str() == label && span.href.is_none()))));
+    }
+    for (label, expected) in [("logo", "img/logo.png"), ("outside", "#")] {
+        assert!(blocks.iter().any(|block| matches!(block, MdBlock::Image { src, alt, .. }
+            if alt.as_str() == label && src.as_str() == expected)));
+    }
+}
+
+#[test]
 fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
     let md = r##"
 <p align="center">

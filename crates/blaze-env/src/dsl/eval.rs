@@ -445,11 +445,13 @@ impl<'a> PureBlazeEval<'a> {
                     let nic_driver = self.parse_str_value(arena)?;
                     self.expect_kind(TokenKind::Comma, "expected `,`")?;
                     let nvme_cas_mount = self.parse_str_value(arena)?;
-                    sys.bare_metal = Some(BareMetalSpec {
+                    let spec = BareMetalSpec {
                         nic_driver,
                         nvme_cas_mount,
                         cap_root_policy: CapProfile::ReadOnly,
-                    });
+                    };
+                    spec.validate()?;
+                    sys.bare_metal = Some(spec);
                 }
                 "home" => {
                     // Embed `Home::new()...` inline inside `System`.

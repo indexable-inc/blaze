@@ -122,10 +122,7 @@ pub fn f32_to_u32_floor(x: f32, max_val: u32) -> u32 {
 /// (`[-32767, 32767]`) using IEEE-754 bit decoding with zero `as` casts.
 #[inline]
 pub fn f32_to_i16_pcm(sample: f32) -> i16 {
-    if !sample.is_finite() {
-        return 0;
-    }
-    let clamped = f32_clamp(sample, -1.0, 1.0);
+    let clamped = f32_clamp(f32_sanitize(sample), -1.0, 1.0);
     let scaled = roundf(clamped * 32_767.0);
     let bits = scaled.to_bits();
     let sign = (bits >> 31) != 0;
@@ -189,13 +186,13 @@ pub fn gelu_f32(x: f32) -> f32 {
         return 0.0;
     }
     let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
-    0.5 * x * (1.0 + tanh_f32(inner))
+    f32_sanitize(0.5 * x * (1.0 + tanh_f32(inner)))
 }
 
-/// Deterministic `sqrt(x)` returning `0.0` for non-positive or NaN inputs.
+/// Deterministic `sqrt(x)` returning `0.0` unless the input is positive and normal.
 #[inline]
 pub fn safe_sqrt_f32(x: f32) -> f32 {
-    if !x.is_finite() || x <= 0.0 {
+    if !x.is_normal() || x <= 0.0 {
         0.0
     } else {
         sqrtf(x)

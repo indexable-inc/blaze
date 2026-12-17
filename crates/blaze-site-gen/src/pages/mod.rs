@@ -108,8 +108,11 @@ pub fn render_all<'a>(
             .get::<PageRoute>(page_ent)?
             .copied()
             .ok_or(SiteGenError::MissingEntity { path: "PageRoute" })?;
-        if !route.url.starts_with('/') || crate::href::safe_href(route.url) != route.url {
+        if !route.url.starts_with('/') || crate::html::mount_path(route.url).is_none() {
             return Err(SiteGenError::InvalidData { what: "page route" });
+        }
+        if !crate::html::site_file(route.file) {
+            return Err(SiteGenError::InvalidData { what: "page output file" });
         }
         let title = sw
             .world

@@ -388,5 +388,7 @@ pub(crate) fn eval_polynomial(coeffs: &[Scalar], x: ParticipantId) -> SecretScal
     for coeff in coeffs.iter().rev() {
         acc = acc.mul(&x_scalar).add(coeff);
     }
-    SecretScalar::new(acc)
+    let share = SecretScalar::new(acc);
+    acc.zeroize();
+    share
 }

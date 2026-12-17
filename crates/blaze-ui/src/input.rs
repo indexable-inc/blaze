@@ -136,6 +136,29 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         ev: InputEvent,
     ) -> Result<(), UiError>
     using alloc: Alloc<'a> {
+        // Ignore malformed samples before they can enter capture or the event queue.
+        // A primary release must still end capture, without activating a stale target.
+        let finite = match ev {
+            InputEvent::PointerMove { x, y }
+            | InputEvent::PointerDown { x, y, .. }
+            | InputEvent::PointerUp { x, y, .. }
+            | InputEvent::DoubleClick { x, y } => x.is_finite() && y.is_finite(),
+            InputEvent::Wheel { x, y, dx, dy, .. } => {
+                x.is_finite() && y.is_finite() && dx.is_finite() && dy.is_finite()
+            }
+            InputEvent::KeyDown { .. } | InputEvent::TextChar(_) => true,
+        };
+        if !finite {
+            if matches!(ev, InputEvent::PointerUp { button: 0, .. }) {
+                self.dirty_layout |= dock.dragging_splitter.take().is_some();
+                self.dirty_layout |= dock.dragging_tab.take().is_some();
+                self.tab_drag_origin = None;
+                self.cursor = CursorHint::Default;
+                self.set_active(world, None)?;
+                self.set_hovered(world, None)?;
+            }
+            return Ok(());
+        }
         match ev {
             InputEvent::PointerMove { x, y } => {
                 self.pointer_x = x;
@@ -161,8 +184,8 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                     return Ok(());
                 }
                 if let Some((tab, src_leaf, ox, oy)) = self.tab_drag_origin {
-                    let dx = x - ox;
-                    let dy = y - oy;
+                    let dx = f64::from(x) - f64::from(ox);
+                    let dy = f64::from(y) - f64::from(oy);
                     if dx * dx + dy * dy >= 36.0 {
                         let target = dock.compute_drop_target(x, y);
                         dock.dragging_tab = Some(DockDrag {
@@ -273,11 +296,12 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                         self.cursor = CursorHint::EwResize;
                     } else if kind == WidgetKind::Canvas {
                         if let Some(cr) = world.get::<ComputedRect>(e)?.copied() {
+                            let (local_x, local_y) = canvas_point(e, cr.content_rect, x, y)?;
                             self.events
                                 .try_push(UiEvent::CanvasClick {
                                     entity: e,
-                                    local_x: x - cr.content_rect.x,
-                                    local_y: y - cr.content_rect.y,
+                                    local_x,
+                                    local_y,
                                 })
                                 .map_err(|r| UiError::Alloc(r.why))?;
                         }
@@ -348,11 +372,12 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                 if let Some(e) = hit_canvas {
                     if world.get::<WidgetKind>(e)? == Some(&WidgetKind::Canvas) {
                         if let Some(cr) = world.get::<ComputedRect>(e)?.copied() {
+                            let (local_x, local_y) = canvas_point(e, cr.content_rect, x, y)?;
                             self.events
                                 .try_push(UiEvent::CanvasWheel {
                                     entity: e,
-                                    local_x: x - cr.content_rect.x,
-                                    local_y: y - cr.content_rect.y,
+                                    local_x,
+                                    local_y,
                                     dy,
                                     ctrl_or_meta,
                                 })
@@ -370,6 +395,12 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                     remaining = remaining.checked_sub(1).ok_or(UiError::CapacityExceeded)?;
                     if let Some(mut scroll) = world.get::<ScrollOffset>(ent)?.copied() {
                         if let Some(cr) = world.get::<ComputedRect>(ent)?.copied() {
+                            if !cr.content_rect.is_valid()
+                                || !scroll.x.is_finite() || !scroll.y.is_finite()
+                                || !scroll.content_w.is_finite() || !scroll.content_h.is_finite()
+                            {
+                                return Err(UiError::InvalidEntity(ent));
+                            }
                             let max_y = (scroll.content_h - cr.content_rect.h).max(0.0);
                             let max_x = (scroll.content_w - cr.content_rect.w).max(0.0);
                             let ny = (scroll.y + dy).clamp(0.0, max_y);
@@ -477,6 +508,9 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         let Some(mut slider) = world.get::<SliderState>(entity)?.copied() else {
             return Ok(());
         };
+        if !cr.rect.is_valid() {
+            return Err(UiError::InvalidEntity(entity));
+        }
         // Track spans the right 55% of the slider widget (left side holds label, right holds track).
         let track_x0 = cr.rect.x + cr.rect.w * 0.42;
         let track_w = (cr.rect.w * 0.56 - 44.0).max(24.0);
@@ -556,6 +590,16 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
     }
 }
 
+#[blaze::pure]
+fn canvas_point(entity: Entity, content: Rect, x: f32, y: f32) -> Result<(f32, f32), UiError> {
+    let local_x = x - content.x;
+    let local_y = y - content.y;
+    if !local_x.is_finite() || !local_y.is_finite() {
+        return Err(UiError::InvalidEntity(entity));
+    }
+    Ok((local_x, local_y))
+}
+
 enum DockHeaderHit {
     Tab { leaf: Entity, tab: Entity, idx: usize, pane_id: u32 },
     Maximize { tab: Entity },
@@ -619,11 +663,17 @@ fn hit_test_world<A: Allocator + Copy + 'static>(
         let Some(cr) = world.get::<ComputedRect>(e)?.copied() else {
             continue;
         };
+        if !cr.rect.is_valid() {
+            return Err(UiError::InvalidEntity(e));
+        }
         if cr.rect.is_empty() || !cr.rect.contains(px, py) {
             continue;
         }
         let clip = draw.clips.get(blaze_int::idx(cr.clip_id)).ok_or(UiError::CapacityExceeded)?;
         let [x0, y0, x1, y1] = clip.rect;
+        if !clip.rect.iter().all(|v| v.is_finite()) || !clip.params[0].is_finite() {
+            return Err(UiError::InvalidEntity(e));
+        }
         // A shared edge is not a visible area, even though both closed boxes contain it.
         if !(px >= x0 && px <= x1 && py >= y0 && py <= y1)
             || x0.max(cr.rect.x) >= x1.min(cr.rect.right())

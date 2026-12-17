@@ -661,6 +661,17 @@ fn is_clause_punct(c: char) -> bool {
     matches!(c, ',' | ';' | ':' | '.' | '?' | '!')
 }
 
+// A word can emit no phonemes at all, so the output limit alone cannot bound scanning.
+fn check_input_len(input: &str) -> Result<(), TtsError> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(TtsError::InputTooLarge {
+            len: input.len(),
+            max: MAX_INPUT_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Normalizes raw English text into lowercase speakable words + preserved clause punctuation.
 ///
 /// Examples:
@@ -669,12 +680,7 @@ fn is_clause_punct(c: char) -> bool {
 /// - `"Blaze 2040 runs on GPU at 24 kHz!"` ->
 ///   `"blaze two thousand forty runs on gee pee you at twenty four kilohertz!"`
 pub fn normalize_text(input: &str) -> Result<CompactString, TtsError> using alloc: Alloc<'_> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Err(TtsError::InputTooLarge {
-            len: input.len(),
-            max: MAX_INPUT_BYTES,
-        });
-    }
+    check_input_len(input)?;
     let mut out = LinearGuard::new(CompactString::new(), |s| s.drop_with(alloc));
     for raw in input.split_ascii_whitespace() {
         let token = raw.trim_start_matches(|c: char| {
@@ -873,10 +879,12 @@ fn lookup_lexicon(word: &str) -> Option<&'static [PhStress]> {
 }
 
 /// Deterministic English grapheme-to-phoneme conversion for a single lowercase word.
+/// Words exceeding [`MAX_INPUT_BYTES`] are rejected before modifying `out`.
 pub fn word_to_phonemes(
     word: &str,
     out: &mut CompactVec<(Phoneme, Stress)>,
 ) -> Result<(), TtsError> using alloc: Alloc<'_> {
+    check_input_len(word)?;
     if word.is_empty() {
         return Ok(());
     }

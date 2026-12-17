@@ -8,7 +8,7 @@
 //!   JSON, etc.) with [`BuiltinObjects`].
 
 use crate::buffer::{
-    CharClass, char_at, clamp_boundary, classify, line_bounds, next_char, prev_char,
+    CharClass, char_at, clamp_boundary, clamp_normal_cursor, classify, line_bounds, next_char, prev_char,
 };
 use crate::{MotionKind, Span};
 
@@ -98,7 +98,7 @@ impl TextObjectResolver for BuiltinObjects {
                 pair_object(text, cursor, scope, '<', '>', n).map(|sp| (sp, MotionKind::Charwise))
             }
             'p' => paragraph_object(text, cursor, scope, n).map(|sp| (sp, MotionKind::Linewise)),
-            's' => sentence_object(text, cursor, scope).map(|sp| (sp, MotionKind::Charwise)),
+            's' => sentence_object(text, cursor, scope, n).map(|sp| (sp, MotionKind::Charwise)),
             'l' => line_object(text, cursor, scope),
             _ => None,
         }
@@ -193,9 +193,18 @@ fn word_object(
         end = next_char(text, end);
     }
 
-    // Extend for `count > 1`.
-    for _ in 1..count {
-        let Some(first) = char_at(text, end) else { break };
+    // Inner objects count whitespace runs. Around objects include the separator
+    // with a word, even when the cursor starts in the separator.
+    let counted = if scope == ObjectScope::Around && cls == CharClass::Whitespace { 0 } else { 1 };
+    for _ in counted..count {
+        let mut next = end;
+        if scope == ObjectScope::Around {
+            while char_at(text, next).is_some_and(char::is_whitespace) {
+                next = next_char(text, next);
+            }
+        }
+        let Some(first) = char_at(text, next) else { break };
+        end = next_char(text, next);
         let next_cls = classify(first, big_word);
         while end < text.len() && char_at(text, end).map(|c| classify(c, big_word)) == Some(next_cls) {
             end = next_char(text, end);
@@ -377,8 +386,8 @@ fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize)
     Some(Span::new(start, end))
 }
 
-fn sentence_object(text: &str, cursor: usize, scope: ObjectScope) -> Option<Span> {
-    let cur = clamp_boundary(text, cursor);
+fn sentence_object(text: &str, cursor: usize, scope: ObjectScope, count: usize) -> Option<Span> {
+    let cur = clamp_normal_cursor(text, cursor);
     let mut start = cur;
     while start > 0 {
         let p = prev_char(text, start);
@@ -391,15 +400,18 @@ fn sentence_object(text: &str, cursor: usize, scope: ObjectScope) -> Option<Span
         start = next_char(text, start);
     }
 
-    let mut end = cur;
+    let mut end = cur.max(start);
+    let mut remaining = count;
     while let Some(ch) = char_at(text, end) {
-        end = next_char(text, end);
-        if matches!(ch, '.' | '!' | '?') {
+        if ch == '\n' {
             break;
         }
-        if ch == '\n' {
-            end = prev_char(text, end);
-            break;
+        end = next_char(text, end);
+        if matches!(ch, '.' | '!' | '?') {
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
         }
     }
     if scope == ObjectScope::Around {

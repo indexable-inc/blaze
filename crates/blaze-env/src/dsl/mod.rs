@@ -123,11 +123,18 @@ fn config_scope_and_package_defaults() {
     assert_eq!(home.blaze_version, "outer");
     assert_eq!(home.packages.as_slice(), &[PkgSpec::registry("pkg", "inner", HostPlatform::DarwinAarch64)]);
     for invalid in [
+        r#"fn home() -> Home { let a = b; let b = a; Home::new().blaze(a) }"#,
         r#"#[blaze::pure] fn home(host: Target) -> Home { Home::new().dotfile("../x", "x") }"#,
         r#"#[blaze::pure] fn home(host: Target) -> Home { Home::new().pkg(Pkg::registry("x", "1"), "x") }"#,
         r#"#[blaze::pure] fn home(host: Target) -> Home { Home::new() }
            #[blaze::pure] fn home(host: Target) -> Home { Home::new() }"#,
     ] {
         assert!(eval_home_source(invalid, Target::DARWIN_AARCH64, PureEvalBudget::SHIPPED, arena).is_err());
+    }
+    for invalid in [
+        r#"fn system() -> System { System::new().bare_metal("nic", "../dev:/cas") }"#,
+        r#"fn system() -> System { System::new().bare_metal("nic", "nvme0n1:/cas/../etc") }"#,
+    ] {
+        assert!(eval_system_source(invalid, Target::DARWIN_AARCH64, PureEvalBudget::SHIPPED, arena).is_err());
     }
 }

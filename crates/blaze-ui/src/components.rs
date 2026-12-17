@@ -272,7 +272,12 @@ impl SliderState {
             return false;
         }
         let clamped = t.clamp(0.0, 1.0);
-        let mut v = self.min + span * clamped;
+        // Subtracting unlike magnitudes can round away the upper endpoint.
+        let mut v = if clamped == 1.0 {
+            self.max
+        } else {
+            (self.min + span * clamped).clamp(self.min, self.max)
+        };
         if self.step > 0.0 {
             let steps = gpu::math::round((v - self.min) / self.step);
             if !steps.is_finite() {
@@ -287,6 +292,15 @@ impl SliderState {
         self.value = v;
         changed
     }
+}
+
+#[test]
+fn slider_endpoint_survives_an_extreme_span() {
+    let mut slider = SliderState::new(0.0, -f32::MAX, 1.0, 0.0, 0);
+    assert!(slider.set_normalized(1.0));
+    assert_eq!(slider.value, 1.0);
+    assert!(!slider.set_normalized(f32::NAN));
+    assert_eq!(slider.value, 1.0);
 }
 
 /// Single-line editable text input component.

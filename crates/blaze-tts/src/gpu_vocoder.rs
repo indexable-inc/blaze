@@ -953,6 +953,7 @@ impl QuantizedWeightTable {
         }
         if elements != desc.elem_count || count == 0 || raw.len() != bytes
             || count > crate::synth::MAX_SYNTH_SAMPLES
+            || (desc.quant != QuantFormat::Fp32 && !desc.scale.is_normal())
         {
             return Err(TtsError::InvalidVocoderConfig);
         }
@@ -968,7 +969,7 @@ impl QuantizedWeightTable {
                     if !val.is_finite() {
                         return Err(TtsError::InvalidVocoderConfig);
                     }
-                    out.push(val);
+                    out.push(f32_sanitize(val));
                 }
             }
             QuantFormat::Int4Group32 => {
@@ -982,7 +983,7 @@ impl QuantizedWeightTable {
                     if !val.is_finite() {
                         return Err(TtsError::InvalidVocoderConfig);
                     }
-                    out.push(val);
+                    out.push(f32_sanitize(val));
                 }
             }
             QuantFormat::Fp32 => {
@@ -992,7 +993,7 @@ impl QuantizedWeightTable {
                     if !val.is_finite() {
                         return Err(TtsError::InvalidVocoderConfig);
                     }
-                    out.push(val);
+                    out.push(f32_sanitize(val));
                 }
             }
         }
@@ -1042,7 +1043,7 @@ pub fn kernel_conv1d_exec(
     let pad = ksz / 2;
     for (t, dst_row) in output.chunks_exact_mut(out_c).enumerate() {
         for (oc, (dst, &initial)) in dst_row.iter_mut().zip(bias).enumerate() {
-            let mut acc = initial;
+            let mut acc = f32_sanitize(initial);
             // Only visit taps whose source frame lies inside the input.
             for k in pad.saturating_sub(t)..ksz.min(pad + (seq - t)) {
                 let in_base = (t + k - pad) * in_c;
@@ -1050,7 +1051,9 @@ pub fn kernel_conv1d_exec(
                     let w_idx = (oc * in_c + ic) * ksz + k;
                     let &x = input.get(in_base + ic).ok_or(TtsError::InvalidVocoderConfig)?;
                     let &w = weights.get(w_idx).ok_or(TtsError::InvalidVocoderConfig)?;
-                    acc += x * w;
+                    // Flush before multiplication. A large weight can amplify a
+                    // subnormal input into an audible, hardware-dependent value.
+                    acc += f32_sanitize(x) * f32_sanitize(w);
                 }
             }
             *dst = f32_sanitize(acc);
@@ -1076,7 +1079,7 @@ pub fn kernel_layer_norm_exec(
         return Err(TtsError::InvalidVocoderConfig);
     }
     let eps = f32::from_bits(u.eps_bits);
-    if !eps.is_finite() || eps <= 0.0 {
+    if !eps.is_normal() || eps <= 0.0 {
         return Err(TtsError::InvalidVocoderConfig);
     }
     let inv_c = 1.0 / usize_to_f32(ch);
@@ -1084,15 +1087,24 @@ pub fn kernel_layer_norm_exec(
         // Scale unusually large rows before either reduction. Even u32::MAX
         // squared deviations of magnitude 2e12 fit in f32.
         let mut peak = 0.0_f32;
+        let first = f32_sanitize(*row.first().ok_or(TtsError::InvalidVocoderConfig)?);
+        let mut constant = true;
         for &x in row {
-            peak = peak.max(f32_sanitize(x).abs());
+            let x = f32_sanitize(x);
+            peak = peak.max(x.abs());
+            constant &= x == first;
         }
         let scale = if peak > 1.0e12 { peak } else { 1.0 };
-        let mut mean = 0.0_f32;
-        for &x in row {
-            mean += f32_sanitize(x) / scale;
+        // A rounded mean of a constant row can produce a false deviation
+        // larger than epsilon, which normalization would amplify to unity.
+        let mut mean = first / scale;
+        if !constant {
+            let mut sum = 0.0_f32;
+            for &x in row {
+                sum += f32_sanitize(x) / scale;
+            }
+            mean = sum * inv_c;
         }
-        mean *= inv_c;
         let mut var = 0.0_f32;
         for &x in row {
             let d = f32_sanitize(x) / scale - mean;
@@ -1102,7 +1114,7 @@ pub fn kernel_layer_norm_exec(
         let inv_std = if denom > 0.0 { 1.0 / denom } else { 0.0 };
         for (((dst, &value), &gain), &offset) in dst_row.iter_mut().zip(row).zip(gamma).zip(beta) {
             let x = f32_sanitize(value) / scale;
-            *dst = f32_sanitize((x - mean) * inv_std * gain + offset);
+            *dst = f32_sanitize((x - mean) * inv_std * f32_sanitize(gain) + f32_sanitize(offset));
         }
     }
     Ok(())
@@ -1116,11 +1128,11 @@ pub fn kernel_gelu_exec(input: &[f32], residual: &[f32], output: &mut [f32], u: 
         return Err(TtsError::InvalidVocoderConfig);
     }
     let res_scale = f32::from_bits(u.residual_scale_bits);
-    if !res_scale.is_finite() {
+    if !res_scale.is_finite() || res_scale.is_subnormal() {
         return Err(TtsError::InvalidVocoderConfig);
     }
     for ((dst, &x), &r) in output.iter_mut().zip(input).zip(residual) {
-        *dst = f32_sanitize(gelu_f32(x) + res_scale * r);
+        *dst = f32_sanitize(gelu_f32(x) + res_scale * f32_sanitize(r));
     }
     Ok(())
 }
@@ -1775,7 +1787,7 @@ pub fn extract_acoustic_features(
         feats.push(t.f1_hz / 1000.0);
         feats.push(t.f2_hz / 2500.0);
         feats.push(t.f3_hz / 3500.0);
-        feats.push(frame.f0_hz / 300.0);
+        feats.push(f32_sanitize(frame.f0_hz / 300.0));
         feats.push(frame.energy);
         feats.push(t.voicing);
         feats.push(t.aspiration);
@@ -2148,6 +2160,10 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
 
     let mut samples = LinearGuard::new(alloc_zero_f32(out_len)?, |v| v.drop_with(alloc));
     buf_audio.download(gpu, backend, samples.as_mut_slice()).map_err(TtsError::Gpu)?;
+    // A caller-provided backend can report completion for arbitrary bytes.
+    for sample in samples.as_mut_slice() {
+        *sample = f32_clamp(f32_sanitize(*sample), -0.98, 0.98);
+    }
 
     // Explicitly free every remaining linear GPU buffer and host staging buffer.
     LinearGuard::dismiss(buf_audio).free(gpu, backend).map_err(TtsError::Gpu)?;

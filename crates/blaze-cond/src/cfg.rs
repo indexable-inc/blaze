@@ -94,12 +94,25 @@ impl<'s> Lexer<'s> {
             b'=' => one(self, Tok::Eq),
             b'"' | b'r' if b == b'"' || matches!(bytes.get(start + 1), Some(b'#' | b'"')) => (Tok::Quote, start),
             b if b == b'_' || b.is_ascii_alphabetic() || b >= 0x80 => {
-                let mut i = start;
-                while bytes.get(i).is_some_and(|&c| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80) {
-                    i += 1;
+                let Some(rest) = self.text.get(start..) else { return (Tok::Bad, start) };
+                let mut chars = rest.chars();
+                let Some(first) = chars.next() else { return (Tok::Bad, start) };
+                if first != '_' && !first.is_alphabetic() {
+                    return (Tok::Bad, start);
                 }
-                self.at = i;
-                (self.text.get(start..i).map_or(Tok::Bad, Tok::Ident), start)
+                let mut end = start + first.len_utf8();
+                for c in chars {
+                    if c != '_' && !c.is_alphanumeric() {
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                let Some(name) = self.text.get(start..end) else { return (Tok::Bad, start) };
+                if name == "_" {
+                    return (Tok::Bad, start);
+                }
+                self.at = end;
+                (Tok::Ident(name), start)
             }
             _ => (Tok::Bad, start),
         }
@@ -152,7 +165,13 @@ impl<'s> Literal<'s> {
                 '\\' if !raw => {
                     let rest = chars.as_str();
                     if rest.starts_with('\n') || rest.starts_with("\r\n") {
-                        chars = rest.trim_start_matches([' ', '\t', '\n', '\r']).chars();
+                        // Skip only paired CRLFs. A bare CR still needs the
+                        // same diagnostic as elsewhere in the literal.
+                        let mut tail = rest.trim_start_matches([' ', '\t', '\n']);
+                        while let Some(after) = tail.strip_prefix("\r\n") {
+                            tail = after.trim_start_matches([' ', '\t', '\n']);
+                        }
+                        chars = tail.chars();
                     } else {
                         push(escape(&mut chars).ok_or(ParseError::InvalidEscape { at: pos })?);
                     }

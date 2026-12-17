@@ -1,7 +1,7 @@
 {
   "crate": "blaze-site",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4055,
   "fixed": [
     {
@@ -75,6 +75,8 @@
     "H111 source review. The four crate-local src/href.rs files implement an identical URL policy. Page decoding checks complete JSON and finite model numbers. Reload mounts the next world before replacing handles and clears stale interaction targets.",
     "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894).",
     "Termination, cycle rejection, index bounds, and URL scheme filtering verified by static diff review (#3894).",
-    "H202 static review only. BlazeSite now separates ECS lifetimes from the allocator type of owned page data. Compilation and test execution remain unverified."
+    "H202 static review only. BlazeSite now separates ECS lifetimes from the allocator type of owned page data. Compilation and test execution remain unverified.",
+    "H221. href.rs rejects encoded controls, encoded backslashes, entity references and malformed HTTP(S) authorities for navigation and HTML. html.rs uses the external .ico sizing rule and SVG presentation attributes for compiled artwork. Text and attributes remain escaped. This projection emits no scripts or JSON and resolves no filesystem paths.",
+    "H221. Ordered vectors and ECS children drive output with no unordered map or set iteration. Signals have no computed dependency edges. Item validation precedes mount and layout. HTML now bounds list traversal by the live entity count. Production wildcard arms cover strings and integers only. No listed Stage-0 traps found. Static review only, including new link and projection tests. No compilation or test execution."
   ]
 }

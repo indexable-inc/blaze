@@ -62,6 +62,23 @@ pub struct FormantTarget {
     pub closure_frac: f32,
 }
 
+// Public targets can have opposite-sign endpoints whose difference overflows.
+// Preserve the table's usual interpolation order for same-sign endpoints.
+#[inline]
+fn interpolate_formant(a: f32, b: f32, weight: f32) -> f32 {
+    let a = f32_sanitize(a);
+    let b = f32_sanitize(b);
+    if weight == 0.0 {
+        a
+    } else if weight == 1.0 {
+        b
+    } else if (a < 0.0) != (b < 0.0) {
+        f32_sanitize(a * (1.0 - weight) + b * weight)
+    } else {
+        f32_sanitize(a + (b - a) * weight)
+    }
+}
+
 impl FormantTarget {
     const fn vowel(
         f1: f32,
@@ -129,20 +146,20 @@ impl FormantTarget {
     /// diphthongs from onset to offset.
     #[inline]
     pub fn at_progress(mut self, progress: f32) -> Self {
-        let t = f32_clamp(progress, 0.0, 1.0);
+        let t = f32_sanitize(f32_clamp(progress, 0.0, 1.0));
         // Raised-cosine glide concentrated in the middle 70% of the phoneme.
         let glide = 0.5 * (1.0 - cosf(PI_F32 * t));
-        self.f1_hz += (self.f1_end_hz - self.f1_hz) * glide;
-        self.f2_hz += (self.f2_end_hz - self.f2_hz) * glide;
-        self.f3_hz += (self.f3_end_hz - self.f3_hz) * glide;
+        self.f1_hz = interpolate_formant(self.f1_hz, self.f1_end_hz, glide);
+        self.f2_hz = interpolate_formant(self.f2_hz, self.f2_end_hz, glide);
+        self.f3_hz = interpolate_formant(self.f3_hz, self.f3_end_hz, glide);
         self
     }
 
     /// Linearly blends `self` toward `other` by `w` (`0.0..=1.0`) for smooth coarticulation.
     #[inline]
     pub fn blend(self, other: Self, w: f32) -> Self {
-        let w = f32_clamp(w, 0.0, 1.0);
-        let lerp = |a: f32, b: f32| a + (b - a) * w;
+        let w = f32_sanitize(f32_clamp(w, 0.0, 1.0));
+        let lerp = |a: f32, b: f32| interpolate_formant(a, b, w);
         Self {
             f1_hz: lerp(self.f1_hz, other.f1_hz),
             f2_hz: lerp(self.f2_hz, other.f2_hz),
@@ -162,7 +179,7 @@ impl FormantTarget {
             fric_hz: lerp(self.fric_hz, other.fric_hz),
             fric_bw_hz: lerp(self.fric_bw_hz, other.fric_bw_hz),
             nasal: lerp(self.nasal, other.nasal),
-            closure_frac: self.closure_frac,
+            closure_frac: f32_sanitize(self.closure_frac),
         }
     }
 }
@@ -824,7 +841,7 @@ impl AudioTrack {
             correction = (next - sum_sq) - term;
             sum_sq = next;
         }
-        peak * sqrtf(f32_clamp(sum_sq / usize_to_f32(sl.len()), 0.0, 1.0))
+        f32_sanitize(peak * sqrtf(f32_clamp(sum_sq / usize_to_f32(sl.len()), 0.0, 1.0)))
     }
 
     /// Releases the sample buffer back into `alloc`.

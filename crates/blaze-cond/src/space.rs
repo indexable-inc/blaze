@@ -433,24 +433,32 @@ impl Space<'_> {
     }
 
     /// The target a full witness names: the one whose set atoms are exactly the witness's set
-    /// target atoms (an atom not in the witness is unset).
+    /// target atoms (an atom not in the witness is unset). Contradictory
+    /// assignments or out-of-space variables cannot name a target.
     pub fn target_of(&self, witness: &[(Var, bool)]) -> Option<&str> {
         if self.targets.is_empty() {
             return None;
         }
-        // One bit per possible u16 variable. Target rows are deduplicated
-        // when built, so equal cardinality and inclusion suffice.
+        // Mark every positive assignment, then check negatives against it.
+        // Only target atoms contribute to the comparison with each row.
         let mut set = [0u64; 1024];
         let mut count = 0;
         for &(var, on) in witness {
             let i = usize::from(var.index());
-            if on && self.vars.get(i)?.kind == VarKind::TargetAtom {
+            let kind = self.vars.get(i)?.kind;
+            if on {
                 let bit = 1u64 << (i % 64);
                 let word = set.get_mut(i / 64)?;
-                if *word & bit == 0 {
-                    *word |= bit;
+                if *word & bit == 0 && kind == VarKind::TargetAtom {
                     count += 1;
                 }
+                *word |= bit;
+            }
+        }
+        for &(var, on) in witness {
+            let i = usize::from(var.index());
+            if !on && *set.get(i / 64)? & (1u64 << (i % 64)) != 0 {
+                return None;
             }
         }
         self.targets.iter().find_map(|(name, atoms)| {

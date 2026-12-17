@@ -1,7 +1,7 @@
 {
   "crate": "blaze-env",
   "status": "clean",
-  "wave": 5,
+  "wave": 6,
   "last_pr": 4055,
   "fixed": [
     {
@@ -57,6 +57,7 @@
   "conclusions": [
     "All source files audited and cleared of in-crate P0/P1 defects; #![no_std] and #![forbid(unsafe_code)] preserved and Stage-0 incompatibilities removed (#3914, #3955, #3971).",
     "External blaze-tool-env provenance seam closed in #3924 and #3948 (blaze-tool-env.json is clean); dsl.rs split into models/digest/parse/eval submodules (#3971).",
-    "H202 static audit replaced split_at_checked in crates/blaze-env/src/freshness.rs with checked prefix and suffix access for Stage-0. DSL scopes remain iterative and bounded by token and step budgets. No unchecked wire-length preallocation or finite-enum wildcard found."
+    "H202 static audit replaced split_at_checked in crates/blaze-env/src/freshness.rs with checked prefix and suffix access for Stage-0. DSL scopes remain iterative and bounded by token and step budgets. No unchecked wire-length preallocation or finite-enum wildcard found.",
+    "H221 static audit. Validated PATH entries, CAS mounts, package paths, prior variable keys, shell control names and manifest digests. Switch actions are read-only. Commit and decode share generation ancestry, layer and digest checks. Reviewed bounded eager DSL bindings, literal shell quoting, sorted serialization, freshness arithmetic and artifact verification. Filesystem symlink checks belong to the host driver."
   ]
 }

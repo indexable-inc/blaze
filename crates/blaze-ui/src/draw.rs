@@ -12,7 +12,7 @@ use blaze_own::Vec as OwnVec;
 use crate::components::GpuSlot;
 use crate::error::UiError;
 use crate::shaders::{ClipRectGpu, GlyphInst, RectInst, ViewportUniform, prim_kind};
-use crate::types::{Rect, Rgba};
+use crate::types::{MAX_GPU_VALUE, Rect, Rgba};
 use crate::virtual_list::usize_to_f32;
 
 /// Contiguous instance patch range (`[start .. start + count)`) for partial WebGPU `writeBuffer`.
@@ -76,6 +76,27 @@ const ROW6_SYMBOLS: [char; 16] = [
 #[inline]
 fn usize_to_u32_sat(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+#[blaze::pure]
+fn check_gpu_values(values: &[f32]) -> Result<(), UiError> {
+    if values.iter().all(|v| v.abs() <= MAX_GPU_VALUE) {
+        Ok(())
+    } else {
+        Err(UiError::CapacityExceeded)
+    }
+}
+
+#[blaze::pure]
+pub(crate) fn checked_viewport(width: f32, height: f32, dpr: f32, time: f32) -> Result<ViewportUniform, UiError> {
+    if !time.is_finite() {
+        return Err(UiError::CapacityExceeded);
+    }
+    check_gpu_values(&[width, height, dpr])?;
+    let size = [width.max(1.0), height.max(1.0)];
+    let dpr = dpr.max(1.0);
+    check_gpu_values(&[size[0] * dpr, size[1] * dpr])?;
+    Ok(ViewportUniform { size, dpr, time })
 }
 
 fn slot_slice<T>(slab: &mut [T], start: u32, cap: u32, len: u32) -> Option<&mut [T]> {
@@ -156,9 +177,8 @@ impl<A: Allocator + Copy> DrawList<A> {
 
     /// Reset buffers for a full-rebuild frame and seed clip slot `0` with the full viewport rect.
     pub fn begin_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError> {
-        let w = width.max(1.0);
-        let h = height.max(1.0);
-        self.viewport = ViewportUniform { size: [w, h], dpr: dpr.max(1.0), time };
+        self.viewport = checked_viewport(width, height, dpr, time)?;
+        let [w, h] = self.viewport.size;
         self.clips.clear();
         self.rects.clear();
         self.glyphs.clear();
@@ -179,14 +199,15 @@ impl<A: Allocator + Copy> DrawList<A> {
     }
 
     /// Begin an incremental patch frame preserving existing GPU buffers and clearing patch lists.
-    pub fn begin_incremental_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) {
-        self.viewport = ViewportUniform { size: [width.max(1.0), height.max(1.0)], dpr: dpr.max(1.0), time };
+    pub fn begin_incremental_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError> {
+        self.viewport = checked_viewport(width, height, dpr, time)?;
         self.rect_patches.clear();
         self.glyph_patches.clear();
         self.ov_rect_patches.clear();
         self.ov_glyph_patches.clear();
         self.full_upload = false;
         self.overlay_mode = false;
+        Ok(())
     }
 
     /// Current rect & glyph counts for `layer` (`0` = base, `1` = overlay).
@@ -231,10 +252,10 @@ impl<A: Allocator + Copy> DrawList<A> {
             return Ok(false);
         }
         for inst in new_rects {
-            self.check_clip(inst.clip_info[0])?;
+            self.check_rect_inst(inst)?;
         }
         for inst in new_glyphs {
-            self.check_clip(inst.clip_info[0])?;
+            self.check_glyph_inst(inst)?;
         }
 
         let (rects, glyphs, r_patches, g_patches) = if slot.layer > 0 {
@@ -328,6 +349,8 @@ impl<A: Allocator + Copy> DrawList<A> {
         previous: Option<u32>,
     ) -> Result<u32, UiError> {
         self.check_clip(parent_clip_id)?;
+        check_gpu_values(&rect.to_min_max())?;
+        check_gpu_values(&[radius])?;
         let parent = self.clip_rect(parent_clip_id);
         let inter = parent.intersect(rect);
         let clip = ClipRectGpu { rect: inter.to_min_max(), params: [radius.max(0.0), 0.0, 0.0, 0.0] };
@@ -371,10 +394,25 @@ impl<A: Allocator + Copy> DrawList<A> {
         }
     }
 
+    fn check_rect_inst(&self, inst: &RectInst) -> Result<(), UiError> {
+        self.check_clip(inst.clip_info[0])?;
+        check_gpu_values(&inst.rect)?;
+        check_gpu_values(&inst.color)?;
+        check_gpu_values(&inst.border_color)?;
+        check_gpu_values(&inst.params)
+    }
+
+    fn check_glyph_inst(&self, inst: &GlyphInst) -> Result<(), UiError> {
+        self.check_clip(inst.clip_info[0])?;
+        check_gpu_values(&inst.rect)?;
+        check_gpu_values(&inst.uv)?;
+        check_gpu_values(&inst.color)
+    }
+
     /// Push a raw `RectInst` into the active layer (`base` or `overlay`).
     #[inline]
     pub fn push_rect_inst(&mut self, inst: RectInst) -> Result<(), UiError> {
-        self.check_clip(inst.clip_info[0])?;
+        self.check_rect_inst(&inst)?;
         let target = if self.overlay_mode { &mut self.overlay_rects } else { &mut self.rects };
         target.try_push(inst).map_err(|r| UiError::Alloc(r.why))
     }
@@ -382,7 +420,7 @@ impl<A: Allocator + Copy> DrawList<A> {
     /// Push a raw `GlyphInst` into the active layer (`base` or `overlay`).
     #[inline]
     pub fn push_glyph_inst(&mut self, inst: GlyphInst) -> Result<(), UiError> {
-        self.check_clip(inst.clip_info[0])?;
+        self.check_glyph_inst(&inst)?;
         let target = if self.overlay_mode { &mut self.overlay_glyphs } else { &mut self.glyphs };
         target.try_push(inst).map_err(|r| UiError::Alloc(r.why))
     }
@@ -506,7 +544,11 @@ impl<A: Allocator + Copy> DrawList<A> {
     /// Measure the advance width of `text` at `font_px` using the Berkeley Mono advance ratio.
     #[inline]
     pub fn measure_text(&self, text: &str, font_px: f32) -> f32 {
-        usize_to_f32(text.chars().count()) * (font_px * self.advance_ratio).max(1.0)
+        let advance = font_px * self.advance_ratio;
+        if !advance.is_finite() {
+            return 0.0;
+        }
+        (usize_to_f32(text.chars().count()) * advance.max(1.0)).min(f32::MAX)
     }
 
     /// Draw single-line UTF-8 text at `(x, y)` (top-left of line box) with Berkeley Mono ligatures.
@@ -524,6 +566,10 @@ impl<A: Allocator + Copy> DrawList<A> {
         color: Rgba,
         max_w: f32,
     ) -> Result<f32, UiError> {
+        check_gpu_values(&[x, y, font_px, font_px * self.advance_ratio])?;
+        if !max_w.is_finite() {
+            return Err(UiError::CapacityExceeded);
+        }
         if text.is_empty() || color.is_transparent() || max_w <= 2.0 {
             return Ok(0.0);
         }
@@ -616,6 +662,24 @@ fn lookup_glyph_cell(ch: char) -> Option<(u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_uploads_preserve_previous_frame_and_slot() {
+        let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
+        draw.begin_frame(100.0, 100.0, 1.0, 0.0).expect("frame");
+        draw.reserve_slack(0, 1, 1).expect("slack");
+        let before = draw.viewport;
+        assert!(draw.begin_frame(f32::INFINITY, 1.0, 1.0, 0.0).is_err());
+        assert!(draw.begin_incremental_frame(1.0, 1.0, 1.0, f32::NAN).is_err());
+        assert_eq!(draw.viewport, before);
+        assert!(draw.full_upload);
+        let mut slot = GpuSlot { rect_cap: 1, glyph_cap: 1, ..GpuSlot::default() };
+        let invalid = GlyphInst { uv: [f32::NAN; 4], ..GlyphInst::default() };
+        assert!(draw.patch_slot(&mut slot, &[RectInst::default()], &[invalid]).is_err());
+        assert_eq!(draw.rects.as_slice(), &[culled_rect_inst()]);
+        assert!(draw.circle(f32::MAX, 0.0, f32::MAX, 0.0, Rgba::WHITE).is_err());
+        assert!(draw.text(0.0, 0.0, "abc", f32::INFINITY, Rgba::WHITE).is_err());
+    }
 
     #[test]
     fn malformed_glyph_range_does_not_partially_patch_rects() {

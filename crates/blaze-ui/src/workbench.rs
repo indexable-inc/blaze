@@ -660,8 +660,12 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
     /// Render a complete frame into `self.ui.draw` (ready for 1-call WebGPU upload!).
     pub fn render_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError>
     using alloc: Alloc<'a> {
-        self.last_w = width.max(320.0);
-        self.last_h = height.max(240.0);
+        if !width.is_finite() || !height.is_finite() {
+            return Err(UiError::InvalidEntity(self.ui.root));
+        }
+        let viewport = crate::draw::checked_viewport(width.max(320.0), height.max(240.0), dpr, time)?;
+        self.last_w = viewport.size[0];
+        self.last_h = viewport.size[1];
 
         if self.dirty_tree {
             self.rebuild_hierarchy()?;
@@ -1055,7 +1059,13 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         let base_y = 36.0;
 
         // Deterministic microsecond-scale frame breakdown bars (pulsing slightly when animated)
-        let pulse = if self.animate_graph { gpu::math::sin(time * 2.2) * 0.015 } else { 0.0 };
+        // Reduce time before multiplying. The pulse makes ten turns per graph orbit.
+        let phase = if self.animate_graph {
+            (time % (core::f32::consts::TAU / 0.22)) * 0.22
+        } else {
+            0.0
+        };
+        let pulse = gpu::math::sin(phase * 10.0) * 0.015;
         let spans: [(f32, f32, u8, &str, Rgba); 9] = [
             (0.00, 0.98, 0, "frame_total (0.42 ms · 2380 FPS budget)", theme.bg4),
             (0.00, 0.14, 1, "input", theme.blue),
@@ -1139,7 +1149,6 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             self.pane_prefabs,
             self.canvas_ent,
         ];
-        let phase = if self.animate_graph { time * 0.22 } else { 0.0 };
         for (i, &ent) in scene_list.iter().enumerate() {
             if !self.ui.world.is_alive(ent) {
                 continue;

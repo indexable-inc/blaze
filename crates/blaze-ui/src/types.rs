@@ -2,6 +2,9 @@
 
 use blaze_int::Int;
 
+/// Leave room for padding, differences and squared distances in f32 SDF and Slug math.
+pub(crate) const MAX_GPU_VALUE: f32 = 72_057_594_037_927_936.0; // 2^56
+
 /// Round a layout or outline coordinate once, at the f32 storage boundary.
 /// Include the hidden bit so a carry naturally promotes a subnormal or increments the exponent.
 #[blaze::pure]

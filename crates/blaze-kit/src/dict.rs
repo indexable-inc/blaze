@@ -62,6 +62,13 @@ fn hash32<K: Hash + ?Sized>(value: &K) -> u32 {
     FixedState.hash_one(value).truncate_to::<u32>()
 }
 
+/// Visit each slot at most once, including when the table has no empty slot.
+#[inline]
+fn probes(hash: u32, slots: usize) -> impl Iterator<Item = usize> {
+    let start = blaze_int::idx(hash) & slots.saturating_sub(1);
+    (start..slots).chain(0..start)
+}
+
 impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     /// An empty dictionary; allocates nothing until a row comes.
     pub fn new_in(alloc: A) -> Dict<C, K, A> {
@@ -114,22 +121,16 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         }
     }
 
-    /// The code of `value` (`Ok`), or the empty slot it would go in (`Err`); with no
-    /// table, `Err(0)`.
+    /// On a miss, return the empty slot, or None if there is no room.
     #[inline]
-    fn find<Q: Eq + ?Sized>(&self, hash: u32, value: &Q) -> Result<C, usize>
+    fn find<Q: Eq + ?Sized>(&self, hash: u32, value: &Q) -> Result<C, Option<usize>>
     where
         K: core::borrow::Borrow<Q>,
     {
-        if self.slots.is_empty() {
-            return Err(0);
-        }
-        let mask = self.slots.len() - 1;
-        let mut at = blaze_int::idx(hash) & mask;
-        loop {
+        for at in probes(hash, self.slots.len()) {
             let slot = self.slots[at];
             if slot == EMPTY {
-                return Err(at);
+                return Err(Some(at));
             }
             if (slot >> 32).truncate_to::<u32>() == hash {
                 let raw = slot.truncate_to::<u32>();
@@ -139,23 +140,25 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
                     }
                 }
             }
-            at = (at + 1) & mask;
         }
+        Err(None)
     }
 
-    /// A table of `slots` slots holding every code now in, from the kept hashes.
-    fn try_rehash(&self, slots: usize) -> Result<Vec<u64, A>, AllocFailure> {
+    /// Double the table using the stored hashes, publishing only after all codes fit.
+    fn try_rehash(&mut self) -> Result<(), AllocFailure> {
+        let old = self.slots.len();
+        let slots = old.checked_mul(2).ok_or_else(|| overflow(type_name::<Self>(), old, old))?.max(MIN_SLOTS);
         let mut table = Vec::try_with_capacity_in(slots, self.slots.allocator().clone())?;
         table.resize(slots, EMPTY);
-        let mask = slots - 1;
         for &slot in self.slots.iter().filter(|&&slot| slot != EMPTY) {
-            let mut at = blaze_int::idx((slot >> 32).truncate_to::<u32>()) & mask;
-            while table[at] != EMPTY {
-                at = (at + 1) & mask;
-            }
+            let hash = (slot >> 32).truncate_to::<u32>();
+            let at = probes(hash, slots)
+                .find(|&at| table[at] == EMPTY)
+                .ok_or_else(|| overflow(type_name::<Self>(), slots, 1))?;
             table[at] = slot;
         }
-        Ok(table)
+        self.slots = table;
+        Ok(())
     }
 
     /// Pushes a row of `value`; its code, new when the value is. Refused with the value back
@@ -179,14 +182,13 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         }
         // Grow past a load of 3/4.
         if len >= self.slots.len() / 4 * 3 {
-            let slots = (self.slots.len() * 2).max(MIN_SLOTS);
-            match self.try_rehash(slots) {
-                Ok(table) => self.slots = table,
-                Err(why) => return Err(Refused { value, why }),
+            if let Err(why) = self.try_rehash() {
+                return Err(Refused { value, why });
             }
         }
         let at = match self.find(hash, &value) {
-            Err(at) => at,
+            Err(Some(at)) => at,
+            Err(None) => return Err(Refused { value, why: overflow(type_name::<Self>(), self.slots.len(), 1) }),
             Ok(code) => {
                 // Equality can change between probes for keys with interior mutability.
                 self.codes.push(code);
@@ -228,8 +230,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         };
         self.values.try_reserve(1)?;
         if len >= self.slots.len() / 4 * 3 {
-            let slots = (self.slots.len() * 2).max(MIN_SLOTS);
-            self.slots = self.try_rehash(slots)?;
+            self.try_rehash()?;
         }
         let value = own(key)?;
         assert!(
@@ -238,7 +239,8 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         );
         let code = C::from_u32(raw);
         let at = match self.find(hash, key) {
-            Err(at) => at,
+            Err(Some(at)) => at,
+            Err(None) => return Err(overflow(type_name::<Self>(), self.slots.len(), 1)),
             Ok(existing) => {
                 self.codes.push(existing);
                 return Ok(existing);
@@ -265,4 +267,32 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         // Even a panicking destructor must not leave a slot pointing into cleared storage.
         self.values.clear();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn colliding_keys_survive_a_full_probe_and_growth() {
+    #[derive(PartialEq, Eq)]
+    struct Key(u32);
+
+    impl Hash for Key {
+        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+            state.write_u32(0);
+        }
+    }
+
+    // Construct a full table directly since normal pushes grow at 3/4 load.
+    let mut dict: Dict<u32, Key, _> = Dict::new_in(&blaze_own::testing::TestHeap);
+    let hash = hash32(&Key(0));
+    for raw in 0..8u32 {
+        dict.values.push(Key(raw));
+        dict.codes.push(raw);
+        dict.slots.push((u64::from(hash) << 32) | u64::from(raw));
+    }
+    assert_eq!(dict.code_of(&Key(8)), None);
+    assert_eq!(dict.push(Key(8)), 8);
+    for raw in 0..9u32 {
+        assert_eq!(dict.code_of(&Key(raw)), Some(raw));
+    }
+    assert_eq!(dict.try_push_by(&Key(3), |_| panic!("unexpected new key")), Ok(3));
 }

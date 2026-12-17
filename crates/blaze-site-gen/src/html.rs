@@ -52,17 +52,37 @@ pub fn write_xml_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
     }
 }
 
+/// Generated names are plain path segments, never percent-encoded URL syntax.
+pub(crate) fn site_file(path: &str) -> bool {
+    path.split('/').all(|part| {
+        !part.is_empty() && part != "." && part != ".."
+            && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+    })
+}
+
 /// The mount path also prefixes single-candidate srcset values.
 pub(crate) fn mount_path(base: &str) -> Option<&str> {
-    if base.is_empty() {
+    if base.is_empty() || base == "/" {
         return Some("");
     }
-    if !base.starts_with('/') || crate::href::safe_href(base) != base
-        || base.contains(['?', '#', ',', ' '])
-    {
+    let base = base.strip_suffix('/').unwrap_or(base);
+    if !site_file(base.strip_prefix('/')?) {
         return None;
     }
-    Some(base.trim_end_matches('/'))
+    Some(base)
+}
+
+#[test]
+fn generated_names_and_mounts_use_canonical_segments() {
+    assert!(site_file("rfcs/linear-types.html"));
+    assert_eq!(mount_path("/blaze/"), Some("/blaze"));
+    assert_eq!(mount_path("/"), Some(""));
+    for bad in ["", "../a", "a/../b", "/a", "a//b", "a/.", "%2e%2e", "C:/x", "a\\b", "a\0b"] {
+        assert!(!site_file(bad));
+    }
+    for bad in ["//", "/../x", "/a//b", "/x%2fy", "/x,y"] {
+        assert_eq!(mount_path(bad), None);
+    }
 }
 
 /// Resolve a site-relative href against `Served.base` (`/rfcs/x` -> `/blaze/rfcs/x`).

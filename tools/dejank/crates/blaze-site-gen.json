@@ -1,7 +1,7 @@
 {
   "crate": "blaze-site-gen",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4055,
   "fixed": [
     {
@@ -46,10 +46,9 @@
   "open": [
     {
       "severity": "P2",
-      "summary": "Malformed UTF-8 optional asset fallbacks and discarded ECS lookup errors remain in CLI/page assembly",
+      "summary": "The unused public SiteWorld::ref_entity helper still treats an ECS lookup error as an absent reference",
       "files": [
-        "crates/blaze-site-gen/src/main.rs",
-        "crates/blaze-site-gen/src/pages/mod.rs"
+        "crates/blaze-site-gen/src/world/mod.rs"
       ],
       "blocked_by": null
     }
@@ -63,6 +62,9 @@
     "H111 source review. Links, URL attributes and font sources use the identical crate-local src/href.rs policy. Generation validates mount, origin and routes before joining metadata and sitemap URLs. Quoted font strings and inline JSON use context-specific escapes.",
     "Deterministic page declaration order and UTF-8-safe syntax highlighter advancement verified (#3894).",
     "Preserves #![no_std] library core, #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894).",
-    "H202 static review only. The generator retains the 32-level inline markup limit and the URL policy for links and font sources. Added HTML and CSS escaping assertions."
+    "H202 static review only. The generator retains the 32-level inline markup limit and the URL policy for links and font sources. Added HTML and CSS escaping assertions.",
+    "H221 static review only. No unordered map or set contributes to output. Pages use declaration order, children use ECS slices, relation targets follow archetype and sparse vector order, and asset hashes consume a fixed input order. No listed Stage-0 traps or finite-enum catchalls remain.",
+    "H221 href.rs rejects control encodings, entities and malformed web authorities. html.rs and pages/mod.rs constrain mounts, routes and output names to canonical segments. main.rs validates output directories separately from relative files, skips static links, sorts static files by path, refuses unexpected walk prefixes and reports invalid UTF-8. Filesystem resolution remains delegated to bstd.",
+    "H221 pages/docs.rs escapes status labels and classes, propagates picker lookup errors and refuses document recursion beyond 32 calls. Inline markup already has a 32-level bound. Film JSON escapes HTML delimiters, executable scripts and CSS are external, and custom SVG stays percent-encoded in an image context. Added URL and path assertions without running them."
   ]
 }

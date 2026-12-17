@@ -154,7 +154,7 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                     out.try_push_str("</p>")?;
                 }
                 out.try_push_str("<div class=\"sig-svg\" aria-hidden=\"true\">")?;
-                out.try_push_str(image.svg_source())?;
+                emit_icon_svg(*image, out)?;
                 out.try_push_str("</div><p class=\"sign-line\">")?;
                 emit_words_html(world, handles, model, words.as_slice(), out)?;
                 out.try_push_str("</p>")?;
@@ -272,6 +272,9 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
     }
 
     let mut count: u32 = 0;
+    // ChildOf has one parent per entity. Even a separately supplied world
+    // cannot legitimately visit more list items than there are live entities.
+    let mut remaining = world.live_count();
     while let Some(step) = stack.pop() {
         match step {
             Step::CloseLi => out.try_push_str("</li>")?,
@@ -283,7 +286,8 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
                 let Some(node) = model.items_arena.get(usize::try_from(item_idx).unwrap_or(usize::MAX)) else {
                     continue;
                 };
-                count = count.saturating_add(1);
+                remaining = remaining.checked_sub(1).ok_or(SiteError::InvalidModel)?;
+                count = count.checked_add(1).ok_or(SiteError::InvalidModel)?;
                 let ecs_children = world.children_slice(ent);
                 let has_children = !ecs_children.is_empty();
                 let cls = if level == 0 {
@@ -507,6 +511,30 @@ fn emit_link_open<A: Allocator + Copy + 'static>(
     Ok(())
 }
 
+/// Only compiled-in assets reach this sink. Express the Helix artwork's
+/// presentation properties as SVG attributes under style-src-attr 'none'.
+fn emit_icon_svg<A: Allocator>(image: ImageName, out: &mut OwnString<A>) -> Result<(), SiteError> {
+    let mut svg = image.svg_source();
+    while let Some((before, styled)) = svg.split_once(" style=\"") {
+        out.try_push_str(before)?;
+        let (style, rest) = styled.split_once('"').ok_or(SiteError::InvalidModel)?;
+        for declaration in style.split(';') {
+            let (name, value) = declaration.split_once(':').ok_or(SiteError::InvalidModel)?;
+            if !matches!(name, "fill" | "fill-rule" | "clip-rule" | "stroke-linejoin" | "stroke-miterlimit") {
+                return Err(SiteError::InvalidModel);
+            }
+            out.try_push(' ')?;
+            out.try_push_str(name)?;
+            out.try_push_str("=\"")?;
+            push_escaped_attr(value, out)?;
+            out.try_push('"')?;
+        }
+        svg = rest;
+    }
+    out.try_push_str(svg)?;
+    Ok(())
+}
+
 fn emit_single_word<A: Allocator + Copy>(w: &Word<A>, out: &mut OwnString<A>) -> Result<(), SiteError> {
     if let Some(img) = w.image {
         let cls = match img {
@@ -515,14 +543,11 @@ fn emit_single_word<A: Allocator + Copy>(w: &Word<A>, out: &mut OwnString<A>) ->
             ImageName::RsFile | ImageName::KindStruct | ImageName::Folder
             | ImageName::Yc | ImageName::Mail => "ico",
         };
-        let h_em = (w.rise + w.drop).max(0.85);
-        let va_em = -w.drop;
-        let _ = write!(
-            out,
-            "<span class=\"{}\" style=\"height:{:.3}em;vertical-align:{:.3}em\" aria-hidden=\"true\">",
-            cls, h_em, va_em
-        );
-        out.try_push_str(img.svg_source())?;
+        // The external .ico stylesheet supplies the line box without inline CSS.
+        out.try_push_str("<span class=\"")?;
+        out.try_push_str(cls)?;
+        out.try_push_str("\" aria-hidden=\"true\">")?;
+        emit_icon_svg(img, out)?;
         out.try_push_str("</span>")?;
         return Ok(());
     }

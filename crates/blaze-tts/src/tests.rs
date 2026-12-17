@@ -79,6 +79,82 @@ fn band_peak_energy(samples: &[f32], sample_rate_hz: u32, lo_hz: u32, hi_hz: u32
 }
 
 #[test]
+fn layer_norm_preserves_constant_rows_and_rejects_invalid_epsilon() {
+    use crate::gpu_vocoder::{LayerNormUniform, kernel_layer_norm_exec};
+
+    // Summing three copies rounds the total up by one in f32.
+    let row = [8_388_609.0_f32; 3];
+    let beta = [-0.25, 0.0, 0.75];
+    let mut out = [9.0; 3];
+    let mut uniform = LayerNormUniform {
+        seq_len: 1, channels: 3, eps_bits: 1.0e-5_f32.to_bits(), pad0: 0,
+    };
+    kernel_layer_norm_exec(&row, &[1.0; 3], &beta, &mut out, uniform).expect("constant row");
+    assert_eq!(out, beta);
+    for eps in [0.0, -1.0, f32::from_bits(1), f32::NAN, f32::INFINITY] {
+        uniform.eps_bits = eps.to_bits();
+        out = [9.0; 3];
+        assert_eq!(
+            kernel_layer_norm_exec(&row, &[1.0; 3], &beta, &mut out, uniform),
+            Err(crate::TtsError::InvalidVocoderConfig),
+        );
+        assert_eq!(out, [9.0; 3]);
+    }
+}
+
+#[test]
+fn convolution_flushes_subnormals_before_amplification() {
+    use crate::gpu_vocoder::{Conv1DUniform, kernel_conv1d_exec};
+
+    let mut out = [0.0];
+    kernel_conv1d_exec(
+        &[f32::from_bits(0x007f_ffff), 1.0],
+        &[f32::MAX, 1.0],
+        &[0.0],
+        &mut out,
+        Conv1DUniform { in_channels: 2, out_channels: 1, seq_len: 1, kernel_size: 1 },
+    ).expect("single convolution tap");
+    assert_eq!(out, [1.0]);
+}
+
+#[test]
+fn opposite_extreme_formants_preserve_endpoints_and_midpoint() {
+    let mut start = crate::formant_target(Phoneme::AA);
+    start.f1_hz = -f32::MAX;
+    start.f1_end_hz = f32::MAX;
+    let mut end = start;
+    end.f1_hz = f32::MAX;
+    assert_eq!(start.blend(end, 0.0).f1_hz, -f32::MAX);
+    assert_eq!(start.blend(end, 0.5).f1_hz, 0.0);
+    assert_eq!(start.blend(end, 1.0).f1_hz, f32::MAX);
+    assert!(start.at_progress(0.5).f1_hz.is_finite());
+}
+
+#[test]
+fn direct_g2p_bounds_input_even_when_no_phonemes_are_emitted() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let bytes = [b'!'; crate::frontend::MAX_INPUT_BYTES + 1];
+        let word = core::str::from_utf8(&bytes).expect("ASCII punctuation");
+        let mut phones = blaze_own::cap::CompactVec::new();
+        crate::word_to_phonemes("café", &mut phones).expect("mixed UTF-8 word");
+        let before = phones.len();
+        assert!(before > 0);
+        assert_eq!(
+            crate::word_to_phonemes(word, &mut phones),
+            Err(crate::TtsError::InputTooLarge {
+                len: bytes.len(),
+                max: crate::frontend::MAX_INPUT_BYTES,
+            }),
+        );
+        assert_eq!(phones.len(), before);
+        phones.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);

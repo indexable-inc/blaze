@@ -1,7 +1,7 @@
 {
   "crate": "blaze-vim",
   "status": "clean",
-  "wave": 2,
+  "wave": 3,
   "last_pr": 4055,
   "fixed": [
     {
@@ -37,6 +37,7 @@
   "conclusions": [
     "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, UTF-8 byte-offset invariants, and Stage-0 compatibility (#3894).",
     "Added regression tests for multiplied counts, Unicode EOF deletion with undo/redo, counted J, and empty-line yank/paste (#3894).",
-    "H202 static audit closed a stale P2. crates/blaze-vim/src/objects.rs scans quote pairs iteratively without a 32-pair limit. crates/blaze-vim/src/engine.rs already rejects repeated pastes above 8 MiB before allocation and blocks nested dot replay."
+    "H202 static audit closed a stale P2. crates/blaze-vim/src/objects.rs scans quote pairs iteratively without a 32-pair limit. crates/blaze-vim/src/engine.rs already rejects repeated pastes above 8 MiB before allocation and blocks nested dot replay.",
+    "H221 static audit. Reclamped Normal cursors after external edits and replacement. Corrected visual object scope, counted arrows, linewise paste separators, word and sentence counts, and UTF-8 indentation endpoints. Reviewed empty buffers, EOF, delimiter and paragraph traversal, resolver span validation, count saturation and bounded dot replay."
   ]
 }

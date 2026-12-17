@@ -102,9 +102,13 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         self.offset_of(self.total_items)
     }
 
-    /// Update a single variable-height item in $O(\log N)$.
+    /// Update in $O(\log N)$, or $O(\log^2 N)$ when shrinking an extreme row
+    /// requires recovering smaller neighbors lost to floating-point rounding.
     pub fn set_row_height(&mut self, index: usize, new_height: f32) {
-        let clamped = new_height.max(8.0).min(f32::MAX);
+        if !new_height.is_finite() {
+            return;
+        }
+        let clamped = new_height.max(8.0);
         if let Some(slot) = self.heights.get_mut(index) {
             let delta = f64::from(clamped) - f64::from(*slot);
             if delta.abs() > 1e-4 {
@@ -163,7 +167,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     /// Compute the exact visible window for `viewport_h` with `overscan` extra rows.
     pub fn visible_range(&self, viewport_h: f32, overscan: usize) -> VisibleRange {
         let total_h = self.total_height();
-        if self.total_items == 0 || !(viewport_h > 0.0) {
+        if self.total_items == 0 || !viewport_h.is_finite() || viewport_h <= 0.0 {
             return VisibleRange { first_row: 0, count: 0, first_row_y: 0.0, total_height: total_h };
         }
         // Adding a row to a large absolute f32 offset can leave it unchanged.
@@ -189,6 +193,9 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 
     /// Scroll by `delta_y` clamped cleanly to `[0, total_height - viewport_h]`.
     pub fn scroll_by(&mut self, delta_y: f32, viewport_h: f32) -> bool {
+        if !delta_y.is_finite() || !viewport_h.is_finite() {
+            return false;
+        }
         let max_scroll = (self.total_height() - viewport_h.max(0.0)).max(0.0);
         let next = (self.scroll_y.max(0.0) + delta_y).clamp(0.0, max_scroll);
         if !next.is_nan() && (!self.scroll_y.is_finite() || (next - self.scroll_y).abs() > 0.01) {
@@ -305,11 +312,25 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 
     fn fenwick_add(&mut self, mut i: usize, delta: f64) {
         let n = self.fenwick.len();
+        // Both callers supply a one-based height index. The f64 backing
+        // allocation bounds n well below usize::MAX / 2, so i + width fits.
         while i < n {
-            if let Some(slot) = self.fenwick.get_mut(i) {
-                *slot += delta;
+            let width = i & i.wrapping_neg();
+            let old = self.fenwick[i];
+            let mut next = old + delta;
+            // A huge old row can absorb every other height in its block.
+            // Re-sum from the already updated child blocks if subtraction
+            // would lose more than one f32 unit of relative precision.
+            if delta < 0.0 && old * f64::EPSILON > next * f64::from(f32::EPSILON) {
+                next = f64::from(self.heights[i - 1]);
+                let mut child = i - 1;
+                while child > i - width {
+                    next += self.fenwick[child];
+                    child -= child & child.wrapping_neg();
+                }
             }
-            i += i & i.wrapping_neg();
+            self.fenwick[i] = next;
+            i += width;
         }
     }
 
@@ -335,6 +356,12 @@ fn variable_rows_survive_a_large_prefix_and_shrink() {
     assert_eq!((visible.first_row, visible.count), (1, 2));
     list.set_row_height(0, 8.0);
     assert_eq!(list.total_height(), 40.0);
+    list.set_row_height(2, f32::MAX);
+    list.set_row_height(2, 8.0);
+    assert_eq!(list.total_height(), 40.0);
+    assert_eq!(list.row_at_offset(24.0), 3);
+    assert_eq!(list.visible_range(f32::INFINITY, 0).count, 0);
+    assert!(!list.scroll_by(f32::INFINITY, 16.0));
 }
 
 #[inline]

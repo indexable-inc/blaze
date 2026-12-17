@@ -339,7 +339,7 @@ pub fn parse_markdown_with_scheme(
         // 6. Standalone Markdown image (`![alt](src)`)
         if let Some((alt, img_src)) = parse_standalone_md_image(trimmed) {
             blocks.push(MdBlock::Image {
-                src: String::from_str(safe_href(img_src)),
+                src: String::from_str(if preview_destination(img_src) { img_src } else { "#" }),
                 alt: String::from_str(alt),
                 width: None,
                 height: None,
@@ -585,6 +585,12 @@ fn lower_html_blocks(
                 out.push(MdBlock::Paragraph { align, spans: lower_spans(spans) });
             }
             RenderBlock::Image { src, alt, width, height, align } => {
+                let src = if preview_destination(src.as_str()) {
+                    src
+                } else {
+                    src.free();
+                    String::from_str("#")
+                };
                 out.push(MdBlock::Image { src, alt, width, height, align });
             }
             RenderBlock::Bullet { indent, marker, spans } => {
@@ -642,6 +648,12 @@ fn lower_spans(#[blaze::consumes] raw: Vec<RenderSpan>) -> Vec<MdSpan> using all
     let mut out = Vec::with_capacity(raw.len().min(256));
     raw.drop_with_fn(alloc, |sp| {
         let RenderSpan { text, style, href } = sp;
+        let href = if href.as_deref().is_some_and(|url| !preview_destination(url)) {
+            href.drop_with(alloc);
+            None
+        } else {
+            href
+        };
         out.push(MdSpan { text, style: lower_style(style), href });
     });
     reverse_owners(out.as_mut_slice());
@@ -803,8 +815,15 @@ fn parse_standalone_md_image(trimmed: &str) -> Option<(&str, &str)> {
     if !after.ends_with(')') {
         return None;
     }
-    let url_part = after.get(..after.len().saturating_sub(1))?.trim();
-    let src = url_part.split_whitespace().next().unwrap_or("");
+    let url_part = after.get(..after.len().saturating_sub(1))?;
+    // A quoted Markdown title is separate from the destination. Don't silently
+    // truncate an ambiguous destination at its first whitespace character.
+    let src = match url_part.split_once(' ') {
+        Some((url, title)) if title.len() >= 2
+            && ((title.starts_with('"') && title.ends_with('"'))
+                || (title.starts_with('\'') && title.ends_with('\''))) => url,
+        Some(_) | None => url_part,
+    };
     if src.is_empty() { None } else { Some((alt, src)) }
 }
 
@@ -904,6 +923,35 @@ fn table_header<'s>(
     Some((headers, LinearGuard::dismiss(aligns)))
 }
 
+// Keep source-relative assets inside the preview tree. The HTML renderer has
+// already decoded attributes, while Markdown destinations can still contain
+// entity syntax. Preserve ordinary query separators and fragment identifiers.
+fn preview_destination(url: &str) -> bool {
+    if url.is_empty() || url.len() > 8 * 1024 || safe_href(url) != url
+        || url.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    if path.contains('&') || path.split('/').any(|segment| segment == "..") {
+        return false;
+    }
+    for (offset, _) in url.match_indices('%') {
+        let start = offset.saturating_add(1);
+        let Some(hex) = url.get(start..start.saturating_add(2)) else { return false };
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Ok(byte) = u8::from_str_radix(hex, 16) else { return false };
+        if byte.is_ascii_control() || (offset < path.len()
+            && matches!(byte, b'%' | b'.' | b'/' | b'\\' | b':'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn push_md_span(
     spans: &mut Vec<MdSpan>,
     text: &str,
@@ -914,7 +962,7 @@ fn push_md_span(
         return;
     }
     // Both Markdown destinations and decoded inline HTML attributes arrive here.
-    let href = href.filter(|url| safe_href(url) == *url);
+    let href = href.filter(|url| preview_destination(url));
     if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1)) {
         if last.style == style && last.href.as_deref() == href {
             last.text.push_str(text);

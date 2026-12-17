@@ -365,6 +365,27 @@ pub struct BareMetalSpec<'a> {
     pub cap_root_policy: CapProfile,
 }
 
+impl BareMetalSpec<'_> {
+    pub(crate) fn validate(&self) -> Result<(), EnvError> {
+        use crate::lock::is_safe_relative_path;
+
+        // A device-qualified mount (nvme0n1:/cas) has two independent paths.
+        let mount = match self.nvme_cas_mount.split_once(':') {
+            Some((device, mount)) => {
+                if !is_safe_relative_path(device.strip_prefix('/').unwrap_or(device)) {
+                    return Err(EnvError::MalformedWireLine { line: 0, what: "invalid CAS device" });
+                }
+                mount
+            }
+            None => self.nvme_cas_mount,
+        };
+        if !mount.strip_prefix('/').is_some_and(is_safe_relative_path) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "invalid absolute CAS mount" });
+        }
+        Ok(())
+    }
+}
+
 /// Layer 3: Full declarative host/OS specification (`system.rs`).
 ///
 /// Unifies `nix-darwin` (`DarwinAarch64`), `NixOS` (`LinuxAarch64`), and bare-metal `blazeOS`

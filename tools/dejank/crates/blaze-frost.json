@@ -1,8 +1,8 @@
 {
   "crate": "blaze-frost",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4057,
   "fixed": [
     {
       "pr": 3914,
@@ -14,6 +14,30 @@
         "crates/blaze-frost/src/dealer.rs",
         "crates/blaze-frost/src/dkg.rs",
         "crates/blaze-frost/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H221",
+      "severity": "P2",
+      "summary": "Enforce the two-signer minimum when constructing a signing package",
+      "mechanism": "Reject undersized commitment sets before transcript construction. Cover a singleton and the RFC 9591 Appendix E.1 signing vector.",
+      "files": [
+        "crates/blaze-frost/src/signing.rs",
+        "crates/blaze-frost/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H221",
+      "severity": "P2",
+      "summary": "Reduce temporary secret copies and clear secret-bearing SHA-512 state",
+      "mechanism": "Borrow entropy halves, use finalize_and_clear for H3 and key derivation, and wipe the polynomial accumulator after copying it into SecretScalar. Document the caller's fresh entropy obligation.",
+      "files": [
+        "crates/blaze-frost/src/hash.rs",
+        "crates/blaze-frost/src/keys.rs",
+        "crates/blaze-frost/src/lib.rs",
+        "crates/blaze-frost/src/signing.rs"
       ]
     }
   ],
@@ -33,6 +57,9 @@
     "notes": "Confirmed orphan crate with zero in-tree Cargo.toml or source consumers; cohesive standalone FROST threshold-signing implementation."
   },
   "conclusions": [
-    "All 8 source files audited with zero remaining confirmed P0/P1 defects (#3914). Constant-time execution, secret zeroization, and external RFC/test-vector execution remain unverified statically."
+    "All 8 source files audited with zero remaining confirmed P0/P1 defects (#3914). Constant-time execution, secret zeroization, and external RFC/test-vector execution remain unverified statically.",
+    "H221 reviewed nonzero and distinct identifiers, DKG peer and commitment counts, interpolation, signing thresholds, exact share alignment and nonce ownership. DKG is a separate extension to RFC 9591.",
+    "H221 compared H1 through H5 and transcript encodings with RFC 9591. The strict Ed25519 verification equation is equivalent to the cofactored equation for the prime-order group key and commitment produced here.",
+    "H221 was static only. Compilation, Appendix E.1 execution, constant-time behavior and complete erasure of compiler-generated copies remain unverified."
   ]
 }

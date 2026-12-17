@@ -529,6 +529,27 @@ mod tests {
 
     name_phf_table!(static BY_NAME = KEYWORDS;);
 
+    #[test]
+    fn runtime_placement_matches_static_tables() {
+        fn compare<const S: usize, const B: usize, const N: bool>(table: &Phf<S, B, N>) {
+            let rebuilt = Phf::<S, B, N>::new(table.keys());
+            assert_eq!(rebuilt.seed, table.seed);
+            assert_eq!(rebuilt.pilots, table.pilots);
+            assert_eq!(rebuilt.slots, table.slots);
+        }
+        compare(&TABLE);
+        compare(&BY_NAME);
+    }
+
+    #[test]
+    #[should_panic(expected = "same name_hash")]
+    fn intrinsic_name_collision_is_refused_before_reseeding() {
+        // The second words cancel the difference in state after the first words.
+        const PAIR: &[&str] = &["abcdefghaaaaaaaa", "abcdefg0aaAbaaaa"];
+        assert_eq!(name_hash(PAIR[0].as_bytes()), name_hash(PAIR[1].as_bytes()));
+        let _ = Phf::<{ slots(2) }, { buckets(2) }, true>::new(PAIR);
+    }
+
     /// `intern`'s `value_hash` as it was written before it moved here, closures and all: the
     /// hash images' symbol indices are laid out by.
     fn value_hash_as_written(bytes: &[u8]) -> u64 {

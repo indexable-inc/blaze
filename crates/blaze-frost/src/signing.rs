@@ -2,7 +2,7 @@
 //!
 //! - **Round 1 ([`commit`])**: Derives hiding and binding nonces via RFC 9591 `H3`, returning
 //!   single-use [`SigningNonces`] (non-`Copy`, non-`Clone`, zeroize-on-drop, consumed by value in
-//!   [`sign`] so nonce reuse is impossible by construction) and public [`SigningCommitments`].
+//!   [`sign`]) and public [`SigningCommitments`]. Each call requires fresh entropy.
 //! - **Round 2 ([`sign`])**: Consumes [`SigningNonces`] by value, verifies the signer's own
 //!   commitments in [`SigningPackage`], computes RFC 9591 binding factors `rho_i`, group
 //!   commitment `R`, RFC 8032 challenge `c = H2(R || PK || msg)`, Lagrange coefficient `lambda_i`,
@@ -88,11 +88,14 @@ impl Eq for SigningPackage<'_> {}
 
 impl<'a> SigningPackage<'a> {
     /// Constructs a validated [`SigningPackage`], sorting commitments in ascending order of
-    /// [`ParticipantId`] (RFC 9591 Section 4.3) and rejecting empty lists, oversized lists, and
-    /// duplicate participants.
+    /// [`ParticipantId`] (RFC 9591 Section 4.3). Requires at least [`MIN_THRESHOLD`] distinct
+    /// participants. Signing and aggregation also enforce the group's specific threshold.
     pub fn new(commitments: &[SigningCommitments], message: &'a [u8]) -> Result<Self, FrostError> {
-        if commitments.is_empty() {
-            return Err(FrostError::InsufficientSigners { required: MIN_THRESHOLD, actual: 0 });
+        if commitments.len() < usize::from(MIN_THRESHOLD) {
+            return Err(FrostError::InsufficientSigners {
+                required: MIN_THRESHOLD,
+                actual: commitments.len(),
+            });
         }
         let placeholder = SigningCommitments {
             identifier: ParticipantId::from_non_zero(NonZeroU16::MIN),
@@ -162,22 +165,16 @@ pub fn commit(
     key_package: &KeyPackage,
     entropy: &[u8; 64],
 ) -> Result<(SigningNonces, SigningCommitments), FrostError> {
-    let mut rand_d = [0u8; 32];
-    let mut rand_e = [0u8; 32];
-    rand_d.copy_from_slice(&entropy[..32]);
-    rand_e.copy_from_slice(&entropy[32..]);
-
-    if ct_bytes_eq(&rand_d, &rand_e) {
-        crate::group::zeroize_bytes(&mut rand_d);
-        crate::group::zeroize_bytes(&mut rand_e);
+    let ([rand_d, rand_e], []) = entropy.as_chunks::<32>() else {
+        return Err(FrostError::InvalidEntropy);
+    };
+    if ct_bytes_eq(rand_d, rand_e) {
         return Err(FrostError::InvalidEntropy);
     }
 
     let secret = key_package.signing_share().as_scalar();
-    let d = SecretScalar::new(h3_nonce(&rand_d, secret));
-    let e = SecretScalar::new(h3_nonce(&rand_e, secret));
-    crate::group::zeroize_bytes(&mut rand_d);
-    crate::group::zeroize_bytes(&mut rand_e);
+    let d = SecretScalar::new(h3_nonce(rand_d, secret));
+    let e = SecretScalar::new(h3_nonce(rand_e, secret));
 
     if d.as_scalar().is_zero() | e.as_scalar().is_zero() {
         return Err(FrostError::ZeroNonce);
@@ -411,6 +408,9 @@ pub fn aggregate(
     signature[..32].copy_from_slice(group_commitment.as_bytes());
     signature[32..].copy_from_slice(&z_sum.to_bytes());
 
+    // RFC 9591 §6.1 checks [8][z]B = [8]R + [8][c]PK. Here B, R and PK all have
+    // prime order L, so multiplication by 8 is invertible and the strict Ed25519
+    // equation below is equivalent. This relies on both GroupElement invariants.
     if let Err(err) = blaze_ed25519::verify(pk.as_bytes(), signing_package.message(), &signature) {
         return Err(FrostError::Ed25519VerificationFailed(err));
     }

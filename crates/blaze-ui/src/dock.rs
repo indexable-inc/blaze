@@ -121,10 +121,15 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         }
     }
 
+    fn take_order(&mut self) -> Result<u32, UiError> {
+        let ord = self.next_order;
+        self.next_order = ord.checked_add(1).ok_or(UiError::CapacityExceeded)?;
+        Ok(ord)
+    }
+
     fn spawn_unique<'a>(&mut self, world: &mut World<'a>, name: &str) -> Result<Entity, UiError>
     using alloc: Alloc<'a> {
-        let ord = self.next_order;
-        self.next_order = self.next_order.saturating_add(1);
+        let ord = self.take_order()?;
         if world.entity_by_name(name).is_none() {
             Ok(world.spawn_named(name)?)
         } else {
@@ -153,11 +158,11 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         content: Entity,
     ) -> Result<Entity, UiError>
     using alloc: Alloc<'a> {
+        self.next_order.checked_add(2).ok_or(UiError::CapacityExceeded)?;
         let tab = self.spawn_unique(world, name)?;
+        let ord = self.take_order()?;
         world.set_copy(tab, WidgetKind::DockTab)?;
         world.set_copy(tab, DockTab { pane_id, content })?;
-        let ord = self.next_order;
-        self.next_order = self.next_order.saturating_add(1);
         world.set_copy(tab, ChildOrder(ord))?;
         world.relate::<DockedIn>(tab, leaf)?;
         world.relate::<ChildOf>(tab, leaf)?;
@@ -253,6 +258,9 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     using alloc: Alloc<'a> {
         self.leaves.clear();
         self.splitters.clear();
+        if !bounds.is_valid() {
+            return Err(UiError::CapacityExceeded);
+        }
 
         if let Some(max_tab) = self.maximized_tab {
             if world.is_alive(max_tab) {
@@ -265,7 +273,11 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
                         (bounds.h - header.h).max(0.0),
                     );
                     let tabs = self.tabs_of(world, leaf)?;
-                    let active = tabs.iter().position(|&t| t == max_tab).unwrap_or(0);
+                    let active = tabs.iter().position(|&t| t == max_tab)
+                        .ok_or(UiError::InvalidEntity(max_tab))?;
+                    if !header.is_valid() || !body.is_valid() {
+                        return Err(UiError::InvalidEntity(leaf));
+                    }
                     self.leaves
                         .try_push(DockLeafRect { leaf, rect: bounds, header, body, active_tab: active })
                         .map_err(|r| UiError::Alloc(r.why))?;
@@ -300,26 +312,31 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
                 let ratio = split_ratio(split.ratio);
                 let (ra, rb, srect) = match split.dir {
                     SplitDir::Horizontal => {
-                        let avail = (r.w - DOCK_SPLIT_GAP).max(0.0);
+                        let gap = r.w.min(DOCK_SPLIT_GAP);
+                        let avail = r.w - gap;
                         let wa = avail * ratio;
                         let wb = (avail - wa).max(0.0);
                         (
                             Rect::new(r.x, r.y, wa, r.h),
-                            Rect::new(r.x + wa + DOCK_SPLIT_GAP, r.y, wb, r.h),
-                            Rect::new(r.x + wa, r.y, DOCK_SPLIT_GAP, r.h),
+                            Rect::new(r.x + wa + gap, r.y, wb, r.h),
+                            Rect::new(r.x + wa, r.y, gap, r.h),
                         )
                     }
                     SplitDir::Vertical => {
-                        let avail = (r.h - DOCK_SPLIT_GAP).max(0.0);
+                        let gap = r.h.min(DOCK_SPLIT_GAP);
+                        let avail = r.h - gap;
                         let ha = avail * ratio;
                         let hb = (avail - ha).max(0.0);
                         (
                             Rect::new(r.x, r.y, r.w, ha),
-                            Rect::new(r.x, r.y + ha + DOCK_SPLIT_GAP, r.w, hb),
-                            Rect::new(r.x, r.y + ha, r.w, DOCK_SPLIT_GAP),
+                            Rect::new(r.x, r.y + ha + gap, r.w, hb),
+                            Rect::new(r.x, r.y + ha, r.w, gap),
                         )
                     }
                 };
+                if !ra.is_valid() || !rb.is_valid() || !srect.is_valid() {
+                    return Err(UiError::InvalidEntity(node));
+                }
                 self.splitters
                     .try_push(DockSplitterRect { split: node, dir: split.dir, rect: srect, parent_rect: r })
                     .map_err(|r| UiError::Alloc(r.why))?;
@@ -329,6 +346,9 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
             } else if let Some(leaf_comp) = world.get::<DockLeaf>(node)?.copied() {
                 let header = Rect::new(r.x, r.y, r.w, DOCK_HEADER_H.min(r.h));
                 let body = Rect::new(r.x, r.y + header.h, r.w, (r.h - header.h).max(0.0));
+                if !header.is_valid() || !body.is_valid() {
+                    return Err(UiError::InvalidEntity(node));
+                }
                 self.leaves
                     .try_push(DockLeafRect {
                         leaf: node,
@@ -338,6 +358,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
                         active_tab: leaf_comp.active_tab,
                     })
                     .map_err(|r| UiError::Alloc(r.why))?;
+            } else {
+                return Err(UiError::InvalidEntity(node));
             }
         }
         Ok(())
@@ -346,6 +368,9 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     /// Update a dragged splitter's ratio from pointer coordinates `(px, py)`.
     pub fn drag_splitter<'a>(&self, world: &mut World<'a>, px: f32, py: f32) -> Result<bool, UiError>
     using alloc: Alloc<'a> {
+        if !px.is_finite() || !py.is_finite() {
+            return Ok(false);
+        }
         let Some(split_ent) = self.dragging_splitter else {
             return Ok(false);
         };
@@ -448,10 +473,12 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
             return Ok(false);
         }
 
+        // A side drop also names a leaf and a split. Refuse before moving the tab.
+        let needed = if zone == DropZone::Center { 1 } else { 3 };
+        self.next_order.checked_add(needed).ok_or(UiError::CapacityExceeded)?;
         match zone {
             DropZone::Center => {
-                let ord = self.next_order;
-                self.next_order = self.next_order.saturating_add(1);
+                let ord = self.take_order()?;
                 world.set_copy(tab, ChildOrder(ord))?;
                 world.relate::<DockedIn>(tab, target_leaf)?;
                 world.relate::<ChildOf>(tab, target_leaf)?;
@@ -461,8 +488,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
             }
             DropZone::Left | DropZone::Right | DropZone::Top | DropZone::Bottom => {
                 let new_leaf = self.spawn_leaf(world, "DockLeaf")?;
-                let ord = self.next_order;
-                self.next_order = self.next_order.saturating_add(1);
+                let ord = self.take_order()?;
                 world.set_copy(tab, ChildOrder(ord))?;
                 world.relate::<DockedIn>(tab, new_leaf)?;
                 world.relate::<ChildOf>(tab, new_leaf)?;
