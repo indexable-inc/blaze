@@ -48,20 +48,21 @@ pub enum Region {
 /// Siblings share the counter but only the current path can bind a region.
 pub(crate) struct BinderPath<'a> {
     next: u32,
-    open: Vec<u32, blaze_own::Alloc<'a>>,
+    open: crate::zir::Guarded<'a, blaze_own::cap::Vec<u32>>,
 }
 
 impl<'a> BinderPath<'a> {
     pub(crate) fn new(next: u32, alloc: blaze_own::Alloc<'a>) -> Self {
-        Self { next, open: Vec::new_in(alloc) }
+        Self { next, open: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc) }
     }
 
     /// Called once per fn pointer or trait object, including those without slots.
-    pub(crate) fn enter(&mut self, depth: u32) {
-        self.open.truncate(idx(depth));
-        self.open.push(self.next);
+    pub(crate) fn enter(&mut self, depth: u32) -> Result<(), CheckError> using alloc: blaze_own::Alloc<'_> {
+        self.open.value_mut().truncate(idx(depth));
+        self.open.value_mut().try_push(self.next).map_err(|r| crate::error::table_alloc(r.why))?;
         // The column walk is bounded by MOST_REGION_STEPS.
         self.next += 1;
+        Ok(())
     }
 
     pub(crate) fn distance(&self, depth: u32, binder: u32) -> Option<u32> {

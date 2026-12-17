@@ -12,7 +12,8 @@
 //! The log is a measurement, not an input: no answer and no record depends on it.
 
 use blaze_own::blaze_int::idx;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith};
+use blaze_own::cap::Vec;
 
 use crate::world::{Question, RecordKind};
 
@@ -41,11 +42,18 @@ pub struct Ask {
 }
 
 /// The log of one run.
-pub struct AskLog<'a> {
-    pub asks: Vec<Ask, Alloc<'a>>,
+#[blaze::linear]
+pub struct AskLog {
+    pub asks: Vec<Ask>,
     /// The run's total: its last step and clock.
     pub end_step: u32,
     pub end_ns: u64,
+}
+
+impl DropWith<Alloc<'_>> for AskLog {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.asks.drop_with(alloc);
+    }
 }
 
 /// Where the walk is, as the machine last told the recorder.
@@ -329,7 +337,7 @@ pub const R_THRESHOLD: f64 = 0.10;
 /// costs the work up to that ask. A real run goes on past a missing answer (world.rs `Hole`)
 /// and fetches every hole in one round, so under `Pull` this is an upper bound on its entries. The questions that run asked (the hints) and the one it
 /// missed are fetched before the next run. Each restart repeats the work before its stop.
-pub fn restarts(log: &AskLog<'_>, order: Order, alloc: Alloc<'_>) -> Restarts {
+pub fn restarts(log: &AskLog, order: Order, alloc: Alloc<'_>) -> Restarts {
     let mut have = blaze_hash::HashSet::new_in(alloc);
     let missable = |a: &Ask| match order {
         Order::Pull => true,

@@ -37,7 +37,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_own::blaze_int::idx as wide;
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, swap_linear};
 use blaze_regex::parse::{AnchorKind, Ast, CharRange, Node, NodeId, ParseOptions, parse_pattern};
 use blaze_regex::{Regex, RegexError, RegexLimits};
@@ -254,13 +254,21 @@ pub struct RegexMatchReport<A: Allocator> {
 }
 
 /// Result of matching an input string and extracting any named captures for the winning arm.
+#[blaze::linear]
 #[derive(Debug)]
-pub struct MatchedArm<'t, A: Allocator> {
+pub struct MatchedArm<'t> {
     /// 0-based index of the first matching arm.
     pub arm_index: usize,
     /// Extracted `(binding_name, matched_slice)` pairs in declaration order (`None` when an
     /// optional capture group did not participate, vs `Some("")` for an empty match).
-    pub captures: Vec<(&'t str, Option<&'t str>), A>,
+    pub captures: CapVec<(&'t str, Option<&'t str>)>,
+}
+
+impl DropWith<Alloc<'_>> for MatchedArm<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.captures.drop_with(alloc);
+    }
 }
 
 // ============================================================================
@@ -1603,10 +1611,11 @@ fn try_build_reverse_suffix_trie<A: Allocator + Copy>(
     best_arms.try_push(NO_ARM).map_err(|r| RegexDfaError::alloc(r.why))?;
     push_edge_list(&mut adj)?;
 
+    let mut suffix = scratch(CapString::new(), alloc);
     for (arm_idx, ast) in asts.iter().enumerate() {
-        let Some(suffix) = extract_pure_suffix_literal(ast, output)? else {
+        if !extract_pure_suffix_literal(ast, &mut suffix)? {
             return Ok(None);
-        };
+        }
         let arm_u16 = error.index(u16::try_from(arm_idx))?;
         let mut cur = 0usize;
         for &b in suffix.as_str().as_bytes().iter().rev() {
@@ -1650,39 +1659,36 @@ fn try_build_reverse_suffix_trie<A: Allocator + Copy>(
     Ok(Some(ReverseSuffixTrie { nodes, edges }))
 }
 
-/// Returns `Some(literal)` if `ast` is strictly `.*<literal>` (case-sensitive literals, dot-all).
+/// Fill reusable UTF-8 scratch for a case-sensitive dot-all `.*<literal>` suffix.
 fn extract_pure_suffix_literal<A: Allocator + Copy>(
     ast: &Ast<A>,
-    alloc: A,
-) -> Result<Option<String<A>>, RegexDfaError> {
+    suffix: &mut CapString,
+) -> Result<bool, RegexDfaError> using alloc: Alloc<'_> {
+    suffix.clear();
     if !ast.named_captures.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     let Some(Node::Concat { children_start, children_len }) = ast_node(ast, ast.root) else {
-        return Ok(None);
+        return Ok(false);
     };
     if children_len < 2 {
-        return Ok(None);
+        return Ok(false);
     }
-    let Some(first) = ast_child(ast, children_start, 0) else { return Ok(None) };
+    let Some(first) = ast_child(ast, children_start, 0) else { return Ok(false) };
     let Some(Node::Repeat { inner, min: 0, max: None, .. }) = ast_node(ast, first) else {
-        return Ok(None);
+        return Ok(false);
     };
     if !matches!(ast_node(ast, inner), Some(Node::AnyChar { dot_all: true })) {
-        return Ok(None);
+        return Ok(false);
     }
-    let mut lit = String::new_in(alloc);
     for idx in 1..children_len {
-        let Some(child) = ast_child(ast, children_start, idx) else { return Ok(None) };
+        let Some(child) = ast_child(ast, children_start, idx) else { return Ok(false) };
         let Some(Node::Literal { ch, case_insensitive: false }) = ast_node(ast, child) else {
-            return Ok(None);
+            return Ok(false);
         };
-        lit.try_push(ch).map_err(RegexDfaError::alloc)?;
+        suffix.try_push(ch).map_err(RegexDfaError::alloc)?;
     }
-    if lit.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(lit))
+    Ok(true)
 }
 
 // ============================================================================
@@ -1728,17 +1734,17 @@ impl<A: Allocator> CompiledMultiDfa<A> {
     }
 
     /// Execute the single-pass DFA and extract all named `&str` captures for the winning arm.
-    pub fn match_and_capture<'t, S: Allocator + Copy>(
+    /// Release the result with the same allocator used for the match.
+    pub fn match_and_capture<'t>(
         &'t self,
         input: &'t str,
-        scratch: S,
-    ) -> Result<Option<MatchedArm<'t, S>>, RegexDfaError> {
+    ) -> Result<Option<MatchedArm<'t>>, RegexDfaError> using alloc: Alloc<'_> {
         let Some(arm_index) = self.match_arm(input) else {
             return Ok(None);
         };
-        let mut captures: Vec<(&'t str, Option<&'t str>), S> = Vec::new_in(scratch);
+        let mut captures = scratch(CapVec::new(), alloc);
         if let Some(re) = self.capture_extractors.get(arm_index).and_then(Option::as_ref) {
-            let Some(caps) = re.captures_full(input, self.max_steps, scratch)
+            let Some(caps) = re.captures_full(input, self.max_steps, alloc)
                 .map_err(|error| regex_error(arm_index, error))?
             else {
                 return Ok(None);
@@ -1750,7 +1756,7 @@ impl<A: Allocator> CompiledMultiDfa<A> {
                 captures.try_push((name, val)).map_err(|r| RegexDfaError::alloc(r.why))?;
             }
         }
-        Ok(Some(MatchedArm { arm_index, captures }))
+        Ok(Some(MatchedArm { arm_index, captures: LinearGuard::dismiss(captures) }))
     }
 }
 
@@ -2020,6 +2026,7 @@ mod tests {
             RegexArm { pattern: r".*\.tar\.gz" },
             RegexArm { pattern: r".*\.gz" },
             RegexArm { pattern: r".*\.bzex01" },
+            RegexArm { pattern: ".*λ" },
         ];
 
         let report =
@@ -2037,6 +2044,7 @@ mod tests {
             (".tar.gz", Some(0)),
             ("notes.gz", Some(1)),
             ("bundle.bzex01", Some(2)),
+            ("suffixλ", Some(3)),
             ("readme.txt", None),
         ];
         for (input, expected) in cases {
@@ -2106,22 +2114,20 @@ mod tests {
         assert_eq!(report.arm_captures[0].bindings[1].name.as_str(), "rest");
         assert!(report.arm_captures[1].bindings.is_empty());
 
-        let matched = report
-            .compiled
-            .match_and_capture("/v2/users/42", a)
+        let matched = with alloc = a { report.compiled.match_and_capture("/v2/users/42") }
             .expect("match_and_capture")
             .expect("matched arm 0");
+        let matched = scratch(matched, a);
         assert_eq!(matched.arm_index, 0);
         assert_eq!(
             matched.captures.as_slice(),
             &[("ver", Some("2")), ("rest", Some("users/42"))]
         );
 
-        let health = report
-            .compiled
-            .match_and_capture("/health", a)
+        let health = with alloc = a { report.compiled.match_and_capture("/health") }
             .expect("health")
             .expect("matched arm 1");
+        let health = scratch(health, a);
         assert_eq!(health.arm_index, 1);
         assert!(health.captures.is_empty());
 
@@ -2131,10 +2137,33 @@ mod tests {
             RegexArm { pattern: r"(?<y>a*)c" },
         ];
         let opt_rep = check_regex_match(&opt_arms, true, RegexDfaLimits::SHIPPED, a).expect("opt");
-        let m_absent = opt_rep.compiled.match_and_capture("b", a).expect("b").expect("arm 0");
+        let m_absent = with alloc = a { opt_rep.compiled.match_and_capture("b") }
+            .expect("b").expect("arm 0");
+        let m_absent = scratch(m_absent, a);
         assert_eq!(m_absent.captures.as_slice(), &[("x", None)]);
-        let m_empty = opt_rep.compiled.match_and_capture("c", a).expect("c").expect("arm 1");
+        let m_empty = with alloc = a { opt_rep.compiled.match_and_capture("c") }
+            .expect("c").expect("arm 1");
+        let m_empty = scratch(m_empty, a);
         assert_eq!(m_empty.captures.as_slice(), &[("y", Some(""))]);
+    }
+
+    #[test]
+    fn capture_allocation_refusal_releases_partial_matches() {
+        use blaze_own::testing::{TestHeap, every_failure};
+
+        let arms = [RegexArm { pattern: "(?<a>a)(?<b>b)(?<c>c)(?<d>d)(?<e>e)" }];
+        let report = check_regex_match(&arms, true, RegexDfaLimits::SHIPPED, heap().alloc())
+            .expect("compile named groups");
+        let events = every_failure(&TestHeap, |provider| {
+            let erased = Erased::new(provider);
+            let alloc = erased.handle();
+            let matched = with alloc = alloc { report.compiled.match_and_capture("abcde") }?
+                .expect("the pattern matches the entire input");
+            let matched = scratch(matched, alloc);
+            assert_eq!(matched.captures.len(), 5);
+            Ok::<(), RegexDfaError>(())
+        }).expect("release VM and capture storage on every refusal");
+        assert!(events > 0);
     }
 
     #[test]
@@ -2209,11 +2238,14 @@ mod tests {
     fn pattern_byte_limits_are_budget_errors() {
         let a = heap().alloc();
         let mut limits = RegexDfaLimits::SHIPPED;
-        let mut pattern = String::try_from_str_in("(?<", a).expect("group");
-        for _ in 0..limits.regex.most_pattern_bytes - 6 {
-            pattern.try_push('x').expect("name");
+        let mut pattern = scratch(CapString::new(), a);
+        with alloc = a {
+            pattern.try_push_str("(?<").expect("group");
+            for _ in 0..limits.regex.most_pattern_bytes - 6 {
+                pattern.try_push('x').expect("name");
+            }
+            pattern.try_push_str(">a)").expect("body");
         }
-        pattern.try_push_str(">a)").expect("body");
         let arms = [RegexArm { pattern: pattern.as_str() }; 17];
         let err = check_regex_match(&arms, true, limits, a).expect_err("shared byte limit");
         assert_eq!(err.kind, RegexDfaErrorKind::NfaStateBudgetExceeded {

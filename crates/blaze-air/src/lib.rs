@@ -545,15 +545,6 @@ impl core::fmt::Debug for PortableTysView<'_> {
 }
 
 impl<'a> PortableTysView<'a> {
-    fn materialize(self) -> PortableTys using alloc: Alloc<'_> {
-        PortableTys {
-            failed: false,
-            nodes: Vec::from_slice(self.nodes),
-            lists: Vec::from_slice(self.lists),
-            const_bits: Vec::from_slice(self.const_bits),
-        }
-    }
-
     pub fn get(self, ty: AirTy) -> Option<PortableTy> {
         decode_ty(*self.nodes.get(ty.index())?)
     }
@@ -1437,15 +1428,22 @@ impl<'a> VerifiedLowering<'a> {
     /// Only wire-backed types need scratch storage for the layout callback API.
     ///
     /// # Panics
-    /// Copying wire columns with `Vec::from_slice` panics on allocation failure.
+    /// Copying wire columns panics on allocation failure.
     /// The callback requires a complete table and supplies the only return value
     /// of type `R`, so this API cannot propagate an allocation error.
     pub fn with_tys<R>(&self, scratch: Alloc<'_>, f: impl FnOnce(&PortableTys) -> R) -> R {
         if let Some(owner) = self.0.tys.owner {
             return f(owner);
         }
-        let tys = with alloc = scratch { self.0.tys.materialize() };
-        let guard = blaze_own::LinearGuard::new(tys, |tys: PortableTys| tys.drop_with(scratch));
+        // A later column can fail after earlier columns already own storage.
+        let mut guard = blaze_own::LinearGuard::new(PortableTys::new(), |tys: PortableTys| {
+            tys.drop_with(scratch);
+        });
+        with alloc = scratch {
+            guard.nodes.extend_from_slice(self.0.tys.nodes);
+            guard.lists.extend_from_slice(self.0.tys.lists);
+            guard.const_bits.extend_from_slice(self.0.tys.const_bits);
+        }
         f(&guard)
     }
 }

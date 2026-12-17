@@ -142,10 +142,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(Some((inputs, self.common.err)));
         }
         // A trait fn's `impl Trait` at a concrete `Self` is the impl's type (rules/rpitit_use.rs).
-        self.rpitit = self.rpitit_rows(k, sig.types, sig.output, args)?;
-        let output = self.lower(sig.types, sig.output, Lower::Args(args), cause);
-        self.rpitit.clear();
-        let output = output?;
+        let output = self.with_rpitit_rows(
+            super::rpitit_use::RpititSite::Call { method: k, args }, sig.types, sig.output,
+            |m| m.lower(sig.types, sig.output, Lower::Args(args), cause),
+        )?;
         if let Cause::Expr(call) = cause {
             if self.ty.list_len(args) != 0
                 && matches!(self.body.expr(call)?, crate::body::Expr::Call { .. } | crate::body::Expr::MethodCall { .. })
@@ -195,8 +195,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// A fn pointer's (or a closure signature's) inputs and output.
     pub(crate) fn fn_ptr_sig(&mut self, l: TyList) -> Result<(TyList, Ty), Stop> {
-        let mut all = self.list(l);
-        let output = all.pop().ok_or_else(|| missing_row("function pointer output", 0))?;
+        let mut all = self.list(l)?;
+        let output = all.value_mut().pop().ok_or_else(|| missing_row("function pointer output", 0))?;
         Ok((self.mk_list(&all)?, output))
     }
 
@@ -388,10 +388,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 // inputs; they are resolved lexically in `check_using_and_regions`.
                                 let using_len = self.check_item_call(e, k)?;
                                 let inputs = if using_len > 0 {
-                                    let all = self.list(inputs);
+                                    let all = self.list(inputs)?;
                                     let explicit_end = all.len().checked_sub(using_len)
                                         .ok_or_else(|| missing_row("using inputs", all.len()))?;
-                                    let (explicit, using) = all.split_at(explicit_end);
+                                    let (explicit, using) = all.split_at_checked(explicit_end)
+                                        .ok_or_else(|| missing_row("using inputs", all.len()))?;
                                     let using_tys = self.mk_list(using)?;
                                     self.record_pending_using_call(e, k, using_tys);
                                     self.mk_list(explicit)?

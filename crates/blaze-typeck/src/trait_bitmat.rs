@@ -2,8 +2,10 @@
 //! Admit only heads for which equality of Shape implies equality of Self.
 //! A fingerprint is never evidence for a semantic verdict.
 
-use blaze_hash::HashMap;
-use blaze_own::{Alloc, Vec};
+use blaze_hash::cap::Map;
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
+use crate::error::table_alloc;
 use blaze_own::blaze_int::idx;
 
 use crate::{
@@ -200,27 +202,38 @@ impl Masks {
 /// Snapshot of explicitly requested heads and traits in one immutable World
 /// scope. Do not reuse across scope changes or with local assumptions.
 /// Rows are sorted by exact head, impl keys packed by row then slot.
-pub struct TraitBitMatrix<'a> {
-    slots: HashMap<ItemKey, usize, Alloc<'a>>,
-    heads: Vec<Shape, Alloc<'a>>,
-    rows: Vec<Masks, Alloc<'a>>,
-    bases: Vec<u32, Alloc<'a>>,
-    impls: Vec<ItemKey, Alloc<'a>>,
+#[blaze::linear]
+pub struct TraitBitMatrix {
+    slots: Map<ItemKey, usize>,
+    heads: Vec<Shape>,
+    rows: Vec<Masks>,
+    bases: Vec<u32>,
+    impls: Vec<ItemKey>,
     tracked: [u64; 2],
     blanket_or_wildcard_mask: [u64; 2],
 }
 
-impl<'a> TraitBitMatrix<'a> {
+impl DropWith<Alloc<'_>> for TraitBitMatrix {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.slots.drop_with(alloc);
+        self.heads.drop_with(alloc);
+        self.rows.drop_with(alloc);
+        self.bases.drop_with(alloc);
+        self.impls.drop_with(alloc);
+    }
+}
+
+impl TraitBitMatrix {
     /// Supply non-lang traits in priority order (e.g. Default, Iterator,
     /// AsRef and Into have no dedicated LangItem). Never enumerate the world.
-    pub fn compile<W: World>(
+    pub fn compile<'a, W: World>(
         world: &W, traits: &[ItemKey], selves: &[PNode], alloc: Alloc<'a>,
-    ) -> Result<Self, ResolveError> {
+    ) -> Result<crate::zir::Guarded<'a, Self>, ResolveError> {
         let mut reads = Reads::new_in(world, alloc);
-        let mut heads = Vec::new_in(alloc);
+        let mut heads = crate::scratch_vec(alloc);
         for &node in selves {
             if let Some(shape) = head(node) {
-                heads.push(shape);
+                with alloc = alloc { heads.try_push(shape) }.map_err(|r| table_alloc(r.why))?;
             }
         }
         heads.sort_unstable();
@@ -240,10 +253,10 @@ impl<'a> TraitBitMatrix<'a> {
                 let builtin = builtins.contains(&Some(key));
                 let rank = if builtin { 0 } else { priority(&def) };
                 let bucket = definitions.get_mut(rank).ok_or(crate::CheckError::Limit(crate::Limit::Table))?;
-                with alloc = alloc { bucket.push((key, !builtin && ordinary(&def))); }
+                with alloc = alloc { bucket.try_push((key, !builtin && ordinary(&def))) }.map_err(|r| table_alloc(r.why))?;
             }
         }
-        let mut slots = HashMap::new_in(alloc);
+        let mut slots = LinearGuard::new(Map::<ItemKey, usize>::new(), |v| v.drop_with(alloc));
         let mut columns = crate::scratch_vec::<Column>(alloc);
         let mut tracked = [0; 2];
         let mut blanket_or_wildcard_mask = [0; 2];
@@ -261,14 +274,14 @@ impl<'a> TraitBitMatrix<'a> {
             if !eligible {
                 *blanket_or_wildcard_mask.get_mut(word).ok_or(crate::CheckError::Limit(crate::Limit::Table))? |= flag;
             }
-            slots.insert(key, slot);
-            with alloc = alloc { columns.push(Column { key, eligible }); }
+            with alloc = alloc { slots.try_insert(key, slot) }.map_err(|r| table_alloc(r.why))?;
+            with alloc = alloc { columns.try_push(Column { key, eligible }) }.map_err(|r| table_alloc(r.why))?;
         }
-        let mut rows = Vec::new_in(alloc);
-        let mut bases = Vec::new_in(alloc);
-        let mut impls = Vec::new_in(alloc);
+        let mut rows = crate::scratch_vec(alloc);
+        let mut bases = crate::scratch_vec(alloc);
+        let mut impls = crate::scratch_vec(alloc);
         for &shape in heads.iter() {
-            bases.push(crate::table_index(impls.len())?);
+            with alloc = alloc { bases.try_push(crate::table_index(impls.len())?) }.map_err(|r| table_alloc(r.why))?;
             let mut masks = Masks::default();
             for (slot, column) in columns.iter().enumerate() {
                 if !column.eligible {
@@ -279,15 +292,23 @@ impl<'a> TraitBitMatrix<'a> {
                     if impls.len() >= idx(u32::MAX) {
                         return Err(crate::CheckError::Limit(crate::Limit::Table).into());
                     }
-                    impls.push(imp);
+                    with alloc = alloc { impls.try_push(imp) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
-            rows.push(masks);
+            with alloc = alloc { rows.try_push(masks) }.map_err(|r| table_alloc(r.why))?;
         }
         if let Some(q) = reads.first_hole() {
             return Err(ResolveError::Missing(q));
         }
-        Ok(Self { slots, heads, rows, bases, impls, tracked, blanket_or_wildcard_mask })
+        Ok(crate::zir::Guarded::new(Self {
+            slots: LinearGuard::dismiss(slots),
+            heads: LinearGuard::dismiss(heads),
+            rows: LinearGuard::dismiss(rows),
+            bases: LinearGuard::dismiss(bases),
+            impls: LinearGuard::dismiss(impls),
+            tracked,
+            blanket_or_wildcard_mask,
+        }, alloc))
     }
 
     pub fn slot(&self, key: ItemKey) -> Option<usize> {
@@ -314,7 +335,7 @@ impl<'a> TraitBitMatrix<'a> {
     }
 }
 
-impl TraitBitMatrix<'_> {
+impl TraitBitMatrix {
     /// Written selection needs only a unique positive impl after the caller
     /// rules out blankets. Leave absence disabled. A semantic proof for
     /// `holds` would require extra world reads that can enqueue fills or gaps.
@@ -338,6 +359,7 @@ impl TraitBitMatrix<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::Vec;
     use super::BitMatVerdict::{NeedFullSolver, ProvenUnconditional, ProvenUnsat};
     use crate::fixture::Fx;
     use crate::{List, Name, PortableTys};

@@ -36,6 +36,16 @@
         "crates/blaze-air/src/lib.rs",
         "crates/blaze-air/src/record.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H420",
+      "severity": "P1",
+      "summary": "Guard AIR wire type storage before copying the first column.",
+      "mechanism": "Remove PortableTysView::materialize. VerifiedLowering::with_tys fills a LinearGuard<PortableTys> so an unwind copying lists or const bits also releases the earlier columns. The owner path still borrows directly.",
+      "files": [
+        "crates/blaze-air/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -49,6 +59,8 @@
     "blaze-typeck re-exports the crate as typed_body to preserve existing imports.",
     "H281 checked LIR columns, ZIR metadata, flow masks and lowering callers. Public AIR owners and with_tys retain the existing column types and DropWith<Alloc> contract. No listed Stage-0 calls found. Static review only.",
     "H307 limits record size, nesting and cumulative validation work. Static review only.",
-    "H374 keeps declaration order and rejects conflicting results for one call key. Source review only."
+    "H374 keeps declaration order and rejects conflicting results for one call key. Source review only.",
+    "H420 static audit found no stored-allocator Vec, String or Box in lib.rs, record.rs or comptime_type.rs. AIR columns and nominal tables already use cap containers. No public signatures changed. PortableTys::{push,push_list,push_const} use fallible growth and poison verification on refusal. blaze-build/src/body_lower/types.rs consumes the existing handles and ranges.",
+    "H420 external callers block two changes. VerifiedLowering::with_tys still panics on scratch allocation failure because blaze-build/src/lower_lir.rs expects the callback result directly. encode_air_record and its LirMetaRecord::write helper use infallible blaze-format Writer operations. blaze-ladder/src/front2/borrows.rs and blaze-cli/src/engine_body_record.rs expect a buffer. Direct unwrap, expect and unchecked indexing sites are in tests."
   ]
 }

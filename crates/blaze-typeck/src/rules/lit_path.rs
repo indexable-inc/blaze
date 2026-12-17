@@ -10,7 +10,6 @@
 //! type first, then the traits in scope, as rustc's probe does without autoderef.
 
 use blaze_hash::HashSet;
-use blaze_own::{Alloc, Vec};
 
 use crate::body::{BodyPath, IntSuffix, Lit, Segment};
 use crate::diag::{About, At, DiagCode, PendingDiag};
@@ -139,7 +138,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.diags.len() > before {
             let named = self.diags.iter().skip(before).any(|d| d.code == DiagCode::UnresolvedPath && d.at == At::Expr(e));
             if named && bp.anchor.is_none() && bp.lang.is_none() && bp.segments.len == 1 {
-                self.named_holes.push((e, expect));
+                self.named_holes.try_push((e, expect)).map_err(|r| table_alloc(r.why))?;
             }
         }
         Ok(Flow::Done(ty))
@@ -200,7 +199,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
         if !self.is_err(t) {
-            self.defs.push((at, Def::Ctor { adt: k, variant, kind: ctor }));
+            self.defs.try_push((at, Def::Ctor { adt: k, variant, kind: ctor })).map_err(|r| table_alloc(r.why))?;
         }
         Ok(t)
     }
@@ -553,7 +552,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let args = self.explicit_args(at, Some(seg), k, 0, adt.generics)?;
                                 let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
                                 if !self.is_err(t) {
-                                    self.defs.push((at, def));
+                                    self.defs.try_push((at, def)).map_err(|r| table_alloc(r.why))?;
                                 }
                                 return Ok(t);
                             }
@@ -806,7 +805,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let t = self.ctor_ty(at, adt, vkey, ctor, args, name)?;
         if !self.is_err(t) {
-            self.defs.push((at, Def::Ctor { adt, variant: 0, kind: ctor }));
+            self.defs.try_push((at, Def::Ctor { adt, variant: 0, kind: ctor })).map_err(|r| table_alloc(r.why))?;
         }
         Ok(t)
     }
@@ -816,7 +815,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn value_def(&mut self, at: At, cause: Cause, def: Def, segs: &[Segment]) -> Result<Ty, Stop> {
         let t = self.value_def_ty(at, cause, def, segs)?;
         if !self.is_err(t) {
-            self.defs.push((at, def));
+            self.defs.try_push((at, def)).map_err(|r| table_alloc(r.why))?;
         }
         Ok(t)
     }
@@ -830,10 +829,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// an inherent impl's constant (`U256::ZERO` of `impl<const BITS: usize, const LIMBS:
     /// usize> Uint<BITS, LIMBS>`) has a value only at the impl's arguments, which a constant
     /// pattern never takes from a generic parameter (E0158), so they are known once checked.
-    fn record_const_args(&mut self, at: At, args: TyList) {
+    fn record_const_args(&mut self, at: At, args: TyList) -> Result<(), Stop> {
         if matches!(at, At::Expr(_) | At::Pat(_)) && self.ty.list_len(args) != 0 {
-            self.const_args.push((at, args));
+            self.const_args.try_push((at, args)).map_err(|r| table_alloc(r.why))?;
         }
+        Ok(())
     }
 
     /// The parent's arguments of `item` (its first `count` generics) reached by the whole path
@@ -899,7 +899,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let args = self.concat(parent, own)?;
                 self.register_predicates(k, args, cause)?;
                 if let Def::Const(_) = def {
-                    self.record_const_args(at, args);
+                    self.record_const_args(at, args)?;
                 }
                 self.lower(sig.types, sig.output, Lower::Args(args), cause)
             }
@@ -1024,14 +1024,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // `assemble_inherent_candidates_from_param` gives inherent candidates, which `pick`
         // tries before the extension candidates). A tier with one applicable candidate ends
         // the search; with two it is E0034.
-        let mut bounds: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut bounds = crate::scratch_vec::<ItemKey>(self.alloc);
         if let TyView::Param(i) = self.view(self_ty) {
             self.param_bound_traits(i, &mut bounds)?;
         }
-        let mut traits: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
-        traits.extend_from_slice(self.reads.traits_in_scope(scope)?);
+        let mut traits = crate::scratch_vec::<ItemKey>(self.alloc);
+        with alloc = self.alloc { traits.try_extend_from_slice(self.reads.traits_in_scope(scope)?) }.map_err(table_alloc)?;
         if let Some(tr) = self.current_impl_trait()? {
-            traits.push(tr);
+            with alloc = self.alloc { traits.try_push(tr) }.map_err(|r| table_alloc(r.why))?;
         }
         for tier in [&mut bounds, &mut traits] {
             // A trait reached twice (in scope and as the impl's own, say) is one candidate.
@@ -1078,7 +1078,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Some(args) = self.impl_args(imp, self_ty, Cause::Body)? {
                 if let Some(goal) = self.first_unmet_impl_clause(imp, args)? {
                     self.errors = self.errors.saturating_add(1);
-                    self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(self_ty), goal, None).with_name(Some(seg.name)));
+                    self.diags.try_push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(self_ty), goal, None).with_name(Some(seg.name))).map_err(|r| table_alloc(r.why))?;
                     return Ok(self.common.err);
                 }
             }
@@ -1108,8 +1108,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         first_unmet: &mut Option<ItemKey>,
         private_hit: &mut bool,
     ) -> Result<Option<Ty>, Stop> {
-        let mut cands: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
-        self.ty.inherent_into(shape, seg.name, &mut self.reads, &mut cands)?;
+        let mut cands = crate::scratch_vec(self.alloc);
+        self.ty.inherent_into(shape, seg.name, &mut self.reads, &mut cands, self.alloc)?;
         let mut found = None;
         let mut count = 0u32;
         // Count the first occurrence in world order, including invisible and denied items.
@@ -1184,7 +1184,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let def = Def::Ctor { adt: k, variant: crate::table_index(i)?, kind: ctor };
         let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
         if !self.is_err(t) {
-            self.defs.push((at, def));
+            self.defs.try_push((at, def)).map_err(|r| table_alloc(r.why))?;
         }
         Ok(Some(t))
     }
@@ -1192,7 +1192,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The traits of the body's where-clauses whose self type is parameter `i`, elaborated
     /// through their supertraits (rustc's `assemble_inherent_candidates_from_param` reads the
     /// elaborated param env: `T: Sub` with `trait Sub: Base` gives `Base`'s methods too).
-    pub(crate) fn param_bound_traits(&mut self, i: u32, out: &mut Vec<ItemKey, Alloc<'a>>) -> Result<(), Stop> {
+    pub(crate) fn param_bound_traits(&mut self, i: u32, out: &mut blaze_own::cap::Vec<ItemKey>) -> Result<(), Stop> {
         let owner = self.body.owner;
         let mut seen = blaze_hash::HashSet::new_in(self.alloc);
         for &key in out.iter() {
@@ -1205,7 +1205,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let list = preds.types.list(args)?;
                 if let Some(&first) = list.first() {
                     if preds.types.node(first)? == crate::portable::PNode::Param(i) && seen.insert(trait_) {
-                        out.push(trait_);
+                        with alloc = self.alloc { out.try_push(trait_) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
@@ -1215,7 +1215,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// `out[start..]`'s traits, each followed by its supertraits not yet in `out`, transitively
     /// (a parameter's bounds, an object's principal).
-    pub(crate) fn elaborate_bound_traits(&mut self, out: &mut Vec<ItemKey, Alloc<'a>>, start: usize) -> Result<(), Stop> {
+    pub(crate) fn elaborate_bound_traits(&mut self, out: &mut blaze_own::cap::Vec<ItemKey>, start: usize) -> Result<(), Stop> {
         // The worklist is `out` itself from `start`: each distinct trait is pushed once, so it
         // ends after the world's traits at most.
         let mut seen = blaze_hash::HashSet::new_in(self.alloc);
@@ -1234,7 +1234,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let list = def.types.list(args)?;
                     if let Some(&first) = list.first() {
                         if def.types.node(first)? == crate::portable::PNode::Param(0) && seen.insert(trait_) {
-                            out.push(trait_);
+                            with alloc = self.alloc { out.try_push(trait_) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                 }
@@ -1294,13 +1294,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let own = self.explicit_fn_args(at, seg, item, &sig)?;
                 let args = self.concat(parent_args, own)?;
                 self.register_predicates(item, args, cause)?;
-                self.defs.push((at, Def::Fn(item)));
+                self.defs.try_push((at, Def::Fn(item))).map_err(|r| table_alloc(r.why))?;
                 self.mk(TyView::FnDef(item, args))
             }
             AssocKind::Const => {
                 self.register_predicates(item, parent_args, cause)?;
-                self.defs.push((at, Def::Const(item)));
-                self.record_const_args(at, parent_args);
+                self.defs.try_push((at, Def::Const(item))).map_err(|r| table_alloc(r.why))?;
+                self.record_const_args(at, parent_args)?;
                 self.lower(sig.types, sig.output, Lower::Args(parent_args), cause)
             }
             AssocKind::Type => {

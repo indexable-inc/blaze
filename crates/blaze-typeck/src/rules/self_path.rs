@@ -28,11 +28,9 @@
 //! supertraits at the header's arguments, never the bounds of the self type; in an inherent
 //! impl there is none (E0223).
 
-use blaze_own::{Alloc, Vec};
-
 use crate::body::Segment;
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Stop};
+use crate::error::{CheckError, Stop, table_alloc};
 use crate::ids::ItemKey;
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
@@ -89,7 +87,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// prefix has no candidate traits at all).
     pub(crate) fn assoc_ty_of_prefix(&mut self, at: At, cause: Cause, prefix: AssocPrefix, assoc: Segment) -> Result<Option<Ty>, Stop> {
         let name = Some(assoc.name);
-        let mut cands: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut cands = crate::scratch_vec::<ItemKey>(self.alloc);
         // The impl's own trait at the arguments its header writes.
         let mut own: Option<(ItemKey, TyList)> = None;
         let self_ty = match prefix {
@@ -113,13 +111,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Ok(None);
                 };
                 let rest = h.types.list(h.trait_args.list())?;
-                let mut args: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(rest.len().min(super::MAX_INITIAL_CAPACITY) + 1, self.alloc);
-                args.push(self_ty);
+                let mut args = crate::scratch_vec::<Ty>(self.alloc);
+                with alloc = self.alloc { args.try_reserve(rest.len().min(super::MAX_INITIAL_CAPACITY) + 1) }.map_err(table_alloc)?;
+                with alloc = self.alloc { args.try_push(self_ty) }.map_err(|r| table_alloc(r.why))?;
                 for &p in rest {
-                    args.push(self.lower(h.types, p, Lower::Body, cause)?);
+                    with alloc = self.alloc { args.try_push(self.lower(h.types, p, Lower::Body, cause)?) }.map_err(|r| table_alloc(r.why))?;
                 }
                 own = Some((tr, self.mk_list(&args)?));
-                cands.push(tr);
+                with alloc = self.alloc { cands.try_push(tr) }.map_err(|r| table_alloc(r.why))?;
                 self.elaborate_bound_traits(&mut cands, 0)?;
                 self_ty
             }

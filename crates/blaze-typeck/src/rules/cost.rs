@@ -17,7 +17,6 @@
 //! (`xs.iter().any(|x| scan_for(x))`) see their enclosing loop depth. Compile-time `const { .. }`
 //! blocks are skipped (O(1) at runtime).
 
-use blaze_own::{Alloc, Vec};
 
 use crate::body::{Expr, LoopCost};
 use crate::diag::At;
@@ -177,7 +176,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 0,
                 None,
                 At::Expr(body.root),
-            );
+            )?;
             return Ok(());
         }
         if owner_cost.is_none() || owner_cost.trusted() {
@@ -195,7 +194,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         0,
                         None,
                         At::Expr(e),
-                    );
+                    )?;
                 }
             }
             return Ok(());
@@ -215,7 +214,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         let mut cache = crate::scratch_vec::<(ItemKey, CostContract)>(alloc);
         let mut stack = crate::scratch_vec::<Visit>(alloc);
-        let mut kids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
+        let mut kids = crate::scratch_vec::<ExprId>(alloc);
 
         with alloc = alloc { stack.try_push(Visit { e: body.root, time_depth: 0, space_depth: 0 }) }.map_err(|r| table_alloc(r.why))?;
         let mut remaining = body.exprs.len().saturating_mul(4).saturating_add(64);
@@ -239,7 +238,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             clamp_u8(time_depth),
                             None,
                             At::Expr(e),
-                        );
+                        )?;
                         (time_depth.saturating_add(1), space_depth.saturating_add(1))
                     }
                     LoopCost::Normal => (time_depth.saturating_add(1), space_depth.saturating_add(1)),
@@ -259,7 +258,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             clamp_u8(nt),
                             None,
                             At::Expr(e),
-                        );
+                        )?;
                     }
                 }
                 (nt, ns)
@@ -283,7 +282,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         clamp_u8(time_depth),
                         Some(callee),
                         At::Expr(e),
-                    );
+                    )?;
                     continue;
                 }
                 let callee_cost = self.cached_cost(callee, &mut cache)?;
@@ -303,7 +302,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             clamp_u8(time_depth),
                             Some(callee),
                             At::Expr(e),
-                        );
+                        )?;
                     }
                 }
                 let callee_space = callee_cost.space();
@@ -319,7 +318,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             clamp_u8(space_depth),
                             Some(callee),
                             At::Expr(e),
-                        );
+                        )?;
                     }
                 }
                 let callee_sync = callee_cost.sync();
@@ -337,7 +336,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             clamp_u8(time_depth),
                             Some(callee),
                             At::Expr(e),
-                        );
+                        )?;
                     } else if sync_budget == SyncCost::None && callee_sync == SyncCost::Lock && time_depth >= 1 {
                         self.file_cost(
                             CostViolation::LockInLoop,
@@ -348,13 +347,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             clamp_u8(time_depth),
                             Some(callee),
                             At::Expr(e),
-                        );
+                        )?;
                     }
                 }
             }
 
             kids.clear();
-            body.children(x, &mut kids)?;
+            body.children(x, &mut kids, alloc)?;
             if kids.len() > remaining.saturating_sub(stack.len()) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
@@ -391,9 +390,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         loop_depth: u8,
         callee: Option<ItemKey>,
         at: At,
-    ) {
+    ) -> Result<(), Stop> {
         let at = self.range_of(at);
-        self.typed_findings.push(TypedFinding::Cost {
+        self.typed_findings.try_push(TypedFinding::Cost {
             violation,
             declared,
             actual,
@@ -402,6 +401,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             loop_depth,
             callee,
             at,
-        });
+        }).map_err(|r| table_alloc(r.why))?;
+        Ok(())
     }
 }

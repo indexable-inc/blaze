@@ -116,7 +116,7 @@ fn wide_bucket_keeps_blankets_order_and_header_dependencies() -> Result<(), Reso
     let inner = cx.mk(TyView::Adt(leaf, empty))?;
     let args = cx.mk_list(&[inner])?;
     let rigid = cx.mk(TyView::Adt(wrap, args))?;
-    let mut out = Vec::new_in(alloc);
+    let mut out = crate::scratch_vec(alloc);
     let snap = cx.snapshot();
     assert!(cx.unify(hole, rigid)?);
     cx.prefilter_impls(tr, shape, bucket, goal, &mut reads, &mut out)?;
@@ -155,7 +155,7 @@ fn identical_impl_keys_with_changed_headers_do_not_reuse_a_tree() -> Result<(), 
         let elem = cx.mk(TyView::Adt(ItemKey(1000), empty))?;
         let ty = cx.mk(TyView::Slice(elem))?;
         let args = cx.mk_list(&[ty])?;
-        let mut out = Vec::new_in(alloc);
+        let mut out = crate::scratch_vec(alloc);
         cx.prefilter_impls(tr, Shape::Slice, bucket, args, &mut reads, &mut out)?;
         assert_eq!(&out[..], &[ids[chosen as usize]]);
         let direct = reads.finish(alloc).0;
@@ -193,7 +193,7 @@ fn specialization_checks_the_prefix_and_rejects_equivalent_winners() -> Result<(
 }
 
 #[test]
-fn sparse_probes_visit_only_matching_rows_in_source_order() {
+fn sparse_probes_visit_only_matching_rows_in_source_order() -> Result<(), crate::CheckError> {
     let alloc = heap().alloc();
     for deep in [true, false] {
         let mut fps = Vec::new_in(alloc);
@@ -219,7 +219,7 @@ fn sparse_probes_visit_only_matching_rows_in_source_order() {
         let mut bytes = Vec::new_in(alloc);
         let stride = prefilter::columns_of(&fps, &mut bytes);
         let columns = Columns { bytes: &bytes, stride, len: fps.len() as u32 };
-        let tree = super::ImplTree::compile(columns, alloc);
+        let tree = super::ImplTree::compile(columns, alloc)?;
         for &goal in &fps[..16] {
             if goal[0] != 0 {
                 // Two interleaved blanket rows and at most three exact rows.
@@ -234,10 +234,11 @@ fn sparse_probes_visit_only_matching_rows_in_source_order() {
             for query in [goal, fps[i]] {
                 actual.clear();
                 linear.clear();
-                tree.filter(&query, columns, &mut actual);
+                tree.filter(&query, columns, &mut actual)?;
                 prefilter::filter_scalar(&query, columns, &mut linear);
                 assert_eq!(actual, linear);
             }
         }
     }
+    Ok(())
 }

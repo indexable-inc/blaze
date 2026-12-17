@@ -16,7 +16,10 @@
 
 use blaze_own::blaze_int::idx;
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec as Column;
+use crate::error::table_alloc;
+use crate::zir::Guarded;
 
 use crate::error::{CheckError, Limit, Malformed, RegionColumnWhy, Stop};
 use crate::ids::{ItemKey, List};
@@ -327,7 +330,7 @@ impl RegionWalk<'_, '_> {
         node: PNode,
         in_const: bool,
         depth: u32,
-        values: &mut Vec<Ty, Alloc<'_>>,
+        values: &mut Column<Ty>,
     ) -> Result<blaze_ty::Region, CheckError> {
         if self.budget == 0 {
             return Err(CheckError::Limit(Limit::RegionWalk { node: self.root, steps: MOST_REGION_STEPS, depth: MAX_DEPTH }));
@@ -348,13 +351,13 @@ impl RegionWalk<'_, '_> {
         // A dynamic object's own bound is outside its existential binder.
         // Only the prefix of length depth is visible when resolving this slot.
         if matches!(node, PNode::FnPtr(..) | PNode::Dynamic(_)) {
-            self.path.enter(depth);
+            with alloc = cx.alloc() { self.path.enter(depth)?; }
         }
         if matches!(node, PNode::ExTrait(..) | PNode::ExProj { .. }) {
             // Same prefix and binder depth as FactCache::ty_regions_iter.
             for &slot in slots {
                 let r = self.resolve(cx, slot, depth + 1)?;
-                values.push(Ty(r.node().bits()));
+                with alloc = cx.alloc() { values.try_push(Ty(r.node().bits())).map_err(|r| table_alloc(r.why))?; }
             }
             return Ok(blaze_ty::Region::ERASED);
         }
@@ -516,8 +519,12 @@ fn import_iter<S: ClosureSource>(
         cx.mk(v).map_err(Into::into)
     }
 
-    let mut frames: Vec<Frame, Alloc<'_>> = Vec::new_in(cx.alloc());
-    let mut values: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc());
+    let alloc = cx.alloc();
+    let mut frames = crate::scratch_vec::<Frame>(alloc);
+    let mut values = crate::scratch_vec::<Ty>(alloc);
+    let push = |frames: &mut Column<Frame>, frame| {
+        with alloc = alloc { frames.try_push(frame).map_err(|r| table_alloc(r.why)) }
+    };
     let mut cur_t = t;
     let mut cur_d = depth;
     let mut binder_depth = 0;
@@ -570,43 +577,43 @@ fn import_iter<S: ClosureSource>(
             PNode::Future(e, output, interior) => src.future_of(cx, types, e, output, interior, subst, d)?,
             PNode::Infer => return Err(CheckError::Malformed(Malformed::InstanceImportInfer { node: cur_t }).into()),
             PNode::Ref(m, p) => {
-                frames.push(Frame { kind: Kind::Ref(m, r), depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::Ref(m, r), depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = p;
                 cur_d = d;
                 continue;
             }
             PNode::OutRef(p) => {
-                frames.push(Frame { kind: Kind::OutRef(r), depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::OutRef(r), depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = p;
                 cur_d = d;
                 continue;
             }
             PNode::Ptr(m, p) => {
-                frames.push(Frame { kind: Kind::Ptr(m), depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::Ptr(m), depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = p;
                 cur_d = d;
                 continue;
             }
             PNode::Array(e, n) => {
-                frames.push(Frame { kind: Kind::Array, depth: d, val_base: values.len(), list: None, extra: Some(n) });
+                push(&mut frames, Frame { kind: Kind::Array, depth: d, val_base: values.len(), list: None, extra: Some(n) })?;
                 cur_t = e;
                 cur_d = d;
                 continue;
             }
             PNode::Slice(e) => {
-                frames.push(Frame { kind: Kind::Slice, depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::Slice, depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = e;
                 cur_d = d;
                 continue;
             }
             PNode::Pat(b, l) => {
-                frames.push(Frame { kind: Kind::Pat, depth: d, val_base: values.len(), list: Some((l, 0)), extra: None });
+                push(&mut frames, Frame { kind: Kind::Pat, depth: d, val_base: values.len(), list: Some((l, 0)), extra: None })?;
                 cur_t = b;
                 cur_d = d;
                 continue;
             }
             PNode::ConstValue { ty, bits } => {
-                frames.push(Frame { kind: Kind::ConstValue { bits }, depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::ConstValue { bits }, depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = ty;
                 cur_d = d;
                 continue;
@@ -615,22 +622,22 @@ fn import_iter<S: ClosureSource>(
                 binder_depth += 1;
                 let items = types.list(args)?;
                 if let Some(&first) = items.first() {
-                    frames.push(Frame {
+                    push(&mut frames, Frame {
                         kind: Kind::ExProj { trait_, name },
                         depth: d,
                         val_base,
                         list: Some((args, 1)),
                         extra: Some(term),
-                    });
+                    })?;
                     cur_t = first;
                 } else {
-                    frames.push(Frame {
+                    push(&mut frames, Frame {
                         kind: Kind::ExProj { trait_, name },
                         depth: d,
                         val_base,
                         list: None,
                         extra: None,
-                    });
+                    })?;
                     cur_t = term;
                 }
                 cur_d = d;
@@ -668,7 +675,7 @@ fn import_iter<S: ClosureSource>(
                 let items = types.list(l)?;
                 if let Some(&first) = items.first() {
                     binder_depth += u32::from(matches!(kind, Kind::FnPtr(_) | Kind::ExTrait(_)));
-                    frames.push(Frame { kind, depth: d, val_base, list: Some((l, 1)), extra: None });
+                    push(&mut frames, Frame { kind, depth: d, val_base, list: Some((l, 1)), extra: None })?;
                     cur_t = first;
                     cur_d = d;
                     continue;
@@ -686,7 +693,7 @@ fn import_iter<S: ClosureSource>(
             let Some(top) = frames.last_mut() else {
                 return Ok(val);
             };
-            values.push(val);
+            with alloc = alloc { values.try_push(val).map_err(|r| table_alloc(r.why))?; }
             if let Some((l, idx)) = top.list {
                 let items = types.list(l)?;
                 if let Some(&next_t) = items.get(idx) {
@@ -862,8 +869,12 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
         Ok(Some(ground.intern(n)?))
     }
 
-    let mut frames: Vec<Frame, Alloc<'_>> = Vec::new_in(cx.alloc());
-    let mut values: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.alloc());
+    let alloc = cx.alloc();
+    let mut frames = crate::scratch_vec::<Frame>(alloc);
+    let mut values = crate::scratch_vec::<PTy>(alloc);
+    let push = |frames: &mut Column<Frame>, frame| {
+        with alloc = alloc { frames.try_push(frame).map_err(|r| table_alloc(r.why)) }
+    };
     let mut cur_t = t;
     let mut cur_d = depth;
     let mut budget = MAX_INSTANCE_STEPS;
@@ -880,7 +891,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             TyView::Param(i) if keep == Keep::Owner => ground.intern(PNode::Param(i))?,
             TyView::ConstParam(i) if keep == Keep::Owner => ground.intern(PNode::ConstParam(i))?,
             TyView::Future(e, o, i) if keep == Keep::Owner => {
-                frames.push(Frame { kind: Kind::Future(e), depth: d, val_base: values.len(), list: None, extra: Some(i) });
+                push(&mut frames, Frame { kind: Kind::Future(e), depth: d, val_base: values.len(), list: None, extra: Some(i) })?;
                 cur_t = o;
                 cur_d = d;
                 continue;
@@ -896,44 +907,44 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             TyView::ExAuto(k) => ground.intern(PNode::ExAuto(k))?,
             TyView::Foreign(k) => ground.intern(PNode::Foreign(k))?,
             TyView::Ref(m, p) => {
-                frames.push(Frame { kind: Kind::Ref(m), depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::Ref(m), depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = p;
                 cur_d = d;
                 continue;
             }
             TyView::OutRef(p) => {
-                frames.push(Frame { kind: Kind::OutRef, depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::OutRef, depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = p;
                 cur_d = d;
                 continue;
             }
             TyView::Ptr(m, p) => {
-                frames.push(Frame { kind: Kind::Ptr(m), depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::Ptr(m), depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = p;
                 cur_d = d;
                 continue;
             }
             TyView::Array(e, n) => {
-                frames.push(Frame { kind: Kind::Array, depth: d, val_base: values.len(), list: None, extra: Some(n) });
+                push(&mut frames, Frame { kind: Kind::Array, depth: d, val_base: values.len(), list: None, extra: Some(n) })?;
                 cur_t = e;
                 cur_d = d;
                 continue;
             }
             TyView::Slice(e) => {
-                frames.push(Frame { kind: Kind::Slice, depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::Slice, depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = e;
                 cur_d = d;
                 continue;
             }
             TyView::Pat(b, l) => {
                 let n = cx.list_len(l);
-                frames.push(Frame { kind: Kind::Pat, depth: d, val_base: values.len(), list: Some((l, 0, n)), extra: None });
+                push(&mut frames, Frame { kind: Kind::Pat, depth: d, val_base: values.len(), list: Some((l, 0, n)), extra: None })?;
                 cur_t = b;
                 cur_d = d;
                 continue;
             }
             TyView::ConstValue { ty, bits } => {
-                frames.push(Frame { kind: Kind::ConstValue { bits }, depth: d, val_base: values.len(), list: None, extra: None });
+                push(&mut frames, Frame { kind: Kind::ConstValue { bits }, depth: d, val_base: values.len(), list: None, extra: None })?;
                 cur_t = ty;
                 cur_d = d;
                 continue;
@@ -968,7 +979,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
                 let n = cx.list_len(l);
                 if n > 0 {
                     let first = cx.list_get(l, 0);
-                    frames.push(Frame { kind, depth: d, val_base: values.len(), list: Some((l, 1, n)), extra: None });
+                    push(&mut frames, Frame { kind, depth: d, val_base: values.len(), list: Some((l, 1, n)), extra: None })?;
                     cur_t = first;
                     cur_d = d;
                     continue;
@@ -984,7 +995,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             let Some(top) = frames.last_mut() else {
                 return Ok(Some(val));
             };
-            values.push(val);
+            with alloc = alloc { values.try_push(val).map_err(|r| table_alloc(r.why))?; }
             if let Some((l, idx, n)) = top.list {
                 if idx < n {
                     top.list = Some((l, idx + 1, n));
@@ -1073,9 +1084,12 @@ pub(crate) fn header_args<'a>(
     h: &ImplHeader<'_>,
     subst: &[Ty],
     mut params: Option<&mut FreshRegions<'a>>,
-) -> Result<Vec<Ty, Alloc<'a>>, CheckError> {
+) -> Result<Guarded<'a, Column<Ty>>, CheckError> {
     let rest = h.types.list(h.trait_args.list())?;
-    let mut args = Vec::with_capacity_in(rest.len().min(INITIAL_CAPACITY_LIMIT) + 1, cx.alloc());
+    let mut args = Guarded::new(Column::<Ty>::new(), cx.alloc());
+    with alloc = cx.alloc() {
+        args.value_mut().try_reserve_exact(rest.len().min(INITIAL_CAPACITY_LIMIT) + 1).map_err(table_alloc)?;
+    }
     let mut path = BinderPath::new(0, cx.alloc());
     let columns = crate::regions::HeaderRegions::read(h)?;
     for (i, p) in core::iter::once(h.self_ty).chain(rest.iter().copied()).enumerate() {
@@ -1089,7 +1103,7 @@ pub(crate) fn header_args<'a>(
             )?,
             None => import(cx, &mut NoClosures, h.types, p, subst, 0)?,
         };
-        args.push(ty);
+        with alloc = cx.alloc() { args.value_mut().try_push(ty).map_err(|r| table_alloc(r.why))?; }
     }
     Ok(args)
 }
@@ -1101,7 +1115,7 @@ pub(crate) fn unify_header<'a>(
     cx: &mut InferCtxIn<'a, '_>,
     h: &ImplHeader<'_>,
     args: crate::ty::TyList,
-) -> Result<Option<(Vec<Ty, Alloc<'a>>, FreshRegions<'a>)>, CheckError> {
+) -> Result<Option<(Guarded<'a, Column<Ty>>, FreshRegions<'a>)>, CheckError> {
     let rest = h.types.list(h.trait_args.list())?;
     if cx.list_len(args).checked_sub(1) != Some(crate::table_index(rest.len())?) {
         return Ok(None);
@@ -1110,9 +1124,12 @@ pub(crate) fn unify_header<'a>(
     // A const parameter's argument is a const (the Reference, "Generic parameters"): each
     // generic gets a variable of the kind its header uses it as (walk AJ P1).
     let kinds = crate::impl_kinds::impl_var_kinds(h, alloc)?;
-    let mut fresh: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(kinds.len().min(INITIAL_CAPACITY_LIMIT), alloc);
-    for &k in kinds.iter() {
-        fresh.push(cx.fresh(k)?);
+    let mut fresh = Guarded::new(Column::<Ty>::new(), alloc);
+    with alloc = alloc {
+        fresh.value_mut().try_reserve_exact(kinds.len().min(INITIAL_CAPACITY_LIMIT)).map_err(table_alloc)?;
+        for &k in kinds.iter() {
+            fresh.value_mut().try_push(cx.fresh(k)?).map_err(|r| table_alloc(r.why))?;
+        }
     }
     let mut params = FreshRegions::new(cx);
     let header = header_args(cx, h, &fresh, Some(&mut params))?;
@@ -1364,8 +1381,8 @@ pub(crate) fn select_owning_owner<W: World>(
 /// specialization ancestors (each applies wherever it does, being more general), which an
 /// item the selected impl does not define is inherited from ([`resolve_in`]).
 struct Holding<'x> {
-    impls: Vec<ItemKey, Alloc<'x>>,
-    args: Vec<crate::ty::TyList, Alloc<'x>>,
+    impls: Guarded<'x, Column<ItemKey>>,
+    args: Guarded<'x, Column<crate::ty::TyList>>,
     chosen: usize,
 }
 
@@ -1406,9 +1423,9 @@ fn holding_owning<'x, W: World>(
     // Every holding impl, in selection order, with its arguments in `cx` (walk AJ P9: the
     // pinned alloc's `min_specialization` pairs, `impl<T: Display + ?Sized> ToString for T`
     // beside `impl ToString for str`, both hold at `str`).
-    let mut holding: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
-    let mut holding_args: Vec<crate::ty::TyList, Alloc<'_>> = Vec::new_in(cx.alloc());
-    let mut candidates: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
+    let mut holding = Guarded::new(Column::<ItemKey>::new(), cx.alloc());
+    let mut holding_args = Guarded::new(Column::<crate::ty::TyList>::new(), cx.alloc());
+    let mut candidates = crate::scratch_vec::<ItemKey>(cx.alloc());
     let mut empty = true;
     for b in impl_buckets(shape) {
         let bucket = reads.impls_of(trait_, b)?;
@@ -1422,8 +1439,10 @@ fn holding_owning<'x, W: World>(
     }
     for imp in unique_impls(&candidates, &[], cx.alloc()) {
         if let Some(impl_args) = try_impl(cx, reads, imp, trait_, goal_args, &mut proof)? {
-            holding.push(imp);
-            holding_args.push(impl_args);
+            with alloc = cx.alloc() {
+                holding.value_mut().try_push(imp).map_err(|r| table_alloc(r.why))?;
+                holding_args.value_mut().try_push(impl_args).map_err(|r| table_alloc(r.why))?;
+            }
         }
     }
     if holding.is_empty() {

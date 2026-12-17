@@ -1,21 +1,32 @@
 //! Publication boundary between verification and execution. Unchanged executable bodies
 //! borrow both records. Compaction builds a new pair before replacing either original.
 
-use blaze_own::{Alloc, Box, Vec};
+use blaze_own::{Alloc, DropWith};
+use blaze_own::cap::{Box, Vec};
 use crate::zir::{Guarded, TypeckBody};
 use crate::{BodyView, CheckError, Checked, ExprId, FnMode, Malformed, PTys, PatId, StmtId};
 
 mod metadata;
 mod nodes;
 
-struct Remap<'a> {
-    exprs: Vec<Option<ExprId>, Alloc<'a>>,
-    pats: Vec<Option<PatId>, Alloc<'a>>,
-    stmts: Vec<Option<StmtId>, Alloc<'a>>,
-    units: Vec<ExprId, Alloc<'a>>,
+#[blaze::linear]
+struct Remap {
+    exprs: Vec<Option<ExprId>>,
+    pats: Vec<Option<PatId>>,
+    stmts: Vec<Option<StmtId>>,
+    units: Vec<ExprId>,
 }
 
-impl Remap<'_> {
+impl DropWith<Alloc<'_>> for Remap {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.exprs.drop_with(alloc);
+        self.pats.drop_with(alloc);
+        self.stmts.drop_with(alloc);
+        self.units.drop_with(alloc);
+    }
+}
+
+impl Remap {
     fn expr(&self, id: ExprId) -> Result<Option<ExprId>, CheckError> {
         self.exprs.get(id.ix()).copied().ok_or(CheckError::Malformed(Malformed::Expr(id)))
     }
@@ -43,13 +54,13 @@ pub struct VerificationBody<'a> {
 struct Compact<'a> {
     body: Guarded<'a, TypeckBody>,
     checked: Checked<'a>,
-    ids: Remap<'a>,
+    ids: Guarded<'a, Remap>,
 }
 
 /// Evidence that both columns have crossed the execution boundary together.
 pub struct CheckedExecBody<'a> {
     source: VerificationBody<'a>,
-    compact: Option<Box<Compact<'a>, Alloc<'a>>>,
+    compact: Option<Guarded<'a, Box<Compact<'a>>>>,
 }
 
 fn valid_source(body: &BodyView<'_>) -> bool {
@@ -136,7 +147,10 @@ pub fn project_exec<'a>(
     let rows = compact(body, checked, None)?;
     Ok(Some(CheckedExecBody {
         source: VerificationBody { body: *body, checked },
-        compact: rows.map(|pair| Box::new_in(pair, alloc)),
+        compact: match rows {
+            Some(pair) => Some(Guarded::new(Box::try_new(pair).map_err(|r| crate::error::table_alloc(r.why))?, alloc)),
+            None => None,
+        },
     }))
 }
 

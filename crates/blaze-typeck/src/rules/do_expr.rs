@@ -12,12 +12,12 @@
 //!    movable across worker threads. Violations emit `TypedFinding::LocalBorrowAcrossDo`
 //!    (lint `"local-borrow-across-do"`).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::body::{Expr, Pat, RhsEvaluation, Stmt, UnOp, rhs_evaluation};
 use crate::columns::AdjustKind;
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, Name, PatId, Range, ScopeId};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PNode;
@@ -46,17 +46,39 @@ struct BorrowEdge {
 }
 
 /// Saved branch join accumulator for `if` / `match` / `let-else` in the iterative walk.
-struct BranchJoinState<'a> {
+#[blaze::linear]
+struct BranchJoinState {
     /// Snapshot of `state` before the branches ran.
-    before: Vec<BorrowEdge, Alloc<'a>>,
+    before: Vec<BorrowEdge>,
     /// Union of exit states from all completed branches so far.
-    joined: Vec<BorrowEdge, Alloc<'a>>,
+    joined: Vec<BorrowEdge>,
     /// Union of borrowed locals returned as the value of completed branches so far.
-    result_locals: Vec<PatId, Alloc<'a>>,
+    result_locals: Vec<PatId>,
     /// Borrowed locals carried by a `match` scrutinee (empty for `if` / `let-else`).
-    scrutinee_locals: Vec<PatId, Alloc<'a>>,
+    scrutinee_locals: Vec<PatId>,
     /// Whether at least one branch has completed into `joined`.
     any_done: bool,
+}
+
+impl DropWith<Alloc<'_>> for BranchJoinState {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.before.drop_with(alloc);
+        self.joined.drop_with(alloc);
+        self.result_locals.drop_with(alloc);
+        self.scrutinee_locals.drop_with(alloc);
+    }
+}
+
+impl BranchJoinState {
+    fn new() -> Self {
+        Self {
+            before: Vec::new(),
+            joined: Vec::new(),
+            result_locals: Vec::new(),
+            scrutinee_locals: Vec::new(),
+            any_done: false,
+        }
+    }
 }
 
 /// Iterative work-stack step for [`Machine::local_borrow_across_do`] (rule 18: no recursion).
@@ -173,29 +195,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         let alloc = self.alloc;
-        let pat_count = self.body.pats.len();
-        let mut local_names: Vec<Option<Name>, Alloc<'a>> =
-            Vec::with_capacity_in(pat_count.min(super::MAX_INITIAL_CAPACITY), alloc);
+        let mut local_names = crate::scratch_vec::<Option<Name>>(alloc);
         for &pat in self.body.pats.iter() {
-            local_names.push(if let Pat::Bind { name, .. } = pat { Some(name) } else { None });
+            with alloc = alloc { local_names.try_push(if let Pat::Bind { name, .. } = pat { Some(name) } else { None }) }.map_err(|r| table_alloc(r.why))?;
         }
 
         // Check the root body and any nested closure/async bodies that contain `.do` independently
         // (each closure/async block is its own suspension scope).
-        let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        roots.push(self.body.root);
+        let mut roots = crate::scratch_vec::<ExprId>(alloc);
+        with alloc = alloc { roots.try_push(self.body.root) }.map_err(|r| table_alloc(r.why))?;
         self.expr_buckets.try_for_each_pair_sorted(
             ExprArchetype::Closure,
             ExprArchetype::AsyncBlock,
             |e| -> Result<(), CheckError> {
                 if let Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } = self.body.expr(e)? {
-                    roots.push(body);
+                    with alloc = alloc { roots.try_push(body) }.map_err(|r| table_alloc(r.why))?;
                 }
                 Ok(())
             },
         )?;
 
-        let mut emitted: Vec<(Name, Range), Alloc<'a>> = Vec::new_in(alloc);
+        let mut emitted = crate::scratch_vec::<(Name, Range)>(alloc);
         for &root in roots.iter() {
             self.check_scope_borrows_across_do(root, &local_names, &mut emitted)?;
         }
@@ -206,23 +226,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         &mut self,
         root: ExprId,
         local_names: &[Option<Name>],
-        emitted: &mut Vec<(Name, Range), Alloc<'a>>,
+        emitted: &mut Vec<(Name, Range)>,
     ) -> Result<(), Stop> {
         let alloc = self.alloc;
         let step_limit = 16usize
             .saturating_mul(self.body.exprs.len().saturating_add(self.body.stmts.len()).saturating_add(self.body.pats.len()))
             .saturating_add(128);
 
-        let mut steps: Vec<Step, Alloc<'a>> = Vec::new_in(alloc);
-        let mut state: Vec<BorrowEdge, Alloc<'a>> = Vec::new_in(alloc);
-        let mut val_pool: Vec<PatId, Alloc<'a>> = Vec::new_in(alloc);
-        let mut val_marks: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-        let mut joins: Vec<BranchJoinState<'a>, Alloc<'a>> = Vec::new_in(alloc);
-        let mut loop_saves: Vec<Vec<BorrowEdge, Alloc<'a>>, Alloc<'a>> = Vec::new_in(alloc);
-        let mut defer_scopes: Vec<Vec<ExprId, Alloc<'a>>, Alloc<'a>> = Vec::new_in(alloc);
+        let mut steps = crate::scratch_vec::<Step>(alloc);
+        let mut state = crate::scratch_vec::<BorrowEdge>(alloc);
+        let mut val_pool = crate::scratch_vec::<PatId>(alloc);
+        let mut val_marks = crate::scratch_vec::<usize>(alloc);
+        let mut joins = crate::guard_nested_vec(Vec::<BranchJoinState>::new(), alloc);
+        let mut loop_saves = crate::guard_nested_vec(Vec::<Vec<BorrowEdge>>::new(), alloc);
+        let mut defer_scopes = crate::guard_nested_vec(Vec::<Vec<ExprId>>::new(), alloc);
         let mut ticks: usize = 0;
 
-        steps.push(Step::Eval { expr: root, as_place_write: false });
+        with alloc = alloc { steps.try_push(Step::Eval { expr: root, as_place_write: false }) }.map_err(|r| table_alloc(r.why))?;
 
         while let Some(step) = steps.pop() {
             if ticks >= step_limit || steps.len() >= step_limit - ticks {
@@ -231,7 +251,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             ticks += 1;
             match step {
                 Step::PushEmpty => {
-                    val_marks.push(val_pool.len());
+                    with alloc = alloc { val_marks.try_push(val_pool.len()) }.map_err(|r| table_alloc(r.why))?;
                 }
                 Step::Discard => {
                     if let Some(mark) = val_marks.pop() {
@@ -241,7 +261,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Step::Combine { expr, count, check_ty } => {
                     let count = crate::u32_to_usize(count);
                     if count == 0 {
-                        val_marks.push(val_pool.len());
+                        with alloc = alloc { val_marks.try_push(val_pool.len()) }.map_err(|r| table_alloc(r.why))?;
                         continue;
                     }
                     let malformed = CheckError::Malformed(crate::error::Malformed::Expr(expr));
@@ -258,7 +278,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let base = val_marks.last().copied().unwrap_or(val_pool.len());
                     if let Some(root_local) = self.place_root_local(operand)? {
                         if !val_pool.get(base..).is_some_and(|s| s.contains(&root_local)) {
-                            val_pool.push(root_local);
+                            with alloc = alloc { val_pool.try_push(root_local) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                     dedup_tail(&mut val_pool, base);
@@ -269,24 +289,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // local borrow stored inside `operand` itself (`BorrowReq { p: &x }.do`).
                     let at = self.range_of(At::Expr(expr));
                     for &local in val_pool.iter() {
-                        self.emit_local_borrow(local, local_names, at, emitted);
+                        self.emit_local_borrow(local, local_names, at, emitted)?;
                     }
                     // Pop `operand`'s result slice and push empty result for `.do`.
                     if let Some(mark) = val_marks.pop() {
                         val_pool.truncate(mark);
                     }
-                    val_marks.push(val_pool.len());
+                    with alloc = alloc { val_marks.try_push(val_pool.len()) }.map_err(|r| table_alloc(r.why))?;
                     // Every active binding borrow in `state` has now crossed a suspension point.
                     for edge in state.iter_mut() {
                         edge.crossed_do = true;
                     }
                 }
                 Step::FinishLet { pat, init } => {
-                    let mut init_locals: Vec<PatId, Alloc<'a>> = Vec::new_in(alloc);
+                    let mut init_locals = crate::scratch_vec::<PatId>(alloc);
                     if init.is_some() {
                         if let Some(mark) = val_marks.pop() {
                             if let Some(slice) = val_pool.get(mark..) {
-                                init_locals.extend_from_slice(slice);
+                                with alloc = alloc { init_locals.try_extend_from_slice(slice) }.map_err(table_alloc)?;
                             }
                             val_pool.truncate(mark);
                         }
@@ -299,20 +319,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Step::LetElse { pat, init, else_ } => {
                     let join_idx = joins.len();
-                    joins.push(BranchJoinState {
-                        before: Vec::new_in(alloc),
-                        joined: Vec::new_in(alloc),
-                        result_locals: Vec::new_in(alloc),
-                        scrutinee_locals: Vec::new_in(alloc),
-                        any_done: false,
-                    });
-                    steps.push(Step::FinishLet { pat, init });
-                    steps.push(Step::BranchRestore { join_idx, restore_scrutinee: init.is_some() });
-                    steps.push(Step::Discard);
-                    steps.push(Step::Eval { expr: else_, as_place_write: false });
-                    steps.push(Step::BranchSnapshot { join_idx, capture_scrutinee: init.is_some() });
+                    crate::push_linear(&mut joins, BranchJoinState::new(), alloc)?;
+                    with alloc = alloc { steps.try_push(Step::FinishLet { pat, init }) }.map_err(|r| table_alloc(r.why))?;
+                    with alloc = alloc { steps.try_push(Step::BranchRestore { join_idx, restore_scrutinee: init.is_some() }) }.map_err(|r| table_alloc(r.why))?;
+                    with alloc = alloc { steps.try_push(Step::Discard) }.map_err(|r| table_alloc(r.why))?;
+                    with alloc = alloc { steps.try_push(Step::Eval { expr: else_, as_place_write: false }) }.map_err(|r| table_alloc(r.why))?;
+                    with alloc = alloc { steps.try_push(Step::BranchSnapshot { join_idx, capture_scrutinee: init.is_some() }) }.map_err(|r| table_alloc(r.why))?;
                     if let Some(init_e) = init {
-                        steps.push(Step::Eval { expr: init_e, as_place_write: false });
+                        with alloc = alloc { steps.try_push(Step::Eval { expr: init_e, as_place_write: false }) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 Step::FinishAssign { lhs } => {
@@ -321,25 +335,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let rhs_mark = val_marks.pop().ok_or(malformed)?;
                     let rhs_locals = val_pool.get(rhs_mark..lhs_mark).ok_or(malformed)?;
                     if let Some(p) = self.plain_local(lhs)? {
-                        state.retain(|edge| edge.holder != p);
+                        state.retain_mut(|edge| edge.holder != p);
                         if self.ty_may_borrow(self.checked_local_ty(p)?)? {
                             for &local in rhs_locals.iter() {
-                                push_edge(&mut state, BorrowEdge { holder: p, local, crossed_do: false });
+                                push_edge(&mut state, BorrowEdge { holder: p, local, crossed_do: false }, alloc)?;
                             }
                         }
                     }
                     val_pool.truncate(rhs_mark);
-                    val_marks.push(rhs_mark);
+                    with alloc = alloc { val_marks.try_push(rhs_mark) }.map_err(|r| table_alloc(r.why))?;
                 }
                 Step::BranchSnapshot { join_idx, capture_scrutinee } => {
                     if let Some(j) = joins.get_mut(join_idx) {
                         j.before.clear();
-                        j.before.extend_from_slice(&state);
+                        with alloc = alloc { j.before.try_extend_from_slice(&state) }.map_err(table_alloc)?;
                         if capture_scrutinee {
                             j.scrutinee_locals.clear();
                             if let Some(mark) = val_marks.pop() {
                                 if let Some(slice) = val_pool.get(mark..) {
-                                    j.scrutinee_locals.extend_from_slice(slice);
+                                    with alloc = alloc { j.scrutinee_locals.try_extend_from_slice(slice) }.map_err(table_alloc)?;
                                 }
                                 val_pool.truncate(mark);
                             }
@@ -348,16 +362,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Step::BindArmPat { pat, scrutinee, join_idx } => {
                     let scrutinee_root = self.place_root_local(scrutinee)?;
-                    let mut locals: Vec<PatId, Alloc<'a>> = Vec::new_in(alloc);
-                    if let Some(j) = joins.get(join_idx) {
-                        locals.extend_from_slice(&j.scrutinee_locals);
-                    }
-                    self.bind_pat_borrows(pat, &locals, scrutinee_root, &mut state)?;
+                    let join = joins.get(join_idx).ok_or(CheckError::Malformed(crate::error::Malformed::Expr(scrutinee)))?;
+                    self.bind_pat_borrows(pat, &join.scrutinee_locals, scrutinee_root, &mut state)?;
                 }
                 Step::BranchStart { join_idx } => {
                     state.clear();
                     if let Some(j) = joins.get(join_idx) {
-                        state.extend_from_slice(&j.before);
+                        with alloc = alloc { state.try_extend_from_slice(&j.before) }.map_err(table_alloc)?;
                     }
                 }
                 Step::BranchEnd { join_idx } => {
@@ -365,47 +376,49 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if let Some(mark) = val_marks.pop() {
                             for &local in val_pool.get(mark..).unwrap_or(&[]) {
                                 if !j.result_locals.contains(&local) {
-                                    j.result_locals.push(local);
+                                    with alloc = alloc { j.result_locals.try_push(local) }.map_err(|r| table_alloc(r.why))?;
                                 }
                             }
                             val_pool.truncate(mark);
                         }
                         if !j.any_done {
                             j.joined.clear();
-                            j.joined.extend_from_slice(&state);
+                            with alloc = alloc { j.joined.try_extend_from_slice(&state) }.map_err(table_alloc)?;
                             j.any_done = true;
                         } else {
-                            merge_states(&mut j.joined, &state);
+                            merge_states(&mut j.joined, &state, alloc)?;
                         }
                     }
                 }
                 Step::BranchRestore { join_idx, restore_scrutinee } => {
                     let j = joins.pop().ok_or(CheckError::Malformed(crate::error::Malformed::Expr(root)))?;
+                    let j = LinearGuard::new(j, |j| j.drop_with(alloc));
                     if joins.len() != join_idx {
                         return Err(CheckError::Malformed(crate::error::Malformed::Expr(root)).into());
                     }
                     state.clear();
-                    state.extend_from_slice(&j.before);
+                    with alloc = alloc { state.try_extend_from_slice(&j.before) }.map_err(table_alloc)?;
                     if restore_scrutinee {
-                        val_marks.push(val_pool.len());
-                        val_pool.extend_from_slice(&j.scrutinee_locals);
+                        with alloc = alloc { val_marks.try_push(val_pool.len()) }.map_err(|r| table_alloc(r.why))?;
+                        with alloc = alloc { val_pool.try_extend_from_slice(&j.scrutinee_locals) }.map_err(table_alloc)?;
                     }
                 }
                 Step::BranchFinish { expr, join_idx } => {
                     let j = joins.pop().ok_or(CheckError::Malformed(crate::error::Malformed::Expr(expr)))?;
+                    let j = LinearGuard::new(j, |j| j.drop_with(alloc));
                     if joins.len() != join_idx {
                         return Err(CheckError::Malformed(crate::error::Malformed::Expr(expr)).into());
                     }
                     state.clear();
                     if j.any_done {
-                        state.extend_from_slice(&j.joined);
+                        with alloc = alloc { state.try_extend_from_slice(&j.joined) }.map_err(table_alloc)?;
                     } else {
-                        state.extend_from_slice(&j.before);
+                        with alloc = alloc { state.try_extend_from_slice(&j.before) }.map_err(table_alloc)?;
                     }
                     let base = val_pool.len();
-                    val_marks.push(base);
+                    with alloc = alloc { val_marks.try_push(base) }.map_err(|r| table_alloc(r.why))?;
                     if self.ty_may_borrow(self.checked_expr_ty(expr)?)? {
-                        val_pool.extend_from_slice(&j.result_locals);
+                        with alloc = alloc { val_pool.try_extend_from_slice(&j.result_locals) }.map_err(table_alloc)?;
                     }
                 }
                 Step::LoopAfter { body, saved_idx, remaining } => {
@@ -418,30 +431,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     };
                     // Joining only adds edges or changes crossed_do from false to true.
                     let before = (pre.len(), pre.iter().filter(|edge| edge.crossed_do).count());
-                    merge_states(pre, &state);
+                    merge_states(pre, &state, alloc)?;
                     let after = (pre.len(), pre.iter().filter(|edge| edge.crossed_do).count());
                     state.clear();
-                    state.extend_from_slice(pre);
+                    with alloc = alloc { state.try_extend_from_slice(pre) }.map_err(table_alloc)?;
                     if before != after {
                         let remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
-                        steps.push(Step::LoopAfter { body, saved_idx, remaining });
-                        steps.push(Step::Eval { expr: body, as_place_write: false });
+                        with alloc = alloc { steps.try_push(Step::LoopAfter { body, saved_idx, remaining }) }.map_err(|r| table_alloc(r.why))?;
+                        with alloc = alloc { steps.try_push(Step::Eval { expr: body, as_place_write: false }) }.map_err(|r| table_alloc(r.why))?;
                     } else {
-                        let _ = loop_saves.pop();
-                        val_marks.push(val_pool.len());
+                        loop_saves.pop().ok_or(CheckError::Malformed(crate::error::Malformed::Expr(body)))?.drop_with(alloc);
+                        with alloc = alloc { val_marks.try_push(val_pool.len()) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 Step::BlockExitDefers { defer_idx } => {
                     let scope_defers =
                         defer_scopes.pop().ok_or(CheckError::Malformed(crate::error::Malformed::Expr(root)))?;
+                    let scope_defers = LinearGuard::new(scope_defers, |v| v.drop_with(alloc));
                     if defer_scopes.len() != defer_idx {
                         return Err(CheckError::Malformed(crate::error::Malformed::Expr(root)).into());
                     }
                     // Push in registration order onto the LIFO work stack so later `defer` blocks
                     // execute first (LIFO scope-exit semantics).
                     for &body in scope_defers.iter() {
-                        steps.push(Step::Discard);
-                        steps.push(Step::Eval { expr: body, as_place_write: false });
+                        with alloc = alloc { steps.try_push(Step::Discard) }.map_err(|r| table_alloc(r.why))?;
+                        with alloc = alloc { steps.try_push(Step::Eval { expr: body, as_place_write: false }) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 Step::Eval { expr, as_place_write } => {
@@ -470,15 +484,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         as_place_write: bool,
         local_names: &[Option<Name>],
         state: &[BorrowEdge],
-        steps: &mut Vec<Step, Alloc<'a>>,
-        val_pool: &mut Vec<PatId, Alloc<'a>>,
-        val_marks: &mut Vec<usize, Alloc<'a>>,
-        joins: &mut Vec<BranchJoinState<'a>, Alloc<'a>>,
-        loop_saves: &mut Vec<Vec<BorrowEdge, Alloc<'a>>, Alloc<'a>>,
-        defer_scopes: &mut Vec<Vec<ExprId, Alloc<'a>>, Alloc<'a>>,
-        emitted: &mut Vec<(Name, Range), Alloc<'a>>,
+        steps: &mut Vec<Step>,
+        val_pool: &mut Vec<PatId>,
+        val_marks: &mut Vec<usize>,
+        joins: &mut Vec<BranchJoinState>,
+        loop_saves: &mut Vec<Vec<BorrowEdge>>,
+        defer_scopes: &mut Vec<Vec<ExprId>>,
+        emitted: &mut Vec<(Name, Range)>,
     ) -> Result<(), Stop> {
         let alloc = self.alloc;
+        let mut schedule = |step| {
+            with alloc = alloc { steps.try_push(step) }.map_err(|r| table_alloc(r.why))
+        };
         let mut node = self.body.expr(e)?;
         // Both lazy operators join the RHS exit with the skipped path after the LHS.
         // This walk tracks borrows independently of which boolean value takes the branch.
@@ -511,60 +528,60 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             | Expr::Closure { .. }
             | Expr::AsyncBlock { .. }
             | Expr::ConstBlock { .. } => {
-                val_marks.push(val_pool.len());
+                with alloc = alloc { val_marks.try_push(val_pool.len()) }.map_err(|r| table_alloc(r.why))?;
             }
             Expr::Local(p) => {
                 let base = val_pool.len();
-                val_marks.push(base);
+                with alloc = alloc { val_marks.try_push(base) }.map_err(|r| table_alloc(r.why))?;
                 if !as_place_write {
                     let at = self.range_of(At::Expr(e));
                     for edge in state.iter() {
                         if edge.holder == p {
                             if edge.crossed_do {
-                                self.emit_local_borrow(edge.local, local_names, at, emitted);
+                                self.emit_local_borrow(edge.local, local_names, at, emitted)?;
                             }
                             if !val_pool.get(base..).is_some_and(|s| s.contains(&edge.local)) {
-                                val_pool.push(edge.local);
+                                with alloc = alloc { val_pool.try_push(edge.local) }.map_err(|r| table_alloc(r.why))?;
                             }
                         }
                     }
                     if let Some(rl) = autoref_local {
                         if !val_pool.get(base..).is_some_and(|s| s.contains(&rl)) {
-                            val_pool.push(rl);
+                            with alloc = alloc { val_pool.try_push(rl) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                 }
             }
             Expr::Paren(inner) => {
                 if autoref_local.is_some() {
-                    steps.push(Step::FinishRef { operand: e });
+                    schedule(Step::FinishRef { operand: e })?;
                 }
-                steps.push(Step::Eval { expr: inner, as_place_write });
+                schedule(Step::Eval { expr: inner, as_place_write })?;
             }
             Expr::Block { stmts, tail, .. } => {
                 let stmt_ids = self.body.stmt_list(stmts)?;
                 let defer_idx = defer_scopes.len();
-                defer_scopes.push(Vec::new_in(alloc));
-                steps.push(Step::BlockExitDefers { defer_idx });
+                crate::push_linear(defer_scopes, Vec::new(), alloc)?;
+                schedule(Step::BlockExitDefers { defer_idx })?;
                 match tail {
-                    Some(t) => steps.push(Step::Eval { expr: t, as_place_write: false }),
-                    None => steps.push(Step::PushEmpty),
+                    Some(t) => schedule(Step::Eval { expr: t, as_place_write: false })?,
+                    None => schedule(Step::PushEmpty)?,
                 }
                 for &s in stmt_ids.iter().rev() {
                     match self.body.stmt(s)? {
                         Stmt::Let { pat, init, else_, .. } => {
                             if let Some(el) = else_ {
-                                steps.push(Step::LetElse { pat, init, else_: el });
+                                schedule(Step::LetElse { pat, init, else_: el })?;
                             } else {
-                                steps.push(Step::FinishLet { pat, init });
+                                schedule(Step::FinishLet { pat, init })?;
                                 if let Some(init_e) = init {
-                                    steps.push(Step::Eval { expr: init_e, as_place_write: false });
+                                    schedule(Step::Eval { expr: init_e, as_place_write: false })?;
                                 }
                             }
                         }
                         Stmt::Expr { expr, .. } => {
-                            steps.push(Step::Discard);
-                            steps.push(Step::Eval { expr, as_place_write: false });
+                            schedule(Step::Discard)?;
+                            schedule(Step::Eval { expr, as_place_write: false })?;
                         }
                         Stmt::Item => {}
                     }
@@ -572,182 +589,170 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Expr::If { cond, then, else_ } => {
                 let join_idx = joins.len();
-                joins.push(BranchJoinState {
-                    before: Vec::new_in(alloc),
-                    joined: Vec::new_in(alloc),
-                    result_locals: Vec::new_in(alloc),
-                    scrutinee_locals: Vec::new_in(alloc),
-                    any_done: false,
-                });
-                steps.push(Step::BranchFinish { expr: e, join_idx });
+                crate::push_linear(joins, BranchJoinState::new(), alloc)?;
+                schedule(Step::BranchFinish { expr: e, join_idx })?;
                 if let Some(el) = else_ {
-                    steps.push(Step::BranchEnd { join_idx });
-                    steps.push(Step::Eval { expr: el, as_place_write: false });
-                    steps.push(Step::BranchStart { join_idx });
+                    schedule(Step::BranchEnd { join_idx })?;
+                    schedule(Step::Eval { expr: el, as_place_write: false })?;
+                    schedule(Step::BranchStart { join_idx })?;
                 } else {
                     // Implicit empty `else` preserves the post-`cond` state as one exit path.
-                    steps.push(Step::BranchEnd { join_idx });
-                    steps.push(Step::PushEmpty);
-                    steps.push(Step::BranchStart { join_idx });
+                    schedule(Step::BranchEnd { join_idx })?;
+                    schedule(Step::PushEmpty)?;
+                    schedule(Step::BranchStart { join_idx })?;
                 }
-                steps.push(Step::BranchEnd { join_idx });
-                steps.push(Step::Eval { expr: then, as_place_write: false });
-                steps.push(Step::BranchStart { join_idx });
-                steps.push(Step::BranchSnapshot { join_idx, capture_scrutinee: false });
-                steps.push(Step::Discard);
-                steps.push(Step::Eval { expr: cond, as_place_write: false });
+                schedule(Step::BranchEnd { join_idx })?;
+                schedule(Step::Eval { expr: then, as_place_write: false })?;
+                schedule(Step::BranchStart { join_idx })?;
+                schedule(Step::BranchSnapshot { join_idx, capture_scrutinee: false })?;
+                schedule(Step::Discard)?;
+                schedule(Step::Eval { expr: cond, as_place_write: false })?;
             }
             Expr::Let { pat, init } => {
-                steps.push(Step::PushEmpty);
-                steps.push(Step::FinishLet { pat, init: Some(init) });
-                steps.push(Step::Eval { expr: init, as_place_write: false });
+                schedule(Step::PushEmpty)?;
+                schedule(Step::FinishLet { pat, init: Some(init) })?;
+                schedule(Step::Eval { expr: init, as_place_write: false })?;
             }
             Expr::Match { scrutinee, arms } => {
                 let arm_list = self.body.arm_list(arms)?;
                 let join_idx = joins.len();
-                joins.push(BranchJoinState {
-                    before: Vec::new_in(alloc),
-                    joined: Vec::new_in(alloc),
-                    result_locals: Vec::new_in(alloc),
-                    scrutinee_locals: Vec::new_in(alloc),
-                    any_done: false,
-                });
-                steps.push(Step::BranchFinish { expr: e, join_idx });
+                crate::push_linear(joins, BranchJoinState::new(), alloc)?;
+                schedule(Step::BranchFinish { expr: e, join_idx })?;
                 for arm in arm_list.iter().rev() {
-                    steps.push(Step::BranchEnd { join_idx });
-                    steps.push(Step::Eval { expr: arm.body, as_place_write: false });
+                    schedule(Step::BranchEnd { join_idx })?;
+                    schedule(Step::Eval { expr: arm.body, as_place_write: false })?;
                     if let Some(g) = arm.guard {
-                        steps.push(Step::Discard);
-                        steps.push(Step::Eval { expr: g, as_place_write: false });
+                        schedule(Step::Discard)?;
+                        schedule(Step::Eval { expr: g, as_place_write: false })?;
                     }
-                    steps.push(Step::BindArmPat { pat: arm.pat, scrutinee, join_idx });
-                    steps.push(Step::BranchStart { join_idx });
+                    schedule(Step::BindArmPat { pat: arm.pat, scrutinee, join_idx })?;
+                    schedule(Step::BranchStart { join_idx })?;
                 }
-                steps.push(Step::BranchSnapshot { join_idx, capture_scrutinee: true });
-                steps.push(Step::Eval { expr: scrutinee, as_place_write: false });
+                schedule(Step::BranchSnapshot { join_idx, capture_scrutinee: true })?;
+                schedule(Step::Eval { expr: scrutinee, as_place_write: false })?;
             }
             Expr::Loop { body } => {
                 let saved_idx = loop_saves.len();
-                let mut saved = Vec::with_capacity_in(state.len().min(super::MAX_INITIAL_CAPACITY), alloc);
-                saved.extend_from_slice(state);
-                loop_saves.push(saved);
-                steps.push(Step::LoopAfter { body, saved_idx, remaining: MOST_LOOP_REWALKS });
-                steps.push(Step::Eval { expr: body, as_place_write: false });
+                let mut saved = crate::scratch_vec::<BorrowEdge>(alloc);
+                with alloc = alloc { saved.try_extend_from_slice(state) }.map_err(table_alloc)?;
+                crate::push_linear(loop_saves, LinearGuard::dismiss(saved), alloc)?;
+                schedule(Step::LoopAfter { body, saved_idx, remaining: MOST_LOOP_REWALKS })?;
+                schedule(Step::Eval { expr: body, as_place_write: false })?;
             }
             Expr::Break { value, .. } | Expr::Return { value } => {
                 if let Some(v) = value {
-                    steps.push(Step::Combine { expr: e, count: 1, check_ty: true });
-                    steps.push(Step::Eval { expr: v, as_place_write: false });
+                    schedule(Step::Combine { expr: e, count: 1, check_ty: true })?;
+                    schedule(Step::Eval { expr: v, as_place_write: false })?;
                 } else {
-                    val_marks.push(val_pool.len());
+                    with alloc = alloc { val_marks.try_push(val_pool.len()) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
             Expr::Become { value } => {
-                steps.push(Step::Combine { expr: e, count: 1, check_ty: true });
-                steps.push(Step::Eval { expr: value, as_place_write: false });
+                schedule(Step::Combine { expr: e, count: 1, check_ty: true })?;
+                schedule(Step::Eval { expr: value, as_place_write: false })?;
             }
             Expr::Call { callee, args } => {
                 let arg_list = self.body.expr_list(args)?;
                 let count = args.len.checked_add(1).ok_or(CheckError::Limit(Limit::Steps))?;
-                steps.push(Step::Combine { expr: e, count, check_ty: true });
+                schedule(Step::Combine { expr: e, count, check_ty: true })?;
                 for &a in arg_list.iter().rev() {
-                    steps.push(Step::Eval { expr: a, as_place_write: false });
+                    schedule(Step::Eval { expr: a, as_place_write: false })?;
                 }
-                steps.push(Step::Eval { expr: callee, as_place_write: false });
+                schedule(Step::Eval { expr: callee, as_place_write: false })?;
             }
             Expr::MethodCall { receiver, args, .. } => {
                 let arg_list = self.body.expr_list(args)?;
                 let count = args.len.checked_add(1).ok_or(CheckError::Limit(Limit::Steps))?;
-                steps.push(Step::Combine { expr: e, count, check_ty: true });
+                schedule(Step::Combine { expr: e, count, check_ty: true })?;
                 for &a in arg_list.iter().rev() {
-                    steps.push(Step::Eval { expr: a, as_place_write: false });
+                    schedule(Step::Eval { expr: a, as_place_write: false })?;
                 }
-                steps.push(Step::Eval { expr: receiver, as_place_write: false });
+                schedule(Step::Eval { expr: receiver, as_place_write: false })?;
             }
             Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
                 if autoref_local.is_some() {
-                    steps.push(Step::FinishRef { operand: e });
+                    schedule(Step::FinishRef { operand: e })?;
                 }
-                steps.push(Step::Combine { expr: e, count: 1, check_ty: !as_place_write });
-                steps.push(Step::Eval { expr: base, as_place_write });
+                schedule(Step::Combine { expr: e, count: 1, check_ty: !as_place_write })?;
+                schedule(Step::Eval { expr: base, as_place_write })?;
             }
             Expr::Unary { op, operand } => {
                 // `*r = val` reads `r` even when `*r` is the LHS of an assignment.
                 let inner_write = as_place_write && op != UnOp::Deref;
-                steps.push(Step::Combine { expr: e, count: 1, check_ty: true });
-                steps.push(Step::Eval { expr: operand, as_place_write: inner_write });
+                schedule(Step::Combine { expr: e, count: 1, check_ty: true })?;
+                schedule(Step::Eval { expr: operand, as_place_write: inner_write })?;
             }
             Expr::Binary { lhs, rhs, .. } | Expr::AssignOp { lhs, rhs, .. } => {
-                steps.push(Step::Combine { expr: e, count: 2, check_ty: true });
-                steps.push(Step::Eval { expr: rhs, as_place_write: false });
-                steps.push(Step::Eval { expr: lhs, as_place_write: false });
+                schedule(Step::Combine { expr: e, count: 2, check_ty: true })?;
+                schedule(Step::Eval { expr: rhs, as_place_write: false })?;
+                schedule(Step::Eval { expr: lhs, as_place_write: false })?;
             }
             Expr::Assign { lhs, rhs } => {
                 // LIFO: keep the RHS live while computing the place, e.g. slots[req.do] = &x.
-                steps.push(Step::FinishAssign { lhs });
-                steps.push(Step::Eval { expr: lhs, as_place_write: true });
-                steps.push(Step::Eval { expr: rhs, as_place_write: false });
+                schedule(Step::FinishAssign { lhs })?;
+                schedule(Step::Eval { expr: lhs, as_place_write: true })?;
+                schedule(Step::Eval { expr: rhs, as_place_write: false })?;
             }
             Expr::Ref { operand, .. } | Expr::RawRef { operand, .. } | Expr::OutRef { operand } => {
-                steps.push(Step::FinishRef { operand });
-                steps.push(Step::Eval { expr: operand, as_place_write: false });
+                schedule(Step::FinishRef { operand })?;
+                schedule(Step::Eval { expr: operand, as_place_write: false })?;
             }
             Expr::Cast { operand, .. } => {
-                steps.push(Step::Combine { expr: e, count: 1, check_ty: true });
-                steps.push(Step::Eval { expr: operand, as_place_write: false });
+                schedule(Step::Combine { expr: e, count: 1, check_ty: true })?;
+                schedule(Step::Eval { expr: operand, as_place_write: false })?;
             }
             Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
                 let list = self.body.expr_list(elems)?;
                 let count = elems.len;
-                steps.push(Step::Combine { expr: e, count, check_ty: true });
+                schedule(Step::Combine { expr: e, count, check_ty: true })?;
                 for &x in list.iter().rev() {
-                    steps.push(Step::Eval { expr: x, as_place_write: false });
+                    schedule(Step::Eval { expr: x, as_place_write: false })?;
                 }
             }
             Expr::Repeat { elem, .. } => {
-                steps.push(Step::Combine { expr: e, count: 1, check_ty: true });
-                steps.push(Step::Eval { expr: elem, as_place_write: false });
+                schedule(Step::Combine { expr: e, count: 1, check_ty: true })?;
+                schedule(Step::Eval { expr: elem, as_place_write: false })?;
             }
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                 let inits = self.body.field_init_list(fields)?;
                 let base_expr = base.expr();
                 let count = fields.len
                     .checked_add(u32::from(base_expr.is_some())).ok_or(CheckError::Limit(Limit::Steps))?;
-                steps.push(Step::Combine { expr: e, count, check_ty: true });
+                schedule(Step::Combine { expr: e, count, check_ty: true })?;
                 if let Some(b) = base_expr {
-                    steps.push(Step::Eval { expr: b, as_place_write: false });
+                    schedule(Step::Eval { expr: b, as_place_write: false })?;
                 }
                 for f in inits.iter().rev() {
-                    steps.push(Step::Eval { expr: f.expr, as_place_write: false });
+                    schedule(Step::Eval { expr: f.expr, as_place_write: false })?;
                 }
             }
             Expr::Index { base, index } => {
                 if autoref_local.is_some() {
-                    steps.push(Step::FinishRef { operand: e });
+                    schedule(Step::FinishRef { operand: e })?;
                 }
-                steps.push(Step::Combine { expr: e, count: 2, check_ty: !as_place_write });
-                steps.push(Step::Eval { expr: index, as_place_write: false });
-                steps.push(Step::Eval { expr: base, as_place_write });
+                schedule(Step::Combine { expr: e, count: 2, check_ty: !as_place_write })?;
+                schedule(Step::Eval { expr: index, as_place_write: false })?;
+                schedule(Step::Eval { expr: base, as_place_write })?;
             }
             Expr::Await(operand) => {
-                steps.push(Step::Combine { expr: e, count: 1, check_ty: true });
-                steps.push(Step::Eval { expr: operand, as_place_write: false });
+                schedule(Step::Combine { expr: e, count: 1, check_ty: true })?;
+                schedule(Step::Eval { expr: operand, as_place_write: false })?;
             }
             Expr::Do(operand) => {
-                steps.push(Step::FinishDo { expr: e });
-                steps.push(Step::Eval { expr: operand, as_place_write: false });
+                schedule(Step::FinishDo { expr: e })?;
+                schedule(Step::Eval { expr: operand, as_place_write: false })?;
             }
             Expr::Defer(body) => {
                 if let Some(scope_defers) = defer_scopes.last_mut() {
                     // `defer { body }` evaluates to `()` immediately and executes `body` at its
                     // enclosing block's exit (LIFO), catching both borrows held across `.do`
                     // inside the enclosing scope and borrows crossing `.do` inside `body`.
-                    val_marks.push(val_pool.len());
-                    scope_defers.push(body);
+                    with alloc = alloc { val_marks.try_push(val_pool.len()) }.map_err(|r| table_alloc(r.why))?;
+                    with alloc = alloc { scope_defers.try_push(body) }.map_err(|r| table_alloc(r.why))?;
                 } else {
-                    steps.push(Step::PushEmpty);
-                    steps.push(Step::Discard);
-                    steps.push(Step::Eval { expr: body, as_place_write: false });
+                    schedule(Step::PushEmpty)?;
+                    schedule(Step::Discard)?;
+                    schedule(Step::Eval { expr: body, as_place_write: false })?;
                 }
             }
             Expr::Asm { operands, .. } => {
@@ -756,12 +761,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 for o in ops.iter() {
                     count = count.checked_add(1 + u32::from(o.out_expr.is_some())).ok_or(CheckError::Limit(Limit::Steps))?;
                 }
-                steps.push(Step::Combine { expr: e, count, check_ty: true });
+                schedule(Step::Combine { expr: e, count, check_ty: true })?;
                 for o in ops.iter().rev() {
                     if let Some(out) = o.out_expr {
-                        steps.push(Step::Eval { expr: out, as_place_write: true });
+                        schedule(Step::Eval { expr: out, as_place_write: true })?;
                     }
-                    steps.push(Step::Eval { expr: o.expr, as_place_write: false });
+                    schedule(Step::Eval { expr: o.expr, as_place_write: false })?;
                 }
             }
         }
@@ -774,11 +779,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         root_pat: PatId,
         init_locals: &[PatId],
         init_root: Option<PatId>,
-        state: &mut Vec<BorrowEdge, Alloc<'a>>,
+        state: &mut Vec<BorrowEdge>,
     ) -> Result<(), Stop> {
         let alloc = self.alloc;
-        let mut work: Vec<PatId, Alloc<'a>> = Vec::new_in(alloc);
-        work.push(root_pat);
+        let mut work = crate::scratch_vec::<PatId>(alloc);
+        with alloc = alloc { work.try_push(root_pat) }.map_err(|r| table_alloc(r.why))?;
         let mut seen = 0usize;
         while let Some(p) = work.pop() {
             seen += 1;
@@ -789,41 +794,41 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
                 Pat::Bind { ann, sub, .. } => {
                     // Shadowing / re-binding clears any prior edges on this `PatId`.
-                    state.retain(|edge| edge.holder != p);
+                    state.retain_mut(|edge| edge.holder != p);
                     if ann.by_ref.is_some() {
                         if let Some(local) = init_root {
-                            push_edge(state, BorrowEdge { holder: p, local, crossed_do: false });
+                            push_edge(state, BorrowEdge { holder: p, local, crossed_do: false }, alloc)?;
                         }
                     }
                     if self.ty_may_borrow(self.checked_local_ty(p)?)? {
                         for &local in init_locals {
-                            push_edge(state, BorrowEdge { holder: p, local, crossed_do: false });
+                            push_edge(state, BorrowEdge { holder: p, local, crossed_do: false }, alloc)?;
                         }
                     }
                     if let Some(s) = sub {
-                        work.push(s);
+                        with alloc = alloc { work.try_push(s) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
-                Pat::Ref { inner, .. } => work.push(inner),
+                Pat::Ref { inner, .. } => with alloc = alloc { work.try_push(inner) }.map_err(|r| table_alloc(r.why))?,
                 Pat::Tuple { elems, .. }
                 | Pat::TupleStruct { elems, .. }
                 | Pat::Slice { elems, .. }
                 | Pat::Or { alts: elems } => {
                     for &child in self.body.pat_list(elems)? {
-                        work.push(child);
+                        with alloc = alloc { work.try_push(child) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     for f in self.body.field_pat_list(fields)? {
-                        work.push(f.pat);
+                        with alloc = alloc { work.try_push(f.pat) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 Pat::Range { lo, hi, .. } => {
                     if let Some(l) = lo {
-                        work.push(l);
+                        with alloc = alloc { work.try_push(l) }.map_err(|r| table_alloc(r.why))?;
                     }
                     if let Some(h) = hi {
-                        work.push(h);
+                        with alloc = alloc { work.try_push(h) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
@@ -882,9 +887,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// are all pure scalars, preventing false positives on `let y = *r;` or `let n = x.len();`.
     fn ty_may_borrow(&mut self, ty: Ty) -> Result<bool, Stop> {
         let alloc = self.alloc;
-        let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(alloc);
+        let mut work = crate::scratch_vec::<Ty>(alloc);
         let mut seen_adts = blaze_hash::HashSet::new_in(alloc);
-        work.push(ty);
+        with alloc = alloc { work.try_push(ty) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0usize;
         while let Some(cur) = work.pop() {
             steps += 1;
@@ -923,14 +928,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | TyView::Error
                 | TyView::Foreign(_) => return Ok(true),
                 TyView::Slice(elem) | TyView::Array(elem, _) | TyView::Pat(elem, _) => {
-                    work.push(elem);
+                    with alloc = alloc { work.try_push(elem) }.map_err(|r| table_alloc(r.why))?;
                 }
                 TyView::Tuple(list) | TyView::Record(_, list) | TyView::Union(list) => {
                     if blaze_own::blaze_int::idx(self.ty.list_len(list)) > (MOST_TY_NODES - steps).saturating_sub(work.len()) {
                         return Ok(true);
                     }
                     for i in 0..self.ty.list_len(list) {
-                        work.push(self.ty.list_get(list, i));
+                        with alloc = alloc { work.try_push(self.ty.list_get(list, i)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 TyView::Adt(adt, args) => {
@@ -938,7 +943,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Ok(true);
                     }
                     for i in 0..self.ty.list_len(args) {
-                        work.push(self.ty.list_get(args, i));
+                        with alloc = alloc { work.try_push(self.ty.list_get(args, i)) }.map_err(|r| table_alloc(r.why))?;
                     }
                     if !seen_adts.insert(adt) {
                         continue;
@@ -958,16 +963,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         local: PatId,
         local_names: &[Option<Name>],
         at: Range,
-        emitted: &mut Vec<(Name, Range), Alloc<'a>>,
-    ) {
+        emitted: &mut Vec<(Name, Range)>,
+    ) -> Result<(), CheckError> {
+        let alloc = self.alloc;
         let Some(name) = local_names.get(local.ix()).copied().flatten() else {
-            return;
+            return Ok(());
         };
         if emitted.contains(&(name, at)) {
-            return;
+            return Ok(());
         }
-        emitted.push((name, at));
-        self.typed_findings.push(TypedFinding::LocalBorrowAcrossDo { local: name, at });
+        with alloc = alloc { emitted.try_push((name, at)) }.map_err(|r| table_alloc(r.why))?;
+        self.typed_findings.try_push(TypedFinding::LocalBorrowAcrossDo { local: name, at })
+            .map_err(|r| table_alloc(r.why))
     }
 }
 
@@ -981,9 +988,9 @@ fn adt_fields_may_borrow(
     if fields.len() > MOST_TY_NODES {
         return Ok(true);
     }
-    let mut work: Vec<crate::portable::PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut work = crate::scratch_vec::<crate::portable::PTy>(alloc);
     for f in fields {
-        work.push(f.ty);
+        with alloc = alloc { work.try_push(f.ty) }.map_err(|r| table_alloc(r.why))?;
     }
     let mut steps = 0usize;
     while let Some(t) = work.pop() {
@@ -1008,10 +1015,10 @@ fn adt_fields_may_borrow(
                 if elems.len() > (MOST_TY_NODES - steps).saturating_sub(work.len()) {
                     return Ok(true);
                 }
-                work.extend_from_slice(elems);
+                with alloc = alloc { work.try_extend_from_slice(elems) }.map_err(table_alloc)?;
             }
             PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) => {
-                work.push(elem);
+                with alloc = alloc { work.try_push(elem) }.map_err(|r| table_alloc(r.why))?;
             }
             // Note: `PNode::Param` is already checked via the ADT's instantiated `args` in
             // `ty_may_borrow`, so a generic `struct Boxed<T>(T)` instantiated at `u32` is pure!
@@ -1025,23 +1032,25 @@ fn adt_fields_may_borrow(
     Ok(false)
 }
 
-fn push_edge(state: &mut Vec<BorrowEdge, Alloc<'_>>, edge: BorrowEdge) {
+fn push_edge(state: &mut Vec<BorrowEdge>, edge: BorrowEdge, alloc: Alloc<'_>) -> Result<(), CheckError> {
     for cur in state.iter_mut() {
         if cur.holder == edge.holder && cur.local == edge.local {
             cur.crossed_do |= edge.crossed_do;
-            return;
+            return Ok(());
         }
     }
-    state.push(edge);
+    with alloc = alloc { state.try_push(edge) }.map_err(|r| table_alloc(r.why))?;
+    Ok(())
 }
 
-fn merge_states(dst: &mut Vec<BorrowEdge, Alloc<'_>>, src: &[BorrowEdge]) {
+fn merge_states(dst: &mut Vec<BorrowEdge>, src: &[BorrowEdge], alloc: Alloc<'_>) -> Result<(), CheckError> {
     for &edge in src {
-        push_edge(dst, edge);
+        push_edge(dst, edge, alloc)?;
     }
+    Ok(())
 }
 
-fn dedup_tail(pool: &mut Vec<PatId, Alloc<'_>>, base: usize) {
+fn dedup_tail(pool: &mut Vec<PatId>, base: usize) {
     let mut write = base;
     for read in base..pool.len() {
         let Some(&p) = pool.get(read) else { break };

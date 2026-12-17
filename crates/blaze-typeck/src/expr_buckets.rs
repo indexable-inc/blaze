@@ -10,7 +10,9 @@
 #![deny(blaze::std_use)]
 
 use blaze_own::blaze_int::idx;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
+use crate::error::{CheckError, table_alloc};
 
 use crate::body::{BodyView, Expr, Lit};
 use crate::ids::ExprId;
@@ -164,17 +166,25 @@ impl ExprArchetype {
 
 /// Contiguous CSR archetype table (`Buckets<ExprId>`) plus packed `Lit` payload column for
 /// homogeneous batch sweeps over a body's `Expr` table.
-pub(crate) struct ExprBuckets<'a> {
+#[blaze::linear]
+pub(crate) struct ExprBuckets {
     offsets: [u32; ExprArchetype::COUNT + 1],
-    entries: Vec<ExprId, Alloc<'a>>,
+    entries: Vec<ExprId>,
     /// Packed `Lit` payloads parallel to `self.of(ExprArchetype::Lit)` (Enum-SoA payload column).
-    lit_payloads: Vec<Lit, Alloc<'a>>,
+    lit_payloads: Vec<Lit>,
 }
 
-impl<'a> ExprBuckets<'a> {
+impl DropWith<Alloc<'_>> for ExprBuckets {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.entries.drop_with(alloc);
+        self.lit_payloads.drop_with(alloc);
+    }
+}
+
+impl ExprBuckets {
     /// Partitions `body.exprs` into contiguous ascending-`ExprId` archetype slices in two linear
     /// passes (`O(exprs)` total, 1 slab allocation for `entries`).
-    pub(crate) fn build(body: &BodyView<'_>, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn build<'a>(body: &BodyView<'_>, alloc: Alloc<'a>) -> Result<crate::zir::Guarded<'a, Self>, CheckError> {
         // Machine construction checks the expression count before building columns.
         // Enumerate in the same ID domain as the CSR offsets.
         let exprs = body.exprs.iter().zip(0..u32::MAX);
@@ -193,10 +203,11 @@ impl<'a> ExprBuckets<'a> {
         }
 
         let n = idx(acc);
-        let mut entries = Vec::with_capacity_in(n, alloc);
-        entries.resize(n, ExprId(0));
+        let mut entries = crate::scratch_vec(alloc);
+        with alloc = alloc { entries.try_resize(n, ExprId(0)) }.map_err(table_alloc)?;
         let lit_count = counts.get(ExprArchetype::Lit.index()).copied().map(idx).unwrap_or(0);
-        let mut lit_payloads = Vec::with_capacity_in(lit_count, alloc);
+        let mut lit_payloads = crate::scratch_vec(alloc);
+        with alloc = alloc { lit_payloads.try_reserve_exact(lit_count) }.map_err(table_alloc)?;
         let mut cursors = offsets;
         for (expr, i) in exprs {
             let tag = ExprArchetype::of(expr).index();
@@ -205,12 +216,16 @@ impl<'a> ExprBuckets<'a> {
                     *dst = ExprId(i);
                     *cursor += 1;
                     if let Expr::Lit(lit) = *expr {
-                        lit_payloads.push(lit);
+                        with alloc = alloc { lit_payloads.try_push(lit) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
         }
-        Self { offsets, entries, lit_payloads }
+        Ok(crate::zir::Guarded::new(Self {
+            offsets,
+            entries: LinearGuard::dismiss(entries),
+            lit_payloads: LinearGuard::dismiss(lit_payloads),
+        }, alloc))
     }
 
     /// Ascending-`ExprId` slice of every expression belonging to `kind`.

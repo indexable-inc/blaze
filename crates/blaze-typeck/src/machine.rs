@@ -638,6 +638,55 @@ const fn decode_closure_kind(tag: u8) -> Option<crate::ty::ClosureKind> {
     }
 }
 
+/// One grant owns the lists used by deferred checks across inference probes.
+#[blaze::linear]
+pub(crate) struct DeferredChecks {
+    /// The adjustments of the coercion being tried, moved to `adjust` once it commits.
+    pub adj_scratch: blaze_own::cap::Vec<(AdjustKind, Ty)>,
+    /// Each opaque this body defines and its hidden type's variable (rules/opaque_def.rs).
+    pub defining: blaze_own::cap::Vec<(ItemKey, Ty)>,
+    /// Coercions into `inferred_err_var` deferred until `finish_body` so multiple distinct error
+    /// types unify into a single canonical error union instead of forcing the first error type.
+    pub inferred_err_coercions: blaze_own::cap::Vec<(Option<ExprId>, Ty)>,
+    /// `FromResidual::from_residual` predicate registrations deferred until `inferred_err_var` is
+    /// finalized in `finish_body`, preventing `impl<T> From<T> for T` from binding `inferred_err_var`
+    /// prematurely to the first `?` error type.
+    pub try_obs: blaze_own::cap::Vec<(ItemKey, TyList, Cause)>,
+    /// Each `become`'s callee signature, compared with `own_sig` over the settled types
+    /// (rules/tail_call.rs `tail_call_signatures`).
+    pub tail_calls: blaze_own::cap::Vec<crate::rules::tail_call::PendingTailCall>,
+    /// Unsizing pairs `(source, target)` deferred while `source` held an unresolved variable,
+    /// alias, or opaque type facing a `dyn` object (`coerce_unsized` / `coerce_unsized_adt`):
+    /// consulted by `resolve_dyn_metadata_unsized` when a pending `<V as Pointee>::Metadata ==
+    /// DynMetadata<dyn T>` obligation also constrains the same variable `V`.
+    pub dyn_unsizes: blaze_own::cap::Vec<(Ty, Ty)>,
+}
+
+impl DeferredChecks {
+    fn new() -> Self {
+        Self {
+            adj_scratch: blaze_own::cap::Vec::new(),
+            defining: blaze_own::cap::Vec::new(),
+            inferred_err_coercions: blaze_own::cap::Vec::new(),
+            try_obs: blaze_own::cap::Vec::new(),
+            tail_calls: blaze_own::cap::Vec::new(),
+            dyn_unsizes: blaze_own::cap::Vec::new(),
+        }
+    }
+}
+
+impl blaze_own::DropWith<Alloc<'_>> for DeferredChecks {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        use blaze_own::DropWith;
+        self.adj_scratch.drop_with(alloc);
+        self.defining.drop_with(alloc);
+        self.inferred_err_coercions.drop_with(alloc);
+        self.try_obs.drop_with(alloc);
+        self.tail_calls.drop_with(alloc);
+        self.dyn_unsizes.drop_with(alloc);
+    }
+}
+
 /// The machine of one run.
 pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub body: BodyView<'b>,
@@ -669,7 +718,7 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// Control-flow and value uniformity tracker (used only when `in_device_body` is `true`).
     pub uniformity: crate::rules::uniformity::UniformityTracker<'a>,
     /// Flow-sensitive `Soa<T>` shared-length & bounds-elision environment.
-    pub soa_len_env: crate::rules::soa_bounds::SoaLenEnv<'a>,
+    pub soa_len_env: crate::zir::Guarded<'a, crate::rules::soa_bounds::SoaLenEnv>,
     /// Locals typed as `Soa<T>` or `#[blaze::soa]` structs, mapping
     /// `PatId -> SoaRowKind`.
     pub soa_locals: Vec<(PatId, crate::rules::soa_bounds::SoaRowKind), Alloc<'a>>,
@@ -700,7 +749,7 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     lower_scratch: LowerScratch<'a>,
     /// Contiguous ECS-style archetype buckets (`Buckets<ExprId>`) built once per body for
     /// homogeneous batch sweeps and `O(1)` empty-archetype skips.
-    pub expr_buckets: crate::expr_buckets::ExprBuckets<'a>,
+    pub expr_buckets: crate::zir::Guarded<'a, crate::expr_buckets::ExprBuckets>,
     // Results, by node.
     pub expr_ty: Vec<Ty, Alloc<'a>>,
     /// Whether the walk finished each expression: one no list or parent holds stays `false`,
@@ -737,7 +786,7 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub diags: Vec<PendingDiag, Alloc<'a>>,
     /// The steps of every finding's why-chain (`PendingDiag::why` ranges into it), in the
     /// order asked; exported at writeback as the record's `why` column.
-    pub why_steps: Vec<crate::diag::PendingWhyStep, Alloc<'a>>,
+    pub why_steps: crate::zir::Guarded<'a, blaze_own::cap::Vec<crate::diag::PendingWhyStep>>,
     alias_work: Vec<(Ty, bool), Alloc<'a>>,
     alias_done: HashMap<Ty, Ty, Alloc<'a>>,
     alias_items: Vec<Ty, Alloc<'a>>,
@@ -843,17 +892,14 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// trait object): the type, an `RvalueLikeUnsized` hint for the argument only
     /// (rules/expect_inputs.rs), taken when the argument is checked.
     pub unsized_arg_hints: Vec<(ExprId, Ty), Alloc<'a>>,
-    /// The adjustments of the coercion being tried, moved to `adjust` once it commits.
-    pub adj_scratch: Vec<(AdjustKind, Ty), Alloc<'a>>,
-    /// Each opaque this body defines and its hidden type's variable (rules/opaque_def.rs).
-    pub defining: Vec<(ItemKey, Ty), Alloc<'a>>,
+    pub deferred: crate::zir::Guarded<'a, DeferredChecks>,
     /// While set, `lower` makes an opaque its hidden type's variable (rules/opaque_def.rs).
     pub opening: bool,
     /// While a trait fn's signature is instantiated at a CONCRETE `Self` (rules/rpitit_use.rs):
     /// each of its `impl Trait`s that is a synthetic associated type of the trait, as (the
     /// opaque, the trait, the type's name). `lower` makes such an opaque the projection
     /// `<Self as Tr>::{name}`, which the impl's row normalizes. Empty otherwise.
-    pub rpitit: Vec<(ItemKey, ItemKey, Name), Alloc<'a>>,
+    pub rpitit: crate::zir::Guarded<'a, blaze_own::cap::Vec<(ItemKey, ItemKey, Name)>>,
     /// The promoted borrows (rules/promote.rs `analyze_promotions`), sorted by expression.
     pub promoted: Vec<ExprId, Alloc<'a>>,
     /// Each projection lowered while instantiating a callee's signature at a call: the call,
@@ -884,24 +930,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// When the owner's return signature is `Result<T, _>` (or `T ! _`), the inference variable
     /// representing the error slot while collecting error members from `Err(...)` and `?`.
     pub inferred_err_var: Option<Ty>,
-    /// Coercions into `inferred_err_var` deferred until `finish_body` so multiple distinct error
-    /// types unify into a single canonical error union instead of forcing the first error type.
-    pub inferred_err_coercions: Vec<(Option<ExprId>, Ty), Alloc<'a>>,
-    /// `FromResidual::from_residual` predicate registrations deferred until `inferred_err_var` is
-    /// finalized in `finish_body`, preventing `impl<T> From<T> for T` from binding `inferred_err_var`
-    /// prematurely to the first `?` error type.
-    pub deferred_try_obs: Vec<(ItemKey, TyList, Cause), Alloc<'a>>,
     /// The owner's signature as the body sees it (rules/control.rs `start_body`): its inputs
     /// and its output, when the owner is a fn. What a `become`'s callee must match.
     pub own_sig: Option<(TyList, Ty)>,
-    /// Each `become`'s callee signature, compared with `own_sig` over the settled types
-    /// (rules/tail_call.rs `tail_call_signatures`).
-    pub tail_calls: Vec<crate::rules::tail_call::PendingTailCall, Alloc<'a>>,
-    /// Unsizing pairs `(source, target)` deferred while `source` held an unresolved variable,
-    /// alias, or opaque type facing a `dyn` object (`coerce_unsized` / `coerce_unsized_adt`):
-    /// consulted by `resolve_dyn_metadata_unsized` when a pending `<V as Pointee>::Metadata ==
-    /// DynMetadata<dyn T>` obligation also constrains the same variable `V`.
-    pub deferred_dyn_unsizes: Vec<(Ty, Ty), Alloc<'a>>,
 }
 
 impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
@@ -939,7 +970,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             empty,
         };
         let err = common.err;
-        let expr_buckets = crate::expr_buckets::ExprBuckets::build(&body, alloc);
+        let expr_buckets = crate::expr_buckets::ExprBuckets::build(&body, alloc)?;
         let n_exprs = body.exprs.len();
         let mut expr_ty = Vec::try_with_capacity_in(n_exprs, alloc)
             .map_err(crate::error::table_alloc)?;
@@ -1001,7 +1032,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             suspends: false,
             in_device_body: false,
             uniformity: crate::rules::uniformity::UniformityTracker::new_in(alloc),
-            soa_len_env: crate::rules::soa_bounds::SoaLenEnv::new_in(alloc),
+            soa_len_env: crate::zir::Guarded::new(crate::rules::soa_bounds::SoaLenEnv::new(), alloc),
             soa_locals: Vec::new_in(alloc),
             soa_col_exprs: Vec::new_in(alloc),
             soa_slice_locals: Vec::new_in(alloc),
@@ -1033,7 +1064,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             capture_place_rows: Vec::new_in(alloc),
             capture_proj_rows: Vec::new_in(alloc),
             diags: Vec::new_in(alloc),
-            why_steps: Vec::new_in(alloc),
+            why_steps: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
             alias_work: Vec::new_in(alloc),
             alias_done: HashMap::new_in(alloc),
             alias_items: Vec::new_in(alloc),
@@ -1078,10 +1109,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             ret_sites: Vec::new_in(alloc),
             async_sites: Vec::new_in(alloc),
             unsized_arg_hints: Vec::new_in(alloc),
-            adj_scratch: Vec::new_in(alloc),
-            defining: Vec::new_in(alloc),
+            deferred: crate::zir::Guarded::new(DeferredChecks::new(), alloc),
             opening: false,
-            rpitit: Vec::new_in(alloc),
+            rpitit: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
             promoted: Vec::new_in(alloc),
             projected: Vec::new_in(alloc),
             sig_rows: false,
@@ -1091,11 +1121,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             place: Cause::Body,
             inferred_output_ty: None,
             inferred_err_var: None,
-            inferred_err_coercions: Vec::new_in(alloc),
-            deferred_try_obs: Vec::new_in(alloc),
             own_sig: None,
-            tail_calls: Vec::new_in(alloc),
-            deferred_dyn_unsizes: Vec::new_in(alloc),
             alloc,
         })
     }
@@ -1699,7 +1725,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// Whether `t` (already shallow-resolved) is the hidden-type variable of an opaque this body
     /// defines (`rules/opaque_def.rs`).
     fn is_defining_var(&mut self, t: Ty) -> bool {
-        for &(_, v) in self.defining.iter() {
+        for &(_, v) in self.deferred.defining.iter() {
             if self.ty.shallow_resolve(v) == t {
                 return true;
             }
@@ -1804,7 +1830,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     /// Keep scratch argument storage local even when resolving an element suspends the walk.
-    fn map_types<T>(
+    pub(crate) fn map_types<T>(
         &mut self,
         items: impl ExactSizeIterator<Item = T>,
         mut lower: impl FnMut(&mut Self, T) -> Result<Ty, Stop>,
@@ -1845,13 +1871,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     /// The list's types, copied out.
-    pub(crate) fn list(&self, l: TyList) -> Vec<Ty, Alloc<'a>> {
+    pub(crate) fn list(&self, l: TyList) -> Result<crate::zir::Guarded<'a, blaze_own::cap::Vec<Ty>>, Stop> {
         let n = self.ty.list_len(l);
-        let mut v = Vec::new_in(self.alloc);
-        for i in 0..n {
-            v.push(self.ty.list_get(l, i));
+        let mut v = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc {
+            v.try_reserve_exact(crate::u32_to_usize(n)).map_err(crate::error::table_alloc)?;
+            for i in 0..n {
+                v.try_push(self.ty.list_get(l, i)).map_err(|r| crate::error::table_alloc(r.why))?;
+            }
         }
-        v
+        Ok(crate::zir::Guarded::new(blaze_own::LinearGuard::dismiss(v), self.alloc))
     }
 
     /// One level of `t`, resolved at its top.
@@ -1943,7 +1972,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         const MAX_DYN_META_ROUNDS: u32 = 16;
         self.ty.select_where_possible(&mut self.reads)?;
         for round in 0..=MAX_DYN_META_ROUNDS {
-            if self.deferred_dyn_unsizes.is_empty() || !self.resolve_dyn_metadata_unsized()? {
+            if self.deferred.dyn_unsizes.is_empty() || !self.resolve_dyn_metadata_unsized()? {
                 break;
             }
             if round == MAX_DYN_META_ROUNDS {
@@ -1970,7 +1999,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     pub(crate) fn select_all(&mut self) -> Result<(), Stop> {
         // A direct forwarding await may have completed a witness during body analysis.
         self.bind_witnesses(true)?;
-        if !self.deferred_dyn_unsizes.is_empty() {
+        if !self.deferred.dyn_unsizes.is_empty() {
             self.select_fixed_point()?;
         }
         self.ty.select_all(&mut self.reads)?;
@@ -2015,18 +2044,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if len.saturating_sub(first) <= 1 {
             return Ok(());
         }
-        let mut trait_head: blaze_hash::Map<(At, ItemKey), usize, blaze_hash::FixedState, Alloc<'a>> =
-            blaze_hash::Map::new(blaze_hash::MapOpts {
-                hasher: blaze_hash::FixedState,
-                alloc: self.alloc,
-                capacity: None,
-            });
-        let mut trait_entries: Vec<(TyList, usize), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut trait_head = crate::zir::Guarded::new(blaze_hash::cap::Map::new(), self.alloc);
+        let mut trait_entries = crate::scratch_vec(self.alloc);
         for o in self.diags.iter().skip(first) {
             if let (DiagCode::Unsatisfied, Some((PendingGoal::Trait { trait_, args }, _))) = (o.code, o.unmet) {
                 let idx = trait_entries.len();
-                let prev = trait_head.insert((o.at, trait_), idx).unwrap_or(usize::MAX);
-                trait_entries.push((args, prev));
+                with alloc = self.alloc {
+                    let prev = trait_head.value_mut().try_insert((o.at, trait_), idx)
+                        .map_err(|r| crate::error::table_alloc(r.why))?.unwrap_or(usize::MAX);
+                    trait_entries.try_push((args, prev)).map_err(|r| crate::error::table_alloc(r.why))?;
+                }
             }
         }
         if trait_entries.is_empty() {
@@ -2244,10 +2271,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     // Multi-level trait/projection/unsizing chains whose solver ambiguity leaf is
                     // a local async block's still-open interior: defer the whole root goal to flow
                     // (or emit the typed interior gap when not deferring), never E0282/E0283.
-                    let mut steps: Vec<crate::diag::PendingWhyStep, Alloc<'a>> = Vec::new_in(self.alloc);
+                    let mut steps = crate::scratch_vec(self.alloc);
                     if let Some(crate::diag::WhyLeaf::InteriorUnknown {
                         coroutine: crate::diag::WhyDef::Expr(block),
-                    }) = self.ty.why_maybe_chain(ask, &mut steps, &mut self.reads)? {
+                    }) = self.ty.why_maybe_chain(ask, &mut steps, &mut self.reads, self.alloc)? {
                         if self.futures.iter().any(|f| f.expr == block && f.witness != crate::CoroutineWitness::Complete) {
                             match self.interior {
                                 crate::stalled::Interior::Gap => return Err(self.witness_gap_of(Witness::LocalFlow, at).into()),
@@ -2370,8 +2397,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// the value is the exact interior's to say (front2 stalled_goals.rs `describe_storage`).
     /// `None`: the root itself, or no step above the interior's.
     fn leaf_above_interior(&mut self, trait_: ItemKey, args: TyList) -> Result<Option<(ItemKey, TyList)>, Stop> {
-        let mut steps: Vec<crate::diag::PendingWhyStep, Alloc<'a>> = Vec::new_in(self.alloc);
-        if self.ty.why_chain(Goal::Trait { trait_, args }, &mut steps, &mut self.reads)?.is_none() {
+        let mut steps = crate::scratch_vec(self.alloc);
+        if self.ty.why_chain(Goal::Trait { trait_, args }, &mut steps, &mut self.reads, self.alloc)?.is_none() {
             return Ok(None);
         }
         let into = |s: &crate::diag::PendingWhyStep| matches!(s.reached, crate::diag::WhyReached::CoroutineSlot { .. } | crate::diag::WhyReached::Interior { .. });
@@ -2384,8 +2411,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// the walk).
     fn why_chain(&mut self, trait_: ItemKey, args: TyList) -> Result<Option<crate::diag::PendingWhy>, Stop> {
         let start = self.why_steps.len();
-        let Some(leaf) = self.ty.why_chain(Goal::Trait { trait_, args }, &mut self.why_steps, &mut self.reads)? else {
-            self.why_steps.truncate(start);
+        let Some(leaf) = self.ty.why_chain(Goal::Trait { trait_, args }, self.why_steps.value_mut(), &mut self.reads, self.alloc)? else {
+            self.why_steps.value_mut().truncate(start);
             return Ok(None);
         };
         let len = self.why_steps.len().checked_sub(start).ok_or(CheckError::Limit(Limit::Steps))?;
@@ -2404,7 +2431,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// whose impl's where-clause reached it (axum's `Handler`, `Fut: Send`).
     pub(crate) fn hidden_stall(&mut self, goal: Goal) -> Result<Option<CheckError>, Stop> {
         let Goal::Trait { trait_, .. } = goal else { return Ok(None) };
-        let defining = &self.defining;
+        let defining = &self.deferred.defining;
         let skip = |k: ItemKey| defining.iter().any(|&(d, _)| d == k);
         let found = self.ty.hidden_unknown(goal, &skip, &mut self.reads)?;
         Ok(found.map(|opaque| CheckError::OpaqueHiddenUnknown { opaque, trait_ }))
@@ -2412,7 +2439,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     pub(crate) fn method_goal_may_hold(&mut self, goal: Goal) -> Result<bool, Stop> {
         let Goal::Trait { trait_, .. } = goal else { return self.ty.may_hold(goal, &mut self.reads) };
-        let defining = &self.defining;
+        let defining = &self.deferred.defining;
         let skip = |k| defining.iter().any(|&(d, _)| d == k);
         let (answer, opaque) = self.ty.probe_answer(goal, &skip, &mut self.reads)?;
         if let Some(opaque) = opaque {
@@ -2426,8 +2453,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// `None`, and no step, when the goal is decided under the walk.
     fn why_maybe_chain(&mut self, goal: Goal) -> Result<Option<crate::diag::PendingWhy>, Stop> {
         let start = self.why_steps.len();
-        let Some(leaf) = self.ty.why_maybe_chain(goal, &mut self.why_steps, &mut self.reads)? else {
-            self.why_steps.truncate(start);
+        let Some(leaf) = self.ty.why_maybe_chain(goal, self.why_steps.value_mut(), &mut self.reads, self.alloc)? else {
+            self.why_steps.value_mut().truncate(start);
             return Ok(None);
         };
         let len = self.why_steps.len().checked_sub(start).ok_or(CheckError::Limit(Limit::Steps))?;
@@ -2941,7 +2968,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             dyn_seen: self.dyn_seen.len(),
             errors: self.errors,
             adjust: self.adjust.len(),
-            adj_scratch: self.adj_scratch.len(),
+            adj_scratch: self.deferred.adj_scratch.len(),
             callees: self.callees.len(),
             defs: self.defs.len(),
             const_args: self.const_args.len(),
@@ -2960,10 +2987,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             default_fields: self.default_fields.len(),
             union_fields: self.union_fields.len(),
             union_pats: self.union_pats.len(),
-            inferred_err_coercions: self.inferred_err_coercions.len(),
-            deferred_try_obs: self.deferred_try_obs.len(),
-            tail_calls: self.tail_calls.len(),
-            deferred_dyn_unsizes: self.deferred_dyn_unsizes.len(),
+            inferred_err_coercions: self.deferred.inferred_err_coercions.len(),
+            deferred_try_obs: self.deferred.try_obs.len(),
+            tail_calls: self.deferred.tail_calls.len(),
+            deferred_dyn_unsizes: self.deferred.dyn_unsizes.len(),
             required_row_lacks: self.required_row_lacks.len(),
         }
     }
@@ -2972,11 +2999,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     pub(crate) fn rollback_to(&mut self, s: MachineSnapshot<C::Snapshot>) {
         self.ty.rollback_to(s.ty);
         self.diags.truncate(s.diags);
-        self.why_steps.truncate(s.why_steps);
+        self.why_steps.value_mut().truncate(s.why_steps);
         self.dyn_seen.truncate(s.dyn_seen);
         self.errors = s.errors;
         self.adjust.truncate(s.adjust);
-        self.adj_scratch.truncate(s.adj_scratch);
+        self.deferred.value_mut().adj_scratch.truncate(s.adj_scratch);
         for ((expr, _, _), link) in self.callees.iter().zip(self.callee_links.iter()).skip(s.callees).rev() {
             if let Some(head) = self.callee_head.get_mut(expr.ix()) {
                 *head = link.prev;
@@ -3010,10 +3037,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.default_fields.truncate(s.default_fields);
         self.union_fields.truncate(s.union_fields);
         self.union_pats.truncate(s.union_pats);
-        self.inferred_err_coercions.truncate(s.inferred_err_coercions);
-        self.deferred_try_obs.truncate(s.deferred_try_obs);
-        self.tail_calls.truncate(s.tail_calls);
-        self.deferred_dyn_unsizes.truncate(s.deferred_dyn_unsizes);
+        self.deferred.value_mut().inferred_err_coercions.truncate(s.inferred_err_coercions);
+        self.deferred.value_mut().try_obs.truncate(s.deferred_try_obs);
+        self.deferred.value_mut().tail_calls.truncate(s.tail_calls);
+        self.deferred.value_mut().dyn_unsizes.truncate(s.deferred_dyn_unsizes);
         self.required_row_lacks.truncate(s.required_row_lacks);
     }
 
@@ -3282,7 +3309,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let consts = self.reads.const_params(k)?;
         let use_site = if matches!(cause, Cause::Body) { At::Expr(self.body.root) } else { At::of(cause) };
         let empty = self.mk_list(&[])?;
-        let mut replaced: Option<Vec<Ty, Alloc<'a>>> = None;
+        let mut replaced = None;
         for i in 0..len {
             let arg = self.ty.list_get(args, i);
             let TyView::ConstValue { ty: found, .. } = self.view(arg) else { continue };
@@ -3290,12 +3317,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             let d = self.lower(consts.types, declared, Lower::Args(empty), cause)?;
             if !self.demand_eq(use_site, d, found)? {
                 let fresh = self.ty.fresh(VarKind::Const)?;
-                let list = replaced.get_or_insert_with(|| self.list(args));
-                if let Ok(idx) = usize::try_from(i) {
-                    if let Some(slot) = list.get_mut(idx) {
-                        *slot = fresh;
-                    }
-                }
+                let list = match &mut replaced {
+                    Some(list) => list,
+                    None => replaced.insert(self.list(args)?),
+                };
+                *list.value_mut().get_mut(crate::u32_to_usize(i)).ok_or(CheckError::Limit(Limit::Table))? = fresh;
             }
         }
         match replaced {
@@ -3458,11 +3484,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             PNode::Dynamic(l) => TyView::Dynamic(self.lowered_list(memo, types, l)?),
             PNode::ExTrait(k, l) => TyView::ExTrait(k, self.lowered_list(memo, types, l)?),
             PNode::ExProj { trait_, name, args, term } => {
-                let mut v: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-                for &a in types.list(args)? {
-                    v.push(Self::lowered(memo, a)?);
+                let mut v = crate::scratch_vec(self.alloc);
+                with alloc = self.alloc {
+                    for a in types.list(args)?.iter().copied().chain(core::iter::once(term)) {
+                        v.try_push(Self::lowered(memo, a)?).map_err(|r| crate::error::table_alloc(r.why))?;
+                    }
                 }
-                v.push(Self::lowered(memo, term)?);
                 TyView::ExProj { trait_, name, args_term: self.mk_list(&v)? }
             }
             PNode::ExAuto(k) => TyView::ExAuto(k),
@@ -3670,7 +3697,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if self.return_boundary == 0 && self.mode == self.body.fn_mode && self.inferred_err_var.is_some()
             && self.reads.lang_path(LangItem::TryTraitFromResidual)? == Some(Def::Fn(item))
         {
-            self.deferred_try_obs.push((item, args, cause));
+            with alloc = self.alloc { self.deferred.value_mut().try_obs.try_push((item, args, cause)) }.map_err(|r| crate::error::table_alloc(r.why))?;
             return Ok(());
         }
         let preds = self.reads.predicates(item)?;
@@ -3855,23 +3882,24 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// The autoderef steps of `base` (rustc's `Autoderef`): `base` first, then each builtin or
     /// overloaded deref, until a type that does not deref, a variable, or the recursion limit
     /// (the second value: E0055 when true).
-    pub(crate) fn autoderef(&mut self, base: Ty, raw_ptrs: bool) -> Result<(Vec<Step, Alloc<'a>>, bool), Stop> {
+    pub(crate) fn autoderef(&mut self, base: Ty, raw_ptrs: bool) -> Result<(crate::zir::Guarded<'a, blaze_own::cap::Vec<Step>>, bool), Stop> {
         let out = self.autoderef_all(base, raw_ptrs)?;
         #[cfg(test)]
         let out = {
             let mut out = out;
             if self.plant == Plant::AutoderefShort && out.0.len() > 1 {
-                out.0.pop();
+                out.0.value_mut().pop();
             }
             out
         };
         Ok(out)
     }
 
-    fn autoderef_all(&mut self, base: Ty, raw_ptrs: bool) -> Result<(Vec<Step, Alloc<'a>>, bool), Stop> {
-        let mut steps: Vec<Step, Alloc<'a>> = Vec::new_in(self.alloc);
+    fn autoderef_all(&mut self, base: Ty, raw_ptrs: bool) -> Result<(crate::zir::Guarded<'a, blaze_own::cap::Vec<Step>>, bool), Stop> {
+        let mut steps = crate::zir::Guarded::new(blaze_own::cap::Vec::new(), self.alloc);
         let mut cur = self.try_structurally_resolve(base)?;
-        steps.push(Step { ty: cur, overloaded: false });
+        with alloc = self.alloc { steps.value_mut().try_push(Step { ty: cur, overloaded: false }) }
+            .map_err(|r| crate::error::table_alloc(r.why))?;
         for _ in 0..RECURSION_LIMIT {
             let (next, overloaded) = match self.view(cur) {
                 TyView::Ref(_, t) | TyView::OutRef(t) => (t, false),
@@ -3894,7 +3922,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 | TyView::ExAuto(_) => return Ok((steps, false)),
             };
             cur = self.try_structurally_resolve(next)?;
-            steps.push(Step { ty: cur, overloaded });
+            with alloc = self.alloc { steps.value_mut().try_push(Step { ty: cur, overloaded }) }
+                .map_err(|r| crate::error::table_alloc(r.why))?;
         }
         Ok((steps, true))
     }

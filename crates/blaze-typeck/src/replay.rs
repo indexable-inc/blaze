@@ -108,7 +108,7 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
             }
             names.clear();
             for segment in body.segment_list(written.segments)? {
-                names.push(segment.name);
+                names.try_push(segment.name).map_err(|r| crate::error::table_alloc(r.why))?;
             }
             // Asked again for its read (and its digest): the answer itself is not used here.
             let _answer = reads.resolve_path(scope, path, names)?;

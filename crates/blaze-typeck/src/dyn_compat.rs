@@ -6,7 +6,8 @@
 
 use blaze_own::blaze_int::idx;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use crate::error::table_alloc;
 
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ItemKey, LangItem, Name};
@@ -429,21 +430,19 @@ fn verdict_planted_recording<W: World>(
 /// with an empty range (`DiagCode::covers_the_item`), in the order the traits are first met.
 /// A fact the world lacks is `Stop::Need`; a trait it cannot decide is `CheckError::
 /// DynUndecided`, never compatible.
-pub fn item_dyn_findings<W: World>(world: &W, item: ItemKey, out: &mut Vec<crate::diag::Diag, Alloc<'_>>) -> Result<(), Stop> {
-    // The caller's allocator, the one `out` lives in (D102).
-    let alloc = *out.allocator();
+pub fn item_dyn_findings<W: World>(world: &W, item: ItemKey, out: &mut blaze_own::cap::Vec<crate::diag::Diag>) -> Result<(), Stop> using alloc: Alloc<'_> {
     let mut reads = Reads::new_in(world, alloc);
-    let mut roots: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut roots = crate::scratch_vec::<PTy>(alloc);
     let adt = reads.adt(item)?;
     if let Some(q) = reads.first_hole() {
         return Err(Stop::Need(q));
     }
     let types = if let Some(adt) = adt {
-        roots.extend(adt.fields.iter().map(|f| f.ty));
+        roots.try_extend_from_iter(adt.fields.iter().map(|f| f.ty)).map_err(table_alloc)?;
         adt.types
     } else if let Some(sig) = reads.fn_sig(item)? {
-        roots.extend_from_slice(sig.inputs);
-        roots.push(sig.output);
+        roots.try_extend_from_slice(sig.inputs).map_err(table_alloc)?;
+        roots.try_push(sig.output).map_err(|r| table_alloc(r.why))?;
         sig.types
     } else {
         if let Some(q) = reads.first_hole() {
@@ -459,19 +458,23 @@ pub fn item_dyn_findings<W: World>(world: &W, item: ItemKey, out: &mut Vec<crate
     let mut seen_nodes: blaze_hash::Set<PTy, blaze_hash::FixedState, Alloc<'_>> =
         blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
     let mut traits = blaze_hash::HashSet::new_in(alloc);
-    let mut kids: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut kids = crate::scratch_vec::<PTy>(alloc);
     // Children are pushed reversed so the walk meets types in written order.
     roots.reverse();
     while let Some(p) = roots.pop() {
         if idx(p.0) >= len_now {
             return Err(CheckError::Malformed(Malformed::TypeOrder { node: p.0, child: p.0 }).into());
         }
-        if !seen_nodes.insert(p) {
+        if seen_nodes.try_replace(p).map_err(|r| table_alloc(r.why))?.is_some() {
             continue;
         }
         let n = types.node(p)?;
         if let PNode::Dynamic(l) = n {
-            if let Some(principal) = crate::portable::object_principal(types, l).filter(|p| traits.insert(*p)) {
+            let fresh = match crate::portable::object_principal(types, l) {
+                Some(key) => traits.try_replace(key).map_err(|r| table_alloc(r.why))?.is_none().then_some(key),
+                None => None,
+            };
+            if let Some(principal) = fresh {
                 let result = verdict(&mut reads, principal);
                 if let Some(q) = reads.first_hole() {
                     return Err(Stop::Need(q));
@@ -479,19 +482,19 @@ pub fn item_dyn_findings<W: World>(world: &W, item: ItemKey, out: &mut Vec<crate
                 match result? {
                     Verdict::Compatible => {}
                     Verdict::Not { trait_, by, member, rule } => {
-                        out.push(crate::diag::Diag::dyn_incompatible(crate::diag::Because::Dyn { trait_, by, member, rule }, member));
+                        out.try_push(crate::diag::Diag::dyn_incompatible(crate::diag::Because::Dyn { trait_, by, member, rule }, member)).map_err(|r| table_alloc(r.why))?;
                     }
                     Verdict::Gap { trait_, by, why } => return Err(CheckError::DynUndecided { trait_, by, why }.into()),
                 }
             }
         }
         kids.clear();
-        crate::machine::children(n, types, &mut kids)?;
+        types.collect_children(n, &mut kids)?;
         for &child in kids.iter().rev() {
             if child.0 >= p.0 {
                 return Err(CheckError::Malformed(Malformed::TypeOrder { node: p.0, child: child.0 }).into());
             }
-            roots.push(child);
+            roots.try_push(child).map_err(|r| table_alloc(r.why))?;
         }
     }
     Ok(())
@@ -503,14 +506,14 @@ pub(crate) fn names_self(t: PTys<'_>, l: &[PTy], alloc: Alloc<'_>) -> Result<boo
     let t_len = t.len_now();
     let mut seen: blaze_hash::Set<PTy, blaze_hash::FixedState, Alloc<'_>> =
         blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
-    let mut todo: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut todo = crate::scratch_vec::<PTy>(alloc);
     let mut roots = l.iter().rev().copied();
-    let mut kids: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut kids = crate::scratch_vec::<PTy>(alloc);
     while let Some(p) = todo.pop().or_else(|| roots.next()) {
         if idx(p.0) >= t_len {
             return Err(CheckError::Malformed(Malformed::TypeOrder { node: p.0, child: p.0 }).into());
         }
-        if !seen.insert(p) {
+        if seen.try_replace(p).map_err(|r| table_alloc(r.why))?.is_some() {
             continue;
         }
         let n = t.node(p)?;
@@ -518,12 +521,12 @@ pub(crate) fn names_self(t: PTys<'_>, l: &[PTy], alloc: Alloc<'_>) -> Result<boo
             return Ok(true);
         }
         kids.clear();
-        crate::machine::children(n, t, &mut kids)?;
+        with alloc = alloc { t.collect_children(n, &mut kids)?; }
         for &child in kids.iter() {
             if child.0 >= p.0 {
                 return Err(CheckError::Malformed(Malformed::TypeOrder { node: p.0, child: child.0 }).into());
             }
-            todo.push(child);
+            with alloc = alloc { todo.try_push(child).map_err(|r| table_alloc(r.why))?; }
         }
     }
     Ok(false)

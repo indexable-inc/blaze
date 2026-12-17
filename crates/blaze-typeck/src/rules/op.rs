@@ -269,7 +269,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let b = self.common.bool_;
         match f.state {
             0 => {
-                self.smartcast_begin_cond();
+                self.smartcast_begin_cond()?;
                 self.resume(f, 1)?;
                 self.push_coercible(lhs, b)?;
                 Ok(Flow::Wait)
@@ -282,7 +282,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Ok(Flow::Wait)
             }
             _ => {
-                self.smartcast_exit_shortcircuit_rhs();
+                self.smartcast_exit_shortcircuit_rhs()?;
                 self.diverges = f.b != 0;
                 Ok(Flow::Done(b))
             }

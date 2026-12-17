@@ -275,7 +275,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
             // A reborrow is replaced only by adjustments that begin with its own deref.
             if reborrows && !matches!(
-                m.adj_scratch.as_slice(),
+                m.deferred.adj_scratch.as_slice(),
                 [(AdjustKind::Deref { overloaded: None }, _), _, ..]
             )
             {
@@ -284,14 +284,14 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             Ok::<_, Stop>(Some(()))
         })?;
         if got.is_none() {
-            self.adj_scratch.clear();
+            self.deferred.value_mut().adj_scratch.clear();
             return Ok(None);
         }
         let mut cur = self.checked_coerce_site(site)?.first_source;
         while cur != u32::MAX {
             let (src, next) = self.lub_source(cur)?;
             let earlier = self.earlier_adjust(src)?;
-            let mut adjustments = self.adj_scratch.iter().copied();
+            let mut adjustments = self.deferred.adj_scratch.iter().copied();
             if let Earlier::Reborrow(d, b) = earlier {
                 // The two rows are overwritten in place (the module doc says why that is sound).
                 let (Some((k0, t0)), Some((k1, t1))) = (adjustments.next(), adjustments.next()) else {
@@ -307,7 +307,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
             cur = next;
         }
-        self.adj_scratch.clear();
+        self.deferred.value_mut().adj_scratch.clear();
         Ok(Some(ty))
     }
 

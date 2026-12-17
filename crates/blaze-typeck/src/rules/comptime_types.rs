@@ -65,6 +65,125 @@ pub fn comptime_args_digest(target: TypeKey, keys: &[&str]) -> [u8; 32] {
     hash.finish().0
 }
 
+/// Handles in a call always belong to the resolver's arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComptimeTypeArg<'a> {
+    Type(ComptimeType),
+    Int(i128),
+    Bool(bool),
+    Str(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComptimeEvalLimits {
+    pub fuel: usize,
+    pub max_depth: usize,
+}
+
+impl Default for ComptimeEvalLimits {
+    fn default() -> Self {
+        Self {
+            fuel: blaze_comptime::MAX_CYCLE_VISITS,
+            max_depth: blaze_comptime::MAX_CYCLE_DEPTH,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComptimeEvalFailure {
+    Synthesis(TypeSynthesisError),
+    FuelExhausted,
+    DepthExceeded { max_depth: usize },
+    MissingArgument { index: usize },
+    ExpectedType { index: usize },
+    ExpectedBool { index: usize },
+    ExpectedString { index: usize },
+    ExpectedInteger { index: usize },
+    InvalidDiscriminant { index: usize, value: i128 },
+    StringTooLong { index: usize, len: usize },
+}
+
+impl From<TypeSynthesisError> for ComptimeEvalFailure {
+    fn from(error: TypeSynthesisError) -> Self {
+        Self::Synthesis(error)
+    }
+}
+
+/// Implement in the evaluator crate, where the lowered body is available.
+/// Evaluate against this arena on every call, including cache hits. Never
+/// return a handle from a private evaluator arena. Charge the full argument
+/// and expression budget in the evaluator.
+pub trait ComptimeTypeEvaluatorHook {
+    fn eval_type_fn(
+        &mut self,
+        arena: &mut ComptimeTypeArena,
+        function: TypeKey,
+        args: &[ComptimeTypeArg<'_>],
+        limits: ComptimeEvalLimits,
+        alloc: Alloc<'_>,
+    ) -> Result<ComptimeType, ComptimeEvalFailure>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ComptimeTypeEvalOutcome<'a> {
+    Arena(ComptimeType),
+    Definition(ComptimeTypeDef<'a>),
+}
+
+/// A world publishes the portable alias and the exact AIR invocation together.
+/// The read recorder rechecks the edition and table membership on replay.
+#[derive(Clone, Copy)]
+pub struct ComptimeAlias<'a> {
+    pub table: &'a ComptimeTypeTable,
+    pub key: ComptimeTypeKey,
+    pub edition: SyntaxEdition,
+    pub extensions: Extensions,
+    pub definition: crate::AliasDef<'a>,
+}
+
+impl ComptimeAlias<'_> {
+    pub(crate) fn digest(self) -> Option<ContentId> {
+        if !comptime_types_enabled_for(self.edition, self.extensions) {
+            return None;
+        }
+        self.table.digest(self.table.lookup(self.key)?)
+    }
+}
+
+/// Match blaze-consteval's eval_type_fn instance key, including the function
+/// prefix. The outer AIR key always names the original function, even when a
+/// nested transform produced the returned arena entry.
+#[blaze::pure]
+pub fn comptime_call_key(
+    arena: &ComptimeTypeArena,
+    function: TypeKey,
+    args: &[ComptimeTypeArg<'_>],
+) -> Result<ComptimeTypeKey, ComptimeEvalFailure> {
+    let mut h = Hasher::new("blaze-consteval type function arguments 1");
+    h.update(&function.0);
+    for (index, &arg) in args.iter().enumerate() {
+        match arg {
+            ComptimeTypeArg::Type(handle) => {
+                let key = arena.key_of(handle)
+                    .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: index, handle })?;
+                h.update(&[0]).update(&key.0);
+            }
+            ComptimeTypeArg::Int(n) => {
+                h.update(&[1]).update(&n.to_le_bytes());
+            }
+            ComptimeTypeArg::Bool(b) => {
+                h.update(&[2, u8::from(b)]);
+            }
+            ComptimeTypeArg::Str(s) => {
+                let len = u64::try_from(s.len())
+                    .map_err(|_| ComptimeEvalFailure::StringTooLong { index, len: s.len() })?;
+                h.update(&[3]).update(&len.to_le_bytes()).update(s.as_bytes());
+            }
+        }
+    }
+    Ok(ComptimeTypeKey { def_id: ContentId(function.0), comptime_args_digest: h.finish().0 })
+}
+
 /// Strategy backing a registered `comptime fn(T: Type) -> Type` struct constructor.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ComptimeStructTransform {
@@ -88,6 +207,50 @@ pub enum ComptimeStructTransform {
     },
 }
 
+/// The built-in lowering of a registered field-wise generic wrapper.
+struct MappedFields {
+    repr: StructRepr,
+    ctor_key: TypeKey,
+    ctor_name: TextHead<64>,
+}
+
+impl MappedFields {
+    fn new(repr: StructRepr, ctor_key: TypeKey, ctor_name: TextHead<64>) -> Result<Self, ComptimeTypeError> {
+        if ctor_name.is_cut() {
+            return Err(ComptimeTypeError::InvalidTypeExpr { expr: ctor_name });
+        }
+        Ok(Self { repr, ctor_key, ctor_name })
+    }
+}
+
+impl ComptimeTypeEvaluatorHook for MappedFields {
+    fn eval_type_fn(
+        &mut self,
+        arena: &mut ComptimeTypeArena,
+        function: TypeKey,
+        args: &[ComptimeTypeArg<'_>],
+        limits: ComptimeEvalLimits,
+        alloc: Alloc<'_>,
+    ) -> Result<ComptimeType, ComptimeEvalFailure> {
+        let [ComptimeTypeArg::Type(target)] = args else {
+            return Err(ComptimeEvalFailure::ExpectedType { index: 0 });
+        };
+        if limits.max_depth == 0 {
+            return Err(ComptimeEvalFailure::DepthExceeded { max_depth: 0 });
+        }
+        let remaining = limits.fuel.checked_sub(2).ok_or(ComptimeEvalFailure::FuelExhausted)?;
+        let fields = arena.fields_of(*target).ok_or(TypeSynthesisError::NotAStruct { ty: *target })?;
+        if remaining < fields.len() {
+            return Err(ComptimeEvalFailure::FuelExhausted);
+        }
+        with alloc = alloc {
+            Ok(synthesize_mapped_fields(arena, function, *target, self.repr, |a, fty, al| {
+                with alloc = al { a.generic_app(self.ctor_key, self.ctor_name.kept(), &[fty]) }
+            })?)
+        }
+    }
+}
+
 /// One registered `comptime fn(T: Type) -> Type` entry in [`ComptimeTypeResolver`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RegisteredComptimeFn {
@@ -107,6 +270,7 @@ pub struct BlanketAssocType {
 /// Typed diagnostic emitted when resolving a comptime structural type or `comptime for` block fails.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ComptimeTypeError {
+    Evaluation(ComptimeEvalFailure),
     /// Feature requires a Blaze edition (`blaze-2026.11` / `blaze-2027`) or Blaze extensions.
     RequiresBlazeEdition,
     /// Item is not a comptime structural type alias (`type Alias = ComptimeFn(Arg);`).
@@ -170,6 +334,7 @@ impl From<ImplForError> for ComptimeTypeError {
 impl fmt::Display for ComptimeTypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Evaluation(error) => write!(f, "comptime type evaluation failed: {error:?}"),
             Self::RequiresBlazeEdition => f.write_str(
                 "comptime structural types and `comptime for` in `impl` blocks require a Blaze edition",
             ),
@@ -313,6 +478,21 @@ impl ResolvedComptimeType {
     }
 }
 
+#[derive(Debug)]
+#[blaze::linear]
+pub struct ResolvedNominalComptimeType {
+    pub synth_id: SynthTypeId,
+    pub digest: ContentId,
+    pub cache_hit: bool,
+    pub resolved: ResolvedComptimeType,
+}
+
+impl DropWith<Alloc<'_>> for ResolvedNominalComptimeType {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.resolved.drop_with(alloc);
+    }
+}
+
 impl fmt::Debug for ResolvedComptimeType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -430,18 +610,25 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled_for(edition, extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
-        self.lower_nominal(ty, comptime_args_digest)
+        self.lower_builtin(ty, comptime_args_digest)
+    }
+
+    fn lower_builtin(
+        &mut self,
+        ty: ComptimeType,
+        comptime_args_digest: [u8; 32],
+    ) -> Result<(SynthTypeId, bool), ComptimeTypeError> using alloc: Alloc<'_> {
+        let function = self.arena.get_synthesized_by_ty(ty).map(|e| e.comptime_fn_key)
+            .or_else(|| self.arena.get_synthesized_enum_by_ty(ty).map(|e| e.comptime_fn_key))
+            .ok_or(ComptimeTypeError::NotSynthesized { ty })?;
+        self.lower_nominal(ty, ComptimeTypeKey { def_id: ContentId(function.0), comptime_args_digest })
     }
 
     fn lower_nominal(
         &mut self,
         ty: ComptimeType,
-        comptime_args_digest: [u8; 32],
+        key: ComptimeTypeKey,
     ) -> Result<(SynthTypeId, bool), ComptimeTypeError> using alloc: Alloc<'_> {
-        let key = |function: TypeKey| ComptimeTypeKey {
-            def_id: ContentId(function.0),
-            comptime_args_digest,
-        };
         if let Some(entry) = self.arena.get_synthesized_by_ty(ty) {
             let repr = match entry.repr {
                 StructRepr::Rust => SynthRepr::Rust,
@@ -466,7 +653,7 @@ impl ComptimeTypeResolver {
                 }).map_err(|r| r.why)?;
             }
             let def = ComptimeTypeDef::Struct(SynthStructDef { repr, fields: fields.as_slice() });
-            return Ok(self.nominal.intern(key(entry.comptime_fn_key), def)?);
+            return Ok(self.nominal.intern(key, def)?);
         }
         let entry = self.arena.get_synthesized_enum_by_ty(ty)
             .ok_or(ComptimeTypeError::NotSynthesized { ty })?;
@@ -487,7 +674,96 @@ impl ComptimeTypeResolver {
             }).map_err(|r| r.why)?;
         }
         let def = ComptimeTypeDef::Enum(SynthEnumDef { repr, variants: variants.as_slice() });
-        Ok(self.nominal.intern(key(entry.comptime_fn_key), def)?)
+        Ok(self.nominal.intern(key, def)?)
+    }
+
+    fn intern_outcome(
+        &mut self,
+        key: ComptimeTypeKey,
+        outcome: ComptimeTypeEvalOutcome<'_>,
+    ) -> Result<(SynthTypeId, ContentId, bool), ComptimeTypeError> using alloc: Alloc<'_> {
+        let (id, hit) = match outcome {
+            ComptimeTypeEvalOutcome::Arena(ty) => self.lower_nominal(ty, key)?,
+            ComptimeTypeEvalOutcome::Definition(def) => self.nominal.intern(key, def)?,
+        };
+        let digest = self.nominal.digest(id).ok_or(SynthTypeError::MissingDigest { id })?;
+        Ok((id, digest, hit))
+    }
+
+    /// Accept borrowed AIR payloads without manufacturing a unit-only arena enum.
+    pub fn eval_comptime_def_call(
+        &mut self,
+        function: TypeKey,
+        args: &[ComptimeTypeArg<'_>],
+        def: ComptimeTypeDef<'_>,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<(SynthTypeId, ContentId, bool), ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled_for(edition, extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let key = comptime_call_key(&self.arena, function, args).map_err(ComptimeTypeError::Evaluation)?;
+        self.intern_outcome(key, ComptimeTypeEvalOutcome::Definition(def))
+    }
+
+    // Nested calls need the same key and evaluator contract without a ZIR slab.
+    fn evaluate_call(
+        &mut self,
+        hook: &mut impl ComptimeTypeEvaluatorHook,
+        function: TypeKey,
+        args: &[ComptimeTypeArg<'_>],
+        limits: ComptimeEvalLimits,
+    ) -> Result<(ComptimeTypeKey, ComptimeType), ComptimeTypeError> using alloc: Alloc<'_> {
+        if limits.fuel < args.len() {
+            return Err(ComptimeTypeError::Evaluation(ComptimeEvalFailure::FuelExhausted));
+        }
+        let key = comptime_call_key(&self.arena, function, args).map_err(ComptimeTypeError::Evaluation)?;
+        // Match consteval's recursion ceiling even for custom evaluator hooks.
+        let limits = ComptimeEvalLimits {
+            max_depth: limits.max_depth.min(blaze_comptime::MAX_CYCLE_DEPTH),
+            ..limits
+        };
+        if limits.max_depth == 0 {
+            return Err(ComptimeTypeError::Evaluation(ComptimeEvalFailure::DepthExceeded { max_depth: 0 }));
+        }
+        if limits.fuel == args.len() {
+            return Err(ComptimeTypeError::Evaluation(ComptimeEvalFailure::FuelExhausted));
+        }
+        let ty = hook.eval_type_fn(&mut self.arena, function, args, limits, alloc)
+            .map_err(ComptimeTypeError::Evaluation)?;
+        Ok((key, ty))
+    }
+
+    /// The evaluator owns execution caching. Revalidate its output against AIR
+    /// on a hit so a changed definition cannot silently reuse the first result.
+    pub fn eval_comptime_fn_call(
+        &mut self,
+        hook: &mut impl ComptimeTypeEvaluatorHook,
+        function: TypeKey,
+        args: &[ComptimeTypeArg<'_>],
+        limits: ComptimeEvalLimits,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+        alias_name: &str,
+    ) -> Result<ResolvedNominalComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled_for(edition, extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let (key, ty) = self.evaluate_call(hook, function, args, limits)?;
+        let hit = self.nominal.lookup(key).is_some();
+        let resolved = if self.arena.get_synthesized_by_ty(ty).is_some() {
+            ResolvedComptimeType::from_struct(
+                self.build_resolved_struct(alias_name, ty, hit, edition, extensions)?,
+            )?
+        } else {
+            ResolvedComptimeType::KeyOfEnum(self.resolved_enum(ty, hit)?)
+        };
+        let resolved = LinearGuard::new(resolved, move |r: ResolvedComptimeType| r.drop_with(alloc));
+        let (synth_id, digest, cache_hit) = self.intern_outcome(key, ComptimeTypeEvalOutcome::Arena(ty))?;
+        self.register_alias(alias_name, ty)?;
+        Ok(ResolvedNominalComptimeType {
+            synth_id, digest, cache_hit, resolved: LinearGuard::dismiss(resolved),
+        })
     }
 
     // Only reached from edition-gated expression evaluation. The arena's
@@ -501,7 +777,7 @@ impl ComptimeTypeResolver {
         let target_key = self.arena.key_of(target)
             .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: 0, handle: target })?;
         let digest = comptime_args_digest(target_key, keys);
-        self.lower_nominal(ty, digest)?;
+        self.lower_builtin(ty, digest)?;
         Ok(ty)
     }
 
@@ -701,12 +977,12 @@ impl ComptimeTypeResolver {
             }
             ComptimeStructTransform::Archived => synthesize_archived(&mut self.arena, target_ty)?,
             ComptimeStructTransform::WrapGeneric { fn_key, repr, ctor_key, ctor_name } => {
-                if ctor_name.is_cut() {
-                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: ctor_name });
-                }
-                synthesize_mapped_fields(&mut self.arena, fn_key, target_ty, repr, |a, fty, al| {
-                    with alloc = al { a.generic_app(ctor_key, ctor_name.kept(), &[fty]) }
-                })?
+                let (key, ty) = self.evaluate_call(
+                    &mut MappedFields::new(repr, ctor_key, ctor_name)?,
+                    fn_key, &[ComptimeTypeArg::Type(target_ty)], ComptimeEvalLimits::default(),
+                )?;
+                self.lower_nominal(ty, key)?;
+                return Ok(ty);
             }
         };
         self.record_call(ty, target_ty, &[])
@@ -850,10 +1126,14 @@ impl ComptimeTypeResolver {
         let enum_ty = synthesize_key_of(&mut self.arena, target_ty)?;
         self.record_call(enum_ty, target_ty, &[])?;
         let cache_hit = self.arena.cache_hits() > hits_before;
+        self.resolved_enum(enum_ty, cache_hit)
+    }
+
+    fn resolved_enum(&self, enum_ty: ComptimeType, cache_hit: bool) -> Result<ResolvedComptimeEnum, ComptimeTypeError> {
         let entry = *self
             .arena
             .get_synthesized_enum_by_ty(enum_ty)
-            .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
+            .ok_or(ComptimeTypeError::NotSynthesized { ty: enum_ty })?;
         Ok(ResolvedComptimeEnum {
             item_key: ItemKey(entry.key.type_id_u128()),
             enum_key: entry.key,
@@ -1055,6 +1335,15 @@ impl ComptimeTypeResolver {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 };
                 let target_ty = self.eval_nested_ty(cx, target, 1)?;
+                if let ComptimeStructTransform::WrapGeneric { fn_key, repr, ctor_key, ctor_name } = transform {
+                    let result = self.eval_comptime_fn_call(
+                        &mut MappedFields::new(repr, ctor_key, ctor_name)?,
+                        fn_key, &[ComptimeTypeArg::Type(target_ty)], ComptimeEvalLimits::default(),
+                        edition, extensions, alias_name,
+                    )?;
+                    let ResolvedNominalComptimeType { resolved, .. } = result;
+                    return Ok(resolved);
+                }
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = self.apply_struct_transform(transform, target_ty)?;
                 (synth_ty, self.arena.cache_hits() > hits_before)
@@ -1997,6 +2286,205 @@ mod tests {
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    struct Branch;
+
+    impl ComptimeTypeEvaluatorHook for Branch {
+        fn eval_type_fn(
+            &mut self,
+            arena: &mut ComptimeTypeArena,
+            function: TypeKey,
+            args: &[ComptimeTypeArg<'_>],
+            limits: ComptimeEvalLimits,
+            alloc: Alloc<'_>,
+        ) -> Result<ComptimeType, ComptimeEvalFailure> {
+            use blaze_comptime::{EnumDesc, EnumVariantDesc, StructDesc};
+            use ComptimeEvalFailure as Failure;
+            if limits.max_depth < 2 {
+                return Err(Failure::DepthExceeded { max_depth: limits.max_depth });
+            }
+            if limits.fuel.saturating_sub(args.len()) < 3 {
+                return Err(Failure::FuelExhausted);
+            }
+            let arg = |index: usize| args.get(index).copied().ok_or(Failure::MissingArgument { index });
+            let ComptimeTypeArg::Bool(make_struct) = arg(0)? else {
+                return Err(Failure::ExpectedBool { index: 0 });
+            };
+            let instance = TypeKey(comptime_call_key(arena, function, args)?.comptime_args_digest);
+            with alloc = alloc {
+                if make_struct {
+                    let ComptimeTypeArg::Type(ty) = arg(1)? else {
+                        return Err(Failure::ExpectedType { index: 1 });
+                    };
+                    let fields = [FieldDesc::pub_field("active", ty)];
+                    let base = arena.struct_from(instance, &[ty], StructDesc::rust(&fields))?;
+                    Ok(synthesize_partial(arena, base)?)
+                } else {
+                    let ComptimeTypeArg::Str(name) = arg(1)? else {
+                        return Err(Failure::ExpectedString { index: 1 });
+                    };
+                    let ComptimeTypeArg::Int(value) = arg(2)? else {
+                        return Err(Failure::ExpectedInteger { index: 2 });
+                    };
+                    let disc = u16::try_from(value).map_err(|_| Failure::InvalidDiscriminant { index: 2, value })?;
+                    let variants = [EnumVariantDesc::unit(name, disc)];
+                    Ok(arena.enum_from(instance, &[], EnumDesc::with_repr("Choice", EnumRepr::U16, &variants))?)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn type_fn_call_retains_outer_identity_and_records_nominal_alias() {
+        use crate::portable::{PNode, PTy, PTys};
+        use crate::world::{Question, Reads};
+        use ComptimeTypeArg::{Bool, Int, Str, Type};
+        let alloc = test_alloc();
+        let edition = Edition::Edition2024;
+        let extensions = Extensions::ALL_BLAZE;
+        let function = TypeKey::of_named("app::choose");
+        with alloc = alloc {
+            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+                move |r: ComptimeTypeResolver| r.drop_with(alloc));
+            let flag = r.arena.prim(PrimType::Bool).unwrap();
+            let args = [Bool(true), Type(flag)];
+            let key = comptime_call_key(&r.arena, function, &args).unwrap();
+            let mut hash = Hasher::new("blaze-consteval type function arguments 1");
+            hash.update(&function.0).update(&[2, 1, 0]).update(&PrimType::Bool.type_key().0);
+            assert_eq!(key.comptime_args_digest, hash.finish().0);
+            let fields = [SynthField {
+                name: "active", visibility: SynthVisibility::Pub,
+                ty: ContentId(TypeKey::of_option(PrimType::Bool.type_key()).0),
+            }];
+            let def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::Rust, fields: &fields });
+            for (alias, hit) in [("Patch", false), ("Again", true)] {
+                let result = LinearGuard::new(
+                    r.eval_comptime_fn_call(&mut Branch, function, &args, Default::default(), edition, extensions, alias).unwrap(),
+                    move |r: ResolvedNominalComptimeType| r.drop_with(alloc),
+                );
+                assert_eq!(result.cache_hit, hit);
+                assert_eq!(Some(result.synth_id), r.nominal_types().lookup(key));
+                assert_eq!(result.digest, def.canonicalize(key).unwrap());
+                let ResolvedComptimeType::Struct(s) = &result.resolved else { panic!("struct") };
+                assert_eq!(s.slab.file.item_name_text(0), alias);
+                assert_eq!(s.slab.file.item_name_text(1), "active");
+                let nodes = [PNode::Adt(s.item_key, crate::ids::List::EMPTY)];
+                let alias = ComptimeAlias {
+                    table: r.nominal_types(), key, edition, extensions,
+                    definition: crate::AliasDef {
+                        generics: 0, defaults: &[], ty: PTy(0), types: PTys::flat(&nodes, &[]),
+                    },
+                };
+                let item = ItemKey(7);
+                let world = crate::tests::nominal_world(item, alias, alloc);
+                let mut reads = Reads::new_in(&world, alloc);
+                let answer = reads.type_alias(item).unwrap().unwrap();
+                assert_eq!(answer.types.get(answer.ty), nodes.first());
+                assert!(reads.recorded(Question::TypeAlias(item)).is_some());
+                let (kept, _) = reads.finish(alloc);
+                let mut body = crate::fixture::Bb::new();
+                let root = body.bool();
+                let view = body.view(item, root);
+                assert_eq!(crate::replay(&world, &view, &kept, alloc), Ok(crate::Replay::Holds));
+                let mut changed = LinearGuard::new(ComptimeTypeTable::new(),
+                    move |table: ComptimeTypeTable| table.drop_with(alloc));
+                let changed_def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::C, fields: &fields });
+                changed.intern(key, changed_def).unwrap();
+                let edited = crate::tests::nominal_world(item, ComptimeAlias { table: &changed, ..alias }, alloc);
+                assert_eq!(crate::replay(&edited, &view, &kept, alloc), Ok(crate::Replay::Moved(Question::TypeAlias(item))));
+                let plain = crate::tests::nominal_world(item, ComptimeAlias { extensions: Extensions::NONE, ..alias }, alloc);
+                assert_eq!(crate::replay(&plain, &view, &kept, alloc), Ok(crate::Replay::Missing(Question::TypeAlias(item))));
+                let mut reads = Reads::new_in(&plain, alloc);
+                assert!(reads.type_alias(item).unwrap().is_none());
+                assert!(reads.holed());
+            }
+            let mut previous = None;
+            for value in [1, 2] {
+                let args = [Bool(false), Str("Ready"), Int(value)];
+                let key = comptime_call_key(&r.arena, function, &args).unwrap();
+                let mut hash = Hasher::new("blaze-consteval type function arguments 1");
+                hash.update(&function.0).update(&[2, 0, 3]).update(&5u64.to_le_bytes())
+                    .update(b"Ready").update(&[1]).update(&value.to_le_bytes());
+                assert_eq!(key.comptime_args_digest, hash.finish().0);
+                let result = LinearGuard::new(
+                    r.eval_comptime_fn_call(&mut Branch, function, &args, Default::default(), edition, extensions, "Choice").unwrap(),
+                    move |r: ResolvedNominalComptimeType| r.drop_with(alloc),
+                );
+                assert!(matches!(&result.resolved, ResolvedComptimeType::KeyOfEnum(e) if e.variant_count == 1));
+                let variants = [SynthVariant { name: "Ready", discriminant: value, fields: SynthVariantFields::Unit }];
+                let def = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::U16, variants: &variants });
+                assert_eq!(result.digest, def.canonicalize(key).unwrap());
+                if let Some((id, digest)) = previous {
+                    assert_ne!(result.synth_id, id);
+                    assert_ne!(result.digest, digest);
+                }
+                previous = Some((result.synth_id, result.digest));
+            }
+            let payload = [ContentId(PrimType::Bool.type_key().0)];
+            let variants = [SynthVariant { name: "Data", discriminant: 1, fields: SynthVariantFields::Tuple(&payload) }];
+            let data = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::Rust, variants: &variants });
+            assert!(matches!(r.eval_comptime_def_call(function, &args, data, edition, extensions),
+                Err(ComptimeTypeError::Air(SynthTypeError::ConflictingDefinition { .. }))));
+            let (id, digest, hit) = r.eval_comptime_def_call(function, &[], data, edition, extensions).unwrap();
+            assert!(!hit);
+            assert_eq!(r.eval_comptime_def_call(function, &[], data, edition, extensions), Ok((id, digest, true)));
+        }
+    }
+
+    #[test]
+    fn type_fn_refuses_plain_edition_and_preserves_failure_details() {
+        use ComptimeEvalFailure as Failure;
+        use ComptimeTypeArg::{Bool, Int, Str};
+        let alloc = test_alloc();
+        let function = TypeKey::of_named("choose");
+        let edition = Edition::Edition2024;
+        with alloc = alloc {
+            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+                move |r: ComptimeTypeResolver| r.drop_with(alloc));
+            assert_eq!(r.eval_comptime_fn_call(&mut Branch, function, &[], Default::default(),
+                edition, Extensions::NONE, "Alias").unwrap_err(), ComptimeTypeError::RequiresBlazeEdition);
+            let args = [Bool(false), Str("Ready"), Int(-1)];
+            for (args, fuel, max_depth, expected) in [
+                (&args[..], 3, 3, Failure::FuelExhausted),
+                (&args[..], 10, 1, Failure::DepthExceeded { max_depth: 1 }),
+                (&args[..], 10, 3, Failure::InvalidDiscriminant { index: 2, value: -1 }),
+                (&[Int(1)], 10, 3, Failure::ExpectedBool { index: 0 }),
+                (&[Bool(true)], 10, 3, Failure::MissingArgument { index: 1 }),
+                (&[Bool(true), Int(1)], 10, 3, Failure::ExpectedType { index: 1 }),
+                (&[Bool(false), Int(1)], 10, 3, Failure::ExpectedString { index: 1 }),
+                (&[Bool(false), Str("X"), Bool(true)], 10, 3, Failure::ExpectedInteger { index: 2 }),
+            ] {
+                let limits = ComptimeEvalLimits { fuel, max_depth };
+                assert_eq!(r.eval_comptime_fn_call(&mut Branch, function, args, limits, edition,
+                    Extensions::ALL_BLAZE, "Alias").unwrap_err(), ComptimeTypeError::Evaluation(expected));
+                let key = comptime_call_key(&r.arena, function, args).unwrap();
+                assert_eq!(r.nominal_types().lookup(key), None);
+            }
+        }
+    }
+
+    #[test]
+    fn registered_generic_type_expression_uses_the_evaluator_key() {
+        let alloc = test_alloc();
+        let function = TypeKey::of_named("app::Wrap");
+        with alloc = alloc {
+            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+                move |r: ComptimeTypeResolver| r.drop_with(alloc));
+            let flag = r.arena.prim(PrimType::Bool).unwrap();
+            let user = r.arena.register_source_struct("User", TypeKey::of_named("app::User"),
+                StructRepr::Rust, &[FieldDesc::pub_field("active", flag)]).unwrap();
+            r.register_fn("Wrap", ComptimeStructTransform::WrapGeneric {
+                fn_key: function, repr: StructRepr::Rust,
+                ctor_key: TypeKey::of_named("app::Cell"), ctor_name: TextHead::of("Cell"),
+            }).unwrap();
+            let key = comptime_call_key(&r.arena, function, &[ComptimeTypeArg::Type(user)]).unwrap();
+            let result = r.eval_type_expr("Wrapped", "Wrap<User>", Edition::Edition2024, Extensions::ALL_BLAZE).unwrap();
+            result.drop_with(alloc);
+            assert!(r.nominal_types().lookup(key).is_some());
+            let nested = r.eval_type_expr("Patch", "Partial<Wrap<User>>", Edition::Edition2024, Extensions::ALL_BLAZE).unwrap();
+            nested.drop_with(alloc);
+        }
     }
 
     #[test]

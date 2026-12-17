@@ -191,10 +191,15 @@ fn a_withheld_fact_is_a_need_not_no_findings() {
         (fx, top, mid)
     };
     let (fx, top, _) = world(false);
-    let found = check_adt_capabilities(&fx, top, blaze_own::testing::heap().alloc()).expect("the answered world");
+    let alloc = blaze_own::testing::heap().alloc();
+    let check = |fx: &Fx, top| {
+        check_adt_capabilities(fx, top, alloc)
+            .map(|v| crate::guard_nested_vec(v, alloc))
+    };
+    let found = check(&fx, top).expect("the answered world");
     assert_eq!(found.len(), 1, "the control finds `inner.cap`");
     let (fx, top, mid) = world(true);
-    match check_adt_capabilities(&fx, top, blaze_own::testing::heap().alloc()) {
+    match check(&fx, top) {
         Err(Stop::Need(q)) => assert_eq!(q, Question::Attrs(mid)),
         Err(Stop::Error(e)) => panic!("refused as {e:?}, not a need"),
         Ok(f) => panic!("a withheld fact was read as an answer: {} findings", f.len()),

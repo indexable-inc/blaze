@@ -41,12 +41,12 @@
 //! raw pointer, a union) is unknown at an error type, and the errors are the program's to fix
 //! first.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_ty::unsafe_cap::UnsafeCapSet;
 
 use crate::body::{BodyView, Expr, Pat, Stmt, UnOp};
 use crate::diag::{About, At, DiagCode, UnsafeOp};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{Edition, ExprId, ItemKey, Mutbl, PatId, Range, Safety};
 use crate::machine::Machine;
 use crate::rules::args_inline::TypedFinding;
@@ -152,38 +152,39 @@ impl core::fmt::Display for UnsafeDisallowedDiag {
 
 /// Scans a lowered [`BodyView`] for Stage-2 disallowed constructs (`unsafe fn`, `unsafe`
 /// blocks, and inline `asm!`) when `policy` forbids `unsafe` in non-blessed crates.
-pub fn check_body_unsafe_policy<'a>(
+pub fn check_body_unsafe_policy(
     body: &BodyView<'_>,
     owner_is_unsafe_fn: bool,
     policy: UnsafePolicy,
     is_blessed: bool,
-    out: &mut Vec<UnsafeDisallowedDiag, Alloc<'a>>,
-) {
+    out: &mut Vec<UnsafeDisallowedDiag>,
+) -> Result<(), CheckError> using alloc: Alloc<'_> {
     if !policy.forbids_non_blessed() || is_blessed {
-        return;
+        return Ok(());
     }
     if owner_is_unsafe_fn {
-        out.push(UnsafeDisallowedDiag {
+        out.try_push(UnsafeDisallowedDiag {
             kind: UnsafeDisallowedKind::UnsafeFn,
             at: Range::default(),
-        });
+        }).map_err(|r| table_alloc(r.why))?;
     }
     for (idx, expr) in body.exprs.iter().enumerate() {
         // Only representable IDs can appear in the block table. Assembly is
         // carried by the expression itself and must be checked even past it.
         if u32::try_from(idx).is_ok_and(|raw| body.is_unsafe_block(ExprId(raw))) {
-            out.push(UnsafeDisallowedDiag {
+            out.try_push(UnsafeDisallowedDiag {
                 kind: UnsafeDisallowedKind::UnsafeBlock,
                 at: body.expr_ranges.get(idx).copied().unwrap_or_default(),
-            });
+            }).map_err(|r| table_alloc(r.why))?;
         }
         if matches!(expr, Expr::Asm { .. }) {
-            out.push(UnsafeDisallowedDiag {
+            out.try_push(UnsafeDisallowedDiag {
                 kind: UnsafeDisallowedKind::InlineAsm,
                 at: body.expr_ranges.get(idx).copied().unwrap_or_default(),
-            });
+            }).map_err(|r| table_alloc(r.why))?;
         }
     }
+    Ok(())
 }
 
 /// Zero-allocation closure-verification helper over a lowered [`BodyView`]: returns the first
@@ -349,20 +350,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Some(_) | None => Ctx::Safe,
         };
         // The settled facts, each sorted by expression for a binary search.
-        let mut union_fields: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        union_fields.extend_from_slice(&self.union_fields);
+        let mut union_fields = crate::scratch_vec::<ExprId>(alloc);
+        with alloc = self.alloc { union_fields.try_extend_from_slice(&self.union_fields) }.map_err(table_alloc)?;
         union_fields.sort_unstable();
         union_fields.dedup();
-        let mut statics: Vec<(ExprId, ItemKey, Mutbl), Alloc<'a>> = Vec::new_in(alloc);
+        let mut statics = crate::scratch_vec::<(ExprId, ItemKey, Mutbl)>(alloc);
         for &(at, def) in self.defs.iter() {
             if let (At::Expr(e), Def::Static(k, m)) = (at, def) {
-                statics.push((e, k, m));
+                with alloc = self.alloc { statics.try_push((e, k, m)) }.map_err(|r| table_alloc(r.why))?;
             }
         }
         statics.sort_unstable_by_key(|s| s.0);
         // The places under `&raw` whose operation is no read (the module doc): a deref of a
         // raw pointer, a static, a union field of the chain.
-        let mut raw_places: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
+        let mut raw_places = crate::scratch_vec::<ExprId>(alloc);
         for &x in body.exprs {
             if let Expr::RawRef { operand, .. } = x {
                 self.raw_place(operand, &union_fields, &mut raw_places)?;
@@ -370,13 +371,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         raw_places.sort_unstable();
         // The walk, from the root and the fn's parameters, each node once.
-        let mut stack: Vec<Visit, Alloc<'a>> = Vec::with_capacity_in(64, alloc);
-        let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(alloc);
-        let mut kids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
+        let mut stack = crate::scratch_vec::<Visit>(alloc);
+        let mut pats = crate::scratch_vec::<PatId>(alloc);
+        let mut kids = crate::scratch_vec::<ExprId>(alloc);
         for &p in body.params {
             self.union_pats(p, owner, &mut pats)?;
         }
-        stack.push(Visit { e: body.root, ctx: owner, assigned: false });
+        with alloc = self.alloc { stack.try_push(Visit { e: body.root, ctx: owner, assigned: false }) }.map_err(|r| table_alloc(r.why))?;
         let mut remaining = body.exprs.len().saturating_mul(4).saturating_add(64);
         while let Some(Visit { e, ctx, assigned }) = stack.pop() {
             // Each node is under one parent, so the walk meets it once; the bound is the
@@ -408,7 +409,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             ty = self.try_structurally_resolve(ty)?;
                         }
                         if matches!(self.view(ty), TyView::FnPtr(_, h) if h.safety == Safety::Unsafe) {
-                            self.refuse(ctx, At::Expr(e), UnsafeOp::Call(None));
+                            self.refuse(ctx, At::Expr(e), UnsafeOp::Call(None))?;
                         }
                     }
                     None => {}
@@ -424,7 +425,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         ty = self.try_structurally_resolve(ty)?;
                     }
                     if matches!(self.view(ty), TyView::Ptr(..)) {
-                        self.refuse(ctx, At::Expr(e), UnsafeOp::RawDeref);
+                        self.refuse(ctx, At::Expr(e), UnsafeOp::RawDeref)?;
                     }
                 }
                 Expr::Path(_) if open && !raw => {
@@ -440,20 +441,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             None
                         };
                         if let Some(op) = op {
-                            self.refuse(ctx, At::Expr(e), op);
+                            self.refuse(ctx, At::Expr(e), op)?;
                         }
                     }
                 }
                 Expr::Field { .. } | Expr::TupleField { .. }
                     if open && !raw && !assigned && union_fields.binary_search(&e).is_ok() =>
                 {
-                    self.refuse(ctx, At::Expr(e), UnsafeOp::UnionField);
+                    self.refuse(ctx, At::Expr(e), UnsafeOp::UnionField)?;
                 }
                 // `naked_asm!` inside a `#[unsafe(naked)]` fn is safe to write without an
                 // enclosing `unsafe` block (RFC 2972: `#[unsafe(naked)]` is the unsafe boundary),
                 // except under `UnsafePolicy::ForbidNonBlessed` where all inline assembly is refused.
                 Expr::Asm { options, .. } if forbid_unsafe || (open && (options & crate::asm::ASM_NAKED) == 0) => {
-                    self.refuse(ctx, At::Expr(e), UnsafeOp::InlineAsm);
+                    self.refuse(ctx, At::Expr(e), UnsafeOp::InlineAsm)?;
                 }
                 Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
                 | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
@@ -497,7 +498,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::Asm { .. } => {}
             }
             kids.clear();
-            body.children(x, &mut kids)?;
+            body.children(x, &mut kids, alloc)?;
             if kids.len() > remaining.saturating_sub(stack.len()) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
@@ -519,7 +520,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
                     | Expr::Asm { .. } => false,
                 };
-                stack.push(Visit { e: k, ctx, assigned });
+                with alloc = self.alloc { stack.try_push(Visit { e: k, ctx, assigned }) }.map_err(|r| table_alloc(r.why))?;
             }
         }
         Ok(())
@@ -529,12 +530,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `unsafe(caps)` block that lacks `op.required_cap()`; in an `unsafe fn`'s body from edition
     /// 2024 the `unsafe-op-in-unsafe-fn` lint's finding (no level: rule 81), before 2024 nothing
     /// ([`Ctx::UnsafeFn`]).
-    fn refuse(&mut self, ctx: Ctx, at: At, op: UnsafeOp) {
+    fn refuse(&mut self, ctx: Ctx, at: At, op: UnsafeOp) -> Result<(), Stop> {
         match ctx {
             Ctx::Safe => self.diag(DiagCode::RequiresUnsafe, at, About::Unsafe(op)),
             Ctx::UnsafeFn if self.body.edition >= Edition::E2024 => {
                 let at = self.range_of(at);
-                self.typed_findings.push(TypedFinding::UnsafeOpInUnsafeFn { op, at });
+                self.typed_findings.try_push(TypedFinding::UnsafeOpInUnsafeFn { op, at }).map_err(|r| table_alloc(r.why))?;
             }
             Ctx::UnsafeFn => {}
             Ctx::Block(granted) => {
@@ -543,6 +544,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
         }
+        Ok(())
     }
 
     /// A call `e` of the fn item `k`: E0133 when `k` is `unsafe` or a safe `#[target_feature]`
@@ -564,15 +566,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if attrs.0 & crate::world::TypeAttrs::DEPRECATED_SAFE_2024 != 0 && self.body.edition < Edition::E2024 {
                 return Ok(());
             }
-            self.refuse(ctx, At::Expr(e), UnsafeOp::Call(Some(k)));
+            self.refuse(ctx, At::Expr(e), UnsafeOp::Call(Some(k)))?;
             return Ok(());
         }
         match self.feature_gate(attrs, sig.header.safety)? {
             Gate::Open => {}
-            Gate::Unsafe => self.refuse(ctx, At::Expr(e), UnsafeOp::TargetFeatureCall(k)),
+            Gate::Unsafe => self.refuse(ctx, At::Expr(e), UnsafeOp::TargetFeatureCall(k))?,
             Gate::FeatureBody => {
                 let at = self.range_of(At::Expr(e));
-                self.undecided.push(Undecided::TargetFeatureCall { callee: k, at });
+                self.undecided.try_push(Undecided::TargetFeatureCall { callee: k, at }).map_err(|r| table_alloc(r.why))?;
             }
         }
         Ok(())
@@ -581,16 +583,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The nodes of the place under `&raw` whose operation is no read, pushed onto `out`:
     /// through parentheses and the union fields of the chain, the dereference of a raw pointer
     /// or the static at its base (the module doc).
-    fn raw_place(&self, mut e: ExprId, union_fields: &[ExprId], out: &mut Vec<ExprId, Alloc<'a>>) -> Result<(), Stop> {
+    fn raw_place(&self, mut e: ExprId, union_fields: &[ExprId], out: &mut Vec<ExprId>) -> Result<(), Stop> {
         for _ in 0..MOST_PEELS {
             match self.body.expr(e)? {
                 Expr::Paren(inner) => e = inner,
                 Expr::Field { base, .. } | Expr::TupleField { base, .. } if union_fields.binary_search(&e).is_ok() => {
-                    out.push(e);
+                    with alloc = self.alloc { out.try_push(e) }.map_err(|r| table_alloc(r.why))?;
                     e = base;
                 }
                 Expr::Unary { op: UnOp::Deref, .. } | Expr::Path(_) => {
-                    out.push(e);
+                    with alloc = self.alloc { out.try_push(e) }.map_err(|r| table_alloc(r.why))?;
                     return Ok(());
                 }
                 Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Block { .. } | Expr::If { .. }
@@ -611,7 +613,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// E0133 for each pattern under `p` that reads a union's field outside `unsafe`: a field
     /// pattern of a union struct pattern that is not `_` ("Unions", "Pattern matching on
     /// unions").
-    fn union_pats(&mut self, p: PatId, ctx: Ctx, stack: &mut Vec<PatId, Alloc<'a>>) -> Result<(), Stop> {
+    fn union_pats(&mut self, p: PatId, ctx: Ctx, stack: &mut Vec<PatId>) -> Result<(), Stop> {
         if matches!(ctx, Ctx::Block(granted) if UnsafeOp::UnionField.is_allowed_by(granted))
             || (ctx == Ctx::UnsafeFn && self.body.edition < Edition::E2024)
         {
@@ -619,21 +621,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let body = self.body;
         stack.clear();
-        stack.push(p);
+        with alloc = self.alloc { stack.try_push(p) }.map_err(|r| table_alloc(r.why))?;
         let mut remaining = body.pats.len().saturating_mul(4).saturating_add(64);
         while let Some(p) = stack.pop() {
             remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
             let available = remaining.saturating_sub(stack.len());
             match body.pat(p)? {
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
-                Pat::Bind { sub, .. } => stack.extend(sub),
-                Pat::Ref { inner, .. } => stack.push(inner),
+                Pat::Bind { sub, .. } => with alloc = self.alloc { stack.try_extend_from_iter(sub) }.map_err(table_alloc)?,
+                Pat::Ref { inner, .. } => with alloc = self.alloc { stack.try_push(inner) }.map_err(|r| table_alloc(r.why))?,
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
                     let children = body.pat_list(elems)?;
                     if children.len() > available {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }
-                    stack.extend_from_slice(children);
+                    with alloc = self.alloc { stack.try_extend_from_slice(children) }.map_err(table_alloc)?;
                 }
                 Pat::Struct { fields, .. } => {
                     let fields = body.field_pat_list(fields)?;
@@ -643,13 +645,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     };
                     if union {
                         if fields.iter().any(|f| !matches!(body.pat(f.pat), Ok(Pat::Wild))) {
-                            self.refuse(ctx, At::Pat(p), UnsafeOp::UnionField);
+                            self.refuse(ctx, At::Pat(p), UnsafeOp::UnionField)?;
                         }
                     } else {
                         if fields.len() > available {
                             return Err(CheckError::Limit(Limit::Steps).into());
                         }
-                        stack.extend(fields.iter().map(|f| f.pat));
+                        with alloc = self.alloc { stack.try_extend_from_iter(fields.iter().map(|f| f.pat)) }.map_err(table_alloc)?;
                     }
                 }
                 Pat::Record { fields, .. } => {
@@ -657,7 +659,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if fields.len() > available {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }
-                    stack.extend(fields.iter().map(|f| f.pat));
+                    with alloc = self.alloc { stack.try_extend_from_iter(fields.iter().map(|f| f.pat)) }.map_err(table_alloc)?;
                 }
             }
         }
@@ -862,8 +864,8 @@ mod tests {
         let clean_exprs = [safe_block];
         let clean_ranges = [Range { start: 0, end: 2 }];
         let clean_body = body_with(&clean_exprs, &clean_ranges, &[]);
-        let mut out = blaze_own::Vec::new_in(alloc);
-        check_body_unsafe_policy(&clean_body, false, UnsafePolicy::ForbidNonBlessed, false, &mut out);
+        let mut out = crate::scratch_vec(alloc);
+        assert!(with alloc = alloc { check_body_unsafe_policy(&clean_body, false, UnsafePolicy::ForbidNonBlessed, false, &mut out) }.is_ok());
         assert!(out.is_empty());
         assert_eq!(
             first_body_unsafe_violation(&clean_body, false, UnsafePolicy::ForbidNonBlessed, false),
@@ -880,7 +882,7 @@ mod tests {
         let unsafe_blocks = [ExprId(0)];
         let mixed_body = body_with(&mixed_exprs, &mixed_ranges, &unsafe_blocks);
 
-        check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, false, &mut out);
+        assert!(with alloc = alloc { check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, false, &mut out) }.is_ok());
         assert_eq!(
             out.as_slice(),
             &[
@@ -910,8 +912,8 @@ mod tests {
 
         // 4. Blessed crate or UnsafePolicy::Allow produces zero diagnostics.
         out.clear();
-        check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, true, &mut out);
-        check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::Allow, false, &mut out);
+        assert!(with alloc = alloc { check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, true, &mut out) }.is_ok());
+        assert!(with alloc = alloc { check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::Allow, false, &mut out) }.is_ok());
         assert!(out.is_empty());
         assert_eq!(
             first_body_unsafe_violation(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, true),

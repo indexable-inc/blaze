@@ -36,7 +36,7 @@ use crate::ids::{ExprId, IntTy, ItemKey};
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
 use crate::world::{Def, FnSig, World};
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
 
 /// The bits of `-value` at the signed type `t`, two's complement in its width (as consteval
 /// writes a const value, little-endian in the low bits). `None` for `isize`, whose width is the
@@ -60,7 +60,15 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
     /// const generics by position (module doc): `k` lists positions, `callee` is a plain path
     /// whose last segment writes no arguments, every position is distinct and below `n`, and
     /// each of the first (number of positions) own parameters of `k` is a const parameter.
-    fn legacy_sig(&mut self, callee: ExprId, k: ItemKey, n: usize) -> Result<Option<(FnSig<'w>, Vec<u32, Alloc<'a>>)>, Stop> {
+    /// On success, `positions` holds the validated indices in argument order.
+    fn legacy_sig(
+        &mut self,
+        callee: ExprId,
+        k: ItemKey,
+        n: usize,
+        positions: &mut Vec<u32>,
+    ) -> Result<Option<FnSig<'w>>, Stop> {
+        positions.clear();
         let Some(sig) = self.reads.fn_sig(k)? else { return Ok(None) };
         let listed = sig.legacy_const_generics;
         if listed.is_empty() {
@@ -86,8 +94,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
             return Ok(None);
         }
         // Const parameters follow argument order, independent of attribute order.
-        let mut positions = Vec::with_capacity_in(listed.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
-        positions.extend_from_slice(listed);
+        with alloc = self.alloc { positions.try_extend_from_slice(listed) }.map_err(table_alloc)?;
         positions.sort_unstable();
         if positions.iter().zip(positions.iter().skip(1)).any(|(a, b)| a == b) {
             return Ok(None);
@@ -97,7 +104,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         if (sig.parent_count..end).any(|index| consts.type_of(index).is_none()) {
             return Ok(None);
         }
-        Ok(Some((sig, positions)))
+        Ok(Some(sig))
     }
 
     /// The declared type of `k`'s own const parameter `r` (its `r`th own parameter).
@@ -117,7 +124,8 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
     /// declared type of the matching const parameter inserted at each listed position;
     /// otherwise `inputs` as they are.
     pub(crate) fn legacy_const_inputs(&mut self, callee: ExprId, k: ItemKey, inputs: TyList, n: usize) -> Result<TyList, Stop> {
-        let Some((sig, positions)) = self.legacy_sig(callee, k, n)? else { return Ok(inputs) };
+        let mut positions = crate::scratch_vec::<u32>(self.alloc);
+        let Some(sig) = self.legacy_sig(callee, k, n, &mut positions)? else { return Ok(inputs) };
         let count = crate::table_index(positions.len())?;
         let total = self.ty.list_len(inputs).checked_add(count).ok_or(CheckError::Limit(Limit::Table))?;
         let mut all = crate::scratch_vec::<Ty>(self.alloc);
@@ -148,7 +156,8 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         let Some((k, fargs)) = self.last_callee(e) else {
             return Ok(());
         };
-        let Some((sig, positions)) = self.legacy_sig(callee, k, args.len())? else { return Ok(()) };
+        let mut positions = crate::scratch_vec::<u32>(self.alloc);
+        let Some(sig) = self.legacy_sig(callee, k, args.len(), &mut positions)? else { return Ok(()) };
         for (r, &i) in (0..sig.own_count).zip(positions.iter()) {
             let &arg = args.get(crate::u32_to_usize(i)).ok_or(CheckError::Malformed(Malformed::List {
                 column: "legacy arguments", start: i, len: 1,

@@ -22,7 +22,7 @@
 use blaze_own::blaze_int::idx;
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use blaze_ty::out_ref_ty::{
     FieldInitMask, InitPathVerdict, InitState, MAX_TRACKED_FIELDS, OutRefError, OutRefTy,
     PlacementProof, UnwindDropPlan, check_escape, check_exit_state, check_read, check_read_field,
@@ -34,7 +34,7 @@ use blaze_ty::out_ref_ty::{
 use crate::asm::AsmKind;
 use crate::body::{Expr, Pat, RhsEvaluation, Stmt, UnOp};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, Name, PatId};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
@@ -158,15 +158,23 @@ pub struct UnwindSitePlan {
 /// leaves every `&out` parameter definitely initialized, carrying per-parameter Rule-74
 /// [`PlacementProof`] witnesses and all unwind cleanup plans.
 #[derive(Debug)]
-pub struct InitProof<'a> {
+#[blaze::linear]
+pub struct InitProof {
     checked_params: u32,
     normal_exits_verified: u32,
-    placements: Vec<(OutParamId, PlacementProof), Alloc<'a>>,
-    unwind_plans: Vec<UnwindSitePlan, Alloc<'a>>,
+    placements: Vec<(OutParamId, PlacementProof)>,
+    unwind_plans: Vec<UnwindSitePlan>,
     _sealed: (),
 }
 
-impl<'a> InitProof<'a> {
+impl DropWith<Alloc<'_>> for InitProof {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.placements.drop_with(alloc);
+        self.unwind_plans.drop_with(alloc);
+    }
+}
+
+impl InitProof {
     /// Number of `&out` parameters verified by this proof.
     #[inline]
     pub fn checked_params(&self) -> u32 {
@@ -221,6 +229,7 @@ pub struct ParamCountLimit {
 /// Typed diagnostic emitted when [`check_out_ref_flow`] rejects a body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OutInitDiagnostic {
+    Allocation(AllocFailure),
     /// Definite-initialization violation at `expr` for `param`.
     Violation {
         expr: ExprId,
@@ -251,6 +260,7 @@ blaze_own::enum_from!(OutInitDiagnostic {
 impl fmt::Display for OutInitDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            OutInitDiagnostic::Allocation(cause) => fmt::Display::fmt(&cause, f),
             OutInitDiagnostic::Violation { expr, param, name, error } => write!(
                 f,
                 "expr #{}: &out param #{} (name #{}): {error}",
@@ -399,7 +409,8 @@ fn record_unwind_plans(
     params: &[OutParam],
     states: &[InitState],
     expr: ExprId,
-    out: &mut Vec<UnwindSitePlan, Alloc<'_>>,
+    out: &mut Vec<UnwindSitePlan>,
+    alloc: Alloc<'_>,
 ) -> Result<(), OutInitDiagnostic> {
     for (param, &state) in params.iter().zip(states.iter()) {
         // Check raw states before for_state normalizes masks or asserts target compatibility.
@@ -416,7 +427,7 @@ fn record_unwind_plans(
             });
         }
         let plan = UnwindDropPlan::for_state(param.ty, state);
-        out.push(UnwindSitePlan { expr, param: param.id, plan });
+        with alloc = alloc { out.try_push(UnwindSitePlan { expr, param: param.id, plan }) }.map_err(|r| OutInitDiagnostic::Allocation(r.why))?;
     }
     Ok(())
 }
@@ -426,11 +437,11 @@ fn record_unwind_plans(
 /// Tracks per-parameter [`InitState`] across writes, slice prefix updates, reads, moves, drops,
 /// escapes, nested `if`/`else` joins, early returns, and unwind edges without recursion,
 /// returning [`InitProof`] on success or a typed [`OutInitDiagnostic`] naming the offending
-/// expression and parameter.
+/// expression and parameter. Release successful proofs with `drop_with(alloc)`.
 pub fn check_out_ref_flow<'a>(
     body: &OutFlowBody<'_>,
     alloc: Alloc<'a>,
-) -> Result<InitProof<'a>, OutInitDiagnostic> {
+) -> Result<InitProof, OutInitDiagnostic> {
     let param_count = body.params.len();
     let checked_params = match u32::try_from(param_count) {
         Ok(n) if param_count <= MAX_OUT_PARAMS => n,
@@ -445,19 +456,18 @@ pub fn check_out_ref_flow<'a>(
     }
     let _ = validate_block(body.blocks, body.entry)?;
 
-    let mut states: Vec<InitState, Alloc<'a>> = Vec::with_capacity_in(param_count, alloc);
-    let mut fields: Vec<FieldShape, Alloc<'a>> = Vec::with_capacity_in(param_count, alloc);
+    let mut states = crate::scratch_vec::<InitState>(alloc);
+    let mut fields = crate::scratch_vec::<FieldShape>(alloc);
     for p in body.params {
-        states.push(p.ty.entry_state());
-        fields.push(FieldShape::default());
+        with alloc = alloc { states.try_push(p.ty.entry_state()) }.map_err(|r| OutInitDiagnostic::Allocation(r.why))?;
+        with alloc = alloc { fields.try_push(FieldShape::default()) }.map_err(|r| OutInitDiagnostic::Allocation(r.why))?;
     }
-    let mut saved_states: Vec<InitState, Alloc<'a>> =
-        Vec::with_capacity_in(param_count.saturating_mul(4), alloc);
-    let mut break_states: Vec<InitState, Alloc<'a>> = Vec::new_in(alloc);
-    let mut scope_stack: Vec<ScopeFrame, Alloc<'a>> = Vec::new_in(alloc);
-    let mut unwind_plans: Vec<UnwindSitePlan, Alloc<'a>> = Vec::new_in(alloc);
-    let mut frames: Vec<FlowFrame, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
-    frames.push(FlowFrame::RunBlock { block: body.entry, pc: 0 });
+    let mut saved_states = crate::scratch_vec::<InitState>(alloc);
+    let mut break_states = crate::scratch_vec::<InitState>(alloc);
+    let mut scope_stack = crate::scratch_vec::<ScopeFrame>(alloc);
+    let mut unwind_plans = crate::scratch_vec::<UnwindSitePlan>(alloc);
+    let mut frames = crate::scratch_vec::<FlowFrame>(alloc);
+    with alloc = alloc { frames.try_push(FlowFrame::RunBlock { block: body.entry, pc: 0 }) }.map_err(|r| OutInitDiagnostic::Allocation(r.why))?;
 
     let mut live = true;
     let mut branch_depth: usize = 0;
@@ -470,6 +480,9 @@ pub fn check_out_ref_flow<'a>(
             return Err(FlowStepLimit { max_steps: MAX_FLOW_STEPS }.into());
         }
 
+        let mut schedule = |next| {
+            with alloc = alloc { frames.try_push(next) }.map_err(|r| OutInitDiagnostic::Allocation(r.why))
+        };
         match frame {
             FlowFrame::RunBlock { block, pc } => {
                 if !live {
@@ -501,7 +514,7 @@ pub fn check_out_ref_flow<'a>(
                             }
                         })?;
                         *slot = next;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::Assign { expr, param } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -519,7 +532,7 @@ pub fn check_out_ref_flow<'a>(
                             }
                         })?;
                         *slot = next;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::WriteField { expr, param, field, field_count }
                     | OutFlowOp::AssignField { expr, param, field, field_count } => {
@@ -548,7 +561,7 @@ pub fn check_out_ref_flow<'a>(
                         if !was_init {
                             shape.piecewise_count = Some(field_count);
                         }
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::ReadField { expr, param, field } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -564,7 +577,7 @@ pub fn check_out_ref_flow<'a>(
                             }
                             check_read_field(state, field)
                         })?;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::MoveOutField { expr, param, field, field_count } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -580,7 +593,7 @@ pub fn check_out_ref_flow<'a>(
                             }
                             transition_move_out_field(*slot, field, field_count)
                         })?;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::WriteSlicePrefix { expr, param, count } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -597,7 +610,7 @@ pub fn check_out_ref_flow<'a>(
                                 error,
                             })?;
                         *slot = next;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::FinishSlice { expr, param, expected_len } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -614,7 +627,7 @@ pub fn check_out_ref_flow<'a>(
                                 error,
                             })?;
                         *slot = next;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::Read { expr, param } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -629,7 +642,7 @@ pub fn check_out_ref_flow<'a>(
                             name: param_info.name,
                             error,
                         })?;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::MoveOut { expr, param } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -639,7 +652,7 @@ pub fn check_out_ref_flow<'a>(
                             return Err(OutInitDiagnostic::UnknownParam { expr, param });
                         };
                         *slot = param_info.single_access(expr, || transition_move_out(*slot))?;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::DropInPlace { expr, param } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -657,7 +670,7 @@ pub fn check_out_ref_flow<'a>(
                             }
                         })?;
                         *slot = next;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::Escape { expr, param } => {
                         let ix = find_param_index(body.params, expr, param)?;
@@ -672,7 +685,7 @@ pub fn check_out_ref_flow<'a>(
                             name: param_info.name,
                             error,
                         })?;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::Branch { expr, then_block, else_block } => {
                         if branch_depth >= MAX_FLOW_DEPTH {
@@ -681,15 +694,15 @@ pub fn check_out_ref_flow<'a>(
                         let _ = validate_block(body.blocks, then_block)?;
                         let _ = validate_block(body.blocks, else_block)?;
                         let entry_states_start = saved_states.len();
-                        saved_states.extend_from_slice(states.as_slice());
+                        with alloc = alloc { saved_states.try_extend_from_slice(states.as_slice()) }.map_err(OutInitDiagnostic::Allocation)?;
                         branch_depth += 1;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
-                        frames.push(FlowFrame::AfterThen {
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
+                        schedule(FlowFrame::AfterThen {
                             expr,
                             else_block,
                             entry_states_start,
-                        });
-                        frames.push(FlowFrame::RunBlock { block: then_block, pc: 0 });
+                        })?;
+                        schedule(FlowFrame::RunBlock { block: then_block, pc: 0 })?;
                     }
                     OutFlowOp::Loop { expr, body: loop_blk } => {
                         if branch_depth >= MAX_FLOW_DEPTH {
@@ -697,18 +710,18 @@ pub fn check_out_ref_flow<'a>(
                         }
                         let _ = validate_block(body.blocks, loop_blk)?;
                         let entry_states_start = saved_states.len();
-                        saved_states.extend_from_slice(states.as_slice());
+                        with alloc = alloc { saved_states.try_extend_from_slice(states.as_slice()) }.map_err(OutInitDiagnostic::Allocation)?;
                         let break_pool_mark = break_states.len();
-                        scope_stack.push(ScopeFrame {
+                        with alloc = alloc { scope_stack.try_push(ScopeFrame {
                             entry_states_start,
                             break_pool_mark,
                             break_states_start: None,
                             is_loop: true,
-                        });
+                        }) }.map_err(|r| OutInitDiagnostic::Allocation(r.why))?;
                         branch_depth += 1;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
-                        frames.push(FlowFrame::AfterScope { expr, is_loop: true });
-                        frames.push(FlowFrame::RunBlock { block: loop_blk, pc: 0 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
+                        schedule(FlowFrame::AfterScope { expr, is_loop: true })?;
+                        schedule(FlowFrame::RunBlock { block: loop_blk, pc: 0 })?;
                     }
                     OutFlowOp::LabeledBlock { expr, body: blk_id } => {
                         if branch_depth >= MAX_FLOW_DEPTH {
@@ -717,16 +730,16 @@ pub fn check_out_ref_flow<'a>(
                         let _ = validate_block(body.blocks, blk_id)?;
                         let entry_states_start = saved_states.len();
                         let break_pool_mark = break_states.len();
-                        scope_stack.push(ScopeFrame {
+                        with alloc = alloc { scope_stack.try_push(ScopeFrame {
                             entry_states_start,
                             break_pool_mark,
                             break_states_start: None,
                             is_loop: false,
-                        });
+                        }) }.map_err(|r| OutInitDiagnostic::Allocation(r.why))?;
                         branch_depth += 1;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
-                        frames.push(FlowFrame::AfterScope { expr, is_loop: false });
-                        frames.push(FlowFrame::RunBlock { block: blk_id, pc: 0 });
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
+                        schedule(FlowFrame::AfterScope { expr, is_loop: false })?;
+                        schedule(FlowFrame::RunBlock { block: blk_id, pc: 0 })?;
                     }
                     OutFlowOp::Break { expr, depth } => {
                         let target_idx = scope_stack
@@ -754,7 +767,7 @@ pub fn check_out_ref_flow<'a>(
                                 }
                             } else {
                                 let start = break_states.len();
-                                break_states.extend_from_slice(states.as_slice());
+                                with alloc = alloc { break_states.try_extend_from_slice(states.as_slice()) }.map_err(OutInitDiagnostic::Allocation)?;
                                 sf.break_states_start = Some(start);
                             }
                         } else {
@@ -795,11 +808,11 @@ pub fn check_out_ref_flow<'a>(
                         live = false;
                     }
                     OutFlowOp::UnwindEdge { expr } => {
-                        record_unwind_plans(body.params, states.as_slice(), expr, &mut unwind_plans)?;
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        record_unwind_plans(body.params, states.as_slice(), expr, &mut unwind_plans, alloc)?;
+                        schedule(FlowFrame::RunBlock { block, pc: pc + 1 })?;
                     }
                     OutFlowOp::DivergeUnwind { expr } => {
-                        record_unwind_plans(body.params, states.as_slice(), expr, &mut unwind_plans)?;
+                        record_unwind_plans(body.params, states.as_slice(), expr, &mut unwind_plans, alloc)?;
                         live = false;
                     }
                 }
@@ -815,12 +828,12 @@ pub fn check_out_ref_flow<'a>(
                     states.as_mut_slice().swap_with_slice(saved_slice);
                 }
                 live = true;
-                frames.push(FlowFrame::AfterElse {
+                schedule(FlowFrame::AfterElse {
                     expr,
                     then_live,
                     then_states_start: entry_states_start,
-                });
-                frames.push(FlowFrame::RunBlock { block: else_block, pc: 0 });
+                })?;
+                schedule(FlowFrame::RunBlock { block: else_block, pc: 0 })?;
             }
             FlowFrame::AfterElse { expr, then_live, then_states_start } => {
                 branch_depth = branch_depth.saturating_sub(1);
@@ -946,8 +959,7 @@ pub fn check_out_ref_flow<'a>(
         normal_exits_verified = normal_exits_verified.saturating_add(1);
     }
 
-    let mut placements: Vec<(OutParamId, PlacementProof), Alloc<'a>> =
-        Vec::with_capacity_in(param_count, alloc);
+    let mut placements = crate::scratch_vec::<(OutParamId, PlacementProof)>(alloc);
     for (ix, param) in body.params.iter().enumerate() {
         let shape = fields.get(ix).ok_or(OutInitDiagnostic::UnknownParam {
             expr: body.exit_expr,
@@ -965,14 +977,14 @@ pub fn check_out_ref_flow<'a>(
             name: param.name,
             error,
         })?;
-        placements.push((param.id, proof));
+        with alloc = alloc { placements.try_push((param.id, proof)) }.map_err(|r| OutInitDiagnostic::Allocation(r.why))?;
     }
 
     Ok(InitProof {
         checked_params,
         normal_exits_verified,
-        placements,
-        unwind_plans,
+        placements: LinearGuard::dismiss(placements),
+        unwind_plans: LinearGuard::dismiss(unwind_plans),
         _sealed: (),
     })
 }
@@ -1083,11 +1095,11 @@ fn collect_out_params_in_subtree(
     body: &crate::body::BodyView<'_>,
     pat_map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>,
     root: ExprId,
-    out: &mut Vec<OutParamId, Alloc<'_>>,
+    out: &mut Vec<OutParamId>,
     alloc: Alloc<'_>,
 ) -> Result<(), CheckError> {
-    let mut stack: Vec<ExprId, Alloc<'_>> = Vec::with_capacity_in(16, alloc);
-    stack.push(root);
+    let mut stack = crate::scratch_vec::<ExprId>(alloc);
+    with alloc = alloc { stack.try_push(root) }.map_err(|r| table_alloc(r.why))?;
     let mut captured: blaze_hash::HashSet<OutParamId, Alloc<'_>> = blaze_hash::HashSet::new_in(alloc);
     let mut steps = 0usize;
     while let Some(e) = stack.pop() {
@@ -1098,10 +1110,10 @@ fn collect_out_params_in_subtree(
         let node = body.expr(e)?;
         if let Expr::Local(pat) = node {
             if let Some(param) = lookup_out_param(pat_map, pat).filter(|p| captured.insert(*p)) {
-                out.push(param);
+                with alloc = alloc { out.try_push(param) }.map_err(|r| table_alloc(r.why))?;
             }
         } else {
-            body.children(node, &mut stack)?;
+            body.children(node, &mut stack, alloc)?;
         }
     }
     Ok(())
@@ -1111,9 +1123,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Verifies definite initialization of every `&out T` and `&out [T]` parameter of this body
     /// by lowering its checked AST into an [`OutFlowBody`] and running [`check_out_ref_flow`].
     pub(crate) fn check_out_refs(&mut self) -> Result<(), Stop> {
-        let mut params: Vec<OutParam, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut params = crate::scratch_vec::<OutParam>(self.alloc);
         let mut pat_map = blaze_hash::HashMap::new_in(self.alloc);
-        let mut param_field_counts: Vec<Option<u8>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut param_field_counts = crate::scratch_vec::<Option<u8>>(self.alloc);
 
         for &pat in self.body.params {
             let raw_ty = self.checked_local_ty(pat)?;
@@ -1159,9 +1171,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(());
             }
             let id = OutParamId(crate::table_index(params.len())?);
-            params.push(OutParam { id, name, ty: out_ty });
+            with alloc = self.alloc { params.try_push(OutParam { id, name, ty: out_ty }) }.map_err(|r| table_alloc(r.why))?;
             pat_map.entry(pat).or_insert(id);
-            param_field_counts.push(field_count);
+            with alloc = self.alloc { param_field_counts.try_push(field_count) }.map_err(|r| table_alloc(r.why))?;
         }
 
         if params.is_empty() {
@@ -1175,8 +1187,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             resolved_fields.entry(expr).or_insert(index);
         }
 
-        let mut block_ops: Vec<Vec<OutFlowOp, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
-        block_ops.push(Vec::new_in(self.alloc));
+        let alloc = self.alloc;
+        let mut block_ops = crate::guard_nested_vec(Vec::<Vec<OutFlowOp>>::new(), alloc);
+        crate::push_linear(&mut block_ops, Vec::new(), alloc)?;
         let entry = OutBlockId(0);
 
         // Pre-scan break targets via the body's `ExprArchetype::Break` bucket (zero full-body scan).
@@ -1186,13 +1199,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 break_targets.insert(target);
             }
         }
-        let mut active_scopes: Vec<(ExprId, Option<usize>), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut active_scopes = crate::scratch_vec::<(ExprId, Option<usize>)>(self.alloc);
         let mut levels = blaze_hash::HashMap::new_in(self.alloc);
 
-        let mut tasks: Vec<LowerTask, Alloc<'a>> = Vec::with_capacity_in(32, self.alloc);
-        tasks.push(LowerTask::Expr { block: entry, expr: self.body.root });
+        let mut tasks = crate::scratch_vec::<LowerTask>(self.alloc);
+        with alloc = self.alloc { tasks.try_push(LowerTask::Expr { block: entry, expr: self.body.root }) }.map_err(|r| table_alloc(r.why))?;
 
-        let mut evaluate: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut evaluate = crate::scratch_vec::<ExprId>(self.alloc);
         let mut steps = 0usize;
         while let Some(task) = tasks.pop() {
             steps += 1;
@@ -1207,6 +1220,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 );
                 return Ok(());
             }
+            let mut schedule = |next| {
+                with alloc = alloc { tasks.try_push(next) }.map_err(|r| table_alloc(r.why))
+            };
             match task {
                 LowerTask::PopScope => {
                     if let Some((id, previous)) = active_scopes.pop() {
@@ -1221,7 +1237,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let ops = block_ops.get_mut(idx(block.0)).ok_or(CheckError::Malformed(
                         Malformed::List { column: "out blocks", start: block.0, len: 1 },
                     ))?;
-                    ops.push(op);
+                    with alloc = self.alloc { ops.try_push(op) }.map_err(|r| table_alloc(r.why))?;
                 }
                 LowerTask::Expr { block, expr } => {
                     let node = self.body.expr(expr)?;
@@ -1233,7 +1249,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             return Err(CheckError::Limit(Limit::Steps));
                         }
                         let id = crate::table_index(block_ops.len())?;
-                        block_ops.push(Vec::new_in(self.alloc));
+                        crate::push_linear(&mut block_ops, Vec::new(), alloc)?;
                         Ok(OutBlockId(id))
                     };
 
@@ -1255,25 +1271,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
                     match node {
                         Expr::Paren(inner) => {
-                            tasks.push(LowerTask::Expr { block, expr: inner });
+                            schedule(LowerTask::Expr { block, expr: inner })?;
                         }
                         Expr::Block { stmts, tail, .. } => {
                             let is_break_target = break_targets.contains(&expr);
                             let blk = if is_break_target {
                                 let sub = new_block()?;
-                                tasks.push(LowerTask::Op {
+                                schedule(LowerTask::Op {
                                     block,
                                     op: OutFlowOp::LabeledBlock { expr, body: sub },
-                                });
+                                })?;
                                 let previous = levels.insert(expr, active_scopes.len());
-                                active_scopes.push((expr, previous));
-                                tasks.push(LowerTask::PopScope);
+                                with alloc = self.alloc { active_scopes.try_push((expr, previous)) }.map_err(|r| table_alloc(r.why))?;
+                                schedule(LowerTask::PopScope)?;
                                 sub
                             } else {
                                 block
                             };
                             if let Some(t) = tail {
-                                tasks.push(LowerTask::Expr { block: blk, expr: t });
+                                schedule(LowerTask::Expr { block: blk, expr: t })?;
                             }
                             let stmt_ids = self.body.stmt_list(stmts)?;
                             for &sid in stmt_ids.iter().rev() {
@@ -1282,26 +1298,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         if let Some(else_e) = else_ {
                                             let then_blk = new_block()?;
                                             let else_blk = new_block()?;
-                                            tasks.push(LowerTask::Op {
+                                            schedule(LowerTask::Op {
                                                 block: blk,
                                                 op: OutFlowOp::Branch {
                                                     expr: else_e,
                                                     then_block: then_blk,
                                                     else_block: else_blk,
                                                 },
-                                            });
-                                            tasks.push(LowerTask::Op {
+                                            })?;
+                                            schedule(LowerTask::Op {
                                                 block: else_blk,
                                                 op: OutFlowOp::DivergeUnwind { expr: else_e },
-                                            });
-                                            tasks.push(LowerTask::Expr { block: else_blk, expr: else_e });
+                                            })?;
+                                            schedule(LowerTask::Expr { block: else_blk, expr: else_e })?;
                                         }
                                         if let Some(init_e) = init {
-                                            tasks.push(LowerTask::Expr { block: blk, expr: init_e });
+                                            schedule(LowerTask::Expr { block: blk, expr: init_e })?;
                                         }
                                     }
                                     Stmt::Expr { expr: se, .. } => {
-                                        tasks.push(LowerTask::Expr { block: blk, expr: se });
+                                        schedule(LowerTask::Expr { block: blk, expr: se })?;
                                     }
                                     Stmt::Item => {}
                                 }
@@ -1310,31 +1326,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Expr::If { cond, then, else_ } => {
                             let then_blk = new_block()?;
                             let else_blk = new_block()?;
-                            tasks.push(LowerTask::Op {
+                            schedule(LowerTask::Op {
                                 block,
                                 op: OutFlowOp::Branch {
                                     expr,
                                     then_block: then_blk,
                                     else_block: else_blk,
                                 },
-                            });
+                            })?;
                             if let Some(else_e) = else_ {
-                                tasks.push(LowerTask::Expr { block: else_blk, expr: else_e });
+                                schedule(LowerTask::Expr { block: else_blk, expr: else_e })?;
                             }
-                            tasks.push(LowerTask::Expr { block: then_blk, expr: then });
-                            tasks.push(LowerTask::Expr { block, expr: cond });
+                            schedule(LowerTask::Expr { block: then_blk, expr: then })?;
+                            schedule(LowerTask::Expr { block, expr: cond })?;
                         }
                         Expr::Match { scrutinee, arms } => {
                             let arm_slice = self.body.arm_list(arms)?;
                             if arm_slice.is_empty() {
-                                tasks.push(LowerTask::Op {
+                                schedule(LowerTask::Op {
                                     block,
                                     op: OutFlowOp::DivergeUnwind { expr },
-                                });
+                                })?;
                             } else if let [arm] = arm_slice {
-                                tasks.push(LowerTask::Expr { block, expr: arm.body });
+                                schedule(LowerTask::Expr { block, expr: arm.body })?;
                                 if let Some(g) = arm.guard {
-                                    tasks.push(LowerTask::Expr { block, expr: g });
+                                    schedule(LowerTask::Expr { block, expr: g })?;
                                 }
                             } else {
                                 // Chain arms into nested binary branches in source order.
@@ -1342,50 +1358,50 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 for (idx, arm) in arm_slice.iter().enumerate() {
                                     let is_last = idx + 1 == arm_slice.len();
                                     if is_last {
-                                        tasks.push(LowerTask::Expr { block: cur_blk, expr: arm.body });
+                                        schedule(LowerTask::Expr { block: cur_blk, expr: arm.body })?;
                                         if let Some(g) = arm.guard {
-                                            tasks.push(LowerTask::Expr { block: cur_blk, expr: g });
+                                            schedule(LowerTask::Expr { block: cur_blk, expr: g })?;
                                         }
                                     } else {
                                         let arm_blk = new_block()?;
                                         let rest_blk = new_block()?;
-                                        tasks.push(LowerTask::Op {
+                                        schedule(LowerTask::Op {
                                             block: cur_blk,
                                             op: OutFlowOp::Branch {
                                                 expr,
                                                 then_block: arm_blk,
                                                 else_block: rest_blk,
                                             },
-                                        });
-                                        tasks.push(LowerTask::Expr { block: arm_blk, expr: arm.body });
+                                        })?;
+                                        schedule(LowerTask::Expr { block: arm_blk, expr: arm.body })?;
                                         if let Some(g) = arm.guard {
-                                            tasks.push(LowerTask::Expr { block: arm_blk, expr: g });
+                                            schedule(LowerTask::Expr { block: arm_blk, expr: g })?;
                                         }
                                         cur_blk = rest_blk;
                                     }
                                 }
                             }
-                            tasks.push(LowerTask::Expr { block, expr: scrutinee });
+                            schedule(LowerTask::Expr { block, expr: scrutinee })?;
                         }
                         Expr::Return { value } => {
-                            tasks.push(LowerTask::Op { block, op: OutFlowOp::EarlyReturn { expr } });
+                            schedule(LowerTask::Op { block, op: OutFlowOp::EarlyReturn { expr } })?;
                             if let Some(v) = value {
-                                tasks.push(LowerTask::Expr { block, expr: v });
+                                schedule(LowerTask::Expr { block, expr: v })?;
                             }
                         }
                         Expr::Assign { lhs, rhs } => {
                             if let Some(op) = assignment(lhs) {
-                                tasks.push(LowerTask::Op { block, op });
+                                schedule(LowerTask::Op { block, op })?;
                             } else {
-                                tasks.push(LowerTask::Expr { block, expr: lhs });
+                                schedule(LowerTask::Expr { block, expr: lhs })?;
                             }
                             // Evaluate RHS first so `*dst = *dst` reads before writing.
-                            tasks.push(LowerTask::Expr { block, expr: rhs });
+                            schedule(LowerTask::Expr { block, expr: rhs })?;
                         }
                         Expr::AssignOp { lhs, rhs, .. } => {
                             // Compound assignment reads the target before writing it.
                             if let Some(param) = deref_out_param(&self.body, &pat_map, lhs) {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr: lhs, param } });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::Read { expr: lhs, param } })?;
                             } else if let Some((param, field, _)) = field_of_out_param(
                                 &self.body,
                                 &resolved_fields,
@@ -1393,24 +1409,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 param_field_counts.as_slice(),
                                 lhs,
                             ) {
-                                tasks.push(LowerTask::Op {
+                                schedule(LowerTask::Op {
                                     block,
                                     op: OutFlowOp::ReadField { expr: lhs, param, field },
-                                });
+                                })?;
                             } else {
-                                tasks.push(LowerTask::Expr { block, expr: lhs });
+                                schedule(LowerTask::Expr { block, expr: lhs })?;
                             }
-                            tasks.push(LowerTask::Expr { block, expr: rhs });
+                            schedule(LowerTask::Expr { block, expr: rhs })?;
                         }
                         Expr::Unary { op: UnOp::Deref, operand } => {
                             if let Some(param) = direct_out_param(&self.body, &pat_map, operand) {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } })?;
                             } else {
-                                tasks.push(LowerTask::Expr { block, expr: operand });
+                                schedule(LowerTask::Expr { block, expr: operand })?;
                             }
                         }
                         Expr::Unary { operand, .. } | Expr::Cast { operand, .. } => {
-                            tasks.push(LowerTask::Expr { block, expr: operand });
+                            schedule(LowerTask::Expr { block, expr: operand })?;
                         }
                         Expr::Ref { operand, .. } | Expr::RawRef { operand, .. } => {
                             if let Some((param, field, _)) = field_of_out_param(
@@ -1420,16 +1436,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 param_field_counts.as_slice(),
                                 operand,
                             ) {
-                                tasks.push(LowerTask::Op {
+                                schedule(LowerTask::Op {
                                     block,
                                     op: OutFlowOp::ReadField { expr, param, field },
-                                });
+                                })?;
                             } else if let Some(param) = deref_out_param(&self.body, &pat_map, operand)
                                 .or_else(|| direct_out_param(&self.body, &pat_map, operand))
                             {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } })?;
                             } else {
-                                tasks.push(LowerTask::Expr { block, expr: operand });
+                                schedule(LowerTask::Expr { block, expr: operand })?;
                             }
                         }
                         Expr::OutRef { operand } => {
@@ -1445,18 +1461,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 param_field_counts.as_slice(),
                                 operand,
                             ) {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } })?;
                             } else if let Some(param) = deref_out_param(&self.body, &pat_map, operand)
                                 .or_else(|| direct_out_param(&self.body, &pat_map, operand))
                             {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } })?;
                             } else {
-                                tasks.push(LowerTask::Expr { block, expr: operand });
+                                schedule(LowerTask::Expr { block, expr: operand })?;
                             }
                         }
                         Expr::Local(pat) => {
                             if let Some(param) = lookup_out_param(&pat_map, pat) {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } })?;
                             }
                         }
                         Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
@@ -1467,27 +1483,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 param_field_counts.as_slice(),
                                 expr,
                             ) {
-                                tasks.push(LowerTask::Op {
+                                schedule(LowerTask::Op {
                                     block,
                                     op: OutFlowOp::ReadField { expr, param, field },
-                                });
+                                })?;
                             } else if let Some(param) = direct_out_param(&self.body, &pat_map, base)
                                 .or_else(|| deref_out_param(&self.body, &pat_map, base))
                             {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } })?;
                             } else {
-                                tasks.push(LowerTask::Expr { block, expr: base });
+                                schedule(LowerTask::Expr { block, expr: base })?;
                             }
                         }
                         Expr::Index { base, index } => {
                             if let Some(param) = direct_out_param(&self.body, &pat_map, base)
                                 .or_else(|| deref_out_param(&self.body, &pat_map, base))
                             {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
-                                tasks.push(LowerTask::Expr { block, expr: index });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } })?;
+                                schedule(LowerTask::Expr { block, expr: index })?;
                             } else {
-                                tasks.push(LowerTask::Expr { block, expr: index });
-                                tasks.push(LowerTask::Expr { block, expr: base });
+                                schedule(LowerTask::Expr { block, expr: index })?;
+                                schedule(LowerTask::Expr { block, expr: base })?;
                             }
                         }
                         Expr::Call { callee: head, args }
@@ -1526,10 +1542,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 };
                                 if let Some(op) = write {
                                     if !is_never {
-                                        tasks.push(LowerTask::Op { block, op });
+                                        schedule(LowerTask::Op { block, op })?;
                                     }
                                 } else {
-                                    evaluate.push(a);
+                                    with alloc = self.alloc { evaluate.try_push(a) }.map_err(|r| table_alloc(r.why))?;
                                 }
                             }
                             let op = if is_never {
@@ -1537,9 +1553,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             } else {
                                 OutFlowOp::UnwindEdge { expr }
                             };
-                            tasks.push(LowerTask::Op { block, op });
+                            schedule(LowerTask::Op { block, op })?;
                             for &arg in evaluate.iter() {
-                                tasks.push(LowerTask::Expr { block, expr: arg });
+                                schedule(LowerTask::Expr { block, expr: arg })?;
                             }
                             // Only slice metadata can be read without initializing the pointee.
                             if let Expr::MethodCall { name, .. } = node {
@@ -1547,17 +1563,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     let is_slice_len = name == Name::of("len") && arg_ids.is_empty()
                                         && matches!(params.get(idx(param.0)).map(|p| p.ty), Some(OutRefTy::Slice(_)));
                                     if !is_slice_len {
-                                        tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
+                                        schedule(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } })?;
                                     }
                                     continue;
                                 }
                             }
-                            tasks.push(LowerTask::Expr { block, expr: head });
+                            schedule(LowerTask::Expr { block, expr: head })?;
                         }
                         Expr::Binary { op, lhs, rhs } => {
                             match crate::body::rhs_evaluation(op) {
                                 RhsEvaluation::Always => {
-                                    tasks.push(LowerTask::Expr { block, expr: rhs });
+                                    schedule(LowerTask::Expr { block, expr: rhs })?;
                                 }
                                 when @ (RhsEvaluation::WhenTrue | RhsEvaluation::WhenFalse) => {
                                     let eval_blk = new_block()?;
@@ -1567,43 +1583,43 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     } else {
                                         (skip_blk, eval_blk)
                                     };
-                                    tasks.push(LowerTask::Op {
+                                    schedule(LowerTask::Op {
                                         block,
                                         op: OutFlowOp::Branch { expr, then_block, else_block },
-                                    });
-                                    tasks.push(LowerTask::Expr { block: eval_blk, expr: rhs });
+                                    })?;
+                                    schedule(LowerTask::Expr { block: eval_blk, expr: rhs })?;
                                 }
                             }
-                            tasks.push(LowerTask::Expr { block, expr: lhs });
+                            schedule(LowerTask::Expr { block, expr: lhs })?;
                         }
                         Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
                             let elem_ids = self.body.expr_list(elems)?;
                             for &el in elem_ids.iter().rev() {
-                                tasks.push(LowerTask::Expr { block, expr: el });
+                                schedule(LowerTask::Expr { block, expr: el })?;
                             }
                         }
                         Expr::Repeat { elem, .. } => {
-                            tasks.push(LowerTask::Expr { block, expr: elem });
+                            schedule(LowerTask::Expr { block, expr: elem })?;
                         }
                         Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                             if let Some(b) = base.expr() {
-                                tasks.push(LowerTask::Expr { block, expr: b });
+                                schedule(LowerTask::Expr { block, expr: b })?;
                             }
                             let f_inits = self.body.field_init_list(fields)?;
                             for fi in f_inits.iter().rev() {
-                                tasks.push(LowerTask::Expr { block, expr: fi.expr });
+                                schedule(LowerTask::Expr { block, expr: fi.expr })?;
                             }
                         }
                         Expr::Loop { body: loop_body } => {
                             let loop_blk = new_block()?;
-                            tasks.push(LowerTask::Op {
+                            schedule(LowerTask::Op {
                                 block,
                                 op: OutFlowOp::Loop { expr, body: loop_blk },
-                            });
+                            })?;
                             let previous = levels.insert(expr, active_scopes.len());
-                            active_scopes.push((expr, previous));
-                            tasks.push(LowerTask::PopScope);
-                            tasks.push(LowerTask::Expr { block: loop_blk, expr: loop_body });
+                            with alloc = self.alloc { active_scopes.try_push((expr, previous)) }.map_err(|r| table_alloc(r.why))?;
+                            schedule(LowerTask::PopScope)?;
+                            schedule(LowerTask::Expr { block: loop_blk, expr: loop_body })?;
                         }
                         Expr::Break { value, target } => {
                             let depth = levels.get(&target)
@@ -1613,9 +1629,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let depth = crate::table_index(depth)?;
                             // LIFO order: push `Break` first, then `value`, so `value` (e.g.
                             // `break *dst`) is checked BEFORE control exits the loop!
-                            tasks.push(LowerTask::Op { block, op: OutFlowOp::Break { expr, depth } });
+                            schedule(LowerTask::Op { block, op: OutFlowOp::Break { expr, depth } })?;
                             if let Some(v) = value {
-                                tasks.push(LowerTask::Expr { block, expr: v });
+                                schedule(LowerTask::Expr { block, expr: v })?;
                             }
                         }
                         Expr::Continue { target } => {
@@ -1624,12 +1640,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 .and_then(|n| n.checked_sub(1))
                                 .ok_or(CheckError::Malformed(Malformed::Expr(target)))?;
                             let depth = crate::table_index(depth)?;
-                            tasks.push(LowerTask::Op { block, op: OutFlowOp::Continue { expr, depth } });
+                            schedule(LowerTask::Op { block, op: OutFlowOp::Continue { expr, depth } })?;
                         }
                         // Deferred effects cannot establish initialization at the registration site.
                         Expr::Closure { body: inner_body, .. } | Expr::AsyncBlock { body: inner_body, .. }
                         | Expr::Defer(inner_body) => {
-                            let mut captured: Vec<OutParamId, Alloc<'a>> = Vec::new_in(self.alloc);
+                            let mut captured = crate::scratch_vec::<OutParamId>(self.alloc);
                             collect_out_params_in_subtree(
                                 &self.body,
                                 &pat_map,
@@ -1638,18 +1654,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 self.alloc,
                             )?;
                             for &param in captured.iter().rev() {
-                                tasks.push(LowerTask::Op {
+                                schedule(LowerTask::Op {
                                     block,
                                     op: OutFlowOp::Escape { expr, param },
-                                });
+                                })?;
                             }
                         }
                         Expr::Let { init, .. } | Expr::Await(init) | Expr::Do(init) => {
-                            tasks.push(LowerTask::Expr { block, expr: init });
+                            schedule(LowerTask::Expr { block, expr: init })?;
                         }
                         Expr::Become { value } => {
-                            tasks.push(LowerTask::Op { block, op: OutFlowOp::EarlyReturn { expr } });
-                            tasks.push(LowerTask::Expr { block, expr: value });
+                            schedule(LowerTask::Op { block, op: OutFlowOp::EarlyReturn { expr } })?;
+                            schedule(LowerTask::Expr { block, expr: value })?;
                         }
                         Expr::Asm { operands, .. } => {
                             let ops = self.body.asm_operand_list(operands)?;
@@ -1663,19 +1679,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 if operand.kind == AsmKind::Label {
                                     let then_block = new_block()?;
                                     let else_block = new_block()?;
-                                    tasks.push(LowerTask::Op {
+                                    schedule(LowerTask::Op {
                                         block: fallthrough,
                                         op: OutFlowOp::Branch { expr, then_block, else_block },
-                                    });
-                                    tasks.push(LowerTask::Expr { block: then_block, expr: operand.expr });
+                                    })?;
+                                    schedule(LowerTask::Expr { block: then_block, expr: operand.expr })?;
                                     fallthrough = else_block;
                                 }
                             }
                             if is_never {
-                                tasks.push(LowerTask::Op {
+                                schedule(LowerTask::Op {
                                     block: fallthrough,
                                     op: OutFlowOp::DivergeUnwind { expr },
-                                });
+                                })?;
                             }
                             // Register writes happen after all inputs and place evaluations.
                             // An unsplit inout already requires the same place initialized.
@@ -1689,24 +1705,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 if let Some(place) = output {
                                     if let Some(op) = assignment(place) {
                                         if !is_never {
-                                            tasks.push(LowerTask::Op { block: fallthrough, op });
+                                            schedule(LowerTask::Op { block: fallthrough, op })?;
                                         }
                                     } else {
-                                        evaluate.push(place);
+                                        with alloc = self.alloc { evaluate.try_push(place) }.map_err(|r| table_alloc(r.why))?;
                                     }
                                 }
                                 if operand.kind.is_input() {
-                                    evaluate.push(operand.expr);
+                                    with alloc = self.alloc { evaluate.try_push(operand.expr) }.map_err(|r| table_alloc(r.why))?;
                                 }
                             }
                             for &input in evaluate.iter() {
-                                tasks.push(LowerTask::Expr { block, expr: input });
+                                schedule(LowerTask::Expr { block, expr: input })?;
                             }
                         }
                         Expr::Missing | Expr::Lit(_) | Expr::Path(_) | Expr::Underscore
                         | Expr::OffsetOf { .. } | Expr::ConstBlock { .. } => {
                             if is_never {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
+                                schedule(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } })?;
                             }
                         }
                     }
@@ -1714,10 +1730,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
 
-        let mut blocks_slice: Vec<OutFlowBlock<'_>, Alloc<'a>> =
-            Vec::with_capacity_in(block_ops.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut blocks_slice = crate::scratch_vec::<OutFlowBlock<'_>>(self.alloc);
         for ops in block_ops.iter() {
-            blocks_slice.push(OutFlowBlock { ops: ops.as_slice() });
+            with alloc = self.alloc { blocks_slice.try_push(OutFlowBlock { ops: ops.as_slice() }) }.map_err(|r| table_alloc(r.why))?;
         }
         let flow_body = OutFlowBody {
             params: params.as_slice(),
@@ -1725,40 +1740,46 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             entry,
             exit_expr: self.body.root,
         };
-        if let Err(diag) = check_out_ref_flow(&flow_body, self.alloc) {
-            let (at_expr, rule, says) = match diag {
-                OutInitDiagnostic::Violation { expr, error, .. } => {
-                    let (r, s) = out_ref_error_rule(error);
-                    (expr, r, s)
-                }
-                OutInitDiagnostic::DepthLimit(_) => (
-                    self.body.root,
-                    "blaze.out_ref.depth_limit",
-                    "`&out` definite-initialization analysis exceeded max branch depth",
-                ),
-                OutInitDiagnostic::StepLimit(_) => (
-                    self.body.root,
-                    "blaze.out_ref.step_limit",
-                    "`&out` definite-initialization analysis exceeded max step budget",
-                ),
-                OutInitDiagnostic::ParamLimit(_) => (
-                    self.body.root,
-                    "blaze.out_ref.param_limit",
-                    "function exceeded maximum number of `&out` parameters",
-                ),
-                OutInitDiagnostic::UnknownParam { expr, .. } => (
-                    expr,
-                    "blaze.out_ref.unknown_param",
-                    "internal error: unknown `&out` parameter in definite-init flow",
-                ),
-                OutInitDiagnostic::DuplicateParam { .. } | OutInitDiagnostic::InvalidBlock { .. } => (
-                    self.body.root,
-                    "blaze.out_ref.internal",
-                    "internal error: malformed `&out` definite-init flow",
-                ),
-            };
-            self.diag(DiagCode::OutRefInit, At::Expr(at_expr), About::Rule { rule, says });
-        }
+        let diag = match check_out_ref_flow(&flow_body, self.alloc) {
+            Ok(proof) => {
+                proof.drop_with(self.alloc);
+                return Ok(());
+            }
+            Err(diag) => diag,
+        };
+        let (at_expr, rule, says) = match diag {
+            OutInitDiagnostic::Allocation(cause) => return Err(table_alloc(cause).into()),
+            OutInitDiagnostic::Violation { expr, error, .. } => {
+                let (r, s) = out_ref_error_rule(error);
+                (expr, r, s)
+            }
+            OutInitDiagnostic::DepthLimit(_) => (
+                self.body.root,
+                "blaze.out_ref.depth_limit",
+                "`&out` definite-initialization analysis exceeded max branch depth",
+            ),
+            OutInitDiagnostic::StepLimit(_) => (
+                self.body.root,
+                "blaze.out_ref.step_limit",
+                "`&out` definite-initialization analysis exceeded max step budget",
+            ),
+            OutInitDiagnostic::ParamLimit(_) => (
+                self.body.root,
+                "blaze.out_ref.param_limit",
+                "function exceeded maximum number of `&out` parameters",
+            ),
+            OutInitDiagnostic::UnknownParam { expr, .. } => (
+                expr,
+                "blaze.out_ref.unknown_param",
+                "internal error: unknown `&out` parameter in definite-init flow",
+            ),
+            OutInitDiagnostic::DuplicateParam { .. } | OutInitDiagnostic::InvalidBlock { .. } => (
+                self.body.root,
+                "blaze.out_ref.internal",
+                "internal error: malformed `&out` definite-init flow",
+            ),
+        };
+        self.diag(DiagCode::OutRefInit, At::Expr(at_expr), About::Rule { rule, says });
         Ok(())
     }
 }
@@ -1771,9 +1792,18 @@ mod tests {
 
     use super::{
         OutBlockId, OutFlowBlock, OutFlowBody, OutFlowOp, OutInitDiagnostic, OutParam, OutParamId,
-        UnwindSitePlan, check_out_ref_flow,
+        UnwindSitePlan,
     };
     use crate::ids::{ExprId, Name};
+
+    fn check_out_ref_flow<'a>(
+        body: &OutFlowBody<'_>,
+        alloc: blaze_own::Alloc<'a>,
+    ) -> Result<blaze_own::LinearGuard<super::InitProof, impl FnOnce(super::InitProof) + 'a>, OutInitDiagnostic> {
+        use blaze_own::DropWith;
+        let proof = super::check_out_ref_flow(body, alloc)?;
+        Ok(blaze_own::LinearGuard::new(proof, move |proof| proof.drop_with(alloc)))
+    }
 
     #[test]
     fn out_param_walk_distinguishes_a_deep_place_from_an_incomplete_capture_search() {
@@ -1787,7 +1817,7 @@ mod tests {
         let dst = b.param("dst");
         let mut map = blaze_hash::HashMap::new_in(alloc);
         map.insert(dst, OutParamId(0));
-        let mut captured = blaze_own::Vec::new_in(alloc);
+        let mut captured = crate::scratch_vec(alloc);
         let mut e = b.local(dst);
         for _ in 0..65 {
             e = b.e(Expr::Paren(e));
@@ -1830,7 +1860,7 @@ mod tests {
 
         let res = check_out_ref_flow(&body, h.alloc());
         let Ok(proof) = res else {
-            panic!("expected definite-init proof, got {res:?}");
+            panic!("expected definite-init proof, got {:?}", res.err());
         };
         assert_eq!(proof.checked_params(), 1);
         assert_eq!(proof.normal_exits_verified(), 1);
@@ -2009,7 +2039,7 @@ mod tests {
         use super::{FieldInitMask, InitState};
 
         let h = heap();
-        let mut plans = blaze_own::Vec::new_in(h.alloc());
+        let mut plans = crate::scratch_vec(h.alloc());
         let elem = Ty::uint(UintTy::U32);
         let param = OutParamId(0);
         let name = Name::of("dst");
@@ -2021,7 +2051,7 @@ mod tests {
         ] {
             let params = [OutParam { id: param, name, ty }];
             assert_eq!(
-                super::record_unwind_plans(&params, &[state], expr, &mut plans),
+                super::record_unwind_plans(&params, &[state], expr, &mut plans, h.alloc()),
                 Err(OutInitDiagnostic::Violation {
                     expr, param, name, error: OutRefError::NotInitializedOnExit,
                 }),
@@ -2070,7 +2100,7 @@ mod tests {
 
         let res = check_out_ref_flow(&body, h.alloc());
         let Ok(proof) = res else {
-            panic!("expected proof with unwind plan, got {res:?}");
+            panic!("expected proof with unwind plan, got {:?}", res.err());
         };
         assert_eq!(proof.checked_params(), 2);
         assert_eq!(proof.normal_exits_verified(), 1);
@@ -2215,7 +2245,7 @@ mod tests {
 
         let res = check_out_ref_flow(&body, h.alloc());
         let Ok(proof) = res else {
-            panic!("expected proof, got {res:?}");
+            panic!("expected proof, got {:?}", res.err());
         };
         assert_eq!(
             proof.unwind_plans(),

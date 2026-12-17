@@ -49,6 +49,8 @@ pub enum Limit {
     Table,
     /// A table could not grow. Preserve the requested layout or overflow dimensions.
     Allocation(blaze_own::AllocFailure),
+    /// The SoA layout planner reports allocation refusal without the requested layout.
+    SoaLayoutAllocation,
     Narrowed(blaze_own::blaze_int::Narrowed),
     /// The capability set or lexical region walk refused a transition.
     Capability(blaze_ty::effect_ty::CapClassifierError),

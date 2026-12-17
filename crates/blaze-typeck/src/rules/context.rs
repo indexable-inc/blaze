@@ -16,7 +16,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_ty::Mutability;
 use blaze_ty::context_ty::{
     BindingId, ContextClause, ContextCoercion, ContextError, ContextLoweringPlan, ContextParam,
@@ -202,6 +202,7 @@ pub struct ResolvedContextArg {
 /// Specific cause of a lexical context type-checking diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContextDiagKind {
+    Allocation(crate::AllocationCause),
     /// Callee required a context type not present (or lacking `&mut`) in the lexical [`ContextEnv`].
     MissingContext { required: Ty, param_name: Option<Name> },
     /// Multiple bindings in the innermost matching lexical frame matched `ty` ambiguously.
@@ -243,6 +244,7 @@ impl ContextDiagKind {
 impl fmt::Display for ContextDiagKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            ContextDiagKind::Allocation(cause) => fmt::Display::fmt(&cause, f),
             ContextDiagKind::MissingContext { required, .. } => {
                 write!(
                     f,
@@ -301,31 +303,45 @@ impl fmt::Display for ContextDiagnostic {
 
 impl core::error::Error for ContextDiagnostic {}
 
-/// Complete deterministic resolution result for one call site.
+/// Complete deterministic resolution result for one call site. Release with `drop_with(alloc)`.
 #[derive(Debug, PartialEq, Eq)]
-pub struct CallContextResolution<'a> {
+#[blaze::linear]
+pub struct CallContextResolution {
     /// Call expression checked.
     pub call_expr: ExprId,
     /// Callee item invoked.
     pub callee: ItemKey,
     /// Resolved implicit context arguments in canonical sorted [`Ty`] order.
-    pub args: Vec<ResolvedContextArg, Alloc<'a>>,
+    pub args: Vec<ResolvedContextArg>,
     /// Total lowered ABI parameter count (explicit + hidden context args).
     pub total_abi_params: u32,
+}
+
+impl DropWith<Alloc<'_>> for CallContextResolution {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.args.drop_with(alloc);
+    }
 }
 
 /// Lexical context environment maintained while type-checking a function body.
 ///
 /// Wraps [`ContextScope`] with per-binding provenance ([`ContextBindingOrigin`]) so every
 /// call-site resolution records the exact enclosing `using` parameter or `with(...)` expression
-/// without ever reading ambient global state (Rule 75).
+/// without ever reading ambient global state (Rule 75). Use the same grant for every bind and
+/// release the environment with `drop_with(alloc)`.
 #[derive(Debug)]
+#[blaze::linear]
 pub struct ContextEnv<'a> {
     owner: ItemKey,
     scope: ContextScope<Alloc<'a>>,
     /// Parallel provenance table indexed by `BindingId.0`.
-    origins: Vec<ContextBindingOrigin, Alloc<'a>>,
-    alloc: Alloc<'a>,
+    origins: Vec<ContextBindingOrigin>,
+}
+
+impl DropWith<Alloc<'_>> for ContextEnv<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.origins.drop_with(alloc);
+    }
 }
 
 impl<'a> ContextEnv<'a> {
@@ -334,8 +350,7 @@ impl<'a> ContextEnv<'a> {
         Self {
             owner,
             scope: ContextScope::new_in(alloc),
-            origins: Vec::new_in(alloc),
-            alloc,
+            origins: Vec::new(),
         }
     }
 
@@ -354,10 +369,14 @@ impl<'a> ContextEnv<'a> {
                 kind: ContextDiagKind::TooManyContextParams { count: using_params.len(), limit: MAX_CONTEXT_PARAMS },
             });
         }
-        let mut raw_params: Vec<ContextParam, Alloc<'a>> =
-            Vec::with_capacity_in(using_params.len(), alloc);
+        let allocation = |cause: blaze_own::AllocFailure| ContextDiagnostic {
+            at: decl_expr,
+            callee: Some(owner),
+            kind: ContextDiagKind::Allocation(cause.into()),
+        };
+        let mut raw_params = crate::scratch_vec::<ContextParam>(alloc);
         for &req in using_params {
-            raw_params.push(req.to_context_param());
+            with alloc = alloc { raw_params.try_push(req.to_context_param()) }.map_err(|r| allocation(r.why))?;
         }
         let clause = ContextClause::from_params_in(raw_params.as_slice(), alloc).map_err(|err| {
             ContextDiagnostic {
@@ -367,16 +386,17 @@ impl<'a> ContextEnv<'a> {
             }
         })?;
 
-        let mut env = Self::new_in(owner, alloc);
+        let mut env = LinearGuard::new(Self::new_in(owner, alloc), |env| env.drop_with(alloc));
         for (param_index, &param) in (0u32..).zip(clause.params().iter()) {
             env.scope.bind(param).map_err(|err| ContextDiagnostic {
                 at: decl_expr,
                 callee: Some(owner),
                 kind: ContextDiagKind::from_context_error(err, None),
             })?;
-            env.origins.push(ContextBindingOrigin::FnUsingParam { owner, param_index });
+            let origin = ContextBindingOrigin::FnUsingParam { owner, param_index };
+            with alloc = alloc { env.origins.try_push(origin) }.map_err(|r| allocation(r.why))?;
         }
-        Ok(env)
+        Ok(LinearGuard::dismiss(env))
     }
 
     /// Owner item currently being type-checked.
@@ -397,12 +417,6 @@ impl<'a> ContextEnv<'a> {
         &self.scope
     }
 
-    /// Allocator backing this environment.
-    #[inline]
-    pub const fn alloc(&self) -> Alloc<'a> {
-        self.alloc
-    }
-
     /// Provenance of lexical binding `id`.
     #[inline]
     pub fn origin_of(&self, id: BindingId) -> Option<ContextBindingOrigin> {
@@ -414,14 +428,23 @@ impl<'a> ContextEnv<'a> {
         &mut self,
         with_expr: ExprId,
         binding: WithBinding,
+        alloc: Alloc<'a>,
     ) -> Result<BindingId, ContextDiagnostic> {
+        let allocation = |cause: blaze_own::AllocFailure| ContextDiagnostic {
+            at: with_expr,
+            callee: None,
+            kind: ContextDiagKind::Allocation(cause.into()),
+        };
+        // Reserve before bind publishes the next monotonically increasing ID.
+        with alloc = alloc { self.origins.try_reserve(1) }.map_err(allocation)?;
         let id = self.scope.bind(binding.to_context_param()).map_err(|err| ContextDiagnostic {
             at: with_expr,
             callee: None,
             kind: ContextDiagKind::from_context_error(err, binding.name),
         })?;
         // ContextScope issues monotonically increasing IDs, even across frame pops.
-        self.origins.push(ContextBindingOrigin::WithExpr { with_expr, value_expr: binding.value_expr });
+        let origin = ContextBindingOrigin::WithExpr { with_expr, value_expr: binding.value_expr };
+        with alloc = alloc { self.origins.try_push(origin) }.map_err(|r| allocation(r.why))?;
         Ok(id)
     }
 
@@ -459,6 +482,7 @@ pub fn check_with_block<'a, T>(
     env: &mut ContextEnv<'a>,
     with_expr: ExprId,
     bindings: &[WithBinding],
+    alloc: Alloc<'a>,
     body: impl FnOnce(&mut ContextEnv<'a>) -> Result<T, ContextDiagnostic>,
 ) -> Result<T, ContextDiagnostic> {
     // Validate intra-header invariants before mutating `env`.
@@ -490,7 +514,7 @@ pub fn check_with_block<'a, T>(
     })?;
 
     for &binding in bindings {
-        if let Err(diag) = env.bind_in_current_frame(with_expr, binding) {
+        if let Err(diag) = env.bind_in_current_frame(with_expr, binding, alloc) {
             let _ = env.scope.pop_frame();
             return Err(diag);
         }
@@ -508,9 +532,10 @@ pub fn check_with_block_returning<'a>(
     env: &mut ContextEnv<'a>,
     with_expr: ExprId,
     bindings: &[WithBinding],
+    alloc: Alloc<'a>,
     body: impl FnOnce(&mut ContextEnv<'a>) -> Result<Ty, ContextDiagnostic>,
 ) -> Result<Ty, ContextDiagnostic> {
-    let body_ty = check_with_block(env, with_expr, bindings, body)?;
+    let body_ty = check_with_block(env, with_expr, bindings, alloc, body)?;
     for &binding in bindings {
         if binding.non_escaping && binding.ty == body_ty {
             return Err(ContextDiagnostic {
@@ -543,7 +568,7 @@ pub fn resolve_call_contexts<'a>(
     position: LoweringPosition,
     explicit_borrows: &[ExplicitBorrow],
     alloc: Alloc<'a>,
-) -> Result<CallContextResolution<'a>, ContextDiagnostic> {
+) -> Result<CallContextResolution, ContextDiagnostic> {
     if callee_using.len() > MAX_CONTEXT_PARAMS {
         return Err(ContextDiagnostic {
             at: call_expr,
@@ -568,10 +593,14 @@ pub fn resolve_call_contexts<'a>(
 
     // 2. Canonicalize `callee_using` into a sorted, deduplicated `ContextClause` and compute its
     //    deterministic zero-TLS ABI lowering plan.
-    let mut raw_params: Vec<ContextParam, Alloc<'a>> =
-        Vec::with_capacity_in(callee_using.len(), alloc);
+    let allocation = |cause: blaze_own::AllocFailure| ContextDiagnostic {
+        at: call_expr,
+        callee: Some(callee),
+        kind: ContextDiagKind::Allocation(cause.into()),
+    };
+    let mut raw_params = crate::scratch_vec::<ContextParam>(alloc);
     for &req in callee_using {
-        raw_params.push(req.to_context_param());
+        with alloc = alloc { raw_params.try_push(req.to_context_param()) }.map_err(|r| allocation(r.why))?;
     }
     let clause = ContextClause::from_params_in(raw_params.as_slice(), alloc).map_err(|err| {
         ContextDiagnostic {
@@ -593,8 +622,7 @@ pub fn resolve_call_contexts<'a>(
 
     // 3. Resolve each canonical requirement strictly from `env` and verify zero `&mut` aliasing
     //    both across implicit args and against `explicit_borrows`.
-    let mut args: Vec<ResolvedContextArg, Alloc<'a>> =
-        Vec::with_capacity_in(clause.len(), alloc);
+    let mut args = crate::scratch_vec::<ResolvedContextArg>(alloc);
 
     for slot in plan.slots() {
         let req_ty = from_bt_ty(slot.param.ty);
@@ -643,7 +671,7 @@ pub fn resolve_call_contexts<'a>(
             }
         }
 
-        args.push(ResolvedContextArg {
+        let arg = ResolvedContextArg {
             required: req,
             binding_id,
             origin,
@@ -651,13 +679,14 @@ pub fn resolve_call_contexts<'a>(
             coercion,
             abi_param_index: slot.abi_param_index,
             passing_mode: slot.passing_mode,
-        });
+        };
+        with alloc = alloc { args.try_push(arg) }.map_err(|r| allocation(r.why))?;
     }
 
     Ok(CallContextResolution {
         call_expr,
         callee,
-        args,
+        args: LinearGuard::dismiss(args),
         total_abi_params: plan.total_abi_params(),
     })
 }
@@ -673,6 +702,7 @@ mod tests {
     };
     use crate::ids::{ExprId, ItemKey, Mutbl, Name};
     use crate::ty::Ty;
+    use blaze_own::{DropWith, LinearGuard};
 
     fn expect_ok<T, E: core::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
         match res {
@@ -689,7 +719,7 @@ mod tests {
         let alloc_ty = Ty(10);
         let alloc_name = Name::of("alloc");
 
-        let mut env = ContextEnv::new_in(owner, alloc);
+        let mut env = LinearGuard::new(ContextEnv::new_in(owner, alloc), |env| env.drop_with(alloc));
 
         let outer_with = ExprId(1);
         let outer_frame_expr = ExprId(2);
@@ -706,6 +736,7 @@ mod tests {
                 &mut env,
                 outer_with,
                 &[WithBinding::named_shared(alloc_name, alloc_ty, outer_frame_expr)],
+                alloc,
                 |env| {
                     let before = resolve_call_contexts(
                         env,
@@ -716,7 +747,7 @@ mod tests {
                         LoweringPosition::Leading,
                         &[],
                         alloc,
-                    )?;
+                    ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)))?;
                     assert_eq!(before.args.len(), 1);
                     assert_eq!(before.args[0].lexical_depth, 1);
 
@@ -724,6 +755,7 @@ mod tests {
                         env,
                         inner_with,
                         &[WithBinding::named_shared(alloc_name, alloc_ty, inner_frame_expr)],
+                        alloc,
                         |inner_env| {
                             let res = resolve_call_contexts(
                                 inner_env,
@@ -734,7 +766,7 @@ mod tests {
                                 LoweringPosition::Leading,
                                 &[],
                                 alloc,
-                            )?;
+                            ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)))?;
                             assert_eq!(res.args[0].lexical_depth, 2);
                             Ok(res.args[0].origin)
                         },
@@ -750,7 +782,7 @@ mod tests {
                         LoweringPosition::Leading,
                         &[],
                         alloc,
-                    )?;
+                    ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)))?;
                     assert_eq!(after.args[0].lexical_depth, 1);
                     Ok((before.args[0].origin, inside, after.args[0].origin))
                 },
@@ -788,7 +820,7 @@ mod tests {
         let req_clock = ContextReq::named(Name::of("clock"), clock_ty, Mutbl::Not);
 
         // Depth 1 (`fn top`): binds `with(cx, alloc, clock)` and calls `mid(arg)` (needs all 3).
-        let mut top_env = ContextEnv::new_in(fn_top, alloc);
+        let mut top_env = LinearGuard::new(ContextEnv::new_in(fn_top, alloc), |env| env.drop_with(alloc));
         let top_call_mid = expect_ok(
             check_with_block(
                 &mut top_env,
@@ -798,6 +830,7 @@ mod tests {
                     WithBinding::named_shared(Name::of("alloc"), alloc_ty, ExprId(12)),
                     WithBinding::named_shared(Name::of("clock"), clock_ty, ExprId(13)),
                 ],
+                alloc,
                 |env| {
                     resolve_call_contexts(
                         env,
@@ -808,7 +841,7 @@ mod tests {
                         LoweringPosition::Leading,
                         &[],
                         alloc,
-                    )
+                    ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)))
                 },
             ),
             "depth 1: top -> mid",
@@ -822,7 +855,7 @@ mod tests {
 
         // Depth 2 (`fn mid using cx, alloc, clock`): calls `helper(x)` (subset: `cx`, `alloc`).
         let mid_env = expect_ok(
-            ContextEnv::from_fn_using_in(fn_mid, ExprId(20), &[req_cx, req_alloc, req_clock], alloc),
+            ContextEnv::from_fn_using_in(fn_mid, ExprId(20), &[req_cx, req_alloc, req_clock], alloc).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc))),
             "mid env",
         );
         let mid_call_helper = expect_ok(
@@ -835,7 +868,7 @@ mod tests {
                 LoweringPosition::Leading,
                 &[],
                 alloc,
-            ),
+            ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc))),
             "depth 2: mid -> helper",
         );
         assert_eq!(mid_call_helper.args.len(), 2);
@@ -850,7 +883,7 @@ mod tests {
 
         // Depth 3 (`fn helper using cx, alloc`): calls `leaf()` (subset: `alloc` only).
         let helper_env = expect_ok(
-            ContextEnv::from_fn_using_in(fn_helper, ExprId(30), &[req_cx, req_alloc], alloc),
+            ContextEnv::from_fn_using_in(fn_helper, ExprId(30), &[req_cx, req_alloc], alloc).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc))),
             "helper env",
         );
         let helper_call_leaf = expect_ok(
@@ -863,7 +896,7 @@ mod tests {
                 LoweringPosition::Leading,
                 &[],
                 alloc,
-            ),
+            ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc))),
             "depth 3: helper -> leaf",
         );
         assert_eq!(helper_call_leaf.args.len(), 1);
@@ -890,7 +923,7 @@ mod tests {
                 ExprId(1),
                 &[ContextReq::named(Name::of("cx"), cx_ty, Mutbl::Not)],
                 alloc,
-            ),
+            ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc))),
             "env with only cx",
         );
 
@@ -903,10 +936,10 @@ mod tests {
             LoweringPosition::Leading,
             &[],
             alloc,
-        );
+        ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)));
         assert_eq!(
-            err,
-            Err(ContextDiagnostic {
+            err.err(),
+            Some(ContextDiagnostic {
                 at: ExprId(99),
                 callee: Some(callee),
                 kind: ContextDiagKind::MissingContext {
@@ -931,7 +964,7 @@ mod tests {
                 ExprId(1),
                 &[ContextReq::named(state_name, state_ty, Mutbl::Mut)],
                 alloc,
-            ),
+            ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc))),
             "env with &mut state",
         );
 
@@ -946,7 +979,7 @@ mod tests {
                 LoweringPosition::Leading,
                 &[],
                 alloc,
-            ),
+            ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc))),
             "single &mut borrow succeeds",
         );
         let state_binding = valid_mut.args[0].binding_id;
@@ -962,10 +995,10 @@ mod tests {
             LoweringPosition::Leading,
             &[ExplicitBorrow { binding_id: state_binding, mutbl: Mutbl::Mut }],
             alloc,
-        );
+        ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)));
         assert_eq!(
-            explicit_and_implicit_mut,
-            Err(ContextDiagnostic {
+            explicit_and_implicit_mut.err(),
+            Some(ContextDiagnostic {
                 at: ExprId(3),
                 callee: Some(callee),
                 kind: ContextDiagKind::MutAliasing {
@@ -985,10 +1018,10 @@ mod tests {
             LoweringPosition::Leading,
             &[ExplicitBorrow { binding_id: state_binding, mutbl: Mutbl::Not }],
             alloc,
-        );
+        ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)));
         assert_eq!(
-            explicit_shared_implicit_mut,
-            Err(ContextDiagnostic {
+            explicit_shared_implicit_mut.err(),
+            Some(ContextDiagnostic {
                 at: ExprId(4),
                 callee: Some(callee),
                 kind: ContextDiagKind::MutAliasing {
@@ -1008,10 +1041,10 @@ mod tests {
             LoweringPosition::Leading,
             &[],
             alloc,
-        );
+        ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)));
         assert_eq!(
-            dup_mut_req,
-            Err(ContextDiagnostic {
+            dup_mut_req.err(),
+            Some(ContextDiagnostic {
                 at: ExprId(5),
                 callee: Some(callee),
                 kind: ContextDiagKind::MutAliasing { ty: state_ty, binding_id: None },
@@ -1029,7 +1062,7 @@ mod tests {
                 LoweringPosition::Leading,
                 &[ExplicitBorrow { binding_id: state_binding, mutbl: Mutbl::Not }],
                 alloc,
-            ),
+            ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc))),
             "dual shared reborrow succeeds",
         );
         assert_eq!(shared_reborrow.args[0].coercion, ContextCoercion::ReborrowMutToShared);
@@ -1043,7 +1076,7 @@ mod tests {
         let db_ty = Ty(80);
         let frame_ty = Ty(81);
 
-        let mut env = ContextEnv::new_in(owner, alloc);
+        let mut env = LinearGuard::new(ContextEnv::new_in(owner, alloc), |env| env.drop_with(alloc));
 
         // Two distinct bindings of `db_ty` in the same `with` frame -> ambiguous for unnamed req.
         let ambig = check_with_block(
@@ -1053,6 +1086,7 @@ mod tests {
                 WithBinding::named_shared(Name::of("primary"), db_ty, ExprId(11)),
                 WithBinding::named_shared(Name::of("replica"), db_ty, ExprId(12)),
             ],
+            alloc,
             |env| {
                 resolve_call_contexts(
                     env,
@@ -1063,12 +1097,12 @@ mod tests {
                     LoweringPosition::Leading,
                     &[],
                     alloc,
-                )
+                ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)))
             },
         );
         assert_eq!(
-            ambig,
-            Err(ContextDiagnostic {
+            ambig.err(),
+            Some(ContextDiagnostic {
                 at: ExprId(13),
                 callee: Some(callee),
                 kind: ContextDiagKind::AmbiguousBinding { ty: db_ty },
@@ -1080,11 +1114,12 @@ mod tests {
             &mut env,
             ExprId(20),
             &[WithBinding::named_shared(Name::of("frame"), frame_ty, ExprId(21))],
+            alloc,
             |_env| Ok(frame_ty),
         );
         assert_eq!(
-            escape_err,
-            Err(ContextDiagnostic {
+            escape_err.err(),
+            Some(ContextDiagnostic {
                 at: ExprId(20),
                 callee: None,
                 kind: ContextDiagKind::EscapesScope { ty: frame_ty },

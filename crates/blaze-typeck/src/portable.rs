@@ -3,7 +3,8 @@
 //! before parents in one node column, lists of children in one side column. Becomes blaze-ty's
 //! portable type table; what this crate needs of it is exactly this shape.
 
-use blaze_own::{Alloc, Vec, blaze_int::Cast};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec, blaze_int::Cast};
+use blaze_own::cap::Vec as CapVec;
 use crate::{scratch_vec, table_index, u32_to_usize};
 use crate::checked_record::{float_tag, mutbl_tag};
 
@@ -255,6 +256,17 @@ impl<'a, T> Col<'a, T> {
 }
 
 impl<'a> PTys<'a> {
+    pub(crate) fn collect_children(
+        &self, node: PNode, out: &mut blaze_own::cap::Vec<PTy>,
+    ) -> Result<(), CheckError> using alloc: Alloc<'_> {
+        let mut sink = ChildSink {
+            push: |p| with alloc = alloc { out.try_push(p) }.map_err(|r| table_alloc(r.why)),
+            result: Ok(()),
+        };
+        self.children_of(node, &mut sink)?;
+        sink.result
+    }
+
     /// Appends every child in declaration order. A projection's arguments precede its term.
     pub fn children_of(self, node: PNode, out: &mut impl Extend<PTy>) -> Result<(), CheckError> {
         let children = |list: List| {
@@ -673,17 +685,33 @@ fn hash_list(l: List, h: &mut StableHasher) {
 /// `ConstValue`'s type too; a `Future` skipped, as record conversion refuses it): the one walk
 /// order of a record's terms, for converting them (infer/facts.rs) and for hashing them
 /// (world.rs `Hashes`).
-pub(crate) fn node_children(t: PTys<'_>, n: PNode, out: &mut blaze_own::Vec<u32, blaze_own::Alloc<'_>>) -> Result<(), CheckError> {
+pub(crate) fn node_children(
+    t: PTys<'_>, n: PNode, out: &mut blaze_own::cap::Vec<u32>,
+) -> Result<(), CheckError> using alloc: Alloc<'_> {
     if matches!(n, PNode::Future(..)) {
         return Ok(());
     }
-    struct Ids<'a, 'b>(&'a mut Vec<u32, Alloc<'b>>);
-    impl Extend<PTy> for Ids<'_, '_> {
-        fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
-            self.0.extend(iter.into_iter().map(|p| p.0));
+    let mut ids = ChildSink {
+        push: |p: PTy| with alloc = alloc { out.try_push(p.0) }.map_err(|r| table_alloc(r.why)),
+        result: Ok(()),
+    };
+    t.children_of(n, &mut ids)?;
+    ids.result
+}
+
+// The external children_of contract uses Extend. Remember its first allocation
+// failure even for nodes which emit their children in more than one batch.
+struct ChildSink<F> {
+    push: F,
+    result: Result<(), CheckError>,
+}
+
+impl<F: FnMut(PTy) -> Result<(), CheckError>> Extend<PTy> for ChildSink<F> {
+    fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
+        if self.result.is_ok() {
+            self.result = iter.into_iter().try_for_each(&mut self.push);
         }
     }
-    t.children_of(n, &mut Ids(out))
 }
 
 /// The content of one node, its children by index.
@@ -1080,11 +1108,11 @@ pub struct Full;
 /// A table's own nodes and list entries in one of its two forms.
 enum Own<'a> {
     Owned {
-        nodes: Vec<PNode, Alloc<'a>>,
-        lists: Vec<PTy, Alloc<'a>>,
-        record_schemas: Vec<(RecordSchema, List), Alloc<'a>>,
-        record_names: Vec<Name, Alloc<'a>>,
-        record_defaults: Vec<(PTy, u64), Alloc<'a>>,
+        nodes: CapVec<PNode>,
+        lists: CapVec<PTy>,
+        record_schemas: CapVec<(RecordSchema, List)>,
+        record_names: CapVec<Name>,
+        record_defaults: CapVec<(PTy, u64)>,
         index: OwnIndex<'a>,
     },
     /// Behind a box of a trait object: the index's cell is invariant in its lifetime, and the
@@ -1092,32 +1120,51 @@ enum Own<'a> {
     Stable(Box<dyn StableOwn + 'a, Alloc<'a>>),
 }
 
+impl Drop for Own<'_> {
+    fn drop(&mut self) {
+        if let Own::Owned { nodes, lists, record_schemas, record_names, record_defaults, index } = self {
+            with alloc = index.list_index.alloc() {
+                nodes.clear_and_free();
+                lists.clear_and_free();
+                record_schemas.clear_and_free();
+                record_names.clear_and_free();
+                record_defaults.clear_and_free();
+            }
+        }
+    }
+}
+
 type NodeSlot = u32;
 
 /// Open addressing over the existing node column. A slot holds only the own
 /// ordinal. Tagged records live exclusively in the defaults index, so growing
 /// must walk the old slots, never all nodes.
-struct NodeIndex<'a> {
-    slots: Vec<NodeSlot, Alloc<'a>>,
+struct NodeIndex {
+    slots: CapVec<NodeSlot>,
 }
 
 const _: () = assert!(core::mem::size_of::<NodeSlot>() == 4);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<NodeIndex<'static>>() == 32);
+const _: () = assert!(core::mem::size_of::<NodeIndex>() == 24);
 
-impl<'a> NodeIndex<'a> {
+impl DropWith<Alloc<'_>> for NodeIndex {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.slots.drop_with(alloc);
+    }
+}
+
+impl NodeIndex {
     const EMPTY: u32 = u32::MAX;
 
-    fn with_capacity_in(count: usize, alloc: Alloc<'a>) -> Result<Self, CheckError> {
-        let mut slots = Vec::new_in(alloc);
+    fn with_capacity_in(count: usize, alloc: Alloc<'_>) -> Result<Self, CheckError> {
+        let mut slots = scratch_vec(alloc);
         if count != 0 {
             let spare = count / 3 + usize::from(count % 3 != 0);
             let capacity = count.checked_add(spare).and_then(usize::checked_next_power_of_two)
                 .ok_or_else(|| table_full(Full))?;
-            slots.try_reserve_exact(capacity.max(8)).map_err(table_alloc)?;
-            slots.resize(capacity.max(8), Self::EMPTY);
+            with alloc = alloc { slots.try_resize(capacity.max(8), Self::EMPTY) }.map_err(table_alloc)?;
         }
-        Ok(Self { slots })
+        Ok(Self { slots: LinearGuard::dismiss(slots) })
     }
 
     /// At most 3/4 full, with no deletions. A vacant slot ends every probe.
@@ -1143,8 +1190,8 @@ impl<'a> NodeIndex<'a> {
         Err(None)
     }
 
-    fn grow(&mut self, nodes: &[PNode], count: usize) -> Result<(), CheckError> {
-        let mut next = Self::with_capacity_in(count, *self.slots.allocator())?;
+    fn grow(&mut self, nodes: &[PNode], count: usize, alloc: Alloc<'_>) -> Result<(), CheckError> {
+        let mut next = LinearGuard::new(Self::with_capacity_in(count, alloc)?, |v| v.drop_with(alloc));
         for &ordinal in self.slots.iter() {
             if ordinal != Self::EMPTY {
                 let node = nodes.get(u32_to_usize(ordinal)).ok_or_else(|| table_full(Full))?;
@@ -1154,15 +1201,13 @@ impl<'a> NodeIndex<'a> {
                 *next.slots.get_mut(slot).ok_or_else(|| table_full(Full))? = ordinal;
             }
         }
-        *self = next;
+        core::mem::swap(self, &mut *next);
         Ok(())
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self, alloc: Alloc<'_>) {
         if self.slots.capacity() > 2048 {
-            self.slots.clear();
-            self.slots.shrink_to(256);
-            self.slots.resize(256, Self::EMPTY);
+            with alloc = alloc { self.slots.clear_and_free(); }
         } else {
             self.slots.as_mut_slice().fill(Self::EMPTY);
         }
@@ -1179,11 +1224,20 @@ struct RecordIndex<'a> {
 /// What finds an own node or list by content.
 struct OwnIndex<'a> {
     /// Own nodes by content, to their own index (`i`, not the `PTy`).
-    node_index: NodeIndex<'a>,
+    node_index: NodeIndex,
     records: Option<Box<RecordIndex<'a>, Alloc<'a>>>,
     list_index: ListIndex<'a>,
     /// Per own interned list, in the order interned: where it is in the whole list column.
-    list_rows: Vec<List, Alloc<'a>>,
+    list_rows: CapVec<List>,
+}
+
+impl Drop for OwnIndex<'_> {
+    fn drop(&mut self) {
+        with alloc = self.list_index.alloc() {
+            self.node_index.slots.clear_and_free();
+            self.list_rows.clear_and_free();
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -1192,15 +1246,20 @@ const _: () = assert!(core::mem::size_of::<OwnIndex<'static>>() <= 192);
 impl<'a> OwnIndex<'a> {
     fn new_in(alloc: Alloc<'a>) -> OwnIndex<'a> {
         OwnIndex {
-            node_index: NodeIndex { slots: Vec::new_in(alloc) },
+            node_index: NodeIndex { slots: CapVec::new() },
             records: None,
             list_index: ListIndex::new_in(alloc),
-            list_rows: Vec::new_in(alloc),
+            list_rows: CapVec::new(),
         }
     }
 
+    fn reserve_list(&mut self) -> Result<(), CheckError> {
+        self.list_index.reserve_one()?;
+        with alloc = self.list_index.alloc() { self.list_rows.try_reserve(1) }.map_err(table_alloc)
+    }
+
     fn records_mut(&mut self) -> &mut RecordIndex<'a> {
-        let alloc = *self.list_rows.allocator();
+        let alloc = self.list_index.alloc();
         self.records.get_or_insert_with(|| Box::new_in(RecordIndex {
             schemas: HashMap::new_in(alloc),
             defaults: HashMap::new_in(alloc),
@@ -1227,12 +1286,12 @@ impl<'a> OwnIndex<'a> {
     }
 
     fn clear(&mut self) {
-        self.node_index.clear();
+        self.node_index.clear(self.list_index.alloc());
         self.records = None;
         self.list_index.clear();
         self.list_rows.clear();
         if self.list_rows.capacity() > 2048 {
-            self.list_rows.shrink_to(256);
+            with alloc = self.list_index.alloc() { self.list_rows.clear_and_free(); }
         }
     }
 }
@@ -1429,6 +1488,7 @@ impl StableOwn for StableCols<'_> {
                 if self.overlays.get() != 0 {
                     return Err(CheckError::Malformed(Malformed::SharedIntern));
                 }
+                index.reserve_list()?;
                 self.lists.extend(tys).map_err(table_full)?;
                 file_list(&mut index, hash, new)
             }
@@ -1527,7 +1587,7 @@ fn place_node<'a>(
     let count = nodes.len().checked_sub(index.records.as_ref().map_or(0, |r| r.defaults.len()))
         .ok_or_else(|| table_full(Full))?;
     if count >= table.slots.len() - table.slots.len() / 4 {
-        table.grow(nodes, count + 1)?;
+        table.grow(nodes, count + 1, index.list_index.alloc())?;
         slot = match table.probe(nodes, &n) {
             Err(slot) => slot.ok_or_else(|| table_full(Full))?,
             Ok(duplicate) => return Ok(NodePlace::Found(PTy::from_parts(base_n, u32_to_usize(duplicate))?)),
@@ -1597,7 +1657,7 @@ fn list_hash(tys: &[PTy]) -> u64 {
 /// Files the new list `list` (hash `hash`) in `index` once its entries are appended.
 fn file_list(index: &mut OwnIndex<'_>, hash: u64, list: List) -> Result<List, CheckError> {
     index.list_index.push(hash)?;
-    index.list_rows.push(list);
+    with alloc = index.list_index.alloc() { index.list_rows.try_push(list) }.map_err(|r| table_alloc(r.why))?;
     Ok(list)
 }
 
@@ -1681,7 +1741,7 @@ impl<'a> PortableTys<'a> {
         let mut remaining = crate::machine::MAX_TYPE_STEPS;
         let mut mapped = HashMap::new_in(alloc);
         let mut stack = scratch_vec::<(PTy, bool)>(alloc);
-        let mut children = Vec::new_in(alloc);
+        let mut children = scratch_vec::<PTy>(alloc);
         with alloc = alloc { stack.try_push((root, false)) }.map_err(|r| table_alloc(r.why))?;
         while let Some((at, expanded)) = stack.pop() {
             if mapped.contains_key(&at) {
@@ -1700,7 +1760,7 @@ impl<'a> PortableTys<'a> {
                 continue;
             }
             children.clear();
-            view.children_of(node, &mut children)?;
+            with alloc = alloc { view.collect_children(node, &mut children) }?;
             if children.is_empty() {
                 mapped.insert(at, at);
                 continue;
@@ -1734,7 +1794,7 @@ impl<'a> PortableTys<'a> {
         let mut remaining = crate::machine::MAX_TYPE_STEPS;
         let mut mapped = HashMap::new_in(alloc);
         let mut stack = scratch_vec::<(PTy, bool)>(alloc);
-        let mut children = Vec::new_in(alloc);
+        let mut children = scratch_vec::<PTy>(alloc);
         with alloc = alloc { stack.try_push((root, false)) }.map_err(|r| table_alloc(r.why))?;
         while let Some((at, expanded)) = stack.pop() {
             if mapped.contains_key(&at) {
@@ -1759,7 +1819,7 @@ impl<'a> PortableTys<'a> {
                 }
             }
             children.clear();
-            src.children_of(node, &mut children)?;
+            with alloc = alloc { src.collect_children(node, &mut children) }?;
             if children.is_empty() {
                 let value = self.rebuild(node, &children, src.record_defaults_tag(at))?;
                 mapped.insert(at, value);
@@ -1857,11 +1917,11 @@ impl<'a> PortableTys<'a> {
             lease: None,
             alloc,
             own: Own::Owned {
-                nodes: Vec::new_in(alloc),
-                lists: Vec::new_in(alloc),
-                record_schemas: Vec::new_in(alloc),
-                record_names: Vec::new_in(alloc),
-                record_defaults: Vec::new_in(alloc),
+                nodes: CapVec::new(),
+                lists: CapVec::new(),
+                record_schemas: CapVec::new(),
+                record_names: CapVec::new(),
+                record_defaults: CapVec::new(),
                 index: OwnIndex::new_in(alloc),
             },
         }
@@ -1872,23 +1932,30 @@ impl<'a> PortableTys<'a> {
     pub(crate) fn with_capacity_in(
         nodes: usize, lists: usize, list_rows: usize, alloc: Alloc<'a>,
     ) -> Result<PortableTys<'a>, CheckError> {
-        let node_index = NodeIndex::with_capacity_in(nodes, alloc)?;
+        let mut index = OwnIndex {
+            node_index: NodeIndex::with_capacity_in(nodes, alloc)?,
+            records: None,
+            list_index: ListIndex::new_in(alloc),
+            list_rows: CapVec::new(),
+        };
+        with alloc = alloc { index.list_rows.try_reserve_exact(list_rows) }.map_err(table_alloc)?;
+        let mut node_column = scratch_vec(alloc);
+        let mut list_column = scratch_vec(alloc);
+        with alloc = alloc {
+            node_column.try_reserve_exact(nodes).map_err(table_alloc)?;
+            list_column.try_reserve_exact(lists).map_err(table_alloc)?;
+        }
         Ok(PortableTys {
             base: None,
             lease: None,
             alloc,
             own: Own::Owned {
-                nodes: Vec::try_with_capacity_in(nodes, alloc).map_err(table_alloc)?,
-                lists: Vec::try_with_capacity_in(lists, alloc).map_err(table_alloc)?,
-                record_schemas: Vec::new_in(alloc),
-                record_names: Vec::new_in(alloc),
-                record_defaults: Vec::new_in(alloc),
-                index: OwnIndex {
-                    node_index,
-                    records: None,
-                    list_index: ListIndex::new_in(alloc),
-                    list_rows: Vec::try_with_capacity_in(list_rows, alloc).map_err(table_alloc)?,
-                },
+                nodes: LinearGuard::dismiss(node_column),
+                lists: LinearGuard::dismiss(list_column),
+                record_schemas: CapVec::new(),
+                record_names: CapVec::new(),
+                record_defaults: CapVec::new(),
+                index,
             },
         })
     }
@@ -1936,11 +2003,11 @@ impl<'a> PortableTys<'a> {
             Own::Owned { nodes, lists, record_schemas, record_names, record_defaults, index } => {
                 nodes.clear();
                 if nodes.capacity() > 2048 {
-                    nodes.shrink_to(256);
+                    with alloc = self.alloc { nodes.clear_and_free(); }
                 }
                 lists.clear();
                 if lists.capacity() > 2048 {
-                    lists.shrink_to(256);
+                    with alloc = self.alloc { lists.clear_and_free(); }
                 }
                 record_schemas.clear();
                 record_names.clear();
@@ -1997,13 +2064,14 @@ impl<'a> PortableTys<'a> {
     /// Every interned list of the whole table (the base's, then the own), in the order
     /// interned: what [`PortableTys::fork_in`] re-interns, and what the checked-body record
     /// (crate::checked_record) keeps so a decode lays each list at the same index.
-    pub(crate) fn list_rows_in<'b>(&self, alloc: Alloc<'b>) -> Result<Vec<List, Alloc<'b>>, CheckError> {
-        let mut rows = Vec::new_in(alloc);
+    pub(crate) fn list_rows_in<'b>(&self, alloc: Alloc<'b>) -> Result<crate::zir::Guarded<'b, CapVec<List>>, CheckError> {
+        let mut rows = scratch_vec(alloc);
+        let mut append = |l| with alloc = alloc { rows.try_push(l) }.map_err(|r| table_alloc(r.why));
         if let Some(b) = self.base {
-            b.each_list_row(&mut |l| rows.try_push(l).map_err(|refused| table_alloc(refused.why)))?;
+            b.each_list_row(&mut append)?;
         }
-        self.each_list_row(&mut |l| rows.try_push(l).map_err(|refused| table_alloc(refused.why)))?;
-        Ok(rows)
+        self.each_list_row(&mut append)?;
+        Ok(crate::zir::Guarded::new(LinearGuard::dismiss(rows), alloc))
     }
 
     /// Each own interned list, in the order interned.
@@ -2090,16 +2158,16 @@ impl<'a> PortableTys<'a> {
         }
         match &mut self.own {
             Own::Owned { record_schemas, record_names, index, .. } => {
-                record_schemas.try_reserve(1).map_err(|_: blaze_own::AllocFailure| Full)?;
+                with alloc = self.alloc { record_schemas.try_reserve(1) }.map_err(|_: blaze_own::AllocFailure| Full)?;
                 let base_n = self.base.map_or(0, |b| b.own.record_names().len());
                 let list = if sorted_names.is_empty() {
                     List::EMPTY
                 } else {
                     let names = appended_list(base_n, record_names.len(), sorted_names.len())?;
-                    record_names.try_extend_from_slice(sorted_names).map_err(|_: blaze_own::AllocFailure| Full)?;
+                    with alloc = self.alloc { record_names.try_extend_from_slice(sorted_names) }.map_err(|_: blaze_own::AllocFailure| Full)?;
                     names
                 };
-                record_schemas.push((schema, list));
+                with alloc = self.alloc { record_schemas.try_push((schema, list)) }.map_err(|_| Full)?;
                 index.records_mut().schemas.insert(schema, list);
                 Ok(())
             }
@@ -2170,7 +2238,7 @@ impl<'a> PortableTys<'a> {
     pub fn intern(&mut self, n: PNode) -> Result<PTy, CheckError> {
         match &mut self.own {
             Own::Owned { nodes, index, .. } => place_node(self.base, index, nodes, n)?.finish(|| {
-                nodes.try_push(n).map_err(|refused| table_alloc(refused.why))
+                with alloc = self.alloc { nodes.try_push(n) }.map_err(|refused| table_alloc(refused.why))
             }),
             Own::Stable(s) => s.intern(self.base, n),
         }
@@ -2195,9 +2263,11 @@ impl<'a> PortableTys<'a> {
                 list,
                 defaults_tag,
                 |n, row| {
-                    record_defaults.try_reserve(1).map_err(table_alloc)?;
-                    nodes.try_push(n).map_err(|refused| table_alloc(refused.why))?;
-                    record_defaults.push(row);
+                    with alloc = self.alloc {
+                        record_defaults.try_reserve(1).map_err(table_alloc)?;
+                        nodes.try_push(n).map_err(|refused| table_alloc(refused.why))?;
+                        record_defaults.try_push(row).map_err(|refused| table_alloc(refused.why))?;
+                    }
                     Ok(())
                 },
             ),
@@ -2399,8 +2469,8 @@ impl<'a> PortableTys<'a> {
             Own::Owned { lists, index, .. } => match place_list(self.base, index, lists, hash, tys)? {
                 Ok(found) => Ok(found),
                 Err(new) => {
-                    index.list_rows.try_reserve(1).map_err(table_alloc)?;
-                    lists.try_extend_from_slice(tys).map_err(table_alloc)?;
+                    index.reserve_list()?;
+                    with alloc = self.alloc { lists.try_extend_from_slice(tys) }.map_err(table_alloc)?;
                     file_list(index, hash, new)
                 }
             },
@@ -3092,6 +3162,17 @@ impl<'b> PTysView<'b> {
         }
     }
 
+    pub(crate) fn collect_children(
+        &self, node: PNode, out: &mut blaze_own::cap::Vec<PTy>,
+    ) -> Result<(), CheckError> using alloc: Alloc<'_> {
+        let mut sink = ChildSink {
+            push: |p| with alloc = alloc { out.try_push(p) }.map_err(|r| table_alloc(r.why)),
+            result: Ok(()),
+        };
+        self.children_of(node, &mut sink)?;
+        sink.result
+    }
+
     /// Appends every direct child of `node` in declaration order (matches [`PTys::children_of`]).
     pub fn children_of(&self, node: PNode, out: &mut impl Extend<PTy>) -> Result<(), CheckError> {
         let children = |list: List| {
@@ -3325,7 +3406,7 @@ impl<'a> PortableTys<'a> {
         let alloc = self.alloc();
         let mut mapped = HashMap::new_in(alloc);
         let mut stack = scratch_vec::<(PTy, bool)>(alloc);
-        let mut children = Vec::new_in(alloc);
+        let mut children = scratch_vec::<PTy>(alloc);
         let mut name_buf = scratch_vec::<Name>(alloc);
         // Only record imports need this index. Consume each schema once,
         // even when many instantiations or defaults share its field names.
@@ -3367,7 +3448,7 @@ impl<'a> PortableTys<'a> {
                 }
             }
             children.clear();
-            src.children_of(node, &mut children)?;
+            with alloc = alloc { src.collect_children(node, &mut children) }?;
             if children.is_empty() {
                 let value = self.rebuild(node, &children, src.record_defaults_tag(at))?;
                 mapped.insert(at, value);
