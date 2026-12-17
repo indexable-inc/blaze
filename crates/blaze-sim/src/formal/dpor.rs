@@ -596,7 +596,7 @@ fn detect_races_and_schedule<M: ConcurrentModel>(
         return Ok(true);
     }
 
-    let words_per_row = n.div_ceil(64);
+    let words_per_row = n / 64 + usize::from(n & 63 != 0);
     let total_words = n.checked_mul(words_per_row).ok_or(DporError::AllocFailure)?;
     ws.hb_bits
         .try_resize(total_words, 0)

@@ -1348,7 +1348,7 @@ mod tests {
         assert!(matches!(
             falsify_hash_eq_laws(
                 |a, b| (a & 1) == (b & 1),
-                i64::cast_unsigned,
+                |a| u64::from_le_bytes(a.to_le_bytes()),
                 &samples,
                 LawFuel::TIGHT,
             ),

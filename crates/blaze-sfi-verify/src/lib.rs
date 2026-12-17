@@ -325,7 +325,7 @@ const fn sign_extend_i64(val: u32, width: u32) -> i64 {
     let shift = 64 - width;
     let b = val.to_le_bytes();
     let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0]);
-    ((v << shift).cast_signed()) >> shift
+    i64::from_le_bytes((v << shift).to_le_bytes()) >> shift
 }
 
 // -----------------------------------------------------------------------------
@@ -1008,7 +1008,8 @@ fn check_epilogue_targets(words: &[u32]) -> Result<(), SfiVerifyError> {
     for (number, window) in words.chunks(REACH).enumerate() {
         let start = number * REACH;
         let end = start + window.len();
-        let stride = window.len().div_ceil(CHECKPOINTS);
+        // Each window is nonempty, so round up from its last index without overflow.
+        let stride = 1 + (window.len() - 1) / CHECKPOINTS;
         let mut bits = [0u8; CHECKPOINTS / 8];
         for (block, chunk) in window.chunks(stride).enumerate() {
             if interior {
@@ -1435,17 +1436,17 @@ mod tests {
     }
 
     fn enc_b_cond(cond: u8, imm19: i32) -> u32 {
-        let bits = imm19.cast_unsigned() & 0x7_FFFF;
+        let bits = u32::from_le_bytes(imm19.to_le_bytes()) & 0x7_FFFF;
         AARCH64_BCOND_BITS | (bits << 5) | u32::from(cond & 15)
     }
 
     fn enc_b(imm26: i32) -> u32 {
-        let bits = imm26.cast_unsigned() & 0x03FF_FFFF;
+        let bits = u32::from_le_bytes(imm26.to_le_bytes()) & 0x03FF_FFFF;
         0x1400_0000 | bits
     }
 
     fn enc_bl(imm26: i32) -> u32 {
-        let bits = imm26.cast_unsigned() & 0x03FF_FFFF;
+        let bits = u32::from_le_bytes(imm26.to_le_bytes()) & 0x03FF_FFFF;
         AARCH64_BL_BITS | bits
     }
 
@@ -1541,7 +1542,7 @@ mod tests {
     }
 
     fn enc_ldur(size: u8, rt: u8, rn: u8, imm9: i32) -> u32 {
-        let bits = imm9.cast_unsigned() & 0x1FF;
+        let bits = u32::from_le_bytes(imm9.to_le_bytes()) & 0x1FF;
         AARCH64_LDUR_BITS
             | (u32::from(size & 3) << 30)
             | (bits << 12)
@@ -1550,7 +1551,7 @@ mod tests {
     }
 
     fn enc_stur(size: u8, rt: u8, rn: u8, imm9: i32) -> u32 {
-        let bits = imm9.cast_unsigned() & 0x1FF;
+        let bits = u32::from_le_bytes(imm9.to_le_bytes()) & 0x1FF;
         AARCH64_STUR_BITS
             | (u32::from(size & 3) << 30)
             | (bits << 12)
@@ -1844,7 +1845,7 @@ mod tests {
                     let offset = if rm == 31 { 0 } else { cpu.regs[rm] };
                     cpu.transfer(base.wrapping_add(offset), rt, load, 8);
                 } else if matches!(w >> 22, 0x2A6 | 0x2A3 | 0x2A4 | 0x2A5) {
-                    let off = (w << 10).cast_signed() >> 25;
+                    let off = i32::from_le_bytes((w << 10).to_le_bytes()) >> 25;
                     let adjusted = base.wrapping_add_signed(i64::from(off) * 8);
                     let addr = if w >> 22 == 0x2A3 { base } else { adjusted };
                     cpu.transfer(addr, rt, load, 8);

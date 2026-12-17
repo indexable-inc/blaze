@@ -488,15 +488,15 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
     if !coro::inside() {
         return None;
     }
-    RT.with_borrow_mut(|rt| match rt {
+    explorer(|rt| match rt {
         Some(rt) if rt.running && rt.active.is_some() => Some(f(rt)),
         Some(_) | None => None,
     })
 }
 
-/// The explorer's own access, from its stack.
+/// Borrow the explorer's runtime slot only for the duration of `f`.
 pub(crate) fn explorer<R>(f: impl FnOnce(&mut Option<Box<Runtime>>) -> R) -> R {
-    RT.with_borrow_mut(f)
+    RT.with(|cell| f(&mut cell.borrow_mut()))
 }
 
 /// Records a finding and leaves the running thread for good: the explorer stops the execution
@@ -505,7 +505,7 @@ pub(crate) fn stop(found: String) -> ! {
     // A failed operation requiring a result (e.g. a contended lock in
     // Drop) cannot fabricate a guard or suspend the host's unwinding stack.
     assert!(!std::thread::panicking(), "blaze-check: {found}");
-    RT.with_borrow_mut(|rt| {
+    explorer(|rt| {
         if let Some(rt) = rt {
             if rt.finding.is_none() {
                 rt.finding = Some(found);

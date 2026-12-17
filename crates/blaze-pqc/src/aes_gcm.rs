@@ -612,8 +612,13 @@ macro_rules! aes_gcm {
                 buf: &mut [u8],
                 tag: &[u8; AES_GCM_TAG_LEN],
             ) -> Result<(), AesGcmAuthError> {
-                let lengths = TagLengths::gcm(aad.len(), buf.len(), 0)
-                    .inspect_err(|_| zeroize_bytes(buf))?;
+                let lengths = match TagLengths::gcm(aad.len(), buf.len(), 0) {
+                    Ok(lengths) => lengths,
+                    Err(error) => {
+                        zeroize_bytes(buf);
+                        return Err(error);
+                    }
+                };
                 let mut expected = self.compute_tag(nonce, None, aad, buf, lengths);
                 verify_tag(&mut expected, tag, buf)?;
                 self.gctr_in_place(nonce, buf);
@@ -951,8 +956,13 @@ impl ChaCha20Poly1305 {
         buf: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), AesGcmAuthError> {
-        let lengths = TagLengths::chacha(aad.len(), buf.len())
-            .inspect_err(|_| zeroize_bytes(buf))?;
+        let lengths = match TagLengths::chacha(aad.len(), buf.len()) {
+            Ok(lengths) => lengths,
+            Err(error) => {
+                zeroize_bytes(buf);
+                return Err(error);
+            }
+        };
         let mut expected = self.compute_tag(nonce, aad, buf, lengths);
         verify_tag(&mut expected, tag, buf)?;
         chacha20_xor_from_one(&self.key, &nonce, buf);
@@ -1047,8 +1057,13 @@ impl CascadedAead {
         plant_skip_outer: bool,
         plant_skip_inner: bool,
     ) -> Result<(), AesGcmAuthError> {
-        let lengths = TagLengths::gcm(aad.len(), buf.len(), 16)
-            .inspect_err(|_| zeroize_bytes(buf))?;
+        let lengths = match TagLengths::gcm(aad.len(), buf.len(), 16) {
+            Ok(lengths) => lengths,
+            Err(error) => {
+                zeroize_bytes(buf);
+                return Err(error);
+            }
+        };
         let (inner, outer) = tag.split_at(AES_GCM_TAG_LEN);
         let (Ok(inner_tag), Ok(outer_tag)) =
             (<&[u8; 16]>::try_from(inner), <&[u8; 16]>::try_from(outer))

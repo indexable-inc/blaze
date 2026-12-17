@@ -27,6 +27,15 @@
         "crates/blaze-causal/src/tab.rs",
         "crates/blaze-causal/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H240",
+      "summary": "Replaced six Stage-0-incompatible cast_unsigned calls in causal attribution and its simulation oracle.",
+      "mechanism": "Use blaze-int checked narrowing for signed parent indices. Negative sentinels terminate walks, and only previously validated non-root edges reach the two accumulation passes. Static review against origin/main found no signature mismatches in blaze-columns, blaze-data, blaze-int, blaze-own, blaze-parquet, blaze-tab or blaze-sim. No builds or tests ran.",
+      "files": [
+        "crates/blaze-causal/src/graph.rs",
+        "crates/blaze-causal/src/tests.rs"
+      ]
     }
   ],
   "open": [],

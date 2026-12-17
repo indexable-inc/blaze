@@ -393,13 +393,15 @@ pub fn check_axis(
 
     // Exact inequality: large / small <= (num / den) * (scale / 100)
     //               <=> (large * 100) * den <= (small * scale) * num
-    let lhs = mul_wide_u128(u128::from(large) * 100, den);
+    let scaled_large = u128::from(large) * 100;
+    let lhs = mul_wide_u128(scaled_large, den);
     let rhs = mul_wide_u128(u128::from(small) * scale, num);
     if lhs <= rhs {
         return Ok(());
     }
 
-    let observed = (u128::from(large) * 100).div_ceil(u128::from(small));
+    let divisor = u128::from(small);
+    let observed = scaled_large / divisor + u128::from(scaled_large % divisor > 0);
     let observed_ratio_x100 = u64::try_from(observed).unwrap_or(u64::MAX);
     let max_allowed_ratio_x100 = floor_max_ratio_x100(num, den, slack_pct);
 

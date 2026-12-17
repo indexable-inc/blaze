@@ -39,6 +39,15 @@
         "crates/blaze-tool-prove/src/verification_body/ackermann.rs",
         "crates/blaze-tool-prove/src/verification_body/lower.rs"
       ]
+    },
+    {
+      "lane": "H240",
+      "severity": "P1",
+      "summary": "Keep bitvector counterexamples and proof attribute checks compatible with Stage-0.",
+      "mechanism": "Replace three signed casts with one bit-preserving byte conversion after sign extension. Guard zero and full widths before shifting. Use map_or(true, ...) for both missing proof predicates. Reviewed all six source files against origin/main, including parser, verification, certificate, LIR, allocation, CLI and filesystem APIs. No signature mismatches or other requested Stage-0 constructs found. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
     }
   ],
   "open": [],

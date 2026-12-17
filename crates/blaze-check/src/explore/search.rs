@@ -249,8 +249,9 @@ pub fn priority_runs(threads: u32, steps: u32, depth: u32, nines: u32) -> u64 {
     let drops = u128::from(steps.max(1)).saturating_pow(depth.saturating_sub(1));
     let space = u128::from(threads.max(1)).saturating_mul(drops);
     let needed = space.saturating_mul(u128::from(nines)).saturating_mul(LN_10_UP.0);
-    let needed = needed.div_ceil(LN_10_UP.1);
-    u64::try_from(needed).unwrap_or(u64::MAX).max(1)
+    // Subtract before division to round up, with a minimum of one even for zero.
+    let runs = 1 + needed.saturating_sub(1) / LN_10_UP.1;
+    u64::try_from(runs).unwrap_or(u64::MAX)
 }
 
 /// The trail of a schedule line; another form or version is refused by name.

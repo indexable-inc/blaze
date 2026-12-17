@@ -139,9 +139,10 @@ impl XWingPublicKey {
     /// Encapsulate a fresh hybrid shared secret using explicit 64-byte randomness `rand`
     /// (`rand[0..32]` -> ML-KEM-768 `m`, `rand[32..64]` -> X25519 ephemeral scalar `ek_x`).
     pub fn encapsulate(&self, mut rand: [u8; 64]) -> Result<(XWingCiphertext, SharedSecret), XWingError> {
-        let (ek_slice, pk_x) = self.bytes.split_last_chunk::<32>()
-            .ok_or(XWingError::InvalidMlKemKey)
-            .inspect_err(|_| zeroize_bytes(&mut rand))?;
+        let Some((ek_slice, pk_x)) = self.bytes.split_last_chunk::<32>() else {
+            zeroize_bytes(&mut rand);
+            return Err(XWingError::InvalidMlKemKey);
+        };
 
         let mut m = [0u8; 32];
         let mut ek_x = [0u8; 32];
