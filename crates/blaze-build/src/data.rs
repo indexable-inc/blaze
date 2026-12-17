@@ -254,7 +254,8 @@ impl<A: Allocator + Copy> StaticImage<A> {
             let mut offsets = Vec::with_capacity_in(record.allocs.len(), alloc);
             for a in record.allocs.iter() {
                 // record.check() bounded the alignment exponent by MOST_ALIGN.
-                let at = end.checked_next_multiple_of(1u64 << a.align).ok_or(DataError::TooLarge)?;
+                let mask = 1u64.checked_shl(u32::from(a.align)).ok_or(DataError::TooLarge)? - 1;
+                let at = end.checked_add(mask).ok_or(DataError::TooLarge)? & !mask;
                 let len = u64::try_from(a.bytes.len()).map_err(|_| DataError::TooLarge)?;
                 end = at.checked_add(len).ok_or(DataError::TooLarge)?;
                 if end > u64::from(u32::MAX) || isize::try_from(end).is_err() {
@@ -273,7 +274,8 @@ impl<A: Allocator + Copy> StaticImage<A> {
         };
         // Pass 2: the bytes and the relocations.
         let len = usize::try_from(end).map_err(|_| DataError::TooLarge)?;
-        let mut bytes = Vec::with_capacity_in(len, alloc);
+        let mut bytes = Vec::new_in(alloc);
+        bytes.try_reserve_exact(len).map_err(|_| DataError::TooLarge)?;
         bytes.resize(len, 0);
         let mut relocs = Vec::new_in(alloc);
         for (row, offsets) in order.iter().zip(at_of.iter()) {

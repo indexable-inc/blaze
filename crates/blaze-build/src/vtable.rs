@@ -42,6 +42,9 @@ use crate::{BuildError, Built, Instance, InstanceKey, instance_key};
 /// Words before the methods: the drop glue, the size, the alignment.
 pub const HEADER_WORDS: u32 = 3;
 
+// Relocations occupy a whole table word even when a target pointer is narrower.
+pub(crate) const WORD_BYTES: u32 = 8;
+
 /// A trait as a trait object sees it, from the world (the checker's trait facts).
 #[derive(Clone, Copy, Debug)]
 pub struct ObjectTrait<'a> {
@@ -166,7 +169,7 @@ fn map_copy_err(e: CheckError, bad: VtableError) -> VtableError {
 fn table_bytes(body: usize, header: u32) -> Result<usize, VtableError> {
     let header = usize::try_from(header).map_err(|_| VtableError::TooLarge)?;
     let bytes = body.checked_add(header)
-        .and_then(|words| words.checked_mul(8))
+        .and_then(|words| words.checked_mul(WORD_BYTES as usize))
         .ok_or(VtableError::TooLarge)?;
     if u32::try_from(bytes).is_err() || isize::try_from(bytes).is_err() {
         return Err(VtableError::TooLarge);
@@ -446,11 +449,20 @@ impl<A: Allocator + Copy> Vtable<A> {
         scratch: Alloc<'_>,
         alloc: A,
     ) -> Result<Vtable<A>, BuildError> {
+        // DST projection rounds with `align - 1` and assumes the payload is padded.
+        if !align.is_power_of_two() || size % align != 0 {
+            return Err(BuildError::Malformed { what: "a vtable with invalid concrete size or alignment" });
+        }
+        if let Some((_, layout)) = witness {
+            if layout.size != size || u32::from(layout.align) != align.trailing_zeros() {
+                return Err(BuildError::Malformed { what: "a witness layout inconsistent with its vtable header" });
+            }
+        }
         let full = || BuildError::Malformed { what: "the ground table is full" };
         let header_words = if witness.is_some() { WITNESS_HEADER_WORDS } else { HEADER_WORDS };
         let len = table_bytes(shape.words.len(), header_words)
             .map_err(|_| BuildError::Malformed { what: "a vtable past the relocation byte limit" })?;
-        let words = len / 8;
+        let words = len / WORD_BYTES as usize;
         let mut bytes = Vec::with_capacity_in(len, alloc);
         bytes.resize(len, 0u8);
         bytes[8..16].copy_from_slice(&size.to_le_bytes());
@@ -486,7 +498,7 @@ impl<A: Allocator + Copy> Vtable<A> {
                     Word::Method { .. } | Word::Super { .. } => continue,
                 }
             }
-            let offset = 8 * (header_words + word_idx);
+            let offset = WORD_BYTES * (header_words + word_idx);
             let to = match *w {
                 Word::Method { item, args: TraitArgs::Principal, by_value, .. } => {
                     let inst = Instance { item, args: principal_args };
@@ -587,6 +599,9 @@ pub enum SinglePayloadTagSpec {
 impl SinglePayloadTagSpec {
     pub fn of(layout: &Layout) -> Result<Self, BuildError> {
         if let Some(niche) = layout.niche {
+            if niche.offset.checked_add(niche.scalar.prim.size()).is_none_or(|end| end > layout.size) {
+                return Err(BuildError::Malformed { what: "a witness enum niche outside the payload" });
+            }
             if let Some((start, reserved)) = niche.reserve(1) {
                 let offset = u32::try_from(niche.offset)
                     .map_err(|_| BuildError::Malformed { what: "a witness enum niche offset exceeds u32" })?;
@@ -815,7 +830,7 @@ impl PolyWitness {
     /// Total byte length of this witness table (`8 * (WITNESS_HEADER_WORDS + body_words)`).
     #[inline]
     pub const fn byte_len(self) -> u64 {
-        8 * (self.header_words as u64 + self.body_words as u64)
+        WORD_BYTES as u64 * (self.header_words as u64 + self.body_words as u64)
     }
 
     /// Byte offset of method slot `slot`: `8 * (WITNESS_HEADER_WORDS + slot)`.
@@ -824,7 +839,7 @@ impl PolyWitness {
             .checked_add(slot)
             .ok_or(BuildError::Malformed { what: "a poly-witness slot past 2^32 words" })?;
         let off = word
-            .checked_mul(8)
+            .checked_mul(WORD_BYTES)
             .ok_or(BuildError::Malformed { what: "a poly-witness slot past 2^32 bytes" })?;
         i32::try_from(off).map_err(|_| BuildError::Malformed { what: "a poly-witness slot past 2^31 bytes" })
     }

@@ -296,6 +296,15 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
         return Err(HotSchemaError::MissingHotStateAttr { adt });
     }
 
+    let vinfo = facts.variant_info(adt, arg_slice, 0)?;
+    let field_count_usize = usize::try_from(vinfo.field_count).unwrap_or(usize::MAX);
+    if field_count_usize > MAX_HOT_FIELDS {
+        return Err(HotSchemaError::TooManyFields {
+            count: vinfo.field_count,
+            limit: MAX_HOT_FIELDS,
+        });
+    }
+
     let mut type_path = String::new_in(alloc);
     let mut path_alloc_err = false;
     facts.item_path(adt, &mut |piece| {
@@ -316,15 +325,6 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
     let (size, align) = facts.type_layout(root, tys)?;
     if !align.is_power_of_two() {
         return Err(HotSchemaError::LayoutFailed { what: "invalid struct byte alignment" });
-    }
-
-    let vinfo = facts.variant_info(adt, arg_slice, 0)?;
-    let field_count_usize = usize::try_from(vinfo.field_count).unwrap_or(usize::MAX);
-    if field_count_usize > MAX_HOT_FIELDS {
-        return Err(HotSchemaError::TooManyFields {
-            count: vinfo.field_count,
-            limit: MAX_HOT_FIELDS,
-        });
     }
 
     let mut fields: Vec<HotFieldSchema<Alloc<'a>>, Alloc<'a>> = Vec::new_in(alloc);
@@ -363,6 +363,9 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
         if offset > size || fsize > size - offset {
             return Err(HotSchemaError::InvalidOffset { field: f_idx });
         }
+        if fsize % falign != 0 {
+            return Err(HotSchemaError::LayoutFailed { what: "field size is not a multiple of its alignment" });
+        }
         let flags = facts.field_flags(adt, arg_slice, f_idx, finfo.ty, tys)?;
 
         state_hasher.part(fname.as_str().as_bytes());
@@ -386,6 +389,9 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
             .map_err(|_| HotSchemaError::Alloc)?;
     }
 
+    if size % align != 0 {
+        return Err(HotSchemaError::LayoutFailed { what: "struct size is not a multiple of its alignment" });
+    }
     let state_schema_hash = state_hasher.finish().0;
 
     Ok(HotTypeSchema {
@@ -812,6 +818,12 @@ mod tests {
             build_hot_type_schema(&short, g.view(), state_ty, a).unwrap_err(),
             HotSchemaError::InvalidOffset { field: 1 },
         );
+        // Both fields fit in 12 bytes, but the next element would be misaligned.
+        let unpadded = TestStructFacts { struct_size: 12, ..facts };
+        assert!(matches!(
+            build_hot_type_schema(&unpadded, g.view(), state_ty, a),
+            Err(HotSchemaError::LayoutFailed { .. })
+        ));
         let empty = TestStructFacts { fields: &[], ..facts };
         let empty_schema = build_hot_type_schema(&empty, g.view(), state_ty, a).unwrap();
         let removed = diff_hot_schemas(&s1, &empty_schema, a).unwrap();

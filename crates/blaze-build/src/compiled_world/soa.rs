@@ -293,7 +293,10 @@ impl<'a> Directory<'a> {
         self.counts = rest;
         let rows = u32::from_le_bytes(*count);
         let len = (rows as usize).checked_mul(width).ok_or(Overflow(name))?;
-        let (column, rest) = self.data.split_at_checked(len).ok_or(Invalid(name))?;
+        if len > self.data.len() {
+            return Err(Invalid(name));
+        }
+        let (column, rest) = self.data.split_at(len);
         self.data = rest;
         Ok(column)
     }
@@ -382,8 +385,10 @@ macro_rules! columns {
 
         impl<'a> CompiledWorldView<'a> {
             fn directory(bytes: &'a [u8], contents: &'a [u8]) -> WorldResult<Self> {
-                let (counts, data) = contents.split_at_checked(DIRECTORY_LEN)
-                    .ok_or(Invalid("world directory"))?;
+                if contents.len() < DIRECTORY_LEN {
+                    return Err(Invalid("world directory"));
+                }
+                let (counts, data) = contents.split_at(DIRECTORY_LEN);
                 let mut dir = Directory { counts, data };
                 let view = Self {
                     bytes,

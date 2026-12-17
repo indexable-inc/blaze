@@ -30,7 +30,8 @@ impl Slab {
     fn take(&self, layout: Layout) -> Option<NonNull<[u8]>> {
         let base = self.base.addr().get();
         let cursor = base.checked_add(self.used.get())?;
-        let start = cursor.checked_next_multiple_of(layout.align())?.checked_sub(base)?;
+        let mask = layout.align() - 1;
+        let start = (cursor.checked_add(mask)? & !mask).checked_sub(base)?;
         let end = start.checked_add(layout.size())?;
         if end > self.layout.size() {
             return None;

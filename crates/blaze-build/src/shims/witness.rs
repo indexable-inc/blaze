@@ -188,8 +188,9 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
             .size
             .max(payloads[1].size)
             .checked_add(alignment)
-            .and_then(|size| size.checked_next_multiple_of(alignment))
-            .ok_or(self.malformed("witness enum size past 4 GiB"))?;
+            .and_then(|size| size.checked_add(alignment - 1))
+            .ok_or(self.malformed("witness enum size past 4 GiB"))?
+            & !(alignment - 1);
         let offset = i32::try_from(alignment)
             .map_err(|_| self.malformed("a witness enum payload past 2 GiB"))?;
         Ok(Adapt::Enum(EnumBridge { layout, payloads, offset, size, align }))

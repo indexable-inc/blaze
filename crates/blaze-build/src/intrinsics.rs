@@ -2542,7 +2542,8 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clon
         (Ty::PTR, _) => (Ty::I64, false),
         other => other,
     };
-    let bits = b.load(tty, Flags::NONE, ptr, offset, MemAttrs::aligned(tag.prim.align()));
+    // A niche may come from a packed field. The address carries no stronger alignment proof.
+    let bits = b.load(tty, Flags::NONE, ptr, offset, MemAttrs::aligned(0));
     let identity = (0..count).all(|v| layouts.discriminant(id, v) == Some(i128::from(v)));
     let variant = match encoding {
         // The tag is the discriminant at the tag's width: extended by the tag's sign.

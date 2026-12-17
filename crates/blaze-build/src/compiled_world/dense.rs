@@ -96,10 +96,8 @@ impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
             total = total.checked_add(items.div_ceil(SHARD_TARGET_ITEMS))
                 .ok_or(Overflow("dense shard count"))?;
         }
-        if total > isize::MAX as usize / core::mem::size_of::<Storage<'a, A>>() {
-            return Err(Overflow("dense shard directory"));
-        }
-        let mut shards = Vec::with_capacity_in(total, alloc);
+        let mut shards = Vec::new_in(alloc);
+        shards.try_reserve_exact(total).map_err(|_| Overflow("dense shard directory"))?;
         for _ in 0..total {
             shards.push(Storage::Vacant);
         }
@@ -239,8 +237,11 @@ impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
             return Err(Invalid("dense shard contract"));
         }
         let slots = PHASES * count;
-        let (offsets, payload) = contract[HEADER..].split_at_checked((slots + 1) * 4)
-            .ok_or(Invalid("dense offset table"))?;
+        let table_len = (slots + 1) * 4;
+        if contract.len() - HEADER < table_len {
+            return Err(Invalid("dense offset table"));
+        }
+        let (offsets, payload) = contract[HEADER..].split_at(table_len);
         if offset(offsets, 0) != 0 || offset(offsets, slots) != payload.len() {
             return Err(Invalid("dense payload bounds"));
         }

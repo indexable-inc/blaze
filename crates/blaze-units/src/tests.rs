@@ -171,6 +171,24 @@ fn printing_picks_the_unit() {
 }
 
 #[test]
+fn large_grid_accessors_round_the_quotient_once() {
+    // These exact decimal quotients all round differently if the count is rounded first.
+    let count = 9_007_200_000_000_243;
+    let length: Length = Length::nm(count);
+    let angle: Angle = Angle::microarcsec(-count);
+    assert_eq!(length.as_um(), 9_007_200_000_000.243);
+    assert_eq!(length.as_mm(), 9_007_200_000.000_243);
+    assert_eq!(length.as_m(), 9_007_200.000_000_243);
+    assert_eq!(angle.as_degrees(), -2_502_000.000_000_067_5);
+    assert_eq!(angle.as_turns(), -6_950.000_000_000_187_5);
+
+    let base = (1i64 << 52) * 1000;
+    assert_eq!(Length::<crate::Plain>::nm(base + 500).as_um(), 4_503_599_627_370_496.0);
+    assert_eq!(Length::<crate::Plain>::nm(base + 1500).as_um(), 4_503_599_627_370_498.0);
+    assert_eq!(Length::<crate::Plain>::nm(i64::MIN).as_um(), i64::MIN as f64 / 1000.0);
+}
+
+#[test]
 fn grid_scaling_rounds_only_once_across_the_signed_range() {
     for n in [i64::MIN, i64::MAX, (1i64 << 53) + 1, -(1i64 << 53) - 1] {
         let length: Length = Length::nm(n);

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-units",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4043,
+  "wave": 5,
+  "last_pr": 4064,
   "fixed": [
     {
       "pr": 3950,
@@ -26,17 +26,29 @@
       "files": [
         "crates/blaze-units/src/exact.rs"
       ]
+    },
+    {
+      "pr": 4064,
+      "lane": "H212",
+      "severity": "P1",
+      "summary": "Eliminate double rounding above 2^53 in Length and Angle exact accessors",
+      "mechanism": "Computed correctly rounded quotients using exact integer arithmetic in exact.rs so values above 2^53 avoid double rounding, with regression coverage in tests.rs; verified #![forbid(unsafe_code)] and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained physical quantities and telemetry units crate; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), and H181 (#4043)."
+    "notes": "Self-contained physical quantities and telemetry units crate; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), and H212 (#4064)."
   },
   "conclusions": [
     "Exact single-rounding binary arithmetic, nonfinite/zero divisor rejection, and small nonzero display preservation landed in H36 (#3950).",
     "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants.",
-    "H181 (#4043) verified #![forbid(unsafe_code)], eliminated .expect() in exact.rs, and confirmed zero Stage-0 traps, finite-enum wildcards, or unchecked casts."
+    "H181 (#4043) verified #![forbid(unsafe_code)], eliminated .expect() in exact.rs, and confirmed zero Stage-0 traps, finite-enum wildcards, or unchecked casts.",
+    "H212 (#4064) eliminated double rounding above 2^53 in Length/Angle exact integer-quotient accessors with regression coverage."
   ]
 }

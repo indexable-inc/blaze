@@ -775,6 +775,27 @@ fn unions_arrays_tuples_and_zero_sized_types() {
 }
 
 #[test]
+fn transparent_fields_and_direct_tags_preserve_uninhabited_variants() {
+    let mut w = World::default();
+    let repr = ReprAttrs { transparent: true, ..ReprAttrs::RUST };
+    let empty = w.strukt(0, &[F::Leaf(PNode::Never)], repr);
+    let wrapped = w.strukt(0, &[F::Leaf(U32), F::Leaf(PNode::Never)], repr);
+    let key = w.def(AdtKind::Enum, 0, &[&[F::Adt0(empty)], &[], &[]], ReprAttrs::RUST);
+    w.def_mut(key).discrs = vec![Some(256), Some(0), Some(1)];
+    let mut g = G::new();
+    let mut ls = Layouts::new_in(Global);
+    for k in [empty, wrapped] {
+        let t = g.adt(k, &[]);
+        let id = lay(&w, &mut g, &mut ls, t).unwrap();
+        assert!(ls.get(id).uninhabited);
+    }
+    let t = g.adt(key, &[]);
+    let id = lay(&w, &mut g, &mut ls, t).unwrap();
+    assert_eq!(ls.get(id).size, 1);
+    assert_eq!(ls.variant_of_tag(id, 0), Some(1));
+}
+
+#[test]
 fn enum_tags_follow_their_rules() {
     let mut w = World::default();
     let option = w.option();
@@ -847,7 +868,8 @@ fn a_type_that_holds_itself_by_value_is_refused() {
 /// them at 8 and 16 bytes.
 #[test]
 fn pointer_width_32_lays_out_usize_isize_and_pointers_at_4_bytes() {
-    let w = World::default();
+    let mut w = World::default();
+    let option = w.option();
     let mut g = G::new();
     let usize_ = g.n(PNode::Uint(UintTy::Usize));
     let isize_ = g.n(PNode::Int(IntTy::Isize));
@@ -871,6 +893,23 @@ fn pointer_width_32_lays_out_usize_isize_and_pointers_at_4_bytes() {
         let id64 = lay(&w, &mut g, &mut ls64, ty).expect("64-bit layout");
         let l64 = ls64.get(id64);
         assert_eq!((l64.size, l64.align), want64, "64-bit layout of {ty:?}");
+    }
+    let raw = g.n(PNode::Ptr(Mutbl::Not, u8_));
+    let raw_id = lay(&w, &mut g, &mut ls32, raw).unwrap();
+    assert!(ls32.get(raw_id).niche.is_none());
+    let principal = g.n(PNode::ExTrait(ItemKey(0x77), List::EMPTY));
+    let predicates = g.t.intern_list(&[principal]).unwrap();
+    let object = g.n(PNode::Dynamic(predicates));
+    for payload in [thin, wide, g.r(object)] {
+        let t = g.adt(option, &[payload]);
+        let id = lay(&w, &mut g, &mut ls32, t).unwrap();
+        let none = ls32.tag_write(id, 0).unwrap();
+        assert_eq!((none.offset, none.scalar.prim.size(), none.value), (0, 4, 0));
+        assert!(ls32.get(id).niche.is_none());
+        if payload != thin {
+            let (_, metadata) = ls32.get(id).pair.unwrap();
+            assert_eq!(metadata.valid, super::WrappingRange::full(32));
+        }
     }
 }
 
