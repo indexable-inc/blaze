@@ -14,10 +14,8 @@
 //!    - Computes peak live GPR and FPR pressure across the pipelined steady-state kernel and
 //!      refuses to pipeline whenever staging would exceed `max_gprs` / `max_fprs` (zero spills).
 //! 2. **2-Stage Load-Compute Software Pipelining**:
-//!    - **Stage 0** (address calculation + `Op::Load` for iteration `i + 1`) is hoisted to the very
-//!      top of the steady-state `kernel` so its 4-cycle load latency overlaps completely with
-//!      **Stage 1** (compute + reduction / alias-free store on the prefetched value(s) from
-//!      iteration `i`).
+//!    - **Stage 0** (address calculation + loads for iteration `i + 1`) starts after the last
+//!      memory access of iteration `i`, overlapping the remaining **Stage 1** computation.
 //!    - **Out-of-Bounds Safety Invariant**: the steady-state kernel stops while `i + 1` is still
 //!      in bounds and hands the already-loaded final element `val_{n-1}` straight into `epilogue`;
 //!      iteration `n - 1` NEVER issues a speculative load of `ptr[n]`.
@@ -129,14 +127,6 @@ enum PreheaderEdge {
     BrElse,
 }
 
-#[derive(Clone, Copy)]
-struct MemAddrPattern {
-    base: u32,
-    stride: u64,
-    off: i32,
-    access_bytes: u64,
-}
-
 struct PipelinePlan<A: Allocator> {
     preheader: u32,
     pre_edge: PreheaderEdge,
@@ -157,7 +147,7 @@ struct PipelinePlan<A: Allocator> {
     stage0_insts: Vec<u32, A>,
     /// Ordered Stage-0 `Op::Load` instruction indices whose results cross from Stage 0 to Stage 1.
     stage0_loads: Vec<u32, A>,
-    /// Ordered Stage-1 instructions (compute + reductions + alias-free stores).
+    /// Ordered Stage-1 instructions (compute, reductions and remaining memory accesses).
     stage1_insts: Vec<u32, A>,
     res_mii: u32,
     rec_mii: u32,
@@ -215,157 +205,10 @@ fn is_scalar_value_ty(ty: Ty) -> bool {
     )
 }
 
-#[inline]
-fn ty_access_bytes(ty: Ty, ptr_bits: u32) -> u64 {
-    let bits = u64::from(ty.bits(ptr_bits));
-    bits.div_ceil(8).max(1)
-}
-
-/// Parses an address expression `(ptr_v, off)` into `(base, stride, off, access_bytes)`
-/// relative to loop induction variable `iv_inst` inside `body_block`.
-fn parse_mem_addr(
-    view: &View<'_>,
-    inst_block: &[u32],
-    body_block: u32,
-    iv_inst: u32,
-    ptr_v: u32,
-    off_u32: u32,
-    access_ty: Ty,
-) -> Option<MemAddrPattern> {
-    let off = off_u32.cast_signed();
-    let access_bytes = ty_access_bytes(access_ty, view.head.ptr_bits);
-    let pi = to_idx(ptr_v);
-    if at(inst_block, pi) != body_block {
-        return Some(MemAddrPattern {
-            base: ptr_v,
-            stride: 0,
-            off,
-            access_bytes,
-        });
-    }
-    if view.op(pi) != Op::PtrAdd {
-        return None;
-    }
-    let pat = to_idx(at(view.data, pi));
-    let base = at(view.extra, pat);
-    let idx_v = at(view.extra, pat + 1);
-    if at(inst_block, to_idx(base)) == body_block {
-        return None;
-    }
-    let is_iv = |v: u32| -> bool {
-        if v == iv_inst {
-            return true;
-        }
-        let vi = to_idx(v);
-        at(inst_block, vi) == body_block
-            && matches!(view.op(vi), Op::Zext | Op::Sext)
-            && at(view.data, vi) == iv_inst
-    };
-    if is_iv(idx_v) {
-        return Some(MemAddrPattern {
-            base,
-            stride: 1,
-            off,
-            access_bytes,
-        });
-    }
-    let ii = to_idx(idx_v);
-    if at(inst_block, ii) != body_block {
-        return None;
-    }
-    let op = view.op(ii);
-    if !matches!(op, Op::Shl | Op::Mul) {
-        return None;
-    }
-    let iat = to_idx(at(view.data, ii));
-    let lhs = at(view.extra, iat);
-    let rhs = at(view.extra, iat + 1);
-    let factor = if is_iv(lhs) {
-        rhs
-    } else if op == Op::Mul && is_iv(rhs) {
-        lhs
-    } else {
-        return None;
-    };
-    let c = Narrow.const_u64(view, to_idx(factor))?;
-    let stride = if op == Op::Shl {
-        if c > 12 {
-            return None;
-        }
-        1u64 << c
-    } else {
-        if c == 0 || c > 4096 {
-            return None;
-        }
-        c
-    };
-    Some(MemAddrPattern { base, stride, off, access_bytes })
-}
-
-/// Prove independence from every dynamic instance of this store crossed by staging the load.
-fn can_stage_across_store(
-    view: &View<'_>,
-    inst_block: &[u32],
-    body_block: u32,
-    iv_inst: u32,
-    load_inst: usize,
-    store_inst: usize,
-) -> bool {
-    let lat = to_idx(at(view.data, load_inst));
-    let l_ptr = at(view.extra, lat);
-    let l_off = at(view.extra, lat + 1);
-    let l_ty = Ty(at(view.tys, load_inst));
-
-    let sat = to_idx(at(view.data, store_inst));
-    let s_val = at(view.extra, sat);
-    let s_ptr = at(view.extra, sat + 1);
-    let s_off = at(view.extra, sat + 2);
-    let s_ty = Ty(at(view.tys, to_idx(s_val)));
-
-    let Some(lp) = parse_mem_addr(view, inst_block, body_block, iv_inst, l_ptr, l_off, l_ty) else {
-        return false;
-    };
-    let Some(sp) = parse_mem_addr(view, inst_block, body_block, iv_inst, s_ptr, s_off, s_ty) else {
-        return false;
-    };
-
-    // Case 1: Distinct stack slots (`Op::SlotAddr`) are provably disjoint.
-    let lbi = to_idx(lp.base);
-    let sbi = to_idx(sp.base);
-    if view.op(lbi) == Op::SlotAddr
-        && view.op(sbi) == Op::SlotAddr
-        && at(view.data, lbi) != at(view.data, sbi)
-    {
-        return true;
-    }
-
-    // Both shapes have one straight-line body. An earlier store also precedes the
-    // load in its own iteration, including the prologue. Only distinct slots above
-    // prove independence at distance zero. An in-place update must load first.
-    if store_inst < load_inst {
-        return false;
-    }
-
-    // Case 2: Same base & stride with identical offset and `stride >= max(load_bytes, store_bytes)`:
-    // iteration `i + 1` reads `[base + (i+1)*stride + off]` while iteration `i` writes
-    // `[base + i*stride + off]` (in-place elementwise transform), completely disjoint!
-    if lp.base == sp.base
-        && lp.stride == sp.stride
-        && lp.off == sp.off
-        && lp.stride >= lp.access_bytes.max(sp.access_bytes)
-        && lp.stride <= 4096
-    {
-        return true;
-    }
-
-    false
-}
-
 /// Estimates peak live GPRs and FPRs across the planned steady-state `kernel`.
 ///
 /// Models every loop-invariant value used in the kernel, every loop-carried header parameter,
-/// double-buffered Stage-0 loads (`val_i` live for Stage 1 while `val_{i+1}` is loaded at the
-/// top of the kernel), and the exact per-instruction peak live temporaries inside Stage 0 & Stage 1.
+/// double-buffered Stage-0 loads and the peak live temporaries inside each stage.
 fn estimate_kernel_register_pressure<A: Allocator + Copy>(
     view: &View<'_>,
     header_params: core::ops::Range<usize>,
@@ -424,8 +267,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
     }
     // `i_next` is computed at top of kernel and live through the back-edge/exit check.
     base_gprs = base_gprs.saturating_add(1);
-    // Double-buffered Stage-0 loads: both `val_i` (incoming param) and `val_{i+1}` (loaded at top)
-    // overlap across the entire Stage 1 body!
+    // Conservatively count both buffers throughout the kernel.
     for &ld in stage0_loads {
         let ty = Ty(at(view.tys, to_idx(ld)));
         if is_fp_scalar(ty) {
@@ -489,10 +331,10 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
 
     let (s0_g, s0_f) = scan_peak(stage0_insts, stage0_loads);
     let (s1_g, s1_f) = scan_peak(stage1_insts, back_args);
-    (
-        base_gprs.saturating_add(s0_g.max(s1_g)),
-        base_fprs.saturating_add(s0_f.max(s1_f)),
-    )
+    // Stage 1 temporaries may stay live through the next iteration's loads.
+    let overlap = stage1_insts.iter().any(|&i| matches!(view.op(to_idx(i)), Op::Load | Op::Store));
+    let peak = |a: u32, b: u32| if overlap { a.saturating_add(b) } else { a.max(b) };
+    (base_gprs.saturating_add(peak(s0_g, s1_g)), base_fprs.saturating_add(peak(s0_f, s1_f)))
 }
 
 fn find_pipelinable_loop<A: Allocator + Copy>(
@@ -500,8 +342,6 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
     opts: ModuloSchedOpts,
     alloc: A,
 ) -> Option<PipelinePlan<A>> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 2 || len < 4 {
@@ -740,6 +580,10 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             continue;
         };
         let iv_init = at(&pre_args, iv_pos);
+        // Guard, first address and kernel dispatch must agree on the IV domain.
+        if view.op(to_idx(iv_init)) == Op::Uninit || view.op(to_idx(bound)) == Op::Uninit {
+            continue;
+        }
 
         // Require all `pre_args` to come from blocks emitted before `header`.
         if pre_args.iter().any(|&a| at(&inst_block, to_idx(a)) >= header) {
@@ -753,12 +597,8 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             continue;
         }
 
-        // Check every body instruction for allowed pure / load / alias-checked store ops.
+        // Check every body instruction for allowed pure operations, loads and stores.
         let mut body_ok = true;
-        let mut stores = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
-        );
         for inst in body_start..body_end {
             let op = view.op(inst);
             let ty = Ty(at(view.tys, inst));
@@ -772,9 +612,6 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                     if fl.contains(Flags::VOLATILE) {
                         body_ok = false;
                         break;
-                    }
-                    if op == Op::Store {
-                        with alloc = wave_alloc { stores.push(inst) };
                     }
                 }
                 MemoryRole::None => {
@@ -791,7 +628,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                             Op::Trap | Op::Unreachable | Op::Assume | Op::Cancelled
                                 | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
                                 | Op::StackSave | Op::Sdiv | Op::Srem | Op::GpuDiscard
-                                | Op::SubgroupOp | Op::GpuDeriv
+                                | Op::SubgroupOp | Op::GpuDeriv | Op::Expose | Op::FromExposed
                         )
                     {
                         body_ok = false;
@@ -821,13 +658,14 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 break;
             }
         }
-        if !body_ok {
+        // The split header's original comparison disappears. A body use (including
+        // a back-edge argument) would have no definition in either replay.
+        if !body_ok || (header != body_block && at(&users, ci).0 != NONE) {
             continue;
         }
 
-        // Partition: find Stage-0 loads (non-volatile scalar loads whose address depends ONLY on
-        // `iv_inst`, loop invariants, and pure address ops, and is independent of every
-        // store it crosses in the previous and current iterations).
+        // Stage only a prefix of memory accesses. Even independent loads may fault,
+        // so neither a store nor an unstaged load can move behind a later load.
         let body = body_start..body_end;
         let mut is_pure_iv_addr = [false; MAX_BODY_INSTS];
         let mut stage0_loads: Vec<u32, A> = Vec::new_in(alloc);
@@ -842,18 +680,12 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 } else {
                     pi == to_idx(iv_inst) || (body.contains(&pi) && at(&is_pure_iv_addr, pi - body_start))
                 };
-                if ptr_ok {
-                    let mut disjoint_all = true;
-                    for &st in stores.iter() {
-                        if !can_stage_across_store(view, &inst_block, body_block, iv_inst, inst, st) {
-                            disjoint_all = false;
-                            break;
-                        }
-                    }
-                    if disjoint_all && stage0_loads.len() < MAX_STAGE0_LOADS {
-                        stage0_loads.push(to_u32(inst));
-                    }
+                if !ptr_ok || stage0_loads.len() == MAX_STAGE0_LOADS {
+                    break;
                 }
+                stage0_loads.push(to_u32(inst));
+            } else if op == Op::Store {
+                break;
             } else if is_pure_addr_op(op) && inst != to_idx(iv_next_inst) && inst != ci {
                 let mut ok = true;
                 // Pattern match on this address op's own inputs (a non-terminator: no edges).
@@ -937,7 +769,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         }
 
         // Mark Stage-1 instructions via backward slice from Stage-1 roots (non-IV back-edge args,
-        // stores, and SingleBlock exit args / escapes), stopping at `stage0_loads`, `iv_next`,
+        // remaining accesses, and SingleBlock exit args / escapes), stopping at `stage0_loads`, `iv_next`,
         // header params, and loop invariants.
         for (pos, &bv) in back_args.iter().enumerate() {
             if pos == iv_pos {
@@ -948,8 +780,10 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 set_at(&mut in_stage1, bi - body_start, true);
             }
         }
-        for &st in stores.iter() {
-            set_at(&mut in_stage1, st - body_start, true);
+        for inst in body.clone() {
+            if matches!(view.op(inst), Op::Store | Op::Load) && !at(&is_stage0_load, inst - body_start) {
+                set_at(&mut in_stage1, inst - body_start, true);
+            }
         }
         if matches!(shape, LoopShape::SingleBlock { .. }) {
             for &ea in &exit_args {
@@ -1338,8 +1172,6 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             push_br_emit(&mut func, EmitVal::New(has_two), kernel_blk, &pro_out, epilogue_blk, &pro_out, &mut fixups);
 
             // 3. `kernel`: steady-state software-pipelined loop body.
-            //    TOP OF BLOCK: Stage 0 for iteration `i + 1` (`val_next = load(ptr_{i+1})`).
-            //    BOTTOM OF BLOCK: Stage 1 for iteration `i` using prefetched `loaded` (`val_i`).
             //    Stops while `i + 1` is still in bounds so `ptr[n]` is NEVER loaded!
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(BlockKind::Normal.to_byte());
@@ -1363,14 +1195,6 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             let i_k = at(&k_params, plan.iv_pos);
             let i_next = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, i_k, k1);
 
-            // Emit Stage 0 for iteration `i_next` at the very top of `kernel`.
-            let mut s0_map = copy_u32_vec(&val_map, alloc);
-            set_at(&mut s0_map, to_idx(plan.iv_inst), i_next);
-            for &s0 in &plan.stage0_insts {
-                let si = to_idx(s0);
-                let mapped = copy_remapped_with_fixups(&view, si, &s0_map, Some(&blk_map), &mut func, &mut fixups);
-                set_at(&mut s0_map, si, mapped);
-            }
 
             // Emit Stage 1 for iteration `i_k` consuming prefetched `k_loaded`.
             let mut s1_map = copy_u32_vec(&val_map, alloc);
@@ -1381,10 +1205,22 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 set_at(&mut s1_map, to_idx(ld), at(&k_loaded, lidx));
             }
             set_at(&mut s1_map, to_idx(plan.iv_next_inst), i_next);
-            for &s1 in &plan.stage1_insts {
-                let si = to_idx(s1);
-                let mapped = copy_remapped_with_fixups(&view, si, &s1_map, Some(&blk_map), &mut func, &mut fixups);
-                set_at(&mut s1_map, si, mapped);
+            // Start the next iteration as soon as the current one's memory accesses
+            // finish. This preserves fault order and all loop-carried dependences,
+            // including wrapping addresses and stores with a runtime vector width.
+            let split = plan.stage1_insts.iter()
+                .rposition(|&i| matches!(view.op(to_idx(i)), Op::Load | Op::Store))
+                .map_or(0, |pos| pos + 1);
+            let (prefix, suffix) = plan.stage1_insts.split_at(split);
+            let mut s0_map = copy_u32_vec(&val_map, alloc);
+            set_at(&mut s0_map, to_idx(plan.iv_inst), i_next);
+            for (insts, stage0) in [(prefix, false), (&plan.stage0_insts[..], true), (suffix, false)] {
+                let map = if stage0 { &mut s0_map } else { &mut s1_map };
+                for &inst in insts {
+                    let si = to_idx(inst);
+                    let mapped = copy_remapped_with_fixups(&view, si, map, Some(&blk_map), &mut func, &mut fixups);
+                    set_at(map, si, mapped);
+                }
             }
 
             let i_next2 = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, i_next, k1);

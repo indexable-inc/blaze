@@ -408,7 +408,12 @@ impl<const N: usize> SectionTableWriter<N> {
             return Err(SectionWriteError::BufferLength { expected: end, actual: out.len() });
         }
         let rel = end - self.base;
-        let aligned = rel.checked_next_multiple_of(SECTION_ALIGN).ok_or(SectionWriteError::Overflow)?;
+        let rem = rel.checked_rem(SECTION_ALIGN).ok_or(SectionWriteError::Overflow)?;
+        let aligned = if rem == 0 {
+            rel
+        } else {
+            rel.checked_add(SECTION_ALIGN - rem).ok_or(SectionWriteError::Overflow)?
+        };
         let start = self.base.checked_add(aligned).ok_or(SectionWriteError::Overflow)?;
         out.try_reserve_exact(start - end).map_err(SectionWriteError::Allocation)?;
         out.resize(start, 0);

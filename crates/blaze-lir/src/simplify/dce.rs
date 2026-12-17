@@ -1021,6 +1021,19 @@ pub fn dead_strip_assumes<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Resu
     dead_inner(view, true, alloc)
 }
 
+// A jump takes a snapshot. Substituting Uninit at each use could pick
+// different bits, and a later poll supplies new entry parameters.
+fn merge_target(view: &View<'_>, term: usize, poll_params: usize) -> Option<u32> {
+    if view.op(term) != Op::Jump {
+        return None;
+    }
+    let target = view.operands(term).target();
+    if target.args.0.iter().any(|&v| (v as usize) < poll_params || view.op(v as usize) == Op::Uninit) {
+        return None;
+    }
+    Some(target.block.0)
+}
+
 fn dead_inner<A: Allocator + Copy>(
     view: View<'_>,
     strip_assumes: bool,
@@ -1091,15 +1104,13 @@ fn dead_inner<A: Allocator + Copy>(
     let blocks = view.blocks();
     let mut merge_next = filled(blocks, NONE, &alloc);
     let mut any_merge = false;
+    let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
     for a in 0..blocks {
         if !reached[a] {
             continue;
         }
         let term = view.terminator(Block(a as u32));
-        if view.op(term) != Op::Jump {
-            continue;
-        }
-        let b = view.extra[view.data[term] as usize];
+        let Some(b) = merge_target(&view, term, poll_params) else { continue };
         let b_idx = b as usize;
         if b != 0
             && b_idx != a
@@ -1144,15 +1155,13 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     let into = incoming(&view, &reached, &no_jumps, &alloc);
     let mut merge_next = filled(blocks, NONE, &alloc);
     let mut any_merge = false;
+    let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
     for a in 0..blocks {
         if !reached[a] {
             continue;
         }
         let term = view.terminator(Block(a as u32));
-        if view.op(term) != Op::Jump {
-            continue;
-        }
-        let b = view.extra[view.data[term] as usize];
+        let Some(b) = merge_target(&view, term, poll_params) else { continue };
         let b_idx = b as usize;
         if b != 0
             && b_idx != a

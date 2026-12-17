@@ -257,6 +257,14 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
     let mut call_escapes = 0u64;
     for inst in 0..len {
         let op = view.op(inst);
+        // A volatile access observes the address itself. A callee using one
+        // cannot authorize relocation of its caller's allocation.
+        if matches!(op, Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
+            | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg)
+            && view.flags(inst).contains(Flags::VOLATILE)
+        {
+            for_each_use(&view, inst, |v| param_escapes |= at_u64(&taint, to_idx(v)));
+        }
         match op {
             // Pure reads/writes *through* a pointer address do not leak the pointer itself.
             Op::Load | Op::AtomicLoad | Op::MaskedLoad | Op::Gather => {}
@@ -285,7 +293,9 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
             Op::PtrAdd | Op::Freeze | Op::AddrSpaceCast | Op::Splat | Op::Extract | Op::Insert
             | Op::Shuffle | Op::Swizzle => {}
             Op::PtrWithAddr => {
-                // `[ptr, addr]`: pointer provenance was propagated; `addr` is an integer.
+                // Relocating the provenance does not relocate the absolute address.
+                let ptr = at_u32(view.extra, to_idx(at_u32(view.data, inst)));
+                param_escapes |= at_u64(&taint, to_idx(ptr));
             }
             Op::Select => {
                 // `[cond, a, b]`: `a` and `b` propagated in Phase 1; `cond` is `i1`.
@@ -610,6 +620,12 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 
     for inst in 0..len {
         let op = view.op(inst);
+        if matches!(op, Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset)
+            && view.flags(inst).contains(Flags::VOLATILE)
+        {
+            for_each_use(&view, inst, |v| mark_escaped(v, &origin, &mut escaped));
+            continue;
+        }
         match op {
             Op::Load => {
                 // Address operand is safe.

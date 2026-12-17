@@ -29,7 +29,7 @@ use super::{
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled,
-        push_bin_emit,
+        map_data_val, push_bin_emit,
         push_bin, push_iconst, push_inst,
     },
     at_u16, at_u32, set_at, to_idx, to_u32,
@@ -169,53 +169,40 @@ fn emit_field_addr<A: Allocator>(func: &mut Func<A>, ptr: u32, load_off: i32) ->
 /// preserving canonical CSR tiling of `sigs`/`sig_params` and `intrinsics`/`names`.
 pub(super) fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> IntrinsicId {
     let want = PREFETCH_READ_L1_INTRINSIC.as_bytes();
+    // A hint may receive a null or dangling address. Never inherit a stronger
+    // parameter contract (or an indirect ABI) just because the name matches.
+    let c_conv = Conv::C.to_byte();
+    let pointer = ParamRec {
+        facts: 0,
+        ty: Ty::PTR.0,
+        ext: Ext::None.to_byte(),
+        kind: ParamKind::Value.to_byte(),
+    };
+    let compatible = |sig: &SigRec| {
+        sig.conv == c_conv && sig.bits == 0 && sig.params == 1 && sig.rets == 0
+            && func.sig_params.get(to_idx(sig.first)) == Some(&pointer)
+    };
     for (row, rec) in func.intrinsics.iter().enumerate() {
         let start = to_idx(rec.name_first);
         let Some(end) = start.checked_add(to_idx(rec.name_len)) else {
             continue;
         };
         if func.names.get(start..end) == Some(want) {
-            if let Some(&sig) = func.sigs.get(to_idx(rec.sig)) {
-                if sig.params == 1
-                    && sig.rets == 0
-                    && sig.bits == 0
-                    && func.sig_params.get(to_idx(sig.first)).map(|p| p.ty) == Some(Ty::PTR.0)
-                {
+            if let Some(sig) = func.sigs.get(to_idx(rec.sig)) {
+                if compatible(sig) {
                     return IntrinsicId(to_u32(row));
                 }
             }
         }
     }
 
-    let c_conv = Conv::C.to_byte();
-    let no_ext = Ext::None.to_byte();
-    let val_kind = ParamKind::Value.to_byte();
-
     // Reuse an existing `(ptr) -> ()` C signature if present; otherwise append one.
-    let existing_sig = func.sigs.iter().enumerate().find_map(|(r, s)| {
-        (s.conv == c_conv
-            && s.bits == 0
-            && s.params == 1
-            && s.rets == 0
-            && func.sig_params.get(to_idx(s.first)).copied()
-                == Some(ParamRec {
-                    facts: 0,
-                    ty: Ty::PTR.0,
-                    ext: no_ext,
-                    kind: val_kind,
-                }))
-        .then_some(to_u32(r))
-    });
+    let existing_sig = func.sigs.iter().position(compatible).map(to_u32);
     let sig_row = match existing_sig {
         Some(row) => row,
         None => {
             let first = to_u32(func.sig_params.len());
-            func.sig_params.push(ParamRec {
-                facts: 0,
-                ty: Ty::PTR.0,
-                ext: no_ext,
-                kind: val_kind,
-            });
+            func.sig_params.push(pointer);
             let row = to_u32(func.sigs.len());
             func.sigs.push(SigRec {
                 first,
@@ -433,7 +420,8 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             }
             let pat = to_idx(at_u32(view.data, ptr_v));
             let (base, off_v) = (at_u32(view.extra, pat), at_u32(view.extra, pat + 1));
-            if !is_invariant_base(base) {
+            // The hint and its address arithmetic use the default address space.
+            if Ty(at_u16(view.tys, to_idx(base))) != Ty::PTR || !is_invariant_base(base) {
                 continue;
             }
 
@@ -519,7 +507,10 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             );
 
             for s in plan.strided.iter() {
-                let s_base = EmitVal::resolve(&val_map, s.base);
+                // An earlier trap or diverging call can prevent the original
+                // PtrAdd. The speculative hint must not demand defined bits.
+                let data = map_data_val(func.ops.len(), &val_map, s.base, &mut fixups);
+                let s_base = EmitVal::New(push_inst(&mut func, Op::Freeze, Flags::NONE, Ty::PTR, data, 0));
                 let s_off = emit_scaled_offset(&mut func, i_pf, s.scale);
                 let s_ptr = emit_addr_with_off(&mut func, s_base, s_off, s.load_off, &mut fixups);
                 push_prefetch(&mut func, prefetch_id, s_ptr);

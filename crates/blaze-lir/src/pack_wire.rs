@@ -67,7 +67,10 @@ fn word(bytes: &[u8]) -> u32 {
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-    let (prefix, tail) = bytes.split_at_checked(n).ok_or(Error::Truncated)?;
+    if bytes.len() < n {
+        return Err(Error::Truncated);
+    }
+    let (prefix, tail) = bytes.split_at(n);
     *bytes = tail;
     Ok(prefix)
 }

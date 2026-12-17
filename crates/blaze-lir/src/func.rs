@@ -1225,7 +1225,10 @@ impl<'a> LirTablesView<'a> {
             return None;
         }
         let tail = self.sig_params.get(rec.first as usize..)?;
-        let (params, rest) = tail.split_at_checked(rec.params as usize)?;
+        if tail.len() < rec.params as usize {
+            return None;
+        }
+        let (params, rest) = tail.split_at(rec.params as usize);
         let rets = rest.get(..rec.rets as usize)?;
         Some(Sig { conv: rec.conv, bits: rec.bits, params, rets })
     }

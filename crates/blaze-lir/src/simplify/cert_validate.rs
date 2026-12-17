@@ -724,6 +724,10 @@ fn lower_block_inner<'a>(
                 return wrap_assumes(&assumes, res, ctx);
             }
             CertOp::Term(CertTerm::Trap) => {
+                // CIC has only one trap constructor. Reserve it for code zero.
+                if view.operands(inst).imm() != 0 {
+                    return Err(CertLowerError::UnsupportedOp { op: Op::Trap, inst });
+                }
                 let trap = ctx.push(CicExpr::Trap)?;
                 return wrap_assumes(&assumes, trap, ctx);
             }
@@ -1055,9 +1059,9 @@ fn attach_param_proofs<'a>(cic: &mut CicFn<'a>, proofs: &[super::semproof::Param
         let Some(param) = cic.params.get(proof.param_idx).copied() else {
             continue;
         };
-        if !matches!(param.ty, CicTy::Uint(_)) {
+        let CicTy::Uint(width) = param.ty else {
             continue;
-        }
+        };
         let Ok(pid) = u32::try_from(proof.param_idx) else {
             continue;
         };
@@ -1068,7 +1072,7 @@ fn attach_param_proofs<'a>(cic: &mut CicFn<'a>, proofs: &[super::semproof::Param
             cic.add_requires(nz);
         }
         if let Some((lo, hi)) = proof.range {
-            if lo > hi {
+            if lo > hi || hi > width_mask(u32::from(width)) {
                 continue;
             }
             let p = cic.push_expr(CicExpr::Param(pid));
@@ -1108,7 +1112,10 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
         }
     };
 
-    if before_cic.params.len() != after_cic.params.len() || before_cic.ret_ty != after_cic.ret_ty {
+    if !super::semproof::compatible_signatures(before, after)
+        || before_cic.params.len() != after_cic.params.len()
+        || before_cic.ret_ty != after_cic.ret_ty
+    {
         let reason = cert_text(alloc, format_args!(
             "signature mismatch in pass `{pass_name}`: before ({} params -> {:?}) vs after ({} params -> {:?})",
             before_cic.params.len(),
@@ -1277,10 +1284,32 @@ enum BvVal {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct BvTrap {
+    when: PredId,
+    // Explicit trap codes occupy the u32 domain. Arithmetic faults are disjoint.
+    reason: BvId,
+}
+
+const DIV_ZERO: u64 = 1 << 32;
+const DIV_OVERFLOW: u64 = DIV_ZERO + 1;
+
+impl BvTrap {
+    fn first(bv: &mut BvBuilder<'_>, a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (None, other) | (other, None) => other,
+            (Some(a), Some(b)) => Some(Self {
+                when: bv.pred_or(a.when, b.when),
+                reason: bv.bv_ite(a.when, a.reason, b.reason),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct BvOutcome {
     val: BvVal,
-    /// `Some(p)` iff execution traps when `p` holds; `None` means statically trap-free.
-    trap: Option<PredId>,
+    /// The first observable trap, or None if statically trap-free.
+    trap: Option<BvTrap>,
     /// `Some(p)` iff execution reaches UB / violated `assume` when `p` holds; `None` means UB-free.
     ub: Option<PredId>,
 }
@@ -1473,14 +1502,25 @@ fn merge_bv_outcomes(
     at_inst: usize,
 ) -> Result<BvOutcome, CertLowerError> {
     let val = bv_val_ite(bv, cond, then_out.val, else_out.val, at_inst)?;
-    let trap = opt_pred_ite(bv, cond, then_out.trap, else_out.trap);
+    let trap = match (then_out.trap, else_out.trap) {
+        (None, None) => None,
+        (Some(t), None) => Some(BvTrap { when: bv.pred_and(cond, t.when), ..t }),
+        (None, Some(e)) => {
+            let not_cond = bv.pred_not(cond);
+            Some(BvTrap { when: bv.pred_and(not_cond, e.when), ..e })
+        }
+        (Some(t), Some(e)) => Some(BvTrap {
+            when: pred_ite(bv, cond, t.when, e.when),
+            reason: bv.bv_ite(cond, t.reason, e.reason),
+        }),
+    };
     let ub = opt_pred_ite(bv, cond, then_out.ub, else_out.ub);
     Ok(BvOutcome { val, trap, ub })
 }
 
 fn finish_block_outcome(
     bv: &mut BvBuilder<'_>,
-    block_trap: Option<PredId>,
+    block_trap: Option<BvTrap>,
     block_ub: Option<PredId>,
     term: BvOutcome,
 ) -> BvOutcome {
@@ -1489,18 +1529,18 @@ fn finish_block_outcome(
         (None, Some(t)) => Some(t),
         (Some(u), Some(t)) => {
             let not_u = bv.pred_not(u);
-            Some(bv.pred_and(not_u, t))
+            Some(BvTrap { when: bv.pred_and(not_u, t.when), ..t })
         }
     };
     let gated_term_ub = match (block_trap, term.ub) {
         (None | Some(_), None) => None,
         (None, Some(u)) => Some(u),
         (Some(t), Some(u)) => {
-            let not_t = bv.pred_not(t);
+            let not_t = bv.pred_not(t.when);
             Some(bv.pred_and(not_t, u))
         }
     };
-    let trap = opt_pred_or(bv, block_trap, gated_term_trap);
+    let trap = BvTrap::first(bv, block_trap, gated_term_trap);
     let ub = opt_pred_or(bv, block_ub, gated_term_ub);
     BvOutcome { val: term.val, trap, ub }
 }
@@ -1619,7 +1659,7 @@ fn lower_bv_block<'a, 'b>(
 struct BlockBodyState {
     term: CertTerm,
     term_inst: usize,
-    trap: Option<PredId>,
+    trap: Option<BvTrap>,
     ub: Option<PredId>,
 }
 
@@ -1628,7 +1668,7 @@ fn lower_bv_block_prefix<'a, 'b>(
     block: Block,
     ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BlockBodyState, CertLowerError> {
-    let mut block_trap: Option<PredId> = None;
+    let mut block_trap: Option<BvTrap> = None;
     let mut block_ub: Option<PredId> = None;
 
     for inst in view.block(block) {
@@ -1647,7 +1687,7 @@ fn lower_bv_block_prefix<'a, 'b>(
                 let gated_ub = match block_trap {
                     None => not_cond,
                     Some(t) => {
-                        let not_t = ctx.bv.pred_not(t);
+                        let not_t = ctx.bv.pred_not(t.when);
                         ctx.bv.pred_and(not_t, not_cond)
                     }
                 };
@@ -1703,10 +1743,10 @@ fn lower_bv_block_prefix<'a, 'b>(
                         None => t,
                         Some(u) => {
                             let not_u = ctx.bv.pred_not(u);
-                            ctx.bv.pred_and(not_u, t)
+                            BvTrap { when: ctx.bv.pred_and(not_u, t.when), ..t }
                         }
                     };
-                    block_trap = opt_pred_or(ctx.bv, block_trap, Some(gated_trap));
+                    block_trap = BvTrap::first(ctx.bv, block_trap, Some(gated_trap));
                 }
                 ctx.bind(inst, val);
             }
@@ -1793,7 +1833,10 @@ fn lower_bv_block_inner<'a, 'b>(
         }
         CertTerm::Trap => {
             let dummy = ctx.dummy_val(ret_ty)?;
-            let t = ctx.bv.pred_const(true);
+            let t = BvTrap {
+                when: ctx.bv.pred_const(true),
+                reason: ctx.bv.bv_const(u64::from(view.operands(inst).imm()), 64),
+            };
             let term = BvOutcome { val: dummy, trap: Some(t), ub: None };
             Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
         }
@@ -1928,7 +1971,7 @@ fn lower_bv_binary<'a, 'b>(
     inst: usize,
     op: CertBinary,
     ctx: &mut BvLowerCtx<'a, 'b, '_>,
-) -> Result<(BvVal, Option<PredId>), CertLowerError> {
+) -> Result<(BvVal, Option<BvTrap>), CertLowerError> {
     ctx.bump_node()?;
     let ty = Ty(view.tys[inst]);
     let bv_ty = lower_bv_ty(ty)?;
@@ -2042,7 +2085,10 @@ fn lower_bv_binary<'a, 'b>(
                 Some(k) if k != 0 => None,
                 Some(_) | None => {
                     let zero = ctx.bv.bv_const(0, w);
-                    Some(ctx.bv.cmp(BvCmp::Eq, b, zero))
+                    Some(BvTrap {
+                        when: ctx.bv.cmp(BvCmp::Eq, b, zero),
+                        reason: ctx.bv.bv_const(DIV_ZERO, 64),
+                    })
                 }
             };
             let id = ctx.bv.bv_bin(bv_op, a, b);
@@ -2059,7 +2105,7 @@ fn lower_bv_signed_div_rem<'a, 'b>(
     b_const: Option<u64>,
     width: u8,
     ctx: &mut BvLowerCtx<'a, 'b, '_>,
-) -> Result<(BvVal, Option<PredId>), CertLowerError> {
+) -> Result<(BvVal, Option<BvTrap>), CertLowerError> {
     ctx.bump_node()?;
     let zero = ctx.bv.bv_const(0, width);
     let a_neg = ctx.bv.cmp(BvCmp::Slt, a, zero);
@@ -2072,7 +2118,10 @@ fn lower_bv_signed_div_rem<'a, 'b>(
     let all_ones = width_mask(u32::from(width));
     let rhs_zero = match b_const {
         Some(k) if k != 0 => None,
-        Some(_) | None => Some(ctx.bv.cmp(BvCmp::Eq, b, zero)),
+        Some(_) | None => Some(BvTrap {
+            when: ctx.bv.cmp(BvCmp::Eq, b, zero),
+            reason: ctx.bv.bv_const(DIV_ZERO, 64),
+        }),
     };
 
     if op == CertBinary::Sdiv {
@@ -2088,10 +2137,13 @@ fn lower_bv_signed_div_rem<'a, 'b>(
                 let neg_one = ctx.bv.bv_const(all_ones, width);
                 let is_min = ctx.bv.cmp(BvCmp::Eq, a, min_v);
                 let is_neg_one = ctx.bv.cmp(BvCmp::Eq, b, neg_one);
-                Some(ctx.bv.pred_and(is_min, is_neg_one))
+                Some(BvTrap {
+                    when: ctx.bv.pred_and(is_min, is_neg_one),
+                    reason: ctx.bv.bv_const(DIV_OVERFLOW, 64),
+                })
             }
         };
-        let trap = opt_pred_or(ctx.bv, rhs_zero, overflow);
+        let trap = BvTrap::first(ctx.bv, rhs_zero, overflow);
         Ok((BvVal::Bv { id: signed_q, width, known_const: None }, trap))
     } else {
         let r = ctx.bv.bv_bin(BvBinOp::URem, abs_a, abs_b);
@@ -2257,43 +2309,9 @@ fn build_bv_refinement_goal(
 ) -> Option<PredId> {
     let vals_eq = bv_val_eq(bv, before_out.val, after_out.val)?;
 
-    if before_out.ub.is_none()
-        && after_out.ub.is_none()
-        && before_out.trap.is_none()
-        && after_out.trap.is_none()
-    {
-        return Some(vals_eq);
-    }
-
-    let trap_eq = match (before_out.trap, after_out.trap) {
-        (None, None) => None,
-        (Some(bt), None) => Some(bv.pred_not(bt)),
-        (None, Some(at)) => Some(bv.pred_not(at)),
-        (Some(bt), Some(at)) => Some(bv.pred_iff(bt, at)),
-    };
-    let val_cond = match before_out.trap {
-        None => vals_eq,
-        Some(bt) => {
-            let not_bt = bv.pred_not(bt);
-            bv.pred_implies(not_bt, vals_eq)
-        }
-    };
-    let mut body = match trap_eq {
-        None => val_cond,
-        Some(te) => bv.pred_and(te, val_cond),
-    };
-    if let Some(au) = after_out.ub {
-        let not_au = bv.pred_not(au);
-        body = bv.pred_and(not_au, body);
-    }
-    let goal = match before_out.ub {
-        None => body,
-        Some(bu) => {
-            let not_bu = bv.pred_not(bu);
-            bv.pred_implies(not_bu, body)
-        }
-    };
-    Some(goal)
+    Some(build_trap_ub_guarded_goal(
+        bv, before_out.trap, before_out.ub, after_out.trap, after_out.ub, vals_eq,
+    ))
 }
 
 /// Maximum number of canonical loop header phis supported by `validate_canonical_loop_bv_lrat`.
@@ -2341,14 +2359,14 @@ struct OsrAuxSpec {
 }
 
 struct PreheaderLowered {
-    trap: Option<PredId>,
+    trap: Option<BvTrap>,
     ub: Option<PredId>,
 }
 
 struct LoopStepLowered {
-    pre_trap: Option<PredId>,
+    pre_trap: Option<BvTrap>,
     pre_ub: Option<PredId>,
-    hdr_trap: Option<PredId>,
+    hdr_trap: Option<BvTrap>,
     hdr_ub: Option<PredId>,
     back_cond: PredId,
     exit_out: BvOutcome,
@@ -2383,9 +2401,9 @@ fn pred_and_all(bv: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
 
 fn build_trap_ub_guarded_goal(
     bv: &mut BvBuilder<'_>,
-    before_trap: Option<PredId>,
+    before_trap: Option<BvTrap>,
     before_ub: Option<PredId>,
-    after_trap: Option<PredId>,
+    after_trap: Option<BvTrap>,
     after_ub: Option<PredId>,
     body_when_no_trap: PredId,
 ) -> PredId {
@@ -2398,14 +2416,19 @@ fn build_trap_ub_guarded_goal(
     }
     let trap_eq = match (before_trap, after_trap) {
         (None, None) => None,
-        (Some(bt), None) => Some(bv.pred_not(bt)),
-        (None, Some(at)) => Some(bv.pred_not(at)),
-        (Some(bt), Some(at)) => Some(bv.pred_iff(bt, at)),
+        (Some(bt), None) => Some(bv.pred_not(bt.when)),
+        (None, Some(at)) => Some(bv.pred_not(at.when)),
+        (Some(bt), Some(at)) => {
+            let same_path = bv.pred_iff(bt.when, at.when);
+            let same_reason = bv.cmp(BvCmp::Eq, bt.reason, at.reason);
+            let guarded = bv.pred_implies(bt.when, same_reason);
+            Some(bv.pred_and(same_path, guarded))
+        }
     };
     let val_cond = match before_trap {
         None => body_when_no_trap,
         Some(bt) => {
-            let not_bt = bv.pred_not(bt);
+            let not_bt = bv.pred_not(bt.when);
             bv.pred_implies(not_bt, body_when_no_trap)
         }
     };
@@ -2838,7 +2861,7 @@ fn init_shared_entry_params<'a>(
             bv.add_assume(nz);
         }
         if let Some((lo, hi)) = proof.range {
-            if lo > hi {
+            if lo > hi || hi > width_mask(u32::from(width)) {
                 continue;
             }
             let lo_c = bv.bv_const(lo, width);
@@ -3115,7 +3138,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
         step_bv.add_assume(not_u);
     }
     if let Some(t) = b_step.pre_trap {
-        let not_t = step_bv.pred_not(t);
+        let not_t = step_bv.pred_not(t.when);
         step_bv.add_assume(not_t);
     }
 
@@ -3292,7 +3315,10 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
 
     let before_params = before.params(Block(0));
     let after_params = after.params(Block(0));
-    if before_params.len() != after_params.len() || before_ret_ty != after_ret_ty {
+    if !super::semproof::compatible_signatures(before, after)
+        || before_params.len() != after_params.len()
+        || before_ret_ty != after_ret_ty
+    {
         let reason = cert_text(alloc, format_args!(
             "signature mismatch in pass `{pass_name}`: before ({} params -> {:?}) vs after ({} params -> {:?})",
             before_params.len(),

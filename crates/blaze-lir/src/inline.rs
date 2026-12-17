@@ -843,6 +843,11 @@ fn check_legal(
         let Some(&has_ty) = view.tys.get(arg_idx) else {
             return Ok(false);
         };
+        // A call consumes the argument once. Substituting Uninit for the
+        // parameter would let each callee use choose different bits.
+        if view.op(arg_idx) == Op::Uninit {
+            return Ok(false);
+        }
         let (want, has) = (Ty(want_ty), Ty(has_ty));
         if want != has || want.compound_row().is_some() {
             return Ok(false);
@@ -2748,6 +2753,21 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         self.raw(Op::Jump, 0, Ty::NONE, start, 0, loc)?;
         let entry = self.begin(body.block_kind(Block(0)))?;
         self.frames[child as usize].blocks[0] = entry;
+        // A loop can execute this splice again after SlotDead. Restore the
+        // fresh frame's implicit entry lifetime before any callee access.
+        if !body.slots.is_empty() && body.ops.contains(&Op::SlotDead.to_byte()) {
+            let mut reopened = own_filled(body.slots.len(), false, &self.alloc);
+            for inst in 0..body.len() {
+                if body.op(inst) == Op::SlotDead {
+                    let slot = body.data[inst];
+                    if !reopened[slot as usize] {
+                        reopened[slot as usize] = true;
+                        let cloned = self.slot(child, slot);
+                        self.raw(Op::SlotLive, 0, Ty::NONE, cloned, 0, loc)?;
+                    }
+                }
+            }
+        }
         Ok(body.params(Block(0)).end)
     }
 

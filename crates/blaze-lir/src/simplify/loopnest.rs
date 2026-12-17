@@ -153,7 +153,8 @@ fn parse_header_branch<A: Allocator + Copy>(
     };
     let iv_pos = to_idx(iv_inst) - params.start;
     let iv_ty = Ty(at_u16(view.tys, to_idx(iv_inst)));
-    if (iv_ty != Ty::I64 && iv_ty != Ty::I32) || t_blk == e_blk {
+    // Each use of an unfrozen bound can observe different bits.
+    if (iv_ty != Ty::I64 && iv_ty != Ty::I32) || t_blk == e_blk || view.op(to_idx(bound)) == Op::Uninit {
         return None;
     }
     let (body_is_then, is_signed) = match pred {
@@ -372,40 +373,49 @@ fn separate_columns(
     byte_stride(view, off, cap, max).is_some_and(|stride| stride >= low.bytes.stride)
 }
 
-/// Require the entire use graph of this private slot to consist of one
-/// producer store and its forwarded reads. Scan uses independently of layout.
-fn dead_stream(view: &View<'_>, store: IndexedAccess, ptr_base: &[u32], forward: &[u32], last: u64) -> bool {
+/// Prove a bounded private store, then distinguish a live stream from one
+/// whose reads are all forwarded. A direct load may observe the slot later
+/// without exposing its address outside this invocation.
+fn private_stream(view: &View<'_>, store: IndexedAccess, ptr_base: &[u32], forward: &[u32], last: u64) -> Option<bool> {
     let base = to_idx(store.base);
     if view.op(base) != Op::SlotAddr {
-        return false;
+        return None;
     }
     let slot = at_u32(view.data, base);
-    let Some(rec) = view.slots.get(to_idx(slot)) else { return false };
+    let rec = view.slots.get(to_idx(slot))?;
     let bytes = store.bytes;
     if !matches!(crate::func::SlotKind::from_byte(rec.kind), Some(crate::func::SlotKind::Temp | crate::func::SlotKind::Named))
         || bytes.offset < 0
         || i128::from(bytes.stride) * i128::from(last) + i128::from(bytes.offset) + i128::from(bytes.width)
             > i128::from(rec.size)
     {
-        return false;
+        return None;
     }
+    let mut dead = true;
     for inst in 0..view.len() {
         if inst != base && view.op(inst) == Op::SlotAddr && at_u32(view.data, inst) == slot {
-            return false;
+            return None;
+        }
+        if matches!(view.op(inst), Op::SlotLive | Op::SlotDead) && at_u32(view.data, inst) == slot {
+            return None;
         }
         let mut safe = true;
         for_each_use(view, inst, |v| {
             if v == store.base {
-                safe &= at_u32(ptr_base, inst) == v;
+                if view.op(inst) == Op::Load {
+                    dead = false;
+                } else {
+                    safe &= at_u32(ptr_base, inst) == v;
+                }
             } else if at_u32(ptr_base, to_idx(v)) == store.base {
                 safe &= inst == to_idx(store.inst) || at_u32(forward, inst) != NONE;
             }
         });
         if !safe {
-            return false;
+            return None;
         }
     }
-    true
+    Some(dead)
 }
 
 /// Parses a single counted loop `(header, body)` given its entering predecessor `enter_pred` and
@@ -468,6 +478,9 @@ fn parse_simple_loop<A: Allocator + Copy>(
         return None;
     }
     let iv_init = at_u32(&pre_args, hb.iv_pos);
+    if view.op(to_idx(iv_init)) == Op::Uninit {
+        return None;
+    }
     Some(SimpleLoop {
         header,
         body,
@@ -766,10 +779,28 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
         if !legal {
             continue;
         }
+        // A consumer fault must not skip later producer writes, and an
+        // early consumer write must not precede a producer fault. If the
+        // consumer still touches memory, cross only bounded private stores.
+        let crosses_memory = last != 0 && accesses.iter().any(|&a| {
+            !producer(a) && at_u32(&forward, to_idx(a.inst)) == NONE
+        });
         for &a in &accesses {
-            if producer(a) && a.store_val != NONE && dead_stream(view, a, &ptr_base, &forward, last) {
-                set_at(&mut omit, to_idx(a.inst), true);
+            if producer(a) {
+                let private = if a.store_val == NONE {
+                    None
+                } else {
+                    private_stream(view, a, &ptr_base, &forward, last)
+                };
+                if crosses_memory && private.is_none() {
+                    legal = false;
+                    break;
+                }
+                set_at(&mut omit, to_idx(a.inst), private == Some(true));
             }
+        }
+        if !legal {
+            continue;
         }
 
         return Some(FusionPlan {
@@ -1267,6 +1298,9 @@ fn find_interchange_candidate<A: Allocator + Copy>(
         }
         let iv_ty = outer_hb.iv_ty;
         let outer_init = at_u32(view.extra, pre_at + 2 + outer_iv_pos);
+        if view.op(to_idx(outer_init)) == Op::Uninit {
+            continue;
+        }
         let outer_bound = outer_hb.bound;
         let exit = outer_hb.exit_blk;
         let enter_target = outer_hb.body_blk;

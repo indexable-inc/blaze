@@ -404,9 +404,7 @@ pub struct IndirectTarget {
     pub hit_percent: u8,
     /// Optional second hot callee `(callee2, hit_percent2)` for bimorphic `dyn Trait` call sites.
     pub secondary: Option<(RefId, u8)>,
-    /// Optional expected vtable reference (`RefKind::Vtable`) for `callee`: when present on a
-    /// vtable-load call site, emits `if vtable == data_addr(vtable) { direct_call(); }` so the
-    /// hot path avoids waiting on the vtable load!
+    /// Optional profiled vtable for `callee`. A hint cannot prove the contents of a slot.
     pub vtable: Option<RefId>,
     /// Optional expected vtable reference (`RefKind::Vtable`) for `secondary`.
     pub secondary_vtable: Option<RefId>,
@@ -446,14 +444,14 @@ impl IndirectTarget {
         }
     }
 
-    /// Attaches an expected `RefKind::Vtable` guard for the primary target.
+    /// Attaches an observed `RefKind::Vtable` hint for the primary target.
     #[inline]
     pub const fn with_vtable(mut self, vtable: RefId) -> Self {
         self.vtable = Some(vtable);
         self
     }
 
-    /// Attaches an expected `RefKind::Vtable` guard for the secondary target.
+    /// Attaches an observed `RefKind::Vtable` hint for the secondary target.
     #[inline]
     pub const fn with_secondary_vtable(mut self, vtable: RefId) -> Self {
         self.secondary_vtable = Some(vtable);
@@ -602,18 +600,6 @@ pub fn speculative_devirt<A: Allocator + Copy>(
             let merge_blk = u32_of(func.block_starts.len() + added_blocks - 1);
             let loc = at(view.locs, ci, 0);
             let fp_emit = EmitVal::resolve(&val_map, fp_val);
-            let vtable_base_emit = find_vtable_load_base(view, ci).map(|(vt_val, _, _, _)| {
-                EmitVal::resolve(&val_map, vt_val)
-            });
-            let valid_vtable = |vt_opt: Option<RefId>| -> Option<RefId> {
-                let vt = vt_opt?;
-                let ok = view
-                    .refs
-                    .get(vt.index())
-                    .and_then(|rec| RefKind::from_word(rec.kind))
-                    == Some(RefKind::Vtable);
-                (ok && vtable_base_emit.is_some()).then_some(vt)
-            };
             let start = extra_at + 3;
             let args = view.extra.get(start..start + argc).ok_or(SimplifyError::Refused {
                 inst: ci, what: "truncated indirect call arguments",
@@ -621,18 +607,14 @@ pub fn speculative_devirt<A: Allocator + Copy>(
 
             // Each miss enters the next guard, or the original indirect call
             // after the last guard. All successful arms jump over it to merge.
-            let first = (target.callee, target.vtable);
-            let second = target.secondary.map(|(r, _)| (r, target.secondary_vtable));
-            for (callee, hint) in core::iter::once(first).chain(second) {
+            // Even a matching vtable address may have a stale profile for this slot.
+            let second = target.secondary.map(|(r, _)| r);
+            for callee in core::iter::once(target.callee).chain(second) {
                 let fast = u32_of(func.block_starts.len());
-                let (lhs, expected) = if let (Some(vt), Some(base)) = (valid_vtable(hint), vtable_base_emit) {
-                    (base, push(&mut func, Op::DataAddr, Flags::NONE, Ty::PTR, vt.0, loc))
-                } else {
-                    (fp_emit, push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee.0, loc))
-                };
+                let expected = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee.0, loc);
                 let cmp_at = u32_of(func.extra.len());
                 func.extra.push(IntCond::Eq.word());
-                push_emit_val(&mut func, lhs, &mut fixups);
+                push_emit_val(&mut func, fp_emit, &mut fixups);
                 func.extra.push(expected);
                 let is_hot = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
                 let br_at = u32_of(func.extra.len());

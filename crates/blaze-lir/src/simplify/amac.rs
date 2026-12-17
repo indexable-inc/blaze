@@ -38,7 +38,7 @@ use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::Vec;
 
 use super::{
-    decode::{BoolMode, IntMode::Narrow},
+    decode::{BoolMode, IntMode::Narrow, const_i64},
     SimplifyError,
     alias::provably_noalias_bases,
     dce::{
@@ -319,12 +319,12 @@ fn is_pure_speculable_op(view: &View<'_>, inst: usize) -> bool {
         | Op::Fcopysign
         | Op::Fneg
         | Op::Fabs
-        | Op::Freeze
         | Op::PtrAdd
         | Op::PtrAddr
-        | Op::PtrWithAddr
-        | Op::Expose
-        | Op::FromExposed => true,
+        | Op::PtrWithAddr => true,
+        // A frozen choice need not repeat on a later header visit. Exposing or
+        // recovering provenance must also stay in the original execution order.
+        Op::Freeze | Op::Expose | Op::FromExposed => false,
         // Unsigned division/remainder by a compile-time non-zero constant is trap-free.
         Op::Udiv | Op::Urem => {
             let at = to_idx(at_u32(view.data, inst));
@@ -507,7 +507,8 @@ fn match_ptr_step(view: &View<'_>, val: u32, base: u32) -> Option<u64> {
     if ptr != base {
         return None;
     }
-    let stride = Narrow.const_u64(view, to_idx(off))?;
+    // PtrAdd sign-extends the offset at its own width (e.g. i8 0xff is -1).
+    let Ok(stride) = u64::try_from(const_i64(view, to_idx(off))?) else { return None };
     (1..=MAX_PTR_STRIDE).contains(&stride).then_some(stride)
 }
 
@@ -1814,6 +1815,12 @@ fn detect_amac_nest<A: Allocator + Copy>(
         let n_ip = ih_params.len();
         for (p, &init) in inner_init_args.iter().enumerate() {
             link(init, ih_params.start + p);
+            // A header-tested loop carries select(keep, next, current).
+            // Even a common counter must freeze separately when lanes exit
+            // on different visits, or an exited lane can become active again.
+            if !matches!(inner_shape, InnerShape::SingleBlock { .. }) {
+                link(inner_cond, ih_params.start + p);
+            }
         }
         for (p, &next) in inner_next_args.iter().enumerate() {
             link(next, ih_params.start + p);

@@ -291,11 +291,11 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
             return None;
         }
         let sig = view.sig(crate::func::SigId(sig_id));
-        if sig
-            .params
-            .iter()
-            .any(|p| crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Sret))
-        {
+        // PURE only promises totality for inputs satisfying the call's
+        // preconditions. Motion can bypass their establishing branch.
+        if !sig.params.iter().all(|p| {
+            p.facts == 0 && crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Value)
+        }) {
             return None;
         }
         let mut args = [NONE; 4];
@@ -973,6 +973,13 @@ fn pre_round<A: Allocator + Copy>(
     let mut expr_dom_root: Vec<u32, A> = Vec::new_in(alloc);
 
     let mut cursor = 0usize;
+    // Each poll supplies fresh entry arguments. An expression reading one
+    // directly cannot reuse a result computed before suspension.
+    let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) {
+        view.params(Block(0)).len()
+    } else {
+        0
+    };
     while cursor < all_keys.len() && expr_keys.len() < max_exprs {
         let key = all_keys[cursor].0;
         let mut end = cursor.saturating_add(1);
@@ -995,7 +1002,10 @@ fn pre_round<A: Allocator + Copy>(
             let mut valid = true;
             for_each_key_operand(key, |opnd| {
                 let db = value_def_block(&view, &inst_block, opnd);
-                if db == NONE || !cfg.is_reachable(db) {
+                // Every use of an unfrozen Uninit can choose different bits.
+                if db == NONE || !cfg.is_reachable(db) || to_idx(opnd) < poll_params
+                    || view.op(to_idx(opnd)) == Op::Uninit
+                {
                     valid = false;
                     return;
                 }

@@ -14,7 +14,7 @@ use super::{
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     cfg::{CfgAnalysis, build_csr},
-    func::{ParamFactsRec, ParamKind, SigId},
+    func::{ParamFactsRec, ParamKind, RefId, SigId, SlotKind},
 };
 
 /// Trusted call effects. `Alloc` permits eliding a fresh allocation as a
@@ -248,9 +248,6 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
     ) -> Vec<Alternate, A> {
         let view = &self.view;
         let mut alt = filled(view.len(), Alternate::None, &alloc);
-        // A resume can replace the entry parameters (including size) after
-        // the zero test, on a path that never passes through the copy.
-        let may_suspend = view.ops.contains(&Op::Suspend.to_byte());
         // Check each argument once, even on a switch carrying many distinct
         // allocations. An unresolved join is an escape for its incoming roots.
         // Scope each zero fact to the subtree reached solely through that
@@ -300,9 +297,6 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                         continue;
                     }
                     let p = to_idx(p);
-                    if may_suspend {
-                        alt[p] = Alternate::Unproven;
-                    }
                     if alt[p] == Alternate::Unproven {
                         continue;
                     }
@@ -402,10 +396,26 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             return None;
         };
         let size = *layout.get(size_arg)?;
-        // Distinct uses of an unfrozen uninit need not agree on the length.
-        if view.op(to_idx(size)) == Op::Uninit {
-            return None;
-        }
+        // Removing the copy removes its read of the entire source. Bound
+        // that read even when the clone is unused or only partly observed.
+        let entry_facts = |v: u32| {
+            let i = to_idx(v);
+            if self.owner[i] != 0 || view.op(i) != Op::Param {
+                return None;
+            }
+            view.sig(SigId(view.head.sig)).params.get(i).and_then(|p| view.facts(p))
+        };
+        let (min_size, max_size) = if let Some(n) = constant_of(view, size) {
+            (n, n)
+        } else {
+            let facts = entry_facts(size)?;
+            let range = view.range(facts.range)?;
+            if range.start > range.end || facts.bits & ParamFactsRec::NOUNDEF == 0 {
+                return None;
+            }
+            (range.start, range.end)
+        };
+        let covered = |len| len == size || constant_of(view, len).is_some_and(|n| n <= min_size);
         let member = |v: u32| self.root[to_idx(v)] == to_u32(p);
         let mut copy = None;
         scratch.reads.clear();
@@ -422,15 +432,20 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                 }
                 copy = Some((i, src));
             } else if op == Op::Load {
-                if alternate == Alternate::Empty || !member(o.value().0)
-                    || o.offset() < 0 || view.flags(i).contains(Flags::VOLATILE)
+                let addr = o.value().0;
+                let offset = u128::try_from(o.offset()).ok()?;
+                // Scalable vectors have no fixed byte extent.
+                let width = super::memssa::access_bytes(Ty(view.tys[i]), view.head.ptr_bits)?;
+                if alternate == Alternate::Empty || !member(addr)
+                    || offset + u128::try_from(width).ok()? > min_size || view.flags(i).contains(Flags::VOLATILE)
                 {
                     return None;
                 }
                 scratch.reads.push(i);
             } else if op == Op::Memcmp {
                 let _ = (o.value(), o.value());
-                if alternate == Alternate::Empty && o.value().0 != size {
+                let len = o.value().0;
+                if !covered(len) || (alternate == Alternate::Empty && len != size) {
                     return None;
                 }
                 scratch.reads.push(i);
@@ -441,6 +456,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                         if args.len() != 3 || lhs_arg >= 3 || rhs_arg >= 3
                             || lhs_arg == rhs_arg || len_arg == lhs_arg || len_arg == rhs_arg
                             || member(*args.get(len_arg)?) || !(member(*args.get(lhs_arg)?) || member(*args.get(rhs_arg)?))
+                            || !covered(args[len_arg])
                             || (alternate == Alternate::Empty && args[len_arg] != size)
                         {
                             return None;
@@ -496,6 +512,25 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             }
         }
         let (ci, src) = copy?;
+        let len = u64::try_from(max_size).ok()?;
+        let align = view.mem_attrs(ci).map_or(0, |m| m.src_align);
+        let s = to_idx(src);
+        let readable = if view.op(s) == Op::SlotAddr {
+            let slot = view.slots.get(to_idx(view.data[s]))?;
+            // Other workgroup lanes may change shared storage after the copy.
+            matches!(SlotKind::from_byte(slot.kind), Some(SlotKind::Temp | SlotKind::Named | SlotKind::ArgSpill))
+                && len <= u64::from(slot.size) && align <= slot.align
+        } else if view.op(s) == Op::DataAddr {
+            super::memssa::data_speculatively_loadable(view, RefId(view.data[s]), 0, len, align)
+        } else {
+            let facts = entry_facts(src)?;
+            // Forwarding can turn one use of src into several independent uses.
+            facts.bits & ParamFactsRec::NOUNDEF != 0 && len <= facts.deref && align <= facts.align
+                && (facts.bits & ParamFactsRec::DEREF_OR_NULL == 0 || facts.bits & ParamFactsRec::NONNULL != 0)
+        };
+        if !readable {
+            return None;
+        }
         // libc requires valid pointers even for memcmp(..., 0). Only a
         // nonempty copy proves that the source was actually dereferenced.
         // An empty bypass does not execute the copy at all.
@@ -546,7 +581,11 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<HeapFwdOutput<A>, SimplifyError> {
     let mut stats = HeapFwdStats::default();
-    if !view.ops.contains(&Op::Memcpy.to_byte()) || !view.ops.contains(&Op::Call.to_byte()) {
+    // A resume can replace entry parameters between the allocation and
+    // copy, or on a bypass path after the zero test.
+    if !view.ops.contains(&Op::Memcpy.to_byte()) || !view.ops.contains(&Op::Call.to_byte())
+        || view.ops.contains(&Op::Suspend.to_byte())
+    {
         return Ok(HeapFwdOutput { func: view.to_func_in(alloc), stats });
     }
     let cfg = CfgAnalysis::build(&view, alloc);

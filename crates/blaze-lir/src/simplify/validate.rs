@@ -14,7 +14,7 @@
 //! Refinement semantics follow Alive2:
 //! - If `before` returns a value `v`, `after` must return the exact same bit-masked value `v`
 //!   (never a different value, trap, UB, or divergence).
-//! - If `before` traps, strict mode (the default) requires `after` to also trap; optional
+//! - If `before` traps, strict mode (the default) requires the same trap reason and code. Optional
 //!   `allow_trap_refinement` allows `after` to refine a trap to a defined return value.
 //! - If `before` triggers LIR UB (`Outcome::Undefined`), any non-error target outcome refines it.
 //!
@@ -25,7 +25,7 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
-use super::{set_at, to_idx, trunc_u32};
+use super::{semproof::compatible_signatures, set_at, trunc_u32};
 use crate::{
     Block, View,
     eval::{self, EvalError, Outcome, Val},
@@ -233,9 +233,7 @@ fn check_compatible_abi<A: Allocator + Copy>(
     if before.blocks() == 0 || after.blocks() == 0 {
         return None;
     }
-    if to_idx(before.head.sig) >= before.sigs.len()
-        || to_idx(after.head.sig) >= after.sigs.len()
-    {
+    if !compatible_signatures(before, after) {
         return None;
     }
 
@@ -266,16 +264,11 @@ fn check_compatible_abi<A: Allocator + Copy>(
     }
 
     let sig_b = before.sig(SigId(before.head.sig));
-    let sig_a = after.sig(SigId(after.head.sig));
-    if sig_b.rets.len() != sig_a.rets.len() {
-        return None;
-    }
     let ret_bits = match sig_b.rets.len() {
         0 => None,
         1 => {
             let rb = Ty(sig_b.rets[0].ty);
-            let ra = Ty(sig_a.rets[0].ty);
-            if rb != ra || !rb.is_scalar() || !rb.is_int() {
+            if !rb.is_scalar() || !rb.is_int() {
                 return None;
             }
             let bits = rb.bits(before.head.ptr_bits);
@@ -344,8 +337,13 @@ fn compare_outcomes<A: Allocator>(
             }
         }
         (Outcome::Returned(_), Outcome::Trapped(_) | Outcome::Undefined { .. }) => false,
-        (Outcome::Trapped(_), Outcome::Trapped(_)) => true,
-        (Outcome::Trapped(_), Outcome::Returned(_)) => allow_trap_refinement,
+        (Outcome::Trapped(src), Outcome::Trapped(dst)) => src == dst,
+        (Outcome::Trapped(_), Outcome::Returned(vals)) => {
+            allow_trap_refinement && matches!(
+                (ret_bits, vals.as_slice()),
+                (Some(_), [Val::Int(_)]) | (None, [])
+            )
+        }
         (Outcome::Trapped(_), Outcome::Undefined { .. }) => false,
         // Any completed target execution refines source UB.
         (
@@ -806,6 +804,38 @@ mod tests {
         let out = f(&mut b, x, y);
         b.ret(&[out]);
         b.finish_checked().unwrap()
+    }
+
+    #[test]
+    fn identical_values_do_not_hide_changed_return_extension_or_trap_code() {
+        let build = |ext: crate::func::Ext, trap: Option<u32>| {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let mut ret = Param::of(Ty::I8);
+            ret.ext = ext;
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[ret]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            if let Some(code) = trap {
+                b.trap(code);
+            } else {
+                let high = b.iconst(Ty::I8, 128);
+                b.ret(&[high]);
+            }
+            b.finish_checked().unwrap()
+        };
+        let opts = ValidationOpts::default_fast();
+        let signed = build(crate::func::Ext::Sext, None);
+        let unsigned = build(crate::func::Ext::Zext, None);
+        let report = validate_equivalence(signed.view(), unsigned.view(), opts, TestHeap);
+        assert!(!report.is_valid());
+        assert_eq!(report.cases_checked, 0);
+
+        let first = build(crate::func::Ext::None, Some(1));
+        let second = build(crate::func::Ext::None, Some(2));
+        let report = validate_equivalence(first.view(), second.view(), opts, TestHeap);
+        assert!(report.counterexample.is_some());
+        assert_eq!(report.cases_checked, 1);
     }
 
     #[test]

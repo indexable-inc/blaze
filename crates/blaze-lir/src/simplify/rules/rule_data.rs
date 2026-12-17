@@ -2,7 +2,7 @@
 //!
 //! All shipped rules in [`SHIPPED_RULES`] are parsed and validated **at compile time** from
 //! `crates/blaze-lir/src/simplify/rules/rules.blzrules` via a zero-dependency, zero-allocation `const fn` parser.
-//! Any syntax error, unbound RHS variable, unguarded trapping RHS op, or rule lacking zero-TCB
+//! Any syntax error, unbound RHS variable, trapping op, or rule lacking zero-TCB
 //! certification (`LeanVerified` or `ExhaustiveWidth(1..=8)`) fails compilation immediately.
 #![blaze::sans_io]
 
@@ -657,7 +657,7 @@ enum RuleParseError {
     UnverifiedRuleRejected { line: usize },
     UnboundRhsVar { line: usize },
     UnboundRhsConst { line: usize },
-    UnsoundTrappingRhs { line: usize },
+    UnverifiedTrapBehavior { line: usize },
     TooManyRules { line: usize },
 }
 
@@ -676,8 +676,8 @@ pub(super) const SHIPPED_RULES: RuleTable = {
         "rules.blzrules contains a rule without zero-TCB proof certification"
     );
     assert!(
-        !matches!(result, Err(RuleParseError::UnsoundTrappingRhs { .. })),
-        "rules.blzrules contains a rule introducing a trapping RHS operation"
+        !matches!(result, Err(RuleParseError::UnverifiedTrapBehavior { .. })),
+        "rules.blzrules contains a rule with unverified trap behavior"
     );
     assert!(
         !matches!(result, Err(RuleParseError::UnboundRhsVar { .. })),
@@ -807,7 +807,7 @@ const fn parse_rule_line(
     }
 
     // Structural soundness checks: all RHS vars/consts must be bound by LHS;
-    // never introduce a trapping op on RHS unless LHS already contains a trapping op.
+    // these value-only proofs cannot justify adding, removing or changing a trap.
     let (lhs_vars, lhs_consts) = collect_bindings(&lhs);
     let (rhs_vars, rhs_consts) = collect_bindings(&rhs);
     if (rhs_vars & !lhs_vars) != 0 {
@@ -816,8 +816,8 @@ const fn parse_rule_line(
     if (rhs_consts & !lhs_consts) != 0 {
         return Err(RuleParseError::UnboundRhsConst { line: line_no });
     }
-    if rhs.has_trapping_op() && !lhs.has_trapping_op() {
-        return Err(RuleParseError::UnsoundTrappingRhs { line: line_no });
+    if rhs.has_trapping_op() || lhs.has_trapping_op() {
+        return Err(RuleParseError::UnverifiedTrapBehavior { line: line_no });
     }
 
     // Field 2: `cond=<none|c1,c2,...>`
@@ -2119,10 +2119,14 @@ mod tests {
         assert!(parse_rules(smt_doc, AdmissionPolicy::AllowSmtPreview).is_ok());
 
         let trap_rhs = "version 1\nrule intro_div | (add ?0 ?1) => (udiv ?0 ?1) | cond=none | delta=100 | hits=1 | proof=exhaustive:8\n";
-        assert_eq!(
-            parse_rules(trap_rhs, AdmissionPolicy::ZeroTcbLeanDefault).err(),
-            Some(RuleParseError::UnsoundTrappingRhs { line: 2 })
-        );
+        let drop_trap = "version 1\nrule div_self | (udiv ?0 ?0) => 1 | cond=none | delta=100 | hits=1 | proof=exhaustive:8\n";
+        let change_trap = "version 1\nrule swap_div | (udiv ?0 ?1) => (udiv ?1 ?0) | cond=none | delta=100 | hits=1 | proof=exhaustive:8\n";
+        for rule in [trap_rhs, drop_trap, change_trap] {
+            assert_eq!(
+                parse_rules(rule, AdmissionPolicy::ZeroTcbLeanDefault).err(),
+                Some(RuleParseError::UnverifiedTrapBehavior { line: 2 })
+            );
+        }
 
         let unbound_rhs = "version 1\nrule unbound | (not ?0) => ?1 | cond=none | delta=100 | hits=1 | proof=exhaustive:8\n";
         assert_eq!(

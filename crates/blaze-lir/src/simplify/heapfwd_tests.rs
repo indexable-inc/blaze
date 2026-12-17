@@ -17,6 +17,9 @@ const INT: Param = Param::of(Ty::I32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Plain,
+    ShortSource,
+    UnstableSource,
+    ShortCopy,
     DisjointStore,
     EmptyJoin,
     NullableEmptyJoin,
@@ -42,10 +45,30 @@ fn program(case: Case) -> Func<TestHeap> {
     let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
     let result = if case == Case::EscapeReturn { PTR } else { INT };
     let mut source = PTR;
-    if !matches!(case, Case::NullableEmptyJoin | Case::NullableCompare) {
-        source.facts.bits = ParamFactsRec::NONNULL;
+    source.facts.deref = if case == Case::ShortSource { 7 } else { 8 };
+    source.facts.bits = if matches!(case, Case::NullableEmptyJoin | Case::NullableCompare) {
+        ParamFactsRec::DEREF_OR_NULL
+    } else {
+        ParamFactsRec::NONNULL
+    };
+    if case != Case::UnstableSource {
+        source.facts.bits |= ParamFactsRec::NOUNDEF;
     }
-    let sig = b.sig(Conv::C, Variadic::No, &[source, PTR, WORD], &[result]);
+    let mut length = WORD;
+    length.facts.bits = ParamFactsRec::NOUNDEF;
+    // The straight-line load reads four bytes. The compare-only paths
+    // also exercise zero-length copies and bypasses.
+    let min = match case {
+        Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullableCompare | Case::NullJoin
+        | Case::NonemptyBypass | Case::NonemptyCompare => 0,
+        Case::ShortCopy => 3,
+        Case::Plain | Case::ShortSource | Case::UnstableSource | Case::DisjointStore | Case::SourceStore
+        | Case::PossibleAlias | Case::BranchStore | Case::OpaqueCall | Case::DestinationStore
+        | Case::EscapeCall | Case::EscapeStore | Case::EscapeReturn | Case::DifferentLength
+        | Case::VolatileLoad | Case::VolatileCopy | Case::EarlyRead => 4,
+    };
+    length.facts.range = Some((min, 8));
+    let sig = b.sig(Conv::C, Variadic::No, &[source, PTR, length], &[result]);
     b.set_signature(sig);
     let shim = b.reference(RefKind::Func, 0);
     let allocate = b.reference(RefKind::Func, 1);
@@ -143,7 +166,8 @@ fn program(case: Case) -> Func<TestHeap> {
         Case::OpaqueCall => {
             let _ = b.call(Flags::NONE, opaque, opaque_sig, &[src]);
         }
-        Case::Plain | Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullableCompare
+        Case::Plain | Case::ShortSource | Case::UnstableSource | Case::ShortCopy
+        | Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullableCompare
         | Case::NullJoin | Case::NonemptyBypass | Case::NonemptyCompare
         | Case::EscapeCall | Case::EscapeStore
         | Case::EscapeReturn | Case::DifferentLength | Case::VolatileLoad | Case::VolatileCopy | Case::EarlyRead => {}
@@ -211,6 +235,13 @@ fn forwards_load_and_compare_and_drops_destination_alignment() {
         assert_eq!(view.mem_attrs(load).map_or(0, |m| m.align), 0);
         assert_eq!(view.ops.contains(&Op::Store.to_byte()), case == Case::DisjointStore);
     }
+}
+
+#[test]
+fn requires_a_stable_source_and_bounds_for_both_copy_and_load() {
+    rewrite(Case::ShortSource, 0);
+    rewrite(Case::UnstableSource, 0);
+    rewrite(Case::ShortCopy, 0);
 }
 
 #[test]

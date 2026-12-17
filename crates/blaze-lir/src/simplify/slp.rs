@@ -355,7 +355,9 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
-    if len < 4 || view.head.ptr_bits != 64 {
+    // A saved address or packed word may predate a suspend. Rebuilding it
+    // from entry parameters after resume would read the next poll's arguments.
+    if len < 4 || view.head.ptr_bits != 64 || view.ops.contains(&Op::Suspend.to_byte()) {
         return Ok(SlpOutput { func: view.to_func_in(alloc), stats: SlpStats::default() });
     }
     let mut plans = blaze_own::LinearGuard::new(
@@ -637,7 +639,9 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
-    if blocks < 4 || view.head.ptr_bits != 64 {
+    // The memset proving initialization must refer to the same poll's
+    // parameter as the base of the saved pointer in memchr_extent.
+    if blocks < 4 || view.head.ptr_bits != 64 || view.ops.contains(&Op::Suspend.to_byte()) {
         return Ok(MemchrOutput { func: view.to_func_in(alloc), stats: MemchrStats::default() });
     }
 
@@ -986,6 +990,30 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().unwrap();
         slp_vectorize(func.view(), TestHeap).unwrap()
+    }
+
+    #[test]
+    fn slp_keeps_the_saved_destination_across_suspend() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let [entry, resume, cancel] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let state = b.param(Ty::PTR);
+        let dst = b.param(Ty::PTR);
+        let offset = b.iconst(Ty::I64, 8);
+        let saved = b.ptr_add(Flags::NONE, dst, offset);
+        b.suspend(0, resume, cancel, &[]);
+        b.begin(resume);
+        let words = [0, 8].map(|off| b.load(Ty::I64, Flags::NONE, state, off, MemAttrs::default()));
+        for (off, word) in [0, 8].into_iter().zip(words) {
+            b.store(Flags::NONE, word, saved, off, MemAttrs::default());
+        }
+        b.ret(&[]);
+        b.begin(cancel);
+        b.cancelled();
+        let f = b.finish_checked().unwrap();
+        assert_eq!(slp_vectorize(f.view(), TestHeap).unwrap().stats.trees_vectorized, 0);
     }
 
     #[test]

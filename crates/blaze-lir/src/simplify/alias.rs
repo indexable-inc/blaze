@@ -151,10 +151,10 @@ pub fn base_obj_of(view: &View<'_>, ptr: u32) -> BaseObj {
 /// when they are **provably disjoint** (canonical relation used by `memssa::AliasAnalysis`).
 ///
 /// Disjointness proofs:
-/// - Immutable `BaseObj::DataAddr(_)` vs a non-`DataAddr` base -> `false` (writes to rodata are UB;
-///   two `DataAddr`s fail closed to `true` because distinct `RefId`s may name the same symbol).
+/// - Immutable data cannot overlap a stack slot or an exclusive parameter. An ordinary
+///   parameter or unknown pointer can read the very same immutable bytes.
 /// - `BaseObj::Slot(s1)` vs `BaseObj::Slot(s2)` with `s1 != s2` -> `false`.
-/// - Non-escaping `BaseObj::Slot(s)` vs `Param` / `DataAddr` / `Unknown` -> `false`.
+/// - Non-escaping `BaseObj::Slot(s)` vs `Param` -> `false`.
 /// - Distinct `BaseObj::Param`s (`p1 != p2`) when at least one carries `ParamFactsRec::NOALIAS`
 ///   -> `false`.
 #[inline]
@@ -164,11 +164,16 @@ pub fn may_alias_base_objs(
     is_slot_non_escaping: impl Fn(u32) -> bool,
 ) -> bool {
     match (a, b) {
-        (BaseObj::DataAddr(_), BaseObj::DataAddr(_)) => true,
-        (BaseObj::DataAddr(_), _) | (_, BaseObj::DataAddr(_)) => false,
+        (BaseObj::DataAddr(_), BaseObj::DataAddr(_) | BaseObj::Unknown)
+        | (BaseObj::Unknown, BaseObj::DataAddr(_)) => true,
+        (BaseObj::DataAddr(_), BaseObj::Param { is_noalias, .. })
+        | (BaseObj::Param { is_noalias, .. }, BaseObj::DataAddr(_)) => !is_noalias,
+        (BaseObj::DataAddr(_), BaseObj::Slot(_)) | (BaseObj::Slot(_), BaseObj::DataAddr(_)) => false,
         (BaseObj::Slot(s1), BaseObj::Slot(s2)) => s1 == s2,
-        (BaseObj::Slot(s), BaseObj::Param { .. } | BaseObj::Unknown)
-        | (BaseObj::Param { .. } | BaseObj::Unknown, BaseObj::Slot(s)) => {
+        // A local select can derive from a slot without escaping it.
+        (BaseObj::Slot(_), BaseObj::Unknown) | (BaseObj::Unknown, BaseObj::Slot(_)) => true,
+        (BaseObj::Slot(s), BaseObj::Param { .. })
+        | (BaseObj::Param { .. }, BaseObj::Slot(s)) => {
             !is_slot_non_escaping(s.0)
         }
         (
@@ -189,7 +194,7 @@ pub fn may_alias_base_objs(
 ///   stack frame was allocated and therefore cannot point into a local stack slot,
 /// - distinct entry-block parameters where at least one carries `ParamFactsRec::NOALIAS`,
 /// - an entry-block parameter carrying `ParamFactsRec::NOALIAS` and any `Op::DataAddr`, or
-/// - immutable `Op::DataAddr` (`RefKind::Data | RefKind::Vtable`) against any distinct root.
+/// - immutable `Op::DataAddr` against a distinct immutable reference.
 pub fn provably_noalias_bases(view: &View<'_>, a: u32, b: u32) -> bool {
     provably_noalias_bases_with_escape(view, a, b, |_| false)
 }
@@ -223,8 +228,7 @@ pub fn provably_noalias_bases_with_escape(
                 op,
                 Op::Load | Op::AtomicLoad | Op::Call | Op::CallIndirect | Op::Invoke
                     | Op::InvokeIndirect | Op::FromExposed | Op::FuncAddr | Op::TlsAddr
-                    | Op::DynAlloca | Op::StackSave | Op::FrameAddress | Op::ReturnAddress
-                    | Op::StackPointer
+                    | Op::DynAlloca
             ) && is_slot_non_escaping(slot.0))
     };
     let oa = base_obj_of_root(view, ra);
@@ -233,7 +237,9 @@ pub fn provably_noalias_bases_with_escape(
         (BaseObj::DataAddr(d1), BaseObj::DataAddr(d2)) => {
             d1 != d2 && view.refs[to_idx(d1.0)] != view.refs[to_idx(d2.0)]
         }
-        (BaseObj::DataAddr(_), _) | (_, BaseObj::DataAddr(_)) => true,
+        (data @ BaseObj::DataAddr(_), other) | (other, data @ BaseObj::DataAddr(_)) => {
+            !may_alias_base_objs(data, other, |_| false)
+        }
         (BaseObj::Slot(s1), BaseObj::Slot(s2)) => s1 != s2,
         // Entry `Op::Param` SSA pointer existed before this frame's local stack slot was created.
         (BaseObj::Slot(_), BaseObj::Param { .. }) | (BaseObj::Param { .. }, BaseObj::Slot(_)) => {
@@ -1706,7 +1712,7 @@ mod tests {
         assert!(provably_noalias_bases(&v, sa0.0, p1.0), "slot vs entry param is noalias");
         assert!(provably_noalias_bases(&v, p0.0, p1.0), "NOALIAS param vs other param is noalias");
         assert!(!provably_noalias_bases(&v, p1.0, p2.0), "two plain params may alias");
-        assert!(provably_noalias_bases(&v, da.0, p1.0), "immutable DataAddr vs param is noalias");
+        assert!(!provably_noalias_bases(&v, da.0, p1.0), "a parameter can point at immutable data");
 
         let d = decompose_slab_ptr(&v, c2.0, 0);
         assert!(d.exact);
