@@ -139,9 +139,7 @@ pub fn subdivide_cloth_loop<'a>(
 
     let mut out = GarmentMesh::new(alloc);
     out.triangles.try_reserve_exact(out_count)?;
-    for &pm in mesh.panels.iter() {
-        push(&mut out.panels, pm)?;
-    }
+    with alloc = alloc { out.columns_mut().panels.try_extend_from_slice(&mesh.panels)? };
     // Copy original vertices first (even vertices will be updated on welded roots & synced).
     for i in 0..n_verts {
         let r = mesh.weld_of(crate::checked_int::<u32, _>(i, ClothError::Invalid("Loop vertex index"))?);
@@ -248,16 +246,16 @@ pub fn subdivide_cloth_loop<'a>(
             let n = at(&smooth_deg, r)?;
             if n >= 3 {
                 let beta = if n == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * f64::from(n)) };
-                *at_mut(&mut out.positions, r)? = p * (1.0 - f64::from(n) * beta) + at(&smooth_sum, r)? * beta;
+                *at_mut(&mut out.columns_mut().positions, r)? = p * (1.0 - f64::from(n) * beta) + at(&smooth_sum, r)? * beta;
             }
         } else if cdeg == 2 {
-            *at_mut(&mut out.positions, r)? = p * 0.75 + at(&crease_sum, r)? * 0.125;
+            *at_mut(&mut out.columns_mut().positions, r)? = p * 0.75 + at(&crease_sum, r)? * 0.125;
         }
     }
     for i in 0..n_verts {
         let r = mesh.weld_rep.get(i).copied().map(idx).unwrap_or(i);
         let position = at(&out.positions, r)?;
-        *at_mut(&mut out.positions, i)? = position;
+        *at_mut(&mut out.columns_mut().positions, i)? = position;
     }
 
     // Helper: deterministic binary search for edge midpoint vertex.

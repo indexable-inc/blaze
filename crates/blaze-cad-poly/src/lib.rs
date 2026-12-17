@@ -51,6 +51,8 @@ pub use selector::{Axis, EdgeSelector, FaceSelector, count_selected_faces, selec
 pub enum PolyError {
     Alloc(AllocFailure),
     InvalidParameter,
+    LineageExhausted,
+    OperationExhausted,
     NonFiniteCoordinate,
     InvalidVertexIndex,
     DegenerateFace,

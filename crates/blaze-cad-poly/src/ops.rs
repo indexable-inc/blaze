@@ -11,7 +11,7 @@
 use blaze_int::idx;
 use blaze_math::{abs, cos, sin, sqrt};
 use blaze_own::cap::CompactVec;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_units::Length;
 
 use crate::PolyError;
@@ -96,10 +96,10 @@ pub fn extrude_faces(
     let mut tmp_ring: CompactVec<u32> = CompactVec::new();
     let mut out = PolyMesh::new();
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
-    let op = out.alloc_op();
 
     // Keep all scratch buffers outside the fallible walk so every exit frees them.
     let result = (|| -> Result<(), PolyError> {
+        let op = out.alloc_op()?;
         with alloc = scratch {
             v_role.try_resize(idx(vc), 0)?;
             top_map.try_reserve_exact(idx(vc))?;
@@ -167,7 +167,7 @@ pub fn extrude_faces(
                     let (u, v) = (h.origin, h.target);
                     let u_top = item(&top_map, idx(u))?;
                     let v_top = item(&top_map, idx(v))?;
-                    let lineage = out.alloc_lineage();
+                    let lineage = out.alloc_lineage()?;
                     let mat = item(mesh.face_metas(), idx(h.face))?.mat;
                     out.add_face(
                         &[u, v, v_top, u_top],
@@ -185,9 +185,9 @@ pub fn extrude_faces(
         v_role.free();
         fmask.free();
     }
-    adj.free(scratch);
+    adj.drop_with(scratch);
     if let Err(err) = result {
-        out.free(alloc);
+        out.drop_with(alloc);
         return Err(err);
     }
     Ok(out)
@@ -226,10 +226,10 @@ pub fn inset_faces(
 
     let mut out = PolyMesh::new();
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
-    let op = out.alloc_op();
 
     let mut inset_ring: CompactVec<u32> = CompactVec::new();
     let result = (|| -> Result<(), PolyError> {
+        let op = out.alloc_op()?;
         for &p in mesh.vertices() {
             out.add_vertex(p, alloc)?;
         }
@@ -276,7 +276,7 @@ pub fn inset_faces(
             for i in 0..n {
                 let next = (i + 1) % n;
                 let quad = [item(fv, i)?, item(fv, next)?, item(&inset_ring, next)?, item(&inset_ring, i)?];
-                let lineage = out.alloc_lineage();
+                let lineage = out.alloc_lineage()?;
                 out.add_face(&quad, FaceMeta { lineage, tag, op, mat: orig_meta.mat }, alloc)?;
             }
         }
@@ -287,7 +287,7 @@ pub fn inset_faces(
         fmask.free();
     }
     if let Err(err) = result {
-        out.free(alloc);
+        out.drop_with(alloc);
         return Err(err);
     }
     Ok(out)
@@ -373,7 +373,7 @@ pub fn bevel_edges(
     let emask = match edge_mask(mesh, &adj, edge_selector, scratch) {
         Ok(m) => m,
         Err(e) => {
-            adj.free(scratch);
+            adj.drop_with(scratch);
             return Err(e);
         }
     };
@@ -386,7 +386,7 @@ pub fn bevel_edges(
                 with alloc = scratch {
                     emask.free();
                 }
-                adj.free(scratch);
+                adj.drop_with(scratch);
                 return Err(PolyError::NonManifoldEdge);
             }
             selected_edges += 1;
@@ -397,7 +397,7 @@ pub fn bevel_edges(
         with alloc = scratch {
             emask.free();
         }
-        adj.free(scratch);
+        adj.drop_with(scratch);
         return mesh.clone_in(alloc);
     }
 
@@ -466,7 +466,6 @@ pub fn bevel_edges(
 
     let mut out = PolyMesh::new();
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
-    let op = out.alloc_op();
     let mut extra_verts: CompactVec<u32> = CompactVec::new();
     let mut arc_verts: CompactVec<u32> = CompactVec::new();
 
@@ -968,6 +967,7 @@ pub fn bevel_edges(
     let mut ring_buf: CompactVec<u32> = CompactVec::new();
     let result = (|| -> Result<(), PolyError> {
         prepared?;
+        let op = out.alloc_op()?;
         for (face, &source_meta) in mesh.face_metas().iter().enumerate() {
             let f = u32_len(face);
             let base = item(&face_corner_start, idx(f))?;
@@ -1038,7 +1038,7 @@ pub fn bevel_edges(
                     let p0_k1 = item(&arc_verts, idx(a0 + sk + 1))?;
                     let p1_k = item(&arc_verts, idx(a1 + sk))?;
                     let p1_k1 = item(&arc_verts, idx(a1 + sk + 1))?;
-                    let lin = out.alloc_lineage();
+                    let lin = out.alloc_lineage()?;
                     out.add_face(
                         &[p1_k, p0_k, p0_k1, p1_k1],
                         FaceMeta {
@@ -1057,7 +1057,7 @@ pub fn bevel_edges(
         let mut start = 0;
         for &end in cap_ends.as_slice() {
             let ring = cap_verts.as_slice().get(start..idx(end)).ok_or(PolyError::NonManifoldVertex)?;
-            let lineage = out.alloc_lineage();
+            let lineage = out.alloc_lineage()?;
             out.add_face(ring, FaceMeta { lineage, tag: FaceTag::BEVEL, op, mat: MatId(0) }, alloc)?;
             start = idx(end);
         }
@@ -1076,10 +1076,10 @@ pub fn bevel_edges(
         face_corner_start.free();
         emask.free();
     }
-    adj.free(scratch);
+    adj.drop_with(scratch);
 
     if let Err(err) = result {
-        out.free(alloc);
+        out.drop_with(alloc);
         return Err(err);
     }
     Ok(out)
@@ -1162,7 +1162,7 @@ fn subsurf_one_level(
 
     // New vertex IDs are laid out as old vertices, edge points, then face points.
     if vc.checked_add(ec).and_then(|n| n.checked_add(fc)).map_or(true, |n| idx(n) > MAX_MESH_ITEMS) {
-        adj.free(scratch);
+        adj.drop_with(scratch);
         return Err(PolyError::InvalidParameter);
     }
     // Map input creases onto canonical edge indices `0..ec`.
@@ -1172,8 +1172,8 @@ fn subsurf_one_level(
     let mut sums: CompactVec<VertexSums> = CompactVec::new();
     let mut out = PolyMesh::new();
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
-    let op = out.alloc_op();
     let result = (|| -> Result<(), PolyError> {
+        let op = out.alloc_op()?;
         with alloc = scratch {
             e_weight.try_resize(idx(ec), 0.0)?;
             for c in in_creases {
@@ -1300,10 +1300,10 @@ fn subsurf_one_level(
         face_pts.free();
         e_weight.free();
     }
-    adj.free(scratch);
+    adj.drop_with(scratch);
 
     if let Err(err) = result {
-        out.free(alloc);
+        out.drop_with(alloc);
         return Err(err);
     }
     Ok(out)
@@ -1335,11 +1335,11 @@ pub fn subsurf(
             let adj = mesh.build_adjacency(scratch)?;
             for c in edge_creases {
                 if adj.find_edge(c.v0, c.v1).is_none() {
-                    adj.free(scratch);
+                    adj.drop_with(scratch);
                     return Err(PolyError::InvalidParameter);
                 }
             }
-            adj.free(scratch);
+            adj.drop_with(scratch);
         }
         return mesh.clone_in(alloc);
     }
@@ -1375,12 +1375,12 @@ pub fn subsurf(
 
     let mut lvl = 1u32;
     while lvl < levels {
-        (cur_creases, next_creases) = (next_creases, cur_creases);
+        blaze_own::swap_linear(&mut cur_creases, &mut next_creases);
         let dst_alloc = if lvl + 1 == levels { alloc } else { scratch };
         let next_mesh = match subsurf_one_level(&cur_mesh, cur_creases.as_slice(), &mut next_creases, dst_alloc, scratch) {
             Ok(m) => m,
             Err(e) => {
-                cur_mesh.free(scratch);
+                cur_mesh.drop_with(scratch);
                 with alloc = scratch {
                     cur_creases.free();
                     next_creases.free();
@@ -1388,7 +1388,7 @@ pub fn subsurf(
                 return Err(e);
             }
         };
-        cur_mesh.free(scratch);
+        cur_mesh.drop_with(scratch);
         cur_mesh = next_mesh;
         lvl += 1;
     }
@@ -1448,58 +1448,32 @@ pub fn bisect_mesh(
     let vc = mesh.vertex_count();
     let fc = mesh.face_count();
 
-    // Signed distance per original vertex (`<= EPS` kept, `> EPS` discarded).
-    let mut dists: CompactVec<f64> = with alloc = scratch {
-        CompactVec::try_with_capacity(idx(vc))?
-    };
-    let mut keep_map: CompactVec<u32> = with alloc = scratch {
-        match CompactVec::try_with_capacity(idx(vc)) {
-            Ok(v) => v,
-            Err(e) => {
-                dists.free();
-                return Err(PolyError::Alloc(e));
-            }
-        }
-    };
-
-    let mut out = PolyMesh::new();
+    let mut out = LinearGuard::new(PolyMesh::new(), |m| m.drop_with(alloc));
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
-    let op = out.alloc_op();
+    let op = out.alloc_op()?;
 
+    // Signed distance per original vertex (`<= EPS` kept, `> EPS` discarded).
+    let mut dists = LinearGuard::new(CompactVec::<f64>::new(), |v| v.drop_with(scratch));
+    let mut keep_map = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(scratch));
+    with alloc = scratch {
+        dists.try_reserve_exact(idx(vc))?;
+        keep_map.try_reserve_exact(idx(vc))?;
+    }
     for &p in mesh.vertices() {
         let d = dot(sub(p, plane_origin), n_unit);
         if !d.is_finite() {
-            with alloc = scratch {
-                dists.free();
-                keep_map.free();
-            }
-            out.free(alloc);
             return Err(PolyError::NonFiniteCoordinate);
         }
         let mapped = if d <= EPS {
             // Snap vertices within EPS onto the exact plane.
             let q = if abs(d) <= EPS { sub(p, scale(n_unit, d)) } else { p };
-            match out.add_vertex(q, alloc) {
-                Ok(id) => id,
-                Err(e) => {
-                    with alloc = scratch {
-                        dists.free();
-                        keep_map.free();
-                    }
-                    out.free(alloc);
-                    return Err(e);
-                }
-            }
+            out.add_vertex(q, alloc)?
         } else {
             u32::MAX
         };
         with alloc = scratch {
-            if let Err(e) = push_cap(&mut dists, d).and_then(|()| push_cap(&mut keep_map, mapped)) {
-                dists.free();
-                keep_map.free();
-                out.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
+            push_cap(&mut dists, d)?;
+            push_cap(&mut keep_map, mapped)?;
         }
     }
 
@@ -1522,29 +1496,10 @@ pub fn bisect_mesh(
     };
 
     // Build deterministic edge-cut lookup for straddling edges `(lo, hi) -> cut_vid`.
-    let adj = match mesh.build_adjacency(scratch) {
-        Ok(a) => a,
-        Err(e) => {
-            with alloc = scratch {
-                dists.free();
-                keep_map.free();
-            }
-            out.free(alloc);
-            return Err(e);
-        }
-    };
+    let adj = LinearGuard::new(mesh.build_adjacency(scratch)?, |a| a.drop_with(scratch));
     let ec = adj.edge_count();
     let mut edge_cut_vid: CompactVec<u32> = with alloc = scratch {
-        match CompactVec::try_with_capacity(idx(ec)) {
-            Ok(v) => v,
-            Err(e) => {
-                adj.free(scratch);
-                dists.free();
-                keep_map.free();
-                out.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        }
+        CompactVec::try_with_capacity(idx(ec))?
     };
     let mut clipped: CompactVec<u32> = CompactVec::new();
     let mut tris_buf: CompactVec<[u32; 3]> = CompactVec::new();
@@ -1741,25 +1696,18 @@ pub fn bisect_mesh(
         tris_buf.free();
         clipped.free();
         edge_cut_vid.free();
-        dists.free();
-        keep_map.free();
     }
-    adj.free(scratch);
-
-    if let Err(err) = result {
-        out.free(alloc);
-        return Err(err);
-    }
+    drop(adj);
+    drop(keep_map);
+    drop(dists);
+    result?;
 
     // Cap the planar cut if requested.
     if cap && out.face_count() > 0 {
-        if let Err(err) = cap_planar_boundaries(&mut out, plane_origin, n_unit, op, alloc, scratch) {
-            out.free(alloc);
-            return Err(err);
-        }
+        cap_planar_boundaries(&mut out, plane_origin, n_unit, op, alloc, scratch)?;
     }
 
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Finds all open boundary edges of `mesh` lying on `(plane_origin, n_unit)`, traces closed
@@ -1796,7 +1744,7 @@ fn cap_planar_boundaries(
             Ok(())
         })()
     };
-    adj.free(scratch);
+    adj.drop_with(scratch);
     if collected.is_err() || cap_edges.is_empty() {
         with alloc = scratch {
             cap_edges.free();
@@ -1929,7 +1877,7 @@ fn cap_planar_boundaries(
                         }
                     }
                 }
-                let lineage = mesh.alloc_lineage();
+                let lineage = mesh.alloc_lineage()?;
                 let meta = FaceMeta { lineage, tag: FaceTag::CAP, op, mat: MatId(0) };
                 if holes.is_empty() {
                     let ring = loop_verts.as_slice().get(bounds(oi)?).ok_or(PolyError::NonManifoldEdge)?;
@@ -2043,9 +1991,9 @@ pub fn deform_lattice(
         return Err(PolyError::NonFiniteCoordinate);
     }
 
-    let mut out = PolyMesh::new();
+    let mut out = LinearGuard::new(PolyMesh::new(), |m| m.drop_with(alloc));
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
-    let op = out.alloc_op();
+    let op = out.alloc_op()?;
 
     for &[x, y, z] in mesh.vertices() {
         // Each numerator is in [0, extent], even for a subnormal extent.
@@ -2065,21 +2013,15 @@ pub fn deform_lattice(
                 }
             }
         }
-        if let Err(e) = out.add_vertex(plus_zero_p3(q), alloc) {
-            out.free(alloc);
-            return Err(e);
-        }
+        out.add_vertex(plus_zero_p3(q), alloc)?;
     }
 
     for (face, &source_meta) in mesh.face_metas().iter().enumerate() {
         let f = u32_len(face);
         let mut meta = source_meta;
         meta.op = op;
-        if let Err(e) = out.add_face(mesh.face_vertices(f), meta, alloc) {
-            out.free(alloc);
-            return Err(e);
-        }
+        out.add_face(mesh.face_vertices(f), meta, alloc)?;
     }
 
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }

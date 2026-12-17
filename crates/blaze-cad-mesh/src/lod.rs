@@ -13,16 +13,16 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 
 use blaze_units::Length;
 
 use crate::MeshLimits;
 use crate::check::Verified;
 use crate::geom::length_up;
-use crate::mesh::{Mesh, vecs_of};
+use crate::mesh::{Mesh, MeshVecs};
 use crate::simplify::{DecimateError, DecimateOpts, Source, Stop, Target, decimate};
-use crate::vecs::push;
+use crate::vecs::{V, push};
 
 /// The camera a chain is switched for.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -58,8 +58,16 @@ pub struct LodLevel<'a> {
 }
 
 #[derive(Debug)]
+#[blaze::linear]
 pub struct LodChain<'a> {
-    pub levels: Vec<LodLevel<'a>, Alloc<'a>>,
+    pub levels: Vec<LodLevel<'a>>,
+}
+
+impl DropWith<Alloc<'_>> for LodChain<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.levels.drop_with(alloc);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -91,8 +99,8 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
         return Err(LodError::TooManyLevels { most: 0 });
     }
     let view = mesh.view();
-    let mut levels: Vec<LodLevel<'a>, Alloc<'a>> = Vec::new_in(opts.alloc);
-    let level0 = Mesh::new(vecs_of(&view, opts.alloc)?).map_err(|e| LodError::Decimate {
+    let mut levels = V::new_in(opts.alloc);
+    let level0 = Mesh::new(MeshVecs::copy_from(view.columns(), opts.alloc)?).map_err(|e| LodError::Decimate {
         level: 0,
         error: DecimateError::Built(e),
     })?;
@@ -155,5 +163,5 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
             break;
         }
     }
-    Ok(LodChain { levels })
+    Ok(LodChain { levels: levels.into_vec() })
 }

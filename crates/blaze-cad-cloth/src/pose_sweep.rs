@@ -14,7 +14,7 @@
 use blaze_int::idx;
 use blaze_math::{Vec3, sin};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_units::Length;
 
 use crate::collider::MeshCollider;
@@ -139,10 +139,18 @@ pub struct MotionSweepSummary {
 }
 
 /// Aggregate report returned by [`pose_sweep_check`].
-pub struct PoseSweepReport<'a> {
-    pub summaries: Vec<MotionSweepSummary, Alloc<'a>>,
+#[blaze::linear]
+pub struct PoseSweepReport {
+    pub summaries: Vec<MotionSweepSummary>,
     pub first_failure: Option<PoseSweepHit>,
     pub passed: bool,
+}
+
+impl DropWith<Alloc<'_>> for PoseSweepReport {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.summaries.drop_with(alloc);
+    }
 }
 
 /// Pose `body_glb` using an arbitrary ordered slice of world-space pivot [`JointRot`]s.
@@ -303,7 +311,7 @@ pub fn pose_sweep_check<'a>(
     body_glb: &LoadedGlb<'_>,
     morph_deltas: &[(&[Vec3], f64)],
     opts: PoseSweepOpts<'a, '_, '_>,
-) -> Result<PoseSweepReport<'a>, ClothError> {
+) -> Result<PoseSweepReport, ClothError> {
     pose_sweep_check_planted(garment, weights, body_glb, morph_deltas, opts, NoPlant)
 }
 
@@ -315,7 +323,7 @@ pub fn pose_sweep_check_planted<'a>(
     morph_deltas: &[(&[Vec3], f64)],
     opts: PoseSweepOpts<'a, '_, '_>,
     plant: impl Planted<PoseSweepPlant>,
-) -> Result<PoseSweepReport<'a>, ClothError> {
+) -> Result<PoseSweepReport, ClothError> {
     let n_verts = garment.positions.len();
     let n_tris = garment.triangles.len();
     let scratch = opts.scratch;
@@ -438,7 +446,7 @@ pub fn pose_sweep_check_planted<'a>(
     let max_breakthrough_m = opts.max_lining_breakthrough.as_m();
     let max_pocket_pull_m = opts.max_pocket_pull_away.as_m();
 
-    let mut summaries = Vec::new_in(opts.alloc);
+    let mut summaries = Scratch::new(opts.alloc);
     let mut overall_first_failure: Option<PoseSweepHit> = None;
 
     let mut posed_garment = Scratch::new(scratch);
@@ -686,7 +694,7 @@ pub fn pose_sweep_check_planted<'a>(
 
     let passed = overall_first_failure.is_none();
     Ok(PoseSweepReport {
-        summaries,
+        summaries: summaries.into_vec(),
         first_failure: overall_first_failure,
         passed,
     })

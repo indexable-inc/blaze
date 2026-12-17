@@ -10,7 +10,7 @@
 //!   past the thin wall, or stops short of a surface), caught as `Inside` or `FarHit`.
 
 use core::fmt;
-use std::{format, string::String, vec::Vec as StdVec};
+use std::{format, string::String};
 
 use blaze_cad_field::{BoxOpts, CompileOpts, Graph, GraphOpts, Outside, Placement, Scratch, Solid, SphereOpts, compile, eval_point};
 use blaze_own::Alloc;
@@ -57,7 +57,7 @@ fn model(tape: &Tape) -> Result<(blaze_cad_field::Tape<'static>, f64), Broken<Pi
     let mut acc: Option<Solid<Outside>> = None;
     let mut thinnest = 0.024f64;
     for _ in 0..tape.int_in(1..=3usize, "blobs") {
-        let size = tape.int_in(12..=40i64, "size") as f64;
+        let size = f64::from(tape.int_in(12..=40i32, "size"));
         let s = if tape.coin("sphere") {
             g.sphere(SphereOpts { radius: Length::mm(size), .. })
         } else {
@@ -66,7 +66,7 @@ fn model(tape: &Tape) -> Result<(blaze_cad_field::Tape<'static>, f64), Broken<Pi
         .map_err(harness)?;
         let mut at = [0.0f64; 3];
         for c in &mut at {
-            *c = tape.int_in(-60..=60i64, "at") as f64;
+            *c = f64::from(tape.int_in(-60..=60i32, "at"));
         }
         let s = g.place(s, Placement::shift(Length::mm(at[0]), Length::mm(at[1]), Length::mm(at[2]))).map_err(harness)?;
         acc = Some(match acc {
@@ -75,7 +75,7 @@ fn model(tape: &Tape) -> Result<(blaze_cad_field::Tape<'static>, f64), Broken<Pi
         });
     }
     if tape.coin("wall") {
-        let thickness = tape.int_in(4..=10i64, "thickness") as f64 / 10.0;
+        let thickness = f64::from(tape.int_in(4..=10i32, "thickness")) / 10.0;
         let axis = tape.index(3, "wall axis");
         let mut size = [Length::mm(120.0); 3];
         size[axis] = Length::mm(thickness);
@@ -93,16 +93,16 @@ fn model(tape: &Tape) -> Result<(blaze_cad_field::Tape<'static>, f64), Broken<Pi
 
 fn view(tape: &Tape) -> View {
     // An eye 400 mm out, never straight above or below (the up direction is +z).
-    let turn = tape.int_in(0..=359i64, "azimuth") as f64;
-    let rise = tape.int_in(-60..=60i64, "elevation") as f64;
+    let turn = f64::from(tape.int_in(0..=359i32, "azimuth"));
+    let rise = f64::from(tape.int_in(-60..=60i32, "elevation"));
     let (st, ct) = blaze_math::sin_cos(turn * (core::f64::consts::PI / 180.0));
     let (sr, cr) = blaze_math::sin_cos(rise * (core::f64::consts::PI / 180.0));
     let r = 400.0;
     let eye = [Length::mm(r * cr * ct), Length::mm(r * cr * st), Length::mm(r * sr)];
     let projection = if tape.coin("perspective") {
-        Projection::Perspective { fov: Angle::degrees(tape.int_in(20..=60i64, "fov") as f64) }
+        Projection::Perspective { fov: Angle::degrees(f64::from(tape.int_in(20..=60i32, "fov"))) }
     } else {
-        Projection::Orthographic { height: Length::mm(tape.int_in(150..=300i64, "height") as f64) }
+        Projection::Orthographic { height: Length::mm(f64::from(tape.int_in(150..=300i32, "height"))) }
     };
     View { eye, target: [Length::ZERO; 3], projection, width: 24, height: 24, .. }
 }
@@ -115,19 +115,19 @@ fn silhouette_case(tape: &Tape, plant: impl Planted<PicturePlant>) -> Result<(),
     let cam = Camera::new(&v).map_err(harness)?;
     let mut sc = Scratch::new(heap());
     let (w, h) = (v.width, v.height);
-    if pic.pixels.len() != (w * h * 4) as usize || pic.depth.len() != (w * h) as usize {
+    if pic.pixels.len() != crate::idx(w * h * 4) || pic.depth.len() != crate::idx(w * h) {
         return Err(Broken::Oracle(PictureBroken::Wrong { why: format!("{} bytes, {} depths", pic.pixels.len(), pic.depth.len()) }));
     }
 
     // (b) every hit is near the surface.
     for y in 0..h {
         for x in 0..w {
-            let hit = pic.depth[(y * w + x) as usize];
+            let hit = pic.depth[crate::idx(y * w + x)];
             if !hit.is_finite() {
                 continue;
             }
             let (origin, dir) = cam.ray(x, y);
-            let value = eval_point(&t, origin + dir * hit, &mut sc);
+            let value = eval_point(&t, origin + dir * hit, &mut sc).map_err(harness)?;
             // The hit segment is at most a tolerance long and its interval reaches zero; the
             // interval of these fields over so small a box is within a few lengths of exact.
             let bound = 4.0 * cam.tolerance_at(hit, o.pixel_fraction);
@@ -142,14 +142,14 @@ fn silhouette_case(tape: &Tape, plant: impl Planted<PicturePlant>) -> Result<(),
     let spacing = thinnest / 4.0;
     for _ in 0..8 {
         let (x, y) = (tape.int_in(0..=w - 1, "x"), tape.int_in(0..=h - 1, "y"));
-        let hit = pic.depth[(y * w + x) as usize];
+        let hit = pic.depth[crate::idx(y * w + x)];
         let (origin, dir) = cam.ray(x, y);
         let Some((t0, t1)) = crate::slab(&box_, origin, dir) else { continue };
         let end = if hit.is_finite() { hit } else { t1 };
         let mut s = t0;
         let mut samples = 0u32;
         while s < end && samples < 100_000 {
-            if eval_point(&t, origin + dir * s, &mut sc) < 0.0 {
+            if eval_point(&t, origin + dir * s, &mut sc).map_err(harness)? < 0.0 {
                 return Err(Broken::Oracle(PictureBroken::Inside { x, y, t: s, hit }));
             }
             s += spacing;
@@ -169,13 +169,13 @@ fn picture_plants_are_caught() {
     controls::<_, PicturePlant>(Config::cases(120), silhouette_case);
 }
 
-fn encode_png(pic: &Picture<'_>) -> Result<blaze_own::Vec<u8, Alloc<'static>>, blaze_cad_out::PngError> {
-    pic.png(blaze_cad_out::PngOpts {
+fn png_opts() -> PngOpts<'static, 'static> {
+    PngOpts {
         level: blaze_deflate::Level::Fast,
         limits: blaze_cad_out::Limits::SHIPPED,
         alloc: heap(),
         scratch: heap(),
-    })
+    }
 }
 
 /// The bytes are a function of the inputs: two renders of one view are equal, and the PNG of one
@@ -191,9 +191,9 @@ fn render_is_deterministic() {
         if a.pixels[..] != b.pixels[..] {
             return Err(Broken::Oracle(PictureBroken::Wrong { why: String::from("two renders differ") }));
         }
-        let png = encode_png(&a).map_err(harness)?;
-        let head: StdVec<u8> = png[..8].iter().copied().collect();
-        if head != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        let png = a.png(png_opts()).map_err(harness)?;
+        let head = png.get(..8);
+        if head != Some(&b"\x89PNG\r\n\x1a\n"[..]) {
             return Err(Broken::Oracle(PictureBroken::Wrong { why: format!("png head {head:?}") }));
         }
         Ok(())
@@ -225,7 +225,7 @@ fn tiled_matches_untiled_parity() {
         let mut sc = Scratch::new(heap());
         for y in 0..v.height {
             for x in 0..v.width {
-                let idx = (y * v.width + x) as usize;
+                let idx = crate::idx(y * v.width + x);
                 let (dt, du) = (tiled.depth[idx], untiled.depth[idx]);
                 match (dt.is_finite(), du.is_finite()) {
                     (true, true) => {
@@ -242,7 +242,7 @@ fn tiled_matches_untiled_parity() {
                         // point is genuinely near zero and never falsely culled inside.
                         let d = if dt.is_finite() { dt } else { du };
                         let (origin, dir) = cam.ray(x, y);
-                        let val = eval_point(&t, origin + dir * d, &mut sc);
+                        let val = eval_point(&t, origin + dir * d, &mut sc).map_err(harness)?;
                         let tol = 4.0 * cam.tolerance_at(d, o.pixel_fraction);
                         if !(val.abs() <= tol) {
                             return Err(Broken::Oracle(PictureBroken::Wrong {
@@ -261,7 +261,7 @@ fn tiled_matches_untiled_parity() {
     let mut acc: Option<Solid<Outside>> = None;
     for i in 0..8 {
         let s = g.sphere(SphereOpts { radius: Length::mm(14.0), .. }).expect("sphere");
-        let s = g.place(s, Placement::shift(Length::mm(45.0 * i as f64 - 157.5), Length::ZERO, Length::ZERO)).expect("place");
+        let s = g.place(s, Placement::shift(Length::mm(45.0 * f64::from(i) - 157.5), Length::ZERO, Length::ZERO)).expect("place");
         acc = Some(match acc {
             None => s.weaken::<Outside>(),
             Some(a) => g.union(a, s).expect("union"),
@@ -319,7 +319,7 @@ fn thin_wall_never_skipped_by_stride_acceleration() {
         let cam = Camera::new(&v).expect("cam");
         // Centre pixel must hit the front face of the thin wall at x = +0.025 mm, never the box at x = -20 mm.
         let (cx, cy) = (v.width / 2, v.height / 2);
-        let d = pic.depth[(cy * v.width + cx) as usize];
+        let d = pic.depth[crate::idx(cy * v.width + cx)];
         assert!(d.is_finite(), "centre ray must hit the thin wall");
         let (o, dir) = cam.ray(cx, cy);
         let p = o + dir * d;
@@ -362,7 +362,7 @@ fn studio_ao_darkens_concave_corner() {
     let mut exposed_hits = 0u32;
     for y in 0..v.height {
         for x in 0..v.width {
-            let idx = (y * v.width + x) as usize;
+            let idx = crate::idx(y * v.width + x);
             let d = with_ao.depth[idx];
             if !d.is_finite() {
                 continue;
@@ -423,7 +423,7 @@ fn studio_soft_shadows_darken_occluded_floor() {
     let shadowed = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.80, shadow_softness: 12.0, shadow_steps: 48, .. }).expect("shadowed");
 
     // Centre pixel hits `(0, 0, 0)` on the floor directly beneath the key-light occluder.
-    let centre_idx = ((v.height / 2) * v.width + (v.width / 2)) as usize;
+    let centre_idx = crate::idx((v.height / 2) * v.width + (v.width / 2));
     let l_unshadowed = luma(&unshadowed.pixels[centre_idx * 4..centre_idx * 4 + 4]);
     let l_shadowed = luma(&shadowed.pixels[centre_idx * 4..centre_idx * 4 + 4]);
     assert!(
@@ -432,7 +432,7 @@ fn studio_soft_shadows_darken_occluded_floor() {
     );
 
     // An unoccluded floor pixel on the far right should match closely.
-    let lit_idx = ((v.height / 2) * v.width + (v.width - 8)) as usize;
+    let lit_idx = crate::idx((v.height / 2) * v.width + (v.width - 8));
     assert!(shadowed.depth[lit_idx].is_finite(), "far-right pixel should hit floor");
     let l_lit_off = luma(&unshadowed.pixels[lit_idx * 4..lit_idx * 4 + 4]);
     let l_lit_on = luma(&shadowed.pixels[lit_idx * 4..lit_idx * 4 + 4]);
@@ -522,7 +522,7 @@ fn normals_depth_and_matcap_modes() {
     let bg = [10, 20, 30, 255];
 
     let normals = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Normals, .. }).expect("normals");
-    let c = ((v.height / 2) * v.width + (v.width / 2)) as usize;
+    let c = crate::idx((v.height / 2) * v.width + (v.width / 2));
     let cpx = &normals.pixels[c * 4..c * 4 + 4];
     // Front of sphere faces +X -> RGB ≈ [255, 128, 128, 255].
     assert!(cpx[0] >= 250, "front normal R should be ~255, got {}", cpx[0]);
@@ -536,7 +536,7 @@ fn normals_depth_and_matcap_modes() {
     // Find a hit pixel farther from centre (greater depth -> darker).
     let mut far_val = near_val;
     for x in 0..v.width / 2 {
-        let idx = ((v.height / 2) * v.width + x) as usize;
+        let idx = crate::idx((v.height / 2) * v.width + x);
         if depth.depth[idx].is_finite() {
             far_val = depth.pixels[idx * 4];
             break;
@@ -602,9 +602,9 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant>) -> Resu
     use blaze_cad_out::{Material, Matrix, Transform};
     use blaze_math::Vec3;
 
-    let radius_mm = tape.int_in(22..=34i64, "radius mm") as f64;
-    let shift_x_mm = tape.int_in(40..=70i64, "shift x mm") as f64;
-    let shift_z_mm = tape.int_in(-12..=12i64, "shift z mm") as f64;
+    let radius_mm = f64::from(tape.int_in(22..=34i32, "radius mm"));
+    let shift_x_mm = f64::from(tape.int_in(40..=70i32, "shift x mm"));
+    let shift_z_mm = f64::from(tape.int_in(-12..=12i32, "shift z mm"));
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
     let ball = g.sphere(SphereOpts { radius: Length::mm(radius_mm), .. }).map_err(harness)?;
@@ -665,7 +665,7 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant>) -> Resu
     )
     .map_err(harness)?;
 
-    let center = (16 * 32 + 16) as usize;
+    let center = 16usize * 32 + 16;
     if !shaded.depth[center].is_finite() {
         return Err(Broken::Oracle(PictureBroken::Wrong {
             why: String::from("center ray missed shifted sphere"),
@@ -889,7 +889,7 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     let mut min_luma = f64::INFINITY;
     let mut max_luma = 0.0f64;
     for x in 0..v.width {
-        let idx = (row_y * v.width + x) as usize;
+        let idx = crate::idx(row_y * v.width + x);
         if !z_sphere_1.depth[idx].is_finite() {
             continue;
         }
@@ -919,7 +919,7 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     let mut max_crease_jump = 0.0f64;
     let mut prev_hit_luma: Option<f64> = None;
     for x in 0..v.width {
-        let idx = (row_y * v.width + x) as usize;
+        let idx = crate::idx(row_y * v.width + x);
         if z_box.depth[idx].is_finite() {
             let l = luma(&z_box.pixels[idx * 4..idx * 4 + 4]);
             if let Some(pl) = prev_hit_luma {
@@ -954,7 +954,7 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
 
     let mut mesh_min = f64::INFINITY;
     let mut mesh_max = 0.0f64;
-    for i in 0..(v.width * v.height) as usize {
+    for i in 0..crate::idx(v.width * v.height) {
         if mesh_z1.depth[i].is_finite() {
             let l = luma(&mesh_z1.pixels[i * 4..i * 4 + 4]);
             mesh_min = mesh_min.min(l);
@@ -1006,7 +1006,7 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
 
     let max_hit_delta = |a: &Picture<'_>, b: &Picture<'_>| -> f64 {
         let mut best = 0.0f64;
-        for i in 0..(v.width * v.height) as usize {
+        for i in 0..crate::idx(v.width * v.height) {
             if a.depth[i].is_finite() {
                 let d = luma(&b.pixels[i * 4..i * 4 + 4]) - luma(&a.pixels[i * 4..i * 4 + 4]);
                 best = best.max(d);
@@ -1292,6 +1292,32 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
     assert_eq!(detail.stats.hits, 4);
 }
 
+#[test]
+fn frame_planes_release_on_every_refusal() {
+    use blaze_own::{Erased, testing::every_failure};
+
+    let mut graph = Graph::new(GraphOpts { alloc: heap(), .. });
+    let sphere = graph.sphere(SphereOpts { radius: Length::mm(32.0), .. }).expect("sphere");
+    let tape = compile(&graph, sphere.id(), CompileOpts { alloc: heap(), .. }).expect("compile");
+    let view = View {
+        eye: [Length::mm(180.0), Length::ZERO, Length::ZERO],
+        target: [Length::ZERO; 3],
+        projection: Projection::Perspective { fov: Angle::degrees(38.0) },
+        width: 4,
+        height: 4,
+        ..
+    };
+    let events = every_failure(&heap(), |allocator| -> Result<(), PictureError> {
+        let erased = Erased::new(allocator);
+        let alloc = erased.handle();
+        let pic = render(&tape, view, PictureOpts { alloc, scratch: alloc, .. })?;
+        let diff = diff_pictures(&pic, &pic, 0, 1.0, alloc)?;
+        compose_side_by_side(&[&pic, &diff.heatmap], 1, [0; 4], alloc)?;
+        Ok(())
+    }).expect("a failed plane or scratch allocation must propagate without leaking");
+    assert!(events >= 6);
+}
+
 /// Revision diff computes exact zero/non-zero metrics and heatmap, rejects mismatched sizes, and
 /// `compose_side_by_side` / `compose_grid` place panels verbatim inside 1 px border frames.
 #[test]
@@ -1341,7 +1367,7 @@ fn compare_diff_and_compose_side_by_side_and_grid() {
         .chunks_exact(4)
         .filter(|px| px[0] > 150 && px[0] > px[2] + 80)
         .count();
-    assert_eq!(hot_pixels as u64, edited.changed_pixels, "every changed pixel should be highlighted in amber/crimson");
+    assert_eq!(u64::try_from(hot_pixels), Ok(edited.changed_pixels), "every changed pixel should be highlighted in amber/crimson");
 
     // Dimension mismatch returns typed error.
     assert_eq!(
@@ -1365,7 +1391,7 @@ fn compare_diff_and_compose_side_by_side_and_grid() {
     assert_eq!(sbs.height, cell_h);
 
     let px_at = |pic: &Picture<'_>, x: u32, y: u32| -> [u8; 4] {
-        let off = ((y * pic.width + x) * 4) as usize;
+        let off = crate::idx((y * pic.width + x) * 4);
         [pic.pixels[off], pic.pixels[off + 1], pic.pixels[off + 2], pic.pixels[off + 3]]
     };
     for y in 0..24 {
@@ -1507,7 +1533,7 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
     };
     let params = PbrRenderParams { supersample: 2, .. };
     let pbr = PbrOpts { aperture_radius_mm: 2.5, denoise: true, ao_steps: 4, shadow_samples: 2, ..PbrOpts::STUDIO };
-    let n = (view.width * view.height) as usize;
+    let n = crate::idx(view.width * view.height);
 
     let mut hdr_full = std::vec![[0.0f64; 3]; n];
     let mut gbuf_full = std::vec![GBufferPixel::SKY; n];
@@ -1523,7 +1549,7 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
         .expect("finish full");
 
     let mid = view.height / 2;
-    let split = (mid * view.width) as usize;
+    let split = crate::idx(mid * view.width);
     let mut hdr_tiled = std::vec![[0.0f64; 3]; n];
     let mut gbuf_tiled = std::vec![GBufferPixel::SKY; n];
     let mut depth_tiled = std::vec![f64::INFINITY; n];
@@ -1580,8 +1606,8 @@ fn quad_preview_deterministic_and_ink_overlay() {
     assert_eq!(pic_a.height, expected_dim);
     assert_eq!(&*pic_a.pixels, &*pic_b.pixels, "quad_preview must be byte-for-byte deterministic");
 
-    let png_a = encode_png(&pic_a).expect("encode png a");
-    let png_b = encode_png(&pic_b).expect("encode png b");
+    let png_a = pic_a.png(png_opts()).expect("encode png a");
+    let png_b = pic_b.png(png_opts()).expect("encode png b");
     assert_eq!(&*png_a, &*png_b, "quad_preview PNG output must be deterministic");
     assert_eq!(&png_a[..8], b"\x89PNG\r\n\x1a\n");
 

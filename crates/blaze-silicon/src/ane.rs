@@ -7,6 +7,8 @@
 //! No silent CPU fallback: every failure returns a typed [`SiliconError`].
 
 #[cfg(target_os = "macos")]
+use bstd::safety::{Align, ScopeGuard, WireSlice};
+#[cfg(target_os = "macos")]
 use core::ffi::{CStr, c_char, c_void};
 
 use crate::error::{ErrorMsg, SiliconError};
@@ -233,12 +235,11 @@ impl IoSurfaceBuf {
 
     #[cfg(target_os = "macos")]
     fn create_surface(raw_bytes: usize, logical_elems: usize) -> Result<Self, SiliconError> {
-        let Some(padded) = raw_bytes.max(64).checked_add(63) else {
+        let Some(alloc_bytes) = Align::new(64).and_then(|a| a.checked_up(raw_bytes.max(a.get()))) else {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "IOSurface allocation size overflow after 64-byte alignment",
             )));
         };
-        let alloc_bytes = padded & !63usize;
         if isize::try_from(alloc_bytes).is_err() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "IOSurface is too large for a Rust slice",
@@ -291,17 +292,19 @@ impl IoSurfaceBuf {
             ))));
         }
 
-        // SAFETY: `surface` is a valid non-null `IOSurfaceRef`.
-        let actual_alloc = unsafe { objc::IOSurfaceGetAllocSize(surface) };
+        let surface = ScopeGuard::new(surface, |owned| {
+            // SAFETY: the guard owns the +1 reference until transfer to IoSurfaceBuf.
+            unsafe { objc::CFRelease(owned.cast_const()) };
+        });
+        // SAFETY: `surface` holds a valid non-null `IOSurfaceRef`.
+        let actual_alloc = unsafe { objc::IOSurfaceGetAllocSize(*surface) };
         if actual_alloc < alloc_bytes || isize::try_from(actual_alloc).is_err() {
-            // SAFETY: `surface` is owned (+1) and must be released on failure.
-            unsafe { objc::CFRelease(surface.cast_const()) };
             return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
                 "invalid IOSurface extent {actual_alloc} for request of {alloc_bytes} bytes"
             ))));
         }
 
-        let buf = Self { surface, alloc_bytes: actual_alloc, logical_elems };
+        let buf = Self { surface: surface.defuse(), alloc_bytes: actual_alloc, logical_elems };
         buf.with_mapping(0, |base| {
             // SAFETY: the fresh surface is exclusively owned and locked for writing.
             // The nonplanar base spans the checked allocation, including padding.
@@ -312,22 +315,6 @@ impl IoSurfaceBuf {
 
     #[cfg(target_os = "macos")]
     fn with_mapping(&self, options: u32, access: impl FnOnce(*mut u8)) -> Result<(), SiliconError> {
-        struct SurfaceLock<'a> {
-            buf: &'a IoSurfaceBuf,
-            options: u32,
-            unlock_status: &'a mut i32,
-        }
-
-        impl Drop for SurfaceLock<'_> {
-            fn drop(&mut self) {
-                // SAFETY: the borrow keeps the surface live. Drop pairs each successful
-                // lock with exactly one unlock using the same options, even on unwind.
-                *self.unlock_status = unsafe {
-                    objc::IOSurfaceUnlock(self.buf.surface, self.options, core::ptr::null_mut())
-                };
-            }
-        }
-
         // SAFETY: self owns a live surface and callers use either write or read-only mode.
         let rc = unsafe { objc::IOSurfaceLock(self.surface, options, core::ptr::null_mut()) };
         if rc != 0 {
@@ -336,7 +323,13 @@ impl IoSurfaceBuf {
             ))));
         }
         let mut unlock_status = 0;
-        let lock = SurfaceLock { buf: self, options, unlock_status: &mut unlock_status };
+        let lock = ScopeGuard::new(self, |buf| {
+            // SAFETY: the guard borrows the live surface and pairs the successful
+            // lock with one unlock using the same options, including on unwind.
+            unlock_status = unsafe {
+                objc::IOSurfaceUnlock(buf.surface, options, core::ptr::null_mut())
+            };
+        });
         // SAFETY: the surface is locked for the entire callback. Check for nil before access.
         let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
         if !base.is_null() {
@@ -618,9 +611,12 @@ impl AneProgram {
         mil_source: &str,
         weight_blob: &[u8],
     ) -> Result<Self, SiliconError> {
-        let payload = weight_blob.len().saturating_sub(ANE_WEIGHT_BLOB_HEADER_BYTES);
-        let expected = build_fp16_weight_blob_header(payload)?;
-        if !weight_blob.starts_with(&expected) {
+        let mut blob = WireSlice::new(weight_blob);
+        let header = blob.take_bytes(ANE_WEIGHT_BLOB_HEADER_BYTES).ok_or_else(|| {
+            SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("truncated ANE FP16 weight blob header"))
+        })?;
+        let expected = build_fp16_weight_blob_header(blob.remaining())?;
+        if header != expected.as_slice() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "ANE FP16 weight blob header does not match its payload",
             )));

@@ -8,7 +8,7 @@
 use blaze_int::idx;
 use blaze_math::abs;
 use blaze_own::cap::CompactVec;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::PolyError;
 use crate::mesh::{EdgeAdjacency, FaceTag, LineageId, PolyMesh};
@@ -331,7 +331,7 @@ fn eval_edge_single(
     })
 }
 
-fn collect_selection<T>(
+fn collect_selection<T: Copy>(
     count: u32,
     alloc: Alloc<'_>,
     matches: impl Fn(u32) -> Result<bool, PolyError>,
@@ -341,27 +341,18 @@ fn collect_selection<T>(
         return Err(PolyError::InvalidParameter);
     }
     with alloc = alloc {
-        let mut out = CompactVec::try_with_capacity(idx(count))?;
+        let values = CompactVec::<T>::try_with_capacity(idx(count))?;
+        let mut out = LinearGuard::new(values, |v| v.drop_with(alloc));
         for i in 0..count {
-            let matched = match matches(i) {
-                Ok(value) => value,
-                Err(err) => {
-                    out.free();
-                    return Err(err);
-                }
-            };
-            if let Some(value) = emit(i, matched) {
-                if let Err(err) = push_cap(&mut out, value) {
-                    out.free();
-                    return Err(PolyError::Alloc(err));
-                }
+            if let Some(value) = emit(i, matches(i)?) {
+                push_cap(&mut out, value)?;
             }
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
-fn collect_faces<T>(
+fn collect_faces<T: Copy>(
     mesh: &PolyMesh,
     selector: &FaceSelector<'_>,
     alloc: Alloc<'_>,
@@ -374,7 +365,7 @@ fn collect_faces<T>(
     }, emit)
 }
 
-fn collect_edges<T>(
+fn collect_edges<T: Copy>(
     mesh: &PolyMesh,
     adj: &EdgeAdjacency,
     selector: &EdgeSelector<'_>,

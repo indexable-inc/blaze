@@ -5,7 +5,7 @@
 #![blaze::sans_io]
 
 use blaze_math::{Vec3, cos, sin, sqrt};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, cap};
 
 use crate::brdf::unit;
 use crate::tonemap::srgb_to_linear_u8;
@@ -22,15 +22,22 @@ pub struct TextureView<'a> {
     pub pixels: &'a [u8],
 }
 
-/// Owned RGBA8 image buffer in a named allocator.
+/// Owned RGBA8 image. Release with the allocator used to fill `pixels`.
+#[blaze::linear]
 #[derive(Debug)]
-pub struct OwnedTexture<'a> {
+pub struct OwnedTexture {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8, Alloc<'a>>,
+    pub pixels: cap::CompactVec<u8>,
 }
 
-impl<'a> OwnedTexture<'a> {
+impl<'a> DropWith<Alloc<'a>> for OwnedTexture {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.pixels.drop_with(alloc);
+    }
+}
+
+impl OwnedTexture {
     #[inline]
     pub fn view(&self) -> TextureView<'_> {
         TextureView { width: self.width, height: self.height, pixels: &self.pixels }

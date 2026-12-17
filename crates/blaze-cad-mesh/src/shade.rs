@@ -14,13 +14,13 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use crate::check::corner_pair;
 use crate::{item, slot};
 use crate::geom::{D3, P3, add, dot, narrow, tri_normal, unit, wide};
 use crate::ids::{VertexPair, TriId, VertexId};
-use crate::mesh::{Column, Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
+use crate::mesh::{Column, Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::vecs::{Dsu, V, at, edge_runs, filled, halves, len32, push, spots};
 
 /// `cos(32°)`, rounded to the nearest `f32`: the crease angle marten's exporter splits at.
@@ -50,7 +50,7 @@ fn area_vector(view: &MeshView<'_>, tri: TriId) -> Result<D3, ShadeError> {
 
 /// Smooth normals, one per vertex, in `alloc`: each the normalised sum (in `f64`, in triangle
 /// order) of its triangles' area vectors. A vertex no triangle uses gets the zero vector.
-pub fn vertex_normals<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Vec<P3, Alloc<'a>>, ShadeError> {
+pub fn vertex_normals<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Vec<P3>, ShadeError> {
     let positions = view.positions().len();
     let mut sum = filled(positions, [0.0f64; 3], alloc)?;
     let mut used = filled(positions, false, alloc)?;
@@ -62,7 +62,7 @@ pub fn vertex_normals<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Vec<P
             *slot(&mut used, at(v))? = true;
         }
     }
-    let mut out = Vec::try_with_capacity_in(positions, alloc)?;
+    let mut out = V::try_with_capacity_in(positions, alloc)?;
     for (v, (&active, &total)) in used.iter().zip(sum.iter()).enumerate() {
         let n = if active {
             match unit(total) {
@@ -74,7 +74,7 @@ pub fn vertex_normals<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Vec<P
         };
         push(&mut out, n)?;
     }
-    Ok(out)
+    Ok(out.into_vec())
 }
 
 /// The options of [`shade()`].
@@ -99,7 +99,7 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     }
     let scratch = opts.scratch;
     let tris = view.triangles();
-    let spots = spots(view.positions(), scratch)?;
+    let spots = crate::vecs::guard(spots(view.positions(), scratch)?, scratch);
     let spot = &spots.of_vertex;
     let mut face: V<'_, D3> = V::try_with_capacity_in(tris.len(), scratch)?;
     let mut unit_face: V<'_, D3> = V::try_with_capacity_in(tris.len(), scratch)?;
@@ -152,7 +152,7 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     }
     keys.sort_unstable();
     let mut new_index = filled(at(corners), 0u32, scratch)?;
-    let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
+    let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     let mut last: Option<(u32, u32)> = None;
     for &(v, root, corner) in keys.iter() {
         if last != Some((v, root)) {
@@ -160,34 +160,34 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
             let Some(n) = unit(item(&sum, at(root))?) else {
                 return Err(ShadeError::NoNormal { vertex: VertexId(v) });
             };
-            push(&mut out.positions, item(view.positions(), at(v))?)?;
-            push(&mut out.normals, narrow(n))?;
+            crate::vecs::append(out.alloc, &mut out.data.positions, item(view.positions(), at(v))?)?;
+            crate::vecs::append(out.alloc, &mut out.data.normals, narrow(n))?;
             if let Some(t) = view.tangents() {
-                push(&mut out.tangents, item(t, at(v))?)?;
+                crate::vecs::append(out.alloc, &mut out.data.tangents, item(t, at(v))?)?;
             }
             if let Some(uv) = view.uvs() {
-                push(&mut out.uvs, item(uv, at(v))?)?;
+                crate::vecs::append(out.alloc, &mut out.data.uvs, item(uv, at(v))?)?;
             }
             if let Some(colour) = view.colours() {
-                push(&mut out.colours, item(colour, at(v))?)?;
+                crate::vecs::append(out.alloc, &mut out.data.colours, item(colour, at(v))?)?;
             }
         }
-        *slot(&mut new_index, at(corner))? = len32(out.positions.len()) - 1;
+        *slot(&mut new_index, at(corner))? = len32(out.data.positions.len()) - 1;
     }
     for t in 0..tris.len() {
         let c = t * 3;
-        push(&mut out.triangles, [item(&new_index, c)?, item(&new_index, c + 1)?, item(&new_index, c + 2)?])?;
+        crate::vecs::append(out.alloc, &mut out.data.triangles, [item(&new_index, c)?, item(&new_index, c + 1)?, item(&new_index, c + 2)?])?;
     }
-    crate::vecs::extend(&mut out.parts, view.parts())?;
-    crate::vecs::extend(&mut out.roles, view.roles())?;
+    with alloc = out.alloc { out.data.parts.try_extend_from_slice(view.parts()) }?;
+    with alloc = out.alloc { out.data.roles.try_extend_from_slice(view.roles()) }?;
     // Every split copy of a marked edge stays marked.
     for h in halves.iter() {
         if marked.binary_search(&(h.lo, h.hi)).is_ok() {
             let (lo, hi) = corner_pair(*h);
-            push(&mut out.creases, VertexPair::new(VertexId(item(&new_index, at(lo))?), VertexId(item(&new_index, at(hi))?)))?;
+            crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(VertexId(item(&new_index, at(lo))?), VertexId(item(&new_index, at(hi))?)))?;
         }
     }
-    out.creases.sort_unstable();
-    out.creases.dedup();
+    out.data.creases.sort_unstable();
+    out.data.creases.dedup();
     built(out).map_err(ShadeError::Built)
 }

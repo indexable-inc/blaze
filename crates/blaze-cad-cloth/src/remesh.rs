@@ -24,7 +24,7 @@ use crate::mesh2d::{
     recompute_normals,
 };
 use crate::pattern::PatternSet;
-use crate::{Scratch, push};
+use crate::{Scratch, push, push_in};
 
 /// Parameters controlling ARCSim-style adaptive cloth refinement and fold-ridge edge flips.
 #[blaze::args]
@@ -154,12 +154,14 @@ fn recompute_rest_mechanics_preserving_pins(
         }
     }
 
+    let alloc = mesh.alloc();
+    let mesh = mesh.columns_mut();
     mesh.tri_dm_inv.clear();
     mesh.tri_rest_area.clear();
 
     for ti in 0..mesh.triangles.len() {
         let [a, b, c] = at(&mesh.triangles, ti)?;
-        let v_mass = mesh.append_rest_triangle(ti, patterns)?;
+        let v_mass = mesh.append_rest_triangle(ti, patterns, alloc)?;
         for vertex in [a, b, c] {
             let root = at(&mesh.weld_rep, idx(vertex))?;
             let mass = at_mut(&mut root_mass, idx(root))?;
@@ -261,6 +263,7 @@ pub fn flip_fold_edges(
                         let shape_better = (aspect_new < aspect_old * 0.80) && (theta_new <= theta_cur + 0.12);
 
                         if fold_better || shape_better {
+                            let mesh = mesh.columns_mut();
                             *at_mut(&mut mesh.triangles, t0)? = [v0, v3, v2];
                             *at_mut(&mut mesh.triangles, t1)? = [v1, v2, v3];
                             *at_mut(&mut tri_touched, t0)? = true;
@@ -276,7 +279,7 @@ pub fn flip_fold_edges(
     if flipped > 0 {
         recompute_rest_mechanics_preserving_pins(mesh, patterns, scratch)?;
         rebuild_bending_hinges(mesh, patterns)?;
-        recompute_normals(mesh);
+        recompute_normals(mesh)?;
     }
 
     Ok(flipped)
@@ -377,22 +380,27 @@ pub fn adaptive_refine_cloth(
             {
                 return Err(Mesh2DError::SizeOverflow);
             }
-            mesh.pos.try_reserve(split_count)?;
-            mesh.init_pos.try_reserve(split_count)?;
-            mesh.normals.try_reserve(split_count)?;
-            mesh.rest_uv_m.try_reserve(split_count)?;
-            mesh.panel_st.try_reserve(split_count)?;
-            mesh.vert_panel.try_reserve(split_count)?;
-            mesh.inv_mass.try_reserve(split_count)?;
-            mesh.vert_fabric.try_reserve(split_count)?;
-            mesh.weld_rep.try_reserve(split_count)?;
-            mesh.seam_depth_m.try_reserve(split_count)?;
-            mesh.is_open_border.try_reserve(split_count)?;
-            mesh.triangles.try_reserve(idx(added))?;
-            mesh.tri_panel.try_reserve(idx(added))?;
-            mesh.tri_fabric.try_reserve(idx(added))?;
-            mesh.tri_dm_inv.try_reserve(idx(added))?;
-            mesh.tri_rest_area.try_reserve(idx(added))?;
+            let alloc = mesh.alloc();
+            let owner = &mut *mesh;
+            let mesh = owner.columns_mut();
+            with alloc = alloc {
+                mesh.pos.try_reserve(split_count)?;
+                mesh.init_pos.try_reserve(split_count)?;
+                mesh.normals.try_reserve(split_count)?;
+                mesh.rest_uv_m.try_reserve(split_count)?;
+                mesh.panel_st.try_reserve(split_count)?;
+                mesh.vert_panel.try_reserve(split_count)?;
+                mesh.inv_mass.try_reserve(split_count)?;
+                mesh.vert_fabric.try_reserve(split_count)?;
+                mesh.weld_rep.try_reserve(split_count)?;
+                mesh.seam_depth_m.try_reserve(split_count)?;
+                mesh.is_open_border.try_reserve(split_count)?;
+                mesh.triangles.try_reserve(idx(added))?;
+                mesh.tri_panel.try_reserve(idx(added))?;
+                mesh.tri_fabric.try_reserve(idx(added))?;
+                mesh.tri_dm_inv.try_reserve(idx(added))?;
+                mesh.tri_rest_area.try_reserve(idx(added))?;
+            }
             // Sort selected edges by (lo, hi) for deterministic O(log E) binary lookup.
             candidates.sort_unstable_by(|a, b| (a.lo, a.hi).cmp(&(b.lo, b.hi)));
 
@@ -504,17 +512,17 @@ pub fn adaptive_refine_cloth(
                 let inv_m =
                     if at(&mesh.inv_mass, r_lo)? <= 0.0 && at(&mesh.inv_mass, r_hi)? <= 0.0 { 0.0 } else { 1.0 };
 
-                push(&mut mesh.pos, p_mid)?;
-                push(&mut mesh.init_pos, init_mid)?;
-                push(&mut mesh.normals, n_mid)?;
-                push(&mut mesh.rest_uv_m, uv_mid)?;
-                push(&mut mesh.panel_st, st_mid)?;
-                push(&mut mesh.vert_panel, panel)?;
-                push(&mut mesh.inv_mass, inv_m)?;
-                push(&mut mesh.vert_fabric, fabric)?;
-                push(&mut mesh.weld_rep, mid_id)?;
-                push(&mut mesh.seam_depth_m, seam_depth)?;
-                push(&mut mesh.is_open_border, open_border)?;
+                push_in(&mut mesh.pos, p_mid, alloc)?;
+                push_in(&mut mesh.init_pos, init_mid, alloc)?;
+                push_in(&mut mesh.normals, n_mid, alloc)?;
+                push_in(&mut mesh.rest_uv_m, uv_mid, alloc)?;
+                push_in(&mut mesh.panel_st, st_mid, alloc)?;
+                push_in(&mut mesh.vert_panel, panel, alloc)?;
+                push_in(&mut mesh.inv_mass, inv_m, alloc)?;
+                push_in(&mut mesh.vert_fabric, fabric, alloc)?;
+                push_in(&mut mesh.weld_rep, mid_id, alloc)?;
+                push_in(&mut mesh.seam_depth_m, seam_depth, alloc)?;
+                push_in(&mut mesh.is_open_border, open_border, alloc)?;
             }
 
             mesh.triangles.clear();
@@ -524,9 +532,9 @@ pub fn adaptive_refine_cloth(
                 panel.tri_count = 0;
             }
             for ((&tri, &panel), &fabric) in out_tris.iter().zip(out_panel.iter()).zip(out_fabric.iter()) {
-                push(&mut mesh.triangles, tri)?;
-                push(&mut mesh.tri_panel, panel)?;
-                push(&mut mesh.tri_fabric, fabric)?;
+                push_in(&mut mesh.triangles, tri, alloc)?;
+                push_in(&mut mesh.tri_panel, panel, alloc)?;
+                push_in(&mut mesh.tri_fabric, fabric, alloc)?;
                 at_mut(&mut mesh.panels, usize::from(panel))?.tri_count += 1;
             }
             let mut start = 0;
@@ -539,9 +547,9 @@ pub fn adaptive_refine_cloth(
             new_verts = splits;
             new_tris = added;
 
-            recompute_rest_mechanics_preserving_pins(mesh, patterns, scratch)?;
-            rebuild_bending_hinges(mesh, patterns)?;
-            recompute_normals(mesh);
+            recompute_rest_mechanics_preserving_pins(owner, patterns, scratch)?;
+            rebuild_bending_hinges(owner, patterns)?;
+            recompute_normals(owner)?;
         }
     }
 

@@ -24,9 +24,7 @@ use blaze_cad_picture::{
 };
 use blaze_math::Aabb3;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use crate::VecGuard;
-use blaze_own::{Alloc, BTreeSet, Vec};
-use crate::NameKey;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::{BTreeSet, Vec}};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Density, Length};
 
@@ -38,7 +36,7 @@ use crate::surface::{
 use crate::{
     ColliderMode, ExportLodOpts, FeatureKind, FeatureReport, FeatureTarget, FidelityChecked, FidelityFinding, FidelityOpts,
     ModelError, Part, PartBudget, PartId, STEEL_ONLY, TriangleBudget, Unsettled, Verdict, check_mesh_fidelity_report,
-    part_tape, transform_of,
+    NameKey, Owned, VecGuard, part_tape, transform_of,
 };
 
 fn mesh_range(_: core::num::TryFromIntError) -> MeshError {
@@ -632,9 +630,10 @@ pub(crate) fn validate_feature_target(part: Name, target: &FeatureTarget) -> Res
 /// Bundle-level report across every part in a [`GameAsset`]. Implements [`Show`] to render a
 /// concise, deterministic per-part table + per-feature critical-target table + summary footer.
 #[derive(Debug)]
-pub struct AssetReport<'a> {
-    pub parts: Vec<PartReport, Alloc<'a>>,
-    pub features: Vec<PartFeatureReport, Alloc<'a>>,
+#[blaze::linear]
+pub struct AssetReport {
+    pub parts: Vec<PartReport>,
+    pub features: Vec<PartFeatureReport>,
     /// Number of [`PartFeature`] targets requested on the build call.
     pub requested_features: u32,
     /// Number of requested [`PartFeature`] targets actually evaluated.
@@ -650,7 +649,16 @@ pub struct AssetReport<'a> {
     pub fidelity_passed: bool,
 }
 
-impl AssetReport<'_> {
+impl<'a> DropWith<Alloc<'a>> for AssetReport {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { parts, features, .. } = self;
+        parts.drop_with(alloc);
+        features.drop_with(alloc);
+    }
+}
+
+impl AssetReport {
     /// Strict publish gate: verifies budgets, per-part fidelity, and that EVERY requested feature
     /// target was evaluated and passed (`checked == requested && passed == requested`), minting a
     /// [`PublishProof`] on success or returning the exact typed [`PublishFailure`].
@@ -756,7 +764,7 @@ impl AssetReport<'_> {
     }
 }
 
-impl Show for AssetReport<'_> {
+impl Show for AssetReport {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.put_str("part\trole\tmeshed\twritten\tbudget\tstatus\terr_mm\tnorm_deg\tholes\tbevel%\tlods\tfidelity\n");
         for p in self.parts.iter() {
@@ -895,17 +903,34 @@ const PASS_OUTLINE_RGB: [u8; 3] = [46, 196, 214];
 /// Complete game-asset build output: GLB bytes, structured per-part & per-feature report,
 /// retained exported meshes for WYSIWYG preview rendering, and automatic highlight overlays for
 /// any marked features that missed tolerance.
+pub type GameAsset<'a> = Owned<'a, GameAssetData<'a>>;
+
+/// All six output buffers share the asset's grant. The owner exposes only shared references
+/// so callers cannot swap individual buffers between assets backed by different allocators.
 #[derive(Debug)]
-pub struct GameAsset<'a> {
-    pub glb: Vec<u8, Alloc<'a>>,
-    pub report: AssetReport<'a>,
-    pub parts: Vec<ExportedPart<'a>, Alloc<'a>>,
+#[blaze::linear]
+pub struct GameAssetData<'a> {
+    pub glb: Vec<u8>,
+    pub report: AssetReport,
+    pub parts: Vec<ExportedPart<'a>>,
     /// Spatial highlight regions for marked features that missed tolerance (drawn automatically by
     /// [`GameAsset::preview`] when `opts.highlights` is empty).
-    pub missed_highlights: Vec<MeshHighlight, Alloc<'a>>,
+    pub missed_highlights: Vec<MeshHighlight>,
     /// [`GameAsset::preview_fidelity`] draws missed features in crimson, passing features
     /// in cyan and unsettled features in amber.
-    pub all_highlights: Vec<MeshHighlight, Alloc<'a>>,
+    pub all_highlights: Vec<MeshHighlight>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for GameAssetData<'a> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { glb, report, parts, missed_highlights, all_highlights } = self;
+        glb.drop_with(alloc);
+        report.drop_with(alloc);
+        parts.drop_with(alloc);
+        missed_highlights.drop_with(alloc);
+        all_highlights.drop_with(alloc);
+    }
 }
 
 /// Distinct, colorblind-friendly deterministic palette for [`GameAsset::preview_part_colors`].
@@ -1121,7 +1146,8 @@ impl GameAsset<'_> {
         materials: &[Material<'_>],
         sockets: &[PartSocket<'_>],
         opts: FlecsOpts<'p, '_, '_>,
-    ) -> Result<Vec<u8, Alloc<'p>>, ModelError> {
+    ) -> Result<Owned<'p, Vec<u8>>, ModelError> {
+        let alloc = opts.alloc;
         let s = opts.scratch;
         let names = unique_part_index(&self.parts, |p| p.name, s)?;
         if sockets.iter().any(|ps| for_part(&names, ps.part).is_empty()) {
@@ -1180,11 +1206,12 @@ impl GameAsset<'_> {
         }
         let palette = self.baked_palette(materials, s)?;
         let scene = blaze_cad_out::Scene { parts: &nodes, materials: palette.as_deref().unwrap_or(materials), .. };
-        blaze_cad_out::flecs::flecs_prefab_with_aux_meshes(&scene, opts, |i| {
+        let bytes = blaze_cad_out::flecs::flecs_prefab_with_aux_meshes(&scene, opts, |i| {
             // The paired lengths were checked above. Any invalid callback index must
             // overflow the writer's checked mesh count, never emit a partial prefab.
             self.report.parts.get(i).map_or((u32::MAX, 1), |report| (report.lod_count, report.collider_hulls))
-        }).map_err(ModelError::Flecs)
+        }).map_err(ModelError::Flecs)?;
+        Ok(Owned::new(bytes, alloc))
     }
 
     /// Render a preview using the **actual exported meshes** tinted with one distinct colour per
@@ -1226,21 +1253,8 @@ pub fn allocate_budgets<'a>(
     total_budget: u32,
     min_part_triangles: u32,
     alloc: Alloc<'a>,
-) -> Result<Vec<u32, Alloc<'a>>, ModelError> {
-    allocate_budgets_in(
-        inputs, total_budget, min_part_triangles, Vec::new_in(alloc), Vec::try_reserve, Vec::try_push,
-    )
-}
-
-// Write directly into the public result or the guarded export scratch buffer.
-fn allocate_budgets_in<V: core::ops::DerefMut<Target = [u32]>>(
-    inputs: &[BudgetInput],
-    total_budget: u32,
-    min_part_triangles: u32,
-    mut out: V,
-    reserve: impl Fn(&mut V, usize) -> Result<(), blaze_own::AllocFailure>,
-    push: impl Fn(&mut V, u32) -> Result<(), blaze_own::Refused<u32>>,
-) -> Result<V, ModelError> {
+) -> Result<Vec<u32>, ModelError> {
+    let mut out = VecGuard::new(alloc);
     let n = inputs.len();
     if u32::try_from(n).is_err() {
         return Err(ModelError::TooManyParts { most: u32::MAX });
@@ -1248,23 +1262,23 @@ fn allocate_budgets_in<V: core::ops::DerefMut<Target = [u32]>>(
     if inputs.iter().any(|inp| !inp.weight.is_finite() || inp.weight <= 0.0) {
         return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite and positive" });
     }
-    reserve(&mut out, n).map_err(crate::allocation("budget allocation"))?;
+    out.try_reserve(n).map_err(crate::allocation("budget allocation"))?;
 
     let mut fixed_sum = 0u64;
     let mut auto_natural_sum = 0u64;
     for inp in inputs {
         if let Some(cap) = inp.explicit_cap {
             let take = inp.natural_triangles.min(cap);
-            push(&mut out, take).map_err(crate::push_failure("budget allocation"))?;
+            out.try_push(take).map_err(crate::push_failure("budget allocation"))?;
             fixed_sum += u64::from(take);
         } else {
-            push(&mut out, inp.natural_triangles).map_err(crate::push_failure("budget allocation"))?;
+            out.try_push(inp.natural_triangles).map_err(crate::push_failure("budget allocation"))?;
             auto_natural_sum += u64::from(inp.natural_triangles);
         }
     }
 
     if fixed_sum + auto_natural_sum <= u64::from(total_budget) {
-        return Ok(out);
+        return Ok(out.into_vec());
     }
 
     let remaining = total_budget.saturating_sub(u32::try_from(fixed_sum).unwrap_or(u32::MAX));
@@ -1347,7 +1361,7 @@ fn allocate_budgets_in<V: core::ops::DerefMut<Target = [u32]>>(
             break;
         }
     }
-    Ok(out)
+    Ok(out.into_vec())
 }
 
 // Keep source order within each part, including overlapping decals and region rules.
@@ -1451,13 +1465,13 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         function: "build_game_asset", arg: "features", accepted: "a count representable by u32",
     }))?;
     let names = unique_part_index(parts, |p| p.name, s)?;
-    let mut feature_names = BTreeSet::new_in(s);
+    let mut feature_names = LinearGuard::new(BTreeSet::new(), |set| set.drop_with(s));
     for pf in o.features {
         if !plant.has(PublishPlant::IgnoreUnknownFeaturePart) && for_part(&names, pf.part).is_empty() {
             return Err(ModelError::UnknownFeaturePart { part: pf.part, feature: pf.target.name });
         }
         validate_feature_target(pf.part, &pf.target)?;
-        if !feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name)))
+        if !(with alloc = s { feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name))) })
             .map_err(crate::push_failure("asset feature names"))?
         {
             return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
@@ -1472,9 +1486,9 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             return Err(ModelError::Argument { function: "build_game_asset", arg, accepted: "an existing part name" });
         }
     }
-    let mut finishes = BTreeSet::new_in(s);
+    let mut finishes = LinearGuard::new(BTreeSet::new(), |set| set.drop_with(s));
     for fa in o.finishes {
-        finishes.try_insert(fa.role.0).map_err(crate::push_failure("asset finish roles"))?;
+        (with alloc = s { finishes.try_insert(fa.role.0) }).map_err(crate::push_failure("asset finish roles"))?;
     }
     let cos_crease = o.cos_crease.unwrap_or_else(|| o.preset.default_cos_crease());
     if !(-1.0..=1.0).contains(&cos_crease) {
@@ -1600,9 +1614,10 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     // the Phase-1 result (50–100× faster than restarting from raw meshed triangles while
     // keeping a sound triangle-inequality Hausdorff bound and hard-pinning `Pinned` features).
     let allocated = match o.total_budget {
-        Some(TriangleBudget(total)) => Some(allocate_budgets_in(
-            &budget_inputs, total, o.min_part_triangles, VecGuard::new(s), VecGuard::try_reserve, VecGuard::try_push,
-        )?),
+        Some(TriangleBudget(total)) => Some(LinearGuard::new(
+            allocate_budgets(&budget_inputs, total, o.min_part_triangles, s)?,
+            |caps| caps.drop_with(s),
+        )),
         None => None,
     };
     if let Some(ref alloc_caps) = allocated {
@@ -1646,7 +1661,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
 
     // Stage 4 & 5: GPU optimization, LODs, colliders, topology, per-part & per-feature fidelity
     // checks, and preview highlight collection.
-    let mut exported_parts: Vec<ExportedPart<'a>, Alloc<'a>> = Vec::new_in(o.alloc);
+    let mut exported_parts: VecGuard<'a, ExportedPart<'a>> = VecGuard::new(o.alloc);
     exported_parts.try_reserve(parts.len()).map_err(crate::allocation("asset exported parts"))?;
 
     let mut ready_lods: VecGuard<'_, ReadyLod<'_>> = VecGuard::new(s);
@@ -1657,12 +1672,12 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     let mut hull_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
     hull_ranges.try_reserve(parts.len()).map_err(crate::allocation("asset hull ranges"))?;
 
-    let mut part_reports: Vec<PartReport, Alloc<'a>> = Vec::new_in(o.alloc);
+    let mut part_reports: VecGuard<'a, PartReport> = VecGuard::new(o.alloc);
     part_reports.try_reserve(parts.len()).map_err(crate::allocation("asset part reports"))?;
 
-    let mut feature_reports: Vec<PartFeatureReport, Alloc<'a>> = Vec::new_in(o.alloc);
-    let mut missed_highlights: Vec<MeshHighlight, Alloc<'a>> = Vec::new_in(o.alloc);
-    let mut all_highlights: Vec<MeshHighlight, Alloc<'a>> = Vec::new_in(o.alloc);
+    let mut feature_reports: VecGuard<'a, PartFeatureReport> = VecGuard::new(o.alloc);
+    let mut missed_highlights: VecGuard<'a, MeshHighlight> = VecGuard::new(o.alloc);
+    let mut all_highlights: VecGuard<'a, MeshHighlight> = VecGuard::new(o.alloc);
 
     let mut total_meshed = 0u64;
     let mut total_written = 0u64;
@@ -1897,6 +1912,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 },
                 s,
             )?;
+            let rep = LinearGuard::new(rep, |report| report.drop_with(s));
             let fc = rep.checked;
             if !matches!(fc.verdict, Verdict::Pass) {
                 all_fidelity_ok = false;
@@ -2059,6 +2075,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             .map_err(ModelError::Glb)?
     };
 
+    let glb_bytes = LinearGuard::new(glb_bytes, |bytes| bytes.drop_with(o.alloc));
     drop(nodes);
 
     let total_budget_u32 = o.total_budget.map(|b| b.0);
@@ -2066,21 +2083,22 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         all_budgets_ok = false;
     }
 
-    let checked_features = u32::try_from(feature_reports.len()).unwrap_or(u32::MAX);
+    let checked_features = u32::try_from(feature_reports.len()).map_err(mesh_range)?;
     let passed_features = u32::try_from(
         feature_reports
             .iter()
             .filter(|pf| matches!(pf.report.verdict, Verdict::Pass))
             .count(),
     )
-    .unwrap_or(u32::MAX);
+    .map_err(mesh_range)?;
     if checked_features != requested_features || passed_features != requested_features {
         all_fidelity_ok = false;
     }
 
+    let glb_len = u64::try_from(glb_bytes.len()).map_err(mesh_range)?;
     let report = AssetReport {
-        parts: part_reports,
-        features: feature_reports,
+        parts: part_reports.into_vec(),
+        features: feature_reports.into_vec(),
         requested_features,
         checked_features,
         passed_features,
@@ -2088,10 +2106,17 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         total_written,
         total_vertices,
         total_budget: total_budget_u32,
-        glb_bytes: u64::try_from(glb_bytes.len()).map_err(mesh_range)?,
+        glb_bytes: glb_len,
         budget_passed: all_budgets_ok,
         fidelity_passed: all_fidelity_ok,
     };
 
-    Ok(GameAsset { glb: glb_bytes, report, parts: exported_parts, missed_highlights, all_highlights })
+    let data = GameAssetData {
+        glb: LinearGuard::dismiss(glb_bytes),
+        report,
+        parts: exported_parts.into_vec(),
+        missed_highlights: missed_highlights.into_vec(),
+        all_highlights: all_highlights.into_vec(),
+    };
+    Ok(Owned::new(data, o.alloc))
 }

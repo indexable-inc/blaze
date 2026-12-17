@@ -8,7 +8,7 @@
 #![blaze::sans_io]
 
 use blaze_math::Vec3;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 use blaze_units::Length;
 
 use crate::error::{CadError, NodeKind, Value, positive};
@@ -105,7 +105,7 @@ fn bishop_frames<'a>(
     up_hint: Vec3,
     alloc: Alloc<'a>,
     sample: impl Fn(u32, f64) -> Result<(Vec3, Option<Vec3>), CadError>,
-) -> Result<Vec<SweepFrame, Alloc<'a>>, CadError> {
+) -> Result<Vec<SweepFrame>, CadError> {
     check_samples(samples)?;
     positive(NodeKind::Nurbs, None, "width", width)?;
     positive(NodeKind::Nurbs, None, "depth", depth)?;
@@ -117,7 +117,7 @@ fn bishop_frames<'a>(
     let Ok(cap) = usize::try_from(samples) else {
         return Err(bad("samples", Value::Count(u64::from(samples)), "fits in usize"));
     };
-    let mut out = Vec::try_with_capacity_in(cap, alloc)?;
+    let mut out = with alloc = alloc { crate::work_vec(cap)? };
     let denom = f64::from(samples - 1);
     let (mut p, first) = sample(0, denom)?;
     let mut t = first.ok_or_else(|| bad("control_points", Value::Count(0), "non-degenerate curve tangent"))?;
@@ -130,15 +130,15 @@ fn bishop_frames<'a>(
             p = next;
             t = tan;
         }
-        out.push(SweepFrame {
+        with alloc = alloc { out.try_push(SweepFrame {
             point: vec3_to_length3(p),
             tangent: t.to_array(),
             normal: n.to_array(),
             width,
             depth,
-        });
+        }).map_err(|refused| refused.why)? };
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// A 3D cubic Bézier curve defined by four control points in `blaze_units::Length`.
@@ -222,6 +222,7 @@ impl BezierCurve3 {
 
     /// Samples `samples` (`>= 2`) twist-free Rotation-Minimizing (Bishop) [`SweepFrame`]s along
     /// the Bézier curve, ready to pass straight into [`crate::Graph::sweep_frames`].
+    /// Release the returned vector with `drop_with(alloc)`.
     pub fn sample_bishop_frames<'a>(
         &self,
         samples: u32,
@@ -229,7 +230,7 @@ impl BezierCurve3 {
         depth: Length,
         up_hint: Vec3,
         alloc: Alloc<'a>,
-    ) -> Result<Vec<SweepFrame, Alloc<'a>>, CadError> {
+    ) -> Result<Vec<SweepFrame>, CadError> {
         bishop_frames(samples, width, depth, up_hint, alloc, |k, denom| {
             let t = f64::from(k) / denom;
             Ok((self.eval(t), self.tangent(t)))
@@ -262,11 +263,12 @@ fn knot_count(n: usize, degree: usize) -> Result<usize, CadError> {
 
 /// Builds an open clamped uniform knot vector of length `num_ctrl + degree + 1` on `[0.0, 1.0]`.
 /// Generated knot vectors are limited to 2^20 knots (8 MiB).
+/// Release the returned vector with `drop_with(alloc)`.
 pub fn clamped_uniform_knots<'a>(
     num_ctrl: usize,
     degree: usize,
     alloc: Alloc<'a>,
-) -> Result<Vec<f64, Alloc<'a>>, CadError> {
+) -> Result<Vec<f64>, CadError> {
     if degree == 0 || degree > MAX_NURBS_DEGREE {
         let d = u64::try_from(degree).unwrap_or(u64::MAX);
         return Err(bad("degree", Value::Count(d), "1 to MAX_NURBS_DEGREE"));
@@ -282,17 +284,17 @@ pub fn clamped_uniform_knots<'a>(
     let Ok(interior) = u32::try_from(num_ctrl - degree) else {
         return Err(bad("num_ctrl", Value::Count(crate::wide(num_ctrl)), "span count fits in u32"));
     };
-    let mut knots: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(m, alloc)?;
+    let mut knots = with alloc = alloc { crate::work_vec(m)? };
     for _ in 0..=degree {
-        knots.push(0.0);
+        with alloc = alloc { knots.try_push(0.0).map_err(|refused| refused.why)? };
     }
     for step in 1..interior {
-        knots.push(f64::from(step) / f64::from(interior));
+        with alloc = alloc { knots.try_push(f64::from(step) / f64::from(interior)).map_err(|refused| refused.why)? };
     }
     for _ in 0..=degree {
-        knots.push(1.0);
+        with alloc = alloc { knots.try_push(1.0).map_err(|refused| refused.why)? };
     }
-    Ok(knots)
+    Ok(LinearGuard::dismiss(knots))
 }
 
 impl<'s> NurbsCurve3<'s> {
@@ -499,6 +501,7 @@ impl<'s> NurbsCurve3<'s> {
 
     /// Samples `samples` (`>= 2`) twist-free Rotation-Minimizing (Bishop) [`SweepFrame`]s along
     /// the NURBS curve, ready to pass directly into [`crate::Graph::sweep_frames`].
+    /// Release the returned vector with `drop_with(alloc)`.
     pub fn sample_bishop_frames<'a>(
         &self,
         samples: u32,
@@ -506,7 +509,7 @@ impl<'s> NurbsCurve3<'s> {
         depth: Length,
         up_hint: Vec3,
         alloc: Alloc<'a>,
-    ) -> Result<Vec<SweepFrame, Alloc<'a>>, CadError> {
+    ) -> Result<Vec<SweepFrame>, CadError> {
         let (u_min, u_max) = self.domain()?;
         bishop_frames(samples, width, depth, up_hint, alloc, |k, denom| {
             if k == 0 {
@@ -526,12 +529,13 @@ impl<'s> NurbsCurve3<'s> {
     ///
     /// `value_axis`: `0` reads `x` (e.g. `side_rail` / `center_x_rail`), `1` reads `y` (e.g.
     /// `ridge_rail` / `center_y_rail`).
+    /// Release the returned vector with `drop_with(alloc)`.
     pub fn sample_guide_rail<'a>(
         &self,
         samples: u32,
         value_axis: usize,
         alloc: Alloc<'a>,
-    ) -> Result<Vec<RailPoint, Alloc<'a>>, CadError> {
+    ) -> Result<Vec<RailPoint>, CadError> {
         let (u_min, u_max) = self.domain()?;
         check_samples(samples)?;
         if value_axis > 1 {
@@ -541,7 +545,7 @@ impl<'s> NurbsCurve3<'s> {
         let Ok(cap) = usize::try_from(samples) else {
             return Err(bad("samples", Value::Count(u64::from(samples)), "fits in usize"));
         };
-        let mut out: Vec<RailPoint, Alloc<'a>> = Vec::try_with_capacity_in(cap, alloc)?;
+        let mut out = with alloc = alloc { crate::work_vec(cap)? };
         let denom = f64::from(samples - 1);
         let mut prev_z = i64::MIN;
         for k in 0..samples {
@@ -563,12 +567,12 @@ impl<'s> NurbsCurve3<'s> {
             } else {
                 None
             };
-            out.push(RailPoint {
+            with alloc = alloc { out.try_push(RailPoint {
                 z: z_len,
                 value: Length::nm(snap_nm(val_m)),
                 tangent,
-            });
+            }).map_err(|refused| refused.why)? };
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }

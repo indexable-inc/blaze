@@ -112,6 +112,32 @@
         "crates/blaze-cad-out/src/tests.rs",
         "crates/blaze-cad-out/src/threemf.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Move CAD import records and writer outputs to cap containers and explicit release.",
+      "mechanism": "glb, glb_planted, glb_textured, glb_textured_planted, glb_textured_with_alpha, flecs_prefab, flecs_prefab_planted, flecs_prefab_with_aux_meshes, stl, stl_planted, summary, summary_planted, svg, svg_planted, png_planted, obj, obj_verified, step, step_mesh, step_primitive, threemf, threemf_mesh and blueprint return cap::Vec<u8>. Bytes borrows guarded output. read_obj, read_stl, read_stl_binary, read_stl_ascii, decode_png, read_glb and read_glb_with_materials return linear LoadedObj, LoadedStl, DecodedPng, LoadedGlb and GlbWithMaterials. LoadedPart, LoadedImage and LoadedMaterial release nested vectors and names, including refused pushes. DropWith and LinearGuard cover Bin, Children, JDoc, weld inputs, OBJ name maps, mesh spots, components, quantized positions, and test outputs including unexpected successes. No production panic, assertion, unwrap, expect or infallible growth site found to convert. Removed test numeric casts and wildcard error mappings.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/io_tests.rs",
+        "crates/blaze-cad-out/src/lib.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/scene.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/stl.rs",
+        "crates/blaze-cad-out/src/stl_read.rs",
+        "crates/blaze-cad-out/src/summary.rs",
+        "crates/blaze-cad-out/src/svg.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ]
     }
   ],
   "open": [
@@ -132,6 +158,19 @@
         "crates/blaze-cad-out/src/obj.rs"
       ],
       "blocked_by": null
+    },
+    {
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "png retains its stored-allocator byte result for the benchmark. Codec buffers still pass through the legacy vector required by blaze-deflate.",
+      "files": [
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/threemf.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/io_tests.rs"
+      ],
+      "blocked_by": "Multi-crate whole-port. crates/blaze-cad-out/examples/cost.rs:54 calls png and cannot release a linear result. crates/blaze-deflate/src/lib.rs:67,79,117,141 require &mut Vec<u8, B> in deflate, zlib, inflate and unzlib. Callers are threemf::write_deterministic_zip, png::write_png, png::decode_png, tests::decode_png_oracle, tests::craft_png_with_filters and io_tests::parse_and_verify_zip."
     }
   ],
   "placement": {
@@ -153,6 +192,7 @@
     "H279 Reviewed mesh geometry, welding, quantization and blaze-own APIs. No source changes. Static review only. No builds or tests ran.",
     "H326 (#4160) Checked scene, mesh and wire access, bounded metadata reservations, validated GLB alignment and replaced narrowing conversions across import and export. Six-rule static audit only. No builds or tests ran.",
     "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran.",
-    "H364 Static review only, no builds or tests. No macro_rules! or allow attributes in src. No production wildcard map_err, let _ bindings or as casts."
+    "H364 Static review only, no builds or tests. No macro_rules! or allow attributes in src. No production wildcard map_err, let _ bindings or as casts.",
+    "H399 static source and call-site inspection only. No build, compiler check or test run. No blaze-std dependency. Pack 1–4 WireSlice for binary reads, Depth for JSON and finite floats for geometry await dependency wiring that avoids the optional blaze-std CAD facade cycle."
   ]
 }

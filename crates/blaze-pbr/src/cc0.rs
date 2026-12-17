@@ -7,7 +7,7 @@
 #![blaze::sans_io]
 
 use blaze_math::{Vec3, cos, sin, sqrt};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
 use crate::brdf::unit;
 use crate::texture::{OwnedTexture, TextureView, fbm3, hash2};
@@ -47,14 +47,40 @@ impl<'a> Cc0PackView<'a> {
     };
 }
 
-/// Owned deterministic tileable PBR texture pack (ready to embed into `.glb` via `ImageData::Rgba8`
-/// or pass directly to `blaze-cad-picture` via [`SynthesizedPack::view`]).
+/// Three maps sharing one allocator. A 4096² RGBA8 map fits a compact vector.
+#[blaze::linear]
 #[derive(Debug)]
-pub struct SynthesizedPack<'a> {
-    pub albedo: OwnedTexture<'a>,
-    pub normal: OwnedTexture<'a>,
+pub struct PackTextures {
+    pub albedo: OwnedTexture,
+    pub normal: OwnedTexture,
     /// glTF 2.0 packed ORM: `R = AO`, `G = Roughness`, `B = Metallic`, `A = 255`.
-    pub orm: OwnedTexture<'a>,
+    pub orm: OwnedTexture,
+}
+
+impl<'a> DropWith<Alloc<'a>> for PackTextures {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        (self.albedo, (self.normal, self.orm)).drop_with(alloc);
+    }
+}
+
+/// Owned tileable PBR textures. A single guard releases all maps when the pack
+/// leaves scope. Borrowed field access keeps the maps paired with their allocator.
+pub struct SynthesizedPack<'a>(
+    LinearGuard<(PackTextures, Alloc<'a>), for<'b> fn((PackTextures, Alloc<'b>))>,
+);
+
+impl core::ops::Deref for SynthesizedPack<'_> {
+    type Target = PackTextures;
+
+    fn deref(&self) -> &PackTextures {
+        &self.0.0
+    }
+}
+
+impl core::fmt::Debug for SynthesizedPack<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&**self, f)
+    }
 }
 
 impl<'a> SynthesizedPack<'a> {
@@ -204,9 +230,18 @@ pub fn synthesize_cc0_pack<'a>(
         with alloc = scratch { cap::Vec::<f64>::try_with_capacity(n) }?,
         move |v| v.drop_with(scratch),
     );
-    let mut albedo_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
-    let mut orm_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
-    let mut normal_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
+    fn release(#[blaze::consumes] (maps, alloc): (PackTextures, Alloc<'_>)) {
+        maps.drop_with(alloc);
+    }
+    let empty = || OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() };
+    let maps = PackTextures { albedo: empty(), normal: empty(), orm: empty() };
+    let mut pack = SynthesizedPack(LinearGuard::new((maps, alloc), release));
+    let maps = &mut pack.0.0;
+    with alloc = alloc {
+        maps.albedo.pixels.try_reserve_exact(rgba_bytes)?;
+        maps.orm.pixels.try_reserve_exact(rgba_bytes)?;
+        maps.normal.pixels.try_reserve_exact(rgba_bytes)?;
+    }
 
     let scale = f64::from(resolution);
     let inv_res = 1.0 / scale;
@@ -218,15 +253,12 @@ pub fn synthesize_cc0_pack<'a>(
             let s = eval_procedural_sample(kind, u, v);
             with alloc = scratch { height.try_push(s.height) }.map_err(|r| r.why)?;
 
-            for channel in s.albedo {
-                albedo_px.try_push(quantize_u8(linear_to_srgb(channel))).map_err(|r| r.why)?;
+            let [r, g, b] = s.albedo.map(|channel| quantize_u8(linear_to_srgb(channel)));
+            let orm = [quantize_u8(s.ao), quantize_u8(s.roughness), quantize_u8(s.metallic), 255];
+            with alloc = alloc {
+                maps.albedo.pixels.try_extend_from_slice(&[r, g, b, 255])?;
+                maps.orm.pixels.try_extend_from_slice(&orm)?;
             }
-            albedo_px.try_push(255).map_err(|r| r.why)?;
-
-            orm_px.try_push(quantize_u8(s.ao)).map_err(|r| r.why)?;
-            orm_px.try_push(quantize_u8(s.roughness)).map_err(|r| r.why)?;
-            orm_px.try_push(quantize_u8(s.metallic)).map_err(|r| r.why)?;
-            orm_px.try_push(255).map_err(|r| r.why)?;
         }
     }
 
@@ -260,18 +292,12 @@ pub fn synthesize_cc0_pack<'a>(
             let ny = -dh_dy;
             let nz = 1.0;
             let inv = 1.0 / sqrt(nx * nx + ny * ny + nz * nz);
-            normal_px.try_push(quantize_u8(nx * inv * 0.5 + 0.5)).map_err(|r| r.why)?;
-            normal_px.try_push(quantize_u8(ny * inv * 0.5 + 0.5)).map_err(|r| r.why)?;
-            normal_px.try_push(quantize_u8(nz * inv * 0.5 + 0.5)).map_err(|r| r.why)?;
-            normal_px.try_push(255).map_err(|r| r.why)?;
+            let [r, g, b] = [nx, ny, nz].map(|v| quantize_u8(v * inv * 0.5 + 0.5));
+            with alloc = alloc { maps.normal.pixels.try_extend_from_slice(&[r, g, b, 255]) }?;
         }
     }
 
-    Ok(SynthesizedPack {
-        albedo: OwnedTexture { width: resolution, height: resolution, pixels: albedo_px },
-        normal: OwnedTexture { width: resolution, height: resolution, pixels: normal_px },
-        orm: OwnedTexture { width: resolution, height: resolution, pixels: orm_px },
-    })
+    Ok(pack)
 }
 
 struct Sample {

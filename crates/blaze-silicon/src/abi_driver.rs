@@ -19,6 +19,8 @@
 //!   out-of-range/misaligned `GpuAddr`s, exhausted wave budgets, and non-macOS hosts return typed
 //!   [`SiliconError`]s.
 
+use bstd::safety::Align;
+
 use crate::abi::{
     BarrierCmd, FrameAllocError, GpuAddr, GpuFrameAlloc, PipelineKey, Pod, RootPtr, UnifiedCmd,
     UnifiedCmdBuf,
@@ -27,7 +29,7 @@ use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{MetalBuffer, MetalDevice, MetalDispatchTiming, MetalKernel};
 
 #[cfg(target_os = "macos")]
-use crate::objc::{self, AutoreleasePool, Encoder, Id, MtlSize, msg0, msg1, msg2, msg3, release, sel};
+use crate::objc::{self, AutoreleasePool, Encoder, Id, MtlSize, OwnedId, msg0, msg1, msg2, msg3, sel};
 
 /// `MTLBarrierScopeBuffers` (`1 << 0`) from `<Metal/MTLCommandEncoder.h>`.
 pub const MTL_BARRIER_SCOPE_BUFFERS: usize = 1 << 0;
@@ -45,20 +47,6 @@ pub const MAX_TIMELINE_COUNTERS: usize = 16;
 /// `MTLResourceUsageRead | MTLResourceUsageWrite` (`1 | 2`).
 #[cfg(target_os = "macos")]
 const MTL_RESOURCE_USAGE_READ_WRITE: usize = 1 | 2;
-
-/// RAII guard for a (+1) retained `MTLSharedEvent` handle on macOS.
-#[cfg(target_os = "macos")]
-struct OwnedEvent(Id);
-
-#[cfg(target_os = "macos")]
-impl Drop for OwnedEvent {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `OwnedEvent` exclusively owns a (+1) retained `id<MTLSharedEvent>`.
-            unsafe { release(self.0) };
-        }
-    }
-}
 
 /// Converts a [`FrameAllocError`] into a descriptive [`SiliconError`] without `core::fmt`.
 fn map_frame_alloc_error(err: FrameAllocError) -> SiliconError {
@@ -453,7 +441,7 @@ pub fn resolve_root_offset(
         msg.push_usize(frame_len_bytes);
         return Err(SiliconError::InvalidArgument(msg));
     }
-    if offset % 4 != 0 {
+    if !Align::new(4).is_some_and(|alignment| alignment.is_aligned(offset)) {
         let mut msg = ErrorMsg::from_str_trunc("root offset ");
         msg.push_usize(offset);
         msg.push_str(" is not 4-byte aligned for Metal buffer(0) binding");
@@ -919,7 +907,7 @@ impl MetalDevice {
             )));
         }
 
-        let mut shared_events: [Option<(GpuAddr, OwnedEvent)>; MAX_TIMELINE_COUNTERS] =
+        let mut shared_events: [Option<(GpuAddr, OwnedId)>; MAX_TIMELINE_COUNTERS] =
             core::array::from_fn(|_| None);
         let mut event_count = 0usize;
         let mut active_enc: Option<Encoder> = None;
@@ -1009,7 +997,7 @@ impl MetalDevice {
         };
 
         let get_or_create_event = |counter_addr: GpuAddr,
-                                   shared_events: &mut [Option<(GpuAddr, OwnedEvent)>;
+                                   shared_events: &mut [Option<(GpuAddr, OwnedId)>;
                                             MAX_TIMELINE_COUNTERS],
                                    event_count: &mut usize|
          -> Result<Id, SiliconError> {
@@ -1032,7 +1020,7 @@ impl MetalDevice {
                     "MTLDevice::newSharedEvent returned nil",
                 )));
             }
-            *dest_slot = Some((counter_addr, OwnedEvent(raw_ev)));
+            *dest_slot = Some((counter_addr, OwnedId(raw_ev)));
             *event_count += 1;
             Ok(raw_ev)
         };

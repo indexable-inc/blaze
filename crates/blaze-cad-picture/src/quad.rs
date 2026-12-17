@@ -163,7 +163,7 @@ fn apply_ink_overlay(
             let n = if d.is_finite() {
                 let (origin, dir) = cam.ray(px, py);
                 let hit_p = origin + dir * d;
-                let (_, g) = eval_grad(tape, hit_p, &mut sc);
+                let (_, g) = eval_grad(tape, hit_p, &mut sc)?;
                 g.normalized()
             } else {
                 None
@@ -222,7 +222,7 @@ fn apply_ink_overlay(
             if edge_strength > 0.0 {
                 let a = (edge_strength * ink_alpha_base).clamp(0.0, 1.0);
                 let off = idx.saturating_mul(4);
-                if let Some([r, g, b, opacity]) = pic.pixels.get_mut(off..off.saturating_add(4)) {
+                if let Some([r, g, b, opacity]) = pic.buffers.0.pixels.get_mut(off..off.saturating_add(4)) {
                     let r0 = f64::from(*r) / 255.0;
                     let g0 = f64::from(*g) / 255.0;
                     let b0 = f64::from(*b) / 255.0;

@@ -111,47 +111,59 @@ fn exercise_buffer_exclusion(mut buffer: MetalBuffer, other: MetalBuffer) {
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn portable_shared_mapping_exclusion() {
-    exercise_buffer_exclusion(MetalBuffer::test_buffer(), MetalBuffer::test_buffer());
+fn portable_shared_mapping_exclusion() -> Result<(), SiliconError> {
+    exercise_buffer_exclusion(MetalBuffer::test_buffer()?, MetalBuffer::test_buffer()?);
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn async_command_refuses_unscoped_read() {
-    let buffer = MetalBuffer::test_buffer();
+fn async_command_refuses_unscoped_read() -> Result<(), SiliconError> {
+    let buffer = MetalBuffer::test_buffer()?;
     let mut command = AsyncLeases::new();
-    command.bind(&buffer).expect("bind for GPU read exclusion");
+    command.bind(&buffer)?;
     assert!(buffer.try_as_slice::<u32>().is_err());
     assert!(buffer.as_slice::<u32>().is_empty());
     assert!(buffer.borrow_slice::<u32>().is_empty());
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn async_command_refuses_unscoped_write() {
-    let mut buffer = MetalBuffer::test_buffer();
+fn async_command_refuses_unscoped_write() -> Result<(), SiliconError> {
+    let mut buffer = MetalBuffer::test_buffer()?;
     let mut command = AsyncLeases::new();
-    command.bind(&buffer).expect("bind for GPU write exclusion");
+    command.bind(&buffer)?;
     assert!(buffer.try_as_mut_slice::<u32>().is_err());
     assert!(buffer.as_mut_slice::<u32>().is_empty());
     assert!(buffer.borrow_mut_slice::<u32>().is_empty());
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn command_capacity_fails_without_partial_registration() {
-    let buffers: [MetalBuffer; crate::metal::COMMAND_BUFFERS + 1] =
-        core::array::from_fn(|_| MetalBuffer::test_buffer());
-    let mut pending = AsyncLeases::new();
-    for buffer in &buffers[..crate::metal::COMMAND_BUFFERS] {
-        pending.bind(buffer).expect("fill command buffer capacity");
+fn command_capacity_fails_without_partial_registration() -> Result<(), SiliconError> {
+    let mut buffers = bstd::vec::FixedVec::<MetalBuffer, { crate::metal::COMMAND_BUFFERS }>::new();
+    for _slot in 0..crate::metal::COMMAND_BUFFERS {
+        buffers.push(MetalBuffer::test_buffer()?).map_err(|full| {
+            SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!("{full}")))
+        })?;
     }
-    pending.bind(&buffers[0]).expect("rebind at capacity");
-    let extra = &buffers[crate::metal::COMMAND_BUFFERS];
-    assert!(matches!(pending.bind(extra), Err(SiliconError::MetalBufferFailed(_))));
+    let buffers = buffers.as_slice();
+    let mut pending = AsyncLeases::new();
+    for buffer in buffers {
+        pending.bind(buffer)?;
+    }
+    let first = buffers.first().ok_or_else(|| {
+        SiliconError::MetalBufferFailed(ErrorMsg::from_str_trunc("empty lease table"))
+    })?;
+    pending.bind(first)?;
+    let extra = MetalBuffer::test_buffer()?;
+    assert!(matches!(pending.bind(&extra), Err(SiliconError::MetalBufferFailed(_))));
     assert!(!extra.is_gpu_in_flight());
     drop(pending);
     assert!(buffers.iter().all(|buffer| !buffer.is_gpu_in_flight()));
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1478,20 +1490,22 @@ mod hardware {
         AccelStruct, Backend, DispatchEncoder, Gpu, GpuBackend, GpuBuf, GpuDispatchNeed,
         GpuDispatchStatus, GpuError, GpuLimits, MemoryKind, SafeKernelDesc, SafeKernelRef,
     };
+    use bstd::int::{Cast, idx};
     use bstd::machine::{Handler, Perform};
     use core::mem::size_of;
 
     use super::{ErrorMsg, MetalLanguageVersion, MetalPipelineCache};
     use crate::{MetalBackendConfig, MetalGpuBackend, MetalKernelSpec, SiliconHost, objc};
 
-    const ELEMENTS: u16 = 4096;
-    const LEN: usize = ELEMENTS as usize;
+    const ELEMENTS: u32 = 4096;
+    const LEN: usize = idx(ELEMENTS);
     const THREADS: u32 = 64;
-    const GRID: [u32; 3] = [ELEMENTS as u32 / THREADS, 1, 1];
+    const GROUPS: u32 = ELEMENTS / THREADS;
+    const GRID: [u32; 3] = [GROUPS, 1, 1];
     const FUEL_PER_GROUP: u64 = 10;
-    const FUEL: u64 = GRID[0] as u64 * FUEL_PER_GROUP;
+    const FUEL: u64 = Cast::<u32, u64>::widen(GROUPS) * FUEL_PER_GROUP;
     const HOST_BYTES: usize = LEN * size_of::<f32>();
-    const BUFFER_BYTES: u64 = HOST_BYTES as u64;
+    const BUFFER_BYTES: u64 = Cast::<usize, u64>::widen(HOST_BYTES);
     const KERNEL_ID: u128 = 0x0053_4158_5059;
     const CERT: [u8; 32] = [0xA5; 32];
     const SCHEMA: u128 = 0xA11C_E001;

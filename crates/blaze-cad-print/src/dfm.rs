@@ -403,6 +403,8 @@ pub fn audit_dfm_planted(
             },
             Some(v),
         ),
+        // An interrupted verification says nothing about whether the mesh is watertight.
+        Err(Defect::Alloc(error)) => return Err(PrintError::Alloc(error)),
         Err(d) => (
             WatertightCheck { severity: DfmSeverity::Fail, watertight: false, components: 0, defect: Some(d) },
             None,

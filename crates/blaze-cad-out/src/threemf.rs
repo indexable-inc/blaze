@@ -20,12 +20,12 @@ use blaze_cad_mesh::Verified;
 use blaze_cad_mesh::geom::wide;
 use blaze_deflate::{DeflateError, Level, crc32, deflate};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
 use crate::Limits;
 use crate::scene::Matrix;
-use crate::sink::{ScratchBytes, canon, xml_escape};
+use crate::sink::{Bytes, canon, xml_escape};
 
 const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
@@ -153,7 +153,7 @@ impl From<AllocFailure> for ThreeMfError {
 pub fn threemf_mesh<'a>(
     mesh: &Verified<'_>,
     opts: ThreeMfOpts<'a, '_, '_>,
-) -> Result<Vec<u8, Alloc<'a>>, ThreeMfError> {
+) -> Result<Vec<u8>, ThreeMfError> {
     let parts = [ThreeMfPart {
         name: if opts.title.is_empty() { "part" } else { opts.title },
         mesh,
@@ -168,7 +168,7 @@ pub fn threemf_mesh<'a>(
 pub fn threemf<'a>(
     parts: &[ThreeMfPart<'_>],
     opts: ThreeMfOpts<'a, '_, '_>,
-) -> Result<Vec<u8, Alloc<'a>>, ThreeMfError> {
+) -> Result<Vec<u8>, ThreeMfError> {
     if parts.is_empty() {
         return Err(ThreeMfError::EmptyParts);
     }
@@ -213,7 +213,7 @@ fn build_model_xml(
 
     let has_colors = !palette.is_empty();
     let scale = unit.scale_from_metres();
-    let mut out = ScratchBytes::new(xml, scratch);
+    let mut out = Bytes::new(xml, scratch);
 
     out.str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.str("<model unit=\"");
@@ -279,7 +279,7 @@ fn build_model_xml(
         let view = part.mesh.view();
         // The verified solid is closed by position. Separate shading vertices
         // at a UV or normal seam must share one 3MF vertex index.
-        let spots = part.mesh.spots(scratch)?;
+        let spots = crate::guard(part.mesh.spots(scratch)?, scratch);
         for &vertex in spots.first.iter() {
             let pos = mesh_entry(view.positions(), vertex)?;
             let [sx, sy, sz] = wide(pos).map(|x| canon(x * scale));
@@ -379,10 +379,10 @@ fn write_deterministic_zip<'a>(
     max_bytes: u32,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<Vec<u8, Alloc<'a>>, ThreeMfError> {
-    let mut out: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+) -> Result<Vec<u8>, ThreeMfError> {
+    let mut out = crate::work_vec(0, alloc)?;
     let mut metas = crate::work_vec::<ZipEntryMeta<'_>>(entries.len(), scratch)?;
-    let mut comp_buf: Vec<u8, Alloc<'_>> = Vec::new_in(scratch);
+    let mut comp_buf = blaze_own::Vec::new_in(scratch);
 
     for &(name, data) in entries {
         let local_offset = to_zip_u32(out.len(), max_bytes)?;
@@ -404,19 +404,21 @@ fn write_deterministic_zip<'a>(
         let comp_len = to_zip_u32(payload.len(), max_bytes)?;
 
         // Local File Header (30 bytes + name + payload).
-        out.try_extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes())?;
-        out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // flags
-        out.try_extend_from_slice(&method.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod time = 0 (deterministic)
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod date = 0 (deterministic)
-        out.try_extend_from_slice(&crc.to_le_bytes())?;
-        out.try_extend_from_slice(&comp_len.to_le_bytes())?;
-        out.try_extend_from_slice(&uncomp_len.to_le_bytes())?;
-        out.try_extend_from_slice(&name_len.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // extra len
-        out.try_extend_from_slice(name)?;
-        out.try_extend_from_slice(payload)?;
+        with alloc = alloc {
+            out.try_extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes())?;
+            out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // flags
+            out.try_extend_from_slice(&method.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod time = 0 (deterministic)
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod date = 0 (deterministic)
+            out.try_extend_from_slice(&crc.to_le_bytes())?;
+            out.try_extend_from_slice(&comp_len.to_le_bytes())?;
+            out.try_extend_from_slice(&uncomp_len.to_le_bytes())?;
+            out.try_extend_from_slice(&name_len.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // extra len
+            out.try_extend_from_slice(name)?;
+            out.try_extend_from_slice(payload)?;
+        }
 
         check_cap(out.len(), max_bytes)?;
         let meta = ZipEntryMeta { name, name_len, method, crc, comp_len, uncomp_len, local_offset };
@@ -428,24 +430,26 @@ fn write_deterministic_zip<'a>(
     // Central Directory Headers (46 bytes + name each).
     for meta in metas.iter() {
         let name_len = meta.name_len;
-        out.try_extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes())?;
-        out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version made by
-        out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version needed
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // flags
-        out.try_extend_from_slice(&meta.method.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod time = 0
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod date = 0
-        out.try_extend_from_slice(&meta.crc.to_le_bytes())?;
-        out.try_extend_from_slice(&meta.comp_len.to_le_bytes())?;
-        out.try_extend_from_slice(&meta.uncomp_len.to_le_bytes())?;
-        out.try_extend_from_slice(&name_len.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // extra len
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // comment len
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // disk start
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // internal attrs
-        out.try_extend_from_slice(&0u32.to_le_bytes())?; // external attrs
-        out.try_extend_from_slice(&meta.local_offset.to_le_bytes())?;
-        out.try_extend_from_slice(meta.name)?;
+        with alloc = alloc {
+            out.try_extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes())?;
+            out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version made by
+            out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version needed
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // flags
+            out.try_extend_from_slice(&meta.method.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod time = 0
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod date = 0
+            out.try_extend_from_slice(&meta.crc.to_le_bytes())?;
+            out.try_extend_from_slice(&meta.comp_len.to_le_bytes())?;
+            out.try_extend_from_slice(&meta.uncomp_len.to_le_bytes())?;
+            out.try_extend_from_slice(&name_len.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // extra len
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // comment len
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // disk start
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // internal attrs
+            out.try_extend_from_slice(&0u32.to_le_bytes())?; // external attrs
+            out.try_extend_from_slice(&meta.local_offset.to_le_bytes())?;
+            out.try_extend_from_slice(meta.name)?;
+        }
         check_cap(out.len(), max_bytes)?;
     }
 
@@ -457,17 +461,19 @@ fn write_deterministic_zip<'a>(
     })?;
 
     // End of Central Directory Record (22 bytes).
-    out.try_extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes())?;
-    out.try_extend_from_slice(&0u16.to_le_bytes())?; // disk number
-    out.try_extend_from_slice(&0u16.to_le_bytes())?; // start disk
-    out.try_extend_from_slice(&entry_count.to_le_bytes())?;
-    out.try_extend_from_slice(&entry_count.to_le_bytes())?;
-    out.try_extend_from_slice(&cd_size.to_le_bytes())?;
-    out.try_extend_from_slice(&cd_offset.to_le_bytes())?;
-    out.try_extend_from_slice(&0u16.to_le_bytes())?; // comment len
+    with alloc = alloc {
+        out.try_extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes())?;
+        out.try_extend_from_slice(&0u16.to_le_bytes())?; // disk number
+        out.try_extend_from_slice(&0u16.to_le_bytes())?; // start disk
+        out.try_extend_from_slice(&entry_count.to_le_bytes())?;
+        out.try_extend_from_slice(&entry_count.to_le_bytes())?;
+        out.try_extend_from_slice(&cd_size.to_le_bytes())?;
+        out.try_extend_from_slice(&cd_offset.to_le_bytes())?;
+        out.try_extend_from_slice(&0u16.to_le_bytes())?; // comment len
+    }
 
     check_cap(out.len(), max_bytes)?;
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 #[inline]
@@ -490,7 +496,7 @@ fn check_cap(len: usize, max_bytes: u32) -> Result<(), ThreeMfError> {
     Ok(())
 }
 
-fn put_hex_byte(out: &mut ScratchBytes<'_, '_>, b: u8) {
+fn put_hex_byte(out: &mut Bytes<'_, '_>, b: u8) {
     for digit in [b >> 4, b & 0x0F] {
         out.byte(if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) });
     }

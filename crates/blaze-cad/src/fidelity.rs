@@ -7,7 +7,7 @@
 //! 1. **Lost / bridged holes**: a coarse octree cell or aggressive collapse bridges flat across a
 //!    window, doorway, slot, or keyhole — even inside a huge 2-triangle wall where vertex and
 //!    centroid probes miss the opening completely. [`check_mesh_fidelity`] certifies every exported
-//!    triangle with adaptive longest-edge bisection guided by `blaze_cad_field::eval_box` and
+//!    triangle with adaptive longest-edge bisection guided by `blaze_cad_field::eval_box_with` and
 //!    1-Lipschitz ball pruning: any sub-triangle whose interval reaches empty air zooms straight
 //!    onto the bridged void and reports [`FidelityFinding::LostHole`] with its exact 3D coordinate
 //!    and void depth. When a pre-decimation reference mesh is provided, exact Euler-characteristic
@@ -28,7 +28,7 @@
 
 #![blaze::sans_io]
 
-use blaze_cad_field::{CadPlant, Detail, Ex, Graph, Name, Scratch, eval_box, eval_grad, eval_point};
+use blaze_cad_field::{CadPlant, Detail, Ex, Graph, Name, Scratch, eval_box_with, eval_grad, eval_point};
 use blaze_cad_mesh::{
     CreaseProfileOpts, FeatureProtect, FeatureRegion, FeatureZone, MeshView, crease_profile, topology,
 };
@@ -37,7 +37,7 @@ use crate::region::{checked_m, checked_point};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use crate::VecGuard;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
@@ -465,10 +465,18 @@ pub struct FidelityChecked {
 }
 
 /// Fidelity check outcome together with per-feature [`FeatureReport`] entries.
+#[blaze::linear]
 #[derive(Debug)]
-pub struct FidelityReport<'a> {
+pub struct FidelityReport {
     pub checked: FidelityChecked,
-    pub features: Vec<FeatureReport, Alloc<'a>>,
+    pub features: Vec<FeatureReport>,
+}
+
+impl DropWith<Alloc<'_>> for FidelityReport {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.features.drop_with(alloc);
+    }
 }
 
 // ---- blaze_text::Show formatting ---------------------------------------------------------
@@ -590,7 +598,9 @@ pub fn check_mesh_fidelity_planted<K: Ex, P: Planted<CadPlant>>(
     o: FidelityOpts<'_, '_>,
     plant: impl Planted<FidelityPlant>,
 ) -> Result<FidelityChecked, ModelError> {
-    Ok(check_mesh_fidelity_report_planted(g, part, mesh, reference, o, o.scratch, plant)?.checked)
+    let report = check_mesh_fidelity_report_planted(g, part, mesh, reference, o, o.scratch, plant)?;
+    let report = LinearGuard::new(report, |report| report.drop_with(o.scratch));
+    Ok(report.checked)
 }
 
 /// Like [`check_mesh_fidelity`], additionally returning a per-feature [`FeatureReport`] for every
@@ -602,7 +612,7 @@ pub fn check_mesh_fidelity_report<'a, K: Ex, P: Planted<CadPlant>>(
     reference: Option<&MeshView<'_>>,
     o: FidelityOpts<'_, '_>,
     alloc: Alloc<'a>,
-) -> Result<FidelityReport<'a>, ModelError> {
+) -> Result<FidelityReport, ModelError> {
     check_mesh_fidelity_report_planted(g, part, mesh, reference, o, alloc, NoPlant)
 }
 
@@ -615,7 +625,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     o: FidelityOpts<'_, '_>,
     alloc: Alloc<'a>,
     plant: impl Planted<FidelityPlant>,
-) -> Result<FidelityReport<'a>, ModelError> {
+) -> Result<FidelityReport, ModelError> {
     check_fidelity_mesh(mesh)?;
     if let Some(r) = reference {
         check_fidelity_mesh(r)?;
@@ -886,7 +896,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         // 3) Interval-certified triangle subdivision: proves NO bridged hole, flattened bevel, or
         // missed critical feature hides anywhere inside even a giant wall triangle.
         let tri_box = tri_aabb(a, b, c);
-        let (iv, _) = eval_box(&tape, &tri_box, &mut sc);
+        let (iv, _) = eval_box_with(&tape, &tri_box, &mut sc, NoPlant)?;
         if active_feats.is_empty() && iv.hi() <= tri_pos_bound && iv.lo() >= -tri_surf_bound {
             continue;
         }
@@ -921,12 +931,12 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                         sub_min_cos = sub_min_cos.max(fa.cos_max_norm);
                     }
                 }
-                let (siv, _) = eval_box(&tape, &sb, &mut sc);
+                let (siv, _) = eval_box_with(&tape, &sb, &mut sc, NoPlant)?;
                 if !sub_has_feat && siv.hi() <= sub_pos_bound && siv.lo() >= -sub_surf_bound {
                     continue;
                 }
                 let mid = (p0 + p1 + p2) * (1.0 / 3.0);
-                let f_m = eval_point(&tape, mid, &mut sc);
+                let f_m = eval_point(&tape, mid, &mut sc)?;
                 checked_m(f_m)?;
                 {
                     let r_sub = tri_radius(p0, p1, p2, mid);
@@ -1050,7 +1060,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     }
 
     // Build per-feature reports and find the first missed critical feature.
-    let mut feature_reports: Vec<FeatureReport, Alloc<'a>> = Vec::new_in(alloc);
+    let mut feature_reports = VecGuard::new(alloc);
     feature_reports
         .try_reserve(feat_accs.len())
         .map_err(crate::allocation("fidelity feature reports"))?;
@@ -1192,7 +1202,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         Verdict::Pass
     };
 
-    Ok(FidelityReport { checked: FidelityChecked { verdict, metrics }, features: feature_reports })
+    Ok(FidelityReport { checked: FidelityChecked { verdict, metrics }, features: feature_reports.into_vec() })
 }
 
 #[inline]
@@ -1254,7 +1264,7 @@ fn fidelity_gradient(
     point: Vec3,
     sc: &mut Scratch<'_>,
 ) -> Result<(f64, Vec3), ModelError> {
-    let (value, gradient) = eval_grad(tape, point, sc);
+    let (value, gradient) = eval_grad(tape, point, sc)?;
     checked_m(value)?;
     if !gradient.dot(gradient).is_finite() {
         return Err(ModelError::Argument {

@@ -8,20 +8,18 @@
 #![blaze::sans_io]
 
 use blaze_cad_mesh::geom::{P3, add, cross, narrow, plus_zero, plus_zeros, round_even, sub, unit, wide};
-use blaze_cad_mesh::{MaterialRole, Mesh, MeshVecs, PartId, ShapeError};
+use blaze_cad_mesh::{MaterialRole, Mesh, MeshColumnMut, MeshColumnsMut, MeshVecs, PartId, ShapeError};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, String, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_units::Length;
 
-use crate::Limits;
+use crate::{Limits, guard};
 use crate::glb::{BYTE, FLOAT, MaterialField, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
 use crate::png::{PngError, PngKind, decode_png};
 use crate::scene::{
     Anisotropy, Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Sheen, Transform, Transmission, Trs, Up,
     unturn, unturn_extent, unturn_rotation, unturn_tensor,
 };
-
-type V<'a, T> = Vec<T, Alloc<'a>>;
 
 const MAX_JSON_DEPTH: u32 = 64;
 // Until individual JSON records are validated, limit speculative allocations.
@@ -67,17 +65,25 @@ impl From<AllocFailure> for GlbReadError {
 
 /// An embedded PNG image decoded to RGBA8 (greyscale PNGs expanded to `[g, g, g, 255]`).
 #[derive(Debug)]
-pub struct LoadedImage<'a> {
+#[blaze::linear]
+pub struct LoadedImage {
     pub width: u32,
     pub height: u32,
     /// Tightly packed RGBA8 (`width * height * 4` bytes), row-major top-to-bottom.
-    pub rgba: Vec<u8, Alloc<'a>>,
+    pub rgba: cap::Vec<u8>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for LoadedImage {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.rgba.drop_with(alloc);
+    }
 }
 
 /// A glTF 2.0 material with its PBR factors, extensions, and texture image indices.
 #[derive(Debug)]
-pub struct LoadedMaterial<'a> {
-    pub name: String<Alloc<'a>>,
+#[blaze::linear]
+pub struct LoadedMaterial {
+    pub name: cap::String,
     pub base_colour: [f64; 4],
     pub metallic: f64,
     pub roughness: f64,
@@ -89,7 +95,13 @@ pub struct LoadedMaterial<'a> {
     pub textures: MaterialTextures,
 }
 
-impl LoadedMaterial<'_> {
+impl<'a> DropWith<Alloc<'a>> for LoadedMaterial {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+    }
+}
+
+impl LoadedMaterial {
     /// Borrow this material's scalar PBR fields as a [`Material`].
     pub fn as_material(&self) -> Material<'_> {
         Material {
@@ -116,14 +128,23 @@ pub struct LoadedLod<'a> {
 
 /// One part reconstructed from the glTF node forest, in the requested [`Up`] frame.
 #[derive(Debug)]
+#[blaze::linear]
 pub struct LoadedPart<'a> {
-    pub name: String<Alloc<'a>>,
+    pub name: cap::String,
     /// Index of the parent part in [`LoadedGlb::parts`] (always `< self` index), or `None` for a root.
     pub parent: Option<u32>,
     pub transform: Transform,
     pub mesh: Option<Mesh<'a>>,
-    pub lods: Vec<LoadedLod<'a>, Alloc<'a>>,
+    pub lods: cap::Vec<LoadedLod<'a>>,
     pub mass: Option<MassFacts>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for LoadedPart<'_> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+        // Each mesh owns its own column guard, including those in the LODs.
+        self.lods.drop_with(alloc);
+    }
 }
 
 impl LoadedPart<'_> {
@@ -135,10 +156,31 @@ impl LoadedPart<'_> {
 
 /// A decoded `.glb` scene: parts (parent before child), materials, and decoded RGBA8 PNG images.
 #[derive(Debug)]
+#[blaze::linear]
 pub struct LoadedGlb<'a> {
-    pub parts: Vec<LoadedPart<'a>, Alloc<'a>>,
-    pub materials: Vec<LoadedMaterial<'a>, Alloc<'a>>,
-    pub images: Vec<LoadedImage<'a>, Alloc<'a>>,
+    pub parts: cap::Vec<LoadedPart<'a>>,
+    pub materials: cap::Vec<LoadedMaterial>,
+    pub images: cap::Vec<LoadedImage>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for LoadedGlb<'_> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.parts.drop_with_alloc_elems(alloc);
+        self.materials.drop_with_alloc_elems(alloc);
+        self.images.drop_with_alloc_elems(alloc);
+    }
+}
+
+// A refused row still owns its name, image or LOD storage.
+fn push_loaded<'a, T: DropWith<Alloc<'a>>>(
+    rows: &mut cap::Vec<T>,
+    #[blaze::consumes] row: T,
+    alloc: Alloc<'a>,
+) -> Result<(), AllocFailure> {
+    with alloc = alloc { rows.try_push(row) }.map_err(|refused| {
+        refused.value.drop_with(alloc);
+        refused.why
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,10 +201,18 @@ impl ExtraFactors {
 
 /// A scene with scalar material extensions retained alongside the base material records.
 #[derive(Debug)]
+#[blaze::linear]
 pub struct GlbWithMaterials<'a> {
     scene: LoadedGlb<'a>,
     // Only extended roles occupy space, in increasing material order.
-    factors: V<'a, ExtraFactors>,
+    factors: cap::Vec<ExtraFactors>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for GlbWithMaterials<'_> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.scene.drop_with(alloc);
+        self.factors.drop_with(alloc);
+    }
 }
 
 impl<'a> GlbWithMaterials<'a> {
@@ -207,12 +257,12 @@ impl<'a> LoadedGlb<'a> {
     }
 
     /// Look up a decoded embedded image by index.
-    pub fn image(&self, index: u32) -> Option<&LoadedImage<'a>> {
+    pub fn image(&self, index: u32) -> Option<&LoadedImage> {
         self.images.get(idx(index))
     }
 
     /// Look up a loaded material by index.
-    pub fn material(&self, index: u32) -> Option<&LoadedMaterial<'a>> {
+    pub fn material(&self, index: u32) -> Option<&LoadedMaterial> {
         self.materials.get(idx(index))
     }
 }
@@ -254,10 +304,8 @@ enum JVal {
     Obj(u32, u32),
 }
 
-type Document<'s> = LinearGuard<JDoc<'s>, for<'a> fn(JDoc<'a>)>;
-
-struct JDoc<'s> {
-    scratch: Alloc<'s>,
+#[blaze::linear]
+struct JDoc {
     vals: cap::Vec<JVal>,
     strings: cap::Vec<u8>,
     items: cap::Vec<u32>,
@@ -277,23 +325,23 @@ fn exact_uint53(f: f64) -> Option<u64> {
     })
 }
 
-fn free_doc(doc: JDoc<'_>) {
-    doc.vals.drop_with(doc.scratch);
-    doc.strings.drop_with(doc.scratch);
-    doc.items.drop_with(doc.scratch);
-    doc.entries.drop_with(doc.scratch);
+impl<'a> DropWith<Alloc<'a>> for JDoc {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.vals.drop_with(alloc);
+        self.strings.drop_with(alloc);
+        self.items.drop_with(alloc);
+        self.entries.drop_with(alloc);
+    }
 }
 
-impl<'s> JDoc<'s> {
-    fn new(scratch: Alloc<'s>) -> Document<'s> {
-        let doc = JDoc {
-            scratch,
+impl JDoc {
+    fn new() -> Self {
+        JDoc {
             vals: cap::Vec::new(),
             strings: cap::Vec::new(),
             items: cap::Vec::new(),
             entries: cap::Vec::new(),
-        };
-        Document::new(doc, free_doc)
+        }
     }
 
     fn val(&self, id: u32) -> Option<JVal> {
@@ -392,25 +440,26 @@ impl<'s> JDoc<'s> {
     }
 }
 
-struct JParser<'i, 's> {
+struct JParser<'i, 's, 'd> {
     text: &'i str,
     bytes: &'i [u8],
     pos: usize,
-    doc: Document<'s>,
+    scratch: Alloc<'s>,
+    doc: &'d mut JDoc,
 }
 
-impl<'i, 's> JParser<'i, 's> {
-    fn parse(input: &'i [u8], scratch: Alloc<'s>) -> Result<(Document<'s>, u32), GlbReadError> {
+impl<'i, 's, 'd> JParser<'i, 's, 'd> {
+    fn parse(input: &'i [u8], scratch: Alloc<'s>, doc: &'d mut JDoc) -> Result<u32, GlbReadError> {
         let text = core::str::from_utf8(input)
             .map_err(|e| GlbReadError::Json { offset: e.valid_up_to(), why: "invalid UTF-8" })?;
-        let mut p = JParser { text, bytes: input, pos: 0, doc: JDoc::new(scratch) };
+        let mut p = JParser { text, bytes: input, pos: 0, scratch, doc };
         p.skip_ws();
         let root = p.parse_value(0)?;
         p.skip_ws();
         if p.pos != p.bytes.len() {
             return Err(GlbReadError::Json { offset: p.pos, why: "trailing tokens after JSON root" });
         }
-        Ok((p.doc, root))
+        Ok(root)
     }
 
     fn err(&self, why: &'static str) -> GlbReadError {
@@ -429,7 +478,7 @@ impl<'i, 's> JParser<'i, 's> {
 
     fn push_val(&mut self, v: JVal) -> Result<u32, GlbReadError> {
         let id = count32(self.doc.vals.len())?;
-        with alloc = self.doc.scratch { self.doc.vals.try_push(v) }.map_err(|r| r.why)?;
+        with alloc = self.scratch { self.doc.vals.try_push(v) }.map_err(|r| r.why)?;
         Ok(id)
     }
 
@@ -483,7 +532,7 @@ impl<'i, 's> JParser<'i, 's> {
         if self.peek() != Some(close) {
             // Every item consumes at least one byte, even before the separator.
             for _ in self.pos..self.bytes.len() {
-                with alloc = self.doc.scratch { local.try_push(item(self)?) }.map_err(|r| r.why)?;
+                with alloc = self.scratch { local.try_push(item(self)?) }.map_err(|r| r.why)?;
                 self.skip_ws();
                 match self.peek() {
                     Some(b',') => self.pos += 1,
@@ -500,7 +549,7 @@ impl<'i, 's> JParser<'i, 's> {
     }
 
     fn parse_object(&mut self, depth: u32) -> Result<u32, GlbReadError> {
-        let mut local = crate::work_vec(0, self.doc.scratch)?;
+        let mut local = crate::work_vec(0, self.scratch)?;
         self.sequence(&mut local, b'}', "expected ',' or '}' in object", |p| {
             p.skip_ws();
             if p.peek() != Some(b'"') {
@@ -515,16 +564,16 @@ impl<'i, 's> JParser<'i, 's> {
             Ok((ks, kl, p.parse_value(depth)?))
         })?;
         let start = count32(self.doc.entries.len())?;
-        with alloc = self.doc.scratch { self.doc.entries.try_extend_from_slice(&local) }?;
+        with alloc = self.scratch { self.doc.entries.try_extend_from_slice(&local) }?;
         let end = count32(self.doc.entries.len())?;
         self.push_val(JVal::Obj(start, end))
     }
 
     fn parse_array(&mut self, depth: u32) -> Result<u32, GlbReadError> {
-        let mut local = crate::work_vec(0, self.doc.scratch)?;
+        let mut local = crate::work_vec(0, self.scratch)?;
         self.sequence(&mut local, b']', "expected ',' or ']' in array", |p| p.parse_value(depth))?;
         let start = count32(self.doc.items.len())?;
-        with alloc = self.doc.scratch { self.doc.items.try_extend_from_slice(&local) }?;
+        with alloc = self.scratch { self.doc.items.try_extend_from_slice(&local) }?;
         let end = count32(self.doc.items.len())?;
         self.push_val(JVal::Arr(start, end))
     }
@@ -558,7 +607,7 @@ impl<'i, 's> JParser<'i, 's> {
             }
             if self.pos > run_start {
                 let run = self.bytes.get(run_start..self.pos).ok_or_else(|| self.err("invalid string span"))?;
-                with alloc = self.doc.scratch { self.doc.strings.try_extend_from_slice(run) }?;
+                with alloc = self.scratch { self.doc.strings.try_extend_from_slice(run) }?;
             }
             match self.peek().ok_or_else(|| self.err("unterminated string"))? {
                 b'"' => {
@@ -603,7 +652,7 @@ impl<'i, 's> JParser<'i, 's> {
                         _ => return Err(self.err("unknown escape sequence")),
                     };
                     let mut buf = [0u8; 4];
-                    with alloc = self.doc.scratch {
+                    with alloc = self.scratch {
                         self.doc.strings.try_extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())
                     }?;
                 }
@@ -757,7 +806,7 @@ fn ref_index(index: u64, len: usize, what: &'static str) -> Result<usize, GlbRea
     if i < len { Ok(i) } else { Err(GlbReadError::OutOfRange { what, index, len }) }
 }
 
-fn fixed_f64<const N: usize>(doc: &JDoc<'_>, obj: u32, key: &str, why: &'static str) -> Result<Option<[f64; N]>, GlbReadError> {
+fn fixed_f64<const N: usize>(doc: &JDoc, obj: u32, key: &str, why: &'static str) -> Result<Option<[f64; N]>, GlbReadError> {
     let Some(id) = doc.get(obj, key) else {
         return Ok(None);
     };
@@ -828,7 +877,7 @@ impl ReadCtx<'_, '_> {
         &self,
         acc: RawAcc,
         shared: bool,
-        out: &mut V<'_, [f32; N]>,
+        out: &mut MeshColumnMut<'_, [f32; N]>,
         convert: impl Fn([f64; N]) -> Result<[f32; N], GlbReadError>,
     ) -> Result<(), GlbReadError> {
         if shared {
@@ -843,7 +892,7 @@ impl ReadCtx<'_, '_> {
             if values.iter().any(|v| !v.is_finite()) {
                 return Err(GlbReadError::InvalidStructure { why: "non-finite vertex attribute" });
             }
-            out.try_push(convert(values)?).map_err(|r| r.why)?;
+            out.try_push(convert(values)?)?;
         }
         Ok(())
     }
@@ -855,9 +904,7 @@ impl ReadCtx<'_, '_> {
         local_vertices: u32,
         part_id: PartId,
         mesh_id: u32,
-        triangles: &mut V<'_, [u32; 3]>,
-        parts: &mut V<'_, PartId>,
-        roles: &mut V<'_, MaterialRole>,
+        vecs: &mut MeshColumnsMut<'_>,
     ) -> Result<(), GlbReadError> {
         let role = prim.material;
         let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
@@ -886,9 +933,9 @@ impl ReadCtx<'_, '_> {
                 let i0 = base_vertex + 3 * t;
                 [i0, i0 + 1, i0 + 2]
             };
-            triangles.try_push(tri).map_err(|r| r.why)?;
-            parts.try_push(part_id).map_err(|r| r.why)?;
-            roles.try_push(role).map_err(|r| r.why)?;
+            vecs.triangles.try_push(tri)?;
+            vecs.parts.try_push(part_id)?;
+            vecs.roles.try_push(role)?;
         }
         Ok(())
     }
@@ -900,7 +947,7 @@ impl ReadCtx<'_, '_> {
         dequant: Option<([f64; 3], [f64; 3])>,
         alloc: Alloc<'a>,
         budget: &mut MeshBudget,
-        materials: &mut V<'a, LoadedMaterial<'a>>,
+        materials: &mut cap::Vec<LoadedMaterial>,
     ) -> Result<Mesh<'a>, GlbReadError> {
         let mesh_id = count32(mesh_idx)?;
         let prims = self.primitives(mesh_idx)?;
@@ -914,14 +961,8 @@ impl ReadCtx<'_, '_> {
                 && p.colour == first.colour
         });
 
-        let mut positions: V<'a, P3> = Vec::new_in(alloc);
-        let mut normals: V<'a, P3> = Vec::new_in(alloc);
-        let mut uvs: V<'a, [f32; 2]> = Vec::new_in(alloc);
-        let mut tangents: V<'a, [f32; 4]> = Vec::new_in(alloc);
-        let mut colours: V<'a, [u8; 4]> = Vec::new_in(alloc);
-        let mut triangles: V<'a, [u32; 3]> = Vec::new_in(alloc);
-        let mut parts: V<'a, PartId> = Vec::new_in(alloc);
-        let mut roles: V<'a, MaterialRole> = Vec::new_in(alloc);
+        let mut columns = MeshVecs::new(alloc);
+        let mut vecs = columns.columns_mut();
 
         let all_uv = prims.iter().all(|p| p.texcoord.is_some());
         let all_tan = prims.iter().all(|p| p.tangent.is_some());
@@ -930,7 +971,7 @@ impl ReadCtx<'_, '_> {
         // Each group shares one vertex buffer. Mixed accessors require a fresh base per primitive.
         for group in prims.chunks(if shared { prims.len() } else { 1 }) {
             let prim = group.first().ok_or(empty)?;
-            let base_vertex = count32(positions.len())?;
+            let base_vertex = count32(vecs.positions.len())?;
             let pos = self.accessor(prim.position)?;
             let nv = pos.count;
             let vertex_bytes = 24 + if all_uv { 8 } else { 0 } + if all_tan { 16 } else { 0 }
@@ -943,8 +984,8 @@ impl ReadCtx<'_, '_> {
                 // Only a missing material can name the slot after the original palette.
                 // Allocate it once, when actually drawn, so collider hulls do not add roles.
                 if idx(p.material.0) == materials.len() {
-                    materials.try_push(LoadedMaterial {
-                        name: String::try_from_str_in("", alloc)?,
+                    push_loaded(materials, LoadedMaterial {
+                        name: cap::String::new(),
                         base_colour: [1.0; 4],
                         metallic: 1.0,
                         roughness: 1.0,
@@ -953,7 +994,7 @@ impl ReadCtx<'_, '_> {
                         clearcoat: None,
                         double_sided: false,
                         textures: MaterialTextures::NONE,
-                    }).map_err(|r| r.why)?;
+                    }, alloc)?;
                 }
             }
             // Mixed primitives append separate buffers, including for implicit triangle indices.
@@ -963,7 +1004,7 @@ impl ReadCtx<'_, '_> {
             let dequant = dequant.filter(|_| pos.component != FLOAT);
             if pos.component == FLOAT {
                 if shared {
-                    positions.try_reserve(idx(nv))?;
+                    vecs.positions.try_reserve(idx(nv))?;
                 }
                 for v in 0..nv {
                     let start = pos.offset + idx(v) * pos.stride;
@@ -974,7 +1015,7 @@ impl ReadCtx<'_, '_> {
                     if p.iter().any(|v| !v.is_finite()) {
                         return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "non-finite position" });
                     }
-                    positions.try_push(unturn_p3(p, self.up)).map_err(|r| r.why)?;
+                    vecs.positions.try_push(unturn_p3(p, self.up))?;
                 }
             } else {
                 let (offset, scale) = dequant.unwrap_or(([0.0; 3], [1.0; 3]));
@@ -985,7 +1026,7 @@ impl ReadCtx<'_, '_> {
                 if scale.iter().any(|&v| !v.is_finite() || v <= 0.0) || offset.iter().any(|v| !v.is_finite()) {
                     return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid dequantization transform" });
                 }
-                self.read_attribute(pos, shared, &mut positions, |q| {
+                self.read_attribute(pos, shared, &mut vecs.positions, |q| {
                     let [x, y, z] = narrow(q);
                     let [sx, sy, sz] = scale;
                     let [ox, oy, oz] = offset;
@@ -997,7 +1038,7 @@ impl ReadCtx<'_, '_> {
                 })?;
             }
             if let Some(id) = prim.normal.filter(|_| all_norm) {
-                self.read_attribute(self.accessor(id)?, shared, &mut normals, |n| {
+                self.read_attribute(self.accessor(id)?, shared, &mut vecs.normals, |n| {
                     let n = if let Some((_, scale)) = dequant {
                         let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
                         let [x, y, z] = n;
@@ -1011,13 +1052,13 @@ impl ReadCtx<'_, '_> {
                 })?;
             }
             if let Some(id) = prim.texcoord.filter(|_| all_uv) {
-                self.read_attribute(self.accessor(id)?, shared, &mut uvs, |[u, v]| {
+                self.read_attribute(self.accessor(id)?, shared, &mut vecs.uvs, |[u, v]| {
                     let [u, v, _] = narrow([u, v, 0.0]);
                     Ok([plus_zero(u), plus_zero(v)])
                 })?;
             }
             if let Some(id) = prim.tangent.filter(|_| all_tan) {
-                self.read_attribute(self.accessor(id)?, shared, &mut tangents, |[x, y, z, w]| {
+                self.read_attribute(self.accessor(id)?, shared, &mut vecs.tangents, |[x, y, z, w]| {
                     if (w != 1.0 && w != -1.0) || [x, y, z] == [0.0; 3] {
                         return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid tangent direction or handedness" });
                     }
@@ -1034,7 +1075,7 @@ impl ReadCtx<'_, '_> {
             }
             if has_colour {
                 // Missing colours multiply by white. RGB accessors have implicit opaque alpha.
-                colours.try_reserve(idx(nv))?;
+                vecs.colours.try_reserve(idx(nv))?;
                 for v in 0..nv {
                     let mut rgba = [255u8; 4];
                     if let Some(id) = prim.colour {
@@ -1052,29 +1093,18 @@ impl ReadCtx<'_, '_> {
                             })?;
                         }
                     }
-                    colours.try_push(rgba).map_err(|r| r.why)?;
+                    vecs.colours.try_push(rgba)?;
                 }
             }
             for &p in group {
-                self.read_prim_triangles(p, base_vertex, nv, part_id, mesh_id, &mut triangles, &mut parts, &mut roles)?;
+                self.read_prim_triangles(p, base_vertex, nv, part_id, mesh_id, &mut vecs)?;
             }
         }
         if !all_norm {
-            synthesize_normals(&positions, &triangles, self.scratch, &mut normals)?;
+            synthesize_normals(&vecs.positions, &vecs.triangles, self.scratch, &mut vecs.normals)?;
         }
 
-        let vecs = MeshVecs {
-            positions,
-            normals,
-            tangents,
-            uvs,
-            colours,
-            triangles,
-            parts,
-            roles,
-            creases: Vec::new_in(alloc),
-        };
-        Mesh::new(vecs).map_err(GlbReadError::Shape)
+        Mesh::new(columns).map_err(GlbReadError::Shape)
     }
 }
 
@@ -1083,7 +1113,7 @@ fn synthesize_normals(
     positions: &[P3],
     triangles: &[[u32; 3]],
     scratch: Alloc<'_>,
-    out: &mut V<'_, P3>,
+    out: &mut MeshColumnMut<'_, P3>,
 ) -> Result<(), GlbReadError> {
     let mut accum = crate::work_vec::<[f64; 3]>(positions.len(), scratch)?;
     for _ in 0..positions.len() {
@@ -1106,7 +1136,7 @@ fn synthesize_normals(
             Some(u) => plus_zeros(narrow(u)),
             None => [0.0, 0.0, 1.0],
         };
-        out.try_push(dir).map_err(|r| r.why)?;
+        out.try_push(dir)?;
     }
     Ok(())
 }
@@ -1141,21 +1171,23 @@ struct RawNode<'j> {
 /// Read a binary glTF 2.0 (`.glb`) into owned parts, meshes, materials, and decoded PNG images.
 /// Across instances and LODs, decoded mesh columns may occupy up to eight times
 /// `most_glb_bytes` (at most u32::MAX bytes). Images share the `most_pixels` budget.
+/// Release the scene and all nested buffers with `scene.drop_with(opts.alloc)`.
 pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb<'a>, GlbReadError> {
     decode_glb(bytes, opts, None)
 }
 
 /// Like [`read_glb`], retaining anisotropy, sheen, transmission, IOR and volume factors.
+/// Release the result with `drop_with(opts.alloc)` to free both the scene and the extra factors.
 pub fn read_glb_with_materials<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<GlbWithMaterials<'a>, GlbReadError> {
-    let mut factors = Vec::new_in(opts.alloc);
+    let mut factors = crate::work_vec(0, opts.alloc)?;
     let scene = decode_glb(bytes, opts, Some(&mut factors))?;
-    Ok(GlbWithMaterials { scene, factors })
+    Ok(GlbWithMaterials { scene, factors: LinearGuard::dismiss(factors) })
 }
 
 fn decode_glb<'a>(
     bytes: &[u8],
     opts: GlbReadOpts<'a, '_>,
-    mut factors: Option<&mut V<'a, ExtraFactors>>,
+    mut factors: Option<&mut cap::Vec<ExtraFactors>>,
 ) -> Result<LoadedGlb<'a>, GlbReadError> {
     let s = opts.scratch;
     let a = opts.alloc;
@@ -1212,7 +1244,8 @@ fn decode_glb<'a>(
     }
 
     // 2. Parse JSON root and validate glTF 2.0 header.
-    let (doc, root) = JParser::parse(json_bytes, s)?;
+    let mut doc = guard(JDoc::new(), s);
+    let root = JParser::parse(json_bytes, s, &mut doc)?;
     if doc.as_obj(root).is_none() {
         return Err(GlbReadError::InvalidStructure { why: "JSON root is not an object" });
     }
@@ -1361,7 +1394,12 @@ fn decode_glb<'a>(
     // 5. Embedded PNG images, textures, and materials.
     let mut image_limits = opts.limits;
     let images_json = doc.list(root, "images")?;
-    let mut images: V<'a, LoadedImage<'a>> = Vec::try_with_capacity_in(images_json.len().min(MAX_INITIAL_ROWS), a)?;
+    let mut scene = guard(
+        LoadedGlb { parts: cap::Vec::new(), materials: cap::Vec::new(), images: cap::Vec::new() },
+        a,
+    );
+    let LoadedGlb { parts, materials, images } = &mut *scene;
+    with alloc = a { images.try_reserve(images_json.len().min(MAX_INITIAL_ROWS)) }?;
     for (ii, &ij) in images_json.iter().enumerate() {
         let img_id = count32(ii)?;
         if let Some(mime) = doc.get(ij, "mimeType") {
@@ -1377,20 +1415,22 @@ fn decode_glb<'a>(
         let img_bytes = bin.get(vrec.offset..vrec.offset + vrec.length)
             .ok_or(GlbReadError::BadChunk { why: "truncated image" })?;
         let decoded = decode_png(img_bytes, image_limits, a, s).map_err(|error| GlbReadError::Png { image: img_id, error })?;
-        image_limits.most_pixels -= u64::from(decoded.width) * u64::from(decoded.height);
+        let decoded = guard(decoded, a);
+        let (width, height) = (decoded.width, decoded.height);
+        image_limits.most_pixels -= u64::from(width) * u64::from(height);
         let rgba = match decoded.kind {
-            PngKind::Rgba8 => decoded.pixels,
+            PngKind::Rgba8 => LinearGuard::dismiss(decoded).pixels,
             PngKind::Grey8 => {
                 let size = decoded.pixels.len().checked_mul(4)
                     .ok_or(GlbReadError::InvalidStructure { why: "RGBA image size overflow" })?;
-                let mut expanded: V<'a, u8> = Vec::try_with_capacity_in(size, a)?;
+                let mut expanded = crate::work_vec(size, a)?;
                 for &g in decoded.pixels.iter() {
-                    expanded.try_extend_from_slice(&[g, g, g, 255])?;
+                    with alloc = a { expanded.try_extend_from_slice(&[g, g, g, 255]) }?;
                 }
-                expanded
+                LinearGuard::dismiss(expanded)
             }
         };
-        images.try_push(LoadedImage { width: decoded.width, height: decoded.height, rgba }).map_err(|r| r.why)?;
+        push_loaded(images, LoadedImage { width, height, rgba }, a)?;
     }
 
     let textures_json = doc.list(root, "textures")?;
@@ -1414,11 +1454,9 @@ fn decode_glb<'a>(
 
     let materials_json = doc.list(root, "materials")?;
     count32(materials_json.len())?;
-    let mut materials: V<'a, LoadedMaterial<'a>> =
-        Vec::try_with_capacity_in(materials_json.len().min(MAX_INITIAL_ROWS), a)?;
+    with alloc = a { materials.try_reserve(materials_json.len().min(MAX_INITIAL_ROWS)) }?;
     for &mj in materials_json {
         let name_str = doc.get(mj, "name").and_then(|v| doc.as_str(v)).unwrap_or("");
-        let name = String::try_from_str_in(name_str, a)?;
         let mut base_colour = [1.0; 4];
         let mut metallic = 1.0;
         let mut roughness = 1.0;
@@ -1508,7 +1546,7 @@ fn decode_glb<'a>(
             }
         }
         let material = LoadedMaterial {
-            name,
+            name: with alloc = a { cap::String::try_from_str(name_str) }?,
             base_colour,
             metallic,
             roughness,
@@ -1518,6 +1556,7 @@ fn decode_glb<'a>(
             double_sided,
             textures,
         };
+        let material = guard(material, a);
         let mut scalar = material.as_material();
         extra.apply(&mut scalar);
         crate::glb::check_material(&scalar).map_err(|field| {
@@ -1539,10 +1578,10 @@ fn decode_glb<'a>(
         })?;
         if extra.anisotropy.is_some() || extra.sheen.is_some() || extra.transmission.is_some() {
             if let Some(out) = factors.as_mut() {
-                out.try_push(extra).map_err(|r| r.why)?;
+                with alloc = a { out.try_push(extra) }.map_err(|r| r.why)?;
             }
         }
-        materials.try_push(material).map_err(|r| r.why)?;
+        push_loaded(materials, LinearGuard::dismiss(material), a)?;
     }
 
     // 6. Meshes and primitives metadata.
@@ -1821,7 +1860,6 @@ fn decode_glb<'a>(
     // world_matrix composes from leaf to root. Bound every contiguous suffix of
     // the ancestor path, including ones hidden by a small scale near the root.
     let mut bounds = crate::work_vec::<(f64, f64)>(0, s)?;
-    let mut parts: V<'a, LoadedPart<'a>> = Vec::new_in(a);
     while let Some((node_u, parent_part)) = stack.pop() {
         let ni = idx(node_u);
         let seen = visited.get_mut(ni).ok_or(GlbReadError::InvalidStructure { why: "invalid node" })?;
@@ -1934,27 +1972,29 @@ fn decode_glb<'a>(
         }
         with alloc = s { bounds.try_push((next_linear, next_translation)) }.map_err(|r| r.why)?;
         let mesh = match main_mesh_idx {
-            Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a, &mut budget, &mut materials)?),
+            Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a, &mut budget, materials)?),
             None => None,
         };
 
         let lod_slice = raw_lods.get(idx(node.lods.0)..idx(node.lods.1))
             .ok_or(GlbReadError::InvalidStructure { why: "invalid LOD range" })?;
-        let mut lods: V<'a, LoadedLod<'a>> = Vec::try_with_capacity_in(lod_slice.len().min(MAX_INITIAL_ROWS), a)?;
+        let mut lods = crate::work_vec(lod_slice.len().min(MAX_INITIAL_ROWS), a)?;
         for &lod in lod_slice {
-            let lod_mesh = ctx.build_mesh(lod.mesh, part_id, node.dequantize, a, &mut budget, &mut materials)?;
-            lods.try_push(LoadedLod {
-                mesh: lod_mesh,
-                error: lod.error,
-                switch_distance: lod.switch_distance,
-            })
-            .map_err(|r| r.why)?;
+            let lod_mesh = ctx.build_mesh(lod.mesh, part_id, node.dequantize, a, &mut budget, materials)?;
+            let row = LoadedLod { mesh: lod_mesh, error: lod.error, switch_distance: lod.switch_distance };
+            with alloc = a { lods.try_push(row) }.map_err(|r| r.why)?;
         }
 
-        let name = String::try_from_str_in(node.name, a)?;
-        parts
-            .try_push(LoadedPart { name, parent: parent_part, transform, mesh, lods, mass: node.mass })
-            .map_err(|r| r.why)?;
+        let name = with alloc = a { cap::String::try_from_str(node.name) }?;
+        let part = LoadedPart {
+            name,
+            parent: parent_part,
+            transform,
+            mesh,
+            lods: LinearGuard::dismiss(lods),
+            mass: node.mass,
+        };
+        push_loaded(parts, part, a)?;
 
         // Push remaining children in reverse so DFS visits them in original scene order.
         // Every pending entry must name a distinct node outside the completed parts.
@@ -1972,5 +2012,5 @@ fn decode_glb<'a>(
     if scenes_json.is_empty() && visited.iter().any(|&seen| !seen) {
         return Err(GlbReadError::InvalidStructure { why: "node cycle without a root" });
     }
-    Ok(LoadedGlb { parts, materials, images })
+    Ok(LinearGuard::dismiss(scene))
 }

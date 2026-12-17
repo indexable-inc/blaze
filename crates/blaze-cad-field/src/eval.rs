@@ -19,7 +19,7 @@ use core::simd::Simd;
 
 use blaze_math::{Aabb3, Interval, Real, Vec3, next_down, next_up};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 
 use crate::error::{CompileError, EvalError};
 use crate::{idx, trunc_u64, wide};
@@ -62,18 +62,16 @@ struct ScratchBuffers<'a> {
     grads_eight: Vec<[Simd<f64, 8>; 4]>,
 }
 
-impl ScratchBuffers<'_> {
-    fn free(self) {
-        with alloc = self.alloc {
-            self.one.free();
-            self.four.free();
-            self.eight.free();
-            self.boxes.free();
-            self.choices.free();
-            self.grads.free();
-            self.grads_four.free();
-            self.grads_eight.free();
-        }
+impl<'a> DropWith<Alloc<'a>> for ScratchBuffers<'a> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.one.drop_with(alloc);
+        self.four.drop_with(alloc);
+        self.eight.drop_with(alloc);
+        self.boxes.drop_with(alloc);
+        self.choices.drop_with(alloc);
+        self.grads.drop_with(alloc);
+        self.grads_four.drop_with(alloc);
+        self.grads_eight.drop_with(alloc);
     }
 }
 
@@ -92,7 +90,10 @@ impl<'a> Scratch<'a> {
             grads_eight: Vec::new(),
         };
         Scratch {
-            buffers: blaze_own::LinearGuard::new(buffers, ScratchBuffers::free),
+            buffers: blaze_own::LinearGuard::new(buffers, |buffers| {
+                let alloc = buffers.alloc;
+                buffers.drop_with(alloc);
+            }),
         }
     }
 
@@ -105,12 +106,13 @@ impl<'a> Scratch<'a> {
 /// Ensures `v` holds the addressable slots without clearing or zero-filling
 /// existing capacity on repeated calls: SSA tapes write every live register before reading it.
 #[inline]
-fn ensure<T: Copy>(v: &mut Vec<T>, n: u32, zero: T) using alloc: Alloc<'_> {
+fn ensure<T: Copy>(v: &mut Vec<T>, n: u32, zero: T) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     // Register addresses are u16. Never resize from a larger, malformed count.
     let need = idx(n.min(u32::from(u16::MAX) + 1));
     if v.len() < need {
-        v.resize(need, zero);
+        v.try_resize(need, zero)?;
     }
+    Ok(())
 }
 
 /// `if b < a { b } else { a }`.
@@ -208,7 +210,7 @@ fn rows<'t>(t: &'t Tape<'_>, ri: &tape::RInstr) -> Option<(&'t Table, &'t [f64])
 
 // Reject fractional, non-finite and out-of-range header values.
 #[inline]
-fn grid_index(value: f64) -> Option<usize> {
+pub(super) fn grid_index(value: f64) -> Option<usize> {
     let Ok(index) = u32::try_from(trunc_u64(value)) else { return None };
     if f64::from(index) != value {
         return None;
@@ -379,7 +381,7 @@ fn run<R: Real>(t: &Tape<'_>, regs: &mut [R], x: R, y: R, z: R, recip: bool, see
 }
 
 /// The field at one point. Use [`try_eval_point`] to reject non-finite samples.
-pub fn eval_point(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> f64 {
+pub fn eval_point(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> Result<f64, AllocFailure> {
     eval_point_each(t, p, s, &mut |_, _| {})
 }
 
@@ -396,7 +398,7 @@ pub fn try_eval_point(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> Result<f64,
     if !finite_vec(p) {
         return Err(EvalError::NonFinite { index: 0 });
     }
-    let value = eval_point(t, p, s);
+    let value = eval_point(t, p, s).map_err(EvalError::Alloc)?;
     if !valid_distance(t, value) {
         return Err(EvalError::NonFinite { index: 0 });
     }
@@ -414,9 +416,9 @@ fn check_points(pts: Points<'_>) -> Result<(), EvalError> {
 
 /// [`eval_point`], telling `seen` the value of every instruction (the containment oracle
 /// checks each one, not only the root, where later widening could hide an inward end).
-pub(crate) fn eval_point_each(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, seen: &mut impl FnMut(usize, f64)) -> f64 {
-    with alloc = s.buffers.alloc { ensure(&mut s.buffers.one, t.regs, 0.0) };
-    run(t, &mut s.buffers.one, p.x, p.y, p.z, false, seen)
+pub(crate) fn eval_point_each(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, seen: &mut impl FnMut(usize, f64)) -> Result<f64, AllocFailure> {
+    with alloc = s.buffers.alloc { ensure(&mut s.buffers.one, t.regs, 0.0)? };
+    Ok(run(t, &mut s.buffers.one, p.x, p.y, p.z, false, seen))
 }
 
 /// The field at every point of `pts` into `out` (see the module's contract).
@@ -431,7 +433,7 @@ fn point_vectors<'p, 'o, const N: usize>(
     out: &'o mut [f64],
     regs: &mut Vec<Simd<f64, N>>,
     recip: bool,
-) -> (Points<'p>, &'o mut [f64])
+) -> Result<(Points<'p>, &'o mut [f64]), AllocFailure>
 using alloc: Alloc<'_>
 where
     Simd<f64, N>: Real,
@@ -441,13 +443,13 @@ where
     let tail = Points { x: xc.remainder(), y: yc.remainder(), z: zc.remainder() };
     let mut oc = out.chunks_exact_mut(N);
     if n >= N {
-        ensure(regs, t.regs, Simd::splat(0.0));
+        ensure(regs, t.regs, Simd::splat(0.0))?;
         for (o, (x, (y, z))) in core::iter::zip(&mut oc, core::iter::zip(xc, core::iter::zip(yc, zc))) {
             let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
             run(t, regs, vx, vy, vz, recip, &mut |_, _| {}).copy_to_slice(o);
         }
     }
-    (tail, oc.into_remainder())
+    Ok((tail, oc.into_remainder()))
 }
 
 /// [`eval_points`] through the plant seam.
@@ -460,11 +462,11 @@ pub fn eval_points_with(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: L
     let recip = plant.has(CadPlant::VectorDivReciprocal);
     let (tail, rem_out) = match lanes {
         Lanes::One => (pts, &mut *out),
-        Lanes::Four => with alloc = s.buffers.alloc { point_vectors(t, pts, out, &mut s.buffers.four, recip) },
-        Lanes::Eight => with alloc = s.buffers.alloc { point_vectors(t, pts, out, &mut s.buffers.eight, recip) },
+        Lanes::Four => with alloc = s.buffers.alloc { point_vectors(t, pts, out, &mut s.buffers.four, recip).map_err(EvalError::Alloc)? },
+        Lanes::Eight => with alloc = s.buffers.alloc { point_vectors(t, pts, out, &mut s.buffers.eight, recip).map_err(EvalError::Alloc)? },
     };
     if !rem_out.is_empty() {
-        with alloc = s.buffers.alloc { ensure(&mut s.buffers.one, t.regs, 0.0) };
+        with alloc = s.buffers.alloc { ensure(&mut s.buffers.one, t.regs, 0.0).map_err(EvalError::Alloc)? };
         for (o, (&x, (&y, &z))) in core::iter::zip(
             rem_out.iter_mut(),
             core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),
@@ -516,12 +518,23 @@ impl<'c> Choices<'c> {
 const ULPS: f64 = 64.0 * f64::EPSILON;
 
 /// The interval of the field over `b`, and the choices it decides.
+/// Scratch growth can panic on allocation failure. Use [`eval_box_with`]
+/// with [`NoPlant`] to receive the allocation error instead.
 pub fn eval_box<'s>(t: &Tape<'_>, b: &Aabb3, s: &'s mut Scratch<'_>) -> (Interval, Choices<'s>) {
-    eval_box_with(t, b, s, NoPlant)
+    let buffers = &mut *s.buffers;
+    let need = idx(t.regs.min(u32::from(u16::MAX) + 1));
+    buffers.choices.clear();
+    with alloc = buffers.alloc {
+        if buffers.boxes.len() < need {
+            buffers.boxes.resize(need, Interval::point(0.0));
+        }
+        buffers.choices.reserve(idx(t.sites));
+    }
+    run_box(t, b, s, NoPlant, &mut |_, _| {})
 }
 
 /// [`eval_box`] through the plant seam.
-pub fn eval_box_with<'s>(t: &Tape<'_>, b: &Aabb3, s: &'s mut Scratch<'_>, plant: impl Planted<CadPlant>) -> (Interval, Choices<'s>) {
+pub fn eval_box_with<'s>(t: &Tape<'_>, b: &Aabb3, s: &'s mut Scratch<'_>, plant: impl Planted<CadPlant>) -> Result<(Interval, Choices<'s>), AllocFailure> {
     eval_box_each(t, b, s, plant, &mut |_, _| {})
 }
 
@@ -532,11 +545,26 @@ pub(crate) fn eval_box_each<'s>(
     s: &'s mut Scratch<'_>,
     plant: impl Planted<CadPlant>,
     seen: &mut impl FnMut(usize, Interval),
+) -> Result<(Interval, Choices<'s>), AllocFailure> {
+    let buffers = &mut *s.buffers;
+    buffers.choices.clear();
+    with alloc = buffers.alloc {
+        ensure(&mut buffers.boxes, t.regs, Interval::point(0.0))?;
+        buffers.choices.try_reserve(idx(t.sites))?;
+    }
+    Ok(run_box(t, b, s, plant, seen))
+}
+
+// Both entry points reserve exactly one choice per Min, Max or Select.
+fn run_box<'s>(
+    t: &Tape<'_>,
+    b: &Aabb3,
+    s: &'s mut Scratch<'_>,
+    plant: impl Planted<CadPlant>,
+    seen: &mut impl FnMut(usize, Interval),
 ) -> (Interval, Choices<'s>) {
     let s = &mut *s.buffers;
     let inward = plant.has(CadPlant::IntervalNotOutward);
-    with alloc = s.alloc { ensure(&mut s.boxes, t.regs, Interval::point(0.0)) };
-    s.choices.clear();
     let alloc = s.alloc;
     let ch = &mut s.choices;
     let (bx, by, bz) = (Interval::hull_of(b.lo.x, b.hi.x), Interval::hull_of(b.lo.y, b.hi.y), Interval::hull_of(b.lo.z, b.hi.z));
@@ -769,7 +797,7 @@ pub fn simplify_with<'a>(t: &Tape<'_>, choices: Choices<'_>, alloc: Alloc<'a>, p
     if wide(choices.of.len()) != u64::from(t.sites) {
         return Err(CompileError::WrongChoices { sites: u64::from(t.sites), given: wide(choices.of.len()) });
     }
-    let mut site = with alloc = alloc { crate::work_vec::<Choice>(t.buffers.instrs.len()) };
+    let mut site = with alloc = alloc { crate::work_vec::<Choice>(t.buffers.instrs.len()).map_err(CompileError::Alloc)? };
     let mut choice_iter = choices.of.iter().copied();
     for &Instr { op, .. } in t.buffers.instrs.iter() {
         let value = if op.choice() {
@@ -779,7 +807,7 @@ pub fn simplify_with<'a>(t: &Tape<'_>, choices: Choices<'_>, alloc: Alloc<'a>, p
         } else {
             Choice::Both
         };
-        with alloc = alloc { site.push(value) };
+        with alloc = alloc { site.try_push(value).map_err(|err| CompileError::Alloc(err.why))? };
     }
     let wrong = plant.has(CadPlant::SimplifyWrongSide);
     let keep = plant.has(CadPlant::SimplifyKeepsBothSides);
@@ -990,7 +1018,7 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
 }
 
 /// The field and its gradient at `p`. Use [`try_eval_grad`] to reject non-finite samples.
-pub fn eval_grad(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> (f64, Vec3) {
+pub fn eval_grad(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> Result<(f64, Vec3), AllocFailure> {
     eval_grad_with(t, p, s, NoPlant)
 }
 
@@ -999,7 +1027,7 @@ pub fn try_eval_grad(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> Result<(f64,
     if !finite_vec(p) {
         return Err(EvalError::NonFinite { index: 0 });
     }
-    let (value, grad) = eval_grad(t, p, s);
+    let (value, grad) = eval_grad(t, p, s).map_err(EvalError::Alloc)?;
     if !valid_distance(t, value) || !finite_vec(grad) {
         return Err(EvalError::NonFinite { index: 0 });
     }
@@ -1007,11 +1035,11 @@ pub fn try_eval_grad(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> Result<(f64,
 }
 
 /// [`eval_grad`] through the plant seam.
-pub fn eval_grad_with(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, plant: impl Planted<CadPlant>) -> (f64, Vec3) {
+pub fn eval_grad_with(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, plant: impl Planted<CadPlant>) -> Result<(f64, Vec3), AllocFailure> {
     let unsigned_abs = plant.has(CadPlant::GradAbsSignIgnored);
-    with alloc = s.buffers.alloc { ensure(&mut s.buffers.grads, t.regs, [0.0; 4]) };
+    with alloc = s.buffers.alloc { ensure(&mut s.buffers.grads, t.regs, [0.0; 4])? };
     let [value, gx, gy, gz] = run_grad(t, &mut s.buffers.grads, p.x, p.y, p.z, unsigned_abs, false);
-    (value, Vec3::new(gx, gy, gz))
+    Ok((value, Vec3::new(gx, gy, gz)))
 }
 
 /// The field values and forward-mode gradients at every point of `pts`, writing into `vals` and
@@ -1036,7 +1064,7 @@ fn grad_vectors<'p, 'o, const N: usize>(
     regs: &mut Vec<[Simd<f64, N>; 4]>,
     unsigned_abs: bool,
     recip: bool,
-) -> (Points<'p>, &'o mut [f64], &'o mut [Vec3])
+) -> Result<(Points<'p>, &'o mut [f64], &'o mut [Vec3]), AllocFailure>
 using alloc: Alloc<'_>
 where
     Simd<f64, N>: Real,
@@ -1047,7 +1075,7 @@ where
     let mut vc = vals.chunks_exact_mut(N);
     let mut gc = grads.chunks_exact_mut(N);
     if n >= N {
-        ensure(regs, t.regs, [Simd::splat(0.0); 4]);
+        ensure(regs, t.regs, [Simd::splat(0.0); 4])?;
         for ((v_out, g_out), (x, (y, z))) in core::iter::zip(
             core::iter::zip(&mut vc, &mut gc),
             core::iter::zip(xc, core::iter::zip(yc, zc)),
@@ -1061,7 +1089,7 @@ where
             }
         }
     }
-    (tail, vc.into_remainder(), gc.into_remainder())
+    Ok((tail, vc.into_remainder(), gc.into_remainder()))
 }
 
 /// [`eval_grads`] through the plant seam.
@@ -1089,11 +1117,11 @@ pub fn eval_grads_with(
     let recip = plant.has(CadPlant::VectorDivReciprocal);
     let (tail, rem_vals, rem_grads) = match lanes {
         Lanes::One => (pts, &mut *vals, &mut *grads),
-        Lanes::Four => with alloc = s.buffers.alloc { grad_vectors(t, pts, vals, grads, &mut s.buffers.grads_four, unsigned_abs, recip) },
-        Lanes::Eight => with alloc = s.buffers.alloc { grad_vectors(t, pts, vals, grads, &mut s.buffers.grads_eight, unsigned_abs, recip) },
+        Lanes::Four => with alloc = s.buffers.alloc { grad_vectors(t, pts, vals, grads, &mut s.buffers.grads_four, unsigned_abs, recip).map_err(EvalError::Alloc)? },
+        Lanes::Eight => with alloc = s.buffers.alloc { grad_vectors(t, pts, vals, grads, &mut s.buffers.grads_eight, unsigned_abs, recip).map_err(EvalError::Alloc)? },
     };
     if !rem_vals.is_empty() {
-        with alloc = s.buffers.alloc { ensure(&mut s.buffers.grads, t.regs, [0.0; 4]) };
+        with alloc = s.buffers.alloc { ensure(&mut s.buffers.grads, t.regs, [0.0; 4]).map_err(EvalError::Alloc)? };
         for ((v_out, g_out), (&x, (&y, &z))) in core::iter::zip(
             core::iter::zip(rem_vals.iter_mut(), rem_grads.iter_mut()),
             core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),
@@ -1120,20 +1148,20 @@ mod tests {
     use crate::{BoxOpts, CompileOpts, Graph, GraphOpts, Placement, SphereOpts, compile};
 
     fn ref_grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
-        let n = [h[5] as usize, h[6] as usize, h[7] as usize];
+        let n = [h[5], h[6], h[7]].map(|value| grid_index(value).unwrap());
         let step = h[3];
         let mut d = [0.0; 3];
         let mut i0 = [0usize; 3];
         let mut t = [0.0; 3];
         let mut e2 = 0.0;
         for a in 0..3 {
-            let top = h[a] + (n[a] - 1) as f64 * step;
+            let top = h[a] + (h[a + 5] - 1.0) * step;
             let q = p[a].clamp(h[a], top);
             d[a] = p[a] - q;
             e2 += d[a] * d[a];
             let u = (q - h[a]) / step;
-            let f = blaze_math::floor(u).clamp(0.0, (n[a] - 2) as f64);
-            i0[a] = f as usize;
+            let f = blaze_math::floor(u).clamp(0.0, h[a + 5] - 2.0);
+            i0[a] = grid_index(f).unwrap();
             t[a] = (u - f).clamp(0.0, 1.0);
         }
         let at = |a: usize, b: usize, c: usize| v[(i0[0] + a) + n[0] * ((i0[1] + b) + n[1] * (i0[2] + c))];
@@ -1188,10 +1216,10 @@ mod tests {
     fn grid_at_and_grid_box_match_reference_bits() {
         let h = [-1.0, -1.0, -1.0, 1.0, 0.0, 3.0, 3.0, 3.0];
         let mut vals = [0.0; 27];
-        for k in 0..3 {
-            for j in 0..3 {
-                for i in 0..3 {
-                    let (x, y, z) = (-1.0 + i as f64, -1.0 + j as f64, -1.0 + k as f64);
+        let coords = [-1.0, 0.0, 1.0];
+        for (k, z) in coords.into_iter().enumerate() {
+            for (j, y) in coords.into_iter().enumerate() {
+                for (i, x) in coords.into_iter().enumerate() {
                     vals[i + 3 * (j + 3 * k)] = blaze_math::sqrt(x * x + y * y + z * z) - 0.5;
                 }
             }
@@ -1304,8 +1332,8 @@ mod tests {
         let (_iv, choices) = eval_box(&tape, &region, &mut scratch);
         let simp = simplify(&tape, choices, a).unwrap();
         let probe = Vec3::new(0.001, -0.002, 0.003);
-        let full_v = eval_point(&tape, probe, &mut scratch);
-        let simp_v = eval_point(&simp, probe, &mut scratch);
+        let full_v = eval_point(&tape, probe, &mut scratch).unwrap();
+        let simp_v = eval_point(&simp, probe, &mut scratch).unwrap();
         assert!(full_v.to_bits() == simp_v.to_bits(), "simplified tape must match full tape bits");
     }
 }

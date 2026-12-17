@@ -30,7 +30,7 @@
 #![blaze::sans_io]
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 use crate::MeshLimits;
 use crate::geom::{D3, P3, cross, distance, dot, sub, unit, wide};
@@ -48,16 +48,26 @@ pub struct HullOpts<'a, 's> {
 
 /// A closed convex triangle mesh: vertices in input order, triangles outward and sorted.
 #[derive(Debug)]
-pub struct Hull<'a> {
-    pub points: Vec<P3, Alloc<'a>>,
+#[blaze::linear]
+pub struct Hull {
+    pub points: Vec<P3>,
     /// The input index of each hull vertex.
-    pub sources: Vec<u32, Alloc<'a>>,
-    pub triangles: Vec<[u32; 3], Alloc<'a>>,
+    pub sources: Vec<u32>,
+    pub triangles: Vec<[u32; 3]>,
     /// The `eps` the hull was built with (module documentation).
     pub tolerance: f64,
 }
 
-impl Hull<'_> {
+impl DropWith<Alloc<'_>> for Hull {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.points.drop_with(alloc);
+        self.sources.drop_with(alloc);
+        self.triangles.drop_with(alloc);
+    }
+}
+
+impl Hull {
     fn valid_shape(&self) -> bool {
         // A triangulated convex polyhedron has F = 2V - 4 by Euler's formula.
         self.points.len() >= 4
@@ -244,7 +254,7 @@ impl State<'_, '_> {
     }
 }
 
-pub fn convex_hull<'a>(points: &[P3], opts: HullOpts<'a, '_>) -> Result<Hull<'a>, HullError> {
+pub fn convex_hull<'a>(points: &[P3], opts: HullOpts<'a, '_>) -> Result<Hull, HullError> {
     convex_hull_planted(points, opts, NoPlant)
 }
 
@@ -253,7 +263,7 @@ pub fn convex_hull_planted<'a>(
     points: &[P3],
     opts: HullOpts<'a, '_>,
     plant: impl Planted<HullPlant>,
-) -> Result<Hull<'a>, HullError> {
+) -> Result<Hull, HullError> {
     if points.len() > blaze_int::idx(opts.limits.most_hull_points) {
         return Err(HullError::TooManyPoints { points: points.len(), most: opts.limits.most_hull_points });
     }
@@ -534,7 +544,7 @@ fn link(faces: &mut V<'_, Face>, ids: core::ops::Range<u32>, s: Alloc<'_>, inval
     Ok(())
 }
 
-fn output<'a>(st: &State<'_, '_>, alloc: Alloc<'a>, s: Alloc<'_>, step: u32) -> Result<Hull<'a>, HullError> {
+fn output<'a>(st: &State<'_, '_>, alloc: Alloc<'a>, s: Alloc<'_>, step: u32) -> Result<Hull, HullError> {
     let n = len32(st.pts.len());
     let mut new_index = filled(at(n), NONE, s)?;
     for f in st.faces.iter().filter(|f| f.alive) {
@@ -542,20 +552,22 @@ fn output<'a>(st: &State<'_, '_>, alloc: Alloc<'a>, s: Alloc<'_>, step: u32) -> 
             *new_index.get_mut(at(v)).ok_or(HullError::Numerical { step, eye: v })? = 0;
         }
     }
-    let mut hull =
-        Hull { points: Vec::new_in(alloc), sources: Vec::new_in(alloc), triangles: Vec::new_in(alloc), tolerance: st.eps };
+    let mut hull = crate::vecs::guard(
+        Hull { points: Vec::new(), sources: Vec::new(), triangles: Vec::new(), tolerance: st.eps },
+        alloc,
+    );
     for (v, (index, &point)) in new_index.iter_mut().zip(st.pts).enumerate() {
         if *index == 0 {
             *index = len32(hull.points.len());
-            push(&mut hull.points, point)?;
-            push(&mut hull.sources, len32(v))?;
+            crate::vecs::append(alloc, &mut hull.points, point)?;
+            crate::vecs::append(alloc, &mut hull.sources, len32(v))?;
         }
     }
     for f in st.faces.iter().filter(|f| f.alive) {
         let [a, b, c] = f.v;
         let index = |v| new_index.get(at(v)).copied().ok_or(HullError::Numerical { step, eye: v });
-        push(&mut hull.triangles, least_first([index(a)?, index(b)?, index(c)?]))?;
+        crate::vecs::append(alloc, &mut hull.triangles, least_first([index(a)?, index(b)?, index(c)?]))?;
     }
     hull.triangles.sort_unstable();
-    Ok(hull)
+    Ok(LinearGuard::dismiss(hull))
 }

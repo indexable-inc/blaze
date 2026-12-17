@@ -24,7 +24,7 @@
 #![blaze::sans_io]
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 use crate::{item, slot};
 use crate::geom::{D3, P3, add, distance, dot, narrow, scale, sub, tri_normal, unit, up_f32, wide};
@@ -69,14 +69,25 @@ pub struct Cluster {
 
 /// Every cluster, and the columns their ranges index.
 #[derive(Debug)]
-pub struct Clusters<'a> {
-    pub clusters: Vec<Cluster, Alloc<'a>>,
+#[blaze::linear]
+pub struct Clusters {
+    pub clusters: Vec<Cluster>,
     /// The mesh's vertex of each local vertex, cluster after cluster.
-    pub vertices: Vec<u32, Alloc<'a>>,
+    pub vertices: Vec<u32>,
     /// Each local triangle as three local vertex indices, in the input triangle's corner order.
-    pub triangles: Vec<[u8; 3], Alloc<'a>>,
+    pub triangles: Vec<[u8; 3]>,
     /// The input triangle of each local triangle.
-    pub sources: Vec<TriId, Alloc<'a>>,
+    pub sources: Vec<TriId>,
+}
+
+impl DropWith<Alloc<'_>> for Clusters {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.clusters.drop_with(alloc);
+        self.vertices.drop_with(alloc);
+        self.triangles.drop_with(alloc);
+        self.sources.drop_with(alloc);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,7 +104,7 @@ fn tail<T>(column: &[T], start: usize) -> Result<&[T], AllocFailure> {
     column.get(start..).ok_or_else(|| crate::column_overflow(column.len(), start.saturating_sub(1)))
 }
 
-pub fn clusters<'a>(view: &MeshView<'_>, opts: ClusterOpts<'a, '_>) -> Result<Clusters<'a>, ClusterError> {
+pub fn clusters<'a>(view: &MeshView<'_>, opts: ClusterOpts<'a, '_>) -> Result<Clusters, ClusterError> {
     clusters_planted(view, opts, NoPlant)
 }
 
@@ -102,7 +113,7 @@ pub fn clusters_planted<'a>(
     view: &MeshView<'_>,
     opts: ClusterOpts<'a, '_>,
     plant: impl Planted<ClusterPlant>,
-) -> Result<Clusters<'a>, ClusterError> {
+) -> Result<Clusters, ClusterError> {
     let caps = opts.caps;
     if !(3..=255).contains(&caps.most_vertices) || !(1..=512).contains(&caps.most_triangles) {
         return Err(ClusterError::BadCaps { caps });
@@ -120,12 +131,12 @@ pub fn clusters_planted<'a>(
     let mut placed = filled(tris.len(), false, s)?;
     // `local[v]` is `v`'s local index in the open cluster, or NONE.
     let mut local = filled(at(n), NONE, s)?;
-    let mut out = Clusters {
-        clusters: Vec::new_in(opts.alloc),
-        vertices: Vec::new_in(opts.alloc),
-        triangles: Vec::new_in(opts.alloc),
-        sources: Vec::new_in(opts.alloc),
-    };
+    let mut out = crate::vecs::guard(Clusters {
+        clusters: Vec::new(),
+        vertices: Vec::new(),
+        triangles: Vec::new(),
+        sources: Vec::new(),
+    }, opts.alloc);
     for cursor in 0..tris.len() {
         if item(&placed, cursor)? {
             continue;
@@ -141,7 +152,7 @@ pub fn clusters_planted<'a>(
                 let index = slot(&mut local, at(v))?;
                 if *index == NONE {
                     *index = len32(out.vertices.len()) - vertex_offset;
-                    push(&mut out.vertices, v)?;
+                    crate::vecs::append(opts.alloc, &mut out.vertices, v)?;
                 }
                 // At most 255 vertices a cluster (the caps), so a local index fits a byte; the
                 // planted cap is at most 256, whose last index is 255.
@@ -150,8 +161,8 @@ pub fn clusters_planted<'a>(
                 };
                 *corner = local_index;
             }
-            push(&mut out.triangles, l)?;
-            push(&mut out.sources, TriId(t))?;
+            crate::vecs::append(opts.alloc, &mut out.triangles, l)?;
+            crate::vecs::append(opts.alloc, &mut out.sources, TriId(t))?;
             sum = add(sum, item(&centroid, at(t))?);
             let count = len32(out.triangles.len()) - triangle_offset;
             let used = len32(out.vertices.len()) - vertex_offset;
@@ -217,9 +228,9 @@ pub fn clusters_planted<'a>(
             cone_axis,
             cone_cos,
         };
-        push(&mut out.clusters, cluster)?;
+        crate::vecs::append(opts.alloc, &mut out.clusters, cluster)?;
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Ritter's sphere, its centre rounded to `f32` and its radius made exact (module documentation).

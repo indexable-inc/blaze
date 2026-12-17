@@ -27,7 +27,7 @@ use blaze_cad_mesh::geom::{P3, dot, narrow, plus_zeros, tri_normal, unit, wide};
 use blaze_cad_mesh::ids::TriId;
 use blaze_int::Int;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 
 use crate::Limits;
 use crate::plant::StlPlant;
@@ -99,7 +99,7 @@ impl From<AllocFailure> for StlError {
 }
 
 /// Write `mesh` as a standard binary STL into `opts.alloc`.
-pub fn stl<'a>(mesh: &Verified<'_>, opts: StlOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, StlError> {
+pub fn stl<'a>(mesh: &Verified<'_>, opts: StlOpts<'a, '_>) -> Result<Vec<u8>, StlError> {
     stl_planted(mesh, opts, NoPlant)
 }
 
@@ -108,7 +108,7 @@ pub fn stl_planted<'a>(
     mesh: &Verified<'_>,
     opts: StlOpts<'a, '_>,
     plant: impl Planted<StlPlant>,
-) -> Result<Vec<u8, Alloc<'a>>, StlError> {
+) -> Result<Vec<u8>, StlError> {
     let view = mesh.view();
     let n_tris = view.triangle_count();
     let total_bytes = HEADER_BYTES.widen_to::<u64>() + 4 + u64::from(n_tris) * FACET_BYTES.widen_to::<u64>();
@@ -119,7 +119,7 @@ pub fn stl_planted<'a>(
         return Err(StlError::TooLarge { bytes: total_bytes, most: usize::MAX.widen_to::<u64>() });
     };
 
-    let mut out: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(cap, opts.alloc)?;
+    let mut out = crate::work_vec(cap, opts.alloc)?;
 
     // 1. Fixed 80-byte header.
     let mut header = [0u8; HEADER_BYTES];
@@ -133,11 +133,11 @@ pub fn stl_planted<'a>(
             *slot = b;
         }
     }
-    out.try_extend_from_slice(&header)?;
+    with alloc = opts.alloc { out.try_extend_from_slice(&header) }?;
 
     // 2. Little-endian u32 triangle count.
     let declared_tris = if plant.has(StlPlant::WrongTriCount) { n_tris.saturating_sub(1) } else { n_tris };
-    out.try_extend_from_slice(&declared_tris.to_le_bytes())?;
+    with alloc = opts.alloc { out.try_extend_from_slice(&declared_tris.to_le_bytes()) }?;
 
     // 3. Facets: 50 bytes each.
     let scale = opts.unit.scale();
@@ -181,26 +181,26 @@ pub fn stl_planted<'a>(
         let nf = plus_zeros(narrow(n));
 
         for x in nf {
-            put_f32(&mut out, x, plant.has(StlPlant::NegativeZero), &mut neg_zero_fired)?;
+            put_f32(&mut out, opts.alloc, x, plant.has(StlPlant::NegativeZero), &mut neg_zero_fired)?;
         }
         for v in verts {
             for x in v {
-                put_f32(&mut out, x, plant.has(StlPlant::NegativeZero), &mut neg_zero_fired)?;
+                put_f32(&mut out, opts.alloc, x, plant.has(StlPlant::NegativeZero), &mut neg_zero_fired)?;
             }
         }
-        out.try_extend_from_slice(&0u16.to_le_bytes())?;
+        with alloc = opts.alloc { out.try_extend_from_slice(&0u16.to_le_bytes()) }?;
     }
 
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 #[inline]
-fn put_f32(out: &mut Vec<u8, Alloc<'_>>, x: f32, plant_neg_zero: bool, fired: &mut bool) -> Result<(), AllocFailure> {
+fn put_f32(out: &mut Vec<u8>, alloc: Alloc<'_>, x: f32, plant_neg_zero: bool, fired: &mut bool) -> Result<(), AllocFailure> {
     let val = if plant_neg_zero && !*fired && x == 0.0 {
         *fired = true;
         -0.0f32
     } else {
         x
     };
-    out.try_extend_from_slice(&val.to_le_bytes())
+    with alloc = alloc { out.try_extend_from_slice(&val.to_le_bytes()) }
 }

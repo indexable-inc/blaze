@@ -148,7 +148,7 @@ pub(crate) fn reduce(
     name: Option<&str>,
     most_points: u32,
     mut push_seg: impl FnMut(Seg) -> Result<(), CadError>,
-    mut push_key: impl FnMut(i64),
+    mut push_key: impl FnMut(i64) -> Result<(), CadError>,
 ) -> Result<(Reduced, Option<Closed>), CadError> {
     let bad = |arg, value, accepted| CadError::argument(NodeKind::Profile, name, arg, value, accepted);
     let dimensions = |width, height| {
@@ -224,8 +224,8 @@ pub(crate) fn reduce(
             for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
                 let (pa, pb) = (a.map(Length::as_nm), b.map(Length::as_nm));
                 let [x, y] = pa;
-                push_key(x);
-                push_key(y);
+                push_key(x)?;
+                push_key(y)?;
                 grow2(&mut bounds, pa);
                 append(Seg::line(pa, pb))?;
             }
@@ -246,17 +246,17 @@ pub(crate) fn reduce(
             let first = at;
             let mut bounds = EMPTY2;
             let [x, y] = at;
-            push_key(x);
-            push_key(y);
+            push_key(x)?;
+            push_key(y)?;
             for (i, s) in segments.iter().enumerate() {
                 let last = i + 1 == segments.len();
                 match *s {
                     Segment::Line { to } => {
                         let to = to.map(Length::as_nm);
-                        push_key(0);
+                        push_key(0)?;
                         let [x, y] = to;
-                        push_key(x);
-                        push_key(y);
+                        push_key(x)?;
+                        push_key(y)?;
                         grow2(&mut bounds, at);
                         append(Seg::line(at, to))?;
                         at = to;
@@ -271,11 +271,11 @@ pub(crate) fn reduce(
                         if to == at {
                             return Err(bad("arc end", Value::Length(Length::nm(0)), "an arc whose ends differ"));
                         }
-                        push_key(1);
-                        push_key(s);
+                        push_key(1)?;
+                        push_key(s)?;
                         let [x, y] = to;
-                        push_key(x);
-                        push_key(y);
+                        push_key(x)?;
+                        push_key(y)?;
                         let seg = Seg::arc(at, to, sweep).ok_or_else(|| {
                             bad("sweep", Value::Angle(sweep), "finite arc with distinct representable ends")
                         })?;
@@ -352,16 +352,16 @@ pub(crate) fn reduce(
             let first = at;
             let mut bounds = EMPTY2;
             let [x, y] = at;
-            push_key(x);
-            push_key(y);
+            push_key(x)?;
+            push_key(y)?;
             let metres = |[x, y]: Point2| Vec2::new(x.as_m(), y.as_m());
             for s in segments {
                 let [x, y] = at;
                 let p0 = Vec2::new(nm(x), nm(y));
                 let [c1, c2, p3] = [s.c1, s.c2, s.to].map(metres);
                 for [x, y] in [s.c1, s.c2, s.to] {
-                    push_key(x.as_nm());
-                    push_key(y.as_nm());
+                    push_key(x.as_nm())?;
+                    push_key(y.as_nm())?;
                 }
                 for k in 1..=steps {
                     let t = f64::from(k) / f64::from(steps);

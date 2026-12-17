@@ -13,7 +13,7 @@
 
 use blaze_int::idx;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
 use crate::plant::SummaryPlant;
@@ -42,7 +42,7 @@ impl From<AllocFailure> for SummaryError {
 }
 
 /// The summary as UTF-8 text in `opts.alloc`.
-pub fn summary<'a>(scene: &Scene<'_>, opts: SummaryOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, SummaryError> {
+pub fn summary<'a>(scene: &Scene<'_>, opts: SummaryOpts<'a, '_>) -> Result<Vec<u8>, SummaryError> {
     summary_planted(scene, opts, NoPlant)
 }
 
@@ -51,8 +51,9 @@ pub fn summary_planted<'a>(
     scene: &Scene<'_>,
     opts: SummaryOpts<'a, '_>,
     plant: impl Planted<SummaryPlant>,
-) -> Result<Vec<u8, Alloc<'a>>, SummaryError> {
-    let mut out = Bytes::new(opts.alloc);
+) -> Result<Vec<u8>, SummaryError> {
+    let mut bytes = crate::work_vec(0, opts.alloc)?;
+    let mut out = Bytes::new(&mut bytes, opts.alloc);
     let mut roles = crate::work_vec::<u32>(0, opts.scratch)?;
     for (i, part) in scene.parts.iter().enumerate() {
         let parent = match part.parent {
@@ -123,5 +124,6 @@ pub fn summary_planted<'a>(
         }
         out.str("\tlods=").int(part.lods.len()).str("\n");
     }
-    out.finish().map_err(SummaryError::Alloc)
+    out.finish().map_err(SummaryError::Alloc)?;
+    Ok(LinearGuard::dismiss(bytes))
 }

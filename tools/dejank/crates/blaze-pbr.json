@@ -89,9 +89,32 @@
       "files": [
         "crates/blaze-pbr/src/bloom.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P1",
+      "summary": "Remove legacy vectors from OwnedTexture, synthesize_cc0_pack, post_process_hdr and all PBR test fixtures.",
+      "mechanism": "OwnedTexture loses its lifetime and uses cap::CompactVec<u8> for pixels. OwnedTexture and PackTextures implement DropWith. SynthesizedPack guards the three maps together before any allocation and exposes shared field borrows. post_process_hdr returns Result<cap::Vec<u8>, AllocFailure> and transfers pixels to blaze-cad-picture's finish_frame on success. Fixed-size arrays replace legacy HDR, denoise and scalar blur fixtures. Added an every_failure regression for partial packs and bloom buffers. No production unwrap, expect, panic, assert or infallible growing constructor needed a signature change.",
+      "files": [
+        "crates/blaze-pbr/src/bloom.rs",
+        "crates/blaze-pbr/src/cc0.rs",
+        "crates/blaze-pbr/src/denoise.rs",
+        "crates/blaze-pbr/src/lib.rs",
+        "crates/blaze-pbr/src/texture.rs"
+      ]
     }
   ],
   "open": [
+    {
+      "lane": "H399",
+      "severity": "P3",
+      "summary": "The SynthesizedPack guard retains one allocator for automatic cleanup across the existing example boundary. Its pixel vectors store none.",
+      "files": [
+        "crates/blaze-pbr/src/cc0.rs"
+      ],
+      "blocked_by": "Multi-crate whole-port with crates/blaze-cad/examples/pbr_hero.rs:938 (synthesize_cc0_pack), 971-979 and 1174-1182 (borrowed pixel fields), 1104-1127, 1285-1291 and 1444-1451 (view). This example is outside the editable source trees and relies on scope teardown."
+    },
     {
       "severity": "P3",
       "summary": "Frame-size mismatches reuse AllocFailure::CapacityOverflow with context; invalid texture views keep documented opaque-white fallback",
@@ -118,6 +141,7 @@
     "H279 In the GGX sampling test in lib.rs, replaced fract with x - x.floor(). Stage-0 supports floor and the nonnegative sample inputs make it equivalent to truncation. Static review only. No builds or tests ran.",
     "H326 Remove unchecked pixel and channel indexing and narrowing casts. Static review of all six production safety rules only. No compilation or tests ran.",
     "H345 static verification found no production numeric or raw-pointer as casts. No compilation or tests ran.",
-    "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts remain. The scalar bloom reference is test-only."
+    "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts remain. The scalar bloom reference is test-only.",
+    "H399 static source and caller review only. No builds, checks or tests ran. Pack 1-4 FiniteF32 and FiniteF64 validation for material and lighting inputs awaits dependency wiring. blaze-pbr has no blaze-std dependency and blaze-std re-exports this crate through its CAD facade."
   ]
 }

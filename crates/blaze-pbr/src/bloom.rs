@@ -8,7 +8,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
 use crate::tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8, radiance};
 
@@ -86,20 +86,24 @@ fn bloom_taps(i: usize, len: usize) -> (usize, usize, f64) {
 /// tone mapping, and sRGB RGBA8 quantization to `hdr` (`width × height` linear RGB pixels),
 /// returning `width * height * 4` bytes. A short frame reports `CapacityOverflow`.
 /// Nonfinite samples contribute no light, including to neighboring pixels.
-pub fn post_process_hdr<'a>(
+/// Release the returned pixels with `drop_with(alloc)` using the output allocator.
+pub fn post_process_hdr(
     hdr: &[[f64; 3]],
     width: u32,
     height: u32,
     opts: PostProcessOpts,
-    alloc: Alloc<'a>,
+    alloc: Alloc<'_>,
     scratch: Alloc<'_>,
-) -> Result<Vec<u8, Alloc<'a>>, AllocFailure> {
+) -> Result<cap::Vec<u8>, AllocFailure> {
     let (w, h, n) = frame_size(width, height, hdr.len())?;
     // n pixels already fit in a slice of 24-byte elements, so n * 4 fits too.
-    let mut out: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, alloc)?;
     if n == 0 {
-        return Ok(out);
+        return Ok(cap::Vec::new());
     }
+    let mut out = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<u8>::try_with_capacity(n * 4) }?,
+        move |v| v.drop_with(alloc),
+    );
     let short = || AllocFailure::CapacityOverflow {
         what: "HDR frame or bloom buffer too short",
         len: hdr.len(),
@@ -204,13 +208,12 @@ pub fn post_process_hdr<'a>(
                 let vig = (1.0 - vignette * r2).clamp(0.55, 1.0);
                 col = col.map(|v| v * vig);
             }
-            for channel in apply_tonemap(col, opts.exposure, opts.tonemap) {
-                out.try_push(quantize_u8(linear_to_srgb(channel))).map_err(|r| r.why)?;
-            }
-            out.try_push(255).map_err(|r| r.why)?;
+            let [r, g, b] = apply_tonemap(col, opts.exposure, opts.tonemap)
+                .map(|channel| quantize_u8(linear_to_srgb(channel)));
+            with alloc = alloc { out.try_extend_from_slice(&[r, g, b, 255]) }?;
         }
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Fast deterministic 2-pass separable Gaussian-like blur of radius `r`.
@@ -297,40 +300,40 @@ fn blur_separable(src: &[[f64; 3]], tmp: &mut [[f64; 3]], dst: &mut [[f64; 3]], 
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::heap;
-
     use super::*;
 
-    fn blur_separable_ref<'a>(
+    fn blur_separable_ref(
         src: &[[f64; 3]],
+        tmp: &mut [[f64; 3]],
+        dst: &mut [[f64; 3]],
         w: usize,
         h: usize,
         radius: usize,
-        alloc: Alloc<'a>,
-    ) -> Vec<[f64; 3], Alloc<'a>> {
-        let r = radius.clamp(1, 16) as isize;
-        let sigma = (r as f64) * 0.48;
+    ) {
+        let r = i16::try_from(radius.clamp(1, 16)).unwrap();
+        let sigma = f64::from(r) * 0.48;
         let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
         let mut weights = [0.0f64; 33];
         let mut wsum = 0.0f64;
         for k in -r..=r {
-            let wt = blaze_math::exp(-((k * k) as f64) * inv_2s2);
-            weights[(k + r) as usize] = wt;
+            let wt = blaze_math::exp(-f64::from(k * k) * inv_2s2);
+            weights[usize::try_from(k + r).unwrap()] = wt;
             wsum += wt;
         }
-        for wt in &mut weights[..=((2 * r) as usize)] {
+        for wt in &mut weights[..=usize::try_from(2 * r).unwrap()] {
             *wt /= wsum;
         }
-        let n = w * h;
-        let mut tmp = Vec::from_elem_in([0.0; 3], n, alloc);
-        let mut dst = Vec::from_elem_in([0.0; 3], n, alloc);
+        let offset = |i: usize, k: i16, len: usize| {
+            let tap = i32::try_from(i).unwrap() + i32::from(k);
+            usize::try_from(tap.max(0)).unwrap().min(len - 1)
+        };
         for y in 0..h {
             let row = y * w;
             for x in 0..w {
                 let mut acc = [0.0; 3];
                 for k in -r..=r {
-                    let sx = (x as isize + k).clamp(0, (w - 1) as isize) as usize;
-                    let wt = weights[(k + r) as usize];
+                    let sx = offset(x, k, w);
+                    let wt = weights[usize::try_from(k + r).unwrap()];
                     let p = src[row + sx];
                     acc[0] += p[0] * wt;
                     acc[1] += p[1] * wt;
@@ -343,8 +346,8 @@ mod tests {
             for x in 0..w {
                 let mut acc = [0.0; 3];
                 for k in -r..=r {
-                    let sy = (y as isize + k).clamp(0, (h - 1) as isize) as usize;
-                    let wt = weights[(k + r) as usize];
+                    let sy = offset(y, k, h);
+                    let wt = weights[usize::try_from(k + r).unwrap()];
                     let p = tmp[sy * w + x];
                     acc[0] += p[0] * wt;
                     acc[1] += p[1] * wt;
@@ -353,24 +356,24 @@ mod tests {
                 dst[y * w + x] = acc;
             }
         }
-        dst
     }
 
     #[test]
     fn blur_separable_matches_scalar_reference_bit_for_bit() {
-        let h = heap().alloc();
+        const MAX_PIXELS: usize = 17 * 13;
         for (w, ht, radius) in [(3usize, 3usize, 3usize), (17, 13, 3), (8, 5, 10)] {
             let n = w * ht;
-            let mut src = Vec::try_with_capacity_in(n, h).unwrap();
-            for i in 0..n {
-                let f = (i as f64) * 0.137;
-                src.try_push([f, f * 0.5 + 1.0, (i % 7) as f64 * 0.25]).unwrap();
+            let mut src = [[0.0; 3]; MAX_PIXELS];
+            for (pixel, i) in src[..n].iter_mut().zip(0u32..) {
+                let f = f64::from(i) * 0.137;
+                *pixel = [f, f * 0.5 + 1.0, f64::from(i % 7) * 0.25];
             }
-            let mut tmp = Vec::from_elem_in([0.0; 3], n, h);
-            let mut dst = Vec::from_elem_in([0.0; 3], n, h);
-            blur_separable(&src, &mut tmp, &mut dst, w, ht, radius);
-            let expected = blur_separable_ref(&src, w, ht, radius, h);
-            assert_eq!(&*dst, &*expected, "mismatch for {w}x{ht} r={radius}");
+            let mut tmp = [[0.0; 3]; MAX_PIXELS];
+            let mut dst = [[0.0; 3]; MAX_PIXELS];
+            let mut expected = [[0.0; 3]; MAX_PIXELS];
+            blur_separable(&src[..n], &mut tmp[..n], &mut dst[..n], w, ht, radius);
+            blur_separable_ref(&src[..n], &mut tmp[..n], &mut expected[..n], w, ht, radius);
+            assert_eq!(&dst[..n], &expected[..n], "mismatch for {w}x{ht} r={radius}");
         }
     }
 }

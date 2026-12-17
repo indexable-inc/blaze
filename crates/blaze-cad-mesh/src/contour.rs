@@ -148,11 +148,11 @@
 use blaze_blake3::Hasher;
 use blaze_cad_field::{
     CadError, CadPlant, CompileError, CompileOpts, Digest, EvalError, Exact, Graph, GridOpts, Lanes, Node, Points, Scratch, Solid, Tape,
-    compile, eval_box, eval_grad, eval_grads, eval_point, eval_points, simplify,
+    compile, eval_box_with, eval_grad, eval_grads, eval_point, eval_points, simplify,
 };
 use blaze_math::{Aabb3, Interval, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::{BTreeMap, Vec}, replace_linear};
 use blaze_units::Length;
 
 use crate::{MeshLimits, item, slot};
@@ -308,11 +308,16 @@ pub struct Meshed<'a> {
     /// by at most `√3` quanta). For a field that is a distance it is a distance bound.
     pub vertex_bound: Length,
     /// Every piece's key, in the canonical order, and whether this run made its triangles.
-    pub keys: Vec<(RegionKey, bool), Alloc<'a>>,
+    keys: V<'a, (RegionKey, bool)>,
     pub stats: MeshStats,
 }
 
 impl Meshed<'_> {
+    /// Piece keys in canonical order and whether the run recomputed each piece.
+    pub fn keys(&self) -> &[(RegionKey, bool)] {
+        &self.keys
+    }
+
     /// The mesh with its proof, or the original verified geometry if the public mesh
     /// was replaced without verification. Use [`Self::try_verified`] to detect replacement.
     pub fn verified(&self) -> Verified<'_> {
@@ -341,17 +346,26 @@ struct TreeCell {
 
 /// Append-only piece data with logarithmic key lookup and insertion. The row limit
 /// also bounds the number of keys, including pieces with no surface triangles.
-struct PieceTable<'c, T, M> {
-    spans: blaze_own::BTreeMap<RegionKey, (core::ops::Range<usize>, M), Alloc<'c>>,
-    rows: V<'c, T>,
+#[blaze::linear]
+struct PieceTable<T, M> {
+    spans: BTreeMap<RegionKey, (core::ops::Range<usize>, M)>,
+    rows: Vec<T>,
     limit: usize,
 }
 
-impl<'c, T: Copy, M: Copy> PieceTable<'c, T, M> {
-    fn new(alloc: Alloc<'c>, limit: u32) -> Self {
+impl<T, M> DropWith<Alloc<'_>> for PieceTable<T, M> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.spans.drop_with(alloc);
+        self.rows.drop_with(alloc);
+    }
+}
+
+impl<T: Copy, M: Copy> PieceTable<T, M> {
+    fn new(limit: u32) -> Self {
         Self {
-            spans: blaze_own::BTreeMap::new_in(alloc),
-            rows: V::new_in(alloc),
+            spans: BTreeMap::new(),
+            rows: Vec::new(),
             limit: blaze_int::idx(limit),
         }
     }
@@ -361,23 +375,23 @@ impl<'c, T: Copy, M: Copy> PieceTable<'c, T, M> {
         Some((self.rows.get(range.start..range.end)?, *meta))
     }
 
-    fn put(&mut self, key: RegionKey, rows: &[T], meta: M) -> Result<bool, AllocFailure> {
-        use blaze_own::btree::Entry;
+    fn put(&mut self, key: RegionKey, rows: &[T], meta: M, alloc: Alloc<'_>) -> Result<bool, AllocFailure> {
+        if self.spans.contains_key(&key) {
+            return Ok(true);
+        }
         let full = self.spans.len() >= self.limit;
-        let slot = match self.spans.entry(key) {
-            Entry::Occupied(_) => return Ok(true),
-            Entry::Vacant(slot) => slot,
-        };
         let start = self.rows.len();
         let Some(end) = start.checked_add(rows.len()) else { return Ok(false) };
         if full || end > self.limit {
             return Ok(false);
         }
-        // Neither allocation failure can leave a dangling span or orphaned rows.
-        // After reservation, appending these Copy values needs no more storage.
-        self.rows.try_reserve(rows.len())?;
-        slot.try_insert((start..end, meta)).map_err(|refused| refused.why)?;
-        self.rows.extend_from_slice(rows);
+        // Roll back the unpublished rows if indexing them fails.
+        with alloc = alloc { self.rows.try_extend_from_slice(rows) }?;
+        let inserted = with alloc = alloc { self.spans.try_insert(key, (start..end, meta)) };
+        if let Err(refused) = inserted {
+            self.rows.truncate(start);
+            return Err(refused.why);
+        }
         Ok(true)
     }
 }
@@ -387,8 +401,9 @@ impl<'c, T: Copy, M: Copy> PieceTable<'c, T, M> {
 /// under its full key. What does not fit under its cap is not kept, and that is counted; it never
 /// changes a result.
 pub struct PieceCache<'c> {
-    triangles: PieceTable<'c, [P3; 3], f64>,
-    trees: PieceTable<'c, TreeCell, ()>,
+    alloc: Alloc<'c>,
+    triangles: PieceTable<[P3; 3], f64>,
+    trees: PieceTable<TreeCell, ()>,
 }
 
 #[blaze::args]
@@ -401,11 +416,19 @@ pub struct PieceCacheOpts<'c> {
     pub most_cells: u32 = 1 << 24,
 }
 
+impl Drop for PieceCache<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.triangles, PieceTable::new(0)).drop_with(self.alloc);
+        replace_linear(&mut self.trees, PieceTable::new(0)).drop_with(self.alloc);
+    }
+}
+
 impl<'c> PieceCache<'c> {
     pub fn new(o: PieceCacheOpts<'c>) -> PieceCache<'c> {
         PieceCache {
-            triangles: PieceTable::new(o.alloc, o.most_triangles),
-            trees: PieceTable::new(o.alloc, o.most_cells),
+            alloc: o.alloc,
+            triangles: PieceTable::new(o.most_triangles),
+            trees: PieceTable::new(o.most_cells),
         }
     }
 
@@ -429,7 +452,7 @@ impl<'c> PieceCache<'c> {
 
     /// Keeps `tris` under `key`; `false` when there is no room under the cap.
     fn put(&mut self, key: RegionKey, tris: &[[P3; 3]], far: f64) -> Result<bool, AllocFailure> {
-        self.triangles.put(key, tris, far)
+        self.triangles.put(key, tris, far, self.alloc)
     }
 
     fn tree(&self, key: &RegionKey) -> Option<&[TreeCell]> {
@@ -437,7 +460,7 @@ impl<'c> PieceCache<'c> {
     }
 
     fn put_tree(&mut self, key: RegionKey, cells: &[TreeCell]) -> Result<bool, AllocFailure> {
-        self.trees.put(key, cells, ())
+        self.trees.put(key, cells, (), self.alloc)
     }
 }
 
@@ -776,7 +799,7 @@ fn contour<'a>(
         }
         let cur = if tidx == 0 { t } else { tapes.get(tidx - 1).ok_or(MeshError::OutOfRange)? };
         count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
-        let (iv, ch_e) = eval_box(cur, &cell_box(c, sh, 0), &mut sc);
+        let (iv, ch_e) = eval_box_with(cur, &cell_box(c, sh, 0), &mut sc, NoPlant)?;
         if spans_zero(iv) {
             let sites_total = ch_e.as_slice().len();
             if sh == piece {
@@ -787,7 +810,7 @@ fn contour<'a>(
                         return Err(MeshError::TooManyCells { most: o.most_cells });
                     }
                     count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
-                    let (_, ch_g) = eval_box(cur, &cell_box(c, piece, leaf_nm), &mut sc);
+                    let (_, ch_g) = eval_box_with(cur, &cell_box(c, piece, leaf_nm), &mut sc, NoPlant)?;
                     if ch_g.decided() == 0 {
                         tidx
                     } else {
@@ -807,7 +830,7 @@ fn contour<'a>(
                         return Err(MeshError::TooManyCells { most: o.most_cells });
                     }
                     count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
-                    let (_, ch_g) = eval_box(cur, &cell_box(c, sh, leaf_nm), &mut sc);
+                    let (_, ch_g) = eval_box_with(cur, &cell_box(c, sh, leaf_nm), &mut sc, NoPlant)?;
                     if ch_g.decided().saturating_mul(4) >= sites_total {
                         let sub = simplify(cur, ch_g, s).map_err(MeshError::Compile)?;
                         push(&mut tapes, sub)?;
@@ -959,7 +982,7 @@ fn contour<'a>(
     // Pass two: every piece's triangles, in canonical order.
     let mut soup: V<'_, [P3; 3]> = V::new_in(s);
     let most_triangles = o.limits.most_triangles.min(u32::MAX / 3);
-    let mut keys: Vec<(RegionKey, bool), Alloc<'a>> = Vec::try_with_capacity_in(cells.len(), o.alloc)?;
+    let mut keys = V::try_with_capacity_in(cells.len(), o.alloc)?;
     let mut stopped: V<'_, Cell> = V::new_in(s);
     let mut ps = PieceScratch::new(s);
     let mut far = 0.0f64;
@@ -1123,7 +1146,7 @@ fn piece_tree(
         }
         count_evals(&mut stats.boxes, &mut stats.work, 1, instrs)?;
         let cbox = cell_box(c.i, c.shift, 0);
-        let (iv, _) = eval_box(r, &cbox, sc);
+        let (iv, _) = eval_box_with(r, &cbox, sc, NoPlant)?;
         if !spans_zero(iv) {
             continue;
         }
@@ -1364,11 +1387,11 @@ fn eval_simd(
         let p = Vec3::new(item(xs, n8)?, item(ys, n8)?, item(zs, n8)?);
         match grads.as_deref_mut() {
             Some(g) => {
-                let (value, grad) = eval_grad(r, p, sc);
+                let (value, grad) = eval_grad(r, p, sc)?;
                 *slot(vals, n8)? = value;
                 *slot(g, n8)? = grad;
             }
-            None => *slot(vals, n8)? = eval_point(r, p, sc),
+            None => *slot(vals, n8)? = eval_point(r, p, sc)?,
         }
     } else if rem > 1 {
         let (width, lanes) = if rem <= 4 { (4, Lanes::Four) } else { (8, Lanes::Eight) };
@@ -1838,7 +1861,7 @@ fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut
     let instrs = eval_count(r.len())?;
     let mut x = clamp_point(x, lo, hi);
     let [px, py, pz] = x;
-    let (mut v, mut gr) = eval_grad(r, Vec3::new(px, py, pz), sc);
+    let (mut v, mut gr) = eval_grad(r, Vec3::new(px, py, pz), sc)?;
     if !v.is_finite() || !gr.x.is_finite() || !gr.y.is_finite() || !gr.z.is_finite() {
         return Err(MeshError::OutOfRange);
     }
@@ -1846,7 +1869,7 @@ fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut
     for _ in 0..2 {
         let Some(y) = newton_point(x, v, gr, lo, hi) else { break };
         let [px, py, pz] = y;
-        let (w, g2) = eval_grad(r, Vec3::new(px, py, pz), sc);
+        let (w, g2) = eval_grad(r, Vec3::new(px, py, pz), sc)?;
         if !w.is_finite() || !g2.x.is_finite() || !g2.y.is_finite() || !g2.z.is_finite() {
             return Err(MeshError::OutOfRange);
         }
@@ -1999,7 +2022,7 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     *slot(&mut p, a)? = x;
     *slot(&mut p, b)? = y;
     let [px, py, pz] = p;
-    let fv = eval_point(r, Vec3::new(px, py, pz), sc);
+    let fv = eval_point(r, Vec3::new(px, py, pz), sc)?;
     count_evals(&mut stats.points, &mut stats.work, 1, eval_count(r.len())?)?;
     if !fv.is_finite() {
         return Err(MeshError::OutOfRange);

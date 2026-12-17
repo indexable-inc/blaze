@@ -22,7 +22,7 @@ use blaze_cad_mesh::ids::TriId;
 use blaze_cad_mesh::measure::surface_bounds;
 use blaze_cad_mesh::{Verified, mass_properties};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
 use crate::{Limits, MM_PER_INCH};
@@ -137,7 +137,7 @@ impl From<AllocFailure> for BlueprintError {
 pub fn blueprint<'a>(
     mesh: &Verified<'_>,
     opts: BlueprintOpts<'a, '_, '_>,
-) -> Result<Vec<u8, Alloc<'a>>, BlueprintError> {
+) -> Result<Vec<u8>, BlueprintError> {
     if !(opts.crease_cos.is_finite() && opts.crease_cos >= -1.0 && opts.crease_cos <= 1.0) {
         return Err(BlueprintError::BadCreaseThreshold);
     }
@@ -156,7 +156,7 @@ pub fn blueprint<'a>(
     let s = opts.scratch;
 
     // 1. Build geometric edge adjacency by exact vertex position (handles split shading vertices).
-    let spots = mesh.spots(s)?;
+    let spots = crate::guard(mesh.spots(s)?, s);
     let spot_of = &spots.of_vertex;
 
     // Compute per-triangle unit normals.
@@ -268,7 +268,8 @@ pub fn blueprint<'a>(
 
     // 3. Emit standalone 1200x900 SVG 1.1 document via blaze-text.
     let part_label = if opts.part_name.is_empty() { "UNNAMED PART" } else { opts.part_name };
-    let mut out = Bytes::new(opts.alloc);
+    let mut bytes = crate::work_vec(0, opts.alloc)?;
+    let mut out = Bytes::new(&mut bytes, opts.alloc);
 
     out.str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.str("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"")
@@ -412,12 +413,12 @@ pub fn blueprint<'a>(
 
     out.str("</svg>\n");
 
-    let bytes = out.finish().map_err(BlueprintError::Alloc)?;
+    out.finish().map_err(BlueprintError::Alloc)?;
     let len_u64 = bytes.len().widen_to::<u64>();
     if len_u64 > opts.max_bytes {
         return Err(BlueprintError::TooLarge { bytes: len_u64, most: opts.max_bytes });
     }
-    Ok(bytes)
+    Ok(LinearGuard::dismiss(bytes))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -558,7 +559,7 @@ struct ViewGeometry<'a> {
 }
 
 fn emit_view(
-    out: &mut Bytes<'_>,
+    out: &mut Bytes<'_, '_>,
     spec: &ViewSpec,
     ext: &Bounds2D,
     scale: f64,
@@ -686,7 +687,7 @@ fn emit_view(
     Ok(())
 }
 
-fn emit_segments(out: &mut Bytes<'_>, segs: &[ProjSeg]) {
+fn emit_segments(out: &mut Bytes<'_, '_>, segs: &[ProjSeg]) {
     let mut prev: Option<ProjSeg> = None;
     for &seg in segs {
         if prev.is_some_and(|p| p.same_geom(&seg)) {
@@ -710,14 +711,14 @@ fn emit_segments(out: &mut Bytes<'_>, segs: &[ProjSeg]) {
 const PLAIN: &str = "\"/>\n";
 const ARROWS: &str = "\" marker-start=\"url(#arrow-start)\" marker-end=\"url(#arrow-end)\"/>\n";
 
-fn emit_svg_line(out: &mut Bytes<'_>, x1: f64, y1: f64, x2: f64, y2: f64, end: &str) {
+fn emit_svg_line(out: &mut Bytes<'_, '_>, x1: f64, y1: f64, x2: f64, y2: f64, end: &str) {
     out.str("      <line x1=\"");
     crate::svg::line_coords(out, [x1, y1, x2, y2], put_coord);
     out.str(end);
 }
 
 #[inline]
-fn put_coord(out: &mut Bytes<'_>, v: f64) {
+fn put_coord(out: &mut Bytes<'_, '_>, v: f64) {
     out.float_fixed(canon(v), 2);
 }
 
@@ -755,6 +756,6 @@ mod tests {
                 ..
             }).unwrap()
         };
-        assert_eq!(draw(4), draw(5));
+        assert_eq!(crate::guard(draw(4), heap()).as_slice(), crate::guard(draw(5), heap()).as_slice());
     }
 }

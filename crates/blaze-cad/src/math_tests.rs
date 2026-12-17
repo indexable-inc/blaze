@@ -123,7 +123,7 @@ fn bound(f: F, x: f64, y: f64) -> u64 {
             // (`e^750 > 2^1024`), so both sides round to a signed zero or infinity. Below 750 the
             // bound is at most 752, so nothing saturates.
             let k = (y * x.abs().ln()).abs();
-            if y == 0.0 || x == 1.0 || !k.is_finite() || k > 750.0 { 0 } else { (1.0 + k).ceil() as u64 + 1 }
+            if y == 0.0 || x == 1.0 || !k.is_finite() || k > 750.0 { 0 } else { crate::trunc_u64((1.0 + k).ceil()) + 1 }
         }
     }
 }
@@ -194,9 +194,9 @@ fn draw(tape: &Tape, f: F, label: &'static str) -> f64 {
         1 => {
             // Near a multiple of pi/2, a few ulp away: small multiples and huge ones.
             let k = if tape.coin("huge multiple") {
-                tape.int_in(1..=(1i64 << 62), "multiple of pi/2") as f64
+                crate::i64_f64(tape.int_in(1..=(1i64 << 62), "multiple of pi/2"))
             } else {
-                tape.int_in(1..=1_000_000i64, "multiple of pi/2") as f64
+                crate::i64_f64(tape.int_in(1..=1_000_000i64, "multiple of pi/2"))
             };
             let n = tape.int_in(-4..=4i64, "ulps away");
             let base = k * FRAC_PI_2;

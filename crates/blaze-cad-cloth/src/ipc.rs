@@ -24,7 +24,7 @@ use blaze_math::{Vec2, Vec3, floor, ln};
 use blaze_own::Alloc;
 use blaze_units::Length;
 
-use crate::mesh2d::{ClothMesh, Mesh2DError, at, at_mut};
+use crate::mesh2d::{ClothColumns, ClothMesh, Mesh2DError, at, at_mut};
 use crate::{Scratch, push};
 
 /// Tuning options for Codimensional IPC barrier projection and CCD clamping.
@@ -223,7 +223,7 @@ fn swept_aabb(p_prev: Vec3, p_curr: Vec3, pad: f64) -> (Vec3, Vec3) {
 }
 
 #[inline]
-fn prev_at(mesh: &ClothMesh<'_>, prev_pos: &[Vec3], index: usize) -> Result<Vec3, Mesh2DError> {
+fn prev_at(mesh: &ClothColumns, prev_pos: &[Vec3], index: usize) -> Result<Vec3, Mesh2DError> {
     at(if prev_pos.is_empty() { &mesh.pos } else { prev_pos }, index)
 }
 
@@ -279,7 +279,7 @@ fn seg_seg_dist2_2d(a0: Vec2, b0: Vec2, a1: Vec2, b1: Vec2) -> f64 {
 }
 
 // Cover every swept box without discarding fast motion or long edges.
-fn grid_inverse(mesh: &ClothMesh<'_>, prev: &[Vec3], pad: f64) -> Result<f64, Mesh2DError> {
+fn grid_inverse(mesh: &ClothColumns, prev: &[Vec3], pad: f64) -> Result<f64, Mesh2DError> {
     let mut width = (pad * 2.5).max(0.012);
     for (i, &p) in mesh.pos.iter().enumerate() {
         // The solver advances only representatives. A slave's previous position
@@ -324,6 +324,7 @@ pub fn project_ipc_barriers(
     opts: IpcOpts,
     scratch: Alloc<'_>,
 ) -> Result<IpcStats, Mesh2DError> {
+    let mesh = mesh.columns_mut();
     let d_hat = opts.d_hat.as_m();
     let n_verts = mesh.pos.len();
     let n_tris = mesh.triangles.len();

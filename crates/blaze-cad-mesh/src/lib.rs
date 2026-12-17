@@ -49,6 +49,12 @@
 //! one, the allocator of its scratch (`scratch`), and returns a typed error naming the failure;
 //! nothing allocates through `Global` and nothing panics on a refusal. Every loop is bounded by
 //! its input or by a field of [`MeshLimits`]; nothing recurses.
+//!
+//! [`MeshVecs`], [`Mesh`], [`Meshed`] and [`PieceCache`] keep their storage guarded. For
+//! [`Spots`], [`Components`], [`Clusters`], [`BakedImage`], [`Hull`], [`Decomposition`],
+//! [`LodChain`], [`QuantizedPositions`], [`OctNormals`] and standalone normal and tangent
+//! vectors, use [`blaze_own::LinearGuard`] and call [`blaze_own::DropWith::drop_with`]
+//! with the output allocator. A decomposition owns and releases all its hulls.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
@@ -135,7 +141,7 @@ pub use measure::{
     Components, CreaseProfile, CreaseProfileOpts, MassProps, Topology, area, bounds, components, crease_profile, mass_properties,
     topology,
 };
-pub use mesh::{Column, Columns, Mesh, MeshVecs, MeshView, ShapeError};
+pub use mesh::{Column, Columns, Mesh, MeshColumnMut, MeshColumnsMut, MeshVecs, MeshView, ShapeError};
 pub use plant::{BakePlant, ClusterPlant, ContourPlant, DecimatePlant, HullPlant, QuantPlant, RedistancePlant, UvPlant, UvProjectPlant};
 pub use quant::{
     Dequantize, OCT8_BOUND, OCT16_BOUND, OctBits, OctNormals, QuantError, QuantNormalsOpts, QuantOpts, QuantizedPositions,

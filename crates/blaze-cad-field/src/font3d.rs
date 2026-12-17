@@ -431,7 +431,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         if core::alloc::Layout::array::<Solid<Exact>>(stroke_count).is_err() {
             return Err(bad("text", Value::Count(stroke_u64), "addressable stroke array"));
         }
-        let mut pieces = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(stroke_count) };
+        let mut pieces = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(stroke_count)? };
         let mut cursor_x = x_offset;
 
         for ch in o.text.chars() {
@@ -475,7 +475,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                     let shift = Placement::shift(Length::m(mx), Length::m(my), Length::ZERO);
                     self.place(bar, shift.then_after(&rot))?
                 };
-                with alloc = self.alloc() { pieces.push(piece) };
+                with alloc = self.alloc() { pieces.try_push(piece).map_err(|err| err.why)? };
             }
             cursor_x += advance_m;
         }

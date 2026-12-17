@@ -13,13 +13,13 @@
 
 use blaze_math::atan2;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure};
+use blaze_own::{Alloc, AllocFailure, DropWith};
 use blaze_units::Length;
 
 use crate::geom::{D3, narrow_f32, sub, tri_normal, unit, wide};
 use crate::ids::TriId;
 use crate::{item, slot};
-use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
+use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::plant::UvProjectPlant;
 use crate::vecs::{V, at, filled, len32, push, rows3};
 
@@ -147,10 +147,10 @@ pub fn project_uvs_planted<'a>(
     }
 
     if tris.is_empty() {
-        let mut out = crate::mesh::vecs_of(view, opts.alloc)?;
-        out.uvs.clear();
+        let mut out = MeshVecs::copy_from(view.columns(), opts.alloc)?;
+        out.data.uvs.clear();
         for _ in 0..positions.len() {
-            push(&mut out.uvs, [0.0f32, 0.0f32])?;
+            crate::vecs::append(out.alloc, &mut out.data.uvs, [0.0f32, 0.0f32])?;
         }
         return built(out).map_err(ProjectUvError::Built);
     }
@@ -378,20 +378,20 @@ pub fn project_uvs_planted<'a>(
     keys.sort_unstable();
 
     let mut new_index = filled(corner_count, 0u32, s)?;
-    let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
+    let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     let mut last: Option<(u32, u8)> = None;
     for &(v, chart, corner) in keys.iter() {
         if last != Some((v, chart)) {
             last = Some((v, chart));
             let vi = at(v);
-            push(&mut out.positions, item(positions, vi)?)?;
-            push(&mut out.normals, item(view.normals(), vi)?)?;
-            push(&mut out.uvs, item(&corner_uv, at(corner))?)?;
+            crate::vecs::append(out.alloc, &mut out.data.positions, item(positions, vi)?)?;
+            crate::vecs::append(out.alloc, &mut out.data.normals, item(view.normals(), vi)?)?;
+            crate::vecs::append(out.alloc, &mut out.data.uvs, item(&corner_uv, at(corner))?)?;
             if let Some(col) = view.colours() {
-                push(&mut out.colours, item(col, vi)?)?;
+                crate::vecs::append(out.alloc, &mut out.data.colours, item(col, vi)?)?;
             }
         }
-        *slot(&mut new_index, at(corner))? = len32(out.positions.len()) - 1;
+        *slot(&mut new_index, at(corner))? = len32(out.data.positions.len()) - 1;
     }
 
     crate::uv::remap_uv_faces(view, &new_index, &mut out)?;
@@ -405,7 +405,7 @@ pub fn project_uvs_planted<'a>(
     let tangents = crate::uv::compute_tangents(&projected.view(), opts.alloc, s)
         .map_err(ProjectUvError::Tangents)?;
     let mut out = projected.into_vecs();
-    out.tangents = tangents;
+    blaze_own::replace_linear(&mut out.data.tangents, tangents).drop_with(opts.alloc);
     built(out).map_err(ProjectUvError::Built)
 }
 
@@ -427,6 +427,7 @@ pub fn attach_tangents_planted<'a>(
     if view.uvs().is_none() {
         return Err(ProjectUvError::MissingUvs);
     }
+    let mut out = MeshVecs::copy_from(view.columns(), opts.alloc)?;
     let mut tangents = crate::uv::compute_tangents(view, opts.alloc, opts.scratch)
         .map_err(ProjectUvError::Tangents)?;
     if plant.has(UvProjectPlant::FlipHandedness) {
@@ -434,8 +435,7 @@ pub fn attach_tangents_planted<'a>(
             *w = -*w;
         }
     }
-    let mut out = crate::mesh::vecs_of(view, opts.alloc)?;
-    out.tangents = tangents;
+    blaze_own::replace_linear(&mut out.data.tangents, tangents).drop_with(opts.alloc);
 
     built(out).map_err(ProjectUvError::Built)
 }

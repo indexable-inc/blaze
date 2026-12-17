@@ -82,7 +82,7 @@ fn pose_head<'a>(
     out: &mut Scratch<'a, Vec3>,
 ) -> Result<(), ClothError> {
     let rigid = if !head.positions.is_empty() && head.joints_0.is_empty() {
-        let j = body.joints.iter().position(|j| j.name.as_slice() == b"head")
+        let j = body.joints.iter().position(|j| j.name() == b"head")
             .ok_or(Invalid("missing head joint"))?;
         Some(at(&posed.skin_mats, j)?)
     } else {

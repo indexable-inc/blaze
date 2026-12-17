@@ -7,6 +7,8 @@
 //! dispatches hardware TLAS rebuild + hardware RT compute kernels in one pipelined command buffer.
 
 #[cfg(target_os = "macos")]
+use bstd::safety::{FiniteF64, ScopeGuard};
+#[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_void};
 
 use crate::error::{ErrorMsg, SiliconError};
@@ -550,7 +552,8 @@ fn accumulate_delta(total: &mut f32, delta: f64) {
     // WindowInputState stores single-precision deltas. Reject non-finite events
     // and sums that would overflow to infinity when rounded to that precision.
     if let Some(rounded) = finite_f32(sum) {
-        *total = rounded;
+        // FiniteF32 canonicalizes zero. Keep the sign of deltas that underflow.
+        *total = if rounded.get() == 0.0 && sum.is_sign_negative() { -0.0 } else { rounded.get() };
     }
 }
 
@@ -632,12 +635,14 @@ fn attach_edr_colorspace(layer: &OwnedId) -> Result<(), SiliconError> {
             "CGColorSpaceCreateWithName returned null for extended linear colorspace",
         )));
     }
+    let cs = ScopeGuard::new(cs, |owned| {
+        // SAFETY: balance the +1 reference from CGColorSpaceCreateWithName.
+        unsafe { cs_release(owned) };
+    });
     // SAFETY: `layer` is a live `CAMetalLayer*`; enabling EDR and attaching `cs` (retained by layer).
     unsafe { msg1::<Bool, ()>(layer, sel(c"setWantsExtendedDynamicRangeContent:"), YES) };
     // SAFETY: `layer` is a live `CAMetalLayer*` and `cs` is a live `CGColorSpaceRef`.
-    unsafe { msg1::<Id, ()>(layer, sel(c"setColorspace:"), cs) };
-    // SAFETY: Balancing our +1 ownership of `cs` from `CGColorSpaceCreateWithName`.
-    unsafe { cs_release(cs) };
+    unsafe { msg1::<Id, ()>(layer, sel(c"setColorspace:"), *cs) };
     Ok(())
 }
 
@@ -778,13 +783,13 @@ impl LiveMetalWindow {
             msg0::<()>(window, sel(c"center"));
             msg0::<f64>(window, sel(c"backingScaleFactor"))
         };
-        if !scale.is_finite() || scale < 1.0 {
+        let Some(scale) = FiniteF64::new(scale).filter(|s| s.get() >= 1.0) else {
             return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
                 "NSWindow returned an invalid backing scale factor",
             )));
-        }
+        };
         // Cap internal render scale cleanly for 120 Hz even on 6K Pro Display XDR while staying ultra-crisp.
-        let effective_scale = scale.min(2.0);
+        let effective_scale = scale.get().min(2.0);
         let width_px = drawable_extent(width_pts, effective_scale)?;
         let height_px = drawable_extent(height_pts, effective_scale)?;
 
@@ -916,7 +921,7 @@ impl LiveMetalWindow {
         let val: f64 =
             unsafe { msg0(screen, sel(c"maximumExtendedDynamicRangeColorComponentValue")) };
         // Round to the public f32 precision only within finite HDR range.
-        finite_f32(val).unwrap_or(1.0).max(1.0)
+        finite_f32(val).map_or(1.0, |value| value.get().max(1.0))
     }
 
     /// Returns `1.0` (SDR) on non-macOS hosts.

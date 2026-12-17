@@ -5,15 +5,18 @@
 //! - **Green** (`COLOR_PASS`): no detected face issue
 //! - **Amber** (`COLOR_WARN`): moderate overhang or thin wall warning
 //! - **Red** (`COLOR_FAIL`): thin wall failure, floating island, unsupported ceiling, severe overhang, or volume violation
+//!
+//! Each returned vector belongs to the supplied output allocator. Call
+//! `drop_with(alloc)` on it, or place it under a [`LinearGuard`] before further fallible work.
 
 #![blaze::sans_io]
 
 use blaze_cad_mesh::MeshView;
-use blaze_cad_out::{Image, Limits as OutLimits, PngKind, PngOpts, png};
+use blaze_cad_out::{Image, Limits as OutLimits, PngKind, PngOpts, png_planted};
 use blaze_deflate::Level;
 use blaze_int::{Int, idx};
 use blaze_math::{Mat3, Vec3};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::NoPlant};
 use blaze_text::{Put, Show, Writes};
 
 use crate::dfm::{
@@ -100,23 +103,23 @@ pub struct HeatmapOpts {
 /// Wall checks require a sample budget covering the mesh. Set `most_wall_samples` to zero
 /// to explicitly request a heatmap without wall checks. A ray missing an opposing
 /// face supplies no wall finding. The aggregate audit warns if all rays miss.
-pub fn classify_faces<'a>(
+pub fn classify_faces(
     view: MeshView<'_>,
     opts: DfmOpts<'_, '_>,
-    alloc: Alloc<'a>,
+    alloc: Alloc<'_>,
     scratch: Alloc<'_>,
-) -> Result<Vec<FaceAudit, Alloc<'a>>, PrintError> {
+) -> Result<Vec<FaceAudit>, PrintError> {
     classify_faces_oriented(view, Mat3::IDENTITY, opts, alloc, scratch)
 }
 
 /// Classify every triangle in `view` under orientation `rotation`.
-pub fn classify_faces_oriented<'a>(
+pub fn classify_faces_oriented(
     view: MeshView<'_>,
     rotation: Mat3,
     opts: DfmOpts<'_, '_>,
-    alloc: Alloc<'a>,
+    alloc: Alloc<'_>,
     scratch: Alloc<'_>,
-) -> Result<Vec<FaceAudit, Alloc<'a>>, PrintError> {
+) -> Result<Vec<FaceAudit>, PrintError> {
     validate_opts("classify_faces", &view, &opts)?;
 
     let check_walls = opts.limits.most_wall_samples != 0;
@@ -149,14 +152,12 @@ pub fn classify_faces_oriented<'a>(
             let max_deg = opts.material.max_overhang.as_degrees();
             let min_wall_m = opts.material.min_wall.as_m();
 
-            let mut out: Vec<FaceAudit, Alloc<'a>> = Vec::new_in(alloc);
-            out.try_reserve_exact(geom.len())?;
-
             for got in [is_island.len(), is_unsupported_ceiling.len(), geom.normals.len()] {
                 if got != geom.len() {
                     return Err(PrintError::FaceAuditLength { want: geom.len(), got });
                 }
             }
+            let mut out = work_vec(geom.len(), alloc)?;
             let flags = is_island.iter().zip(is_unsupported_ceiling.iter());
             for (t, (normal, (&island, &ceiling))) in geom.normals.iter().zip(flags).enumerate() {
                 let [tmin, tmax] = geom.bounds(t)?;
@@ -168,7 +169,7 @@ pub fn classify_faces_oriented<'a>(
                     || tmax.y > depth + 1e-7
                     || tmax.z > height + 1e-7;
                 if out_of_vol {
-                    out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::OutOfVolume)).map_err(|r| r.why)?;
+                    push(alloc, &mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::OutOfVolume))?;
                     continue;
                 }
 
@@ -176,17 +177,17 @@ pub fn classify_faces_oriented<'a>(
                     let [zmin, zmax] = zone.bounds_m();
                     boxes_overlap(tmin, tmax, zmin, zmax)
                 }) {
-                    out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::ExclusionZone)).map_err(|r| r.why)?;
+                    push(alloc, &mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::ExclusionZone))?;
                     continue;
                 }
 
                 if !opts.material.self_supporting_powder && island {
-                    out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::FloatingIsland)).map_err(|r| r.why)?;
+                    push(alloc, &mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::FloatingIsland))?;
                     continue;
                 }
 
                 if !opts.material.self_supporting_powder && ceiling {
-                    out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::UnsupportedCeiling)).map_err(|r| r.why)?;
+                    push(alloc, &mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::UnsupportedCeiling))?;
                     continue;
                 }
 
@@ -194,7 +195,7 @@ pub fn classify_faces_oriented<'a>(
                 if !opts.material.self_supporting_powder && tmax.z > plate_z && normal.z < 0.0 {
                     let deg = overhang_degrees(normal.z);
                     if deg > max_deg + 10.0 {
-                        out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::SevereOverhang)).map_err(|r| r.why)?;
+                        push(alloc, &mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::SevereOverhang))?;
                         continue;
                     }
                     if deg > max_deg + 0.5 {
@@ -211,36 +212,35 @@ pub fn classify_faces_oriented<'a>(
                     }
                 }
 
-                out.try_push(audit).map_err(|r| r.why)?;
+                push(alloc, &mut out, audit)?;
             }
 
-            Ok(out)
+            Ok(LinearGuard::dismiss(out))
         })
     })
 }
 
 /// Extract a flat per-face RGB8 color buffer (`3` bytes per triangle) from `audits`.
-pub fn face_colors_rgb<'a>(audits: &[FaceAudit], alloc: Alloc<'a>) -> Result<Vec<[u8; 3], Alloc<'a>>, PrintError> {
+pub fn face_colors_rgb(audits: &[FaceAudit], alloc: Alloc<'_>) -> Result<Vec<[u8; 3]>, PrintError> {
     face_colors(audits, alloc, |[r, g, b, _]| [r, g, b])
 }
 
 /// Extract a flat per-face RGBA8 color buffer (`4` bytes per triangle) from `audits`.
-pub fn face_colors_rgba<'a>(audits: &[FaceAudit], alloc: Alloc<'a>) -> Result<Vec<[u8; 4], Alloc<'a>>, PrintError> {
+pub fn face_colors_rgba(audits: &[FaceAudit], alloc: Alloc<'_>) -> Result<Vec<[u8; 4]>, PrintError> {
     face_colors(audits, alloc, |rgba| rgba)
 }
 
-fn face_colors<'a, T>(
+fn face_colors<const N: usize>(
     audits: &[FaceAudit],
-    alloc: Alloc<'a>,
-    color: impl Fn([u8; 4]) -> T,
-) -> Result<Vec<T, Alloc<'a>>, PrintError> {
+    alloc: Alloc<'_>,
+    color: impl Fn([u8; 4]) -> [u8; N],
+) -> Result<Vec<[u8; N]>, PrintError> {
     check_face_count(audits.len())?;
-    let mut out = Vec::new_in(alloc);
-    out.try_reserve_exact(audits.len())?;
+    let mut out = work_vec(audits.len(), alloc)?;
     for a in audits {
-        out.try_push(color(a.rgba)).map_err(|r| r.why)?;
+        push(alloc, &mut out, color(a.rgba))?;
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 fn check_face_count(count: usize) -> Result<(), PrintError> {
@@ -255,13 +255,13 @@ fn check_face_count(count: usize) -> Result<(), PrintError> {
 
 /// Deterministically rasterize `view` colored by `audits` into a row-major RGBA8 pixel buffer
 /// (`width * height * 4` bytes).
-pub fn render_heatmap_rgba<'a>(
+pub fn render_heatmap_rgba(
     view: MeshView<'_>,
     audits: &[FaceAudit],
     opts: HeatmapOpts,
-    alloc: Alloc<'a>,
+    alloc: Alloc<'_>,
     scratch: Alloc<'_>,
-) -> Result<Vec<u8, Alloc<'a>>, PrintError> {
+) -> Result<Vec<u8>, PrintError> {
     let tcount = view.triangles().len();
     if tcount == 0 {
         return Err(PrintError::EmptyMesh { function: "render_heatmap_rgba" });
@@ -342,12 +342,9 @@ pub fn render_heatmap_rgba<'a>(
     let mid_x = 0.5 * (min_x + max_x);
     let mid_y = 0.5 * (min_y + max_y);
 
-    let mut rgba: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    rgba.try_reserve_exact(npix * 4)?;
+    let mut rgba = work_vec(npix * 4, alloc)?;
     for _ in 0..npix {
-        for channel in opts.background {
-            rgba.try_push(channel).map_err(|r| r.why)?;
-        }
+        with alloc = alloc { rgba.try_extend_from_slice(&opts.background) }?;
     }
 
     let mut zbuf = filled::<f64>(npix, f64::NEG_INFINITY, scratch)?;
@@ -422,19 +419,20 @@ pub fn render_heatmap_rgba<'a>(
         }
     }
 
-    Ok(rgba)
+    Ok(LinearGuard::dismiss(rgba))
 }
 
-/// Render a deterministic per-face DFM severity heatmap PNG via `blaze_cad_out::png`.
-pub fn render_heatmap_png<'a>(
+/// Render a deterministic per-face DFM severity heatmap PNG.
+pub fn render_heatmap_png(
     view: MeshView<'_>,
     audits: &[FaceAudit],
     opts: HeatmapOpts,
-    alloc: Alloc<'a>,
+    alloc: Alloc<'_>,
     scratch: Alloc<'_>,
-) -> Result<Vec<u8, Alloc<'a>>, PrintError> {
+) -> Result<Vec<u8>, PrintError> {
     let pixels = render_heatmap_rgba(view, audits, opts, scratch, scratch)?;
-    let bytes = png(
+    let pixels = LinearGuard::new(pixels, |v| v.drop_with(scratch));
+    let bytes = png_planted(
         Image {
             width: opts.width,
             height: opts.height,
@@ -447,6 +445,7 @@ pub fn render_heatmap_png<'a>(
             alloc,
             scratch,
         },
+        NoPlant,
     )?;
     Ok(bytes)
 }

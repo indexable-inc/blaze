@@ -15,7 +15,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 use blaze_units::{Area, Length, Volume};
 
 use crate::check::Verified;
@@ -57,19 +57,27 @@ pub fn area(view: &MeshView<'_>) -> f64 {
 /// Each triangle's connected component, the components numbered in the order of their first
 /// triangle. Two triangles are connected when they share an edge (a pair of positions).
 #[derive(Debug)]
-pub struct Components<'a> {
-    pub of_triangle: Vec<u32, Alloc<'a>>,
+#[blaze::linear]
+pub struct Components {
+    pub of_triangle: Vec<u32>,
     pub count: u32,
 }
 
+impl DropWith<Alloc<'_>> for Components {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.of_triangle.drop_with(alloc);
+    }
+}
+
 /// `view`'s components, in `alloc` (which also holds the scratch, freed before return).
-pub fn components<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Components<'a>, AllocFailure> {
-    let spots = spots(view.positions(), alloc)?;
+pub fn components<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
+    let spots = crate::vecs::guard(spots(view.positions(), alloc)?, alloc);
     let halves = halves(view.triangles(), &spots.of_vertex, alloc)?;
     components_from(&halves, view.triangle_count(), alloc)
 }
 
-pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<'a>) -> Result<Components<'a>, AllocFailure> {
+pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
     let mut dsu = Dsu::new(triangles, alloc)?;
     for (start, end) in edge_runs(halves) {
         let run = halves.get(start..end).ok_or_else(|| crate::column_overflow(halves.len(), end))?;
@@ -80,8 +88,7 @@ pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<
         }
     }
     let mut number: V<'_, u32> = filled(at(triangles), u32::MAX, alloc)?;
-    let mut of_triangle = Vec::try_with_capacity_in(at(triangles), alloc)?;
-    of_triangle.resize(at(triangles), 0u32);
+    let mut of_triangle = filled(at(triangles), 0u32, alloc)?;
     let mut count = 0u32;
     for (t, component) in of_triangle.iter_mut().enumerate() {
         let root = dsu.find(len32(t));
@@ -92,7 +99,7 @@ pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<
         }
         *component = *id;
     }
-    Ok(Components { of_triangle, count })
+    Ok(Components { of_triangle: of_triangle.into_vec(), count })
 }
 
 /// The mass properties of the solid a verified mesh bounds (positions in metres), for unit
@@ -196,7 +203,7 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
             genus: Some(0),
         });
     }
-    let sp = spots(view.positions(), scratch)?;
+    let sp = crate::vecs::guard(spots(view.positions(), scratch)?, scratch);
     let hs = halves(view.triangles(), &sp.of_vertex, scratch)?;
     // Count only unique position spots actually referenced by triangles (isolated vertices do not
     // contribute to the surface's Euler characteristic).
@@ -219,7 +226,7 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
             non_manifold_edges += 1;
         }
     }
-    let comps = components_from(&hs, triangles, scratch)?;
+    let comps = crate::vecs::guard(components_from(&hs, triangles, scratch)?, scratch);
     let euler = i64::from(vertices) - i64::from(edges) + i64::from(triangles);
     let genus = if open_edges == 0 && non_manifold_edges == 0 {
         let two_g = 2 * i64::from(comps.count) - euler;
@@ -293,7 +300,7 @@ pub fn crease_profile(view: &MeshView<'_>, o: CreaseProfileOpts<'_>) -> Result<C
         });
     }
     let s = o.scratch;
-    let sp = spots(view.positions(), s)?;
+    let sp = crate::vecs::guard(spots(view.positions(), s)?, s);
     let hs = halves(view.triangles(), &sp.of_vertex, s)?;
     let mut normals: V<'_, Option<D3>> = filled(at(tris), None, s)?;
     let mut areas: V<'_, f64> = filled(at(tris), 0.0, s)?;

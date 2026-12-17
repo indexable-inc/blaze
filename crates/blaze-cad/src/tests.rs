@@ -35,7 +35,7 @@ use blaze_cad_field::{
 };
 use blaze_cad_picture::{PictureOpts, Projection, View};
 use blaze_math::Vec3;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 use blaze_units::{Angle, Density, Length};
 
@@ -106,12 +106,12 @@ blaze_sim::plants! {
 }
 
 fn mm(x: i64) -> Length {
-    Length::mm(x as f64)
+    Length::mm(i64_f64(x))
 }
 
 /// A shift of whole millimetres after a quarter turn about `z`.
 fn placement(tape: &Tape) -> Placement {
-    let turns = tape.int_in(0..=3i64, "quarter turns") as f64;
+    let turns = i64_f64(tape.int_in(0..=3i64, "quarter turns"));
     let mut at = [0i64; 3];
     for c in &mut at {
         *c = tape.int_in(-100..=100i64, "shift mm");
@@ -147,10 +147,10 @@ fn part_case(tape: &Tape, plant: impl Planted<PartPlant> + Copy) -> Result<(), B
     for _ in 0..16 {
         let mut at = [0.0f64; 3];
         for c in &mut at {
-            *c = tape.int_in(-200..=200i64, "probe mm") as f64 / 1000.0;
+            *c = i64_f64(tape.int_in(-200..=200i64, "probe mm")) / 1000.0;
         }
         let p = Vec3::new(at[0], at[1], at[2]);
-        let (got, want) = (eval_point(&tw, p, &mut sc), eval_point(&ts, p, &mut sc));
+        let (got, want) = (eval_point(&tw, p, &mut sc).map_err(harness)?, eval_point(&ts, p, &mut sc).map_err(harness)?);
         if !((got - want).abs() <= 1e-9) {
             return Err(Broken::Oracle(CadBroken::PlacedWrong { at, got, want }));
         }
@@ -181,8 +181,8 @@ fn round_case(tape: &Tape, plant: impl Planted<RoundPlant> + Copy) -> Result<(),
     // distance is exact at the grid (its foot is a crossing) and a corner's is off by under a
     // step (the nearest crossing is within a step of the corner); the plant moves both by
     // `r / 2`, at least two and a half steps.
-    let side = tape.int_in(20..=26i64, "side mm") as f64;
-    let r = tape.int_in(5..=7i64, "radius mm") as f64;
+    let side = i64_f64(tape.int_in(20..=26i64, "side mm"));
+    let r = i64_f64(tape.int_in(5..=7i64, "radius mm"));
     let step = 1.0;
     let cube = g.cuboid(BoxOpts { size: [Length::mm(side); 3], .. }).map_err(harness)?;
     let o = RoundEdgesOpts { radius: Length::mm(r), step: Length::mm(step), scratch: heap(), .. };
@@ -197,7 +197,7 @@ fn round_case(tape: &Tape, plant: impl Planted<RoundPlant> + Copy) -> Result<(),
     let axis = tape.index(3, "face axis");
     let mut f = [0.0f64; 3];
     f[axis] = sign(tape, "face side") * h / 1000.0;
-    let got = eval_point(&t, Vec3::new(f[0], f[1], f[2]), &mut sc);
+    let got = eval_point(&t, Vec3::new(f[0], f[1], f[2]), &mut sc).map_err(harness)?;
     if !(got.abs() <= bound) {
         return Err(Broken::Oracle(CadBroken::RoundWrong { probe: "face centre", got, want: 0.0, bound }));
     }
@@ -206,7 +206,7 @@ fn round_case(tape: &Tape, plant: impl Planted<RoundPlant> + Copy) -> Result<(),
     let s = [sign(tape, "corner x"), sign(tape, "corner y"), sign(tape, "corner z")];
     let out = (r + 2.0) / 3.0f64.sqrt();
     let c: [f64; 3] = core::array::from_fn(|i| s[i] * (h - r + out) / 1000.0);
-    let got = eval_point(&t, Vec3::new(c[0], c[1], c[2]), &mut sc);
+    let got = eval_point(&t, Vec3::new(c[0], c[1], c[2]), &mut sc).map_err(harness)?;
     let want = 0.002;
     if !((got - want).abs() <= bound) {
         return Err(Broken::Oracle(CadBroken::RoundWrong { probe: "corner diagonal", got, want, bound }));
@@ -233,8 +233,8 @@ fn round_plants_are_caught() {
 
 fn mass_case(tape: &Tape, plant: impl Planted<MassPlant> + Copy) -> Result<(), Broken<CadBroken>> {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let r_mm = tape.int_in(20..=40i64, "radius mm") as f64;
-    let rho = tape.int_in(500..=8000i64, "density kg/m3") as f64;
+    let r_mm = i64_f64(tape.int_in(20..=40i64, "radius mm"));
+    let rho = i64_f64(tape.int_in(500..=8000i64, "density kg/m3"));
     let ball = g.sphere(SphereOpts { radius: Length::mm(r_mm), .. }).map_err(harness)?;
     let part = Part::new(&mut g, PartOpts { solid: ball, name: "ball" }).map_err(harness)?;
     // A fortieth of the radius (half a millimetre to one): a debug run in a second a case; every
@@ -308,15 +308,16 @@ fn wall_case(tape: &Tape, plant: impl Planted<WallPlant> + Copy) -> Result<(), B
     // Sizes keep a debug run to about a second a case: the surface is sampled every half wall.
     let first: (Solid<Inside>, f64, bool, f64) = if tape.coin("cube") {
         // A solid cube: no wall under its side, edges and corners included.
-        let side = tape.int_in(10..=30i64, "cube side mm") as f64;
-        let w = tape.int_in(3..=(side as i64 - 1), "wall mm") as f64;
+        let side_mm = tape.int_in(10..=30i64, "cube side mm");
+        let side = i64_f64(side_mm);
+        let w = i64_f64(tape.int_in(3..=(side_mm - 1), "wall mm"));
         let cube = g.cuboid(BoxOpts { size: [Length::mm(side); 3], .. }).map_err(harness)?;
         (cube.weaken::<Inside>(), w, false, side)
     } else {
-        let w = tape.int_in(2..=6i64, "wall mm") as f64;
+        let w = i64_f64(tape.int_in(2..=6i64, "wall mm"));
         let thin = tape.coin("thin");
         let tenths = if thin { tape.int_in(4..=8i64, "thickness / wall, tenths") } else { tape.int_in(12..=20i64, "thickness / wall, tenths") };
-        let t = w * tenths as f64 / 10.0;
+        let t = w * i64_f64(tenths) / 10.0;
         let plate = g.cuboid(BoxOpts { size: [Length::mm(30.0), Length::mm(30.0), Length::mm(t)], .. }).map_err(harness)?;
         let solid: Solid<Inside> = if tape.coin("hole") {
             let hole = g.cylinder(CylinderOpts { radius: Length::mm(6.0), height: Length::mm(t + 10.0), .. }).map_err(harness)?;
@@ -331,17 +332,17 @@ fn wall_case(tape: &Tape, plant: impl Planted<WallPlant> + Copy) -> Result<(), B
     // so a sampling cell in the hole can straddle both caps' planes, where Newton's steps on the
     // difference's bound go back and forth (the frames' unsettled places); one copy, or two
     // along its axis (the repeat's cells across the plane between them are loose).
-    let w = tape.int_in(2..=4i64, "ring wall mm") as f64;
+    let w = i64_f64(tape.int_in(2..=4i64, "ring wall mm"));
     let thin = tape.coin("ring thin");
     let tenths = if thin { tape.int_in(4..=8i64, "ring thickness / wall, tenths") } else { tape.int_in(12..=20i64, "ring thickness / wall, tenths") };
-    let t = w * tenths as f64 / 10.0;
-    let r = tape.int_in(4..=8i64, "ring inner radius mm") as f64;
-    let margin = w / 2.0 * tape.int_in(1..=4i64, "cutter margin / sampling cell, tenths") as f64 / 10.0;
+    let t = w * i64_f64(tenths) / 10.0;
+    let r = i64_f64(tape.int_in(4..=8i64, "ring inner radius mm"));
+    let margin = w / 2.0 * i64_f64(tape.int_in(1..=4i64, "cutter margin / sampling cell, tenths")) / 10.0;
     let outer = g.cylinder(CylinderOpts { radius: Length::mm(r + t), height: Length::mm(2.0 * t), .. }).map_err(harness)?;
     let inner = g.cylinder(CylinderOpts { radius: Length::mm(r), height: Length::mm(2.0 * t + 2.0 * margin), .. }).map_err(harness)?;
     let ring = g.difference(outer, inner).map_err(harness)?;
     let copies = tape.int_in(1..=2u32, "ring copies");
-    let gap = w * tape.int_in(1..=3i64, "ring gap / wall") as f64;
+    let gap = w * i64_f64(tape.int_in(1..=3i64, "ring gap / wall"));
     let step = Length::mm(2.0 * t + gap);
     let rings: Solid<Inside> = g.linear_repeat(ring, RepeatOpts { axis: Axis::Z, step, count: copies, .. }).map_err(harness)?;
 
@@ -387,7 +388,7 @@ fn interference_case(tape: &Tape, plant: impl Planted<InterferencePlant> + Copy)
     let r1 = tape.int_in(5..=30i64, "radius a mm");
     let r2 = tape.int_in(5..=30i64, "radius b mm");
     let d = tape.int_in(0..=100i64, "centres apart mm");
-    let c = tape.int_in(1..=20i64, "clearance mm") as f64;
+    let c = i64_f64(tape.int_in(1..=20i64, "clearance mm"));
     let axis = tape.index(3, "axis");
     let starved = tape.coin("starved budget");
     // Starved: a handful of boxes, so the gap is often still open (`Unknown`) with the parts
@@ -404,7 +405,7 @@ fn interference_case(tape: &Tape, plant: impl Planted<InterferencePlant> + Copy)
     let tb = compile(&g, b.id(), shape).map_err(harness)?;
     let o = InterferenceOpts { clearance: Length::mm(c), scratch: heap(), most_boxes, .. };
     let got = no_interference_planted(&ta, &tb, o, plant).map_err(harness)?;
-    let gap = ((d - r1 - r2) as f64).max(0.0);
+    let gap = i64_f64(d - r1 - r2).max(0.0);
     let margin = 0.05;
     let right = match got.verdict {
         Verdict::Pass => gap >= c - margin,
@@ -444,7 +445,7 @@ fn fit_case(tape: &Tape, plant: impl Planted<FitPlant> + Copy) -> Result<(), Bro
         at[i] = tape.int_in(-60..=60i64, "shift mm");
     }
     // Room on the tightest side: the envelope is a 100 mm cube about the origin.
-    let room = (0..3).map(|i| 50.0 - (at[i].abs() as f64 + size[i] as f64 / 2.0)).fold(f64::INFINITY, f64::min);
+    let room = (0..3).map(|i| 50.0 - (i64_f64(at[i].abs()) + i64_f64(size[i]) / 2.0)).fold(f64::INFINITY, f64::min);
     let (inside, outside) = (room >= 2.0, room <= -2.0);
     let part = g.cuboid(BoxOpts { size: [mm(size[0]), mm(size[1]), mm(size[2])], .. }).map_err(harness)?;
     let part = g.place(part, Placement::shift(mm(at[0]), mm(at[1]), mm(at[2]))).map_err(harness)?;
@@ -496,8 +497,8 @@ fn glb_json_chunk(glb: &[u8]) -> &str {
     assert!(glb.len() >= 20, "glb too short");
     assert_eq!(&glb[0..4], b"glTF");
     assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
-    assert_eq!(u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize, glb.len());
-    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    assert_eq!(usize::try_from(u32::from_le_bytes(glb[8..12].try_into().unwrap())).expect("GLB byte length"), glb.len());
+    let json_len = usize::try_from(u32::from_le_bytes(glb[12..16].try_into().unwrap())).expect("GLB byte length");
     assert_eq!(&glb[16..20], b"JSON");
     core::str::from_utf8(&glb[20..20 + json_len]).expect("valid utf8 gltf json")
 }
@@ -521,6 +522,7 @@ fn exported_child_keeps_assembly_frame_under_mirrored_parent() {
     let scene = blaze_cad_out::read_glb(&exported.glb, blaze_cad_out::GlbReadOpts {
         up: blaze_cad_out::Up::Z, limits: blaze_cad_out::Limits::SHIPPED, alloc, scratch: alloc,
     }).expect("read");
+    let scene = LinearGuard::new(scene, |value| value.drop_with(alloc));
     assert_eq!(scene.parts[1].parent, Some(0));
     assert!(scene.parts[1].local_matrix().det() < 0.0);
     let world = scene.world_matrix(1);
@@ -641,7 +643,9 @@ fn export_stl_binary_valid_units_and_deterministic() {
         None,
     );
     let mm_out1 = export_mm().expect("stl mm");
+    let mm_out1 = LinearGuard::new(mm_out1, |value| value.drop_with(heap()));
     let mm_out2 = export_mm().expect("stl mm deterministic");
+    let mm_out2 = LinearGuard::new(mm_out2, |value| value.drop_with(heap()));
     assert_eq!(mm_out1.stl.as_slice(), mm_out2.stl.as_slice(), "STL export must be byte-identical");
 
     let bytes = &mm_out1.stl;
@@ -650,7 +654,7 @@ fn export_stl_binary_valid_units_and_deterministic() {
     let n_tris = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
     assert_eq!(n_tris, mm_out1.count.written);
     assert!(n_tris >= 8);
-    assert_eq!(bytes.len(), 84 + (n_tris as usize) * 50);
+    assert_eq!(bytes.len(), 84 + usize::try_from(n_tris).expect("STL triangle count") * 50);
 
     // Check first vertex magnitude is ~20 mm in Millimetres mode, ~0.02 m in Metres mode.
     let first_radius = |data: &[u8]| {
@@ -669,6 +673,7 @@ fn export_stl_binary_valid_units_and_deterministic() {
         None,
     )
     .expect("stl m");
+    let m_out = LinearGuard::new(m_out, |value| value.drop_with(heap()));
     assert!(m_out.stl.starts_with(b"blaze-cad binary stl (m): custom"));
     let r_m = first_radius(&m_out.stl);
     assert!((r_m - 0.02).abs() <= 0.0015, "expected ~0.02 m radius in m STL, got {r_m}");
@@ -687,7 +692,9 @@ fn export_section_svg_box_with_hole_produces_two_contours() {
         SectionSvgOpts { alloc: heap(), scratch: heap(), step: Length::mm(1.0), title: "plate section", .. },
     );
     let svg1 = export().expect("section svg");
+    let svg1 = LinearGuard::new(svg1, |value| value.drop_with(heap()));
     let svg2 = export().expect("section svg deterministic");
+    let svg2 = LinearGuard::new(svg2, |value| value.drop_with(heap()));
     assert_eq!(svg1.as_slice(), svg2.as_slice(), "SVG section export must be byte-identical");
 
     let text = core::str::from_utf8(&svg1).expect("utf8 svg");
@@ -748,8 +755,9 @@ fn no_interference_assembly_prunes_broad_phase_and_finds_witness_pair() {
     let cube = m_ok.graph().cuboid(BoxOpts { size: mm3(20.0, 20.0, 20.0), .. }).expect("cube");
     let names = ["g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8"];
     for (idx, name) in names.iter().enumerate() {
-        let gx = (idx % 3) as f64 * 50.0;
-        let gy = (idx / 3) as f64 * 50.0;
+        let idx = u32::try_from(idx).expect("3x3 cube index");
+        let gx = f64::from(idx % 3) * 50.0;
+        let gy = f64::from(idx / 3) * 50.0;
         let s = m_ok.graph().place(cube, Placement::shift(Length::mm(gx), Length::mm(gy), Length::ZERO)).expect("place");
         m_ok.add(PartOpts { solid: s, name }).expect("add");
     }
@@ -833,10 +841,10 @@ fn overhang_case(tape: &Tape, plant: impl Planted<OverhangPlant> + Copy) -> Resu
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
     let has_overhang = tape.coin("T-overhang");
     let solid: Solid<Bound> = if has_overhang {
-        let stem_w = tape.int_in(8..=12i64, "stem width mm") as f64;
-        let bar_w = stem_w + tape.int_in(14..=24i64, "overhang extra mm") as f64;
-        let stem_h = tape.int_in(12..=20i64, "stem height mm") as f64;
-        let bar_h = tape.int_in(8..=12i64, "bar height mm") as f64;
+        let stem_w = i64_f64(tape.int_in(8..=12i64, "stem width mm"));
+        let bar_w = stem_w + i64_f64(tape.int_in(14..=24i64, "overhang extra mm"));
+        let stem_h = i64_f64(tape.int_in(12..=20i64, "stem height mm"));
+        let bar_h = i64_f64(tape.int_in(8..=12i64, "bar height mm"));
         let stem = g.cuboid(BoxOpts { size: mm3(stem_w, stem_w, stem_h + 2.0), .. }).map_err(harness)?;
         let stem = g.place(stem, Placement::shift(Length::ZERO, Length::ZERO, Length::mm((stem_h + 2.0) / 2.0))).map_err(harness)?;
         let bar = g.cuboid(BoxOpts { size: mm3(bar_w, stem_w, bar_h), .. }).map_err(harness)?;
@@ -845,8 +853,8 @@ fn overhang_case(tape: &Tape, plant: impl Planted<OverhangPlant> + Copy) -> Resu
             .map_err(harness)?;
         g.union(stem, bar).map_err(harness)?.weaken()
     } else {
-        let side = tape.int_in(14..=26i64, "cube side mm") as f64;
-        let h = tape.int_in(14..=26i64, "cube height mm") as f64;
+        let side = i64_f64(tape.int_in(14..=26i64, "cube side mm"));
+        let h = i64_f64(tape.int_in(14..=26i64, "cube height mm"));
         g.cuboid(BoxOpts { size: mm3(side, side, h), .. }).map_err(harness)?.weaken()
     };
     let part = Part::new(&mut g, PartOpts { solid, name: "p" }).map_err(harness)?;
@@ -954,9 +962,9 @@ fn draft_angle_check_cone_passes_box_and_undercut_fail() {
 fn draft_case(tape: &Tape, plant: impl Planted<DraftPlant> + Copy) -> Result<(), Broken<CadBroken>> {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
     let kind = tape.index(3, "shape kind");
-    let h = tape.int_in(18..=30i64, "height mm") as f64;
-    let r_big = tape.int_in(16..=22i64, "big radius mm") as f64;
-    let delta = tape.int_in(4..=7i64, "taper delta mm") as f64;
+    let h = i64_f64(tape.int_in(18..=30i64, "height mm"));
+    let r_big = i64_f64(tape.int_in(16..=22i64, "big radius mm"));
+    let delta = i64_f64(tape.int_in(4..=7i64, "taper delta mm"));
     let r_small = r_big - delta;
     let (solid, should_fail): (Solid<Bound>, bool) = match kind {
         0 => {
@@ -1087,9 +1095,9 @@ fn fidelity_case(tape: &Tape, plant: impl Planted<FidelityPlant> + Copy) -> Resu
     // 1) Off-center through-hole hidden inside a large flat plate's 2-triangle face:
     // the solid box mesh bridges the hole completely; its centroid sits on solid material, so
     // only interval-guided triangle subdivision catches the lost hole!
-    let hole_r = tape.int_in(10..=15i64, "hole radius mm") as f64;
-    let hole_x = tape.int_in(42..=58i64, "hole offset x mm") as f64;
-    let hole_y = tape.int_in(38..=54i64, "hole offset y mm") as f64;
+    let hole_r = i64_f64(tape.int_in(10..=15i64, "hole radius mm"));
+    let hole_x = i64_f64(tape.int_in(42..=58i64, "hole offset x mm"));
+    let hole_y = i64_f64(tape.int_in(38..=54i64, "hole offset y mm"));
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
     let plate = g.cuboid(BoxOpts { size: mm3(200.0, 200.0, 20.0), .. }).map_err(harness)?;
@@ -1141,7 +1149,7 @@ fn fidelity_case(tape: &Tape, plant: impl Planted<FidelityPlant> + Copy) -> Resu
 
     // 2) Lost bevel whose positional corner offset `r*(sqrt(2)-1)` (~2.9..3.7 mm) is BELOW a
     // permissive 8 mm position tolerance, yet whose surface normal deviates by 45 deg!
-    let bevel_r = tape.int_in(7..=9i64, "bevel radius mm") as f64;
+    let bevel_r = i64_f64(tape.int_in(7..=9i64, "bevel radius mm"));
     let rounded = g
         .cuboid(BoxOpts { size: mm3(100.0, 100.0, 40.0), round: Length::mm(bevel_r), .. })
         .map_err(harness)?;
@@ -1232,6 +1240,7 @@ fn allocate_budgets_honors_explicit_caps_weights_and_total() {
         BudgetInput { natural_triangles: 40, explicit_cap: None, weight: 1.0 },
     ];
     let alloc = allocate_budgets(&inputs, 10_000, 24, heap()).expect("allocate");
+    let alloc = LinearGuard::new(alloc, |value| value.drop_with(heap()));
     assert_eq!(alloc[0], 3_000, "explicit cap honored");
     assert!(alloc[1] > alloc[2], "higher weight & natural count gets more budget: {} vs {}", alloc[1], alloc[2]);
     assert!(alloc[3] >= 24 && alloc[3] <= 40, "small part keeps floor: {}", alloc[3]);
@@ -1240,6 +1249,7 @@ fn allocate_budgets_honors_explicit_caps_weights_and_total() {
 
     // When natural total already fits, zero compression occurs.
     let easy = allocate_budgets(&inputs, 100_000, 24, heap()).expect("easy");
+    let easy = LinearGuard::new(easy, |value| value.drop_with(heap()));
     assert_eq!(easy.as_slice(), &[3_000, 20_000, 15_000, 40]);
 }
 
@@ -1533,7 +1543,7 @@ fn per_feature_fidelity_targets_preserve_geometry_report_and_highlight_misses() 
 fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy) -> Result<(), Broken<CadBroken>> {
     use blaze_math::{Aabb3, Vec3};
 
-    let side = tape.int_in(40..=60i64, "box side mm") as f64;
+    let side = i64_f64(tape.int_in(40..=60i64, "box side mm"));
     let mut model = Model::new(ModelOpts { alloc: heap(), .. });
     let cube = model
         .graph()
@@ -2029,8 +2039,8 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
         });
         let outer_frame = resolve_region(&shell_tape, &outer_reg, heap()).expect("outer frame");
         let shoulder_frame = resolve_region(&shell_tape, &shoulder_reg, heap()).expect("shoulder frame");
-        assert!(eval_point(&shell_tape, outer_frame.origin, &mut sc).abs() < 1e-4);
-        assert!(eval_point(&shell_tape, shoulder_frame.origin, &mut sc).abs() < 1e-4);
+        assert!(eval_point(&shell_tape, outer_frame.origin, &mut sc).expect("field sample").abs() < 1e-4);
+        assert!(eval_point(&shell_tape, shoulder_frame.origin, &mut sc).expect("field sample").abs() < 1e-4);
 
         let derived = derive_panel(
             model.graph(),
@@ -2218,6 +2228,7 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
         // Verify textured GLB contains embedded PNG textures and UVs/tangents via actual read_glb!
         let loaded = read_glb(&asset.glb, GlbReadOpts { up: Up::Z, limits: blaze_cad_out::Limits::SHIPPED, alloc: heap(), scratch: heap() })
             .expect("read_glb");
+        let loaded = LinearGuard::new(loaded, |value| value.drop_with(heap()));
         assert_eq!(loaded.parts.len(), 2);
         assert!(loaded.images.len() >= 6, "both baked parts should embed 3 PNG maps each, got {}", loaded.images.len());
         let h_mesh = loaded.parts[0].mesh.as_ref().expect("housing mesh");
@@ -2227,9 +2238,9 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
         let role = asset.parts[0].baked_role.expect("housing baked role");
         // The original material and its neutral-factor atlas both require blending.
         assert_eq!(glb_json_chunk(&asset.glb).matches("\"alphaMode\":\"BLEND\"").count(), 2);
-        let textures = loaded.materials[role.0 as usize].textures;
+        let textures = loaded.materials[usize::try_from(role.0).expect("material index")].textures;
         assert_eq!(textures.normal_scale, 1.0, "XY strength is already in the PNG");
-        let image = &loaded.images[textures.normal.expect("normal map") as usize];
+        let image = &loaded.images[usize::try_from(textures.normal.expect("normal map")).expect("image index")];
         assert_eq!(image.rgba.as_slice(), h_baked.normal.rgba.as_slice());
         let prefab = asset.export_flecs_prefab(&MATS, &[], blaze_cad_out::FlecsOpts {
             prefab_name: "Device", asset_uri: "device.glb", alloc: heap(), scratch: heap(), ..
@@ -2295,9 +2306,9 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
     let t_sel = compile(m3.graph_ref(), sel_rounded.id(), blaze_cad_field::CompileOpts { alloc: heap(), .. }).expect("t_sel");
     let mut sc = Scratch::new(heap());
     // Selected corner (+20, +20, 0) is rounded inward (outside solid, f > 0).
-    assert!(eval_point(&t_sel, Vec3::new(0.020, 0.020, 0.0), &mut sc) > 0.0005);
+    assert!(eval_point(&t_sel, Vec3::new(0.020, 0.020, 0.0), &mut sc).expect("field sample") > 0.0005);
     // Unselected opposite corner (-20, -20, 0) stays sharp (f ≈ 0)!
-    assert!(eval_point(&t_sel, Vec3::new(-0.020, -0.020, 0.0), &mut sc).abs() < 1e-4);
+    assert!(eval_point(&t_sel, Vec3::new(-0.020, -0.020, 0.0), &mut sc).expect("field sample").abs() < 1e-4);
 }
 
 #[test]
@@ -2398,7 +2409,7 @@ fn game_asset_pbr_cc0_sdf_bake_flecs_v42_and_pbr_preview_end_to_end() {
         assert!(v.colours().is_some(), "part {} must have baked SDF COLOR_0", part.name.as_str());
     }
 
-    let json_len = u32::from_le_bytes([asset.glb[12], asset.glb[13], asset.glb[14], asset.glb[15]]) as usize;
+    let json_len = usize::try_from(u32::from_le_bytes([asset.glb[12], asset.glb[13], asset.glb[14], asset.glb[15]])).expect("GLB byte length");
     let gltf_json = core::str::from_utf8(&asset.glb[20..20 + json_len]).expect("valid utf8 gltf json");
     for needle in [
         "\"TEXCOORD_0\"",
@@ -2462,7 +2473,7 @@ fn game_asset_pbr_cc0_sdf_bake_flecs_v42_and_pbr_preview_end_to_end() {
     let prepared = asset.prepare_pbr_scene(&materials, alloc, alloc).expect("prepare_pbr_scene");
     let scene_ref = prepared.as_ref();
     let params = blaze_cad_picture::PbrRenderParams { material_looks: &looks, supersample: 1, .. };
-    let n = (view.width * view.height) as usize;
+    let n = usize::try_from(u64::from(view.width) * u64::from(view.height)).expect("pixel count");
     let mut hdr = std::vec![[0.0f64; 3]; n];
     let mut gbuf = std::vec![blaze_cad_picture::GBufferPixel::SKY; n];
     let mut depth = std::vec![f64::INFINITY; n];
@@ -2496,6 +2507,7 @@ fn place_on_and_align_part_exact_contact() {
 
     let parts = [base.weaken(), top_aligned.weaken()];
     let cg = contact_graph(&mut g, &parts, ContactOpts { .. }, alloc, alloc).unwrap();
+    let cg = LinearGuard::new(cg, |value| value.drop_with(alloc));
     assert_eq!(cg.len(), 1);
     assert!(cg[0].kind == ContactKind::Contact, "expected Contact after place_on(..., 0)");
     assert_eq!(cg[0].distance, Length::ZERO, "flush place_on must have exact contact distance == 0");
@@ -2510,6 +2522,7 @@ fn place_on_and_align_part_exact_contact() {
     // Place with explicit 1.2 mm gap -> NearGap with exact distance.
     let top_gap = place_on(&mut g, top_raw, &base, Length::mm(1.2), alloc).unwrap();
     let cg_gap = contact_graph(&mut g, &[base.weaken(), top_gap.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    let cg_gap = LinearGuard::new(cg_gap, |value| value.drop_with(alloc));
     assert!(cg_gap[0].kind == ContactKind::NearGap);
     assert!((cg_gap[0].distance.as_mm() - 1.2).abs() < 0.02, "gap was {} mm", cg_gap[0].distance.as_mm());
 }
@@ -2534,18 +2547,22 @@ fn contact_graph_covers_all_four_states() {
 
     // Test each pair against `p_base`.
     let c_inter = contact_graph(&mut g, &[p_base.weaken(), p_overlap.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    let c_inter = LinearGuard::new(c_inter, |value| value.drop_with(alloc));
     assert!(c_inter[0].kind == ContactKind::Intersecting);
     assert_eq!(c_inter[0].distance, Length::ZERO);
 
     let c_touch = contact_graph(&mut g, &[p_base.weaken(), p_touch.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    let c_touch = LinearGuard::new(c_touch, |value| value.drop_with(alloc));
     assert!(c_touch[0].kind == ContactKind::Contact);
     assert_eq!(c_touch[0].distance, Length::ZERO);
 
     let c_near = contact_graph(&mut g, &[p_base.weaken(), p_near.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    let c_near = LinearGuard::new(c_near, |value| value.drop_with(alloc));
     assert!(c_near[0].kind == ContactKind::NearGap);
     assert!((c_near[0].distance.as_mm() - 0.8).abs() < 0.02);
 
     let c_far = contact_graph(&mut g, &[p_base.weaken(), p_far.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    let c_far = LinearGuard::new(c_far, |value| value.drop_with(alloc));
     assert!(c_far[0].kind == ContactKind::Disjoint);
     assert!((c_far[0].distance.as_mm() - 30.0).abs() < 0.05);
 }
@@ -2665,7 +2682,7 @@ fn model_tx_checkpoint_rollback_and_undo() {
     let alloc = heap();
     with alloc = alloc {
         let mut model = Model::new(ModelOpts { alloc, .. });
-        let mut tx = ModelTx::new(16);
+        let mut tx = LinearGuard::new(ModelTx::new(16), |tx| tx.drop_with(alloc));
 
         let s1 = model.graph().cuboid(BoxOpts { size: mm3(20.0, 20.0, 10.0), round: Length::mm(1.0), .. }).unwrap();
         let (id1, _) = model.add(PartOpts { solid: s1, name: "a" }).unwrap();
@@ -2700,7 +2717,7 @@ fn model_tx_checkpoint_rollback_and_undo() {
 
         // Hash-consed append-only graph keeps every solid compilable after rollback.
         let _asm = model.assembly().unwrap();
-        let _png = quad_preview_png(
+        let png = quad_preview_png(
             model.graph_ref(),
             s1,
             QuadOpts { panel_width: 32, panel_height: 32, .. },
@@ -2709,9 +2726,10 @@ fn model_tx_checkpoint_rollback_and_undo() {
         )
         .unwrap();
 
+        png.drop_with(alloc);
+
         // Undo pops `cp0`; subsequent undo returns `false`.
         assert!(tx.undo(&mut model).unwrap());
         assert!(!tx.undo(&mut model).unwrap());
-        tx.free();
     }
 }

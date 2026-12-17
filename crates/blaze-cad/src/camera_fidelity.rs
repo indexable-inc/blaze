@@ -26,19 +26,18 @@
 use blaze_cad_field::{Name, Placement, Scratch, Tape, eval_point};
 use blaze_cad_mesh::{FeatureRegion, MeshView};
 use blaze_cad_out::glb_read::{GlbWithMaterials, read_glb_with_materials};
-use blaze_cad_out::{GlbReadError, GlbReadOpts, Limits, Material, Matrix, PngOpts, Transform, Up};
+use blaze_cad_out::{GlbReadError, GlbReadOpts, Limits, Material, Matrix, PngOpts, Transform, Up, png_planted};
 use blaze_cad_picture::{
     Camera, MaterialMaps, MeshPictureOpts, MeshScenePart, Picture, PictureError, Projection, RenderMode, Shading, StripLight,
     StudioOpts, TextureMap, View, ZebraOpts, compose_grid, compose_side_by_side, diff_pictures, render_mesh_scene,
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use crate::VecGuard;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
-use crate::ModelError;
+use crate::{ModelError, Owned, VecGuard};
 use crate::region::{checked_m, checked_point};
 use crate::surface::{to_v3, triangle_values};
 
@@ -200,11 +199,33 @@ pub struct CameraLodReport {
 /// Complete camera-aware fidelity report across all requested cameras and LOD meshes.
 #[derive(Debug)]
 pub struct CameraFidelityReport<'a> {
-    pub lod_reports: Vec<CameraLodReport, Alloc<'a>>,
-    pub silhouette_issues: Vec<SilhouetteShift, Alloc<'a>>,
-    pub seam_checks: Vec<SeamVisibility, Alloc<'a>>,
-    pub decal_checks: Vec<DecalLegibility, Alloc<'a>>,
+    rows: Owned<'a, CameraFidelityRows>,
     pub passed: bool,
+}
+
+/// All four tables share the report's output allocator.
+#[derive(Debug)]
+#[blaze::linear]
+pub struct CameraFidelityRows {
+    pub lod_reports: cap::Vec<CameraLodReport>,
+    pub silhouette_issues: cap::Vec<SilhouetteShift>,
+    pub seam_checks: cap::Vec<SeamVisibility>,
+    pub decal_checks: cap::Vec<DecalLegibility>,
+}
+
+impl DropWith<Alloc<'_>> for CameraFidelityRows {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        ((self.lod_reports, self.silhouette_issues), (self.seam_checks, self.decal_checks)).drop_with(alloc);
+    }
+}
+
+impl core::ops::Deref for CameraFidelityReport<'_> {
+    type Target = CameraFidelityRows;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
 }
 
 impl Show for CameraFidelityReport<'_> {
@@ -548,13 +569,11 @@ pub fn check_camera_fidelity_planted<'a>(
             .map_err(crate::push_failure("camera fidelity decals"))?;
     }
 
-    let mut lod_reports: Vec<CameraLodReport, Alloc<'a>> = Vec::new_in(o.alloc);
-    lod_reports
-        .try_reserve(report_cap)
+    let mut lod_reports = VecGuard::try_with_capacity(report_cap, o.alloc)
         .map_err(crate::allocation("camera fidelity lod reports"))?;
-    let mut silhouette_issues: Vec<SilhouetteShift, Alloc<'a>> = Vec::new_in(o.alloc);
-    let mut seam_checks: Vec<SeamVisibility, Alloc<'a>> = Vec::new_in(o.alloc);
-    let mut decal_checks: Vec<DecalLegibility, Alloc<'a>> = Vec::new_in(o.alloc);
+    let mut silhouette_issues = VecGuard::new(o.alloc);
+    let mut seam_checks = VecGuard::new(o.alloc);
+    let mut decal_checks = VecGuard::new(o.alloc);
 
     let ignore_silhouette = plant.has(CameraFidelityPlant::IgnoreSilhouetteShift);
     let ignore_seam = plant.has(CameraFidelityPlant::IgnoreSeamLoss);
@@ -715,7 +734,7 @@ pub fn check_camera_fidelity_planted<'a>(
                         let Some((px, py, depth)) = pre_proj.or_else(|| frame.project_screen(world_p)) else {
                             continue;
                         };
-                        let f = eval_point(tape, local_p, &mut sc);
+                        let f = eval_point(tape, local_p, &mut sc)?;
                         let offset = checked_m(f.abs())?;
                         let offset_m = f.abs();
                         let px_size = frame.pixel_size_at(depth);
@@ -853,7 +872,13 @@ pub fn check_camera_fidelity_planted<'a>(
         }
     }
 
-    Ok(CameraFidelityReport { lod_reports, silhouette_issues, seam_checks, decal_checks, passed: all_passed })
+    let rows = CameraFidelityRows {
+        lod_reports: lod_reports.into_vec(),
+        silhouette_issues: silhouette_issues.into_vec(),
+        seam_checks: seam_checks.into_vec(),
+        decal_checks: decal_checks.into_vec(),
+    };
+    Ok(CameraFidelityReport { rows: Owned::new(rows, o.alloc), passed: all_passed })
 }
 
 // =============================================================================================
@@ -905,7 +930,7 @@ impl GameCameraRig {
         width: u32,
         height: u32,
         alloc: Alloc<'a>,
-    ) -> Result<Vec<(GameCameraPreset, NamedCamera), Alloc<'a>>, ModelError> {
+    ) -> Result<Owned<'a, cap::Vec<(GameCameraPreset, NamedCamera)>>, ModelError> {
         if width == 0 || height == 0 {
             return Err(ModelError::Picture(PictureError::Empty { width, height }));
         }
@@ -924,7 +949,7 @@ impl GameCameraRig {
         let aspect = f64::from(width) / f64::from(height);
         let z_up = [0.0, 0.0, 1.0];
 
-        let mut out: Vec<(GameCameraPreset, NamedCamera), Alloc<'a>> = Vec::new_in(alloc);
+        let mut out = VecGuard::new(alloc);
         out.try_reserve(6)
             .map_err(crate::allocation("standard game camera views"))?;
 
@@ -1028,7 +1053,7 @@ impl GameCameraRig {
         out.try_push((GameCameraPreset::ZebraInspect, NamedCamera::new(GameCameraPreset::ZebraInspect.name(), zebra_view)))
             .map_err(crate::push_failure("standard game camera views"))?;
 
-        Ok(out)
+        Ok(Owned::new(out.into_vec(), alloc))
     }
 }
 
@@ -1047,21 +1072,33 @@ pub struct GlbPreviewOpts<'a, 's> {
     pub scratch: Alloc<'s>,
 }
 
+impl<'a> GlbPreviewOpts<'a, '_> {
+    fn encode(&self, picture: &Picture<'_>) -> Result<Owned<'a, cap::Vec<u8>>, ModelError> {
+        let opts = PngOpts {
+            level: blaze_deflate::Level::Fast,
+            limits: self.limits,
+            alloc: self.alloc,
+            scratch: self.scratch,
+        };
+        Ok(Owned::new(png_planted(picture.image(), opts, NoPlant)?, self.alloc))
+    }
+}
+
 /// One camera render from [`render_glb_views`], holding both the raw [`Picture`] and encoded PNG.
 #[derive(Debug)]
 pub struct GlbViewRender<'a> {
     pub name: Name,
     pub preset: Option<GameCameraPreset>,
     pub picture: Picture<'a>,
-    pub png: Vec<u8, Alloc<'a>>,
+    pub png: Owned<'a, cap::Vec<u8>>,
 }
 
 /// Multi-camera render set produced by [`render_glb_views`], including a 2-column contact sheet.
 #[derive(Debug)]
 pub struct GlbRenderSet<'a> {
-    pub views: Vec<GlbViewRender<'a>, Alloc<'a>>,
+    pub views: Owned<'a, cap::Vec<GlbViewRender<'a>>>,
     pub contact_sheet: Picture<'a>,
-    pub contact_sheet_png: Vec<u8, Alloc<'a>>,
+    pub contact_sheet_png: Owned<'a, cap::Vec<u8>>,
 }
 
 /// One camera's `[Previous | Current | Diff]` revision comparison from [`compare_glb_revisions`].
@@ -1072,15 +1109,15 @@ pub struct GlbRevisionView<'a> {
     pub max_channel_delta: u8,
     pub changed_fraction: f64,
     pub side_by_side: Picture<'a>,
-    pub side_by_side_png: Vec<u8, Alloc<'a>>,
+    pub side_by_side_png: Owned<'a, cap::Vec<u8>>,
 }
 
 /// Full multi-camera revision comparison returned by [`compare_glb_revisions`].
 #[derive(Debug)]
 pub struct GlbRevisionComparison<'a> {
-    pub views: Vec<GlbRevisionView<'a>, Alloc<'a>>,
+    pub views: Owned<'a, cap::Vec<GlbRevisionView<'a>>>,
     pub sheet: Picture<'a>,
-    pub sheet_png: Vec<u8, Alloc<'a>>,
+    pub sheet_png: Owned<'a, cap::Vec<u8>>,
 }
 
 /// Borrowed mesh parts, scalar materials, and decoded texture maps bound to a [`GlbWithMaterials`].
@@ -1190,12 +1227,11 @@ pub fn render_glb_views<'a>(
 
     let loaded = read_glb_with_materials(glb_bytes, preview_read_opts(&o))
         .map_err(|e| map_glb_read_err("render_glb_views", e))?;
+    let loaded = LinearGuard::new(loaded, |scene| scene.drop_with(o.scratch));
     let bindings = build_scene_bindings(&loaded, o.scratch)?;
     let shading = effective_shading(&o.shading, &o.strip_lights);
 
-    let mut rendered: Vec<GlbViewRender<'a>, Alloc<'a>> = Vec::new_in(o.alloc);
-    rendered
-        .try_reserve(views.len())
+    let mut rendered = VecGuard::try_with_capacity(views.len(), o.alloc)
         .map_err(crate::allocation("glb rendered views"))?;
 
     for &(preset, named_cam) in views {
@@ -1214,12 +1250,7 @@ pub fn render_glb_views<'a>(
                 ..
             },
         )?;
-        let png = picture.png(PngOpts {
-            level: blaze_deflate::Level::Fast,
-            limits: o.limits,
-            alloc: o.alloc,
-            scratch: o.scratch,
-        })?;
+        let png = o.encode(&picture)?;
         rendered
             .try_push(GlbViewRender { name: named_cam.name, preset, picture, png })
             .map_err(crate::push_failure("glb rendered views"))?;
@@ -1236,14 +1267,9 @@ pub fn render_glb_views<'a>(
     }
     let contact_sheet = compose_grid(&panel_refs, 2, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
     drop(panel_refs);
-    let contact_sheet_png = contact_sheet.png(PngOpts {
-        level: blaze_deflate::Level::Fast,
-        limits: o.limits,
-        alloc: o.alloc,
-        scratch: o.scratch,
-    })?;
+    let contact_sheet_png = o.encode(&contact_sheet)?;
 
-    Ok(GlbRenderSet { views: rendered, contact_sheet, contact_sheet_png })
+    Ok(GlbRenderSet { views: Owned::new(rendered.into_vec(), o.alloc), contact_sheet, contact_sheet_png })
 }
 
 /// Render BOTH actual `.glb` revisions from the exact same saved cameras, run `diff_pictures` per
@@ -1265,15 +1291,15 @@ pub fn compare_glb_revisions<'a>(
 
     let prev_loaded = read_glb_with_materials(previous_glb, preview_read_opts(&o))
         .map_err(|e| map_glb_read_err("compare_glb_revisions", e))?;
+    let prev_loaded = LinearGuard::new(prev_loaded, |scene| scene.drop_with(o.scratch));
     let curr_loaded = read_glb_with_materials(current_glb, preview_read_opts(&o))
         .map_err(|e| map_glb_read_err("compare_glb_revisions", e))?;
+    let curr_loaded = LinearGuard::new(curr_loaded, |scene| scene.drop_with(o.scratch));
     let prev_scene = build_scene_bindings(&prev_loaded, o.scratch)?;
     let curr_scene = build_scene_bindings(&curr_loaded, o.scratch)?;
     let shading = effective_shading(&o.shading, &o.strip_lights);
 
-    let mut compared: Vec<GlbRevisionView<'a>, Alloc<'a>> = Vec::new_in(o.alloc);
-    compared
-        .try_reserve(views.len())
+    let mut compared = VecGuard::try_with_capacity(views.len(), o.alloc)
         .map_err(crate::allocation("glb revision comparison views"))?;
 
     for &(preset, named_cam) in views {
@@ -1314,12 +1340,7 @@ pub fn compare_glb_revisions<'a>(
             CONTACT_SHEET_BG,
             o.alloc,
         )?;
-        let strip_png = strip.png(PngOpts {
-            level: blaze_deflate::Level::Fast,
-            limits: o.limits,
-            alloc: o.alloc,
-            scratch: o.scratch,
-        })?;
+        let strip_png = o.encode(&strip)?;
         compared
             .try_push(GlbRevisionView {
                 name: named_cam.name,
@@ -1343,14 +1364,9 @@ pub fn compare_glb_revisions<'a>(
     }
     let sheet = compose_grid(&row_refs, 1, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
     drop(row_refs);
-    let sheet_png = sheet.png(PngOpts {
-        level: blaze_deflate::Level::Fast,
-        limits: o.limits,
-        alloc: o.alloc,
-        scratch: o.scratch,
-    })?;
+    let sheet_png = o.encode(&sheet)?;
 
-    Ok(GlbRevisionComparison { views: compared, sheet, sheet_png })
+    Ok(GlbRevisionComparison { views: Owned::new(compared.into_vec(), o.alloc), sheet, sheet_png })
 }
 
 // =============================================================================================

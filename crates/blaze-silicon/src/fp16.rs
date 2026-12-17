@@ -4,6 +4,8 @@
 //! infinities, NaNs (quieted with payload preserved), and overflow to infinity.
 
 use bstd::int::Int;
+#[cfg(target_os = "macos")]
+use bstd::safety::FiniteF32;
 
 use crate::error::{ErrorMsg, SiliconError};
 
@@ -30,11 +32,11 @@ pub(crate) fn trunc_u32(value: f64) -> Option<u32> {
 
 /// Round to binary32 with ties to even, rejecting non-finite or overflowing inputs.
 #[cfg(target_os = "macos")]
-pub(crate) fn finite_f32(value: f64) -> Option<f32> {
+pub(crate) fn finite_f32(value: f64) -> Option<FiniteF32> {
     if !(f64::from(f32::MIN)..=f64::from(f32::MAX)).contains(&value) {
         return None;
     }
-    Some(round_f32(value))
+    FiniteF32::new(round_f32(value))
 }
 
 /// Preserve the side of a binary32 midpoint even beyond binary64's exact integers.

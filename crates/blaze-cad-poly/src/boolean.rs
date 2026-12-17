@@ -13,7 +13,7 @@
 use blaze_int::idx;
 use blaze_math::abs;
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, AllocFailure};
+use blaze_own::{Alloc, AllocFailure, DropWith};
 
 use crate::PolyError;
 use crate::mesh::{FaceMeta, FaceTag, OpId, PolyMesh, dsu_find};
@@ -66,16 +66,15 @@ struct Bvh {
     indices: CompactVec<u32>,
 }
 
-impl Bvh {
+impl<'a> DropWith<Alloc<'a>> for Bvh {
     #[blaze::consumes]
-    fn free(self, alloc: Alloc<'_>) {
-        let Self { nodes, indices } = self;
-        with alloc = alloc {
-            nodes.free();
-            indices.free();
-        }
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.nodes.drop_with(alloc);
+        self.indices.drop_with(alloc);
     }
+}
 
+impl Bvh {
     fn root_aabb(&self) -> Option<([f64; 3], [f64; 3])> {
         self.nodes.as_slice().first().map(|node| (node.min, node.max))
     }
@@ -605,8 +604,8 @@ fn split_tri_against_cutters(
                 if err_opt.is_some() {
                     break;
                 }
-                (cur_pts, next_pts) = (next_pts, cur_pts);
-                (cur_ends, next_ends) = (next_ends, cur_ends);
+                blaze_own::swap_linear(&mut cur_pts, &mut next_pts);
+                blaze_own::swap_linear(&mut cur_ends, &mut next_ends);
             }
         }
 
@@ -896,7 +895,7 @@ fn assemble_watertight_mesh(
                 Ok(())
             })();
             neighbors.free();
-            bvh.free(scratch);
+            bvh.drop_with(scratch);
             joined?;
 
             // Assign compact welded vertex IDs in deterministic position order.
@@ -979,7 +978,7 @@ fn assemble_watertight_mesh(
         tris.free();
         welded_pts.free();
         if let Err(e) = assembled.and_then(|()| check_solid(&out, scratch)) {
-            out.free(alloc);
+            out.drop_with(alloc);
             return Err(e);
         }
         Ok(out)
@@ -1107,7 +1106,7 @@ fn resolve_tjunctions_pass(
         })();
         candidates.free();
         active.free();
-        bvh.free(scratch);
+        bvh.drop_with(scratch);
 
         let mut next_tris = CompactVec::new();
         let result = (|| -> Result<usize, PolyError> {
@@ -1136,7 +1135,7 @@ fn resolve_tjunctions_pass(
                 push_cap(&mut next_tris, (canonical_tri([a, sv, c]), meta))?;
                 push_cap(&mut next_tris, (canonical_tri([sv, b, c]), meta))?;
             }
-            core::mem::swap(tris, &mut next_tris);
+            blaze_own::swap_linear(tris, &mut next_tris);
             Ok(splits)
         })();
         next_tris.free();
@@ -1174,7 +1173,7 @@ pub fn boolean_op(
     scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     let op = OpId(a.next_op_counter().max(b.next_op_counter()));
-    let next_op = op.0.checked_add(1).ok_or(PolyError::InvalidParameter)?;
+    let next_op = op.0.checked_add(1).ok_or(PolyError::OperationExhausted)?;
     let tris_a = extract_work_tris(a, FaceTag::BOOLEAN_A, scratch)?;
     let tris_b = match extract_work_tris(b, FaceTag::BOOLEAN_B, scratch) {
         Ok(v) => v,
@@ -1201,7 +1200,7 @@ pub fn boolean_op(
     let bvh_b = match build_bvh(tris_b.as_slice(), bounds, scratch) {
         Ok(v) => v,
         Err(e) => {
-            bvh_a.free(scratch);
+            bvh_a.drop_with(scratch);
             with alloc = scratch {
                 tris_b.free();
                 tris_a.free();
@@ -1263,8 +1262,8 @@ pub fn boolean_op(
         tris_b.free();
         tris_a.free();
     }
-    bvh_b.free(scratch);
-    bvh_a.free(scratch);
+    bvh_b.drop_with(scratch);
+    bvh_a.drop_with(scratch);
 
     if let Err(e) = clipped {
         with alloc = scratch {
