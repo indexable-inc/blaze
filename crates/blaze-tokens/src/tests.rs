@@ -276,7 +276,8 @@ fn two_builders_write_equal_bytes() {
 
 /// The byte offset in `bytes` of entry `row` of a column's slice.
 fn offset_in<T>(bytes: &[u8], column: &[T], row: usize) -> usize {
-    column[row..].as_ptr().addr() - bytes.as_ptr().addr()
+    let entry = column[row..].as_ptr().cast::<u8>();
+    bytes.partition_point(|byte| core::ptr::from_ref(byte) < entry)
 }
 
 #[test]

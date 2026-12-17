@@ -81,6 +81,15 @@
         "crates/blaze-lex/src/utf8.rs",
         "crates/blaze-lex/src/vector.rs"
       ]
+    },
+    {
+      "lane": "H286",
+      "severity": "P2",
+      "summary": "Keep UTF-8 fixture padding compatible with Stage-0",
+      "mechanism": "Use (0..ascii).map(|_| b'x') to append the same number of ASCII bytes.",
+      "files": [
+        "crates/blaze-lex/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -97,7 +106,8 @@
     "Downstream follow-up (outside H93 scope): migrate crates/blaze-cli/src/print.rs to bounded FileTokens::item_range (#3927) and audit fixed edition table sizing.",
     "Zero open P0/P1 defects remain inside blaze-lex after Wave-3 cross-crate tuple audit (#3952).",
     "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
-    "H215 static review only. Comment and literal scans already use iterative or bounded traversal. Compilation and runtime checks remain pending."
+    "H215 static review only. Comment and literal scans already use iterative or bounded traversal. Compilation and runtime checks remain pending.",
+    "H286 static review only. No nested vector or box teardown found."
   ],
-  "lane": "H243"
+  "lane": "H286"
 }

@@ -1,18 +1,15 @@
-//! A text built straight into
-//! its shared allocation. The safe way, a `String` and then `Arc::<str>::from`, copies the
-//! whole file twice per edit and allocates twice; this copies it once.
+//! Assemble UTF-8 in a preallocated vector, then copy it into shared text.
 
 use std::sync::Arc;
 
 use syntax_tree::{Text, TextRange};
 
-/// `parts` one after the other, written once into the shared text's allocation.
+/// Join `parts` in order without a separator.
 pub(crate) fn joined(parts: &[&str]) -> Text {
     joined_from(parts.iter().copied())
 }
 
-/// `source` with each of `edits` made, written once into the shared text's allocation: each
-/// range of `source` replaced by its text. They are in order and none overlaps another.
+/// Replace each range of `source` with its text. Edits must be ordered and disjoint.
 pub(crate) fn spliced(source: &str, edits: &[(TextRange, &str)]) -> Text {
     let mut end = 0;
     for &(range, _) in edits {
@@ -39,17 +36,12 @@ fn joined_from<'a>(parts: impl Iterator<Item = &'a str> + Clone) -> Text {
         .clone()
         .try_fold(0usize, |len, part| len.checked_add(part.len()))
         .expect("joined text length exceeds usize");
-    let mut bytes = Arc::<[u8]>::new_uninit_slice(len);
-    let mut rest = Arc::get_mut(&mut bytes).expect("a new Arc has no other owner");
+    let mut bytes = Vec::with_capacity(len);
     for part in parts {
-        let (out, tail) = rest.split_at_mut(part.len());
-        out.write_copy_of_slice(part.as_bytes());
-        rest = tail;
+        bytes.extend_from_slice(part.as_bytes());
     }
-    assert!(rest.is_empty(), "every byte of the text is written");
-    // SAFETY: each split removes exactly the prefix written. Even a divergent
-    // iterator clone cannot leave a gap. On unwind we drop only MaybeUninit bytes.
-    let bytes = unsafe { bytes.assume_init() };
+    assert_eq!(bytes.len(), len, "joined text length changed between passes");
+    let bytes: Arc<[u8]> = Arc::from(bytes);
     // SAFETY: whole strings concatenate to UTF-8. The wide cast preserves provenance
     // and byte length, str and [u8] have identical size and alignment, and from_raw
     // reclaims the one strong count transferred by into_raw exactly once.

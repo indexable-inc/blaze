@@ -46,13 +46,18 @@ impl<'a> Layout<'a> {
     /// A direct `Writer::push_slice`, which aligns even an empty table.
     pub(crate) fn pushed<T: Record>(&mut self, field: &'a Slice<T>) -> Result<&'a [T], FormatError> {
         let start = self.pad(align_of::<T>())?;
-        let at = at_of_record(field, self.buffer);
-        if at.checked_add_signed(i64::from(field.offset)) != Some(start) {
-            return Err(FormatError::Invalid { at, what: "a table outside its writer position" });
+        // The table starts at field + offset. Check the inverse directly so
+        // only a diagnostic needs to locate an arbitrary field in the buffer.
+        let invalid = |what| FormatError::Invalid { at: at_of_record(field, self.buffer), what };
+        let misplaced = || invalid("a table outside its writer position");
+        let expected = start.checked_add_signed(-i64::from(field.offset)).ok_or_else(misplaced)?;
+        let index = usize::try_from(expected).map_err(|_| misplaced())?;
+        if self.buffer.get(index..).map(<[u8]>::as_ptr) != Some(core::ptr::from_ref(field).cast()) {
+            return Err(misplaced());
         }
         let rows = field.follow(self.buffer)?;
         self.end = self.end.checked_add(size_of_val(rows))
-            .ok_or(FormatError::Invalid { at, what: "table end overflow" })?;
+            .ok_or_else(|| invalid("table end overflow"))?;
         Ok(rows)
     }
 
@@ -104,7 +109,9 @@ impl Text {
 
 /// How far `bytes`, a part of `buffer`, are from its start: what a [`FormatError`] names.
 pub(crate) fn at_of(bytes: &[u8], buffer: &[u8]) -> u64 {
-    let at = bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr());
+    // Record::check can be called with unrelated slices. Compare byte positions
+    // without assuming common provenance, even for an empty slice at the end.
+    let at = buffer.partition_point(|byte| core::ptr::from_ref(byte) < bytes.as_ptr());
     at.widen_to::<u64>()
 }
 

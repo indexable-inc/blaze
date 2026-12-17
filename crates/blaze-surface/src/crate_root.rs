@@ -11,10 +11,10 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{BrandedVecIdx, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
-use crate::scratch::ScratchVec;
+use crate::scratch::{dedup_prefix, scoped_vec};
 
 use crate::column::{
     Column, RecordBytes, Strings, Text, at_of_record, check_increasing, check_text, count,
@@ -107,6 +107,8 @@ impl<N: AsRef<str>> MacroUseCrate<N> {
 /// One crate's root record as a working form. [`CrateRootBuilder::write`] writes it as a
 /// [`CrateRoot`] record and [`CrateRootBuilder::from`] reads it back, equal when its lists were
 /// sorted as the record sorts them.
+/// Grow and release every field with the same live allocator, including each
+/// `MacroUseCrate::only` vector supplied by a caller.
 #[blaze::linear]
 #[derive(PartialEq, Debug)]
 pub struct CrateRootBuilder<N> {
@@ -237,78 +239,73 @@ const TABLE: &str = "CrateRoot";
 
 /// The indexes of `rows` in the order of `key` (a name, then a key), an exact repeat kept
 /// once; with `unique`, two rows of one name are refused as a repeat of that table.
-fn sorted_order<'b, T>(
+fn sorted_order<'id, T>(
     rows: &[T],
     key: impl Fn(&T) -> (&str, ContentId),
     unique: Option<&'static str>,
-    alloc: Alloc<'b>,
-) -> Result<ScratchVec<'b, usize>, BuildError> {
-    let mut order = ScratchVec::from_iter_in(0..rows.len(), alloc);
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
+    order: &mut BrandedVecIdx<'id, usize, usize>,
+) -> Result<(), BuildError> {
+    order.clear();
+    order.extend_from_iter(cx, 0..rows.len());
     order.sort_unstable_by(|a, b| key(&rows[*a]).cmp(&key(&rows[*b])));
-    order.dedup_by(|a, b| key(&rows[*a]) == key(&rows[*b]));
+    let kept = dedup_prefix(order, |a, b| key(&rows[*a]) == key(&rows[*b]));
+    order.truncate(kept);
     if let Some(table) = unique {
         if let Some(pair) = order.windows(2).find(|pair| key(&rows[pair[0]]).0 == key(&rows[pair[1]]).0) {
             return Err(BuildError::Twice { table, key: key(&rows[pair[1]]).1 });
         }
     }
-    Ok(order)
+    Ok(())
 }
 
 impl<N: AsRef<str>> CrateRootBuilder<N> {
     /// The [`CrateRoot`] record of this crate, in `alloc`. Two names of the extern prelude or
     /// of the dependencies that name different crates are refused; an exact repeat is kept once.
     pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
-        with alloc = alloc {
-            self.write_record()
-        }
+        BrandedAlloc::scope(alloc, |cx| self.write_record(cx))
     }
 
-    fn write_record<'b>(&self) -> Result<RecordBytes<'b>, BuildError> using alloc: Alloc<'b> {
+    fn write_record<'id, 'b>(&self, cx: &BrandedAlloc<'id, Alloc<'b>>) -> Result<RecordBytes<'b>, BuildError> {
+        let alloc = *cx.alloc();
+        let mut order = scoped_vec(cx, 0);
         let zero = ContentId([0; 32]);
         let mut strings = Strings::new_in(alloc);
-        let named = |rows: &[(N, ItemKey)], unique, strings: &mut Strings<'b>| -> Result<ScratchVec<'b, NamedKeyRow>, BuildError> {
-            let order = sorted_order(rows, |(name, key)| (name.as_ref(), key.0), unique, alloc)?;
-            let mut out = ScratchVec::with_capacity_in(order.len(), alloc);
-            with alloc = alloc {
-                for &at in order.iter() {
-                    let (name, key) = &rows[at];
-                    out.push(NamedKeyRow { name: strings.push(name.as_ref(), TABLE)?, key: key.0 });
-                }
-            }
-            Ok(out)
-        };
-        let externs = named(&self.extern_prelude, Some("CrateRoot extern prelude"), &mut strings)?;
-        let order = sorted_order(&self.deps, |d| (d.name.as_ref(), d.krate.0), Some("CrateRoot deps"), alloc)?;
-        let mut deps = ScratchVec::with_capacity_in(order.len(), alloc);
+        sorted_order(&self.extern_prelude, |(name, key)| (name.as_ref(), key.0), Some("CrateRoot extern prelude"), cx, &mut order)?;
+        let mut externs = scoped_vec(cx, order.len());
+        for &at in order.iter() {
+            let (name, key) = &self.extern_prelude[at];
+            externs.push(cx, NamedKeyRow { name: strings.push(name.as_ref(), TABLE)?, key: key.0 });
+        }
+        sorted_order(&self.deps, |d| (d.name.as_ref(), d.krate.0), Some("CrateRoot deps"), cx, &mut order)?;
+        let mut deps = scoped_vec(cx, order.len());
         for &at in order.iter() {
             let d = &self.deps[at];
-            deps.push(DepRow { name: strings.push(d.name.as_ref(), TABLE)?, krate: d.krate.0, root: d.root.0 });
+            deps.push(cx, DepRow { name: strings.push(d.name.as_ref(), TABLE)?, krate: d.krate.0, root: d.root.0 });
         }
-        let order = sorted_order(&self.macro_exports, |(name, key, _)| (name.as_ref(), key.0), None, alloc)?;
-        let mut macro_exports = ScratchVec::with_capacity_in(order.len(), alloc);
+        sorted_order(&self.macro_exports, |(name, key, _)| (name.as_ref(), key.0), None, cx, &mut order)?;
+        let mut macro_exports = scoped_vec(cx, order.len());
         for &at in order.iter() {
             let (name, key, shapes) = &self.macro_exports[at];
             let name = strings.push(name.as_ref(), TABLE)?;
-            macro_exports.push(ExportRow { name, key: key.0, shapes: *shapes, pad: 0, pad2: 0 });
+            macro_exports.push(cx, ExportRow { name, key: key.0, shapes: *shapes, pad: 0, pad2: 0 });
         }
-        let names = |rows: &[N], strings: &mut Strings<'b>| -> Result<ScratchVec<'b, Text>, BuildError> {
-            let order = sorted_order(rows, |name| (name.as_ref(), zero), None, alloc)?;
-            let mut out = ScratchVec::with_capacity_in(order.len(), alloc);
-            with alloc = alloc {
-                for &at in order.iter() {
-                    out.push(strings.push(rows[at].as_ref(), TABLE)?);
-                }
+        let mut names = |rows: &[N], strings: &mut Strings<'b>| {
+            sorted_order(rows, |name| (name.as_ref(), zero), None, cx, &mut order)?;
+            let mut out = scoped_vec(cx, order.len());
+            for &at in order.iter() {
+                out.push(cx, strings.push(rows[at].as_ref(), TABLE)?);
             }
-            Ok(out)
+            Ok::<_, BuildError>(out)
         };
         let tools = names(&self.tools, &mut strings)?;
         let builtin_attrs = names(&self.builtin_attrs, &mut strings)?;
         let features = names(&self.features, &mut strings)?;
-        let mut macro_use = ScratchVec::with_capacity_in(self.macro_use.len(), alloc);
-        let mut macro_use_names = ScratchVec::new_in(alloc);
+        let mut macro_use = scoped_vec(cx, self.macro_use.len());
+        let mut macro_use_names = scoped_vec(cx, 0);
         for entry in self.macro_use.iter() {
             match &entry.only {
-                None => macro_use.push(MacroUseRow {
+                None => macro_use.push(cx, MacroUseRow {
                     root: entry.root.0,
                     names: Range::new(0, 0),
                     all: true,
@@ -316,15 +313,15 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
                     pad2: 0,
                 }),
                 Some(list) => {
-                    let order = sorted_order(list, |name| (name.as_ref(), zero), None, alloc)?;
+                    sorted_order(list, |name| (name.as_ref(), zero), None, cx, &mut order)?;
                     let start = count(macro_use_names.len(), TABLE)?;
                     for &at in order.iter() {
                         if let Some(name) = list.get(at) {
-                            macro_use_names.push(strings.push(name.as_ref(), TABLE)?);
+                            macro_use_names.push(cx, strings.push(name.as_ref(), TABLE)?);
                         }
                     }
                     let end = count(macro_use_names.len(), TABLE)?;
-                    macro_use.push(MacroUseRow {
+                    macro_use.push(cx, MacroUseRow {
                         root: entry.root.0,
                         names: Range::new(start, end),
                         all: false,

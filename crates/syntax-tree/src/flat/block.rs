@@ -207,7 +207,7 @@ impl Block {
         if len == 0 {
             return Some(Col::empty());
         }
-        if !bytes.as_ptr().cast::<T>().is_aligned() {
+        if bytes.as_ptr().align_offset(align_of::<T>()) != 0 {
             return None;
         }
         let ptr = NonNull::from(bytes).cast::<T>();
@@ -333,10 +333,13 @@ impl<T> Col<T> {
         if self.len == 0 {
             return &mut [];
         }
-        let offset = self.ptr.addr().get().wrapping_sub(block.ptr.addr().get());
+        // A borrowed image may be a different allocation. Compare addresses without
+        // taking a pointer distance across allocations.
+        let base = block.ptr.as_ptr();
+        let start = self.ptr.as_ptr().cast::<u8>();
         let bytes = size_of::<T>().checked_mul(self.len).expect("column size overflow");
         assert!(
-            offset <= block.filled && bytes <= block.filled - offset,
+            bytes <= block.filled && base <= start && start <= base.wrapping_add(block.filled - bytes),
             "column outside writable storage"
         );
         // SAFETY: as for deref, the column is live, initialized and aligned. The range
@@ -381,9 +384,9 @@ mod tests {
     use crate::{FlatTree, FlatTreeBuilder, SyntaxKind};
 
     /// The bytes `col` reads, as addresses.
-    fn span<T>(col: &Col<T>) -> Range<usize> {
-        let start = col.ptr.as_ptr() as usize;
-        start..start + col.len * size_of::<T>()
+    fn span<T>(col: &Col<T>) -> Range<*mut u8> {
+        let start = col.ptr.as_ptr().cast::<u8>();
+        start..start.wrapping_add(col.len * size_of::<T>())
     }
 
     /// A tree of `seed`: nodes nested up to 12 deep with kinds past a word's kind bits, tokens
@@ -450,8 +453,8 @@ mod tests {
         spans.retain(|it| !it.is_empty());
         spans.sort_by_key(|it| it.start);
         let block = &tree.block;
-        let start = block.ptr.as_ptr() as usize;
-        let inside = start..start + block.size();
+        let start = block.ptr.as_ptr();
+        let inside = start..start.wrapping_add(block.size());
         for pair in spans.windows(2) {
             assert!(pair[0].end <= pair[1].start, "seed {seed}: columns overlap: {pair:?}");
         }

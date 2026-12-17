@@ -63,6 +63,18 @@
         "crates/blaze-text/src/simd.rs",
         "crates/blaze-text/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H286",
+      "severity": "P2",
+      "summary": "Keep pointer formatting, alignment and decimal fixtures compatible with Stage-0",
+      "mechanism": "Share the core Debug adapter for plain and pretty thin pointers, check alignment with align_offset and construct the NonNull fixture via From. Use (0..1000).map(|_| '0') for decimal padding.",
+      "files": [
+        "crates/blaze-text/src/adapt.rs",
+        "crates/blaze-text/src/debug.rs",
+        "crates/blaze-text/src/tests.rs",
+        "crates/blaze-text/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -75,6 +87,7 @@
     "Reflected Debug formatting in debug.rs is alignment-safe, avoids UnsafeCell/ManuallyDrop UB, bounds recursion to 64 frames, and propagates errors (#3926).",
     "Float/separator parsing, bounded edit distance, radix/padding formatting, and big-int arithmetic are overflow-safe and free of quadratic rescans (#3926).",
     "H183 static review found no remaining P0 or P1 issues. Infallible writers retain their ASCII and allocation preconditions. No compilation or tests ran.",
-    "H215 preserved reflection depth and pretty layout during column measurement and reused measured UTF-8 counts in transparent counting sinks. Static review only."
+    "H215 preserved reflection depth and pretty layout during column measurement and reused measured UTF-8 counts in transparent counting sinks. Static review only.",
+    "H286 static review only. Quoted and formatted strings retain contextual string cleanup. No nested vector or box teardown found."
   ]
 }

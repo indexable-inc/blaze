@@ -109,6 +109,7 @@
   "conclusions": [
     "OutTargets is O(V+E), &out entry invariant is enforced, and cert uses a forward worklist (#3879).",
     "ViewLoanSet uses a shared overflow-checked ViewLoanCounter, cert/moves enforce &out definite initialization at Return with flow-sensitive OutTargets, and indirect drop origin liveness is fixed (#3902); Wave-3 clean sign-off recorded (#3943).",
-    "H183 source review covered production code only. No known open P0/P1 findings. Infallible row accessors and standalone matrix helpers require validated IDs and dimensions. No compilation or runtime checks ran."
+    "H183 source review covered production code only. No known open P0/P1 findings. Infallible row accessors and standalone matrix helpers require validated IDs and dimensions. No compilation or runtime checks ran.",
+    "H286 static review only. Certificate vectors, SoA storage and oracle containers use ordinary contextual cleanup. No requested Stage-0 calls or nested vector or box teardown found."
   ]
 }

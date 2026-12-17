@@ -1822,7 +1822,7 @@ impl FlatTree {
                 subtree(g).and_then(|with| with.lazy.as_ref()).filter(|it| !it.nodes.is_empty());
             match (expander, theirs) {
                 (Some((expand, data)), Some(theirs)) => {
-                    if data != theirs.data || !core::ptr::fn_addr_eq(expand, theirs.expand) {
+                    if data != theirs.data || expand as *const () != theirs.expand as *const () {
                         return None;
                     }
                 }

@@ -504,7 +504,7 @@ mod termination {
                     ][random.index(8)];
                     let token = (delimiter, SyntaxKind::EOF, edition, false, false);
                     let count = 1 + random.index(64);
-                    tokens.splice(at..at, core::iter::repeat_n(token, count));
+                    tokens.splice(at..at, (0..count).map(|_| token));
                 }
                 6 => {
                     let other = &known[random.index(known.len())];

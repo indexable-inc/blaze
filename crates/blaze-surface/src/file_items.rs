@@ -1056,21 +1056,21 @@ impl<'a> FileItemsView<'a> {
         let mut names_end = 0;
         for (at, row) in view.items.iter().enumerate() {
             flags |= row.flags;
-            let row_at = at_of_record(row, buffer);
-            let index = u32::try_from(at).map_err(|_| invalid(row_at, "file item index overflow"))?;
+            let bad = |what| invalid(at_of_record(row, buffer), what);
+            let index = u32::try_from(at).map_err(|_| bad("file item index overflow"))?;
             check_text(view.names, row.name_text, row, buffer)?;
             let item = item_of(row);
             if row_of(&item, row.name_text) != *row {
-                return Err(invalid(row_at, "an entry whose bytes are not its value's one encoding"));
+                return Err(bad("an entry whose bytes are not its value's one encoding"));
             }
             if let Some(fault) = fault_of(index, &item, view.items.len(), |i| item_of(&view.items[i])) {
-                return Err(invalid(row_at, fault.what()));
+                return Err(bad(fault.what()));
             }
             // Only take the length after rejecting reversed ranges.
             if row.name_text.at != names_end || row.name_text.len != item.name.map_or(0, Range::len) {
-                return Err(invalid(row_at, "an entry's name is out of order or has the wrong length"));
+                return Err(bad("an entry's name is out of order or has the wrong length"));
             }
-            names_end = names_end.checked_add(row.name_text.len).ok_or(invalid(row_at, "name offset overflow"))?;
+            names_end = names_end.checked_add(row.name_text.len).ok_or_else(|| bad("name offset overflow"))?;
         }
         check_attrs(view.file_attrs, view.items.iter().map(|item| (item.attrs, item.range)),
             view.attrs.len(), |i| attr_of(&view.attrs[i])).map_err(|index| {

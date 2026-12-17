@@ -7,10 +7,8 @@ use core::fmt;
 
 use blaze_format::FormatError;
 use blaze_id::{ContentId, CrateItemKey, Portable};
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
-
-use crate::scratch::ScratchVec;
+use blaze_own::cap::{BrandedVecIdx, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
 use crate::column::{NONE, Strings, Text, at_of, at_of_record, check_text, count, text_of, wide};
 use crate::error::BuildError;
@@ -75,6 +73,8 @@ impl PathKind {
 
 /// A path as written: how it begins and its segments. `N` is a segment's name: `&str` read
 /// from a record, an interned symbol or a test's `&'static str` in a working form.
+/// Grow and release `segments` with its original allocator, including when
+/// transferring this path to a builder.
 #[blaze::linear]
 #[derive(PartialEq, Eq, Debug)]
 pub struct Path<N> {
@@ -277,47 +277,49 @@ blaze_format::record! {
 /// A record's paths while it is written: rows and their segments, in the order pushed. The
 /// writer pushes each path where the record's order reaches it, so the bytes are a function
 /// of the value written.
-pub(crate) struct PathTable<'a> {
-    pub(crate) rows: ScratchVec<'a, PathRow>,
-    pub(crate) segments: ScratchVec<'a, Text>,
+#[blaze::linear]
+pub(crate) struct PathTable<'id> {
+    pub(crate) rows: BrandedVecIdx<'id, PathRow, usize>,
+    pub(crate) segments: BrandedVecIdx<'id, Text, usize>,
 }
 
-impl<'a> PathTable<'a> {
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> PathTable<'a> {
-        PathTable { rows: ScratchVec::new_in(alloc), segments: ScratchVec::new_in(alloc) }
+impl<'id> PathTable<'id> {
+    pub(crate) fn new_in<'cx, 'a>(
+        cx: &'cx BrandedAlloc<'id, Alloc<'a>>,
+    ) -> LinearGuard<Self, impl FnOnce(Self) + 'cx> {
+        let paths = Self { rows: BrandedVecIdx::new(), segments: BrandedVecIdx::new() };
+        LinearGuard::new(paths, move |table| (table.rows, table.segments).drop_with(cx))
     }
 
     /// Pushes `path`, its segments' text into `strings`; its row's index.
     pub(crate) fn push<N: AsRef<str>>(
         &mut self,
+        cx: &BrandedAlloc<'id, Alloc<'_>>,
         path: &Path<N>,
         strings: &mut Strings<'_>,
         table: &'static str,
     ) -> Result<u32, BuildError> {
         let index = count(self.rows.len(), table)?;
         let start = count(self.segments.len(), table)?;
-        with alloc = self.segments.alloc() {
-            for segment in path.segments.iter() {
-                self.segments.push(strings.push(segment.as_ref(), table)?);
-            }
+        for segment in path.segments.iter() {
+            self.segments.push(cx, strings.push(segment.as_ref(), table)?);
         }
         let end = count(self.segments.len(), table)?;
         let (kind, depth, krate) = path.kind.to_record();
-        with alloc = self.rows.alloc() {
-            self.rows.push(PathRow { segments: Range::new(start, end), krate, kind, depth, pad: 0 });
-        }
+        self.rows.push(cx, PathRow { segments: Range::new(start, end), krate, kind, depth, pad: 0 });
         Ok(index)
     }
 
     /// [`PathTable::push`] of an optional path; [`NONE`] for none.
     pub(crate) fn push_opt<N: AsRef<str>>(
         &mut self,
+        cx: &BrandedAlloc<'id, Alloc<'_>>,
         path: Option<&Path<N>>,
         strings: &mut Strings<'_>,
         table: &'static str,
     ) -> Result<u32, BuildError> {
         match path {
-            Some(path) => self.push(path, strings, table),
+            Some(path) => self.push(cx, path, strings, table),
             None => Ok(NONE),
         }
     }

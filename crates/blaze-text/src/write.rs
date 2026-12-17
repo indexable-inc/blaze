@@ -159,8 +159,8 @@ pub trait Writes: Put {
     /// `{:p}` writes as `Pointer { addr: .., metadata: .. }`, has no writer: it does not build.
     #[inline]
     fn pointer<T: ?Sized + core::ptr::Pointee<Metadata = ()>>(&mut self, p: *const T) -> &mut Self {
-        self.put_str("0x");
-        self.hex(p.addr())
+        crate::adapt::put_debug(self, &p.cast::<()>(), false);
+        self
     }
 
     #[doc(hidden)]
