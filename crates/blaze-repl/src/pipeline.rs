@@ -2707,7 +2707,7 @@ fn integer_option<T: Copy + TryFrom<i64, Error = core::num::TryFromIntError>>(
             Err(PipelineError { message })
         }
         Err(err) => {
-            let message = blaze_own::format_in!(alloc, "{requirement}, got {n}: {err}");
+            let message = blaze_own::text::format(alloc, core::format_args!("{requirement}, got {n}: {err}"));
             Err(PipelineError::new_in(message.as_str()))
         }
     }
@@ -4187,7 +4187,7 @@ pub fn decode_session_snapshot_json(
         return Err(PipelineError::new_in("session snapshot exceeds 4 MiB"));
     }
     let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(|err| {
-        let message = blaze_own::format_in!(alloc, "corrupt `.blzrepl` snapshot: {err}");
+        let message = blaze_own::text::format(alloc, core::format_args!("corrupt `.blzrepl` snapshot: {err}"));
         PipelineError::new_in(message.as_str())
     })?;
     let cursor = Cursor::root(&val, alloc);
@@ -4293,7 +4293,7 @@ pub fn decode_session_snapshot_json(
                 env.free();
             }
             let mut msg = CompactString::from_str("invalid `.blzrepl` snapshot: ");
-            let rendered = blaze_own::format_in!(alloc, "{err}");
+            let rendered = blaze_own::text::format(alloc, core::format_args!("{err}"));
             msg.push_str(rendered.as_str());
             Err(PipelineError { message: msg })
         }

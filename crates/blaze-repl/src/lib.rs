@@ -405,11 +405,13 @@ pub fn encode_eval_response_json(response: &EvalResponse) -> CompactString using
                 blaze_json::Unwritable::Bytes => "raw bytes",
                 blaze_json::Unwritable::NonFinite(_) => "a non-finite number",
             };
-            let failure = blaze_own::format_in!(
+            let failure = blaze_own::text::format(
                 alloc,
-                r#"{{"diagnostics":[],"ok":false,"stderr":"cannot encode {reason} in evaluation JSON","stdout":"","turn":{},"wall_ms":{}}}"#,
-                response.turn,
-                response.wall_ms,
+                core::format_args!(
+                    r#"{{"diagnostics":[],"ok":false,"stderr":"cannot encode {reason} in evaluation JSON","stdout":"","turn":{},"wall_ms":{}}}"#,
+                    response.turn,
+                    response.wall_ms,
+                ),
             );
             CompactString::from_str(failure.as_str())
         }

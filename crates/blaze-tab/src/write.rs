@@ -240,7 +240,7 @@ impl Output for CapOutput<'_, '_> {
     }
 
     fn push_hex(&mut self, bytes: &[u8]) {
-        blaze_own::format_into!(self, "{}", blaze_hex::Hex(bytes));
+        blaze_own::text::format_into(self, core::format_args!("{}", blaze_hex::Hex(bytes)));
     }
 }
 
@@ -279,7 +279,7 @@ fn render<'a, A: Allocator>(
                 Value::Null => out.push_str("null"),
                 Value::Bool(true) => out.push_str("true"),
                 Value::Bool(false) => out.push_str("false"),
-                Value::Int(n) => blaze_own::format_into!(out, "{n}"),
+                Value::Int(n) => blaze_own::text::format_into(out, core::format_args!("{n}")),
                 Value::Float(x) => write_float(*x, out),
                 Value::Text(text) => write_text_value(text.as_str(), out),
                 Value::Bytes(bytes) => write_bytes(bytes.as_slice(), out),
@@ -614,7 +614,7 @@ fn write_float(x: f64, out: &mut impl Output) {
             false => out.push_str("inf"),
         }
     } else {
-        blaze_own::format_into!(out, "{x:?}");
+        blaze_own::text::format_into(out, core::format_args!("{x:?}"));
     }
 }
 
@@ -663,7 +663,7 @@ fn write_quoted(text: &str, out: &mut impl Output) {
             out.push_str(prefix);
         }
         match short.is_empty() {
-            true => blaze_own::format_into!(out, "\\u{{{b:x}}}"),
+            true => blaze_own::text::format_into(out, core::format_args!("\\u{{{b:x}}}")),
             false => out.push_str(short),
         }
         run = i + 1;

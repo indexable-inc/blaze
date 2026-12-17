@@ -108,6 +108,15 @@
       "files": [
         "crates/blaze-tab/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace four format_into! calls in the TAB writer.",
+      "mechanism": "Pass the existing output buffers and core::format_args! to blaze_own::text::format_into.",
+      "files": [
+        "crates/blaze-tab/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -130,6 +139,7 @@
     "H410 static audit found no production panic!, unwrap(), expect(), unchecked user indexing or local macro_rules! definitions. No builds or tests ran.",
     "H410 preserved write(&Value<A>, Alloc<'a>), write_pretty(&Value<A>, Alloc<'a>), write_with(&Value<A>, WriteOptions, Alloc<'a>) and write_typed(&T, Alloc<'a>), all returning Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> with WriteError<A> preserved. The sole direct WriteError.path caller, crates/blaze-state/src/lib.rs::from_tab_write, now borrows path(). crates/blaze-state/src/root.rs::render_value_tab supplies a guarded cap::String and alloc to write_into. External write calls are crates/blaze-repl/src/{pipeline.rs:1265,pipeline_data.rs:2102}. External write_pretty calls are tools/bfind/src/format.rs:1255 and crates/blaze-{std/src/bridge.rs:435,std/src/lib.rs:887,tool-top/src/top_command.rs:604,cli/src/ci_command.rs:651,ecs-explorer/src/explorer.rs:101,search/src/engine.rs:312}. External write_with calls are crates/blaze-{repl/src/pipeline_data.rs:1678,audit/src/batteries.rs:373,causal/src/tab.rs:147,172,214,289,ctx/src/format.rs:89,cli/src/store_usage.rs:949}. External write_typed caller is crates/blaze-api/src/lib.rs:1467. WriteError is also named in tools/bfind/src/format.rs:523 and crates/blaze-{causal/src/tab.rs:16,api/src/lib.rs:1452,ctx/src/search.rs:93,ctx/src/format.rs:57,82,search/src/engine.rs:310}.",
     "H410 preserved ReadError<A>::path: String<A> because tools/bfind/crates/bfind-expr/src/schema.rs:72 directly reads err.path.as_str(). Preserved read(&[u8], Limits, Alloc<'a>) -> Result<Value<Alloc<'a>>, ReadError<Alloc<'a>>> and read_typed(&[u8], Limits, Alloc<'a>) -> Result<T, FromTabError<Alloc<'a>>>. ReadError is named by crates/blaze-api/src/lib.rs:800 and read_typed is called there at 1441 and in crates/blaze-api/src/tests.rs:481. External read calls are tools/bfind/crates/bfind-expr/src/schema.rs:67 and crates/blaze-{repl/src/pipeline.rs:1356,repl/src/runs.rs:840,repl/src/tests.rs:1147,1168,1185,2102,2122,audit/src/batteries.rs:685,causal/src/tests.rs:264,429,434,440,444,455,466,std/src/program.rs:2068,2366,2399,std/src/bridge.rs:437,std/src/lib.rs:893,std/src/tests/forms.rs:480,tool-top/src/top_command.rs:695,769,ecs-explorer/src/tests.rs:484,tool-replay/src/replay_command.rs:244,254,ctx/src/tests.rs:423,447,453,461,cli/src/store_usage.rs:2340,cli/tests/check_command.rs:394,416,473,cli/src/ci_command.rs:1363,1381}. Parser byte and text outputs retain blaze-data::Value::Bytes(Vec<u8,A>), Value::Text(String<A>) and Build key strings as required by crates/blaze-data/src/walk.rs and its Value model.",
-    "H504 Diagnostic retains strict decoding and sparse optional fields. Static review only. No builds or tests run."
+    "H504 Diagnostic retains strict decoding and sparse optional fields. Static review only. No builds or tests run.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 4 -> 0."
   ]
 }

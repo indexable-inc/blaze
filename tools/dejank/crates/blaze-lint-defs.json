@@ -153,6 +153,16 @@
         "crates/blaze-lint-defs/src/lib.rs",
         "crates/blaze-lint-defs/src/index.rs"
       ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Verify the four phf_table! replacements from H503 (#4365).",
+      "mechanism": "Source review confirmed Phf::new for LINT_KEYS, OTHER_KEYS, KNOWN_TOOL_KEYS and LEVEL_ATTR_NAMES. H510 changed neither the tables nor LINT_COUNT.",
+      "files": [
+        "crates/blaze-lint-defs/src/index.rs",
+        "crates/blaze-lint-defs/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -189,6 +199,7 @@
     "H362 Pack 3 verified exact index round trips with zero collisions across 1,910 keys in six PHF tables using BigInt arithmetic.",
     "H400 Pack 4 verified 1,911 exact index round trips with zero collisions and rejected 5,732 negative probes in a BigInt simulation of four registry and two sequence PHF tables.",
     "H421 found no runtime uses of FrameSortedMap or FrameVecIdx in either crate. All hits in blaze-lint are rule name tables or test fixtures. LINT_COUNT and the PHF tables are unchanged.",
-    "H482 keeps registry and lookup layout unchanged. Four help strings now describe the new syntax coverage and test-wide unwrap denial. H450 Stage-0 limitations remain open."
+    "H482 keeps registry and lookup layout unchanged. Four help strings now describe the new syntax coverage and test-wide unwrap denial. H450 Stage-0 limitations remain open.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 4 -> 0. H503 (#4365) cleared all four sites. H450 remains open."
   ]
 }

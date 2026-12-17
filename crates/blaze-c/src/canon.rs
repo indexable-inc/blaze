@@ -21,6 +21,7 @@
 //!
 //! The record's schema is derived from its rows' layouts (D162); nothing is versioned by hand.
 
+use blaze_format_core::declared::Reflected;
 use blaze_format_core::{Part, Placed, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
 use blaze_hash::cap::Map;
 use blaze_ids::{ContentId, Hasher};
@@ -35,32 +36,274 @@ use crate::model::{
 };
 use crate::{NONE, at};
 
-blaze_format_core::record! {
-    /// The declaration record's root: every column (see [`crate::model`] for each row).
-    #[derive(Clone, Copy, Debug)]
-    pub struct DeclsRoot: 1 {
-        pub name_bytes: Slice<u8>,
-        pub name_ends: Slice<u32>,
-        pub headers: Slice<HeaderRow>,
-        pub namespaces: Slice<NamespaceRow>,
-        pub types: Slice<TypeRow>,
-        pub type_lists: Slice<u32>,
-        pub records: Slice<RecordRow>,
-        pub fields: Slice<FieldRow>,
-        pub units: Slice<UnitRow>,
-        pub bases: Slice<BaseRow>,
-        pub enums: Slice<EnumRow>,
-        pub consts: Slice<ConstRow>,
-        pub fns: Slice<FnRow>,
-        pub name_lists: Slice<u32>,
-        pub vars: Slice<VarRow>,
-        pub typedefs: Slice<TypedefRow>,
-        pub macros: Slice<MacroRow>,
-        pub strings: Slice<u8>,
-        pub unexpressed: Slice<UnexpressedRow>,
-        pub abi: AbiRow,
-    }
+/// The declaration record's root: every column (see [`crate::model`] for each row).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct DeclsRoot {
+    pub name_bytes: Slice<u8>,
+    pub name_ends: Slice<u32>,
+    pub headers: Slice<HeaderRow>,
+    pub namespaces: Slice<NamespaceRow>,
+    pub types: Slice<TypeRow>,
+    pub type_lists: Slice<u32>,
+    pub records: Slice<RecordRow>,
+    pub fields: Slice<FieldRow>,
+    pub units: Slice<UnitRow>,
+    pub bases: Slice<BaseRow>,
+    pub enums: Slice<EnumRow>,
+    pub consts: Slice<ConstRow>,
+    pub fns: Slice<FnRow>,
+    pub name_lists: Slice<u32>,
+    pub vars: Slice<VarRow>,
+    pub typedefs: Slice<TypedefRow>,
+    pub macros: Slice<MacroRow>,
+    pub strings: Slice<u8>,
+    pub unexpressed: Slice<UnexpressedRow>,
+    pub abi: AbiRow,
 }
+
+const _: () = ::core::assert!(
+    ::core::mem::size_of::<DeclsRoot>()
+        == 0
+            + ::core::mem::size_of::<Slice<u8>>()
+            + ::core::mem::size_of::<Slice<u32>>()
+            + ::core::mem::size_of::<Slice<HeaderRow>>()
+            + ::core::mem::size_of::<Slice<NamespaceRow>>()
+            + ::core::mem::size_of::<Slice<TypeRow>>()
+            + ::core::mem::size_of::<Slice<u32>>()
+            + ::core::mem::size_of::<Slice<RecordRow>>()
+            + ::core::mem::size_of::<Slice<FieldRow>>()
+            + ::core::mem::size_of::<Slice<UnitRow>>()
+            + ::core::mem::size_of::<Slice<BaseRow>>()
+            + ::core::mem::size_of::<Slice<EnumRow>>()
+            + ::core::mem::size_of::<Slice<ConstRow>>()
+            + ::core::mem::size_of::<Slice<FnRow>>()
+            + ::core::mem::size_of::<Slice<u32>>()
+            + ::core::mem::size_of::<Slice<VarRow>>()
+            + ::core::mem::size_of::<Slice<TypedefRow>>()
+            + ::core::mem::size_of::<Slice<MacroRow>>()
+            + ::core::mem::size_of::<Slice<u8>>()
+            + ::core::mem::size_of::<Slice<UnexpressedRow>>()
+            + ::core::mem::size_of::<AbiRow>(),
+    "DeclsRoot has padding: order its fields by alignment",
+);
+
+impl blaze_format_core::declared::Declared for DeclsRoot {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("DeclsRoot"),
+        Part::U64(1),
+        Part::Str("name_bytes"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("name_bytes");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field name_bytes",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<u8> as Record>::SCHEMA),
+        Part::Str("name_ends"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("name_ends");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field name_ends",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<u32> as Record>::SCHEMA),
+        Part::Str("headers"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("headers");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field headers",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<HeaderRow> as Record>::SCHEMA),
+        Part::Str("namespaces"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("namespaces");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field namespaces",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<NamespaceRow> as Record>::SCHEMA),
+        Part::Str("types"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("types");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field types",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<TypeRow> as Record>::SCHEMA),
+        Part::Str("type_lists"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("type_lists");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field type_lists",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<u32> as Record>::SCHEMA),
+        Part::Str("records"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("records");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field records",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<RecordRow> as Record>::SCHEMA),
+        Part::Str("fields"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("fields");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field fields",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<FieldRow> as Record>::SCHEMA),
+        Part::Str("units"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("units");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field units",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<UnitRow> as Record>::SCHEMA),
+        Part::Str("bases"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("bases");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field bases",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<BaseRow> as Record>::SCHEMA),
+        Part::Str("enums"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("enums");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field enums",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<EnumRow> as Record>::SCHEMA),
+        Part::Str("consts"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("consts");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field consts",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<ConstRow> as Record>::SCHEMA),
+        Part::Str("fns"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("fns");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field fns",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<FnRow> as Record>::SCHEMA),
+        Part::Str("name_lists"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("name_lists");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field name_lists",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<u32> as Record>::SCHEMA),
+        Part::Str("vars"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("vars");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field vars",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<VarRow> as Record>::SCHEMA),
+        Part::Str("typedefs"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("typedefs");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field typedefs",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<TypedefRow> as Record>::SCHEMA),
+        Part::Str("macros"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("macros");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field macros",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<MacroRow> as Record>::SCHEMA),
+        Part::Str("strings"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("strings");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field strings",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<u8> as Record>::SCHEMA),
+        Part::Str("unexpressed"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("unexpressed");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field unexpressed",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<UnexpressedRow> as Record>::SCHEMA),
+        Part::Str("abi"),
+        Part::U64({
+            let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("abi");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field abi",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<AbiRow as Record>::SCHEMA),
+    ]);
+
+    type Layout = blaze_format_core::declared::Fields<
+        (Slice<u8>, (Slice<u32>, (Slice<HeaderRow>, (Slice<NamespaceRow>, (Slice<TypeRow>,
+            (Slice<u32>, (Slice<RecordRow>, (Slice<FieldRow>, (Slice<UnitRow>, (Slice<BaseRow>,
+                (Slice<EnumRow>, (Slice<ConstRow>, (Slice<FnRow>, (Slice<u32>, (Slice<VarRow>,
+                    (Slice<TypedefRow>, (Slice<MacroRow>, (Slice<u8>, (Slice<UnexpressedRow>,
+                        (AbiRow, ())))))))))))))))))))),
+    >;
+}
+
+const _: () = blaze_format_core::declared::assert_declared::<DeclsRoot>();
 
 /// The declaration record's schema (D162: derived from the rows).
 pub fn decls_schema() -> SchemaHash {

@@ -123,6 +123,15 @@
       "files": [
         "crates/blaze-mcp/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace 13 format_in! calls and one format_into! call.",
+      "mechanism": "Pass core::format_args! to blaze_own::text::format with the original allocators and to blaze_own::text::format_into for the status buffer.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -146,6 +155,7 @@
     "H413 An explicit 2024 selection wins. Later omitted editions preserve the session setting. Structured tool errors retain diagnostics and partial values.",
     "H444 Static review. Reviewed #4277 step and evaluation responses through blaze-tool-mcp. The driver forwards the optional edition and releases the response after borrowing it. Partial output and failure diagnostics remain distinct. No source fix or edition regression identified. No direct blaze-std dependency.",
     "H465 Static review. The stdio driver already drains oversized lines and rejects incomplete frames. The core retains strict JSON decoding, preserves valid request IDs on parameter errors and leaves metadata and capability extensions open.",
-    "H504 Static review found all affected calls in tests. MCP request handling is unchanged."
+    "H504 Static review found all affected calls in tests. MCP request handling is unchanged.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 14 -> 0."
   ]
 }

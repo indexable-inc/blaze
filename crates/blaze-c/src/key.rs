@@ -27,6 +27,7 @@
 
 use core::fmt;
 
+use blaze_format_core::declared::Reflected;
 use blaze_format_core::derive_record::usize_to_u64;
 use blaze_format_core::{FormatError, Placed, Slice, Writer, WriterOpts, open_as, schema_of, Part, Record, SchemaHash};
 use blaze_ids::{ContentId, Hasher};
@@ -654,26 +655,146 @@ impl<'a> ReadList<'a> {
     }
 }
 
-blaze_format_core::record! {
-    /// One read of the record: the digest (zero when absent), the path's bytes in `text`.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub struct ReadRow: 1 {
-        pub digest: ContentId,
-        pub start: u32,
-        pub end: u32,
-        pub root: u8,
-        pub present: u8,
-        pub pad: [u8; 2],
-    }
+/// One read of the record: the digest (zero when absent), the path's bytes in `text`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct ReadRow {
+    pub digest: ContentId,
+    pub start: u32,
+    pub end: u32,
+    pub root: u8,
+    pub present: u8,
+    pub pad: [u8; 2],
 }
 
-blaze_format_core::record! {
-    #[derive(Clone, Copy, Debug)]
-    pub struct ReadsRoot: 1 {
-        pub text: Slice<u8>,
-        pub rows: Slice<ReadRow>,
-    }
+const _: () = ::core::assert!(
+    ::core::mem::size_of::<ReadRow>()
+        == 0
+            + ::core::mem::size_of::<ContentId>()
+            + ::core::mem::size_of::<u32>()
+            + ::core::mem::size_of::<u32>()
+            + ::core::mem::size_of::<u8>()
+            + ::core::mem::size_of::<u8>()
+            + ::core::mem::size_of::<[u8; 2]>(),
+    "ReadRow has padding: order its fields by alignment",
+);
+
+impl blaze_format_core::declared::Declared for ReadRow {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("ReadRow"),
+        Part::U64(1),
+        Part::Str("digest"),
+        Part::U64({
+            let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("digest");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field digest",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<ContentId as Record>::SCHEMA),
+        Part::Str("start"),
+        Part::U64({
+            let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("start");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field start",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<u32 as Record>::SCHEMA),
+        Part::Str("end"),
+        Part::U64({
+            let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("end");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field end",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<u32 as Record>::SCHEMA),
+        Part::Str("root"),
+        Part::U64({
+            let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("root");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field root",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<u8 as Record>::SCHEMA),
+        Part::Str("present"),
+        Part::U64({
+            let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("present");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field present",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<u8 as Record>::SCHEMA),
+        Part::Str("pad"),
+        Part::U64({
+            let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("pad");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field pad",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<[u8; 2] as Record>::SCHEMA),
+    ]);
+
+    type Layout = blaze_format_core::declared::Fields<(ContentId, (u32, (u32, (u8, (u8, ([u8; 2], ()))))))>;
 }
+
+const _: () = blaze_format_core::declared::assert_declared::<ReadRow>();
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct ReadsRoot {
+    pub text: Slice<u8>,
+    pub rows: Slice<ReadRow>,
+}
+
+const _: () = ::core::assert!(
+    ::core::mem::size_of::<ReadsRoot>()
+        == 0
+            + ::core::mem::size_of::<Slice<u8>>()
+            + ::core::mem::size_of::<Slice<ReadRow>>(),
+    "ReadsRoot has padding: order its fields by alignment",
+);
+
+impl blaze_format_core::declared::Declared for ReadsRoot {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("ReadsRoot"),
+        Part::U64(1),
+        Part::Str("text"),
+        Part::U64({
+            let offset = Reflected::<ReadsRoot>::offset::<{ Reflected::<ReadsRoot>::COUNT }>("text");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field text",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<u8> as Record>::SCHEMA),
+        Part::Str("rows"),
+        Part::U64({
+            let offset = Reflected::<ReadsRoot>::offset::<{ Reflected::<ReadsRoot>::COUNT }>("rows");
+            ::core::assert!(
+                offset != ::core::primitive::usize::MAX,
+                "missing reflected field rows",
+            );
+            blaze_format_core::derive_record::usize_to_u64(offset)
+        }),
+        Part::Schema(<Slice<ReadRow> as Record>::SCHEMA),
+    ]);
+
+    type Layout = blaze_format_core::declared::Fields<(Slice<u8>, (Slice<ReadRow>, ()))>;
+}
+
+const _: () = blaze_format_core::declared::assert_declared::<ReadsRoot>();
 
 /// The read-list record's schema (D162: derived, never a version by hand).
 pub fn reads_schema() -> SchemaHash {

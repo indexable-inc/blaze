@@ -1364,5 +1364,5 @@ fn push_debug<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, debug: DebugOpt
 }
 
 fn push_u32<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, n: u32, alloc: &B) {
-    out.push(blaze_own::format_in!(alloc.clone(), "{n}"));
+    out.push(blaze_own::text::format(alloc.clone(), core::format_args!("{n}")));
 }

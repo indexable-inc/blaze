@@ -43,7 +43,11 @@ use core::cmp::Reverse;
 
 use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, cap::{BrandedVec, Vec}, soa};
+use blaze_own::{
+    Alloc, Brand, BrandedAlloc, DropWith, LinearGuard,
+    cap::{BrandedVec, Soa, Vec},
+    soa::Columns,
+};
 
 use crate::scalar::{
     at_bool, at_u8, at_u32, at_u64, at_u128, at_usize, has_flag, set_at, set_flag, to_idx,
@@ -403,7 +407,7 @@ pub fn compute_block_layout_with_pgo<'a>(
             let mut cfg = LinearGuard::new(
                 analyze_cfg(view, balloc, alloc),
                 |c| {
-                    c.data.free(balloc);
+                    c.data.drop_with(balloc);
                     c.rpo.free(balloc);
                 },
             );
@@ -506,31 +510,125 @@ const CFG_HAS_FORWARD_SUCC: u8 = 1 << 6;
 /// Set if block has a call or `material_insts > MAX_ROTATABLE_LATCH_INSTS` (ineligible for latch rotation).
 const CFG_LATCH_INELIGIBLE: u8 = 1 << 7;
 
-soa! {
-    unmanaged
-    /// Per-block Stage-1 CFG, loop-nest, cold/exit, and block-size columns in a single slab.
-    #[derive(Clone, Copy)]
-    struct CfgBlockRow, CfgBlocks, CfgBlockRef {
-        flags: u8 => flags / flags_mut,
-        entry_dist: u8 => entry_dist / entry_dist_mut,
-        rpo_rank: usize => rpo_rank / rpo_rank_mut,
-        loop_depth: u32 => loop_depth / loop_depth_mut,
-        eff_depth: u32 => eff_depth / eff_depth_mut,
-        entry_depth: u32 => entry_depth / entry_depth_mut,
-        /// For a 1-hop conditional inner-loop guard `s` (`Op::Br` with one deeper inner-loop arm and
-        /// one non-cold, non-continue-stub same-depth bypass arm), holds the bypass block index;
-        /// `usize::MAX` for all other blocks.
-        guard_bypass: usize => guard_bypass / guard_bypass_mut,
-        /// Deepest `entry_depth` guarded by 1-hop inner-loop guard `s`; `0` for all other blocks.
-        guard_deep_depth: u32 => guard_deep_depth / guard_deep_depth_mut,
-        size_bytes: u32 => size_bytes / size_bytes_mut,
-        distinct_preds: u32 => distinct_preds / distinct_preds_mut,
-        /// For a block terminating in `Op::Jump` to an in-bounds target `dst`, holds `dst`;
-        /// `usize::MAX` for all other terminators.
-        jump_target: usize => jump_target / jump_target_mut,
-        /// For a tiny, call-free, `>= 3`-pred bottom-tested `Op::Br` loop latch `l`, holds its target
-        /// loop header `h`; `usize::MAX` for all other blocks.
-        rotatable_latch_hdr: usize => rotatable_latch_hdr / rotatable_latch_hdr_mut,
+/// A fixed-size slab that can only be released in its allocating scope.
+#[blaze::linear]
+struct BlockColumns<'id, C: Columns> {
+    raw: Soa<C>,
+    _brand: Brand<'id>,
+}
+
+impl<'id, C: Columns + Copy> BlockColumns<'id, C> {
+    fn from_elem_in(cx: &BrandedAlloc<'id, Alloc<'_>>, row: impl Into<C>, len: usize) -> Self {
+        let raw = with alloc = *cx.alloc() { Soa::from_elem(row.into(), len) };
+        Self { raw, _brand: cx.brand() }
+    }
+
+    fn columns_mut(#[blaze::consumes] &mut self) -> C::SlicesMut<'_> {
+        self.raw.columns_mut()
+    }
+}
+
+impl<'id, C: Columns> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for BlockColumns<'id, C> {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &BrandedAlloc<'id, Alloc<'_>>) {
+        self.raw.drop_with(*cx.alloc());
+    }
+}
+
+/// Per-block Stage-1 CFG, loop-nest, cold/exit, and block-size columns in a single slab.
+#[derive(Clone, Copy)]
+struct CfgBlockRow {
+    flags: u8,
+    entry_dist: u8,
+    rpo_rank: usize,
+    loop_depth: u32,
+    eff_depth: u32,
+    entry_depth: u32,
+    /// For a 1-hop conditional inner-loop guard `s` (`Op::Br` with one deeper inner-loop arm and
+    /// one non-cold, non-continue-stub same-depth bypass arm), holds the bypass block index;
+    /// `usize::MAX` for all other blocks.
+    guard_bypass: usize,
+    /// Deepest `entry_depth` guarded by 1-hop inner-loop guard `s`; `0` for all other blocks.
+    guard_deep_depth: u32,
+    size_bytes: u32,
+    distinct_preds: u32,
+    /// For a block terminating in `Op::Jump` to an in-bounds target `dst`, holds `dst`;
+    /// `usize::MAX` for all other terminators.
+    jump_target: usize,
+    /// For a tiny, call-free, `>= 3`-pred bottom-tested `Op::Br` loop latch `l`, holds its target
+    /// loop header `h`; `usize::MAX` for all other blocks.
+    rotatable_latch_hdr: usize,
+}
+
+type CfgColumns = (u8, u8, usize, u32, u32, u32, usize, u32, u32, u32, usize, usize);
+type CfgBlocks<'id> = BlockColumns<'id, CfgColumns>;
+
+impl From<CfgBlockRow> for CfgColumns {
+    fn from(row: CfgBlockRow) -> Self {
+        (
+            row.flags,
+            row.entry_dist,
+            row.rpo_rank,
+            row.loop_depth,
+            row.eff_depth,
+            row.entry_depth,
+            row.guard_bypass,
+            row.guard_deep_depth,
+            row.size_bytes,
+            row.distinct_preds,
+            row.jump_target,
+            row.rotatable_latch_hdr,
+        )
+    }
+}
+
+impl CfgBlocks<'_> {
+    fn flags(&self) -> &[u8] {
+        self.raw.column::<0>()
+    }
+
+    fn flags_mut(#[blaze::consumes] &mut self) -> &mut [u8] {
+        self.raw.column_mut::<0>()
+    }
+
+    fn rpo_rank(&self) -> &[usize] {
+        self.raw.column::<2>()
+    }
+
+    fn loop_depth(&self) -> &[u32] {
+        self.raw.column::<3>()
+    }
+
+    fn eff_depth(&self) -> &[u32] {
+        self.raw.column::<4>()
+    }
+
+    fn entry_depth(&self) -> &[u32] {
+        self.raw.column::<5>()
+    }
+
+    fn guard_bypass(&self) -> &[usize] {
+        self.raw.column::<6>()
+    }
+
+    fn guard_deep_depth(&self) -> &[u32] {
+        self.raw.column::<7>()
+    }
+
+    fn size_bytes(&self) -> &[u32] {
+        self.raw.column::<8>()
+    }
+
+    fn distinct_preds(&self) -> &[u32] {
+        self.raw.column::<9>()
+    }
+
+    fn jump_target(&self) -> &[usize] {
+        self.raw.column::<10>()
+    }
+
+    fn rotatable_latch_hdr(&self) -> &[usize] {
+        self.raw.column::<11>()
     }
 }
 
@@ -670,7 +768,7 @@ fn analyze_cfg<'id, 'a>(
             },
             blocks,
         ),
-        |v| v.free(balloc),
+        |v| v.drop_with(balloc),
     );
 
     {
@@ -1624,22 +1722,40 @@ fn evaluate_edge_merge(
 const CHAIN_ALL_TERM_EXIT: u8 = 1 << 0;
 const CHAIN_PLACED: u8 = 1 << 1;
 
-soa! {
-    unmanaged
-    /// Per-block Ext-TSP intrusive chain state and scoring scratch in a single slab.
-    #[derive(Clone, Copy)]
-    struct ExtTspRow, ExtTspBlocks, ExtTspRef {
-        chain_head: usize => chain_head / chain_head_mut,
-        next_blk: usize => next_blk / next_blk_mut,
-        chain_of: usize => chain_of / chain_of_mut,
-        pos_in_chain: usize => pos_in_chain / pos_in_chain_mut,
-        chain_ver: u32 => chain_ver / chain_ver_mut,
-        chain_score: u128 => chain_score / chain_score_mut,
-        chain_min_rpo: usize => chain_min_rpo / chain_min_rpo_mut,
-        chain_max_freq: u64 => chain_max_freq / chain_max_freq_mut,
-        block_pos: usize => block_pos / block_pos_mut,
-        block_off: u64 => block_off / block_off_mut,
-        flags: u8 => flags / flags_mut,
+/// Per-block Ext-TSP intrusive chain state and scoring scratch in a single slab.
+#[derive(Clone, Copy)]
+struct ExtTspRow {
+    chain_head: usize,
+    next_blk: usize,
+    chain_of: usize,
+    pos_in_chain: usize,
+    chain_ver: u32,
+    chain_score: u128,
+    chain_min_rpo: usize,
+    chain_max_freq: u64,
+    block_pos: usize,
+    block_off: u64,
+    flags: u8,
+}
+
+type ExtTspColumns = (usize, usize, usize, usize, u32, u128, usize, u64, usize, u64, u8);
+type ExtTspBlocks<'id> = BlockColumns<'id, ExtTspColumns>;
+
+impl From<ExtTspRow> for ExtTspColumns {
+    fn from(row: ExtTspRow) -> Self {
+        (
+            row.chain_head,
+            row.next_blk,
+            row.chain_of,
+            row.pos_in_chain,
+            row.chain_ver,
+            row.chain_score,
+            row.chain_min_rpo,
+            row.chain_max_freq,
+            row.block_pos,
+            row.block_off,
+            row.flags,
+        )
     }
 }
 
@@ -1672,7 +1788,7 @@ fn ext_tsp_order(
             },
             blocks,
         ),
-        |v| v.free(balloc),
+        |v| v.drop_with(balloc),
     );
     let (
         chain_head,

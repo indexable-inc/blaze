@@ -4,7 +4,17 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace both unmanaged soa! declarations.",
+      "mechanism": "Wrap cap::Soa tuples for CFG and Ext-TSP block data. Keep column order and release the slabs with the originating branded allocator.",
+      "files": [
+        "crates/blaze-cfg-layout/src/layout.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -16,6 +26,7 @@
     "Production dependencies include only blaze-bpg2, blaze-lir and blaze-own. Static review only.",
     "H387 moved BlockLayout columns to cap::Vec under one private allocator and guarded the CFG, frequency and ordering worklists. Updated AArch64 and x86-64 layout readers. Production casts fell from 2 to 0 and legacy Vec constructor sites from 51 to 0. Upgraded manifest to edition = \"blaze-2026.11\". No builds or tests ran.",
     "H427 static audit only. Already on blaze-2026.11 with 0 production stored-allocator Vec sites. This audit changed no source or public API and introduced no external breakage.",
-    "H486 static review of PR #4318. Ledger-only in that PR. Spot-checked successor counts, edge arithmetic, entry placement, chain merges and scratch teardown. No concrete defect found."
+    "H486 static review of PR #4318. Ledger-only in that PR. Spot-checked successor counts, edge arithmetic, entry placement, chain merges and scratch teardown. No concrete defect found.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 2 -> 0."
   ]
 }

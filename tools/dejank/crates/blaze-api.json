@@ -103,6 +103,15 @@
         "crates/blaze-api/src/build_spec.rs",
         "crates/blaze-api/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace format_in! in build spec output.",
+      "mechanism": "Format the number with blaze_own::text::format and core::format_args! using the same cloned allocator.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs"
+      ]
     }
   ],
   "open": [],
@@ -125,6 +134,7 @@
     "H392 Six JSON encoders now return capability strings and five TAB encoders propagate errors. Target and query construction, build conversion and validation are fallible. Kept RPC JSON and argv signatures used by blaze-cli, blaze-tool-mcp and blaze-tool-repl, plus allocator-bound wire fields. No blaze-std dependency.",
     "H413 The refusal tests target cap::String output. The upstream ToValue scratch allocations remain infallible. The RPC wire schema is unchanged.",
     "H444 Static review. Reviewed #4277 output allocation failures against the JSON and TAB writers. The public codec signatures are unchanged and the refusal tests keep the allocator alive through guard cleanup. No edition regression or source fix identified. No direct blaze-std dependency.",
-    "H465 Static review. JSON and TAB inputs are already UTF-8 strings. Kept response limits and public signatures unchanged. Literal empty strings and separators remain valid program arguments."
+    "H465 Static review. JSON and TAB inputs are already UTF-8 strings. Kept response limits and public signatures unchanged. Literal empty strings and separators remain valid program arguments.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 1 -> 0."
   ]
 }

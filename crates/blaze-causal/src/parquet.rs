@@ -9,7 +9,7 @@ use core::fmt;
 
 use blaze_columns::{Batch, Column, ColumnError, Field, Scalar, Texts, Type, Values};
 use blaze_int::Int;
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, FixedString, LinearGuard, String, Vec, cap, format_into};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, FixedString, LinearGuard, String, Vec, cap};
 use blaze_parquet::{Compression, File, Options, ParquetError};
 
 use crate::graph::CausalGraph;
@@ -232,9 +232,9 @@ fn encode_rows<'a, A: Allocator>(
     let mut request_gen_s = FixedString::<20>::new();
     let mut wall_ns_s = FixedString::<20>::new();
     let mut total_tasks_s = FixedString::<10>::new();
-    format_into!(&mut request_gen_s, "{}", meta.request_gen);
-    format_into!(&mut wall_ns_s, "{}", meta.wall_ns);
-    format_into!(&mut total_tasks_s, "{}", meta.total_tasks);
+    blaze_own::text::format_into(&mut request_gen_s, core::format_args!("{}", meta.request_gen));
+    blaze_own::text::format_into(&mut wall_ns_s, core::format_args!("{}", meta.wall_ns));
+    blaze_own::text::format_into(&mut total_tasks_s, core::format_args!("{}", meta.total_tasks));
     let certified_s = if meta.certified { "true" } else { "false" };
 
     let metadata = [

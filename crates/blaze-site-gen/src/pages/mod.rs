@@ -1,5 +1,7 @@
 //! Page & artifact orchestrator over `blaze-ecs` (`SiteWorld`).
 
+#![expect(blaze::std_use, reason = "truncate_utf8 is a pure string operation from Blaze's std::safety")]
+
 mod docs;
 mod home;
 
@@ -7,7 +9,7 @@ use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_sha256::Sha256;
-use bstd::safety::truncate_utf8;
+use std::safety::truncate_utf8;
 
 use crate::css;
 use crate::html::{HtmlDoc, write_xml_escaped};

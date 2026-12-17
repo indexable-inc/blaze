@@ -208,6 +208,19 @@
         "crates/blaze-repl/src/runs.rs",
         "crates/blaze-repl/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace 12 format_in! calls.",
+      "mechanism": "Pass the original allocator expressions and core::format_args! to blaze_own::text::format across the REPL, pipeline, run and session code.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/session_wire.rs"
+      ]
     }
   ],
   "open": [],
@@ -232,6 +245,7 @@
     "H413 ReplSession defaults to blaze-2026.11 and accepts explicit 2024. The interactive CellBalance reader in blaze-tool-repl is separate from the core continuation query and remains unchanged.",
     "H444 Static review. Reviewed #4277 pipeline, syntax, session rendering and tests against both blaze-tool-repl stage callers. They handle and release ReplError. The generated entry points match the selected edition and preserve the driver splice marker. No source fix or edition regression identified. No direct blaze-std dependency.",
     "H465 Static review added rollback and recovery coverage for type function redefinition and failed pipeline input, plus malformed closure snapshots, duplicate escaped request keys and concatenated frames. No builds or tests executed.",
-    "H504 Static review found all affected calls in tests. REPL runtime behavior is unchanged."
+    "H504 Static review found all affected calls in tests. REPL runtime behavior is unchanged.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 12 -> 0."
   ]
 }
