@@ -1245,7 +1245,7 @@ pub enum TypeRef {
     Slice(TypeId),
     /// `params` rows of [`Param`]; `abi` the ABI string's range, `None` with no `extern`
     /// or with `extern` alone (then `extern_` is set and the ABI is `"C"`).
-    /// `pure` is set for `pure fn(...)`; `effects` points to a [`ROW_EFFECT_ROW`] row for `! {..}` / `! E`.
+    /// `pure` is set for `pure fn(...)`. The optional `effects` row records `/` or `!` syntax.
     FnPtr {
         params: List,
         ret: Option<TypeId>,
@@ -2295,6 +2295,7 @@ pub(crate) const ROW_REFINEMENT_PRED: u16 = 30;
 pub(crate) const ROW_MACHINE_ITEM: u16 = 31;
 pub(crate) const ROW_MACHINE_STATE: u16 = 32;
 pub(crate) const ROW_MACHINE_TRANSITION: u16 = 33;
+pub(crate) const ROW_CALL_ARG_LABEL: u16 = 34;
 
 #[inline]
 fn check_tag(n: Node, tag: u16, column: &'static str) -> Result<(), BadRow> {
@@ -2397,6 +2398,24 @@ impl FieldPat {
     }
 }
 
+/// A named argument's zero-based position among all arguments, excluding the receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallArgLabel {
+    pub arg_index: u32,
+    pub name: NameIdx,
+}
+
+impl CallArgLabel {
+    pub(crate) fn encode(self) -> Node {
+        Node { a: self.arg_index, b: self.name.0, ..Node::of(ROW_CALL_ARG_LABEL) }
+    }
+
+    pub fn decode(n: Node) -> Result<CallArgLabel, BadRow> {
+        check_tag(n, ROW_CALL_ARG_LABEL, "call argument labels")?;
+        Ok(CallArgLabel { arg_index: n.a, name: NameIdx(n.b) })
+    }
+}
+
 /// `receiver.name::<generic_args>(args)`; `generic_args` rows of [`GenericArg`], `args` in
 /// `ids`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2466,6 +2485,8 @@ pub struct Closure {
     pub konst: bool,
     /// `static || ..` (an immovable coroutine)
     pub immovable: bool,
+    /// Explicit [`EffectRowRef`] on the closure.
+    pub effects: Option<RowIdx>,
 }
 
 impl Closure {
@@ -2490,6 +2511,7 @@ impl Closure {
             b: self.params.len,
             c: opt(self.ret.map(|t| t.0)),
             d: self.body.0,
+            e: opt(self.effects.map(|r| r.0)),
             ..Node::of(ROW_CLOSURE).with(flags)
         }
     }
@@ -2514,6 +2536,7 @@ impl Closure {
             capture_by_value: n.flags & (1 << 4) != 0,
             konst: n.flags & (1 << 5) != 0,
             immovable: n.flags & (1 << 6) != 0,
+            effects: unopt(n.e).map(RowIdx),
         })
     }
 }
@@ -2736,13 +2759,15 @@ impl EffectEntry {
     }
 }
 
-/// A lowered effect row `! {Alloc, Fs, Net, Panic}`, `! {}`, `! E`, or `! {Alloc | E}` (`ROW_EFFECT_ROW`).
+/// A lowered effect row such as `/ {panic, ..e}`, `/ {}`, `/ e`, or `! {Alloc, Fs}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectRowRef {
     /// Rows of [`EffectEntry`] in source order.
     pub entries: List,
-    /// True when written as a bare row variable (`! E`) rather than a braced set (`! {..}`).
+    /// True for a bare row variable such as `/ e`.
     pub is_var: bool,
+    /// True for `/`, false for legacy `!`.
+    pub is_slash: bool,
 }
 
 impl EffectRowRef {
@@ -2750,13 +2775,17 @@ impl EffectRowRef {
         Node {
             a: self.entries.start,
             b: self.entries.len,
-            ..Node::of(ROW_EFFECT_ROW).with(u16::from(self.is_var))
+            ..Node::of(ROW_EFFECT_ROW).with(u16::from(self.is_var) | u16::from(self.is_slash) << 1)
         }
     }
 
     pub fn decode(n: Node) -> Result<EffectRowRef, BadRow> {
         check_tag(n, ROW_EFFECT_ROW, "effect rows")?;
-        Ok(EffectRowRef { entries: list(n.a, n.b), is_var: n.flags & 1 != 0 })
+        Ok(EffectRowRef {
+            entries: list(n.a, n.b),
+            is_var: n.flags & 1 != 0,
+            is_slash: n.flags & 2 != 0,
+        })
     }
 }
 
@@ -3427,6 +3456,8 @@ pub enum DiagKind {
     /// `#[cfg(version("..."))]` used without `#![feature(cfg_version)]` (E0658, RFC 2523).
     /// Encoded at tag 11 so existing tags keep their persisted meaning.
     UnstableCfgVersion,
+    /// A runtime capability (`alloc`, `fs`, or `net`) in an intrinsic `/` effect row.
+    CapabilityInEffectRow,
 }
 
 /// A diagnostic, at a range of the record (its position: [`crate::body::ZirBodyView::site`]).
@@ -3451,6 +3482,7 @@ impl Diag {
             DiagKind::PatternShadows => (9, NONE),
             DiagKind::Asm(rule) => (10, rule.code()),
             DiagKind::UnstableCfgVersion => (11, NONE),
+            DiagKind::CapabilityInEffectRow => (12, NONE),
         };
         Node { a: self.range.raw().start, b: self.range.raw().end, c: rule, ..Node::of(code) }
     }
@@ -3469,6 +3501,7 @@ impl Diag {
             9 => DiagKind::PatternShadows,
             10 => DiagKind::Asm(AsmRule::of_code(n.c).ok_or(bad("diags", n.tag))?),
             11 => DiagKind::UnstableCfgVersion,
+            12 => DiagKind::CapabilityInEffectRow,
             _ => return Err(bad("diags", n.tag)),
         };
         Ok(Diag { kind, range: BodyRange::new(Range::new(n.a, n.b), lens) })

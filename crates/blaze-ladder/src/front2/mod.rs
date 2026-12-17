@@ -881,15 +881,15 @@ impl Request for Ping {
     type Answer = u64;
 }
 
-fn pure_add(x: u64, y: u64) -> u64 {
-    x + y
+fn pure_mix(x: u64, y: u64) -> u64 {
+    x ^ y
 }
 
 #[blaze::max_state_bytes(16)]
 fn bounded_workflow(x: u64, req: Ping) -> u64 {
-    let y = pure_add(x, 10);
+    let y = pure_mix(x: x, y: 10);
     let a = req.do;
-    y + a
+    y ^ a
 }
 
 #[unsafe(no_mangle)]
@@ -992,7 +992,7 @@ pub extern "C" fn main() -> i32 {
 
         let check_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "check frame");
         let mut world = crate::must_ok(ProjectWorld::new(&names, &check_frame, &sources, alloc), "project world");
-        for fn_name in ["pure_add", "bounded_workflow"] {
+        for fn_name in ["pure_mix", "bounded_workflow"] {
             let key = names
                 .items(0)
                 .find_map(|(k, _, _)| (names.item_text(k)?.name == Some(fn_name)).then_some(k))
@@ -1013,9 +1013,9 @@ pub extern "C" fn main() -> i32 {
                 .unwrap_or_else(|| panic!("missing `{name}` in Front2Program"))
         };
 
-        let pure_idx = find_fn("pure_add");
-        let pure_checked = crate::must_some(checked[pure_idx].as_ref(), "pure_add checked record");
-        let (pure_body, _) = crate::must_some(crate::must_some(program.function(pure_idx), "function in program").body, "pure_add body");
+        let pure_idx = find_fn("pure_mix");
+        let pure_checked = crate::must_some(checked[pure_idx].as_ref(), "pure_mix checked record");
+        let (pure_body, _) = crate::must_some(crate::must_some(program.function(pure_idx), "function in program").body, "pure_mix body");
         let pure_view = pure_body.view(program.body_types(pure_idx));
         assert!(!pure_checked.suspends, "pure fn must not mark checked.suspends");
         assert!(!has_do_exprs(&pure_view), "pure fn must report has_do_exprs == false");

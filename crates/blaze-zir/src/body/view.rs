@@ -5,7 +5,13 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 pub use blaze_surface::Range;
 
 use crate::{Guarded, scratch::guard};
-use crate::body::form::*;
+use crate::body::form::{
+    Attr, AttrMeta, BadRow, CallArgLabel, CfgRead, ConstIdx, Diag, EffectEntry, EffectRowRef, Expr,
+    ExprId, FmtPiece, FnMode, FormatArgs, LangItem, List, LocalItem, MachineItem, MachineState,
+    MachineTransition, MacroCall, NONE, Name, NameIdx, Node, Pat, PatId, PathIdx, PathRef,
+    RefinementPred, RowIdx, Scope, ScopeId, Stmt, StmtId, TypeId, TypeRef, Unhandled, Variant,
+    ViewClause, ViewField, Vis, unopt,
+};
 
 /// The number of words in the in-memory item head.
 pub const HEAD_WORDS: usize = head::VERIFICATION + 1;
@@ -118,6 +124,8 @@ pub(crate) struct ColumnBuffers {
     pub(crate) rows: cap::Vec<Node>,
     pub(crate) row_ranges: cap::Vec<Range>,
     pub(crate) ids: cap::Vec<u32>,
+    // Only nonempty argument lists with labels, ordered by start in ids.
+    pub(crate) call_arg_labels: cap::Vec<(u32, List)>,
     pub(crate) names: cap::Vec<u64>,
     pub(crate) name_ranges: cap::Vec<Range>,
     // Sparse, ordered by NameIdx. Keep synthesized bytes outside the source
@@ -154,6 +162,7 @@ impl ColumnBuffers {
             rows,
             row_ranges,
             ids,
+            call_arg_labels,
             names,
             name_ranges,
             synthetic_names,
@@ -184,6 +193,7 @@ impl ColumnBuffers {
         rows.drop_with(alloc);
         row_ranges.drop_with(alloc);
         ids.drop_with(alloc);
+        call_arg_labels.drop_with(alloc);
         names.drop_with(alloc);
         name_ranges.drop_with(alloc);
         synthetic_names.drop_with(alloc);
@@ -219,6 +229,7 @@ impl<'a> Columns<'a> {
             rows: cap::Vec::new(),
             row_ranges: cap::Vec::new(),
             ids: cap::Vec::new(),
+            call_arg_labels: cap::Vec::new(),
             names: cap::Vec::new(),
             name_ranges: cap::Vec::new(),
             synthetic_names: cap::Vec::new(),
@@ -263,6 +274,7 @@ impl<'a> Columns<'a> {
             rows: &self.buffers.0.rows,
             row_ranges: &self.buffers.0.row_ranges,
             ids: &self.buffers.0.ids,
+            call_arg_labels: &self.buffers.0.call_arg_labels,
             names: &self.buffers.0.names,
             name_ranges: &self.buffers.0.name_ranges,
             synthetic_names: &self.buffers.0.synthetic_names,
@@ -413,6 +425,7 @@ pub struct ZirBodyView<'b> {
     pub rows: &'b [Node],
     row_ranges: &'b [Range],
     pub ids: &'b [u32],
+    call_arg_labels: &'b [(u32, List)],
     pub names: &'b [u64],
     name_ranges: &'b [Range],
     synthetic_names: &'b [(NameIdx, usize, usize)],
@@ -798,7 +811,7 @@ impl<'b> ZirBodyView<'b> {
         EffectEntry::decode(n)
     }
 
-    /// ZirBody effect row on a `fn` signature (`! {Alloc, Fs}` or `! E`), if present.
+    /// Explicit `/` or `!` effect row on a `fn` signature, if present.
     pub fn fn_effect_row(&self) -> Result<Option<EffectRowRef>, BadRow> {
         match self.head_opt(head::EFFECT_ROW) {
             Some(r) => self.effect_row(RowIdx(r)).map(Some),
@@ -878,6 +891,51 @@ impl<'b> ZirBodyView<'b> {
 
     pub fn ids(&self, l: List) -> Result<&'b [u32], BadRow> {
         slice("ids", self.ids, l)
+    }
+
+    /// Skip scanning calls when the whole body has no argument labels.
+    pub fn has_call_arg_labels(&self) -> bool {
+        !self.call_arg_labels.is_empty()
+    }
+
+    /// Rows of [`CallArgLabel`] in argument order for a call or method call.
+    pub fn call_arg_labels(&self, args: List) -> List {
+        // Empty lists can share their start with a later call.
+        if args.len == 0 {
+            return List::EMPTY;
+        }
+        let labels = self.call_arg_labels;
+        let Ok(i) = labels.binary_search_by_key(&args.start, |&(start, _)| start) else {
+            return List::EMPTY;
+        };
+        labels.get(i).map_or(List::EMPTY, |&(_, rows)| rows)
+    }
+
+    pub fn call_arg_label(&self, n: Node) -> Result<CallArgLabel, BadRow> {
+        CallArgLabel::decode(n)
+    }
+
+    pub fn has_named_args(&self, args: List) -> bool {
+        self.call_arg_labels(args).len != 0
+    }
+
+    /// Find a label by position in `ids(args)`, counting positional arguments too.
+    pub fn call_arg_label_at(
+        &self,
+        args: List,
+        arg_index: u32,
+    ) -> Result<Option<CallArgLabel>, BadRow> {
+        let mut rows = self.rows(self.call_arg_labels(args))?;
+        loop {
+            let (left, rest) = rows.split_at(rows.len() / 2);
+            let Some((&node, right)) = rest.split_first() else { return Ok(None) };
+            let label = self.call_arg_label(node)?;
+            rows = match arg_index.cmp(&label.arg_index) {
+                core::cmp::Ordering::Less => left,
+                core::cmp::Ordering::Equal => return Ok(Some(label)),
+                core::cmp::Ordering::Greater => right,
+            };
+        }
     }
 
     pub fn verification(&self) -> parser::VerificationEnabled {

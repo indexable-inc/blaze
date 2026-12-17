@@ -384,6 +384,7 @@ pub fn lower_class(e: &BodyError) -> String {
             Some(super::body::BodyFinding::Macro { cause, .. }) => format!(": Macro {cause}"),
             Some(super::body::BodyFinding::Unhandled { syntax, why, .. }) => format!(": Unhandled {syntax:?} {}", class_chain(&format!("{why:?}"), 3)),
             Some(super::body::BodyFinding::Diag { kind, .. }) => format!(": Diag {}", class_of(&format!("{kind:?}"))),
+            Some(super::body::BodyFinding::PointerRow { error, .. }) => format!(": PointerRow {error:?}"),
             Some(super::body::BodyFinding::CfgOut) => String::from(": CfgOut"),
             None => String::new(),
         },
@@ -420,6 +421,7 @@ pub fn lower_refusal(e: &BodyError) -> String {
             // the variable, the message): "`env!` failed" alone does not say which (rule 19).
             Some(super::body::BodyFinding::Macro { path, why, cause, .. }) if cause.starts_with("Failed(Diagnostic") => format!("{class}, the call of `{path}!`: {why}"),
             Some(super::body::BodyFinding::Macro { path, .. }) => format!("{class}, the call of `{path}!`"),
+            Some(super::body::BodyFinding::PointerRow { error, .. }) => format!("{class}, {error}"),
             Some(super::body::BodyFinding::Unhandled { .. } | super::body::BodyFinding::Diag { .. } | super::body::BodyFinding::CfgOut) | None => class,
         },
         BodyError::Calls { .. } => format!("{class} (errors of the program, not a refusal)"),

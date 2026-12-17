@@ -44,7 +44,11 @@ use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
 
 use crate::body::asm::AsmKind;
-use crate::body::form::*;
+use crate::body::form::{
+    Arm, BadRow, BindAnn, BlockKind, CallArgLabel, Closure, CoroutineKind, CoroutineSource, DiagKind,
+    Expr, ExprId, FieldInit, FieldPat, FmtArg, LangItem, List, Lit, LoopCost, LoopSource, MatchSource,
+    MethodCall, Mutbl, NONE, Pat, PatId, PathIdx, PathRef, Stmt, StmtId, StructBase, unopt,
+};
 use crate::body::machine::{Machine, idx};
 
 /// A `for` loop's two nodes: the expression it is (the outer `match`) and the loop its
@@ -329,6 +333,7 @@ impl Machine<'_, '_, '_, '_> {
             Self::find_nested_underscores(&view, rhs, hole.map(|(_, id)| id), &mut invalid)?;
         }
         let lhs_r = view.expr_range(lhs)?.raw();
+        let labels = if hole.is_none() { view.call_arg_labels(args) } else { List::EMPTY };
         let bad_expr = BadRow { column: "pipe expressions", tag: u16::MAX };
         let bad_ids = BadRow { column: "pipe arguments", tag: u16::MAX };
         if matches!(stage, Expr::Call { .. } | Expr::MethodCall { .. }) {
@@ -362,7 +367,7 @@ impl Machine<'_, '_, '_, '_> {
             (lhs, None)
         };
         let args = if let Some((index, _)) = hole {
-            // The consumed call owned this list exclusively.
+            // The consumed call owned this list exclusively. Labels keep their indices.
             let ids = self.out.buffers.0.ids.get_mut(args.range()).ok_or(bad_ids)?;
             *ids.get_mut(index).ok_or(bad_ids)? = input.0;
             args
@@ -373,6 +378,21 @@ impl Machine<'_, '_, '_, '_> {
                     let id = *self.out.buffers.0.ids.get(i).ok_or(bad_ids)?;
                     self.out.buffers.0.ids.push(id);
                 }
+            }
+            // Prepending creates a fresh list after all existing argument lists.
+            // Copy the written label spans, shifting only their argument indices.
+            if labels.len != 0 {
+                let bad_labels = BadRow { column: "pipe argument labels", tag: u16::MAX };
+                let first = idx(self.out.buffers.0.rows.len());
+                first.checked_add(labels.len).ok_or(bad_labels)?;
+                for i in labels.range() {
+                    let mut label = CallArgLabel::decode(*self.out.buffers.0.rows.get(i).ok_or(bad_labels)?)?;
+                    let range = *self.out.buffers.0.row_ranges.get(i).ok_or(bad_labels)?;
+                    label.arg_index = label.arg_index.checked_add(1).ok_or(bad_labels)?;
+                    self.put_row(label.encode(), range);
+                }
+                let shifted = List { start: first, len: labels.len };
+                with alloc = self.allocator() { self.out.buffers.0.call_arg_labels.push((start, shifted)) };
             }
             List { start, len: added }
         };
@@ -920,6 +940,7 @@ impl Machine<'_, '_, '_, '_> {
         let c = Closure {
             params: List { start: 0, len: 0 },
             ret: None,
+            effects: None,
             body: inner,
             kind,
             source: CoroutineSource::Block,

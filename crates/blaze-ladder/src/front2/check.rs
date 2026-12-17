@@ -21,7 +21,7 @@ use blaze_typeck::{BodyView, InferCtx, ItemKey, Name, Needs, Outcome, Question};
 
 use super::buckets::{AdmitError, Ask, Buckets, ImplQuestionError, Seen, TablesReadError, Unfilled, inherent_home, prepare_coherence, trait_home};
 use super::heads::{HeadError, Store, Want};
-use crate::guarded::OwnedVec;
+use crate::guarded::{Covariant, OwnedVec};
 use super::index::Index;
 use super::keys::{Keys, Origin, checker_of};
 use super::source::NamesSource;
@@ -277,7 +277,7 @@ pub fn check_body_metered<'n, S: NamesSource<'n>>(
     clock: &dyn tc::Clock,
     root_keys: &mut Vec<u64, Global>,
 ) -> Result<tc::Checked<'static>, CheckFail> {
-    super::body_reads::check_body_keyed(r, body, scope, Some((tally, clock)), None, Some(root_keys))
+    super::body_reads::check_body_keyed(r, body, scope, Some((tally, clock)), None, Some(root_keys)).map(|(done, _)| done)
 }
 
 /// The E0412s and E0405s of `owner`'s OWN signature (its head's [`super::type_miss::HeadMiss`]es, in the
@@ -306,6 +306,57 @@ pub(super) fn said<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, owner: ItemKe
         None => super::expansion_origin::file_range(r.names, lib, *at, alloc),
     }));
     CheckFail::Diags { owner, diags, filed }
+}
+
+/// Walk live calls, not raw label lists. A pipe can replace a call and leave its
+/// old list behind. Projected executable bodies also have their own dense IDs.
+pub(super) fn visit_labels(
+    body: &Body<'_>,
+    mut visit: impl FnMut(tc::ExprId, usize, tc::CallArgSpec, blaze_surface::Range) -> Result<(), super::types::Why>,
+) -> Result<(), CheckFail> {
+    use blaze_zir::body::{Expr, MethodCall};
+    use super::types::Why;
+    let zir = body.lowered.view();
+    if !zir.has_call_arg_labels() {
+        return Ok(());
+    }
+    let typed = body.typeck.view(tc::PTys::EMPTY);
+    let mut walk = || -> Result<(), Why> {
+        for (index, expr) in (0u32..).zip(typed.exprs) {
+            let (tc::Expr::Call { args, .. } | tc::Expr::MethodCall { args, .. }) = expr else { continue };
+            let call = tc::ExprId(index);
+            let source = typed.source_expr(call);
+            if source.ix() >= zir.exprs.len() {
+                continue; // Synthetic typeck expression.
+            }
+            let written = zir.expr(source)?;
+            let (list, receiver) = if let Expr::Call { args, .. } = written {
+                (args, 0usize)
+            } else if let Expr::MethodCall { row, .. } = written {
+                (MethodCall::decode(zir.row(row)?)?.args, 1usize)
+            } else {
+                continue;
+            };
+            for &node in zir.rows(zir.call_arg_labels(list))? {
+                let label = zir.call_arg_label(node)?;
+                let at = zir.site(zir.name_range(label.name)?)?;
+                let invalid = Why::Unsupported("invalid named argument index", at);
+                let slot = usize::try_from(label.arg_index).map_err(|_| Why::Unsupported("argument index overflow", at))?;
+                let Some(&expr) = typed.expr_lists.get(args.range()).and_then(|ids| ids.get(slot)) else {
+                    return Err(invalid);
+                };
+                let range = typed.expr_ranges.get(expr.ix()).ok_or(invalid)?;
+                let spec = tc::CallArgSpec {
+                    expr, label: Some(Name(zir.name(label.name)?)),
+                    span_start: (range.start < range.end).then_some(range.start),
+                };
+                let input = slot.checked_add(receiver).ok_or(Why::Unsupported("argument index overflow", at))?;
+                visit(call, input, spec, at)?;
+            }
+        }
+        Ok(())
+    };
+    walk().map_err(|why| CheckFail::Head { owner: body.owner, error: HeadError::item(body.item, why) })
 }
 
 /// One round's inference context, made in this frame and boxed in `alloc`: the caller's frame
@@ -340,6 +391,9 @@ enum RoundCx<'r> {
         cx: blaze_own::Box<tc::InferCtxIn<'r, 'r>, blaze_own::Alloc<'r>>,
     },
 }
+
+/// The checked columns and their plans share the work allocator.
+pub(crate) type CallReport = Option<Covariant<'static, tc::CheckExtrasReport>>;
 
 impl<'r> RoundCx<'r> {
     fn new(alloc: blaze_own::Alloc<'r>, owner: ItemKey, allow_reuse: bool, slot: &mut Option<tc::infer::FactCache<'static>>) -> Self {
@@ -404,21 +458,40 @@ impl<'r> RoundCx<'r> {
         view: &BodyView<'_>,
         world: &'w W,
         hints: &Needs<'_>,
+        specs: &[tc::CallArgSpec],
         count: &mut Option<(&mut tc::Tally, &dyn tc::Clock)>,
         stalls: super::stalled_goals::Stalls,
         alloc: blaze_own::Alloc<'static>,
-    ) -> Result<Outcome<'static>, tc::CheckError> {
+    ) -> Result<(Outcome<'static>, CallReport), tc::CheckError> {
+        fn run<C: tc::TypeCtx>(
+            cx: &mut C, view: &BodyView<'_>, world: &impl tc::World, hints: &Needs<'_>,
+            specs: &[tc::CallArgSpec], count: &mut Option<(&mut tc::Tally, &dyn tc::Clock)>,
+            stalls: super::stalled_goals::Stalls, alloc: blaze_own::Alloc<'static>,
+        ) -> Result<(Outcome<'static>, CallReport), tc::CheckError> {
+            // World supplies parameter names even for positional calls. Only
+            // live labels require the extras entry point.
+            if specs.is_empty() {
+                return match count {
+                    Some((tally, clock)) => tc::check_counted(view, world, cx, hints, tally, *clock, alloc),
+                    None if stalls == super::stalled_goals::Stalls::Decide => tc::check_deferring(view, world, cx, hints, alloc),
+                    None => tc::check(view, world, cx, hints, alloc),
+                }.map(|outcome| (outcome, None));
+            }
+            // Only the extras entry point accepts labels. It reports a typed gap
+            // for stalled interiors and exposes no per-question timing hook.
+            let start = count.as_ref().map(|(_, clock)| clock.now_ns());
+            let extras = tc::CheckExtras { named_specs: Some(specs), ..tc::CheckExtras::default() };
+            let result = tc::check_with_extras(view, world, cx, hints, extras, alloc);
+            if let (Some((tally, clock)), Some(start)) = (count, start) {
+                tally.checks = tally.checks.saturating_add(1);
+                tally.check_ns = tally.check_ns.saturating_add(clock.now_ns().saturating_sub(start));
+            }
+            let (outcome, report) = result?;
+            Ok((outcome, Some(Covariant::new(report, alloc))))
+        }
         match self {
-            RoundCx::Reused { cx, .. } => match count {
-                Some((tally, clock)) => tc::check_counted(view, world, &mut **cx, hints, tally, *clock, alloc),
-                None if stalls == super::stalled_goals::Stalls::Decide => tc::check_deferring(view, world, &mut **cx, hints, alloc),
-                None => tc::check(view, world, &mut **cx, hints, alloc),
-            },
-            RoundCx::Fresh { cx } => match count {
-                Some((tally, clock)) => tc::check_counted(view, world, &mut **cx, hints, tally, *clock, alloc),
-                None if stalls == super::stalled_goals::Stalls::Decide => tc::check_deferring(view, world, &mut **cx, hints, alloc),
-                None => tc::check(view, world, &mut **cx, hints, alloc),
-            },
+            RoundCx::Reused { cx, .. } => run(&mut **cx, view, world, hints, specs, count, stalls, alloc),
+            RoundCx::Fresh { cx } => run(&mut **cx, view, world, hints, specs, count, stalls, alloc),
         }
     }
 
@@ -670,7 +743,7 @@ pub(crate) fn check_rounds_probe<'n, S: NamesSource<'n>>(
     r.store.inline_for_probe = true;
     let out = check_rounds_as(r, body, scope, None, None, super::stalled_goals::Stalls::Gap, None);
     r.store.inline_for_probe = prev;
-    out
+    out.map(|(done, _)| done)
 }
 
 /// Strict type-checking pass for definition-time checking of `ForFields`-bounded generic
@@ -685,11 +758,11 @@ pub(crate) fn check_rounds_strict<'n, S: NamesSource<'n>>(
     r.store.inline_for_probe = false;
     let out = check_rounds_as(r, body, scope, None, None, super::stalled_goals::Stalls::Gap, None);
     r.store.inline_for_probe = prev;
-    out
+    out.map(|(done, _)| done)
 }
 
 enum RoundStep {
-    Done(tc::Checked<'static>),
+    Done(tc::Checked<'static>, CallReport),
     DoneDiags(tc::Checked<'static>),
     DoneGaps(tc::Checked<'static>),
     Need { needs: Needs<'static>, fills: Vec<Fill, Global> },
@@ -704,6 +777,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     round: u32,
     allow_diags: bool,
     patched: Option<&super::body_const_gaps::PatchedConsts>,
+    specs: &[tc::CallArgSpec],
     hints: &Needs<'_>,
     count: &mut Option<(&mut tc::Tally, &dyn tc::Clock)>,
     stalls: super::stalled_goals::Stalls,
@@ -739,11 +813,11 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     if let Some(ask) = capture_trace {
         round_cx.trace_trait_goals(ask);
     }
-    let out = round_cx.run_check(&view, &world, hints, count, stalls, alloc);
+    let out = round_cx.run_check(&view, &world, hints, specs, count, stalls, alloc);
     if round == 0 && meter.is_some() {
         r.store.gate.borrow_mut().freeze(alloc);
     }
-    let out = match out {
+    let (out, report) = match out {
         Ok(out) => out,
         Err(error) => {
             drop(world);
@@ -808,7 +882,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
                 r.store.goal_hits.clear();
                 r.store.goal_hits.extend_from_slice_in(round_cx.goal_hits());
                 round_cx.restore_to(&mut r.store.stretch_facts);
-                return Ok(RoundStep::Done(done));
+                return Ok(RoundStep::Done(done, report));
             }
             round_cx.restore_to(&mut r.store.stretch_facts);
             Ok(RoundStep::DoneGaps(done))
@@ -831,11 +905,16 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
     mut asked: Option<&mut super::reads::Asked<'_>>,
     stalls: super::stalled_goals::Stalls,
     mut root_keys: Option<&mut Vec<u64, Global>>,
-) -> Result<tc::Checked<'static>, CheckFail> {
+) -> Result<(tc::Checked<'static>, CallReport), CheckFail> {
     let allow_diags = r.store.inline_for_probe;
     let owner = body.typeck.owner;
     // The store's per-body work allocator: the checked body lives for this body check.
     let alloc = r.store.work_alloc();
+    let mut specs = OwnedVec::new_in(alloc);
+    visit_labels(body, |_, _, spec, _| {
+        specs.push_in(spec);
+        Ok(())
+    })?;
     let mut hints = Needs::new_in(alloc);
     // The records made between rounds, for a refusal past the last ([`rounds_fail`]).
     let mut made = 0u64;
@@ -888,6 +967,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 round,
                 allow_diags,
                 patched.as_ref(),
+                &specs,
                 &hints,
                 &mut count,
                 stalls,
@@ -911,6 +991,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                     round,
                     allow_diags,
                     patched.as_ref(),
+                    &specs,
                     &hints,
                     &mut count,
                     stalls,
@@ -947,7 +1028,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 }
                 return Err(collect_done_diags(r, body, scope, &view, owner, done, asked.as_deref_mut(), alloc));
             }
-            RoundStep::Done(done) => return Ok(done),
+            RoundStep::Done(done, report) => return Ok((done, report)),
             RoundStep::DoneGaps(done) => {
                 // A finished check with unresolved BodyConst argument gaps whose callee and
                 // declared const parameter type are now known: evaluate and re-check.
@@ -1900,7 +1981,28 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         }
         buf.as_str().into()
     };
+    let label = || spell_name(d.name).map_or_else(String::new, |word| format!(" `{word}`"));
     let s = match d.because {
+        None if d.code == tc::DiagCode::DuplicateArgLabel => format!("duplicate argument label{}", label()),
+        None if d.code == tc::DiagCode::UnknownArgLabel => format!("unknown argument label{}", label()),
+        None if d.code == tc::DiagCode::MissingArgLabel => format!("missing required argument{}", label()),
+        None if d.code == tc::DiagCode::AdjacentSameTypePositionalArgs => {
+            let found = ty(d.found).map_or_else(String::new, |t| format!(" `{t}`"));
+            format!("adjacent positional arguments have the same type{found}. Name each argument")
+        }
+        Some(tc::Because::Reference { says, .. }) if d.code == tc::DiagCode::PositionalAfterNamedArg
+            || d.code == tc::DiagCode::EffectRowViolation => String::from(says),
+        None if d.code == tc::DiagCode::EffectRowViolation => {
+            let word = blaze_effects::EffectSet::WORDS.iter()
+                .find_map(|&(word, _)| (Some(Name::of(word)) == d.name).then_some(word));
+            match word {
+                Some(word) => format!("the caller's effect row does not permit `{word}`"),
+                None => String::from("the call exceeds the caller's declared effect row"),
+            }
+        }
+        None if d.code == tc::DiagCode::UnprovedIntArithOverflow => {
+            String::from("integer arithmetic may overflow. Prove the operand bounds or use explicit checked arithmetic")
+        }
         None if d.code == tc::DiagCode::ViewFieldOutside => {
             let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
             match view_field(d.found, d.name) {

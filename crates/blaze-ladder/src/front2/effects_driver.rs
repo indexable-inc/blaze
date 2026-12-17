@@ -28,7 +28,7 @@ use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec as CapVec};
 
 use crate::guarded::{Covariant, guard};
-use blaze_typeck::{FnPtrHeader, ItemKey, List, Mutbl, PNode, PTy, PTys};
+use blaze_typeck::{ItemKey, List, Mutbl, PNode, PTy, PTys};
 
 /// Maximum wrapper indirections (`PNode::Pat`, `PNode::Ref`, `PNode::Param`) peeled in one type
 /// lookup so cyclic or pathological type tables stay bounded (rule 18).
@@ -47,6 +47,8 @@ pub(crate) struct FnEffectSummary<'a> {
     /// Effect bounds declared on generic type parameters `(param_index, row)`
     /// (`FnHead::effect_type_params`).
     pub(crate) param_effects: &'a [(u32, ItemRow)],
+    /// Explicit pointer bounds by formal input slot, including the receiver.
+    pub(crate) pointer_bounds: &'a [(u32, EffectSet)],
     /// Input parameter types from `FnHead::inputs` in call argument order.
     pub(crate) inputs: &'a [PTy],
     /// Portable type table indexed by `inputs`.
@@ -56,13 +58,12 @@ pub(crate) struct FnEffectSummary<'a> {
 impl<'a> FnEffectSummary<'a> {
     /// An unmarked summary with no generic parameter effect bounds.
     pub(crate) const fn unmarked(inputs: &'a [PTy], input_tys: PTys<'a>) -> Self {
-        Self { declared: ItemRow::Unmarked, param_effects: &[], inputs, input_tys }
+        Self { declared: ItemRow::Unmarked, param_effects: &[], pointer_bounds: &[], inputs, input_tys }
     }
 
-    /// Whether any generic type parameter on this function declares an effect bound (or a
-    /// malformed effect attribute).
+    /// Whether a generic or pointer parameter needs a call-site effect check.
     pub(crate) fn has_param_bounds(&self) -> bool {
-        !self.param_effects.is_empty()
+        !self.param_effects.is_empty() || !self.pointer_bounds.is_empty()
     }
 
     /// The effect row declared on generic type parameter `param_ix`, or [`ItemRow::Unmarked`] if
@@ -86,9 +87,13 @@ impl<'a> FnEffectSummary<'a> {
         None
     }
 
-    /// Resolves call argument `arg` through `inputs[arg] -> PNode::Param(ix)` and returns the
-    /// effect upper bound demanded of values passed at that position.
+    /// Resolve the formal slot first. Only generic bounds need a type parameter index.
     pub(crate) fn arg_bound(&self, arg: u32, callee: ItemKey) -> Result<Option<EffectSet>, EffectDriverError> {
+        if let Ok(i) = self.pointer_bounds.binary_search_by_key(&arg, |&(slot, _)| slot)
+            && let Some(&(_, bound)) = self.pointer_bounds.get(i)
+        {
+            return Ok(Some(bound));
+        }
         if self.param_effects.is_empty() {
             return Ok(None);
         }
@@ -112,7 +117,7 @@ impl<'a> FnEffectSummary<'a> {
 
 /// Identity of a body instance scanned and solved by [`blaze_effects`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum EffectInst {
+pub enum EffectInst {
     /// A function, method, or associated-item body, optionally specialized with interned type
     /// arguments living in [`EffectProvider::store_tys`].
     Item { key: ItemKey, args: Option<List> },
@@ -439,11 +444,6 @@ pub(crate) trait EffectProvider {
         Ok(Answer::Have(None))
     }
 
-    /// Declared effect set carried by a `fn(..)` pointer header, if any.
-    fn fn_ptr_effects(&self, _header: FnPtrHeader) -> Option<EffectSet> {
-        None
-    }
-
     /// Formats a human-readable name for body instance `inst` into `out`.
     fn format_inst(&self, inst: EffectInst, out: &mut dyn Write) {
         match inst {
@@ -473,10 +473,19 @@ pub(crate) enum EffectCallee {
     Intrinsic { key: ItemKey, args: List },
 }
 
+/// Callable provenance retained when AIR erases a callback's row or coerces
+/// a function item or closure to a pointer.
+#[derive(Clone, Copy)]
+pub(crate) enum Callback {
+    Bound(EffectSet),
+    Reified(AirTy),
+}
+
 pub(crate) struct EffectAir<'a> {
     pub air: crate::guarded::Covariant<'a, blaze_build::LoweredAir<Alloc<'a>>>,
     pub ground: blaze_typeck::PortableTys<'a>,
     pub calls: Covariant<'a, CapVec<(Range, List)>>,
+    pub callbacks: Covariant<'a, CapVec<(AirTy, Callback)>>,
     pub drops: Covariant<'a, CapVec<((AirTy, AirTy), List)>>,
 }
 
@@ -486,6 +495,7 @@ pub(crate) struct EffectAirView<'a> {
     pub ground: PTys<'a>,
     pub ground_types: &'a [PTy],
     pub calls: &'a [(Range, List)],
+    pub callbacks: &'a [(AirTy, Callback)],
     pub drops: &'a [((AirTy, AirTy), List)],
 }
 
@@ -496,6 +506,7 @@ impl EffectAir<'_> {
             ground: self.ground.view(),
             ground_types: &self.air.ground_types,
             calls: &self.calls,
+            callbacks: &self.callbacks,
             drops: &self.drops,
         })
     }
@@ -1059,12 +1070,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                         TySpace::Store => self.provider.resolve_store_fn_def(key, args),
                     };
                 }
-                PNode::FnPtr(_, header) => {
-                    return Ok(Answer::Have(match self.provider.fn_ptr_effects(header) {
-                        Some(row) => Target::Row { row, from: RowFrom::FnPtrType },
-                        None => Target::Unseen(Unseen::FnPtr),
-                    }));
-                }
+                PNode::FnPtr(..) => return Ok(Answer::Have(Target::Unseen(Unseen::FnPtr))),
                 PNode::Param(ix) => {
                     return match self.owner_summary.param_row(ix) {
                         ItemRow::Unmarked => Ok(Answer::Have(Target::Unseen(Unseen::Generic))),
@@ -1231,6 +1237,16 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
     }
 
     fn callable(&self, ty: AirTy) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error> {
+        // The ABI header is shared by unrelated callbacks. Only a frozen
+        // operand traced to a bounded input carries its declared row.
+        if let Ok(i) = self.air.callbacks.binary_search_by_key(&ty.0, |&(id, _)| id.0)
+            && let Some(&(_, callback)) = self.air.callbacks.get(i)
+        {
+            return match callback {
+                Callback::Bound(row) => Ok(Answer::Have(Target::Row { row, from: RowFrom::FnPtrType })),
+                Callback::Reified(original) => self.callable_in(TySpace::Body, self.ground_ty(original)?),
+            };
+        }
         self.callable_in(TySpace::Body, self.ground_ty(ty)?)
     }
 
@@ -1368,18 +1384,13 @@ pub(crate) struct EffectFinding<'a> {
     /// Primary item-relative span in the checked body (`Span::default()` when no site exists, e.g.
     /// a stale declaration).
     pub(crate) span: Span,
-    // Tests inspect the structured evidence. Production releases it after formatting.
-    #[cfg(test)]
-    word: EffectSet,
-    #[cfg(test)]
-    chain: Option<Covariant<'a, CapVec<Step<EffectInst>>>>,
+    pub(crate) word: EffectSet,
+    pub(crate) chain: Option<Covariant<'a, CapVec<Step<EffectInst>>>>,
     /// Human-readable diagnostic message naming the violation, site span, and full witness chain.
     pub(crate) message: Covariant<'a, String>,
 }
 
-#[cfg(all(target_pointer_width = "64", not(test)))]
-const _: () = assert!(core::mem::size_of::<EffectFinding<'static>>() <= 40);
-#[cfg(all(target_pointer_width = "64", test))]
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<EffectFinding<'static>>() <= 80);
 
 /// Verdict of [`check_body_effects_with_solver`] for one checked body.
@@ -1412,7 +1423,7 @@ pub(super) fn effective_declared(declared: ItemRow, blaze_edition: Option<editio
 /// Keeps settled summaries across needs so deep call graphs are scanned once.
 pub(crate) fn check_body_effects_with_solver<'a, 'b, P, B>(
     solver: &mut Solver<EffectInst>,
-    owner: ItemKey,
+    root: EffectInst,
     callees: &[ItemKey],
     owner_summary: FnEffectSummary<'b>,
     blaze_edition: Option<edition::BlazeEdition>,
@@ -1447,7 +1458,6 @@ where
         return EffectCheckOutcome::Clean;
     }
 
-    let root = EffectInst::item(owner);
     let mut src = DriverSource {
         root,
         owner_summary,
@@ -1553,7 +1563,7 @@ fn resolve_param_index(tys: PTys<'_>, mut ty: PTy) -> Result<Option<u32>, Effect
     Err(EffectDriverError::TypeCycle(ty))
 }
 
-/// Checks whether any callee carries generic type-parameter effect bounds.
+/// Checks whether any callee carries pointer or generic parameter effect bounds.
 fn has_bounded_callee<P: EffectProvider>(
     callees: &[ItemKey],
     provider: &P,
@@ -1654,9 +1664,7 @@ fn format_declared_finding<'a, P: EffectProvider>(
     format_chain(steps.as_deref().map(CapVec::as_slice), provider, &mut msg);
     EffectFinding {
         span,
-        #[cfg(test)]
         word: violation.word,
-        #[cfg(test)]
         chain: steps,
         message: msg,
     }
@@ -1706,9 +1714,7 @@ fn format_arg_finding<'a, P: EffectProvider>(
     format_chain(steps.as_deref().map(CapVec::as_slice), provider, &mut msg);
     EffectFinding {
         span: violation.arg.at,
-        #[cfg(test)]
         word: violation.extra.first().and_then(EffectSet::bit).unwrap_or(EffectSet::PURE),
-        #[cfg(test)]
         chain: steps,
         message: msg,
     }
@@ -1928,13 +1934,14 @@ mod unmarked_tests {
                 ground: PTys::EMPTY,
                 ground_types: &[],
                 calls: &[],
+                callbacks: &[],
                 drops: &[],
             };
             let mut bodies = Root { view, requested: false };
             let mut solver = Covariant::new(Solver::new(), alloc);
             let summary = FnEffectSummary::unmarked(&[], PTys::EMPTY);
             let outcome = check_body_effects_with_solver(
-                &mut solver, OWNER, &[], summary, edition, &NoCallees, &mut bodies,
+                &mut solver, EffectInst::item(OWNER), &[], summary, edition, &NoCallees, &mut bodies,
             );
             (outcome, bodies.requested)
         }
@@ -2011,6 +2018,7 @@ mod param_unwrap_tests {
         let summary = FnEffectSummary {
             declared: ItemRow::Unmarked,
             param_effects: &bounds,
+            pointer_bounds: &[],
             inputs: &inputs,
             input_tys: tys.view(),
         };

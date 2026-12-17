@@ -3810,9 +3810,11 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 linear_type_params: orig_head.linear_type_params,
                 consumes_params: orig_head.consumes_params,
                 param_views: OwnedVec::new_in(alloc),
+                fn_ptr_effects: OwnedVec::from_slice_in(&orig_head.fn_ptr_effects, head_alloc),
                 effect_type_params: OwnedVec::with_capacity_in(orig_head.effect_type_params.len(), head_alloc),
                 legacy_const_generics: OwnedVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
                 inputs: OwnedVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
+                input_names: OwnedVec::from_slice_in(&orig_head.input_names, head_alloc),
                 output: orig_head.output,
                 using_params: OwnedVec::with_capacity_in(orig_head.using_params.len(), head_alloc),
                 explicit_empty_using: orig_head.explicit_empty_using,
@@ -4418,7 +4420,8 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             })?;
         return Ok(lib);
     }
-    let (lib, text, text_prefix, container, self_param, header, c_variadic, qualifiers, cost, effects, module, raw_inputs, raw_output, raw_self) = {
+    let (lib, text, text_prefix, container, self_param, header, c_variadic, qualifiers, cost,
+        effects, module, raw_inputs, input_names, fn_ptr_effects, raw_output, raw_self) = {
         let Some(orig) = r.store.fns.get(&orig_key) else {
             return Err(CheckFail::InlineFor {
                 owner: orig_key,
@@ -4442,6 +4445,8 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             orig.effects,
             orig.module,
             raw_inputs,
+            OwnedVec::from_slice_in(&orig.input_names, alloc),
+            OwnedVec::from_slice_in(&orig.fn_ptr_effects, alloc),
             orig.output,
             orig.self_,
         )
@@ -4466,9 +4471,11 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         linear_type_params: 0,
         consumes_params: 0,
         param_views: OwnedVec::new_in(alloc),
+        fn_ptr_effects,
         effect_type_params: OwnedVec::new_in(alloc),
         legacy_const_generics: OwnedVec::new_in(alloc),
         inputs: OwnedVec::with_capacity_in(raw_inputs.len(), alloc),
+        input_names,
         output: raw_output,
         using_params: OwnedVec::new_in(alloc),
         explicit_empty_using: false,
@@ -5333,30 +5340,30 @@ pub extern \"C\" fn main() -> i32 {
     let r1 = { hp: A(10), mp: B(20) };
     let r2 = { mp: B(20), hp: A(10) };
     let r3 = { hp: A(10), mp: B(99) };
-    if eq_all(&r1, &r2) { score = score + 1; }
-    if !eq_all(&r1, &r3) { score = score + 2; }
+    if eq_all(lhs: &r1, rhs: &r2) { score = score + 1; }
+    if !eq_all(lhs: &r1, rhs: &r3) { score = score + 2; }
     // 2. Heterogeneous tuples: +4 => 7
     let t1 = (A(1), B(2), C(3));
     let t2 = (A(1), B(2), C(3));
     let t3 = (A(1), B(9), C(3));
-    if eq_all(&t1, &t2) && !eq_all(&t1, &t3) { score = score + 4; }
+    if eq_all(lhs: &t1, rhs: &t2) && !eq_all(lhs: &t1, rhs: &t3) { score = score + 4; }
     // 3. Named struct & 3-binding diff: \"alpha\" (5) differs -> +5; equal pair -> +8 => 20
     let n1 = Named { alpha: A(5), beta: B(6) };
     let n2 = Named { alpha: A(7), beta: B(6) };
     let n3 = Named { alpha: A(5), beta: B(6) };
-    if eq_all(&n1, &n3) { score = score + 8; }
-    score = score + diff_name_len(&n1, &n2);
+    if eq_all(lhs: &n1, rhs: &n3) { score = score + 8; }
+    score = score + diff_name_len(lhs: &n1, rhs: &n2);
     // 4. Tuple struct: +10 => 30
     let p1 = Pair(A(3), B(4));
     let p2 = Pair(A(3), B(4));
-    if eq_all(&p1, &p2) { score = score + 10; }
+    if eq_all(lhs: &p1, rhs: &p2) { score = score + 10; }
     // 5. Zero-field aggregates (unit struct and empty tuple): +2 => 32
     let e1 = Empty;
     let e2 = Empty;
-    if eq_all(&e1, &e2) { score = score + 1; }
+    if eq_all(lhs: &e1, rhs: &e2) { score = score + 1; }
     let u1 = ();
     let u2 = ();
-    if eq_all(&u1, &u2) { score = score + 1; }
+    if eq_all(lhs: &u1, rhs: &u2) { score = score + 1; }
     // 6. Mixed mutability &mut + & (both generic copy_into and concrete zip_fields):
     //    dst becomes { hp: 10, mp: 20 } -> +30 => 62
     let mut dst = { hp: A(1), mp: B(2) };
@@ -5537,7 +5544,7 @@ fn as_tag<E>(v: E) -> &'static str {
 
 fn from_tag<E>(s: &'static str) -> MyOpt<E> {
     inline for { tag, value } in variants::<E>() {
-        if str_eq(s, tag) {
+        if str_eq(a: s, b: tag) {
             return MyOpt::Some(value);
         }
     }
@@ -5547,11 +5554,11 @@ fn from_tag<E>(s: &'static str) -> MyOpt<E> {
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let mut score: u32 = 0;
-    if str_eq(as_kebab(WireVocab::EmitMir), \"emit-mir\") { score = score + 1; }
-    if str_eq(as_screaming(WireVocab::BlazeHome), \"BLAZE_HOME\") { score = score + 2; }
-    if str_eq(as_tag(WireVocab::EmitMir), \"--emit-mir\") { score = score + 4; }
-    if str_eq(as_tag(WireVocab::MacArm64), \"aarch64-apple-darwin\") { score = score + 8; }
-    if str_eq(as_tag(WireVocab::PlainItem), \"PlainItem\") { score = score + 16; }
+    if str_eq(a: as_kebab(WireVocab::EmitMir), b: \"emit-mir\") { score = score + 1; }
+    if str_eq(a: as_screaming(WireVocab::BlazeHome), b: \"BLAZE_HOME\") { score = score + 2; }
+    if str_eq(a: as_tag(WireVocab::EmitMir), b: \"--emit-mir\") { score = score + 4; }
+    if str_eq(a: as_tag(WireVocab::MacArm64), b: \"aarch64-apple-darwin\") { score = score + 8; }
+    if str_eq(a: as_tag(WireVocab::PlainItem), b: \"PlainItem\") { score = score + 16; }
     if let MyOpt::Some(WireVocab::MacArm64) = from_tag::<WireVocab>(\"aarch64-apple-darwin\") {
         score = score + 32;
     }
@@ -5669,7 +5676,7 @@ mod reflect {
 
     pub fn from_str<E>(s: &'static str) -> MyOpt<E> {
         inline for (name, v) in variants::<E>() {
-            if str_eq(s, name) {
+            if str_eq(a: s, b: name) {
                 return MyOpt::Some(v);
             }
         }
@@ -5678,7 +5685,7 @@ mod reflect {
 
     pub fn from_lowercase_str<E>(s: &'static str) -> MyOpt<E> {
         inline for { lower, value } in variants::<E>() {
-            if str_eq(s, lower) {
+            if str_eq(a: s, b: lower) {
                 return MyOpt::Some(value);
             }
         }
@@ -5687,7 +5694,7 @@ mod reflect {
 
     pub fn from_snake_str<E>(s: &'static str) -> MyOpt<E> {
         inline for { snake, value } in variants::<E>() {
-            if str_eq(s, snake) {
+            if str_eq(a: s, b: snake) {
                 return MyOpt::Some(value);
             }
         }
@@ -5719,7 +5726,7 @@ impl ViewKind {
     }
     fn parse_self(s: &'static str) -> MyOpt<Self> {
         inline for { lower, value } in variants::<Self>() {
-            if str_eq(s, lower) {
+            if str_eq(a: s, b: lower) {
                 return MyOpt::Some(value);
             }
         }
@@ -5741,10 +5748,10 @@ pub extern \"C\" fn main() -> i32 {
     let mut score: u32 = 0;
 
     // 1. Generic cross-module as_str / as_lowercase_str / as_snake_str / variant_index: +15
-    if str_eq(reflect::as_str(ViewKind::Inspector), \"Inspector\") { score = score + 1; }
-    if str_eq(reflect::as_lowercase_str(ViewKind::Archetypes), \"archetypes\") { score = score + 2; }
-    if str_eq(reflect::as_snake_str(BuiltinRel::OnDeleteCascade), \"on_delete_cascade\") { score = score + 4; }
-    if str_eq(reflect::as_snake_str(BuiltinRel::HTTPServer), \"http_server\") { score = score + 8; }
+    if str_eq(a: reflect::as_str(ViewKind::Inspector), b: \"Inspector\") { score = score + 1; }
+    if str_eq(a: reflect::as_lowercase_str(ViewKind::Archetypes), b: \"archetypes\") { score = score + 2; }
+    if str_eq(a: reflect::as_snake_str(BuiltinRel::OnDeleteCascade), b: \"on_delete_cascade\") { score = score + 4; }
+    if str_eq(a: reflect::as_snake_str(BuiltinRel::HTTPServer), b: \"http_server\") { score = score + 8; }
 
     // 2. Variant index & count: index(Schemas)=4, count(ViewKind)=5, count(BuiltinRel)=4 -> +13 => 28
     score = score + reflect::variant_index(ViewKind::Schemas) as u32;
@@ -5766,14 +5773,14 @@ pub extern \"C\" fn main() -> i32 {
     }
 
     // 4. Inherent impl methods using `self` and `variants::<Self>()`: +6 => 49
-    if str_eq(ViewKind::Schemas.lower_self(), \"schemas\") { score = score + 2; }
+    if str_eq(a: ViewKind::Schemas.lower_self(), b: \"schemas\") { score = score + 2; }
     if let MyOpt::Some(ViewKind::Inspector) = ViewKind::parse_self(\"inspector\") {
         score = score + 4;
     }
 
     // 5. Concrete `inline for` over unit enum value and `variants::<E>()` value binding: +10 => 59
     let rel_tag = inline for { snake } in BuiltinRel::ChildOf { snake };
-    if str_eq(rel_tag, \"child_of\") { score = score + 3; }
+    if str_eq(a: rel_tag, b: \"child_of\") { score = score + 3; }
     let mut all_idx_sum: u32 = 0;
     inline for v in variants::<ViewKind>() {
         all_idx_sum = all_idx_sum + reflect::variant_index(v.value) as u32;
@@ -5787,7 +5794,7 @@ pub extern \"C\" fn main() -> i32 {
         BetaTwo,
     }
     impl Copy for LocalTab {}
-    if str_eq(reflect::as_snake_str(LocalTab::AlphaOne), \"alpha_one\") { score = score + 5; }
+    if str_eq(a: reflect::as_snake_str(LocalTab::AlphaOne), b: \"alpha_one\") { score = score + 5; }
     if let MyOpt::Some(LocalTab::BetaTwo) = reflect::from_lowercase_str::<LocalTab>(\"betatwo\") {
         score = score + 6;
     }
@@ -6161,10 +6168,10 @@ pub extern \"C\" fn main() -> i32 {
     for const f in fields_of::<Point>() {
         idx_sum = idx_sum + f.index;
         off_sum = off_sum + f.offset;
-        if f.index == 0 && str_eq(f.name, \"x\") && str_eq(f.ty_name, \"u32\") {
+        if f.index == 0 && str_eq(a: f.name, b: \"x\") && str_eq(a: f.ty_name, b: \"u32\") {
             score = score + 1;
         }
-        if f.index == 1 && str_eq(f.name, \"y\") && str_eq(f.ty_name, \"u32\") {
+        if f.index == 1 && str_eq(a: f.name, b: \"y\") && str_eq(a: f.ty_name, b: \"u32\") {
             score = score + 2;
         }
         let r: &mut u32 = &mut p.[f];
@@ -6183,10 +6190,10 @@ pub extern \"C\" fn main() -> i32 {
     // 2. Concrete tuple struct: direct assignment `pair.[f] = ...` and reading `f.name` (\"0\", \"1\")
     let mut pair = Pair(3, 7);
     for const f in fields_of::<Pair>() {
-        if f.index == 0 && str_eq(f.name, \"0\") {
+        if f.index == 0 && str_eq(a: f.name, b: \"0\") {
             score = score + 1;
         }
-        if f.index == 1 && str_eq(f.name, \"1\") {
+        if f.index == 1 && str_eq(a: f.name, b: \"1\") {
             score = score + 2;
         }
         pair.[f] = pair.[f] * 2;
@@ -6493,39 +6500,39 @@ pub extern \"C\" fn main() -> i32 {
         size_sum = size_sum + f.size;
         align_sum = align_sum + f.align;
         if f.index == 0
-            && str_eq(f.name, \"x\")
+            && str_eq(a: f.name, b: \"x\")
             && f.offset == builtin # offset_of(Particle, x)
             && f.size == 4
             && f.align == 4
-            && str_eq(f.ty_name, \"u32\")
-            && str_eq(f.type_tag, \"u32\")
+            && str_eq(a: f.ty_name, b: \"u32\")
+            && str_eq(a: f.type_tag, b: \"u32\")
         {
             score = score + 1;
         }
         if f.index == 1
-            && str_eq(f.name, \"y\")
+            && str_eq(a: f.name, b: \"y\")
             && f.offset == builtin # offset_of(Particle, y)
             && f.size == 4
             && f.align == 4
-            && str_eq(f.type_tag, \"u32\")
+            && str_eq(a: f.type_tag, b: \"u32\")
         {
             score = score + 2;
         }
         if f.index == 2
-            && str_eq(f.name, \"active\")
+            && str_eq(a: f.name, b: \"active\")
             && f.offset == builtin # offset_of(Particle, active)
             && f.size == 1
             && f.align == 1
-            && str_eq(f.type_tag, \"bool\")
+            && str_eq(a: f.type_tag, b: \"bool\")
         {
             score = score + 4;
         }
         if f.index == 3
-            && str_eq(f.name, \"id\")
+            && str_eq(a: f.name, b: \"id\")
             && f.offset == builtin # offset_of(Particle, id)
             && f.size == 8
             && f.align == 8
-            && str_eq(f.type_tag, \"u64\")
+            && str_eq(a: f.type_tag, b: \"u64\")
         {
             score = score + 8;
         }
@@ -6540,7 +6547,7 @@ pub extern \"C\" fn main() -> i32 {
     inline for { name, offset, size, align, type_tag } in fields_of::<{ a: u16, b: u64, c: bool }>() {
         let _ = (name, offset, align);
         rec_bytes = rec_bytes + size;
-        if str_eq(type_tag, \"u64\") && size == 8 && align == 8 {
+        if str_eq(a: type_tag, b: \"u64\") && size == 8 && align == 8 {
             score = score + 32;
         }
     }

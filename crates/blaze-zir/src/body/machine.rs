@@ -47,6 +47,28 @@ mod def_site;
 /// `asm!`'s `target_arch`, read as `cfg` atoms at the `asm!` (INTRINSICS.md P9b).
 mod asm_arch;
 
+/// Runtime capability spellings shared by row diagnostics and signature decoding.
+pub enum CapabilityWord {
+    Alloc,
+    Fs,
+    Net,
+}
+
+impl CapabilityWord {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let word = raw.strip_prefix("r#").unwrap_or(raw);
+        if word.eq_ignore_ascii_case("alloc") {
+            Some(Self::Alloc)
+        } else if word.eq_ignore_ascii_case("fs") {
+            Some(Self::Fs)
+        } else if word.eq_ignore_ascii_case("net") {
+            Some(Self::Net)
+        } else {
+            None
+        }
+    }
+}
+
 /// Parses the parenthesized arguments of `#[blaze::cost(..)]` on a loop expression:
 /// `bounded`, `amortized`, or `reset`, each optionally followed by `= "non-empty reason"`.
 fn parse_loop_cost(args: &str) -> LoopCost {
@@ -201,6 +223,7 @@ const F_PURE: u32 = 1 << 21;
 const F_COMPTIME: u32 = 1 << 22;
 /// Past `where` in `REFINED_TYPE`/`PATTERN_TYPE`/`SPEC_CLAUSE`, or past `if` before `=>`/`->` in `MACHINE_TRANSITION`.
 const F_WHERE: u32 = 1 << 23;
+const F_BLAZE_ROW: u32 = 1 << 24;
 
 const NO_RANGE: Range = Range::new(NONE, NONE);
 
@@ -396,6 +419,7 @@ pub struct Machine<'t, 'c, 'a, 's> {
     text: &'t str,
     pub(crate) mode: Mode,
     pub(crate) edition: Edition,
+    pub(super) extensions: parser::Extensions,
     /// The cfg set; `None` only while it is lent to the expander for one call
     /// ([`Machine::lend_cfg`]), when no step runs.
     cfg: Option<&'c mut dyn Cfg>,
@@ -1026,17 +1050,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         text: &'t str,
         mode: Mode,
         edition: Edition,
+        extensions: parser::Extensions,
         cfg: &'c mut dyn Cfg,
         values: Option<&'c mut dyn ValueNames>,
         alloc: Alloc<'a>,
     ) -> Machine<'t, 'c, 'a, 'a> {
-        Machine::new_with_scratch(text, mode, edition, cfg, values, alloc, alloc)
+        Machine::new_with_scratch(text, mode, edition, extensions, cfg, values, alloc, alloc)
     }
 
     pub(crate) fn new_with_scratch(
         text: &'t str,
         mode: Mode,
         edition: Edition,
+        extensions: parser::Extensions,
         cfg: &'c mut dyn Cfg,
         values: Option<&'c mut dyn ValueNames>,
         alloc: Alloc<'a>,
@@ -1078,6 +1104,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             text,
             mode,
             edition,
+            extensions,
             cfg: Some(cfg),
             values,
             has_local_items: false,
@@ -1622,7 +1649,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.on_enter(kind);
     }
 
-    pub(crate) fn token(&mut self, kind: SyntaxKind, range: Range) {
+    pub(crate) fn token(&mut self, kind: SyntaxKind, range: Range, word: Option<u32>) {
         if range.get(self.text()).is_none() {
             self.parse_error();
             return;
@@ -1643,6 +1670,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.skip_arm = false;
             }
             return;
+        }
+        // Each macro token keeps its writer's syntax. Only this row's slash
+        // can add extensions to the enclosing item's defaults.
+        if kind == SLASH && self.buffers.0.frames.last().is_some_and(|f| f.kind == EFFECT_ROW) {
+            let mut extensions = self.extensions;
+            if let Some(raw) = word {
+                let Some(marks) = super::word_extensions(raw) else { self.parse_error(); return };
+                extensions = extensions.with(marks);
+            }
+            if extensions == parser::Extensions::ALL_BLAZE {
+                self.set_frame_flags(F_BLAZE_ROW);
+            }
         }
         self.on_token(kind, range);
         if kind == ENSURES_KW
@@ -2701,6 +2740,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             NodeDispatch::EffectRow => {
                 let braced = self.has_tok(f, L_CURLY);
+                let is_slash = self.has_tok(f, SLASH);
+                let check_capabilities = f.flags & F_BLAZE_ROW != 0;
                 let mut entries = crate::scratch::vector::<(Node, Range)>(alloc);
                 let mut after_tail = !braced;
                 for i in usize::try_from(f.base).unwrap_or(0)..self.vals.0.len() {
@@ -2709,6 +2750,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         V::Tok(PIPE) | V::Tok(DOT2) => after_tail = true,
                         V::NameRef(_) => {
                             let kind = if after_tail { EffectEntryKind::RowVar } else { EffectEntryKind::Concrete };
+                            if check_capabilities && kind == EffectEntryKind::Concrete {
+                                match v.range.get(self.text()) {
+                                    Some(raw) if CapabilityWord::parse(raw).is_some() => {
+                                        self.diag(DiagKind::CapabilityInEffectRow, v.range);
+                                    }
+                                    Some(_) => {}
+                                    None => self.parse_error(),
+                                }
+                            }
                             entries.push((EffectEntry { name: NameIdx(v.id), kind }.encode(), v.range));
                         }
                         V::Tok(_) | V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::Lifetime | V::Lit | V::Seg
@@ -2720,7 +2770,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 self.done(f);
                 let entries = self.put_rows_of(&entries);
-                let row = self.put_row(EffectRowRef { entries, is_var: !braced }.encode(), r);
+                let row = self.put_row(EffectRowRef { entries, is_var: !braced, is_slash }.encode(), r);
                 self.push(V::EffectRow, row.0, r);
             }
             NodeDispatch::RecordType => {
@@ -3356,7 +3406,31 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             ExprNode::ArgList => {
-                let l = self.put_ids(f, V::Expr);
+                let start = idx(self.out.buffers.0.ids.len());
+                let mut labels = crate::scratch::vector::<(Node, Range)>(alloc);
+                // Only surviving arguments advance the index. A cfg-disabled field
+                // leaves no value, and a field without an expression leaves no row.
+                for i in u32_to_usize(f.base)..self.vals.0.len() {
+                    let Some(&v) = self.vals.0.get(i) else { break };
+                    if v.v == V::Expr {
+                        with alloc = self.alloc { self.out.buffers.0.ids.push(v.id) };
+                    } else if v.v == V::Row(ROW_FIELD_INIT) {
+                        match FieldInit::decode(v.node) {
+                            Ok(init) => {
+                                let arg_index = idx(self.out.buffers.0.ids.len()).saturating_sub(start);
+                                labels.push((CallArgLabel { arg_index, name: init.name }.encode(), v.range));
+                                with alloc = self.alloc { self.out.buffers.0.ids.push(init.expr.0) };
+                            }
+                            Err(_) => self.parse_error(),
+                        }
+                    }
+                }
+                let l = List { start, len: idx(self.out.buffers.0.ids.len()).saturating_sub(start) };
+                if !labels.is_empty() {
+                    let rows = self.put_rows_of(&labels);
+                    // A labelled list always appends at least one id, so keys strictly increase.
+                    with alloc = self.alloc { self.out.buffers.0.call_arg_labels.push((start, rows)) };
+                }
                 self.done(f);
                 self.push_list(L::Exprs, l, r);
                 return;
@@ -4901,12 +4975,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn closure(&mut self, f: &Frame, r: Range) -> Expr {
         let params = self.list_of(f, L::Params).map_or(List { start: 0, len: 0 }, |l| l.0);
         let ret = self.first(f, V::Ret).map(|v| TypeId(v.id));
+        let effects = self.first(f, V::EffectRow).map(|v| RowIdx(v.id));
         let body = self.first(f, V::Expr);
         self.done(f);
         let body = body.map_or_else(|| self.put_expr(Expr::Missing, r), |b| ExprId(b.id));
         let c = Closure {
             params,
             ret,
+            effects,
             body,
             kind: f.coroutine_kind(),
             source: CoroutineSource::Closure,
@@ -5040,6 +5116,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             let c = Closure {
                 params: List { start: 0, len: 0 },
                 ret: None,
+                effects: None,
                 body,
                 kind: f.coroutine_kind(),
                 source: CoroutineSource::Block,

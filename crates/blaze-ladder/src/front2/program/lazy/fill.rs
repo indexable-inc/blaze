@@ -308,6 +308,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         for &callee in &callees {
             self.callee_row(callee)?;
         }
+        crate::front2::program::require_source_order(&self.store, &made, checked)
+            .map_err(|error| self.check_refusal(function, error))?;
         for head in heads {
             match head {
                 Head::Opaque(k) => {

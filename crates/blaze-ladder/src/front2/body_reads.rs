@@ -276,7 +276,7 @@ pub fn check_body_asked<'n, S: NamesSource<'n>>(
     count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
     asked: Option<&mut super::reads::Asked<'_>>,
 ) -> Result<tc::Checked<'static>, CheckFail> {
-    check_body_keyed(r, body, scope, count, asked, None)
+    check_body_keyed(r, body, scope, count, asked, None).map(|(done, _)| done)
 }
 
 /// Checks whether a body checked while provisional impl headers were active (`provisional_used`)
@@ -442,14 +442,14 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
     count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
     asked: Option<&mut super::reads::Asked<'_>>,
     root_keys: Option<&mut std::vec::Vec<u64, Global>>,
-) -> Result<tc::Checked<'static>, CheckFail> {
+) -> Result<(tc::Checked<'static>, super::check::CallReport), CheckFail> {
     r.store.provisional_used.borrow_mut().clear();
     // Defer auto-trait goals on async futures whose superset interior fails, then decide them on
     // each async block's exact witness interior (stalled_goals.rs, borrows.rs `witness_and_decide`),
     // matching `ProjectWorld::check` and `ProjectWorld::check_borrows`. `check_counted` has no
     // deferring entry and keeps `Stalls::Gap`.
     let stalls = if count.is_none() { super::stalled_goals::Stalls::Decide } else { super::stalled_goals::Stalls::Gap };
-    let mut done = super::check::check_rounds_as(r, body, scope, count, asked, stalls, root_keys)?;
+    let (mut done, report) = super::check::check_rounds_as(r, body, scope, count, asked, stalls, root_keys)?;
     let scratch = r.store.work_alloc();
     let owner = body.typeck.owner;
     let mut used_provisional = false;
@@ -522,7 +522,7 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
         }
     }
     drop(filed);
-    Ok(done)
+    Ok((done, report))
 }
 
 /// [`check_body_asked`] for the one caller that files a clean check's list whole (`project.rs`:
@@ -549,7 +549,7 @@ pub fn check_body_filed_as<'n, S: NamesSource<'n>>(
     asked: Option<&mut super::reads::Asked<'_>>,
     stalls: super::stalled_goals::Stalls,
 ) -> Result<(tc::Checked<'static>, tc::Filed<'static>), CheckFail> {
-    let mut done = super::check::check_rounds_as(r, body, scope, count, asked, stalls, None)?;
+    let (mut done, _) = super::check::check_rounds_as(r, body, scope, count, asked, stalls, None)?;
     // Runtime closures and opaque types use the same projected ordinals.
     super::opaque_auto::file(r, body, &done)?;
     let filed = done.file_out();

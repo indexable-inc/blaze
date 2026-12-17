@@ -123,6 +123,8 @@ pub enum BodyFinding {
     Unhandled { syntax: blaze_zir::SyntaxKind, why: lf::Why, range: Range },
     /// An error the lowering found in the text.
     Diag { kind: lf::DiagKind, range: Range },
+    /// An invalid effect bound written on a body-local function pointer.
+    PointerRow { error: blaze_effects::MarkError, range: Range },
     /// The fn is turned off by a `cfg`.
     CfgOut,
 }
@@ -2408,7 +2410,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         None => (module, scope_body.or_else(|| at.map(|place| place.lib)).unwrap_or(item)),
     };
     // A shared preparation may have been built by a Rust caller without a library mark.
-    let strict = blaze_expand::denies_rust_macros(names.blaze_edition(krate));
+    let blaze_edition = names.blaze_edition(krate);
+    let strict = blaze_expand::denies_rust_macros(blaze_edition);
     let scoped = BodyMacros {
         scope: ScopedBy {
             names, module: macro_module, prepared: (!strict).then_some(prepared),
@@ -2423,12 +2426,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let body_sources = store.sources;
     let mut expand = ByName::with_names(&scoped, host, alloc);
     let mut values = ModuleValues { names, module, store: &mut *store, keys: &mut *keys, failed: None, krate, item, owner, text, blocks: None };
-    let mut extensions = names.blaze_extensions(krate).with(extra_extensions);
-    if super::body_host::body_file(names, krate, item)
-        .is_some_and(|f| parser::is_bl_file(f.package.as_str()))
-    {
-        extensions = extensions.with(parser::Extensions::ALL_BLAZE);
-    }
+    let extensions = super::body_host::item_extensions(names, krate, item).with(extra_extensions);
     let context = if matches!(self_, SelfTy::Trait(_)) {
         blaze_zir::body::ItemContext::Trait
     } else {
@@ -2524,6 +2522,12 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         if calls.len() == findings.len() {
             return Err(BodyError::Calls { item, errors: calls });
         }
+        return Err(BodyError::Lowered { item, findings });
+    }
+    // Check written bounds before local types become effect-erased FnPtr nodes.
+    let effect_edition = super::heads::effect_edition(blaze_edition);
+    if let Some((error, range)) = super::heads::pointer_row_error(&view, effect_edition).map_err(record)? {
+        findings.push(BodyFinding::PointerRow { error, range });
         return Err(BodyError::Lowered { item, findings });
     }
     // The items declared in the body: kept for the command (their text, keys and blocks).

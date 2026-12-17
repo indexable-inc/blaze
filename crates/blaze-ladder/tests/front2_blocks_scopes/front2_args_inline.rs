@@ -32,15 +32,15 @@ pub struct Plain { pub a: u8 }
 pub struct Map { pub cap: u8 }
 impl Map {
     pub fn new(opts: MapOpts) -> Map { Map { cap: opts.cap } }
-    pub fn grow(&self, opts: MapOpts) -> u8 { self.cap + opts.shards }
+    pub fn grow(&self, opts: MapOpts) -> u8 { self.cap ^ opts.shards }
 }
 pub fn take(opts: MapOpts) -> u8 { opts.cap }
-pub fn pair(a: u8, b: u8) -> u8 { a + b }
+pub fn pair(a: u8, b: u8) -> u8 { a ^ b }
 pub fn as_call_arg() -> Map { Map::new(MapOpts { cap: 1, shards: 2 }) }
 pub fn as_method_arg(m: &Map) -> u8 { m.grow(MapOpts { cap: 1, shards: 2 }) }
-pub fn nested() -> u8 { pair(take(MapOpts { cap: 1, shards: 2 }), 3) }
+pub fn nested() -> u8 { pair(a: take(MapOpts { cap: 1, shards: 2 }), b: 3) }
 pub fn parens() -> u8 { take((MapOpts { cap: 1, shards: 2 })) }
-pub fn rebuilt(opts: MapOpts) -> u8 { take(MapOpts { cap: opts.cap, shards: opts.shards + 1 }) }
+pub fn rebuilt(opts: MapOpts) -> u8 { take(MapOpts { cap: opts.cap, shards: opts.shards ^ 1 }) }
 pub fn unmarked(p: Plain) -> u8 { let q = Plain { a: p.a }; let r = q; r.a }
 pub fn in_arm(x: u8) -> u8 { take(match x { _ => MapOpts { cap: x, shards: 1 } }) }
 pub fn closure_result() -> u8 { let f = || MapOpts { cap: 1, shards: 2 }; take(f()) }
@@ -124,7 +124,7 @@ fn has(got: &[(String, Result<Vec<(String, String, String)>, String>)], n: &str,
 #[test]
 fn the_literal_in_the_call_is_clean() {
     let got = findings();
-    for n in ["new", "grow", "take", "as_call_arg", "as_method_arg", "nested", "parens", "rebuilt", "unmarked", "main"] {
+    for n in ["new", "grow", "take", "pair", "as_call_arg", "as_method_arg", "nested", "parens", "rebuilt", "unmarked", "main"] {
         assert!(of(&got, n).is_empty(), "`{n}` must have no finding: {:?}", of(&got, n));
     }
 }

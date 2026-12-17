@@ -2139,7 +2139,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// Resolves a written path in `ns` by the block and first-token rule in
     /// [`super::scope_table::written`]. Item heads read the first token's site directly.
     #[expect(clippy::too_many_arguments, reason = "one resolve of one path: the path, its view and its env")]
-    fn resolve_at(&self, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, abs: bool, texts: &[&str], ns: Ns, r: Range) -> Result<crate::resolve::Target, Why> {
+    pub(super) fn resolve_at(&self, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, abs: bool, texts: &[&str], ns: Ns, r: Range) -> Result<crate::resolve::Target, Why> {
         if let Some(body) = env.body {
             if let Some(found) = super::scope_table::written(&self.resolver, self.marks, &body, v, p, abs, texts, ns, r)? {
                 return Ok(found);

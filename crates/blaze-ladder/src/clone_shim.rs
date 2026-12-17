@@ -1015,7 +1015,7 @@ fn check_borrow_traits<T: Debug + PartialEq + Eq + Hash>(a: &T, b: &T) -> i32 {
 pub extern \"C\" fn main() -> i32 {
     let t1 = Token { id: 7 };
     let t2 = Token { id: 7 };
-    let score = check_borrow_traits(&t1, &t2);
+    let score = check_borrow_traits(a: &t1, b: &t2);
     score + t1.finish() + t2.finish()
 }
 ",

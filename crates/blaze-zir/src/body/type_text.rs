@@ -6,7 +6,7 @@
 use core::fmt;
 
 use blaze_own::Alloc;
-use parser::{LexedStr, Step, SyntaxKind};
+use parser::{Extensions, LexedStr, Step, SyntaxKind};
 
 use crate::body::expand::Expand;
 use crate::body::machine::{Machine, Mode};
@@ -60,7 +60,18 @@ pub fn lower_type_text<'a, 't>(
     cfg: &mut dyn Cfg,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
-    lower_type(text, edition, cfg, None, None, alloc)
+    lower_type_text_with_extensions(text, edition, Extensions::NONE, cfg, alloc)
+}
+
+/// [`lower_type_text`] with the enclosing item's syntax extensions.
+pub fn lower_type_text_with_extensions<'a, 't>(
+    text: &'t str,
+    edition: Edition,
+    extensions: Extensions,
+    cfg: &mut dyn Cfg,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
+    lower_type(text, edition, extensions, cfg, None, None, alloc)
 }
 
 /// As [`lower_type_text`], with each macro call in the type expanded through `expand` and its
@@ -74,8 +85,20 @@ pub fn lower_type_text_expanding<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
+    lower_type_text_expanding_with_extensions(text, edition, Extensions::NONE, cfg, expand, alloc)
+}
+
+/// [`lower_type_text_expanding`] with the enclosing item's syntax extensions.
+pub fn lower_type_text_expanding_with_extensions<'a, 't>(
+    text: &'t str,
+    edition: Edition,
+    extensions: Extensions,
+    cfg: &mut dyn Cfg,
+    expand: &mut dyn Expand,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
     expand.begin_body();
-    lower_type(text, edition, cfg, Some(expand), None, alloc)
+    lower_type(text, edition, extensions, cfg, Some(expand), None, alloc)
 }
 
 /// [`lower_type_text_expanding`] of a type that is a slice of the text of an item a macro
@@ -96,13 +119,26 @@ pub fn lower_type_text_expanding_marked<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
+    lower_type_text_expanding_marked_with_extensions(marks, edition, Extensions::NONE, cfg, expand, alloc)
+}
+
+/// [`lower_type_text_expanding_marked`] with the enclosing item's syntax extensions.
+pub fn lower_type_text_expanding_marked_with_extensions<'a, 't>(
+    marks: crate::body::mark_site::ItemMarks<'t>,
+    edition: Edition,
+    extensions: Extensions,
+    cfg: &mut dyn Cfg,
+    expand: &mut dyn Expand,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
     expand.begin_body();
-    lower_type(marks.text(), edition, cfg, Some(expand), Some(marks), alloc)
+    lower_type(marks.text(), edition, extensions, cfg, Some(expand), Some(marks), alloc)
 }
 
 fn lower_type<'a, 't>(
     text: &'t str,
     edition: Edition,
+    extensions: Extensions,
     cfg: &mut dyn Cfg,
     expand: Option<&mut dyn Expand>,
     marks: Option<crate::body::mark_site::ItemMarks<'t>>,
@@ -122,13 +158,14 @@ fn lower_type<'a, 't>(
         return Err(TypeTextRefused::Empty);
     }
     let mut input = lexed.to_input(pe);
-    // A standalone metatype has no surrounding function or extension marks.
+    // A standalone metatype has no surrounding function.
     // Keep the ordinary parser's trailing-token and error handling for other inputs.
     if input.tokens().len() == 1 && input.tokens().kind(0) == SyntaxKind::TYPE_KW {
         input.clear();
         input.push_ident(SyntaxKind::IDENT, pe);
     }
-    let output = parser::TopEntryPoint::Type.parse(input.tokens().with_verification(super::verification(text, cfg)));
+    let tokens = input.tokens().with_extensions(extensions).with_verification(super::verification(text, cfg));
+    let output = parser::TopEntryPoint::Type.parse(tokens);
     // The entry wraps a type with tokens after it in one `ERROR` node; a token directly in
     // that node is the first after the type. An error step names the token it stands before.
     let mut depth = 0usize;
@@ -169,7 +206,7 @@ fn lower_type<'a, 't>(
     if depth != 0 || consumed > lexed.len() {
         return Err(malformed());
     }
-    let mut m = Machine::new(text, Mode::Type, edition, cfg, None, alloc);
+    let mut m = Machine::new(text, Mode::Type, edition, extensions, cfg, None, alloc);
     if let Some(marks) = marks {
         m.mark_item(marks);
     }
@@ -211,6 +248,34 @@ fn syntax_at_lexed<'a, 't>(
 
 fn offset(at: usize) -> u32 {
     u32::try_from(at).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_type_and_constant_keep_enclosing_effect_policy() -> Result<(), &'static str> {
+    use crate::body::{DiagKind, NoModule, Range, TestCfg, lower_anon_const_with_extensions};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let item = "N = || -> i32 / {r#AlLoC} { 1 }";
+    let range = Range::new(4, offset(item.len()));
+    for extensions in [Extensions::NONE, Extensions::BLAZE_2027] {
+        let ty = lower_type_text_with_extensions(
+            "fn() / {r#AlLoC}", Edition::E2024, extensions, &mut TestCfg, alloc,
+        ).map_err(|_| "type refused")?;
+        let constant = lower_anon_const_with_extensions(
+            item, range, Edition::E2024, extensions, &mut TestCfg, &mut NoModule, alloc,
+        ).map_err(|_| "constant refused")?;
+        for view in [ty.view(), constant.view()] {
+            let mut diags = view.diags();
+            if extensions == Extensions::BLAZE_2027 {
+                let diag = diags.next().ok_or("missing diagnostic")?.map_err(|_| "bad diagnostic")?;
+                assert_eq!(diag.kind, DiagKind::CapabilityInEffectRow);
+                assert_eq!(view.text_at(diag.range).map_err(|_| "bad range")?, "r#AlLoC");
+            }
+            assert!(diags.next().is_none());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

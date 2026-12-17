@@ -7,7 +7,7 @@
 //! - If it is a private inherent method on a struct in the same crate taking `&self` / `&mut self`
 //!   with no explicit view annotation, we lower & type-check its body (and any transitive private
 //!   inherent callees on the same struct, bounded by `MAX_INFER_METHODS`), call
-//!   `blaze_typeck::infer_private_method_view`, and run a bounded Kleene fixed-point so callers
+//!   `blaze_typeck::infer_private_method_view_with_bindings`, and run a bounded Kleene fixed-point so callers
 //!   get automatic split-borrow ergonomics without writing explicit view annotations.
 
 use blaze_own::Alloc;
@@ -16,7 +16,8 @@ use blaze_typeck as tc;
 use blaze_typeck::{FieldView, ItemKey, Mutbl, PNode};
 
 use super::super::body::lower_member;
-use super::super::check::{Records, check_body};
+use super::super::body_reads::check_body_keyed;
+use super::super::check::Records;
 use super::super::source::NamesSource;
 use super::super::spell::Spelling;
 use crate::guarded::{Covariant, dedup_sorted_by, guard};
@@ -217,7 +218,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
             continue;
         };
         let scope = body.scope(&spell);
-        let Ok(done) = check_body(r, &body, &scope) else {
+        let Ok((done, report)) = check_body_keyed(r, &body, &scope, None, None, None) else {
             with alloc = alloc {
                 summaries.0.push(NodeSummary {
                     key: method_key,
@@ -243,7 +244,8 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
         }
 
         let bview = body.typeck.view(r.store.tys.view());
-        let inf = tc::infer_private_method_view(&bview, &done, alloc);
+        let bindings: &[tc::CallArgBinding] = report.as_ref().map_or(&[], |report| report.bindings.as_slice());
+        let inf = tc::infer_private_method_view_with_bindings(&bview, &done, bindings, alloc);
 
         // Queue any transitive private inherent callees on the SAME struct.
         for &(callee_k, param_idx) in &inf.callee_uses {

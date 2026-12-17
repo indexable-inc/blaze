@@ -263,7 +263,8 @@ impl Machine<'_, '_, '_, '_> {
         let output = PrefixEntryPoint::Expr.parse(tokens);
 
         let base = self.open_container();
-        crate::body::feed::feed_words(self, &output, &ranges, None);
+        let item = crate::body::ItemWords { words: &words, ranges: &ranges };
+        crate::body::feed::feed_words(self, &output, item, None);
         let expr = self.vals.0.get(base..).and_then(|vals| vals.iter().rev().find(|v| v.v == V::Expr)).map(|v| ExprId(v.id));
         self.close_container(base);
         let expr = expr.ok_or(Why::NonStringTemplate)?;
