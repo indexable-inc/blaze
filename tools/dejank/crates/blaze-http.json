@@ -1,8 +1,8 @@
 {
   "crate": "blaze-http",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3982,
+  "wave": 3,
+  "last_pr": 4057,
   "fixed": [
     {
       "pr": 3913,
@@ -66,18 +66,45 @@
         "crates/blaze-http/src/h3/tests/requests.rs",
         "crates/blaze-http/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate 26 production panic ops, 63 unchecked indexing sites, and unbounded queues across HTTP/1.1, proxy, and HTTP/3/QPACK",
+      "mechanism": "Replaced all 26 explicit panic operations and 63 unchecked indexing/slicing sites across client, driver, mailbox, pool, proxy, gzip, TLS/roots, and H3/QPACK/Huffman/WebTransport with checked bounds, typed driver failures, UTF-8-safe QUIC close-reason truncation, UDP batch validation, bounded request/inbox/response queues, and strict timer-tag binding; verified #![forbid(unsafe_code)], 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/request.rs",
+        "crates/blaze-http/src/h3/varint.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/pool.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/roots.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47), #3957 (H79), and #3982 (H123)."
+    "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47), #3957 (H79), #3982 (H123), and #4057 (H189)."
   },
   "conclusions": [
     "HTTP/1.1 client offers http/1.1 ALPN, rejects protocol mismatch before releasing requests, and requires authenticated TLS close_notify for close-delimited HTTPS responses (#3957).",
     "Persisted HTTP/3 resumption tickets bind server name and trust policy hash (H3T1), preventing cross-policy certificate-check bypass on resumption (#3957).",
     "HTTP/3, HTTP/2, and HTTP/1.1 reject duplicate singleton headers (Content-Length, Content-Range, ETag, Host, Location, Range), forbidden trailer fields, trailer ETag replacement, and nonempty 205 bodies before delivery (#3982).",
-    "Zero open P0/P1 issues remain after Wave-2 protocol hardening (#3913), (tls, quic, http) seam audit (#3957), and H1/H2/H3 singleton-header & trailer parity audit (#3982)."
+    "All 21 production modules hold zero explicit panics, zero unchecked indexing/slicing, bounded driver/request/inbox/response queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
   ]
 }

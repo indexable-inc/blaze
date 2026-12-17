@@ -42,7 +42,7 @@
 //!      by its address (`socks4://`, `socks5://`); the connection's [`Io::Connect`] follows.
 //!    - [`Io::Send`]: write all of the bytes, then [`Completion::Sent`] or
 //!      [`Completion::Broken`]. At most one send per connection is in flight.
-//!    - [`Io::Recv`]: read what the peer sent, up to any amount the driver picks ([`driver`]
+//!    - [`Io::Recv`]: read what the peer sent, up to [`WINDOW`] bytes per completion ([`driver`]
 //!      reads at most [`driver::RECV_MOST`]), then [`Client::received`] with the bytes lent
 //!      (empty when the peer closed) or [`Completion::Broken`]. At most one receive per connection is
 //!      in flight. The core keeps one asked of every idle connection, so it hears when a
@@ -70,6 +70,9 @@
 //! [`proxy_env`] the proxy variables, the same way.
 //!
 //! # Memory
+//!
+//! A queued HTTP/1.1 request (head and body combined) is limited to 64 MiB. TLS drains
+//! the encrypted request in batches of at most [`WINDOW`] bytes per send.
 //!
 //! Everything the core keeps or hands out is in the allocator its [`Config`] names
 //! ([`Config::alloc`], a `SharedAlloc`: the client crosses to its driver's thread), never the
@@ -123,6 +126,26 @@ pub(crate) enum NetDone {
     Fired,
     Failed(blaze_core::IoError),
     Other(blaze_core::Done),
+}
+
+/// Batch::each slices consecutive runs and chunks each by its segment size.
+/// Validate the entire layout against the slots requested before delivering any bytes.
+fn check_batch(batch: &blaze_core::dgram::Batch, slots: blaze_core::dgram::Slots) -> Option<()> {
+    if batch.heads.len() > usize::from(slots.most) {
+        return None;
+    }
+    let mut remaining = batch.bytes.as_slice();
+    for head in &batch.heads {
+        if head.len > slots.size || (head.len != 0 && head.segment == 0) {
+            return None;
+        }
+        let Ok(len) = usize::try_from(head.len) else { return None };
+        if usize::try_from(head.segment).is_err() {
+            return None;
+        }
+        remaining = remaining.get(len..)?;
+    }
+    remaining.is_empty().then_some(())
 }
 
 impl NetDone {

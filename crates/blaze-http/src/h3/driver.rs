@@ -74,7 +74,7 @@ use blaze_own::{Arc, BTreeMap, SharedAlloc, String, Vec, VecDeque, format_in};
 
 use super::{
     ClientConfig, Closed, Direction, Endpoint, Error, Event, Identity, ServerConfig, SessionId,
-    SessionRequest, Step, StreamRef, Transmit, Waited, Wire,
+    SessionRequest, Step, StreamRef, Transmit, Waited, Wire, endpoint, frame, qpack,
 };
 use crate::{NetDone, mailbox::{self, Latch, Setter, Unanswered}};
 
@@ -107,18 +107,29 @@ fn refused_by_peer(errno: Option<i32>) -> bool {
 /// How many runs one receive takes: each slot one run of up to [`RUN_MOST`] bytes, so a
 /// receive holds about a mebibyte, enough for a full congestion window's burst at a time.
 pub const RECV_SLOTS: usize = 16;
+const RECV_BYTES: usize = RECV_SLOTS * RUN_MOST;
 
-fn receive_slots() -> Slots {
-    Slots {
-        most: u16::try_from(RECV_SLOTS).expect("the receive slot count fits u16"),
-        size: u32::try_from(RUN_MOST).expect("a UDP run fits u32"),
-    }
+fn receive_slots<'a>(alloc: SharedAlloc<'a>) -> Result<Slots, Error<'a>> {
+    Ok(Slots {
+        most: u16::try_from(RECV_SLOTS)
+            .map_err(|_| error_in(alloc, None, Step::Config, format_args!("too many UDP slots")))?,
+        size: u32::try_from(RUN_MOST)
+            .map_err(|_| error_in(alloc, None, Step::Config, format_args!("UDP slot too large")))?,
+    })
+}
+
+fn check_batch<'a>(batch: &Batch, alloc: SharedAlloc<'a>) -> Result<(), Error<'a>> {
+    crate::check_batch(batch, receive_slots(alloc)?)
+        .ok_or_else(|| error_in(alloc, None, Step::Datagram, format_args!("invalid UDP receive batch")))
 }
 
 /// The most datagrams held for a session whose reader is behind.
 pub const DATAGRAMS_HELD: usize = 256;
 /// Completed streams and expired CONNECTs can outlive their QUIC credit in a queue.
 const ACCEPT_BACKLOG: usize = 256;
+/// Includes superseded timers that have yet to fire. Keep two slots for receive and timer.
+const MOST_EFFECTS: usize = 1024;
+const MOST_SPARE: usize = 8;
 /// How many tags one [`Loop`] names its effects with, from its base.
 pub const TAGS: u64 = 1 << 40;
 /// How long [`Driver::spawn`] waits for its thread to make its driver and bind its socket:
@@ -235,7 +246,7 @@ impl<'a> Loop<'a> {
         // A long-running loop can wrap its range while an older timer is still live.
         loop {
             let tag = self.base.wrapping_add(self.next);
-            self.next = (self.next + 1) % TAGS;
+            self.next = self.next.wrapping_add(1) % TAGS;
             if !self.flying.contains_key(&tag) {
                 self.flying.insert(tag, op);
                 return Tag(tag);
@@ -250,10 +261,16 @@ impl<'a> Loop<'a> {
         self.now = self.now.max(now);
         self.endpoint.advance_clock(self.now);
         self.transmit();
-        let can_receive = !self.receiving && self.failed.is_none();
+        let can_receive = !self.receiving && self.failed.is_none() && self.flying.len() < MOST_EFFECTS;
         if let Some((sock, _)) = self.sock.filter(|_| can_receive) {
-            let into = self.spare.pop().unwrap_or_else(|| Batch::with_capacity(RECV_SLOTS, RECV_SLOTS * RUN_MOST));
-            let slots = receive_slots();
+            let slots = match receive_slots(self.alloc) {
+                Ok(slots) => slots,
+                Err(error) => {
+                    self.failed = Some(error);
+                    return;
+                }
+            };
+            let into = self.spare.pop().unwrap_or_else(|| Batch::with_capacity(RECV_SLOTS, RECV_BYTES));
             let tag = self.tag(Op::Recv);
             self.effects.push(Effect::RecvFrom { sock, into, slots, tag });
             self.receiving = true;
@@ -271,7 +288,7 @@ impl<'a> Loop<'a> {
         if self.failed.is_some() {
             return;
         }
-        loop {
+        while self.flying.len() < MOST_EFFECTS.saturating_sub(2) {
             let mut batch = self.spare.pop().unwrap_or_default();
             batch.clear();
             let mut full = false;
@@ -282,7 +299,7 @@ impl<'a> Loop<'a> {
                 }
             }
             if batch.is_empty() {
-                self.spare.push(batch);
+                recycle(&mut self.spare, batch);
                 return;
             }
             let tag = self.tag(Op::Send);
@@ -294,6 +311,9 @@ impl<'a> Loop<'a> {
     }
 
     fn arm(&mut self) {
+        if self.failed.is_some() {
+            return;
+        }
         #[cfg(test)]
         if self.plant == Plant::NoDeadline {
             return;
@@ -302,9 +322,22 @@ impl<'a> Loop<'a> {
         if self.armed.is_some_and(|armed| armed <= due) {
             return;
         }
+        if self.flying.len() >= MOST_EFFECTS {
+            self.failed = Some(error_in(
+                self.alloc, None, Step::Session, format_args!("too many HTTP/3 effects in flight"),
+            ));
+            return;
+        }
         let tag = self.tag(Op::Timer { due });
         self.effects.push(Effect::Timer { after: due.saturating_sub(self.now), tag });
         self.armed = Some(due);
+    }
+}
+
+fn recycle(spare: &mut Vec<Batch, SharedAlloc<'_>>, mut batch: Batch) {
+    if spare.len() < MOST_SPARE {
+        batch.clear();
+        spare.push(batch);
     }
 }
 
@@ -317,14 +350,14 @@ fn pack(batch: &mut Batch, to: SocketAddr, bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > RUN_MOST {
         return false;
     }
-    let len = u32::try_from(bytes.len()).expect("the datagram is bounded by RUN_MOST");
+    let Ok(len) = u32::try_from(bytes.len()) else { return false };
     let mut joined = false;
     if let Some(run) = batch.heads.last_mut() {
         if let Some(total) = run.len.checked_add(len) {
             if run.peer == to
-                && run.len % run.segment == 0
+                && run.len.checked_rem(run.segment) == Some(0)
                 && len <= run.segment
-                && u64::from(total) <= RUN_MOST as u64
+                && usize::try_from(total).is_ok_and(|n| n <= RUN_MOST)
                 && run.datagrams() < SEGMENTS_MOST
             {
                 run.len = total;
@@ -355,11 +388,14 @@ impl Loop<'_> {
     pub fn complete(&mut self, completion: effects::Completion) {
         let effects::Completion { tag, done } = completion;
         let Some(op) = self.flying.remove(&tag.0) else {
-            panic!("blaze-http's HTTP/3 driver: {tag:?} names no effect of its in flight")
+            self.failed = Some(error_in(
+                self.alloc, None, Step::Session, format_args!("no HTTP/3 effect in flight for {tag:?}"),
+            ));
+            return;
         };
         #[cfg(test)]
         if matches!(op, Op::Recv) {
-            self.receives += 1;
+            self.receives = self.receives.saturating_add(1);
             if self.plant == (Plant::DropCompletion { nth: self.receives }) {
                 return;
             }
@@ -374,8 +410,12 @@ impl Loop<'_> {
                     format_args!("binding the UDP socket at {}: {error}", self.at),
                 ));
             }
-            (Op::Recv, NetDone::Datagrams(mut batch)) => {
+            (Op::Recv, NetDone::Datagrams(batch)) => {
                 self.receiving = false;
+                if let Err(error) = check_batch(&batch, self.alloc) {
+                    self.failed = Some(error);
+                    return;
+                }
                 for (head, bytes) in batch.each() {
                     // A datagram cut short is not a QUIC packet: it goes, as the network may
                     // drop it.
@@ -383,13 +423,11 @@ impl Loop<'_> {
                         self.endpoint.received(head.peer, bytes);
                     }
                 }
-                batch.clear();
-                self.spare.push(batch);
+                recycle(&mut self.spare, batch);
             }
-            (Op::Recv, NetDone::DatagramsFailed { mut batch, error }) => {
+            (Op::Recv, NetDone::DatagramsFailed { batch, error }) => {
                 self.receiving = false;
-                batch.clear();
-                self.spare.push(batch);
+                recycle(&mut self.spare, batch);
                 // An ICMP error a peer's datagram caused (macOS reports them on the next read):
                 // that peer's connection times out on its own; the next step receives again.
                 if !refused_by_peer(error.errno) {
@@ -401,14 +439,12 @@ impl Loop<'_> {
                     ));
                 }
             }
-            (Op::Send, NetDone::SentDatagrams(mut batch)) => {
-                batch.clear();
-                self.spare.push(batch);
+            (Op::Send, NetDone::SentDatagrams(batch)) => {
+                recycle(&mut self.spare, batch);
             }
-            (Op::Send, NetDone::DatagramsFailed { mut batch, .. }) => {
-                self.sends_failed += 1;
-                batch.clear();
-                self.spare.push(batch);
+            (Op::Send, NetDone::DatagramsFailed { batch, .. }) => {
+                self.sends_failed = self.sends_failed.saturating_add(1);
+                recycle(&mut self.spare, batch);
             }
             (Op::Timer { due }, NetDone::Fired) => {
                 if self.armed == Some(due) {
@@ -430,7 +466,10 @@ impl Loop<'_> {
                 | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Bound { .. }
                 | NetDone::Datagrams(_) | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. }
                 | NetDone::Failed(_))) => {
-                panic!("blaze-http's HTTP/3 driver: {op:?} completed with {done:?}, which blaze-core's effect never gives")
+                self.failed = Some(error_in(
+                    self.alloc, None, Step::Session,
+                    format_args!("{op:?} got unexpected completion {:?}", core::mem::discriminant(&done)),
+                ));
             }
         }
     }
@@ -704,12 +743,13 @@ impl Driver {
                 drop(ready_to);
                 let routes = Routes::new(Arc::clone(&inbox), incoming, alloc);
                 serve(&mut driver, core, &inbox, routes, alloc);
+                inbox.stop();
             })
             .map_err(|why| {
                 config_error(alloc, format_args!("starting the HTTP/3 driver's thread: {why}"))
             })?;
         // The thread's own bind ends by START_WAIT; the wait here is bounded by twice that.
-        let (inbox, local) = match mailbox::answer(BIND, &ready, START_WAIT * 2) {
+        let (inbox, local) = match mailbox::answer(BIND, &ready, START_WAIT.saturating_mul(2)) {
             Ok(Some(started)) => started?,
             Ok(None) => {
                 return Err(config_error(
@@ -741,6 +781,16 @@ impl Driver {
         within: Duration,
     ) -> Result<Session, AskError<Closed<'static>>> {
         let alloc = self.alloc;
+        // Limit the mailbox copy before the endpoint checks the full pseudo-field section.
+        if headers.len() > qpack::MOST_FIELDS || !u64::try_from(
+            headers.iter().fold(url.len(), |size, (name, value)| {
+                size.saturating_add(name.len()).saturating_add(value.len())
+            }),
+        ).is_ok_and(|size| size <= frame::MOST_FRAME) {
+            return Err(AskError::Failed(Closed::Failed(error_in(
+                alloc, Some(to), Step::Connect, format_args!("CONNECT fields exceed HTTP/3 limits"),
+            ))));
+        }
         let (reply, answered) = reply();
         let headers = Vec::from_iter_in(
             headers
@@ -772,7 +822,7 @@ impl Driver {
     /// a peer does not acknowledge them), or the driver stopped, or `within` passed.
     pub fn close(&self, code: u32, reason: &str, within: Duration) -> Result<(), Unanswered> {
         let (reply, answered) = reply();
-        let reason = String::from_str_in(reason, self.alloc);
+        let reason = String::from_str_in(frame::close_reason(reason), self.alloc);
         self.post(Message::CloseAll { code, reason, reply });
         mailbox::answer("the HTTP/3 driver's connections to close", &answered, within).map(|_| ())
     }
@@ -948,6 +998,11 @@ impl Session {
         within: Duration,
     ) -> Result<(), AskError<Error<'static>>> {
         let (peer, alloc) = (self.inner.peer, self.inner.alloc);
+        if bytes.len() > RUN_MOST {
+            return Err(AskError::Failed(error_in(
+                alloc, Some(peer), Step::Datagram, format_args!("datagram exceeds UDP run limit"),
+            )));
+        }
         let (reply, answered) = reply();
         let bytes = Vec::from_slice_in(bytes, alloc);
         self.inner.inbox.post(Message::Datagram { session: self.inner.id, bytes, reply });
@@ -958,7 +1013,7 @@ impl Session {
 
     /// Closes the session with `code` and `reason`.
     pub fn close(&self, code: u32, reason: &str) {
-        let reason = String::from_str_in(reason, self.inner.alloc);
+        let reason = String::from_str_in(frame::close_reason(reason), self.inner.alloc);
         self.inner.inbox.post(Message::Close { session: self.inner.id, code, reason });
     }
 }
@@ -992,6 +1047,11 @@ impl SendStream {
         }
         if bytes.is_empty() {
             return Ok(());
+        }
+        if bytes.len() > endpoint::MOST_SEND {
+            return Err(StreamError::Refused(error_in(
+                self.alloc, None, Step::Stream, format_args!("stream write exceeds send buffer limit"),
+            )));
         }
         let (reply, answered) = reply();
         let bytes = Vec::from_slice_in(bytes, self.alloc);
@@ -1053,10 +1113,14 @@ impl RecvStream {
         // Each pass either hands out bytes, or takes the next piece; a piece that is data has
         // bytes, so the second pass hands them out.
         loop {
-            if self.at < self.piece.len() {
-                let n = out.len().min(self.piece.len() - self.at);
-                out[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
-                self.at += n;
+            let remaining = self.piece.get(self.at..).ok_or(StreamError::Gone)?;
+            if !remaining.is_empty() {
+                let n = out.len().min(remaining.len());
+                let next = self.at.checked_add(n).ok_or(StreamError::Gone)?;
+                let source = remaining.get(..n).ok_or(StreamError::Gone)?;
+                let target = out.get_mut(..n).ok_or(StreamError::Gone)?;
+                target.copy_from_slice(source);
+                self.at = next;
                 if self.at == self.piece.len() {
                     let bytes = self.piece.len();
                     self.piece.clear();
@@ -1167,14 +1231,29 @@ fn serve(
         let now = driver.now();
         core.endpoint().advance_clock(now);
         inbox.take(&mut messages);
+        if inbox.overloaded() {
+            routes.fail_all(&error_in(alloc, None, Step::Session, format_args!("HTTP/3 inbox full")));
+            return;
+        }
         for message in messages.drain(..) {
             if matches!(message, Message::Quit) {
                 return;
             }
+            if matches!(message, Message::CloseAll { .. }) && routes.closing.len() >= mailbox::INBOX_LIMIT {
+                routes.fail_all(&error_in(alloc, None, Step::Session, format_args!("close backlog full")));
+                return;
+            }
             routes.ask(core.endpoint(), message);
         }
-        routes.events(core.endpoint());
+        if let Err(error) = routes.events(core.endpoint()) {
+            routes.fail_all(&error);
+            return;
+        }
         core.step(now, &mut effects);
+        if let Some(error) = core.failed() {
+            routes.fail_all(error);
+            return;
+        }
         if !routes.closing.is_empty() && core.endpoint().all_closed() {
             for closed in routes.closing.drain(..) {
                 _ = closed.send(());
@@ -1220,6 +1299,12 @@ impl Routes {
     fn ask(&mut self, endpoint: &mut Endpoint<'static>, message: Message) {
         match message {
             Message::Connect { to, url, headers, reply } => {
+                if self.connects.len() >= endpoint::MOST_CONNECTIONS {
+                    _ = reply.send(Err(Closed::Failed(error_in(
+                        self.alloc, Some(to), Step::Connect, format_args!("too many pending connections"),
+                    ))));
+                    return;
+                }
                 let fields = Vec::from_iter_in(
                     headers.iter().map(|(n, v)| (n.as_str(), v.as_str())),
                     self.alloc,
@@ -1234,7 +1319,10 @@ impl Routes {
             Message::Accept { session, reply } => match endpoint.accept(session) {
                 Ok(()) => match self.session(endpoint, session) {
                     Some(handle) => _ = reply.send(Ok(handle)),
-                    None => _ = reply.send(Err(gone_session(self.alloc, endpoint, session))),
+                    None => {
+                        _ = endpoint.close(session, 0, "");
+                        _ = reply.send(Err(gone_session(self.alloc, endpoint, session)));
+                    }
                 },
                 Err(error) => _ = reply.send(Err(Closed::Failed(error))),
             },
@@ -1243,6 +1331,12 @@ impl Routes {
                 _ = endpoint.refuse(session, status);
             }
             Message::Open { session, open } => match self.sessions.get_mut(&session) {
+                Some(tx) if tx.opening.len() >= ACCEPT_BACKLOG => {
+                    open.fail(Closed::Failed(error_in(
+                        self.alloc, endpoint.peer(session.conn), Step::Stream,
+                        format_args!("too many pending stream opens"),
+                    )));
+                }
                 Some(tx) if tx.opening.is_empty() => {
                     tx.opening.push_back(open);
                     self.open(endpoint, session);
@@ -1298,6 +1392,9 @@ impl Routes {
     /// The handle of a session that just opened, and the loop's side of it; `None` when its
     /// connection is gone.
     fn session(&mut self, endpoint: &Endpoint<'static>, id: SessionId) -> Option<Session> {
+        if self.sessions.len() >= endpoint::MOST_CONNECTIONS {
+            return None;
+        }
         let alloc = self.alloc;
         let peer = endpoint.peer(id.conn)?;
         let (bi, bi_rx) = chan::bounded(ACCEPT_BACKLOG);
@@ -1322,6 +1419,9 @@ impl Routes {
     /// The handles of a stream, and the loop's side of it: a [`SendStream`] unless it is the
     /// peer's unidirectional one, a [`RecvStream`] unless it is this side's.
     fn stream(&mut self, stream: StreamRef, opener: Opener) -> (Option<SendStream>, Option<RecvStream>) {
+        if self.streams.len() >= endpoint::MOST_CONNECTIONS.saturating_mul(endpoint::MOST_STREAMS) {
+            return (None, None);
+        }
         let (sends, receives) = match (stream.direction(), opener) {
             (Direction::Bi, Opener::Here | Opener::Peer) => (true, true),
             (Direction::Uni, Opener::Here) => (true, false),
@@ -1336,8 +1436,8 @@ impl Routes {
             SendStream { stream, inbox, stopped: stopped_rx, done: false, alloc }
         });
         let recv = receives.then(|| {
-            // Bounded by the stream's flow-control window: the peer sends no more than the
-            // reader's `Consumed` lets it.
+            // Grow on demand instead of preallocating WINDOW one-byte pieces per stream.
+            // The sole producer in events checks the piece count before every data send.
             let (pieces, pieces_rx) = chan::unbounded();
             tx.pieces = Some(pieces);
             let inbox = Arc::clone(&self.inbox);
@@ -1360,7 +1460,14 @@ impl Routes {
                     (Opening::Uni(reply), (Some(send), Some(_) | None)) => _ = reply.send(Ok(send)),
                     (open @ Opening::Bi(_), (Some(_), None))
                     | (open @ (Opening::Bi(_) | Opening::Uni(_)), (None, Some(_) | None)) => {
-                        open.fail(driver_gone(self.alloc, None))
+                        _ = endpoint.reset(stream, 0);
+                        if stream.direction() == Direction::Bi {
+                            _ = endpoint.stop(stream, 0);
+                        }
+                        open.fail(Closed::Failed(error_in(
+                            self.alloc, endpoint.peer(stream.conn), Step::Stream,
+                            format_args!("no handles available for stream {}", stream.stream),
+                        )));
                     }
                 },
                 Ok(None) => {
@@ -1389,7 +1496,7 @@ impl Routes {
     }
 
     /// Hands each of the endpoint's events to the handle it is for.
-    fn events(&mut self, endpoint: &mut Endpoint<'static>) {
+    fn events(&mut self, endpoint: &mut Endpoint<'static>) -> Result<(), Error<'static>> {
         while let Some(event) = endpoint.next_event() {
             match event {
                 Event::SessionRequest { session, request } => {
@@ -1411,7 +1518,10 @@ impl Routes {
                                 // handed back closes it as it drops).
                             }
                         }
-                        None => _ = endpoint.close(session, 0, ""),
+                        None => {
+                            _ = endpoint.close(session, 0, "");
+                            _ = reply.send(Err(gone_session(self.alloc, endpoint, session)));
+                        }
                     }
                 }
                 Event::SessionClosed { session, closed } => {
@@ -1444,12 +1554,24 @@ impl Routes {
                                 error.into_inner().stop(0);
                             }
                         }
-                        (Some(_), None) | (None, None) => unreachable!("peer streams always receive"),
+                        (Some(_), None) | (None, None) => {
+                            return Err(error_in(
+                                self.alloc, endpoint.peer(stream.conn), Step::Stream,
+                                format_args!("peer stream {} has no receiver", stream.stream),
+                            ));
+                        }
                     }
                 }
                 Event::StreamData { stream, bytes } => {
                     let len = bytes.len();
-                    let taken = self.streams.get(&stream).and_then(|it| it.pieces.as_ref()).is_some_and(|it| it.send(Piece::Data(bytes)).is_ok());
+                    let pieces = self.streams.get(&stream).and_then(|it| it.pieces.as_ref());
+                    if len == 0 || len > super::WINDOW || pieces.is_some_and(|it| it.len() >= super::WINDOW) {
+                        return Err(error_in(
+                            self.alloc, endpoint.peer(stream.conn), Step::Stream,
+                            format_args!("invalid receive window on stream {}", stream.stream),
+                        ));
+                    }
+                    let taken = pieces.is_some_and(|it| it.try_send(Piece::Data(bytes)).is_ok());
                     if !taken {
                         // No reader: its drop stops the stream, and what came meanwhile is let go.
                         endpoint.consumed(stream, len);
@@ -1493,11 +1615,15 @@ impl Routes {
                 // The handles keep no tickets: a process that resumes sessions runs its
                 // Endpoint in a loop of its own and keeps them (blaze-remote's HTTP/3 reads).
                 Event::Ticket { .. } => {}
-                event @ (Event::Request { .. } | Event::ResponseHead { .. } | Event::ResponseData { .. } | Event::RequestEnded { .. }) => {
-                    panic!("blaze-http's HTTP/3 driver: {event:?} of a plain request, which its handles never ask and its servers never take (Driver::spawn refuses one that would)")
+                Event::Request { .. } | Event::ResponseHead { .. } | Event::ResponseData { .. } | Event::RequestEnded { .. } => {
+                    return Err(error_in(
+                        self.alloc, None, Step::Request,
+                        format_args!("plain HTTP/3 request event on a WebTransport driver"),
+                    ));
                 }
             }
         }
+        Ok(())
     }
 
     fn recv_end(&mut self, stream: StreamRef, piece: Piece) {
@@ -1538,6 +1664,8 @@ enum WireOp {
 /// handles' thread hops: one `sendmmsg`/`sendmsg_x` per wait, one receive per wake.
 pub struct Wired<'a, D: effects::Driver> {
     driver: D,
+    alloc: SharedAlloc<'a>,
+    failed: Option<Error<'a>>,
     epoch: Instant,
     sock: Dgram,
     local: SocketAddr,
@@ -1592,6 +1720,12 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
         // last; past it the bind is said stuck.
         let (sock, local) = loop {
             driver.poll(&mut done, until);
+            if done.len() > 2 || done.iter().any(|it| it.tag.0 > 1)
+                || done.iter().any(|it| it.tag == Tag(1) && !matches!(&it.done, effects::Done::Fired))
+                || (done.len() == 2 && done.first().map(|it| it.tag) == done.last().map(|it| it.tag))
+            {
+                return Err(config_error(alloc, format_args!("unexpected UDP bind completions")));
+            }
             if let Some(at_bind) = done.iter().position(|it| it.tag == Tag(0)) {
                 match crate::NetDone::classify(done.swap_remove(at_bind).done) {
                     NetDone::Bound { sock, local } => break (sock, local),
@@ -1606,7 +1740,9 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
                         | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Fired
                         | NetDone::Datagrams(_) | NetDone::SentDatagrams(_)
                         | NetDone::DatagramsFailed { .. }) => {
-                        panic!("blaze-http's HTTP/3 wire: a bind completed with {other:?}, which blaze-core's effect never gives")
+                        return Err(config_error(alloc, format_args!(
+                            "unexpected UDP bind completion {:?}", core::mem::discriminant(&other),
+                        )));
                     }
                 }
             }
@@ -1625,6 +1761,8 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
         done.clear();
         Ok(Wired {
             driver,
+            alloc,
+            failed: None,
             epoch,
             sock,
             local,
@@ -1644,6 +1782,12 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
         self.local
     }
 
+    /// A terminal socket or effect error. Wire has no failure variant, so after
+    /// failure a finite wait only runs its timer and sends are dropped.
+    pub fn failed(&self) -> Option<&Error<'a>> {
+        self.failed.as_ref()
+    }
+
     fn tag(&mut self, op: WireOp) -> Tag {
         while self.flying.contains_key(&self.next) {
             self.next = self.next.wrapping_add(1);
@@ -1659,15 +1803,15 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
         if self.out.is_empty() {
             return;
         }
+        if self.flying.len() >= MOST_EFFECTS.saturating_sub(2) {
+            // Datagram loss is allowed. Leave space for a receive and a timer.
+            self.out.clear();
+            return;
+        }
         let next = self.spare.pop().unwrap_or_default();
         let batch = core::mem::replace(&mut self.out, next);
         let tag = self.tag(WireOp::Send);
         self.effects.push(Effect::SendTo { sock: self.sock, batch, tag });
-    }
-
-    fn recycle(&mut self, mut batch: Batch) {
-        batch.clear();
-        self.spare.push(batch);
     }
 }
 
@@ -1681,7 +1825,7 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
     }
 
     fn send(&mut self, transmit: Transmit) {
-        if pack(&mut self.out, transmit.to, &transmit.bytes) {
+        if self.failed.is_none() && pack(&mut self.out, transmit.to, &transmit.bytes) {
             self.flush();
             self.driver.submit(&mut self.effects);
         }
@@ -1692,14 +1836,29 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
         // Bounded: each pass polls to `until` at most, and the timer armed at it ends that
         // poll; the loop ends at the first datagrams, or once `until` has passed.
         loop {
-            if !self.receiving {
-                let into = self.spare.pop().unwrap_or_else(|| Batch::with_capacity(RECV_SLOTS, RECV_SLOTS * RUN_MOST));
-                let slots = receive_slots();
+            if self.failed.is_some() && until == Duration::MAX {
+                return Waited::Deadline;
+            }
+            if self.failed.is_none() && !self.receiving && self.flying.len() < MOST_EFFECTS {
+                let slots = match receive_slots(self.alloc) {
+                    Ok(slots) => slots,
+                    Err(error) => {
+                        self.failed = Some(error);
+                        continue;
+                    }
+                };
+                let into = self.spare.pop().unwrap_or_else(|| Batch::with_capacity(RECV_SLOTS, RECV_BYTES));
                 let tag = self.tag(WireOp::Recv);
                 self.effects.push(Effect::RecvFrom { sock: self.sock, into, slots, tag });
                 self.receiving = true;
             }
             if self.armed.is_none_or(|armed| armed > until) && until != Duration::MAX {
+                if self.flying.len() >= MOST_EFFECTS {
+                    self.failed = Some(error_in(
+                        self.alloc, None, Step::Session, format_args!("too many HTTP/3 effects in flight"),
+                    ));
+                    return Waited::Deadline;
+                }
                 let tag = self.tag(WireOp::Timer { due: until });
                 self.effects.push(Effect::Timer { after: until.saturating_sub(self.driver.now()), tag });
                 self.armed = Some(until);
@@ -1710,11 +1869,19 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
             let mut done = core::mem::take(&mut self.done);
             for completion in done.drain(..) {
                 let Some(op) = self.flying.remove(&completion.tag.0) else {
-                    panic!("blaze-http's HTTP/3 wire: {:?} names no effect of its in flight", completion.tag)
+                    self.failed = Some(error_in(
+                        self.alloc, None, Step::Session,
+                        format_args!("no HTTP/3 effect in flight for {:?}", completion.tag),
+                    ));
+                    continue;
                 };
                 match (op, crate::NetDone::classify(completion.done)) {
                     (WireOp::Recv, NetDone::Datagrams(batch)) => {
                         self.receiving = false;
+                        if let Err(error) = check_batch(&batch, self.alloc) {
+                            self.failed = Some(error);
+                            continue;
+                        }
                         for (head, bytes) in batch.each() {
                             // A datagram cut short is not a QUIC packet: it goes, as the
                             // network may drop it.
@@ -1723,20 +1890,23 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                                 came = true;
                             }
                         }
-                        self.recycle(batch);
+                        recycle(&mut self.spare, batch);
                     }
                     (WireOp::Recv, NetDone::DatagramsFailed { batch, error }) => {
                         self.receiving = false;
-                        self.recycle(batch);
+                        recycle(&mut self.spare, batch);
                         // An ICMP error a peer's datagram caused: that peer's connection times
                         // out on its own, and the next pass receives again. Any other is the
-                        // socket's, which `Wire` has no error to say with: loud, never quiet.
+                        // socket's, recorded for Wired::failed.
                         if !refused_by_peer(error.errno) {
-                            panic!("blaze-http's HTTP/3 wire: the UDP socket at {} failed: {error}", self.local);
+                            self.failed = Some(error_in(
+                                self.alloc, None, Step::Datagram,
+                                format_args!("the UDP socket at {} failed: {error}", self.local),
+                            ));
                         }
                     }
                     // A send that failed is dropped, as the network may drop it: QUIC sends again.
-                    (WireOp::Send, NetDone::SentDatagrams(batch) | NetDone::DatagramsFailed { batch, .. }) => self.recycle(batch),
+                    (WireOp::Send, NetDone::SentDatagrams(batch) | NetDone::DatagramsFailed { batch, .. }) => recycle(&mut self.spare, batch),
                     (WireOp::Timer { due }, NetDone::Fired) => {
                         if self.armed == Some(due) {
                             self.armed = None;
@@ -1754,7 +1924,11 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                         | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
                         | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Failed(_))) => {
-                        panic!("blaze-http's HTTP/3 wire: {op:?} completed with {done:?}, which blaze-core's effect never gives")
+                        self.armed = None;
+                        self.failed = Some(error_in(
+                            self.alloc, None, Step::Session,
+                            format_args!("{op:?} got unexpected completion {:?}", core::mem::discriminant(&done)),
+                        ));
                     }
                 }
             }

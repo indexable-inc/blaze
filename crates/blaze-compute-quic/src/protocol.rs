@@ -583,7 +583,9 @@ pub(crate) fn verify_slice_response_planted<
             .map_err(|err| VerifyError::MalformedResponse(ProtocolError::AllocFailed(err)))?;
         let mut ids = LinearGuard::new(ids, |v| v.drop_with(alloc));
         for record in response.records.as_slice() {
-            ids.push(record.task_id);
+            ids.try_push(record.task_id).map_err(|refused| {
+                VerifyError::MalformedResponse(ProtocolError::AllocFailed(refused.why))
+            })?;
         }
         ids.sort_unstable();
         let mut last = None;
@@ -1037,9 +1039,8 @@ impl<'a> ByteReader<'a> {
     #[inline]
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
         let slice = self.read_slice(N)?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        Ok(out)
+        <[u8; N]>::try_from(slice)
+            .map_err(|_| ProtocolError::Truncated { needed: N, remaining: slice.len() })
     }
 
     #[inline]
@@ -1060,13 +1061,11 @@ impl<'a> ByteReader<'a> {
     #[inline]
     fn require_remaining(&self, needed: usize) -> Result<(), ProtocolError> {
         let remaining = self.remaining();
-        if needed > remaining {
-            return Err(ProtocolError::Truncated { needed, remaining });
+        match remaining.checked_sub(needed) {
+            None => Err(ProtocolError::Truncated { needed, remaining }),
+            Some(0) => Ok(()),
+            Some(count) => Err(ProtocolError::TrailingBytes { count }),
         }
-        if needed < remaining {
-            return Err(ProtocolError::TrailingBytes { count: remaining - needed });
-        }
-        Ok(())
     }
 }
 

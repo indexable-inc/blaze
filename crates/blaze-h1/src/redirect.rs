@@ -83,7 +83,7 @@ impl Follow {
         if !self.policy.cross_origin && (change || !source.same(destination)) {
             return Err(Why::RedirectOrigin);
         }
-        self.hops += 1;
+        self.hops = self.hops.checked_add(1).ok_or(Why::RedirectsOver { most: self.policy.most })?;
         Ok(Some(hop))
     }
 }
@@ -100,8 +100,8 @@ fn parse<'a>(from: Origin<'a>, location: &'a [u8]) -> Result<Hop<'a>, Why> {
         None => text.split_once("://").ok_or(Why::Location)?,
     };
     let end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let target = match &rest[end..] {
+    let authority = rest.get(..end).ok_or(Why::Location)?;
+    let target = match rest.get(end..).ok_or(Why::Location)? {
         "" => "/",
         t if t.starts_with('?') => return Err(Why::Location),
         t => t,
@@ -148,7 +148,8 @@ pub(crate) fn endpoint<'a>(origin: Origin<'a>) -> Option<Endpoint<'a>> {
         };
         (Host::V6(address), suffix)
     } else {
-        let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        let end = authority.find(':').unwrap_or(authority.len());
+        let (host, suffix) = (authority.get(..end)?, authority.get(end..)?);
         let name = host.strip_suffix('.').unwrap_or(host);
         if name.split('.').any(|label| {
             label.is_empty() || label.starts_with('-') || label.ends_with('-')

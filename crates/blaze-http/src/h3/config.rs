@@ -142,14 +142,15 @@ impl fmt::Debug for Tickets<'_> {
 }
 
 /// Pushes `value` onto `into`, dropping the oldest entry when full.
-fn push_evicting<T, const N: usize>(into: &mut FixedVec<T, N>, value: T) -> usize {
+fn push_evicting<T, const N: usize>(into: &mut FixedVec<T, N>, value: T) -> Option<&mut T> {
     if into.is_full() {
+        into.first()?;
         into.remove_shift(0);
     }
     if into.push(value).is_err() {
-        panic!("h3's ticket store: a table refused a push after its oldest entry was dropped");
+        return None;
     }
-    into.len() - 1
+    into.as_mut_slice().last_mut()
 }
 
 impl<'a> Tickets<'a> {
@@ -183,15 +184,17 @@ impl<'a> Tickets<'a> {
         server_name: &str,
         value: OwnBox<QuicTicketData, SharedAlloc<'a>>,
         alloc: SharedAlloc<'a>,
-    ) {
-        let at = match self.by_server.iter().position(|it| it.server.as_str() == server_name) {
-            Some(at) => at,
+    ) -> Option<()> {
+        let at = self.by_server.iter().position(|it| it.server.as_str() == server_name);
+        let kept = match at {
+            Some(at) => self.by_server.as_mut_slice().get_mut(at)?,
             None => push_evicting(
                 &mut self.by_server,
                 Kept { server: String::from_str_in(server_name, alloc), values: FixedVec::new() },
-            ),
+            )?,
         };
-        push_evicting(&mut self.by_server[at].values, value);
+        push_evicting(&mut kept.values, value)?;
+        Some(())
     }
 
     /// Keep a freshly received `QuicTicketData` from `server_name` and serialize it into a
@@ -202,19 +205,25 @@ impl<'a> Tickets<'a> {
         value: OwnBox<QuicTicketData, SharedAlloc<'a>>,
         alloc: SharedAlloc<'a>,
     ) -> Option<Ticket<'a>> {
+        if ServerName::try_from_str(server_name).is_err() {
+            return None;
+        }
         let mut raw = [0u8; MAX_SERIALIZED_TICKET_LEN];
         let n = value.encode(&mut raw)?;
-        let mut bytes = Vec::with_capacity_in(4 + 32 + n, alloc);
+        let encoded = raw.get(..n)?;
+        let context = self.context(server_name);
+        let size = b"H3T1".len().checked_add(context.len())?.checked_add(encoded.len())?;
+        let mut bytes = Vec::with_capacity_in(size, alloc);
         bytes.extend_from_slice(b"H3T1");
-        bytes.extend_from_slice(&self.context(server_name));
-        bytes.extend_from_slice(&raw[..n]);
+        bytes.extend_from_slice(&context);
+        bytes.extend_from_slice(encoded);
         let ticket = Ticket {
             server_name: String::from_str_in(server_name, alloc),
             issued_unix_s: value.issued_unix_s,
             lifetime_s: value.lifetime_s,
             bytes,
         };
-        self.keep(server_name, value, alloc);
+        self.keep(server_name, value, alloc)?;
         Some(ticket)
     }
 
@@ -224,17 +233,21 @@ impl<'a> Tickets<'a> {
             return Err(config_error(
                 alloc,
                 format_args!(
-                    "the ticket kept for {} is not a valid TLS server name",
-                    ticket.server_name
+                    "the ticket's {}-byte TLS server name is invalid",
+                    ticket.server_name.len()
                 ),
             ));
         }
         let bytes = ticket.bytes.as_slice();
-        let (context, raw) = match bytes.strip_prefix(b"H3T1") {
-            Some(rest) if rest.len() >= 32 => rest.split_at(32),
-            Some(_) => return Err(config_error(alloc, format_args!("truncated HTTP/3 ticket context"))),
-            None => (&[][..], bytes),
+        let (context, raw): (&[u8], &[u8]) = match bytes.strip_prefix(b"H3T1") {
+            Some(rest) => rest.split_at_checked(32).ok_or_else(|| {
+                config_error(alloc, format_args!("truncated HTTP/3 ticket context"))
+            })?,
+            None => (&[], bytes),
         };
+        if raw.len() > MAX_SERIALIZED_TICKET_LEN {
+            return Err(config_error(alloc, format_args!("oversized HTTP/3 ticket")));
+        }
         let value = QuicTicketData::decode(raw).ok_or_else(|| {
             config_error(
                 alloc,
@@ -255,8 +268,9 @@ impl<'a> Tickets<'a> {
         }
         // Legacy tickets have no context. Treat them and tickets for a
         // different server or policy as expired, even for a 0-RTT request.
-        if context == &self.context(ticket.server_name.as_str())[..] {
-            self.keep(ticket.server_name.as_str(), OwnBox::new_in(value, alloc), alloc);
+        if context == self.context(ticket.server_name.as_str()).as_slice() {
+            self.keep(ticket.server_name.as_str(), OwnBox::new_in(value, alloc), alloc)
+                .ok_or_else(|| config_error(alloc, format_args!("HTTP/3 ticket store is full")))?;
         }
         Ok(())
     }
@@ -264,8 +278,9 @@ impl<'a> Tickets<'a> {
     /// Take the newest ticket for `server_name` (single-use per RFC 8446).
     pub(crate) fn take(&mut self, server_name: &str) -> Option<OwnBox<QuicTicketData, SharedAlloc<'a>>> {
         let at = self.by_server.iter().position(|it| it.server.as_str() == server_name)?;
-        let value = self.by_server[at].values.pop();
-        if self.by_server[at].values.is_empty() {
+        let kept = self.by_server.as_mut_slice().get_mut(at)?;
+        let value = kept.values.pop();
+        if kept.values.is_empty() {
             self.by_server.remove_shift(at);
         }
         value
@@ -555,15 +570,21 @@ mod der {
             (usize::from(first), rest)
         } else {
             let n = usize::from(first & 0x7f);
-            if n == 0 || n > 4 || rest.len() < n || rest[0] == 0 || (n == 1 && rest[0] < 128) {
+            if !(1..=4).contains(&n) {
                 return Err(DerWhy::LengthForm);
             }
-            (rest[..n].iter().fold(0usize, |acc, it| (acc << 8) | usize::from(*it)), &rest[n..])
+            let (encoded, tail) = rest.split_at_checked(n).ok_or(DerWhy::LengthForm)?;
+            let lead = *encoded.first().ok_or(DerWhy::LengthForm)?;
+            if lead == 0 || (n == 1 && lead < 128) {
+                return Err(DerWhy::LengthForm);
+            }
+            let len = encoded.iter().try_fold(0usize, |acc, byte| {
+                acc.checked_mul(256)?.checked_add(usize::from(*byte))
+            }).ok_or(DerWhy::LengthForm)?;
+            (len, tail)
         };
-        if rest.len() < len {
-            return Err(DerWhy::PastParent);
-        }
-        Ok((tag, &rest[..len], &rest[len..]))
+        let (contents, tail) = rest.split_at_checked(len).ok_or(DerWhy::PastParent)?;
+        Ok((tag, contents, tail))
     }
 
     fn expect(bytes: &[u8], tag: u8, part: DerPart) -> Result<(&[u8], &[u8]), DerWhy> {
@@ -612,30 +633,33 @@ mod der {
 
     /// A UTCTime or GeneralizedTime, `Z` only, as Unix seconds.
     fn time(tag: u8, text: &[u8]) -> Result<u64, DerWhy> {
-        let digits = |range: core::ops::Range<usize>| -> Result<u64, DerWhy> {
-            let part = text.get(range).ok_or(DerWhy::TimeCut)?;
+        let digits = |part: &[u8]| -> Result<u64, DerWhy> {
             part.iter().try_fold(0u64, |acc, it| {
-                if it.is_ascii_digit() {
-                    Ok(acc * 10 + u64::from(it - b'0'))
-                } else {
-                    Err(DerWhy::TimeNonDigit)
-                }
+                let digit = it.checked_sub(b'0').filter(|d| *d < 10).ok_or(DerWhy::TimeNonDigit)?;
+                acc.checked_mul(10)
+                    .and_then(|n| n.checked_add(u64::from(digit)))
+                    .ok_or(DerWhy::TimeRange)
             })
         };
-        let (year, at) = match tag {
+        let (year, rest) = match tag {
             UTC_TIME => {
-                let yy = digits(0..2)?;
-                (if yy < 50 { 2000 + yy } else { 1900 + yy }, 2)
+                let (prefix, rest) = text.split_at_checked(2).ok_or(DerWhy::TimeCut)?;
+                let yy = digits(prefix)?;
+                (yy.checked_add(if yy < 50 { 2000 } else { 1900 }).ok_or(DerWhy::TimeRange)?, rest)
             }
-            GENERALIZED_TIME => (digits(0..4)?, 4),
+            GENERALIZED_TIME => {
+                let (prefix, rest) = text.split_at_checked(4).ok_or(DerWhy::TimeCut)?;
+                (digits(prefix)?, rest)
+            }
             _ => return Err(DerWhy::TimeKind),
         };
-        if text.len() != at + 11 || text[at + 10] != b'Z' {
+        if rest.len() != 11 || rest.last() != Some(&b'Z') {
             return Err(DerWhy::TimeForm);
         }
-        let (month, day) = (digits(at..at + 2)?, digits(at + 2..at + 4)?);
-        let (hour, minute, second) =
-            (digits(at + 4..at + 6)?, digits(at + 6..at + 8)?, digits(at + 8..at + 10)?);
+        let mut fields = rest.chunks_exact(2);
+        let mut field = || digits(fields.next().ok_or(DerWhy::TimeCut)?);
+        let (month, day) = (field()?, field()?);
+        let (hour, minute, second) = (field()?, field()?, field()?);
         let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
         let days = match month {
             2 if leap => 29,
@@ -650,18 +674,26 @@ mod der {
         if year < 1970 {
             return Err(DerWhy::TimeBefore1970);
         }
-        Ok(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+        days_from_civil(year, month, day)
+            .and_then(|n| n.checked_mul(24)?.checked_add(hour))
+            .and_then(|n| n.checked_mul(60)?.checked_add(minute))
+            .and_then(|n| n.checked_mul(60)?.checked_add(second))
+            .ok_or(DerWhy::TimeRange)
     }
 
     /// Days from 1970-01-01 to the date, for years from 1970 (Howard Hinnant's algorithm).
-    fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
-        let y = if month <= 2 { year - 1 } else { year };
-        let era = y / 400;
-        let yoe = y - era * 400;
-        let mp = (month + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + day - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+    fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
+        let y = if month <= 2 { year.checked_sub(1)? } else { year };
+        let era = y.checked_div(400)?;
+        let yoe = y % 400;
+        let mp = month.checked_add(9)? % 12;
+        let month_start = mp.checked_mul(153)?.checked_add(2)?.checked_div(5)?;
+        let doy = month_start.checked_add(day)?.checked_sub(1)?;
+        let doe = yoe.checked_mul(365)?
+            .checked_add(yoe.checked_div(4)?)?
+            .checked_sub(yoe.checked_div(100)?)?
+            .checked_add(doy)?;
+        era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)
     }
 
     #[cfg(test)]

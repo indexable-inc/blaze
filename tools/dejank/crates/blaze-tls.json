@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3982,
+  "wave": 3,
+  "last_pr": 4057,
   "fixed": [
     {
       "pr": 3912,
@@ -45,19 +45,36 @@
       "files": [
         "tools/dejank/crates/blaze-tls.json"
       ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate 418 production direct indexing expressions, 6 panic/assert macros, and unchecked slice copies across TLS 1.3, QUIC keys, and X.509",
+      "mechanism": "Replaced all 418 direct indexing expressions, 6 panic/assertion macros, and unchecked slice copies across lib.rs, handshake.rs, record.rs, key_schedule.rs, quic_keys.rs, server.rs, and x509.rs with checked ranges, bounded HKDF expansion (<=255 blocks), bounded cert chains/reassembly, and checked DER/record/ticket arithmetic; verified #![forbid(unsafe_code)], 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-tls/src/handshake.rs",
+        "crates/blaze-tls/src/key_schedule.rs",
+        "crates/blaze-tls/src/lib.rs",
+        "crates/blaze-tls/src/quic_keys.rs",
+        "crates/blaze-tls/src/record.rs",
+        "crates/blaze-tls/src/server.rs",
+        "crates/blaze-tls/src/tests.rs",
+        "crates/blaze-tls/src/x509.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), and H123 (#3982)."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), H123 (#3982), and H189 (#4057)."
   },
   "conclusions": [
     "Handshake, HRR/PQ downgrade, RFC 8446 record-interleaving, X.509 EKU/DER, QUIC PSK binder, and RAII secret-zeroization invariants are hardened by construction (#3912).",
     "Cross-crate crypto seam verified (#3936): key_schedule.rs binds SHA-256 (blaze-sha256) and SHA-384 (blaze-ed25519::sha512) with 48-byte max digest bounds, delegates Finished checks to blaze-pqc::ct_eq_bytes, and delegates Ed25519 verification in handshake.rs/x509.rs to blaze-ed25519.",
     "RFC 9001 §5.8 QUIC v1 Retry Integrity Tag AES-128-GCM compute/verify, RFC 8446 alert preservation, and strict QUIC ALPN/extension validation are wired and tested (#3957).",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] with zero unsafe blocks and zero dependency on non-cryptographic blaze-rng (#3936, #3982).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening, crypto/network seam audits, and ledger sync (#3912, #3936, #3957, #3982)."
+    "All production TLS, QUIC key-schedule, and X.509 modules hold zero panics/asserts, zero direct indexing, bounded HKDF/reassembly/chain limits, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
   ]
 }

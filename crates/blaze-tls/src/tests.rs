@@ -1298,17 +1298,96 @@ mod record_tests {
     use crate::{ServerEntropy, TlsServerConfig, TlsServerConnection};
 
     #[test]
-    #[should_panic(expected = "HKDF-Expand-Label bounds exceeded")]
     fn oversized_hkdf_label_cannot_produce_a_secret() {
-        // The "tls13 " prefix brings the label to 256 bytes.
-        drop(derive_secret(HashAlgorithm::Sha256, &[1; 32], &[2; 250], &[]));
+        // The six-byte "tls13 " prefix counts toward the 255-byte limit.
+        let alg = HashAlgorithm::Sha256;
+        let valid = derive_secret(alg, &[1; 32], &[2; 249], &[]);
+        assert_eq!(valid.len(), alg.hash_len());
+        let oversized = derive_secret(alg, &[1; 32], &[2; 250], &[]);
+        assert!(oversized.as_bytes().is_empty());
     }
 
     #[test]
-    #[should_panic(expected = "HKDF-Expand-Label bounds exceeded")]
     fn oversized_ticket_nonce_cannot_produce_a_resumption_psk() {
+        let alg = HashAlgorithm::Sha384;
         let secret = SecretBytes::from_slice(&[1; 48]);
-        drop(crate::derive_resumption_psk(HashAlgorithm::Sha384, &secret, &[2; 256]));
+        let valid = crate::derive_resumption_psk(alg, &secret, &[2; 255]);
+        assert_eq!(valid.len(), alg.hash_len());
+        let oversized = crate::derive_resumption_psk(alg, &secret, &[2; 256]);
+        assert!(oversized.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn hkdf_expand_accepts_exactly_255_blocks_and_rejects_one_more_byte() {
+        use blaze_pqc::hmac::{HmacSha256Key, HmacSha384Key};
+        use crate::key_schedule::hkdf_expand;
+
+        let prk = [1; 48];
+        for alg in [HashAlgorithm::Sha256, HashAlgorithm::Sha384] {
+            let limit = 255 * alg.hash_len();
+            let mut out = std::vec![0xa5; limit + 1];
+            assert!(!hkdf_expand(alg, &prk, b"info", &mut out));
+            assert!(out.iter().all(|&byte| byte == 0xa5));
+
+            out.truncate(limit);
+            assert!(hkdf_expand(alg, &prk, b"info", &mut out));
+            let mut blocks = out.rchunks_exact(alg.hash_len());
+            let last = blocks.next().unwrap();
+            let prior = blocks.next().unwrap();
+            let parts: &[&[u8]] = &[prior, b"info", &[255]];
+            match alg {
+                HashAlgorithm::Sha256 => {
+                    assert_eq!(last, HmacSha256Key::new(&prk).sign_parts(parts).as_slice());
+                }
+                HashAlgorithm::Sha384 => {
+                    assert_eq!(last, HmacSha384Key::new(&prk).sign_parts(parts).as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hkdf_expand_label_matches_explicit_info_across_partial_blocks() {
+        use crate::key_schedule::{hkdf_expand, hkdf_expand_label};
+
+        let prk = [1; 48];
+        let info = b"\x00\x41\x0atls13 test\x03ctx";
+        for alg in [HashAlgorithm::Sha256, HashAlgorithm::Sha384] {
+            let mut expected = [0; 65];
+            let mut actual = [0xff; 65];
+            assert!(hkdf_expand(alg, &prk, info, &mut expected));
+            assert!(hkdf_expand_label(alg, &prk, b"test", b"ctx", &mut actual));
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_record_keys_fail_before_touching_buffers() {
+        for suite in [
+            CipherSuite::TlsAes128GcmSha256,
+            CipherSuite::TlsAes256GcmSha384,
+            CipherSuite::TlsChacha20Poly1305Sha256,
+        ] {
+            let short = &[1; 32][..suite.key_len() - 1];
+            let invalid = derive_secret(suite.hash_algorithm(), &[1; 48], &[2; 250], &[]);
+            for mut cipher in [
+                RecordCipher::from_raw(suite, short, [2; 12]),
+                RecordCipher::from_traffic_secret(suite, &invalid),
+            ] {
+                let mut out = [0xa5; 23];
+                assert_eq!(
+                    cipher.seal_record(ContentType::ApplicationData, b"x", 1, &mut out),
+                    Err(RecordError::DecryptionFailed)
+                );
+                assert_eq!(out, [0xa5; 23]);
+                let mut payload = [0x5a; 18];
+                assert_eq!(
+                    cipher.open_record([23, 3, 3, 0, 18], &mut payload, 1),
+                    Err(RecordError::DecryptionFailed)
+                );
+                assert_eq!(payload, [0x5a; 18]);
+            }
+        }
     }
 
     #[test]

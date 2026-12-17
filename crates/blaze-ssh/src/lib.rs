@@ -36,7 +36,10 @@ pub use proto::{FrameCodec, FrameError, FrameLimits, Message, RemoteCompletion, 
 use core::{fmt, ops::Deref};
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
+
+/// Maximum line size accepted by the config and known_hosts parsers.
+const MAX_LINE_BYTES: usize = 65_536;
 
 /// Owned SSH data. The cleanup callback accepts any grant lifetime so that messages
 /// remain covariant in their allocator borrow. Nested entries own their own guards.
@@ -90,6 +93,10 @@ impl<T: Eq> Eq for Guarded<'_, T> {}
 pub type Text<'a> = Guarded<'a, String>;
 
 impl<'a> Guarded<'a, String> {
+    fn try_from_str(value: &str) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
+        Ok(Self::guard(String::try_from_str(value)?))
+    }
+
     pub fn from_str(value: &str) -> Self using alloc: Alloc<'a> {
         Self::guard(String::from_str(value))
     }
@@ -101,6 +108,10 @@ pub type List<'a, T> = Guarded<'a, Vec<T>>;
 impl<'a, T> Guarded<'a, Vec<T>> {
     pub fn new() -> Self using alloc: Alloc<'a> {
         Self::guard(Vec::<T>::new())
+    }
+
+    fn try_push(&mut self, #[blaze::consumes] value: T) -> Result<(), AllocFailure> {
+        with alloc = self.alloc() { self.data_mut().try_push(value).map_err(|refused| refused.why) }
     }
 
     pub fn push(&mut self, #[blaze::consumes] value: T) {

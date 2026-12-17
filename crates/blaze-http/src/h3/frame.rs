@@ -85,16 +85,16 @@ const WT_LAST: u64 = WT_FIRST + 0xffff_ffff + 0xffff_ffff / 0x1e;
 /// draft's mapping, which skips HTTP/3's reserved (GREASE) codes.
 pub(crate) fn wt_to_h3(code: u32) -> u64 {
     let n = u64::from(code);
-    WT_FIRST + n + n / 0x1e
+    WT_FIRST.saturating_add(n).saturating_add(n.saturating_div(0x1e))
 }
 
 /// The WebTransport application code an HTTP/3 code carries, if it is one.
 pub(crate) fn h3_to_wt(code: u64) -> Option<u32> {
-    if !(WT_FIRST..=WT_LAST).contains(&code) || (code - 0x21) % 0x1f == 0 {
+    if !(WT_FIRST..=WT_LAST).contains(&code) || code.checked_sub(0x21)? % 0x1f == 0 {
         return None;
     }
-    let shifted = code - WT_FIRST;
-    u32::try_from(shifted - shifted / 0x1f).ok()
+    let shifted = code.checked_sub(WT_FIRST)?;
+    u32::try_from(shifted.checked_sub(shifted.checked_div(0x1f)?)?).ok()
 }
 
 /// The most bytes of a frame the core holds to read it whole. A CONNECT's field section, a
@@ -184,13 +184,13 @@ pub(crate) fn next(bytes: &[u8]) -> Result<Option<Frame<'_>>, FrameError> {
 }
 
 fn read_payload(bytes: &[u8], ty: u64, a: usize) -> Result<Option<Frame<'_>>, FrameError> {
-    let Some((len, b)) = varint::get(&bytes[a..]) else { return Ok(None) };
-    let start = a + b;
+    let Some((len, b)) = bytes.get(a..).and_then(varint::get) else { return Ok(None) };
     let too_long = FrameError { code: code::H3_EXCESSIVE_LOAD, why: FrameWhy::TooLong { ty, len } };
     if len > MOST_FRAME {
         return Err(too_long);
     }
     let size = usize::try_from(len).map_err(|_| too_long)?;
+    let start = a.checked_add(b).ok_or(too_long)?;
     let end = start.checked_add(size).ok_or(too_long)?;
     let Some(payload) = bytes.get(start..end) else { return Ok(None) };
     Ok(Some(Frame { ty, payload, len: end }))
@@ -206,7 +206,9 @@ pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, ty: u64, payload: &[u8]) {
 /// Appends the SETTINGS frame of [`OURS`], its payload written in place (its length is known
 /// before it is written, so nothing is staged).
 pub(crate) fn put_settings<A: Allocator>(out: &mut Vec<u8, A>) {
-    let len: usize = OURS.iter().map(|&(id, value)| varint::len(id) + varint::len(value)).sum();
+    let len = OURS.iter().fold(0usize, |n, &(id, value)| {
+        n.saturating_add(varint::len(id)).saturating_add(varint::len(value))
+    });
     varint::put(out, SETTINGS);
     varint::put(out, len as u64);
     for (id, value) in OURS {
@@ -281,15 +283,14 @@ pub(crate) fn parse_settings(payload: &[u8]) -> Result<Settings, FrameError> {
     let mut settings = Settings::default();
     // The ids seen in this frame, to refuse a repeat.
     let mut seen = FixedVec::<u64, MOST_SETTINGS>::new();
-    let mut at = 0;
-    while at < payload.len() {
-        let Some((id, a)) = varint::get(&payload[at..]) else {
-            return Err(fail(code::H3_FRAME_ERROR, FrameWhy::SettingsCutInId));
-        };
-        let Some((value, b)) = varint::get(&payload[at + a..]) else {
-            return Err(fail(code::H3_FRAME_ERROR, FrameWhy::SettingsCutInValue));
-        };
-        at += a + b;
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let cut_id = fail(code::H3_FRAME_ERROR, FrameWhy::SettingsCutInId);
+        let cut_value = fail(code::H3_FRAME_ERROR, FrameWhy::SettingsCutInValue);
+        let (id, a) = varint::get(rest).ok_or(cut_id)?;
+        rest = rest.get(a..).ok_or(cut_id)?;
+        let (value, b) = varint::get(rest).ok_or(cut_value)?;
+        rest = rest.get(b..).ok_or(cut_value)?;
         if matches!(id, 0x00 | 0x02..=0x05) {
             return Err(fail(code::H3_SETTINGS_ERROR, FrameWhy::SettingsHttp2 { id }));
         }
@@ -324,22 +325,26 @@ pub(crate) fn next_capsule(bytes: &[u8]) -> Result<Option<(u64, &[u8], usize)>, 
     Ok(read_payload(bytes, ty, a)?.map(|frame| (frame.ty, frame.payload, frame.len)))
 }
 
+/// The UTF-8 prefix that fits a CLOSE_WEBTRANSPORT_SESSION reason.
+pub(crate) fn close_reason(reason: &str) -> &str {
+    reason.get(..reason.floor_char_boundary(1024)).unwrap_or_default()
+}
+
 /// Appends the DATA frame of a CLOSE_WEBTRANSPORT_SESSION capsule with `code` and `reason` (at
 /// most 1024 bytes, cut at a character boundary), the capsule written in place (its length is
 /// known before it is written, so nothing is staged).
 pub(crate) fn put_close<A: Allocator>(out: &mut Vec<u8, A>, code: u32, reason: &str) {
-    let mut cut = reason.len().min(1024);
-    while !reason.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let body = 4 + cut as u64;
-    let capsule = varint::len(CLOSE_WEBTRANSPORT_SESSION) + varint::len(body) + 4 + cut;
+    let reason = close_reason(reason);
+    let body = 4u64.saturating_add(reason.len() as u64);
+    let capsule = body
+        .saturating_add(varint::len(CLOSE_WEBTRANSPORT_SESSION) as u64)
+        .saturating_add(varint::len(body) as u64);
     varint::put(out, DATA);
-    varint::put(out, capsule as u64);
+    varint::put(out, capsule);
     varint::put(out, CLOSE_WEBTRANSPORT_SESSION);
     varint::put(out, body);
     out.extend_from_slice(&code.to_be_bytes());
-    out.extend_from_slice(&reason.as_bytes()[..cut]);
+    out.extend_from_slice(reason.as_bytes());
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ pub struct FrameLimits {
 }
 
 impl FrameLimits {
-    pub const SHIPPED: Self = Self { max_payload_bytes: 16 << 20 };
+    pub const SHIPPED: Self = Self { max_payload_bytes: 16_777_216 };
 }
 
 /// Typed framing refusal (rule `errors-name-the-thing`).
@@ -27,6 +27,7 @@ pub enum FrameError {
     /// Invalid magic or unsupported BSH protocol version.
     BadMagic,
     /// A payload, receive backlog, or completion count exceeded its limit.
+    /// On allocation refusal, max is the existing capacity.
     PayloadTooLarge { len: usize, max: usize },
     /// Payload does not match the exact field layout (including flag values).
     Truncated,
@@ -83,9 +84,8 @@ const TAG_PONG: u8 = 12;
 const HEADER: usize = 9;
 const MAX_ITEMS: usize = 4096;
 
-// Called only after the eight-byte prefix is present.
 fn payload_len(frame: &[u8]) -> Result<usize, FrameError> {
-    Cursor { data: &frame[4..8] }.length()
+    Cursor { data: frame.get(4..8).ok_or(FrameError::Truncated)? }.length()
 }
 
 /// Sans-IO streaming frame encoder/decoder over any byte transport.
@@ -106,59 +106,68 @@ impl<'a> FrameCodec<'a> {
     /// Drain with `next_message` before the backlog exceeds two maximum wire frames.
     /// Errors are terminal and reported after any complete preceding messages.
     pub fn push_bytes(&mut self, bytes: &[u8]) {
-        let mut bytes = bytes;
+        if self.error.is_none() {
+            if let Err(err) = self.receive(bytes) {
+                self.error = Some(err);
+            }
+        }
+    }
+
+    fn receive(&mut self, mut bytes: &[u8]) -> Result<(), FrameError> {
         // Allow space for both the backlog and a consumed prefix of at most its size.
-        let max = self.limits.max_payload_bytes.min(u32::MAX as usize)
-            .min((isize::MAX as usize) / 4 - HEADER);
-        let backlog = 2 * (HEADER + max);
-        while self.error.is_none() {
-            let frame = &self.rx[self.ready..];
+        let wire_max = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        let frame_max = isize::MAX.unsigned_abs().checked_div(4).ok_or(FrameError::Truncated)?;
+        let max = self.limits.max_payload_bytes.min(wire_max).min(frame_max.saturating_sub(HEADER));
+        let backlog = HEADER.checked_add(max)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(FrameError::Truncated)?;
+        loop {
+            let frame = self.rx.get(self.ready..).ok_or(FrameError::Truncated)?;
             let have = frame.len();
             let target = if have < 4 {
                 4
-            } else if frame[..4] != MAGIC {
-                self.error = Some(FrameError::BadMagic);
-                return;
+            } else if !frame.starts_with(&MAGIC) {
+                return Err(FrameError::BadMagic);
             } else if have < 8 {
                 8
             } else {
-                let len = match payload_len(frame) {
-                    Ok(len) => len,
-                    Err(err) => {
-                        self.error = Some(err);
-                        return;
-                    }
-                };
+                let len = payload_len(frame)?;
                 if len > max {
-                    self.error = Some(FrameError::PayloadTooLarge { len, max });
-                    return;
+                    return Err(FrameError::PayloadTooLarge { len, max });
                 }
-                if have < HEADER {
-                    HEADER
-                } else if !(TAG_HELLO..=TAG_PONG).contains(&frame[8]) {
-                    self.error = Some(FrameError::UnknownTag(frame[8]));
-                    return;
-                } else if have == HEADER + len {
-                    self.ready = self.rx.len();
-                    continue;
+                if let Some(&tag) = frame.get(8) {
+                    if !(TAG_HELLO..=TAG_PONG).contains(&tag) {
+                        return Err(FrameError::UnknownTag(tag));
+                    }
+                    let total = HEADER.checked_add(len).ok_or(FrameError::Truncated)?;
+                    if have == total {
+                        self.ready = self.rx.len();
+                        continue;
+                    }
+                    total
                 } else {
-                    HEADER + len
+                    HEADER
                 }
             };
             if bytes.is_empty() {
-                return;
+                return Ok(());
             }
-            let room = backlog - (self.rx.len() - self.head);
+            let queued = self.rx.len().checked_sub(self.head).ok_or(FrameError::Truncated)?;
+            let room = backlog.saturating_sub(queued);
             if room == 0 {
-                self.error = Some(FrameError::PayloadTooLarge {
-                    len: backlog.saturating_add(bytes.len()),
+                return Err(FrameError::PayloadTooLarge {
+                    len: queued.saturating_add(bytes.len()),
                     max: backlog,
                 });
-                return;
             }
-            let n = (target - have).min(bytes.len()).min(room);
-            let (part, rest) = bytes.split_at(n);
-            with alloc = self.rx.alloc() { self.rx.data_mut().extend_from_slice(part) };
+            let need = target.checked_sub(have).ok_or(FrameError::Truncated)?;
+            let n = need.min(bytes.len()).min(room);
+            let (part, rest) = bytes.split_at_checked(n).ok_or(FrameError::Truncated)?;
+            let result = with alloc = self.rx.alloc() { self.rx.data_mut().try_extend_from_slice(part) };
+            result.map_err(|_| FrameError::PayloadTooLarge {
+                len: self.rx.len().saturating_add(n),
+                max: self.rx.capacity(),
+            })?;
             bytes = rest;
         }
     }
@@ -171,10 +180,12 @@ impl<'a> FrameCodec<'a> {
                 None => Ok(None),
             };
         }
-        let frame = &self.rx[self.head..self.ready];
-        let total = HEADER + payload_len(frame)?;
+        let frame = self.rx.get(self.head..self.ready).ok_or(FrameError::Truncated)?;
+        let total = HEADER.checked_add(payload_len(frame)?).ok_or(FrameError::Truncated)?;
+        let tag = *frame.get(8).ok_or(FrameError::Truncated)?;
+        let payload = frame.get(HEADER..total).ok_or(FrameError::Truncated)?;
         let decoded = with alloc = self.rx.alloc() {
-            decode_payload(frame[8], &frame[HEADER..total])
+            decode_payload(tag, payload)
         };
         let msg = match decoded {
             Ok(msg) => msg,
@@ -184,13 +195,17 @@ impl<'a> FrameCodec<'a> {
                 return Err(err);
             }
         };
-        self.head += total;
-        let rem = self.rx.len() - self.head;
-        if self.head >= rem {
-            self.rx.data_mut().copy_within(self.head.., 0);
+        let head = self.head.checked_add(total).ok_or(FrameError::Truncated)?;
+        let rem = self.rx.len().checked_sub(head).ok_or(FrameError::Truncated)?;
+        if head >= rem {
+            let ready = self.ready.checked_sub(head).ok_or(FrameError::Truncated)?;
+            // checked_sub proves head <= len and the tail fits at offset zero.
+            self.rx.data_mut().copy_within(head.., 0);
             self.rx.data_mut().truncate(rem);
-            self.ready -= self.head;
+            self.ready = ready;
             self.head = 0;
+        } else {
+            self.head = head;
         }
         Ok(Some(msg))
     }
@@ -203,7 +218,9 @@ impl<'a> FrameCodec<'a> {
         let Some(measured) = size.len else { return };
         let Ok(len) = u32::try_from(measured) else { return };
         let Some(frame_len) = measured.checked_add(HEADER) else { return };
-        if frame_len > (isize::MAX as usize) - out.len() {
+        if frame_len > isize::MAX.unsigned_abs().saturating_sub(out.len())
+            || out.try_reserve(frame_len).is_err()
+        {
             return;
         }
         let start = out.len();
@@ -343,7 +360,7 @@ impl<'b> Cursor<'b> {
     }
 
     fn u8(&mut self) -> Result<u8, FrameError> {
-        Ok(self.take(1)?[0])
+        self.take(1)?.first().copied().ok_or(FrameError::Truncated)
     }
 
     fn flag(&mut self) -> Result<bool, FrameError> {
@@ -356,7 +373,7 @@ impl<'b> Cursor<'b> {
 
     fn version(&mut self) -> Result<u16, FrameError> {
         let b = self.take(2)?;
-        if u16::from_le_bytes([b[0], b[1]]) != PROTOCOL_VERSION {
+        if u16::from_le_bytes(b.try_into().map_err(|_| FrameError::Truncated)?) != PROTOCOL_VERSION {
             return Err(FrameError::BadMagic);
         }
         Ok(PROTOCOL_VERSION)
@@ -364,7 +381,7 @@ impl<'b> Cursor<'b> {
 
     fn u32(&mut self) -> Result<u32, FrameError> {
         let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(u32::from_le_bytes(b.try_into().map_err(|_| FrameError::Truncated)?))
     }
 
     fn length(&mut self) -> Result<usize, FrameError> {
@@ -373,19 +390,19 @@ impl<'b> Cursor<'b> {
 
     fn i32(&mut self) -> Result<i32, FrameError> {
         let b = self.take(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(i32::from_le_bytes(b.try_into().map_err(|_| FrameError::Truncated)?))
     }
 
     fn u64(&mut self) -> Result<u64, FrameError> {
         let b = self.take(8)?;
-        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        Ok(u64::from_le_bytes(b.try_into().map_err(|_| FrameError::Truncated)?))
     }
 
     fn string<'a>(&mut self) -> Result<Text<'a>, FrameError> using alloc: Alloc<'a> {
         let n = self.length()?;
         let b = self.take(n)?;
         let s = core::str::from_utf8(b).map_err(|_| FrameError::InvalidUtf8)?;
-        Ok(Text::from_str(s))
+        Text::try_from_str(s).map_err(|_| FrameError::PayloadTooLarge { len: n, max: 0 })
     }
 }
 
@@ -407,7 +424,9 @@ fn decode_payload<'a>(
             let is_stderr = c.flag()?;
             let len = c.length()?;
             let bytes = c.take(len)?;
-            let chunk = List::guard(Vec::from_slice(bytes));
+            let data = Vec::try_from_slice(bytes)
+                .map_err(|_| FrameError::PayloadTooLarge { len, max: 0 })?;
+            let chunk = List::guard(data);
             Ok(Message::ExecOutput { job_id, is_stderr, chunk })
         }
         TAG_EXEC_DONE => Ok(Message::ExecDone {
@@ -433,10 +452,12 @@ fn decode_payload<'a>(
                 return Err(FrameError::PayloadTooLarge { len: count, max: MAX_ITEMS });
             }
             // Each completion requires two length prefixes and a flag.
-            if count > c.data.len() / 9 {
+            if count.checked_mul(9).ok_or(FrameError::Truncated)? > c.data.len() {
                 return Err(FrameError::Truncated);
             }
-            let mut items = List::guard(Vec::<RemoteCompletion<'a>>::with_capacity(count));
+            let storage = Vec::<RemoteCompletion<'a>>::try_with_capacity(count)
+                .map_err(|_| FrameError::PayloadTooLarge { len: count, max: 0 })?;
+            let mut items = List::guard(storage);
             for _ in 0..count {
                 items.push(RemoteCompletion {
                     label: c.string()?,

@@ -85,10 +85,13 @@ impl Regular {
         }
         const SINGLE: &[&str] = &["host", "range", "content-range", "etag", "location"];
         if let Some(i) = SINGLE.iter().position(|field| *field == name) {
-            if self.seen & (1 << i) != 0 {
+            let Some(bit) = u32::try_from(i).ok().and_then(|i| 1u8.checked_shl(i)) else {
+                return false;
+            };
+            if self.seen & bit != 0 {
                 return false;
             }
-            self.seen |= 1 << i;
+            self.seen |= bit;
         }
         true
     }
@@ -104,10 +107,11 @@ fn valid_section(fields: &qpack::Section<'_, SharedAlloc<'_>>, pseudo: &[&str]) 
     for (name, value) in fields.iter() {
         if name.starts_with(':') {
             let i = pseudo.iter().position(|p| *p == name)?;
-            if regular || seen & (1 << i) != 0 || !valid_value(value) {
+            let bit = 1u8.checked_shl(u32::try_from(i).ok()?)?;
+            if regular || seen & bit != 0 || !valid_value(value) {
                 return None;
             }
-            seen |= 1 << i;
+            seen |= bit;
         } else {
             regular = true;
             if !headers.add(name, value)
@@ -351,10 +355,6 @@ struct Get<'a> {
     stream: Option<StreamId>,
     /// Whether it may go before the handshake completes (it came as an [`Early`]).
     may_go_early: bool,
-    /// Whether its HEADERS went as early data.
-    early: bool,
-    /// Whether it was sent again after the server refused the early data it went in.
-    resent: bool,
     responded: bool,
     head: Option<ResponseHead<'a>>,
     framing: Framing,
@@ -409,6 +409,10 @@ impl<'a> Endpoint<'a> {
         server_name: &str,
     ) -> Result<super::ConnId, Error<'a>> {
         let alloc = self.alloc;
+        if !self.can_connect() || server_name.len() > 255 {
+            return Err(error(alloc, Some(to), Step::Connect,
+                format_args!("endpoint or server name limit exceeded")));
+        }
         let (quic_cfg, ticket) = match self.client.as_mut() {
             Some(client) => (client.quic.clone(), client.tickets.take(server_name)),
             None => {
@@ -500,25 +504,30 @@ impl<'a> Endpoint<'a> {
             return Err(fail(format_args!("invalid request authority or path")));
         }
         // Each field costs 32 bytes plus its name and value (RFC 9114 §4.2.2).
-        let mut size = 5 * 32 + ":method:scheme:authority:pathuser-agent".len()
-            + request.method.as_str().len() + "https".len() + USER_AGENT.len();
+        let mut size = 160usize.saturating_add(":method:scheme:authority:pathuser-agent".len())
+            .saturating_add(request.method.as_str().len()).saturating_add("https".len())
+            .saturating_add(USER_AGENT.len());
         if let Some(range) = request.range {
-            size += 32 + "range".len() + range.header().as_str().len();
+            let header = range.header();
+            if header.as_str().is_empty() {
+                return Err(fail(format_args!(
+                    "{}: a range is at least 1 byte and ends by 2^64",
+                    request.object()
+                )));
+            }
+            size = size.saturating_add(32).saturating_add("range".len())
+                .saturating_add(header.as_str().len());
         }
-        if size.saturating_add(request.authority.len()).saturating_add(request.path.len()) as u64
-            > frame::MOST_FRAME
-        {
+        size = size.saturating_add(request.authority.len()).saturating_add(request.path.len());
+        if u64::try_from(size).map_or(true, |n| n > frame::MOST_FRAME) {
             return Err(fail(format_args!("request fields too large")));
-        }
-        if request.range.is_some_and(|it| it.last().is_none()) {
-            return Err(fail(format_args!(
-                "{}: a range is at least 1 byte and ends by 2^64",
-                request.object()
-            )));
         }
         self.with(conn, |conn, cx| {
             if conn.side != Side::Client {
                 return Err(conn.error(Step::Request, format_args!("a server does not ask requests")));
+            }
+            if conn.reqs.gets.len() >= super::MOST_STREAMS || cx.events.len() >= super::EVENT_HIGH_WATER {
+                return Err(conn.error(Step::Request, format_args!("request queue full")));
             }
             let n = conn.reqs.next;
             conn.reqs.next = n.checked_add(1).ok_or_else(|| {
@@ -529,8 +538,6 @@ impl<'a> Endpoint<'a> {
                 request,
                 stream: None,
                 may_go_early,
-                early: false,
-                resent: false,
                 responded: false,
                 head: None,
                 framing: Framing::default(),
@@ -640,13 +647,13 @@ impl<'a> Endpoint<'a> {
                 ));
             };
             let mut regular = Regular::default();
-            let mut size = 32 + ":status".len() + 3;
+            let mut size = 35usize.saturating_add(":status".len());
             if headers.len() >= qpack::MOST_FIELDS || !(200..=599).contains(&status) {
                 return Err(conn.error(Step::Request, format_args!("invalid response status or field count")));
             }
             for &(name, value) in headers {
                 size = size.saturating_add(32).saturating_add(name.len()).saturating_add(value.len());
-                if size as u64 > frame::MOST_FRAME || !regular.add(name, value)
+                if u64::try_from(size).map_or(true, |n| n > frame::MOST_FRAME) || !regular.add(name, value)
                     || name == "te"
                 {
                     return Err(conn.error(Step::Request, format_args!("invalid response field")));
@@ -657,13 +664,14 @@ impl<'a> Endpoint<'a> {
             if ((metadata || matches!(status, 204 | 205)) && !body.is_empty())
                 || (status == 204 && length.is_some())
                 || (status == 205 && length.is_some_and(|n| n != 0))
-                || (!metadata && length.is_some_and(|n| n != body.len() as u64))
+                || body.len() > super::MOST_SEND
+                || (!metadata && length.is_some_and(|n| usize::try_from(n) != Ok(body.len())))
             {
                 return Err(conn.error(Step::Request, format_args!("invalid response body length")));
             }
             conn.reqs.served.remove(&request.n);
             let status = format_in!(alloc, "{status}");
-            let mut fields = Vec::with_capacity_in(1 + headers.len(), alloc);
+            let mut fields = Vec::with_capacity_in(headers.len().saturating_add(1), alloc);
             fields.push((":status", status.as_str()));
             fields.extend_from_slice(headers);
             let mut head = Vec::new_in(alloc);
@@ -687,7 +695,10 @@ impl<'a> Endpoint<'a> {
                     conn.error(Step::Request, format_args!("only a server sends GOAWAY here"))
                 );
             }
-            let last = conn.reqs.goaway_sent.unwrap_or(conn.reqs.unseen);
+            if conn.reqs.goaway_sent.is_some() {
+                return Ok(());
+            }
+            let last = conn.reqs.unseen;
             if last > varint::MAX {
                 return Err(conn.error(Step::Request, format_args!("no higher GOAWAY stream ID")));
             }
@@ -731,6 +742,7 @@ impl<'a> Conn<'a> {
             return;
         }
         let Some(id) = self.quic.streams().open(Dir::Bi) else { return };
+        #[cfg(test)]
         let early = !self.connected;
         let request = &get.request;
         let range = request.range.map(|it| it.header());
@@ -751,7 +763,6 @@ impl<'a> Conn<'a> {
         self.streams.insert(id, stream);
         if let Some(get) = self.reqs.gets.get_mut(&n) {
             get.stream = Some(id);
-            get.early = early;
         }
         #[cfg(test)]
         self.reqs.sent.push((n, early));
@@ -793,13 +804,8 @@ impl<'a> Conn<'a> {
         let side = self.side;
         self.streams.retain(|id, _| id.initiator() != side);
         for get in self.reqs.gets.values_mut() {
-            if get.stream.take().is_some() {
-                // A connection completes its handshake once, so a request is resent at most
-                // once; `resent` says so to the DST.
-                debug_assert!(!get.resent, "a request resent twice after rejected early data");
-                get.resent = true;
-                get.early = false;
-            }
+            // connected() rejects duplicate handshake completion before this transition.
+            get.stream = None;
         }
     }
 
@@ -899,7 +905,7 @@ impl<'a> Conn<'a> {
         let (alloc, peer) = (self.alloc, self.peer);
         let Some(stream) = self.streams.get_mut(&id) else { return };
         let mut input = core::mem::replace(&mut stream.inbuf, Vec::new_in(alloc));
-        let mut at = 0;
+        let mut at = 0usize;
         while at < input.len() && self.failed.is_none() {
             let Some(stream) = self.streams.get_mut(&id) else { return };
             let framing = match self.side {
@@ -913,16 +919,27 @@ impl<'a> Conn<'a> {
                 }
             };
             if framing.left != 0 {
-                let take = usize::try_from(framing.left.min((input.len() - at) as u64))
-                    .expect("the chunk is bounded by the remaining input");
-                framing.left -= take as u64;
-                let bytes = &input[at..at + take];
-                at += take;
+                let Ok(remaining) = u64::try_from(input.len().saturating_sub(at)) else {
+                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                        format_args!("input size exceeds stream offset range"), cx);
+                };
+                let count = framing.left.min(remaining);
+                let Ok(take) = usize::try_from(count) else {
+                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                        format_args!("chunk length exceeds address space"), cx);
+                };
+                let end = at.saturating_add(take);
+                let Some(bytes) = input.get(at..end) else {
+                    return self.fail(code::H3_FRAME_ERROR, Step::Request,
+                        format_args!("invalid DATA range on stream {id}"), cx);
+                };
+                framing.left = framing.left.saturating_sub(count);
+                at = end;
                 if !framing.data || self.side == Side::Server {
                     continue;
                 }
                 let Some(get) = self.reqs.gets.get_mut(&n) else { return };
-                let past = take as u64 > get.most.saturating_sub(get.body);
+                let past = count > get.most.saturating_sub(get.body);
                 #[cfg(test)]
                 let past = past && self.reqs.plant != Plant::NoBodyBound;
                 if past {
@@ -933,17 +950,28 @@ impl<'a> Conn<'a> {
                     return self.end_get(n, RequestEnd::Failed(error), cx);
                 }
                 // Both counts are bounded by QUIC's stream offset and read window respectively.
-                get.body += take as u64;
-                stream.unconsumed += take;
+                if cx.events.len() >= super::EVENT_HIGH_WATER {
+                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                        format_args!("response event queue full"), cx);
+                }
+                get.body = get.body.saturating_add(count);
+                stream.unconsumed = stream.unconsumed.saturating_add(take);
                 cx.events.push_back(Event::ResponseData {
                     request: RequestId { conn: cx.id, n },
                     bytes: Vec::from_slice_in(bytes, alloc),
                 });
                 continue;
             }
-            let Some((ty, a)) = varint::get(&input[at..]) else { break };
-            let Some((len, b)) = varint::get(&input[at + a..]) else { break };
-            let start = at + a + b;
+            let Some((ty, a)) = input.get(at..).and_then(varint::get) else { break };
+            let Some(mid) = super::frame_end(at, a, input.len()) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Request,
+                    format_args!("invalid frame type width on stream {id}"), cx);
+            };
+            let Some((len, b)) = input.get(mid..).and_then(varint::get) else { break };
+            let Some(start) = super::frame_end(mid, b, input.len()) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Request,
+                    format_args!("invalid frame length width on stream {id}"), cx);
+            };
             if frame::reserved(ty)
                 || matches!(ty, frame::SETTINGS | frame::GOAWAY | frame::MAX_PUSH_ID
                     | frame::CANCEL_PUSH | frame::PUSH_PROMISE | frame::WEBTRANSPORT_STREAM)
@@ -958,11 +986,12 @@ impl<'a> Conn<'a> {
                     Ok(_) | Err(_) => return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
                         format_args!("HEADERS of {len} bytes on stream {id}"), cx),
                 };
-                if len > input.len() - start {
-                    break;
-                }
-                at = start + len;
-                let block = &input[start..at];
+                let Some(end) = start.checked_add(len) else {
+                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                        format_args!("HEADERS offset overflow on stream {id}"), cx);
+                };
+                let Some(block) = input.get(start..end) else { break };
+                at = end;
                 match self.side {
                     Side::Client => self.head_came(n, block, cx),
                     Side::Server => {
@@ -1163,7 +1192,12 @@ impl<'a> Conn<'a> {
         let n = self.reqs.next;
         // A server assigns at most one request per client bidirectional stream
         // (at most 2^60 streams over the connection's lifetime).
-        self.reqs.next += 1;
+        let Some(next) = n.checked_add(1) else {
+            self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                format_args!("request IDs exhausted"), cx);
+            return true;
+        };
+        self.reqs.next = next;
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.kind = Kind::Serve(n);
             stream.inbuf.clear();
@@ -1238,7 +1272,7 @@ impl<'a> Conn<'a> {
 
     /// A client opened bidirectional stream `id` on this server.
     pub(super) fn seen_bidi(&mut self, id: StreamId) {
-        self.reqs.unseen = self.reqs.unseen.max(u64::from(id) + 4);
+        self.reqs.unseen = self.reqs.unseen.max(u64::from(id).saturating_add(4));
     }
 
     /// A served stream both of whose sides are over is forgotten, and its request with it.

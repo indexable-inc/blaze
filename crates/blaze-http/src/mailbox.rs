@@ -18,7 +18,11 @@
 //!   stream's stop): the value under a named lock, beside a channel that never carries one
 //!   whose one sender the set drops, so every waiter's timed receive ends at the set.
 
-use core::{convert::Infallible, time::Duration};
+use core::{
+    convert::Infallible,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use blaze_core::{
     chan::{self, Receiver, RecvTimeoutError, Sender},
@@ -106,33 +110,63 @@ impl<T: Clone> Latch<'_, T> {
     }
 }
 
-/// A driver thread's inbox: askers on any thread post to it, then wake the thread's
-/// blaze-core driver; the thread drains everything posted at the top of each turn. Not bounded:
-/// a handle's drop posts its cancel or close, which has nowhere to go if refused; every ask
-/// that grows it is an asker's own, each bounded by its wait.
+pub(crate) const INBOX_LIMIT: usize = 4096;
+
+/// A driver thread's inbox. Posts can come from Drop, including on the driver thread.
+/// They cannot block. Losing a cancel or close makes further routing unreliable, so
+/// overload ends the loop and disconnects the waiting handles.
 pub struct Inbox<M> {
     to: Sender<M>,
     from: Receiver<M>,
     waker: blaze_core::Waker,
+    overloaded: AtomicBool,
+    stopped: AtomicBool,
 }
 
 impl<M> Inbox<M> {
     /// An inbox whose posts wake the driver `waker` is of ([`blaze_core::Driver::waker`]).
     pub fn new(waker: blaze_core::Waker) -> Inbox<M> {
-        let (to, from) = chan::unbounded();
-        Inbox { to, from, waker }
+        let (to, from) = chan::bounded(INBOX_LIMIT);
+        Inbox { to, from, waker, overloaded: AtomicBool::new(false), stopped: AtomicBool::new(false) }
     }
 
     /// Posts `message`, then wakes the driver: the order that loses no wake.
     pub fn post(&self, message: M) {
-        assert!(self.to.send(message).is_ok(), "blaze-http's inbox refused a post: it holds its own receiver, so it never disconnects");
+        if self.overloaded() || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(refused) = self.to.try_send(message) {
+            self.overloaded.store(true, Ordering::Release);
+            drop(refused);
+        }
+        // Shutdown may have drained the channel just before this post.
+        if self.stopped.load(Ordering::Acquire) {
+            self.stop();
+        }
         self.waker.wake();
+    }
+
+    /// Whether a post or drain failed. Drivers must stop after observing this.
+    pub(crate) fn overloaded(&self) -> bool {
+        self.overloaded.load(Ordering::Acquire)
+    }
+
+    /// Release reply senders even when handles outlive the driver.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        for pending in self.from.try_iter().take(INBOX_LIMIT) {
+            drop(pending);
+        }
     }
 
     /// Moves everything posted so far into `into`, in `into`'s allocator.
     pub fn take<A: core::alloc::Allocator>(&self, into: &mut blaze_own::Vec<M, A>) {
         // Concurrent producers must not keep a single driver turn running forever.
         let posted = self.from.len();
+        if into.try_reserve(posted).is_err() {
+            self.overloaded.store(true, Ordering::Release);
+            return;
+        }
         into.extend(self.from.try_iter().take(posted));
     }
 }

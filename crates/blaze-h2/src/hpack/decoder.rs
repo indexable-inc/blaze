@@ -75,8 +75,7 @@ impl<'a> Decoder<'a> {
         let mut fields_seen = false;
         let mut updates = 0u8;
         let mut decoded = Decoded { list_size: 0, over: false };
-        while at < block.len() {
-            let first = block[at];
+        while let Some(&first) = block.get(at) {
             if first & 0x20 != 0 && first & 0xc0 == 0 {
                 // 001xxxxx: a dynamic table size update (section 6.3).
                 if fields_seen {
@@ -147,7 +146,7 @@ impl<'a> Decoder<'a> {
             };
             self.value.clear();
             let value_len = read_string(block, at, &mut self.value, budget.saturating_sub(name_len))?;
-            Ok(overhead + name_len + value_len)
+            Ok(overhead.saturating_add(name_len).saturating_add(value_len))
         }
     }
 }
@@ -157,11 +156,13 @@ fn lookup<'t>(table: &'t Table<'_>, index: u32) -> Result<(&'t [u8], &'t [u8]), 
     if index == 0 {
         return Err(HpackFault::IndexZero);
     }
+    let missing = HpackFault::IndexOutOfRange { index, entries: STATIC_LEN.saturating_add(table.len()) };
     if index <= STATIC_LEN {
-        let (name, value) = STATIC[usize::try_from(index - 1).unwrap_or(0)];
-        return Ok((name, value));
+        let slot = index.checked_sub(1).ok_or(HpackFault::IndexZero)?;
+        let slot = usize::try_from(slot).map_err(|_| HpackFault::IntegerOverflow)?;
+        return STATIC.get(slot).copied().ok_or(missing);
     }
-    table.get(index - STATIC_LEN).ok_or(HpackFault::IndexOutOfRange { index, entries: STATIC_LEN + table.len() })
+    table.get(index.checked_sub(STATIC_LEN).ok_or(missing)?).ok_or(missing)
 }
 
 /// A string literal (section 5.2): `H` and a 7-bit-prefix length, then the octets.

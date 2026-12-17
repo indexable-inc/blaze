@@ -40,13 +40,14 @@ use crate::key_schedule::{
     update_traffic_secret, verify_finished_mac,
 };
 use crate::record::{
-    AEAD_TAG_LEN, CipherSuite, ContentType, LEGACY_VERSION_TLS12, MAX_CIPHERTEXT_LEN,
+    CipherSuite, ContentType, LEGACY_VERSION_TLS12, MAX_CIPHERTEXT_LEN,
     MAX_PLAINTEXT_LEN, MIDDLEBOX_CCS_RECORD, RECORD_HEADER_LEN, RecordCipher,
     check_handshake_fragment, inspect_record, write_plaintext_record,
 };
 use crate::x509::{PublicKey, parse_certificate};
 use crate::{
     ByteBuf, EARLY_PLAIN_CAP, HS_REASSEMBLY_CAP, IoState, PLAIN_BUF_CAP, WIRE_BUF_CAP, ZeroizeArray,
+    copy_prefix, seal_plaintext_chunks,
 };
 
 /// Maximum DER byte length of a server leaf certificate held inline.
@@ -116,7 +117,8 @@ impl ServerSigningKey {
     }
 
     /// Sign the RFC 8446 §4.4.3 server `CertificateVerify` payload over `transcript_hash`,
-    /// writing the signature bytes into `out` and returning its length.
+    /// writing the signature bytes into `out` and returning its length. Zero indicates
+    /// that the signing input or signature violated the fixed buffer bounds.
     #[must_use]
     pub fn sign_certificate_verify(
         &self,
@@ -124,30 +126,30 @@ impl ServerSigningKey {
         out: &mut [u8; MAX_CERT_VERIFY_SIG_LEN],
     ) -> usize {
         const CONTEXT: &[u8] = b"TLS 1.3, server CertificateVerify\0";
-        let mut content = [0u8; 64 + 34 + 48];
-        content[..64].fill(0x20);
-        content[64..64 + CONTEXT.len()].copy_from_slice(CONTEXT);
-        let h_len = transcript_hash.len();
-        content[64 + CONTEXT.len()..64 + CONTEXT.len() + h_len]
-            .copy_from_slice(transcript_hash.as_bytes());
-        let msg = &content[..64 + CONTEXT.len() + h_len];
-
-        match self {
+        let mut content = [0u8; 64 + CONTEXT.len() + 48];
+        let mut input = Writer::new(&mut content);
+        if input.push_slice(&[0x20; 64]).is_err()
+            || input.push_slice(CONTEXT).is_err()
+            || input.push_slice(transcript_hash.as_bytes()).is_err()
+        {
+            return 0;
+        }
+        let msg = input.written();
+        let (sig, len) = match self {
             Self::Ed25519(k) => {
                 let sig = k.sign(msg);
-                out[..64].copy_from_slice(&sig);
-                64
+                return match copy_prefix(out, &sig) {
+                    Ok(bytes) => bytes.len(),
+                    Err(_) => 0,
+                };
             }
-            Self::P256(k) => {
-                let (sig, len) = k.sign_sha256_der(msg);
-                out[..len].copy_from_slice(&sig[..len]);
-                len
-            }
-            Self::P384(k) => {
-                let (sig, len) = k.sign_sha384_der(msg);
-                out[..len].copy_from_slice(&sig[..len]);
-                len
-            }
+            Self::P256(k) => k.sign_sha256_der(msg),
+            Self::P384(k) => k.sign_sha384_der(msg),
+        };
+        let Some(src) = sig.get(..len) else { return 0 };
+        match copy_prefix(out, src) {
+            Ok(bytes) => bytes.len(),
+            Err(_) => 0,
         }
     }
 }
@@ -191,6 +193,10 @@ impl ServerEntropy {
         let p384_a = ZeroizeArray(derive32(b"p384-a"));
         let p384_b = ZeroizeArray(derive32(b"p384-b"));
         let tick = ZeroizeArray(derive32(b"ticket"));
+        let [
+            n0, n1, n2, n3, n4, n5, n6, n7, a, b, c, d,
+            t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, ..
+        ] = tick.0;
         let mut entropy = Self {
             server_random: derive32(b"server-random"),
             x25519_sk: derive32(b"x25519-sk"),
@@ -198,15 +204,15 @@ impl ServerEntropy {
             mlkem_m: derive32(b"mlkem-m"),
             p256_seed: derive32(b"p256-sk"),
             p384_seed: [0u8; 48],
-            ticket_nonce: [0u8; 8],
-            ticket_aead_nonce: [0u8; 12],
-            ticket_age_add: u32::from_be_bytes([tick.0[8], tick.0[9], tick.0[10], tick.0[11]]),
+            ticket_nonce: [n0, n1, n2, n3, n4, n5, n6, n7],
+            ticket_aead_nonce: [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11],
+            ticket_age_add: u32::from_be_bytes([a, b, c, d]),
         };
         zeroize_bytes(&mut seed);
-        entropy.p384_seed[..32].copy_from_slice(&p384_a.0);
-        entropy.p384_seed[32..].copy_from_slice(&p384_b.0[..16]);
-        entropy.ticket_nonce.copy_from_slice(&tick.0[..8]);
-        entropy.ticket_aead_nonce.copy_from_slice(&tick.0[12..24]);
+        let seed_bytes = p384_a.0.iter().chain(p384_b.0.iter());
+        for (dst, src) in entropy.p384_seed.iter_mut().zip(seed_bytes) {
+            *dst = *src;
+        }
         entropy
     }
 }
@@ -271,9 +277,9 @@ impl TlsServerConfig {
         }
 
         let mut cert_buf = [0u8; MAX_SERVER_CERT_LEN];
-        cert_buf[..cert_der.len()].copy_from_slice(cert_der);
+        copy_prefix(&mut cert_buf, cert_der)?;
         let mut key_buf = ZeroizeArray([0u8; MAX_SERVER_KEY_LEN]);
-        key_buf.0[..key_pkcs8_der.len()].copy_from_slice(key_pkcs8_der);
+        copy_prefix(&mut key_buf.0, key_pkcs8_der)?;
 
         Ok(Self {
             cert_der: cert_buf,
@@ -304,16 +310,18 @@ impl TlsServerConfig {
         }
     }
 
-    /// Borrow the validated leaf certificate DER bytes.
+    /// Borrow the validated leaf certificate DER bytes. An invalid internal length
+    /// yields an empty slice, which the certificate serializer rejects.
     #[inline]
     #[must_use]
     pub fn cert_der(&self) -> &[u8] {
-        &self.cert_der[..self.cert_len]
+        self.cert_der.get(..self.cert_len).unwrap_or_default()
     }
 
     /// Reconstruct the validated [`ServerSigningKey`].
     pub(crate) fn signing_key(&self) -> Result<ServerSigningKey, HandshakeError> {
-        ServerSigningKey::from_pkcs8_der(&self.key_pkcs8[..self.key_len])
+        let der = self.key_pkcs8.get(..self.key_len).ok_or(HandshakeError::BufferTooSmall)?;
+        ServerSigningKey::from_pkcs8_der(der)
     }
 
     /// Effective clamped record plaintext limit (`64..=16384`).
@@ -430,14 +438,13 @@ pub(crate) fn parse_client_hello<'a>(
     policy: TlsPolicy,
     server_alpn: &AlpnList,
 ) -> Result<ParsedClientHello<'a>, TlsError> {
-    if raw_msg.len() < 4 || raw_msg[0] != HT_CLIENT_HELLO {
+    let [HT_CLIENT_HELLO, _, _, _, body @ ..] = raw_msg else {
         return Err(HandshakeError::UnexpectedMessage {
             expected: "ClientHello",
             got: raw_msg.first().copied().unwrap_or(0),
         }
         .into());
-    }
-    let body = &raw_msg[4..];
+    };
     let mut r = Reader::new(body);
     let legacy_version = r.read_u16("ClientHello.legacy_version")?;
     if legacy_version != LEGACY_VERSION_TLS12 {
@@ -460,29 +467,26 @@ pub(crate) fn parse_client_hello<'a>(
     let exts_bytes = r.read_vec_u16("ClientHello.extensions")?;
     r.expect_empty("ClientHello trailing bytes")?;
 
-    // Compute byte offset of `exts_bytes` inside `raw_msg` (for PSK truncated hash).
-    let exts_start_in_raw = raw_msg.len() - exts_bytes.len();
-
     // Collect offered supported cipher suites & select highest-priority allowed by server policy.
     let mut offered_suites: [Option<CipherSuite>; 4] = [None; 4];
-    let mut offered_suite_count = 0usize;
     {
         let mut csr = Reader::new(cs_bytes);
         while !csr.is_empty() {
             let code = csr.read_u16("cipher_suite")?;
             if let Some(cs) = CipherSuite::from_wire(code) {
-                if !offered_suites[..offered_suite_count].contains(&Some(cs))
-                    && offered_suite_count < offered_suites.len()
-                {
-                    offered_suites[offered_suite_count] = Some(cs);
-                    offered_suite_count += 1;
+                if !offered_suites.contains(&Some(cs)) {
+                    let slot = offered_suites
+                        .iter_mut()
+                        .find(|entry| entry.is_none())
+                        .ok_or(HandshakeError::BufferTooSmall)?;
+                    *slot = Some(cs);
                 }
             }
         }
     }
     let mut chosen_suite: Option<CipherSuite> = None;
     for &wanted in server_suites_for_policy(policy) {
-        if offered_suites[..offered_suite_count].contains(&Some(wanted)) {
+        if offered_suites.contains(&Some(wanted)) {
             chosen_suite = Some(wanted);
             break;
         }
@@ -507,22 +511,13 @@ pub(crate) fn parse_client_hello<'a>(
     let mut psk_binder: Option<&'a [u8]> = None;
     let mut psk_binders_offset: Option<usize> = None;
 
-    let mut ext_pos = 0usize;
-    while ext_pos < exts_bytes.len() {
-        let rem = &exts_bytes[ext_pos..];
-        if rem.len() < 4 {
-            return Err(HandshakeError::MalformedMessage("ClientHello extension header").into());
-        }
-        let ext_type = u16::from_be_bytes([rem[0], rem[1]]);
+    let mut extensions = Reader::new(exts_bytes);
+    while !extensions.is_empty() {
+        let ext_type = extensions.read_u16("ClientHello extension header")?;
+        let ext_len = extensions.read_u16("ClientHello extension header")?;
         seen_exts.insert(ext_type, "too many ClientHello extensions")?;
-        let ext_len = usize::from(u16::from_be_bytes([rem[2], rem[3]]));
-        let data_start = ext_pos + 4;
-        let data_end = data_start + ext_len;
-        if data_end > exts_bytes.len() {
-            return Err(HandshakeError::MalformedMessage("ClientHello extension truncated").into());
-        }
-        let ext_data = &exts_bytes[data_start..data_end];
-        ext_pos = data_end;
+        let ext_data =
+            extensions.read_exact(usize::from(ext_len), "ClientHello extension truncated")?;
 
         match ext_type {
             EXT_SUPPORTED_VERSIONS => {
@@ -567,14 +562,20 @@ pub(crate) fn parse_client_hello<'a>(
                 while !lr.is_empty() {
                     let gcode = lr.read_u16("key_share group")?;
                     let share = lr.read_vec_u16("key_share bytes")?;
-                    let slot = &mut seen_groups[usize::from(gcode) / 8];
-                    let bit = 1u8 << (gcode % 8);
+                    let byte = gcode.checked_div(8).ok_or(HandshakeError::InvalidKeyShare)?;
+                    let slot = seen_groups
+                        .get_mut(usize::from(byte))
+                        .ok_or(HandshakeError::InvalidKeyShare)?;
+                    let bit = 1u8
+                        .checked_shl(u32::from(gcode % 8))
+                        .ok_or(HandshakeError::InvalidKeyShare)?;
                     if *slot & bit != 0 {
                         return Err(HandshakeError::MalformedMessage("duplicate key_share group").into());
                     }
                     *slot |= bit;
                     if let Some(g) = NamedGroup::from_wire(gcode) {
-                        if let Some(rank) = groups[..best_rank].iter().position(|&wanted| wanted == g) {
+                        let mut preferred = groups.iter().take(best_rank);
+                        if let Some(rank) = preferred.position(|&wanted| wanted == g) {
                             chosen_group = Some((g, share));
                             best_rank = rank;
                         }
@@ -639,7 +640,7 @@ pub(crate) fn parse_client_hello<'a>(
             }
             EXT_PRE_SHARED_KEY => {
                 // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension in ClientHello.
-                if ext_pos != exts_bytes.len() {
+                if !extensions.is_empty() {
                     return Err(HandshakeError::MalformedMessage(
                         "pre_shared_key is not last extension",
                     )
@@ -647,12 +648,14 @@ pub(crate) fn parse_client_hello<'a>(
                 }
                 let mut pr = Reader::new(ext_data);
                 let identities = pr.read_vec_u16("psk identities")?;
-                // Compute exact offset of binders length prefix inside `raw_msg`:
-                // `identities` took `2 + identities.len()` bytes from start of `ext_data`.
-                let binders_rel = 2 + identities.len();
-                let binders_abs = exts_start_in_raw + data_start + binders_rel;
                 let binders = pr.read_vec_u16("psk binders")?;
                 pr.expect_empty("psk trailing")?;
+                // The final vector ends at the end of ClientHello. Include its u16 prefix.
+                let binders_abs = raw_msg
+                    .len()
+                    .checked_sub(binders.len())
+                    .and_then(|end| end.checked_sub(2))
+                    .ok_or(HandshakeError::MalformedMessage("psk binders offset"))?;
 
                 // Validate full identities and binders vectors and matching entry count (RFC 8446 §4.2.11).
                 let mut ir = Reader::new(identities);
@@ -669,7 +672,9 @@ pub(crate) fn parse_client_hello<'a>(
                         first_id = Some(id);
                         first_obf_age = Some(obf_age);
                     }
-                    id_count += 1;
+                    id_count = id_count
+                        .checked_add(1)
+                        .ok_or(HandshakeError::MalformedMessage("psk entry count"))?;
                 }
                 let mut br = Reader::new(binders);
                 let mut binder_count = 0usize;
@@ -682,7 +687,9 @@ pub(crate) fn parse_client_hello<'a>(
                     if binder_count == 0 {
                         first_binder = Some(b);
                     }
-                    binder_count += 1;
+                    binder_count = binder_count
+                        .checked_add(1)
+                        .ok_or(HandshakeError::MalformedMessage("psk entry count"))?;
                 }
                 if id_count == 0 || id_count != binder_count {
                     return Err(
@@ -697,7 +704,7 @@ pub(crate) fn parse_client_hello<'a>(
                     psk_binders_offset = Some(binders_abs);
                 }
             }
-            _ => {
+            _unknown_extension => {
                 // Ignore unknown ClientHello extensions per RFC 8446 §4.2.
             }
         }
@@ -762,9 +769,9 @@ pub(crate) fn server_key_agreement(
                 x25519_checked(entropy.x25519_sk, client_pk)
                     .map_err(|_| HandshakeError::InvalidKeyShare)?,
             );
-            share_out[..32].copy_from_slice(&server_pk);
-            secret_out[..32].copy_from_slice(&ss.0);
-            Ok((32, 32))
+            copy_prefix(share_out, &server_pk)?;
+            copy_prefix(secret_out, &ss.0)?;
+            Ok((server_pk.len(), ss.0.len()))
         }
         NamedGroup::Secp256r1 => {
             let sk = ZeroizeArray(p256_scalar_from_random(entropy.p256_seed));
@@ -772,9 +779,9 @@ pub(crate) fn server_key_agreement(
             let ss = ZeroizeArray(
                 p256_ecdh(&sk.0, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
             );
-            share_out[..65].copy_from_slice(&server_pk);
-            secret_out[..32].copy_from_slice(&ss.0);
-            Ok((65, 32))
+            copy_prefix(share_out, &server_pk)?;
+            copy_prefix(secret_out, &ss.0)?;
+            Ok((server_pk.len(), ss.0.len()))
         }
         NamedGroup::Secp384r1 => {
             let sk = ZeroizeArray(p384_scalar_from_random(entropy.p384_seed));
@@ -782,9 +789,9 @@ pub(crate) fn server_key_agreement(
             let ss = ZeroizeArray(
                 p384_ecdh(&sk.0, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
             );
-            share_out[..97].copy_from_slice(&server_pk);
-            secret_out[..48].copy_from_slice(&ss.0);
-            Ok((97, 48))
+            copy_prefix(share_out, &server_pk)?;
+            copy_prefix(secret_out, &ss.0)?;
+            Ok((server_pk.len(), ss.0.len()))
         }
         NamedGroup::X25519MlKem768 => {
             if peer_share.len() != MLKEM768_EK_LEN + 32 {
@@ -806,12 +813,14 @@ pub(crate) fn server_key_agreement(
             );
 
             // draft-ietf-tls-ecdhe-mlkem: server share = ct (1088) || x25519_pk (32)
-            share_out[..MLKEM768_CT_LEN].copy_from_slice(ct.as_bytes());
-            share_out[MLKEM768_CT_LEN..MLKEM768_CT_LEN + 32].copy_from_slice(&server_x_pk);
+            let mut share = Writer::new(share_out);
+            share.push_slice(ct.as_bytes())?;
+            share.push_slice(&server_x_pk)?;
             // shared_secret = mlkem768_ss (32) || x25519_ss (32)
-            secret_out[..32].copy_from_slice(ml_ss.as_bytes());
-            secret_out[32..64].copy_from_slice(&x_ss.0);
-            Ok((MLKEM768_CT_LEN + 32, 64))
+            let mut secret = Writer::new(secret_out);
+            secret.push_slice(ml_ss.as_bytes())?;
+            secret.push_slice(&x_ss.0)?;
+            Ok((share.written().len(), secret.written().len()))
         }
     }
 }
@@ -908,6 +917,9 @@ pub(crate) fn build_encrypted_extensions(
 
 /// Serialize a TLS 1.3 `Certificate` handshake message containing a single leaf DER certificate.
 pub(crate) fn build_certificate_msg(cert_der: &[u8], out: &mut [u8]) -> Result<usize, HandshakeError> {
+    if cert_der.is_empty() {
+        return Err(HandshakeError::EmptyCertificateChain);
+    }
     let mut w = Writer::new(out);
     w.push_u8(HT_CERTIFICATE)?;
     let body_at = w.reserve_u24()?;
@@ -929,6 +941,9 @@ pub(crate) fn build_certificate_verify_msg(
 ) -> Result<usize, HandshakeError> {
     let mut sig_buf = [0u8; MAX_CERT_VERIFY_SIG_LEN];
     let sig_len = key.sign_certificate_verify(transcript_hash, &mut sig_buf);
+    if sig_len == 0 {
+        return Err(HandshakeError::InvalidCertificateVerify);
+    }
 
     let mut w = Writer::new(out);
     w.push_u8(HT_CERTIFICATE_VERIFY)?;
@@ -936,7 +951,7 @@ pub(crate) fn build_certificate_verify_msg(
     w.push_u16(key.scheme().wire_code())?;
     let slen = u16::try_from(sig_len).map_err(|_| HandshakeError::BufferTooSmall)?;
     w.push_u16(slen)?;
-    w.push_slice(&sig_buf[..sig_len])?;
+    w.push_slice(sig_buf.get(..sig_len).ok_or(HandshakeError::InvalidCertificateVerify)?)?;
     w.patch_u24(body_at)?;
     Ok(w.written().len())
 }
@@ -1057,7 +1072,7 @@ impl TlsServerConnection {
         if self.negotiated_alpn_len == 0 {
             None
         } else {
-            Some(&self.negotiated_alpn[..self.negotiated_alpn_len])
+            self.negotiated_alpn.get(..self.negotiated_alpn_len)
         }
     }
 
@@ -1068,7 +1083,11 @@ impl TlsServerConnection {
         if self.client_sni_len == 0 {
             None
         } else {
-            core::str::from_utf8(&self.client_sni[..self.client_sni_len]).ok()
+            let name = self.client_sni.get(..self.client_sni_len)?;
+            match core::str::from_utf8(name) {
+                Ok(host) => Some(host),
+                Err(_) => None,
+            }
         }
     }
 
@@ -1120,7 +1139,12 @@ impl TlsServerConnection {
         if self.is_handshaking() {
             return Ok(self.early_plain.push_slice(plain));
         }
-        self.seal_plaintext_chunks(plain)
+        seal_plaintext_chunks(
+            &mut self.send_cipher,
+            &mut self.out_wire,
+            self.config.effective_max_record_size(),
+            plain,
+        )
     }
 
     pub fn send_close_notify(&mut self) -> Result<(), TlsError> {
@@ -1169,7 +1193,6 @@ impl TlsServerConnection {
                     }
                 };
 
-            let total_record_len = RECORD_HEADER_LEN + payload_len;
             if encrypted
                 && matches!(self.phase, ServerPhase::Connected)
                 && outer_ct == ContentType::ApplicationData
@@ -1179,12 +1202,9 @@ impl TlsServerConnection {
             }
 
             let mut rec_buf = [0u8; MAX_CIPHERTEXT_LEN];
-            rec_buf[..payload_len]
-                .copy_from_slice(&self.in_wire.as_slice()[RECORD_HEADER_LEN..total_record_len]);
-            self.in_wire.consume(total_record_len);
-
-            let res = self.process_one_record(outer_ct, header, &mut rec_buf[..payload_len]);
-            zeroize_bytes(&mut rec_buf[..payload_len]);
+            let payload = self.in_wire.pop_record(payload_len, &mut rec_buf)?;
+            let res = self.process_one_record(outer_ct, header, payload);
+            zeroize_bytes(payload);
             if let Err(e) = res {
                 self.closed_or_failed = true;
                 return Err(e);
@@ -1192,10 +1212,12 @@ impl TlsServerConnection {
         }
 
         if !self.is_handshaking() && !self.early_plain.is_empty() {
-            let mut tmp = ZeroizeArray([0u8; EARLY_PLAIN_CAP]);
-            let n = self.early_plain.len();
-            tmp.0[..n].copy_from_slice(self.early_plain.as_slice());
-            let accepted = self.seal_plaintext_chunks(&tmp.0[..n])?;
+            let accepted = seal_plaintext_chunks(
+                &mut self.send_cipher,
+                &mut self.out_wire,
+                max_rec,
+                self.early_plain.as_slice(),
+            )?;
             self.early_plain.consume(accepted);
         }
 
@@ -1224,7 +1246,9 @@ impl TlsServerConnection {
                 {
                     return Err(RecordError::InvalidChangeCipherSpec.into());
                 }
-                self.ccs_received_count += 1;
+                self.ccs_received_count = self.ccs_received_count
+                    .checked_add(1)
+                    .ok_or(RecordError::InvalidChangeCipherSpec)?;
                 Ok(())
             }
             ContentType::Alert => {
@@ -1245,7 +1269,7 @@ impl TlsServerConnection {
                     .as_mut()
                     .ok_or(RecordError::UnexpectedPlaintextRecord(outer_ct.to_u8()))?;
                 let (inner_ct, plain_len) = cipher.open_record(header, payload, max_rec)?;
-                let plain = &payload[..plain_len];
+                let plain = payload.get(..plain_len).ok_or(TlsError::BufferFull)?;
                 check_handshake_fragment(inner_ct, !self.hs_buf.is_empty())?;
                 match inner_ct {
                     ContentType::ApplicationData => {
@@ -1272,11 +1296,10 @@ impl TlsServerConnection {
     }
 
     fn handle_alert(&mut self, payload: &[u8]) -> Result<(), TlsError> {
-        if payload.len() != 2 {
+        let &[level, description] = payload else {
             return Err(HandshakeError::MalformedMessage("alert record").into());
-        }
-        let level = payload[0];
-        let desc = AlertDescription::from_u8(payload[1]);
+        };
+        let desc = AlertDescription::from_u8(description);
         if desc == AlertDescription::CloseNotify {
             self.peer_closed = true;
             return Ok(());
@@ -1296,39 +1319,20 @@ impl TlsServerConnection {
             .into());
         }
 
-        while self.hs_buf.len() >= 4 {
-            let buf = self.hs_buf.as_slice();
-            let body_len =
-                (usize::from(buf[1]) << 16) | (usize::from(buf[2]) << 8) | usize::from(buf[3]);
-            let total = 4usize.saturating_add(body_len);
-            if total > HS_REASSEMBLY_CAP {
-                return Err(HandshakeError::MessageTooLarge {
-                    len: total,
-                    max: HS_REASSEMBLY_CAP,
-                }
-                .into());
-            }
-            if self.hs_buf.len() < total {
-                break;
-            }
-
-            let mut msg_copy = [0u8; HS_REASSEMBLY_CAP];
-            msg_copy[..total].copy_from_slice(&self.hs_buf.as_slice()[..total]);
-            self.hs_buf.consume(total);
-
+        let mut scratch = [0u8; HS_REASSEMBLY_CAP];
+        while let Some((kind, msg)) = self.hs_buf.pop_handshake(&mut scratch)? {
             let key_change = match self.phase {
-                ServerPhase::ExpectClientHello => self.on_client_hello(&msg_copy[..total])?,
-                ServerPhase::ExpectClientFinished => self.on_client_finished(&msg_copy[..total])?,
+                ServerPhase::ExpectClientHello => self.on_client_hello(msg)?,
+                ServerPhase::ExpectClientFinished => self.on_client_finished(msg)?,
                 ServerPhase::Connected => {
-                    if msg_copy[0] == HT_KEY_UPDATE {
-                        self.on_key_update(&msg_copy[..total])?
-                    } else {
+                    if kind != HT_KEY_UPDATE {
                         return Err(HandshakeError::UnexpectedMessage {
                             expected: "KeyUpdate",
-                            got: msg_copy[0],
+                            got: kind,
                         }
                         .into());
                     }
+                    self.on_key_update(msg)?
                 }
             };
             if key_change && !self.hs_buf.is_empty() {
@@ -1369,14 +1373,13 @@ impl TlsServerConnection {
         )?;
 
         if let Some(proto) = parsed.negotiated_alpn {
-            let n = proto.len().min(MAX_ALPN_LEN);
-            self.negotiated_alpn[..n].copy_from_slice(&proto[..n]);
-            self.negotiated_alpn_len = n;
+            self.negotiated_alpn_len = copy_prefix(&mut self.negotiated_alpn, proto)?.len();
         }
         if let Some(host) = parsed.sni {
-            let n = host.len().min(self.client_sni.len());
-            self.client_sni[..n].copy_from_slice(&host.as_bytes()[..n]);
-            self.client_sni_len = n;
+            if host.len() > self.client_sni.len() {
+                return Err(HandshakeError::MalformedMessage("SNI host_name too long").into());
+            }
+            self.client_sni_len = copy_prefix(&mut self.client_sni, host.as_bytes())?.len();
         }
 
         // Feed ClientHello to transcript.
@@ -1389,11 +1392,11 @@ impl TlsServerConnection {
             parsed.legacy_session_id,
             parsed.suite,
             parsed.group,
-            &server_share[..share_len],
+            server_share.get(..share_len).ok_or(HandshakeError::InvalidKeyShare)?,
             None,
             &mut sh_buf,
         )?;
-        let sh_msg = &sh_buf[..sh_len];
+        let sh_msg = sh_buf.get(..sh_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(sh_msg);
 
         let sh_rec = write_plaintext_record(
@@ -1411,8 +1414,8 @@ impl TlsServerConnection {
         let alg = parsed.suite.hash_algorithm();
         let ch_to_sh = self.transcript.current_hash(alg);
         let mut ks = KeySchedule::new(alg);
-        let (client_hs, server_hs) =
-            ks.derive_handshake_traffic_secrets(&shared_secret.0[..ss_len], &ch_to_sh);
+        let secret = shared_secret.0.get(..ss_len).ok_or(HandshakeError::InvalidKeyShare)?;
+        let (client_hs, server_hs) = ks.derive_handshake_traffic_secrets(secret, &ch_to_sh);
         drop(shared_secret);
 
         let mut hs_send = RecordCipher::from_traffic_secret(parsed.suite, &server_hs);
@@ -1422,7 +1425,7 @@ impl TlsServerConnection {
         // EncryptedExtensions
         let mut ee_buf = [0u8; MAX_EE_MSG_LEN];
         let ee_len = build_encrypted_extensions(parsed.negotiated_alpn, None, false, &mut ee_buf)?;
-        let ee_msg = &ee_buf[..ee_len];
+        let ee_msg = ee_buf.get(..ee_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(ee_msg);
         let ee_rec = hs_send.seal_record(
             ContentType::Handshake,
@@ -1435,7 +1438,7 @@ impl TlsServerConnection {
         // Certificate
         let mut cert_buf = [0u8; MAX_CERT_MSG_LEN];
         let cert_len = build_certificate_msg(self.config.cert_der(), &mut cert_buf)?;
-        let cert_msg = &cert_buf[..cert_len];
+        let cert_msg = cert_buf.get(..cert_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(cert_msg);
         let cert_rec = hs_send.seal_record(
             ContentType::Handshake,
@@ -1449,7 +1452,7 @@ impl TlsServerConnection {
         let before_cv = self.transcript.current_hash(alg);
         let mut cv_buf = [0u8; MAX_CERT_VERIFY_SIG_LEN + 16];
         let cv_len = build_certificate_verify_msg(&signing_key, &before_cv, &mut cv_buf)?;
-        let cv_msg = &cv_buf[..cv_len];
+        let cv_msg = cv_buf.get(..cv_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(cv_msg);
         let cv_rec = hs_send.seal_record(
             ContentType::Handshake,
@@ -1464,7 +1467,7 @@ impl TlsServerConnection {
         let sf_vd = compute_finished_verify_data(alg, &server_hs, &before_sf);
         let mut sf_buf = [0u8; 4 + 48];
         let sf_len = build_finished_msg(&sf_vd, &mut sf_buf)?;
-        let sf_msg = &sf_buf[..sf_len];
+        let sf_msg = sf_buf.get(..sf_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(sf_msg);
         let sf_rec = hs_send.seal_record(
             ContentType::Handshake,
@@ -1491,14 +1494,13 @@ impl TlsServerConnection {
     }
 
     fn on_client_finished(&mut self, raw_cf: &[u8]) -> Result<bool, TlsError> {
-        if raw_cf.len() < 4 || raw_cf[0] != HT_FINISHED {
+        let [HT_FINISHED, _, _, _, body @ ..] = raw_cf else {
             return Err(HandshakeError::UnexpectedMessage {
                 expected: "Finished",
                 got: raw_cf.first().copied().unwrap_or(0),
             }
             .into());
-        }
-        let body = &raw_cf[4..];
+        };
         let suite = self
             .negotiated_suite
             .ok_or(HandshakeError::MalformedMessage("missing negotiated suite"))?;
@@ -1525,10 +1527,9 @@ impl TlsServerConnection {
 
     /// Handle RFC 8446 §4.6.3 post-handshake `KeyUpdate` from the client.
     fn on_key_update(&mut self, raw_ku: &[u8]) -> Result<bool, TlsError> {
-        if raw_ku.len() != 5 || raw_ku[0] != HT_KEY_UPDATE {
+        let &[HT_KEY_UPDATE, _, _, _, req] = raw_ku else {
             return Err(HandshakeError::MalformedMessage("KeyUpdate length").into());
-        }
-        let req = raw_ku[4];
+        };
         if req > 1 {
             return Err(HandshakeError::MalformedMessage("KeyUpdate request_update").into());
         }
@@ -1567,31 +1568,6 @@ impl TlsServerConnection {
             self.server_app_secret = Some(next_server);
         }
         Ok(true)
-    }
-
-    fn seal_plaintext_chunks(&mut self, plain: &[u8]) -> Result<usize, TlsError> {
-        let Some(cipher) = self.send_cipher.as_mut() else {
-            return Err(TlsError::ConnectionClosed);
-        };
-        let max_rec = self.config.effective_max_record_size();
-        let mut offset = 0usize;
-        while offset < plain.len() {
-            let max_chunk = (plain.len() - offset).min(max_rec);
-            let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
-            if self.out_wire.remaining_capacity() < overhead + 1 {
-                break;
-            }
-            let fit = (self.out_wire.remaining_capacity() - overhead).min(max_chunk);
-            let written = cipher.seal_record(
-                ContentType::ApplicationData,
-                &plain[offset..offset + fit],
-                max_rec,
-                self.out_wire.spare_mut(),
-            )?;
-            self.out_wire.commit(written);
-            offset += fit;
-        }
-        Ok(offset)
     }
 }
 

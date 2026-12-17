@@ -388,6 +388,22 @@ fn self_dependent_headers_consume_the_stream_id() {
 }
 
 #[test]
+fn the_local_stream_limit_applies_even_without_a_peer_limit() {
+    let mut client = client_ready(Limits { conn_window: 65_535, concurrent_streams: 1, ..Limits::DEFAULT });
+    assert_eq!(client.peer_settings().max_concurrent_streams, None);
+    let first = client.request(&get(b"/"), true).unwrap();
+    for open in 1u32..1024 {
+        if let Err(error) = client.request(&get(b"/"), true) {
+            assert_eq!(error, H2Error::Refused(Refusal::StreamsFull { most: open }));
+            client.reset(first, ErrorCode::CANCEL).unwrap();
+            client.request(&get(b"/"), true).unwrap();
+            return;
+        }
+    }
+    panic!("the local stream table accepted 1024 requests");
+}
+
+#[test]
 fn unread_closed_requests_do_not_consume_concurrency() {
     let mut server = server_ready(Limits { concurrent_streams: 1, ..Limits::DEFAULT });
     server.received(&hex("000006 01 04 00000001 828784 01 01 61 000001 00 01 00000001 78"), Instant::ZERO).unwrap();
@@ -421,6 +437,27 @@ fn in_flight_trailers_after_refusal_or_goaway_still_update_hpack() {
         assert_eq!(server.stream_state(StreamId(1)), Some(crate::State::HalfClosedRemote));
         assert_eq!(server.pending_out(), 0);
     }
+}
+
+#[test]
+fn a_partial_read_keeps_the_last_byte_of_a_completed_response() {
+    let mut client = client_ready(Limits::DEFAULT);
+    let id = client.request(&get(b"/"), true).unwrap();
+    let prefix = vec![b'a'; 16_383];
+    let response = cat(&[&hex("000001 01 04 00000001 88 004000 00 01 00000001"), &prefix, b"z"]);
+    client.received(&response, Instant::ZERO).unwrap();
+    assert_eq!(client.buffered(), 16_384);
+
+    let mut body = vec![0; prefix.len()];
+    assert_eq!(client.read(id, &mut body), Ok(prefix.len()));
+    assert_eq!(body, prefix);
+    assert_eq!(client.buffered(), 1);
+    assert_eq!(client.stream_state(id), Some(crate::State::Closed));
+    let mut last = [0];
+    assert_eq!(client.read(id, &mut last), Ok(1));
+    assert_eq!(last, [b'z']);
+    assert_eq!(client.buffered(), 0);
+    assert_eq!(client.stream_state(id), None);
 }
 
 #[test]
@@ -582,6 +619,25 @@ fn successful_connect_stops_applying_request_length_to_tunnel_bytes() {
     assert_eq!(&byte, b"y");
     assert_eq!(server.stream_state(id), None);
     assert_eq!(client.stream_state(id), None);
+}
+
+#[test]
+fn repeated_goaway_cannot_grow_the_output_queue_indefinitely() {
+    let mut client = client_ready(Limits {
+        out_buffer: 1,
+        conn_window: 65_535,
+        header_block: 1,
+        pending_acks: 1,
+        pending_resets: 1,
+        header_list: 128,
+        ..Limits::DEFAULT
+    });
+    client.go_away(ErrorCode::NO_ERROR).unwrap();
+    assert!(client.pending_out() > 0);
+    assert!((1..10_000).any(|_| client.go_away(ErrorCode::NO_ERROR).is_err()));
+    let pending = client.pending_out();
+    assert!(client.go_away(ErrorCode::NO_ERROR).is_err());
+    assert_eq!(client.pending_out(), pending);
 }
 
 #[test]

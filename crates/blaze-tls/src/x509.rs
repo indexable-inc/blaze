@@ -156,12 +156,15 @@ impl<'a> DerCursor<'a> {
             let (len_bytes, tail) =
                 rest.split_at_checked(num_octets).ok_or(X509Error::UnexpectedEof)?;
             // Canonical DER: no leading zero octet in long-form length.
-            if len_bytes[0] == 0 {
+            if len_bytes.first() == Some(&0) {
                 return Err(X509Error::InvalidDerLength);
             }
             let mut val = 0usize;
             for &b in len_bytes {
-                val = (val << 8) | usize::from(b);
+                val = val
+                    .checked_mul(256)
+                    .and_then(|n| n.checked_add(usize::from(b)))
+                    .ok_or(X509Error::InvalidDerLength)?;
             }
             // Canonical DER: long form only allowed for lengths >= 128.
             if val < 0x80 {
@@ -171,8 +174,8 @@ impl<'a> DerCursor<'a> {
         };
 
         let (value, tail) = after_len.split_at_checked(len).ok_or(X509Error::UnexpectedEof)?;
-        let consumed = start.len() - tail.len();
-        let whole = &start[..consumed];
+        let consumed = start.len().checked_sub(tail.len()).ok_or(X509Error::InvalidDerLength)?;
+        let whole = start.get(..consumed).ok_or(X509Error::UnexpectedEof)?;
         self.bytes = tail;
         Ok((tag, value, whole))
     }
@@ -225,8 +228,11 @@ impl<'a> DerCursor<'a> {
             return Err(X509Error::InvalidBitString);
         }
         if unused > 0 {
-            let mask = (1u8 << unused) - 1;
-            if bits[bits.len() - 1] & mask != 0 {
+            let mask = 1u8
+                .checked_shl(u32::from(unused))
+                .and_then(|n| n.checked_sub(1))
+                .ok_or(X509Error::InvalidBitString)?;
+            if *bits.last().ok_or(X509Error::InvalidBitString)? & mask != 0 {
                 return Err(X509Error::InvalidBitString);
             }
         }
@@ -256,12 +262,7 @@ impl<'a> DerCursor<'a> {
     /// Read a DER `INTEGER` validating minimal canonical encoding (returning raw content bytes).
     pub fn read_integer(&mut self) -> Result<&'a [u8], X509Error> {
         let (value, _) = self.expect_tag(TAG_INTEGER)?;
-        if value.is_empty() {
-            return Err(X509Error::InvalidDerLength);
-        }
-        if value.len() >= 2
-            && ((value[0] == 0x00 && value[1] < 0x80) || (value[0] == 0xff && value[1] >= 0x80))
-        {
+        if matches!(value, [] | [0x00, 0..=0x7f, ..] | [0xff, 0x80..=0xff, ..]) {
             return Err(X509Error::InvalidDerLength);
         }
         Ok(value)
@@ -317,9 +318,9 @@ impl ServerName {
         }
 
         let mut bytes = [0u8; 255];
-        for (i, b) in trimmed.bytes().enumerate() {
-            bytes[i] = b.to_ascii_lowercase();
-        }
+        let name = bytes.get_mut(..trimmed.len()).ok_or(TlsError::InvalidServerName)?;
+        name.copy_from_slice(trimmed.as_bytes());
+        name.make_ascii_lowercase();
         let len = u8::try_from(trimmed.len()).map_err(|_| TlsError::InvalidServerName)?;
         Ok(Self::DnsName { bytes, len })
     }
@@ -329,7 +330,11 @@ impl ServerName {
     pub fn as_dns_str(&self) -> Option<&str> {
         match self {
             Self::DnsName { bytes, len } => {
-                core::str::from_utf8(&bytes[..usize::from(*len)]).ok()
+                let name = bytes.get(..usize::from(*len))?;
+                match core::str::from_utf8(name) {
+                    Ok(dns) => Some(dns),
+                    Err(_) => None,
+                }
             }
             Self::IpAddress(_) => None,
         }
@@ -339,8 +344,8 @@ impl ServerName {
 impl fmt::Debug for ServerName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DnsName { bytes, len } => {
-                let s = core::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or("<dns>");
+            Self::DnsName { .. } => {
+                let s = self.as_dns_str().unwrap_or("<dns>");
                 write!(f, "ServerName::DnsName({s:?})")
             }
             Self::IpAddress(ip) => write!(f, "ServerName::IpAddress({ip})"),
@@ -384,24 +389,22 @@ impl OwnedPublicKey {
                 Ok(Self::EcdsaP384(arr))
             }
             PublicKey::Rsa(bytes) => {
-                if bytes.len() > MAX_RSA_SPKI_LEN {
-                    return Err(X509Error::InvalidPublicKey);
-                }
                 let mut der = [0u8; MAX_RSA_SPKI_LEN];
-                der[..bytes.len()].copy_from_slice(bytes);
+                der.get_mut(..bytes.len()).ok_or(X509Error::InvalidPublicKey)?.copy_from_slice(bytes);
                 Ok(Self::Rsa { der, len: bytes.len() })
             }
         }
     }
 
-    /// Borrow as [`PublicKey`].
+    /// Borrow as [`PublicKey`]. A manually constructed out-of-range RSA length
+    /// yields empty (invalid) DER so verification cannot accept a truncated key.
     #[must_use]
     pub fn as_borrowed(&self) -> PublicKey<'_> {
         match self {
             Self::Ed25519(k) => PublicKey::Ed25519(*k),
             Self::EcdsaP256(k) => PublicKey::EcdsaP256(k),
             Self::EcdsaP384(k) => PublicKey::EcdsaP384(k),
-            Self::Rsa { der, len } => PublicKey::Rsa(&der[..*len]),
+            Self::Rsa { der, len } => PublicKey::Rsa(der.get(..*len).unwrap_or(&[])),
         }
     }
 }
@@ -541,17 +544,16 @@ impl RootCertStore {
     /// Validate and add a DER-encoded X.509 root certificate to the store.
     pub fn add_der(&mut self, der: &[u8]) -> Result<(), X509Error> {
         let _validated = parse_trust_anchor(der)?;
-        if self.count >= INLINE_MAX_ROOTS {
-            return Err(X509Error::RootStoreFull);
-        }
+        let range = self.ranges.get_mut(self.count).ok_or(X509Error::RootStoreFull)?;
+        let count = self.count.checked_add(1).ok_or(X509Error::RootStoreFull)?;
         let end = self.der_len.checked_add(der.len()).ok_or(X509Error::RootStoreFull)?;
-        if end > INLINE_ROOT_BYTES {
-            return Err(X509Error::RootStoreFull);
-        }
-        self.der_bytes[self.der_len..end].copy_from_slice(der);
-        self.ranges[self.count] = (self.der_len, end);
+        self.der_bytes
+            .get_mut(self.der_len..end)
+            .ok_or(X509Error::RootStoreFull)?
+            .copy_from_slice(der);
+        *range = (self.der_len, end);
         self.der_len = end;
-        self.count += 1;
+        self.count = count;
         Ok(())
     }
 
@@ -579,8 +581,11 @@ impl RootStore for RootCertStore {
         if index >= self.count {
             return None;
         }
-        let (start, end) = self.ranges[index];
-        parse_trust_anchor(&self.der_bytes[start..end]).ok()
+        let &(start, end) = self.ranges.get(index)?;
+        match parse_trust_anchor(self.der_bytes.get(start..end)?) {
+            Ok(anchor) => Some(anchor),
+            Err(_) => None,
+        }
     }
 }
 
@@ -719,12 +724,12 @@ fn parse_spki<'a>(cursor: &mut DerCursor<'a>) -> Result<PublicKey<'a>, X509Error
         let curve_oid = alg_seq.read_oid()?;
         alg_seq.expect_empty()?;
         if curve_oid == OID_SECP256R1 {
-            if key_bits.len() != 65 || key_bits[0] != 0x04 {
+            if key_bits.len() != 65 || key_bits.first() != Some(&0x04) {
                 return Err(X509Error::InvalidPublicKey);
             }
             Ok(PublicKey::EcdsaP256(key_bits))
         } else if curve_oid == OID_SECP384R1 {
-            if key_bits.len() != 97 || key_bits[0] != 0x04 {
+            if key_bits.len() != 97 || key_bits.first() != Some(&0x04) {
                 return Err(X509Error::InvalidPublicKey);
             }
             Ok(PublicKey::EcdsaP384(key_bits))
@@ -746,11 +751,16 @@ fn parse_spki<'a>(cursor: &mut DerCursor<'a>) -> Result<PublicKey<'a>, X509Error
     }
 }
 
-fn parse_2_digits(bytes: &[u8]) -> Result<u32, X509Error> {
-    if bytes.len() < 2 || !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+fn parse_2_digits(bytes: &mut &[u8]) -> Result<u32, X509Error> {
+    let [tens, ones, rest @ ..] = *bytes else {
         return Err(X509Error::InvalidValidityTime);
-    }
-    Ok(u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0'))
+    };
+    let tens = char::from(*tens).to_digit(10).ok_or(X509Error::InvalidValidityTime)?;
+    let ones = char::from(*ones).to_digit(10).ok_or(X509Error::InvalidValidityTime)?;
+    *bytes = rest;
+    tens.checked_mul(10)
+        .and_then(|n| n.checked_add(ones))
+        .ok_or(X509Error::InvalidValidityTime)
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -789,60 +799,71 @@ fn civil_to_unix_secs(
     if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 59 {
         return Err(X509Error::InvalidValidityTime);
     }
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
+    let invalid = X509Error::InvalidValidityTime;
+    let y = year.checked_sub(i64::from(month <= 2)).ok_or(invalid)?;
+    let era = y.checked_div_euclid(400).ok_or(invalid)?;
     let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    // Number the months from March, placing leap day at the end of the year.
+    let m = i64::from(month).checked_add(if month > 2 { -3 } else { 9 }).ok_or(invalid)?;
+    let doy = m
+        .checked_mul(153)
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_div(5))
+        .and_then(|n| n.checked_add(i64::from(day)))
+        .and_then(|n| n.checked_sub(1))
+        .ok_or(invalid)?;
+    let doe = yoe
+        .checked_mul(365)
+        .and_then(|n| n.checked_add(yoe.checked_div(4)?))
+        .and_then(|n| n.checked_sub(yoe.checked_div(100)?))
+        .and_then(|n| n.checked_add(doy))
+        .ok_or(invalid)?;
+    let days = era
+        .checked_mul(146_097)
+        .and_then(|n| n.checked_add(doe))
+        .and_then(|n| n.checked_sub(719_468))
+        .ok_or(invalid)?;
     if days < 0 {
         // Pre-1970 timestamps clamp cleanly to 0 for validity start comparisons.
         return Ok(0);
     }
-    let days_u64 = u64::try_from(days).map_err(|_| X509Error::InvalidValidityTime)?;
-    let secs = days_u64
-        .checked_mul(86_400)
-        .and_then(|s| s.checked_add(u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec)))
-        .ok_or(X509Error::InvalidValidityTime)?;
-    Ok(secs)
+    u64::try_from(days)
+        .map_err(|_| invalid)?
+        .checked_mul(24)
+        .and_then(|n| n.checked_add(u64::from(hour)))
+        .and_then(|n| n.checked_mul(60))
+        .and_then(|n| n.checked_add(u64::from(min)))
+        .and_then(|n| n.checked_mul(60))
+        .and_then(|n| n.checked_add(u64::from(sec)))
+        .ok_or(invalid)
 }
 
 fn parse_x509_time(cursor: &mut DerCursor<'_>) -> Result<u64, X509Error> {
-    let (tag, value, _) = cursor.read_tlv()?;
-    match tag {
+    let (tag, mut value, _) = cursor.read_tlv()?;
+    let invalid = X509Error::InvalidValidityTime;
+    let year = match tag {
         TAG_UTC_TIME => {
             // RFC 5280 §4.1.2.5.1: YYMMDDHHMMSSZ (13 bytes).
-            if value.len() != 13 || value[12] != b'Z' {
-                return Err(X509Error::InvalidValidityTime);
-            }
-            let yy = parse_2_digits(&value[0..2])?;
-            let year = if yy >= 50 { 1900 + i64::from(yy) } else { 2000 + i64::from(yy) };
-            let month = parse_2_digits(&value[2..4])?;
-            let day = parse_2_digits(&value[4..6])?;
-            let hour = parse_2_digits(&value[6..8])?;
-            let min = parse_2_digits(&value[8..10])?;
-            let sec = parse_2_digits(&value[10..12])?;
-            civil_to_unix_secs(year, month, day, hour, min, sec)
+            let yy = parse_2_digits(&mut value)?;
+            yy.checked_add(if yy >= 50 { 1900 } else { 2000 }).ok_or(invalid)?
         }
         TAG_GENERALIZED_TIME => {
             // RFC 5280 §4.1.2.5.2: YYYYMMDDHHMMSSZ (15 bytes).
-            if value.len() != 15 || value[14] != b'Z' {
-                return Err(X509Error::InvalidValidityTime);
-            }
-            let cc = parse_2_digits(&value[0..2])?;
-            let yy = parse_2_digits(&value[2..4])?;
-            let year = i64::from(cc) * 100 + i64::from(yy);
-            let month = parse_2_digits(&value[4..6])?;
-            let day = parse_2_digits(&value[6..8])?;
-            let hour = parse_2_digits(&value[8..10])?;
-            let min = parse_2_digits(&value[10..12])?;
-            let sec = parse_2_digits(&value[12..14])?;
-            civil_to_unix_secs(year, month, day, hour, min, sec)
+            let cc = parse_2_digits(&mut value)?;
+            let yy = parse_2_digits(&mut value)?;
+            cc.checked_mul(100).and_then(|n| n.checked_add(yy)).ok_or(invalid)?
         }
-        _ => Err(X509Error::InvalidValidityTime),
+        _ => return Err(invalid),
+    };
+    let month = parse_2_digits(&mut value)?;
+    let day = parse_2_digits(&mut value)?;
+    let hour = parse_2_digits(&mut value)?;
+    let min = parse_2_digits(&mut value)?;
+    let sec = parse_2_digits(&mut value)?;
+    if value != b"Z" {
+        return Err(invalid);
     }
+    civil_to_unix_secs(i64::from(year), month, day, hour, min, sec)
 }
 
 fn parse_basic_constraints(bytes: &[u8]) -> Result<BasicConstraints, X509Error> {
@@ -863,12 +884,10 @@ fn parse_basic_constraints(bytes: &[u8]) -> Result<BasicConstraints, X509Error> 
 
 fn parse_key_usage(bytes: &[u8]) -> Result<KeyUsage, X509Error> {
     let mut outer = DerCursor::new(bytes);
-    let (unused, bits) = outer.read_bit_string_raw()?;
+    let (_, bits) = outer.read_bit_string_raw()?;
     outer.expect_empty()?;
-    let mut first = *bits.first().ok_or(X509Error::InvalidBitString)?;
-    if bits.len() == 1 {
-        first &= u8::MAX << unused;
-    }
+    // read_bit_string_raw already rejects nonzero unused bits.
+    let first = *bits.first().ok_or(X509Error::InvalidBitString)?;
     // ASN.1 BIT STRING bit 0 is MSB (0x80) = digitalSignature; bit 5 (0x04) = keyCertSign.
     let digital_signature = (first & 0x80) != 0;
     let key_cert_sign = (first & 0x04) != 0;
@@ -968,20 +987,18 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
         let mut seen_count = 0usize;
 
         while !ext_list.is_empty() {
-            if seen_count >= seen_oids.len() {
-                return Err(X509Error::InvalidExtension("too many extensions"));
-            }
+            let full = X509Error::InvalidExtension("too many extensions");
+            let (seen, free) = seen_oids.split_at_mut_checked(seen_count).ok_or(full)?;
+            let slot = free.first_mut().ok_or(full)?;
             let (mut ext, _) = ext_list.read_sequence()?;
             let oid = ext.read_oid()?;
 
             // Reject duplicate extension OIDs (RFC 5280 §4.2).
-            for prev in &seen_oids[..seen_count] {
-                if *prev == oid {
-                    return Err(X509Error::DuplicateExtension);
-                }
+            if seen.contains(&oid) {
+                return Err(X509Error::DuplicateExtension);
             }
-            seen_oids[seen_count] = oid;
-            seen_count += 1;
+            *slot = oid;
+            seen_count = seen_count.checked_add(1).ok_or(full)?;
 
             let critical = if ext.peek_tag() == Some(TAG_BOOLEAN) {
                 ext.read_bool()?
@@ -1193,10 +1210,7 @@ fn verify_path_recursive(
             last_err = Some(e);
             continue;
         }
-        if *sig_budget == 0 {
-            return Err(X509Error::ChainTooDeep);
-        }
-        *sig_budget -= 1;
+        *sig_budget = sig_budget.checked_sub(1).ok_or(X509Error::ChainTooDeep)?;
         match verify_cert_signature(anchor.public_key, current) {
             Ok(()) => return Ok(()),
             Err(e) => last_err = Some(e),
@@ -1205,7 +1219,8 @@ fn verify_path_recursive(
 
     // 2. Try stepping through an unused intermediate CA certificate.
     for (idx, inter) in intermediates.iter().enumerate() {
-        let bit = 1u32 << idx;
+        let shift = u32::try_from(idx).map_err(|_| X509Error::ChainTooDeep)?;
+        let bit = 1u32.checked_shl(shift).ok_or(X509Error::ChainTooDeep)?;
         if (used_mask & bit) != 0 {
             continue;
         }
@@ -1244,10 +1259,7 @@ fn verify_path_recursive(
             last_err = Some(e);
             continue;
         }
-        if *sig_budget == 0 {
-            return Err(X509Error::ChainTooDeep);
-        }
-        *sig_budget -= 1;
+        *sig_budget = sig_budget.checked_sub(1).ok_or(X509Error::ChainTooDeep)?;
         if let Err(e) = verify_cert_signature(inter.public_key, current) {
             last_err = Some(e);
             continue;
@@ -1256,7 +1268,7 @@ fn verify_path_recursive(
             inter,
             intermediates,
             used_mask | bit,
-            depth + 1,
+            depth.checked_add(1).ok_or(X509Error::ChainTooDeep)?,
             roots,
             now_unix_secs,
             sig_budget,
@@ -1302,6 +1314,7 @@ fn verify_path_recursive(
 /// `now_unix_secs` (no ambient clock).
 ///
 /// Returns the verified leaf certificate's [`OwnedPublicKey`] on success.
+/// More than [`MAX_CHAIN_DEPTH`] supplied intermediates yields [`X509Error::ChainTooDeep`].
 pub fn verify_server_chain(
     leaf_der: &[u8],
     intermediate_ders: &[&[u8]],
@@ -1309,6 +1322,9 @@ pub fn verify_server_chain(
     server_name: &ServerName,
     now_unix_secs: u64,
 ) -> Result<OwnedPublicKey, X509Error> {
+    if intermediate_ders.len() > MAX_CHAIN_DEPTH {
+        return Err(X509Error::ChainTooDeep);
+    }
     if roots.is_empty() {
         return Err(X509Error::UnknownIssuer);
     }
@@ -1330,22 +1346,14 @@ pub fn verify_server_chain(
     }
 
     // Parse up to MAX_CHAIN_DEPTH intermediates on the stack (zero allocation).
-    let mut parsed_inters: [Option<ParsedCert<'_>>; MAX_CHAIN_DEPTH] = [None; MAX_CHAIN_DEPTH];
+    let mut inter_buf = [leaf; MAX_CHAIN_DEPTH];
     let mut inter_count = 0usize;
-    for &der in intermediate_ders.iter().take(MAX_CHAIN_DEPTH) {
+    for &der in intermediate_ders {
         // Ignore unparseable extraneous intermediates sent by misconfigured servers,
         // only failing if the needed path cannot be built.
         if let Ok(parsed) = parse_certificate(der) {
-            parsed_inters[inter_count] = Some(parsed);
-            inter_count += 1;
-        }
-    }
-
-    // Pack into a contiguous stack array for recursive verification.
-    let mut inter_buf = [leaf; MAX_CHAIN_DEPTH];
-    for i in 0..inter_count {
-        if let Some(p) = parsed_inters[i] {
-            inter_buf[i] = p;
+            *inter_buf.get_mut(inter_count).ok_or(X509Error::ChainTooDeep)? = parsed;
+            inter_count = inter_count.checked_add(1).ok_or(X509Error::ChainTooDeep)?;
         }
     }
 
@@ -1353,7 +1361,7 @@ pub fn verify_server_chain(
     let mut sig_budget = 32;
     verify_path_recursive(
         &leaf,
-        &inter_buf[..inter_count],
+        inter_buf.get(..inter_count).ok_or(X509Error::ChainTooDeep)?,
         0,
         0,
         roots,

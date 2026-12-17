@@ -115,14 +115,14 @@ impl<'a> Fields<'a> {
     /// The field at `i`, in the order it came.
     pub fn get(&self, i: usize) -> Option<Field<'_>> {
         let span = *self.spans.as_slice().get(i)?;
-        let start = match i {
-            0 => 0,
-            _ => self.spans.as_slice()[i - 1].value_end,
+        let start = match i.checked_sub(1) {
+            None => 0,
+            Some(previous) => self.spans.as_slice().get(previous)?.value_end,
         };
         let bytes = self.bytes.as_slice();
-        let start = usize::try_from(start).unwrap_or(usize::MAX);
-        let name_end = usize::try_from(span.name_end).unwrap_or(usize::MAX);
-        let value_end = usize::try_from(span.value_end).unwrap_or(usize::MAX);
+        let Ok(start) = usize::try_from(start) else { return None };
+        let Ok(name_end) = usize::try_from(span.name_end) else { return None };
+        let Ok(value_end) = usize::try_from(span.value_end) else { return None };
         Some(Field { name: bytes.get(start..name_end)?, value: bytes.get(name_end..value_end)?, sensitive: span.sensitive })
     }
 
@@ -300,7 +300,8 @@ pub fn check_regular(name: &[u8], value: &[u8]) -> Result<(), HeadWhy> {
 
 /// The checks of section 8.2.1 on a field's value.
 pub fn check_value(value: &[u8]) -> Result<(), HeadWhy> {
-    if let Some(&byte) = value.iter().find(|&&b| b.is_ascii_control() && b != b'\t') {
+    let invalid = value.iter().find(|&&b| b.is_ascii_control() && b != b'\t');
+    if let Some(&byte) = invalid {
         return Err(HeadWhy::ValueByte { byte });
     }
     let edge = |b: Option<&u8>| matches!(b, Some(b' ' | b'\t'));
@@ -378,17 +379,19 @@ impl Authority<'_> {
 fn check_authority(authority: &[u8], connect: bool) -> Result<Authority<'_>, HeadWhy> {
     check_value(authority)?;
     let invalid = HeadWhy::AuthorityHost;
-    let (host, suffix) = if authority.starts_with(b"[") {
-        let end = authority.iter().position(|&b| b == b']').ok_or(invalid)?;
-        let literal = core::str::from_utf8(&authority[1..end]).map_err(|_| invalid)?;
+    let (host, suffix) = if let Some(rest) = authority.strip_prefix(b"[") {
+        let end = rest.iter().position(|&b| b == b']').ok_or(invalid)?;
+        let literal = core::str::from_utf8(rest.get(..end).ok_or(invalid)?).map_err(|_| invalid)?;
         let addr = literal.parse::<core::net::Ipv6Addr>().map_err(|_| invalid)?;
-        (Host::V6(addr), &authority[end + 1..])
+        let suffix = rest.get(end..).and_then(|tail| tail.strip_prefix(b"]")).ok_or(invalid)?;
+        (Host::V6(addr), suffix)
     } else {
         let end = authority.iter().position(|&b| b == b':').unwrap_or(authority.len());
-        if end == 0 || !authority[..end].iter().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(b)) {
+        let name = authority.get(..end).ok_or(invalid)?;
+        if name.is_empty() || !name.iter().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(b)) {
             return Err(invalid);
         }
-        (Host::Name(&authority[..end]), &authority[end..])
+        (Host::Name(name), authority.get(end..).ok_or(invalid)?)
     };
     if suffix.is_empty() && !connect {
         return Ok(Authority { host, port: None });
@@ -501,14 +504,15 @@ fn check_regulars<'a>(
             }));
         }
         check_regular(field.name, field.value).map_err(fault)?;
-        if let Some(slot) = SINGLETONS.iter().position(|&name| name == field.name) {
+        let mut singletons = SINGLETONS.iter().zip(seen.iter_mut());
+        if let Some(present) = singletons.find_map(|(&name, flag)| (name == field.name).then_some(flag)) {
             if matches!(section, Section::Trailers) && field.name != b"etag" {
                 return Err(fault(HeadWhy::ForbiddenTrailer));
             }
-            if seen[slot] {
+            if *present {
                 return Err(fault(HeadWhy::RepeatedField));
             }
-            seen[slot] = true;
+            *present = true;
         }
         match field.name {
             b"content-type" | b"content-encoding" | b"trailer" if matches!(section, Section::Trailers) => {
@@ -554,12 +558,8 @@ pub fn check_request(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
 
 pub(crate) fn check_request_method(fields: &Fields<'_>) -> Result<(Checked, bool), HeadWhy> {
     let (mut method, mut scheme, mut authority, mut path) = (None, None, None, None);
-    let mut pseudo = 0;
-    for field in fields.iter() {
-        if field.name.first() != Some(&b':') {
-            break;
-        }
-        pseudo += 1;
+    let mut fields = fields.iter().peekable();
+    while let Some(field) = fields.next_if(|field| field.name.first() == Some(&b':')) {
         let (slot, which) = match field.name {
             b":method" => (&mut method, Pseudo::Method),
             b":scheme" => (&mut scheme, Pseudo::Scheme),
@@ -573,7 +573,7 @@ pub(crate) fn check_request_method(fields: &Fields<'_>) -> Result<(Checked, bool
     }
     let method = method.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Method })?;
     let section = check_target(method, scheme, authority, path)?;
-    let content_length = check_regulars(fields.iter().skip(pseudo), section)
+    let content_length = check_regulars(fields, section)
         .map_err(|fault| fault.why)?;
     Ok((Checked { content_length, status: 0, head_method: method == b"HEAD" }, method == b"CONNECT"))
 }
@@ -581,12 +581,8 @@ pub(crate) fn check_request_method(fields: &Fields<'_>) -> Result<(Checked, bool
 /// Checks a received response's head (section 8.3.2).
 pub fn check_response(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
     let mut status = None;
-    let mut pseudo = 0;
-    for field in fields.iter() {
-        if field.name.first() != Some(&b':') {
-            break;
-        }
-        pseudo += 1;
+    let mut fields = fields.iter().peekable();
+    while let Some(field) = fields.next_if(|field| field.name.first() == Some(&b':')) {
         if field.name != b":status" {
             return Err(HeadWhy::PseudoUnknown);
         }
@@ -596,7 +592,7 @@ pub fn check_response(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
     }
     let status = status.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Status })?;
     let status = parse_status(status).ok_or(HeadWhy::Status)?;
-    let content_length = check_regulars(fields.iter().skip(pseudo), Section::Response(status))
+    let content_length = check_regulars(fields, Section::Response(status))
         .map_err(|fault| fault.why)?;
     Ok(Checked { content_length, status, head_method: false })
 }

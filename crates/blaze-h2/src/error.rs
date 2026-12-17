@@ -146,6 +146,8 @@ pub enum Rule {
     RapidReset { most: u16 },
     /// More SETTINGS and PING acknowledgements owed and not yet transmitted than our cap.
     AcksOverCap { most: u16 },
+    /// Queuing a WINDOW_UPDATE would exceed the outgoing byte budget.
+    OutputOverCap { most: u64 },
     /// More RST_STREAM frames owed to the peer and not yet transmitted than our cap.
     ResetsOverCap { most: u16 },
     /// More informational (1xx) responses on one stream than our cap.
@@ -183,6 +185,7 @@ impl Rule {
             | Rule::ContinuationsOverCap { .. }
             | Rule::RapidReset { .. }
             | Rule::AcksOverCap { .. }
+            | Rule::OutputOverCap { .. }
             | Rule::ResetsOverCap { .. }
             | Rule::InformationalOverCap { .. } => "RFC 9113 section 10.5",
             Rule::SettingsTimeout => "RFC 9113 section 6.5.3",
@@ -224,6 +227,7 @@ impl fmt::Display for Rule {
             Rule::ContinuationsOverCap { most } => write!(f, "more than {most} CONTINUATION frames in one block"),
             Rule::RapidReset { most } => write!(f, "more than {most} RST_STREAM frames from the peer in the window"),
             Rule::AcksOverCap { most } => write!(f, "more than {most} SETTINGS or PING acknowledgements owed"),
+            Rule::OutputOverCap { most } => write!(f, "a WINDOW_UPDATE would exceed the {most}-byte output limit"),
             Rule::ResetsOverCap { most } => write!(f, "more than {most} RST_STREAM frames owed to the peer"),
             Rule::InformationalOverCap { most } => write!(f, "more than {most} informational responses"),
             Rule::SettingsTimeout => f.write_str("our SETTINGS were not acknowledged in time"),
@@ -259,8 +263,8 @@ impl fmt::Display for Fault {
 pub enum Refusal {
     /// A call only the other role makes (a request on a server, a response on a client).
     WrongRole { needs: Role },
-    /// As many streams open as the peer's SETTINGS_MAX_CONCURRENT_STREAMS allows: wait for one
-    /// to end.
+    /// The peer's concurrent stream limit or the local limit on retained streams was reached.
+    /// A closed stream with unread data still occupies a local slot.
     StreamsFull { most: u32 },
     /// Every stream identifier of this role is used (2^31 - 1 is the last).
     IdsExhausted,
@@ -287,7 +291,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Refusal::WrongRole { needs } => write!(f, "only the {needs:?} role may do this"),
-            Refusal::StreamsFull { most } => write!(f, "the peer allows {most} concurrent streams, all open"),
+            Refusal::StreamsFull { most } => write!(f, "all {most} stream slots are in use"),
             Refusal::IdsExhausted => f.write_str("every stream identifier is used"),
             Refusal::GoingAway => f.write_str("the connection is going away: no new stream"),
             Refusal::NoSuchStream { stream } => write!(f, "no stream {} is open", stream.0),

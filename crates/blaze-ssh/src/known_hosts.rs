@@ -1,10 +1,10 @@
 //! Sans-IO OpenSSH `known_hosts` parser extracting unhashed hostnames & `[host]:port` entries.
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
 use blaze_own::cap::BTreeSet;
 
 use crate::config::parse_port;
-use crate::{Guarded, List, Text};
+use crate::{Guarded, List, MAX_LINE_BYTES, Text};
 
 /// One concrete host entry parsed from `~/.ssh/known_hosts`.
 #[derive(Debug, PartialEq, Eq)]
@@ -14,16 +14,27 @@ pub struct KnownHost<'a> {
 }
 
 /// Extract up to `limit` distinct suggestions in file order. Key checks are structural only.
+/// If allocation fails, return an empty list so suggestions are never partial.
 /// Never use this list to authenticate peers or determine revocation.
 pub fn parse_known_hosts<'a>(text: &str, limit: usize, alloc: Alloc<'a>) -> List<'a, KnownHost<'a>> {
-    let mut out = with alloc = alloc { List::new() };
-    let mut seen = with alloc = alloc { Guarded::guard(BTreeSet::new()) };
-    let mut key = with alloc = alloc { List::new() };
+    with alloc = alloc {
+        match collect_hosts(text, limit) {
+            Ok(hosts) => hosts,
+            Err(_) => List::new(),
+        }
+    }
+}
+
+fn collect_hosts<'a>(text: &str, limit: usize) -> Result<List<'a, KnownHost<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
+    let mut out = List::new();
+    let mut seen = Guarded::guard(BTreeSet::new());
+    let mut key = List::new();
     for raw_line in text.lines() {
         if out.len() >= limit {
             break;
         }
-        if raw_line.len() > 64 * 1024 || raw_line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+        if raw_line.len() > MAX_LINE_BYTES || raw_line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
             continue;
         }
         let mut fields = raw_line.split_ascii_whitespace();
@@ -32,7 +43,7 @@ pub fn parse_known_hosts<'a>(text: &str, limit: usize, alloc: Alloc<'a>) -> List
             continue;
         }
         let (Some(algorithm), Some(encoded)) = (fields.next(), fields.next()) else { continue };
-        if !decode_key(encoded, &mut key) || !matches_key(algorithm, &key) {
+        if !decode_key(encoded, &mut key)? || !matches_key(algorithm, &key) {
             continue;
         }
         for part in hosts.split(',') {
@@ -40,14 +51,14 @@ pub fn parse_known_hosts<'a>(text: &str, limit: usize, alloc: Alloc<'a>) -> List
                 break;
             }
             let Some((host, port)) = endpoint(part) else { continue };
-            let added = with alloc = alloc { seen.data_mut().insert((host, port)) };
+            let added = seen.data_mut().try_insert((host, port)).map_err(|refused| refused.why)?;
             if added {
-                let host = with alloc = alloc { Text::from_str(host) };
-                out.push(KnownHost { host, port });
+                let host = Text::try_from_str(host)?;
+                out.try_push(KnownHost { host, port })?;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[blaze::pure]
@@ -67,36 +78,44 @@ fn endpoint(part: &str) -> Option<(&str, Option<u16>)> {
 }
 
 // Reuse a single line-bounded scratch buffer. Require canonical padding and unused bits.
-fn decode_key(encoded: &str, key: &mut List<'_, u8>) -> bool {
+fn decode_key(encoded: &str, key: &mut List<'_, u8>) -> Result<bool, AllocFailure> {
     key.data_mut().truncate(0);
-    if encoded.len() % 4 != 0 {
-        return false;
+    if encoded.len() > MAX_LINE_BYTES || encoded.len() % 4 != 0 {
+        return Ok(false);
     }
     let body = encoded.trim_end_matches('=');
-    if encoded.len() - body.len() > 2 {
-        return false;
+    if encoded.len().saturating_sub(body.len()) > 2 {
+        return Ok(false);
     }
     let mut bits = 0_u8;
     let mut carry = 0_u8;
     for byte in body.bytes() {
         let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
+            b'A'..=b'Z' => byte.saturating_sub(b'A'),
+            b'a'..=b'z' => byte.saturating_sub(b'a').saturating_add(26),
+            b'0'..=b'9' => byte.saturating_sub(b'0').saturating_add(52),
             b'+' => 62,
             b'/' => 63,
-            _ => return false,
+            _ => return Ok(false),
         };
         if bits == 0 {
-            carry = value << 2;
+            carry = value.saturating_mul(4);
             bits = 6;
         } else {
-            bits -= 2;
-            key.push(carry | (value >> bits));
-            carry = if bits == 0 { 0 } else { value << (8 - bits) };
+            bits = bits.saturating_sub(2);
+            let Some(high) = value.checked_shr(u32::from(bits)) else { return Ok(false) };
+            key.try_push(carry | high)?;
+            // Keep only the low bits left over from the emitted octet.
+            carry = if bits == 0 {
+                0
+            } else {
+                let shift = 8_u32.saturating_sub(u32::from(bits));
+                let Some(low) = value.checked_shl(shift) else { return Ok(false) };
+                low
+            };
         }
     }
-    carry == 0
+    Ok(carry == 0)
 }
 
 fn key_field<'a>(key: &mut &'a [u8]) -> Option<&'a [u8]> {

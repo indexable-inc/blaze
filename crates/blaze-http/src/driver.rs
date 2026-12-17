@@ -108,6 +108,12 @@ pub const TAGS: u64 = 1 << 40;
 /// on a connection of its own (HTTP/1), when its caller says no other bound.
 pub const IN_FLIGHT_MOST: usize = 64;
 
+// Bound pending work separately from the caller's concurrency limit.
+const REQUEST_LIMIT: usize = mailbox::INBOX_LIMIT;
+const EFFECT_LIMIT: usize = 16 * REQUEST_LIMIT;
+const ADDRESS_LIMIT: usize = 256;
+const COLLECT_LIMIT: u64 = 1 << 30;
+
 /// How long [`Handle::spawn`] waits for its thread to make its driver: the native driver is
 /// made in a few milliseconds; past this the thread is stuck and the spawn says so.
 pub const START_WAIT: Duration = Duration::from_secs(10);
@@ -185,6 +191,7 @@ pub struct Loop<'a> {
     base: u64,
     /// The next tag, from `base`.
     next: u64,
+    failure: Option<IoError>,
     flying: BTreeMap<u64, Op<'a>, SharedAlloc<'a>>,
     conns: BTreeMap<ConnId, Slot, SharedAlloc<'a>>,
     /// What [`Loop::step`] moves to its caller: a `std` vector, as [`Driver::submit`] takes one.
@@ -217,6 +224,7 @@ impl<'a> Loop<'a> {
             alloc,
             base,
             next: 0,
+            failure: None,
             flying: BTreeMap::new_in(alloc),
             conns: BTreeMap::new_in(alloc),
             effects: std::vec::Vec::new(),
@@ -257,19 +265,32 @@ impl<'a> Loop<'a> {
 
     /// Requests in the client or queued.
     pub fn requests(&self) -> usize {
-        self.running.len() + self.queued.len()
+        self.running.len().saturating_add(self.queued.len())
     }
 
-    fn tag(&mut self, op: Op<'a>) -> Tag {
-        assert!(
-            self.next < TAGS,
-            "blaze-http's driver named {TAGS} effects from base {}: its tags are spent",
-            self.base
-        );
+    /// A terminal driver fault. After a fault discard the loop and its outstanding work.
+    pub fn failure(&self) -> Option<&IoError> {
+        self.failure.as_ref()
+    }
+
+    fn fail(&mut self, why: &str) {
+        if self.failure.is_none() {
+            self.failure = Some(IoError(why.into()));
+        }
+    }
+
+    fn tag(&mut self, op: Op<'a>) -> Option<Tag> {
+        if self.failure.is_some() {
+            return None;
+        }
+        if self.next >= TAGS || self.flying.len() >= EFFECT_LIMIT || self.effects.len() >= EFFECT_LIMIT {
+            self.fail("HTTP driver exhausted its tags or pending effect budget");
+            return None;
+        }
         let tag = self.base.wrapping_add(self.next);
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         self.flying.insert(tag, op);
-        Tag(tag)
+        Some(Tag(tag))
     }
 
     /// `what`, in the client's allocator.
@@ -295,8 +316,17 @@ impl<'a> Loop<'a> {
     /// until an asker woke it) would start the request already late by that wait, its timeout
     /// spent before it asked anything.
     pub fn ask(&mut self, id: RequestId, request: Request<'a>, until: Option<Duration>) {
+        if self.failure.is_some() || self.told.len() >= EFFECT_LIMIT {
+            self.fail("HTTP driver result queue full");
+            return;
+        }
         if self.running.contains_key(&id) || self.queued_ids.contains(&id) {
-            let error = Error { url: request.url, kind: Kind::InUse };
+            let error = Error { url: self.text("(unparsed URL omitted)"), kind: Kind::InUse };
+            self.told.push_back(Told::Event(Event::Failed { request: id, error }));
+            return;
+        }
+        if self.requests() >= REQUEST_LIMIT {
+            let error = self.driver_error(self.text("(unparsed URL omitted)"), "HTTP driver request queue full");
             self.told.push_back(Told::Event(Event::Failed { request: id, error }));
             return;
         }
@@ -330,7 +360,7 @@ impl<'a> Loop<'a> {
 
     /// [`Told::Woke`] of `key` once `after` has passed.
     pub fn sleep(&mut self, key: u64, after: Duration) {
-        let tag = self.tag(Op::Sleep { key });
+        let Some(tag) = self.tag(Op::Sleep { key }) else { return };
         self.effects.push(Effect::Timer { after, tag });
     }
 
@@ -338,7 +368,7 @@ impl<'a> Loop<'a> {
     /// Called only from [`Loop::step`], after the client's clock is moved to now.
     fn fill(&mut self) -> bool {
         let mut any = false;
-        while self.running.len() < self.most {
+        while self.running.len() < self.most && self.told.len() < EFFECT_LIMIT {
             let Some((id, request, until)) = self.queued.pop_front() else { break };
             self.queued_ids.remove(&id);
             any = true;
@@ -358,6 +388,10 @@ impl<'a> Loop<'a> {
     /// what those start (a redirect's hop, a retry, a stall's clock) is timed from now and not
     /// from before the wait; [`Loop::step`] calls it first.
     pub fn advance(&mut self, now: Duration) {
+        if self.failure.is_some() || self.told.len().saturating_add(self.requests()) > EFFECT_LIMIT {
+            self.fail("HTTP driver has no room to report pending timeouts");
+            return;
+        }
         self.now = self.now.max(now);
         self.client.advance_clock(self.now);
         let now = self.now;
@@ -392,13 +426,20 @@ impl<'a> Loop<'a> {
         self.advance(now);
         // Each pass drains what the client asked; doing it may tell the client more (a send on
         // a connection not open is broken at once), and an end lets a queued request start.
-        loop {
+        while self.failure.is_none() {
             let mut any = false;
             while let Some(io) = self.client.next_io() {
                 any = true;
                 self.io(io);
+                if self.failure.is_some() {
+                    return;
+                }
             }
             while let Some(event) = self.client.next_event() {
+                if self.told.len() >= EFFECT_LIMIT {
+                    self.fail("HTTP driver result queue full");
+                    return;
+                }
                 any = true;
                 if event.ends() {
                     self.running.remove(&event.request());
@@ -440,7 +481,7 @@ impl<'a> Loop<'a> {
         if self.armed.is_some_and(|armed| armed <= due) {
             return;
         }
-        let tag = self.tag(Op::Timer { due });
+        let Some(tag) = self.tag(Op::Timer { due }) else { return };
         self.effects.push(Effect::Timer { after: due.saturating_sub(self.now), tag });
         self.armed = Some(due);
     }
@@ -460,7 +501,7 @@ impl<'a> Loop<'a> {
     }
 
     fn hangup(&mut self, conn: Conn) {
-        let tag = self.tag(Op::Hangup);
+        let Some(tag) = self.tag(Op::Hangup) else { return };
         self.effects.push(Effect::Hangup { conn, tag });
     }
 
@@ -493,6 +534,9 @@ impl<'a> Loop<'a> {
 
     /// `buffer`, cleared, back as `conn`'s next receive's; dropped when `conn` is gone.
     fn keep_recv(&mut self, conn: ConnId, mut buffer: std::vec::Vec<u8>) {
+        if buffer.capacity() > RECV_MOST {
+            return;
+        }
         if let Some(Slot::Open { recv, .. }) = self.conns.get_mut(&conn) {
             buffer.clear();
             *recv = buffer;
@@ -501,6 +545,9 @@ impl<'a> Loop<'a> {
 
     /// `buffer`, cleared, back as `conn`'s next send's; dropped when `conn` is gone.
     fn keep_send(&mut self, conn: ConnId, mut buffer: std::vec::Vec<u8>) {
+        if buffer.capacity() > crate::WINDOW {
+            return;
+        }
         if let Some(Slot::Open { send, .. }) = self.conns.get_mut(&conn) {
             buffer.clear();
             *send = buffer;
@@ -512,7 +559,7 @@ impl<'a> Loop<'a> {
     fn connect(&mut self, conn: ConnId, mut rest: VecDeque<SocketAddr, SharedAlloc<'a>>, tried: String<SharedAlloc<'a>>) {
         match rest.pop_front() {
             Some(at) => {
-                let tag = self.tag(Op::Connect { conn, at, rest, tried });
+                let Some(tag) = self.tag(Op::Connect { conn, at, rest, tried }) else { return };
                 self.effects.push(Effect::Connect { at: Address::Tcp(at), options: blaze_core::sockopt::Tcp::DEFAULT, tag });
             }
             None => {
@@ -529,6 +576,18 @@ impl<'a> Loop<'a> {
         ))
     }
 
+    fn driver_error(&self, url: String<SharedAlloc<'a>>, why: &str) -> Error<'a> {
+        Error {
+            url,
+            kind: Kind::Io {
+                step: crate::Step::Head,
+                host: self.text("HTTP driver"),
+                port: 0,
+                why: crate::IoWhy::System(self.text(why)),
+            },
+        }
+    }
+
     /// Does `io`, the client's ask.
     fn io(&mut self, io: Io<'a>) {
         match io {
@@ -541,7 +600,7 @@ impl<'a> Loop<'a> {
                         self.connect(conn, at, String::new_in(self.alloc));
                     }
                     Err(_) => {
-                        let tag = self.tag(Op::Resolve { conn, connect: true });
+                        let Some(tag) = self.tag(Op::Resolve { conn, connect: true }) else { return };
                         // A copy into the `std` string `Effect::Resolve` carries: it goes when
                         // blaze-core's effects take a named allocator.
                         self.effects.push(Effect::Resolve { name: std::string::String::from(host.as_str()), port, tag });
@@ -550,7 +609,7 @@ impl<'a> Loop<'a> {
             }
             Io::Resolve { conn, host } => {
                 self.conns.entry(conn).or_insert(Slot::Opening);
-                let tag = self.tag(Op::Resolve { conn, connect: false });
+                let Some(tag) = self.tag(Op::Resolve { conn, connect: false }) else { return };
                 // The copy into `std`, as for a connect's name above.
                 self.effects.push(Effect::Resolve { name: std::string::String::from(host.as_str()), port: 0, tag });
             }
@@ -559,8 +618,13 @@ impl<'a> Loop<'a> {
                     // A copy of the client's bytes into the connection's `std` send buffer, which
                     // `Effect::Send` carries (grown once, reused): it goes when blaze-core's
                     // effects take a named allocator.
+                    if out.try_reserve(bytes.len()).is_err() {
+                        let why = self.text("HTTP send buffer allocation failed");
+                        self.client.complete(Completion::Broken { conn, why });
+                        return;
+                    }
                     out.extend_from_slice(&bytes);
-                    let tag = self.tag(Op::Send { conn });
+                    let Some(tag) = self.tag(Op::Send { conn }) else { return };
                     self.effects.push(Effect::Send { conn: socket, bytes: out, tag });
                 }
                 None => {
@@ -570,7 +634,7 @@ impl<'a> Loop<'a> {
             },
             Io::Recv { conn } => match self.take_recv(conn) {
                 Some((socket, into)) => {
-                    let tag = self.tag(Op::Recv { conn });
+                    let Some(tag) = self.tag(Op::Recv { conn }) else { return };
                     self.effects.push(Effect::Recv { conn: socket, most: RECV_MOST, into, tag });
                 }
                 None => {
@@ -589,11 +653,13 @@ impl<'a> Loop<'a> {
 
     /// Takes the completion of one of this loop's effects ([`Loop::owns`]).
     pub fn complete(&mut self, completion: effects::Completion) {
+        if self.failure.is_some() {
+            return;
+        }
         let effects::Completion { tag, done } = completion;
         let Some(op) = self.flying.remove(&tag.0) else {
-            panic!(
-                "blaze-http's driver: {tag:?} names no effect of its in flight (blaze-core told a completion twice, or of an effect never asked)"
-            )
+            self.fail("HTTP driver received an unknown or repeated effect tag");
+            return;
         };
         #[cfg(test)]
         if let (Plant::DropCompletion { nth }, Op::Recv { .. }) = (self.plant, &op) {
@@ -609,6 +675,7 @@ impl<'a> Loop<'a> {
                     return;
                 }
                 let why = match done {
+                    NetDone::Resolved(at) if at.len() > ADDRESS_LIMIT => self.text("too many resolved addresses"),
                     NetDone::Resolved(at) if !at.is_empty() => {
                         let mut rest = VecDeque::with_capacity_in(at.len(), self.alloc);
                         rest.extend(at);
@@ -617,11 +684,11 @@ impl<'a> Loop<'a> {
                     NetDone::Resolved(_) => self.text("the name resolved to no address"),
                     NetDone::Unresolved(unresolved) => self.said(&unresolved),
                     NetDone::Failed(error) => self.text(&error.0),
-                    done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
                         | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
-                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp) => {
-                        unexpected("a connect's resolve", &done)
+                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp => {
+                        self.text("unexpected completion resolving HTTP connection")
                     }
                 };
                 self.conns.remove(&conn);
@@ -632,14 +699,17 @@ impl<'a> Loop<'a> {
                     return;
                 }
                 let completion = match done {
+                    NetDone::Resolved(at) if at.len() > ADDRESS_LIMIT => {
+                        Completion::ResolveFailed { conn, why: self.text("too many resolved addresses") }
+                    }
                     NetDone::Resolved(at) => Completion::Resolved { conn, addresses: at.iter().map(SocketAddr::ip).collect_in(self.alloc) },
                     NetDone::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: self.said(&unresolved) },
                     NetDone::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
-                    done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
                         | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
-                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp) => {
-                        unexpected("a proxy's resolve", &done)
+                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp => {
+                        Completion::ResolveFailed { conn, why: self.text("unexpected proxy resolve completion") }
                     }
                 };
                 self.client.complete(completion);
@@ -662,15 +732,17 @@ impl<'a> Loop<'a> {
                     if !tried.is_empty() {
                         tried.push_str("; ");
                     }
-                    // Writing to a `String` never fails.
-                    _ = write!(tried, "{at}: {error}");
+                    // Bound diagnostics per address, including driver-supplied error text.
+                    _ = write!(tried, "{at}: {:.256}", error.0);
                     self.connect(conn, rest, tried);
                 }
-                done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                     | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
                     | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Sent(_)
-                    | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)) => {
-                    unexpected("a connect", &done)
+                    | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                    self.conns.remove(&conn);
+                    let why = self.text("unexpected HTTP connect completion");
+                    self.client.complete(Completion::ConnectFailed { conn, why });
                 }
             },
             (Op::Send { conn }, done) => {
@@ -683,11 +755,11 @@ impl<'a> Loop<'a> {
                         Completion::Sent { conn }
                     }
                     NetDone::Broken(error) | NetDone::Failed(error) => Completion::Broken { conn, why: self.text(&error.0) },
-                    done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
                         | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
-                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)) => {
-                        unexpected("a send", &done)
+                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                        Completion::Broken { conn, why: self.text("unexpected HTTP send completion") }
                     }
                 };
                 self.client.complete(completion);
@@ -699,6 +771,10 @@ impl<'a> Loop<'a> {
                 match done {
                     // Lent to the client, then back as the connection's next receive's buffer:
                     // empty means the peer closed.
+                    NetDone::Read(bytes) if bytes.len() > RECV_MOST => {
+                        let why = self.text("HTTP receive exceeded the requested size");
+                        self.client.complete(Completion::Broken { conn, why });
+                    }
                     NetDone::Read(bytes) => {
                         self.client.received(conn, &bytes);
                         self.keep_recv(conn, bytes);
@@ -707,11 +783,12 @@ impl<'a> Loop<'a> {
                         let why = self.text(&error.0);
                         self.client.complete(Completion::Broken { conn, why });
                     }
-                    done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
                         | NetDone::Accepted(_) | NetDone::Sent(_) | NetDone::Connected(_)
-                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)) => {
-                        unexpected("a receive", &done)
+                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                        let why = self.text("unexpected HTTP receive completion");
+                        self.client.complete(Completion::Broken { conn, why });
                     }
                 }
             }
@@ -722,24 +799,26 @@ impl<'a> Loop<'a> {
                     self.armed = None;
                 }
             }
-            (Op::Sleep { key }, NetDone::Fired) => self.told.push_back(Told::Woke(key)),
-            (op @ Op::Hangup, done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+            (Op::Sleep { key }, NetDone::Fired) => {
+                if self.told.len() < EFFECT_LIMIT {
+                    self.told.push_back(Told::Woke(key));
+                } else {
+                    self.fail("HTTP driver result queue full on wake");
+                }
+            }
+            (Op::Hangup, NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                 | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
                 | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_) | NetDone::Sent(_)
-                | NetDone::Broken(_) | NetDone::Resolved(_) | NetDone::Unresolved(_)))
-            | (op @ (Op::Timer { .. } | Op::Sleep { .. }),
-                done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
+                | NetDone::Broken(_) | NetDone::Resolved(_) | NetDone::Unresolved(_))
+            | (Op::Timer { .. } | Op::Sleep { .. },
+                NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
                     | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
                     | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
-                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Failed(_))) => {
-                panic!("blaze-http's driver: {op:?} completed with {done:?}, which blaze-core's effect never gives")
+                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Failed(_)) => {
+                self.fail("unexpected HTTP timer or hangup completion");
             }
         }
     }
-}
-
-fn unexpected(what: &str, done: &crate::NetDone) -> ! {
-    panic!("blaze-http's driver: {what} completed with {done:?}, which blaze-core's effect never gives")
 }
 
 /// Maximum payload size accepted by [`Handle::send_udp`] (fits a `BLZP` `HAVE` datagram).
@@ -1023,7 +1102,8 @@ impl Handle {
 
     /// Starts `request`, collected whole on the driver's thread and handed to `to` as `key`'s
     /// [`Fetched`], [`Fetched::TimedOut`] once `within` passes first. `to` is an unbounded
-    /// channel (`blaze_core::chan::unbounded`): the driver's thread never waits to hand over.
+    /// channel (`blaze_core::chan::unbounded`). A full bounded channel loses the reply.
+    /// Whole-response collection accepts at most 1 GiB, or the request's smaller limit.
     pub fn fetch(&self, request: Request<'static>, within: Duration, key: u64, to: &Sender<(u64, Fetched<'static>)>) {
         let id = self.id();
         let asker = Asker::Collect { key, to: CollectTo::Direct(to.clone()), head: None, body: Vec::new_in(self.owner.alloc) };
@@ -1032,7 +1112,7 @@ impl Handle {
 
     /// Starts a WAN or LAN peer request on a [`Handle`] spawned with [`Handle::spawn_with_peer`],
     /// delivering [`FetchEvent::Http`] to the unified event channel and enabling cancellation via
-    /// [`Handle::cancel_fetch`].
+    /// [`Handle::cancel_fetch`]. Collection has the same 1 GiB ceiling as [`Handle::fetch`].
     pub fn fetch_for_race(&self, request: Request<'static>, within: Duration, key: u64, peer: bool) {
         let id = self.id();
         self.owner.shared.inbox.post(Message::AskPeer { id, key, peer, request, within });
@@ -1053,9 +1133,8 @@ impl Handle {
             return;
         }
         let mut bytes = [0u8; MAX_UDP_PAYLOAD];
-        if let Some(dst) = bytes.get_mut(..payload.len()) {
-            dst.copy_from_slice(payload);
-        }
+        let Some(dst) = bytes.get_mut(..payload.len()) else { return };
+        dst.copy_from_slice(payload);
         let t0 = targets.first().copied();
         let t1 = targets.get(1).copied();
         if t0.is_none() {
@@ -1165,7 +1244,11 @@ impl PeerState {
             let mut batch = Batch::new();
             batch.push(dest, Ecn::NotEct, payload);
             let tag = Tag(self.next_send_tag);
-            self.next_send_tag = self.next_send_tag.saturating_add(1);
+            let Some(next) = self.next_send_tag.checked_add(1) else {
+                self.probe_fault(false, "UDP send tags exhausted");
+                return;
+            };
+            self.next_send_tag = next;
             effects.push(Effect::SendTo { sock, batch, tag });
         }
     }
@@ -1177,6 +1260,10 @@ impl PeerState {
         let effects::Completion { tag, done } = completion;
         let why = match (tag == TAG_UDP_RECV, crate::NetDone::classify(done)) {
             (true, NetDone::Datagrams(mut batch)) => {
+                if crate::check_batch(&batch, PROBE_SLOTS).is_none() {
+                    self.probe_fault(true, "invalid LAN probe receive batch");
+                    return;
+                }
                 for (head, raw) in batch.each() {
                     // A datagram of another size is no `HAS` reply: not this probe's answer.
                     if let Ok(arr) = <&[u8; MAX_UDP_REPLY]>::try_from(raw) {
@@ -1193,16 +1280,23 @@ impl PeerState {
             (true, NetDone::DatagramsFailed { error, .. }) => ProbeStopped::Recv(*error),
             (false, NetDone::SentDatagrams(_)) => return,
             (false, NetDone::DatagramsFailed { error, .. }) => ProbeStopped::Send(*error),
-            (true, done @ NetDone::SentDatagrams(_))
-            | (false, done @ NetDone::Datagrams(_))
-            | (true | false, done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
+            (true, NetDone::SentDatagrams(_))
+            | (false, NetDone::Datagrams(_))
+            | (true | false, NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
                 | NetDone::Connected(_) | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp
                 | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Fired
-                | NetDone::Failed(_))) => {
-                unexpected("the LAN probe socket's effect", &done)
+                | NetDone::Failed(_)) => {
+                self.probe_fault(tag == TAG_UDP_RECV, "unexpected LAN probe completion");
+                return;
             }
         };
         self.stop_probing(why);
+    }
+
+    fn probe_fault(&mut self, recv: bool, why: &str) {
+        let UdpState::Ready { sock } = self.udp else { return };
+        let error = DgramError { sock, local: None, peer: None, errno: None, why: why.into() };
+        self.stop_probing(if recv { ProbeStopped::Recv(error) } else { ProbeStopped::Send(error) });
     }
 
     /// Probing stops for `why`, told once on `events`.
@@ -1239,18 +1333,17 @@ fn bind_probe(driver: &mut impl Driver, at: SocketAddr) -> Result<Dgram, UdpBind
     loop {
         driver.poll(&mut done, until);
         if let Some(completion) = done.pop() {
-            assert!(
-                done.is_empty() && completion.tag == TAG_UDP_BIND,
-                "blaze-http's driver: {completion:?} came for the probe socket's bind, the one effect asked"
-            );
+            if !done.is_empty() || completion.tag != TAG_UDP_BIND {
+                return Err(UdpBindWhy::Refused(IoError("unexpected LAN bind effect tag or count".into())));
+            }
             return match crate::NetDone::classify(completion.done) {
                 NetDone::Bound { sock, .. } => Ok(sock),
                 NetDone::Failed(error) => Err(UdpBindWhy::Refused(error)),
-                done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
+                NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
                     | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
                     | NetDone::Unresolved(_) | NetDone::Fired | NetDone::Datagrams(_)
-                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. }) => {
-                    unexpected("the LAN probe socket's bind", &done)
+                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } => {
+                    Err(UdpBindWhy::Refused(IoError("unexpected LAN bind completion".into())))
                 }
             };
         }
@@ -1281,13 +1374,20 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
     }
     loop {
         shared.inbox.take(&mut messages);
+        if shared.inbox.overloaded() {
+            core.fail("HTTP driver inbox overloaded");
+        }
         for message in messages.drain(..) {
             match message {
-                Message::Ask { id, request, within, asker } => {
+                Message::Ask { id, mut request, within, asker } => {
+                    if matches!(&asker, Asker::Collect { .. }) {
+                        request.most = request.most.min(COLLECT_LIMIT);
+                    }
                     askers.insert(id, asker);
                     core.ask(id, request, within.map(|it| driver.now().saturating_add(it)));
                 }
-                Message::AskPeer { id, key, peer: is_peer, request, within } => {
+                Message::AskPeer { id, key, peer: is_peer, mut request, within } => {
+                    request.most = request.most.min(COLLECT_LIMIT);
                     let until = Some(driver.now().saturating_add(within));
                     askers.insert(id, Asker::Collect { key, to: CollectTo::Unified, head: None, body: Vec::new_in(alloc) });
                     if let Some(ps) = peer.as_mut() {
@@ -1326,11 +1426,16 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
                     }
                 }
                 Message::Sleep { after, woke } => {
-                    sleeps.insert(next_sleep, woke);
-                    core.sleep(next_sleep, after);
-                    next_sleep += 1;
+                    if let Some(next) = next_sleep.checked_add(1) {
+                        sleeps.insert(next_sleep, woke);
+                        core.sleep(next_sleep, after);
+                        next_sleep = next;
+                    } else {
+                        core.fail("HTTP driver exhausted sleep keys");
+                    }
                 }
                 Message::Stop => {
+                    shared.inbox.stop();
                     if let Some(ps) = peer.as_ref() {
                         if let UdpState::Ready { sock } | UdpState::Stopped { sock } = ps.udp {
                             effects.push(Effect::Unbind { sock, tag: Tag(ps.next_send_tag) });
@@ -1361,6 +1466,17 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
             retries = retries.saturating_add(ps.peer_loop.retries().idempotent);
         }
         shared.retries.store(retries, Ordering::Relaxed);
+        if let Some(fault) = core.failure().or_else(|| peer.as_ref().and_then(|ps| ps.peer_loop.failure())) {
+            let why = fault.0.clone();
+            shared.inbox.stop();
+            loop {
+                let Some(id) = askers.keys().next().copied() else { break };
+                let error = core.driver_error(core.text(""), &why);
+                let failed = Told::Event(Event::Failed { request: id, error });
+                tell(&mut core, &mut askers, &mut sleeps, peer.as_ref().map(|ps| &ps.events), None, failed);
+            }
+            return;
+        }
         driver.submit(&mut effects);
         let deadline = match peer.as_ref() {
             Some(ps) => core.deadline().min(ps.peer_loop.deadline()),
@@ -1388,7 +1504,7 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
             match peer.as_mut() {
                 Some(ps) if ps.peer_loop.owns(completion.tag) => ps.peer_loop.complete(completion),
                 Some(ps) if completion.tag.0 >= UDP_BASE => ps.udp_done(completion, &mut effects),
-                Some(_) | None => panic!("blaze-http's driver thread: {completion:?} names no effect it asked"),
+                Some(_) | None => core.fail("HTTP driver received an unowned completion"),
             }
         }
     }
@@ -1416,7 +1532,7 @@ fn tell(
             return;
         }
     };
-    let ends = !matches!(&told, Told::Event(event) if !event.ends());
+    let mut ends = !matches!(&told, Told::Event(event) if !event.ends());
     let Some(asker) = askers.get_mut(&id) else { return };
     let mut ended_key = None;
     match (asker, told) {
@@ -1429,17 +1545,24 @@ fn tell(
                     *head = Some((url, status, headers));
                     None
                 }
-                Told::Event(Event::Body { mut bytes, .. }) => {
+                Told::Event(Event::Body { bytes, .. }) => {
                     let len = bytes.len();
-                    body.append(&mut bytes);
-                    core.consumed(id, len);
-                    None
+                    let fits = body.len().checked_add(len).is_some_and(|n| u64::try_from(n).is_ok_and(|n| n <= COLLECT_LIMIT));
+                    if fits && body.try_extend_from_slice(&bytes).is_ok() {
+                        core.consumed(id, len);
+                        None
+                    } else {
+                        core.cancel(id);
+                        ends = true;
+                        let url = head.take().map_or_else(|| core.text(""), |(url, ..)| url);
+                        Some(Fetched::Failed(core.driver_error(url, "HTTP response collection exceeded available space")))
+                    }
                 }
                 Told::Event(Event::Done { .. }) => match head.take() {
                     Some((url, status, headers)) => {
                         Some(Fetched::Answered { url, status, headers, body: mem::replace(body, Vec::new_in(alloc)) })
                     }
-                    None => panic!("blaze-http's client ended {id:?} with no head: its event order is Head, Body..., Done"),
+                    None => Some(Fetched::Failed(core.driver_error(core.text(""), "HTTP response ended without a head"))),
                 },
                 Told::Event(Event::Failed { error, .. }) => Some(Fetched::Failed(error)),
                 Told::TimedOut(_) => Some(Fetched::TimedOut),
@@ -1450,9 +1573,9 @@ fn tell(
                     CollectTo::Direct(to) => match to.try_send((*key, fetched)) {
                         // A reader that is gone wants nothing more.
                         Ok(()) | Err(chan::TrySendError::Disconnected(_)) => {}
-                        Err(chan::TrySendError::Full(_)) => panic!(
-                            "blaze-http's driver: the channel {id:?}'s answer goes to is full; `Handle::fetch` takes an unbounded one (`chan::unbounded`), so the driver's thread never waits on an asker"
-                        ),
+                        // A caller-provided bounded channel cannot accept the answer.
+                        // Never block unrelated requests on that reader.
+                        Err(chan::TrySendError::Full(_)) => {}
                     },
                     CollectTo::Unified => {
                         if let Some(events) = unified {

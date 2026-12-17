@@ -48,15 +48,27 @@ impl RootCertStore {
     }
 
     /// Validate and append a single DER-encoded X.509 root certificate.
+    /// Explicit stores use the same per-root size and count limits as system roots.
     pub fn add_der(&mut self, der: &[u8]) -> Result<(), X509Error> {
+        use blaze_core::trust::{MOST_DER, MOST_ROOTS};
+
+        if der.len() > MOST_DER {
+            return Err(X509Error::InvalidDerLength);
+        }
+        if u32::try_from(self.anchors.len()).map_err(|_| X509Error::RootStoreFull)? >= MOST_ROOTS {
+            return Err(X509Error::RootStoreFull);
+        }
         let anchor = parse_trust_anchor(der)?;
         // The leaf verifier's fixed-size RSA buffer is narrower than parse_trust_anchor.
         // Keep the parsed bytes so adding a root preserves the parser's acceptance set.
-        let key = match anchor.public_key {
-            PublicKey::Ed25519(_) => &[][..],
+        let key: &[u8] = match anchor.public_key {
+            PublicKey::Ed25519(_) => &[],
             PublicKey::EcdsaP256(k) | PublicKey::EcdsaP384(k) | PublicKey::Rsa(k) => k,
         };
         let extra = anchor.subject_raw.len().checked_add(key.len()).ok_or(X509Error::RootStoreFull)?;
+        if extra > der.len() {
+            return Err(X509Error::InvalidDerLength);
+        }
         self.anchors.try_reserve(1).map_err(|_| X509Error::RootStoreFull)?;
         self.bytes.try_reserve(extra).map_err(|_| X509Error::RootStoreFull)?;
         let start = self.bytes.len();
@@ -205,8 +217,11 @@ pub fn with_roots(roots: RootCertStore) -> Result<Tls, TlsSetup> {
 /// [`TlsPolicy::PostQuantumRequired`] to refuse classical-only servers with zero fallback).
 pub fn with_roots_policy(roots: RootCertStore, policy: TlsPolicy) -> Result<Tls, TlsSetup> {
     let mut client = TlsClientConfig::with_policy(policy);
-    assert!(client.alpn.push(crate::tls::HTTP_11), "http/1.1 fits an empty ALPN list");
-    Ok(Tls(std::sync::Arc::new(TlsInner { roots, client })))
+    // TlsSetup describes trust roots only. Carry ALPN errors to session startup,
+    // where they can be reported as handshake errors before sending any bytes.
+    let alpn = client.alpn.push(crate::tls::HTTP_11)
+        .then_some(()).ok_or(blaze_tls::HandshakeError::InvalidAlpn);
+    Ok(Tls(std::sync::Arc::new(TlsInner { roots, client, alpn })))
 }
 
 /// Host OS boundary: gather 32 bytes of CSPRNG entropy (CID seed / ephemeral ticket key).

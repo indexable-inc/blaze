@@ -26,7 +26,7 @@ impl<'a> Gunzip<'a> {
     pub(crate) fn new(most: u64, alloc: SharedAlloc<'a>) -> Gunzip<'a> {
         // Inflate adds the next run before comparing with most_out. Leave room for
         // the largest such addition, a stored block with a 16-bit length.
-        let most = most.min(u64::MAX - u64::from(u16::MAX));
+        let most = most.min(u64::MAX.saturating_sub(u64::from(u16::MAX)));
         let limits = Limits {
             most_out: most,
             most_ratio: MAX_RATIO,
@@ -41,10 +41,14 @@ impl<'a> Gunzip<'a> {
     /// that they go on past the end of the stream, or that the body decodes past its bound.
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<Vec<u8, SharedAlloc<'a>>, Kind<'a>> {
         let fed = self.decoder.feed(bytes, &mut self.out).map_err(|e| self.refused(e))?;
-        let extra = (bytes.len() - fed.consumed) + self.decoder.over().len();
+        let too_big = || Kind::TooBig { most: self.most, said: None, decoded: false };
+        let extra = bytes.len().checked_sub(fed.consumed)
+            .and_then(|left| left.checked_add(self.decoder.over().len()))
+            .ok_or_else(too_big)?;
+        let extra = u64::try_from(extra).map_err(|_| too_big())?;
         if extra > 0 {
             let at = self.decoder.stream_len();
-            return Err(Kind::Gzip(Error { format: Format::Gzip, at, why: Why::AfterEnd { extra: extra as u64 } }));
+            return Err(Kind::Gzip(Error { format: Format::Gzip, at, why: Why::AfterEnd { extra } }));
         }
         Ok(self.take())
     }

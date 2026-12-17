@@ -688,7 +688,7 @@ impl ComputeCluster {
                 }
                 break;
             }
-            self.first_unfinished += 1;
+            self.first_unfinished = self.first_unfinished.saturating_add(1);
         }
         event.step_into(self, now_ms, verifier, plant, actions)
     }
@@ -821,7 +821,10 @@ impl ComputeCluster {
             if self.task_index.get(&task_id).is_some() {
                 return self.fail_cluster(ClusterError::DuplicateTaskId { task_id }, actions);
             }
-            ids.push((task_id, self.tasks.len() + pos));
+            let index = self.tasks.len().checked_add(pos).ok_or(AllocFailure::CapacityOverflow {
+                what: "compute task index", len: self.tasks.len(), additional: pos,
+            })?;
+            ids.try_push((task_id, index)).map_err(|refused| refused.why)?;
         }
         ids.sort_unstable();
         let mut previous = None;
@@ -924,20 +927,14 @@ impl ComputeCluster {
                 v.drop_with(alloc);
             });
 
-        let mut task_idx = self.first_unfinished;
-        while task_idx < self.tasks.len() {
-            if let Some(task) = self.tasks.get(task_idx) {
-                if task.completed.is_none()
-                    && !task.active_slices.is_empty()
-                    && task.active_slices.len() < max_attempts
-                    && self.all_task_slices_stalled(task, now_ms)
-                {
-                    stragglers
-                        .try_push(task_idx)
-                        .map_err(|refused| refused.why)?;
-                }
+        for (task_idx, task) in self.tasks.as_slice().iter().enumerate().skip(self.first_unfinished) {
+            if task.completed.is_none()
+                && !task.active_slices.is_empty()
+                && task.active_slices.len() < max_attempts
+                && self.all_task_slices_stalled(task, now_ms)
+            {
+                stragglers.try_push(task_idx).map_err(|refused| refused.why)?;
             }
-            task_idx += 1;
         }
 
         self.sort_task_indices_lpt(&mut stragglers);
@@ -1091,7 +1088,12 @@ impl ComputeCluster {
                 req_tasks.try_push(task.spec).map_err(|refused| refused.why)?;
             }
         }
-        actions.try_reserve(offered_digests.len() + 1)?;
+        let action_count = offered_digests.len().checked_add(1).ok_or(
+            AllocFailure::CapacityOverflow {
+                what: "compute blob actions", len: offered_digests.len(), additional: 1,
+            },
+        )?;
+        actions.try_reserve(action_count)?;
         let max_known = self.config.max_known_blobs_per_peer;
         let Some(peer) = self.peers.get_mut_at(peer_idx) else {
             return Ok(());
@@ -1410,24 +1412,11 @@ impl ComputeCluster {
         }
     }
 
-    fn healthy_peer_count(&self) -> usize {
-        let mut count = 0usize;
-        for peer in self.peers.as_slice() {
-            if peer.state == PeerState::Healthy {
-                count += 1;
-            }
-        }
-        count
-    }
-
     fn check_all_peers_failed(
         &mut self,
         last_peer: Option<PeerId>,
         actions: &mut Vec<ClusterAction>,
     ) -> Result<bool, AllocFailure> using alloc: Alloc<'_> {
-        if self.healthy_peer_count() > 0 {
-            return Ok(false);
-        }
         let Some(task) = self.tasks.get(self.first_unfinished) else {
             return Ok(false);
         };
@@ -1437,9 +1426,9 @@ impl ComputeCluster {
         let mut disconnected_peers = 0usize;
         for peer in self.peers.as_slice() {
             match peer.state {
-                PeerState::Quarantined => quarantined_peers += 1,
-                PeerState::Disconnected => disconnected_peers += 1,
-                PeerState::Healthy => {}
+                PeerState::Quarantined => quarantined_peers = quarantined_peers.saturating_add(1),
+                PeerState::Disconnected => disconnected_peers = disconnected_peers.saturating_add(1),
+                PeerState::Healthy => return Ok(false),
             }
         }
 
@@ -1507,41 +1496,33 @@ impl ComputeCluster {
         let mut best_score = 0u64;
         let mut best_peer_id = PeerId(u32::MAX);
 
-        let mut idx = 0usize;
-        while idx < self.peers.len() {
-            if let Some(peer) = self.peers.get(idx) {
-                let cap = usize::from(peer.desc.max_in_flight);
-                if peer.state == PeerState::Healthy
-                    && peer.in_flight < cap
-                    && !self.peer_running_task(peer.desc.peer_id, task_idx)
-                {
-                    let is_idle = peer.in_flight == 0;
-                    let free_slots_usize = cap.saturating_sub(peer.in_flight);
-                    let free_slots = match u64::try_from(free_slots_usize) {
-                        Ok(v) => v,
-                        Err(_) => u64::MAX,
-                    };
-                    let score = u64::from(peer.desc.kind.effective_cores())
-                        .saturating_mul(free_slots);
-                    let better = match best_idx {
-                        None => true,
-                        Some(_) => {
-                            (is_idle && !best_idle)
-                                || (is_idle == best_idle
-                                    && (score > best_score
-                                        || (score == best_score
-                                            && peer.desc.peer_id < best_peer_id)))
-                        }
-                    };
-                    if better {
-                        best_idx = Some(idx);
-                        best_idle = is_idle;
-                        best_score = score;
-                        best_peer_id = peer.desc.peer_id;
+        for (idx, peer) in self.peers.as_slice().iter().enumerate() {
+            let cap = usize::from(peer.desc.max_in_flight);
+            if peer.state == PeerState::Healthy
+                && peer.in_flight < cap
+                && !self.peer_running_task(peer.desc.peer_id, task_idx)
+            {
+                let is_idle = peer.in_flight == 0;
+                let Ok(free_slots) = u64::try_from(cap.saturating_sub(peer.in_flight)) else {
+                    return None;
+                };
+                let score = u64::from(peer.desc.kind.effective_cores()).saturating_mul(free_slots);
+                let better = match best_idx {
+                    None => true,
+                    Some(_) => {
+                        (is_idle && !best_idle)
+                            || (is_idle == best_idle
+                                && (score > best_score
+                                    || (score == best_score && peer.desc.peer_id < best_peer_id)))
                     }
+                };
+                if better {
+                    best_idx = Some(idx);
+                    best_idle = is_idle;
+                    best_score = score;
+                    best_peer_id = peer.desc.peer_id;
                 }
             }
-            idx += 1;
         }
 
         best_idx
