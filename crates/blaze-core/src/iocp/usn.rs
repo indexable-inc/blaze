@@ -1367,13 +1367,13 @@ mod tests {
         let wide: Vec<u8> = leaf.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let len = crate::chunks_for(60 + wide.len(), 8) * 8;
         let mut bytes = vec![0u8; len];
-        bytes[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        bytes[0..4].copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
         bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
         bytes[8..16].copy_from_slice(&id.to_le_bytes());
         bytes[16..24].copy_from_slice(&parent.to_le_bytes());
         bytes[40..44].copy_from_slice(&reason.to_le_bytes());
         bytes[52..56].copy_from_slice(&attributes.to_le_bytes());
-        bytes[56..58].copy_from_slice(&(wide.len() as u16).to_le_bytes());
+        bytes[56..58].copy_from_slice(&u16::try_from(wide.len()).unwrap().to_le_bytes());
         bytes[58..60].copy_from_slice(&60u16.to_le_bytes());
         bytes[60..60 + wide.len()].copy_from_slice(&wide);
         bytes
@@ -1413,7 +1413,7 @@ mod tests {
                     parent: 5,
                     reason: USN_REASON_DATA_EXTEND,
                     attributes: 0,
-                    name: (second as u32 + 76, 0)
+                    name: (u32::try_from(second).unwrap() + 76, 0)
                 },
             ]
         );

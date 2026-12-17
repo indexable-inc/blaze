@@ -566,8 +566,8 @@ mod tests {
     /// device lane: at least as many as its threads), then a rename at a time drawn within the
     /// first barrier's, then some fast and device effects more.
     fn case<S: Split, P: Planted<LanePlant>>(tape: &Tape, plant: P) -> (Model<S, P>, usize, usize) {
-        let threads = 1 + tape.below(4, "threads a lane") as usize;
-        let barriers = threads + tape.below(8, "barriers past the threads") as usize;
+        let threads = 1 + tape.index(4, "threads a lane");
+        let barriers = threads + tape.index(8, "barriers past the threads");
         let limits = Limits { threads, at_threads: 64, backlog: 64 };
         let mut model = Model::<S, P>::new([limits, limits], plant);
         for _ in 0..barriers {
@@ -648,9 +648,9 @@ mod tests {
     /// is refused with `Full` naming the lane, and the counts do not move.
     fn caps(tape: &Tape, plant: LanePlant) -> Result<(), Broke> {
         let limits = Limits {
-            threads: 1 + tape.below(3, "threads") as usize,
-            at_threads: 1 + tape.below(6, "at the threads") as usize,
-            backlog: tape.below(6, "in the backlog") as usize,
+            threads: 1 + tape.index(3, "threads"),
+            at_threads: 1 + tape.index(6, "at the threads"),
+            backlog: tape.index(6, "in the backlog"),
         };
         let mut dispatch = Dispatch::<TwoLanes, LanePlant>::planted([limits, limits], plant);
         let lane = if tape.coin("the device lane") { Lane::Device } else { Lane::Fast };

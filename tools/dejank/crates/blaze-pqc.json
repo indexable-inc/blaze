@@ -1,5 +1,6 @@
 {
   "crate": "blaze-pqc",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 2,
   "last_pr": 3936,
@@ -106,6 +107,30 @@
       "files": [
         "crates/blaze-pqc/src/ct.rs"
       ]
+    },
+    {
+      "lane": "H441",
+      "summary": "Remove all twelve declarative macros and the panicking CascadedAead sealing wrapper.",
+      "mechanism": "Share fixed-length wire decoding, GCM state and HMAC pads. Spell out the algorithm-specific types, integer operations, redacted Debug implementations and secret wipes. CascadedAead tests and blaze-ifc seal_once now use try_seal_in_place. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-pqc/src/aes_gcm.rs",
+        "crates/blaze-pqc/src/channel.rs",
+        "crates/blaze-pqc/src/ct.rs",
+        "crates/blaze-pqc/src/ed25519_sign.rs",
+        "crates/blaze-pqc/src/frodokem.rs",
+        "crates/blaze-pqc/src/hmac.rs",
+        "crates/blaze-pqc/src/hqc.rs",
+        "crates/blaze-pqc/src/hybrid.rs",
+        "crates/blaze-pqc/src/hybrid_sig.rs",
+        "crates/blaze-pqc/src/lib.rs",
+        "crates/blaze-pqc/src/mceliece.rs",
+        "crates/blaze-pqc/src/ml_kem.rs",
+        "crates/blaze-pqc/src/mldsa65.rs",
+        "crates/blaze-pqc/src/nist_ecc.rs",
+        "crates/blaze-pqc/src/rsa.rs",
+        "crates/blaze-pqc/src/sha3.rs",
+        "crates/blaze-pqc/src/slh_dsa.rs"
+      ]
     }
   ],
   "open": [],
@@ -120,6 +145,7 @@
     "Preserves #![forbid(unsafe_code)] with zero dependency on non-cryptographic blaze-rng (#3936).",
     "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936).",
     "H312 safe-by-default audit hardened 12 crypto modules and wired fallible AEAD sealing into channel.rs with zero Stage-0 traps (static review only).",
-    "H373 consolidated the wipe loop while preserving all seven typed entry points."
+    "H373 consolidated the wipe loop while preserving all seven typed entry points.",
+    "H441 found no public Vec APIs, numeric casts or remaining macro_rules definitions. Aes128Gcm, Aes256Gcm and ChaCha20Poly1305 retain panicking seal_in_place length checks because blaze-tls record.rs and quic_keys.rs consume infallible tags. These three methods block the edition change."
   ]
 }

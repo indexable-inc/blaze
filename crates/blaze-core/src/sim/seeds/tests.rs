@@ -114,20 +114,20 @@ fn ledger(machine: &mut Machine) -> Result<(), Stop> {
     };
     let held = read(machine, &log)?;
     for record in 0..committed {
-        let at = record as usize * RECORD;
+        let at = usize::try_from(record).expect("test ledger record") * RECORD;
         assert!(
-            held.get(at..at + RECORD) == Some(&[record as u8 + 1; RECORD]),
+            held.get(at..at + RECORD) == Some(&[record.to_le_bytes()[0] + 1; RECORD]),
             "record {record} of the {committed} committed is lost or torn: the log holds {} bytes",
             held.len()
         );
     }
-    let kept = committed * RECORD as u64;
-    if held.len() as u64 > kept {
+    let kept = committed * crate::wide_len(RECORD);
+    if crate::wide_len(held.len()) > kept {
         // clone: the effect's name, a refcount.
         machine.call(|tag| Effect::Truncate { file: log.clone(), len: kept, tag })?;
     }
     for record in committed..committed + BATCH {
-        let bytes = vec![record as u8 + 1; RECORD];
+        let bytes = vec![record.to_le_bytes()[0] + 1; RECORD];
         // clone: the effect's name, a refcount.
         machine.call(|tag| Effect::Append { file: log.clone(), bytes, tag })?;
         // clone: the effects' names, refcounts.

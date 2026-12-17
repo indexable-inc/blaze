@@ -573,8 +573,8 @@ mod theorems {
                 Some(deadline) => deadline.max(now),
                 None => now + ns(200),
             };
-            let at = ns(tape.int_in(now.as_nanos() as u64..=most.as_nanos() as u64, "at"));
-            let after = ns(tape.int_in(1..=late.as_nanos() as u64, "after"));
+            let at = ns(tape.int_in(crate::wheel::ticks(now)..=crate::wheel::ticks(most), "at"));
+            let after = ns(tape.int_in(1..=crate::wheel::ticks(late), "after"));
             let ended = match event.is_some_and(|event| event <= at) {
                 true => Ended::Ready,
                 false => match tape.int_in(0..=2u64, "ended") {

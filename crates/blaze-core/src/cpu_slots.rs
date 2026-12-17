@@ -407,7 +407,7 @@ mod tests {
 
     impl SlotBackend for SimBackend<'_> {
         fn try_lock_slot(&mut self, slot: u32) -> Result<SlotTry, SlotBackendError> {
-            let owner = &mut self.owners[slot as usize];
+            let owner = &mut self.owners[usize::try_from(slot).unwrap()];
             if owner.is_some() {
                 self.tape.reach(SlotPoint::Contention);
                 return Ok(SlotTry::Contended);
@@ -417,7 +417,7 @@ mod tests {
         }
 
         fn unlock_slot(&mut self, slot: u32) {
-            let owner = &mut self.owners[slot as usize];
+            let owner = &mut self.owners[usize::try_from(slot).unwrap()];
             if *owner == Some(self.process) {
                 *owner = None;
             }
@@ -433,7 +433,7 @@ mod tests {
         let limits =
             SlotLimits { max_slots: tape.tiny_cap(1u32, 4, "machine slots"), max_poll_rounds: 2 };
         let mut owners = [None; 4];
-        let owners = &mut owners[..limits.max_slots as usize];
+        let owners = &mut owners[..usize::try_from(limits.max_slots).unwrap()];
         let mut planners: [Option<CpuSlotPlanner>; PROCESSES] =
             core::array::from_fn(|_| Some(CpuSlotPlanner::new(limits, plant).unwrap()));
         let mut grants = [0; PROCESSES];
@@ -473,7 +473,7 @@ mod tests {
                 return Err(Broke::oracle(OVER_CAP));
             }
             for (id, &grant) in grants.iter().enumerate() {
-                let held = owners.iter().filter(|&&owner| owner == Some(id)).count() as u32;
+                let held = u32::try_from(owners.iter().filter(|&&owner| owner == Some(id)).count()).unwrap();
                 if grant > held {
                     return Err(Broke::oracle(
                         "granted a CPU slot without holding its kernel lock",

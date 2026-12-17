@@ -104,9 +104,52 @@ pub enum LentRead {
     Failed(IoError),
 }
 
-macro_rules! queued_effects {
-    () => {
-        driver_effects!()
+/// The span name an inline effect's call opens, or `None` for one that keeps its queue.
+pub fn inline_op(effect: &Effect) -> Option<&'static str> {
+    inline_span(effect).map(|(op, _)| op)
+}
+
+/// What an inline call's span names when its effect names no one file: a column of names
+/// ([`Effect::Stamp`]) or the root's listing.
+const NO_ONE_FILE: &str = "a column of names, or the root";
+
+/// Decide the route and borrow the span's file in one exhaustive match.
+fn inline_span(effect: &Effect) -> Option<(&'static str, Option<&FileName>)> {
+    match effect {
+        Effect::Stat { file, .. } => Some(("stat", Some(file))),
+        Effect::Lstat { file, .. } => Some(("lstat", Some(file))),
+        Effect::Stamp { .. } => Some(("stamp", None)),
+        Effect::Entries { dir, .. } => Some(("entries", dir.name())),
+        Effect::ReadLink { file, .. } => Some(("readlink", Some(file))),
+        Effect::Read { file, .. } => Some(("read", Some(file))),
+        Effect::ReadAll { file, .. } => Some(("read all", Some(file))),
+        Effect::ReadAdvise { file, .. } => Some(("read advise", Some(file))),
+        Effect::Append { file, .. } => Some(("append", Some(file))),
+        Effect::WriteAt { file, .. } => Some(("write at", Some(file))),
+        Effect::Timer { .. }
+        | Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Flush { .. }
+        | Effect::Spawn { .. }
+        | Effect::Kill { .. }
+        | Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. }
+        | Effect::Pressure { .. }
+        | Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. }
         | Effect::Lock { .. }
         | Effect::Unlock { .. }
         | Effect::ReadInto { .. }
@@ -142,46 +185,7 @@ macro_rules! queued_effects {
         | Effect::Ancestors { .. }
         | Effect::Above { .. }
         | Effect::Map { .. }
-        | Effect::MapWrite { .. }
-    };
-}
-
-/// The span name an inline effect's call opens, or `None` for one that keeps its queue (the
-/// module's table, the one place it is decided).
-pub fn inline_op(effect: &Effect) -> Option<&'static str> {
-    match effect {
-        Effect::Stat { .. } => Some("stat"),
-        Effect::Lstat { .. } => Some("lstat"),
-        Effect::Stamp { .. } => Some("stamp"),
-        Effect::Entries { .. } => Some("entries"),
-        Effect::ReadLink { .. } => Some("readlink"),
-        Effect::Read { .. } => Some("read"),
-        Effect::ReadAll { .. } => Some("read all"),
-        Effect::ReadAdvise { .. } => Some("read advise"),
-        Effect::Append { .. } => Some("append"),
-        Effect::WriteAt { .. } => Some("write at"),
-        queued_effects!() => None,
-    }
-}
-
-/// What an inline call's span names when its effect names no one file: a column of names
-/// ([`Effect::Stamp`]) or the root's listing.
-const NO_ONE_FILE: &str = "a column of names, or the root";
-
-/// The file an inline effect names, for its span; `None` for [`NO_ONE_FILE`].
-fn named(effect: &Effect) -> Option<FileName> {
-    // clone: the span's name, a refcount, kept while the effect moves into the call.
-    match effect {
-        Effect::Stat { file, .. }
-        | Effect::Lstat { file, .. }
-        | Effect::ReadLink { file, .. }
-        | Effect::Read { file, .. }
-        | Effect::ReadAll { file, .. }
-        | Effect::ReadAdvise { file, .. }
-        | Effect::Append { file, .. }
-        | Effect::WriteAt { file, .. } => Some(file.share()),
-        Effect::Entries { dir, .. } => dir.name().cloned(),
-        Effect::Stamp { .. } | queued_effects!() => None,
+        | Effect::MapWrite { .. } => None,
     }
 }
 
@@ -203,9 +207,9 @@ impl Inline {
     /// Asked before the effect is submitted; an effect made here never reaches the driver, so
     /// its `in_flight` does not count it.
     pub fn perform_now(&self, effect: Effect) -> Now {
-        let Some(op) = inline_op(&effect) else { return Now::Queue(effect) };
-        // The span's file, taken before the effect moves into the call.
-        let file = named(&effect);
+        let Some((op, file)) = inline_span(&effect) else { return Now::Queue(effect) };
+        // Keep the span's name alive while the effect moves into the call.
+        let file = file.map(|name| name.share());
         let done = crate::lock::io_wait(op, file.as_ref().map_or(NO_ONE_FILE, FileName::as_str), || {
             match effect {
                 Effect::Read { file, at, len, .. } => {
@@ -394,9 +398,9 @@ mod tests {
             0 => Effect::Stat { file, tag },
             1 => Effect::Lstat { file, tag },
             2 => Effect::ReadAll { file, tag },
-            3 => Effect::Read { file, at: tape.below(8, "at"), len: tape.below(8, "len") as usize, tag },
-            4 => Effect::Append { file, bytes: vec![b'x'; 1 + tape.below(5, "n") as usize], tag },
-            5 => Effect::WriteAt { file, at: tape.below(10, "at"), bytes: vec![b'y'; 1 + tape.below(4, "n") as usize], tag },
+            3 => Effect::Read { file, at: tape.below(8, "at"), len: tape.index(8, "len"), tag },
+            4 => Effect::Append { file, bytes: vec![b'x'; 1 + tape.index(5, "n")], tag },
+            5 => Effect::WriteAt { file, at: tape.below(10, "at"), bytes: vec![b'y'; 1 + tape.index(4, "n")], tag },
             _ => Effect::ReadLink { file, tag },
         };
         (effect, lent)

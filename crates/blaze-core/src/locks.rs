@@ -79,10 +79,6 @@ impl Locks {
         // blaze-core is below stdx, whose `file_lock::Locked` is the one way to lock a file
         // elsewhere; what it promises (the lock is let go of by an unlock, not by the close)
         // is kept here by `unlock`.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "stdx depends on blaze-core, so its `Locked` cannot be used here: `Locks::unlock` unlocks before it closes, as `Locked` does"
-        )]
         let taken = match mode {
             LockMode::Shared => opened.try_lock_shared(),
             LockMode::Exclusive => opened.try_lock(),

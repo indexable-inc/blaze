@@ -310,7 +310,14 @@ impl HybridSigningKey {
     }
 }
 
-keypair_debug!(HybridSigningKey, verifying_key, secret);
+impl core::fmt::Debug for HybridSigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HybridSigningKey")
+            .field("verifying_key", &self.verifying_key)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
 
 #[cfg(test)]
 mod tests {

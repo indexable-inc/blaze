@@ -38,7 +38,7 @@ fn a_mapping_has_the_bytes_a_read_gives_with_every_option() {
     // Around a page, a 16 KiB page, and a 2 MiB huge page.
     for len in [1, 4095, 4096, 4097, 16 << 10, (16 << 10) + 1, 2 << 20, (2 << 20) + 3] {
         let path = dir.join(format!("{len}"));
-        std::fs::write(&path, pattern(len, len as u64)).unwrap();
+        std::fs::write(&path, pattern(len, u64::try_from(len).unwrap())).unwrap();
         let read = reference(&path);
         for options in every_option() {
             // SAFETY: the test's own file, written once above.
@@ -135,7 +135,7 @@ fn reading_a_mapping_allocates_nothing() {
         for round in 0..1000 {
             let bytes = mapped.bytes();
             sum = sum.wrapping_add(u64::from(bytes[(round * 61) % bytes.len()]));
-            sum = sum.wrapping_add(bytes.get(100..200).map_or(0, |it| it.len() as u64));
+            sum = sum.wrapping_add(bytes.get(100..200).map_or(0, |it| u64::try_from(it.len()).unwrap()));
         }
         sum
     });
@@ -197,13 +197,15 @@ fn a_range_maps_its_bytes_and_nothing_past_its_length() {
     let file = std::fs::File::open(&path).unwrap();
     for (at, take) in [(0, 1), (1, 10), (granule - 1, 2), (granule, granule), (granule + 77, 2 * granule), (len - 5, 5)] {
         // SAFETY: the test's own file, never written again.
-        let mapped = unsafe { MapOptions::new().map_range(&file, at as u64, take as u64) }.unwrap();
+        let mapped = unsafe {
+            MapOptions::new().map_range(&file, u64::try_from(at).unwrap(), u64::try_from(take).unwrap())
+        }.unwrap();
         assert_eq!(mapped.bytes(), &bytes[at..at + take], "{take} bytes at {at}");
         assert_eq!(mapped.len(), take, "nothing past the range's length is shown");
         assert_eq!(mapped.slack(), at % granule, "the slack is the offset past the granularity");
     }
     // SAFETY: as above; nothing is mapped.
-    let past = unsafe { MapOptions::new().map_range(&file, (len - 4) as u64, 5) }.unwrap_err();
+    let past = unsafe { MapOptions::new().map_range(&file, u64::try_from(len - 4).unwrap(), 5) }.unwrap_err();
     let said = past.to_string();
     assert!(said.contains(&format!("5 bytes at {}", len - 4)) && said.contains(&len.to_string()), "{said}");
     // SAFETY: as above.

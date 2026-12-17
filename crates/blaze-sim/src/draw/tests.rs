@@ -48,11 +48,14 @@ const CALM: &[Calm] = &[
     ("weighted is the first with a weight", |t: &Tape| t.weighted(&[0, 0, 4, 1], "weighted") == 2),
     ("weighted of one is it", |t: &Tape| t.weighted(&[9], "weighted") == 0),
     ("btree_map from 0 is empty", |t: &Tape| {
-        t.btree_map(0..=5, "map", |t| t.int::<u8>("key"), |t| t.int::<u8>("value")).is_empty()
+        matches!(
+            t.btree_map(0..=5, "map", |t| t.int::<u8>("key"), |t| t.int::<u8>("value")),
+            Ok(map) if map.is_empty()
+        )
     }),
     ("btree_map from 1 is 0 to 0", |t: &Tape| {
         t.btree_map(1..=5, "map", |t| t.int::<u8>("key"), |t| t.int::<u8>("value"))
-            == BTreeMap::from([(0, 0)])
+            == Ok(BTreeMap::from([(0, 0)]))
     }),
     ("any u64 is 0", |t: &Tape| t.any::<u64>("any") == 0),
 ];
@@ -114,7 +117,7 @@ fn mix(t: &Tape) -> Vec<u64> {
         u64::try_from(t.weighted(&[3, 0, 1, 7], "weighted"))
             .expect("an index of four weights fits u64"),
     );
-    let map = t.btree_map(0..=5, "map", |t| t.int::<u16>("key"), |t| t.int::<i8>("value"));
+    let map = t.btree_map(0..=5, "map", |t| t.int::<u16>("key"), |t| t.int::<i8>("value")).expect("enough distinct keys");
     for (key, value) in map {
         out.extend([u64::from(key), u64::from_ne_bytes(i64::from(value).to_ne_bytes())]);
     }
@@ -411,15 +414,18 @@ fn weighted_refuses_all_zero_weights() {
 fn btree_map_has_a_size_in_its_sizes() {
     let tape = Tape::seeded(6);
     for _ in 0..500 {
-        let map = tape.btree_map(1..=6, "m", |t| t.int::<u16>("k"), |t| t.bool("v"));
+        let map = tape.btree_map(1..=6, "m", |t| t.int::<u16>("k"), |t| t.bool("v")).expect("enough distinct keys");
         assert!((1..=6).contains(&map.len()), "{} entries", map.len());
     }
 }
 
 #[test]
-#[should_panic(expected = "`m`: btree_map drew a key already in the map 64 times in a row")]
 fn btree_map_refuses_when_keys_cannot_be_distinct() {
-    Tape::seeded(1).btree_map(2..=2, "m", |_| 0u8, |t| t.bool("v"));
+    let result = Tape::seeded(1).btree_map(2..=2, "m", |_| 0u8, |t| t.bool("v"));
+    assert_eq!(
+        result,
+        Err(crate::draw::MapError::DuplicateKeys { label: "m", entries: 1, attempts: 64 })
+    );
 }
 
 #[test]

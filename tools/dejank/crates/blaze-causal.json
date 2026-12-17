@@ -1,5 +1,6 @@
 {
   "crate": "blaze-causal",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3932,
@@ -55,6 +56,17 @@
         "crates/blaze-causal/src/graph.rs",
         "crates/blaze-causal/src/parquet.rs"
       ]
+    },
+    {
+      "lane": "H441",
+      "summary": "Moved graph rows, four query results and custom-options Parquet output to cap::Vec.",
+      "mechanism": "CausalGraph::from_rows consumes its buffer under the originating Alloc capability. The graph retains one provider for teardown. top_roots, top_roots_planted, overbroad_cells and impact_cone return typed allocation failures. TAB reports query failure as uncertified. Added an allocation-refusal and cleanup regression. write_causal_parquet_with_options copies codec bytes fallibly because the codec has no safe buffer transfer. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-causal/src/graph.rs",
+        "crates/blaze-causal/src/parquet.rs",
+        "crates/blaze-causal/src/tab.rs",
+        "crates/blaze-causal/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -69,6 +81,7 @@
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932).",
     "H274. Reviewed all source and inline test code for the listed Stage-0 operations. No replacements or source changes. Static review only. No builds, checks or tests ran.",
     "H312 safe-by-default audit hardened graph.rs, parquet.rs, and tab.rs with zero Stage-0 traps (static review only).",
-    "H373 migrated scratch storage while preserving graph and serialization interfaces."
+    "H373 migrated scratch storage while preserving graph and serialization interfaces.",
+    "H441. Already on blaze-2026.11 with no macro_rules definitions or numeric casts. Kept CausalGraph::shortest_path_to for blaze-cli/src/engine_why.rs and write_causal_parquet for blaze-cli/src/engine_check.rs and engine_why.rs. The default writer still returns the codec buffer directly."
   ]
 }

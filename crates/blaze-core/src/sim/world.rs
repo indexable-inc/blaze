@@ -45,21 +45,29 @@ fn name(file: usize) -> FileName {
 }
 
 fn number(file: &FileName) -> u64 {
-    NAMES.iter().position(|it| *it == file.as_str()).expect("one of the run's names") as u64
+    crate::wide_len(NAMES.iter().position(|it| *it == file.as_str()).expect("one of the run's names"))
 }
 
-#[allow(unsafe_code, reason = "test memory: under `Sim`, which touches it only inside poll and crash")]
+#[expect(unsafe_code, reason = "register test memory accessed only by Sim on this thread")]
 fn memory() -> Memory {
     // SAFETY: `Memory::new`'s contract holds under `Sim` on the test's one thread.
     let mut memory = unsafe { Memory::new("the disk world's refinement test", MEMORY) }.expect("a free region");
-    memory.write(0, &pattern(0, MEMORY));
+    memory.write(0, &pattern(0, MEMORY)).expect("within test memory");
     memory
 }
 
 /// The bytes the test's memory holds at `at`: no two sectors alike, and none of them zero, so
 /// a sector that landed is told from a hole and from another.
 fn pattern(at: usize, len: usize) -> Vec<u8> {
-    (at..at + len).map(|i| 1 + ((i * 7 + i / SECTOR) % 251) as u8).collect()
+    (at..at + len).map(|i| 1 + ((i * 7 + i / SECTOR) % 251).to_le_bytes()[0]).collect()
+}
+
+fn drawn_offset(at: u64) -> usize {
+    usize::try_from(at).expect("test offsets are within a few sectors")
+}
+
+fn from_span(from: &crate::Span) -> Vec<u8> {
+    pattern(drawn_offset(from.offset), blaze_own::blaze_int::idx(from.len))
 }
 
 fn oracle(why: String) -> Broke {
@@ -75,8 +83,8 @@ fn change(op: &Op) -> Change {
     // clone: a test's copy of a change's bytes
     match op {
         Op::Append(bytes) => Change::Append(bytes.clone()),
-        Op::At(at, bytes) => Change::At(*at as usize, bytes.clone()),
-        Op::Sectors(at, bytes) => Change::Sectors(*at as usize, bytes.clone()),
+        Op::At(at, bytes) => Change::At(drawn_offset(*at), bytes.clone()),
+        Op::Sectors(at, bytes) => Change::Sectors(drawn_offset(*at), bytes.clone()),
         Op::Cut(len) => Change::Cut(usize::try_from(*len).expect("a representable cut")),
     }
 }
@@ -178,7 +186,7 @@ fn same(sim: &Sim, world: &Disk) -> Result<(), Broke> {
     let mut there = 0;
     for file in 0..NAMES.len() {
         let name = name(file);
-        match (sim.files.get(&name), world.find(file as u64)) {
+        match (sim.files.get(&name), world.find(crate::wide_len(file))) {
             (None, None) => {}
             (Some(ours), Some(at)) => {
                 there += 1;
@@ -220,7 +228,7 @@ fn landed(sim: &Sim, world: &mut Disk, file: &FileName) -> Result<(), Broke> {
         match op {
             Op::Append(bytes) => world.append(number(file), bytes.clone()),
             Op::Sectors(at, bytes) => {
-                if !world.write_from(number(file), *at as usize, bytes.clone()) {
+                if !world.write_from(number(file), drawn_offset(*at), bytes.clone()) {
                     return Err(harness(format!("{file}: sectors landed on a file the world has not")));
                 }
             }
@@ -255,15 +263,15 @@ fn tell(sim: &Sim, world: &mut Disk, flying: Flying, done: &Done) -> Result<(), 
             Effect::WriteFrom { file, at, from, .. } => {
                 let Some(ours) = sim.files.get(file) else { return Ok(()) };
                 let Some(found) = world.find(number(file)) else { return Ok(()) };
-                let bytes = pattern(from.offset as usize, from.len as usize);
+                let bytes = from_span(from);
                 let mut mask = vec![false; sectors(bytes.len())];
                 for op in ours.ops.iter().skip(world.files[found].changes.len()) {
                     match op {
-                        Op::Sectors(sector, _) => mask[(*sector - *at) as usize / SECTOR] = true,
+                        Op::Sectors(sector, _) => mask[drawn_offset(*sector - *at) / SECTOR] = true,
                         other => return Err(harness(format!("{file}: a failed write from memory left {other:?}"))),
                     }
                 }
-                world.land(number(file), *at as usize, &bytes, &mask);
+                world.land(number(file), drawn_offset(*at), &bytes, &mask);
             }
             _ => {}
         }
@@ -274,9 +282,9 @@ fn tell(sim: &Sim, world: &mut Disk, flying: Flying, done: &Done) -> Result<(), 
             world.append(number(&file), bytes);
             true
         }
-        Effect::WriteAt { file, at, bytes, .. } => world.write_at(number(&file), at as usize, bytes),
+        Effect::WriteAt { file, at, bytes, .. } => world.write_at(number(&file), drawn_offset(at), bytes),
         Effect::WriteFrom { file, at, from, .. } => {
-            world.write_from(number(&file), at as usize, pattern(from.offset as usize, from.len as usize))
+            world.write_from(number(&file), drawn_offset(at), from_span(&from))
         }
         Effect::Truncate { file, len, .. } | Effect::TruncateExisting { file, len, .. } => {
             let len = usize::try_from(len).map_err(|_| oracle(format!("oversized cut of {file} succeeded")))?;
@@ -329,15 +337,15 @@ fn ask_of(effect: &Effect) -> Option<Ask> {
         Effect::Sync { file, .. } | Effect::SyncExisting { file, .. } => Ask::Sync { file: number(file) },
         Effect::Barrier { file, .. } => Ask::Barrier { file: number(file) },
         Effect::WriteAt { file, at, bytes, .. } => {
-            Ask::WriteAt { file: number(file), at: *at as usize, bytes: bytes.clone() }
+            Ask::WriteAt { file: number(file), at: drawn_offset(*at), bytes: bytes.clone() }
         }
         Effect::WriteFrom { file, at, from, .. } => Ask::WriteFrom {
             file: number(file),
-            at: *at as usize,
-            bytes: pattern(from.offset as usize, from.len as usize),
+            at: drawn_offset(*at),
+            bytes: from_span(from),
         },
         Effect::Truncate { file, len, .. } | Effect::TruncateExisting { file, len, .. } => {
-            Ask::Truncate { file: number(file), len: usize::try_from(*len).expect("drawn within two sectors") }
+            Ask::Truncate { file: number(file), len: drawn_offset(*len) }
         }
         Effect::SyncDir { .. } => Ask::SyncDir,
         Effect::Write { file, bytes, .. } => Ask::Write { file: number(file), bytes: bytes.clone() },
@@ -358,7 +366,7 @@ fn mask(sim: &Sim, file: &FileName, at: u64, len: usize, has: usize) -> Result<V
     let Some(ours) = sim.files.get(file) else { return Ok(mask) };
     for op in ours.ops.iter().skip(has) {
         match op {
-            Op::Sectors(sector, _) => mask[(*sector - at) as usize / SECTOR] = true,
+            Op::Sectors(sector, _) => mask[drawn_offset(*sector - at) / SECTOR] = true,
             other => return Err(harness(format!("{file}: a failed write from memory left {other:?}"))),
         }
     }
@@ -380,7 +388,7 @@ fn answer(sim: &Sim, world: &Disk, flying: &Flying, done: &Done, alone: bool) ->
             }
         }
         (Effect::WriteFrom { file, at, from, .. }, Done::Failed(why)) => match world.find(number(file)) {
-            Some(found) => Told::FailedLanding(mask(sim, file, *at, from.len as usize, world.files[found].changes.len())?),
+            Some(found) => Told::FailedLanding(mask(sim, file, *at, blaze_own::blaze_int::idx(from.len), world.files[found].changes.len())?),
             None if injected(why) => Told::Failed,
             None => Told::Missing,
         },
@@ -440,17 +448,17 @@ fn landings(sim: &Sim, world: &World) -> Result<Vec<Landing>, Broke> {
     let mut out: Vec<Landing> = Vec::new();
     for (file, name) in NAMES.iter().enumerate() {
         let Some(ours) = sim.files.get(&name_of(name)) else { continue };
-        let past = unsynced(&world.disk, file as u64);
+        let past = unsynced(&world.disk, crate::wide_len(file));
         for op in ours.ops.iter().skip(past) {
             let Op::Sectors(sector, part) = op else {
                 return Err(harness(format!("{name}: a write in flight at a crash left {op:?}")));
             };
-            let sector = *sector as usize;
+            let sector = drawn_offset(*sector);
             let landing = world.asked.iter().enumerate().find_map(|(ask, asked)| {
                 let Ask::WriteFrom { file: of, at, bytes } = &asked.ask else { return None };
                 let from = sector.checked_sub(*at)?;
                 let landing = Landing { ask, sector: from / SECTOR };
-                let fits = *of == file as u64
+                let fits = *of == crate::wide_len(file)
                     && from % SECTOR == 0
                     && from < bytes.len()
                     && bytes[from..(from + SECTOR).min(bytes.len())] == part[..]
@@ -491,7 +499,7 @@ fn in_flight(asks: &World) -> Vec<String> {
         .iter()
         .map(|it| match &it.ask {
             Ask::WriteFrom { file, at, bytes } => {
-                format!("{}: {} from memory at {at} of {}", it.tag, bytes.len(), NAMES[*file as usize])
+                format!("{}: {} from memory at {at} of {}", it.tag, bytes.len(), NAMES[usize::try_from(*file).expect("file number")])
             }
             other => format!("{}: {other:?}", it.tag),
         })
@@ -510,7 +518,7 @@ fn draw(tape: &Tape, memory: &Memory, tag: u64) -> Effect {
         false => tape.bytes(1..=6, "the bytes"),
     };
     let at = || match tape.one_in(3, "past the first sector") {
-        true => tape.below(2 * SECTOR as u64, "the offset"),
+        true => tape.below(2 * crate::wide_len(SECTOR), "the offset"),
         false => tape.below(8, "the offset"),
     };
     let tag = Tag(tag);
@@ -531,14 +539,14 @@ fn draw(tape: &Tape, memory: &Memory, tag: u64) -> Effect {
         14 => Effect::SyncExisting { file: file(), tag },
         _ => {
             // Whole sectors of the test's memory, at a sector's offset in the file.
-            let sectors = 1 + tape.below(3, "the sectors written") as usize;
-            let from = tape.below(4, "the memory's sector") as usize * SECTOR;
-            let at = tape.below(3, "the file's sector") * SECTOR as u64;
-            let cut_short = tape.below(2, "a last sector cut short") as usize * 100;
+            let sectors = 1 + tape.index(3, "the sectors written");
+            let from = tape.index(4, "the memory's sector") * SECTOR;
+            let at = tape.below(3, "the file's sector") * crate::wide_len(SECTOR);
+            let cut_short = tape.index(2, "a last sector cut short") * 100;
             Effect::WriteFrom {
                 file: file(),
                 at,
-                from: memory.span(from as u64, (sectors * SECTOR - cut_short) as u32),
+                from: memory.span(crate::wide_len(from), u32::try_from(sectors * SECTOR - cut_short).expect("at most three sectors")),
                 cache: Cache::Kept,
                 tag,
             }

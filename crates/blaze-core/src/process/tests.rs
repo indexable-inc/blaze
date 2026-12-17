@@ -22,7 +22,13 @@ fn sh(script: &str) -> Box<Command> {
 
 /// `pid` as the list says it now. Other tests' children are listed too: only `pid` is looked at.
 fn listed(pid: blaze_sys::posix::types::pid_t) -> Option<Unreaped> {
-    unreaped().into_iter().find(|it| it.pid == pid)
+    let heap = blaze_own::Erased::new(blaze_own::testing::TestHeap);
+    with alloc = heap.handle() {
+        let report = unreaped().expect("allocate child report");
+        let found = report.iter().find(|it| it.pid == pid).cloned();
+        report.free();
+        found
+    }
 }
 
 /// A child is listed from its start; once it exits and nothing has reaped it (the daemon's

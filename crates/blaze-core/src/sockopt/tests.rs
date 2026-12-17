@@ -94,7 +94,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
     for (call, ask) in [(Call::RecvBuffer, options.recv_buffer), (Call::SendBuffer, options.send_buffer)] {
         if let Some(Bytes(n)) = ask.value() {
             let got = read(call)?;
-            if got as u32 != buffer_reads(n) {
+            if u32::from_ne_bytes(got.to_ne_bytes()) != buffer_reads(n) {
                 return wrong(&format!("{call:?}"), &n.to_string(), got.into());
             }
         }
@@ -105,7 +105,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
         }
         for (call, want) in [(Call::KeepIdle, idle.0), (Call::KeepInterval, interval.0), (Call::KeepCount, probes)] {
             let got = read(call)?;
-            if got as u32 != want {
+            if u32::from_ne_bytes(got.to_ne_bytes()) != want {
                 return wrong(&format!("{call:?}"), &want.to_string(), got.into());
             }
         }
@@ -133,7 +133,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
     }
     if let Some(Bytes(n)) = options.not_sent_low_water.value() {
         let got = read(Call::NotSentLowWater)?;
-        if got as u32 != n {
+        if u32::from_ne_bytes(got.to_ne_bytes()) != n {
             return wrong("TCP_NOTSENT_LOWAT", &n.to_string(), got.into());
         }
     }
@@ -141,7 +141,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
         let got = read(Call::FastOpenListen)?;
         let fine = match fast {
             FastOpen::On => got != 0,
-            FastOpen::Queue(n) => got as u32 == n,
+            FastOpen::Queue(n) => u32::from_ne_bytes(got.to_ne_bytes()) == n,
         };
         if !fine {
             return wrong("TCP_FASTOPEN", &format!("{fast:?}"), got.into());
@@ -157,7 +157,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
     if let Some(dscp) = options.dscp.value() {
         let got = read(Call::Tos)?;
         // The low two bits are ECN's, the kernel's for TCP.
-        if (got as u8) & !0b11 != dscp.tos() {
+        if got.to_le_bytes()[0] & !0b11 != dscp.tos() {
             return wrong("IP_TOS", &dscp.tos().to_string(), got.into());
         }
     }

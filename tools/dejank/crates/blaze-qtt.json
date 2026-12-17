@@ -1,5 +1,6 @@
 {
   "crate": "blaze-qtt",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3932,
@@ -59,6 +60,12 @@
       "lane": "H373",
       "summary": "Audited QTT, refinement and termination sources without source changes.",
       "mechanism": "Found no legacy vectors, numeric or pointer casts, macro_rules! definitions or allow attributes. Checked conversions already report capacity and arena limits through the public errors. Static review only. No builds, checks or tests ran.",
+      "files": []
+    },
+    {
+      "lane": "H441",
+      "summary": "Confirmed the existing blaze-2026.11 edition and no_std configuration.",
+      "mechanism": "The fixed-capacity QTT accessors bound split positions by array length. No vector dependencies or public panicking accessors found. No macro_rules! definitions or numeric casts found. Static review only.",
       "files": []
     }
   ],

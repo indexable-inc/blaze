@@ -9,7 +9,7 @@ use core::fmt;
 
 use blaze_int::Int;
 use blaze_own::{
-    BTreeMap, DropWith, Erased, LinearGuard, String, Vec, cap,
+    Alloc, AllocFailure, BTreeMap, DropWith, Erased, LinearGuard, String, Vec, cap, replace_linear,
     planted::{NoPlant, Planted, Plants},
 };
 
@@ -51,8 +51,15 @@ fn valid_parent(parent_idx: i32, node: usize, len: usize) -> Option<usize> {
 
 /// Attributed causal forest over one build request's executed tasks.
 pub struct CausalGraph<A: Allocator> {
-    rows: Vec<CausalRow<A>, A>,
+    rows: cap::Vec<CausalRow<A>>,
+    alloc: A,
     valid: bool,
+}
+
+impl<A: Allocator> Drop for CausalGraph<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rows, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<A: Allocator> CausalRow<A> {
@@ -66,7 +73,10 @@ impl<A: Allocator> CausalRow<A> {
 
 impl<A: Allocator + Clone> Clone for CausalGraph<A> {
     fn clone(&self) -> Self {
-        CausalGraph { rows: self.rows.clone(), valid: self.valid }
+        let alloc = self.alloc.clone();
+        let arena = Erased::new(&alloc);
+        let rows = with alloc = arena.handle() { self.rows.clone_in() };
+        CausalGraph { rows, alloc, valid: self.valid }
     }
 }
 
@@ -84,15 +94,19 @@ impl<A: Allocator> fmt::Debug for CausalGraph<A> {
     }
 }
 
-impl<A: Allocator> CausalGraph<A> {
+impl<'a> CausalGraph<Alloc<'a>> {
     /// Checks pre-attributed rows, retaining invalid input for diagnostics only.
-    pub fn from_rows(rows: Vec<CausalRow<A>, A>) -> Self {
-        let valid = crate::parquet::validate_forest(rows.as_slice(), rows.allocator()).is_ok();
-        CausalGraph { rows, valid }
+    /// Supply the same allocation capability used to build the row buffer.
+    pub fn from_rows(#[blaze::consumes] rows: cap::Vec<CausalRow<Alloc<'a>>>) -> Self using alloc: Alloc<'a> {
+        let rows = LinearGuard::new(rows, |v| v.drop_with(alloc));
+        let valid = crate::parquet::validate_forest(rows.as_slice(), alloc).is_ok();
+        CausalGraph { rows: LinearGuard::dismiss(rows), alloc, valid }
     }
+}
 
-    pub(super) fn from_validated_rows(rows: Vec<CausalRow<A>, A>) -> Self {
-        CausalGraph { rows, valid: true }
+impl<A: Allocator> CausalGraph<A> {
+    pub(super) fn from_validated_rows(#[blaze::consumes] rows: cap::Vec<CausalRow<A>>, alloc: A) -> Self {
+        CausalGraph { rows, alloc, valid: true }
     }
 
     /// False after an edge repair, inconsistent import, or unrepresentable totals.
@@ -152,7 +166,7 @@ impl<A: Allocator> CausalGraph<A> {
 
     /// Allocator backing this graph's buffers.
     pub fn allocator(&self) -> &A {
-        self.rows.allocator()
+        &self.alloc
     }
 
     /// Computes per-stage early-cutoff and wasted-work statistics in canonical stage order.
@@ -266,7 +280,7 @@ impl<A: Allocator> CausalGraph<A> {
 impl<A: Allocator + Copy> CausalGraph<A> {
     /// Returns up to `limit` causal roots ranked deterministically by
     /// `(subtree_dur_ns DESC, fanout_total DESC, root_idx ASC)`.
-    pub fn top_roots(&self, limit: usize) -> Vec<RootAttribution<A>, A> {
+    pub fn top_roots(&self, limit: usize) -> Result<cap::Vec<RootAttribution<A>>, AllocFailure> using alloc: Alloc<'_> {
         self.top_roots_planted(limit, NoPlant)
     }
 
@@ -275,20 +289,20 @@ impl<A: Allocator + Copy> CausalGraph<A> {
         &self,
         limit: usize,
         plant: impl Planted<CausalPlant>,
-    ) -> Vec<RootAttribution<A>, A> {
-        let alloc = *self.rows.allocator();
+    ) -> Result<cap::Vec<RootAttribution<A>>, AllocFailure> using alloc: Alloc<'_> {
+        let strings = self.alloc;
         if limit == 0 {
-            return Vec::new_in(alloc);
+            return Ok(cap::Vec::new());
         }
 
-        let mut roots = Vec::new_in(alloc);
+        let mut roots = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for (i, row) in self.rows.iter().enumerate() {
             if row.is_root_at(i) {
-                roots.push(RootAttribution {
+                roots.try_push(RootAttribution {
                     root_idx: row.task_idx,
                     task_id: row.task_id,
-                    label: String::from_str_in(row.label.as_str(), alloc),
-                    crate_name: String::from_str_in(row.crate_name.as_str(), alloc),
+                    label: String::try_from_str_in(row.label.as_str(), strings)?,
+                    crate_name: String::try_from_str_in(row.crate_name.as_str(), strings)?,
                     stage: row.stage,
                     cause_kind: row.cause_kind,
                     dur_ns: row.dur_ns,
@@ -297,7 +311,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
                     fanout_total: row.fanout_total,
                     wasted_descendants: row.wasted_descendants,
                     failed: row.failed,
-                });
+                }).map_err(|refused| refused.why)?;
             }
         }
 
@@ -314,16 +328,15 @@ impl<A: Allocator + Copy> CausalGraph<A> {
         if roots.len() > limit {
             roots.truncate(limit);
         }
-        roots
+        Ok(LinearGuard::dismiss(roots))
     }
 
     /// Ranks up to `limit` `(definer_label, cell_kind)` pairs that triggered the most wasted
     /// (`identical == true`) work, ordered deterministically by
     /// `(wasted_dur_ns DESC, identical_triggers DESC, definer_label ASC, cell_kind ASC)`.
-    pub fn overbroad_cells(&self, limit: usize) -> Vec<OverbroadCell<A>, A> {
-        let alloc = *self.rows.allocator();
+    pub fn overbroad_cells(&self, limit: usize) -> Result<cap::Vec<OverbroadCell<A>>, AllocFailure> using alloc: Alloc<'_> {
         if limit == 0 {
-            return Vec::new_in(alloc);
+            return Ok(cap::Vec::new());
         }
 
         #[derive(Clone, Copy)]
@@ -334,7 +347,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
             total_dur_ns: u64,
         }
 
-        let mut by_cell: BTreeMap<(&str, &str), Accum, A> = BTreeMap::new_in(alloc);
+        let mut by_cell: BTreeMap<(&str, &str), Accum, A> = BTreeMap::new_in(self.alloc);
         for row in self.rows.iter() {
             let definer = row.definer_label.as_str();
             let cell = row.cell_kind.as_str();
@@ -342,7 +355,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
                 continue;
             }
             let key = (definer, cell);
-            let entry = by_cell.get_or_insert_with(&key, |&(d, c)| {
+            let entry = by_cell.try_get_or_insert_with(&key, |&(d, c)| {
                 (
                     (d, c),
                     Accum {
@@ -352,7 +365,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
                         total_dur_ns: 0,
                     },
                 )
-            });
+            }).map_err(|refused| refused.why)?;
             entry.triggered_total = entry.triggered_total.saturating_add(1);
             entry.total_dur_ns = entry.total_dur_ns.saturating_add(row.dur_ns);
             if row.identical {
@@ -361,12 +374,10 @@ impl<A: Allocator + Copy> CausalGraph<A> {
             }
         }
 
-        let arena = Erased::new(alloc);
-        let scratch = arena.handle();
-        let mut ranked = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(scratch));
+        let mut ranked = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
         for (&(definer, cell), acc) in by_cell.iter() {
             if acc.identical_triggers > 0 {
-                with alloc = scratch { ranked.push((definer, cell, *acc)); }
+                ranked.try_push((definer, cell, *acc)).map_err(|refused| refused.why)?;
             }
         }
 
@@ -379,24 +390,24 @@ impl<A: Allocator + Copy> CausalGraph<A> {
         });
 
         let keep = ranked.len().min(limit);
-        let mut out = Vec::with_capacity_in(keep.min(crate::graph::INITIAL_ROWS), alloc);
+        let mut out = LinearGuard::new(cap::Vec::try_with_capacity(keep.min(INITIAL_ROWS))?, |v| v.drop_with(alloc));
         for &(definer, cell, acc) in ranked.iter().take(keep) {
             let waste_pct = if acc.triggered_total == 0 {
                 0.0
             } else {
                 (f64::from(acc.identical_triggers) * 100.0) / f64::from(acc.triggered_total)
             };
-            out.push(OverbroadCell {
-                definer_label: String::from_str_in(definer, alloc),
-                cell_kind: String::from_str_in(cell, alloc),
+            out.try_push(OverbroadCell {
+                definer_label: String::try_from_str_in(definer, self.alloc)?,
+                cell_kind: String::try_from_str_in(cell, self.alloc)?,
                 triggered_total: acc.triggered_total,
                 identical_triggers: acc.identical_triggers,
                 wasted_dur_ns: acc.wasted_dur_ns,
                 total_dur_ns: acc.total_dur_ns,
                 waste_pct,
-            });
+            }).map_err(|refused| refused.why)?;
         }
-        out
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Returns the exact `[root, hop1, ..., task]` causal chain leading to `task_idx`.
@@ -404,7 +415,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
     /// Returns an empty vector for missing tasks or malformed chains. Walk length is bounded by
     /// `self.len()`.
     pub fn shortest_path_to(&self, task_idx: u32) -> Vec<CausalHop<A>, A> {
-        let alloc = *self.rows.allocator();
+        let alloc = self.alloc;
         if !self.has_rooted_path(task_idx) {
             return Vec::new_in(alloc);
         }
@@ -441,25 +452,18 @@ impl<A: Allocator + Copy> CausalGraph<A> {
     /// deterministically by `(depth ASC, task_idx ASC)`.
     ///
     /// Works for both roots (`depth == 0`) and intermediate tasks in `O(E)` traversal time.
-    pub fn impact_cone(&self, root_idx: u32) -> Vec<u32, A> {
-        let alloc = *self.rows.allocator();
+    pub fn impact_cone(&self, root_idx: u32) -> Result<cap::Vec<u32>, AllocFailure> using alloc: Alloc<'_> {
         let n = self.rows.len();
         let target = root_idx.widen_to::<usize>();
         if !self.has_rooted_path(root_idx) {
-            return Vec::new_in(alloc);
+            return Ok(cap::Vec::new());
         }
 
         // Prepend in reverse index order so each depth bucket is already sorted.
         // Processing shallower buckets first resolves every parent before its children.
-        let Some(root) = self.rows.get(target) else { return Vec::new_in(alloc) };
-        let arena = Erased::new(alloc);
-        let scratch = arena.handle();
-        let mut heads = with alloc = scratch {
-            LinearGuard::new(cap::Vec::from_elem(n, n), move |v| v.drop_with(scratch))
-        };
-        let mut next = with alloc = scratch {
-            LinearGuard::new(cap::Vec::from_elem(n, n), move |v| v.drop_with(scratch))
-        };
+        let Some(root) = self.rows.get(target) else { return Ok(cap::Vec::new()) };
+        let mut heads = LinearGuard::new(cap::Vec::try_from_elem(n, n)?, |v| v.drop_with(alloc));
+        let mut next = LinearGuard::new(cap::Vec::try_from_elem(n, n)?, |v| v.drop_with(alloc));
         for (i, (row, link)) in self.rows.iter().zip(next.iter_mut()).enumerate().rev() {
             if row.depth > root.depth {
                 if let Some(head) = heads.get_mut(row.depth.widen_to::<usize>()) {
@@ -469,27 +473,25 @@ impl<A: Allocator + Copy> CausalGraph<A> {
             }
         }
 
-        let mut inside = with alloc = scratch {
-            LinearGuard::new(cap::Vec::from_elem(false, n), move |v| v.drop_with(scratch))
-        };
-        let Some(seed) = inside.get_mut(target) else { return Vec::new_in(alloc) };
+        let mut inside = LinearGuard::new(cap::Vec::try_from_elem(false, n)?, |v| v.drop_with(alloc));
+        let Some(seed) = inside.get_mut(target) else { return Ok(cap::Vec::new()) };
         *seed = true;
-        let mut cone = Vec::new_in(alloc);
+        let mut cone = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for mut node in heads.iter().copied() {
             while node != n {
                 if let Some(parent) = self.attributed_parent(node) {
                     if inside.get(parent) == Some(&true) {
-                        let Some(slot) = inside.get_mut(node) else { return Vec::new_in(alloc) };
-                        let Some(row) = self.rows.get(node) else { return Vec::new_in(alloc) };
+                        let Some(slot) = inside.get_mut(node) else { return Ok(cap::Vec::new()) };
+                        let Some(row) = self.rows.get(node) else { return Ok(cap::Vec::new()) };
                         *slot = true;
-                        cone.push(row.task_idx);
+                        cone.try_push(row.task_idx).map_err(|refused| refused.why)?;
                     }
                 }
-                let Some(&link) = next.get(node) else { return Vec::new_in(alloc) };
+                let Some(&link) = next.get(node) else { return Ok(cap::Vec::new()) };
                 node = link;
             }
         }
-        cone
+        Ok(LinearGuard::dismiss(cone))
     }
 }
 
@@ -514,9 +516,9 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
 ) -> CausalGraph<A> {
     let n = inputs.len();
     if n == 0 {
-        return CausalGraph::from_validated_rows(Vec::new_in(alloc));
+        return CausalGraph::from_validated_rows(cap::Vec::new(), alloc);
     }
-    let invalid = || CausalGraph { rows: Vec::new_in(alloc), valid: false };
+    let invalid = || CausalGraph { rows: cap::Vec::new(), alloc, valid: false };
     if u32::try_from(n).is_err() {
         return invalid();
     }
@@ -637,11 +639,13 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
     }
 
     // Pass 3: materialize denormalized `CausalRow`s.
-    let mut rows = Vec::with_capacity_in(initial, alloc);
+    let mut rows = with alloc = scratch {
+        LinearGuard::new(cap::Vec::with_capacity(initial), move |v| v.drop_with(scratch))
+    };
     for (i, (input, node)) in inputs.iter().zip(nodes.iter()).enumerate() {
         let Ok(task_idx) = u32::try_from(i) else { return invalid() };
         let Some(root) = inputs.get(node.root_idx.widen_to::<usize>()) else { return invalid() };
-        rows.push(CausalRow {
+        let row = CausalRow {
             task_idx,
             task_id: input.task_id,
             label: String::from_str_in(input.label, alloc),
@@ -667,8 +671,9 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
             subtree_dur_ns: node.subtree_dur_ns,
             worker_id: input.worker_id,
             failed: input.failed,
-        });
+        };
+        with alloc = scratch { rows.push(row); }
     }
 
-    CausalGraph { rows, valid: valid && !skip_parent && !ignore_identical }
+    CausalGraph { rows: LinearGuard::dismiss(rows), alloc, valid: valid && !skip_parent && !ignore_identical }
 }

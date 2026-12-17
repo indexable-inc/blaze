@@ -1,5 +1,6 @@
 {
   "crate": "blaze-sim",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 2,
   "last_pr": 3885,
@@ -126,6 +127,31 @@
         "crates/blaze-sim/src/tests/tape.rs",
         "crates/blaze-sim/src/text.rs"
       ]
+    },
+    {
+      "lane": "H441",
+      "summary": "Removed five private macro generators, migrated ordered list draws to capability storage, and made local draw, scaling and report failures explicit.",
+      "mechanism": "Replaced integer and tuple generators with explicit implementations and a shared signed draw. Tape::vec_ordered returns Option<cap::Vec<T>> with caller allocation. Tape::swarm, tiny_cap_or_shipped and btree_map reject invalid inputs, including duplicate-key exhaustion. ScalingCheck::new validates private sizes, check_axis and check_scaling distinguish invalid sizes from growth violations, and verify_scaling replaces assert_scaling. check_given, differ, differ_all and kept::all_known return failures to their callers. Updated all local callers and regression cases. Static source review only.",
+      "files": [
+        "crates/blaze-sim/src/any_in.rs",
+        "crates/blaze-sim/src/check.rs",
+        "crates/blaze-sim/src/check/tests.rs",
+        "crates/blaze-sim/src/differ.rs",
+        "crates/blaze-sim/src/differ/tests.rs",
+        "crates/blaze-sim/src/draw.rs",
+        "crates/blaze-sim/src/draw/tests.rs",
+        "crates/blaze-sim/src/edge_text.rs",
+        "crates/blaze-sim/src/kept.rs",
+        "crates/blaze-sim/src/kept/tests.rs",
+        "crates/blaze-sim/src/lib.rs",
+        "crates/blaze-sim/src/limits.rs",
+        "crates/blaze-sim/src/scaling.rs",
+        "crates/blaze-sim/src/scaling/tests.rs",
+        "crates/blaze-sim/src/shape.rs",
+        "crates/blaze-sim/src/shape/tests.rs",
+        "crates/blaze-sim/src/tape.rs",
+        "crates/blaze-sim/src/tests/limits.rs"
+      ]
     }
   ],
   "open": [],
@@ -138,6 +164,9 @@
     "Wave-2 H22 audit cleared all P0/P1 DPOR, quorum, replay, storage fault, scaling, and ordering defects (#3885).",
     "v4 PRIMITIVES replay bump requires refreshing 2 v1 sim-kept.tapes fixtures in blaze-engine and blaze-glob during the unified test sweep.",
     "H312 safe-by-default audit hardened 21 simulation modules with zero Stage-0 traps (static review only).",
-    "H373 migrated internal simulation storage and retained the public recording, parsing and generation interfaces."
+    "H373 migrated internal simulation storage and retained the public recording, parsing and generation interfaces.",
+    "H441 review found no external callers of the changed signatures in the working tree or origin/main. The ordered-list regression now releases its capability vector before asserting the contents, including on a failed comparison.",
+    "H441 edition blockers include the std test driver, panic-based check, discard and draw contracts, and six exports used elsewhere. plants!, points!, broke!, sim_kept! and kind_test! have workspace callers. blaze-std reexports any_in_by_any!. No executable numeric casts remain.",
+    "External callers require RecordIn (scripts/smith), values_in (blaze-flow), values_into, Given::tape, AnyIn and parse (blaze-std), parse_in (blaze-keyed), and the standard Vec draw and verdict interfaces."
   ]
 }

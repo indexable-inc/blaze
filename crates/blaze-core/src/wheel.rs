@@ -418,23 +418,24 @@ mod tests {
             let mut old = reference::Wheel::new();
             let mut model = Model::default();
             let mut handles: Vec<(Handle, reference::Handle, u32)> = Vec::new();
-            let mut inserted = 0u64;
+            let mut inserted = 0u32;
             for _ in 0..600 {
                 match rng.below(10) {
                     0..=4 => {
                         let at = deadline(&mut rng, model.now);
-                        let value = inserted as u32;
+                        let value = inserted;
                         let handle = wheel.insert(at, value);
                         let old_handle = old.insert(at, value);
                         assert_eq!(wheel.deadline(handle), Some(at.max(model.now)), "seed {seed}");
                         assert_eq!(wheel.deadline(handle), old.deadline(old_handle), "seed {seed}");
-                        model.timers.push((at.max(model.now), inserted, value));
+                        model.timers.push((at.max(model.now), u64::from(inserted), value));
                         handles.push((handle, old_handle, value));
                         inserted += 1;
                     }
                     5 | 6 if !handles.is_empty() => {
-                        let (handle, old_handle, value) =
-                            handles.swap_remove(rng.below(handles.len() as u64) as usize);
+                        let len = u64::try_from(handles.len()).expect("at most 600 timers");
+                        let pick = usize::try_from(rng.below(len)).expect("index below length");
+                        let (handle, old_handle, value) = handles.swap_remove(pick);
                         let live = model.timers.iter().position(|it| it.2 == value);
                         assert_eq!(wheel.cancel(handle), live.map(|_| value), "seed {seed}");
                         assert_eq!(old.cancel(old_handle), live.map(|_| value), "seed {seed}");

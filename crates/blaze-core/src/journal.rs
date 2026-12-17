@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use blaze_own::LenIdx as _;
+use blaze_own::{Alloc, AllocFailure, LenIdx as _, cap};
 
 #[cfg(any(windows, test))]
 pub(crate) mod barrier;
@@ -71,26 +71,21 @@ impl Names {
         self.push_unchecked(name);
     }
 
-    /// Of `bytes` laid out as a [`Names`] keeps them (each name's text and a NUL, one after
-    /// another) and where each name starts in them, for names checked as [`FileName`]s already
-    /// (a column of an image, checked as it was opened): one copy, nothing checked again.
-    pub fn from_checked(bytes: &[u8], starts: Vec<u32>) -> Names {
-        debug_assert!(
-            starts.is_empty() == bytes.is_empty()
-                && starts.first().map_or(true, |it| *it == 0)
-                && starts.iter().enumerate().all(|(at, &start)| {
-                    let end = starts.get(at + 1).map_or(bytes.len(), |&it| it.to_usize());
-                    let name = bytes.get(start.to_usize()..end).unwrap_or_default();
-                    name.split_last().is_some_and(|(nul, name)| {
-                        *nul == 0
-                            && core::str::from_utf8(name)
-                                .is_ok_and(|it| FileName::is_valid(it) && !it.contains('\0'))
-                    })
-                }),
-            "not names laid out as Names keeps them"
-        );
-        // alloc: one copy per sweep of a whole column.
-        Names { bytes: bytes.to_vec(), starts, wide: Vec::new() }
+    /// Copy a column after checking that its offsets partition the bytes into valid
+    /// NUL-terminated file names.
+    pub fn from_checked(bytes: &[u8], starts: &[u32]) -> Option<Names> {
+        if starts.is_empty() != bytes.is_empty() || starts.first().is_some_and(|&at| at != 0) {
+            return None;
+        }
+        for (at, &start) in starts.iter().enumerate() {
+            let end = starts.get(at + 1).map_or(bytes.len(), |&it| it.to_usize());
+            let name = bytes.get(start.to_usize()..end)?.strip_suffix(&[0])?;
+            if name.contains(&0) || !core::str::from_utf8(name).is_ok_and(FileName::is_valid) {
+                return None;
+            }
+        }
+        // alloc: one copy of each column.
+        Some(Names { bytes: bytes.to_vec(), starts: starts.to_vec(), wide: Vec::new() })
     }
 
     /// `dir`, a `/`, then `rest`, if that is a name.
@@ -256,13 +251,16 @@ impl Stamp {
     }
 
     /// Little-endian, `BYTES` long, as an image keeps it.
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.ino.to_le_bytes());
-        out.extend_from_slice(&self.size.to_le_bytes());
-        out.extend_from_slice(&self.mtime_ns.to_le_bytes());
-        out.extend_from_slice(&self.ctime_ns.to_le_bytes());
-        out.extend_from_slice(&self.dev.to_le_bytes());
-        out.extend_from_slice(&self.mode.to_le_bytes());
+    pub fn encode(&self, out: &mut cap::Vec<u8>) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        out.try_reserve(Self::BYTES)?;
+        out.try_extend_from_slice(&self.ino.to_le_bytes())?;
+        out.try_extend_from_slice(&self.size.to_le_bytes())?;
+        out.try_extend_from_slice(&self.mtime_ns.to_le_bytes())?;
+        out.try_extend_from_slice(&self.ctime_ns.to_le_bytes())?;
+        out.try_extend_from_slice(&self.dev.to_le_bytes())?;
+        out.try_extend_from_slice(&self.mode.to_le_bytes())
     }
 
     /// Of [`Stamp::encode`]'s bytes, read in place; `None` when fewer than `BYTES`.
@@ -497,17 +495,26 @@ mod tests {
         assert_eq!(names.iter().collect::<Vec<_>>(), ["src/lib.rs", "src/main.rs", "Cargo.toml"]);
         assert_eq!(names.c_str(1).to_bytes(), b"src/main.rs");
         assert_eq!(names.with_nul(2), b"Cargo.toml\0");
-        let copied = Names::from_checked(&names.bytes, names.starts.clone());
-        assert_eq!(copied, names);
-        assert_eq!(Names::from_checked(&[], Vec::new()), Names::default());
+        let copied = Names::from_checked(&names.bytes, &names.starts);
+        assert_eq!(copied, Some(names));
+        assert_eq!(Names::from_checked(&[], &[]), Some(Names::default()));
+        assert_eq!(Names::from_checked(b"x\0", &[1]), None);
+        assert_eq!(Names::from_checked(b"x\0", &[0, 0]), None);
+        assert_eq!(Names::from_checked(b"x\0", &[0, 3]), None);
+        assert_eq!(Names::from_checked(b"x", &[0]), None);
+        assert_eq!(Names::from_checked(b"x\0y\0", &[0]), None);
     }
 
     #[test]
     fn stamps_and_cursors_round_trip() {
         let stamp =
             Stamp { ino: 7, size: 1 << 40, mtime_ns: 3, ctime_ns: u64::MAX, dev: 0x5155, mode: 0o100755 };
-        let mut bytes = Vec::new();
-        stamp.encode(&mut bytes);
+        use blaze_own::{DropWith, LinearGuard, testing::heap};
+        let alloc = heap().alloc();
+        let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            stamp.encode(&mut bytes).unwrap();
+        }
         assert_eq!(bytes.len(), Stamp::BYTES);
         assert_eq!(Stamp::decode(&bytes), Some(stamp));
         assert_eq!(Stamp::decode(&bytes[..Stamp::BYTES - 1]), None);

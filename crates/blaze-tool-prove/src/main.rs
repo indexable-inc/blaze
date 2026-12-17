@@ -23,30 +23,12 @@ use bstd::args::{ArgList, Args};
 use bstd::entry::{Error, Exit, Os, Status};
 use bstd::fs::FsError;
 use bstd::io::Missing;
-use bstd::mem::Frame;
 use bstd::out::{Out, OutError};
 use bstd::path::PathError;
 use bstd::{Cx, Io};
 
 #[global_allocator]
 static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
-
-#[derive(Debug)]
-pub(crate) struct ManifestRefused {
-    pub(crate) why: Box<str>,
-}
-
-impl ManifestRefused {
-    pub(crate) fn of(why: &dyn fmt::Display, frame: &Frame) -> Self {
-        Self { why: Box::from(bstd::mem::format_in!(frame, "{why}").as_str()) }
-    }
-}
-
-impl fmt::Display for ManifestRefused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the package's manifest: {}", self.why)
-    }
-}
 
 #[derive(Debug)]
 pub(crate) enum CliError {
@@ -56,13 +38,26 @@ pub(crate) enum CliError {
     Path(PathError),
     Fs(FsError),
     Out(OutError),
-    Program(ManifestRefused),
+    Manifest(blaze_toml::Error),
+    Layout(blaze_own::String<blaze_own::SharedAlloc<'static>>),
+    LayoutAllocation { reason: blaze_own::TextHead<160>, source: blaze_own::AllocFailure },
     Text { what: &'static str },
     Number { what: &'static str, source: core::num::ParseIntError },
     Utf8 { what: &'static str, source: core::str::Utf8Error },
     Home { what: &'static str, source: bstd::fs::HomeError },
     Index { what: &'static str, source: core::num::TryFromIntError },
     Signals(bstd::procs::SignalError),
+}
+
+impl CliError {
+    // Layout errors borrow the per-command frame. Keep the diagnostic across teardown.
+    fn layout(error: blaze_manifest::layout::LayoutError<'_>, frame: &bstd::mem::Frame) -> Self {
+        let reason = bstd::mem::format_in!(frame, "{error}");
+        match blaze_own::String::try_from_str_in(reason.as_str(), blaze_own::SharedAlloc::global()) {
+            Ok(text) => Self::Layout(text),
+            Err(source) => Self::LayoutAllocation { reason: blaze_own::TextHead::of(reason.as_str()), source },
+        }
+    }
 }
 
 impl fmt::Display for CliError {
@@ -74,7 +69,11 @@ impl fmt::Display for CliError {
             CliError::Path(err) => write!(f, "{err}"),
             CliError::Fs(err) => write!(f, "{err}"),
             CliError::Out(err) => write!(f, "{err}"),
-            CliError::Program(err) => write!(f, "the program: {err}"),
+            CliError::Manifest(err) => write!(f, "the program: the package's manifest: {err}"),
+            CliError::Layout(err) => write!(f, "the program: the package's manifest: {err}"),
+            CliError::LayoutAllocation { reason, source } => {
+                write!(f, "the program: the package's manifest: {reason} (saving the diagnostic failed: {source})")
+            }
             CliError::Text { what }
             | CliError::Number { what, .. }
             | CliError::Utf8 { what, .. }
@@ -96,7 +95,9 @@ impl core::error::Error for CliError {
             Self::Path(err) => Some(err),
             Self::Fs(err) => Some(err),
             Self::Out(err) => Some(err),
-            Self::Usage(_) | Self::UsageText(_) | Self::Text { .. } | Self::Program(_) | Self::Signals(_) => None,
+            Self::Manifest(err) => Some(err),
+            Self::LayoutAllocation { source, .. } => Some(source),
+            Self::Usage(_) | Self::UsageText(_) | Self::Text { .. } | Self::Layout(_) | Self::Signals(_) => None,
         }
     }
 }
@@ -264,7 +265,7 @@ pub(crate) mod run_package {
         })?;
         blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
             doc.root().get("workspace").is_some()
-        }).map_err(|error| CliError::Program(crate::ManifestRefused::of(&error, frame)))
+        }).map_err(CliError::Manifest)
     }
 
     pub(crate) fn locate_with_manifest<'f>(

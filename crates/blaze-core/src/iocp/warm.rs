@@ -12,6 +12,7 @@
 
 use std::{io, os::windows::io::OwnedHandle, path::Path, sync::Arc};
 
+use blaze_own::{Alloc, DropWith, cap, replace_linear};
 use blaze_sys::windows::{
     Bool, Handle,
     foundation::{DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle},
@@ -50,8 +51,12 @@ pub(super) fn launch(warm: &Confined, n: u64) -> io::Result<Launched> {
     ];
     let count = if stderr.is_some() { 3 } else { 2 };
     let handles = inherited.get(..count).ok_or_else(|| io::Error::other("bad handle count"))?;
-    let launch =
-        Launch { program: &warm.program, args: &warm.args, env: &warm.env, dir: &warm.dir };
+    let launch = Launch {
+        program: &warm.program,
+        args: warm.args.as_slice(),
+        env: warm.env.as_slice(),
+        dir: &warm.dir,
+    };
     let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
     let (process, thread) = process::create(&launch, inherited, handles, flags)?;
     drop(thread);
@@ -164,6 +169,22 @@ impl Drop for Remote {
     }
 }
 
+/// One process-heap allocation travels from the handoff through the queue to the last
+/// overlapped write. Only the driver releases it, including on cancellation or error.
+pub(super) struct Frame(cap::Vec<u8>);
+
+impl Frame {
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, cap::Vec::new()).drop_with(Alloc::global());
+    }
+}
+
 /// A run made to hand to the launcher: its job and the driver's ends of its pipes, the frame
 /// for the launcher, and the handles given it.
 pub(super) struct Handing {
@@ -171,7 +192,7 @@ pub(super) struct Handing {
     pub(super) stdin: Option<OwnedHandle>,
     pub(super) stdout: OwnedHandle,
     pub(super) stderr: OwnedHandle,
-    pub(super) frame: Vec<u8>,
+    pub(super) frame: Frame,
     pub(super) remote: Remote,
     pub(super) finish: Finish,
 }
@@ -217,17 +238,15 @@ pub(super) fn hand(
     // The launcher's copies are the run's: the pipes end when they and the program's close.
     drop(theirs);
     let scratch = dirs.make(n).map_err(handing)?;
-    let frame = match confine.hand(&command, &scratch, &remote.handed) {
-        Ok(frame) => frame,
-        Err(why) => {
-            dirs.remove(scratch);
-            // alloc: an error path.
-            return Err(io::Error::other(format!(
-                "{}: no sandbox can be made here: {why}",
-                command.program.display()
-            )));
-        }
-    };
+    let mut frame = Frame(cap::Vec::new());
+    if let Err(why) = confine.hand(&command, &scratch, &remote.handed, &mut frame.0, Alloc::global()) {
+        dirs.remove(scratch);
+        // alloc: an error path.
+        return Err(io::Error::other(format!(
+            "{}: no sandbox can be made here: {why}",
+            command.program.display()
+        )));
+    }
     Ok(Handing {
         job,
         stdin,
@@ -281,9 +300,13 @@ mod tests {
     fn answers_cut_across_reads_are_the_records_written() {
         for seed in 0..64 {
             let mut rng = crate::sim::Rng::new(seed);
-            let count = rng.below(40) as usize;
+            let count = rng.index(40);
             let written: Vec<Answer> = (0..count)
-                .map(|_| Answer { run: rng.next_u64(), code: rng.next_u64() as i32 })
+                .map(|_| {
+                    let run = rng.next_u64();
+                    let [a, b, c, d, ..] = rng.next_u64().to_le_bytes();
+                    Answer { run, code: i32::from_le_bytes([a, b, c, d]) }
+                })
                 .collect();
             let stream: Vec<u8> = written.iter().flat_map(|it| it.to_bytes()).collect();
             let reference: Vec<Answer> = stream
@@ -295,7 +318,7 @@ mod tests {
             let mut read = Vec::new();
             let mut at = 0;
             while at < stream.len() {
-                let len = (1 + rng.below(30) as usize).min(stream.len() - at);
+                let len = (1 + rng.index(30)).min(stream.len() - at);
                 let mut bytes = &stream[at..at + len];
                 while let Some(answer) = cut.next(&mut bytes) {
                     read.push(answer);

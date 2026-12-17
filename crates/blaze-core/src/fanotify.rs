@@ -44,8 +44,8 @@
 //!   fix is one group per file system per driver, its events sorted to watches by path: a
 //!   change of the drivers' watch tables, not made yet.
 //!
-//! Why unsafe: std has no fanotify, `name_to_handle_at`, `open_by_handle_at` or `fstatfs`, so
-//! each is one system call here. The rest has std versions that cost per event: `fs::read_link`
+//! Only moving a new descriptor from blaze_sys into std's OwnedFd needs unsafe here.
+//! The std versions of other calls cost per event: `fs::read_link`
 //! and `fs::canonicalize` return a new `PathBuf` each (an allocation per directory named),
 //! where these write into the watch's kept buffers. The event records themselves are parsed in
 //! safe code (`parse`, `fid`): every length the kernel wrote is checked against the bytes
@@ -429,6 +429,7 @@ impl Room {
 
 impl Fanotify {
     /// Watches `dir` under `root` and everything under it, into `room`'s tables.
+    #[expect(unsafe_code, reason = "transfer the new fanotify descriptor into std's OwnedFd")]
     pub(crate) fn new(
         root: &Path,
         dir: &FileName,
@@ -1037,6 +1038,7 @@ fn name_to_handle(fd: Fd, path: SysPath<'_>, flags: linux::AtFlags) -> io::Resul
 }
 
 /// The file of a handle, opened as a path only, against the file system of `mount`.
+#[expect(unsafe_code, reason = "transfer the open_by_handle_at descriptor into std's OwnedFd")]
 fn open_by_handle(mount: RawFd, kind: i32, bytes: &[u8]) -> io::Result<OwnedFd> {
     let handle = FileHandle::new(kind, bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -1115,9 +1117,9 @@ mod tests {
     fn event(mask: u64, info: &[u8]) -> Vec<u8> {
         let len = METADATA + info.len();
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(len as u32).to_ne_bytes());
+        bytes.extend_from_slice(&u32::try_from(len).unwrap().to_ne_bytes());
         bytes.extend_from_slice(&[3, 0]);
-        bytes.extend_from_slice(&(METADATA as u16).to_ne_bytes());
+        bytes.extend_from_slice(&u16::try_from(METADATA).unwrap().to_ne_bytes());
         bytes.extend_from_slice(&mask.to_ne_bytes());
         bytes.extend_from_slice(&(-1i32).to_ne_bytes());
         bytes.extend_from_slice(&42i32.to_ne_bytes());
@@ -1127,7 +1129,7 @@ mod tests {
 
     fn dfid_name(fsid: [u8; 8], kind: i32, handle: &[u8], name: &[u8]) -> Vec<u8> {
         let mut body = fsid.to_vec();
-        body.extend_from_slice(&(handle.len() as u32).to_ne_bytes());
+        body.extend_from_slice(&u32::try_from(handle.len()).unwrap().to_ne_bytes());
         body.extend_from_slice(&kind.to_ne_bytes());
         body.extend_from_slice(handle);
         body.extend_from_slice(name);
@@ -1136,7 +1138,7 @@ mod tests {
             body.push(0);
         }
         let mut info = vec![INFO_DFID_NAME, 0];
-        info.extend_from_slice(&((body.len() + 4) as u16).to_ne_bytes());
+        info.extend_from_slice(&u16::try_from(body.len() + 4).unwrap().to_ne_bytes());
         info.extend_from_slice(&body);
         info
     }
@@ -1204,15 +1206,15 @@ mod tests {
             let mut ours: Dirs<u64> = Dirs::new(64).unwrap();
             let mut theirs: BTreeMap<Vec<u8>, (u64, String)> = BTreeMap::new();
             for step in 0..4_000u64 {
-                let handle = [rng.below(8) as u8, rng.below(8) as u8];
-                let key = Key::of(&[seed as u8; 8], 1, &handle[..1 + rng.below(2) as usize]);
+                let handle = [u8::try_from(rng.below(8)).unwrap(), u8::try_from(rng.below(8)).unwrap()];
+                let key = Key::of(&[u8::try_from(seed).unwrap(); 8], 1, &handle[..1 + rng.index(2)]);
                 match rng.below(3) {
                     0 => {
                         ours.remove(key.bytes());
                         theirs.remove(key.bytes());
                     }
                     _ => {
-                        let name = format!("d/{step}{}", "n".repeat(rng.below(30) as usize));
+                        let name = format!("d/{step}{}", "n".repeat(rng.index(30)));
                         ours.insert(key.bytes(), step, &name).unwrap();
                         theirs.insert(key.bytes().to_vec(), (step, name));
                     }
@@ -1226,7 +1228,7 @@ mod tests {
             for (key, (at, name)) in &theirs {
                 assert_eq!(ours.get(key), Some((*at, name.as_str())));
             }
-            let key = Key::of(&[seed as u8; 8], 1, &[0]);
+            let key = Key::of(&[u8::try_from(seed).unwrap(); 8], 1, &[0]);
             // Grows the squeeze's list to every entry kept, as a warm table's is.
             ours.squeeze();
             blaze_alloc_count::assert_at_most(0, "a warm insert, lookup and removal", || {

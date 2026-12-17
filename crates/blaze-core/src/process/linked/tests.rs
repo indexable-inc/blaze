@@ -41,6 +41,7 @@ fn command() -> Command {
 }
 
 /// A connected pair of Unix stream sockets, both closed on exec.
+#[expect(unsafe_code, reason = "take ownership of both freshly created socket descriptors")]
 fn socket_pair() -> (OwnedFd, OwnedFd) {
     use blaze_sys::posix::net::{AF_UNIX, SOCK_STREAM, socketpair};
     #[cfg(target_os = "linux")]
@@ -91,12 +92,12 @@ fn read_line(fd: &OwnedFd) -> Vec<u8> {
 /// ESRCH. A grandchild killed with the group is reaped by init (launchd), not by this
 /// process, so its zombie may stay a member a moment: looked at every 10 ms (TO VERIFY BY A
 /// TEST: how long that takes on each system; 2 s is far above it).
-fn group_gone(pgid: u32, within: Duration) -> bool {
+fn group_gone(pgid: pid_t, within: Duration) -> bool {
     let clock = Monotonic::new();
     let deadline = Deadline::after(clock.now(), within);
     loop {
         // Signal 0 only asks whether the group has a member.
-        if signal::kill(-(pgid as pid_t), 0) == Err(Errno::Srch) {
+        if signal::kill(-pgid, 0) == Err(Errno::Srch) {
             return true;
         }
         if deadline.passed(clock.now()) {
@@ -129,18 +130,18 @@ fn started_and_echoed() -> (LinkedChild, OwnedFd) {
 fn linked_child_echoes_on_fd_3_and_its_group_is_killed() {
     // The real kill: the shell and its sleep both gone.
     let (child, _ours) = started_and_echoed();
-    let pgid = child.pid();
+    let pgid = pid_t::try_from(child.pid()).expect("group leader pid fits pid_t");
     assert_eq!(child.kill_group().expect("the group killed"), Exit::Signaled(signal::SIGKILL), "the leader ended by SIGKILL");
     assert!(group_gone(pgid, Duration::from_secs(2)), "a member of group {pgid} is left after kill_group");
 
     // The plant: only the leader killed, so its sleep is left, and the oracle sees it.
     let (child, _ours) = started_and_echoed();
-    let pgid = child.pid();
+    let pgid = pid_t::try_from(child.pid()).expect("group leader pid fits pid_t");
     let _leader = child.kill_with(LinkPlant::KillLeaderOnly).expect("the leader killed");
     let caught = !group_gone(pgid, Duration::from_millis(500));
     // What the plant left: killed here, so no `sleep 60` outlives the test.
     // The group still has its sleep as a member, so the id is its.
-    _ = signal::kill(-(pgid as pid_t), signal::SIGKILL);
+    _ = signal::kill(-pgid, signal::SIGKILL);
     assert!(caught, "plant KillLeaderOnly was not caught: group {pgid} had no member left");
     println!("linked: fd 3 echoed; group of 2 killed at the deadline; plant KillLeaderOnly caught");
 }

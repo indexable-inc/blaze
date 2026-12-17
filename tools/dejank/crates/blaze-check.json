@@ -1,5 +1,6 @@
 {
   "crate": "blaze-check",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 2,
   "last_pr": 3932,
@@ -131,6 +132,16 @@
         "crates/blaze-check/src/tests.rs",
         "crates/blaze-check/src/thread.rs"
       ]
+    },
+    {
+      "lane": "H441",
+      "summary": "Replaced atomic_int! with shared integer operations and made History::clear fallible.",
+      "mechanism": "Kept const constructors and width-specific native atomics behind the same ten public names. Fixed history encoding to widen u8 and sign-extend i8 before conversion to u64 bits. History::clear returns Result<(), PendingOperations> without changing an incomplete log. Updated its only caller and added a pending-call assertion. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-check/src/linear.rs",
+        "crates/blaze-check/src/sync/atomic.rs",
+        "crates/blaze-check/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -144,6 +155,7 @@
     "Path::replay enforces the configured max branch budget fail-closed before execution, matching deterministic replay budget expectations alongside blaze-sim (#3932).",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932).",
     "H312 safe-by-default audit hardened 17 concurrency-checker modules while preserving finding-unwind diagnostic reporting (static review only).",
-    "H373 removed scheduler, memory, coroutine and test casts while preserving the model checker interfaces."
+    "H373 removed scheduler, memory, coroutine and test casts while preserving the model checker interfaces.",
+    "H441 leaves thread_local! and __thread_local_inner! for blaze-reclaim. The checker uses std threads, collections and unwind-based findings. Builder::check and History::record/check have workspace callers. No public stored Vec signature or numeric cast found."
   ]
 }

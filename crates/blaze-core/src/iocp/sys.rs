@@ -629,8 +629,10 @@ mod tests {
     fn a_wide_name_is_the_formatted_one() {
         let mut rng = crate::sim::Rng::new(7);
         for _ in 0..1000 {
-            let (pid, n, count) =
-                (rng.next_u64() as u32, rng.next_u64() >> rng.below(64), rng.below(1000));
+            let [a, b, c, d, ..] = rng.next_u64().to_le_bytes();
+            let pid = u32::from_le_bytes([a, b, c, d]);
+            let n = rng.next_u64() >> rng.below(64);
+            let count = rng.below(1000);
             let (name, used) = blaze_alloc_count::measure(|| {
                 let mut name = WideName::<128>::new();
                 name.text(r"\\.\pipe\blaze-")

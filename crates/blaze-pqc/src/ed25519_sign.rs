@@ -273,7 +273,18 @@ pub struct Ed25519SigningKey {
     public: [u8; 32],
 }
 
-redacted_debug!(Ed25519SigningKey, wipe scalar, prefix);
+impl core::fmt::Debug for Ed25519SigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Ed25519SigningKey([REDACTED])")
+    }
+}
+
+impl Drop for Ed25519SigningKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.scalar);
+        crate::zeroize_bytes(&mut self.prefix);
+    }
+}
 
 impl Ed25519SigningKey {
     /// Construct an Ed25519 signing key from a 32-byte seed (RFC 8032 §5.1.5).

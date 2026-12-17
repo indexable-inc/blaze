@@ -3,7 +3,6 @@
 //! one side is a difference; an approved difference that never fires is reported; a run that is
 //! not the declared one does not judge approvals; too few sides are refused by name.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::{Answer, Approved, Compared, Differ, Pair, Refused, Side, compare, differ};
 use crate::search::{Config, Given, Origin, Verdict};
@@ -226,7 +225,7 @@ const STALE: &str = "x of 2000 or more (no such input is drawn)";
 /// or more (no such input is drawn)" 0), 0 discarded`.
 ///
 /// The planted difference is approved, so the run passes; the second approval matches none of
-/// the declared cases and is reported: by `compare` as stale, by `differ` as a panic naming it.
+/// the declared cases and is reported: by `compare` as stale, by `differ` as an error naming it.
 /// Without the stale entry `differ` passes.
 #[test]
 fn an_approval_that_never_fires_is_reported() {
@@ -246,17 +245,13 @@ fn an_approval_that_never_fires_is_reported() {
     assert_eq!(compared.summary.tally.approved, fired[0].1);
     assert_eq!(compared.summary.stale().collect::<Vec<_>>(), [STALE]);
 
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        differ(
-            Config::cases(CASES),
-            draw_x,
-            Side::new("old", &old_twice),
-            Side::new("new", &new_twice_planted),
-            Differ::plain().approved(&approved),
-        );
-    }));
-    let payload = panicked.expect_err("a stale approval fails the differential test");
-    let message = payload.downcast_ref::<String>().expect("the panic's text");
+    let message = differ(
+        Config::cases(CASES),
+        draw_x,
+        Side::new("old", &old_twice),
+        Side::new("new", &new_twice_planted),
+        Differ::plain().approved(&approved),
+    ).expect_err("a stale approval fails the differential test");
     assert!(
         message.contains(&format!(
             "approved differences that matched none of the {CASES} declared cases: \"{STALE}\""
@@ -271,7 +266,7 @@ fn an_approval_that_never_fires_is_reported() {
         Side::new("old", &old_twice),
         Side::new("new", &new_twice_planted),
         Differ::plain().approved(&current),
-    );
+    ).expect("current approvals");
 }
 
 /// Prints `test differ::tests::a_given_tape_does_not_judge_approvals ... ok`.

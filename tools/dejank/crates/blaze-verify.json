@@ -1,5 +1,6 @@
 {
   "crate": "blaze-verify",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3885,
@@ -104,6 +105,12 @@
         "crates/blaze-verify/src/tv_cert.rs",
         "crates/blaze-verify/src/vc.rs"
       ]
+    },
+    {
+      "lane": "H441",
+      "summary": "Confirmed the existing blaze-2026.11 edition and no_std configuration.",
+      "mechanism": "Public proof results use cap::CompactVec. The scratch Vec import resolves to blaze_own::cap, and the unwrap and expect calls in laws, smtlib2 and tv_cert are test-only. No macro_rules! definitions or numeric casts found. Static review only.",
+      "files": []
     }
   ],
   "open": [],

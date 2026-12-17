@@ -675,7 +675,7 @@ mod tests {
         let unit = shape.unit();
         let units = shape.blocks / u64::from(shape.atomic);
         let mut history = History::new(shape.bytes(), unit, System);
-        let mut busy = vec![false; units as usize];
+        let mut busy = vec![false; usize::try_from(units).expect("bounded block count")];
         let mut stamp: u8 = 0;
         for _ in 0..tape.below(40, "steps") {
             match tape.below(6, "op") {
@@ -693,12 +693,13 @@ mod tests {
                     // In flight together up to the queue, completed in the device's order; two
                     // writes of one unit are never in flight together (their order is then the
                     // device's, and no reader may rely on either), nor a forced write with any.
-                    let range = first..first + count;
-                    if device.in_flight() as u32 >= shape.queue_depth || fua || range.clone().any(|u| busy[u as usize]) {
+                    let start = usize::try_from(first).expect("bounded block count");
+                    let range = start..start + usize::try_from(count).expect("at most four units");
+                    if device.in_flight() >= blaze_own::blaze_int::idx(shape.queue_depth) || fua || range.clone().any(|u| busy[u]) {
                         while device.complete_any().is_some() {}
                         busy.iter_mut().for_each(|b| *b = false);
                     }
-                    range.for_each(|u| busy[u as usize] = true);
+                    range.for_each(|u| busy[u] = true);
                     device.submit(first * unit, &bytes, fua).map_err(|e| Broken::Harness(e.to_string()))?;
                     // A write not yet acknowledged is no promise: told the oracle as not durable,
                     // and as durable only once it completes, below.
@@ -720,14 +721,14 @@ mod tests {
                 4 => {
                     while device.complete_any().is_some() {}
                     busy.iter_mut().for_each(|b| *b = false);
-                    let mut image = vec![0u8; shape.bytes() as usize];
+                    let mut image = vec![0u8; usize::try_from(shape.bytes()).expect("bounded test image")];
                     device.read(0, &mut image).map_err(|e| Broken::Harness(e.to_string()))?;
                     history.seen(&image, false).map_err(Broken::Oracle)?;
                 }
                 _ => {
                     device.crash();
                     busy.iter_mut().for_each(|b| *b = false);
-                    let mut image = vec![0u8; shape.bytes() as usize];
+                    let mut image = vec![0u8; usize::try_from(shape.bytes()).expect("bounded test image")];
                     device.read(0, &mut image).map_err(|e| Broken::Harness(e.to_string()))?;
                     history.seen(&image, true).map_err(Broken::Oracle)?;
                 }

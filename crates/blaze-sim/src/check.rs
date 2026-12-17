@@ -818,7 +818,7 @@ fn check_on_board<O: Outcome>(
     file: File,
     at: &Location<'_>,
     body: impl FnMut(&Tape) -> O,
-) -> bool {
+) -> Result<bool, String> {
     let page_len = match file.metadata() {
         Ok(metadata) => metadata.len(),
         Err(error) => board_refused("its length did not read", &error),
@@ -867,22 +867,8 @@ fn check_on_board<O: Outcome>(
             Ok(verdict) => verdict,
             Err(error) => board_refused("a write", &error),
         };
-    let here = with_test_name(|test| place(at, test));
-    if let Some(refused) = enforced(mode, &verdict, &observed, &here) {
-        panic!("{refused}");
-    }
-    match &verdict {
-        Verdict::Passed(passed) => {
-            say_passed(&here, passed.cases, passed.choices);
-            declared
-        }
-        Verdict::Failed(_)
-        | Verdict::NotAFunction { .. }
-        | Verdict::DrewNothing { .. }
-        | Verdict::AllDiscarded { .. }
-        | Verdict::Unreached { .. }
-        | Verdict::Misfit { .. } => panic!("{}", report_here(&verdict, at)),
-    }
+    finish_check(at, mode, &verdict, &observed)?;
+    Ok(declared)
 }
 
 /// `search` with what the person gave in the environment, then: prints one line for a pass,
@@ -894,7 +880,9 @@ fn check_on_board<O: Outcome>(
 /// seed, a count or a tape as well is refused, naming both.
 #[track_caller]
 pub fn check<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) {
-    check_declared(config, body);
+    if let Err(report) = check_declared(config, body) {
+        panic!("{report}");
+    }
 }
 
 /// Whether a selection still runs the whole declared range. A one-case replay can
@@ -906,48 +894,58 @@ pub(crate) fn given_is_declared(given: &Given, cases: u32) -> bool {
 
 /// Run the check and tell the differential judge whether it saw the declared cases.
 #[track_caller]
-pub(crate) fn check_declared<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) -> bool {
+pub(crate) fn check_declared<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) -> Result<bool, String> {
     let given = given_by_the_person();
     if let Some(file) = board_by_the_runner() {
         if given != Given::NOTHING {
-            panic!(
+            return Err(format!(
                 "blaze-sim: a case board (`{}`) and `{SEED}`, `{SEEDS}` or `{TAPE}` were both given: under a board the runner's plan alone says which cases run",
                 board::SETTING
-            );
+            ));
         }
         return check_on_board(config, file, Location::caller(), body);
     }
     let given = if given == Given::NOTHING { config.given.clone() } else { given };
     let declared = given_is_declared(&given, config.cases);
-    check_given(config, given, body);
-    declared
+    check_given(config, given, body)?;
+    Ok(declared)
 }
 
 /// `check` with `given` in place of what the environment says: runs the search with
-/// `config.given(given)`, prints one line for a pass, panics with `report` for anything else.
+/// `config.given(given)`, prints one line for a pass, returns `report` for anything else.
 /// Reads nothing from outside.
 #[track_caller]
-pub fn check_given<O: Outcome>(config: Config, given: Given, body: impl FnMut(&Tape) -> O) {
+pub fn check_given<O: Outcome>(config: Config, given: Given, body: impl FnMut(&Tape) -> O) -> Result<(), String> {
     let at = Location::caller();
     let mode = config.observe;
     let (verdict, searched) = search_observing(config.given(given), body);
     let mut observed = observed_lines();
     searched.tally().lines_into(&mut observed);
     say_observed(at, &observed);
+    finish_check(at, mode, &verdict, searched.tally())
+}
+
+fn finish_check(
+    at: &Location<'_>,
+    mode: ObserveMode,
+    verdict: &Verdict,
+    tally: &observe::Tally,
+) -> Result<(), String> {
     let here = with_test_name(|test| place(at, test));
-    if let Some(refused) = enforced(mode, &verdict, searched.tally(), &here) {
-        panic!("{refused}");
+    if let Some(refused) = enforced(mode, verdict, tally, &here) {
+        return Err(refused);
     }
-    match &verdict {
+    match verdict {
         Verdict::Passed(passed) => {
             say_passed(&here, passed.cases, passed.choices);
+            Ok(())
         }
         Verdict::Failed(_)
         | Verdict::NotAFunction { .. }
         | Verdict::DrewNothing { .. }
         | Verdict::AllDiscarded { .. }
         | Verdict::Unreached { .. }
-        | Verdict::Misfit { .. } => panic!("{}", report_here(&verdict, at)),
+        | Verdict::Misfit { .. } => Err(report_here(verdict, at)),
     }
 }
 

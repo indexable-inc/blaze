@@ -174,13 +174,13 @@ mod checked {
                     while let Some(chunk) = claims.claim() {
                         taken[chunk].fetch_add(1, Ordering::Relaxed);
                         cell::write(bytes.as_ptr().wrapping_add(chunk), 1);
-                        values[chunk].store(chunk as u32 + 1, Ordering::Relaxed);
+                        values[chunk].store(u32::try_from(chunk).unwrap() + 1, Ordering::Relaxed);
                         if claims.finish() {
                             cell::read(bytes.as_ptr(), CHUNKS);
                             for (at, value) in values.iter().enumerate() {
                                 assert_eq!(
                                     value.load(Ordering::Relaxed),
-                                    at as u32 + 1,
+                                    u32::try_from(at).unwrap() + 1,
                                     "chunk {at} unseen"
                                 );
                             }

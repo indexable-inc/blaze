@@ -13,7 +13,7 @@
 use core::fmt;
 use core::net::{IpAddr, SocketAddr};
 
-use blaze_machine::{Handler, Perform};
+use blaze_machine::{Handler, Perform, Request};
 use blaze_own::{Alloc, Brand, DropWith, cap::Vec, replace_linear};
 
 use super::{
@@ -986,7 +986,96 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
     }
 }
 
-impl_net_handlers!(DirectNetHandler, 'b, B: DirectNetBackend, DirectNetHandlerError);
+impl<'io, 'b, B: DirectNetBackend> Handler<Listen<'io>> for DirectNetHandler<'io, 'b, B> {
+    type Error = DirectNetHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Listen<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Listen<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_listen(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectNetBackend> Handler<Accept<'io>> for DirectNetHandler<'io, 'b, B> {
+    type Error = DirectNetHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Accept<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Accept<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_accept(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectNetBackend> Handler<Connect<'io>> for DirectNetHandler<'io, 'b, B> {
+    type Error = DirectNetHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Connect<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Connect<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_connect(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'b, B: DirectNetBackend> Handler<SendFrom<'io, 'a>> for DirectNetHandler<'io, 'b, B> {
+    type Error = DirectNetHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: SendFrom<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<SendFrom<'io, 'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_send_from(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'b, B: DirectNetBackend> Handler<RecvInto<'io, 'a>> for DirectNetHandler<'io, 'b, B> {
+    type Error = DirectNetHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: RecvInto<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<RecvInto<'io, 'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_recv_into(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectNetBackend> Handler<CloseConn<'io>> for DirectNetHandler<'io, 'b, B> {
+    type Error = DirectNetHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: CloseConn<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<CloseConn<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_close_conn(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectNetBackend> Handler<Unlisten<'io>> for DirectNetHandler<'io, 'b, B> {
+    type Error = DirectNetHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Unlisten<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Unlisten<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_unlisten(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1024,7 +1113,7 @@ mod tests {
                 })
                 .unwrap()
                 .unwrap();
-            let n = filled.filled.0 as usize;
+            let n = usize::try_from(filled.filled.0).unwrap();
             assert!(n > 0, "unexpected EOF after {} of {expected_len} bytes", out.len());
             out.append(&filled.buf.as_slice()[..n]);
             buf = filled.buf;
@@ -1264,11 +1353,11 @@ mod tests {
         let h = heap();
         let mut request_payload = [0u8; 257];
         for (i, slot) in request_payload.iter_mut().enumerate() {
-            *slot = ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8;
+            *slot = i.wrapping_mul(37).wrapping_add(11).to_le_bytes()[0];
         }
         let mut reply_payload = [0u8; 193];
         for (i, slot) in reply_payload.iter_mut().enumerate() {
-            *slot = ((i.wrapping_mul(53).wrapping_add(29)) & 0xFF) as u8;
+            *slot = i.wrapping_mul(53).wrapping_add(29).to_le_bytes()[0];
         }
 
         // Exercise short-write and short-read chunk caps in InMemoryDirectNet.

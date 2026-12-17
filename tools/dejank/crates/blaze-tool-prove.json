@@ -1,5 +1,6 @@
 {
   "crate": "blaze-tool-prove",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3885,
@@ -76,6 +77,15 @@
         "crates/blaze-tool-prove/src/main.rs",
         "crates/blaze-tool-prove/src/prove_command.rs"
       ]
+    },
+    {
+      "lane": "H441",
+      "summary": "Removed proof_syntax! and append_suite! and the implicit Box allocation for manifest errors.",
+      "mechanism": "Classified all 383 parser kinds for binary operators, preserved ordered syntax tests and dispatched four certificate suites explicitly. Kept TOML errors typed and copied full layout diagnostics across frame teardown. Allocation failure reports the cause and a marked diagnostic prefix. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
     }
   ],
   "open": [],
@@ -88,6 +98,7 @@
     "prove_command verifies all k-induction base certificates 0..k (#3870).",
     "Wave-2 H22 audit cleared all P0/P1 arithmetic, overflow, initializer, and width-preservation soundness bugs (#3885).",
     "H312 safe-by-default audit hardened 3 prover modules and capped input-derived preallocations (static review only).",
-    "H373 preserved the prover fixtures and CLI diagnostics while removing temporary stored vectors."
+    "H373 preserved the prover fixtures and CLI diagnostics while removing temporary stored vectors.",
+    "H441 found no remaining source blockers in this bstd driver. The three numeric casts and pointer conversion are embedded prover inputs. No public stored Vec API was found."
   ]
 }

@@ -12,7 +12,7 @@ use core::alloc::Allocator;
 use blaze_data::{Int as DataInt, Map, Value};
 use blaze_int::Int;
 // Value owns its strings and lists, and the tab writer returns its native string directly.
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, String, Vec};
 use blaze_tab::{KeyOrder, Limits, Style, TableMode, WriteError, WriteOptions};
 
 use crate::graph::CausalGraph;
@@ -86,11 +86,18 @@ fn stage_cutoffs_value<'a>(stats: &[StageCutoffStats]) -> Value<Alloc<'a>> using
     Value::List(list)
 }
 
+fn query_error<'a>(failure: AllocFailure) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
+    report_error(match failure {
+        AllocFailure::CapacityOverflow { .. } => "causal query capacity overflow",
+        AllocFailure::Refused { .. } => "allocator refused causal query storage",
+    })
+}
+
 fn overbroad_cells_value<'a, A: Allocator + Copy>(
     graph: &CausalGraph<A>,
     limit: usize,
-) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
-    let cells = graph.overbroad_cells(limit);
+) -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+    let cells = LinearGuard::new(graph.overbroad_cells(limit)?, |v| v.drop_with(alloc));
     let mut list = Vec::with_capacity_in(cells.len().min(crate::graph::INITIAL_ROWS), alloc);
     for cell in cells.iter() {
         let mut row = Map::with_capacity_in(7, alloc);
@@ -106,7 +113,7 @@ fn overbroad_cells_value<'a, A: Allocator + Copy>(
         row.insert(key("total_dur_ns"), u64_val(cell.total_dur_ns));
         list.push(Value::Map(row));
     }
-    Value::List(list)
+    Ok(Value::List(list))
 }
 
 /// Converts the top `limit` causal roots into a tabular [`Value`].
@@ -117,7 +124,17 @@ pub fn top_roots_to_value<'a, A: Allocator + Copy>(
     if !graph.is_valid() {
         return report_error("invalid causal forest");
     }
-    let roots = graph.top_roots(limit);
+    match ranked_roots_value(graph, limit) {
+        Ok(value) => value,
+        Err(failure) => query_error(failure),
+    }
+}
+
+fn ranked_roots_value<'a, A: Allocator + Copy>(
+    graph: &CausalGraph<A>,
+    limit: usize,
+) -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+    let roots = LinearGuard::new(graph.top_roots(limit)?, |v| v.drop_with(alloc));
     let mut list = Vec::with_capacity_in(roots.len().min(crate::graph::INITIAL_ROWS), alloc);
     for root in roots.iter() {
         let mut row = Map::with_capacity_in(11, alloc);
@@ -134,7 +151,7 @@ pub fn top_roots_to_value<'a, A: Allocator + Copy>(
         row.insert(key("failed"), Value::Bool(root.failed));
         list.push(Value::Map(row));
     }
-    Value::List(list)
+    Ok(Value::List(list))
 }
 
 /// Renders the top `limit` causal roots as a compact `blaze-tab` table.
@@ -158,7 +175,11 @@ pub fn wasted_to_value<'a, A: Allocator + Copy>(
     let stages = graph.stage_cutoffs();
     let mut map = Map::with_capacity_in(2, alloc);
     map.insert(key("stages"), stage_cutoffs_value(&stages));
-    map.insert(key("overbroad_cells"), overbroad_cells_value(graph, limit));
+    let cells = match overbroad_cells_value(graph, limit) {
+        Ok(cells) => cells,
+        Err(failure) => return query_error(failure),
+    };
+    map.insert(key("overbroad_cells"), cells);
     Value::Map(map)
 }
 
@@ -264,8 +285,16 @@ pub fn summary_to_value<'a, A: Allocator + Copy>(
     map.insert(key("total_dur_ns"), u64_val(total_dur_ns));
     map.insert(key("wasted_dur_ns"), u64_val(wasted_dur_ns));
     map.insert(key("stages"), stage_cutoffs_value(&stages));
-    map.insert(key("top_roots"), top_roots_to_value(graph, top_limit));
-    map.insert(key("overbroad_cells"), overbroad_cells_value(graph, top_limit));
+    let roots = match ranked_roots_value(graph, top_limit) {
+        Ok(roots) => roots,
+        Err(failure) => return query_error(failure),
+    };
+    let cells = match overbroad_cells_value(graph, top_limit) {
+        Ok(cells) => cells,
+        Err(failure) => return query_error(failure),
+    };
+    map.insert(key("top_roots"), roots);
+    map.insert(key("overbroad_cells"), cells);
     Value::Map(map)
 }
 

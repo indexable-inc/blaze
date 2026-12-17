@@ -19,6 +19,13 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+fn assert_cone(graph: &CausalGraph<Alloc<'_>>, task_idx: u32, expected: &[u32]) {
+    let alloc = heap();
+    let cone = with alloc = alloc { graph.impact_cone(task_idx).unwrap() };
+    let cone = LinearGuard::new(cone, |v| v.drop_with(alloc));
+    assert_eq!(cone.as_slice(), expected);
+}
+
 fn task<'a>(
     task_id: u64,
     label: &'a str,
@@ -46,6 +53,29 @@ fn task<'a>(
         worker_id: 0,
         failed: false,
     }
+}
+
+#[test]
+fn query_buffers_release_every_partial_allocation() {
+    let root = task(1, "root", "x", StageKind::Units, CauseKind::New, -1);
+    let mut child = task(2, "child", "x", StageKind::Names, CauseKind::ReadMoved, 0);
+    child.identical = true;
+    child.definer_label = "root";
+    child.cell_kind = "unit_graph";
+    let graph = attribute_causal_forest(&[root, child], heap());
+    let events = blaze_own::testing::every_failure(&heap(), |provider| {
+        let arena = blaze_own::Erased::new(provider);
+        with alloc = arena.handle() {
+            let roots = graph.top_roots(1)?;
+            roots.free();
+            let cells = graph.overbroad_cells(1)?;
+            cells.free();
+            let cone = graph.impact_cone(0)?;
+            cone.free();
+        }
+        Ok::<_, blaze_own::AllocFailure>(())
+    }).unwrap();
+    assert!(events > 0);
 }
 
 #[test]
@@ -104,10 +134,10 @@ fn linear_chain_attribution_path_and_impact_cone() {
     assert!(path[2].identical);
     assert!(graph.shortest_path_to(99).is_empty());
 
-    assert_eq!(graph.impact_cone(0).as_slice(), &[1, 2]);
-    assert_eq!(graph.impact_cone(1).as_slice(), &[2]);
-    assert!(graph.impact_cone(2).is_empty());
-    assert!(graph.impact_cone(99).is_empty());
+    assert_cone(&graph, 0, &[1, 2]);
+    assert_cone(&graph, 1, &[2]);
+    assert_cone(&graph, 2, &[]);
+    assert_cone(&graph, 99, &[]);
 }
 
 #[test]
@@ -144,17 +174,18 @@ fn forest_top_roots_tie_breaking_and_stage_cutoffs() {
 
     let graph = attribute_causal_forest(&[r0, c1, r2, c3, c4, r5, c6, r7], alloc);
 
-    let top_all = graph.top_roots(10);
+    let top_all = with alloc = alloc { LinearGuard::new(graph.top_roots(10).unwrap(), |v| v.drop_with(alloc)) };
     assert_eq!(top_all.len(), 4);
     assert_eq!(top_all[0].root_idx, 7);
     assert_eq!(top_all[1].root_idx, 2);
     assert_eq!(top_all[2].root_idx, 0);
     assert_eq!(top_all[3].root_idx, 5);
 
-    let top2 = graph.top_roots(2);
+    let top2 = with alloc = alloc { LinearGuard::new(graph.top_roots(2).unwrap(), |v| v.drop_with(alloc)) };
     assert_eq!(top2.len(), 2);
     assert_eq!((top2[0].root_idx, top2[1].root_idx), (7, 2));
-    assert!(graph.top_roots(0).is_empty());
+    let empty = with alloc = alloc { LinearGuard::new(graph.top_roots(0).unwrap(), |v| v.drop_with(alloc)) };
+    assert!(empty.is_empty());
 
     let cutoffs = graph.stage_cutoffs();
     let bodies = cutoffs[StageKind::Bodies.index()];
@@ -223,10 +254,10 @@ fn cycle_and_invalid_parent_resilience() {
 
     // The first dense walk cuts only the closing edge of each cycle.
     assert_eq!(graph.row(4).unwrap().parent_idx, -1);
-    assert_eq!(graph.impact_cone(4).as_slice(), &[3]);
+    assert_cone(&graph, 4, &[3]);
     let tail_root = graph.row(5).unwrap().root_idx;
     assert_eq!(tail_root, 8);
-    assert_eq!(graph.impact_cone(tail_root).as_slice(), &[7, 6, 5]);
+    assert_cone(&graph, tail_root, &[7, 6, 5]);
     let tail_root_row = graph.row(tail_root).unwrap();
     assert_eq!(tail_root_row.fanout_total, 3);
     assert_eq!(tail_root_row.subtree_dur_ns, 400);
@@ -237,7 +268,7 @@ fn imported_cycles_and_invalid_indices_cannot_fabricate_paths() {
     let alloc = heap();
     let base = task(9, "task", "x", StageKind::Bodies, CauseKind::Owed, -1);
     let graph = attribute_causal_forest(&[base; 8], alloc);
-    let mut rows = blaze_own::Vec::from_slice_in(graph.rows(), alloc);
+    let mut rows = with alloc = alloc { Vec::from_slice(graph.rows()) };
     for (a, b) in [(0usize, 1usize), (2, 3)] {
         rows[a].parent_idx = b.narrow_or_stop::<i32>();
         rows[b].parent_idx = a.narrow_or_stop::<i32>();
@@ -248,15 +279,15 @@ fn imported_cycles_and_invalid_indices_cannot_fabricate_paths() {
     rows[6].task_idx = u32::MAX;
     rows[7].parent_idx = 5;
     rows[7].depth = u32::MAX;
-    let imported = CausalGraph::from_rows(rows);
+    let imported = with alloc = alloc { CausalGraph::from_rows(rows) };
     assert!(!imported.is_valid());
     assert!(imported.row(4).is_none());
     assert!(imported.row(6).is_none());
     assert!(imported.shortest_path_to(0).is_empty());
     assert!(imported.shortest_path_to(7).is_empty());
-    assert!(imported.impact_cone(0).is_empty());
-    assert!(imported.impact_cone(5).is_empty());
-    let roots = imported.top_roots(8);
+    assert_cone(&imported, 0, &[]);
+    assert_cone(&imported, 5, &[]);
+    let roots = with alloc = alloc { LinearGuard::new(imported.top_roots(8).unwrap(), |v| v.drop_with(alloc)) };
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].root_idx, 5);
     let meta = CausalMeta::new(0, 0, 8, true);
@@ -281,8 +312,8 @@ fn cone_orders_forward_edges_by_depth_then_index_despite_repeated_task_ids() {
     inputs[0].identical = true;
     let graph = attribute_causal_forest(&inputs, heap());
     assert!(!graph.is_valid());
-    assert_eq!(graph.impact_cone(5).as_slice(), &[1, 4, 0, 2, 3]);
-    assert_eq!(graph.impact_cone(4).as_slice(), &[0, 3]);
+    assert_cone(&graph, 5, &[1, 4, 0, 2, 3]);
+    assert_cone(&graph, 4, &[0, 3]);
     let root = graph.row(5).unwrap();
     assert_eq!((root.subtree_dur_ns, root.wasted_descendants), (u64::MAX, 2));
     let stage = graph.stage_cutoffs()[StageKind::Bodies.index()];
@@ -390,7 +421,7 @@ fn check_overbroad_cells() using alloc: Alloc<'_> {
     assert_eq!(rg_row.wasted_descendants, 235);
     assert_eq!(rg_row.subtree_dur_ns, 240_000_000);
 
-    let cells = graph.overbroad_cells(10);
+    let cells = LinearGuard::new(graph.overbroad_cells(10).unwrap(), |v| v.drop_with(alloc));
     assert_eq!(cells.len(), 2);
     assert_eq!(cells[0].definer_label.as_str(), "Script(rg)");
     assert_eq!(cells[0].cell_kind.as_str(), "script_out");
@@ -524,6 +555,7 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
         ..blaze_parquet::Options::DEFAULT
     };
     let grouped = crate::write_causal_parquet_with_options(&graph, &meta, options).unwrap();
+    let grouped = LinearGuard::new(grouped, |v| v.drop_with(alloc));
     let (group_meta, group_graph) = read_causal_parquet(grouped.as_slice(), alloc).unwrap();
     assert_eq!(group_meta, meta);
     assert_eq!(group_graph, graph);
@@ -551,7 +583,7 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
 
     // Reject each independently forged forest field before encoding.
     for column in ["task_idx", "parent_idx", "root_idx", "fanout_total", "subtree_dur_ns"] {
-        let mut rows = blaze_own::Vec::from_slice_in(graph.rows(), alloc);
+        let mut rows = Vec::from_slice(graph.rows());
         match column {
             "task_idx" => rows[1].task_idx = 0,
             "parent_idx" => rows[1].parent_idx = 1,
@@ -828,7 +860,7 @@ fn check_causal_forest(
             }));
         }
         if row.parent_idx < 0 {
-            let cone = graph.impact_cone(row.task_idx);
+            let cone = LinearGuard::new(graph.impact_cone(row.task_idx).unwrap(), |v| v.drop_with(alloc));
             if cone.len() != want_fanout_total.widen_to::<usize>() {
                 return Err(Broken::Oracle(CausalBroken::ImpactConeMismatch {
                     task_idx: row.task_idx,
@@ -840,7 +872,7 @@ fn check_causal_forest(
     }
 
     // 3. Verify `top_roots` deterministic ordering.
-    let top = graph.top_roots_planted(n, plant);
+    let top = LinearGuard::new(graph.top_roots_planted(n, plant).unwrap(), |v| v.drop_with(alloc));
     for at in 1..top.len() {
         let prev = &top[at - 1];
         let curr = &top[at];

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-sfi-verify",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3968,
@@ -45,6 +46,12 @@
       "lane": "H373",
       "summary": "Audited the instruction verifier without source changes.",
       "mechanism": "Found no legacy vectors, numeric or pointer casts, macro_rules! definitions or allow attributes. FrameScan tracks instruction state and is unrelated to frame allocation. Static review only. No builds, checks or tests ran.",
+      "files": []
+    },
+    {
+      "lane": "H441",
+      "summary": "Confirmed the existing blaze-2026.11 edition and no_std configuration.",
+      "mechanism": "The instruction verifier uses checked access. Direct indexing and unwrap calls occur in the test module. No public vector APIs found. No macro_rules! definitions or numeric casts found. Static review only.",
       "files": []
     }
   ],

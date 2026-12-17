@@ -558,13 +558,13 @@ fn write_sized(
 // Floats.
 // ---------------------------------------------------------------------------------------------
 
-/// 2^63: `i64::MAX as f64` rounds up to it, the first value `as i64` saturates on.
+/// Converting `i64::MAX` to either float width rounds up to 2^63, where conversion back saturates.
 #[cfg(feature = "edge-first")]
 const TWO_63: f32 = f32::from_bits(0x5F00_0000);
 /// -2^63: `i64::MIN`, exactly.
 #[cfg(feature = "edge-first")]
 const NEGATIVE_TWO_63: f32 = f32::from_bits(0xDF00_0000);
-/// 2^64: `u64::MAX as f64` rounds up to it.
+/// Converting `u64::MAX` to either float width rounds up to 2^64.
 #[cfg(feature = "edge-first")]
 const TWO_64: f32 = f32::from_bits(0x5F80_0000);
 

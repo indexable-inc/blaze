@@ -164,7 +164,7 @@ mod os {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code, reason = "GetSecurityInfo, the token's user and the access list's entries")]
+#[expect(unsafe_code, reason = "GetSecurityInfo, the token's user and the access list's entries")]
 mod os {
     use std::{
         ffi::c_void,

@@ -18,8 +18,8 @@ fn block(der: &[u8]) -> String {
 /// text between blocks are passed over.
 #[test]
 fn a_bundle_gives_each_certificate_once_and_passes_over_the_rest() {
-    let a: Vec<u8> = (0..700u32).map(|i| (i * 7 + 3) as u8).collect();
-    let b: Vec<u8> = (0..1301u32).map(|i| (i * 13) as u8).collect();
+    let a: Vec<u8> = (0..700u32).map(|i| (i * 7 + 3).to_le_bytes()[0]).collect();
+    let b: Vec<u8> = (0..1301u32).map(|i| (i * 13).to_le_bytes()[0]).collect();
     let text = format!(
         "# a comment\n{}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\nlabel\n{}{}",
         block(&a),

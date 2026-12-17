@@ -90,7 +90,7 @@ fn datagrams(seed: u64, plant: Option<Plant>, saw: &mut Saw) -> Result<(), Strin
         let mut fail = |why: String| _ = broke.get_or_insert(format!("seed {seed}: {why}"));
         match (tag, done) {
             (Tag(n @ (1 | 2)), Done::Bound { sock, local, .. }) => {
-                bound[n as usize - 1] = Some((sock, local));
+                bound[usize::from(n == 2)] = Some((sock, local));
                 if let [Some(_), Some((to, at))] = bound {
                     let (from, _) = bound[0].expect("both bound");
                     let slots = Slots { most: 4, size: 64 };
@@ -158,7 +158,7 @@ fn datagrams(seed: u64, plant: Option<Plant>, saw: &mut Saw) -> Result<(), Strin
             (tag, done) => fail(format!("{tag:?} completed with {done:?}")),
         }
     });
-    saw.lost |= (copies.len() as u64) < SENT;
+    saw.lost |= crate::wide_len(copies.len()) < SENT;
     broke.map_or(Ok(()), Err)
 }
 
@@ -223,14 +223,14 @@ fn stdio(seed: u64, plant: Option<Plant>) -> Result<(), String> {
         sim.plant(plant);
     }
     let mut rng = Rng::new(seed ^ 0x57d1);
-    let input: Vec<u8> = (0..rng.below(300)).map(|_| rng.below(256) as u8).collect();
-    let mut pieces: Vec<&[u8]> = input.chunks(1 + rng.below(40) as usize).collect();
+    let input: Vec<u8> = (0..rng.below(300)).map(|_| rng.below(256).to_le_bytes()[0]).collect();
+    let mut pieces: Vec<&[u8]> = input.chunks(1 + rng.index(40)).collect();
     pieces.reverse();
     let mut writes = BTreeMap::<u64, (Stream, Vec<u8>, Option<bool>)>::new();
     let mut effects = Vec::new();
     for n in 0..WRITES {
         let stream = if rng.coin() { Stream::Stdout } else { Stream::Stderr };
-        let bytes: Vec<u8> = (0..rng.below(20)).map(|_| rng.below(256) as u8).collect();
+        let bytes: Vec<u8> = (0..rng.below(20)).map(|_| rng.below(256).to_le_bytes()[0]).collect();
         writes.insert(n, (stream, bytes.clone(), None));
         effects.push(Effect::WriteOut { stream, bytes, tag: Tag(FIRST_WRITE + n) });
     }
@@ -239,7 +239,7 @@ fn stdio(seed: u64, plant: Option<Plant>) -> Result<(), String> {
     if pieces.is_empty() {
         sim.stdin_ends();
     }
-    let most = 1 + rng.below(16) as usize;
+    let most = 1 + rng.index(16);
     effects.push(Effect::ReadStdin { most, into: Vec::new(), tag: READ });
     let mut read = Vec::new();
     let mut ended = false;
@@ -330,7 +330,7 @@ fn clock_and_random(seed: u64, plant: Option<Plant>) -> Result<(), String> {
     let mut rounds = 0;
     let mut lens = Vec::new();
     let mut draws = BTreeSet::new();
-    let len = 16 + rng.below(16) as usize;
+    let len = 16 + rng.index(16);
     lens.push(len);
     let mut effects = vec![
         Effect::Now { tag: NOW },
@@ -358,7 +358,7 @@ fn clock_and_random(seed: u64, plant: Option<Plant>) -> Result<(), String> {
             }
             (PAUSE, Done::Fired) => {
                 asked_at = sim.now();
-                let len = 16 + rng.below(16) as usize;
+                let len = 16 + rng.index(16);
                 lens.push(len);
                 effects.push(Effect::Now { tag: NOW });
                 effects.push(Effect::Random { len, tag: DRAW });

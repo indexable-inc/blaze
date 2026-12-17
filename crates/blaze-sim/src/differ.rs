@@ -332,14 +332,14 @@ pub fn differ<I: Debug, O: Debug + PartialEq>(
     a: Side<'_, I, O>,
     b: Side<'_, I, O>,
     judge: Differ<'_, I, O>,
-) {
-    differ_all(config, draw, &[a, b], judge);
+) -> Result<(), String> {
+    differ_all(config, draw, &[a, b], judge)
 }
 
 /// Compares `sides` as `compare` does, inside a `check`: what the person gave in the
-/// environment (a seed, a count, a tape) is read, a difference no approval allows panics with
+/// environment (a seed, a count, a tape) is read, a difference no approval allows returns
 /// the check's report (the least tape, its input, every compared answer, the line that replays
-/// it); a pass prints its line and then the summary's, and panics naming each approved
+/// it); a pass prints its line and then the summary's, and returns a report naming each approved
 /// difference that matched none of the declared cases.
 #[track_caller]
 pub fn differ_all<I: Debug, O: Debug + PartialEq>(
@@ -347,27 +347,26 @@ pub fn differ_all<I: Debug, O: Debug + PartialEq>(
     mut draw: impl FnMut(&Tape) -> I,
     sides: &[Side<'_, I, O>],
     judge: Differ<'_, I, O>,
-) {
+) -> Result<(), String> {
     let at = Location::caller();
-    let (first, others) = match shape(sides, &judge) {
-        Ok(shape) => shape,
-        Err(refused) => panic!("blaze-sim: differ at {}:{}: {refused}", at.file(), at.line()),
-    };
+    let (first, others) = shape(sides, &judge)
+        .map_err(|refused| format!("blaze-sim: differ at {}:{}: {refused}", at.file(), at.line()))?;
     let declared = config.cases;
     let mut tally = Tally::new(judge.approved);
     // A replay can have exactly as many cases as the declared run.
     let declared_run =
-        check_declared(config, |tape| one_case(tape, &mut draw, first, others, &judge, &mut tally));
+        check_declared(config, |tape| one_case(tape, &mut draw, first, others, &judge, &mut tally))?;
     let summary = Summary::new(tally, declared, declared_run);
     say_summary(at, &summary);
     if summary.stale().next().is_some() {
-        panic!(
+        return Err(format!(
             "blaze-sim: differ at {}:{}: approved differences that matched none of the {declared} declared cases: {}; delete each, or draw the inputs it is for",
             at.file(),
             at.line(),
             Stale(&summary)
-        );
+        ));
     }
+    Ok(())
 }
 
 /// A summary's stale approvals, quoted and joined by commas: `"a", "b"`.

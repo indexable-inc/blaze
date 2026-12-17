@@ -1,5 +1,6 @@
 {
   "crate": "blaze-formal",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3932,
@@ -75,6 +76,12 @@
       "files": [
         "crates/blaze-formal/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H441",
+      "summary": "Confirmed the existing blaze-2026.11 edition and no_std configuration.",
+      "mechanism": "Public CEGAR traces use cap::CompactVec. The octagon model builder rejects inverted bounds before clamping. No public stored-allocator vectors or unchecked indexing found. No macro_rules! definitions or numeric casts found. Static review only.",
+      "files": []
     }
   ],
   "open": [],

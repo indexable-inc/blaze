@@ -290,7 +290,7 @@ mod tests {
 
     /// The listing by `readdir` and one `lstat` per name: what the bulk call must equal.
     fn by_stat(dir: &Path, name: &FileName) -> Vec<(FileName, Stamp)> {
-        let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
+        let ns = crate::fs::stamp_ns;
         let mut found: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| {

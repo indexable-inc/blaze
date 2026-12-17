@@ -869,7 +869,7 @@ mod tests {
             at = send(&send_sock, false, &batch, at).unwrap();
         }
         let mut got = Batch::new();
-        let mut seen = 0;
+        let mut seen = 0u8;
         for _ in 0..1000 {
             match recv(&recv_sock, &mut got, Slots { most: 8, size: 2048 }) {
                 Ok(_) => {}
@@ -880,7 +880,7 @@ mod tests {
                 Err(error) => panic!("receiving on {to}: {error}"),
             }
             for (head, bytes) in got.each() {
-                assert_eq!(bytes, [seen as u8; 100]);
+                assert_eq!(bytes, [seen; 100]);
                 assert_eq!(head.ecn, Ecn::Ect0, "the codepoint sent");
                 assert_eq!(head.local, Some(to.ip()), "the address it arrived at");
                 assert!(!head.truncated);
@@ -900,7 +900,7 @@ mod tests {
         let mut control = Control::ZERO;
         let mut msg = net::msghdr::ZERO;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = size_of::<net::cmsghdr>() as _;
+        msg.msg_controllen = size_of::<net::cmsghdr>().try_into().unwrap();
         // Zero-length IP_TOS payload: must not read past the header.
         // SAFETY: `control` is zeroed and aligned for `cmsghdr`, and `msg_controllen` covers the header.
         unsafe {
@@ -908,7 +908,7 @@ mod tests {
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IP;
             (*cmsg).cmsg_type = net::IP_TOS;
-            (*cmsg).cmsg_len = net::CMSG_LEN(0) as _;
+            (*cmsg).cmsg_len = net::CMSG_LEN(0).try_into().unwrap();
         }
         let said = decode(&msg);
         assert_eq!(said.ecn, None);
@@ -918,14 +918,14 @@ mod tests {
         // short after 4 payload bytes (simulating `MSG_CTRUNC`).
         control = Control::ZERO;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = (net::CMSG_LEN(4) as usize) as _;
+        msg.msg_controllen = net::CMSG_LEN(4).try_into().unwrap();
         // SAFETY: `control` is large enough for the header + 4 bytes; `decode` must clamp to `msg_controllen`.
         unsafe {
             let cmsg = net::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IPV6;
             (*cmsg).cmsg_type = net::IPV6_PKTINFO;
-            (*cmsg).cmsg_len = net::CMSG_LEN(size_of::<net::in6_pktinfo>() as c_uint) as _;
+            (*cmsg).cmsg_len = net::CMSG_LEN(c_uint::try_from(size_of::<net::in6_pktinfo>()).unwrap()).try_into().unwrap();
         }
         let truncated = decode(&msg);
         assert_eq!(truncated.local, None);
@@ -933,14 +933,14 @@ mod tests {
         // Truncated 4-byte IPV6_TCLASS cut down to 1 available byte: must NOT be misread as valid ECN.
         control = Control::ZERO;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = (net::CMSG_LEN(1) as usize) as _;
+        msg.msg_controllen = net::CMSG_LEN(1).try_into().unwrap();
         // SAFETY: `control` holds header + 1 byte; `cmsg_len` claims a full `c_int`.
         unsafe {
             let cmsg = net::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IPV6;
             (*cmsg).cmsg_type = net::IPV6_TCLASS;
-            (*cmsg).cmsg_len = net::CMSG_LEN(size_of::<c_int>() as c_uint) as _;
+            (*cmsg).cmsg_len = net::CMSG_LEN(c_uint::try_from(size_of::<c_int>()).unwrap()).try_into().unwrap();
             *net::CMSG_DATA(cmsg) = Ecn::Ect0.bits();
         }
         let truncated_tclass = decode(&msg);
@@ -949,14 +949,14 @@ mod tests {
         // Valid 1-byte IP_TOS payload (`ECT(0)` = 0x02).
         control = Control::ZERO;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = net::CMSG_SPACE(1) as _;
+        msg.msg_controllen = net::CMSG_SPACE(1).try_into().unwrap();
         // SAFETY: `control` holds `CMSG_SPACE(1)` bytes.
         unsafe {
             let cmsg = net::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IP;
             (*cmsg).cmsg_type = net::IP_TOS;
-            (*cmsg).cmsg_len = net::CMSG_LEN(1) as _;
+            (*cmsg).cmsg_len = net::CMSG_LEN(1).try_into().unwrap();
             *net::CMSG_DATA(cmsg) = Ecn::Ect0.bits();
         }
         let valid = decode(&msg);

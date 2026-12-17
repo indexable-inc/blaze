@@ -146,7 +146,6 @@ pub fn record() -> Result<PathBuf, NoRecord> {
 }
 
 #[cfg(unix)]
-#[allow(unsafe_code, reason = "geteuid, sysconf and getpwuid_r, each one call whose buffers outlive it")]
 mod os {
     use blaze_sys::{Errno, posix::thread};
     use std::{
@@ -165,6 +164,7 @@ mod os {
     /// How often an interrupted call is made again.
     const INTERRUPTED_MOST: u32 = 8;
 
+    #[expect(unsafe_code, reason = "getpwuid_r fills the passwd entry and borrows the caller's string buffer")]
     pub(super) fn record() -> Result<PathBuf, NoRecord> {
         let uid = thread::geteuid();
         let hint = thread::sysconf(thread::_SC_GETPW_R_SIZE_MAX);
@@ -210,7 +210,6 @@ mod os {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code, reason = "the process's token and GetUserProfileDirectoryW, the buffer its own")]
 mod os {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt as _, path::PathBuf};
 
@@ -224,6 +223,7 @@ mod os {
 
     use super::NoRecord;
 
+    #[expect(unsafe_code, reason = "open the process token and query its profile directory in an owned buffer")]
     pub(super) fn record() -> Result<PathBuf, NoRecord> {
         let failed = |call: &'static str| {
             // SAFETY: `GetLastError` takes nothing and reads the thread's last error.

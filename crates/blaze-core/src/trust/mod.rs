@@ -31,7 +31,7 @@ use std::{
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "Security.framework and CoreFoundation calls, opened at first use")]
+#[expect(unsafe_code, reason = "Security.framework and CoreFoundation calls, opened at first use")]
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;

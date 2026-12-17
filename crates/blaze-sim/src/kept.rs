@@ -283,20 +283,19 @@ pub fn unknown(file: File, known: &[&str]) -> Result<(), KeptError> {
     Ok(())
 }
 
-/// For a crate's ONE test that lists its sim tests: panics naming the first line of `file` that
+/// For a crate's ONE test that lists its sim tests: returns the first line of `file` that
 /// does not parse or is kept for a test not in `known` (a test renamed or removed). One test
 /// alone cannot see a line kept for no test; the crate's list can. Prints each line kept under
 /// other primitives by name, as `check_kept` does: a refusal, not a failure.
 #[track_caller]
-pub fn all_known(file: File, known: &[&str]) {
-    if let Err(error) = unknown(file, known) {
-        panic!("{error}");
-    }
-    for line in file.lines().map_while(Result::ok) {
-        if let Some(refusal) = KeptRefusal::of(file, &line) {
+pub fn all_known(file: File, known: &[&str]) -> Result<(), KeptError> {
+    unknown(file, known)?;
+    for line in file.lines() {
+        if let Some(refusal) = KeptRefusal::of(file, &line?) {
             say_refused(refusal);
         }
     }
+    Ok(())
 }
 
 /// A kept line this build does not replay. Never a failure: printed by name, and the search finds

@@ -506,9 +506,10 @@ mod tests {
         // A handler that does nothing, so the signal ends the wait and not the process. The
         // one place a blaze thread is signalled: a test of what an interruption does.
         let mut action = linux::signal::SigAction::DEFAULT;
+        let signal = u32::try_from(SIGUSR2).expect("SIGUSR2 is positive");
         action.sa_sigaction = nothing as extern "C" fn(c_int) as usize;
         // SAFETY: nothing is a static one-argument handler, has no effects and needs no alternate stack.
-        unsafe { linux::signal::set_action(SIGUSR2 as u32, &action) }.expect("install SIGUSR2 handler");
+        unsafe { linux::signal::set_action(signal, &action) }.expect("install SIGUSR2 handler");
         let me = linux::sample::gettid();
         let process = linux::getpid();
         let parked = Arc::new(AtomicU32::new(0));
@@ -520,7 +521,7 @@ mod tests {
                         return;
                     }
                     nap(ms(5));
-                    _ = linux::signal::tgkill(process, me, SIGUSR2 as u32);
+                    _ = linux::signal::tgkill(process, me, signal);
                 }
             })
         };
@@ -548,7 +549,6 @@ mod tests {
         );
     }
 
-    #[allow(clippy::disallowed_methods, reason = "a test's child, run where the test runs")]
     fn child(script: &str) -> std::process::Child {
         std::process::Command::new("/bin/sh")
             .args(["-c", script])

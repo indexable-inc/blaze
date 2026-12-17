@@ -566,32 +566,6 @@ pub fn decapsulate_ss32(
 // Typed wrapper structs
 // ---------------------------------------------------------------------------
 
-macro_rules! frodo_buffer {
-    ($len:ident) => {
-        /// Construct a zeroed output buffer for key generation or encapsulation.
-        #[inline]
-        #[must_use]
-        pub const fn zeroed() -> Self {
-            Self { bytes: [0u8; $len] }
-        }
-
-        /// Copy a fixed-size wire buffer.
-        #[inline]
-        #[must_use]
-        pub const fn from_bytes(bytes: &[u8; $len]) -> Self {
-            Self { bytes: *bytes }
-        }
-
-        wire_codec!($len, FrodoError, from_slice);
-
-        /// Mutably borrow the wire buffer.
-        #[inline]
-        pub fn as_bytes_mut(&mut self) -> &mut [u8; $len] {
-            &mut self.bytes
-        }
-    };
-}
-
 /// FrodoKEM-976-SHAKE public key (`15_632` bytes: `seed_A || Pack(B)`).
 #[derive(Clone, Eq)]
 pub struct Frodo976PublicKey {
@@ -605,7 +579,40 @@ impl PartialEq for Frodo976PublicKey {
 }
 
 impl Frodo976PublicKey {
-    frodo_buffer!(FRODO976_PK_LEN);
+    /// Construct a zeroed output buffer for key generation or encapsulation.
+    #[inline]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self { bytes: [0u8; FRODO976_PK_LEN] }
+    }
+
+    /// Copy a fixed-size wire buffer.
+    #[inline]
+    #[must_use]
+    pub const fn from_bytes(bytes: &[u8; FRODO976_PK_LEN]) -> Self {
+        Self { bytes: *bytes }
+    }
+
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, FrodoError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            FrodoError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; FRODO976_PK_LEN] {
+        &self.bytes
+    }
+
+    /// Mutably borrow the wire buffer.
+    #[inline]
+    pub fn as_bytes_mut(&mut self) -> &mut [u8; FRODO976_PK_LEN] {
+        &mut self.bytes
+    }
 
     /// Encapsulate a raw 24-byte shared secret into `ct_out` and `ss_out`.
     pub fn encapsulate_into(
@@ -644,7 +651,40 @@ pub struct Frodo976SecretKey {
 }
 
 impl Frodo976SecretKey {
-    frodo_buffer!(FRODO976_SK_LEN);
+    /// Construct a zeroed output buffer for key generation or encapsulation.
+    #[inline]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self { bytes: [0u8; FRODO976_SK_LEN] }
+    }
+
+    /// Copy a fixed-size wire buffer.
+    #[inline]
+    #[must_use]
+    pub const fn from_bytes(bytes: &[u8; FRODO976_SK_LEN]) -> Self {
+        Self { bytes: *bytes }
+    }
+
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, FrodoError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            FrodoError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; FRODO976_SK_LEN] {
+        &self.bytes
+    }
+
+    /// Mutably borrow the wire buffer.
+    #[inline]
+    pub fn as_bytes_mut(&mut self) -> &mut [u8; FRODO976_SK_LEN] {
+        &mut self.bytes
+    }
 
     /// Decapsulate `ct` into the raw 24-byte shared secret `ss_out`.
     pub fn decapsulate_into(
@@ -662,7 +702,17 @@ impl Frodo976SecretKey {
     }
 }
 
-redacted_debug!(Frodo976SecretKey, wipe bytes);
+impl core::fmt::Debug for Frodo976SecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Frodo976SecretKey([REDACTED])")
+    }
+}
+
+impl Drop for Frodo976SecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
 
 /// FrodoKEM-976-SHAKE ciphertext (`15_744` bytes: `Pack(B') || Pack(C)`).
 #[derive(Clone, Eq)]
@@ -677,7 +727,40 @@ impl PartialEq for Frodo976Ciphertext {
 }
 
 impl Frodo976Ciphertext {
-    frodo_buffer!(FRODO976_CT_LEN);
+    /// Construct a zeroed output buffer for key generation or encapsulation.
+    #[inline]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self { bytes: [0u8; FRODO976_CT_LEN] }
+    }
+
+    /// Copy a fixed-size wire buffer.
+    #[inline]
+    #[must_use]
+    pub const fn from_bytes(bytes: &[u8; FRODO976_CT_LEN]) -> Self {
+        Self { bytes: *bytes }
+    }
+
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, FrodoError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            FrodoError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; FRODO976_CT_LEN] {
+        &self.bytes
+    }
+
+    /// Mutably borrow the wire buffer.
+    #[inline]
+    pub fn as_bytes_mut(&mut self) -> &mut [u8; FRODO976_CT_LEN] {
+        &mut self.bytes
+    }
 }
 
 impl fmt::Debug for Frodo976Ciphertext {

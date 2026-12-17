@@ -545,7 +545,7 @@ mod tests {
             let bytes: Vec<u8> = tape.bytes(0..=299, "bytes");
             let aligned = Aligned::copy(&bytes);
             assert_eq!(aligned.bytes(), &bytes[..]);
-            assert_eq!(aligned.bytes().as_ptr() as usize % 16, 0);
+            assert_eq!(aligned.bytes().as_ptr().align_offset(16), 0);
         })
     }
 
@@ -593,7 +593,7 @@ mod tests {
         let common = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME;
         let count = super::attrs_bulk(dir.as_fd(), common, &mut into).unwrap();
         assert!(count > 0, "the root lists nothing");
-        let first = u32::from_ne_bytes(into[..4].try_into().unwrap()) as usize;
+        let first = usize::try_from(u32::from_ne_bytes(into[..4].try_into().unwrap())).unwrap();
         assert!((24..=into.len()).contains(&first), "the first entry is {first} bytes");
     }
 

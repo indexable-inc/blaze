@@ -102,10 +102,6 @@ pub fn next_is_the_doubling_schedule(tried: u32, waited: u64) -> bool {
 /// Waits out one wait of the schedule, `ns` from [`next`]: the sleep of blaze's sandbox
 /// launcher before its exec, which stays off io_uring (its seccomp filter refuses it to what it
 /// launches) and may make nothing between its fork and its exec. A syscall alone.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the schedule's timer: no event says the writer's copy is closed"
-)]
 pub fn wait(ns: u64) {
     std::thread::sleep(core::time::Duration::from_nanos(ns));
 }

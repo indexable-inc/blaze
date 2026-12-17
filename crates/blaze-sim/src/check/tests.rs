@@ -104,22 +104,18 @@ fn a_discard_and_an_overrun_are_told_from_a_panic() {
 }
 
 #[test]
-fn check_passes_a_passing_body_and_panics_with_the_report_otherwise() {
+fn check_passes_a_passing_body_and_returns_the_report_otherwise() {
     check_given(Config::cases(4), Given::NOTHING, |tape: &Tape| {
         tape.below(2, "x");
-    });
-    let failed = std::panic::catch_unwind(|| {
-        check_given(
-            Config::cases(4).shrink_runs(0),
-            Given::NOTHING,
-            |tape: &Tape| -> Result<(), String> {
-                tape.below(2, "x");
-                Err("always".to_owned())
-            },
-        );
-    });
-    let payload = failed.expect_err("a failing check panics");
-    let said = payload.downcast_ref::<String>().expect("the report is the panic's text");
+    }).expect("passing body");
+    let said = check_given(
+        Config::cases(4).shrink_runs(0),
+        Given::NOTHING,
+        |tape: &Tape| -> Result<(), String> {
+            tape.below(2, "x");
+            Err("always".to_owned())
+        },
+    ).expect_err("a failing check returns its report");
     assert!(said.contains("failed at seed 0 (case 1 of 4): always"), "{said}");
 }
 

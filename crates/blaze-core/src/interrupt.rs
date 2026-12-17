@@ -1535,7 +1535,7 @@ mod tests {
             )
             .expect("spawn trapped grandchild")
             .child;
-            let grandchild_pgid = grandchild.pid() as i32;
+            let grandchild_pgid = i32::try_from(grandchild.pid()).unwrap();
 
             // Warm up every helper the forked child and its 2nd-SIGINT handler call so zero
             // first-call JIT compilation is needed after `fork()` (blaze-launcher does not serve

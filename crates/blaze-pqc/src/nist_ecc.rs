@@ -993,65 +993,119 @@ impl<const N: usize> Curve<N> {
     }
 }
 
-macro_rules! signing_key {
-    ($key:ident, $curve:ident, $limbs:literal, $bytes:literal, $public:literal, $oid:ident, $alg:ident) => {
-        /// Deterministic RFC 6979 ECDSA signing key.
-        pub struct $key {
-            scalar: [u64; $limbs],
-            scalar_be: [u8; $bytes],
-            public_key: [u8; $public],
-        }
-
-        impl Drop for $key {
-            fn drop(&mut self) {
-                zeroize_u64(&mut self.scalar);
-                zeroize_bytes(&mut self.scalar_be);
-            }
-        }
-
-        redacted_debug!($key);
-
-        impl $key {
-            /// Construct from a big-endian private scalar (`1 <= d < n`).
-            pub fn from_scalar_be(bytes: &[u8; $bytes]) -> Result<Self, InvalidEccInput> {
-                // Public-key derivation checks the scalar range before multiplication.
-                let public_key = $curve.public_key::<$public>(bytes)?;
-                let mut scalar = limbs_from_be_slice::<$limbs>(bytes).ok_or(InvalidEccInput)?;
-                let key = Self { scalar, scalar_be: *bytes, public_key };
-                zeroize_u64(&mut scalar);
-                Ok(key)
-            }
-
-            /// Parse a SEC1 DER `ECPrivateKey`.
-            pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-                let (raw, embedded) = parse_sec1_ec_private_key::<$bytes>(der, $oid)
-                    .ok_or(InvalidEccInput)?;
-                let key = Self::from_scalar_be(raw)?;
-                if let Some(point) = embedded {
-                    if !crate::ct::ct_eq_bytes(point, &key.public_key).declassify_bool() {
-                        return Err(InvalidEccInput);
-                    }
-                }
-                Ok(key)
-            }
-
-            /// Parse attribute-free PKCS#8 v0 containing a SEC1 key.
-            pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-                let inner = crate::der::read_pkcs8::<2>(der, $alg).ok_or(InvalidEccInput)?;
-                Self::from_sec1_der(inner)
-            }
-
-            /// Return the uncompressed SEC1 public key (`0x04 || x || y`).
-            #[must_use]
-            pub fn public_key_uncompressed(&self) -> &[u8; $public] {
-                &self.public_key
-            }
-        }
-    };
+/// Deterministic RFC 6979 ECDSA signing key.
+pub struct P256SigningKey {
+    scalar: [u64; 4],
+    scalar_be: [u8; 32],
+    public_key: [u8; 65],
 }
 
-signing_key!(P256SigningKey, P256, 4, 32, 65, OID_P256_TLV, PKCS8_ALG_ID_P256);
-signing_key!(P384SigningKey, P384, 6, 48, 97, OID_P384_TLV, PKCS8_ALG_ID_P384);
+impl Drop for P256SigningKey {
+    fn drop(&mut self) {
+        zeroize_u64(&mut self.scalar);
+        zeroize_bytes(&mut self.scalar_be);
+    }
+}
+
+impl core::fmt::Debug for P256SigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("P256SigningKey([REDACTED])")
+    }
+}
+
+impl P256SigningKey {
+    /// Construct from a big-endian private scalar (`1 <= d < n`).
+    pub fn from_scalar_be(bytes: &[u8; 32]) -> Result<Self, InvalidEccInput> {
+        // Public-key derivation checks the scalar range before multiplication.
+        let public_key = P256.public_key::<65>(bytes)?;
+        let mut scalar = limbs_from_be_slice::<4>(bytes).ok_or(InvalidEccInput)?;
+        let key = Self { scalar, scalar_be: *bytes, public_key };
+        zeroize_u64(&mut scalar);
+        Ok(key)
+    }
+
+    /// Parse a SEC1 DER `ECPrivateKey`.
+    pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
+        let (raw, embedded) = parse_sec1_ec_private_key::<32>(der, OID_P256_TLV)
+            .ok_or(InvalidEccInput)?;
+        let key = Self::from_scalar_be(raw)?;
+        if let Some(point) = embedded {
+            if !crate::ct::ct_eq_bytes(point, &key.public_key).declassify_bool() {
+                return Err(InvalidEccInput);
+            }
+        }
+        Ok(key)
+    }
+
+    /// Parse attribute-free PKCS#8 v0 containing a SEC1 key.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
+        let inner = crate::der::read_pkcs8::<2>(der, PKCS8_ALG_ID_P256).ok_or(InvalidEccInput)?;
+        Self::from_sec1_der(inner)
+    }
+
+    /// Return the uncompressed SEC1 public key (`0x04 || x || y`).
+    #[must_use]
+    pub fn public_key_uncompressed(&self) -> &[u8; 65] {
+        &self.public_key
+    }
+}
+
+/// Deterministic RFC 6979 ECDSA signing key.
+pub struct P384SigningKey {
+    scalar: [u64; 6],
+    scalar_be: [u8; 48],
+    public_key: [u8; 97],
+}
+
+impl Drop for P384SigningKey {
+    fn drop(&mut self) {
+        zeroize_u64(&mut self.scalar);
+        zeroize_bytes(&mut self.scalar_be);
+    }
+}
+
+impl core::fmt::Debug for P384SigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("P384SigningKey([REDACTED])")
+    }
+}
+
+impl P384SigningKey {
+    /// Construct from a big-endian private scalar (`1 <= d < n`).
+    pub fn from_scalar_be(bytes: &[u8; 48]) -> Result<Self, InvalidEccInput> {
+        // Public-key derivation checks the scalar range before multiplication.
+        let public_key = P384.public_key::<97>(bytes)?;
+        let mut scalar = limbs_from_be_slice::<6>(bytes).ok_or(InvalidEccInput)?;
+        let key = Self { scalar, scalar_be: *bytes, public_key };
+        zeroize_u64(&mut scalar);
+        Ok(key)
+    }
+
+    /// Parse a SEC1 DER `ECPrivateKey`.
+    pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
+        let (raw, embedded) = parse_sec1_ec_private_key::<48>(der, OID_P384_TLV)
+            .ok_or(InvalidEccInput)?;
+        let key = Self::from_scalar_be(raw)?;
+        if let Some(point) = embedded {
+            if !crate::ct::ct_eq_bytes(point, &key.public_key).declassify_bool() {
+                return Err(InvalidEccInput);
+            }
+        }
+        Ok(key)
+    }
+
+    /// Parse attribute-free PKCS#8 v0 containing a SEC1 key.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
+        let inner = crate::der::read_pkcs8::<2>(der, PKCS8_ALG_ID_P384).ok_or(InvalidEccInput)?;
+        Self::from_sec1_der(inner)
+    }
+
+    /// Return the uncompressed SEC1 public key (`0x04 || x || y`).
+    #[must_use]
+    pub fn public_key_uncompressed(&self) -> &[u8; 97] {
+        &self.public_key
+    }
+}
 
 impl P256SigningKey {
     /// Encode this P-256 key as a canonical PKCS#8 DER `PrivateKeyInfo` (67 bytes).

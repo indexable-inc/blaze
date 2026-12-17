@@ -2092,125 +2092,127 @@ fn extract_blaze_proof_pred<'s>(
     tree.source.get(start..end).map(str::trim)
 }
 
-// Share disjoint or-patterns across CST visitors. A new parser kind must be
-// classified explicitly before any of these matches can compile.
-macro_rules! proof_syntax {
-    (types) => {
-        (SyntaxKind::PATTERN_TYPE | SyntaxKind::TUPLE_TYPE | SyntaxKind::PATH_TYPE)
-    };
-    (operators) => {
-        (SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR | SyntaxKind::SLASH | SyntaxKind::PERCENT
-        | SyntaxKind::AMP | SyntaxKind::PIPE | SyntaxKind::CARET | SyntaxKind::SHL | SyntaxKind::SHR
-        | SyntaxKind::EQ2 | SyntaxKind::NEQ | SyntaxKind::L_ANGLE | SyntaxKind::LTEQ | SyntaxKind::R_ANGLE
-        | SyntaxKind::GTEQ | SyntaxKind::AMP2 | SyntaxKind::PIPE2 | SyntaxKind::BANG)
-    };
-    (expressions) => {
-        (SyntaxKind::PAREN_EXPR | SyntaxKind::LITERAL | SyntaxKind::PATH_EXPR | SyntaxKind::PREFIX_EXPR
+// Classify every parser kind explicitly. A new kind requires a lowering decision.
+fn binary_operator(kind: SyntaxKind) -> Option<CicBinOp> {
+    match kind {
+        SyntaxKind::PLUS => Some(CicBinOp::Add),
+        SyntaxKind::MINUS => Some(CicBinOp::Sub),
+        SyntaxKind::STAR => Some(CicBinOp::Mul),
+        SyntaxKind::SLASH => Some(CicBinOp::Div),
+        SyntaxKind::PERCENT => Some(CicBinOp::Rem),
+        SyntaxKind::AMP => Some(CicBinOp::BitAnd),
+        SyntaxKind::PIPE => Some(CicBinOp::BitOr),
+        SyntaxKind::CARET => Some(CicBinOp::BitXor),
+        SyntaxKind::SHL => Some(CicBinOp::Shl),
+        SyntaxKind::SHR => Some(CicBinOp::Shr),
+        SyntaxKind::EQ2 => Some(CicBinOp::Eq),
+        SyntaxKind::NEQ => Some(CicBinOp::Ne),
+        SyntaxKind::L_ANGLE => Some(CicBinOp::Lt),
+        SyntaxKind::LTEQ => Some(CicBinOp::Le),
+        SyntaxKind::R_ANGLE => Some(CicBinOp::Gt),
+        SyntaxKind::GTEQ => Some(CicBinOp::Ge),
+        SyntaxKind::AMP2 => Some(CicBinOp::And),
+        SyntaxKind::PIPE2 => Some(CicBinOp::Or),
+        SyntaxKind::PATTERN_TYPE | SyntaxKind::TUPLE_TYPE | SyntaxKind::PATH_TYPE | SyntaxKind::BANG
+        | SyntaxKind::PAREN_EXPR | SyntaxKind::LITERAL | SyntaxKind::PATH_EXPR | SyntaxKind::PREFIX_EXPR
         | SyntaxKind::BIN_EXPR | SyntaxKind::IF_EXPR | SyntaxKind::BLOCK_EXPR | SyntaxKind::METHOD_CALL_EXPR
-        | SyntaxKind::CALL_EXPR)
-    };
-    (literals) => {
-        (SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW | SyntaxKind::INT_NUMBER)
-    };
-    (patterns) => {
-        (SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT | SyntaxKind::LITERAL_PAT | SyntaxKind::RANGE_PAT
-        | SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3)
-    };
-    (statements) => {
-        (SyntaxKind::RETURN_EXPR | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EXPR_STMT
-        | SyntaxKind::LET_STMT | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON
-        | SyntaxKind::EQ)
-    };
-    (declarations) => {
-        (SyntaxKind::SELF_PARAM | SyntaxKind::PARAM | SyntaxKind::REQUIRES_KW | SyntaxKind::ENSURES_KW
+        | SyntaxKind::CALL_EXPR | SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW | SyntaxKind::INT_NUMBER
+        | SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT | SyntaxKind::LITERAL_PAT | SyntaxKind::RANGE_PAT
+        | SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3 | SyntaxKind::RETURN_EXPR
+        | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT
+        | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON | SyntaxKind::EQ
+        | SyntaxKind::SELF_PARAM | SyntaxKind::PARAM | SyntaxKind::REQUIRES_KW | SyntaxKind::ENSURES_KW
         | SyntaxKind::RECOMMENDS_KW | SyntaxKind::DECREASES_KW | SyntaxKind::EXTERN_BLOCK | SyntaxKind::IMPL
-        | SyntaxKind::FN)
-    };
-    (remaining) => {
-        (SyntaxKind::TOMBSTONE | SyntaxKind::EOF | SyntaxKind::DOLLAR | SyntaxKind::COMMA | SyntaxKind::L_PAREN
-        | SyntaxKind::R_PAREN | SyntaxKind::L_BRACK | SyntaxKind::R_BRACK | SyntaxKind::AT | SyntaxKind::POUND
-        | SyntaxKind::TILDE | SyntaxKind::QUESTION | SyntaxKind::UNDERSCORE | SyntaxKind::DOT | SyntaxKind::COLON
-        | SyntaxKind::COLON2 | SyntaxKind::FAT_ARROW | SyntaxKind::THIN_ARROW | SyntaxKind::PLUSEQ
-        | SyntaxKind::MINUSEQ | SyntaxKind::PIPEEQ | SyntaxKind::AMPEQ | SyntaxKind::CARETEQ | SyntaxKind::SLASHEQ
+        | SyntaxKind::FN | SyntaxKind::TOMBSTONE | SyntaxKind::EOF | SyntaxKind::DOLLAR | SyntaxKind::COMMA
+        | SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::L_BRACK | SyntaxKind::R_BRACK
+        | SyntaxKind::AT | SyntaxKind::POUND | SyntaxKind::TILDE | SyntaxKind::QUESTION
+        | SyntaxKind::UNDERSCORE | SyntaxKind::DOT | SyntaxKind::COLON | SyntaxKind::COLON2
+        | SyntaxKind::FAT_ARROW | SyntaxKind::THIN_ARROW | SyntaxKind::PLUSEQ | SyntaxKind::MINUSEQ
+        | SyntaxKind::PIPEEQ | SyntaxKind::AMPEQ | SyntaxKind::CARETEQ | SyntaxKind::SLASHEQ
         | SyntaxKind::STAREQ | SyntaxKind::PERCENTEQ | SyntaxKind::SHLEQ | SyntaxKind::SHREQ
         | SyntaxKind::SELF_TYPE_KW | SyntaxKind::ABSTRACT_KW | SyntaxKind::AS_KW | SyntaxKind::BECOME_KW
         | SyntaxKind::BOX_KW | SyntaxKind::BREAK_KW | SyntaxKind::CONST_KW | SyntaxKind::CONTINUE_KW
         | SyntaxKind::CRATE_KW | SyntaxKind::DO_KW | SyntaxKind::ELSE_KW | SyntaxKind::ENUM_KW
         | SyntaxKind::EXTERN_KW | SyntaxKind::FINAL_KW | SyntaxKind::FN_KW | SyntaxKind::FOR_KW
-        | SyntaxKind::IF_KW | SyntaxKind::IMPL_KW | SyntaxKind::IN_KW | SyntaxKind::LET_KW | SyntaxKind::LOOP_KW
-        | SyntaxKind::MACRO_KW | SyntaxKind::MATCH_KW | SyntaxKind::MOD_KW | SyntaxKind::MOVE_KW
-        | SyntaxKind::MUT_KW | SyntaxKind::OVERRIDE_KW | SyntaxKind::PRIV_KW | SyntaxKind::PUB_KW
-        | SyntaxKind::REF_KW | SyntaxKind::RETURN_KW | SyntaxKind::SELF_KW | SyntaxKind::STATIC_KW
-        | SyntaxKind::STRUCT_KW | SyntaxKind::SUPER_KW | SyntaxKind::TRAIT_KW | SyntaxKind::TYPE_KW
-        | SyntaxKind::TYPEOF_KW | SyntaxKind::UNSAFE_KW | SyntaxKind::UNSIZED_KW | SyntaxKind::USE_KW
-        | SyntaxKind::VIRTUAL_KW | SyntaxKind::WHERE_KW | SyntaxKind::WHILE_KW | SyntaxKind::YIELD_KW
-        | SyntaxKind::ASM_KW | SyntaxKind::ASYNC_KW | SyntaxKind::ATT_SYNTAX_KW | SyntaxKind::AUTO_KW
-        | SyntaxKind::AWAIT_KW | SyntaxKind::BIKESHED_KW | SyntaxKind::BUILTIN_KW | SyntaxKind::CFG_ATTR_KW
-        | SyntaxKind::CFG_KW | SyntaxKind::CLOBBER_ABI_KW | SyntaxKind::DEFAULT_KW | SyntaxKind::DEREF_KW
-        | SyntaxKind::DYN_KW | SyntaxKind::FORMAT_ARGS_KW | SyntaxKind::GEN_KW | SyntaxKind::GLOBAL_ASM_KW
-        | SyntaxKind::INCLUDE_BYTES_KW | SyntaxKind::INLATEOUT_KW | SyntaxKind::INOUT_KW | SyntaxKind::IS_KW
-        | SyntaxKind::LABEL_KW | SyntaxKind::LATEOUT_KW | SyntaxKind::MACRO_RULES_KW | SyntaxKind::MAY_UNWIND_KW
-        | SyntaxKind::NAKED_ASM_KW | SyntaxKind::NOMEM_KW | SyntaxKind::NORETURN_KW | SyntaxKind::NOSTACK_KW
-        | SyntaxKind::NULL_KW | SyntaxKind::OFFSET_OF_KW | SyntaxKind::OPTIONS_KW | SyntaxKind::OUT_KW
-        | SyntaxKind::PATTERN_TYPE_KW | SyntaxKind::PIN_KW | SyntaxKind::PRESERVES_FLAGS_KW | SyntaxKind::PURE_KW
-        | SyntaxKind::RAW_KW | SyntaxKind::READONLY_KW | SyntaxKind::SAFE_KW | SyntaxKind::SYM_KW
-        | SyntaxKind::TRY_KW | SyntaxKind::UNION_KW | SyntaxKind::YEET_KW | SyntaxKind::BYTE
-        | SyntaxKind::BYTE_STRING | SyntaxKind::CHAR | SyntaxKind::C_STRING | SyntaxKind::FLOAT_NUMBER
-        | SyntaxKind::STRING | SyntaxKind::COMMENT | SyntaxKind::ERROR | SyntaxKind::FRONTMATTER
-        | SyntaxKind::IDENT | SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::LIFETIME_IDENT | SyntaxKind::NEWLINE
-        | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::SHEBANG | SyntaxKind::WHITESPACE | SyntaxKind::ABI
-        | SyntaxKind::ARG_LIST | SyntaxKind::ARRAY_EXPR | SyntaxKind::ARRAY_TYPE | SyntaxKind::ASM_CLOBBER_ABI
+        | SyntaxKind::IF_KW | SyntaxKind::IMPL_KW | SyntaxKind::IN_KW | SyntaxKind::LET_KW
+        | SyntaxKind::LOOP_KW | SyntaxKind::MACRO_KW | SyntaxKind::MATCH_KW | SyntaxKind::MOD_KW
+        | SyntaxKind::MOVE_KW | SyntaxKind::MUT_KW | SyntaxKind::OVERRIDE_KW | SyntaxKind::PRIV_KW
+        | SyntaxKind::PUB_KW | SyntaxKind::REF_KW | SyntaxKind::RETURN_KW | SyntaxKind::SELF_KW
+        | SyntaxKind::STATIC_KW | SyntaxKind::STRUCT_KW | SyntaxKind::SUPER_KW | SyntaxKind::TRAIT_KW
+        | SyntaxKind::TYPE_KW | SyntaxKind::TYPEOF_KW | SyntaxKind::UNSAFE_KW | SyntaxKind::UNSIZED_KW
+        | SyntaxKind::USE_KW | SyntaxKind::VIRTUAL_KW | SyntaxKind::WHERE_KW | SyntaxKind::WHILE_KW
+        | SyntaxKind::YIELD_KW | SyntaxKind::ASM_KW | SyntaxKind::ASYNC_KW | SyntaxKind::ATT_SYNTAX_KW
+        | SyntaxKind::AUTO_KW | SyntaxKind::AWAIT_KW | SyntaxKind::BIKESHED_KW | SyntaxKind::BUILTIN_KW
+        | SyntaxKind::CFG_ATTR_KW | SyntaxKind::CFG_KW | SyntaxKind::CLOBBER_ABI_KW | SyntaxKind::DEFAULT_KW
+        | SyntaxKind::DEREF_KW | SyntaxKind::DYN_KW | SyntaxKind::FORMAT_ARGS_KW | SyntaxKind::GEN_KW
+        | SyntaxKind::GLOBAL_ASM_KW | SyntaxKind::INCLUDE_BYTES_KW | SyntaxKind::INLATEOUT_KW
+        | SyntaxKind::INOUT_KW | SyntaxKind::IS_KW | SyntaxKind::LABEL_KW | SyntaxKind::LATEOUT_KW
+        | SyntaxKind::MACRO_RULES_KW | SyntaxKind::MAY_UNWIND_KW | SyntaxKind::NAKED_ASM_KW
+        | SyntaxKind::NOMEM_KW | SyntaxKind::NORETURN_KW | SyntaxKind::NOSTACK_KW | SyntaxKind::NULL_KW
+        | SyntaxKind::OFFSET_OF_KW | SyntaxKind::OPTIONS_KW | SyntaxKind::OUT_KW
+        | SyntaxKind::PATTERN_TYPE_KW | SyntaxKind::PIN_KW | SyntaxKind::PRESERVES_FLAGS_KW
+        | SyntaxKind::PURE_KW | SyntaxKind::RAW_KW | SyntaxKind::READONLY_KW | SyntaxKind::SAFE_KW
+        | SyntaxKind::SYM_KW | SyntaxKind::TRY_KW | SyntaxKind::UNION_KW | SyntaxKind::YEET_KW
+        | SyntaxKind::BYTE | SyntaxKind::BYTE_STRING | SyntaxKind::CHAR | SyntaxKind::C_STRING
+        | SyntaxKind::FLOAT_NUMBER | SyntaxKind::STRING | SyntaxKind::COMMENT | SyntaxKind::ERROR
+        | SyntaxKind::FRONTMATTER | SyntaxKind::IDENT | SyntaxKind::INNER_DOC_COMMENT
+        | SyntaxKind::LIFETIME_IDENT | SyntaxKind::NEWLINE | SyntaxKind::OUTER_DOC_COMMENT
+        | SyntaxKind::SHEBANG | SyntaxKind::WHITESPACE | SyntaxKind::ABI | SyntaxKind::ARG_LIST
+        | SyntaxKind::ARRAY_EXPR | SyntaxKind::ARRAY_TYPE | SyntaxKind::ASM_CLOBBER_ABI
         | SyntaxKind::ASM_CONST | SyntaxKind::ASM_DIR_SPEC | SyntaxKind::ASM_EXPR | SyntaxKind::ASM_LABEL
         | SyntaxKind::ASM_OPERAND_EXPR | SyntaxKind::ASM_OPERAND_NAMED | SyntaxKind::ASM_OPTION
-        | SyntaxKind::ASM_OPTIONS | SyntaxKind::ASM_REG_OPERAND | SyntaxKind::ASM_REG_SPEC | SyntaxKind::ASM_SYM
-        | SyntaxKind::ASSOC_ITEM_LIST | SyntaxKind::ASSOC_TYPE_ARG | SyntaxKind::ATTR | SyntaxKind::AWAIT_EXPR
-        | SyntaxKind::BECOME_EXPR | SyntaxKind::BOX_PAT | SyntaxKind::CAST_EXPR | SyntaxKind::CFG_ATOM
-        | SyntaxKind::CFG_ATTR_META | SyntaxKind::CFG_COMPOSITE | SyntaxKind::CFG_META | SyntaxKind::CFG_PRED_EXPR
-        | SyntaxKind::CFG_PRED_PAT | SyntaxKind::CLOSURE_EXPR | SyntaxKind::CONST | SyntaxKind::CONST_ARG
-        | SyntaxKind::CONST_BLOCK_PAT | SyntaxKind::CONST_PARAM | SyntaxKind::DEREF_PAT | SyntaxKind::DOC_COMMENT
-        | SyntaxKind::DYN_TRAIT_TYPE | SyntaxKind::ENUM | SyntaxKind::EXTERN_CRATE | SyntaxKind::EXTERN_ITEM_LIST
-        | SyntaxKind::FIELD_EXPR | SyntaxKind::FN_PTR_TYPE | SyntaxKind::FORMAT_ARGS_ARG
-        | SyntaxKind::FORMAT_ARGS_EXPR | SyntaxKind::FOR_BINDER | SyntaxKind::FOR_EXPR | SyntaxKind::FOR_TYPE
-        | SyntaxKind::GENERIC_ARG_LIST | SyntaxKind::GENERIC_PARAM_LIST | SyntaxKind::GUARD_PAT
-        | SyntaxKind::IDENT_PAT | SyntaxKind::IMPL_RESTRICTION | SyntaxKind::IMPL_TRAIT_TYPE
-        | SyntaxKind::INCLUDE_BYTES_EXPR | SyntaxKind::INDEX_EXPR | SyntaxKind::INFER_TYPE | SyntaxKind::ITEM_LIST
+        | SyntaxKind::ASM_OPTIONS | SyntaxKind::ASM_REG_OPERAND | SyntaxKind::ASM_REG_SPEC
+        | SyntaxKind::ASM_SYM | SyntaxKind::ASSOC_ITEM_LIST | SyntaxKind::ASSOC_TYPE_ARG | SyntaxKind::ATTR
+        | SyntaxKind::AWAIT_EXPR | SyntaxKind::BECOME_EXPR | SyntaxKind::BOX_PAT | SyntaxKind::CAST_EXPR
+        | SyntaxKind::CFG_ATOM | SyntaxKind::CFG_ATTR_META | SyntaxKind::CFG_COMPOSITE | SyntaxKind::CFG_META
+        | SyntaxKind::CFG_PRED_EXPR | SyntaxKind::CFG_PRED_PAT | SyntaxKind::CLOSURE_EXPR | SyntaxKind::CONST
+        | SyntaxKind::CONST_ARG | SyntaxKind::CONST_BLOCK_PAT | SyntaxKind::CONST_PARAM
+        | SyntaxKind::DEREF_PAT | SyntaxKind::DOC_COMMENT | SyntaxKind::DYN_TRAIT_TYPE | SyntaxKind::ENUM
+        | SyntaxKind::EXTERN_CRATE | SyntaxKind::EXTERN_ITEM_LIST | SyntaxKind::FIELD_EXPR
+        | SyntaxKind::FN_PTR_TYPE | SyntaxKind::FORMAT_ARGS_ARG | SyntaxKind::FORMAT_ARGS_EXPR
+        | SyntaxKind::FOR_BINDER | SyntaxKind::FOR_EXPR | SyntaxKind::FOR_TYPE | SyntaxKind::GENERIC_ARG_LIST
+        | SyntaxKind::GENERIC_PARAM_LIST | SyntaxKind::GUARD_PAT | SyntaxKind::IDENT_PAT
+        | SyntaxKind::IMPL_RESTRICTION | SyntaxKind::IMPL_TRAIT_TYPE | SyntaxKind::INCLUDE_BYTES_EXPR
+        | SyntaxKind::INDEX_EXPR | SyntaxKind::INFER_TYPE | SyntaxKind::ITEM_LIST
         | SyntaxKind::KEY_VALUE_META | SyntaxKind::LABEL | SyntaxKind::LET_ELSE | SyntaxKind::LET_EXPR
-        | SyntaxKind::LIFETIME | SyntaxKind::LIFETIME_ARG | SyntaxKind::LIFETIME_PARAM | SyntaxKind::LOOP_EXPR
-        | SyntaxKind::MACRO_CALL | SyntaxKind::MACRO_DEF | SyntaxKind::MACRO_EXPR | SyntaxKind::MACRO_ITEMS
-        | SyntaxKind::MACRO_PAT | SyntaxKind::MACRO_RULES | SyntaxKind::MACRO_STMTS | SyntaxKind::MACRO_TYPE
-        | SyntaxKind::MATCH_ARM | SyntaxKind::MATCH_ARM_LIST | SyntaxKind::MATCH_EXPR | SyntaxKind::MATCH_GUARD
-        | SyntaxKind::MODULE | SyntaxKind::MUT_RESTRICTION | SyntaxKind::NAME | SyntaxKind::NAME_REF
-        | SyntaxKind::NEVER_TYPE | SyntaxKind::NOT_NULL | SyntaxKind::OFFSET_OF_EXPR | SyntaxKind::PARAM_LIST
-        | SyntaxKind::PARENTHESIZED_ARG_LIST | SyntaxKind::PAREN_TYPE | SyntaxKind::PATH | SyntaxKind::PATH_META
-        | SyntaxKind::PATH_PAT | SyntaxKind::PATH_SEGMENT | SyntaxKind::PTR_TYPE | SyntaxKind::RANGE_EXPR
-        | SyntaxKind::RECORD_EXPR | SyntaxKind::RECORD_EXPR_FIELD | SyntaxKind::RECORD_EXPR_FIELD_LIST
-        | SyntaxKind::RECORD_FIELD | SyntaxKind::RECORD_FIELD_LIST | SyntaxKind::RECORD_PAT
-        | SyntaxKind::RECORD_PAT_FIELD | SyntaxKind::RECORD_PAT_FIELD_LIST | SyntaxKind::REF_EXPR
-        | SyntaxKind::REF_PAT | SyntaxKind::REF_TYPE | SyntaxKind::RENAME | SyntaxKind::REST_PAT
-        | SyntaxKind::RETURN_TYPE_SYNTAX | SyntaxKind::RET_TYPE | SyntaxKind::SLICE_PAT | SyntaxKind::SLICE_TYPE
-        | SyntaxKind::SOURCE_FILE | SyntaxKind::STATIC | SyntaxKind::STMT_LIST | SyntaxKind::STRUCT
-        | SyntaxKind::TOKEN_TREE | SyntaxKind::TOKEN_TREE_META | SyntaxKind::TRAIT
-        | SyntaxKind::TRY_BLOCK_MODIFIER | SyntaxKind::TRY_EXPR | SyntaxKind::TUPLE_EXPR | SyntaxKind::TUPLE_FIELD
+        | SyntaxKind::LIFETIME | SyntaxKind::LIFETIME_ARG | SyntaxKind::LIFETIME_PARAM
+        | SyntaxKind::LOOP_EXPR | SyntaxKind::MACRO_CALL | SyntaxKind::MACRO_DEF | SyntaxKind::MACRO_EXPR
+        | SyntaxKind::MACRO_ITEMS | SyntaxKind::MACRO_PAT | SyntaxKind::MACRO_RULES | SyntaxKind::MACRO_STMTS
+        | SyntaxKind::MACRO_TYPE | SyntaxKind::MATCH_ARM | SyntaxKind::MATCH_ARM_LIST
+        | SyntaxKind::MATCH_EXPR | SyntaxKind::MATCH_GUARD | SyntaxKind::MODULE | SyntaxKind::MUT_RESTRICTION
+        | SyntaxKind::NAME | SyntaxKind::NAME_REF | SyntaxKind::NEVER_TYPE | SyntaxKind::NOT_NULL
+        | SyntaxKind::OFFSET_OF_EXPR | SyntaxKind::PARAM_LIST | SyntaxKind::PARENTHESIZED_ARG_LIST
+        | SyntaxKind::PAREN_TYPE | SyntaxKind::PATH | SyntaxKind::PATH_META | SyntaxKind::PATH_PAT
+        | SyntaxKind::PATH_SEGMENT | SyntaxKind::PTR_TYPE | SyntaxKind::RANGE_EXPR | SyntaxKind::RECORD_EXPR
+        | SyntaxKind::RECORD_EXPR_FIELD | SyntaxKind::RECORD_EXPR_FIELD_LIST | SyntaxKind::RECORD_FIELD
+        | SyntaxKind::RECORD_FIELD_LIST | SyntaxKind::RECORD_PAT | SyntaxKind::RECORD_PAT_FIELD
+        | SyntaxKind::RECORD_PAT_FIELD_LIST | SyntaxKind::REF_EXPR | SyntaxKind::REF_PAT
+        | SyntaxKind::REF_TYPE | SyntaxKind::RENAME | SyntaxKind::REST_PAT | SyntaxKind::RETURN_TYPE_SYNTAX
+        | SyntaxKind::RET_TYPE | SyntaxKind::SLICE_PAT | SyntaxKind::SLICE_TYPE | SyntaxKind::SOURCE_FILE
+        | SyntaxKind::STATIC | SyntaxKind::STMT_LIST | SyntaxKind::STRUCT | SyntaxKind::TOKEN_TREE
+        | SyntaxKind::TOKEN_TREE_META | SyntaxKind::TRAIT | SyntaxKind::TRY_BLOCK_MODIFIER
+        | SyntaxKind::TRY_EXPR | SyntaxKind::TUPLE_EXPR | SyntaxKind::TUPLE_FIELD
         | SyntaxKind::TUPLE_FIELD_LIST | SyntaxKind::TUPLE_PAT | SyntaxKind::TUPLE_STRUCT_PAT
         | SyntaxKind::TYPE_ALIAS | SyntaxKind::TYPE_ANCHOR | SyntaxKind::TYPE_ARG | SyntaxKind::TYPE_BOUND
-        | SyntaxKind::TYPE_BOUND_LIST | SyntaxKind::TYPE_PARAM | SyntaxKind::UNDERSCORE_EXPR | SyntaxKind::UNION
-        | SyntaxKind::UNSAFE_META | SyntaxKind::USE | SyntaxKind::USE_BOUND_GENERIC_ARGS | SyntaxKind::USE_TREE
-        | SyntaxKind::USE_TREE_LIST | SyntaxKind::VARIANT | SyntaxKind::VARIANT_LIST | SyntaxKind::VISIBILITY
-        | SyntaxKind::VISIBILITY_INNER | SyntaxKind::WHERE_CLAUSE | SyntaxKind::WHERE_PRED
-        | SyntaxKind::WHILE_EXPR | SyntaxKind::WILDCARD_PAT | SyntaxKind::YEET_EXPR | SyntaxKind::YIELD_EXPR
-        | SyntaxKind::UNWRAP_BINDER_KW | SyntaxKind::WRAP_BINDER_KW | SyntaxKind::UNSAFE_BINDER_CAST_EXPR
-        | SyntaxKind::UNSAFE_BINDER_TYPE | SyntaxKind::INVARIANT_KW | SyntaxKind::SPEC_CLAUSE
-        | SyntaxKind::UNIQ_KW | SyntaxKind::UNION_TYPE | SyntaxKind::RECORD_TYPE | SyntaxKind::LAZY_BODY
-        | SyntaxKind::INLINE_KW | SyntaxKind::DO_EXPR | SyntaxKind::DEFER_EXPR | SyntaxKind::DEFER_KW
-        | SyntaxKind::USING_CLAUSE | SyntaxKind::USING_PARAM | SyntaxKind::WITH_EXPR | SyntaxKind::WITH_BINDING
-        | SyntaxKind::REGION_STMT | SyntaxKind::IN_REGION_TYPE | SyntaxKind::USING_KW | SyntaxKind::WITH_KW
-        | SyntaxKind::REGION_KW | SyntaxKind::COMPTIME_KW | SyntaxKind::MACHINE_KW | SyntaxKind::STATE_KW
-        | SyntaxKind::ON_KW | SyntaxKind::EFFECT_ROW | SyntaxKind::REFINED_TYPE | SyntaxKind::MACHINE_DEF
-        | SyntaxKind::MACHINE_STATE | SyntaxKind::MACHINE_TRANSITION | SyntaxKind::REGEX_STRING
-        | SyntaxKind::REGEX_PAT | SyntaxKind::QUESTION_COLON | SyntaxKind::PIPE_GT | SyntaxKind::BY_KW
-        | SyntaxKind::ERRDEFER_KW | SyntaxKind::ERRDEFER_EXPR | SyntaxKind::IMPL_DELEGATE | SyntaxKind::F_STRING
-        | SyntaxKind::SPEC_KW | SyntaxKind::PROOF_KW | SyntaxKind::GHOST_KW | SyntaxKind::__LAST)
-    };
+        | SyntaxKind::TYPE_BOUND_LIST | SyntaxKind::TYPE_PARAM | SyntaxKind::UNDERSCORE_EXPR
+        | SyntaxKind::UNION | SyntaxKind::UNSAFE_META | SyntaxKind::USE | SyntaxKind::USE_BOUND_GENERIC_ARGS
+        | SyntaxKind::USE_TREE | SyntaxKind::USE_TREE_LIST | SyntaxKind::VARIANT | SyntaxKind::VARIANT_LIST
+        | SyntaxKind::VISIBILITY | SyntaxKind::VISIBILITY_INNER | SyntaxKind::WHERE_CLAUSE
+        | SyntaxKind::WHERE_PRED | SyntaxKind::WHILE_EXPR | SyntaxKind::WILDCARD_PAT | SyntaxKind::YEET_EXPR
+        | SyntaxKind::YIELD_EXPR | SyntaxKind::UNWRAP_BINDER_KW | SyntaxKind::WRAP_BINDER_KW
+        | SyntaxKind::UNSAFE_BINDER_CAST_EXPR | SyntaxKind::UNSAFE_BINDER_TYPE | SyntaxKind::INVARIANT_KW
+        | SyntaxKind::SPEC_CLAUSE | SyntaxKind::UNIQ_KW | SyntaxKind::UNION_TYPE | SyntaxKind::RECORD_TYPE
+        | SyntaxKind::LAZY_BODY | SyntaxKind::INLINE_KW | SyntaxKind::DO_EXPR | SyntaxKind::DEFER_EXPR
+        | SyntaxKind::DEFER_KW | SyntaxKind::USING_CLAUSE | SyntaxKind::USING_PARAM | SyntaxKind::WITH_EXPR
+        | SyntaxKind::WITH_BINDING | SyntaxKind::REGION_STMT | SyntaxKind::IN_REGION_TYPE
+        | SyntaxKind::USING_KW | SyntaxKind::WITH_KW | SyntaxKind::REGION_KW | SyntaxKind::COMPTIME_KW
+        | SyntaxKind::MACHINE_KW | SyntaxKind::STATE_KW | SyntaxKind::ON_KW | SyntaxKind::EFFECT_ROW
+        | SyntaxKind::REFINED_TYPE | SyntaxKind::MACHINE_DEF | SyntaxKind::MACHINE_STATE
+        | SyntaxKind::MACHINE_TRANSITION | SyntaxKind::REGEX_STRING | SyntaxKind::REGEX_PAT
+        | SyntaxKind::QUESTION_COLON | SyntaxKind::PIPE_GT | SyntaxKind::BY_KW | SyntaxKind::ERRDEFER_KW
+        | SyntaxKind::ERRDEFER_EXPR | SyntaxKind::IMPL_DELEGATE | SyntaxKind::F_STRING | SyntaxKind::SPEC_KW
+        | SyntaxKind::PROOF_KW | SyntaxKind::GHOST_KW | SyntaxKind::__LAST => None,
+    }
 }
 
 /// Parses a Rust primitive (or pattern/refinement-wrapped primitive) type node into `CicTy`.
@@ -2227,55 +2229,48 @@ fn lower_type<'a>(
             .ok_or_else(|| copy_text("pattern type missing base type", alloc))?;
         node = tree.get(ty_node).ok_or_else(|| copy_text("missing type node", alloc))?;
     }
-    match node.kind {
-        SyntaxKind::TUPLE_TYPE => {
-            let has_inner_ty = tree.children(ty_node).any(|c| {
-                tree.get(c).is_some_and(|n| {
-                    !matches!(
-                        n.kind,
-                        SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::COMMA
-                    )
-                })
-            });
-            if !has_inner_ty {
-                Ok(CicTy::Unit)
-            } else {
-                let mut msg = copy_text("unsupported tuple type `", alloc);
-                tree.collect_text(ty_node, &mut msg, 0);
+    if node.kind == SyntaxKind::TUPLE_TYPE {
+        let has_inner_ty = tree.children(ty_node).any(|c| {
+            tree.get(c).is_some_and(|n| {
+                !matches!(
+                    n.kind,
+                    SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::COMMA
+                )
+            })
+        });
+        if !has_inner_ty {
+            Ok(CicTy::Unit)
+        } else {
+            let mut msg = copy_text("unsupported tuple type `", alloc);
+            tree.collect_text(ty_node, &mut msg, 0);
+            with alloc = msg.1 { msg.0.push('`') };
+            Err(msg)
+        }
+    } else if node.kind == SyntaxKind::PATH_TYPE {
+        let mut text = guard(CapString::new(), alloc);
+        tree.collect_text(ty_node, &mut text, 0);
+        match text.0.as_str() {
+            "bool" => Ok(CicTy::Bool),
+            "u8" => Ok(CicTy::Uint(8)),
+            "u16" => Ok(CicTy::Uint(16)),
+            "u32" => Ok(CicTy::Uint(32)),
+            "u64" | "usize" => Ok(CicTy::Uint(64)),
+            "i8" => Ok(CicTy::Int(8)),
+            "i16" => Ok(CicTy::Int(16)),
+            "i32" => Ok(CicTy::Int(32)),
+            "i64" | "isize" => Ok(CicTy::Int(64)),
+            other => {
+                let mut msg = copy_text("unsupported type `", alloc);
+                with alloc = msg.1 { msg.0.push_str(other) };
                 with alloc = msg.1 { msg.0.push('`') };
                 Err(msg)
             }
         }
-        SyntaxKind::PATH_TYPE => {
-            let mut text = guard(CapString::new(), alloc);
-            tree.collect_text(ty_node, &mut text, 0);
-            match text.0.as_str() {
-                "bool" => Ok(CicTy::Bool),
-                "u8" => Ok(CicTy::Uint(8)),
-                "u16" => Ok(CicTy::Uint(16)),
-                "u32" => Ok(CicTy::Uint(32)),
-                "u64" | "usize" => Ok(CicTy::Uint(64)),
-                "i8" => Ok(CicTy::Int(8)),
-                "i16" => Ok(CicTy::Int(16)),
-                "i32" => Ok(CicTy::Int(32)),
-                "i64" | "isize" => Ok(CicTy::Int(64)),
-                other => {
-                    let mut msg = copy_text("unsupported type `", alloc);
-                    with alloc = msg.1 { msg.0.push_str(other) };
-                    with alloc = msg.1 { msg.0.push('`') };
-                    Err(msg)
-                }
-            }
-        }
-        other @ (
-            SyntaxKind::PATTERN_TYPE | proof_syntax!(operators) | proof_syntax!(expressions)
-            | proof_syntax!(literals) | proof_syntax!(patterns)
-            | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining)
-        ) => {
-            let mut msg = guard(CapString::new(), alloc);
-            with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported type syntax `{other:?}`")); }
-            Err(msg)
-        }
+    } else {
+        let other = node.kind;
+        let mut msg = guard(CapString::new(), alloc);
+        with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported type syntax `{other:?}`")); }
+        Err(msg)
     }
 }
 
@@ -2374,33 +2369,27 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         let Some(node) = self.tree.get(node_id) else {
             return Err(copy_text("missing expression node", self.alloc));
         };
-        match node.kind {
-            SyntaxKind::PAREN_EXPR => {
-                let inner = self.tree.first_expr(node_id)
-                    .ok_or_else(|| copy_text("empty parenthesized expression", self.alloc))?;
-                self.lower_expr(inner, allow_result, prefer_signed, depth + 1)
-            }
-            SyntaxKind::LITERAL => self.lower_literal(node_id, prefer_signed),
-            SyntaxKind::PATH_EXPR => self.lower_path_expr(node_id, allow_result),
-            SyntaxKind::PREFIX_EXPR => {
-                self.lower_prefix_expr(node_id, allow_result, prefer_signed, depth + 1)
-            }
-            SyntaxKind::BIN_EXPR => {
-                self.lower_bin_expr(node_id, allow_result, prefer_signed, depth + 1)
-            }
-            SyntaxKind::IF_EXPR => {
-                self.lower_if_expr(node_id, allow_result, prefer_signed, depth + 1)
-            }
-            SyntaxKind::BLOCK_EXPR => {
-                self.lower_block_expr(node_id, allow_result, prefer_signed, depth + 1, false)
-            }
-            other @ (
-                proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::CALL_EXPR
-                | proof_syntax!(literals) | proof_syntax!(patterns) | proof_syntax!(statements)
-                | proof_syntax!(declarations) | proof_syntax!(remaining)
-            ) => Err(format_scratch(self.alloc, format_args!(
+        if node.kind == SyntaxKind::PAREN_EXPR {
+            let inner = self.tree.first_expr(node_id)
+                .ok_or_else(|| copy_text("empty parenthesized expression", self.alloc))?;
+            self.lower_expr(inner, allow_result, prefer_signed, depth + 1)
+        } else if node.kind == SyntaxKind::LITERAL {
+            self.lower_literal(node_id, prefer_signed)
+        } else if node.kind == SyntaxKind::PATH_EXPR {
+            self.lower_path_expr(node_id, allow_result)
+        } else if node.kind == SyntaxKind::PREFIX_EXPR {
+            self.lower_prefix_expr(node_id, allow_result, prefer_signed, depth + 1)
+        } else if node.kind == SyntaxKind::BIN_EXPR {
+            self.lower_bin_expr(node_id, allow_result, prefer_signed, depth + 1)
+        } else if node.kind == SyntaxKind::IF_EXPR {
+            self.lower_if_expr(node_id, allow_result, prefer_signed, depth + 1)
+        } else if node.kind == SyntaxKind::BLOCK_EXPR {
+            self.lower_block_expr(node_id, allow_result, prefer_signed, depth + 1, false)
+        } else {
+            let other = node.kind;
+            Err(format_scratch(self.alloc, format_args!(
                 "unsupported expression `{other:?}` in theorem/contract"
-            ))),
+            )))
         }
     }
 
@@ -2455,34 +2444,30 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             .tree
             .get(tok_id)
             .ok_or_else(|| copy_text("missing literal token", self.alloc))?;
-        let (expr, ty) = match tok.kind {
-            SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW => {
-                (CicExpr::BoolLit(tok.kind == SyntaxKind::TRUE_KW), CicTy::Bool)
-            }
-            SyntaxKind::INT_NUMBER => {
-                let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
-                if let Some(suffix) = suffix_ty {
-                    let width = suffix.bit_width().ok_or_else(|| copy_text("invalid integer suffix", self.alloc))?;
-                    if val > bv_mask_u64(if suffix.is_signed() { width - 1 } else { width }) {
-                        return Err(copy_text("integer literal exceeds suffix width", self.alloc));
-                    }
+        let (expr, ty) = if matches!(tok.kind, SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) {
+            (CicExpr::BoolLit(tok.kind == SyntaxKind::TRUE_KW), CicTy::Bool)
+        } else if tok.kind == SyntaxKind::INT_NUMBER {
+            let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
+            if let Some(suffix) = suffix_ty {
+                let width = suffix.bit_width().ok_or_else(|| copy_text("invalid integer suffix", self.alloc))?;
+                if val > bv_mask_u64(if suffix.is_signed() { width - 1 } else { width }) {
+                    return Err(copy_text("integer literal exceeds suffix width", self.alloc));
                 }
-                let ty = suffix_ty.filter(|ty| ty.is_word()).unwrap_or(
-                    if prefer_signed { CicTy::Int(64) } else { CicTy::Uint(64) }
-                );
-                let expr = if ty.is_signed() {
-                    CicExpr::IntLit(i128::from(val))
-                } else {
-                    CicExpr::UintLit(val)
-                };
-                (expr, ty)
             }
-            other @ (
-                proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(patterns)
-                | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining)
-            ) => return Err(format_scratch(self.alloc, format_args!(
+            let ty = suffix_ty.filter(|ty| ty.is_word()).unwrap_or(
+                if prefer_signed { CicTy::Int(64) } else { CicTy::Uint(64) }
+            );
+            let expr = if ty.is_signed() {
+                CicExpr::IntLit(i128::from(val))
+            } else {
+                CicExpr::UintLit(val)
+            };
+            (expr, ty)
+        } else {
+            let other = tok.kind;
+            return Err(format_scratch(self.alloc, format_args!(
                 "unsupported literal `{other:?}` (`{}`)", tok.text
-            ))),
+            )));
         };
         Ok((self.cic_fn.push_expr(expr), ty))
     }
@@ -2572,18 +2557,15 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         let (arg, arg_ty) = self.lower_expr(
             arg_node, allow_result, op_kind == SyntaxKind::MINUS || prefer_signed, depth + 1,
         )?;
-        let op = match op_kind {
-            SyntaxKind::BANG if arg_ty == CicTy::Bool => CicUnOp::Not,
-            SyntaxKind::BANG => CicUnOp::BitNot,
-            SyntaxKind::MINUS => CicUnOp::Neg,
-            other @ (
-                proof_syntax!(types) | SyntaxKind::PLUS | SyntaxKind::STAR | SyntaxKind::SLASH | SyntaxKind::PERCENT
-                | SyntaxKind::AMP | SyntaxKind::PIPE | SyntaxKind::CARET | SyntaxKind::SHL | SyntaxKind::SHR
-                | SyntaxKind::EQ2 | SyntaxKind::NEQ | SyntaxKind::L_ANGLE | SyntaxKind::LTEQ | SyntaxKind::R_ANGLE
-                | SyntaxKind::GTEQ | SyntaxKind::AMP2 | SyntaxKind::PIPE2 | proof_syntax!(expressions)
-                | proof_syntax!(literals) | proof_syntax!(patterns) | proof_syntax!(statements)
-                | proof_syntax!(declarations) | proof_syntax!(remaining)
-            ) => return Err(format_scratch(self.alloc, format_args!("unsupported unary operator `{other:?}`"))),
+        let op = if op_kind == SyntaxKind::BANG && arg_ty == CicTy::Bool {
+            CicUnOp::Not
+        } else if op_kind == SyntaxKind::BANG {
+            CicUnOp::BitNot
+        } else if op_kind == SyntaxKind::MINUS {
+            CicUnOp::Neg
+        } else {
+            let other = op_kind;
+            return Err(format_scratch(self.alloc, format_args!("unsupported unary operator `{other:?}`")));
         };
         Ok((self.cic_fn.push_expr(CicExpr::UnOp { op, arg }), arg_ty))
     }
@@ -2614,30 +2596,8 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             return Err(copy_text("malformed binary expression in theorem/contract", self.alloc));
         };
 
-        let op = match op_kind {
-            SyntaxKind::PLUS => CicBinOp::Add,
-            SyntaxKind::MINUS => CicBinOp::Sub,
-            SyntaxKind::STAR => CicBinOp::Mul,
-            SyntaxKind::SLASH => CicBinOp::Div,
-            SyntaxKind::PERCENT => CicBinOp::Rem,
-            SyntaxKind::AMP => CicBinOp::BitAnd,
-            SyntaxKind::PIPE => CicBinOp::BitOr,
-            SyntaxKind::CARET => CicBinOp::BitXor,
-            SyntaxKind::SHL => CicBinOp::Shl,
-            SyntaxKind::SHR => CicBinOp::Shr,
-            SyntaxKind::EQ2 => CicBinOp::Eq,
-            SyntaxKind::NEQ => CicBinOp::Ne,
-            SyntaxKind::L_ANGLE => CicBinOp::Lt,
-            SyntaxKind::LTEQ => CicBinOp::Le,
-            SyntaxKind::R_ANGLE => CicBinOp::Gt,
-            SyntaxKind::GTEQ => CicBinOp::Ge,
-            SyntaxKind::AMP2 => CicBinOp::And,
-            SyntaxKind::PIPE2 => CicBinOp::Or,
-            proof_syntax!(types) | SyntaxKind::BANG | proof_syntax!(expressions) | proof_syntax!(literals)
-            | proof_syntax!(patterns) | proof_syntax!(statements) | proof_syntax!(declarations)
-            | proof_syntax!(remaining) => {
-                return Err(format_scratch(self.alloc, format_args!("unsupported binary operator `{op_text}`")));
-            }
+        let Some(op) = binary_operator(op_kind) else {
+            return Err(format_scratch(self.alloc, format_args!("unsupported binary operator `{op_text}`")));
         };
 
         // Propagate signedness from non-literal operand to unsuffixed literal sibling.
@@ -2747,33 +2707,31 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         let mut evaluated = None;
         for c in self.tree.children(stmt_list) {
             let Some(n) = self.tree.get(c) else { continue };
-            let expr = match n.kind {
-                SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON => continue,
-                SyntaxKind::LET_STMT => {
-                    let init = self.lower_let_stmt(c, allow_result, depth)?;
-                    // CIC has no sequencing node. For bool and integer values,
-                    // reflexive equality evaluates the initializer and then
-                    // yields true. Keep it at this block's entry path even for
-                    // discarded, shadowed or only conditionally used bindings.
-                    let strict = self.push_binary(CicBinOp::Eq, init, init);
-                    evaluated = Some(match evaluated {
-                        Some(prev) => self.push_binary(CicBinOp::BitAnd, prev, strict),
-                        None => strict,
-                    });
-                    continue;
-                }
+            let expr = if matches!(n.kind, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON) {
+                continue;
+            } else if n.kind == SyntaxKind::LET_STMT {
+                let init = self.lower_let_stmt(c, allow_result, depth)?;
+                // CIC has no sequencing node. For bool and integer values,
+                // reflexive equality evaluates the initializer and then
+                // yields true. Keep it at this block's entry path even for
+                // discarded, shadowed or only conditionally used bindings.
+                let strict = self.push_binary(CicBinOp::Eq, init, init);
+                evaluated = Some(match evaluated {
+                    Some(prev) => self.push_binary(CicBinOp::BitAnd, prev, strict),
+                    None => strict,
+                });
+                continue;
+            } else if n.kind == SyntaxKind::EXPR_STMT {
                 // Only a return statement may stand in for a tail expression.
-                SyntaxKind::EXPR_STMT => self.tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR)
-                    .ok_or_else(|| copy_text("unsupported statement expression in theorem/contract block", self.alloc))?,
-                kind if is_expr_kind(kind) => c,
-                other @ (
-                    proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
-                    | proof_syntax!(literals) | proof_syntax!(patterns) | SyntaxKind::RETURN_EXPR
-                    | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EQ | proof_syntax!(declarations)
-                    | proof_syntax!(remaining)
-                ) => return Err(format_scratch(self.alloc, format_args!(
+                self.tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR)
+                    .ok_or_else(|| copy_text("unsupported statement expression in theorem/contract block", self.alloc))?
+            } else if is_expr_kind(n.kind) {
+                c
+            } else {
+                let other = n.kind;
+                return Err(format_scratch(self.alloc, format_args!(
                     "unsupported item/statement `{other:?}` in block"
-                ))),
+                )));
             };
             // A direct return ends the function. Nested returns require control-flow
             // lowering and are refused by lower_expr instead of treated as values.
@@ -2824,30 +2782,19 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
 
         for c in self.tree.children(let_node) {
             let Some(n) = self.tree.get(c) else { continue };
-            match n.kind {
-                SyntaxKind::IDENT_PAT if !saw_eq => {
-                    binding_name = self.tree.find_token(c, SyntaxKind::IDENT, 0);
+            if n.kind == SyntaxKind::IDENT_PAT && !saw_eq {
+                binding_name = self.tree.find_token(c, SyntaxKind::IDENT, 0);
+            } else if n.kind == SyntaxKind::WILDCARD_PAT && !saw_eq {
+                binding_name = Some("_");
+            } else if n.kind == SyntaxKind::EQ {
+                saw_eq = true;
+            } else if !saw_eq && is_type_kind(n.kind) {
+                if n.kind == SyntaxKind::PATTERN_TYPE {
+                    return Err(copy_text("unsupported refined let binding", self.alloc));
                 }
-                SyntaxKind::WILDCARD_PAT if !saw_eq => {
-                    binding_name = Some("_");
-                }
-                SyntaxKind::EQ => {
-                    saw_eq = true;
-                }
-                kind if !saw_eq && is_type_kind(kind) => {
-                    if kind == SyntaxKind::PATTERN_TYPE {
-                        return Err(copy_text("unsupported refined let binding", self.alloc));
-                    }
-                    annotated_ty = Some(lower_type(self.tree, c, self.alloc)?);
-                }
-                kind if saw_eq && is_expr_kind(kind) => {
-                    init_node = Some(c);
-                }
-                proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
-                | proof_syntax!(literals) | proof_syntax!(patterns) | SyntaxKind::RETURN_EXPR
-                | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT
-                | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON | proof_syntax!(declarations)
-                | proof_syntax!(remaining) => {}
+                annotated_ty = Some(lower_type(self.tree, c, self.alloc)?);
+            } else if saw_eq && is_expr_kind(n.kind) {
+                init_node = Some(c);
             }
         }
 
@@ -3036,78 +2983,70 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         let Some(node) = self.tree.get(pat_node) else {
             return Err(copy_text("missing pattern node", self.alloc));
         };
-        match node.kind {
-            SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT => {
-                let paren = node.kind == SyntaxKind::PAREN_PAT;
-                let mut acc = None;
-                for c in self.tree.children(pat_node) {
-                    if self.tree.get(c).is_some_and(|n| matches!(
-                        n.kind, SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::PIPE
-                    )) {
-                        continue;
-                    }
-                    if paren && acc.is_some() {
-                        return Err(copy_text("multiple predicates in parenthesized pattern", self.alloc));
-                    }
-                    let pred = self.lower_pat_pred(c, target, prefer_signed, depth + 1)?;
-                    acc = Some(match acc {
-                        Some(prev) => self.push_binary(CicBinOp::Or, prev, pred),
-                        None => pred,
-                    });
+        if matches!(node.kind, SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT) {
+            let paren = node.kind == SyntaxKind::PAREN_PAT;
+            let mut acc = None;
+            for c in self.tree.children(pat_node) {
+                if self.tree.get(c).is_some_and(|n| matches!(
+                    n.kind, SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::PIPE
+                )) {
+                    continue;
                 }
-                acc.ok_or_else(|| {
-                    let message = if paren {
-                        "empty parenthesized pattern type"
-                    } else {
-                        "empty or-pattern in pattern type"
-                    };
-                    copy_text(message, self.alloc)
-                })
-            }
-            SyntaxKind::LITERAL_PAT => {
-                let lit = self.lower_lit_pat_expr(pat_node, prefer_signed)?;
-                Ok(self.push_binary(CicBinOp::Eq, target, lit))
-            }
-            SyntaxKind::RANGE_PAT => {
-                let mut lo_node: Option<u32> = None;
-                let mut hi_node: Option<u32> = None;
-                let mut op_kind: Option<SyntaxKind> = None;
-                for c in self.tree.children(pat_node) {
-                    let Some(n) = self.tree.get(c) else { continue };
-                    match n.kind {
-                        SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3 => {
-                            op_kind = Some(n.kind);
-                        }
-                        SyntaxKind::LITERAL_PAT if op_kind.is_none() => lo_node = Some(c),
-                        SyntaxKind::LITERAL_PAT => hi_node = Some(c),
-                        proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
-                        | proof_syntax!(literals) | SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT
-                        | SyntaxKind::RANGE_PAT | proof_syntax!(statements) | proof_syntax!(declarations)
-                        | proof_syntax!(remaining) => return Err(copy_text(
-                            "unsupported range endpoint in pattern type", self.alloc,
-                        )),
-                    }
+                if paren && acc.is_some() {
+                    return Err(copy_text("multiple predicates in parenthesized pattern", self.alloc));
                 }
-                let upper = if op_kind == Some(SyntaxKind::DOT2) { CicBinOp::Lt } else { CicBinOp::Le };
-                let mut acc = None;
-                for (bound, cmp) in [(lo_node, CicBinOp::Ge), (hi_node, upper)] {
-                    let Some(bound_node) = bound else { continue };
-                    let lit = self.lower_lit_pat_expr(bound_node, prefer_signed)?;
-                    let pred = self.push_binary(cmp, target, lit);
-                    acc = Some(match acc {
-                        Some(prev) => self.push_binary(CicBinOp::And, prev, pred),
-                        None => pred,
-                    });
-                }
-                acc.ok_or_else(|| copy_text("empty range pattern in pattern type", self.alloc))
+                let pred = self.lower_pat_pred(c, target, prefer_signed, depth + 1)?;
+                acc = Some(match acc {
+                    Some(prev) => self.push_binary(CicBinOp::Or, prev, pred),
+                    None => pred,
+                });
             }
-            other @ (
-                proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
-                | SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3 | proof_syntax!(statements)
-                | proof_syntax!(declarations) | proof_syntax!(remaining)
-            ) => Err(format_scratch(self.alloc, format_args!(
+            acc.ok_or_else(|| {
+                let message = if paren {
+                    "empty parenthesized pattern type"
+                } else {
+                    "empty or-pattern in pattern type"
+                };
+                copy_text(message, self.alloc)
+            })
+        } else if node.kind == SyntaxKind::LITERAL_PAT {
+            let lit = self.lower_lit_pat_expr(pat_node, prefer_signed)?;
+            Ok(self.push_binary(CicBinOp::Eq, target, lit))
+        } else if node.kind == SyntaxKind::RANGE_PAT {
+            let mut lo_node: Option<u32> = None;
+            let mut hi_node: Option<u32> = None;
+            let mut op_kind: Option<SyntaxKind> = None;
+            for c in self.tree.children(pat_node) {
+                let Some(n) = self.tree.get(c) else { continue };
+                if matches!(n.kind, SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3) {
+                    op_kind = Some(n.kind);
+                } else if n.kind == SyntaxKind::LITERAL_PAT && op_kind.is_none() {
+                    lo_node = Some(c);
+                } else if n.kind == SyntaxKind::LITERAL_PAT {
+                    hi_node = Some(c);
+                } else {
+                    return Err(copy_text(
+                        "unsupported range endpoint in pattern type", self.alloc,
+                    ));
+                }
+            }
+            let upper = if op_kind == Some(SyntaxKind::DOT2) { CicBinOp::Lt } else { CicBinOp::Le };
+            let mut acc = None;
+            for (bound, cmp) in [(lo_node, CicBinOp::Ge), (hi_node, upper)] {
+                let Some(bound_node) = bound else { continue };
+                let lit = self.lower_lit_pat_expr(bound_node, prefer_signed)?;
+                let pred = self.push_binary(cmp, target, lit);
+                acc = Some(match acc {
+                    Some(prev) => self.push_binary(CicBinOp::And, prev, pred),
+                    None => pred,
+                });
+            }
+            acc.ok_or_else(|| copy_text("empty range pattern in pattern type", self.alloc))
+        } else {
+            let other = node.kind;
+            Err(format_scratch(self.alloc, format_args!(
                 "unsupported pattern `{other:?}` in pattern type"
-            ))),
+            )))
         }
     }
 }
@@ -3245,65 +3184,57 @@ fn lower_fn_node_with_options<'s, 'a>(
     if let Some(param_list) = tree.first_child_of_kind(fn_node, SyntaxKind::PARAM_LIST) {
         for c in tree.children(param_list) {
             let Some(n) = tree.get(c) else { continue };
-            match n.kind {
-                SyntaxKind::SELF_PARAM => {
+            if n.kind == SyntaxKind::SELF_PARAM {
+                return (
+                    kind,
+                    Err(copy_text("unsupported `self` receiver in theorem/contract", alloc)),
+                );
+            } else if n.kind == SyntaxKind::PARAM {
+                let pname = if let Some(pat) =
+                    tree.first_child_of_kind(c, SyntaxKind::IDENT_PAT)
+                {
+                    tree.find_token(pat, SyntaxKind::IDENT, 0)
+                } else if tree
+                    .first_child_of_kind(c, SyntaxKind::WILDCARD_PAT)
+                    .is_some()
+                {
+                    Some("_")
+                } else {
+                    None
+                };
+                let Some(pname) = pname else {
                     return (
                         kind,
-                        Err(copy_text("unsupported `self` receiver in theorem/contract", alloc)),
+                        Err(copy_text("unsupported parameter pattern in theorem/contract", alloc)),
                     );
+                };
+                let Some(ty_node) = tree
+                    .children(c)
+                    .find(|&ch| tree.get(ch).is_some_and(|nd| is_type_kind(nd.kind)))
+                else {
+                    return (
+                        kind,
+                        Err(copy_text("parameter missing type annotation in theorem/contract", alloc)),
+                    );
+                };
+                let pty = match lower_type(tree, ty_node, alloc) {
+                    Ok(ty) => ty,
+                    Err(reason) => return (kind, Err(reason)),
+                };
+                if matches!(pty, CicTy::Int(_)) {
+                    any_signed = true;
                 }
-                SyntaxKind::PARAM => {
-                    let pname = if let Some(pat) =
-                        tree.first_child_of_kind(c, SyntaxKind::IDENT_PAT)
-                    {
-                        tree.find_token(pat, SyntaxKind::IDENT, 0)
-                    } else if tree
-                        .first_child_of_kind(c, SyntaxKind::WILDCARD_PAT)
-                        .is_some()
-                    {
-                        Some("_")
-                    } else {
-                        None
-                    };
-                    let Some(pname) = pname else {
-                        return (
-                            kind,
-                            Err(copy_text("unsupported parameter pattern in theorem/contract", alloc)),
-                        );
-                    };
-                    let Some(ty_node) = tree
-                        .children(c)
-                        .find(|&ch| tree.get(ch).is_some_and(|nd| is_type_kind(nd.kind)))
-                    else {
-                        return (
-                            kind,
-                            Err(copy_text("parameter missing type annotation in theorem/contract", alloc)),
-                        );
-                    };
-                    let pty = match lower_type(tree, ty_node, alloc) {
-                        Ok(ty) => ty,
-                        Err(reason) => return (kind, Err(reason)),
-                    };
-                    if matches!(pty, CicTy::Int(_)) {
-                        any_signed = true;
-                    }
-                    if matches!(pty, CicTy::Uint(_)) {
-                        any_unsigned = true;
-                    }
-                    let idx = cic_fn.add_param(pname, pty);
-                    with alloc = alloc { params.push((pname, idx, pty)) };
-                    with alloc = alloc { param_infos.push(ParamInfo {
-                        idx,
-                        ty: pty,
-                        param_node: c,
-                        ty_node,
-                    }) };
+                if matches!(pty, CicTy::Uint(_)) {
+                    any_unsigned = true;
                 }
-                proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
-                | proof_syntax!(literals) | proof_syntax!(patterns) | proof_syntax!(statements)
-                | SyntaxKind::REQUIRES_KW | SyntaxKind::ENSURES_KW | SyntaxKind::RECOMMENDS_KW
-                | SyntaxKind::DECREASES_KW | SyntaxKind::EXTERN_BLOCK | SyntaxKind::IMPL | SyntaxKind::FN
-                | proof_syntax!(remaining) => {}
+                let idx = cic_fn.add_param(pname, pty);
+                with alloc = alloc { params.push((pname, idx, pty)) };
+                with alloc = alloc { param_infos.push(ParamInfo {
+                    idx,
+                    ty: pty,
+                    param_node: c,
+                    ty_node,
+                }) };
             }
         }
     }
@@ -3690,23 +3621,17 @@ fn block_unconditionally_diverges(tree: &CstTree<'_, '_>, block_node: u32) -> bo
     };
     for c in tree.children(stmt_list) {
         let Some(nd) = tree.get(c) else { continue };
-        match nd.kind {
-            SyntaxKind::RETURN_EXPR | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR => {
+        if matches!(nd.kind, SyntaxKind::RETURN_EXPR | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR) {
+            return true;
+        } else if nd.kind == SyntaxKind::EXPR_STMT {
+            if tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR).is_some()
+                || tree.first_child_of_kind(c, SyntaxKind::BREAK_EXPR).is_some()
+                || tree.first_child_of_kind(c, SyntaxKind::CONTINUE_EXPR).is_some()
+            {
                 return true;
             }
-            SyntaxKind::EXPR_STMT => {
-                if tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR).is_some()
-                    || tree.first_child_of_kind(c, SyntaxKind::BREAK_EXPR).is_some()
-                    || tree.first_child_of_kind(c, SyntaxKind::CONTINUE_EXPR).is_some()
-                {
-                    return true;
-                }
-                // Local macros can shadow the standard diverging macros.
-                // Without expansion the spelling alone never establishes divergence.
-            }
-            proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
-            | proof_syntax!(patterns) | SyntaxKind::LET_STMT | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY
-            | SyntaxKind::SEMICOLON | SyntaxKind::EQ | proof_syntax!(declarations) | proof_syntax!(remaining) => {}
+            // Local macros can shadow the standard diverging macros.
+            // Without expansion the spelling alone never establishes divergence.
         }
     }
     false
@@ -3788,239 +3713,231 @@ fn extract_unsafe_ops_rec<'s, 'a>(
     {
         with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("unsupported macro, assembly, field access or assignment in unsafe block")) };
     }
-    match nd.kind {
-        SyntaxKind::CALL_EXPR => {
-            if let Some(callee_expr) = tree.first_expr(node)
-            {
-                let callee_raw = node_source(tree, callee_expr);
-                let callee_seg = last_path_segment(callee_raw);
-                let args = collect_arg_slices(tree, node, alloc)?;
+    if nd.kind == SyntaxKind::CALL_EXPR {
+        if let Some(callee_expr) = tree.first_expr(node)
+        {
+            let callee_raw = node_source(tree, callee_expr);
+            let callee_seg = last_path_segment(callee_raw);
+            let args = collect_arg_slices(tree, node, alloc)?;
 
-                let local = callee_index(callees, callee_seg);
-                if local.is_none() {
-                    let arity = match callee_seg {
-                        "unreachable_unchecked" => 0,
-                        "transmute" | "assume" | "read" | "read_unaligned" | "read_volatile"
-                        | "from_ref" | "from_mut" | "get" => 1,
-                        "from_ptr" if callee_raw.contains("Atomic") => 1,
-                        "from" if callee_raw.ends_with("NonNull::from") => 1,
-                        "from_raw_parts" | "from_raw_parts_mut" | "write" | "write_unaligned"
-                        | "write_volatile" => 2,
-                        "copy" | "copy_nonoverlapping" => 3,
-                        _ => usize::MAX,
-                    };
-                    if args.len() != arity {
-                        with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("unknown or malformed call inside unsafe block")) };
-                    }
+            let local = callee_index(callees, callee_seg);
+            if local.is_none() {
+                let arity = match callee_seg {
+                    "unreachable_unchecked" => 0,
+                    "transmute" | "assume" | "read" | "read_unaligned" | "read_volatile"
+                    | "from_ref" | "from_mut" | "get" => 1,
+                    "from_ptr" if callee_raw.contains("Atomic") => 1,
+                    "from" if callee_raw.ends_with("NonNull::from") => 1,
+                    "from_raw_parts" | "from_raw_parts_mut" | "write" | "write_unaligned"
+                    | "write_volatile" => 2,
+                    "copy" | "copy_nonoverlapping" => 3,
+                    _ => usize::MAX,
+                };
+                if args.len() != arity {
+                    with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("unknown or malformed call inside unsafe block")) };
                 }
-                if let Some(callee_idx) = local {
+            }
+            if let Some(callee_idx) = local {
+                with alloc = alloc {
+                    out.push(ExtractedUnsafeOp::CalleeRequires {
+                        callee_idx,
+                        args,
+                        span_offset,
+                    })
+                };
+            } else if callee_seg == "transmute" {
+                with alloc = alloc { out.push(ExtractedUnsafeOp::Transmute { span_offset }) };
+            } else if callee_seg == "assume" {
+                let cond_expr = args.as_slice().first().copied();
+                with alloc = alloc {
+                    out.push(ExtractedUnsafeOp::Assume { cond_expr, span_offset })
+                };
+            } else if callee_seg == "unreachable_unchecked" {
+                with alloc = alloc {
+                    out.push(ExtractedUnsafeOp::Assume { cond_expr: None, span_offset })
+                };
+            } else if callee_seg == "from_raw_parts" || callee_seg == "from_raw_parts_mut" {
+                if let (Some(&ptr_expr), Some(&len_expr)) =
+                    (args.as_slice().first(), args.as_slice().get(1))
+                {
                     with alloc = alloc {
-                        out.push(ExtractedUnsafeOp::CalleeRequires {
-                            callee_idx,
-                            args,
+                        out.push(ExtractedUnsafeOp::SliceFromRawParts {
+                            ptr_expr,
+                            len_expr,
+                            is_mut: callee_seg == "from_raw_parts_mut",
                             span_offset,
                         })
                     };
-                } else if callee_seg == "transmute" {
-                    with alloc = alloc { out.push(ExtractedUnsafeOp::Transmute { span_offset }) };
-                } else if callee_seg == "assume" {
-                    let cond_expr = args.as_slice().first().copied();
-                    with alloc = alloc {
-                        out.push(ExtractedUnsafeOp::Assume { cond_expr, span_offset })
-                    };
-                } else if callee_seg == "unreachable_unchecked" {
-                    with alloc = alloc {
-                        out.push(ExtractedUnsafeOp::Assume { cond_expr: None, span_offset })
-                    };
-                } else if callee_seg == "from_raw_parts" || callee_seg == "from_raw_parts_mut" {
-                    if let (Some(&ptr_expr), Some(&len_expr)) =
-                        (args.as_slice().first(), args.as_slice().get(1))
-                    {
-                        with alloc = alloc {
-                            out.push(ExtractedUnsafeOp::SliceFromRawParts {
-                                ptr_expr,
-                                len_expr,
-                                is_mut: callee_seg == "from_raw_parts_mut",
-                                span_offset,
-                            })
-                        };
-                    }
-                } else if callee_seg == "from_ptr" && callee_raw.contains("Atomic") {
-                    if let Some(&ptr_expr) = args.as_slice().first() {
-                        with alloc = alloc {
-                            out.push(ExtractedUnsafeOp::PtrOp {
-                                op_name: "Atomic::from_ptr",
-                                ptr_expr,
-                                offset_expr: None,
-                                dst_expr: None,
-                                needs_non_null: true,
-                                needs_aligned: true,
-                                needs_in_bounds: true,
-                                needs_valid_bits: false,
-                                needs_no_mut_alias: false,
-                                span_offset,
-                            })
-                        };
-                    }
-                } else if matches!(
-                    callee_seg,
-                    "read" | "read_unaligned" | "read_volatile" | "write" | "write_unaligned"
-                        | "write_volatile" | "copy" | "copy_nonoverlapping"
-                ) {
-                    if let Some(&ptr_expr) = args.as_slice().first() {
-                        let is_write = matches!(
-                            callee_seg,
-                            "write" | "write_unaligned" | "write_volatile"
-                        );
-                        let is_copy = matches!(callee_seg, "copy" | "copy_nonoverlapping");
-                        let is_unaligned = matches!(callee_seg, "read_unaligned" | "write_unaligned");
-                        let dst_expr = if is_copy { args.as_slice().get(1).copied() } else { None };
-                        let offset_expr = if is_copy { args.as_slice().get(2).copied() } else { None };
-                        with alloc = alloc {
-                            out.push(ExtractedUnsafeOp::PtrOp {
-                                op_name: callee_seg,
-                                ptr_expr,
-                                offset_expr,
-                                dst_expr,
-                                needs_non_null: true,
-                                needs_aligned: !is_unaligned,
-                                needs_in_bounds: true,
-                                needs_valid_bits: !is_write && !is_copy,
-                                needs_no_mut_alias: is_write || is_copy,
-                                span_offset,
-                            })
-                        };
-                    }
                 }
-            } else {
-                return Err("missing callee in unsafe block");
+            } else if callee_seg == "from_ptr" && callee_raw.contains("Atomic") {
+                if let Some(&ptr_expr) = args.as_slice().first() {
+                    with alloc = alloc {
+                        out.push(ExtractedUnsafeOp::PtrOp {
+                            op_name: "Atomic::from_ptr",
+                            ptr_expr,
+                            offset_expr: None,
+                            dst_expr: None,
+                            needs_non_null: true,
+                            needs_aligned: true,
+                            needs_in_bounds: true,
+                            needs_valid_bits: false,
+                            needs_no_mut_alias: false,
+                            span_offset,
+                        })
+                    };
+                }
+            } else if matches!(
+                callee_seg,
+                "read" | "read_unaligned" | "read_volatile" | "write" | "write_unaligned"
+                    | "write_volatile" | "copy" | "copy_nonoverlapping"
+            ) {
+                if let Some(&ptr_expr) = args.as_slice().first() {
+                    let is_write = matches!(
+                        callee_seg,
+                        "write" | "write_unaligned" | "write_volatile"
+                    );
+                    let is_copy = matches!(callee_seg, "copy" | "copy_nonoverlapping");
+                    let is_unaligned = matches!(callee_seg, "read_unaligned" | "write_unaligned");
+                    let dst_expr = if is_copy { args.as_slice().get(1).copied() } else { None };
+                    let offset_expr = if is_copy { args.as_slice().get(2).copied() } else { None };
+                    with alloc = alloc {
+                        out.push(ExtractedUnsafeOp::PtrOp {
+                            op_name: callee_seg,
+                            ptr_expr,
+                            offset_expr,
+                            dst_expr,
+                            needs_non_null: true,
+                            needs_aligned: !is_unaligned,
+                            needs_in_bounds: true,
+                            needs_valid_bits: !is_write && !is_copy,
+                            needs_no_mut_alias: is_write || is_copy,
+                            span_offset,
+                        })
+                    };
+                }
             }
+        } else {
+            return Err("missing callee in unsafe block");
         }
-        SyntaxKind::METHOD_CALL_EXPR => {
-            let recv_expr = tree.first_expr(node)
-                .map(|c| node_source(tree, c))
-                .unwrap_or("");
-            let method = tree
-                .first_child_of_kind(node, SyntaxKind::NAME_REF)
-                .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))
-                .unwrap_or("");
-            let args = collect_arg_slices(tree, node, alloc)?;
+    } else if nd.kind == SyntaxKind::METHOD_CALL_EXPR {
+        let recv_expr = tree.first_expr(node)
+            .map(|c| node_source(tree, c))
+            .unwrap_or("");
+        let method = tree
+            .first_child_of_kind(node, SyntaxKind::NAME_REF)
+            .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))
+            .unwrap_or("");
+        let args = collect_arg_slices(tree, node, alloc)?;
 
-            let arity = match method {
-                "read" | "read_unaligned" | "read_volatile" | "as_ref" | "as_mut"
-                | "get" | "as_ptr" | "as_mut_ptr" | "len" | "is_null" | "is_aligned" => 0,
-                "get_unchecked" | "get_unchecked_mut" | "write" | "write_unaligned"
-                | "write_volatile" | "add" | "offset" | "sub" => 1,
-                "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" => 2,
-                _ => usize::MAX,
-            };
-            if recv_expr.is_empty() || args.len() != arity {
-                with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("unknown or malformed method inside unsafe block")) };
-            }
-            if !recv_expr.is_empty() {
-                match method {
-                    "get_unchecked" | "get_unchecked_mut" => {
-                        if let Some(&idx_expr) = args.as_slice().first() {
-                            with alloc = alloc {
-                                out.push(ExtractedUnsafeOp::SliceUnchecked {
-                                    recv_expr,
-                                    idx_expr,
-                                    is_mut: method == "get_unchecked_mut",
-                                    span_offset,
-                                })
-                            };
-                        }
+        let arity = match method {
+            "read" | "read_unaligned" | "read_volatile" | "as_ref" | "as_mut"
+            | "get" | "as_ptr" | "as_mut_ptr" | "len" | "is_null" | "is_aligned" => 0,
+            "get_unchecked" | "get_unchecked_mut" | "write" | "write_unaligned"
+            | "write_volatile" | "add" | "offset" | "sub" => 1,
+            "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" => 2,
+            _ => usize::MAX,
+        };
+        if recv_expr.is_empty() || args.len() != arity {
+            with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("unknown or malformed method inside unsafe block")) };
+        }
+        if !recv_expr.is_empty() {
+            match method {
+                "get_unchecked" | "get_unchecked_mut" => {
+                    if let Some(&idx_expr) = args.as_slice().first() {
+                        with alloc = alloc {
+                            out.push(ExtractedUnsafeOp::SliceUnchecked {
+                                recv_expr,
+                                idx_expr,
+                                is_mut: method == "get_unchecked_mut",
+                                span_offset,
+                            })
+                        };
                     }
-                    "read" | "read_unaligned" | "read_volatile" | "as_ref" => {
+                }
+                "read" | "read_unaligned" | "read_volatile" | "as_ref" => {
+                    with alloc = alloc {
+                        out.push(ExtractedUnsafeOp::PtrOp {
+                            op_name: method,
+                            ptr_expr: recv_expr,
+                            offset_expr: None,
+                            dst_expr: None,
+                            needs_non_null: true,
+                            needs_aligned: method != "read_unaligned",
+                            needs_in_bounds: true,
+                            needs_valid_bits: true,
+                            needs_no_mut_alias: false,
+                            span_offset,
+                        })
+                    };
+                }
+                "write" | "write_unaligned" | "write_volatile" | "as_mut" => {
+                    with alloc = alloc {
+                        out.push(ExtractedUnsafeOp::PtrOp {
+                            op_name: method,
+                            ptr_expr: recv_expr,
+                            offset_expr: None,
+                            dst_expr: None,
+                            needs_non_null: true,
+                            needs_aligned: method != "write_unaligned",
+                            needs_in_bounds: true,
+                            needs_valid_bits: false,
+                            needs_no_mut_alias: true,
+                            span_offset,
+                        })
+                    };
+                }
+                "add" | "offset" | "sub" => {
+                    if let Some(&offset_expr) = args.as_slice().first() {
                         with alloc = alloc {
                             out.push(ExtractedUnsafeOp::PtrOp {
                                 op_name: method,
                                 ptr_expr: recv_expr,
-                                offset_expr: None,
+                                offset_expr: Some(offset_expr),
                                 dst_expr: None,
                                 needs_non_null: true,
-                                needs_aligned: method != "read_unaligned",
+                                needs_aligned: false,
                                 needs_in_bounds: true,
-                                needs_valid_bits: true,
+                                needs_valid_bits: false,
                                 needs_no_mut_alias: false,
                                 span_offset,
                             })
                         };
                     }
-                    "write" | "write_unaligned" | "write_volatile" | "as_mut" => {
-                        with alloc = alloc {
-                            out.push(ExtractedUnsafeOp::PtrOp {
-                                op_name: method,
-                                ptr_expr: recv_expr,
-                                offset_expr: None,
-                                dst_expr: None,
-                                needs_non_null: true,
-                                needs_aligned: method != "write_unaligned",
-                                needs_in_bounds: true,
-                                needs_valid_bits: false,
-                                needs_no_mut_alias: true,
-                                span_offset,
-                            })
-                        };
-                    }
-                    "add" | "offset" | "sub" => {
-                        if let Some(&offset_expr) = args.as_slice().first() {
-                            with alloc = alloc {
-                                out.push(ExtractedUnsafeOp::PtrOp {
-                                    op_name: method,
-                                    ptr_expr: recv_expr,
-                                    offset_expr: Some(offset_expr),
-                                    dst_expr: None,
-                                    needs_non_null: true,
-                                    needs_aligned: false,
-                                    needs_in_bounds: true,
-                                    needs_valid_bits: false,
-                                    needs_no_mut_alias: false,
-                                    span_offset,
-                                })
-                            };
-                        }
-                    }
-                    "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" => {
-                        let dst_expr = args.as_slice().first().copied();
-                        let count_expr = args.as_slice().get(1).copied();
-                        with alloc = alloc {
-                            out.push(ExtractedUnsafeOp::PtrOp {
-                                op_name: method,
-                                ptr_expr: recv_expr,
-                                offset_expr: count_expr,
-                                dst_expr,
-                                needs_non_null: true,
-                                needs_aligned: true,
-                                needs_in_bounds: true,
-                                needs_valid_bits: false,
-                                needs_no_mut_alias: true,
-                                span_offset,
-                            })
-                        };
-                    }
-                    _ => {}
                 }
-            }
-        }
-        SyntaxKind::PREFIX_EXPR => {
-            if let Some(inner) = tree.first_expr(node).filter(|&inner| {
-                tree.first_child_of_kind(node, SyntaxKind::STAR).is_some()
-                    && !is_safe_ref_returning_expr(tree, inner)
-            })
-            {
-                let ptr_expr = node_source(tree, inner);
-                if !ptr_expr.is_empty() {
+                "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" => {
+                    let dst_expr = args.as_slice().first().copied();
+                    let count_expr = args.as_slice().get(1).copied();
                     with alloc = alloc {
-                        out.push(ExtractedUnsafeOp::RawDeref { ptr_expr, span_offset })
+                        out.push(ExtractedUnsafeOp::PtrOp {
+                            op_name: method,
+                            ptr_expr: recv_expr,
+                            offset_expr: count_expr,
+                            dst_expr,
+                            needs_non_null: true,
+                            needs_aligned: true,
+                            needs_in_bounds: true,
+                            needs_valid_bits: false,
+                            needs_no_mut_alias: true,
+                            span_offset,
+                        })
                     };
                 }
+                _ => {}
             }
         }
-        proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::PAREN_EXPR | SyntaxKind::LITERAL
-        | SyntaxKind::PATH_EXPR | SyntaxKind::BIN_EXPR | SyntaxKind::IF_EXPR | SyntaxKind::BLOCK_EXPR
-        | proof_syntax!(literals) | proof_syntax!(patterns) | proof_syntax!(statements)
-        | proof_syntax!(declarations) | proof_syntax!(remaining) => {}
+    } else if nd.kind == SyntaxKind::PREFIX_EXPR {
+        if let Some(inner) = tree.first_expr(node).filter(|&inner| {
+            tree.first_child_of_kind(node, SyntaxKind::STAR).is_some()
+                && !is_safe_ref_returning_expr(tree, inner)
+        })
+        {
+            let ptr_expr = node_source(tree, inner);
+            if !ptr_expr.is_empty() {
+                with alloc = alloc {
+                    out.push(ExtractedUnsafeOp::RawDeref { ptr_expr, span_offset })
+                };
+            }
+        }
     }
 
     for c in tree.children(node) {
@@ -4156,19 +4073,12 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
                 let mut init_src: Option<&'s str> = None;
                 for lc in tree.children(c) {
                     let Some(lnd) = tree.get(lc) else { continue };
-                    match lnd.kind {
-                        SyntaxKind::IDENT_PAT if !saw_eq => {
-                            bname = tree.find_token(lc, SyntaxKind::IDENT, 0);
-                        }
-                        SyntaxKind::EQ => saw_eq = true,
-                        k if saw_eq && is_expr_kind(k) => {
-                            init_src = Some(node_source(tree, lc));
-                        }
-                        proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
-                        | proof_syntax!(literals) | proof_syntax!(patterns) | SyntaxKind::RETURN_EXPR
-                        | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EXPR_STMT
-                        | SyntaxKind::LET_STMT | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON
-                        | proof_syntax!(declarations) | proof_syntax!(remaining) => {}
+                    if lnd.kind == SyntaxKind::IDENT_PAT && !saw_eq {
+                        bname = tree.find_token(lc, SyntaxKind::IDENT, 0);
+                    } else if lnd.kind == SyntaxKind::EQ {
+                        saw_eq = true;
+                    } else if saw_eq && is_expr_kind(lnd.kind) {
+                        init_src = Some(node_source(tree, lc));
                     }
                 }
                 if let (Some(name), Some(init_src)) = (bname, init_src.filter(|s| !s.is_empty()))
@@ -4521,70 +4431,62 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             return None;
         }
         let nd = tree.get(node)?;
-        match nd.kind {
-            SyntaxKind::PAREN_EXPR => {
-                let inner = tree.first_expr(node)?;
-                self.lower_expr_node(tree, inner, subst, depth + 1)
-            }
-            SyntaxKind::LITERAL => {
-                let tok_id = tree.children(node).next()?;
-                let tok = tree.get(tok_id)?;
-                match tok.kind {
-                    SyntaxKind::INT_NUMBER => {
-                        let (val, _) = parse_int_literal(tok.text, self.alloc).ok()?;
-                        self.ir.const_int(i128::from(val), self.branded).ok()
-                    }
-                    SyntaxKind::TRUE_KW => self.ir.const_int(1, self.branded).ok(),
-                    SyntaxKind::FALSE_KW => self.ir.const_int(0, self.branded).ok(),
-                    proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
-                    | proof_syntax!(patterns) | proof_syntax!(statements) | proof_syntax!(declarations)
-                    | proof_syntax!(remaining) => None,
-                }
-            }
-            SyntaxKind::PATH_EXPR => {
-                let name = node_source(tree, node);
-                // A callee's free names are never bindings in the caller, even
-                // when the callee has zero parameters. Only actuals switch scope.
-                if let Some(bindings) = subst {
-                    let arg_src = Self::argument(bindings, name)?;
-                    return self.lower_expr_src(arg_src, None, depth + 1);
-                }
-                let var = self.lookup_var(name)?;
-                self.ir.var(var, self.branded).ok()
-            }
-            SyntaxKind::METHOD_CALL_EXPR => {
-                let recv = tree.first_expr(node)?;
-                let method = tree
-                    .first_child_of_kind(node, SyntaxKind::NAME_REF)
-                    .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
-                if method == "len" {
-                    let recv_raw = node_source(tree, recv);
-                    let resolved_recv = match subst {
-                        Some(bindings) => Self::argument(bindings, recv_raw)?,
-                        None => recv_raw,
-                    };
-                    let len_var = self.resolve_ptr_param(resolved_recv, 0)?.entry_facts?.slice_len?;
-                    return self.ir.var(len_var, self.branded).ok();
-                }
+        if nd.kind == SyntaxKind::PAREN_EXPR {
+            let inner = tree.first_expr(node)?;
+            self.lower_expr_node(tree, inner, subst, depth + 1)
+        } else if nd.kind == SyntaxKind::LITERAL {
+            let tok_id = tree.children(node).next()?;
+            let tok = tree.get(tok_id)?;
+            if tok.kind == SyntaxKind::INT_NUMBER {
+                let (val, _) = parse_int_literal(tok.text, self.alloc).ok()?;
+                self.ir.const_int(i128::from(val), self.branded).ok()
+            } else if tok.kind == SyntaxKind::TRUE_KW {
+                self.ir.const_int(1, self.branded).ok()
+            } else if tok.kind == SyntaxKind::FALSE_KW {
+                self.ir.const_int(0, self.branded).ok()
+            } else {
                 None
             }
-            SyntaxKind::PREFIX_EXPR => {
-                let is_minus = tree.first_child_of_kind(node, SyntaxKind::MINUS).is_some();
-                if !is_minus {
-                    return None;
-                }
-                let inner = tree.first_expr(node)?;
-                if tree.get(inner)?.kind != SyntaxKind::LITERAL {
-                    return None;
-                }
-                let inner_e = self.lower_expr_node(tree, inner, subst, depth + 1)?;
-                self.ir.neg(inner_e, self.branded).ok()
+        } else if nd.kind == SyntaxKind::PATH_EXPR {
+            let name = node_source(tree, node);
+            // A callee's free names are never bindings in the caller, even
+            // when the callee has zero parameters. Only actuals switch scope.
+            if let Some(bindings) = subst {
+                let arg_src = Self::argument(bindings, name)?;
+                return self.lower_expr_src(arg_src, None, depth + 1);
             }
-            // This path has no operand widths or overflow evidence. For example,
-            // `i + 1 > i` holds over integers but fails at a wrapping maximum.
-            proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::BIN_EXPR | SyntaxKind::IF_EXPR
-            | SyntaxKind::BLOCK_EXPR | SyntaxKind::CALL_EXPR | proof_syntax!(literals) | proof_syntax!(patterns)
-            | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining) => None,
+            let var = self.lookup_var(name)?;
+            self.ir.var(var, self.branded).ok()
+        } else if nd.kind == SyntaxKind::METHOD_CALL_EXPR {
+            let recv = tree.first_expr(node)?;
+            let method = tree
+                .first_child_of_kind(node, SyntaxKind::NAME_REF)
+                .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
+            if method == "len" {
+                let recv_raw = node_source(tree, recv);
+                let resolved_recv = match subst {
+                    Some(bindings) => Self::argument(bindings, recv_raw)?,
+                    None => recv_raw,
+                };
+                let len_var = self.resolve_ptr_param(resolved_recv, 0)?.entry_facts?.slice_len?;
+                return self.ir.var(len_var, self.branded).ok();
+            }
+            None
+        } else if nd.kind == SyntaxKind::PREFIX_EXPR {
+            let is_minus = tree.first_child_of_kind(node, SyntaxKind::MINUS).is_some();
+            if !is_minus {
+                return None;
+            }
+            let inner = tree.first_expr(node)?;
+            if tree.get(inner)?.kind != SyntaxKind::LITERAL {
+                return None;
+            }
+            let inner_e = self.lower_expr_node(tree, inner, subst, depth + 1)?;
+            self.ir.neg(inner_e, self.branded).ok()
+        } else {
+            // No operand widths or overflow evidence here. For example, i + 1 > i
+            // holds over integers but fails at a wrapping maximum.
+            None
         }
     }
 
@@ -4599,98 +4501,93 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             return None;
         }
         let nd = tree.get(node)?;
-        match nd.kind {
-            SyntaxKind::PAREN_EXPR => {
-                let inner = tree.first_expr(node)?;
-                self.lower_pred_node(tree, inner, subst, depth + 1)
-            }
-            SyntaxKind::LITERAL => {
-                let tok_id = tree.children(node).next()?;
-                let tok = tree.get(tok_id)?;
-                match tok.kind {
-                    SyntaxKind::TRUE_KW => self.ir.pred_true(self.branded).ok(),
-                    SyntaxKind::FALSE_KW => self.ir.pred_false(self.branded).ok(),
-                    proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
-                    | SyntaxKind::INT_NUMBER | proof_syntax!(patterns) | proof_syntax!(statements)
-                    | proof_syntax!(declarations) | proof_syntax!(remaining) => None,
-                }
-            }
-            SyntaxKind::PREFIX_EXPR => {
-                if tree.first_child_of_kind(node, SyntaxKind::BANG).is_some() {
-                    let inner = tree.first_expr(node)?;
-                    let inner_p = self.lower_pred_node(tree, inner, subst, depth + 1)?;
-                    return self.ir.not(inner_p, self.branded).ok();
-                }
+        if nd.kind == SyntaxKind::PAREN_EXPR {
+            let inner = tree.first_expr(node)?;
+            self.lower_pred_node(tree, inner, subst, depth + 1)
+        } else if nd.kind == SyntaxKind::LITERAL {
+            let tok_id = tree.children(node).next()?;
+            let tok = tree.get(tok_id)?;
+            if tok.kind == SyntaxKind::TRUE_KW {
+                self.ir.pred_true(self.branded).ok()
+            } else if tok.kind == SyntaxKind::FALSE_KW {
+                self.ir.pred_false(self.branded).ok()
+            } else {
                 None
             }
-            SyntaxKind::METHOD_CALL_EXPR => {
-                let recv = tree.first_expr(node)?;
-                let method = tree
-                    .first_child_of_kind(node, SyntaxKind::NAME_REF)
-                    .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
-                let recv_raw = node_source(tree, recv);
-                let resolved_recv = match subst {
-                    Some(bindings) => Self::argument(bindings, recv_raw)?,
-                    None => recv_raw,
-                };
-                let param = self.resolve_ptr_param(resolved_recv, 0)?.entry_facts?;
-                match method {
-                    "is_null" => {
-                        let nn = param.non_null?;
-                        let lhs = self.ir.var(nn, self.branded).ok()?;
-                        let zero = self.ir.const_int(0, self.branded).ok()?;
-                        self.ir.eq(lhs, zero, self.branded).ok()
-                    }
-                    "is_aligned" => {
-                        let al = param.aligned?;
-                        let lhs = self.ir.var(al, self.branded).ok()?;
-                        let one = self.ir.const_int(1, self.branded).ok()?;
-                        self.ir.eq(lhs, one, self.branded).ok()
-                    }
-                    _ => None,
+        } else if nd.kind == SyntaxKind::PREFIX_EXPR {
+            if tree.first_child_of_kind(node, SyntaxKind::BANG).is_some() {
+                let inner = tree.first_expr(node)?;
+                let inner_p = self.lower_pred_node(tree, inner, subst, depth + 1)?;
+                return self.ir.not(inner_p, self.branded).ok();
+            }
+            None
+        } else if nd.kind == SyntaxKind::METHOD_CALL_EXPR {
+            let recv = tree.first_expr(node)?;
+            let method = tree
+                .first_child_of_kind(node, SyntaxKind::NAME_REF)
+                .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
+            let recv_raw = node_source(tree, recv);
+            let resolved_recv = match subst {
+                Some(bindings) => Self::argument(bindings, recv_raw)?,
+                None => recv_raw,
+            };
+            let param = self.resolve_ptr_param(resolved_recv, 0)?.entry_facts?;
+            match method {
+                "is_null" => {
+                    let nn = param.non_null?;
+                    let lhs = self.ir.var(nn, self.branded).ok()?;
+                    let zero = self.ir.const_int(0, self.branded).ok()?;
+                    self.ir.eq(lhs, zero, self.branded).ok()
                 }
+                "is_aligned" => {
+                    let al = param.aligned?;
+                    let lhs = self.ir.var(al, self.branded).ok()?;
+                    let one = self.ir.const_int(1, self.branded).ok()?;
+                    self.ir.eq(lhs, one, self.branded).ok()
+                }
+                _ => None,
             }
-            SyntaxKind::BIN_EXPR => {
-                let mut op_kind = None;
-                let [left, right] = tree.binary_operands(node, |kind| {
-                    if op_kind.is_none() && matches!(
-                        kind,
-                        SyntaxKind::AMP2 | SyntaxKind::PIPE2 | SyntaxKind::L_ANGLE
-                        | SyntaxKind::LTEQ | SyntaxKind::EQ2 | SyntaxKind::NEQ
-                        | SyntaxKind::R_ANGLE | SyntaxKind::GTEQ
-                    ) {
-                        op_kind = Some(kind);
-                    }
-                })?;
-                let cmp = match op_kind? {
-                    SyntaxKind::AMP2 | SyntaxKind::PIPE2 => {
-                        let l = self.lower_pred_node(tree, left, subst, depth + 1)?;
-                        let r = self.lower_pred_node(tree, right, subst, depth + 1)?;
-                        return if op_kind == Some(SyntaxKind::AMP2) {
-                            self.ir.and(l, r, self.branded).ok()
-                        } else {
-                            self.ir.or(l, r, self.branded).ok()
-                        };
-                    }
-                    SyntaxKind::L_ANGLE => CmpOp::Lt,
-                    SyntaxKind::LTEQ => CmpOp::Le,
-                    SyntaxKind::EQ2 => CmpOp::Eq,
-                    SyntaxKind::NEQ => CmpOp::Ne,
-                    SyntaxKind::R_ANGLE => CmpOp::Gt,
-                    SyntaxKind::GTEQ => CmpOp::Ge,
-                    proof_syntax!(types) | SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR
-                    | SyntaxKind::SLASH | SyntaxKind::PERCENT | SyntaxKind::AMP | SyntaxKind::PIPE
-                    | SyntaxKind::CARET | SyntaxKind::SHL | SyntaxKind::SHR | SyntaxKind::BANG
-                    | proof_syntax!(expressions) | proof_syntax!(literals) | proof_syntax!(patterns)
-                    | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining) => return None,
+        } else if nd.kind == SyntaxKind::BIN_EXPR {
+            let mut op_kind = None;
+            let [left, right] = tree.binary_operands(node, |kind| {
+                if op_kind.is_none() && matches!(
+                    kind,
+                    SyntaxKind::AMP2 | SyntaxKind::PIPE2 | SyntaxKind::L_ANGLE
+                    | SyntaxKind::LTEQ | SyntaxKind::EQ2 | SyntaxKind::NEQ
+                    | SyntaxKind::R_ANGLE | SyntaxKind::GTEQ
+                ) {
+                    op_kind = Some(kind);
+                }
+            })?;
+            let op = op_kind?;
+            let cmp = if matches!(op, SyntaxKind::AMP2 | SyntaxKind::PIPE2) {
+                let l = self.lower_pred_node(tree, left, subst, depth + 1)?;
+                let r = self.lower_pred_node(tree, right, subst, depth + 1)?;
+                return if op == SyntaxKind::AMP2 {
+                    self.ir.and(l, r, self.branded).ok()
+                } else {
+                    self.ir.or(l, r, self.branded).ok()
                 };
-                let lhs = self.lower_expr_node(tree, left, subst, depth + 1)?;
-                let rhs = self.lower_expr_node(tree, right, subst, depth + 1)?;
-                self.ir.cmp(cmp, lhs, rhs, self.branded).ok()
-            }
-            proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::PATH_EXPR | SyntaxKind::IF_EXPR
-            | SyntaxKind::BLOCK_EXPR | SyntaxKind::CALL_EXPR | proof_syntax!(literals) | proof_syntax!(patterns)
-            | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining) => None,
+            } else if op == SyntaxKind::L_ANGLE {
+                CmpOp::Lt
+            } else if op == SyntaxKind::LTEQ {
+                CmpOp::Le
+            } else if op == SyntaxKind::EQ2 {
+                CmpOp::Eq
+            } else if op == SyntaxKind::NEQ {
+                CmpOp::Ne
+            } else if op == SyntaxKind::R_ANGLE {
+                CmpOp::Gt
+            } else if op == SyntaxKind::GTEQ {
+                CmpOp::Ge
+            } else {
+                return None;
+            };
+            let lhs = self.lower_expr_node(tree, left, subst, depth + 1)?;
+            let rhs = self.lower_expr_node(tree, right, subst, depth + 1)?;
+            self.ir.cmp(cmp, lhs, rhs, self.branded).ok()
+        } else {
+            None
         }
     }
 }
@@ -6657,41 +6554,28 @@ pub(crate) fn run_synthesis_suite<'a>(
 // Part C3: Language Safety Metatheorems (`--verify-language`) & PCC Audit (`--verify-pcc`)
 // ============================================================================
 
-// The certificate suites expose distinct report types with the same evidence fields.
-macro_rules! append_suite {
-    ($alloc:ident, $reports:ident, $suite:ident, $planted:path, $control:ident, $normal:ident) => {{
-        let suite = with alloc = $alloc { $suite() };
-        for rep in suite.as_slice() {
-            let kind = if rep.kind == $planted {
-                ObligationKind::$control
-            } else {
-                ObligationKind::$normal
-            };
-            push_suite_report(
-                rep.name.as_str(),
-                kind,
-                rep.passed,
-                rep.summary.as_str(),
-                rep.verified.as_ref(),
-                rep.pcc_wire.as_ref().map(|wire| wire.as_str()),
-                rep.counterexample.as_ref().map(|text| text.as_str()),
-                $alloc,
-                $reports,
-            );
-        }
-    }};
-}
-
 /// Runs Blaze's 6 machine-checked language safety metatheorems and 3 causal planted-soundness-hole
 /// controls (`--verify-language`), appending all 9 structured reports into `reports`.
 pub fn run_language_safety_suite<'a>(
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
-    append_suite!(
-        alloc, reports, verify_language_safety_suite,
-        LangPropertyKind::PlantedSoundnessControl, LanguageControl, LanguageSafety
-    );
+    {
+        let suite = with alloc = alloc { verify_language_safety_suite() };
+        for rep in suite.as_slice() {
+            let kind = if rep.kind == LangPropertyKind::PlantedSoundnessControl {
+                ObligationKind::LanguageControl
+            } else {
+                ObligationKind::LanguageSafety
+            };
+            push_suite_report(
+                rep.name.as_str(), kind, rep.passed, rep.summary.as_str(), rep.verified.as_ref(),
+                rep.pcc_wire.as_ref().map(|wire| wire.as_str()),
+                rep.counterexample.as_ref().map(|text| text.as_str()),
+                alloc, reports,
+            );
+        }
+    }
 }
 
 fn push_suite_report<'a>(
@@ -6763,18 +6647,54 @@ fn run_suites_with_conflict_limit<'a>(
 ) {
     run_language_safety_suite(alloc, reports);
 
-    append_suite!(
-        alloc, reports, verify_flow_soundness_suite,
-        FlowSoundnessKind::PlantedSoundnessRegressionControl, FlowControl, FlowSoundness
-    );
-    append_suite!(
-        alloc, reports, verify_backend_and_runtime_suite,
-        BackendRuntimeKind::PlantedBugControl, BackendControl, BackendRuntime
-    );
-    append_suite!(
-        alloc, reports, verify_memory_and_array_suite,
-        MemoryArrayKind::PlantedOobControl, MemoryControl, MemoryArray
-    );
+    {
+        let suite = with alloc = alloc { verify_flow_soundness_suite() };
+        for rep in suite.as_slice() {
+            let kind = if rep.kind == FlowSoundnessKind::PlantedSoundnessRegressionControl {
+                ObligationKind::FlowControl
+            } else {
+                ObligationKind::FlowSoundness
+            };
+            push_suite_report(
+                rep.name.as_str(), kind, rep.passed, rep.summary.as_str(), rep.verified.as_ref(),
+                rep.pcc_wire.as_ref().map(|wire| wire.as_str()),
+                rep.counterexample.as_ref().map(|text| text.as_str()),
+                alloc, reports,
+            );
+        }
+    }
+    {
+        let suite = with alloc = alloc { verify_backend_and_runtime_suite() };
+        for rep in suite.as_slice() {
+            let kind = if rep.kind == BackendRuntimeKind::PlantedBugControl {
+                ObligationKind::BackendControl
+            } else {
+                ObligationKind::BackendRuntime
+            };
+            push_suite_report(
+                rep.name.as_str(), kind, rep.passed, rep.summary.as_str(), rep.verified.as_ref(),
+                rep.pcc_wire.as_ref().map(|wire| wire.as_str()),
+                rep.counterexample.as_ref().map(|text| text.as_str()),
+                alloc, reports,
+            );
+        }
+    }
+    {
+        let suite = with alloc = alloc { verify_memory_and_array_suite() };
+        for rep in suite.as_slice() {
+            let kind = if rep.kind == MemoryArrayKind::PlantedOobControl {
+                ObligationKind::MemoryControl
+            } else {
+                ObligationKind::MemoryArray
+            };
+            push_suite_report(
+                rep.name.as_str(), kind, rep.passed, rep.summary.as_str(), rep.verified.as_ref(),
+                rep.pcc_wire.as_ref().map(|wire| wire.as_str()),
+                rep.counterexample.as_ref().map(|text| text.as_str()),
+                alloc, reports,
+            );
+        }
+    }
 
     let rewrites = with alloc = alloc { guard(verify_optimizer_rewrite_suite(), alloc) };
     for rep in rewrites.0.as_slice() {
@@ -7477,133 +7397,125 @@ pub(crate) fn collect_tcb_audit_entries<'a>(
     let mut extern_end: Option<u32> = None;
     for (idx, node) in tree.nodes.as_slice().iter().enumerate() {
         let Ok(node_id) = u32::try_from(idx) else { continue };
-        match node.kind {
-            SyntaxKind::EXTERN_BLOCK => {
-                let abi_text = tree
-                    .first_child_of_kind(node_id, SyntaxKind::ABI)
-                    .map(|a| node_source(&tree, a))
-                    .unwrap_or("extern");
-                let mut fns_buf = copy_text(abi_text, alloc);
-                if let Some(items) = tree.first_child_of_kind(node_id, SyntaxKind::EXTERN_ITEM_LIST) {
-                    let mut first = true;
-                    for item_id in tree.children(items) {
-                        if !tree.get(item_id).is_some_and(|ch| ch.kind == SyntaxKind::FN) {
-                            continue;
+        if node.kind == SyntaxKind::EXTERN_BLOCK {
+            let abi_text = tree
+                .first_child_of_kind(node_id, SyntaxKind::ABI)
+                .map(|a| node_source(&tree, a))
+                .unwrap_or("extern");
+            let mut fns_buf = copy_text(abi_text, alloc);
+            if let Some(items) = tree.first_child_of_kind(node_id, SyntaxKind::EXTERN_ITEM_LIST) {
+                let mut first = true;
+                for item_id in tree.children(items) {
+                    if !tree.get(item_id).is_some_and(|ch| ch.kind == SyntaxKind::FN) {
+                        continue;
+                    }
+                    if let Some(fname) = tree
+                        .first_child_of_kind(item_id, SyntaxKind::NAME)
+                        .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
+                    {
+                        with alloc = fns_buf.1 {
+                            fns_buf.0.push_str(if first { ": " } else { ", " });
+                            fns_buf.0.push_str(fname);
                         }
-                        if let Some(fname) = tree
-                            .first_child_of_kind(item_id, SyntaxKind::NAME)
-                            .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
-                        {
-                            with alloc = fns_buf.1 {
-                                fns_buf.0.push_str(if first { ": " } else { ", " });
-                                fns_buf.0.push_str(fname);
-                            }
-                            first = false;
+                        first = false;
+                    }
+                }
+            }
+            audit.record(
+                fns_buf, TcbEntryKind::ExternFfiBlock, copy_text("extern FFI boundary", alloc),
+                node_source(&tree, node_id), node.start,
+            );
+        } else if node.kind == SyntaxKind::IMPL {
+            if tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_none() {
+                continue;
+            }
+            let span_text = node_source(&tree, node_id);
+            let header = match span_text.find('{') {
+                Some(pos) => span_text.get(..pos).unwrap_or(span_text).trim(),
+                None => span_text,
+            };
+            audit.unsafe_site(&tree, node_id, None, copy_text(header, alloc), false);
+        } else if node.kind == SyntaxKind::FN {
+            while let Some(block) = extern_blocks.next_if(|b| b.start <= node.start) {
+                extern_end = Some(extern_end.unwrap_or(0).max(block.end));
+            }
+            if extern_end.is_some_and(|end| node.end <= end) {
+                continue;
+            }
+            let body = tree.first_child_of_kind(node_id, SyntaxKind::BLOCK_EXPR);
+            let is_unsafe_fn = tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_some();
+            let abi_node = tree.first_child_of_kind(node_id, SyntaxKind::ABI);
+            if body.is_none() && !is_unsafe_fn && abi_node.is_none() {
+                continue;
+            }
+            let fn_name = tree
+                .first_child_of_kind(node_id, SyntaxKind::NAME)
+                .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
+                .unwrap_or("<anonymous>");
+
+            let mut trust_reason: Option<Guarded<'a, CapString>> = None;
+            let mut has_requires = false;
+            let mut has_any_contract = false;
+            for c in tree.children(node_id) {
+                let Some(ch) = tree.get(c) else { continue };
+                if ch.kind == SyntaxKind::ATTR && trust_reason.is_none() {
+                    trust_reason = extract_blaze_trust_reason(&tree, c, alloc);
+                } else if ch.kind == SyntaxKind::SPEC_CLAUSE {
+                    has_any_contract = true;
+                    if tree.children(c).next().and_then(|id| tree.get(id))
+                        .is_some_and(|k| k.kind == SyntaxKind::REQUIRES_KW)
+                    {
+                        has_requires = true;
+                    }
+                }
+            }
+            if let Some(param_list) = tree.first_child_of_kind(node_id, SyntaxKind::PARAM_LIST) {
+                for c in tree.children(param_list) {
+                    if !tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::PARAM) {
+                        continue;
+                    }
+                    for pc in tree.children(c) {
+                        if tree.get(pc).is_some_and(|pn| {
+                            matches!(pn.kind, SyntaxKind::SPEC_CLAUSE | SyntaxKind::PATTERN_TYPE)
+                        }) {
+                            has_requires = true;
+                            has_any_contract = true;
                         }
                     }
                 }
+            }
+
+            let span_text = node_source(&tree, node_id);
+            if let Some(abi_id) = abi_node {
+                let abi_str = node_source(&tree, abi_id);
+                let reason = format_scratch(alloc, format_args!("extern FFI function ({abi_str})"));
                 audit.record(
-                    fns_buf, TcbEntryKind::ExternFfiBlock, copy_text("extern FFI boundary", alloc),
-                    node_source(&tree, node_id), node.start,
+                    copy_text(fn_name, alloc), TcbEntryKind::ExternFfiFn, reason, span_text, node.start,
                 );
             }
-            SyntaxKind::IMPL => {
-                if tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_none() {
-                    continue;
-                }
-                let span_text = node_source(&tree, node_id);
-                let header = match span_text.find('{') {
-                    Some(pos) => span_text.get(..pos).unwrap_or(span_text).trim(),
-                    None => span_text,
-                };
-                audit.unsafe_site(&tree, node_id, None, copy_text(header, alloc), false);
+
+            let fn_has_trust = trust_reason.is_some();
+            if let Some(reason) = trust_reason {
+                audit.record(
+                    copy_text(fn_name, alloc), TcbEntryKind::TrustedUnsafeFn, reason, span_text, node.start,
+                );
+            } else if is_unsafe_fn && !has_requires {
+                let reason = copy_text(
+                    "missing requires(..) contract or #[blaze::trust(unsafe, reason = \"..\")]",
+                    alloc,
+                );
+                audit.record(
+                    copy_text(fn_name, alloc), TcbEntryKind::UnprovenUnsafeFn, reason, span_text, node.start,
+                );
             }
-            SyntaxKind::FN => {
-                while let Some(block) = extern_blocks.next_if(|b| b.start <= node.start) {
-                    extern_end = Some(extern_end.unwrap_or(0).max(block.end));
-                }
-                if extern_end.is_some_and(|end| node.end <= end) {
-                    continue;
-                }
-                let body = tree.first_child_of_kind(node_id, SyntaxKind::BLOCK_EXPR);
-                let is_unsafe_fn = tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_some();
-                let abi_node = tree.first_child_of_kind(node_id, SyntaxKind::ABI);
-                if body.is_none() && !is_unsafe_fn && abi_node.is_none() {
-                    continue;
-                }
-                let fn_name = tree
-                    .first_child_of_kind(node_id, SyntaxKind::NAME)
-                    .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
-                    .unwrap_or("<anonymous>");
 
-                let mut trust_reason: Option<Guarded<'a, CapString>> = None;
-                let mut has_requires = false;
-                let mut has_any_contract = false;
-                for c in tree.children(node_id) {
-                    let Some(ch) = tree.get(c) else { continue };
-                    if ch.kind == SyntaxKind::ATTR && trust_reason.is_none() {
-                        trust_reason = extract_blaze_trust_reason(&tree, c, alloc);
-                    } else if ch.kind == SyntaxKind::SPEC_CLAUSE {
-                        has_any_contract = true;
-                        if tree.children(c).next().and_then(|id| tree.get(id))
-                            .is_some_and(|k| k.kind == SyntaxKind::REQUIRES_KW)
-                        {
-                            has_requires = true;
-                        }
-                    }
-                }
-                if let Some(param_list) = tree.first_child_of_kind(node_id, SyntaxKind::PARAM_LIST) {
-                    for c in tree.children(param_list) {
-                        if !tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::PARAM) {
-                            continue;
-                        }
-                        for pc in tree.children(c) {
-                            if tree.get(pc).is_some_and(|pn| {
-                                matches!(pn.kind, SyntaxKind::SPEC_CLAUSE | SyntaxKind::PATTERN_TYPE)
-                            }) {
-                                has_requires = true;
-                                has_any_contract = true;
-                            }
-                        }
-                    }
-                }
-
-                let span_text = node_source(&tree, node_id);
-                if let Some(abi_id) = abi_node {
-                    let abi_str = node_source(&tree, abi_id);
-                    let reason = format_scratch(alloc, format_args!("extern FFI function ({abi_str})"));
-                    audit.record(
-                        copy_text(fn_name, alloc), TcbEntryKind::ExternFfiFn, reason, span_text, node.start,
-                    );
-                }
-
-                let fn_has_trust = trust_reason.is_some();
-                if let Some(reason) = trust_reason {
-                    audit.record(
-                        copy_text(fn_name, alloc), TcbEntryKind::TrustedUnsafeFn, reason, span_text, node.start,
-                    );
-                } else if is_unsafe_fn && !has_requires {
-                    let reason = copy_text(
-                        "missing requires(..) contract or #[blaze::trust(unsafe, reason = \"..\")]",
-                        alloc,
-                    );
-                    audit.record(
-                        copy_text(fn_name, alloc), TcbEntryKind::UnprovenUnsafeFn, reason, span_text, node.start,
-                    );
-                }
-
-                if let Some(body_node) = body {
-                    let mut block_counter = 0usize;
-                    collect_tcb_unsafe_blocks_rec(
-                        &tree, body_node, None, &mut audit, fn_name, has_any_contract || fn_has_trust,
-                        &mut block_counter, 0,
-                    );
-                }
+            if let Some(body_node) = body {
+                let mut block_counter = 0usize;
+                collect_tcb_unsafe_blocks_rec(
+                    &tree, body_node, None, &mut audit, fn_name, has_any_contract || fn_has_trust,
+                    &mut block_counter, 0,
+                );
             }
-            proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
-            | proof_syntax!(patterns) | proof_syntax!(statements) | SyntaxKind::SELF_PARAM | SyntaxKind::PARAM
-            | SyntaxKind::REQUIRES_KW | SyntaxKind::ENSURES_KW | SyntaxKind::RECOMMENDS_KW
-            | SyntaxKind::DECREASES_KW | proof_syntax!(remaining) => {}
         }
     }
 }
@@ -8172,13 +8084,9 @@ fn with_verify_layout<'f, T>(
     select: impl FnOnce(&LayoutUnits<'_>) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     let erased = Erased::new(frame);
-    let mut layout =
-        Layout::new(start, erased.handle()).map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?;
+    let mut layout = Layout::new(start, erased.handle()).map_err(|e| CliError::layout(e, frame))?;
     for _ in 0..MAX_MANIFEST_PASSES {
-        let needs = match layout
-            .pass()
-            .map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?
-        {
+        let needs = match layout.pass().map_err(|e| CliError::layout(e, frame))? {
             LayoutPass::Need(needs) => needs,
             LayoutPass::Done(units) => return select(&units),
         };
@@ -8197,9 +8105,7 @@ fn with_verify_layout<'f, T>(
                         Err(e) if e.kind == FsKind::NotFound => None,
                         Err(e) => return Err(CliError::Fs(e)),
                     };
-                    layout
-                        .manifest(path.as_str(), text)
-                        .map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?;
+                    layout.manifest(path.as_str(), text).map_err(|e| CliError::layout(e, frame))?;
                 }
                 LayoutNeed::Listing(dir) => {
                     let entries = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
@@ -8346,7 +8252,7 @@ fn resolve_check_verify_scope<'a, 'f>(
                         }
                     }
                 }) {
-                    return Err(CliError::Program(crate::ManifestRefused::of(&e, frame)));
+                    return Err(CliError::Manifest(e));
                 }
             }
             Err(source) => return Err(CliError::Utf8 { what: "verification manifest is not UTF-8", source }),

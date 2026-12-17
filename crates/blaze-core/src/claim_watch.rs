@@ -28,7 +28,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::{DropWith, Erased, Vec, cap, replace_linear};
+use blaze_own::{Alloc, DropWith, Erased, cap, replace_linear};
 
 use crate::claim_table::{At, TaskId};
 
@@ -95,8 +95,15 @@ struct Watched {
     by: TaskId,
     kind: u16,
     since: Nanos,
-    /// Named as hung by a tick already.
-    named: bool,
+    report: Report,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Report {
+    Waiting,
+    /// Staged for this tick only. Recompute on retry if the tick is refused.
+    Due,
+    Named,
 }
 
 /// An index bucket holding no claim.
@@ -167,7 +174,7 @@ impl<A: Allocator> ClaimWatch<A> {
         }
         let entry = self.index.get_mut(bucket).ok_or(WatchError::Full { cap: self.cap, at })?;
         with alloc = self.alloc.handle() {
-            self.live.push(Watched { at, by, kind, since: now, named: false });
+            self.live.push(Watched { at, by, kind, since: now, report: Report::Waiting });
         }
         *entry = position;
         Ok(())
@@ -194,21 +201,29 @@ impl<A: Allocator> ClaimWatch<A> {
     /// Names each claim held at least its kind's deadline at `now` and not named before,
     /// appended to `out` sorted by (kind, slot). A refused tick (the clock before a claim's
     /// start, or no room in `out`) pushes and marks nothing.
-    pub fn tick<B: Allocator>(
+    pub fn tick(
         &mut self,
         now: Nanos,
         deadline_of: impl Fn(u16) -> Nanos,
-        out: &mut Vec<Hung, B>,
-    ) -> Result<(), WatchError> {
-        // First pass: the clock is checked against every claim and the findings are counted,
-        // so the room is taken before anything is marked.
+        out: &mut cap::Vec<Hung>,
+    ) -> Result<(), WatchError>
+    using alloc: Alloc<'_>
+    {
+        // A deadline function can consult mutable state. Stage each decision once so
+        // the commit cannot exceed the reservation or lose a report on allocation failure.
         let mut count: u32 = 0;
-        for w in self.live.iter() {
+        for w in self.live.iter_mut() {
             if now < w.since {
                 return Err(WatchError::ClockBack { at: w.at, since: w.since, now });
             }
-            if !w.named && now.0 - w.since.0 >= deadline_of(w.kind).0 {
+            if w.report == Report::Named {
+                continue;
+            }
+            if now.0 - w.since.0 >= deadline_of(w.kind).0 {
+                w.report = Report::Due;
                 count += 1;
+            } else {
+                w.report = Report::Waiting;
             }
         }
         if count == 0 {
@@ -218,11 +233,11 @@ impl<A: Allocator> ClaimWatch<A> {
         out.try_reserve(len).map_err(|_| WatchError::Memory { wanted: count })?;
         let start = out.len();
         for w in self.live.iter_mut() {
-            let held = Nanos(now.0 - w.since.0);
-            if !w.named && held.0 >= deadline_of(w.kind).0 {
-                w.named = true;
+            if w.report == Report::Due {
+                let held = Nanos(now.0 - w.since.0);
                 out.try_push(Hung { at: w.at, by: w.by, kind: w.kind, held })
                     .map_err(|_| WatchError::Memory { wanted: count })?;
+                w.report = Report::Named;
             }
         }
         out.get_mut(start..).ok_or(WatchError::Memory { wanted: count })?
@@ -313,9 +328,8 @@ mod tests {
     //! Run: `cargo test -p blaze-core claim_watch` (or blaze's). Every test prints nothing on a
     //! pass; cargo reports `test claim_watch::tests::<name> ... ok` for each of the three.
 
-    use blaze_own::testing::TestHeap;
-
-    use blaze_own::Vec;
+    use blaze_own::testing::{TestHeap, heap};
+    use blaze_own::{DropWith, LinearGuard, cap};
     use blaze_sim::{Broke, Config, check};
 
     use super::{ClaimWatch, Hung, Nanos, WatchError, WatchPlant};
@@ -340,10 +354,27 @@ mod tests {
         watch.claimed(b, TaskId(1), 0, Nanos(0)).expect("B claims");
         watch.published(a).expect("A publishes at 5 ms");
         [49 * MS, 50 * MS, 60 * MS].map(|now| {
-            let mut out: Vec<Hung, TestHeap> = Vec::new_in(TestHeap);
-            watch.tick(Nanos(now), deadline, &mut out).expect("a tick");
+            let alloc = heap().alloc();
+            let mut out = LinearGuard::new(cap::Vec::<Hung>::new(), |v| v.drop_with(alloc));
+            with alloc = alloc {
+                watch.tick(Nanos(now), deadline, &mut out).expect("a tick");
+            }
             out.as_slice().to_vec()
         })
+    }
+
+    #[test]
+    fn tick_commits_the_deadline_it_reserved_for() {
+        let mut watch = ClaimWatch::new_in(1, TestHeap).unwrap();
+        watch.claimed(At(0), TaskId(0), 0, Nanos(0)).unwrap();
+        let calls = core::cell::Cell::new(0u64);
+        let alloc = heap().alloc();
+        let mut out = LinearGuard::new(cap::Vec::<Hung>::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            watch.tick(Nanos(0), |_| Nanos(calls.replace(calls.get() + 1)), &mut out).unwrap();
+        }
+        assert_eq!(calls.get(), 1);
+        assert_eq!(out.len(), 1);
     }
 
     /// "claim_watch: 1 hung at 50 ms; plant caught" (the scenario half): nothing at 49 ms,
@@ -392,9 +423,9 @@ mod tests {
             let mut watch = ClaimWatch::new_in(cap, TestHeap).map_err(|e| Broke::Harness(format!("{e}")))?;
             let mut named = std::vec![false; plan.len()];
             for ms in 0..=130u64 {
-                for (i, &(at, kind, claim, _)) in plan.iter().enumerate() {
+                for (i, &(at, kind, claim, _)) in (0..owners).zip(&plan) {
                     if claim == ms {
-                        watch.claimed(at, TaskId(i as u32), kind, Nanos(ms * MS)).map_err(|e| Broke::Oracle(format!("claim: {e}")))?;
+                        watch.claimed(at, TaskId(i), kind, Nanos(ms * MS)).map_err(|e| Broke::Oracle(format!("claim: {e}")))?;
                     }
                 }
                 for &(at, kind, claim, publish) in plan.iter() {
@@ -409,16 +440,19 @@ mod tests {
                     continue;
                 }
                 let mut want: std::vec::Vec<Hung> = std::vec::Vec::new();
-                for (i, &(at, kind, claim, publish)) in plan.iter().enumerate() {
+                for (i, (&(at, kind, claim, publish), named)) in (0..owners).zip(plan.iter().zip(&mut named)) {
                     let live = claim <= ms && publish.map_or(true, |p| p > ms);
-                    if live && !named[i] && (ms - claim) * MS >= deadline(kind).0 {
-                        named[i] = true;
-                        want.push(Hung { at, by: TaskId(i as u32), kind, held: Nanos((ms - claim) * MS) });
+                    if live && !*named && (ms - claim) * MS >= deadline(kind).0 {
+                        *named = true;
+                        want.push(Hung { at, by: TaskId(i), kind, held: Nanos((ms - claim) * MS) });
                     }
                 }
                 want.sort_by_key(|h| (h.kind, h.at.0));
-                let mut out: Vec<Hung, TestHeap> = Vec::new_in(TestHeap);
-                watch.tick(Nanos(ms * MS), deadline, &mut out).map_err(|e| Broke::Oracle(format!("tick: {e}")))?;
+                let alloc = heap().alloc();
+                let mut out = LinearGuard::new(cap::Vec::<Hung>::new(), |v| v.drop_with(alloc));
+                with alloc = alloc {
+                    watch.tick(Nanos(ms * MS), deadline, &mut out).map_err(|e| Broke::Oracle(format!("tick: {e}")))?;
+                }
                 if !want.is_empty() {
                     tape.reached("a claim was named hung");
                 }

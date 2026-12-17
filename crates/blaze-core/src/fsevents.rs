@@ -1637,10 +1637,6 @@ fn tell_flushes<S: Tell>(shared: &Shared<S>, heard: &mut Heard) {
 /// back from a cursor: it writes its store on its own schedule, and nothing says when an event
 /// is in it.
 #[cfg(test)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "fseventsd's store has no event that says what it holds"
-)]
 pub(crate) fn fseventsd_keeps(long: Duration) {
     std::thread::sleep(long);
 }
@@ -1662,7 +1658,7 @@ mod tests {
     fn a_dead_owners_cookie_folder_is_swept_and_a_live_ones_kept() {
         let root = root("sweep");
         let area = root.join(COOKIE_AREA);
-        let pid = blaze_sys::posix::thread::getpid() as u32;
+        let pid = u32::try_from(blaze_sys::posix::thread::getpid()).unwrap();
         let Started::At(start) = started(pid) else { panic!("this process has no start") };
         let names = [
             (format!("{pid}-{start}-0"), true),
@@ -2052,9 +2048,7 @@ mod tests {
 
     // The journal's conformance suite (D167 part c, `conform.rs`): each case one
     // `JournalCase`, run on fseventsd itself (`real_resume`, a `process` test) and on the model
-    // of its store (`model_resume`, under the tape's choices and the planted bugs) by
-    // `journal_suite!`. Before 2026-11-20 the three real cases were tests of their own and the
-    // model drew its writes apart from them.
+    // of its store (`model_resume`, under the tape's choices and the planted bugs).
 
     /// What a case changes while the journal is stopped: a file written, or a folder made.
     #[derive(Clone, Copy, Debug)]
@@ -2140,32 +2134,52 @@ mod tests {
         );
     }
 
-    /// Declares each case twice: `<case>::model::kind_simulation` and
-    /// `<case>::fseventsd::kind_process`.
-    macro_rules! journal_suite {
-        ($($case:ident = $value:ident),* $(,)?) => {$(
-            mod $case {
-                blaze_sim::kind_test! {
-                    simulation fn model() {
-                        blaze_sim::check(blaze_sim::Config::cases(500), |tape| {
-                            super::model_resume(tape, &super::$value, super::ResumePlant::None)
-                        });
-                    }
-                }
-
-                blaze_sim::kind_test! {
-                    process fn fseventsd() {
-                        super::real_resume(&super::$value);
-                    }
-                }
-            }
-        )*};
+    fn check_resume(case: &JournalCase<'_>) {
+        blaze_sim::check(blaze_sim::Config::cases(500), |tape| {
+            model_resume(tape, case, ResumePlant::None)
+        });
     }
 
-    journal_suite! {
-        a_journal_resumed_with_nothing_changed_beneath_it_tells_nothing_from_before_its_place = STILL,
-        a_journal_resumes_from_its_cursor_with_what_changed_while_it_was_stopped = MOVED,
-        a_journal_resumed_after_a_sibling_was_made_tells_the_sibling_alone = SIBLING,
+    mod a_journal_resumed_with_nothing_changed_beneath_it_tells_nothing_from_before_its_place {
+        blaze_sim::kind_test! {
+            simulation fn model() {
+                super::check_resume(&super::STILL);
+            }
+        }
+
+        blaze_sim::kind_test! {
+            process fn fseventsd() {
+                super::real_resume(&super::STILL);
+            }
+        }
+    }
+
+    mod a_journal_resumes_from_its_cursor_with_what_changed_while_it_was_stopped {
+        blaze_sim::kind_test! {
+            simulation fn model() {
+                super::check_resume(&super::MOVED);
+            }
+        }
+
+        blaze_sim::kind_test! {
+            process fn fseventsd() {
+                super::real_resume(&super::MOVED);
+            }
+        }
+    }
+
+    mod a_journal_resumed_after_a_sibling_was_made_tells_the_sibling_alone {
+        blaze_sim::kind_test! {
+            simulation fn model() {
+                super::check_resume(&super::SIBLING);
+            }
+        }
+
+        blaze_sim::kind_test! {
+            process fn fseventsd() {
+                super::real_resume(&super::SIBLING);
+            }
+        }
     }
 
     fn event(cursor: Cursor) -> (u64, [u8; 16]) {
@@ -2228,7 +2242,7 @@ mod tests {
             ResumePlant::None | ResumePlant::Unfiltered | ResumePlant::CursorLags => events[cookie].0,
         };
         let holding = events.iter().position(|(it, _)| *it > place).unwrap_or(events.len());
-        let chunk = tape.below(holding as u64 + 1, "where the chunk holding the place starts") as usize;
+        let chunk = tape.index(holding + 1, "where the chunk holding the place starts");
         let told: BTreeSet<FileName> = events[chunk..]
             .iter()
             .filter(|(id, _)| plant == ResumePlant::Unfiltered || after_place(place, *id))
@@ -2257,10 +2271,10 @@ mod tests {
     /// after it. Run on the model alone (each real run waits on fseventsd's store, seconds),
     /// and on the same runner as the fixed cases.
     fn drawn_resume(tape: &blaze_sim::Tape, plant: ResumePlant) -> Result<(), blaze_sim::Broke> {
-        let writes = 1 + tape.below(12, "writes") as usize;
-        let seen = tape.below(writes as u64 + 1, "writes the command saw before its flush") as usize;
+        let writes = 1 + tape.index(12, "writes");
+        let seen = tape.index(writes + 1, "writes the command saw before its flush");
         let names: Vec<&'static str> =
-            (0..writes).map(|_| JUDGED[tape.below(JUDGED.len() as u64, "the file written") as usize]).collect();
+            (0..writes).map(|_| JUDGED[tape.index(JUDGED.len(), "the file written")]).collect();
         let changes: Vec<Change> = names[seen..].iter().copied().map(Change::Write).collect();
         let told: Vec<&str> =
             JUDGED.into_iter().filter(|it| it.starts_with("src/") && names[seen..].contains(it)).collect();
@@ -2308,7 +2322,7 @@ mod tests {
             Cursor::Sim { journal: 1, next: 0 },
         ];
         for (n, since) in cursors.into_iter().enumerate() {
-            let tag = Tag(10 + n as u64);
+            let tag = Tag(10 + crate::wide_len(n));
             let first = journal(&mut watch, &root, &dir, since, tag);
             watch.stop(|_| {});
             let first = first.expect("the first batch, at once");

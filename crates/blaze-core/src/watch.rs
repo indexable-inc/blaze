@@ -1334,14 +1334,14 @@ mod tests {
             let mut ours: Map<u32, Span, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             let mut theirs: Map<u32, String, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             for step in 0..4_000u32 {
-                let key = rng.below(64) as u32;
+                let key = u32::try_from(rng.below(64)).unwrap();
                 if rng.below(3) == 0 {
                     if let Some(span) = ours.remove(&key) {
                         strings.free(span);
                     }
                     theirs.remove(&key);
                 } else {
-                    let name = format!("dir/{step}/{}", "x".repeat(rng.below(40) as usize));
+                    let name = format!("dir/{step}/{}", "x".repeat(usize::try_from(rng.below(40)).unwrap()));
                     if let Some(span) = ours.insert(key, strings.push(&[], name.as_bytes()).unwrap()) {
                         strings.free(span);
                     }

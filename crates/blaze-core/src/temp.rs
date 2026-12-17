@@ -24,7 +24,6 @@ pub use given::platform;
 /// Ambient (rule 75): reads this process's environment from nowhere. The capability form is
 /// [`base_in`] of the `TMPDIR` its caller read from its `Env`. Deleted by batch P5-temp once
 /// its callers have moved.
-#[allow(clippy::disallowed_methods, reason = "the ambient form's one read of TMPDIR, kept until batch P5-temp")]
 pub fn base() -> PathBuf {
     #[cfg(unix)]
     {
