@@ -306,7 +306,7 @@ impl WhpxLinuxDriver {
                             if regs.pstate & 0x1f != 0 {
                                 return HvStepControl::Stop(-1);
                             }
-                            apply_el0_to_hv_regs(regs.as_ref(), hv_regs, EL1_STUB_GPA);
+                            apply_el0_to_hv_regs(&regs, hv_regs, EL1_STUB_GPA);
                             return HvStepControl::Continue;
                         }
                         // No live GPA remapping or address-space switch is installed.

@@ -5,8 +5,8 @@
 //! every question about positions goes through [`GraphicsScreen`], which the screen implements.
 //! Positions are plain rows and columns, so the storage is independent of how pages are kept.
 
-use blaze_own::cap::Vec;
-use blaze_own::{ABTreeMap, Alloc, AllocFailure, DropWith, LinearGuard};
+use blaze_own::cap::{BTreeMap, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 use core::ops::Bound::{Excluded, Unbounded};
 
 use super::command::{Delete, FreeImages};
@@ -295,8 +295,8 @@ pub struct ImageStorage<'a> {
     pub generation: Generation,
     pub(crate) next_image_id: u32,
     next_internal_placement_id: u32,
-    images: ABTreeMap<'a, u32, Image<'a>>,
-    placements: ABTreeMap<'a, PlacementKey, Placement>,
+    images: BTreeMap<u32, Image<'a>>,
+    placements: BTreeMap<PlacementKey, Placement>,
     /// A chunked transmission in progress (`m=1`).
     pub(crate) loading: Option<LoadingImage<'a>>,
     /// The media beyond direct this screen accepts.
@@ -304,6 +304,13 @@ pub struct ImageStorage<'a> {
     total_bytes: usize,
     total_limit: StorageLimit,
     alloc: Alloc<'a>,
+}
+
+impl Drop for ImageStorage<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.images, BTreeMap::new()).drop_with(self.alloc);
+        replace_linear(&mut self.placements, BTreeMap::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> ImageStorage<'a> {
@@ -315,8 +322,8 @@ impl<'a> ImageStorage<'a> {
             generation: Generation::default(),
             next_image_id: FIRST_IMPLICIT_ID,
             next_internal_placement_id: 0,
-            images: ABTreeMap::new_in(alloc),
-            placements: ABTreeMap::new_in(alloc),
+            images: BTreeMap::new(),
+            placements: BTreeMap::new(),
             loading: None,
             media,
             total_bytes: 0,
@@ -439,7 +446,9 @@ impl<'a> ImageStorage<'a> {
         if self.placements.len() >= MAX_RECORDS && !self.placements.contains_key(&key) {
             return Err(OutOfMemory);
         }
-        self.placements.try_insert(key, p).map_err(|r| OutOfMemory::from(r.why))?;
+        with alloc = self.alloc {
+            self.placements.try_insert(key, p).map_err(|r| OutOfMemory::from(r.why))?;
+        };
         if placement_id == 0 {
             self.next_internal_placement_id = key.id.wrapping_add(1);
         }
@@ -472,13 +481,15 @@ impl<'a> ImageStorage<'a> {
                 if free == FreeImages::Yes {
                     let placements = &self.placements;
                     let total = &mut self.total_bytes;
-                    self.images.retain(|id, img| {
-                        let used = image_used(placements, *id);
-                        if !used {
-                            *total -= img.data.len();
-                        }
-                        used
-                    });
+                    with alloc = self.alloc {
+                        self.images.retain(|id, img| {
+                            let used = image_used(placements, *id);
+                            if !used {
+                                *total -= img.data.len();
+                            }
+                            used
+                        });
+                    };
                 }
             }
             Delete::Id { free, image_id, placement_id } => {
@@ -562,11 +573,10 @@ impl<'a> ImageStorage<'a> {
         screen: &mut impl GraphicsScreen,
     ) {
         if placement_id == 0 {
-            let removed = remove_image_placements(&mut self.placements, image_id, screen, |_| true);
-            let _ = removed;
-        } else if let Some(p) =
+            remove_image_placements(&mut self.placements, self.alloc, image_id, screen, |_| true);
+        } else if let Some(p) = (with alloc = self.alloc {
             self.placements.remove(&PlacementKey::external(image_id, placement_id))
-        {
+        }) {
             if let Location::Pin(pin) = p.location {
                 screen.untrack(pin);
             }
@@ -580,7 +590,7 @@ impl<'a> ImageStorage<'a> {
         if image_used(&self.placements, image_id) {
             return;
         }
-        if let Some(img) = self.images.remove(&image_id) {
+        if let Some(img) = (with alloc = self.alloc { self.images.remove(&image_id) }) {
             self.total_bytes -= img.data.len();
         }
     }
@@ -612,9 +622,10 @@ impl<'a> ImageStorage<'a> {
         while let Some(id) = next {
             next = self.images.range((Excluded(id), Unbounded)).next().map(|(k, _)| *k);
             let Some(img) = self.images.get(&id) else { continue };
-            let removed = remove_image_placements(&mut self.placements, id, screen, |args| {
-                doomed(args.0, img, args.1, args.2)
-            });
+            let removed =
+                remove_image_placements(&mut self.placements, self.alloc, id, screen, |args| {
+                    doomed(args.0, img, args.1, args.2)
+                });
             if removed > 0 && free == FreeImages::Yes {
                 self.delete_if_unused(id);
             }
@@ -649,7 +660,9 @@ impl<'a> ImageStorage<'a> {
                 for img in self.images.values() {
                     if Some(img.id) != id && !img.data.is_empty() {
                         let used = image_used(&self.placements, img.id);
-                        items.push(Candidate { id: img.id, generation: img.generation, used });
+                        items
+                            .try_push(Candidate { id: img.id, generation: img.generation, used })
+                            .map_err(|r| r.why)?;
                     }
                 }
             }
@@ -661,14 +674,16 @@ impl<'a> ImageStorage<'a> {
         let generation = gens.next();
         if let Some(mut img) = incoming {
             img.generation = generation;
-            self.images.try_insert(img.id, img).map_err(|r| OutOfMemory::from(r.why))?;
+            with alloc = owner {
+                self.images.try_insert(img.id, img).map_err(|r| OutOfMemory::from(r.why))?;
+            };
         }
         for c in candidates.iter() {
             if retained <= budget {
                 break;
             }
-            remove_image_placements(&mut self.placements, c.id, screen, |_| true);
-            let img = self.images.remove(&c.id).ok_or(OutOfMemory)?;
+            remove_image_placements(&mut self.placements, owner, c.id, screen, |_| true);
+            let img = (with alloc = owner { self.images.remove(&c.id) }).ok_or(OutOfMemory)?;
             retained -= img.data.len();
         }
         self.total_bytes = retained + len;
@@ -679,7 +694,7 @@ impl<'a> ImageStorage<'a> {
 }
 
 /// Whether any placement shows this image.
-fn image_used(placements: &ABTreeMap<'_, PlacementKey, Placement>, image_id: u32) -> bool {
+fn image_used(placements: &BTreeMap<PlacementKey, Placement>, image_id: u32) -> bool {
     placements
         .range(PlacementKey::first_of(image_id)..)
         .next()
@@ -688,7 +703,8 @@ fn image_used(placements: &ABTreeMap<'_, PlacementKey, Placement>, image_id: u32
 
 /// Remove the placements of one image `doomed` names, untracking their pins; returns how many.
 fn remove_image_placements<S: GraphicsScreen>(
-    placements: &mut ABTreeMap<'_, PlacementKey, Placement>,
+    placements: &mut BTreeMap<PlacementKey, Placement>,
+    owner: Alloc<'_>,
     image_id: u32,
     screen: &mut S,
     mut doomed: impl FnMut((&S, &PlacementKey, &Placement)) -> bool,
@@ -708,7 +724,7 @@ fn remove_image_placements<S: GraphicsScreen>(
         }
         after = Some(key);
         if doomed((&*screen, &key, &p)) {
-            placements.remove(&key);
+            with alloc = owner { placements.remove(&key); };
             if let Location::Pin(pin) = p.location {
                 screen.untrack(pin);
             }

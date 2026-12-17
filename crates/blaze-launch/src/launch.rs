@@ -445,7 +445,9 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
                     value: bind.align,
                 });
             }
-            with alloc = self.alloc.handle() { self.scratch.push(slot.0); }
+            with alloc = self.alloc.handle() { self.scratch.try_push(slot.0) }.map_err(|_| Error::Config {
+                what: "cannot reserve staged slot numbers", value: u64::from(count),
+            })?;
             match self.area.plan(end, bind.len, bind.align) {
                 Some((_, after)) => end = after,
                 None => return Err(full(end, bind.len, bind.align)),
@@ -542,12 +544,42 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         let epoch = self.epoch.checked_add(1).ok_or(Error::Config {
             what: "no more publication epochs", value: self.epoch,
         })?;
-        let staged = self.take_staged(txn)?;
+        // Keep the transaction staged until all retirement storage is ready. A
+        // refusal must precede the first store and leave the edit retryable.
+        let staged = self.staged.as_ref().filter(|it| it.txn == txn)
+            .ok_or(Error::NotStaged { asked: txn, open: self.staged() })?;
         let first = crate::index(staged.first);
         let declared = self.declared();
         let bodies = self.bodies.get_mut(first..).ok_or(Error::Config {
             what: "missing staged bodies", value: u64::from(staged.first),
         })?;
+        let mut batch = Batch {
+            alloc: *self.alloc.inner(),
+            stamp: epoch,
+            bodies: Vec::new(),
+            gate: staged.gate,
+            waiting: Vec::new(),
+        };
+        with alloc = self.alloc.handle() {
+            for body in bodies.iter() {
+                let slot = self.slots.get(crate::index(body.slot.0))
+                    .ok_or(Error::NoSlot { slot: body.slot, declared })?;
+                if let Some(old) = *slot {
+                    batch.bodies.try_push(old).map_err(|_| Error::Config {
+                        what: "cannot reserve retired bodies", value: u64::from(staged.count),
+                    })?;
+                }
+            }
+            if batch.gate.is_some() || !batch.bodies.is_empty() {
+                batch.waiting.try_extend_from_iter(self.threads.iter().map(|it| it.thread))
+                    .map_err(|_| Error::Config {
+                        what: "cannot reserve retirement waiters", value: crate::wide(self.threads.len()),
+                    })?;
+                self.batches.try_reserve(1).map_err(|_| Error::Config {
+                    what: "cannot reserve retirement batch", value: epoch,
+                })?;
+            }
+        }
         let epoch_first = self.plant.has(LaunchPlant::EpochFirst);
         if epoch_first {
             out.push(Write::Epoch { epoch });
@@ -566,21 +598,13 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             out.push(Write::Epoch { epoch });
         }
 
-        let mut batch = Batch {
-            alloc: *self.alloc.inner(),
-            stamp: epoch,
-            bodies: Vec::new(),
-            gate: staged.gate,
-            waiting: Vec::new(),
-        };
         // The staged suffix ends at the checked body count. An old body always
         // precedes that suffix, so it is safe to retire the batch in a second pass.
         let mut unlinked = u32::from(batch.gate.is_some());
         for (new, body) in (staged.first..u32::MAX).zip(bodies.iter_mut()) {
             let slot = self.slots.get_mut(crate::index(body.slot.0))
                 .ok_or(Error::NoSlot { slot: body.slot, declared })?;
-            if let Some(old) = slot.replace(new) {
-                with alloc = self.alloc.handle() { batch.bodies.push(old); }
+            if slot.replace(new).is_some() {
                 // Every replacement needs both an old and a new body, so even
                 // with the gate the count fits the u32 body table limit.
                 unlinked += 1;
@@ -594,10 +618,10 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             })?;
             body.life = Life::Retired;
         }
+        self.staged = None;
         self.epoch = epoch;
         if unlinked > 0 {
             with alloc = self.alloc.handle() {
-                batch.waiting.extend_from_iter(self.threads.iter().map(|it| it.thread));
                 self.batches.push(batch);
             }
         }
@@ -636,7 +660,15 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             });
         }
         with alloc = self.alloc.handle() {
-            self.threads.push(Known { thread, seen: epoch });
+            // Reserve every affected batch before registering the thread in any of them.
+            for batch in self.batches.iter_mut().filter(|it| it.stamp > epoch) {
+                batch.waiting.try_reserve(1).map_err(|_| Error::Config {
+                    what: "cannot add retirement waiter", value: batch.stamp,
+                })?;
+            }
+            self.threads.try_push(Known { thread, seen: epoch }).map_err(|_| Error::Config {
+                what: "cannot register thread", value: thread.0,
+            })?;
             for batch in self.batches.iter_mut().filter(|it| it.stamp > epoch) {
                 batch.waiting.push(thread);
             }
@@ -692,16 +724,21 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         // An older report than the thread's last is still true (what a thread cleared stays
         // cleared), so reports are taken in any order: a scan from outside may overtake a
         // report the thread left at a safepoint.
+        if complete {
+            self.locations.clear();
+            with alloc = self.alloc.handle() { self.locations.try_reserve(frames.len()) }
+                .map_err(|_| Error::Config {
+                    what: "cannot reserve reported frame locations", value: crate::wide(frames.len()),
+                })?;
+        }
         known.seen = known.seen.max(epoch);
         if !complete {
             return Ok(());
         }
         // Normalise (start, end] return addresses to [start, end) PC membership.
         // A return to zero cannot be inside any range.
-        self.locations.clear();
         let as_pc = self.plant.has(LaunchPlant::ReturnAtEnd);
         with alloc = self.alloc.handle() {
-            self.locations.reserve(frames.len());
             for frame in frames {
                 match frame.kind {
                     FrameKind::Return if !as_pc => {

@@ -613,7 +613,8 @@ impl fmt::Display for ImageError<'_> {
             ImageError::TlsAccessOwn { of } => write!(f, "`{of}`: a thread-local access of its own bytes"),
             ImageError::Unwind { of, why } => write!(f, "`{of}`: its unwind entry: {why}"),
             ImageError::NotGiven { id } => {
-                write!(f, "record {} is named and was not given", blaze_hex::Hex(&id.0[..4]))
+                let [a, b, c, d, ..] = id.0;
+                write!(f, "record {} is named and was not given", blaze_hex::Hex(&[a, b, c, d]))
             }
             ImageError::Page { page } => write!(f, "a page of {page} bytes is no power of two"),
             ImageError::Mapping { base, page, len } => {

@@ -132,7 +132,10 @@ impl Regs {
     pub fn sp(&self) -> u64 {
         match self {
             Regs::Arm64(a) => a.sp,
-            Regs::X86_64(x) => x.gpr[4],
+            Regs::X86_64(x) => {
+                let [_, _, _, _, rsp, ..] = x.gpr;
+                rsp
+            }
         }
     }
 }

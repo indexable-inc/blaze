@@ -14,117 +14,95 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_ids::ContentId;
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 /// The layout word of a read-list: `bzrecl`, then the layout's number in two digits. A change
 /// to the bytes above takes the next number; [`ListRef::open`] refuses every other word.
 pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzrecl01");
 
 const HEAD: usize = 8 + 32 + 4 + 4;
-const NOTE_LEN_AT: usize = 8 + 32;
-const COUNT_AT: usize = 8 + 32 + 4;
 
-/// Appends to `out` the read-list of `base` whose reads are named `reads`, in that order.
-/// If a length or count exceeds u32 or allocation fails, the appended bytes are
-/// shorter than a header, so [`ListRef::open`] refuses them with [`ListError::Short`].
-pub fn write_list<A: Allocator, R: AsRef<[u8]>>(
-    out: &mut OwnVec<u8, A>,
+/// Why a read-list could not be appended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    Allocation(AllocFailure),
+    NoteTooLong,
+    NameTooLong,
+    TooManyReads,
+}
+
+/// Append a read-list in iteration order. On error the original bytes are unchanged.
+pub fn write_list<R: AsRef<[u8]>>(
+    out: &mut Vec<u8>,
     base: &ContentId,
     note: &[u8],
     reads: impl IntoIterator<Item = R>,
-) {
-    append_list(out, base, |out| {
-        u32::try_from(note.len()).is_ok() && out.try_extend_from_slice(note).is_ok()
-    }, reads);
+) -> Result<(), WriteError> using alloc: Alloc<'_> {
+    write_list_with(out, base, |append| append(note), reads)
 }
 
-/// As [`write_list`], for a note that is not bytes yet: `note` appends it to `out` (and does
-/// nothing else to `out`), so it is encoded once, in place.
-/// The same failure convention as [`write_list`] applies if the note truncates the header.
-pub fn write_list_with<A: Allocator, R: AsRef<[u8]>>(
-    out: &mut OwnVec<u8, A>,
+/// Encode a note directly into the list. The callback can append chunks but
+/// cannot overwrite the caller's prefix or the header. The first failed append
+/// aborts the list even if the callback returns success.
+pub fn write_list_with<R: AsRef<[u8]>>(
+    out: &mut Vec<u8>,
     base: &ContentId,
-    note: impl FnOnce(&mut OwnVec<u8, A>),
+    note: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), WriteError>) -> Result<(), WriteError>,
     reads: impl IntoIterator<Item = R>,
-) {
-    append_list(out, base, |out| {
-        note(out);
-        true
-    }, reads);
-}
-
-fn append_list<A: Allocator, R: AsRef<[u8]>>(
-    out: &mut OwnVec<u8, A>,
-    base: &ContentId,
-    note: impl FnOnce(&mut OwnVec<u8, A>) -> bool,
-    reads: impl IntoIterator<Item = R>,
-) {
+) -> Result<(), WriteError> using alloc: Alloc<'_> {
     let start = out.len();
-    // Publish the layout word only after the last name fits. Leave a short
-    // suffix on failure so a previous complete list cannot stand for this one.
-    if out.try_extend_from_slice(&[0; HEAD]).is_err() {
-        return;
-    }
-    let body = out.len();
-    let short = start + 1; // the placeholder already occupies HEAD bytes
-    if !note(out) {
-        out.truncate(short);
-        return;
-    }
-    let Some(len) = out.len().checked_sub(body) else {
-        out.truncate(short);
-        return;
-    };
-    let Ok(note_len) = u32::try_from(len) else {
-        out.truncate(short);
-        return;
-    };
-    let mut count = 0_u32;
-    for read in reads {
-        let read = read.as_ref();
-        let (Some(next), Ok(len)) = (count.checked_add(1), u32::try_from(read.len())) else {
-            out.truncate(short);
-            return;
-        };
-        if out.try_extend_from_slice(&len.to_le_bytes()).is_err()
-            || out.try_extend_from_slice(read).is_err()
-        {
-            out.truncate(short);
-            return;
+    let result = (|| {
+        out.try_extend_from_slice(&[0; HEAD]).map_err(WriteError::Allocation)?;
+        let mut note_len = Ok(0_u32);
+        let encoded = note(&mut |chunk| {
+            note_len = note_len.and_then(|written| {
+                let len = u32::try_from(chunk.len()).map_err(|_| WriteError::NoteTooLong)?;
+                let next = written.checked_add(len).ok_or(WriteError::NoteTooLong)?;
+                out.try_extend_from_slice(chunk).map_err(WriteError::Allocation)?;
+                Ok(next)
+            });
+            note_len.map(|_| ())
+        });
+        let note_len = note_len?;
+        encoded?;
+        let mut count = 0_u32;
+        for read in reads {
+            let read = read.as_ref();
+            count = count.checked_add(1).ok_or(WriteError::TooManyReads)?;
+            let len = u32::try_from(read.len()).map_err(|_| WriteError::NameTooLong)?;
+            out.try_extend_from_slice(&len.to_le_bytes()).map_err(WriteError::Allocation)?;
+            out.try_extend_from_slice(read).map_err(WriteError::Allocation)?;
         }
-        count = next;
+        // Only appends are possible after reserving the complete header.
+        for (dst, byte) in out.iter_mut().skip(start).zip(header(base, note_len, count)) {
+            *dst = byte;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        out.truncate(start);
     }
-    let mut bytes = empty_list(base);
-    let Some(length) = bytes.get_mut(NOTE_LEN_AT..COUNT_AT) else {
-        out.truncate(short);
-        return;
-    };
-    length.copy_from_slice(&note_len.to_le_bytes());
-    let Some(read_count) = bytes.get_mut(COUNT_AT..) else {
-        out.truncate(short);
-        return;
-    };
-    read_count.copy_from_slice(&count.to_le_bytes());
-    if let Some(header) = out.as_mut_slice().get_mut(start..body) {
-        header.copy_from_slice(&bytes);
-    } else {
-        out.truncate(short);
-    }
+    result
 }
 
-/// The read-list of `base` with no note and no reads, as [`write_list`] writes it. Its bytes
-/// are known from the base alone, so a filer whose work reads nothing keys its answer by them
-/// ([`crate::AnswerKey`]) without filing a list or allocating one: one probe, and the answer a
-/// lookup of the same list filed would find.
-pub fn empty_list(base: &ContentId) -> [u8; HEAD] {
+fn header(base: &ContentId, note_len: u32, count: u32) -> [u8; HEAD] {
+    let bytes = LAYOUT.to_le_bytes().into_iter()
+        .chain(base.0)
+        .chain(note_len.to_le_bytes())
+        .chain(count.to_le_bytes());
     let mut out = [0; HEAD];
-    out[..8].copy_from_slice(&LAYOUT.to_le_bytes());
-    out[8..NOTE_LEN_AT].copy_from_slice(&base.0);
+    for (dst, byte) in out.iter_mut().zip(bytes) {
+        *dst = byte;
+    }
     out
+}
+
+/// The read-list of `base` with no note and no reads, as [`write_list`] writes it.
+pub fn empty_list(base: &ContentId) -> [u8; HEAD] {
+    header(base, 0, 0)
 }
 
 /// Why bytes are not a read-list of the base asked for.
@@ -145,14 +123,14 @@ impl fmt::Display for ListError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ListError::Layout(found) => {
-                let word = found.to_le_bytes();
-                let ours = LAYOUT.to_le_bytes();
-                match word[..6] == ours[..6] && word[6].is_ascii_digit() && word[7].is_ascii_digit()
+                let [_, _, _, _, _, _, major, minor] = found.to_le_bytes();
+                let [_, _, _, _, _, _, ours_major, ours_minor] = LAYOUT.to_le_bytes();
+                match found.to_le_bytes().starts_with(b"bzrecl") && major.is_ascii_digit() && minor.is_ascii_digit()
                 {
                     true => write!(
                         f,
                         "a read-list of layout {}{}, where this blaze reads layout {}{}",
-                        char::from(word[6]), char::from(word[7]), char::from(ours[6]), char::from(ours[7]),
+                        char::from(major), char::from(minor), char::from(ours_major), char::from(ours_minor),
                     ),
                     false => write!(f, "not a read-list: its layout word is {found:#018x}"),
                 }

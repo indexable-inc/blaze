@@ -1,7 +1,8 @@
 //! The registered glyphs (ghostty's apc/glyph/Glossary.zig): private-use code points to
 //! outlines, at most [`MAX_ENTRIES`], the oldest registration evicted first.
 
-use blaze_own::{ABTreeMap, Alloc};
+use blaze_own::{Alloc, DropWith, cap::BTreeMap, replace_linear};
+use core::fmt;
 
 use super::glyf::Outline;
 use super::request::{Horizontal, PayloadError, Register, Size, Vertical, Width};
@@ -145,21 +146,46 @@ pub enum GlossaryError {
 }
 
 /// The registered glyphs, oldest first.
-#[derive(Debug)]
 pub struct Glossary<'a> {
     /// Code point to (registration stamp, entry).
-    entries: ABTreeMap<'a, u32, (u64, Entry<'a>)>,
+    entries: BTreeMap<u32, (u64, Entry<'a>)>,
     /// Registration stamp to code point: the eviction order.
-    order: ABTreeMap<'a, u64, u32>,
+    order: BTreeMap<u64, u32>,
+    alloc: Alloc<'a>,
     next_stamp: u64,
     outline_bytes: usize,
+}
+
+impl fmt::Debug for Glossary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Map<'m, K, V>(&'m BTreeMap<K, V>);
+        impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Map<'_, K, V> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_map().entries(self.0.iter()).finish()
+            }
+        }
+        f.debug_struct("Glossary")
+            .field("entries", &Map(&self.entries))
+            .field("order", &Map(&self.order))
+            .field("next_stamp", &self.next_stamp)
+            .field("outline_bytes", &self.outline_bytes)
+            .finish()
+    }
+}
+
+impl Drop for Glossary<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, BTreeMap::new()).drop_with(self.alloc);
+        replace_linear(&mut self.order, BTreeMap::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> Glossary<'a> {
     pub fn new(alloc: Alloc<'a>) -> Glossary<'a> {
         Glossary {
-            entries: ABTreeMap::new_in(alloc),
-            order: ABTreeMap::new_in(alloc),
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+            alloc,
             next_stamp: 0,
             outline_bytes: 0,
         }
@@ -186,25 +212,27 @@ impl<'a> Glossary<'a> {
         }
         let stamp = self.next_stamp;
         let next = stamp.checked_add(1).ok_or(GlossaryError::OutOfMemory)?;
-        self.order.try_insert(stamp, cp).map_err(|_| GlossaryError::OutOfMemory)?;
-        match self.entries.try_insert(cp, (stamp, entry)) {
-            Ok(None) => {}
-            Ok(Some((old, replaced))) => {
-                self.outline_bytes -= replaced.outline_bytes();
-                self.order.remove(&old);
+        with alloc = self.alloc {
+            self.order.try_insert(stamp, cp).map_err(|_| GlossaryError::OutOfMemory)?;
+            match self.entries.try_insert(cp, (stamp, entry)) {
+                Ok(None) => {}
+                Ok(Some((old, replaced))) => {
+                    self.outline_bytes -= replaced.outline_bytes();
+                    self.order.remove(&old);
+                }
+                Err(_) => {
+                    self.order.remove(&stamp);
+                    return Err(GlossaryError::OutOfMemory);
+                }
             }
-            Err(_) => {
-                self.order.remove(&stamp);
-                return Err(GlossaryError::OutOfMemory);
+            self.next_stamp = next;
+            self.outline_bytes += bytes;
+            while self.entries.len() > MAX_ENTRIES || self.outline_bytes > budget {
+                let (_, oldest) = self.order.pop_first().ok_or(GlossaryError::OutOfMemory)?;
+                let (_, removed) = self.entries.remove(&oldest).ok_or(GlossaryError::OutOfMemory)?;
+                self.outline_bytes -= removed.outline_bytes();
             }
-        }
-        self.next_stamp = next;
-        self.outline_bytes += bytes;
-        while self.entries.len() > MAX_ENTRIES || self.outline_bytes > budget {
-            let (_, oldest) = self.order.pop_first().ok_or(GlossaryError::OutOfMemory)?;
-            let (_, removed) = self.entries.remove(&oldest).ok_or(GlossaryError::OutOfMemory)?;
-            self.outline_bytes -= removed.outline_bytes();
-        }
+        };
         Ok(())
     }
 
@@ -213,17 +241,21 @@ impl<'a> Glossary<'a> {
         if !is_private_use(cp) {
             return Err(GlossaryError::OutOfNamespace);
         }
-        if let Some((stamp, entry)) = self.entries.remove(&cp) {
-            self.outline_bytes -= entry.outline_bytes();
-            self.order.remove(&stamp);
-        }
+        with alloc = self.alloc {
+            if let Some((stamp, entry)) = self.entries.remove(&cp) {
+                self.outline_bytes -= entry.outline_bytes();
+                self.order.remove(&stamp);
+            }
+        };
         Ok(())
     }
 
     /// Remove every glyph (`clearAndFree`).
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        with alloc = self.alloc {
+            self.entries.clear();
+            self.order.clear();
+        };
         self.outline_bytes = 0;
         self.next_stamp = 0;
     }

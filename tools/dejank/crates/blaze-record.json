@@ -52,6 +52,19 @@
       "summary": "Audit record and read-list errors.",
       "mechanism": "Error::Store retains the cause, operation and key. Error::List carries the slot and ListError. ListRef::open returns ListError::Short on length conversion failure. The writers return unit and leave a short suffix on length overflow.",
       "files": []
+    },
+    {
+      "lane": "H406",
+      "severity": "P1",
+      "summary": "Make list encoding and placement allocation failures explicit.",
+      "mechanism": "write_list and write_list_with take caller-owned cap::Vec buffers and return WriteError on allocation or wire overflow. The append-only note callback cannot mutate the prefix. The first failed chunk rolls back the entire append even if the callback reports success. Filing::place reserves before put and propagates Error::Placement. Tests guard buffers and cover rollback, ignored chunk failure and placement refusal.",
+      "files": [
+        "crates/blaze-record/src/chain.rs",
+        "crates/blaze-record/src/keys.rs",
+        "crates/blaze-record/src/lib.rs",
+        "crates/blaze-record/src/list.rs",
+        "crates/blaze-record/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -67,6 +80,7 @@
     "H264 static audit. Reviewed all five source files against origin/main, including ContentId, Hasher, allocator-backed vector operations, the test heap and SplitMix64. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran.",
     "H289 static audit. Verified bzrecl01 read lists, 48-byte header, 32-byte base, LE u32 note length, count and name lengths, bounds and exact consumption. Distinct from tier bzcode10, format BZWC01 and launch record layout 1. No competing peer codec found. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
     "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran.",
-    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Move the private filing table to cap::Vec. No compilation, lint execution or tests ran."
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Move the private filing table to cap::Vec. No compilation, lint execution or tests ran.",
+    "H406 static audit. Repository search found only internal writer and Filing callers. The blaze-build-script reference in crates/blaze-build-script/src/host_tools.rs is documentation. Header fields and answer key lengths retain little-endian encoding without unchecked indexing. No builds or tests ran."
   ]
 }

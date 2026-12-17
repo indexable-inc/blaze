@@ -176,9 +176,39 @@
       "files": [
         "crates/blaze-vt/src/input/function_keys.rs"
       ]
+    },
+    {
+      "lane": "H406",
+      "severity": "P1",
+      "summary": "Port reply::Out and all 20 reply encoders to a borrowed cap::Vec destination. Remove stored allocators from the page deque and Kitty maps.",
+      "mechanism": "Out::new borrows the caller's cap::Vec and allocator for one transactional reply. The terminal privately targets its host-owned reply queue without copying. Tests release cap buffers through LinearGuard. PageList uses cap::VecDeque, and ImageStorage and Glossary use four cap::BTreeMaps. Each owner releases its containers with replace_linear and drop_with. Kitty glyph and image decoding scope allocator access to fallible cap operations without using alloc declarations.",
+      "files": [
+        "crates/blaze-vt/src/kitty/glyph/glossary.rs",
+        "crates/blaze-vt/src/kitty/glyph/glyf.rs",
+        "crates/blaze-vt/src/kitty/image.rs",
+        "crates/blaze-vt/src/kitty/storage.rs",
+        "crates/blaze-vt/src/page.rs",
+        "crates/blaze-vt/src/reply.rs",
+        "crates/blaze-vt/src/reply/tests.rs",
+        "crates/blaze-vt/src/terminal/dispatch.rs",
+        "crates/blaze-vt/src/terminal/mod.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "H406 retained Terminal::take_replies returning blaze_own::Vec<u8, Alloc> for zero-copy ownership transfer.",
+      "files": ["crates/blaze-vt/src/terminal/mod.rs", "crates/blaze-vt/src/reply.rs"],
+      "blocked_by": "harness-vt (crates/harness/harness-vt/src/lib.rs) and blaze-shell (crates/blaze-shell/src/main.rs) call Terminal::take_replies."
+    },
+    {
+      "severity": "P2",
+      "summary": "H406 retained VtSnapshot<A> and its primary_vt, alt_vt, primary_soft_wraps and alt_soft_wraps vectors across snapshot::capture and Terminal::snapshot_vt.",
+      "files": ["crates/blaze-vt/src/snapshot.rs", "crates/blaze-vt/src/terminal/mod.rs"],
+      "blocked_by": "harness-vt (crates/harness/harness-vt/src/lib.rs) calls Terminal::snapshot_vt in vt_snapshot_in, moves primary_vt out as blaze_own::Vec and appends alt_vt."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -193,6 +223,8 @@
     "H264 reviewed all 60 Rust files against origin/main. No signature mismatches found in blaze-own, blaze-unicode, blaze-deflate, blaze-base64, blaze-hash, blaze-hex or blaze-sim, including test-only APIs. Static verification only. No public API changes.",
     "H289 static audit. Checked primary and alternate snapshot streams, 64 MiB per stream, 4-bit row metadata, padding, modes and truncation. No shared launcher frame. Current mblaze supports repeat_n. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
     "H320 reviewed all 42 production Rust files. Allocation caps, deterministic ordering, no_std, forbid(unsafe_code) and public signatures are preserved. No explicit panic sites, unchecked input indexing, partial_cmp unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No builds or tests ran.",
-    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate terminal and screen storage and replace silent casts. No compilation, lint execution or tests ran."
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate terminal and screen storage and replace silent casts. No compilation, lint execution or tests ran.",
+    "H406 repository-wide source search found no external reply encoder calls. Snapshot and host reply transfers require a coordinated port. No blaze-std dependency. Static review only, no compilation or tests.",
+    "H406 retains scoped with alloc bindings for cap growth and map mutation. crates/parser/src/tests/regions_using.rs covers with_expr_bare_and_paren_forms under Edition::CURRENT, which crates/edition/src/lib.rs defines as Edition2024. crates/blaze-own/src/cap.rs requires the capability and provides no explicit try_push_in or try_extend_from_slice_in methods. Both reply destinations truncate to the starting length on allocation refusal."
   ]
 }

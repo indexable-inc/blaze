@@ -152,7 +152,8 @@ fn intern(
     entries: &mut CapVec<Entry>,
     slots: &mut CapVec<usize>,
     entry: Entry,
-) -> Result<usize, PlaceError> using alloc: Alloc<'_> {
+    handle: Alloc<'_>,
+) -> Result<usize, PlaceError> {
     const TINY: usize = 8;
     let invalid_slot = PlaceError { at: None, what: "invalid pool hash table", value: entry.at };
     let next = entries.len();
@@ -161,7 +162,8 @@ fn intern(
             return Ok(i);
         }
         if next < TINY {
-            entries.try_push(entry).map_err(|failure| pool_allocation(failure.why))?;
+            with alloc = handle { entries.try_push(entry) }
+                .map_err(|failure| pool_allocation(failure.why))?;
             return Ok(next);
         }
     }
@@ -171,9 +173,11 @@ fn intern(
             what: "pool hash table size overflow",
             value: crate::wide(next),
         })?;
-        slots.try_reserve_exact(capacity - slots.len()).map_err(pool_allocation)?;
-        slots.clear();
-        slots.resize(capacity, NO_ENTRY);
+        with alloc = handle {
+            slots.try_reserve_exact(capacity - slots.len()).map_err(pool_allocation)?;
+            slots.clear();
+            slots.resize(capacity, NO_ENTRY);
+        }
         for (i, e) in entries.iter().enumerate() {
             let slot = bucket(entries, slots, e.through, e.to);
             *slots.get_mut(slot).ok_or(invalid_slot)? = i;
@@ -182,7 +186,8 @@ fn intern(
     let slot = bucket(entries, slots, entry.through, entry.to);
     let index = slots.get_mut(slot).ok_or(invalid_slot)?;
     if *index == NO_ENTRY {
-        entries.try_push(entry).map_err(|failure| pool_allocation(failure.why))?;
+        with alloc = handle { entries.try_push(entry) }
+            .map_err(|failure| pool_allocation(failure.why))?;
         *index = next;
     }
     Ok(*index)
@@ -252,7 +257,7 @@ pub fn pool<A: Allocator + Clone>(record: &Record<'_>, alloc: A) -> Result<Pool<
             }
             let entry = Entry { through, to: fixup.to, at: pool.len };
             let next = pool.entries.len();
-            let index = intern(&mut pool.entries, &mut slots, entry)?;
+            let index = intern(&mut pool.entries, &mut slots, entry, handle)?;
             if index == next {
                 pool.len = pool.len.checked_add(entry.width()).ok_or_else(|| {
                     refuse(&fixup, "pool extends past the address space", pool.len)
@@ -661,10 +666,8 @@ mod tests {
         for n in [8, 9] {
             for (i, &(through, to)) in keys[..n].iter().enumerate() {
                 let entry = Entry { through, to, at: entries.len() as u64 };
-                with alloc = alloc {
-                    assert_eq!(intern(&mut entries, &mut slots, entry), Ok(i));
-                    assert_eq!(intern(&mut entries, &mut slots, entry), Ok(i));
-                }
+                assert_eq!(intern(&mut entries, &mut slots, entry, alloc), Ok(i));
+                assert_eq!(intern(&mut entries, &mut slots, entry, alloc), Ok(i));
             }
             assert_eq!(slots.is_empty(), n == 8);
             assert_eq!(entries.len(), n);
@@ -680,15 +683,15 @@ mod tests {
         let bytes = [0; N * 8];
         let places = [Place::Static; N];
         let target = |i: usize| (i * 73 + 19) % N;
-        let mut fixups = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-        for (ordinal, i) in (0..N).chain((0..N).rev()).enumerate() {
-            fixups.push(Fixup {
+        let fixups: [Fixup; N * 2] = core::array::from_fn(|ordinal| {
+            let i = ordinal.min(2 * N - 1 - ordinal);
+            Fixup {
                 at: (ordinal * 4) as u32,
                 kind: Kind::GotPcRel32,
                 to: To::Place(target(i) as u32),
                 addend: -4,
-            });
-        }
+            }
+        });
         let record = Record {
             arch: Arch::X86_64,
             what: What::Code,
@@ -701,16 +704,17 @@ mod tests {
             unwind: None,
             name: "large_pool",
         };
-        let mut layout = pool(&record, blaze_own::testing::heap().alloc()).expect("layout");
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut layout = pool(&record, alloc).expect("layout");
         assert_eq!(layout.entries.len(), N);
         assert_eq!(layout.len, (N * 16) as u64);
         let bounds: [Bound; N] = core::array::from_fn(|i| Bound::At(0x1000 + i as u64));
-        let mut out = blaze_own::Vec::<u8, _>::new_in(blaze_own::testing::heap().alloc());
+        let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
         layout.len += 8;
-        assert!(place(&record, &layout, 0x8000, &bounds, &[], &mut out).is_err());
+        assert!(place(&record, &layout, 0x8000, &bounds, &[], &mut (&mut *out, alloc)).is_err());
         assert!(out.is_empty());
         layout.len -= 8;
-        place(&record, &layout, 0x8000, &bounds, &[], &mut out).expect("placement");
+        place(&record, &layout, 0x8000, &bounds, &[], &mut (&mut *out, alloc)).expect("placement");
         for i in 0..N {
             let cell = bytes.len() + i * 8;
             assert_eq!(layout.entries[i].to, To::Place(target(i) as u32));

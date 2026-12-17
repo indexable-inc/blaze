@@ -57,6 +57,15 @@
       "summary": "Audit unwind decoding and encoding errors.",
       "mechanism": "LEB128 and offset failures map to the public UnwindInfoError variants with the affected address. The encoder propagates reservation failures through BadFde.",
       "files": []
+    },
+    {
+      "lane": "H406",
+      "severity": "P1",
+      "summary": "Make the Mach-O byte append fallible.",
+      "mechanism": "unwind_info accepts cap::Vec and an explicit allocator, reserves the measured size once, and separates allocation and malformed index failures in AppendError. Share emission with write_unwind_info. The refusal test compares the full existing prefix after a refused growth and after invalid input.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -72,6 +81,7 @@
     "H264 static audit. Reviewed the full source file against origin/main, including both LEB128 readers, allocator-backed vector operations and the test heap. No workspace signature mismatches or listed Stage-0 constructs remain. No builds or tests ran.",
     "H289 static audit. Verified export ELF .eh_frame_hdr bytes 01 1b 03 3b, LE 12 + 8n bytes, PC-relative pointer and sorted data-relative pairs. Shared Mach-O v1 writer uses 28-byte header, page kind 2, 511 entries per 4096-byte page and at most three personalities. Current mblaze resolves as_chunks_mut. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
     "H320 static audit of all six safe-by-default rules. Reviewed the full production module. Preserved no_std, explicit allocation and the public API. No builds or tests ran.",
-    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Make Mach-O and ELF size and offset conversions explicit. No compilation, lint execution or tests ran."
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Make Mach-O and ELF size and offset conversions explicit. No compilation, lint execution or tests ran.",
+    "H406 static audit. No external unwind_info calls found. blaze-native re-exports this crate. Its crates/blaze-native/src/layout.rs calls eh_frame_hdr with a caller-owned cap::Vec. The existing allocator effect on that external signature is preserved. The word callback signature is also unchanged. No builds or tests ran."
   ]
 }

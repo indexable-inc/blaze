@@ -53,6 +53,17 @@
       "summary": "Audit replay error propagation.",
       "mechanism": "The engine and adapters use ? on goto_applied, goto_seq and record before let _ discards the successful value. Decode failures retain the public ReplayError variants.",
       "files": []
+    },
+    {
+      "lane": "H406",
+      "severity": "P2",
+      "summary": "Remove direct indexing from replay serialization and hex formatting.",
+      "mechanism": "Serialize the fixed-width header and signing message in wire order with bounded iterators. Destructure hex pairs and take at most eight bytes for event, timeline and watch prefixes. Add coverage for the signing layout and payload preview.",
+      "files": [
+        "crates/blaze-replay/src/log.rs",
+        "crates/blaze-replay/src/tab.rs",
+        "crates/blaze-replay/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -68,6 +79,7 @@
     "H264 static audit. Reviewed all six source files against origin/main, including BLAKE3 hashing and key derivation, Ed25519 verification and refusal handling, hex encoding and SplitMix64. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran.",
     "H289 static audit. Checked LE BZRL01\\0\\0 v1, 56-byte header, signed bit 0, reserved zeros, tags 0..7, 44-byte overhead, 16 MiB body cap, sequence, chain and checkpoint bounds. Verified u32::MAX sentinel, BZRSIG01 trailers (85/181 bytes), 96-byte signing message and shared CLI reader. Unsealed logs cannot detect removal of whole final events. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
     "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran.",
-    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Audit production vectors and casts. No compilation, lint execution or tests ran."
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Audit production vectors and casts. No compilation, lint execution or tests ran.",
+    "H406 static review found no heap containers or caller-controlled runtime panic. CheckpointRing::new enforces its minimum capacity at compile time. The fixed array encoders and formatters retain their public signatures, including format_events_tab used by blaze-tool-replay in crates/blaze-tool-replay/src/replay_command.rs. No builds or tests ran."
   ]
 }

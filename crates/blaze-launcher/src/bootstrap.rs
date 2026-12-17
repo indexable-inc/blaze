@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use blaze_cas::plain::check_segment;
 use blaze_ids::ContentId;
-use blaze_own::{DropWith, LinearGuard, SharedAlloc, Vec as OwnVec, cap::Vec as CapVec};
+use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap::Vec as CapVec};
 
 use crate::bootstrap_stream::{
     BOOTSTRAP_USAGE, BootstrapArgs, BootstrapCliOutcome, BootstrapEffect, BootstrapError,
@@ -46,10 +46,7 @@ fn next_staging_nonce() -> u64 {
     seed[8..16].copy_from_slice(&seq.to_le_bytes());
     seed[16..32].copy_from_slice(&nanos.to_le_bytes());
     let mixed = ContentId::of("blaze-launcher bootstrap staging nonce v1", &seed);
-    u64::from_le_bytes([
-        mixed.0[0], mixed.0[1], mixed.0[2], mixed.0[3], mixed.0[4], mixed.0[5], mixed.0[6],
-        mixed.0[7],
-    ])
+    crate::bootstrap_stream::segment_id_of(mixed)
 }
 
 /// Typed driver failure wrapping sans-IO unpacker errors and host IO errors without lossy erasure.
@@ -525,12 +522,12 @@ fn remove_dir_if_present(path: &Path) -> Result<(), DriverError> {
     }
 }
 
-fn drain_effects<A: Allocator>(
+fn drain_effects<A: Allocator + Copy>(
     home: &Path,
-    effects: &mut OwnVec<BootstrapEffect<A>, A>,
+    unpacker: &mut BootstrapUnpacker<A>,
     owned: &mut OwnedArtifacts,
 ) -> Result<(), DriverError> {
-    for effect in effects.drain(..) {
+    while let Some(effect) = unpacker.next_effect() {
         execute_effect(home, effect, owned)?;
     }
     Ok(())
@@ -538,16 +535,14 @@ fn drain_effects<A: Allocator>(
 
 fn cleanup_on_error<A: Allocator + Copy>(
     home: &Path,
-    unpacker: &BootstrapUnpacker<A>,
+    unpacker: &mut BootstrapUnpacker<A>,
     owned: &mut OwnedArtifacts,
-    alloc: A,
 ) {
-    let mut cleanup = OwnVec::new_in(alloc);
-    if let Err(err) = unpacker.abort_effects(&mut cleanup) {
+    if let Err(err) = unpacker.abort_effects() {
         write_stderr_line("blaze-launcher bootstrap cleanup warning: ", &err);
         return;
     }
-    for effect in cleanup.drain(..) {
+    while let Some(effect) = unpacker.next_effect() {
         if let Err(err) = execute_effect(home, effect, owned) {
             write_stderr_line("blaze-launcher bootstrap cleanup warning: ", &err);
         }
@@ -556,7 +551,7 @@ fn cleanup_on_error<A: Allocator + Copy>(
 
 /// Streams a `BZEX01` byte stream from `reader` through [`BootstrapUnpacker`] into `args.home`.
 pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
-    args: &BootstrapArgs<A>,
+    args: &BootstrapArgs<'_>,
     mut reader: R,
     alloc: A,
 ) -> Result<BootstrapSummary, DriverError> {
@@ -566,7 +561,6 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
     let mut unpacker =
         BootstrapUnpacker::try_new(args.expected_digest, args.limits, staging_nonce, alloc)
             .map_err(DriverError::Core)?;
-    let mut effects: OwnVec<BootstrapEffect<A>, A> = OwnVec::new_in(alloc);
     let mut owned = OwnedArtifacts::default();
     let mut buf = [0u8; STDIN_CHUNK_BYTES];
 
@@ -575,24 +569,24 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
             Ok(0) => break,
             Ok(n) => {
                 let Some(chunk) = buf.get(..n) else {
-                    cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+                    cleanup_on_error(home_path, &mut unpacker, &mut owned);
                     return Err(DriverError::Io {
                         action: "reading BZEX01 stream from stdin",
                         detail: io::Error::new(io::ErrorKind::InvalidData, "read exceeded buffer size"),
                     });
                 };
-                if let Err(err) = unpacker.feed(chunk, &local_store, &mut effects) {
-                    cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+                if let Err(err) = unpacker.feed(chunk, &local_store) {
+                    cleanup_on_error(home_path, &mut unpacker, &mut owned);
                     return Err(DriverError::Core(err));
                 }
-                if let Err(err) = drain_effects(home_path, &mut effects, &mut owned) {
-                    cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+                if let Err(err) = drain_effects(home_path, &mut unpacker, &mut owned) {
+                    cleanup_on_error(home_path, &mut unpacker, &mut owned);
                     return Err(err);
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(detail) => {
-                cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+                cleanup_on_error(home_path, &mut unpacker, &mut owned);
                 return Err(DriverError::Io {
                     action: "reading BZEX01 stream from stdin",
                     detail,
@@ -601,15 +595,15 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
         }
     }
 
-    let summary = match unpacker.finish(&mut effects) {
+    let summary = match unpacker.finish() {
         Ok(summary) => summary,
         Err(err) => {
-            cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+            cleanup_on_error(home_path, &mut unpacker, &mut owned);
             return Err(DriverError::Core(err));
         }
     };
-    if let Err(err) = drain_effects(home_path, &mut effects, &mut owned) {
-        cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+    if let Err(err) = drain_effects(home_path, &mut unpacker, &mut owned) {
+        cleanup_on_error(home_path, &mut unpacker, &mut owned);
         return Err(err);
     }
     Ok(summary)
@@ -650,11 +644,7 @@ fn bootstrap_status(alloc: SharedAlloc<'static>) -> i32 {
         }
     }
 
-    let parsed = parse_bootstrap_args(
-        owned_args.as_slice().iter().map(std::string::String::as_str),
-        alloc,
-    );
-    drop(owned_args);
+    let parsed = parse_bootstrap_args(owned_args.as_slice().iter().map(std::string::String::as_str));
     let parsed = match parsed {
         Ok(BootstrapCliOutcome::Help) => {
             let mut stdout = io::stdout().lock();
@@ -783,7 +773,7 @@ mod tests {
 
         let args = BootstrapArgs {
             expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-            home: ValidatedHome::try_new(home_str, alloc).expect("home"),
+            home: ValidatedHome::try_new(home_str).expect("home"),
             limits: StoreBundleLimits::DEFAULT,
         };
 
@@ -818,7 +808,7 @@ mod tests {
         fs::write(&path, seg2.as_slice()).expect("occupy segment path");
         let occupied_args = BootstrapArgs {
             expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-            home: ValidatedHome::try_new(occupied.0.to_str().expect("utf8"), alloc).expect("home"),
+            home: ValidatedHome::try_new(occupied.0.to_str().expect("utf8")).expect("home"),
             limits: StoreBundleLimits::DEFAULT,
         };
         assert!(run_bootstrap_reader(&occupied_args, bundle.as_slice(), alloc).is_err());
@@ -830,7 +820,7 @@ mod tests {
         let bad_home = TempHome::new("corrupt");
         let bad_args = BootstrapArgs {
             expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-            home: ValidatedHome::try_new(bad_home.0.to_str().expect("utf8"), alloc).expect("home"),
+            home: ValidatedHome::try_new(bad_home.0.to_str().expect("utf8")).expect("home"),
             limits: StoreBundleLimits::DEFAULT,
         };
         let mut corrupt = bundle.as_slice().to_vec();
@@ -849,7 +839,7 @@ mod tests {
         fs::write(rel_dir.join("manifest.txt"), b"forged-manifest\n").expect("forged manifest");
         let tampered_args = BootstrapArgs {
             expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-            home: ValidatedHome::try_new(tampered_home.0.to_str().expect("utf8"), alloc)
+            home: ValidatedHome::try_new(tampered_home.0.to_str().expect("utf8"))
                 .expect("home"),
             limits: StoreBundleLimits::DEFAULT,
         };
@@ -871,7 +861,7 @@ mod tests {
                 .expect("plant symlink");
             let sym_args = BootstrapArgs {
                 expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-                home: ValidatedHome::try_new(sym_home.0.to_str().expect("utf8"), alloc)
+                home: ValidatedHome::try_new(sym_home.0.to_str().expect("utf8"))
                     .expect("home"),
                 limits: StoreBundleLimits::DEFAULT,
             };

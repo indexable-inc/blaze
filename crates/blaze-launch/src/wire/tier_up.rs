@@ -85,9 +85,9 @@ pub enum TierUpUp<'a> {
 
 /// Decodes packed little-endian `(Slot, calls)` pairs from [`TierUpUp::Heat::entries`].
 pub fn iter_heat_entries(entries: &[u8]) -> impl Iterator<Item = (Slot, u32)> + '_ {
-    entries.chunks_exact(HEAT_ENTRY_LEN).map(|chunk| {
-        let slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let calls = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+    entries.as_chunks::<HEAT_ENTRY_LEN>().0.iter().map(|&[a, b, c, d, e, f, g, h]| {
+        let slot = u32::from_le_bytes([a, b, c, d]);
+        let calls = u32::from_le_bytes([e, f, g, h]);
         (Slot(slot), calls)
     })
 }

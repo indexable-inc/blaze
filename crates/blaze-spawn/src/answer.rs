@@ -34,8 +34,7 @@ pub enum Seen {
 }
 
 impl Seen {
-    pub(crate) fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        let path = String::from_str(self.path());
+    pub(crate) fn with_path(&self, #[blaze::consumes] path: String) -> Self {
         match self {
             Self::Read { digest, .. } => Self::Read { path, digest: *digest },
             Self::Miss { .. } => Self::Miss { path },
@@ -288,29 +287,39 @@ impl SpawnAnswer {
         let mut answer = LinearGuard::new(
             Self {
                 status,
-                stdout: Vec::from_slice(stdout),
-                stderr: Vec::from_slice(stderr),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
                 written: Vec::new(),
                 seen: Vec::new(),
             },
             |value| value.drop_with(alloc),
         );
+        answer.stdout.try_extend_from_slice(stdout).map_err(Malformed::Allocation)?;
+        answer.stderr.try_extend_from_slice(stderr).map_err(Malformed::Allocation)?;
         take.record_list(&mut answer.written, |take| with alloc = alloc {
             let path = take.str("written")?;
             let bytes = match take.u8()? {
                 0 => None,
-                1 => Some(Vec::from_slice(take.bytes()?)),
+                1 => Some(take.bytes()?),
                 2..=u8::MAX => return Err(Malformed::NotCanonical { field: "written" }),
             };
-            Ok(Written { path: String::from_str(path), bytes })
+            let path = LinearGuard::new(
+                String::try_from_str(path).map_err(Malformed::Allocation)?,
+                |text| text.drop_with(alloc),
+            );
+            let bytes = match bytes {
+                Some(data) => Some(Vec::try_from_slice(data).map_err(Malformed::Allocation)?),
+                None => None,
+            };
+            Ok(Written { path: LinearGuard::dismiss(path), bytes })
         })?;
         take.record_list(&mut answer.seen, |take| with alloc = alloc {
             let kind = take.u8()?;
             let path = take.str("seen")?;
             match kind {
-                1 => Ok(Seen::Read { digest: take.id()?, path: String::from_str(path) }),
-                2 => Ok(Seen::Miss { path: String::from_str(path) }),
-                3 => Ok(Seen::List { digest: take.id()?, path: String::from_str(path) }),
+                1 => Ok(Seen::Read { digest: take.id()?, path: String::try_from_str(path).map_err(Malformed::Allocation)? }),
+                2 => Ok(Seen::Miss { path: String::try_from_str(path).map_err(Malformed::Allocation)? }),
+                3 => Ok(Seen::List { digest: take.id()?, path: String::try_from_str(path).map_err(Malformed::Allocation)? }),
                 0 | 4..=u8::MAX => Err(Malformed::NotCanonical { field: "seen" }),
             }
         })?;

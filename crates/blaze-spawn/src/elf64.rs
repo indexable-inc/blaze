@@ -599,7 +599,7 @@ pub fn build_initial_stack<'a>(
     {
         return Err(ElfError::StackOverflow);
     }
-    let mut stack = GuardedVec::with_capacity(total_bytes);
+    let mut stack = GuardedVec::with_capacity(total_bytes).map_err(|_| ElfError::StackOverflow)?;
     let argc = u64::try_from(params.argv.len()).map_err(|_| ElfError::StackOverflow)?;
     stack.extend_from_slice(&argc.to_le_bytes());
     let mut cursor = start_sp.checked_add(u64::try_from(header_bytes).map_err(|_| ElfError::StackOverflow)?)
@@ -652,7 +652,7 @@ pub fn build_initial_stack<'a>(
         stack.push(0);
     }
     stack.extend_from_slice(PLATFORM);
-    stack.resize(random_offset, 0);
+    stack.resize(random_offset, 0).map_err(|_| ElfError::StackOverflow)?;
     stack.extend_from_slice(&params.random_bytes);
 
     Ok((start_sp, stack))

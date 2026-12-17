@@ -73,6 +73,32 @@ fn seen(launch: &Launch) -> (u64, u64, Option<Txn>, usize, [Target; 4]) {
 }
 
 #[test]
+fn a_refused_retirement_keeps_the_edit_staged_and_unpublished() {
+    // The replacement needs a body list, a waiter list and a batch slot.
+    for refusal in 0..3 {
+        let failing = blaze_own::testing::FailAt::never(alloc());
+        let mut launch = crate::Launch::new(CONFIG, &failing).expect("valid configuration");
+        let mut out = Vec::new();
+        launch.declare(1, &mut out).expect("declare");
+        launch.thread_began(Thread(1), 0).expect("register");
+        launch.stage(&edit(1, &[bind(0, 16)], false), &mut out).expect("first stage");
+        launch.commit(Txn(1), &mut out).expect("first commit");
+        let old = launch.target(Slot(0)).expect("bound");
+        launch.stage(&edit(2, &[bind(0, 16)], false), &mut out).expect("second stage");
+        out.clear();
+        failing.fail_at(failing.seen() + refusal);
+        assert!(matches!(launch.commit(Txn(2), &mut out), Err(Error::Config { .. })));
+        assert!(out.is_empty());
+        assert_eq!(launch.staged(), Some(Txn(2)));
+        assert_eq!(launch.epoch(), 1);
+        assert_eq!(launch.target(Slot(0)), Ok(old));
+        assert_eq!(launch.waiting(), 0);
+        assert_eq!(launch.commit(Txn(2), &mut out).expect("retry").epoch, 2);
+        assert_eq!(launch.waiting(), 1);
+    }
+}
+
+#[test]
 fn a_refused_stage_changes_nothing() {
     let (mut launch, mut out) = core();
     let before = seen(&launch);

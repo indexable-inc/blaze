@@ -158,7 +158,8 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
                 let start = self.replies.len();
                 for key in req.keys() {
                     if let Some((name, cap)) = crate::terminfo::lookup_hex(key) {
-                        if reply::xtgettcap_cap(&mut self.replies, name, cap).is_err()
+                        let out = reply::Out::terminal(&mut self.replies);
+                        if reply::xtgettcap_cap(out, name, cap).is_err()
                             || self.replies.len() > self.opts.caps.replies
                         {
                             self.replies.truncate(start);

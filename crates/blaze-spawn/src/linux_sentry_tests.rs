@@ -63,7 +63,8 @@ fn build_test_elf64<'a>(
     let code = INSN_SVC_0.to_le_bytes();
     let total_len = code_off.checked_add(code.len()).expect("ELF fixture length");
 
-    let mut out = GuardedVec::from_elem(0u8, total_len);
+    let mut image = GuardedVec::from_elem(0u8, total_len).expect("ELF image");
+    let out = image.as_mut_slice();
     out[0..4].copy_from_slice(&ELF_MAGIC);
     out[4] = ELFCLASS64;
     out[5] = ELFDATA2LSB;
@@ -105,7 +106,7 @@ fn build_test_elf64<'a>(
     }
 
     out[code_off..code_off + 4].copy_from_slice(&code);
-    out
+    image
 }
 
 fn write_str(guest: &mut SimGuest<'static>, va: u64, s: &str) {
@@ -137,7 +138,7 @@ fn elf64_refuses_incongruent_load_even_at_page_boundary() {
     use crate::elf64::{ElfError, load_elf64};
     let mut elf = with alloc = heap() { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
     let off = ELF64_EHDR_SIZE + 8;
-    elf[off..off + 8].copy_from_slice(&(LINUX_PAGE_SIZE - 4).to_le_bytes());
+    elf.as_mut_slice()[off..off + 8].copy_from_slice(&(LINUX_PAGE_SIZE - 4).to_le_bytes());
     let result = with alloc = heap() { load_elf64(elf.as_slice(), 0, LINUX_PAGE_SIZE) };
     assert_eq!(result.expect_err("misaligned file offset"), ElfError::BadPhdrTable);
 }

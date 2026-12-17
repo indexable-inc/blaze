@@ -16,8 +16,8 @@
 //! ([`crate::screen`]); this module stores and moves cells and never interprets those ids.
 
 use blaze_own::planted::Planted;
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, AllocFailure, DropWith, VecDeque, replace_linear};
+use blaze_own::cap::{Vec, VecDeque};
+use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
 
 use crate::plant::VtPlant;
 
@@ -312,10 +312,11 @@ impl<'a> Page<'a> {
         let mut page = Page { alloc, cells: Vec::new(), rows: Vec::new() };
         with alloc = alloc {
             page.cells.try_reserve_exact(count)?;
-            page.cells.resize(count, Cell::BLANK);
+            page.cells.try_resize(count, Cell::BLANK)?;
             page.rows.try_reserve_exact(page_rows)?;
             for i in 0..page_rows {
-                page.rows.push(Row::at(u32::try_from(i * cols).map_err(|_| overflow)?));
+                let row = Row::at(u32::try_from(i * cols).map_err(|_| overflow)?);
+                page.rows.try_push(row).map_err(|refused| refused.why)?;
             }
         };
         Ok(page)
@@ -335,7 +336,7 @@ pub struct PageList<'a, P> {
     // Writes outside the grid must never alias a real row.
     outside: Row,
     alloc: Alloc<'a>,
-    pages: VecDeque<Page<'a>, Alloc<'a>>,
+    pages: VecDeque<Page<'a>>,
     page_rows: usize,
     cols: usize,
     rows: usize,
@@ -346,6 +347,12 @@ pub struct PageList<'a, P> {
     /// The scrollback cap the caller asked for, in bytes of pages.
     max_bytes: usize,
     plant: P,
+}
+
+impl<P> Drop for PageList<'_, P> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.pages, VecDeque::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
@@ -362,7 +369,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         let mut list = PageList {
             outside: Row::at(0),
             alloc,
-            pages: VecDeque::new_in(alloc),
+            pages: VecDeque::new(),
             page_rows,
             cols,
             rows,
@@ -612,7 +619,10 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
                     self.total -= first_rows;
                     self.start = 0;
                     pruned = first_rows;
-                    self.pages.push_back(page);
+                    // pop_front left a free slot, so recycling never allocates.
+                    with alloc = self.alloc {
+                        self.pages.try_push_back(page).map_err(|refused| refused.why)?;
+                    };
                 }
                 None => {
                     return self.grow_unpruned().map(|()| Grown { pruned: 0 });
@@ -649,9 +659,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
         self.total -= n;
         let need = page_count(self.start + self.total, self.page_rows).max(1);
-        while self.pages.len() > need {
-            self.pages.pop_back();
-        }
+        self.pages.truncate(need);
     }
 
     /// Sets the active row count without moving rows: fewer rows push the top of the active
@@ -697,7 +705,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         PageList {
             outside: Row::at(0),
             alloc: self.alloc,
-            pages: VecDeque::new_in(self.alloc),
+            pages: VecDeque::new(),
             page_rows: self.page_rows,
             cols,
             rows,
@@ -724,7 +732,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
                 });
             }
             let page = Page::new(self.page_rows, self.cols, self.alloc)?;
-            self.pages.try_push_back(page).map_err(|refused| refused.why)?;
+            with alloc = self.alloc {
+                self.pages.try_push_back(page).map_err(|refused| refused.why)?;
+            };
         }
         self.total += 1;
         let r = self.total - 1;

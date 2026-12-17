@@ -795,6 +795,8 @@ mod completion_tests {
 
         let dir = std::env::temp_dir().join(format!("blaze-marker-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
+        let mut cleanup = Ok(());
+        let dir = bstd::safety::ScopeGuard::new(dir, |path| cleanup = fs::remove_dir_all(path));
         let path = dir.join("marker");
         let original = dir.join("original");
         drop(MarkerSink::open_file(&path).unwrap());
@@ -810,7 +812,8 @@ mod completion_tests {
         assert_eq!(fs::read(&path).unwrap(), b"untouched");
         let bytes = fs::read(&original).unwrap();
         assert_eq!(TestCompletion::decode_marker(&bytes), Ok(TestCompletion::NormalReturn));
-        fs::remove_dir_all(&dir).unwrap();
+        drop(dir);
+        cleanup.expect("remove marker test directory");
     }
 
     #[test]
