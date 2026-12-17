@@ -369,8 +369,8 @@ impl<A: Allocator> BuildSpec<A> {
             Target::bin(pkg, bin.as_str(), alloc.clone())
         } else if self.packages.is_empty() {
             Target::Workspace
-        } else if self.packages.len() == 1 {
-            Target::package(self.packages[0].as_str(), alloc.clone())
+        } else if let [package] = self.packages.as_slice() {
+            Target::package(package.as_str(), alloc.clone())
         } else {
             Target::Packages(clone_str_vec(&self.packages, alloc.clone()))
         };

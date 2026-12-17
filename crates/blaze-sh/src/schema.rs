@@ -359,14 +359,11 @@ fn profile_table_columns<'a>(
     }
     let total = tbl.nrows();
     let scan_n = total.min(MAX_SAMPLE_ROWS);
-    for ci in 0..tbl.ncols() {
+    for (name, col) in tbl.columns.iter().zip(tbl.cols.iter()) {
         if rows.len() >= MAX_FIELDS {
             break;
         }
-        let col_name = tbl.columns.get(ci).unwrap().as_ref();
-        let Some(col) = tbl.cols.get(ci) else {
-            continue;
-        };
+        let col_name = name.as_ref();
         let path = push_child_path(parent_path, col_name);
         let mut samples: Vec<Value<'a>> = Vec::with_capacity(scan_n.min(256));
         for ri in 0..scan_n {

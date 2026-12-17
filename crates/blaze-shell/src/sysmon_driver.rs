@@ -214,20 +214,17 @@ pub fn lookup_or_cache_app_icon(app_bundle_path: &str) -> Option<String> {
     }
 
     let cache = APP_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.get(app_bundle_path)
-    {
-        return entry.clone();
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(app_bundle_path) {
+            return entry.clone();
+        }
     }
 
     let cache_dir = app_icon_cache_dir()?;
     let hash_hex = fnv1a_64_hex(app_bundle_path);
     let target_path = cache_dir.join(format!("{hash_hex}.png"));
 
-    if let Ok(meta) = fs::metadata(&target_path)
-        && meta.is_file()
-        && meta.len() > 0
-    {
+    if fs::metadata(&target_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         let path_str = target_path.to_string_lossy().into_owned();
         if let Ok(mut guard) = cache.lock() {
             if guard.len() >= MAX_CACHED_APP_ICONS {
@@ -250,16 +247,14 @@ pub fn lookup_or_cache_app_icon(app_bundle_path: &str) -> Option<String> {
         }
 
         // Acquire a bounded background worker slot without exceeding MAX_CONCURRENT_ICON_WORKERS.
-        let mut acquired = false;
-        let _ = ACTIVE_ICON_WORKERS.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let acquired = ACTIVE_ICON_WORKERS.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             if cur < MAX_CONCURRENT_ICON_WORKERS {
-                acquired = true;
                 Some(cur + 1)
             } else {
                 None
             }
         });
-        if !acquired {
+        if acquired.is_err() {
             if let Ok(mut set) = in_flight.lock() {
                 set.remove(app_bundle_path);
             }
@@ -275,10 +270,10 @@ pub fn lookup_or_cache_app_icon(app_bundle_path: &str) -> Option<String> {
                 }
                 impl Drop for WorkerSlotGuard<'_> {
                     fn drop(&mut self) {
-                        if let Some(set) = APP_ICON_IN_FLIGHT.get()
-                            && let Ok(mut guard) = set.lock()
-                        {
-                            guard.remove(self.bundle);
+                        if let Some(set) = APP_ICON_IN_FLIGHT.get() {
+                            if let Ok(mut guard) = set.lock() {
+                                guard.remove(self.bundle);
+                            }
                         }
                         ACTIVE_ICON_WORKERS.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -518,12 +513,14 @@ fn friendly_versioned_exe_name<'a>(chosen_name: &'a str, exe_path: &'a str) -> &
         && chosen_name
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'));
-    if looks_like_version
-        && let Some((prefix, _)) = exe_path.rsplit_once("/versions/")
-        && let Some(tool) = prefix.rsplit('/').next()
-        && !tool.is_empty()
-    {
-        return tool;
+    if looks_like_version {
+        if let Some(tool) = exe_path
+            .rsplit_once("/versions/")
+            .and_then(|(prefix, _)| prefix.rsplit('/').next())
+            .filter(|tool| !tool.is_empty())
+        {
+            return tool;
+        }
     }
     chosen_name
 }
@@ -558,14 +555,15 @@ pub fn poll_folder_procs(folder: &str, pane_roots: &[ShellPanePid]) -> FolderPro
             }
         } else {
             // Evict the least-recently-polled folder when the watch table reaches its cap.
-            if state.folders.len() >= MAX_WATCHED_FOLDERS
-                && let Some(oldest_key) = state
+            if state.folders.len() >= MAX_WATCHED_FOLDERS {
+                if let Some(oldest_key) = state
                     .folders
                     .iter()
                     .min_by_key(|(_, v)| v.last_polled)
                     .map(|(k, _)| k.clone())
-            {
-                state.folders.remove(&oldest_key);
+                {
+                    state.folders.remove(&oldest_key);
+                }
             }
             state.folders.insert(
                 folder.to_owned(),
@@ -589,10 +587,10 @@ pub fn poll_folder_procs(folder: &str, pane_roots: &[ShellPanePid]) -> FolderPro
         watcher.wake.notify_one();
     }
 
-    if let Ok(cache) = watcher.cache.lock()
-        && let Some(snap) = cache.get(folder)
-    {
-        return snap.clone();
+    if let Ok(cache) = watcher.cache.lock() {
+        if let Some(snap) = cache.get(folder) {
+            return snap.clone();
+        }
     }
 
     FolderProcSnapshot {
@@ -730,14 +728,13 @@ fn folder_proc_worker_loop() {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(clashing_extern_declarations)]
 mod macos {
     use std::collections::HashMap;
     use core::ffi::{c_char, c_void};
     use std::fs;
     use core::mem::size_of;
     use std::path::Path;
-    use core::ptr::{null, null_mut};
+    use core::ptr::{NonNull, null, null_mut};
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -748,7 +745,13 @@ mod macos {
     };
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSWorkspace;
-    use objc2_core_graphics::CGImage;
+    use objc2_core_foundation::{
+        CFArray, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType,
+    };
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+        CGInterpolationQuality,
+    };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     use super::{parse_creator_pid, parse_kern_procargs2};
@@ -766,30 +769,16 @@ mod macos {
     const KERN_SUCCESS: i32 = 0;
     const K_IO_MAIN_PORT_DEFAULT: u32 = 0;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
-    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 
-    /// `kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (0)` = RGBA8 premultiplied.
+    /// kCGImageAlphaPremultipliedLast with the default byte order.
     const K_CG_BITMAP_RGBA8_PREMULTIPLIED: u32 = 1;
-    /// `kCGInterpolationHigh` in `CoreGraphics/CGContext.h`.
-    const K_CG_INTERPOLATION_HIGH: i32 = 3;
     /// Target Retina @2x icon canvas (48×48 device pixels for 24×24 pt slots).
     const ICON_RETINA_PX: usize = 48;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGRectRaw {
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-    }
+    type Properties = CFDictionary<CFString, CFType>;
 
-    // -------------------------------------------------------------------------
-    // Apple Framework UI / GPU FFI declarations (IOKit / CF / CG / ImageIO)
-    // -------------------------------------------------------------------------
-
-    // Public IOKit.framework symbols for Apple Silicon `IOAccelerator` & `AGXDeviceUserClient`.
+    // SAFETY: IOKit uses 32-bit Mach ports, kern_return_t and option bits,
+    // and returns a retained property-list dictionary through its out pointer.
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
         fn IOServiceMatching(name: *const c_char) -> *mut c_void;
@@ -802,7 +791,7 @@ mod macos {
         fn IOIteratorNext(iterator: u32) -> u32;
         fn IORegistryEntryCreateCFProperties(
             entry: u32,
-            properties: *mut *mut c_void,
+            properties: *mut *mut Properties,
             allocator: *const c_void,
             options: u32,
         ) -> i32;
@@ -814,85 +803,22 @@ mod macos {
         fn IOObjectRelease(object: u32) -> i32;
     }
 
-    // Public CoreFoundation.framework symbols for type-checked CF dictionary/array/string/number
-    // inspection and mutable CFData buffers for PNG encoding.
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(cf: *const c_void);
-        fn CFGetTypeID(cf: *const c_void) -> usize;
-        fn CFStringGetTypeID() -> usize;
-        fn CFNumberGetTypeID() -> usize;
-        fn CFDictionaryGetTypeID() -> usize;
-        fn CFArrayGetTypeID() -> usize;
-        fn CFStringCreateWithBytes(
-            alloc: *const c_void,
-            bytes: *const u8,
-            num_bytes: isize,
-            encoding: u32,
-            is_external: u8,
-        ) -> *const c_void;
-        fn CFStringGetLength(the_string: *const c_void) -> isize;
-        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
-        fn CFStringGetCString(
-            the_string: *const c_void,
-            buffer: *mut c_char,
-            buffer_size: isize,
-            encoding: u32,
-        ) -> u8;
-        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
-        fn CFNumberGetValue(
-            number: *const c_void,
-            the_type: isize,
-            value_ptr: *mut c_void,
-        ) -> u8;
-        fn CFArrayGetCount(the_array: *const c_void) -> isize;
-        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
-        fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> *mut c_void;
-        fn CFDataGetLength(the_data: *const c_void) -> isize;
-        fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
-    }
-
-    // Public CoreGraphics.framework symbols for 48×48 Retina icon resampling.
-    #[allow(clashing_extern_declarations)]
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
-        fn CGColorSpaceRelease(space: *mut c_void);
-        fn CGBitmapContextCreate(
-            data: *mut c_void,
-            width: usize,
-            height: usize,
-            bits_per_component: usize,
-            bytes_per_row: usize,
-            space: *const c_void,
-            bitmap_info: u32,
-        ) -> *mut c_void;
-        fn CGContextSetInterpolationQuality(ctx: *mut c_void, quality: i32);
-        fn CGContextDrawImage(ctx: *mut c_void, rect: CGRectRaw, image: *const c_void);
-        fn CGBitmapContextCreateImage(ctx: *mut c_void) -> *mut c_void;
-        fn CGContextRelease(ctx: *mut c_void);
-        fn CGImageRelease(image: *mut c_void);
-    }
-
-    // Public ImageIO.framework symbols for in-memory PNG encoding (`public.png`).
+    // SAFETY: ImageIO destinations are CF objects. Create returns a nullable
+    // owned reference and Finalize returns C bool.
     #[link(name = "ImageIO", kind = "framework")]
     unsafe extern "C" {
         fn CGImageDestinationCreateWithData(
-            data: *mut c_void,
-            uti_type: *const c_void,
+            data: &CFMutableData,
+            uti_type: &CFString,
             count: usize,
             options: *const c_void,
-        ) -> *mut c_void;
-        fn CGImageDestinationAddImage(
-            idst: *mut c_void,
-            image: *const c_void,
-            properties: *const c_void,
-        );
-        fn CGImageDestinationFinalize(idst: *mut c_void) -> bool;
+        ) -> Option<NonNull<CFType>>;
+        fn CGImageDestinationAddImage(idst: &CFType, image: &CGImage, properties: *const c_void);
+        fn CGImageDestinationFinalize(idst: &CFType) -> bool;
     }
 
     // -------------------------------------------------------------------------
-    // RAII handle guards — guarantee zero IOKit / CF / CG leaks
+    // Owned IOKit handles
     // -------------------------------------------------------------------------
 
     struct IoObjectGuard(u32);
@@ -907,120 +833,59 @@ mod macos {
         }
     }
 
-    // Keep each owned handle a distinct type, paired with its Create/Copy release function.
-    macro_rules! pointer_guard {
-        ($guard:ident, $ptr:ty, $release:ident) => {
-            struct $guard($ptr);
-            impl Drop for $guard {
-                fn drop(&mut self) {
-                    if !self.0.is_null() {
-                        // SAFETY: the guard owns one reference of the matching CF/CG type.
-                        unsafe { $release(self.0) }
-                    }
-                }
+    impl IoObjectGuard {
+        fn properties(&self) -> Option<CFRetained<Properties>> {
+            let mut raw = null_mut();
+            // SAFETY: self owns a live registry entry and raw is a writable out pointer.
+            let status = unsafe {
+                IORegistryEntryCreateCFProperties(self.0, &raw mut raw, null(), 0)
+            };
+            if status != KERN_SUCCESS {
+                return None;
             }
-        };
+            // SAFETY: Create returns +1 ownership of a dictionary of CFString
+            // keys and property-list objects. Check for null before taking it.
+            Some(unsafe { CFRetained::from_raw(NonNull::new(raw)?) })
+        }
     }
 
-    pointer_guard!(CfGuard, *const c_void, CFRelease);
-    pointer_guard!(CgColorSpaceGuard, *mut c_void, CGColorSpaceRelease);
-    pointer_guard!(CgContextGuard, *mut c_void, CGContextRelease);
-    pointer_guard!(CgImageGuard, *mut c_void, CGImageRelease);
-
-    // -------------------------------------------------------------------------
-    // CoreFoundation typed helpers
-    // -------------------------------------------------------------------------
-
-    fn cf_string_from_str(s: &str) -> Option<CfGuard> {
+    fn cf_string_from_str(s: &str) -> Option<CFRetained<CFString>> {
         let len = isize::try_from(s.len()).ok()?;
-        // SAFETY: `s.as_ptr()` is valid UTF-8 for `len` bytes; returned CFString is owned.
-        let ptr = unsafe {
-            CFStringCreateWithBytes(null(), s.as_ptr(), len, K_CF_STRING_ENCODING_UTF8, 0)
-        };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(CfGuard(ptr))
-        }
+        // SAFETY: CF copies len live UTF-8 bytes using the default allocator.
+        unsafe { CFString::with_bytes(None, s.as_ptr(), len, K_CF_STRING_ENCODING_UTF8, false) }
     }
 
-    /// Borrow a value from a `CFDictionary` by UTF-8 key name (unowned per Get Rule).
-    unsafe fn cf_dict_get(dict: *const c_void, key: &str) -> *const c_void {
-        if dict.is_null() {
-            return null();
-        }
-        // SAFETY: caller guarantees `dict` is a valid CFTypeRef; verify dictionary type first.
-        let is_dict = unsafe { CFGetTypeID(dict) == CFDictionaryGetTypeID() };
-        if !is_dict {
-            return null();
-        }
-        let Some(cf_key) = cf_string_from_str(key) else {
-            return null();
-        };
-        // SAFETY: `dict` is a verified `CFDictionaryRef` and `cf_key.0` is a valid `CFStringRef`.
-        unsafe { CFDictionaryGetValue(dict, cf_key.0) }
+    fn property(dict: &Properties, key: &str) -> Option<CFRetained<CFType>> {
+        let name = cf_string_from_str(key)?;
+        dict.get(&name)
     }
 
-    /// Convert a `CFStringRef` (type-checked) into an owned Rust `String`.
-    unsafe fn cf_to_string(cf: *const c_void) -> Option<String> {
-        if cf.is_null() {
-            return None;
-        }
-        // SAFETY: caller passes a valid CFTypeRef; verify string type before CFString calls.
-        if unsafe { CFGetTypeID(cf) != CFStringGetTypeID() } {
-            return None;
-        }
-        // SAFETY: `cf` is a verified `CFStringRef`.
-        let char_len = unsafe { CFStringGetLength(cf) };
+    fn property_number(dict: &Properties, key: &str) -> Option<CFRetained<CFNumber>> {
+        property(dict, key)?.downcast::<CFNumber>().ok()
+    }
+
+    fn property_string(dict: &Properties, key: &str) -> Option<String> {
+        let cf = property(dict, key)?.downcast::<CFString>().ok()?;
+        let char_len = cf.length();
         if char_len <= 0 {
             return Some(String::new());
         }
-        // SAFETY: `cf` is a verified `CFStringRef`.
-        let max_bytes = unsafe {
-            CFStringGetMaximumSizeForEncoding(char_len, K_CF_STRING_ENCODING_UTF8)
-        };
-        let buf_len = usize::try_from(max_bytes.saturating_add(1)).ok()?;
+        let max_bytes = CFString::maximum_size_for_encoding(char_len, K_CF_STRING_ENCODING_UTF8);
+        let buf_len = usize::try_from(max_bytes.checked_add(1)?).ok()?;
         if buf_len == 0 || buf_len > 64 * 1024 {
             return None;
         }
         let mut buf = vec![0u8; buf_len];
-        // SAFETY: `buf` has `buf_len` writable bytes for the NUL-terminated UTF-8 output.
+        // SAFETY: buf provides buf_len writable bytes including the terminator.
         let ok = unsafe {
-            CFStringGetCString(
-                cf,
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf_len as isize,
-                K_CF_STRING_ENCODING_UTF8,
-            )
+            cf.c_string(buf.as_mut_ptr().cast::<c_char>(), buf_len as isize, K_CF_STRING_ENCODING_UTF8)
         };
-        if ok == 0 {
+        if !ok {
             return None;
         }
         let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
     }
-
-    macro_rules! cf_number_reader {
-        ($name:ident, $number:ty, $kind:ident) => {
-            /// Accepts a null pointer or a valid borrowed CoreFoundation object.
-            unsafe fn $name(cf: *const c_void) -> Option<$number> {
-                if cf.is_null() {
-                    return None;
-                }
-                // SAFETY: verify the borrowed object is a CFNumber before reading it.
-                if unsafe { CFGetTypeID(cf) != CFNumberGetTypeID() } {
-                    return None;
-                }
-                let mut val = <$number>::default();
-                // SAFETY: each invocation pairs the aligned output type with its CFNumber kind.
-                let ok = unsafe { CFNumberGetValue(cf, $kind, (&raw mut val).cast::<c_void>()) };
-                (ok != 0).then_some(val)
-            }
-        };
-    }
-
-    cf_number_reader!(cf_to_i64, i64, K_CF_NUMBER_SINT64_TYPE);
-    cf_number_reader!(cf_to_f64, f64, K_CF_NUMBER_FLOAT64_TYPE);
 
     // -------------------------------------------------------------------------
     // Mach timebase (cached once per process)
@@ -1030,7 +895,7 @@ mod macos {
         static TIMEBASE: OnceLock<(u32, u32)> = OnceLock::new();
         *TIMEBASE.get_or_init(|| match macos_proc::mach_timebase() {
             Ok(tb) if tb.numer > 0 && tb.denom > 0 => (tb.numer, tb.denom),
-            _ => (1, 1),
+            Ok(_) | Err(_) => (1, 1),
         })
     }
 
@@ -1141,47 +1006,41 @@ mod macos {
             let service = IoObjectGuard(raw_service);
 
             // Read accelerator-level properties (model, gpu-core-count, PerformanceStatistics).
-            let mut raw_props: *mut c_void = null_mut();
-            // SAFETY: `service.0` is a valid `io_registry_entry_t`; returned dict is released by `CfGuard`.
-            let pkr = unsafe {
-                IORegistryEntryCreateCFProperties(service.0, &raw mut raw_props, null(), 0)
-            };
-            if pkr == KERN_SUCCESS && !raw_props.is_null() {
-                let props = CfGuard(raw_props);
-                if !primary_filled {
-                    // SAFETY: `props.0` is a valid retained `CFMutableDictionaryRef`.
-                    unsafe {
-                        if let Some(model) = cf_to_string(cf_dict_get(props.0, "model")) {
-                            gpu.model.clear();
-                            gpu.model.push_str(&model);
+            if !primary_filled {
+                if let Some(props) = service.properties() {
+                    if let Some(model) = property_string(&props, "model") {
+                        gpu.model.clear();
+                        gpu.model.push_str(&model);
+                    }
+                    if let Some(cores) = property_number(&props, "gpu-core-count")
+                        .and_then(|n| n.as_i64())
+                        .filter(|&cores| cores > 0)
+                    {
+                        gpu.core_count = cores.min(i64::from(u32::MAX)) as u32;
+                    }
+                    if let Some(perf) = property(&props, "PerformanceStatistics")
+                        .and_then(|v| v.downcast::<CFDictionary>().ok())
+                    {
+                        // SAFETY: IOKit property-list dictionaries contain string keys and CF values.
+                        let stats = unsafe { perf.cast_unchecked::<CFString, CFType>() };
+                        let percent = |key: &str| property_number(stats, key).and_then(|n| n.as_f64());
+                        let bytes = |key: &str| property_number(stats, key)
+                            .and_then(|n| n.as_i64())
+                            .and_then(|v| u64::try_from(v).ok());
+                        if let Some(v) = percent("Device Utilization %") {
+                            gpu.device_util_pct = v as f32;
                         }
-                        if let Some(cores) = cf_to_i64(cf_dict_get(props.0, "gpu-core-count"))
-                            && cores > 0
-                        {
-                            gpu.core_count = cores.min(i64::from(u32::MAX)) as u32;
+                        if let Some(v) = percent("Renderer Utilization %") {
+                            gpu.renderer_util_pct = v as f32;
                         }
-                        let perf = cf_dict_get(props.0, "PerformanceStatistics");
-                        if !perf.is_null() {
-                            if let Some(v) = cf_to_f64(cf_dict_get(perf, "Device Utilization %")) {
-                                gpu.device_util_pct = v as f32;
-                            }
-                            if let Some(v) = cf_to_f64(cf_dict_get(perf, "Renderer Utilization %"))
-                            {
-                                gpu.renderer_util_pct = v as f32;
-                            }
-                            if let Some(v) = cf_to_f64(cf_dict_get(perf, "Tiler Utilization %")) {
-                                gpu.tiler_util_pct = v as f32;
-                            }
-                            if let Some(v) = cf_to_i64(cf_dict_get(perf, "In use system memory"))
-                                && v >= 0
-                            {
-                                gpu.vram_in_use_bytes = v as u64;
-                            }
-                            if let Some(v) = cf_to_i64(cf_dict_get(perf, "Alloc system memory"))
-                                && v >= 0
-                            {
-                                gpu.vram_alloc_bytes = v as u64;
-                            }
+                        if let Some(v) = percent("Tiler Utilization %") {
+                            gpu.tiler_util_pct = v as f32;
+                        }
+                        if let Some(v) = bytes("In use system memory") {
+                            gpu.vram_in_use_bytes = v;
+                        }
+                        if let Some(v) = bytes("Alloc system memory") {
+                            gpu.vram_alloc_bytes = v;
                         }
                     }
                     primary_filled = !gpu.model.as_str().is_empty() || gpu.core_count > 0;
@@ -1208,50 +1067,44 @@ mod macos {
                     }
                     let child = IoObjectGuard(raw_child);
 
-                    let mut raw_cprops: *mut c_void = null_mut();
-                    // SAFETY: `child.0` is a valid registry entry; `cprops` is freed by `CfGuard`.
-                    let cpkr = unsafe {
-                        IORegistryEntryCreateCFProperties(child.0, &raw mut raw_cprops, null(), 0)
-                    };
-                    if cpkr != KERN_SUCCESS || raw_cprops.is_null() {
+                    let Some(cprops) = child.properties() else {
                         continue;
-                    }
-                    let cprops = CfGuard(raw_cprops);
+                    };
+                    let Some(creator) = property_string(&cprops, "IOUserClientCreator") else {
+                        continue;
+                    };
+                    let Some(pid) = parse_creator_pid(&creator) else {
+                        continue;
+                    };
+                    let queues = property_number(&cprops, "CommandQueueCount")
+                        .and_then(|n| n.as_i64())
+                        .filter(|&v| v > 0)
+                        .map_or(0u32, |v| v.min(i64::from(u32::MAX)) as u32);
 
-                    // SAFETY: `cprops.0` is a valid retained `CFMutableDictionaryRef`.
-                    unsafe {
-                        let Some(creator) =
-                            cf_to_string(cf_dict_get(cprops.0, "IOUserClientCreator"))
-                        else {
-                            continue;
-                        };
-                        let Some(pid) = parse_creator_pid(&creator) else {
-                            continue;
-                        };
-
-                        let queues = cf_to_i64(cf_dict_get(cprops.0, "CommandQueueCount"))
-                            .filter(|&v| v > 0)
-                            .map_or(0u32, |v| v.min(i64::from(u32::MAX)) as u32);
-
-                        let mut client_gpu_ns: u64 = 0;
-                        let app_usage = cf_dict_get(cprops.0, "AppUsage");
-                        if !app_usage.is_null() && CFGetTypeID(app_usage) == CFArrayGetTypeID() {
-                            let n = CFArrayGetCount(app_usage);
-                            for idx in 0..n {
-                                let elem = CFArrayGetValueAtIndex(app_usage, idx);
-                                if let Some(ns) =
-                                    cf_to_i64(cf_dict_get(elem, "accumulatedGPUTime"))
-                                    && ns > 0
-                                {
-                                    client_gpu_ns = client_gpu_ns.saturating_add(ns as u64);
-                                }
+                    let mut client_gpu_ns: u64 = 0;
+                    if let Some(usage) = property(&cprops, "AppUsage")
+                        .and_then(|v| v.downcast::<CFArray>().ok())
+                    {
+                        // SAFETY: IOKit property-list arrays contain only CF objects.
+                        let entries = unsafe { usage.cast_unchecked::<CFType>() };
+                        for entry in entries.iter() {
+                            let Ok(dict) = entry.downcast::<CFDictionary>() else {
+                                continue;
+                            };
+                            // SAFETY: IOKit property-list dictionaries contain string keys and CF values.
+                            let values = unsafe { dict.cast_unchecked::<CFString, CFType>() };
+                            if let Some(ns) = property_number(values, "accumulatedGPUTime")
+                                .and_then(|n| n.as_i64())
+                                .filter(|&ns| ns > 0)
+                            {
+                                client_gpu_ns = client_gpu_ns.saturating_add(ns as u64);
                             }
                         }
-
-                        let entry = gpu_by_pid.entry(pid).or_insert((0, 0));
-                        entry.0 = entry.0.saturating_add(client_gpu_ns);
-                        entry.1 = entry.1.saturating_add(queues);
                     }
+
+                    let entry = gpu_by_pid.entry(pid).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(client_gpu_ns);
+                    entry.1 = entry.1.saturating_add(queues);
                 }
             }
         }
@@ -1311,17 +1164,12 @@ mod macos {
             }
             let pid = raw_pid as u32;
 
-            let (bsd_info, kinfo_basic) = match macos_proc::proc_bsd_info(raw_pid) {
-                Ok(bsd) => (Some(bsd), None),
-                Err(_) => match macos_proc::proc_kinfo_basic(raw_pid) {
-                    Ok(ki) => (None, Some(ki)),
-                    Err(_) => continue,
-                },
-            };
-
+            // Keep the selected kernel record alive while borrowing its name.
+            let bsd_info = macos_proc::proc_bsd_info(raw_pid);
+            let kinfo_basic;
             let (proc_pid, ppid, uid, start_time_secs, bsd_name, bsd_comm, trunc_cap) =
-                match (&bsd_info, &kinfo_basic) {
-                    (Some(bsd), _) => (
+                match &bsd_info {
+                    Ok(bsd) => (
                         bsd.pid,
                         bsd.ppid,
                         bsd.uid,
@@ -1330,25 +1178,28 @@ mod macos {
                         c_bytes_to_str(&bsd.comm),
                         31usize,
                     ),
-                    (_, Some(ki)) => (
-                        ki.pid,
-                        ki.ppid,
-                        0,
-                        ki.start_time_secs,
-                        core::str::from_utf8(ki.name_bytes()).unwrap_or(""),
-                        "",
-                        16usize,
-                    ),
-                    (None, None) => unreachable!(),
+                    Err(_) => {
+                        kinfo_basic = macos_proc::proc_kinfo_basic(raw_pid);
+                        let Ok(ki) = &kinfo_basic else { continue };
+                        (
+                            ki.pid,
+                            ki.ppid,
+                            0,
+                            ki.start_time_secs,
+                            core::str::from_utf8(ki.name_bytes()).unwrap_or(""),
+                            "",
+                            16usize,
+                        )
+                    }
                 };
 
             // Executable path & `.app` bundle path.
             let exe_path_str = match macos_proc::proc_exe_path(raw_pid, &mut path_buf) {
-                Ok(len) if len > 0 => {
+                Ok(0) | Err(_) => String::new(),
+                Ok(len) => {
                     let used = len.min(path_buf.len());
                     String::from_utf8_lossy(&path_buf[..used]).into_owned()
                 }
-                _ => String::new(),
             };
             let app_bundle_path =
                 extract_app_bundle_path(&exe_path_str).map(|s| cap::String::from_str(s));
@@ -1500,101 +1351,56 @@ mod macos {
             let workspace = NSWorkspace::sharedWorkspace();
             let ns_img = workspace.iconForFile(&ns_path);
 
-            let mut proposed = NSRect::new(
+            let canvas = NSRect::new(
                 NSPoint::new(0.0, 0.0),
                 NSSize::new(ICON_RETINA_PX as f64, ICON_RETINA_PX as f64),
             );
+            let mut proposed = canvas;
             // SAFETY: `proposed` is a valid mutable `NSRect` pointer; `None` context & hints are
             // documented defaults. Returned `CGImage` is retained/released by `objc2`.
             let cg_img = unsafe {
                 ns_img.CGImageForProposedRect_context_hints(&raw mut proposed, None, None)
             }?;
-            let src_cg_ptr = core::ptr::from_ref::<CGImage>(&*cg_img).cast::<c_void>();
 
-            // Resample into a crisp 48×48 RGBA8 Retina canvas.
-            // SAFETY: CoreGraphics calls operate on owned handles released by RAII guards.
-            let cs = CgColorSpaceGuard(unsafe { CGColorSpaceCreateDeviceRGB() });
-            if cs.0.is_null() {
-                return None;
-            }
-            // SAFETY: passing null `data` lets CoreGraphics allocate and own the backing buffer.
-            let ctx = CgContextGuard(unsafe {
+            let cs = CGColorSpace::new_device_rgb()?;
+            // SAFETY: CoreGraphics allocates the backing store for null data.
+            // A 48×48 RGBA8 bitmap requires exactly 48 * 4 bytes per row.
+            let ctx = unsafe {
                 CGBitmapContextCreate(
                     null_mut(),
                     ICON_RETINA_PX,
                     ICON_RETINA_PX,
                     8,
                     ICON_RETINA_PX * 4,
-                    cs.0,
+                    Some(&cs),
                     K_CG_BITMAP_RGBA8_PREMULTIPLIED,
                 )
-            });
-            if ctx.0.is_null() {
-                return None;
-            }
-            // SAFETY: `ctx.0` is a valid bitmap `CGContextRef` and `src_cg_ptr` is alive for this scope.
-            let scaled = CgImageGuard(unsafe {
-                CGContextSetInterpolationQuality(ctx.0, K_CG_INTERPOLATION_HIGH);
-                CGContextDrawImage(
-                    ctx.0,
-                    CGRectRaw {
-                        x: 0.0,
-                        y: 0.0,
-                        w: ICON_RETINA_PX as f64,
-                        h: ICON_RETINA_PX as f64,
-                    },
-                    src_cg_ptr,
-                );
-                CGBitmapContextCreateImage(ctx.0)
-            });
-            if scaled.0.is_null() {
-                return None;
-            }
+            }?;
+            CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::High);
+            CGContext::draw_image(Some(&ctx), canvas, Some(&cg_img));
+            let scaled = CGBitmapContextCreateImage(Some(&ctx))?;
 
-            // Encode the 48×48 CGImage to PNG bytes in memory via ImageIO.
-            // SAFETY: `CFDataCreateMutable` returns an owned `CFMutableDataRef` freed by `CfGuard`.
-            let out_data = CfGuard(unsafe { CFDataCreateMutable(null(), 0) }.cast_const());
-            if out_data.0.is_null() {
-                return None;
-            }
+            let out_data = CFMutableData::new(None, 0)?;
             let png_uti = cf_string_from_str("public.png")?;
-            // SAFETY: `out_data.0` is a valid `CFMutableDataRef` and `png_uti.0` is `"public.png"`.
-            let dest = CfGuard(
-                unsafe {
-                    CGImageDestinationCreateWithData(
-                        out_data.0.cast_mut(),
-                        png_uti.0,
-                        1,
-                        null(),
-                    )
-                }
-                .cast_const(),
-            );
-            if dest.0.is_null() {
-                return None;
-            }
-            // SAFETY: `dest.0` and `scaled.0` are valid ImageIO/CoreGraphics objects.
-            let finalized = unsafe {
-                CGImageDestinationAddImage(dest.0.cast_mut(), scaled.0, null());
-                CGImageDestinationFinalize(dest.0.cast_mut())
+            // SAFETY: the exclusively owned data and PNG type outlive the
+            // destination. Create transfers one reference on non-null success.
+            let dest = unsafe {
+                let raw = CGImageDestinationCreateWithData(&out_data, &png_uti, 1, null())?;
+                CFRetained::from_raw(raw)
             };
-            if !finalized {
+            // SAFETY: dest is a live ImageIO destination for exactly one
+            // image. scaled remains alive until after finalization.
+            let finalized = unsafe {
+                CGImageDestinationAddImage(&dest, &scaled, null());
+                CGImageDestinationFinalize(&dest)
+            };
+            drop(dest);
+            if !finalized || out_data.length() <= 0 || out_data.byte_ptr().is_null() {
                 return None;
             }
-
-            // SAFETY: `out_data.0` is a valid `CFDataRef` whose byte buffer stays valid until drop.
-            let len = unsafe { CFDataGetLength(out_data.0) };
-            if len <= 0 {
-                return None;
-            }
-            // SAFETY: `CFDataGetBytePtr` returns a pointer valid for `len` bytes until `out_data` drops.
-            let ptr = unsafe { CFDataGetBytePtr(out_data.0) };
-            if ptr.is_null() {
-                return None;
-            }
-            // SAFETY: `ptr` is non-null and valid for `len as usize` contiguous bytes in `out_data`.
-            let bytes = unsafe { core::slice::from_raw_parts(ptr, len as usize) };
-            Some(bytes.to_vec())
+            // SAFETY: after dropping the only writer, out_data remains live and
+            // unmodified until the finalized bytes have been copied.
+            Some(unsafe { out_data.as_bytes_unchecked() }.to_vec())
         })
     }
 }
@@ -1795,13 +1601,13 @@ mod tests {
             !me.cwd.as_str().is_empty(),
             "expected PROC_PIDVNODEPATHINFO to populate current process cwd"
         );
-        if let Ok(expected) = std::env::current_dir().and_then(fs::canonicalize)
-            && let Ok(actual) = fs::canonicalize(me.cwd.as_str())
-        {
-            assert_eq!(
-                actual, expected,
-                "current process cwd from PROC_PIDVNODEPATHINFO should match current_dir"
-            );
+        if let Ok(expected) = std::env::current_dir().and_then(fs::canonicalize) {
+            if let Ok(actual) = fs::canonicalize(me.cwd.as_str()) {
+                assert_eq!(
+                    actual, expected,
+                    "current process cwd from PROC_PIDVNODEPATHINFO should match current_dir"
+                );
+            }
         }
         s2.drop_with(alloc);
         s1.drop_with(alloc);

@@ -153,6 +153,18 @@ impl Renderer {
         bytes: &[u8],
         bytes_per_pixel: usize,
     ) {
+        if width == 0 || height == 0
+            || width > atlas.width().saturating_sub(x)
+            || height > atlas.height().saturating_sub(y)
+        {
+            return;
+        }
+        let Some(row_bytes) = width.checked_mul(bytes_per_pixel) else {
+            return;
+        };
+        if row_bytes > bytes.len() / height {
+            return;
+        }
         let region = MTLRegion {
             origin: MTLOrigin { x, y, z: 0 },
             size: MTLSize { width, height, depth: 1 },
@@ -163,21 +175,20 @@ impl Renderer {
             atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
                 0,
-                NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>()).expect("non-null"),
-                width * bytes_per_pixel,
+                NonNull::from(bytes).cast::<c_void>(),
+                row_bytes,
             );
         }
     }
 
     fn buffer<T: Copy>(&self, items: &[T]) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
-        let len = core::mem::size_of_val(items).max(16);
-        if items.is_empty() {
-            return self
-                .dev
-                .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared);
+        let len = core::mem::size_of_val(items);
+        if len == 0 || items.len() > u32::MAX as usize {
+            return None;
         }
-        let ptr = NonNull::new(items.as_ptr().cast_mut().cast::<c_void>())?;
-        // SAFETY: `items` is readable for `len` bytes (`len >= 16` for every instance/uniform type).
+        let ptr = NonNull::from(items).cast::<c_void>();
+        // SAFETY: encode_frame passes only padding-free GPU records or u32s.
+        // Metal copies exactly the slice's byte length before returning.
         unsafe {
             self.dev
                 .newBufferWithBytes_length_options(ptr, len, MTLResourceOptions::StorageModeShared)
@@ -296,7 +307,14 @@ impl Renderer {
         autoreleasepool(|_| {
             let w = width_px.max(1);
             let h = height_px.max(1);
-            // SAFETY: valid 2D BGRA8Unorm descriptor of positive dimensions.
+            let target_error = RenderError::OffscreenTarget { width: w, height: h };
+            // Metal's 2D texture limit also keeps the single PNG IDAT below 2 GiB.
+            if w > 16_384 || h > 16_384 {
+                return Err(target_error);
+            }
+            let row_bytes = w.checked_mul(4).ok_or(target_error)?;
+            let byte_len = row_bytes.checked_mul(h).ok_or(target_error)?;
+            // SAFETY: both dimensions are in 1..=16384 for a 2D BGRA8Unorm descriptor.
             let td = unsafe {
                 MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                     PIXEL_FORMAT,
@@ -310,7 +328,7 @@ impl Renderer {
             let tex = self
                 .dev
                 .newTextureWithDescriptor(&td)
-                .ok_or(RenderError::OffscreenTarget { width: w, height: h })?;
+                .ok_or(target_error)?;
 
             let rpd = MTLRenderPassDescriptor::new();
             // SAFETY: color attachment 0 always exists.
@@ -335,32 +353,31 @@ impl Renderer {
             cb.commit();
             cb.waitUntilCompleted();
 
-            let mut bgra = vec![0u8; w * h * 4];
+            let mut pixels = Vec::new();
+            pixels.try_reserve_exact(byte_len).map_err(|_| target_error)?;
+            pixels.resize(byte_len, 0u8);
             let region = MTLRegion {
                 origin: MTLOrigin { x: 0, y: 0, z: 0 },
                 size: MTLSize { width: w, height: h, depth: 1 },
             };
-            // SAFETY: `bgra` is `w * h * 4` bytes matching BGRA8Unorm, and `tex` uses
+            // SAFETY: `pixels` holds h complete BGRA8Unorm rows, and `tex` uses
             // `StorageModeShared` after `waitUntilCompleted()`.
             unsafe {
                 tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    NonNull::new(bgra.as_mut_ptr().cast()).expect("non-null"),
-                    w * 4,
+                    NonNull::from(pixels.as_mut_slice()).cast(),
+                    row_bytes,
                     region,
                     0,
                 );
             }
 
             // Convert BGRA8 -> RGBA8.
-            let mut rgba = vec![0u8; w * h * 4];
-            for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 0xff;
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+                pixel[3] = 0xff;
             }
 
-            Ok(encode_png_rgba(w as u32, h as u32, &rgba))
+            encode_png_rgba(w as u32, h as u32, &pixels)
         })
     }
 }
@@ -368,7 +385,7 @@ impl Renderer {
 /// Why [`Renderer::render_png`] made no image.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RenderError {
-    /// Metal refused the offscreen `width` x `height` BGRA8 render target.
+    /// The offscreen target or its CPU-side pixel buffers could not be allocated.
     OffscreenTarget { width: usize, height: usize },
     /// The command queue gave no command buffer.
     CommandBuffer,
@@ -397,17 +414,25 @@ impl core::fmt::Display for RenderError {
 }
 
 /// Minimal zero-dependency valid PNG encoder (RGBA8, uncompressed stored zlib blocks).
-fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let row_bytes = width as usize * 4;
-    let mut raw = Vec::with_capacity(height as usize * (1 + row_bytes));
-    for y in 0..height as usize {
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
+    let error = RenderError::OffscreenTarget { width: width as usize, height: height as usize };
+    let row_bytes = (width as usize).checked_mul(4).ok_or(error)?;
+    if row_bytes == 0 || height == 0 || row_bytes.checked_mul(height as usize) != Some(rgba.len()) {
+        return Err(error);
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(rgba.len().checked_add(height as usize).ok_or(error)?)
+        .map_err(|_| error)?;
+    for row in rgba.chunks_exact(row_bytes) {
         raw.push(0); // filter type 0 (None)
-        let start = y * row_bytes;
-        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+        raw.extend_from_slice(row);
     }
 
     // Wrap raw scanlines in valid zlib stream using uncompressed stored DEFLATE blocks (<= 65535B).
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    let overhead = (raw.len() / 65535 + 1) * 5 + 6;
+    let mut zlib = Vec::new();
+    zlib.try_reserve_exact(raw.len().checked_add(overhead).ok_or(error)?)
+        .map_err(|_| error)?;
     zlib.push(0x78); // CMF: deflate, 32K window
     zlib.push(0x01); // FLG: no dict, check bits (0x7801 % 31 == 0)
     let mut offset = 0usize;
@@ -425,8 +450,11 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     }
     let adler = adler32(&raw);
     zlib.extend_from_slice(&adler.to_be_bytes());
+    drop(raw);
 
-    let mut out = Vec::with_capacity(zlib.len() + 64);
+    let mut out = Vec::new();
+    out.try_reserve_exact(zlib.len().checked_add(64).ok_or(error)?)
+        .map_err(|_| error)?;
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
     let mut ihdr = [0u8; 13];
@@ -440,7 +468,7 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     write_png_chunk(&mut out, b"IHDR", &ihdr);
     write_png_chunk(&mut out, b"IDAT", &zlib);
     write_png_chunk(&mut out, b"IEND", &[]);
-    out
+    Ok(out)
 }
 
 fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {

@@ -57,7 +57,6 @@ fn severity_palette(sev: DiagSeverity) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4
 
 /// Flow and render inline-Markdown monospace prose + clickable `` `code` `` chips with clean
 /// word-boundary wrapping. Returns vertical height consumed in logical pixels.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_inline_markdown(
     scene: &mut Scene,
     text: &str,
@@ -287,7 +286,6 @@ pub fn layout_inline_markdown(
 /// Render a contiguous group of uncolored `stderr` or diagnostic `stdout` lines as crisp
 /// monospace diagnostic cards with severity rails, pill badges, clickable inline Markdown
 /// `` `code` `` chips, and verbatim column alignment for unstructured CLI stderr.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_stderr_diagnostic_group(
     scene: &mut Scene,
     lines: &[(i64, &str)],
@@ -677,9 +675,12 @@ mod tests {
         let copy_hits: Vec<&str> = scene
             .hit_regions
             .iter()
-            .filter_map(|r| match &r.action {
-                HitAction::CopyText(s) => Some(s.as_str()),
-                _ => None,
+            .filter_map(|r| {
+                if let HitAction::CopyText(s) = &r.action {
+                    Some(s.as_str())
+                } else {
+                    None
+                }
             })
             .collect();
         assert!(copy_hits.contains(&"crates/globset/src/serde_impl.rs"));

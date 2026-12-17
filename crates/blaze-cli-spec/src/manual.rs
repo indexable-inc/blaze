@@ -259,7 +259,7 @@ pub fn manual_spec_in<'a>(cmd: &str, subcmd: Option<&str>, alloc: Alloc<'a>) -> 
         ("ssh", None) => (SSH_FLAGS, &[]),
         ("curl", None) => (CURL_FLAGS, &[]),
         ("vim" | "nvim", None) => (VIM_FLAGS, &[]),
-        _ => return None,
+        (_, None) | (_, Some(_)) => return None,
     };
 
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Manual, alloc);

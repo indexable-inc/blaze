@@ -172,7 +172,7 @@ impl fmt::Display for Used {
             write!(f, "{} frees {}", Grouped(self.count(Count::HeapFrees)), Bytes(self.count(Count::HeapFreedBytes)))?;
         }
         match (self.frame_bytes(), self.frame_resets()) {
-            (Err(overflow), _) | (_, Err(overflow)) => {
+            (Err(overflow), Ok(_)) | (Err(overflow), Err(_)) | (Ok(_), Err(overflow)) => {
                 sep(f, first)?;
                 write!(f, "OVERFLOWED {overflow}")?;
             }

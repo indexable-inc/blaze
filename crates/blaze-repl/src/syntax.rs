@@ -151,8 +151,12 @@ impl PartialEq for MetaCommand {
             | (Self::Quit, MetaCommand::Quit) => true,
             (Self::Edition(a), MetaCommand::Edition(b)) => a == b,
             (Self::Unknown(a), MetaCommand::Unknown(b)) => a.as_str() == b.as_str(),
-            (Self::Help | Self::Reset | Self::Items | Self::Bindings | Self::Edition(_)
-                | Self::Quit | Self::Unknown(_), _) => false,
+            (
+                Self::Help | Self::Reset | Self::Items | Self::Bindings | Self::Edition(_)
+                | Self::Quit | Self::Unknown(_),
+                Self::Help | Self::Reset | Self::Items | Self::Bindings | Self::Edition(_)
+                | Self::Quit | Self::Unknown(_),
+            ) => false,
         }
     }
 }
@@ -253,8 +257,12 @@ impl PartialEq for Snippet {
             }
             (Self::Expr { src: a }, Snippet::Expr { src: b })
             | (Self::Stmts { src: a }, Snippet::Stmts { src: b }) => a.as_str() == b.as_str(),
-            (Self::Empty | Self::Meta(_) | Self::Item { .. } | Self::Binding { .. }
-                | Self::Expr { .. } | Self::Stmts { .. }, _) => false,
+            (
+                Self::Empty | Self::Meta(_) | Self::Item { .. } | Self::Binding { .. }
+                | Self::Expr { .. } | Self::Stmts { .. },
+                Self::Empty | Self::Meta(_) | Self::Item { .. } | Self::Binding { .. }
+                | Self::Expr { .. } | Self::Stmts { .. },
+            ) => false,
         }
     }
 }
@@ -795,7 +803,7 @@ fn parse_meta_command(trimmed: &str) -> MetaCommand using alloc: Alloc<'_> {
             Some(parsed) => MetaCommand::Edition(parsed),
             None => MetaCommand::Unknown(CompactString::from_str(trimmed)),
         },
-        _ => MetaCommand::Unknown(CompactString::from_str(trimmed)),
+        (_, None | Some(_), None | Some(_)) => MetaCommand::Unknown(CompactString::from_str(trimmed)),
     }
 }
 

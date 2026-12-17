@@ -588,7 +588,9 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
             assert_eq!(target, &Target::packages(&["blaze-api", "blaze-repl"], a));
             assert_eq!(*mode, CompileMode::Jit { eager: true });
         }
-        other => panic!("expected Request::Build, got {other:?}"),
+        Request::Check { .. } | Request::Run { .. } | Request::Test { .. } | Request::Why { .. } => {
+            panic!("expected Request::Build, got {req:?}")
+        }
     }
     round_trip_request(&req);
 }

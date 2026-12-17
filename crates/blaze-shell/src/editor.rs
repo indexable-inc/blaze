@@ -1072,8 +1072,8 @@ impl Editor {
             return;
         }
         let has_sel = self.selection_range().is_some();
-        let is_single_word_char =
-            !has_sel && s.chars().count() == 1 && !s.chars().next().unwrap().is_whitespace();
+        let is_single_word_char = !has_sel
+            && s.chars().next().is_some_and(|ch| ch.len_utf8() == s.len() && !ch.is_whitespace());
         let op = if is_single_word_char { EditOp::InsertWord } else { EditOp::Other };
         self.push_undo(op);
         self.delete_selection_raw();
@@ -3615,7 +3615,7 @@ pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize
 
     // Subsequence match preferring word boundaries and consecutive runs.
     let mut indices = Vec::with_capacity(query_chars.len());
-    let mut score = 80i32;
+    let mut score = 80i64;
     let mut qi = 0usize;
     let mut prev_match: Option<usize> = None;
 
@@ -3643,8 +3643,10 @@ pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize
     }
 
     if qi == query_chars.len() {
-        let len_penalty = (cand_chars.len() - query_chars.len()).min(50) as i32;
-        Some((score - len_penalty, indices))
+        let len_penalty = (cand_chars.len() - query_chars.len()).min(50) as i64;
+        // Very long pasted queries can exceed i32. Leave room for ranking bonuses.
+        let ranked = (score - len_penalty).min(i64::from(i32::MAX - 512));
+        Some((ranked as i32, indices))
     } else {
         None
     }
@@ -3847,7 +3849,10 @@ fn infer_pipeline_columns(
                         return cols;
                     }
                 }
-                _ => {}
+                Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+                | Value::CellPath(_) | Value::Error(_) | Value::List(_) | Value::Output(_) => {}
             }
         }
         let first_cmd = upstream
@@ -4639,7 +4644,7 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
                             }
                             (None, Some(hn), _) => hn.as_str().to_owned(),
                             (Some(u), None, _) => format!("{}@{alias}", u.as_str()),
-                            _ => "ssh host".to_owned(),
+                            (None, None, _) => "ssh host".to_owned(),
                         };
                         let doc = if let Some(pj) = &h.proxy_jump {
                             format!("~/.ssh/config · {target} (via {})", pj.as_str())
@@ -4830,9 +4835,9 @@ fn collect_path_completions(
             let Some((raw_score, idxs)) = matched else {
                 continue;
             };
-            let depth = trimmed.bytes().filter(|&b| b == b'/').count() as i32;
+            let depth = trimmed.bytes().filter(|&b| b == b'/').count().min(i32::MAX as usize) as i32;
             // Rank strictly below direct `cwd` matches; shallower subfolders outrank deeper ones.
-            let adj_score = raw_score - 95 - depth * 15;
+            let adj_score = (raw_score - 95).saturating_sub(depth.saturating_mul(15));
             let kind_str = if is_dir { Some("dir") } else { Some("file") };
             let icon = Some(icon_name_for_file(leaf, kind_str));
             let raw_insert = format!("{dir_part}{rel}");
@@ -4981,24 +4986,15 @@ fn resolve_piped_value_for_dot(
             let mut parts = stage.split_whitespace();
             let head = parts.next().unwrap_or("");
             match head {
-                "first" => {
+                "first" | "last" => {
+                    let index = |len: usize| if head == "first" { Some(0) } else { len.checked_sub(1) };
                     cur = match &cur {
-                        Value::Table(t) => t.row_record(0).map(Value::Record)?,
-                        Value::List(l) => l.get(0).map(Share::share)?,
-                        _ => return None,
-                    };
-                }
-                "last" => {
-                    cur = match &cur {
-                        Value::Table(t) => {
-                            let idx = t.nrows().checked_sub(1)?;
-                            t.row_record(idx).map(Value::Record)?
-                        }
-                        Value::List(l) => {
-                            let idx = l.len().checked_sub(1)?;
-                            l.get(idx).map(Share::share)?
-                        }
-                        _ => return None,
+                        Value::Table(t) => t.row_record(index(t.nrows())?).map(Value::Record)?,
+                        Value::List(l) => l.get(index(l.len())?).map(Share::share)?,
+                        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+                        | Value::CellPath(_) | Value::Error(_) | Value::Record(_) | Value::Output(_) => return None,
                     };
                 }
                 "get" => {
@@ -5110,8 +5106,8 @@ fn clone_value_global(val: &Value<'_>) -> Value<'static> {
         }
         Value::Table(t) => {
             let mut cols = blaze_sh::PVec::new(alloc);
-            for ci in 0..t.ncols() {
-                cols.push(blaze_own::Rc::from_str_in(t.columns.get(ci).unwrap().as_ref(), alloc));
+            for name in t.columns.iter() {
+                cols.push(blaze_own::Rc::from_str_in(name.as_ref(), alloc));
             }
             let mut out = blaze_sh::Table::new(cols, alloc);
             let limit = t.nrows().min(128);
@@ -5125,7 +5121,8 @@ fn clone_value_global(val: &Value<'_>) -> Value<'static> {
             }
             Value::Table(out)
         }
-        _ => Value::Nothing,
+        Value::Path { .. } | Value::Range(_) | Value::Output(_) | Value::Closure(_)
+        | Value::CellPath(_) | Value::Error(_) => Value::Nothing,
     }
 }
 
@@ -5151,9 +5148,9 @@ fn walk_dot_steps(root: &Value<'static>, dotted: &str) -> Option<Value<'static>>
                 if let Ok(idx) = clean.parse::<usize>() {
                     items.get(idx).map(Share::share)
                 } else {
-                    items.iter().find_map(|it| match it {
-                        Value::Record(r) => r.get(clean).map(Share::share),
-                        _ => None,
+                    items.iter().find_map(|it| {
+                        let Value::Record(r) = it else { return None };
+                        r.get(clean).map(Share::share)
                     })
                 }
             }
@@ -5165,7 +5162,10 @@ fn walk_dot_steps(root: &Value<'static>, dotted: &str) -> Option<Value<'static>>
                 "events" | "chunks" | "streams" => Some(Value::Table(o.events_table(Alloc::global()))),
                 _ => None,
             },
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_) => None,
         };
         cur = next?;
     }
@@ -5337,9 +5337,9 @@ fn collect_value_path_completions(
                     items.get(idx).map(Share::share)
                 } else {
                     // Record-list projection: inspect first matching record for nested completion
-                    items.iter().find_map(|it| match it {
-                        Value::Record(r) => r.get(clean_seg).map(Share::share),
-                        _ => None,
+                    items.iter().find_map(|it| {
+                        let Value::Record(r) = it else { return None };
+                        r.get(clean_seg).map(Share::share)
                     })
                 }
             }
@@ -5351,7 +5351,10 @@ fn collect_value_path_completions(
                 "events" | "chunks" | "streams" => Some(Value::Table(o.events_table(Alloc::global()))),
                 _ => None,
             },
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_) => None,
         };
         let Some(nval) = next else {
             return;
@@ -5459,7 +5462,10 @@ fn collect_value_path_completions(
                 .col_index(leaf_prefix)
                 .and_then(|ci| t.cols.get(ci))
                 .map(|c| Value::List(c.share())),
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_) | Value::List(_) | Value::Output(_) => None,
         };
         if let Some(Value::List(items)) = exact_col_val {
             let has_nested_or_null = items
@@ -5530,8 +5536,8 @@ fn collect_value_path_completions(
         }
         Value::Table(t) => {
             let ncols = t.ncols();
-            for ci in 0..ncols {
-                let cname = t.columns.get(ci).unwrap().as_ref();
+            for (ci, name) in t.columns.iter().enumerate() {
+                let cname = name.as_ref();
                 let col_list = t.cols.get(ci).map(|c| Value::List(c.share()));
                 let first_non_null = (0..t.nrows().min(64)).find_map(|ri| {
                     t.cell(ri, ci).filter(|v| !matches!(v, Value::Nothing))
@@ -5606,7 +5612,10 @@ fn collect_value_path_completions(
                 push_field(scored, (10 - idx as i32).max(0), name, detail.to_owned(), doc, false, pv);
             }
         }
-        _ => {}
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+        | Value::CellPath(_) | Value::Error(_) => {}
     }
 }
 
@@ -5675,8 +5684,9 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
     match val {
         Value::Table(t) => {
             let show_cols = t.ncols().min(3);
-            let table_headers: Vec<String> = (0..show_cols)
-                .map(|ci| t.columns.get(ci).unwrap().as_ref().to_owned())
+            let table_headers: Vec<String> = t.columns.iter()
+                .take(show_cols)
+                .map(|name| name.as_ref().to_owned())
                 .collect();
             let show_rows = t.nrows().min(MAX_PREVIEW_ROWS - 1);
             let mut rows = Vec::with_capacity(show_rows);
@@ -5771,7 +5781,7 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 match elem_ty {
                     None => elem_ty = Some(ty),
                     Some(prev) if prev != ty => mixed_ty = true,
-                    _ => {}
+                    Some(_) => {}
                 }
                 if uniq.len() <= 200 {
                     uniq.insert(format_preview_scalar(it, 32));

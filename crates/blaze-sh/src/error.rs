@@ -78,7 +78,9 @@ impl<'a> ShellError<'a> {
         alloc: Alloc<'a>,
     ) -> Self {
         let mut message = Scoped::new(String::new(), alloc);
-        fmt::write(&mut message, args).expect("formatting a shell diagnostic failed");
+        if fmt::write(&mut message, args).is_err() {
+            return Self::new(ErrorKind::Format, span, "formatting a shell diagnostic failed", alloc);
+        }
         Self { kind, message, span, help: None }
     }
 

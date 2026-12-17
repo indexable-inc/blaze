@@ -1212,11 +1212,11 @@ pub(crate) fn to_csv_string<'a>(
         let mut out = Scoped::new(String::new(), alloc);
         match val {
             Value::Table(t) => {
-                for c in 0..t.ncols() {
+                for (c, element) in t.columns.iter().enumerate() {
                     if c > 0 {
                         out.push(',');
                     }
-                    write_csv_field(t.columns.get(c).unwrap().as_ref(), &mut out);
+                    write_csv_field(element.as_ref(), &mut out);
                 }
                 out.push('\n');
                 for r in 0..t.nrows() {
@@ -1224,7 +1224,9 @@ pub(crate) fn to_csv_string<'a>(
                         if c > 0 {
                             out.push(',');
                         }
-                        let cell = t.cell(r, c).unwrap().to_display_string(alloc);
+                        let cell = t.cell(r, c).ok_or_else(|| {
+                            ShellError::new(ErrorKind::Format, span, "missing table cell in CSV output", alloc)
+                        })?.to_display_string(alloc);
                         write_csv_field(cell.as_str(), &mut out);
                     }
                     out.push('\n');
@@ -1232,18 +1234,26 @@ pub(crate) fn to_csv_string<'a>(
                 Ok(out)
             }
             Value::Record(rec) => {
-                for i in 0..rec.len() {
+                if rec.keys.len() != rec.values.len() {
+                    return Err(ShellError::new(
+                        ErrorKind::Format,
+                        span,
+                        "record key/value count mismatch",
+                        alloc,
+                    ));
+                }
+                for (i, element) in rec.keys.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    write_csv_field(rec.keys.get(i).unwrap().as_ref(), &mut out);
+                    write_csv_field(element.as_ref(), &mut out);
                 }
                 out.push('\n');
-                for i in 0..rec.len() {
+                for (i, element) in rec.values.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    let cell = rec.values.get(i).unwrap().to_display_string(alloc);
+                    let cell = element.to_display_string(alloc);
                     write_csv_field(cell.as_str(), &mut out);
                 }
                 out.push('\n');
@@ -1253,8 +1263,8 @@ pub(crate) fn to_csv_string<'a>(
                 if let Some(table) = Table::try_from_list(items, alloc) {
                     return to_csv_string(&Value::Table(table), span, alloc);
                 }
-                for i in 0..items.len() {
-                    let cell = items.get(i).unwrap().to_display_string(alloc);
+                for element in items.iter() {
+                    let cell = element.to_display_string(alloc);
                     write_csv_field(cell.as_str(), &mut out);
                     out.push('\n');
                 }
@@ -1271,16 +1281,20 @@ pub(crate) fn to_csv_string<'a>(
     }
 }
 
-pub(crate) fn to_text_string<'a>(val: &Value<'a>, alloc: Alloc<'a>) -> Scoped<'a, String> {
+pub(crate) fn to_text_string<'a>(
+    val: &Value<'a>,
+    span: Span,
+    alloc: Alloc<'a>,
+) -> Result<Scoped<'a, String>, ShellError<'a>> {
     with alloc = alloc {
         let mut out = Scoped::new(String::new(), alloc);
         match val {
             Value::Table(t) => {
-                for c in 0..t.ncols() {
+                for (c, element) in t.columns.iter().enumerate() {
                     if c > 0 {
                         out.push('\t');
                     }
-                    out.push_str(t.columns.get(c).unwrap().as_ref());
+                    out.push_str(element.as_ref());
                 }
                 out.push('\n');
                 for r in 0..t.nrows() {
@@ -1288,12 +1302,28 @@ pub(crate) fn to_text_string<'a>(val: &Value<'a>, alloc: Alloc<'a>) -> Scoped<'a
                         if c > 0 {
                             out.push('\t');
                         }
-                        let _ = t.cell(r, c).unwrap().format_cell(&mut out);
+                        let cell = t.cell(r, c).ok_or_else(|| {
+                            ShellError::new(
+                                ErrorKind::Format,
+                                span,
+                                "missing table cell in text output",
+                                alloc,
+                            )
+                        })?;
+                        let _ = cell.format_cell(&mut out);
                     }
                     out.push('\n');
                 }
             }
             Value::Record(rec) => {
+                if rec.keys.len() != rec.values.len() {
+                    return Err(ShellError::new(
+                        ErrorKind::Format,
+                        span,
+                        "record key/value count mismatch",
+                        alloc,
+                    ));
+                }
                 for (k, v) in rec.iter() {
                     out.push_str(k);
                     out.push_str(": ");
@@ -1302,11 +1332,11 @@ pub(crate) fn to_text_string<'a>(val: &Value<'a>, alloc: Alloc<'a>) -> Scoped<'a
                 }
             }
             Value::List(items) => {
-                for i in 0..items.len() {
+                for (i, element) in items.iter().enumerate() {
                     if i > 0 {
                         out.push('\n');
                     }
-                    let _ = items.get(i).unwrap().format_cell(&mut out);
+                    let _ = element.format_cell(&mut out);
                 }
             }
             Value::Binary(b) => match core::str::from_utf8(b.as_ref()) {
@@ -1316,7 +1346,7 @@ pub(crate) fn to_text_string<'a>(val: &Value<'a>, alloc: Alloc<'a>) -> Scoped<'a
                 }
             },
             Value::Output(o) => {
-                return o.stdout_string(alloc);
+                return Ok(o.stdout_string(alloc));
             }
             Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
             | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
@@ -1324,7 +1354,7 @@ pub(crate) fn to_text_string<'a>(val: &Value<'a>, alloc: Alloc<'a>) -> Scoped<'a
                 let _ = val.format_cell(&mut out);
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1554,6 +1584,10 @@ fn type_err<'a>(msg: &str, span: Span, alloc: Alloc<'a>) -> Control<'a> {
     Control::Error(ShellError::new(ErrorKind::Type, span, msg, alloc))
 }
 
+fn list_index_err<'a>(span: Span, alloc: Alloc<'a>) -> Control<'a> {
+    Control::Error(ShellError::new(ErrorKind::IndexOutOfBounds, span, "list index out of bounds", alloc))
+}
+
 // =============================================================================
 // Top-level Builtin Dispatcher
 // =============================================================================
@@ -1668,9 +1702,7 @@ pub(crate) fn dispatch_builtin<'a>(
 }
 
 fn split_builtin_head(head: &str) -> Option<(&str, &str)> {
-    let idx = head.find(' ')?;
-    let family = &head[..idx];
-    let sub = &head[idx + 1..];
+    let (family, sub) = head.split_once(' ')?;
     if matches!(family, "math" | "str" | "into" | "to" | "from" | "split" | "date") {
         Some((family, sub))
     } else {
@@ -2207,10 +2239,10 @@ fn builtin_save<'a>(
                     Some("json") => to_json_string(&input, false, span, alloc).map_err(Control::Error)?,
                     Some("toml") => to_toml_string(&input, span, alloc).map_err(Control::Error)?,
                     Some("csv") => to_csv_string(&input, span, alloc).map_err(Control::Error)?,
-                    Some(_) | None => to_text_string(&input, alloc),
+                    Some(_) | None => to_text_string(&input, span, alloc).map_err(Control::Error)?,
                 }
             } else {
-                to_text_string(&input, alloc)
+                to_text_string(&input, span, alloc).map_err(Control::Error)?
             };
             Scoped::new(Vec::from_slice(text.as_bytes()), alloc)
         }
@@ -2567,7 +2599,7 @@ fn builtin_where<'a>(
             let mut out = t.empty_like();
             for r in 0..t.nrows() {
                 eval.charge(1, span)?;
-                let rec = t.row_record(r).unwrap();
+                let rec = t.require_row(r, span).map_err(Control::Error)?;
                 if eval_where_pred(eval, &pred, Value::Record(rec.share()), span)? {
                     out.push_record(&rec);
                 }
@@ -2576,9 +2608,9 @@ fn builtin_where<'a>(
         }
         Value::List(items) => {
             let mut out = PVec::new(alloc);
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                let item = items.get(i).unwrap().share();
+                let item = element.share();
                 if eval_where_pred(eval, &pred, item.share(), span)? {
                     out.push(item);
                 }
@@ -2588,9 +2620,9 @@ fn builtin_where<'a>(
         Value::Range(range) => {
             let items = range.collect_bounded(65_536, alloc).map_err(Control::Error)?;
             let mut out = PVec::new(alloc);
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                let item = items.get(i).unwrap().share();
+                let item = element.share();
                 if eval_where_pred(eval, &pred, item.share(), span)? {
                     out.push(item);
                 }
@@ -2623,15 +2655,15 @@ fn builtin_select<'a>(
                 let mut out = t.empty_like();
                 for (v, s) in args.pos.iter() {
                     let idx = require_int(v, "index", *s, alloc).map_err(Control::Error)?;
-                    if idx < 0 || (idx as usize) >= t.nrows() {
-                        return Err(Control::Error(ShellError::new(
+                    let index = usize::try_from(idx).map_err(|_| {
+                        Control::Error(ShellError::new(
                             ErrorKind::IndexOutOfBounds,
                             *s,
                             "row index out of bounds",
                             alloc,
-                        )));
-                    }
-                    let rec = t.row_record(idx as usize).unwrap();
+                        ))
+                    })?;
+                    let rec = t.require_row(index, *s).map_err(Control::Error)?;
                     out.push_record(&rec);
                 }
                 Ok(Value::Table(out))
@@ -2640,15 +2672,9 @@ fn builtin_select<'a>(
                 let mut out = PVec::new(alloc);
                 for (v, s) in args.pos.iter() {
                     let idx = require_int(v, "index", *s, alloc).map_err(Control::Error)?;
-                    if idx < 0 || (idx as usize) >= items.len() {
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::IndexOutOfBounds,
-                            *s,
-                            "list index out of bounds",
-                            alloc,
-                        )));
-                    }
-                    out.push(items.get(idx as usize).unwrap().share());
+                    let index = usize::try_from(idx).map_err(|_| list_index_err(*s, alloc))?;
+                    let item = items.get(index).ok_or_else(|| list_index_err(*s, alloc))?;
+                    out.push(item.share());
                 }
                 Ok(Value::List(out))
             }
@@ -2715,9 +2741,9 @@ fn builtin_select<'a>(
         }
         Value::List(items) => {
             let mut table = Table::from_col_names(name_refs.as_slice(), alloc);
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                let Value::Record(rec) = items.get(i).unwrap() else {
+                let Value::Record(rec) = element else {
                     return Err(type_err("`select` on a list requires records", span, alloc));
                 };
                 let mut row = Scoped::new(Vec::with_capacity(name_refs.len()), alloc);
@@ -2767,17 +2793,17 @@ fn builtin_reject<'a>(
                 for r in 0..t.nrows() {
                     eval.charge(1, span)?;
                     if drops.binary_search(&(r as i64)).is_err() {
-                        out.push_record(&t.row_record(r).unwrap());
+                        out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
                     }
                 }
                 Ok(Value::Table(out))
             }
             Value::List(items) => {
                 let mut out = PVec::new(alloc);
-                for i in 0..items.len() {
+                for (i, element) in items.iter().enumerate() {
                     eval.charge(1, span)?;
                     if drops.binary_search(&(i as i64)).is_err() {
-                        out.push(items.get(i).unwrap().share());
+                        out.push(element.share());
                     }
                 }
                 Ok(Value::List(out))
@@ -2811,9 +2837,9 @@ fn builtin_reject<'a>(
         }
         Value::List(items) => {
             let mut out = PVec::new(alloc);
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                match items.get(i).unwrap() {
+                match element {
                     Value::Record(r) => {
                         let mut nr = r.share();
                         for &n in name_refs.iter() {
@@ -2993,7 +3019,7 @@ fn builtin_sort_by<'a>(
                 col_dirs.push(reverse);
                 for r in 0..n {
                     eval.charge(1, span)?;
-                    let rec = Value::Record(t.row_record(r).unwrap());
+                    let rec = Value::Record(t.require_row(r, span).map_err(Control::Error)?);
                     let k = eval.invoke_closure(&c, core::slice::from_ref(&rec), rec.share(), span)?;
                     let mut kv = Scoped::new(Vec::with_capacity(1), alloc);
                     kv.push(k);
@@ -3027,7 +3053,7 @@ fn builtin_sort_by<'a>(
                     eval.charge(1, span)?;
                     let mut kv = Scoped::new(Vec::with_capacity(col_specs.len()), alloc);
                     for &(ci, _) in col_specs.iter() {
-                        kv.push(t.cell(r, ci).unwrap().share());
+                        kv.push(t.cell(r, ci).ok_or_else(|| type_err("missing table cell", span, alloc))?.share());
                     }
                     keys.push((r, kv));
                 }
@@ -3048,7 +3074,7 @@ fn builtin_sort_by<'a>(
             out.initial_sort = first_sort_col;
             for (r, _) in keys.iter() {
                 eval.charge(1, span)?;
-                out.push_record(&t.row_record(*r).unwrap());
+                out.push_record(&t.require_row(*r, span).map_err(Control::Error)?);
             }
             Ok(Value::Table(out))
         }
@@ -3056,15 +3082,15 @@ fn builtin_sort_by<'a>(
             let n = items.len();
             let mut keyed: Scoped<'a, Vec<(usize, Value<'a>)>> = Scoped::new(Vec::with_capacity(n), alloc);
             if args.pos.is_empty() {
-                for i in 0..n {
+                for (i, element) in items.iter().enumerate() {
                     eval.charge(1, span)?;
-                    keyed.push((i, items.get(i).unwrap().share()));
+                    keyed.push((i, element.share()));
                 }
             } else if let Value::Closure(c) = &args.pos[0].0 {
                 let c = c.share();
-                for i in 0..n {
+                for (i, element) in items.iter().enumerate() {
                     eval.charge(1, span)?;
-                    let item = items.get(i).unwrap().share();
+                    let item = element.share();
                     let k = eval.invoke_closure(&c, core::slice::from_ref(&item), item.share(), span)?;
                     keyed.push((i, k));
                 }
@@ -3074,9 +3100,9 @@ fn builtin_sort_by<'a>(
                     name: Rc::from_str_in(cname.as_str(), alloc),
                     optional: false,
                 };
-                for i in 0..n {
+                for (i, element) in items.iter().enumerate() {
                     eval.charge(1, span)?;
-                    let k = items.get(i).unwrap().follow_member(&member, span, alloc).map_err(Control::Error)?;
+                    let k = element.follow_member(&member, span, alloc).map_err(Control::Error)?;
                     keyed.push((i, k));
                 }
             }
@@ -3092,7 +3118,8 @@ fn builtin_sort_by<'a>(
 
             let mut out = PVec::new(alloc);
             for (i, _) in keyed.iter() {
-                out.push(items.get(*i).unwrap().share());
+                let item = items.get(*i).ok_or_else(|| list_index_err(span, alloc))?;
+                out.push(item.share());
             }
             Ok(Value::List(out))
         }
@@ -3116,7 +3143,7 @@ fn builtin_reverse<'a>(
             let mut out = t.empty_like();
             for r in (0..t.nrows()).rev() {
                 eval.charge(1, span)?;
-                out.push_record(&t.row_record(r).unwrap());
+                out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
             }
             Ok(Value::Table(out))
         }
@@ -3124,7 +3151,8 @@ fn builtin_reverse<'a>(
             let mut out = PVec::new(alloc);
             for i in (0..items.len()).rev() {
                 eval.charge(1, span)?;
-                out.push(items.get(i).unwrap().share());
+                let item = items.get(i).ok_or_else(|| list_index_err(span, alloc))?;
+                out.push(item.share());
             }
             Ok(Value::List(out))
         }
@@ -3263,16 +3291,16 @@ fn take_n<'a>(
             let mut out = t.empty_like();
             for r in 0..count {
                 eval.charge(1, span)?;
-                out.push_record(&t.row_record(r).unwrap());
+                out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
             }
             Ok(Value::Table(out))
         }
         Value::List(items) => {
             let count = n.min(items.len());
             let mut out = PVec::new(alloc);
-            for i in 0..count {
+            for element in items.iter().take(count) {
                 eval.charge(1, span)?;
-                out.push(items.get(i).unwrap().share());
+                out.push(element.share());
             }
             Ok(Value::List(out))
         }
@@ -3310,7 +3338,7 @@ fn builtin_last<'a>(
                 let mut out = t.empty_like();
                 for r in start..t.nrows() {
                     eval.charge(1, span)?;
-                    out.push_record(&t.row_record(r).unwrap());
+                    out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
                 }
                 Ok(Value::Table(out))
             }
@@ -3319,7 +3347,8 @@ fn builtin_last<'a>(
                 let mut out = PVec::new(alloc);
                 for i in start..items.len() {
                     eval.charge(1, span)?;
-                    out.push(items.get(i).unwrap().share());
+                    let item = items.get(i).ok_or_else(|| list_index_err(span, alloc))?;
+                    out.push(item.share());
                 }
                 Ok(Value::List(out))
             }
@@ -3342,7 +3371,7 @@ fn builtin_last<'a>(
                     alloc,
                 )));
             }
-            Ok(Value::Record(t.row_record(t.nrows() - 1).unwrap()))
+            Ok(Value::Record(t.require_row(t.nrows() - 1, span).map_err(Control::Error)?))
         }
         Value::List(items) => match items.last() {
             Some(v) => Ok(v.share()),
@@ -3380,7 +3409,7 @@ fn builtin_skip<'a>(
             let mut out = t.empty_like();
             for r in n.min(t.nrows())..t.nrows() {
                 eval.charge(1, span)?;
-                out.push_record(&t.row_record(r).unwrap());
+                out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
             }
             Ok(Value::Table(out))
         }
@@ -3388,7 +3417,8 @@ fn builtin_skip<'a>(
             let mut out = PVec::new(alloc);
             for i in n.min(items.len())..items.len() {
                 eval.charge(1, span)?;
-                out.push(items.get(i).unwrap().share());
+                let item = items.get(i).ok_or_else(|| list_index_err(span, alloc))?;
+                out.push(item.share());
             }
             Ok(Value::List(out))
         }
@@ -3548,7 +3578,7 @@ fn count_values<'a>(
         }
         Value::Table(table) => {
             for row in 0..table.nrows() {
-                add(Value::Record(table.row_record(row).unwrap()))?;
+                add(Value::Record(table.require_row(row, span).map_err(Control::Error)?))?;
             }
         }
         other => return Err(Control::Error(ShellError::formatted(
@@ -3574,7 +3604,9 @@ fn builtin_uniq<'a>(
     } else if let Value::Table(table) = input {
         let mut out = table.empty_like();
         for entry in seen.iter() {
-            let Value::Record(row) = &entry.value else { unreachable!("table rows are records") };
+            let Value::Record(row) = &entry.value else {
+                return Err(type_err("expected a record in table output", span, alloc));
+            };
             out.push_record(row);
         }
         Ok(Value::Table(out))
@@ -3668,9 +3700,8 @@ fn builtin_compact<'a>(
     match input {
         Value::List(items) => {
             let mut out = PVec::new(alloc);
-            for i in 0..items.len() {
+            for v in items.iter() {
                 eval.charge(1, span)?;
-                let v = items.get(i).unwrap();
                 if !matches!(v, Value::Nothing) {
                     out.push(v.share());
                 }
@@ -3699,7 +3730,7 @@ fn builtin_compact<'a>(
                     col_idxs.iter().all(|&c| !matches!(t.cell(r, c), Some(Value::Nothing)))
                 };
                 if keep {
-                    out.push_record(&t.row_record(r).unwrap());
+                    out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
                 }
             }
             Ok(Value::Table(out))
@@ -3721,23 +3752,23 @@ fn flatten_list_into<'a>(
     out: &mut PVec<'a, Value<'a>>,
     span: Span,
 ) -> Result<(), Control<'a>> {
-    for i in 0..items.len() {
+    for element in items.iter() {
         eval.charge(1, span)?;
-        match items.get(i).unwrap() {
+        match element {
             Value::List(inner) => {
                 if recursive {
                     flatten_list_into(eval, inner, true, out, span)?;
                 } else {
-                    for j in 0..inner.len() {
+                    for element in inner.iter() {
                         eval.charge(1, span)?;
-                        out.push(inner.get(j).unwrap().share());
+                        out.push(element.share());
                     }
                 }
             }
             Value::Table(t) => {
                 for r in 0..t.nrows() {
                     eval.charge(1, span)?;
-                    out.push(Value::Record(t.row_record(r).unwrap()));
+                    out.push(Value::Record(t.require_row(r, span).map_err(Control::Error)?));
                 }
             }
             other => out.push(other.share()),
@@ -3781,13 +3812,13 @@ fn builtin_flatten<'a>(
                 let mut next = Table::new(cur.columns.share(), alloc);
                 for r in 0..cur.nrows() {
                     eval.charge(1, span)?;
-                    let rec = cur.row_record(r).unwrap();
-                    match cur.cell(r, ci).unwrap() {
+                    let rec = cur.require_row(r, span).map_err(Control::Error)?;
+                    match cur.cell(r, ci).ok_or_else(|| type_err("missing table cell", span, alloc))? {
                         Value::List(inner) => {
-                            for j in 0..inner.len() {
+                            for element in inner.iter() {
                                 eval.charge(1, span)?;
                                 let mut expanded = rec.share();
-                                expanded.insert_str(cname.as_str(), inner.get(j).unwrap().share());
+                                expanded.insert_str(cname.as_str(), element.share());
                                 next.push_record(&expanded);
                             }
                         }
@@ -3815,24 +3846,24 @@ fn builtin_enumerate<'a>(
     let mut table = Table::from_col_names(&["index", "item"], alloc);
     match input {
         Value::List(items) => {
-            for i in 0..items.len() {
+            for (i, element) in items.iter().enumerate() {
                 eval.charge(1, span)?;
-                table.push_row_values(&[Value::Int(i as i64), items.get(i).unwrap().share()]);
+                table.push_row_values(&[Value::Int(i as i64), element.share()]);
             }
             Ok(Value::Table(table))
         }
         Value::Table(t) => {
             for r in 0..t.nrows() {
                 eval.charge(1, span)?;
-                table.push_row_values(&[Value::Int(r as i64), Value::Record(t.row_record(r).unwrap())]);
+                table.push_row_values(&[Value::Int(r as i64), Value::Record(t.require_row(r, span).map_err(Control::Error)?)]);
             }
             Ok(Value::Table(table))
         }
         Value::Range(r) => {
             let items = r.collect_bounded(65_536, alloc).map_err(Control::Error)?;
-            for i in 0..items.len() {
+            for (i, element) in items.iter().enumerate() {
                 eval.charge(1, span)?;
-                table.push_row_values(&[Value::Int(i as i64), items.get(i).unwrap().share()]);
+                table.push_row_values(&[Value::Int(i as i64), element.share()]);
             }
             Ok(Value::Table(table))
         }
@@ -3881,15 +3912,14 @@ fn builtin_transpose<'a>(
                 }
             }
             let mut out = Table::new(headers, alloc);
-            for c in 0..t.ncols() {
+            for (c, element) in t.columns.iter().enumerate() {
                 eval.charge(1, span)?;
-                let mut row = Vec::with_capacity(total_cols);
-                row.push(Value::String(t.columns.get(c).unwrap().share()));
+                let mut row = Scoped::new(Vec::with_capacity(total_cols), alloc);
+                row.push(Value::String(element.share()));
                 for r in 0..t.nrows() {
-                    row.push(t.cell(r, c).unwrap().share());
+                    row.push(t.cell(r, c).ok_or_else(|| type_err("missing table cell", span, alloc))?.share());
                 }
                 out.push_row_values(row.as_slice());
-                row.free();
             }
             Ok(Value::Table(out))
         }
@@ -3915,18 +3945,17 @@ fn builtin_headers<'a>(
             }
             let mut headers = PVec::new(alloc);
             for c in 0..t.ncols() {
-                let h = t.cell(0, c).unwrap().to_display_string(alloc);
+                let h = t.cell(0, c).ok_or_else(|| type_err("missing table cell", span, alloc))?.to_display_string(alloc);
                 headers.push(Rc::from_str_in(h.as_str(), alloc));
             }
             let mut out = Table::new(headers, alloc);
             for r in 1..t.nrows() {
                 eval.charge(1, span)?;
-                let mut row = Vec::with_capacity(t.ncols());
+                let mut row = Scoped::new(Vec::with_capacity(t.ncols()), alloc);
                 for c in 0..t.ncols() {
-                    row.push(t.cell(r, c).unwrap().share());
+                    row.push(t.cell(r, c).ok_or_else(|| type_err("missing table cell", span, alloc))?.share());
                 }
                 out.push_row_values(row.as_slice());
-                row.free();
             }
             Ok(Value::Table(out))
         }
@@ -3934,23 +3963,23 @@ fn builtin_headers<'a>(
             if rows.is_empty() {
                 return Ok(Value::Table(Table::new(PVec::new(alloc), alloc)));
             }
-            let Value::List(first_row) = rows.get(0).unwrap() else {
+            let Some(Value::List(first_row)) = rows.first() else {
                 return Err(type_err("`headers` on a list expects a list of lists", span, alloc));
             };
             let mut headers = PVec::new(alloc);
-            for c in 0..first_row.len() {
-                let h = first_row.get(c).unwrap().to_display_string(alloc);
+            for element in first_row.iter() {
+                let h = element.to_display_string(alloc);
                 headers.push(Rc::from_str_in(h.as_str(), alloc));
             }
             let mut out = Table::new(headers, alloc);
-            for r in 1..rows.len() {
+            for element in rows.iter().skip(1) {
                 eval.charge(1, span)?;
-                let Value::List(cells) = rows.get(r).unwrap() else {
+                let Value::List(cells) = element else {
                     return Err(type_err("`headers` expects all rows to be lists", span, alloc));
                 };
                 let mut vals = Vec::with_capacity(cells.len());
-                for c in 0..cells.len() {
-                    vals.push(cells.get(c).unwrap().share());
+                for element in cells.iter() {
+                    vals.push(element.share());
                 }
                 out.push_row_values(vals.as_slice());
                 vals.free();
@@ -3976,15 +4005,15 @@ fn builtin_columns<'a>(
     match input {
         Value::Table(t) => {
             let mut out = PVec::new(alloc);
-            for c in 0..t.ncols() {
-                out.push(Value::String(t.columns.get(c).unwrap().share()));
+            for element in t.columns.iter() {
+                out.push(Value::String(element.share()));
             }
             Ok(Value::List(out))
         }
         Value::Record(r) => {
             let mut out = PVec::new(alloc);
-            for i in 0..r.len() {
-                out.push(Value::String(r.keys.get(i).unwrap().share()));
+            for element in r.keys.iter() {
+                out.push(Value::String(element.share()));
             }
             Ok(Value::List(out))
         }
@@ -4015,8 +4044,8 @@ fn builtin_values<'a>(
         Value::Record(r) => Ok(Value::List(r.values.share())),
         Value::Table(t) => {
             let mut out = PVec::new(alloc);
-            for c in 0..t.ncols() {
-                out.push(Value::List(t.cols.get(c).unwrap().share()));
+            for element in t.cols.iter() {
+                out.push(Value::List(element.share()));
             }
             Ok(Value::List(out))
         }
@@ -4042,9 +4071,9 @@ fn builtin_append<'a>(
     };
     match (input, rhs) {
         (Value::List(mut items), Value::List(more)) => {
-            for i in 0..more.len() {
+            for element in more.iter() {
                 eval.charge(1, span)?;
-                items.push(more.get(i).unwrap().share());
+                items.push(element.share());
             }
             Ok(Value::List(items))
         }
@@ -4059,7 +4088,7 @@ fn builtin_append<'a>(
         (Value::Table(mut t), Value::Table(other)) => {
             for r in 0..other.nrows() {
                 eval.charge(1, span)?;
-                t.push_record(&other.row_record(r).unwrap());
+                t.push_record(&other.require_row(r, span).map_err(Control::Error)?);
             }
             Ok(Value::Table(t))
         }
@@ -4067,8 +4096,8 @@ fn builtin_append<'a>(
             let mut out = PVec::new(alloc);
             out.push(lhs);
             if let Value::List(more) = rhs {
-                for i in 0..more.len() {
-                    out.push(more.get(i).unwrap().share());
+                for element in more.iter() {
+                    out.push(element.share());
                 }
             } else {
                 out.push(rhs.share());
@@ -4091,18 +4120,18 @@ fn builtin_prepend<'a>(
     match (lhs, input) {
         (Value::List(front), Value::List(back)) => {
             let mut out = front.share();
-            for i in 0..back.len() {
+            for element in back.iter() {
                 eval.charge(1, span)?;
-                out.push(back.get(i).unwrap().share());
+                out.push(element.share());
             }
             Ok(Value::List(out))
         }
         (val, Value::List(back)) => {
             let mut out = PVec::new(alloc);
             out.push(val.share());
-            for i in 0..back.len() {
+            for element in back.iter() {
                 eval.charge(1, span)?;
-                out.push(back.get(i).unwrap().share());
+                out.push(element.share());
             }
             Ok(Value::List(out))
         }
@@ -4111,7 +4140,7 @@ fn builtin_prepend<'a>(
             out.push_record(r);
             for i in 0..back.nrows() {
                 eval.charge(1, span)?;
-                out.push_record(&back.row_record(i).unwrap());
+                out.push_record(&back.require_row(i, span).map_err(Control::Error)?);
             }
             Ok(Value::Table(out))
         }
@@ -4119,7 +4148,7 @@ fn builtin_prepend<'a>(
             let mut out = front.share();
             for i in 0..back.nrows() {
                 eval.charge(1, span)?;
-                out.push_record(&back.row_record(i).unwrap());
+                out.push_record(&back.require_row(i, span).map_err(Control::Error)?);
             }
             Ok(Value::Table(out))
         }
@@ -4144,7 +4173,7 @@ fn iter_to_pvec<'a>(
             let mut out = PVec::new(alloc);
             for r in 0..t.nrows() {
                 eval.charge(1, span)?;
-                out.push(Value::Record(t.row_record(r).unwrap()));
+                out.push(Value::Record(t.require_row(r, span).map_err(Control::Error)?));
             }
             Ok(out)
         }
@@ -4171,13 +4200,12 @@ fn builtin_zip<'a>(
     };
     let left = iter_to_pvec(eval, input, span)?;
     let right = iter_to_pvec(eval, other_val.share(), *other_span)?;
-    let n = left.len().min(right.len());
     let mut out = PVec::new(alloc);
-    for i in 0..n {
+    for (a, b) in left.iter().zip(right.iter()) {
         eval.charge(1, span)?;
         let mut pair = PVec::new(alloc);
-        pair.push(left.get(i).unwrap().share());
-        pair.push(right.get(i).unwrap().share());
+        pair.push(a.share());
+        pair.push(b.share());
         out.push(Value::List(pair));
     }
     Ok(Value::List(out))
@@ -4196,9 +4224,9 @@ fn builtin_each<'a>(
     let closure = require_closure(cval, "each", *cspan, alloc).map_err(Control::Error)?;
     let items = iter_to_pvec(eval, input, span)?;
     let mut out = PVec::new(alloc);
-    for i in 0..items.len() {
+    for element in items.iter() {
         eval.charge(1, span)?;
-        let item = items.get(i).unwrap().share();
+        let item = element.share();
         let res = eval.invoke_closure(&closure, core::slice::from_ref(&item), item.share(), span)?;
         out.push(res);
     }
@@ -4225,7 +4253,7 @@ fn builtin_filter<'a>(
             let mut out = t.empty_like();
             for r in 0..t.nrows() {
                 eval.charge(1, span)?;
-                let rec = t.row_record(r).unwrap();
+                let rec = t.require_row(r, span).map_err(Control::Error)?;
                 let rv = Value::Record(rec.share());
                 let res = eval.invoke_closure(&closure, core::slice::from_ref(&rv), rv.share(), span)?;
                 if res.is_truthy() {
@@ -4237,9 +4265,9 @@ fn builtin_filter<'a>(
         other => {
             let items = iter_to_pvec(eval, other, span)?;
             let mut out = PVec::new(alloc);
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                let item = items.get(i).unwrap().share();
+                let item = element.share();
                 let res =
                     eval.invoke_closure(&closure, core::slice::from_ref(&item), item.share(), span)?;
                 if res.is_truthy() {
@@ -4267,19 +4295,19 @@ fn builtin_reduce<'a>(
     let (mut acc, start_idx) = if let Some(init) = fold_init {
         (init, 0usize)
     } else {
-        if items.is_empty() {
+        let Some(first) = items.first() else {
             return Err(Control::Error(ShellError::new(
                 ErrorKind::IndexOutOfBounds,
                 span,
                 "cannot `reduce` empty collection without `--fold` initial value",
                 alloc,
             )));
-        }
-        (items.get(0).unwrap().share(), 1usize)
+        };
+        (first.share(), 1usize)
     };
-    for i in start_idx..items.len() {
+    for element in items.iter().skip(start_idx) {
         eval.charge(1, span)?;
-        let item = items.get(i).unwrap().share();
+        let item = element.share();
         let call_args = [item, acc.share()];
         acc = eval.invoke_closure(&closure, &call_args, acc, span)?;
     }
@@ -4314,9 +4342,9 @@ fn builtin_group_by<'a>(
             };
             for r in 0..t.nrows() {
                 eval.charge(1, span)?;
-                let rec = t.row_record(r).unwrap();
+                let rec = t.require_row(r, span).map_err(Control::Error)?;
                 let key_val = if let Some(ci) = col_idx {
-                    t.cell(r, ci).unwrap().share()
+                    t.cell(r, ci).ok_or_else(|| type_err("missing table cell", span, alloc))?.share()
                 } else if let Value::Closure(c) = arg {
                     let rv = Value::Record(rec.share());
                     eval.invoke_closure(c, core::slice::from_ref(&rv), rv.share(), span)?
@@ -4344,9 +4372,9 @@ fn builtin_group_by<'a>(
         Value::List(items) => {
             let mut positions: PMap<'a, ARc<'a, str>, usize> = PMap::new(alloc);
             let mut groups: Scoped<'a, Vec<(ARc<'a, str>, PVec<'a, Value<'a>>)>> = Scoped::new(Vec::new(), alloc);
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                let item = items.get(i).unwrap().share();
+                let item = element.share();
                 let key_val = match args.pos.first() {
                     None => item.share(),
                     Some((Value::Closure(c), _)) => {
@@ -4447,7 +4475,7 @@ fn builtin_insert_update_upsert<'a>(
             for r in 0..t.nrows() {
                 eval.charge(1, span)?;
                 let val = if let Value::Closure(c) = rhs {
-                    let rec = Value::Record(t.row_record(r).unwrap());
+                    let rec = Value::Record(t.require_row(r, span).map_err(Control::Error)?);
                     let prev = existing
                         .and_then(|ci| t.cell(r, ci))
                         .map(Share::share)
@@ -4551,10 +4579,14 @@ fn math_unary_scalar<'a>(op: &str, v: &Value<'a>, span: Span, alloc: Alloc<'a>) 
         ("floor", Value::Float(f)) => integer_result(f64_floor(*f), span, alloc).map(Value::Int),
         ("ceil", Value::Int(n)) => Ok(Value::Int(*n)),
         ("ceil", Value::Float(f)) => integer_result(f64_ceil(*f), span, alloc).map(Value::Int),
-        (_, other) => {
+        (_, Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+        | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+        | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
-                format_args!("`math {op}` does not support {}", other.type_name()),
+                format_args!("`math {op}` does not support {}", v.type_name()),
                 alloc,
             )))
         }
@@ -4572,9 +4604,9 @@ fn builtin_math<'a>(
         return match input {
             Value::List(items) => {
                 let mut out = PVec::new(alloc);
-                for i in 0..items.len() {
+                for element in items.iter() {
                     eval.charge(1, span)?;
-                    out.push(math_unary_scalar(sub, items.get(i).unwrap(), span, alloc)?);
+                    out.push(math_unary_scalar(sub, element, span, alloc)?);
                 }
                 Ok(Value::List(out))
             }
@@ -4596,10 +4628,10 @@ fn builtin_math<'a>(
 
     match sub {
         "sum" => {
-            if items.is_empty() {
+            let Some(first) = items.first() else {
                 return Ok(Value::Int(0));
-            }
-            match items.get(0).unwrap() {
+            };
+            match first {
                 first @ (Value::Size(_) | Value::Duration(_)) => {
                     let mut total = 0i128;
                     for item in items.iter() {
@@ -4625,9 +4657,9 @@ fn builtin_math<'a>(
                     let mut int_sum = 0i128;
                     let mut float_sum = 0.0f64;
                     let mut is_float = false;
-                    for i in 0..items.len() {
+                    for element in items.iter() {
                         eval.charge(1, span)?;
-                        match items.get(i).unwrap() {
+                        match element {
                             Value::Int(n) => {
                                 if is_float {
                                     float_sum += *n as f64;
@@ -4663,21 +4695,21 @@ fn builtin_math<'a>(
             }
         }
         "avg" => {
-            if items.is_empty() {
+            let Some(first) = items.first() else {
                 return Err(Control::Error(ShellError::new(
                     ErrorKind::IndexOutOfBounds,
                     span,
                     "cannot take `math avg` of empty list",
                     alloc,
                 )));
-            }
+            };
             let n = items.len() as i64;
-            match items.get(0).unwrap() {
+            match first {
                 Value::Size(_) => {
                     let mut total = 0i128;
-                    for i in 0..items.len() {
+                    for element in items.iter() {
                         eval.charge(1, span)?;
-                        let Value::Size(Bytes(x)) = items.get(i).unwrap() else {
+                        let Value::Size(Bytes(x)) = element else {
                             return Err(type_err("mixed types in `math avg`", span, alloc));
                         };
                         total += i128::from(*x);
@@ -4686,9 +4718,9 @@ fn builtin_math<'a>(
                 }
                 Value::Duration(_) => {
                     let mut total = 0i128;
-                    for i in 0..items.len() {
+                    for element in items.iter() {
                         eval.charge(1, span)?;
-                        let Value::Duration(Nanos(x)) = items.get(i).unwrap() else {
+                        let Value::Duration(Nanos(x)) = element else {
                             return Err(type_err("mixed types in `math avg`", span, alloc));
                         };
                         total += i128::from(*x);
@@ -4700,9 +4732,9 @@ fn builtin_math<'a>(
                 | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
                 | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
                     let mut sum = 0.0f64;
-                    for i in 0..items.len() {
+                    for element in items.iter() {
                         eval.charge(1, span)?;
-                        let Some(f) = items.get(i).unwrap().as_float() else {
+                        let Some(f) = element.as_float() else {
                             return Err(type_err("non-numeric element in `math avg`", span, alloc));
                         };
                         sum += f;
@@ -4712,19 +4744,18 @@ fn builtin_math<'a>(
             }
         }
         "min" | "max" => {
-            if items.is_empty() {
+            let Some(first) = items.first() else {
                 return Err(Control::Error(ShellError::new(
                     ErrorKind::IndexOutOfBounds,
                     span,
                     "cannot compute min/max of empty list",
                     alloc,
                 )));
-            }
+            };
             let want_max = sub == "max";
-            let mut best = items.get(0).unwrap().share();
-            for i in 1..items.len() {
+            let mut best = first.share();
+            for cur in items.iter().skip(1) {
                 eval.charge(1, span)?;
-                let cur = items.get(i).unwrap();
                 let Some(ord) = cur.compare(&best) else {
                     return Err(type_err("incomparable elements in `math min/max`", span, alloc));
                 };
@@ -4735,15 +4766,14 @@ fn builtin_math<'a>(
             Ok(best)
         }
         "median" => {
-            if items.is_empty() {
+            let Some(first) = items.first() else {
                 return Err(Control::Error(ShellError::new(
                     ErrorKind::IndexOutOfBounds,
                     span,
                     "cannot compute `math median` of empty list",
                     alloc,
                 )));
-            }
-            let first = items.get(0).unwrap();
+            };
             for item in items.iter() {
                 eval.charge(1, span)?;
                 if !matches!((first, item),
@@ -4810,9 +4840,9 @@ fn map_str_or_list<'a>(
         }
         Value::List(items) => {
             let mut out = PVec::new(alloc);
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                let Some(s) = items.get(i).unwrap().as_str() else {
+                let Some(s) = element.as_str() else {
                     return Err(type_err("expected string elements in list", span, alloc));
                 };
                 out.push(f(s, alloc)?);
@@ -4851,10 +4881,10 @@ fn builtin_str<'a>(
                 let res = match (left, right, trim_char) {
                     (true, false, Some(ch)) => s.trim_start_matches(ch),
                     (false, true, Some(ch)) => s.trim_end_matches(ch),
-                    (_, _, Some(ch)) => s.trim_matches(ch),
+                    (true, true, Some(ch)) | (false, false, Some(ch)) => s.trim_matches(ch),
                     (true, false, None) => s.trim_start(),
                     (false, true, None) => s.trim_end(),
-                    (_, _, None) => s.trim(),
+                    (true, true, None) | (false, false, None) => s.trim(),
                 };
                 Ok(Value::string(res, a))
             })
@@ -4893,12 +4923,12 @@ fn builtin_str<'a>(
             };
             let items = iter_to_pvec(eval, input, span)?;
             let mut out = Scoped::new(String::new(), alloc);
-            for i in 0..items.len() {
+            for (i, element) in items.iter().enumerate() {
                 eval.charge(1, span)?;
                 if i > 0 {
                     out.push_str(sep.as_str());
                 }
-                let _ = items.get(i).unwrap().format_cell(&mut out);
+                let _ = element.format_cell(&mut out);
             }
             Ok(Value::string(out.as_str(), alloc))
         }
@@ -5085,9 +5115,9 @@ fn builtin_split_column<'a>(
             }
         }
         Value::List(items) => {
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                lines.push(items.get(i).unwrap().to_display_string(alloc));
+                lines.push(element.to_display_string(alloc));
             }
         }
         other => {
@@ -5256,9 +5286,9 @@ fn builtin_parse<'a>(
             Ok(Value::Table(table))
         }
         Value::List(items) => {
-            for i in 0..items.len() {
+            for element in items.iter() {
                 eval.charge(1, span)?;
-                let line = items.get(i).unwrap().to_display_string(alloc);
+                let line = element.to_display_string(alloc);
                 if let Some(row) = match_parse_line(line.as_str(), tokens.as_slice(), alloc) {
                     table.push_row_values(row.as_slice());
                 }
@@ -5639,9 +5669,9 @@ fn builtin_into<'a>(
     let alloc = eval.alloc();
     if let Value::List(items) = input {
         let mut out = PVec::new(alloc);
-        for i in 0..items.len() {
+        for element in items.iter() {
             eval.charge(1, span)?;
-            out.push(convert_into_scalar(sub, items.get(i).unwrap(), span, alloc)?);
+            out.push(convert_into_scalar(sub, element, span, alloc)?);
         }
         return Ok(Value::List(out));
     }
@@ -5671,7 +5701,7 @@ fn builtin_to<'a>(
             Ok(Value::string(s.as_str(), alloc))
         }
         "text" => {
-            let s = to_text_string(&input, alloc);
+            let s = to_text_string(&input, span, alloc).map_err(Control::Error)?;
             Ok(Value::string(s.as_str(), alloc))
         }
         _ => {
@@ -5818,10 +5848,17 @@ fn builtin_top<'a>(
                         alloc,
                     )));
                 };
+                let Some(column) = t.cols.get(ci) else {
+                    return Err(type_err("missing table column", span, alloc));
+                };
+                if column.len() != n {
+                    return Err(type_err("inconsistent table column length", span, alloc));
+                }
                 sort_col = Some(ci);
                 rows_ord.sort_unstable_by(|&a, &b| {
-                    let va = t.cell(a, ci).unwrap();
-                    let vb = t.cell(b, ci).unwrap();
+                    let missing = Value::Nothing;
+                    let va = column.get(a).unwrap_or(&missing);
+                    let vb = column.get(b).unwrap_or(&missing);
                     compare_values_for_sort(va, vb, false, alloc)
                         .reverse()
                         .then_with(|| a.cmp(&b))
@@ -5831,16 +5868,16 @@ fn builtin_top<'a>(
             out.initial_sort = sort_col.map(|ci| (ci, true));
             for &r in rows_ord.iter().take(limit) {
                 eval.charge(1, span)?;
-                out.push_record(&t.row_record(r).unwrap());
+                out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
             }
             Ok(Value::Table(out))
         }
         Value::List(items) => {
             let n = items.len();
             let mut keyed: Scoped<'a, Vec<(usize, Value<'a>)>> = Scoped::new(Vec::with_capacity(n), alloc);
-            for i in 0..n {
+            for (i, element) in items.iter().enumerate() {
                 eval.charge(1, span)?;
-                keyed.push((i, items.get(i).unwrap().share()));
+                keyed.push((i, element.share()));
             }
             keyed.sort_unstable_by(|(ia, a), (ib, b)| {
                 compare_values_for_sort(a, b, false, alloc)
@@ -5848,8 +5885,8 @@ fn builtin_top<'a>(
                     .then_with(|| ia.cmp(ib))
             });
             let mut out = PVec::new(alloc);
-            for (i, _) in keyed.iter().take(limit) {
-                out.push(items.get(*i).unwrap().share());
+            for (_, value) in keyed.iter().take(limit) {
+                out.push(value.share());
             }
             Ok(Value::List(out))
         }
@@ -5885,7 +5922,7 @@ fn builtin_freq<'a>(
                     alloc,
                 )));
             };
-            t.cols.get(ci).unwrap().share()
+            t.cols.get(ci).ok_or_else(|| type_err("missing table column", span, alloc))?.share()
         }
         Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
         | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
@@ -5959,16 +5996,15 @@ fn builtin_find<'a>(
                     }
                 }
                 if matched {
-                    out.push_record(&t.row_record(r).unwrap());
+                    out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
                 }
             }
             Ok(Value::Table(out))
         }
         Value::List(items) => {
             let mut out = PVec::new(alloc);
-            for i in 0..items.len() {
+            for v in items.iter() {
                 eval.charge(1, span)?;
-                let v = items.get(i).unwrap();
                 cell_buf.clear();
                 let _ = v.format_cell(&mut cell_buf);
                 if contains_ci(cell_buf.as_str(), needle_lower.as_str(), alloc) {
@@ -6053,17 +6089,22 @@ fn builtin_print<'a>(
     input: Value<'a>,
 ) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     eval.emit_stream(|| {
-        let mut text = Scoped::new(String::new(), alloc);
-        if args.pos.is_empty() {
-            input.format_cell(&mut text).expect("writing to a string");
+        let text = if args.pos.is_empty() {
+            input.to_display_string(alloc)
         } else {
+            let mut text = Scoped::new(String::new(), alloc);
             for (i, (v, _)) in args.pos.iter().enumerate() {
                 if i > 0 {
                     with alloc = alloc { text.push(' '); }
                 }
-                v.format_cell(&mut text).expect("writing to a string");
+                if v.format_cell(&mut text).is_err() {
+                    text.clear();
+                    with alloc = alloc { text.push_str("<print argument formatting failed>"); }
+                    break;
+                }
             }
-        }
+            text
+        };
         StreamChunk::Text { text, newline: !args.has_flag("no-newline", "n") }
     })?;
     Ok(Value::Nothing)

@@ -1154,8 +1154,10 @@ pub fn render_pipeline_value(
         }
         PipelineValue::Float(n) if format == OutputFormat::Tab => {
             let float: Value<Alloc<'_>> = Value::Float(*n);
-            let encoded = blaze_tab::write(&float, alloc).expect("scalar float has no nesting");
-            CompactString::from_str(encoded.as_str())
+            match blaze_tab::write(&float, alloc) {
+                Ok(encoded) => CompactString::from_str(encoded.as_str()),
+                Err(_) => CompactString::from_str("\"failed to encode Tab float\""),
+            }
         }
         PipelineValue::Float(n) => {
             let mut s = CompactString::new();
@@ -1630,7 +1632,7 @@ fn eval_primary<H: PipelineHost>(
         && p.peek_at(1).is_some_and(|t| t.kind == TokKind::Ident)
     {
         let _ = p.bump();
-        let variant = p.bump().expect("peeked enum variant ident");
+        let variant = p.bump().ok_or_else(|| PipelineError::new_in("expected enum variant"))?;
         if matches!(
             variant.text,
             "Jit"
@@ -1904,7 +1906,11 @@ fn eval_enum_variant<H: PipelineHost>(
                         type_tag: Some(CompactString::from_str("Standalone")),
                         fields,
                     }),
-                    other => {
+                    other @ (PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_)
+                    | PipelineValue::Float(_) | PipelineValue::Text(_) | PipelineValue::List(_)
+                    | PipelineValue::Record { type_tag: Some(_), .. } | PipelineValue::CrateSet(_)
+                    | PipelineValue::Table(_) | PipelineValue::Closure(_)
+                    | PipelineValue::EphemeralHandle { .. }) => {
                         let mut fields = CompactVec::with_capacity(1);
                         fields.push(
                             RecordField {
@@ -2128,7 +2134,9 @@ fn eval_dot_step<H: PipelineHost>(
         PipelineValue::CrateSet(cs) => eval_crate_set_method(cs, name, p, ctx),
         PipelineValue::Table(tb) => eval_table_method(tb, name, p, ctx),
         PipelineValue::Text(s) => eval_text_method(s, name, p, ctx),
-        other => {
+        other @ (PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_)
+        | PipelineValue::Float(_) | PipelineValue::List(_) | PipelineValue::Record { .. }
+        | PipelineValue::Closure(_) | PipelineValue::EphemeralHandle { .. }) => {
             let mut msg = CompactString::from_str("no method `.`");
             msg.push_str(name);
             msg.push_str("` on ");
@@ -2894,7 +2902,7 @@ fn eval_fixpoint_call<H: PipelineHost>(
             };
             (s.clone_in(), 1)
         }
-        (r, _) => {
+        (r @ (Some(_) | None), _) => {
             r.drop_with(alloc);
             args.drop_with_alloc_elems(alloc);
             return Err(PipelineError::new_in(
@@ -2933,7 +2941,10 @@ fn eval_fixpoint_call<H: PipelineHost>(
             ctx.pop_locals(base);
             match step_val? {
                 PipelineValue::CrateSet(next) => Ok(next),
-                other => {
+                other @ (PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_)
+                | PipelineValue::Float(_) | PipelineValue::Text(_) | PipelineValue::List(_)
+                | PipelineValue::Record { .. } | PipelineValue::Table(_) | PipelineValue::Closure(_)
+                | PipelineValue::EphemeralHandle { .. }) => {
                     let ty = other.type_name();
                     other.free();
                     let mut msg = CompactString::from_str("`fixpoint` step must return a CrateSet, got ");
@@ -2982,7 +2993,7 @@ fn eval_reachable_from_call<H: PipelineHost>(
             };
             (s.clone_in(), 1)
         }
-        (r, _) => {
+        (r @ (Some(_) | None), _) => {
             r.drop_with(alloc);
             args.drop_with_alloc_elems(alloc);
             return Err(PipelineError::new_in(
@@ -4020,12 +4031,16 @@ pub fn encode_session_snapshot_json(
             skipped_ephemeral += 1;
             continue;
         }
+        let Some(encoded) = encode_pipeline_value(&b.value, catalog, alloc) else {
+            skipped_ephemeral += 1;
+            continue;
+        };
         remaining = next;
         let mut bm = Map::with_capacity_in(2, alloc);
         put_str(&mut bm, "name", b.name.as_str(), &alloc);
         bm.insert(
             DataString::from_str_in("value", alloc),
-            encode_pipeline_value(&b.value, catalog, alloc),
+            encoded,
         );
         binding_list.push(Value::Map(bm));
         persisted_bindings += 1;
@@ -4096,7 +4111,11 @@ pub fn decode_session_snapshot_json(
             });
             match entry_res {
                 Ok(()) => {
-                    let (name, pv) = built_entry.expect("binding entry populated");
+                    let Some((name, pv)) = built_entry else {
+                        names.free();
+                        env.free();
+                        return Err(ic.invalid("bindings", &"missing binding entry"));
+                    };
                     if !charge_binding(name, &pv, &mut remaining, catalog) {
                         pv.free();
                         names.free();
@@ -4135,8 +4154,8 @@ pub fn decode_session_snapshot_json(
 
     match parsed {
         Ok(()) => {
-            let (edition, turn, workspace_fingerprint, env) =
-                built_snapshot.expect("snapshot populated");
+            let (edition, turn, workspace_fingerprint, env) = built_snapshot
+                .ok_or_else(|| PipelineError::new_in("missing session snapshot"))?;
             Ok(RestoredSession {
                 edition,
                 turn,
@@ -4161,7 +4180,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
     val: &PipelineValue,
     catalog: &WorkspaceCatalog,
     alloc: B,
-) -> Value<B> {
+) -> Option<Value<B>> {
     let mut m = Map::new_in(alloc.clone());
     match val {
         PipelineValue::Null => {
@@ -4190,7 +4209,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
             put_str(&mut m, "kind", "list", &alloc);
             let mut list = DataVec::with_capacity_in(items.len(), alloc.clone());
             for item in items.iter() {
-                list.push(encode_pipeline_value(item, catalog, alloc.clone()));
+                list.push(encode_pipeline_value(item, catalog, alloc.clone())?);
             }
             m.insert(DataString::from_str_in("items", alloc), Value::List(list));
         }
@@ -4205,7 +4224,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
                 put_str(&mut fm, "k", f.key.as_str(), &alloc);
                 fm.insert(
                     DataString::from_str_in("v", alloc.clone()),
-                    encode_pipeline_value(&f.value, catalog, alloc.clone()),
+                    encode_pipeline_value(&f.value, catalog, alloc.clone())?,
                 );
                 flist.push(Value::Map(fm));
             }
@@ -4215,7 +4234,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
             put_str(&mut m, "kind", "crate_set", &alloc);
             let mut names = DataVec::with_capacity_in(cs.len(), alloc.clone());
             for &idx in cs.indices() {
-                let krate = catalog.get(idx).expect("snapshot admission checked every crate index");
+                let krate = catalog.get(idx)?;
                 names.push(Value::Text(DataString::from_str_in(krate.name.as_str(), alloc.clone())));
             }
             m.insert(DataString::from_str_in("packages", alloc), Value::List(names));
@@ -4251,7 +4270,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
                 put_str(&mut cm, "name", cap.name.as_str(), &alloc);
                 cm.insert(
                     DataString::from_str_in("value", alloc.clone()),
-                    encode_pipeline_value(&cap.value, catalog, alloc.clone()),
+                    encode_pipeline_value(&cap.value, catalog, alloc.clone())?,
                 );
                 caps.push(Value::Map(cm));
             }
@@ -4281,11 +4300,9 @@ fn encode_pipeline_value<B: Allocator + Clone>(
                 m.insert(DataString::from_str_in("compiled", alloc), Value::Map(cm));
             }
         }
-        PipelineValue::EphemeralHandle { .. } => {
-            unreachable!("non-persistent EphemeralHandle must be filtered before encoding")
-        }
+        PipelineValue::EphemeralHandle { .. } => return None,
     }
-    Value::Map(m)
+    Some(Value::Map(m))
 }
 
 fn decode_pipeline_value<'a>(
@@ -4353,7 +4370,11 @@ fn decode_pipeline_value<'a>(
                     });
                     match pair {
                         Ok(()) => {
-                            let (k, v) = built_pair.expect("record field populated");
+                            let Some((k, v)) = built_pair else {
+                                keys.free();
+                                fields.drop_with_alloc_elems(alloc);
+                                return Err(ic.invalid("record.fields", &"missing record field"));
+                            };
                             if !keys.insert(k) {
                                 v.free();
                                 keys.free();
@@ -4475,7 +4496,11 @@ fn decode_pipeline_value<'a>(
                         });
                         match pair {
                             Ok(()) => {
-                                let (name, value) = built_cap.expect("capture populated");
+                                let Some((name, value)) = built_cap else {
+                                    params.drop_with_alloc_elems(alloc);
+                                    captures.drop_with_alloc_elems(alloc);
+                                    return Err(ic.invalid("captures", &"missing closure capture"));
+                                };
                                 captures.push(
                                     CapturedBinding {
                                         name: CompactString::from_str(name.as_str()),
@@ -4532,7 +4557,15 @@ fn decode_pipeline_value<'a>(
                         Ok::<(), ShapeError<Alloc<'_>>>(())
                     });
                     match parsed_comp {
-                        Ok(()) => Some(built_comp.expect("compiled closure populated")),
+                        Ok(()) => {
+                            let Some(comp) = built_comp else {
+                                params.drop_with_alloc_elems(alloc);
+                                captures.drop_with_alloc_elems(alloc);
+                                using_caps.drop_with_alloc_elems(alloc);
+                                return Err(comp_c.invalid("compiled", &"missing compiled closure"));
+                            };
+                            Some(comp)
+                        }
                         Err(e) => {
                             if let Some(comp) = built_comp {
                                 comp.free();
@@ -4554,7 +4587,7 @@ fn decode_pipeline_value<'a>(
                     compiled,
                 })
             }
-            _ => unreachable!("`one_of` returns an index into the 10-element slice"),
+            _ => return Err(c.invalid("kind", &"unknown pipeline value kind")),
         };
         if let Some(old_val) = replace_linear(&mut built, Some(val)) {
             old_val.free();
@@ -4562,7 +4595,7 @@ fn decode_pipeline_value<'a>(
         Ok(())
     });
     match res {
-        Ok(()) => Ok(built.expect("pipeline value populated")),
+        Ok(()) => built.ok_or_else(|| c.invalid("bindings", &"missing pipeline value")),
         Err(err) => {
             if let Some(v) = built {
                 v.free();
@@ -4656,13 +4689,21 @@ fn compare_pipeline_values(
             "!=" => Ok(false),
             _ => Err(PipelineError::new_in("ordered comparison not valid on Null")),
         },
-        (PipelineValue::Null, _) | (_, PipelineValue::Null) if matches!(op, "==" | "!=") => {
-            Ok(op == "!=")
-        }
-        (PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_) | PipelineValue::Float(_)
-        | PipelineValue::Text(_) | PipelineValue::List(_) | PipelineValue::Record { .. }
-        | PipelineValue::CrateSet(_) | PipelineValue::Table(_) | PipelineValue::Closure(_)
-        | PipelineValue::EphemeralHandle { .. }, _) => {
+        (
+            PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_) | PipelineValue::Float(_)
+            | PipelineValue::Text(_) | PipelineValue::List(_) | PipelineValue::Record { .. }
+            | PipelineValue::CrateSet(_) | PipelineValue::Table(_) | PipelineValue::Closure(_)
+            | PipelineValue::EphemeralHandle { .. },
+            PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_) | PipelineValue::Float(_)
+            | PipelineValue::Text(_) | PipelineValue::List(_) | PipelineValue::Record { .. }
+            | PipelineValue::CrateSet(_) | PipelineValue::Table(_) | PipelineValue::Closure(_)
+            | PipelineValue::EphemeralHandle { .. },
+        ) => {
+            if matches!(op, "==" | "!=")
+                && (matches!(lhs, PipelineValue::Null) || matches!(rhs, PipelineValue::Null))
+            {
+                return Ok(op == "!=");
+            }
             let mut msg = CompactString::from_str("cannot compare ");
             msg.push_str(lhs.type_name());
             msg.push_str(" and ");

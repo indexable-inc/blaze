@@ -49,14 +49,14 @@ fn extract_rows<'a>(tbl: &'a Table<'_>) -> Vec<ParsedSchemaRow<'a>> {
             .clamp(0, MAX_DEPTH as i64 - 1) as usize;
         let ty = tbl.get_by_name(i, "type").and_then(Value::as_str).unwrap_or("any");
         let pattern = tbl.get_by_name(i, "pattern").and_then(Value::as_str).unwrap_or("");
-        let present = match tbl.get_by_name(i, "present") {
-            Some(Value::Int(n)) if *n >= 0 => *n as u64,
-            _ => 0,
+        let count = |key| {
+            tbl.get_by_name(i, key)
+                .and_then(Value::as_int)
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64)
         };
-        let total = match tbl.get_by_name(i, "total") {
-            Some(Value::Int(n)) if *n >= 0 => *n as u64,
-            _ => 1,
-        };
+        let present = count("present").unwrap_or(0);
+        let total = count("total").unwrap_or(1);
         let sample = tbl.get_by_name(i, "sample").and_then(Value::as_str).unwrap_or("");
         let hist = tbl.get_by_name(i, "hist").and_then(Value::as_str).unwrap_or("");
         out.push(ParsedSchemaRow { path, name, depth, ty, pattern, present, total, sample, hist });
@@ -76,9 +76,10 @@ pub fn layout_schema_card(
 ) -> f32 {
     let kind = rec.get("kind").and_then(Value::as_str).unwrap_or("value");
     let summary = rec.get("summary").and_then(Value::as_str).unwrap_or(kind);
-    let rows = match rec.get("fields") {
-        Some(Value::Table(tbl)) => extract_rows(tbl),
-        _ => Vec::new(),
+    let rows = if let Some(Value::Table(tbl)) = rec.get("fields") {
+        extract_rows(tbl)
+    } else {
+        Vec::new()
     };
 
     let card_w = width.max(280.0);

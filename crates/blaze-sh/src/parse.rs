@@ -164,10 +164,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     #[inline]
-    fn bump(&mut self) -> Option<&'t Token<'a>> {
-        let tok = self.peek()?;
+    fn bump(&mut self) -> Result<&'t Token<'a>, ShellError<'a>> using alloc: Alloc<'a> {
+        let Some(tok) = self.peek() else {
+            return Err(self.err(self.cur_span(), "unexpected end of input"));
+        };
         self.pos += 1;
-        Some(tok)
+        Ok(tok)
     }
 
     #[inline]
@@ -195,7 +197,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     #[inline]
     fn eat_kw(&mut self, kw: Keyword) -> Option<Span> {
         if self.peek_is_kw(kw) {
-            let span = self.tokens[self.pos].span;
+            let span = self.cur_span();
             self.pos += 1;
             Some(span)
         } else {
@@ -213,9 +215,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     fn expect_lbrace(&mut self, what: &str) -> Result<Span, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::LBrace, .. })) {
-            let span = self.tokens[self.pos].span;
-            self.pos += 1;
-            Ok(span)
+            Ok(self.bump()?.span)
         } else {
             Err(self.err(self.cur_span(), what))
         }
@@ -223,9 +223,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     fn expect_rbrace(&mut self) -> Result<Span, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::RBrace, .. })) {
-            let span = self.tokens[self.pos].span;
-            self.pos += 1;
-            Ok(span)
+            Ok(self.bump()?.span)
         } else {
             Err(self.err(self.cur_span(), "expected `}`"))
         }
@@ -233,9 +231,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     fn expect_rparen(&mut self) -> Result<Span, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::RParen, .. })) {
-            let span = self.tokens[self.pos].span;
-            self.pos += 1;
-            Ok(span)
+            Ok(self.bump()?.span)
         } else {
             Err(self.err(self.cur_span(), "expected `)`"))
         }
@@ -243,9 +239,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     fn expect_rbracket(&mut self) -> Result<Span, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::RBracket, .. })) {
-            let span = self.tokens[self.pos].span;
-            self.pos += 1;
-            Ok(span)
+            Ok(self.bump()?.span)
         } else {
             Err(self.err(self.cur_span(), "expected `]`"))
         }
@@ -308,11 +302,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             }
         }
 
-        let span = if stmts.is_empty() {
-            start
-        } else {
-            stmt_span(&stmts[0]).merge(end)
-        };
+        let span = stmts.first().map_or(start, |stmt| stmt_span(stmt).merge(end));
         Ok(Block { stmts, span })
     }
 
@@ -339,11 +329,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 TokKind::Kw(Keyword::While) => p.parse_while(),
                 TokKind::Kw(Keyword::Loop) => p.parse_loop(),
                 TokKind::Kw(Keyword::Break) => {
-                    let s = p.bump().unwrap().span;
+                    let s = p.bump()?.span;
                     Ok(Stmt::Break(s))
                 }
                 TokKind::Kw(Keyword::Continue) => {
-                    let s = p.bump().unwrap().span;
+                    let s = p.bump()?.span;
                     Ok(Stmt::Continue(s))
                 }
                 TokKind::Kw(Keyword::Return) => p.parse_return(),
@@ -387,7 +377,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_let(&mut self, mut mutable: bool) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `let` or `mut`
+        let start = self.bump()?.span; // `let` or `mut`
         if !mutable && self.eat_kw(Keyword::Mut).is_some() {
             mutable = true;
         }
@@ -494,7 +484,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_def(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `def`
+        let start = self.bump()?.span; // `def`
         let Some(name_tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected command name after `def`"));
         };
@@ -564,12 +554,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
         // Flag / named option parameter: `--flag(-f)` or `--opt(-o): int = 5`
         if matches!(self.peek(), Some(Token { kind: TokKind::Minus, .. })) {
-            let m1 = self.bump().unwrap().span;
+            let m1 = self.bump()?.span;
             let is_long = matches!(self.peek(), Some(Token { kind: TokKind::Minus, span, .. }) if span.start == m1.end);
             if !is_long {
                 return Err(self.err(m1, "expected `--name` for flag/named parameter in `def`"));
             }
-            let m2 = self.bump().unwrap().span;
+            let m2 = self.bump()?.span;
             let Some(name_tok) = self.peek() else {
                 return Err(self.err(self.cur_span(), "expected flag name after `--`"));
             };
@@ -655,7 +645,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_alias(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `alias`
+        let start = self.bump()?.span; // `alias`
         let Some(name_tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected alias name after `alias`"));
         };
@@ -692,7 +682,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_for(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `for`
+        let start = self.bump()?.span; // `for`
         let var = self.parse_binding_name("expected loop variable name after `for`")?;
         if self.eat_kw(Keyword::In).is_none() {
             return Err(self.err(self.cur_span(), "expected `in` after `for` loop variable"));
@@ -707,7 +697,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_while(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `while`
+        let start = self.bump()?.span; // `while`
         let cond = self.with_flags(
             ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT },
             |p| p.parse_stage(),
@@ -718,14 +708,14 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_loop(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `loop`
+        let start = self.bump()?.span; // `loop`
         let body = self.parse_braced_block("expected `{` to start `loop` body")?;
         let span = start.merge(body.span);
         Ok(Stmt::Loop { body, span })
     }
 
     fn parse_return(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `return`
+        let start = self.bump()?.span; // `return`
         let has_val = !matches!(
             self.peek().map(|t| &t.kind),
             None
@@ -975,7 +965,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             && !self.is_closure_start()
         {
             let body_expr = if matches!(self.peek(), Some(Token { kind: TokKind::LBrace, .. })) {
-                let open = self.bump().unwrap().span;
+                let open = self.bump()?.span;
                 let mut body = self.with_flags(ParseFlags::DEFAULT, |p| p.parse_block(true))?;
                 let close = self.expect_rbrace()?;
                 let cspan = open.merge(close);
@@ -1089,15 +1079,15 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let m1 = tok.span;
 
             // `--...`
-            if matches!(self.peek_at(1), Some(Token { kind: TokKind::Minus, span: m2, .. }) if m2.start == m1.end)
-            {
-                let m2_end = self.tokens[self.pos + 1].span.end;
+            if let Some(m2) = self.peek_at(1).filter(|t| {
+                matches!(t.kind, TokKind::Minus) && t.span.start == m1.end
+            }) {
+                let m2_end = m2.span.end;
                 // `--flag` if touching an ident/keyword word
-                if let Some(name_tok) = self.peek_at(2).filter(|t| {
-                    t.span.start == m2_end && token_word(t).is_some()
-                }) {
-                    let name = self.token_word_arc(name_tok).unwrap();
-                    let name_span = name_tok.span;
+                if let Some((name, name_span)) = self.peek_at(2)
+                    .filter(|t| t.span.start == m2_end)
+                    .and_then(|t| self.token_word_arc(t).map(|name| (name, t.span)))
+                {
                     self.pos += 3; // `-`, `-`, name
                     let (value, end) = self.parse_optional_flag_eq_value(name_span)?;
                     return Ok(CallArg::Flag {
@@ -1129,11 +1119,10 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             }
 
             // `-r`, `-la`, `-f=val`: short flag
-            if let Some(name_tok) = self.peek_at(1).filter(|t| {
-                t.span.start == m1.end && token_word(t).is_some()
-            }) {
-                let name = self.token_word_arc(name_tok).unwrap();
-                let name_span = name_tok.span;
+            if let Some((name, name_span)) = self.peek_at(1)
+                .filter(|t| t.span.start == m1.end)
+                .and_then(|t| self.token_word_arc(t).map(|name| (name, t.span)))
+            {
                 self.pos += 2; // `-`, name
                 let (value, end) = self.parse_optional_flag_eq_value(name_span)?;
                 return Ok(CallArg::Flag {
@@ -1162,8 +1151,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     ) -> Result<(Option<Expr<'a>>, Span), ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::Eq, span: eq_span, .. }) if eq_span.start == name_span.end)
         {
-            let eq_end = self.tokens[self.pos].span.end;
-            self.pos += 1; // consume `=`
+            let eq_end = self.bump()?.span.end;
             if !matches!(self.peek(), Some(t) if t.span.start == eq_end) {
                 return Err(self.err(
                     Span::new(name_span.start, eq_end),
@@ -1181,9 +1169,10 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     fn parse_negated_literal(&mut self, minus_span: Span) -> Result<Expr<'a>, ShellError<'a>>
     using alloc: Alloc<'a>
     {
-        let Some(tok) = self.bump() else {
+        let Some(tok) = self.peek() else {
             return Err(self.err(minus_span, "expected numeric literal after `-`"));
         };
+        self.pos += 1;
         let span = minus_span.merge(tok.span);
         match tok.kind {
             TokKind::Int(n) => {
@@ -1271,7 +1260,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     }) if s.start == tok.span.end
                 ) =>
             {
-                let m = self.bump().unwrap().span;
+                let m = self.bump()?.span;
                 self.parse_negated_literal(m)
             }
             // Numeric literals: watch out for ranges `1..10` and path/IP glues `127.0.0.1` / `2026-11-24`
@@ -1332,7 +1321,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     let (word, span) = self.parse_bare_word_token("expected argument")?;
                     Ok(Expr { kind: ExprKind::String(word), span })
                 } else {
-                    let span = self.bump().unwrap().span;
+                    let span = self.bump()?.span;
                     Ok(Expr { kind: ExprKind::Nothing, span })
                 }
             }
@@ -1525,7 +1514,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     fn parse_range(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         // Prefix ranges: `..10`, `..<10`, `..`
         if matches!(self.peek(), Some(Token { kind: TokKind::DotDot | TokKind::DotDotLt, .. })) {
-            let op_tok = self.bump().unwrap();
+            let op_tok = self.bump()?;
             let inclusive = matches!(op_tok.kind, TokKind::DotDot);
             if self.can_start_additive() {
                 let end_expr = self.parse_additive()?;
@@ -1561,7 +1550,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             return Ok(start_expr);
         }
 
-        let op1 = self.bump().unwrap();
+        let op1 = self.bump()?;
         let op1_inclusive = matches!(op1.kind, TokKind::DotDot);
 
         if !op1_inclusive {
@@ -1596,7 +1585,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
         // Stepped range: `start..step..end`, `start..step..<end`, `start..step..`
         if matches!(self.peek(), Some(Token { kind: TokKind::DotDot | TokKind::DotDotLt, .. })) {
-            let op2 = self.bump().unwrap();
+            let op2 = self.bump()?;
             let inclusive = matches!(op2.kind, TokKind::DotDot);
             if inclusive && !self.can_start_additive() {
                 let span = start_expr.span.merge(op2.span);
@@ -1740,7 +1729,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     fn parse_pow(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let left = self.parse_unary()?;
         if matches!(self.peek(), Some(Token { kind: TokKind::StarStar, .. })) {
-            let op_span = self.bump().unwrap().span;
+            let op_span = self.bump()?.span;
             let right = self.nested(op_span, |p| p.parse_pow())?;
             let span = left.span.merge(right.span);
             return Ok(Expr {
@@ -1757,7 +1746,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     fn parse_unary(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::Minus, .. })) {
-            let start = self.bump().unwrap().span;
+            let start = self.bump()?.span;
             let inner = self.nested(start, |p| p.parse_unary())?;
             let span = start.merge(inner.span);
             return Ok(Expr {
@@ -1884,7 +1873,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 self.pos += 1; // consume `[`
                 self.skip_newlines();
                 if matches!(self.peek(), Some(Token { kind: TokKind::RBracket, .. })) {
-                    let close = self.bump().unwrap().span;
+                    let close = self.bump()?.span;
                     let span = base.span.merge(close);
                     self.charge_fold(span)?;
                     base = Expr {
@@ -1953,7 +1942,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         loop {
             self.skip_newlines();
             if matches!(self.peek(), Some(Token { kind: TokKind::RBrace, .. })) {
-                let close = self.bump().unwrap().span;
+                let close = self.bump()?.span;
                 return Ok((fields, close));
             }
             if self.is_eof() {
@@ -2119,7 +2108,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::Question, span: qspan, .. }) if qspan.start == step_end.end)
         {
             optional = true;
-            step_end = self.tokens[self.pos].span;
+            step_end = self.cur_span();
             self.pos += 1;
         }
 
@@ -2309,7 +2298,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_string_token(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let tok = self.bump().unwrap();
+        let tok = self.bump()?;
         let span = tok.span;
         match &tok.kind {
             TokKind::Str(s) => Ok(Expr { kind: ExprKind::String(s.share()), span }),
@@ -2367,7 +2356,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_paren_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let open = self.bump().unwrap().span; // `(`
+        let open = self.bump()?.span; // `(`
         let inner_flags = ParseFlags {
             bare_path_mode: self.flags.bare_path_mode,
             stop_at_lbrace: false,
@@ -2413,11 +2402,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     /// Parse `[1 2 3]` / `[1, 2, 3]` list OR `[[a b]; [1 2] [3 4]]` table literal.
     fn parse_bracket_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let open = self.bump().unwrap().span; // `[`
+        let open = self.bump()?.span; // `[`
         self.nested(open, |p| {
             p.skip_newlines();
             if matches!(p.peek(), Some(Token { kind: TokKind::RBracket, .. })) {
-                let close = p.bump().unwrap().span;
+                let close = p.bump()?.span;
                 return Ok(Expr {
                     kind: ExprKind::List(Scoped::new(Vec::new(), alloc)),
                     span: open.merge(close),
@@ -2531,7 +2520,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 if !matches!(p.peek(), Some(Token { kind: TokKind::LBracket, .. })) {
                     return Err(p.err(p.cur_span(), "expected `[` for table row"));
                 }
-                let row_open = p.bump().unwrap().span;
+                let row_open = p.bump()?.span;
                 let mut row = Scoped::new(Vec::new(), alloc);
                 loop {
                     p.skip_newlines();
@@ -2569,13 +2558,13 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     /// Parse `{|x, y| ... }` closure, `{a: 1, b: 2}` record, or `{ ... }` block.
     fn parse_brace_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let open = self.bump().unwrap().span; // `{`
+        let open = self.bump()?.span; // `{`
         self.nested(open, |p| {
             p.skip_newlines();
 
             // Empty `{}` -> empty Record
             if matches!(p.peek(), Some(Token { kind: TokKind::RBrace, .. })) {
-                let close = p.bump().unwrap().span;
+                let close = p.bump()?.span;
                 return Ok(Expr {
                     kind: ExprKind::Record(Scoped::new(Vec::new(), alloc)),
                     span: open.merge(close),
@@ -2685,7 +2674,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_if(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `if`
+        let start = self.bump()?.span; // `if`
         self.nested(start, |p| {
             let cond = p.with_flags(
                 ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT },
@@ -2725,7 +2714,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_match(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `match`
+        let start = self.bump()?.span; // `match`
         self.nested(start, |p| {
             let scrutinee = p.with_flags(
                 ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT },
@@ -2829,7 +2818,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 self.finish_int_pattern(start_n, span)
             }
             TokKind::Minus => {
-                let mspan = self.bump().unwrap().span;
+                let mspan = self.bump()?.span;
                 let neg = self.parse_negated_literal(mspan)?;
                 if let ExprKind::Int(start_n) = neg.kind {
                     self.finish_int_pattern(start_n, neg.span)
@@ -2895,7 +2884,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     using alloc: Alloc<'a>
     {
         if matches!(self.peek(), Some(Token { kind: TokKind::DotDot | TokKind::DotDotLt, .. })) {
-            let op = self.bump().unwrap();
+            let op = self.bump()?;
             let inclusive = matches!(op.kind, TokKind::DotDot);
             let end = self.parse_signed_int_pattern()?;
             Ok(Pattern::Range { start, end, inclusive })
@@ -2927,7 +2916,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn parse_try(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
-        let start = self.bump().unwrap().span; // `try`
+        let start = self.bump()?.span; // `try`
         self.nested(start, |p| {
             let try_block = p.parse_braced_block("expected `{` after `try`")?;
             let mut end = try_block.span;

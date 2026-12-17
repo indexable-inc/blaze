@@ -208,9 +208,18 @@ impl<'a> EmbeddingStore<'a> {
 
     /// Clones this store into another allocator.
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> EmbeddingStore<'b> {
+        self.clone_filtered_in(alloc, |_| true)
+    }
+
+    /// A subset of this store preserves its validated dimension and finite values.
+    pub(crate) fn clone_filtered_in<'b>(
+        &self,
+        alloc: Alloc<'b>,
+        keep: impl Fn(&str) -> bool,
+    ) -> EmbeddingStore<'b> {
         let mut out = EmbeddingStore::with_dim_in(self.dim, alloc);
         with alloc = alloc {
-            for (k, v) in self.vectors.iter() {
+            for (k, v) in self.vectors.iter().filter(|(k, _)| keep(k.as_str())) {
                 let mut owned = Scratch::with_capacity(v.len());
                 owned.extend_from_slice(v.as_slice());
                 out.vectors.insert(Text::from_str(k.as_str()), owned);

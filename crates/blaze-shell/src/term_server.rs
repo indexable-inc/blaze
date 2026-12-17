@@ -172,8 +172,8 @@ struct CachedPathStat {
 /// can be safely shared across threads under a `Mutex`.
 struct GlobalRegistry(TermRegistry<'static>);
 
-// SAFETY: Every allocation inside `TermRegistry<'static>` comes solely from `Alloc::global()`
-// (thread-safe global allocator), and exclusive access is serialized by the enclosing `Mutex`.
+// SAFETY: Snapshot decoding, protocol updates and copies of caller-owned records all use
+// the thread-safe global allocator. The enclosing Mutex serializes access to the registry.
 unsafe impl Send for GlobalRegistry {}
 
 enum UpdateFailure<T> {
@@ -207,8 +207,15 @@ pub struct TermServer {
 
 static GLOBAL_SERVER: OnceLock<Arc<TermServer>> = OnceLock::new();
 
-/// Start (or return) the process-wide `TermServer` and export `$BLAZE_TERM_SOCK` / `$BLAZE_TERM_API`.
+/// Start (or return) the process-wide server without mutating the process environment.
 pub fn start_global(home: &str) -> Arc<TermServer> {
+    start_global_with_env(home, |_| {})
+}
+
+/// On first initialization, publish the socket path before spawning the listener.
+/// If setup or spawning fails, publish `None` to clear any inherited or provisional path.
+/// Only the executable's single-threaded startup can safely export this to the environment.
+pub fn start_global_with_env(home: &str, mut export: impl FnMut(Option<&Path>)) -> Arc<TermServer> {
     Arc::clone(GLOBAL_SERVER.get_or_init(|| {
         let store_path = std::env::var("BLAZE_TERM_STORE")
             .ok()
@@ -225,19 +232,10 @@ pub fn start_global(home: &str) -> Arc<TermServer> {
         // Avoid PID reuse after a crash and keep the full name below Darwin's sun_path limit.
         let stamp = std::time::UNIX_EPOCH.elapsed().unwrap_or_else(|e| e.duration()).as_nanos();
         let socket_path = Path::new("/tmp").join(format!("blaze-{pid}-{stamp:x}.sock"));
-        let server = TermServer::start_with(store_path, socket_path, |path| {
-            // SAFETY: one-time process boot, before the listener or other workers start.
-            unsafe {
-                std::env::set_var(ENV_TERM_SOCK, path);
-                std::env::set_var(ENV_TERM_API, "1");
-            }
-        });
+        let server = TermServer::start_with(store_path, socket_path, |path| export(Some(path)));
+        // The server is still private to this initializer. Only a failed start sets stop.
         if server.stop.load(Ordering::Acquire) {
-            // SAFETY: startup failed before any listener thread was created.
-            unsafe {
-                std::env::remove_var(ENV_TERM_SOCK);
-                std::env::remove_var(ENV_TERM_API);
-            }
+            export(None);
         }
         server
     }))
@@ -776,9 +774,11 @@ fn parse_codepoint_arg(s: &str) -> Result<u32, String> {
         u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex codepoint `{s}`"))
     } else if let Ok(v) = t.parse::<u32>() {
         Ok(v)
-    } else if t.chars().count() == 1 {
-        Ok(t.chars().next().unwrap() as u32)
     } else {
+        let mut chars = t.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            return Ok(u32::from(ch));
+        }
         Err(format!("invalid codepoint `{s}` (use 0xE100, U+E100, decimal, or single char)"))
     }
 }

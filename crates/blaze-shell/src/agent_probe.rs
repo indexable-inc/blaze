@@ -111,10 +111,9 @@ pub fn lookup_or_probe_server(hostname: &str, port: u16) -> ServerReachability {
 
     {
         let mut map = probe_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(&key)
-            && entry.generation == generation
-            && entry.updated.elapsed() < PROBE_TTL
-        {
+        if let Some(entry) = map.get(&key).filter(|entry| {
+            entry.generation == generation && entry.updated.elapsed() < PROBE_TTL
+        }) {
             return entry.state;
         }
         map.insert(
@@ -278,9 +277,7 @@ fn record_probe_result(
         if PROBE_GENERATION.load(Ordering::Acquire) != generation {
             return;
         }
-        if let Some(existing) = map.get(&key)
-            && existing.generation > generation
-        {
+        if map.get(&key).is_some_and(|existing| existing.generation > generation) {
             return;
         }
         map.insert(
@@ -423,7 +420,7 @@ fn parse_jsonl_tail(text: &str, max_entries: usize, format: TranscriptFormat) ->
                         push_entry(&mut entries, PreviewRole::Tool, &format_codex_tool_call(name, args, alloc));
                         continue;
                     }
-                    _ => continue,
+                    Some(_) | None => continue,
                 }
             }
         };
@@ -450,17 +447,18 @@ fn parse_jsonl_tail(text: &str, max_entries: usize, format: TranscriptFormat) ->
                             push_entry(&mut entries, PreviewRole::Tool, &summary);
                         }
                         (TranscriptFormat::Claude, Some("tool_result")) => {
-                            if block.get("is_error").and_then(Value::as_bool) == Some(true)
-                                && let Some(err) = extract_content_text(block.get("content"))
-                            {
-                                push_entry(&mut entries, PreviewRole::Tool, &format!("error: {err}"));
+                            if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                                if let Some(err) = extract_content_text(block.get("content")) {
+                                    push_entry(&mut entries, PreviewRole::Tool, &format!("error: {err}"));
+                                }
                             }
                         }
-                        _ => {}
+                        (TranscriptFormat::Claude, Some(_)) => {}
                     }
                 }
             }
-            _ => {}
+            Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::Bytes(_) | Value::Map(_)) | None => {}
         }
     }
     if entries.len() > max_entries {
@@ -475,12 +473,12 @@ fn find_latest_claude_transcript(cwd: &str, home: &str) -> Option<PathBuf> {
     let mut candidate_dirs = Vec::with_capacity(2);
     candidate_dirs.push(projects_root.join(encode_claude_project_dir(cwd)));
 
-    if let Ok(canon) = fs::canonicalize(cwd)
-        && let Some(canon_str) = canon.to_str()
-    {
-        let canon_dir = projects_root.join(encode_claude_project_dir(canon_str));
-        if canon_dir != candidate_dirs[0] {
-            candidate_dirs.push(canon_dir);
+    if let Ok(canon) = fs::canonicalize(cwd) {
+        if let Some(canon_str) = canon.to_str() {
+            let canon_dir = projects_root.join(encode_claude_project_dir(canon_str));
+            if canon_dir != candidate_dirs[0] {
+                candidate_dirs.push(canon_dir);
+            }
         }
     }
 
@@ -571,9 +569,8 @@ fn collect_codex_rollouts(dir: &Path, depth: usize, out: &mut Vec<(SystemTime, P
         }
         if path.is_dir() {
             collect_codex_rollouts(&path, depth + 1, out);
-        } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.starts_with("rollout-")
-            && name.ends_with(".jsonl")
+        } else if path.file_name().and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
         {
             let modified = fs::metadata(&path)
                 .ok()
@@ -662,7 +659,7 @@ fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
 fn format_tool_call(name: &str, input: Option<&JsonValue>) -> String {
     match input.and_then(extract_tool_detail) {
         Some(detail) if !detail.is_empty() => format!("{name}: {detail}"),
-        _ => name.to_owned(),
+        Some(_) | None => name.to_owned(),
     }
 }
 
@@ -676,12 +673,14 @@ fn format_codex_tool_call(
     };
     if let Some(s) = args.as_str() {
         let trimmed = s.trim();
-        if trimmed.starts_with('{')
-            && let Ok(parsed) =
+        if trimmed.starts_with('{') {
+            if let Ok(parsed) =
                 blaze_json::read_in(trimmed.as_bytes(), TRANSCRIPT_JSON_LIMITS, alloc)
-            && let Some(detail) = extract_tool_detail(&parsed)
-        {
-            return format!("{name}: {detail}");
+            {
+                if let Some(detail) = extract_tool_detail(&parsed) {
+                    return format!("{name}: {detail}");
+                }
+            }
         }
         if !trimmed.is_empty() {
             return format!("{name}: {trimmed}");
@@ -744,7 +743,8 @@ fn extract_content_text(content: Option<&JsonValue>) -> Option<String> {
             }
             None
         }
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::Bytes(_) | Value::Map(_) => None,
     }
 }
 

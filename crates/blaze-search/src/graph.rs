@@ -106,7 +106,8 @@ impl<A: Allocator + Clone> EntityGraph<A> {
     }
 
     /// Computes deterministic global PageRank over `0..doc_count`, normalized so the mean
-    /// authority across all documents is `1.0`.
+    /// authority across all documents is `1.0`. Returns an empty vector if the count
+    /// exceeds the document ID space or the addressable working array length.
     pub fn compute_pagerank(
         &self,
         doc_count: usize,
@@ -121,7 +122,8 @@ impl<A: Allocator + Clone> EntityGraph<A> {
     /// normalized so the mean authority across all documents is `1.0`.
     ///
     /// When `seeds` is empty (or has zero valid positive weight), falls back to uniform
-    /// teleportation (standard PageRank).
+    /// teleportation (standard PageRank). Returns an empty vector if the count
+    /// exceeds the document ID space or the addressable working array length.
     pub fn personalized_pagerank(
         &self,
         doc_count: usize,
@@ -130,10 +132,13 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         max_iters: usize,
         eps: f32,
     ) -> Vec<f32, A> {
-        let mut rank = Vec::with_capacity_in(doc_count, self.alloc.clone());
-        if doc_count == 0 {
-            return rank;
+        if doc_count == 0
+            || u32::try_from(doc_count - 1).is_err()
+            || core::alloc::Layout::array::<f64>(doc_count).is_err()
+        {
+            return Vec::new_in(self.alloc.clone());
         }
+        let mut rank = Vec::with_capacity_in(doc_count, self.alloc.clone());
 
         let d = if damping.is_finite() {
             damping.clamp(0.0, 0.999)

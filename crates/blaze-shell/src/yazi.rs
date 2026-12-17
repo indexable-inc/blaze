@@ -463,7 +463,7 @@ pub fn load_change_preview(
     let Some(header_end) = diff.find("\n@@") else {
         return load_hover_preview(path, name, icon, max_lines);
     };
-    let (mut added, mut deleted, mut total) = (0u32, 0u32, 0usize);
+    let (mut added, mut deleted, mut total) = (0usize, 0usize, 0usize);
     let mut lines = Vec::new();
     for text in diff[header_end + 1..].lines() {
         let color = match text.as_bytes().first() {
@@ -1796,7 +1796,7 @@ fn render_md_image(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(src);
-    let badge_w = (m.measure(caption, TextFace::UiSmall) + 38.0).clamp(140.0, max_w);
+    let badge_w = (m.measure(caption, TextFace::UiSmall) + 38.0).max(140.0).min(max_w);
     let badge_h = m.ch + 14.0;
     let bx = match align {
         TextAlign::Left => x0,

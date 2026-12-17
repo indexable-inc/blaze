@@ -43,6 +43,7 @@
 //! (rule 25): it has no serialized form.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(thread_local, cfg_target_thread_local, register_tool)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
@@ -390,7 +391,7 @@ impl Waited {
     // Live counters use modular deltas. Sums of finished stretches must saturate.
     fn accumulate(&mut self, incoming: WaitRow, add: fn(u64, u64) -> u64) {
         let WaitRow { on, id, count, ns } = incoming;
-        if let Some(row) = self.rows.iter_mut().flatten().find(|row| row.on == on && row.id == id) {
+        if let Some(row) = self.rows.iter_mut().flatten().find(|row| (row.on, row.id) == (on, id)) {
             row.count = add(row.count, count);
             row.ns = add(row.ns, ns);
             return;
@@ -472,14 +473,11 @@ impl Waited {
     pub fn gathered(rows: &mut [WaitRow], other_count: u64, other_ns: u64) -> Waited {
         rows.sort_unstable_by(|a, b| a.on.cmp(b.on).then(a.id.cmp(&b.id)));
         let mut out = Waited { other_count, other_ns, ..Waited::ZERO };
-        let mut at = 0;
-        while at < rows.len() {
-            let mut row = rows[at];
-            at += 1;
-            while at < rows.len() && rows[at].on == row.on && rows[at].id == row.id {
-                row.count = row.count.saturating_add(rows[at].count);
-                row.ns = row.ns.saturating_add(rows[at].ns);
-                at += 1;
+        let mut sorted = rows.iter().copied().peekable();
+        while let Some(mut row) = sorted.next() {
+            while let Some(next) = sorted.next_if(|next| (next.on, next.id) == (row.on, row.id)) {
+                row.count = row.count.saturating_add(next.count);
+                row.ns = row.ns.saturating_add(next.ns);
             }
             out.keep(row);
         }
@@ -725,7 +723,8 @@ impl Locks {
         for (at, row) in self.rows.iter().enumerate() {
             let Some(row) = row else { continue };
             let mut got = *row;
-            if let Some(then) = before.rows[at].filter(|it| it.lock == row.lock && self.generations[at] == before.generations[at]) {
+            let retained = before.rows[at].filter(|it| it.lock == row.lock && self.generations[at] == before.generations[at]);
+            if let Some(then) = retained {
                 got.contended = row.contended.wrapping_sub(then.contended);
                 got.ns = row.ns.wrapping_sub(then.ns);
                 got.reads_behind_write = row.reads_behind_write.wrapping_sub(then.reads_behind_write);
@@ -792,9 +791,9 @@ fn top_of(have: Option<HolderRow>, new: Option<HolderRow>, add: fn(u64, u64) -> 
             *generation = generation.wrapping_add(1);
             Some(new)
         }
-        (Some(have), Some(_)) => Some(have),
-        (have, None) => have,
-        (None, new) => new,
+        (Some(have), Some(_)) | (Some(have), None) => Some(have),
+        (None, Some(new)) => Some(new),
+        (None, None) => None,
     }
 }
 
@@ -1069,7 +1068,8 @@ impl Reading {
     pub const fn since(self, before: Reading) -> Reading {
         match (self, before) {
             (Reading::Got(now), Reading::Got(then)) => Reading::Got(now.saturating_sub(then)),
-            (Reading::Unavailable(why), _) | (_, Reading::Unavailable(why)) => Reading::Unavailable(why),
+            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => Reading::Unavailable(why),
+            (Reading::Got(_), Reading::Unavailable(why)) => Reading::Unavailable(why),
         }
     }
 
@@ -1077,7 +1077,8 @@ impl Reading {
     pub const fn plus(self, other: Reading) -> Reading {
         match (self, other) {
             (Reading::Got(a), Reading::Got(b)) => Reading::Got(a.saturating_add(b)),
-            (Reading::Unavailable(why), _) | (_, Reading::Unavailable(why)) => Reading::Unavailable(why),
+            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => Reading::Unavailable(why),
+            (Reading::Got(_), Reading::Unavailable(why)) => Reading::Unavailable(why),
         }
     }
 
@@ -1085,7 +1086,8 @@ impl Reading {
     pub const fn most(self, other: Reading) -> Reading {
         match (self, other) {
             (Reading::Got(a), Reading::Got(b)) => Reading::Got(if a > b { a } else { b }),
-            (Reading::Unavailable(why), _) | (_, Reading::Unavailable(why)) => Reading::Unavailable(why),
+            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => Reading::Unavailable(why),
+            (Reading::Got(_), Reading::Unavailable(why)) => Reading::Unavailable(why),
         }
     }
 
@@ -1121,7 +1123,7 @@ impl System {
         const fn zero(of: Reading) -> Reading {
             match of {
                 Reading::Got(_) => Reading::Got(0),
-                unavailable => unavailable,
+                Reading::Unavailable(why) => Reading::Unavailable(why),
             }
         }
         System {
@@ -1432,7 +1434,7 @@ impl Used {
         }
         let div = |r: Reading| match r {
             Reading::Got(v) => Reading::Got(v / n),
-            other => other,
+            Reading::Unavailable(why) => Reading::Unavailable(why),
         };
         let s = self.system;
         let system = System {

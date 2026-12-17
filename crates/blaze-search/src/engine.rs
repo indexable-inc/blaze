@@ -564,6 +564,13 @@ fn signed_log1p(x: f32) -> f32 {
     if x < 0.0 { -mag } else { mag }
 }
 
+/// The index cannot assign a fresh 32-bit identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexError {
+    DocumentIdsExhausted,
+    TermIdsExhausted,
+}
+
 /// Inverted-index posting storing per-field term frequencies for BM25F.
 #[derive(Clone, Copy, Debug)]
 struct Posting {
@@ -575,7 +582,6 @@ struct Posting {
 
 /// Indexed document metadata + owned term list for clean O(doc_terms) re-indexing on upsert.
 struct DocRecord<A: Allocator> {
-    id: DocId,
     uri: String<A>,
     namespace: String<A>,
     kind: DocKind,
@@ -654,10 +660,16 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     /// Inserts a new document or replaces an existing document with the same URI in place
     /// (preserving its [`DocId`] so graph edges and behavioral events remain attached).
     ///
-    /// # Panics
-    ///
-    /// If a new document or distinct term would exceed the corresponding 32-bit ID space.
-    pub fn upsert_doc(&mut self, input: DocInput<'_>) -> DocId {
+    /// Returns an error without replacing the document if either ID space is exhausted.
+    pub fn upsert_doc(&mut self, input: DocInput<'_>) -> Result<DocId, IndexError> {
+        let existing = self.doc_by_uri(input.uri);
+        let doc_id = match existing {
+            Some(id) => id,
+            None => DocId(
+                u32::try_from(self.docs.len()).map_err(|_| IndexError::DocumentIdsExhausted)?,
+            ),
+        };
+        let initial_terms = self.terms.len();
         // Tokenize all fields into per-term per-field counts and track dominant script.
         let mut doc_terms: Map<u32, [u16; FieldKind::COUNT], FixedState, A> = Map::new(MapOpts {
             hasher: FixedState,
@@ -677,14 +689,18 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     }
                 }
             }
+            let mut exhausted = false;
             for_each_token(field.text, |tok, _, _, _| {
-                if tok.is_empty() {
+                if exhausted || tok.is_empty() {
                     return;
                 }
                 if let Some(len_slot) = field_lengths.get_mut(f_idx) {
                     *len_slot = len_slot.saturating_add(1);
                 }
-                let term_id = self.intern_term(tok);
+                let Some(term_id) = self.intern_term(tok) else {
+                    exhausted = true;
+                    return;
+                };
                 if let Some(tf_arr) = doc_terms.get_mut(&term_id) {
                     if let Some(c) = tf_arr.get_mut(f_idx) {
                         *c = c.saturating_add(1);
@@ -697,21 +713,23 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     doc_terms.insert(term_id, tf_arr);
                 }
             });
+            if exhausted {
+                // Newly interned terms have no postings until the document commits.
+                for term in self.terms.iter().skip(initial_terms) {
+                    self.term_to_id.remove(term);
+                }
+                self.terms.truncate(initial_terms);
+                self.postings.truncate(initial_terms);
+                return Err(IndexError::TermIdsExhausted);
+            }
         }
 
-        // Finish interning before replacing any postings. An exhausted ID space
-        // must never alias another document or invalidate its reverse links.
-        let doc_id = match self.uri_to_id.get(input.uri).copied() {
-            Some(id) => {
-                self.remove_doc_postings(id);
-                id
-            }
+        match existing {
+            Some(id) => self.remove_doc_postings(id),
             None => {
-                let id = DocId(u32::try_from(self.docs.len()).expect("document ID space exhausted"));
                 self.uri_to_id
-                    .insert(String::from_str_in(input.uri, self.alloc.clone()), id);
+                    .insert(String::from_str_in(input.uri, self.alloc.clone()), doc_id);
                 self.docs.push(DocRecord {
-                    id,
                     uri: String::from_str_in(input.uri, self.alloc.clone()),
                     namespace: String::from_str_in(input.namespace, self.alloc.clone()),
                     kind: input.kind,
@@ -721,7 +739,6 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     indexed_terms: Vec::new_in(self.alloc.clone()),
                 });
                 self.authority_dirty = true;
-                id
             }
         };
 
@@ -733,9 +750,10 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let mut indexed_terms = Vec::with_capacity_in(doc_terms.len(), self.alloc.clone());
         for (&term_id, &field_tf) in doc_terms.iter() {
             let list = &mut self.postings[term_id as usize];
-            // At most one posting per distinct (term ID, document ID) pair.
-            let doc_slot = u32::try_from(indexed_terms.len()).expect("more terms than term IDs");
-            let slot = u32::try_from(list.len()).expect("more postings than document IDs");
+            // Each pair is unique and both IDs fit in u32. Neither list contains
+            // this pair yet, so each length is strictly below 2^32.
+            let doc_slot = indexed_terms.len() as u32;
+            let slot = list.len() as u32;
             indexed_terms.push((term_id, slot));
             list.push(Posting { doc_id, field_tf, doc_slot });
         }
@@ -750,7 +768,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             rec.indexed_terms = indexed_terms;
         }
 
-        doc_id
+        Ok(doc_id)
     }
 
     /// Removes old inverted-index postings and field-length totals for `doc_id` before re-indexing.
@@ -776,16 +794,18 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     }
 
     /// Interns a folded term and returns its dense term ID.
-    fn intern_term(&mut self, term: &str) -> u32 {
+    fn intern_term(&mut self, term: &str) -> Option<u32> {
         if let Some(&id) = self.term_to_id.get(term) {
-            return id;
+            return Some(id);
         }
-        let id = u32::try_from(self.terms.len()).expect("term ID space exhausted");
+        let Ok(id) = u32::try_from(self.terms.len()) else {
+            return None;
+        };
         self.terms.push(String::from_str_in(term, self.alloc.clone()));
         self.postings.push(Vec::new_in(self.alloc.clone()));
         self.term_to_id
             .insert(String::from_str_in(term, self.alloc.clone()), id);
-        id
+        Some(id)
     }
 
     /// Adds a directed relationship edge and marks cached PageRank authority dirty.

@@ -4,7 +4,10 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::io;
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::sync::Mutex;
 
 #[repr(C)]
@@ -35,6 +38,7 @@ struct Passwd {
     pw_expire: i64,
 }
 
+// SAFETY: Darwin libSystem signatures. Winsize and Passwd follow util.h and pwd.h.
 unsafe extern "C" {
     fn forkpty(
         master: *mut c_int,
@@ -42,19 +46,21 @@ unsafe extern "C" {
         termp: *const c_void,
         winp: *const Winsize,
     ) -> c_int;
-    fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
     fn execve(file: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     fn chdir(path: *const c_char) -> c_int;
     fn _exit(code: c_int) -> !;
-    fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
-    fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
-    fn close(fd: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn ioctl(fd: c_int, req: u64, ...) -> c_int;
     fn __error() -> *mut c_int;
-    fn getpwuid(uid: u32) -> *const Passwd;
+    fn getpwuid_r(
+        uid: u32,
+        record: *mut Passwd,
+        buf: *mut c_char,
+        len: usize,
+        result: *mut *mut Passwd,
+    ) -> c_int;
     fn getuid() -> u32;
 }
 
@@ -64,27 +70,50 @@ const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 4;
 const TIOCSWINSZ: u64 = 0x8008_7467;
-const EAGAIN: c_int = 35;
-const EINTR: c_int = 4;
+const ERANGE: c_int = 34;
+const EINVAL: c_int = 22;
 const ENOENT: c_int = 2;
 const ENOEXEC: c_int = 8;
 const EACCES: c_int = 13;
 const ENOTDIR: c_int = 20;
+const ENAMETOOLONG: c_int = 63;
 const WNOHANG: c_int = 1;
 const SIGHUP: c_int = 1;
 
 /// The account's login shell from `passwd` (as Terminal.app and ghostty read it).
 pub fn login_shell() -> Option<String> {
-    // SAFETY: `getpwuid` returns a pointer to static storage or null; copied out immediately.
-    unsafe {
-        let pw = getpwuid(getuid());
-        if pw.is_null() || (*pw).pw_shell.is_null() {
+    let mut record = core::mem::MaybeUninit::<Passwd>::uninit();
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut pw = core::ptr::null_mut();
+        // SAFETY: record and result are writable, and buffer holds len writable bytes.
+        let rc = unsafe {
+            getpwuid_r(
+                getuid(),
+                record.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut pw,
+            )
+        };
+        if rc == ERANGE {
+            let len = buffer.len().checked_mul(2)?;
+            if buffer.try_reserve_exact(buffer.len()).is_err() {
+                return None;
+            }
+            buffer.resize(len, 0);
+            continue;
+        }
+        if rc != 0 || pw.is_null() {
             return None;
         }
-        core::ffi::CStr::from_ptr((*pw).pw_shell)
-            .to_str()
-            .ok()
-            .map(str::to_owned)
+        // SAFETY: a non-null result on success points to our initialized record.
+        let shell = unsafe { (*pw).pw_shell };
+        if shell.is_null() {
+            return None;
+        }
+        // SAFETY: the NUL-terminated field is in our still-live, private buffer.
+        return unsafe { core::ffi::CStr::from_ptr(shell) }.to_str().ok().map(str::to_owned);
     }
 }
 
@@ -129,7 +158,7 @@ pub enum Read {
 
 /// Owning handle to a child process running on a macOS pseudo-terminal.
 pub struct Pty {
-    fd: c_int,
+    master: File,
     pid: c_int,
     exit: Mutex<Option<i32>>,
     pending: Mutex<VecDeque<u8>>,
@@ -149,7 +178,7 @@ fn wait_child(pid: c_int, options: c_int) -> Option<i32> {
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
-            eprintln!("blaze-shell: waitpid({pid}) failed: {error}");
+            let _ = writeln!(io::stderr(), "blaze-shell: waitpid({pid}) failed: {error}");
             return Some(125);
         }
     }
@@ -190,7 +219,22 @@ impl Pty {
         rows: u16,
         px: (u16, u16),
     ) -> Result<Pty, PtyError> {
-        Self::spawn_inner(argv, dir, None, Winsize::new(cols, rows, px))
+        if argv.is_empty() {
+            return Err(PtyError::EmptyArgv);
+        }
+        // execvp may consult locked process state after fork. Snapshot raw Unix
+        // environment bytes here so both spawn paths can use execve exclusively.
+        let mut entries = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            let mut entry = key.into_vec();
+            entry.push(b'=');
+            entry.extend(value.into_vec());
+            entries.push(CString::new(entry).map_err(|_| PtyError::Forkpty { errno: EINVAL })?);
+        }
+        let path = entries.iter()
+            .find_map(|entry| entry.as_bytes().strip_prefix(b"PATH="))
+            .unwrap_or(crate::host::DEFAULT_EXEC_PATH.as_bytes());
+        Self::spawn_inner(argv, dir, path, &entries, Winsize::new(cols, rows, px))
     }
 
     /// Run with the pane's environment. Build all C strings before forking.
@@ -203,7 +247,9 @@ impl Pty {
         rows: u16,
         px: (u16, u16),
     ) -> Result<Pty, String> {
-        let Some(&program) = argv.first() else { return Err(PtyError::EmptyArgv.to_string()) };
+        if argv.is_empty() {
+            return Err(PtyError::EmptyArgv.to_string());
+        }
         let mut entries = Vec::with_capacity(env.len() + 1);
         let mut path = None;
         for (index, (key, value)) in env.iter().enumerate() {
@@ -220,21 +266,23 @@ impl Pty {
             }
         }
         entries.push(CString::new(format!("PWD={dir}")).map_err(|_| PtyError::NulInDir.to_string())?);
-        let path = path.unwrap_or_else(|| {
+        let path = if let Some(path) = path {
+            path
+        } else {
             let default = crate::host::DEFAULT_EXEC_PATH;
-            entries.push(CString::new(format!("PATH={default}")).expect("default PATH has no NUL"));
+            entries.push(CString::new(format!("PATH={default}"))
+                .map_err(|_| "invalid default PTY search path".to_owned())?);
             default
-        });
-        // A slash bypasses PATH. One empty prefix executes the exact name.
-        let search = if program.contains('/') { "" } else { path };
-        Self::spawn_inner(argv, dir, Some((search, &entries)), Winsize::new(cols, rows, px))
+        };
+        Self::spawn_inner(argv, dir, path.as_bytes(), &entries, Winsize::new(cols, rows, px))
             .map_err(|error| error.to_string())
     }
 
     fn spawn_inner(
         argv: &[&str],
         dir: &str,
-        explicit: Option<(&str, &[CString])>,
+        path: &[u8],
+        entries: &[CString],
         ws: Winsize,
     ) -> Result<Pty, PtyError> {
         if argv.is_empty() {
@@ -250,23 +298,26 @@ impl Pty {
         let dir = CString::new(dir).map_err(|_| PtyError::NulInDir)?;
         let mut envp: Vec<*const c_char> = Vec::new();
         let mut shell_argv: Vec<*const c_char> = Vec::new();
-        let mut file = Vec::new();
         let program = args[0].as_bytes_with_nul();
-        if let Some((search, entries)) = explicit {
-            // Reuse one path buffer. Even an enormous PATH of empty components
-            // must never multiply the storage for a long program name.
-            file.resize(search.len() + 1 + program.len(), 0u8);
-            let start = file.len() - program.len();
-            file[start..].copy_from_slice(program);
-            envp.extend(entries.iter().map(|entry| entry.as_ptr()));
-            envp.push(core::ptr::null());
-            // execvp's text-file fallback. Reserve the candidate slot and copy
-            // the trailing arguments including their terminator before fork.
-            shell_argv.push(b"/bin/sh\0".as_ptr().cast());
-            shell_argv.push(b"--\0".as_ptr().cast());
-            shell_argv.push(core::ptr::null());
-            shell_argv.extend_from_slice(&ptrs[1..]);
-        }
+        // A slash bypasses PATH. One empty prefix executes the exact name.
+        let search: &[u8] = if program.contains(&b'/') { &[] } else { path };
+        // Reuse one path buffer. Even an enormous PATH of empty components
+        // must never multiply the storage for a long program name.
+        let start = search.len() + 1;
+        let mut file = vec![0u8; start + program.len()];
+        file[start..].copy_from_slice(program);
+        envp.extend(entries.iter().map(|entry| entry.as_ptr()));
+        envp.push(core::ptr::null());
+        // execvp's text-file fallback. Reserve the candidate slot and copy
+        // the trailing arguments including their terminator before fork.
+        shell_argv.push(b"/bin/sh\0".as_ptr().cast());
+        shell_argv.push(b"--\0".as_ptr().cast());
+        shell_argv.push(core::ptr::null());
+        shell_argv.extend_from_slice(&ptrs[1..]);
+        // forkpty lacks an atomic CLOEXEC option. Keep concurrent PTY children
+        // from inheriting this master before configure_master sets the flag.
+        static FORK_LOCK: Mutex<()> = Mutex::new(());
+        let _fork_guard = FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut fd: c_int = -1;
         // SAFETY: `fd` and `ws` outlive `forkpty`; in the child branch only async-signal-safe
         // calls touch buffers prepared before the fork.
@@ -282,36 +333,34 @@ impl Pty {
                 if chdir(dir.as_ptr()) != 0 {
                     _exit(126);
                 }
-                if let Some((search, _)) = explicit {
-                    let start = file.len() - program.len();
-                    for prefix in search.as_bytes().split(|&byte| byte == b':') {
-                        let offset = if prefix.is_empty() {
-                            start
-                        } else {
-                            let offset = start - 1 - prefix.len();
-                            file[offset..start - 1].copy_from_slice(prefix);
-                            file[start - 1] = b'/';
-                            offset
-                        };
-                        let candidate = file[offset..].as_ptr().cast();
-                        execve(candidate, ptrs.as_ptr(), envp.as_ptr());
-                        match *__error() {
-                            ENOEXEC => {
-                                shell_argv[2] = candidate;
-                                execve(shell_argv[0], shell_argv.as_ptr(), envp.as_ptr());
-                                _exit(126);
-                            }
-                            ENOENT | ENOTDIR | EACCES => {}
-                            _ => _exit(127),
+                for prefix in search.split(|&byte| byte == b':') {
+                    // Every prefix fits before the slash at search.len().
+                    let offset = if prefix.is_empty() {
+                        start
+                    } else {
+                        let offset = search.len() - prefix.len();
+                        file[offset..search.len()].copy_from_slice(prefix);
+                        file[search.len()] = b'/';
+                        offset
+                    };
+                    let candidate = file[offset..].as_ptr().cast();
+                    execve(candidate, ptrs.as_ptr(), envp.as_ptr());
+                    match *__error() {
+                        ENOEXEC => {
+                            shell_argv[2] = candidate;
+                            execve(shell_argv[0], shell_argv.as_ptr(), envp.as_ptr());
+                            _exit(126);
                         }
+                        ENOENT | ENOTDIR | EACCES | ENAMETOOLONG => {}
+                        _ => _exit(127),
                     }
-                } else {
-                    execvp(ptrs[0], ptrs.as_ptr());
                 }
                 _exit(127);
             }
         }
-        let pty = Pty { fd, pid, exit: Mutex::new(None), pending: Mutex::new(VecDeque::new()) };
+        // SAFETY: successful forkpty transfers one open master descriptor to the parent.
+        let master = unsafe { File::from_raw_fd(fd) };
+        let pty = Pty { master, pid, exit: Mutex::new(None), pending: Mutex::new(VecDeque::new()) };
         if let Err(error) = configure_master(|cmd, flags| {
             // SAFETY: fd is the live master; GETFL ignores the integer argument.
             let result = unsafe { fcntl(fd, cmd, flags) };
@@ -339,42 +388,35 @@ impl Pty {
         if buf.is_empty() {
             return Read::Nothing;
         }
-        // SAFETY: `buf` is writable for `buf.len()` bytes and `self.fd` is an open PTY fd.
-        let n = unsafe { read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            return Read::Bytes(n as usize);
+        match (&self.master).read(buf) {
+            Ok(0) => Read::Closed,
+            Ok(n) => Read::Bytes(n),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                Read::Nothing
+            }
+            Err(_) => Read::Closed,
         }
-        if n == 0 {
-            return Read::Closed;
-        }
-        // SAFETY: `__error` returns a thread-local pointer to `errno`.
-        let e = unsafe { *__error() };
-        if e == EAGAIN || e == EINTR { Read::Nothing } else { Read::Closed }
     }
 
     pub fn write_all(&self, bytes: &[u8]) {
-        let mut pending = self.pending.lock().expect("PTY input lock poisoned");
-        if let Err(error) = pump_input(&mut pending, bytes, |chunk| {
-            // SAFETY: the chunk stays readable for this call and the master is open.
-            let n = unsafe { write(self.fd, chunk.as_ptr().cast(), chunk.len()) };
-            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
-        }) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = pump_input(&mut pending, bytes, |chunk| (&self.master).write(chunk)) {
             if error.kind() != io::ErrorKind::WouldBlock {
                 pending.clear();
             }
-            eprintln!("blaze-shell: PTY input for {} failed: {error}", self.pid);
+            let _ = writeln!(io::stderr(), "blaze-shell: PTY input for {} failed: {error}", self.pid);
         }
     }
 
     pub fn resize(&self, cols: u16, rows: u16, px: (u16, u16)) {
         let ws = Winsize::new(cols, rows, px);
         // SAFETY: `TIOCSWINSZ` reads one `Winsize` struct from `&ws`.
-        unsafe { ioctl(self.fd, TIOCSWINSZ, &ws as *const Winsize) };
+        unsafe { ioctl(self.master.as_raw_fd(), TIOCSWINSZ, &ws as *const Winsize) };
     }
 
     /// Non-blocking check for whether the child process has exited, returning its exit code.
     pub fn try_wait(&self) -> Option<i32> {
-        let mut exit = self.exit.lock().expect("PTY exit lock poisoned");
+        let mut exit = self.exit.lock().unwrap_or_else(|e| e.into_inner());
         if exit.is_none() {
             *exit = wait_child(self.pid, WNOHANG);
         }
@@ -383,7 +425,7 @@ impl Pty {
 
     /// Send `SIGHUP` to the child process (used when closing the window with a live PTY).
     pub fn hangup(&self) {
-        let exit = self.exit.lock().expect("PTY exit lock poisoned");
+        let exit = self.exit.lock().unwrap_or_else(|e| e.into_inner());
         if self.pid > 0 && exit.is_none() {
             // SAFETY: `self.pid` is a child PID spawned by `forkpty`.
             unsafe {
@@ -395,20 +437,14 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        if self.fd >= 0 {
-            // SAFETY: `self.fd` is exclusively owned by this `Pty` and closed once on drop.
-            unsafe {
-                close(self.fd);
-            }
-            self.fd = -1;
-        }
+        // The master closes automatically after this nonblocking reaping setup.
         if self.try_wait().is_none() {
             let pid = self.pid;
             if let Err(error) = std::thread::Builder::new()
                 .name(format!("pty-wait-{pid}"))
                 .spawn(move || wait_child(pid, 0))
             {
-                eprintln!("blaze-shell: failed to start PTY reaper for {pid}: {error}");
+                let _ = writeln!(io::stderr(), "blaze-shell: failed to start PTY reaper for {pid}: {error}");
             }
         }
     }

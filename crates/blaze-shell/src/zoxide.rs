@@ -268,11 +268,7 @@ impl FrecencyStore {
         // jumps to `/Volumes/Projects` instead of `/Volumes/Projects/blaze`!
         scored.sort_by(|(ta, a), (tb, b)| {
             tb.cmp(ta)
-                .then_with(|| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(core::cmp::Ordering::Equal)
-                })
+                .then_with(|| b.score.total_cmp(&a.score))
                 .then_with(|| a.path.len().cmp(&b.path.len()))
                 .then_with(|| a.path.cmp(&b.path))
         });

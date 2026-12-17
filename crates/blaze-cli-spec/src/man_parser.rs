@@ -28,50 +28,42 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
         let mut sub_arg: Option<&str> = None;
         let mut is_top_subcmd_cond = false;
 
-        let mut i = 1usize;
-        while i < tokens.len() {
-            let option = tokens[i].as_str();
+        let mut words = tokens.iter().skip(1).map(|token| token.as_str());
+        while let Some(option) = words.next() {
             match option {
                 "-c" | "--command" => {
                     has_command = true;
-                    matches_command |= i + 1 < tokens.len() && tokens[i + 1].as_str() == cmd;
-                    i += 2;
+                    matches_command |= words.next() == Some(cmd);
                 }
-                "-s" | "--short-option" if i + 1 < tokens.len() => {
-                    let s = tokens[i + 1].as_str();
-                    if s.len() == 1 {
+                "-s" | "--short-option" => {
+                    if let Some(s) = words.next().filter(|s| s.len() == 1) {
                         short = Some(s);
                     }
-                    i += 2;
                 }
-                "-l" | "--long-option" | "-o" | "--old-option" if i + 1 < tokens.len() => {
-                    let l = tokens[i + 1].as_str();
-                    if !l.is_empty() {
+                "-l" | "--long-option" | "-o" | "--old-option" => {
+                    if let Some(l) = words.next().filter(|l| !l.is_empty()) {
                         let prefix = if matches!(option, "-o" | "--old-option") { "-" } else { "--" };
                         long = Some((prefix, l));
                     }
-                    i += 2;
                 }
-                "-d" | "--description" if i + 1 < tokens.len() => {
-                    desc = tokens[i + 1].as_str();
-                    i += 2;
+                "-d" | "--description" => {
+                    let Some(value) = words.next() else { break };
+                    desc = value;
                 }
-                "-a" | "--arguments" if i + 1 < tokens.len() => {
-                    sub_arg = Some(tokens[i + 1].as_str());
-                    i += 2;
+                "-a" | "--arguments" => {
+                    let Some(value) = words.next() else { break };
+                    sub_arg = Some(value);
                 }
-                "-n" | "--condition" if i + 1 < tokens.len() => {
-                    let condition = tokens[i + 1].as_str();
+                "-n" | "--condition" => {
+                    let Some(condition) = words.next() else { break };
                     nested |= condition.contains("__fish_seen_subcommand_from");
                     is_top_subcmd_cond |= condition.contains("__fish_use_subcommand");
-                    i += 2;
                 }
                 _ => {
                     if let Some(target) = option.strip_prefix("--command=").or_else(|| option.strip_prefix("-c")) {
                         has_command = true;
                         matches_command |= target == cmd;
                     }
-                    i += 1;
                 }
             }
         }
@@ -122,11 +114,9 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
     for l in clean.as_str().lines() {
         lines.push(l);
     }
-    let mut i = 0usize;
     let mut in_options = false;
 
-    while i < lines.len() {
-        let line = lines[i];
+    for (i, &line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         let indent = line.len() - line.trim_start_matches(' ').len();
 
@@ -135,20 +125,18 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 trimmed,
                 "OPTIONS" | "DESCRIPTION" | "FLAGS" | "COMMANDS" | "COMMAND-LINE OPTIONS"
             );
-            i += 1;
             continue;
         }
 
         if in_options && (3..=10).contains(&indent) && trimmed.starts_with('-') {
-            let (flag_chunk, inline_desc) = if let Some(pos) = trimmed.find("  ") {
-                (&trimmed[..pos], trimmed[pos..].trim())
+            let (flag_chunk, inline_desc) = if let Some((chunk, desc)) = trimmed.split_once("  ") {
+                (chunk, desc.trim())
             } else {
                 (trimmed, "")
             };
             let desc_str = if !inline_desc.is_empty() {
                 inline_desc
-            } else if i + 1 < lines.len() {
-                let next = lines[i + 1];
+            } else if let Some(&next) = lines.as_slice().get(i + 1) {
                 let next_indent = next.len() - next.trim_start_matches(' ').len();
                 let next_trim = next.trim();
                 if next_indent > indent && !next_trim.is_empty() && !next_trim.starts_with('-') {
@@ -169,14 +157,14 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 if tok.is_empty() {
                     continue;
                 }
-                if let Some(rest) = tok.strip_prefix("--") {
-                    let name = rest.split('=').next().unwrap_or(rest);
+                let flag = tok.split_once('=').map_or(tok, |(name, _)| name);
+                if let Some(name) = flag.strip_prefix("--") {
                     if !name.is_empty()
                         && name.len() <= 48
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                         && long.is_none()
                     {
-                        long = Some(&tok[..2 + name.len()]);
+                        long = Some(flag);
                     }
                 } else if let Some(rest) = tok.strip_prefix('-') {
                     if rest.len() == 1
@@ -202,7 +190,6 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 });
             }
         }
-        i += 1;
     }
     lines.free();
     clean.free();

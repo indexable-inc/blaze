@@ -42,8 +42,8 @@ pub mod signals;
 mod tests;
 
 pub use engine::{
-    FacetCount, QueryBranch, ScoreBreakdown, SearchEngine, SearchFacets, SearchHit, SearchQuery,
-    SearchResponse, SignalWeights,
+    FacetCount, IndexError, QueryBranch, ScoreBreakdown, SearchEngine, SearchFacets, SearchHit,
+    SearchQuery, SearchResponse, SignalWeights,
 };
 pub use graph::{EntityGraph, MAX_COCHANGE_GROUP, authority_boost};
 pub use model::{

@@ -71,7 +71,6 @@ impl ScrollState {
 }
 
 /// Draw a subtle vertical scrollbar track + proportional thumb when `state.is_scrollable()`.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_scrollbar(
     scene: &mut Scene,
     state: ScrollState,
@@ -117,7 +116,6 @@ pub fn draw_scrollbar(
 
 /// Draw a compact section header with bold `label`, optional right-aligned `count_badge`,
 /// and a subtle bottom hairline divider. Returns the consumed vertical height.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_section_header(
     scene: &mut Scene,
     x0: f32,
@@ -134,9 +132,7 @@ pub fn draw_section_header(
 
     scene.ui_small(x0, ty, label, theme::INK_3, true, false, clip_id);
 
-    if let Some(badge) = count_badge
-        && !badge.is_empty()
-    {
+    if let Some(badge) = count_badge.filter(|s| !s.is_empty()) {
         let bw = m.measure(badge, TextFace::UiSmall);
         let bx = (x1 - bw).max(x0);
         scene.ui_small(bx, ty, badge, theme::INK_4, false, false, clip_id);
@@ -147,7 +143,6 @@ pub fn draw_section_header(
 }
 
 /// Draw a clickable pill button and register its clipped hit target. Returns the button width.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_pill_button(
     scene: &mut Scene,
     x0: f32,
@@ -177,7 +172,6 @@ pub fn draw_pill_button(
 
 /// Draw a rounded status badge pill with a left status dot and `UiSmall` label.
 /// Returns the pill width.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_status_pill(
     scene: &mut Scene,
     x0: f32,

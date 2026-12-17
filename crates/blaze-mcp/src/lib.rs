@@ -34,7 +34,7 @@ use blaze_json::{
 };
 use blaze_own::cap::{CompactString, CompactVec, String};
 use blaze_own::{
-    Alloc, FixedString, DropWith, String as DataString, Vec as DataVec, format_in,
+    Alloc, DropWith, String as DataString, Vec as DataVec, format_in,
 };
 use blaze_repl::{EvalDiagnostic, EvalResponse, ReplEdition};
 
@@ -621,14 +621,18 @@ fn encode_result_body<A: Allocator>(
     tool: Option<(&str, bool)>,
 ) -> String using alloc: Alloc<'_> {
     let mut out = DataString::from_str_in(r#"{"id":"#, alloc);
-    write_into(&id.to_value(alloc), &mut out, JsonWriteOptions::COMPACT)
-        .expect("request IDs are JSON scalars");
+    if let Err(err) = write_into(&id.to_value(alloc), &mut out, JsonWriteOptions::COMPACT) {
+        let msg = format_in!(alloc, "cannot encode request ID: {err}");
+        return encode_null_error_in(ERR_INTERNAL, msg.as_str());
+    }
     out.push_str(r#","jsonrpc":"2.0","result":"#);
     if let Some((text, is_error)) = tool {
         out.push_str(r#"{"content":[{"text":"#);
         let message = Value::Text(DataString::from_str_in(text, alloc));
-        write_into(&message, &mut out, JsonWriteOptions::COMPACT)
-            .expect("text is a JSON scalar");
+        if let Err(err) = write_into(&message, &mut out, JsonWriteOptions::COMPACT) {
+            let msg = format_in!(alloc, "cannot encode tool text: {err}");
+            return encode_error_in(id, ERR_INTERNAL, msg.as_str());
+        }
         out.push_str(r#","type":"text"}],"isError":"#);
         out.push_str(if is_error { "true" } else { "false" });
         out.push_str(r#","structuredContent":"#);
@@ -812,7 +816,10 @@ fn encode_map_compact(map: Map<Alloc<'_>>) -> String using alloc: Alloc<'_> {
     let val = Value::Map(map);
     match to_string_in(&val, JsonWriteOptions::COMPACT, alloc) {
         Ok(text) => String::from_str(text.as_str()),
-        Err(_) => unreachable!("JSON-RPC response contains no Value::Bytes or non-finite floats"),
+        // The error envelope itself failed to encode. Do not re-enter the writer.
+        Err(_) => String::from_str(
+            r#"{"error":{"code":-32603,"message":"cannot encode error response"},"id":null,"jsonrpc":"2.0"}"#,
+        ),
     }
 }
 
@@ -864,8 +871,8 @@ fn parse_single_diag_line(line: &str) -> Option<EvalDiagnostic> using alloc: All
         && line.split_once(':').is_some_and(|(_, rest)| rest.starts_with(char::is_whitespace));
     if !spaced {
         for (end, _) in line.match_indices(':').skip(2) {
-            if let Some((file, row, column)) = parse_file_line_col_token(&line[..end]) {
-                let rest = line[end + 1..].trim_start();
+            if let Some((file, row, column)) = parse_file_line_col_token(line.get(..end)?) {
+                let rest = line.get(end + 1..)?.trim_start();
                 if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
                     return Some(EvalDiagnostic {
                         severity,
@@ -906,13 +913,13 @@ fn parse_blaze_native_diag_line(line: &str) -> Option<EvalDiagnostic> using allo
     // full path prefix even when earlier double spaces were part of the name.
     let mut start = 0;
     for (end, _) in rest.match_indices("  ") {
-        let field = &rest[start..end];
+        let field = rest.get(start..end)?;
         start = end + 2;
         if field.matches(':').count() < 2 {
             continue;
         }
-        if let Some((file, line_no, col_no)) = parse_file_line_col_token(&rest[..end]) {
-            let msg = &rest[start..];
+        if let Some((file, line_no, col_no)) = parse_file_line_col_token(rest.get(..end)?) {
+            let msg = rest.get(start..)?;
             return Some(EvalDiagnostic {
                 severity,
                 code: code.map(|c| CompactString::from_str(c)),
@@ -983,9 +990,8 @@ fn parse_severity_prefix(s: &str) -> Option<(DiagnosticSeverity, Option<&str>, &
     };
 
     if let Some(after_bracket) = after_sev.strip_prefix('[') {
-        let close = after_bracket.find(']')?;
-        let code = &after_bracket[..close];
-        let rest = after_bracket[close + 1..].strip_prefix(':')?.trim();
+        let (code, after_code) = after_bracket.split_once(']')?;
+        let rest = after_code.strip_prefix(':')?.trim();
         return Some((severity, (!code.is_empty()).then_some(code), rest));
     }
     if let Some(rest) = after_sev.strip_prefix(':') {
@@ -1050,9 +1056,7 @@ pub fn format_rpc_summary_in<A: Allocator>(resp: &Response<A>) -> String using a
             // A completed RPC can still be a failed tool invocation. Match the
             // driver's isError decision even when the child also printed stdout.
             if *exit_code != 0 {
-                let mut status = FixedString::<32>::new();
-                fmt::write(&mut status, format_args!("failed (exit_code={exit_code})"))
-                    .expect("an i32 and the status prefix fit in 32 bytes");
+                let status = format_in!(alloc, "failed (exit_code={exit_code})");
                 out.push_str(status.as_str());
                 if !diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
                     for field in [stderr, tab, stdout] {

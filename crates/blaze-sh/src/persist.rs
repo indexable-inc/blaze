@@ -159,7 +159,7 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> PMap<'a, K, V> {
                         return None;
                     }
                     let idx = (bitmap & (bit - 1)).count_ones() as usize;
-                    node = children[idx].as_ref();
+                    node = children.get(idx)?.as_ref();
                     shift += BITS;
                 }
             }
@@ -397,9 +397,10 @@ where
                     return (Some(v), Some(RemoveState::Empty));
                 }
                 if entries.len() == 1 {
-                    let (lk, lv) = entries.pop().unwrap();
-                    let leaf = Rc::new_in(MapNode::Leaf { hash: *ch, key: lk, val: lv }, alloc);
-                    return (Some(v), Some(RemoveState::Replaced(leaf)));
+                    if let Some((lk, lv)) = entries.pop() {
+                        let leaf = Rc::new_in(MapNode::Leaf { hash: *ch, key: lk, val: lv }, alloc);
+                        return (Some(v), Some(RemoveState::Replaced(leaf)));
+                    }
                 }
                 (Some(v), None)
             } else {
@@ -581,7 +582,7 @@ impl<'a, T> PVec<'a, T> {
             match node {
                 VecNode::Internal(children) => {
                     let sub = (index >> level) & MASK;
-                    node = children[sub].as_ref();
+                    node = children.get(sub)?.as_ref();
                     level -= BITS;
                 }
                 VecNode::Leaf(_) => return None,
@@ -632,23 +633,26 @@ impl<'a, T: Clone> PVec<'a, T> {
             new_tail.push(val);
             self.tail = Rc::new_in(new_tail, alloc);
 
-            if self.root.is_none() {
-                let mut children = Scoped::new(Vec::with_capacity(2), alloc);
-                children.push(tail_leaf);
-                self.root = Some(Rc::new_in(VecNode::Internal(children), alloc));
-                self.shift = BITS;
-            } else if (self.len >> BITS) > (1usize << self.shift) {
-                let old_root = self.root.take().unwrap();
-                let path = new_path(self.shift, tail_leaf);
-                let mut children = Scoped::new(Vec::with_capacity(2), alloc);
-                children.push(old_root);
-                children.push(path);
-                self.root = Some(Rc::new_in(VecNode::Internal(children), alloc));
-                self.shift += BITS;
-            } else {
-                let root = self.root.as_mut().unwrap();
-                push_tail(self.shift, root, self.len, tail_leaf);
-            }
+            self.root = Some(match self.root.take() {
+                None => {
+                    let mut children = Scoped::new(Vec::with_capacity(2), alloc);
+                    children.push(tail_leaf);
+                    self.shift = BITS;
+                    Rc::new_in(VecNode::Internal(children), alloc)
+                }
+                Some(old_root) if (self.len >> BITS) > (1usize << self.shift) => {
+                    let path = new_path(self.shift, tail_leaf);
+                    let mut children = Scoped::new(Vec::with_capacity(2), alloc);
+                    children.push(old_root);
+                    children.push(path);
+                    self.shift += BITS;
+                    Rc::new_in(VecNode::Internal(children), alloc)
+                }
+                Some(mut root) => {
+                    push_tail(self.shift, &mut root, self.len, tail_leaf);
+                    root
+                }
+            });
         }
         self.len += 1;
     }
@@ -661,10 +665,10 @@ impl<'a, T: Clone> PVec<'a, T> {
         let tail_off = self.tail_offset();
         if index >= tail_off {
             let tail = Rc::make_mut(&mut self.tail);
-            return Some(core::mem::replace(&mut tail[index - tail_off], val));
+            return Some(core::mem::replace(tail.as_mut_slice().get_mut(index - tail_off)?, val));
         }
         let root = self.root.as_mut()?;
-        Some(set_in_trie(self.shift, root, index, val))
+        set_in_trie(self.shift, root, index, val)
     }
 
     /// Pop the last element in O(1) amortized time.
@@ -685,11 +689,8 @@ impl<'a, T: Clone> PVec<'a, T> {
             return item;
         }
         // Tail has exactly 1 element; pop it and pull the rightmost leaf from trie as new tail.
+        let new_tail_items = rightmost_leaf(self.root.as_ref()?)?.clone();
         let popped = Rc::make_mut(&mut self.tail).pop();
-        let new_tail_items = match self.root.as_ref() {
-            Some(r) => rightmost_leaf(r, self.shift).clone(),
-            None => Scoped::new(Vec::new(), self.alloc),
-        };
         self.tail = Rc::new_in(new_tail_items, self.alloc);
         let new_root = if let Some(mut r) = self.root.take() {
             pop_tail(self.shift, &mut r, self.len - 2)
@@ -763,31 +764,23 @@ fn set_in_trie<'a, T: Clone>(
     node: &mut ARc<'a, VecNode<'a, T>>,
     index: usize,
     val: T,
-) -> T {
+) -> Option<T> {
     match Rc::make_mut(node) {
         VecNode::Internal(children) => {
             let sub = (index >> level) & MASK;
-            set_in_trie(level - BITS, &mut children[sub], index, val)
+            set_in_trie(level.checked_sub(BITS)?, children.as_mut_slice().get_mut(sub)?, index, val)
         }
-        VecNode::Leaf(items) => core::mem::replace(&mut items[index & MASK], val),
+        VecNode::Leaf(items) => Some(core::mem::replace(items.as_mut_slice().get_mut(index & MASK)?, val)),
     }
 }
 
-fn rightmost_leaf<'a, 'b, T>(node: &'b VecNode<'a, T>, level: u32) -> &'b Scoped<'a, Vec<T>> {
+fn rightmost_leaf<'a, 'b, T>(node: &'b VecNode<'a, T>) -> Option<&'b Scoped<'a, Vec<T>>> {
     let mut cur = node;
-    let mut lvl = level;
-    while lvl > 0 {
+    loop {
         match cur {
-            VecNode::Internal(children) => {
-                cur = children[children.len() - 1].as_ref();
-                lvl -= BITS;
-            }
-            VecNode::Leaf(items) => return items,
+            VecNode::Internal(children) => cur = children.last()?.as_ref(),
+            VecNode::Leaf(items) => return Some(items),
         }
-    }
-    match cur {
-        VecNode::Leaf(items) => items,
-        VecNode::Internal(_) => unreachable!("leaf expected at level 0"),
     }
 }
 
