@@ -571,7 +571,7 @@ pub mod rows {
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`soa::Soa<T>`] | `#[repr(soa)]` or parallel `Vec` columns | 24 B header on 64-bit, 0 stored allocator, 1 slab of contiguous columns, 1 bit per `bool` |
+/// | [`soa::Soa<T>`] | `#[repr(soa)]` or parallel `Vec` columns | 16 B header on 64-bit, 0 stored allocator, 1 slab of contiguous columns, 1 bit per `bool` |
 /// | [`soa::TupleSoa<C>`] | explicit alignment-sorted single-slab tuple columns | 16 B header, 0 stored allocator, 1 slab |
 /// | [`soa::BrandedIdx`] / [`soa::with_soa_branded`] | repeated bounds checks across parallel columns | 4 B index, length verified once at scope entry |
 pub mod soa {
