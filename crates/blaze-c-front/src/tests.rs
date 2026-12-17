@@ -14,16 +14,16 @@ use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, broke, check};
 
-use crate::ast::{Ast, AstError, BinaryOp, BuiltinTyKind, MOST_DEPTH, NodeId, NodeKind, UnaryOp};
-use crate::lex::{
+use super::ast::{Ast, AstError, BinaryOp, BuiltinTyKind, MOST_DEPTH, NodeId, NodeKind, UnaryOp};
+use super::lex::{
     Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, parse_char_literal, parse_int_literal,
 };
-use crate::pp::{
+use super::pp::{
     FIXED_DATE, FIXED_TIME, FIXED_TIMESTAMP, Interner, MacroTable, PackEvent, PpError, PpInput,
     PpToken, Preprocessor, Sym,
 };
-use crate::source::{SourceMap, Span};
-use crate::{AroFrontEnd, FrontParseError, ParseError};
+use super::source::{SourceMap, Span};
+use super::{AroFrontEnd, FrontParseError, ParseError};
 
 fn arm64_macos_target() -> CTarget<'static> {
     CTarget {
@@ -162,7 +162,7 @@ fn zero_stored_allocators_layout_and_counting_drop_with() {
         assert_eq!(size_of::<MacroTable>(), 64);
         assert_eq!(size_of::<Ast>(), 128);
         assert_eq!(size_of::<Lexer<'_>>(), 24);
-        assert_eq!(size_of::<crate::source::SourceFile>(), 112);
+        assert_eq!(size_of::<super::source::SourceFile>(), 112);
         // Zero stored allocator handles anywhere inside Preprocessor or AroFrontEnd.
         assert_eq!(size_of::<Preprocessor>(), 608);
         assert_eq!(size_of::<AroFrontEnd>(), 736);
@@ -528,7 +528,7 @@ fn object_rescan_limits_hide_set_growth() {
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
         let mut src = CompactString::new();
-        for i in 0..=crate::pp::MAX_EXPANSION_DEPTH {
+        for i in 0..=super::pp::MAX_EXPANSION_DEPTH {
             src.push_str("#define M");
             push_u64_decimal(&mut src, i as u64);
             src.push_str(" M");
@@ -555,11 +555,11 @@ fn nested_macro_prescan_stops_at_depth_limit() {
     with alloc = erased.handle() {
         let mut src = CompactString::new();
         src.push_str("#define ID(x) x\n");
-        for _ in 0..=crate::pp::MAX_EXPANSION_DEPTH {
+        for _ in 0..=super::pp::MAX_EXPANSION_DEPTH {
             src.push_str("ID(");
         }
         src.push('1');
-        for _ in 0..=crate::pp::MAX_EXPANSION_DEPTH {
+        for _ in 0..=super::pp::MAX_EXPANSION_DEPTH {
             src.push(')');
         }
         let mut pp = Preprocessor::new();
@@ -596,11 +596,11 @@ fn empty_variadic_arguments_and_nested_elif_are_bounded() {
 
         let mut src = CompactString::new();
         src.push_str("#if 0\n#elif ");
-        for _ in 0..=crate::pp::MAX_EXPR_DEPTH {
+        for _ in 0..=super::pp::MAX_EXPR_DEPTH {
             src.push('(');
         }
         src.push('1');
-        for _ in 0..=crate::pp::MAX_EXPR_DEPTH {
+        for _ in 0..=super::pp::MAX_EXPR_DEPTH {
             src.push(')');
         }
         src.push_str("\n#endif\n");
@@ -1335,7 +1335,7 @@ int sum(const int a[], int n) {
         let pointer = ast.get(NodeId(parameter.rhs)).expect("decayed pointer");
         assert_eq!(pointer.kind, NodeKind::TyPointer);
         let int = ast.get(NodeId(pointer.lhs)).expect("pointed-to type");
-        assert_eq!(int.flags, BuiltinTyKind::Int as u16 | (crate::ast::DeclFlags::CONST << 8));
+        assert_eq!(int.flags, BuiltinTyKind::Int as u16 | (super::ast::DeclFlags::CONST << 8));
 
         let mut seen = [false; NodeKind::ExprVaArg as usize + 1];
         let mut saw_offsets = false;
@@ -1804,7 +1804,7 @@ fn parser_refusals_restore_ast_and_release_scratch() {
                 &source,
             ),
             Err(FrontParseError::Parse(ParseError::Ast(AstError::DepthExceeded { max_depth })))
-                if max_depth == crate::parser::MAX_PARSE_DEPTH
+                if max_depth == super::parser::MAX_PARSE_DEPTH
         ));
         assert!(front.ast().is_empty());
         assert!(front.ast().roots().is_empty());

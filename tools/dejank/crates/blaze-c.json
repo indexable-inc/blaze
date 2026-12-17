@@ -1,8 +1,8 @@
 {
   "crate": "blaze-c",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3953,
+  "wave": 4,
+  "last_pr": 4098,
   "fixed": [
     {
       "pr": 3923,
@@ -50,6 +50,12 @@
     "H185 reviewed all production sources after #4018 and found 0 remaining P0/P1 panic paths. Verification was manual. No builds or tests ran.",
     "H185 checked declaration IDs, column ranges, relative record offsets, import transitions and bitfield windows. DeclsBuilder::text returns None for invalid names. ReadList::encode returns an error for records that exceed the wire format limits. Regression cases cover foreign name IDs and field ranges.",
     "H213 builds on H185 (#4047). Construction and mapped views validate record stride, packing and flexible array placement. Mapped incomplete records cannot carry layouts. Rendering checks transitive alignment in packed records and rejects unsupported by-value calls. Name lookup uses Stage-0 slice operations. Module name and optional int128 ABI checks use map_or for Stage-0 compatibility. Regression cases cover nested alignment and array size overflow. Static review only. No compilation or tests ran.",
-    "H237 builds on H213 (#4070). Canonicalization rejects duplicate named enums and conflicting function attributes. Canonical parameter names break ties between declarations at the same location. Rendering preserves element constness through arrays and converts nullable callback slots to data pointers without an invalid Rust cast. Workspace signatures matched. Hash iteration does not determine binding order. Static review only. No compilation or tests ran."
+    "H237 builds on H213 (#4070). Canonicalization rejects duplicate named enums and conflicting function attributes. Canonical parameter names break ties between declarations at the same location. Rendering preserves element constness through arrays and converts nullable callback slots to data pointers without an invalid Rust cast. Workspace signatures matched. Hash iteration does not determine binding order. Static review only. No compilation or tests ran.",
+    "H265 after #4098. Zero listed Stage-0 sites. No drift found in CFrontEnd, the request and model types, format writer and record traits, hash, IDs, hex, allocation or simulation APIs. Static source review against origin/main only. No compilation or tests ran.",
+    "Merge #14 step 1. Record both packages’ tests and golden outputs. Add nondefault aro = [] and #[cfg(feature = \"aro\")] pub mod front_aro; in blaze-c. Keep model-front-end and blaze-manifest/native independent. No Rust caller imports blaze_c_front and no package depends on it.",
+    "Merge #14 step 2. Move blaze-c-front/src/lib.rs to blaze-c/src/front_aro/mod.rs with ast.rs, lex.rs, parser.rs, pp.rs, source.rs and tests.rs alongside. Inherit crate attributes, retain sans_io, nested tests and local public re-exports. Check blaze-2026.11 casts, matches, linear ownership and allocator effects. AroFrontEnd yields an AST. CFrontEnd::finish still requires declaration lowering.",
+    "Merge #14 step 3. H265 converted 26 internal paths to super:: and 26 crate-scoped declarations to pub(super). Keep these relative to front_aro. Change the 22 blaze_c:: references, including doc links, to crate:: after moving the files. Preserve the hash domain \"blaze-c-front include key\" and the existing front module and root exports.",
+    "Merge #14 step 4. Remove the old package and root workspace dependency, regenerate Cargo.lock, refresh crate inventories, documentation and casts, discarded-errors, dups, fmt, recursion and stops ratchets. Transfer the ledger history. No extra dependencies or compatibility package.",
+    "Merge #14 step 5. Check default, no-default-features, model-front-end, aro and both features together. Run core and parser tests, verify blaze-manifest/native excludes aro, compare predefines, spans, include replay, keys, canonical records and rendered output. Check for stale paths, then run the Stage-0 workspace pass, dups gates and exact-tree blaze-smoke 2."
   ]
 }

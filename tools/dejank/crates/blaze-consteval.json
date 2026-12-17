@@ -1,8 +1,8 @@
 {
   "crate": "blaze-consteval",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4069,
+  "wave": 6,
+  "last_pr": 4098,
   "fixed": [
     {
       "pr": 3879,
@@ -104,7 +104,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4098,
       "lane": "H237",
       "severity": "P1",
       "summary": "Validate imported records and preserve generic arguments for associated constant patterns",
@@ -151,6 +151,7 @@
     "int<->ptr cast provenance and partial pointer overwrite clobbering were hardened and tested in H13 (#3879).",
     "4 Wave-2 P0 soundness bugs (mut_static preservation, ConstRecord::init_masks, pointer alignment, and macro/const deps) were closed in H44 (#3939).",
     "All 3 final Wave-3 P1s (recursive safe-reference referent validation with cycle/fuel/UnsafeCell/DST/static-subobject handling, unloaded static place_offset bounds via ensure_static_layout, and Origin::Fn provenance across validate_parts and typed loads) were closed by construction in H103 (#4001); ZERO in-crate P0/P1 findings remain.",
-    "Downstream P2 follow-ups include encoding the trait key and projection name separately in blaze-build/src/instance.rs and wiring structural auto-trait selection (tc::holds) into ConstWorld::implements_trait in blaze-ladder for type_id_vtable."
+    "Downstream P2 follow-ups include encoding the trait key and projection name separately in blaze-build/src/instance.rs and wiring structural auto-trait selection (tc::holds) into ConstWorld::implements_trait in blaze-ladder for type_id_vtable.",
+    "H265 after #4098. Read all 31 source files. Replaced four unsigned div_ceil calls. Three initialization mask sizes use blaze_ids::bits::words_for after region bounds establish host representability. Portable argument order uses quotient and remainder for 32-bit words. The let chains and C strings are fixture input. The remaining div_ceil example is documentation. No drift found in Checked columns, BodyView, typed nodes, portable types, intrinsics, layout and vtable keys, world traits, ZIR fixtures, allocators, hash or simulation APIs. The typed_body re-export through blaze-air requires no caller change. Static source review against origin/main only. No compilation or tests ran."
   ]
 }

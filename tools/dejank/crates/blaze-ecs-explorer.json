@@ -1,11 +1,11 @@
 {
   "crate": "blaze-ecs-explorer",
   "status": "clean",
-  "wave": 3,
-  "last_pr": null,
+  "wave": 4,
+  "last_pr": 4098,
   "fixed": [
     {
-      "pr": null,
+      "pr": 4098,
       "lane": "H237",
       "severity": "P1",
       "summary": "Validate query filters in either order and restore Stage-0 compatibility",
@@ -37,6 +37,7 @@
     "The explorer module and crate root expose the HTTP handlers, ExplorerResponse and EXPLORER_HTML.",
     "blaze-ecs-wasm imports ExplorerApp from blaze_ecs_explorer::ui and MAX_NODE_RADIUS from blaze_ecs_explorer::ui::graph.",
     "Ten tests moved with the API, including HTTP framing, generation checks, reflection and WebGPU buffer coverage. Two more tests moved with ui/graph.rs.",
-    "H237 reviewed blaze-data, blaze-ecs, blaze-hex, blaze-int, blaze-json, blaze-math, blaze-own and blaze-tab calls. Query results sort by entity slot and reflected maps retain insertion order. Source review only. No compilation or tests ran."
+    "H237 reviewed blaze-data, blaze-ecs, blaze-hex, blaze-int, blaze-json, blaze-math, blaze-own and blaze-tab calls. Query results sort by entity slot and reflected maps retain insertion order. Source review only. No compilation or tests ran.",
+    "H265 after #4098. Replaced two graph lint expectations and one slice trim_ascii call. Both ends use the same ASCII whitespace predicate, including the empty-body case. No mismatch found in ECS query and reflection APIs, JSON, data, formatting, UI, math or allocation contracts. Static source review against origin/main only. No compilation or tests ran."
   ]
 }

@@ -175,7 +175,8 @@ fn displayed_radius(radius: f32, selected: bool, hovered: bool) -> f32 {
 
 /// Advance the `World`-backed force-directed layout (or project live `SpatialBody` coordinates)
 /// and pack WebGPU instance buffers directly in WASM memory (zero unchecked indexing).
-#[expect(clippy::too_many_arguments, reason = "flat WASM viewport state avoids wrapper allocation")]
+// flat WASM viewport state avoids wrapper allocation
+#[allow(clippy::too_many_arguments)]
 pub fn step_and_pack(
     world: &mut World<'_>,
     entries: &[NodeEntry],
@@ -522,7 +523,8 @@ pub fn step_and_pack(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "flat 8-float WebGPU edge record")]
+// flat 8-float WebGPU edge record
+#[allow(clippy::too_many_arguments)]
 fn push_edge(
     edges: &mut CapVec<f32>,
     x0: f32,

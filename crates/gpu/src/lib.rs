@@ -56,6 +56,12 @@
 // The macros write `::gpu::...`, which this lets the crate's own shaders and tests use too.
 extern crate self as gpu;
 
+// Round the quotient so a partial final group fits even at u32::MAX.
+#[inline]
+const fn ceil_div(n: u32, d: u32) -> u32 {
+    n / d + if n % d == 0 { 0 } else { 1 }
+}
+
 pub mod abi;
 pub mod compute;
 pub mod cpu;

@@ -1,8 +1,8 @@
 {
   "crate": "gpu",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3953,
+  "wave": 3,
+  "last_pr": 4098,
   "fixed": [
     {
       "pr": 3923,
@@ -39,6 +39,7 @@
       ]
     },
     {
+      "pr": 3988,
       "lane": "H120",
       "severity": "P1",
       "summary": "Close Pod field-coverage gaps, reduce unsafe host access and align shader barriers and arithmetic.",
@@ -59,6 +60,7 @@
       ]
     },
     {
+      "pr": 4047,
       "lane": "H185",
       "severity": "P1",
       "summary": "Prevent panics and wrapped indices from malformed GPU inputs and oversized shader graphs.",
@@ -86,6 +88,7 @@
       ]
     },
     {
+      "pr": 4070,
       "lane": "H213",
       "severity": "P1",
       "summary": "Reject invalid workgroups, overlapping partitions and oversized staged allocations. Correct host numeric edge cases.",
@@ -106,6 +109,7 @@
       ]
     },
     {
+      "pr": 4098,
       "lane": "H237",
       "severity": "P1",
       "summary": "Correct per-axis tile coverage, workgroup geometry, invalid ray hits and differentiation behavior.",
@@ -135,6 +139,7 @@
     "target-features now rejects incompatible architecture tables for recognized triples and architecture aliases before resolving explicit SIMD levels or CPU models with no features. The source review found no additional bitset or transitive closure defect. NVPTX closure and architecture mismatches have regression cases.",
     "H185 source audit — Standalone host derivatives model a uniform quad. Use cpu::QuadCtx for varying lane values. Production code was reviewed by source inspection only. No builds or tests ran.",
     "H213 source audit — Shader layout checks preserve the packed host ABI. Generic emitters check per-function byte arithmetic. Scheduling checks target memory limits. Regression tests were added but no builds or tests ran.",
-    "H237 source audit — Checked blaze-gpu-emit, blaze-hw-probe, blaze-lir, blaze-own, blaze-silicon, gpu-macros and dev dependency blaze-sim. No direct source calls to declared dependencies blaze-cad-field or blaze-units were found. Binding and layout generation showed no unordered hash iteration. The X-only staging path rejects multi-axis workgroups. No compilation or tests ran."
+    "H237 source audit — Checked blaze-gpu-emit, blaze-hw-probe, blaze-lir, blaze-own, blaze-silicon, gpu-macros and dev dependency blaze-sim. No direct source calls to declared dependencies blaze-cad-field or blaze-units were found. Binding and layout generation showed no unordered hash iteration. The X-only staging path rejects multi-axis workgroups. No compilation or tests ran.",
+    "H265 after #4098. Replaced 12 unsigned div_ceil calls in compute, layout, emit, scheduling and mugraph. Preserved zero-axis handling and checked or saturating products. Qualified one size_of call. All 11 addr calls use blaze_silicon RootPtr and return GpuAddr. AIR lowering now propagates shared tile allocation errors and rejects missing region lists, loop inputs, functions or names before releasing the module. No signature drift found in GPU AIR, hardware profiles, silicon ABI, LIR, allocation, macros or simulation. Static source review against origin/main only. No compilation or tests ran."
   ]
 }

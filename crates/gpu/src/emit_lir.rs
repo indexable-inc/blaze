@@ -326,7 +326,8 @@ pub fn lower_bound_kernel_to_gpu_air(
         ],
     );
     let [p_a, p_b, p_c, p_dims, sh_a, sh_b, s0] = air_values::<7>(m.region_params(root))?;
-    m.shared_tiles.extend_from_slice(&[(sh_a, tile_a), (sh_b, tile_b)]);
+    m.shared_tiles.try_extend_from_slice(&[(sh_a, tile_a), (sh_b, tile_b)])
+        .map_err(|error| LowerGpuError::Safety(GpuAirVerifyError::ScratchAllocation(error)))?;
 
     // Both verified operand layouts are dense row-major with the same swizzle. The root
     // annotations size their allocations, and indexed loads/stores take physical offsets.
@@ -537,8 +538,19 @@ pub fn lower_bound_kernel_to_gpu_air(
         .try_extend(read_swizzle_nodes.into_iter().flatten().chain([ld_ka, ld_kb, prod_n, acc_next_n]))
         .map_err(|_| LowerGpuError::InvalidKernel)?;
     m.seal_region(for_body, body_nodes.as_slice(), &[acc_next, loop_s2]);
+    // Failed pool appends leave invalid ranges, which the AIR readers expose as empty slices.
+    if m.region_nodes(for_body).len() != body_nodes.len() || m.region_results(for_body).len() != 2 {
+        return Err(LowerGpuError::Safety(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "incomplete GPU AIR loop body",
+        }));
+    }
 
     let for_inits = m.push_val_list(&[zero_f, s6]);
+    if m.val_slice(for_inits).len() != 2 {
+        return Err(LowerGpuError::Safety(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "missing GPU AIR loop initial values",
+        }));
+    }
     let for_n = m.push_node(
         NodeKind::For {
             start: c0,
@@ -599,7 +611,17 @@ pub fn lower_bound_kernel_to_gpu_air(
         )
         .map_err(|_| LowerGpuError::InvalidKernel)?;
     m.seal_region(root, root_nodes.as_slice(), &[s9]);
-    m.push_func(entry_name, root, true, wg);
+    if m.region_nodes(root).len() != root_nodes.len() || m.region_results(root).len() != 1 {
+        return Err(LowerGpuError::Safety(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "incomplete GPU AIR root region",
+        }));
+    }
+    let entry = m.push_func(entry_name, root, true, wg);
+    if m.funcs.as_slice().get(entry).map(|func| m.func_name(func)) != Some(entry_name) {
+        return Err(LowerGpuError::Safety(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "missing GPU AIR function or entry name",
+        }));
+    }
     Ok(LinearGuard::dismiss(m))
 }
 

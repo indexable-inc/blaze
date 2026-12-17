@@ -18,9 +18,9 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-use core::fmt;
+use core::{fmt, mem::size_of};
 
-use blaze_ids::bits::BitArray;
+use blaze_ids::bits::{BitArray, words_for};
 
 pub mod cpus;
 pub mod multiversion;
@@ -386,7 +386,7 @@ const NAMES: &[&str] = &[
 ];
 
 const COUNT: usize = NAMES.len();
-const WORDS: usize = COUNT.div_ceil(64);
+const WORDS: usize = words_for(COUNT);
 
 const _: () = assert!(COUNT <= index_from_le_bytes(u16::MAX.to_le_bytes()));
 
@@ -551,7 +551,8 @@ static IMPLIED: [TargetFeatureSet; ENTRY_COUNT] = {
     rows
 };
 
-#[expect(dead_code, reason = "stubs for rustc_target")]
+// stubs for rustc_target
+#[allow(dead_code)]
 enum Stability {
     Stable,
     Unstable(()),
@@ -563,7 +564,8 @@ type ImpliedFeatures = &'static [&'static str];
 
 // spellchecker:off
 
-#[expect(non_upper_case_globals, reason = "stubs for rustc_target")]
+// stubs for rustc_target
+#[allow(non_upper_case_globals)]
 mod sym {
     // ARM
     pub(super) const arm_target_feature: () = ();

@@ -27,12 +27,12 @@ use blaze_ids::ContentId;
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
-use crate::ast::BinaryOp;
-use crate::lex::{
+use super::ast::BinaryOp;
+use super::lex::{
     IntegerLiteral, Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, dialect_integer,
     parse_target_char_literal,
 };
-use crate::source::{SourceError, SourceMap, Span};
+use super::source::{SourceError, SourceMap, Span};
 
 /// Deterministic `__DATE__` string (Rule 25 & Rule 75: zero host clock).
 pub const FIXED_DATE: &str = "\"Jan  1 1970\"";
@@ -1066,12 +1066,12 @@ impl PpValue {
 #[blaze::linear]
 pub struct Preprocessor {
     state: FrontState,
-    pub(crate) dialect: CDialect,
-    pub(crate) lang: Lang,
-    pub(crate) char_signed: bool,
-    pub(crate) long_is_64: bool,
-    pub(crate) wchar_kind: IntKind,
-    pub(crate) has_int128: bool,
+    pub(super) dialect: CDialect,
+    pub(super) lang: Lang,
+    pub(super) char_signed: bool,
+    pub(super) long_is_64: bool,
+    pub(super) wchar_kind: IntKind,
+    pub(super) has_int128: bool,
     counter: u32,
     expansion_left: usize,
     spelling_left: usize,
@@ -1197,18 +1197,18 @@ impl Preprocessor {
         self.output.as_slice()
     }
 
-    pub(crate) fn keyword(&self, token: PpToken) -> Option<Keyword> {
+    pub(super) fn keyword(&self, token: PpToken) -> Option<Keyword> {
         if token.kind != TokenKind::Ident {
             return None;
         }
         Keyword::from_bytes(self.interner.get_bytes(token.sym), self.dialect, self.lang)
     }
 
-    pub(crate) fn integer_literal(&self, token: PpToken) -> Option<IntegerLiteral> {
+    pub(super) fn integer_literal(&self, token: PpToken) -> Option<IntegerLiteral> {
         dialect_integer(self.interner.get_bytes(token.sym), self.dialect, self.lang)
     }
 
-    pub(crate) fn char_literal(&self, token: PpToken) -> Option<i64> {
+    pub(super) fn char_literal(&self, token: PpToken) -> Option<i64> {
         parse_target_char_literal(self.interner.get_bytes(token.sym), self.char_signed, self.wchar_kind)
     }
 
@@ -3357,7 +3357,8 @@ impl Preprocessor {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "function macro substitution inputs and scratch buffers")]
+    // function macro substitution inputs and scratch buffers
+    #[allow(clippy::too_many_arguments)]
     fn substitute_fn_body(
         &mut self,
         header: HeaderId,
@@ -4177,7 +4178,7 @@ impl<'a> ExprEval<'a> {
     }
 
     fn eval_ternary(&mut self, dead: bool) -> Result<PpValue, PpError> {
-        let cond = self.eval_binary(crate::parser::CONDITIONAL, dead)?;
+        let cond = self.eval_binary(super::parser::CONDITIONAL, dead)?;
         if self.peek().map(|t| t.kind) == Some(TokenKind::Question) {
             self.pos += 1;
             self.depth += 1;
@@ -4206,7 +4207,7 @@ impl<'a> ExprEval<'a> {
     fn eval_binary(&mut self, min_prec: u8, dead: bool) -> Result<PpValue, PpError> {
         let mut lhs = self.eval_unary(dead)?;
         while let Some(op_tok) = self.peek() {
-            let Some((op, prec)) = crate::parser::infix(op_tok.kind) else {
+            let Some((op, prec)) = super::parser::infix(op_tok.kind) else {
                 break;
             };
             if prec < min_prec {

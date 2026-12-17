@@ -1,8 +1,8 @@
 {
   "crate": "blaze-gpu-emit",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4018,
+  "wave": 3,
+  "last_pr": 4098,
   "fixed": [
     {
       "pr": 3923,
@@ -35,6 +35,7 @@
       ]
     },
     {
+      "pr": 3988,
       "lane": "H120",
       "severity": "P1",
       "summary": "Preserve floating-point contracts, prevent stencil and grid wraparound, and account for control flow and tensor storage.",
@@ -65,6 +66,7 @@
       ]
     },
     {
+      "pr": 4047,
       "lane": "H185",
       "severity": "P1",
       "summary": "Reject malformed graph references, invalid AIR ports and unrepresentable shader sizes before they cause host panics or corrupt output.",
@@ -93,6 +95,7 @@
       ]
     },
     {
+      "pr": 4098,
       "lane": "H237",
       "severity": "P1",
       "summary": "Guard GPU buffer formats, tensor indices, uniform identities and floating-point conversions.",
@@ -131,6 +134,7 @@
     "H213 extended H185 (#4047). SPIR-V validation checks operand widths, alignment literals, UTF-8 padding and branches to entry blocks. SPIR-V and PTX mask shift counts. AIR and PTX charge shared allocation padding. AIR rejects out-of-bounds literal shared indices and constant integer division or remainder by zero or with signed overflow.",
     "H213 added lexical checks for shader identifiers and checked uniform field bounds, alignment and overlap. Metal attention uses coordinate masks and aligned staging. Cooperative lowering checks actual dataflow. Evaluation propagates NaNs and constant gradients no longer depend on multiplying primal values by zero.",
     "H213 uses map_or in placement.rs to preserve hardware ranking on Stage-0. Review was source-only. No builds, tests or device execution ran. Opaque field hashes leave aggregate strides to the producer. Dynamic divisors and indices remain unproven.",
-    "H237 source audit — Checked blaze-blake3, blaze-hw-probe, blaze-ids, blaze-lir, blaze-own and dev dependency blaze-sim against workspace sources. SPIR-V interning uses ordered maps. The CPU LIR rational exponential still differs from exp even under STRICT, giving 0.4 at -1 instead of approximately 0.367879. Dynamic indices remain producer obligations. No compilation or tests ran."
+    "H237 source audit — Checked blaze-blake3, blaze-hw-probe, blaze-ids, blaze-lir, blaze-own and dev dependency blaze-sim against workspace sources. SPIR-V interning uses ordered maps. The CPU LIR rational exponential still differs from exp even under STRICT, giving 0.4 at -1 instead of approximately 0.367879. Dynamic indices remain producer obligations. No compilation or tests ran.",
+    "H265 after #4098. Replaced 25 unsigned div_ceil calls across dispatch (16), placement (8) and ANE stride (1). A private macro evaluates operands once and increments the quotient only for a remainder, including in const code. No API drift found in LIR builders and verification, hardware profiles, allocator and teardown traits, IDs, BLAKE3 or simulation. Static source review against origin/main only. No compilation or tests ran."
   ]
 }

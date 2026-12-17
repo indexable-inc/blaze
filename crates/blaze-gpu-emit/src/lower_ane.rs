@@ -183,7 +183,7 @@ pub fn ane_tensor_abi_for(shape: Shape) -> AneTensorAbi {
     let elems = rows.saturating_mul(u64::from(w));
     let fp16_bytes = u64::from(ANE_FP16_BYTES);
     let align = u64::from(ANE_IOSURFACE_ROW_ALIGN);
-    let stride = (u64::from(w) * fp16_bytes).div_ceil(align) * align;
+    let stride = ceil_div!(u64::from(w) * fp16_bytes, align) * align;
     AneTensorAbi {
         slot: 0,
         n,

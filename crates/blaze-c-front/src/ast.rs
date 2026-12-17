@@ -19,8 +19,8 @@ use blaze_c::{CSafetyMode, NONE};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
-use crate::pp::Sym;
-use crate::source::Span;
+use super::pp::Sym;
+use super::source::Span;
 
 /// Maximum AST nesting depth enforced by builders and iterative traversals (Rule 18).
 pub const MOST_DEPTH: usize = 256;
@@ -382,7 +382,7 @@ pub struct ForStmt {
     pub body: NodeId,
 }
 
-pub(crate) struct AstCheckpoint {
+pub(super) struct AstCheckpoint {
     nodes: usize,
     extra: usize,
     lists: usize,
@@ -444,7 +444,7 @@ impl Ast {
         self.roots.as_slice()
     }
 
-    pub(crate) fn checkpoint(&self) -> AstCheckpoint {
+    pub(super) fn checkpoint(&self) -> AstCheckpoint {
         AstCheckpoint {
             nodes: self.len(),
             extra: self.extra.len(),
@@ -453,7 +453,7 @@ impl Ast {
         }
     }
 
-    pub(crate) fn rollback(&mut self, checkpoint: AstCheckpoint) {
+    pub(super) fn rollback(&mut self, checkpoint: AstCheckpoint) {
         self.tags.truncate(checkpoint.nodes);
         self.flags.truncate(checkpoint.nodes);
         self.lhs.truncate(checkpoint.nodes);
@@ -578,10 +578,10 @@ impl Ast {
         unsigned: bool,
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
-        self.push_typed_int_lit(value, unsigned, crate::lex::needs_wide_int(value, unsigned), span)
+        self.push_typed_int_lit(value, unsigned, super::lex::needs_wide_int(value, unsigned), span)
     }
 
-    pub(crate) fn push_typed_int_lit(
+    pub(super) fn push_typed_int_lit(
         &mut self,
         value: u64,
         unsigned: bool,
