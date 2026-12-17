@@ -5,6 +5,7 @@
 use core::any::TypeId;
 use std::alloc::Global;
 
+use blaze_int::idx;
 use blaze_sql::Checked;
 use blaze_sql::ddl::create_table;
 use blaze_sql::desc::{Backend, RustTy, Slot, Storage, ValueRef};
@@ -107,11 +108,11 @@ fn placeholder(statement: &Statement<'_>, checked: &Checked<'_, Global>, name: &
         .slots()
         .iter()
         .position(|slot| match slot {
-            Slot::Scalar { param } => params[*param as usize].name == name,
+            Slot::Scalar { param } => params[idx(*param)].name == name,
             Slot::ListItem { .. } | Slot::Array { .. } => false,
         })
         .unwrap_or_else(|| panic!("no placeholder binds ${name}"));
-    at as u32 + 1
+    u32::try_from(at + 1).expect("fewer than 2^32 placeholders")
 }
 
 /// Binds every placeholder from `values`, by its parameter's name.
@@ -126,13 +127,14 @@ fn bind_all(
         let Slot::Scalar { param } = slot else {
             panic!("placeholder {} is not a scalar: {slot:?}", at + 1);
         };
-        let name = params[*param as usize].name;
+        let name = params[idx(*param)].name;
         let value = values
             .iter()
             .find(|(given, _)| *given == name)
             .map(|(_, value)| *value)
             .unwrap_or_else(|| panic!("no value given for ${name}"));
-        ok(statement.bind(at as u32 + 1, value));
+        let k = u32::try_from(at + 1).expect("fewer than 2^32 placeholders");
+        ok(statement.bind(k, value));
     }
 }
 

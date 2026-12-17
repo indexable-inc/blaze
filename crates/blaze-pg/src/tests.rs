@@ -1,10 +1,9 @@
-use std::borrow::ToOwned;
-use std::format;
-use std::string::{String, ToString};
-use std::vec;
-use std::vec::Vec;
-
 use alloc::alloc::Global;
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 use blaze_base64::{DecodeError as Base64Error, STANDARD};
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sim::Tape;
@@ -134,7 +133,7 @@ pub(crate) mod server {
 
     pub(crate) fn message(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
         out.push(tag);
-        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
         out.extend_from_slice(body);
     }
 
@@ -164,7 +163,7 @@ pub(crate) mod server {
     }
 
     pub(crate) fn parameter_description(out: &mut Vec<u8>, oids: &[u32]) {
-        let mut body = (oids.len() as u16).to_be_bytes().to_vec();
+        let mut body = u16::try_from(oids.len()).unwrap().to_be_bytes().to_vec();
         for oid in oids {
             body.extend_from_slice(&oid.to_be_bytes());
         }
@@ -172,12 +171,12 @@ pub(crate) mod server {
     }
 
     pub(crate) fn row_description(out: &mut Vec<u8>, columns: &[(&str, u32)]) {
-        let mut body = (columns.len() as u16).to_be_bytes().to_vec();
+        let mut body = u16::try_from(columns.len()).unwrap().to_be_bytes().to_vec();
         for (index, (name, oid)) in columns.iter().enumerate() {
             body.extend_from_slice(name.as_bytes());
             body.push(0);
             body.extend_from_slice(&16384u32.to_be_bytes());
-            body.extend_from_slice(&(index as u16 + 1).to_be_bytes());
+            body.extend_from_slice(&u16::try_from(index + 1).unwrap().to_be_bytes());
             body.extend_from_slice(&oid.to_be_bytes());
             body.extend_from_slice(&(-1i16).to_be_bytes());
             body.extend_from_slice(&(-1i32).to_be_bytes());
@@ -187,7 +186,7 @@ pub(crate) mod server {
     }
 
     pub(crate) fn data_row(out: &mut Vec<u8>, values: &[Owned]) {
-        let mut body = (values.len() as u16).to_be_bytes().to_vec();
+        let mut body = u16::try_from(values.len()).unwrap().to_be_bytes().to_vec();
         for value in values {
             codec::encode(value.as_ref(), &mut body).expect("the test's values encode");
         }
@@ -289,8 +288,8 @@ pub(crate) mod server {
         pub(crate) fn next(&mut self) -> Result<Option<(u8, Vec<u8>)>, String> {
             let (tag, head) = if self.started { (None, 1) } else { (Some(0), 0) };
             let Some(len) = self.buffer.get(head..head + 4) else { return Ok(None) };
-            let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
-            if len < 4 {
+            let len = blaze_int::idx(u32::from_be_bytes(len.try_into().unwrap()));
+            if !(4..=MESSAGE_MOST).contains(&len) {
                 return Err(format!("a frontend message of length {len}"));
             }
             let total = head + len;
@@ -636,7 +635,7 @@ fn startup_is_protocol_3_with_utf8() {
     let mut connection = Connection::new(config("secret"), [7; 18], Global);
     let mut want = Vec::new();
     let body = b"\0\x03\0\0user\0app\0database\0db\0client_encoding\0UTF8\0\0";
-    want.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    want.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
     want.extend_from_slice(body);
     assert_eq!(sends(&mut connection), want);
     assert_eq!(connection.next_deadline(), Some(1_000_000));
@@ -672,7 +671,7 @@ fn scram_through_the_connection() {
     let mut body = Body(&sent[5..]);
     assert_eq!(sent[0], b'p');
     assert_eq!(body.cstr().unwrap(), b"SCRAM-SHA-256");
-    let len = body.i32().unwrap() as usize;
+    let len = usize::try_from(body.i32().unwrap()).unwrap();
     let client_first = body.take(len).unwrap().to_vec();
     body.end().unwrap();
     let server = ScramServer::new(&client_first, b"pepper and salt", 64).unwrap();
@@ -786,7 +785,8 @@ fn a_message_the_state_does_not_allow_names_its_type_and_the_state() {
 fn a_length_past_the_bound_is_refused_before_its_body() {
     let mut connection = ready();
     let mut stream = vec![b'D'];
-    stream.extend_from_slice(&(MESSAGE_MOST as u32 + 1).to_be_bytes());
+    let len = u32::try_from(MESSAGE_MOST + 1).unwrap();
+    stream.extend_from_slice(&len.to_be_bytes());
     connection.received(&stream);
     let mut closed = None;
     while let Some(event) = connection.next_event() {
@@ -794,7 +794,7 @@ fn a_length_past_the_bound_is_refused_before_its_body() {
             closed = Some(error.what);
         }
     }
-    assert_eq!(closed, Some(What::TooLong { len: MESSAGE_MOST as u32 + 1, most: MESSAGE_MOST }));
+    assert_eq!(closed, Some(What::TooLong { len, most: MESSAGE_MOST }));
 }
 
 /// The server's answer to a prepare: `ParseComplete`, the parameters' types, the columns (or

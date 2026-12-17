@@ -87,6 +87,15 @@
         "crates/blaze-toml/src/tests.rs",
         "crates/blaze-toml/src/write.rs"
       ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Remove test-only std and use blaze_own collections and formatting with the test heap.",
+      "mechanism": "Run the depth boundary and one-million-level round trips directly on the test thread, including rejection one level beyond the limit. The former 64 KiB thread stack is no longer imposed.",
+      "files": [
+        "crates/blaze-toml/src/lib.rs",
+        "crates/blaze-toml/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -107,6 +116,8 @@
     "H410 static audit found no production panic!, unwrap(), expect(), unchecked input indexing or macro_rules! definitions. No builds or tests ran. Some growable text and blaze_data allocation paths remain infallible.",
     "H410 preserved write_string(&str, &mut String<B>) for crates/blaze-manifest/src/native.rs:539,540,548,550,685, crates/blaze-audit/src/pins.rs:68 and crates/blaze-new/src/lib.rs:1236,1240,1251,1253,1258,1260,1265. write_key(&str, &mut String<B>) is called by crates/blaze-manifest/src/native.rs:536 and crates/blaze-new/src/lib.rs:1232,1249.",
     "H410 preserved write_document(&Map<A>, &mut String<B>, DocumentOptions) -> Result<(), WriteError<B>> for crates/blaze-audit/src/advisory.rs:447, crates/blaze-sh/src/builtins.rs:1131 and crates/blaze-fmt/src/config/mod.rs:375. crates/blaze-fmt/src/config/mod.rs:221 stores WriteError without reading its path field. crates/blaze-new/src/lib.rs:241 stores EditError<Global> from Edit::finish at line 1358. No external call sites found for write_inline, write_dotted_key or write_string_in_form, or exhaustive matches on EditWhat.",
-    "H410 retained final Value::List(Vec<Value<A>, A>), Value::Text(String<A>) and Map::insert(String<A>, Value<A>) payloads required by crates/blaze-data/src/value.rs:155,157 and map.rs:217. Document::to_value_in returns Value<A> to crates/blaze-audit/src/tests.rs:36 and crates/blaze-sh/src/builtins.rs:1093. Document::to_map_in returns Map<A> to crates/blaze-script/src/toml.rs:27. Item::to_value_in returns Value<A> to crates/blaze-manifest/src/native.rs:141,498."
-  ]
+    "H410 retained final Value::List(Vec<Value<A>, A>), Value::Text(String<A>) and Map::insert(String<A>, Value<A>) payloads required by crates/blaze-data/src/value.rs:155,157 and map.rs:217. Document::to_value_in returns Value<A> to crates/blaze-audit/src/tests.rs:36 and crates/blaze-sh/src/builtins.rs:1093. Document::to_map_in returns Map<A> to crates/blaze-script/src/toml.rs:27. Item::to_value_in returns Value<A> to crates/blaze-manifest/src/native.rs:141,498.",
+    "H447 static review of #4279 across crates, apps, scripts and tools found no caller mismatches for write_inline, write_dotted_key, write_string_in_form, WriteError::path() or EditWhat::Alloc. Local capability buffers use the supplied allocator for cleanup. No remaining source blockers found. No build or tests run."
+  ],
+  "edition_2026_11_ready": true
 }

@@ -7,10 +7,9 @@
 //! exactly what passes it.
 
 use core::fmt;
-use std::{format, string::String as StdString, string::ToString, vec::Vec as StdVec};
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, String, cap};
+use blaze_own::{Alloc, BrandedAlloc, CollectIn, DropWith, LinearGuard, String, cap, format_in, format_into};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape};
 
 use crate::{
@@ -19,9 +18,17 @@ use crate::{
     write_string_in_form,
 };
 
+type TestString = String<Alloc<'static>>;
+
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
+}
+
+fn repeated(part: &str, count: usize) -> TestString {
+    let mut text = String::new_in(heap());
+    text.extend(core::iter::repeat_n(part, count));
+    text
 }
 
 fn with_doc<R>(text: &str, f: impl for<'id> FnOnce(&Document<'_, 'id>) -> R) -> R {
@@ -40,16 +47,14 @@ fn refused(text: &str) -> Error {
 }
 
 fn refused_in(text: &str, limits: Limits) -> Error {
-    match Document::with_parsed(text, limits, heap(), |doc| doc.to_value_in(heap())) {
-        Ok(value) => panic!("{text:?} read as {value:?}"),
-        Err(error) => error,
-    }
+    // A depth regression must not recursively format the entire accepted tree.
+    Document::with_parsed(text, limits, heap(), |_| ()).unwrap_err()
 }
 
 #[test]
 fn long_headers_preserve_list_order_and_array_depth() {
-    for key in ["x".repeat(128), "x".repeat(129)] {
-        let text = format!("{key} = [{{ n = 1 }}, {{ n = 2 }}, {{ n = 3 }}]");
+    for key in [repeated("x", 128), repeated("x", 129)] {
+        let text = format_in!(heap(), "{key} = [{{ n = 1 }}, {{ n = 2 }}, {{ n = 3 }}]");
         let value = lower(&text);
         let mut out = String::new_in(heap());
         write_document(value.as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap();
@@ -57,7 +62,7 @@ fn long_headers_preserve_list_order_and_array_depth() {
         assert_eq!(lower(out.as_str()), value);
 
         let depth = Limits::CARGO.most_depth;
-        let text = format!("[{key}]\na = {}1{}\n", "[".repeat(depth), "]".repeat(depth));
+        let text = format_in!(heap(), "[{key}]\na = {}1{}\n", repeated("[", depth), repeated("]", depth));
         let value = lower(&text);
         let mut out = String::new_in(heap());
         write_document(value.as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap();
@@ -158,7 +163,7 @@ k = 2
     });
     assert_eq!(lower(text), expected);
     with_doc(text, |doc| {
-        let keys: StdVec<&str> = doc.root().children().map(|item| item.key()).collect();
+        let keys = doc.root().children().map(|item| item.key()).collect_in(heap());
         assert_eq!(keys[..3], ["title", "num", "fl"], "the text's order");
     });
     assert_eq!(lower("n = nan").get("n").and_then(Value::as_f64).map(f64::is_nan), Some(true));
@@ -173,10 +178,10 @@ fn datetimes_are_typed_and_checked() {
     with_doc(
         "odt = 1979-05-27T07:32:00.999999-07:00\nz = 1979-05-27 07:32:00Z\nld = 2024-02-29\nlt = 00:32:00.5\nldt = 1979-05-27t07:32:60",
         |doc| {
-            let shown: StdVec<StdString> =
-                doc.root().children().map(|item| item.as_datetime().map(Datetime::to_string).unwrap()).collect();
+            let shown =
+                doc.root().children().map(|item| format_in!(heap(), "{}", item.as_datetime().unwrap())).collect_in(heap());
             assert_eq!(
-                shown,
+                shown.as_slice(),
                 ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
             );
             assert_eq!(doc.root().get("ld").unwrap().kind(), Kind::Datetime);
@@ -247,7 +252,7 @@ fn refusals_name_the_byte_and_the_first_place() {
     let error = refused("a = 1\n\n  b = 1\n  b = 2");
     assert_eq!(error.line_col("a = 1\n\n  b = 1\n  b = 2"), (4, 3));
     assert_eq!(
-        error.display("a = 1\n\n  b = 1\n  b = 2").to_string(),
+        format_in!(heap(), "{}", error.display("a = 1\n\n  b = 1\n  b = 2")),
         "line 4, column 3: the key is already defined at byte 9"
     );
 }
@@ -276,9 +281,9 @@ fn toml_1_1_forms_read() {
         value!(in heap(); {"s": "a\u{1b}bA\u{e9}", "k-\u{1b}": "\u{1b}z"})
     );
     with_doc("lt = 07:32\nldt = 1979-05-27T07:32\nodt = 1979-05-27 07:32Z\noff = 1979-05-27T07:32+05:30", |doc| {
-        let shown: StdVec<StdString> =
-            doc.root().children().map(|item| item.as_datetime().map(Datetime::to_string).unwrap()).collect();
-        assert_eq!(shown, ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]);
+        let shown =
+            doc.root().children().map(|item| format_in!(heap(), "{}", item.as_datetime().unwrap())).collect_in(heap());
+        assert_eq!(shown.as_slice(), ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]);
     });
 }
 
@@ -288,7 +293,7 @@ fn toml_1_1_forms_read() {
 fn edits_keep_a_toml_1_1_inline_table() {
     let set = |text: &str| edited(text, |doc, e| e.set(doc.root().get("a").unwrap(), "k", &value!(in heap(); 3)).unwrap());
     let removed = |text: &str, key: &str| edited(text, |doc, e| e.remove(doc.root().get("a").unwrap().get(key).unwrap()).unwrap());
-    let cases: &[(StdString, &str)] = &[
+    let cases: &[(TestString, &str)] = &[
         (removed("a = {\n  x = 1, # one\n  y = 2,\n}\n", "x"), "a = {\n  # one\n  y = 2,\n}\n"),
         (removed("a = { x = 1 # one\n  , y = 2 }\n", "x"), "a = {  # one\n  y = 2 }\n"),
         (removed("a = {\n  x = 1, # one\n  y = 2,\n}\n", "y"), "a = {\n  x = 1, # one\n  \n}\n"),
@@ -330,10 +335,10 @@ fn bounds_are_parameters_and_refused() {
     assert_eq!(refused_in("a = 1\nb = 2", limits), Error { at: 10, what: What::TooManyNodes { most: 2 } });
     let limits = Limits { most_bytes: 4, ..Limits::CARGO };
     assert_eq!(refused_in("a = 1", limits), Error { at: 0, what: What::TooLarge { len: 5, most: 4 } });
-    let long = ["k"; MOST_KEY_PARTS + 1].join(".");
-    assert_eq!(refused(&format!("{long} = 1")).what, What::KeyTooLong { most: MOST_KEY_PARTS });
-    let most = ["k"; MOST_KEY_PARTS].join(".");
-    assert!(Document::with_parsed(&format!("{most} = 1"), Limits::CARGO, heap(), |_| ()).is_ok());
+    let long = format_in!(heap(), "{}k", repeated("k.", MOST_KEY_PARTS));
+    assert_eq!(refused(&format_in!(heap(), "{long} = 1")).what, What::KeyTooLong { most: MOST_KEY_PARTS });
+    let most = format_in!(heap(), "{}k", repeated("k.", MOST_KEY_PARTS - 1));
+    assert!(Document::with_parsed(&format_in!(heap(), "{most} = 1"), Limits::CARGO, heap(), |_| ()).is_ok());
 }
 
 #[test]
@@ -346,17 +351,10 @@ fn a_key_twice_is_refused_in_every_table_form() {
     assert!(Document::with_parsed("[[t]]\nx = 1\n[[t]]\nx = 2", Limits::CARGO, heap(), |_| ()).is_ok());
 }
 
-/// `body` on a thread with a 64 KiB stack, where a recursion on depth overflows long before a
-/// million levels.
-fn small_stack(body: impl FnOnce() + Send + 'static) {
-    let thread = std::thread::Builder::new().stack_size(64 << 10).spawn(body).unwrap();
-    thread.join().unwrap();
-}
-
 /// `n` levels, arrays and inline tables (key `k`) by turns, around a `1`, as the inline writer
 /// lays them out.
-fn nested_toml(n: usize) -> StdString {
-    let mut text = StdString::new();
+fn nested_toml(n: usize) -> TestString {
+    let mut text = String::new_in(heap());
     for i in 0..n {
         text.push_str(if i % 2 == 0 { "[" } else { "{ k = " });
     }
@@ -369,42 +367,40 @@ fn nested_toml(n: usize) -> StdString {
 
 #[test]
 fn dotted_keys_multiply_inline_depth_without_recursing() {
-    small_stack(|| {
-        let limits = Limits::CARGO;
-        let key = format!("{}z", "k.".repeat(limits.most_key_parts - 1));
-        let open = format!("{{ {key} = ");
-        let text = format!("a = {}1{}\n", open.repeat(limits.most_depth), " }".repeat(limits.most_depth));
-        with_doc(&text, |doc| {
-            assert_eq!(doc.len(), 2 + limits.most_depth * limits.most_key_parts);
-            let value = doc.to_value_in(heap());
-            let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-            (with alloc = heap() { write_inline(value.get("a").unwrap(), &mut out) }).unwrap();
-            assert_eq!(out.as_str().matches("{ ").count(), limits.most_depth * limits.most_key_parts);
-        });
+    let limits = Limits::CARGO;
+    let key = format_in!(heap(), "{}z", repeated("k.", limits.most_key_parts - 1));
+    let open = format_in!(heap(), "{{ {key} = ");
+    let text = format_in!(heap(), "a = {}1{}\n", repeated(open.as_str(), limits.most_depth), repeated(" }", limits.most_depth));
+    with_doc(&text, |doc| {
+        assert_eq!(doc.len(), 2 + limits.most_depth * limits.most_key_parts);
+        let value = doc.to_value_in(heap());
+        let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+        (with alloc = heap() { write_inline(value.get("a").unwrap(), &mut out) }).unwrap();
+        assert_eq!(out.as_str().matches("{ ").count(), limits.most_depth * limits.most_key_parts);
     });
 }
 
 #[test]
-fn deep_nesting_reads_lowers_writes_and_drops_in_a_small_stack() {
+fn deep_nesting_reads_lowers_writes_and_drops_at_one_million_levels() {
     for (n, limits) in [(64, Limits::CARGO), (1_000_000, Limits { most_depth: 1_000_000, ..Limits::CARGO })] {
-        small_stack(move || {
-            let inner = nested_toml(n);
-            let text = format!("a = {inner}\n");
-            let value = Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())).unwrap();
-            let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-            (with alloc = heap() { write_inline(value.get("a").unwrap(), &mut out) }).unwrap();
-            assert_eq!(out.as_str(), inner, "write(lower(read(text))) is the text");
-            let mut document = String::new_in(heap());
-            write_document(value.as_map().unwrap(), &mut document, DocumentOptions::CARGO).unwrap();
-            let again = Document::with_parsed(document.as_str(), limits, heap(), |doc| doc.to_map_in(heap())).unwrap();
-            let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-            (with alloc = heap() { write_inline(again.get("a").unwrap(), &mut out) }).unwrap();
-            assert_eq!(out.as_str(), inner, "the document written reads back the same");
-            let past = format!("a = {}\n", nested_toml(n + 1));
-            assert_eq!(refused_in(&past, limits).what, What::TooDeep { most: n });
-            drop(value);
-            drop(again);
-        });
+        let inner = nested_toml(n);
+        let text = format_in!(heap(), "a = {inner}\n");
+        let value = Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())).unwrap();
+        let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+        (with alloc = heap() { write_inline(value.get("a").unwrap(), &mut out) }).unwrap();
+        assert_eq!(out.as_str(), inner.as_str(), "write(lower(read(text))) is the text");
+        drop(out);
+        let mut document = String::new_in(heap());
+        write_document(value.as_map().unwrap(), &mut document, DocumentOptions::CARGO).unwrap();
+        drop(value);
+        let again = Document::with_parsed(document.as_str(), limits, heap(), |doc| doc.to_map_in(heap())).unwrap();
+        let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+        (with alloc = heap() { write_inline(again.get("a").unwrap(), &mut out) }).unwrap();
+        assert_eq!(out.as_str(), inner.as_str(), "the document written reads back the same");
+        drop(out);
+        drop(again);
+        let past = format_in!(heap(), "a = {}\n", nested_toml(n + 1));
+        assert_eq!(refused_in(&past, limits).what, What::TooDeep { most: n });
     }
 }
 
@@ -457,8 +453,8 @@ path = "src/a.rs"
     let v = lower(text);
     assert_eq!(v.get("package").and_then(|p| p.get("version")), Some(&value!(in heap(); {"workspace": true})));
     let targets = v.get("target").and_then(Value::as_map).unwrap();
-    let keys: StdVec<&str> = targets.iter().map(|(k, _)| k).collect();
-    assert_eq!(keys, ["cfg(unix)", "cfg(target_os = \"macos\")"]);
+    let keys = targets.iter().map(|(k, _)| k).collect_in(heap());
+    assert_eq!(keys.as_slice(), ["cfg(unix)", "cfg(target_os = \"macos\")"]);
     assert_eq!(
         v.get("profile").and_then(|p| p.get("dev")).and_then(|d| d.get("package")).and_then(|p| p.get("*")),
         Some(&value!(in heap(); {"opt-level": 3}))
@@ -483,11 +479,11 @@ fn this_workspace_manifest_reads_and_round_trips_untouched() {
 fn edited(
     text: &str,
     edit: impl for<'d, 't, 'id> FnOnce(&'d Document<'t, 'id>, &mut Edit<'d, 't, 'id, Alloc<'static>>),
-) -> StdString {
+) -> TestString {
     let out = with_doc(text, |doc| {
         let mut e = Edit::new_in(doc, heap());
         edit(doc, &mut e);
-        e.finish().unwrap().as_str().to_string()
+        e.finish().unwrap()
     });
     with_doc(&out, |_| ());
     out
@@ -555,9 +551,9 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
     let spelled = |text: &str| {
         let mut out = String::new_in(heap());
         write_string(text, &mut out);
-        let line = format!("k = {}", out.as_str());
+        let line = format_in!(heap(), "k = {}", out.as_str());
         assert_eq!(lower(&line), value!(in heap(); {"k": text}), "{line:?}");
-        out.as_str().to_string()
+        out
     };
     assert_eq!(spelled("plain"), "\"plain\"");
     assert_eq!(spelled("a\"b"), "'a\"b'");
@@ -579,13 +575,13 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
     let key = |parts: &[&str]| {
         let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
         with alloc = heap() { write_dotted_key(parts, &mut out); }
-        let line = format!("{} = 1", out.as_str());
+        let line = format_in!(heap(), "{} = 1", out.as_str());
         let mut v = lower(&line);
         for part in parts {
             v = v.as_map().unwrap().get(part).unwrap().clone();
         }
         assert_eq!(v, value!(in heap(); 1), "{line:?}");
-        out.as_str().to_string()
+        String::from_str_in(out.as_str(), heap())
     };
     assert_eq!(key(&["a-b_1"]), "a-b_1");
     assert_eq!(key(&["a b"]), "\"a b\"");
@@ -699,7 +695,7 @@ fn the_writer_refuses_by_path() {
     let mut out = String::new_in(heap());
     let error = write_document(value!(in heap(); {"a": {"b": [1, null]}}).as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap_err();
     assert_eq!((error.path(), error.what), ("a.b[1]", Unwritable::Null));
-    assert_eq!(error.to_string(), "a.b[1]: null has no TOML form");
+    assert_eq!(format_in!(heap(), "{error}"), "a.b[1]: null has no TOML form");
     let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
     let error = (with alloc = heap() { write_inline(&value!(in heap(); u64::MAX), &mut out) }).unwrap_err();
     assert_eq!((error.path(), error.what), ("", Unwritable::Integer(u64::MAX)));
@@ -739,26 +735,26 @@ fn draw_map(tape: &Tape, depth: u32) -> Value<Alloc<'static>> {
 }
 
 fn harness<B: fmt::Display>(error: B) -> Broken<TripBroken> {
-    Broken::Harness(error.to_string())
+    Broken::Harness(format_in!(heap(), "{error}").as_str().into())
 }
 
 /// The round trip's and the edits' invariants: each names the texts, as owned strings.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum TripBroken {
     /// The text a value was written as did not read back.
-    Unread { value: StdString, text: StdString, error: StdString },
+    Unread { value: TestString, text: TestString, error: TestString },
     /// The text read back as another value.
-    Differs { value: StdString, text: StdString, back: StdString },
+    Differs { value: TestString, text: TestString, back: TestString },
     /// Removing a root key gave text that reads as another map than the one without it.
-    RemoveDiffers { gone: StdString, text: StdString, out: StdString, got: StdString },
+    RemoveDiffers { gone: TestString, text: TestString, out: TestString, got: TestString },
     /// Removing a root key gave text that does not read.
-    RemoveUnread { gone: StdString, text: StdString, out: StdString, error: StdString },
+    RemoveUnread { gone: TestString, text: TestString, out: TestString, error: TestString },
     /// Setting a new root key changed bytes other than its own.
-    SetOtherBytes { key: StdString, text: StdString, out: StdString },
+    SetOtherBytes { key: TestString, text: TestString, out: TestString },
     /// Setting a new root key gave text that reads as another map than the one with it.
-    SetDiffers { key: StdString, out: StdString, got: StdString },
+    SetDiffers { key: TestString, out: TestString, got: TestString },
     /// Setting a new root key gave text that does not read.
-    SetUnread { key: StdString, out: StdString, error: StdString },
+    SetUnread { key: TestString, out: TestString, error: TestString },
 }
 
 impl fmt::Display for TripBroken {
@@ -816,9 +812,9 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
         let back = doc.to_value_in(heap());
         if back != v {
             return Err(Broken::Oracle(TripBroken::Differs {
-                value: format!("{v:?}"),
-                text: text.to_string(),
-                back: format!("{back:?}"),
+                value: format_in!(heap(), "{v:?}"),
+                text: String::from_str_in(text, heap()),
+                back: format_in!(heap(), "{back:?}"),
             }));
         }
         // Removing a root key takes its bytes alone and reads back as the map without it.
@@ -834,23 +830,23 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
                 Ok(got) if got == Value::Map(expected) => {}
                 Ok(got) => {
                     return Err(Broken::Oracle(TripBroken::RemoveDiffers {
-                        gone: gone.to_string(),
-                        text: text.to_string(),
-                        out: out.to_string(),
-                        got: format!("{got:?}"),
+                        gone: String::from_str_in(gone, heap()),
+                        text: String::from_str_in(text, heap()),
+                        out: String::from_str_in(out, heap()),
+                        got: format_in!(heap(), "{got:?}"),
                     }));
                 }
                 Err(e) => {
                     return Err(Broken::Oracle(TripBroken::RemoveUnread {
-                        gone: gone.to_string(),
-                        text: text.to_string(),
-                        out: out.to_string(),
-                        error: e.display(out).to_string(),
+                        gone: String::from_str_in(gone, heap()),
+                        text: String::from_str_in(text, heap()),
+                        out: String::from_str_in(out, heap()),
+                        error: format_in!(heap(), "{}", e.display(out)),
                     }));
                 }
             }
         }
-        let key = format!("new{}", tape.text_from("xy", 0..=2, "new key"));
+        let key = format_in!(heap(), "new{}", tape.text_from("xy", 0..=2, "new key"));
         if map.contains_key(&key) {
             return Ok(());
         }
@@ -864,8 +860,8 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
         if prefix + suffix < text.len() {
             return Err(Broken::Oracle(TripBroken::SetOtherBytes {
                 key: key.clone(),
-                text: text.to_string(),
-                out: out.to_string(),
+                text: String::from_str_in(text, heap()),
+                out: String::from_str_in(out, heap()),
             }));
         }
         let mut expected = map.clone();
@@ -874,19 +870,19 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
             Ok(got) if got == Value::Map(expected) => Ok(()),
             Ok(got) => Err(Broken::Oracle(TripBroken::SetDiffers {
                 key,
-                out: out.to_string(),
-                got: format!("{got:?}"),
+                out: String::from_str_in(out, heap()),
+                got: format_in!(heap(), "{got:?}"),
             })),
             Err(e) => {
-                Err(Broken::Oracle(TripBroken::SetUnread { key, out: out.to_string(), error: e.display(out).to_string() }))
+                Err(Broken::Oracle(TripBroken::SetUnread { key, out: String::from_str_in(out, heap()), error: format_in!(heap(), "{}", e.display(out)) }))
             }
         }
     })
     .map_err(|e| {
         Broken::Oracle(TripBroken::Unread {
-            value: format!("{v:?}"),
-            text: text.to_string(),
-            error: e.display(text).to_string(),
+            value: format_in!(heap(), "{v:?}"),
+            text: String::from_str_in(text, heap()),
+            error: format_in!(heap(), "{}", e.display(text)),
         })
     })?
 }
@@ -950,29 +946,30 @@ struct Measures {
 /// A text of key/value lines: dotted keys of drawn parts, each value arrays and inline tables
 /// nested around a scalar (an integer, a string or a float of drawn digits), with what it
 /// holds measured as it is written; the nodes are the shipped read's count.
-fn draw_text(tape: &Tape) -> (StdString, Measures) {
-    let mut text = StdString::new();
+fn draw_text(tape: &Tape) -> (TestString, Measures) {
+    let mut text = String::new_in(heap());
     let mut m = Measures { bytes: 0, depth: 0, nodes: 0, key_parts: 0, float_len: 0 };
     let lines = tape.int_in(1usize..=4, "lines");
     for line in 0..lines {
         let parts = tape.int_in(1usize..=3, "key parts");
         m.key_parts = m.key_parts.max(parts);
-        text.push_str(&format!("k{line}"));
+        format_into!(&mut text, "k{line}");
         for part in 1..parts {
-            text.push_str(&format!(".p{part}"));
+            format_into!(&mut text, ".p{part}");
         }
         text.push_str(" = ");
         let depth = tape.int_in(0usize..=3, "depth");
         m.depth = m.depth.max(depth);
-        let opens: StdVec<bool> = (0..depth).map(|_| tape.coin("array")).collect();
-        for &array in &opens {
+        let opens = (0..depth).map(|_| tape.coin("array")).collect_in(heap());
+        for &array in opens.as_slice() {
             text.push_str(if array { "[" } else { "{ x = " });
         }
         match tape.below(3, "scalar") {
             0 => text.push('1'),
             1 => text.push_str("\"s\""),
             _ => {
-                let float = format!(
+                let float = format_in!(
+                    heap(),
                     "{}.{}e{}",
                     tape.text_from("123456789", 1..=3, "whole"),
                     tape.text_from("0123456789", 1..=3, "fraction"),
@@ -995,13 +992,13 @@ fn draw_text(tape: &Tape) -> (StdString, Measures) {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CapBroken {
     /// The text did not read under the shipped caps.
-    ShippedRefused { text: StdString, error: Error },
+    ShippedRefused { text: TestString, error: Error },
     /// A refusal no cap warrants: a cap's refusal of what does not pass it, or another error.
-    Unwarranted { text: StdString, error: Error },
+    Unwarranted { text: TestString, error: Error },
     /// Read whole, but as another value than under the shipped caps.
-    Differs { text: StdString },
+    Differs { text: TestString },
     /// Read whole though the measure `cap` passed its cap.
-    Unenforced { text: StdString, cap: &'static str, value: usize, most: usize },
+    Unenforced { text: TestString, cap: &'static str, value: usize, most: usize },
 }
 
 impl fmt::Display for CapBroken {
@@ -1104,15 +1101,15 @@ fn every_cap_refuses_exactly_what_passes_it() {
 
 /// The text the errors and datetimes said through `write!` before they were `Show`: the
 /// oracle the conversion is held to, byte for byte.
-fn said_before(what: What) -> StdString {
+fn said_before(what: What) -> TestString {
     match what {
-        What::TooLarge { len, most } => format!("the text is {len} bytes, past the limit of {most}"),
-        What::TooDeep { most } => format!("more than {most} arrays and inline tables are open"),
-        What::Unexpected { found, expected } => format!("{found:?} where {} was wanted", expected_text(expected)),
-        What::Control { ch } => format!("control character {ch:?} is not allowed here"),
-        What::BadEscape { found } => format!("`\\{found}` is no escape"),
-        What::NotAScalar { value } => format!("U+{value:04X} is not a Unicode scalar value"),
-        What::Closed { first } => format!("the inline table or array at byte {first} is closed once written"),
+        What::TooLarge { len, most } => format_in!(heap(), "the text is {len} bytes, past the limit of {most}"),
+        What::TooDeep { most } => format_in!(heap(), "more than {most} arrays and inline tables are open"),
+        What::Unexpected { found, expected } => format_in!(heap(), "{found:?} where {} was wanted", expected_text(expected)),
+        What::Control { ch } => format_in!(heap(), "control character {ch:?} is not allowed here"),
+        What::BadEscape { found } => format_in!(heap(), "`\\{found}` is no escape"),
+        What::NotAScalar { value } => format_in!(heap(), "U+{value:04X} is not a Unicode scalar value"),
+        What::Closed { first } => format_in!(heap(), "the inline table or array at byte {first} is closed once written"),
         What::TooManyNodes { .. } | What::KeyTooLong { .. } | What::End { .. }
         | What::BareCarriageReturn | What::LeadingZero | What::Underscore | What::NumberTooLong { .. }
         | What::IntegerOutOfRange | What::FloatOutOfRange | What::NoSuchDatetime | What::Duplicate { .. }
@@ -1136,7 +1133,7 @@ fn expected_text(expected: Expected) -> &'static str {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum ShowBroken {
     /// The `Show` form says `got` where `write!` said `want`.
-    Differs { got: StdString, want: StdString },
+    Differs { got: TestString, want: TestString },
 }
 
 impl fmt::Display for ShowBroken {
@@ -1172,17 +1169,17 @@ fn shows_as_before(tape: &Tape) -> Result<(), Broken<ShowBroken>> {
         },
     };
     let datetime_before = {
-        let mut s = StdString::new();
+        let mut s = String::new_in(heap());
         if let Some(d) = datetime.date {
-            s.push_str(&format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
+            format_into!(&mut s, "{:04}-{:02}-{:02}", d.year, d.month, d.day);
             if datetime.time.is_some() {
                 s.push('T');
             }
         }
         if let Some(t) = datetime.time {
-            s.push_str(&format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second));
+            format_into!(&mut s, "{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
             if t.nanosecond > 0 {
-                let fraction = format!("{:09}", t.nanosecond);
+                let fraction = format_in!(heap(), "{:09}", t.nanosecond);
                 s.push('.');
                 s.push_str(fraction.trim_end_matches('0'));
             }
@@ -1193,15 +1190,15 @@ fn shows_as_before(tape: &Tape) -> Result<(), Broken<ShowBroken>> {
             Some(crate::doc::Offset::Minutes(m)) => {
                 let sign = if m < 0 { '-' } else { '+' };
                 let m = m.unsigned_abs();
-                s.push_str(&format!("{sign}{:02}:{:02}", m / 60, m % 60));
+                format_into!(&mut s, "{sign}{:02}:{:02}", m / 60, m % 60);
             }
         }
         s
     };
     for (got, want) in [
-        (what.to_string(), said_before(what)),
-        (error.to_string(), format!("{} at byte {n}", said_before(what))),
-        (datetime.to_string(), datetime_before),
+        (format_in!(heap(), "{what}"), said_before(what)),
+        (format_in!(heap(), "{error}"), format_in!(heap(), "{} at byte {n}", said_before(what))),
+        (format_in!(heap(), "{datetime}"), datetime_before),
     ] {
         if got != want {
             return Err(Broken::Oracle(ShowBroken::Differs { got, want }));
@@ -1272,9 +1269,9 @@ fn dotted_definition_claims_an_implicit_table_once() {
 
 #[test]
 fn indexed_keys_compare_decoded_text_within_each_parent() {
-    let mut text = StdString::from("'é'=0\n");
+    let mut text = String::from_str_in("'é'=0\n", heap());
     for i in (0..1024).rev() {
-        text.push_str(&format!("k{i}=1\n"));
+        format_into!(&mut text, "k{i}=1\n");
     }
     let at = text.len();
     text.push_str("\"\\u00e9\"=2");

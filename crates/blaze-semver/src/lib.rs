@@ -29,9 +29,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
 
 #[cfg(feature = "data")]

@@ -22,9 +22,6 @@
 // The global heap, until that port: every use says `// alloc:` beside it.
 extern crate alloc;
 
-#[cfg(test)]
-extern crate std;
-
 pub mod host;
 pub mod url;
 

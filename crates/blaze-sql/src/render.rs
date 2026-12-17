@@ -727,7 +727,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
 
     /// An operand of an operator: in parentheses unless it is a single term.
     fn operand<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<(), RenderError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let single = match &e.kind {
             ExprKind::Null
@@ -762,7 +762,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
     }
 
     fn expr<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<(), RenderError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.depth >= MAX_DEPTH {
             return Err(RenderError::TooDeep { span: e.span });
@@ -774,7 +774,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
     }
 
     fn expr_kind<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<(), RenderError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let postgres = self.backend == Backend::Postgres;
         match &e.kind {
@@ -1053,7 +1053,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
         args: &CallArgs<'s, X>,
         at: Span,
     ) -> Result<(), RenderError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let Some(function) = funcs::lookup(name) else {
             return Err(RenderError::Inconsistent { span: at });

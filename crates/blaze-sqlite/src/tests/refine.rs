@@ -13,10 +13,11 @@
 //! most two operators deep) because SQLite turns an integer overflow into a real and an infinity
 //! minus an infinity into a null, which no description of the subset can say.
 
+use core::fmt::{self, Write as _};
+use core::ops::RangeInclusive;
 use std::alloc::Global;
-use std::fmt::{self, Write as _};
-use std::ops::RangeInclusive;
 
+use blaze_int::idx;
 use blaze_sql::Checked;
 use blaze_sql::desc::{ResultCol, Returns, Slot, Storage, Ty, ValueRef};
 use blaze_sql::infer::Plant;
@@ -515,7 +516,7 @@ impl Gen<'_> {
                 items.push(self.plain_result(&column, used));
             } else {
                 let of = self.storage();
-                let depth = 1 + u32::try_from(self.below(MAX_DEPTH as usize)).unwrap_or(0);
+                let depth = 1 + u32::try_from(self.below(idx(MAX_DEPTH))).expect("below MAX_DEPTH");
                 let expr = self.expr(scope, of, depth);
                 let alias = self.alias(used);
                 items.push(format!("{expr} as {alias}"));
@@ -526,7 +527,7 @@ impl Gen<'_> {
 
     fn filter(&mut self, scope: &[ColRef]) -> String {
         if self.chance(0.6) {
-            let depth = 1 + u32::try_from(self.below(MAX_DEPTH as usize)).unwrap_or(0);
+            let depth = 1 + u32::try_from(self.below(idx(MAX_DEPTH))).expect("below MAX_DEPTH");
             format!(" where {}", self.predicate(scope, depth))
         } else {
             String::new()
@@ -1054,7 +1055,7 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
     for (at, slot) in slots.iter().enumerate() {
         let k = u32::try_from(at + 1).expect("fewer than 2^32 placeholders");
         let value = match *slot {
-            Slot::Scalar { param } => match bound.get(param as usize) {
+            Slot::Scalar { param } => match bound.get(idx(param)) {
                 Some(Bound::Scalar(value)) => value,
                 other @ (Some(Bound::List(_)) | None) => {
                     return Err(Failure::new(
@@ -1066,8 +1067,8 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
                     ));
                 }
             },
-            Slot::ListItem { param, index } => match bound.get(param as usize) {
-                Some(Bound::List(items)) => match items.get(index as usize) {
+            Slot::ListItem { param, index } => match bound.get(idx(param)) {
+                Some(Bound::List(items)) => match items.get(idx(index)) {
                     Some(value) => value,
                     None => {
                         return Err(Failure::new(

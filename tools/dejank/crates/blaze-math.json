@@ -1,5 +1,6 @@
 {
   "crate": "blaze-math",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -74,6 +75,16 @@
         "crates/blaze-math/src/single.rs",
         "crates/blaze-math/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Remove the test std import and numeric as casts from the math oracles.",
+      "mechanism": "Use checked integer conversions, mask the low product limb, and use core SIMD conversions for single-step IEEE rounding.",
+      "files": [
+        "crates/blaze-math/src/lib.rs",
+        "crates/blaze-math/src/precise.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -99,6 +110,10 @@
     {
       "lane": "H410",
       "summary": "Static audit found no stored-allocator containers, panicking production APIs or macro_rules definitions to migrate. Vec3 is a fixed geometry value. Mat3::row and column destructure fixed arrays and handle every index. Argument reduction uses checked limb lookup. The precise arithmetic oracle is test-only. No external callers block a migration."
+    },
+    {
+      "lane": "H447",
+      "summary": "Static review found src ready. #4279 changed no math signatures, so workspace callers need no migration. Both examples implicitly use std via println! without literal std:: paths. examples/ulp.rs:25 also has two numeric as casts, and examples/two_over_pi.rs uses prelude Vec and String and format!. These example targets block the package edition flip."
     }
   ]
 }

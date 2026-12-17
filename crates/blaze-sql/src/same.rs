@@ -133,7 +133,7 @@ fn compare_list<T, U>(a: &[T], b: &[U], compare: impl Fn(&T, &U) -> Ordering) ->
 }
 
 fn option<T, U>(a: Option<&T>, b: Option<&U>, same: impl Fn(&T, &U) -> bool) -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, target_thread_local))]
     crate::tests::stack::touch();
     match (a, b) {
         (Some(a), Some(b)) => same(a, b),
@@ -143,7 +143,7 @@ fn option<T, U>(a: Option<&T>, b: Option<&U>, same: impl Fn(&T, &U) -> bool) -> 
 }
 
 fn list<T, U>(a: &[T], b: &[U], same: impl Fn(&T, &U) -> bool) -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, target_thread_local))]
     crate::tests::stack::touch();
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
 }
@@ -219,7 +219,7 @@ fn expr<A: Allocator, B: Allocator>(
     depth: u32,
     complete: &Cell<bool>,
 ) -> Ordering {
-    #[cfg(test)]
+    #[cfg(all(test, target_thread_local))]
     crate::tests::stack::touch();
     if depth > MAX_DEPTH {
         complete.set(false);

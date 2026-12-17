@@ -66,6 +66,14 @@
         "crates/blaze-semver/src/ident.rs",
         "crates/blaze-semver/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Replaced test std imports, joining, repetition and display conversions with core formatting and blaze_own strings in the test heap.",
+      "files": [
+        "crates/blaze-semver/src/lib.rs",
+        "crates/blaze-semver/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -83,6 +91,8 @@
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. Numeric comparisons retain the significant digit ranges.",
     "H410 retains VersionReq<A>::comparators: blaze_own::Vec<Comparator<A>, A>. Direct field readers are crates/blaze-audit/src/version.rs:99,125 (within and fix), crates/blaze-audit/src/tests.rs:173 and crates/blaze-unit-graph/src/resolve.rs:266,285 (required). star_in, parse_in and Clone construct that field directly.",
-    "H410 static audit found no production panic!, unwrap(), expect(), unchecked input indexing or macro_rules! definitions. Allocation failures still follow the allocator's failure path. crates/blaze-manifest/src/layout/mod.rs:688 exhaustively matches What. No builds or tests ran."
-  ]
+    "H410 static audit found no production panic!, unwrap(), expect(), unchecked input indexing or macro_rules! definitions. Allocation failures still follow the allocator's failure path. crates/blaze-manifest/src/layout/mod.rs:688 exhaustively matches What. No builds or tests ran.",
+    "H447 static review of #4279 found no public signature changes or caller mismatches. Ident builds and releases its private cap::String with the stored allocator. The clone and parse paths keep their allocator bounds. No remaining edition blocker found."
+  ],
+  "edition_2026_11_ready": true
 }

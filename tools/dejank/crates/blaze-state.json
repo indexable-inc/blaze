@@ -1,9 +1,20 @@
 {
   "crate": "blaze-state",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
+    {
+      "lane": "H447",
+      "summary": "Removed ComponentSchemas Deref. Schema equality and diffing borrow explicit slices. Snapshot and value-diff tests read the first element through slice views.",
+      "files": [
+        "crates/blaze-state/src/diff.rs",
+        "crates/blaze-state/src/root.rs",
+        "crates/blaze-state/src/schema.rs",
+        "crates/blaze-state/src/tests.rs"
+      ]
+    },
     {
       "lane": "H410",
       "summary": "Retired state_schema!, __state_schema_parse! and the expansion-only __private module. Five test roots implement StateSchema with reflected fields, independently framed constant hashes, typed defaults, invariant checks and strict cursor decoding. Guarded partial schema clones during unwinding, kept allocator-dependent comparisons in explicit loops and handled discarded mock VFS requests by freeing buffers or aborting leases. Raw enum name and payload lookups reject invalid ranges instead of returning empty values.",
@@ -132,6 +143,7 @@
     "notes": "Cohesive no_std, forbid(unsafe_code), sans-IO state-root, schema-diff, migration, reload-host, and VfsTxGate crate; single-crate and (blaze-state, blaze-data) tuple audits complete (#3909, #3935)."
   },
   "conclusions": [
+    "H447 static review of #4279 found no internal signature mismatch and no external Rust users of blaze-state or ComponentSchemas in crates, apps, tools or scripts. No remaining source blockers identified. No builds or tests ran.",
     "H410 static audit supersedes H376's macro conclusion. No external invocations or Rust consumers found. crates/blaze-build/src/hot_schema.rs only documents matching FieldId::const_from_name and SchemaDesc semantics. Legacy buffers at blaze_data::Value::{Text,Bytes,List}, Map keys and blaze_cbor::to_vec_in remain required by those external APIs. Snapshot conversion copies the validated CBOR slice into owned capability storage. No builds or tests ran.",
     "All ReloadEvent::MigrationDone callers live strictly inside crates/blaze-state; MigrationDone now carries txn_id: u64 and rejects stale/mismatched completions (both Ok and Err) before consuming migration state, assuming drivers do not reuse IDs while earlier attempts remain outstanding (#3935).",
     "Schema-hash construction, field identity, reflection metadata, digest and provenance validation, migration narrowing, unknown-field preservation, strict nested restore decoding, and patch ownership/epoch checks verified across (blaze-state, blaze-data) (#3909, #3935).",

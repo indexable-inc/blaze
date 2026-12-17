@@ -1173,8 +1173,9 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                             TypeDesc::EcsWorld { components: c1 },
                             TypeDesc::EcsWorld { components: c2 },
                         ) => {
+                            let (c1, c2) = (c1.as_slice(), c2.as_slice());
                             let mut components = LinearGuard::new(cap::BTreeMap::new(), |m| m.drop_with(storage));
-                            for component in c2.as_slice() {
+                            for component in c2 {
                                 let _ = with alloc = storage {
                                     components.try_insert(component.name.as_str(), component)
                                 }.map_err(|r| StateError::Alloc(r.why))?;
@@ -1189,7 +1190,7 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                                 })?;
                                 continue;
                             }
-                            for comp1 in c1.as_slice() {
+                            for comp1 in c1 {
                                 tick_schema_walk(&mut steps)?;
                                 if let Some(&comp2) = components.get(comp1.name.as_str()) {
                                     if comp1.hash != comp2.hash {

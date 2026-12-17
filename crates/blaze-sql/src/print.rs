@@ -313,7 +313,7 @@ impl<W: fmt::Write> Printer<'_, W> {
     }
 
     fn list_at<A: Allocator>(&mut self, exprs: &[Expr<'_, A>], depth: u32) -> fmt::Result {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         for (at, expr) in exprs.iter().enumerate() {
             if at > 0 {
@@ -331,7 +331,7 @@ impl<W: fmt::Write> Printer<'_, W> {
 
     /// `expr` as an operand: parenthesized unless it is an atom.
     fn operand<A: Allocator>(&mut self, expr: &Expr<'_, A>, depth: u32) -> fmt::Result {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.parentheses && !atom(expr) {
             self.str("(")?;
@@ -373,7 +373,7 @@ impl<W: fmt::Write> Printer<'_, W> {
 
     /// `expr`, `depth` levels down its statement's expression (the top is 1).
     fn expr<A: Allocator>(&mut self, expr: &Expr<'_, A>, depth: u32) -> fmt::Result {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if depth > MAX_DEPTH {
             return Err(fmt::Error);

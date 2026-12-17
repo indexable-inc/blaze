@@ -1,9 +1,17 @@
 {
   "crate": "blaze-paths",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
+    {
+      "lane": "H447",
+      "summary": "Removed ConstPath's implicit dereference to str. All path methods, AsRef<str> and the C layout are unchanged.",
+      "files": [
+        "crates/blaze-paths/src/lib.rs"
+      ]
+    },
     {
       "pr": 3909,
       "lane": "H49",
@@ -39,6 +47,7 @@
     "notes": "Canonical zero-dep #![no_std] home for validated relative ConstPath values and Blaze home-shelf/checkout path constants; single-crate and (blaze-paths, paths) tuple audits complete (#3909, #3935)."
   },
   "conclusions": [
+    "H447 static review found no #4279 caller mismatch or use of implicit ConstPath coercion. The production panic blocker remains in ConstPath::new and join on invalid input. Returning Result would break tools/mblaze/tests/stage1_live_harness.c:214-215,222-223, link_real_crates_driver.c:754-756,1300-1301 and 25_wavej_live_paths_spin_data_semver_queue.rs:65, plus Rust constants including crates/blaze-cli/src/store/forms_tests.rs:38-49 and layout.rs:122-132. Runtime callers can use try_new and try_join.",
     "ConstPath rejects roots, empty segments, traversal, drive-prefixed segments, backslashes, and NUL bytes up to 96 bytes; strip_absolute_prefix intentionally handles POSIX and drive roots (#3909, #3935).",
     "Cross-crate audit with crates/paths found zero P0/P1 defects in blaze-paths; crates/paths is scheduled for retirement via test-utils (#3935).",
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",

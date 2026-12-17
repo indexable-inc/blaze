@@ -754,7 +754,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// binds strictly tighter than `level`, so the chain stops at the first operator of
     /// another level, and the loop, not recursion, takes its length.
     fn chain(&mut self, first: Node<'s, A>, level: u8) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let mut below = first.height;
         let mut end = first.expr.span;
@@ -802,7 +802,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// An expression whose operators all bind at least as tightly as `min`.
     fn expr_at(&mut self, min: u8) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let outer = self.enter(1)?;
         let mut left = self.operand(min)?;
@@ -872,7 +872,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// The start of an expression: a prefix operator and its operand, a parenthesized
     /// expression, or a primary.
     fn operand(&mut self, min: u8) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.lex.grammar() == Grammar::Query {
             return self.query_operand(min);
@@ -907,7 +907,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// A literal or a parameter: a leaf, taken without recursion.
     fn literal(&mut self) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let token = self.tok;
         let tok = token.tok;
@@ -978,7 +978,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         left: Node<'s, A>,
         comparison: Comparison,
     ) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let negated = comparison.negated();
         if negated {
@@ -1071,7 +1071,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// `column`, `table.column` or `function(args)`.
     fn column_or_call(&mut self) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let first = self.name("a name")?;
         if self.eat_punct(Punct::LParen)?.is_some() {
@@ -1087,7 +1087,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// The arguments of a call, after its `(`.
     fn call(&mut self, function: Name<'s>) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.eat_punct(Punct::Star)?.is_some() {
             let close = self.expect_punct(Punct::RParen, "`)` after `*`")?;
@@ -1114,7 +1114,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// `case [operand] when .. then .. [when .. then ..]* [else ..] end`.
     fn case(&mut self) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let start = self.bump()?.span;
         if self.at_keyword(Keyword::End) || self.at_keyword(Keyword::Else) {
@@ -1152,7 +1152,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// `cast(operand as type)`.
     fn cast(&mut self) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let start = self.bump()?.span;
         self.expect_punct(Punct::LParen, "`(` after `cast`")?;

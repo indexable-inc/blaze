@@ -547,8 +547,9 @@ fn state_schema_hash_matches_runtime_and_root_queries_roundtrip() {
         }
         let entries = diff_state_values(&val_a, &val_b, 64, alloc).expect("diff");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].path.as_str(), "/score");
-        assert_eq!(entries[0].kind, ValueDiffKind::Changed);
+        let entry = entries.as_slice().first().expect("score difference");
+        assert_eq!(entry.path.as_str(), "/score");
+        assert_eq!(entry.kind, ValueDiffKind::Changed);
         let diff_tab = diff_state_values_tab(entries.as_slice(), alloc).expect("diff tab");
         assert!(diff_tab.as_str().contains("/score"));
         diff_tab.free();

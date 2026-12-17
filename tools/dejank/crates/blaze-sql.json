@@ -1,5 +1,6 @@
 {
   "crate": "blaze-sql",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -98,6 +99,23 @@
         "crates/blaze-sql/src/render.rs",
         "crates/blaze-sql/src/tests/infer.rs"
       ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Made no_std unconditional. Tests use alloc, checked conversions and Tape::one_of. On targets with native TLS, stack budget tests run on the test thread with a thread-local core Cell and pointer addresses, retaining phase diagnostics. The depth limit is 32 and the per-phase budget is 512 KiB.",
+      "files": [
+        "crates/blaze-sql/src/lib.rs",
+        "crates/blaze-sql/src/infer.rs",
+        "crates/blaze-sql/src/parse.rs",
+        "crates/blaze-sql/src/parse/script.rs",
+        "crates/blaze-sql/src/print.rs",
+        "crates/blaze-sql/src/render.rs",
+        "crates/blaze-sql/src/same.rs",
+        "crates/blaze-sql/src/tests.rs",
+        "crates/blaze-sql/src/tests/infer.rs",
+        "crates/blaze-sql/src/tests/stack.rs",
+        "crates/blaze-sql/src/tests/syntax.rs"
+      ]
     }
   ],
   "open": [],
@@ -107,6 +125,7 @@
     "notes": "Canonical typed SQL front-end, checker, and multi-dialect renderer shared across SQLite and PostgreSQL backends; single-crate and cross-crate tuple audits complete (#3909, #3935)."
   },
   "conclusions": [
+    "H447 static review found no remaining edition blocker. #4279 changed private renderer state and crate-local name lookup only. Internal uses and blaze-sqlite's fallible render call match. No public signature mismatch found in blaze-db or blaze-pg. No build or test run.",
     "Identifier quoting, doubled quotes, PostgreSQL backslash escaping, NUL rejection, dollar-token grammar, repeated parameters, slot numbering, NULL-safe comparisons, and aggregate wire casts verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
     "PostgreSQL backend restrictions on invalid UTF-8, embedded text NULs, and out-of-range integer conversions remain explicit backend limitations rather than silent mismatches (#3935).",
     "Wave-3 H188 audit bounded recursion depth, pre-allocation, and O(N^2) scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",

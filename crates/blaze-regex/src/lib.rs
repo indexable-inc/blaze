@@ -40,9 +40,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::alloc::Allocator;
 use core::fmt;
 
