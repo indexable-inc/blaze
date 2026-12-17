@@ -157,6 +157,27 @@
         "crates/blaze-lint/src/rules/unwrap_expect_in_prod.rs",
         "crates/blaze-lint/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H362",
+      "severity": "P0",
+      "summary": "Pack 3 denies macro definitions and unused non-unit values in Blaze editions and rejects discarded errors in production.",
+      "mechanism": "Rules 134–137 share the token walk and inherited suppressions. Moving lossy_map_err to 135 frees 115 for the existing proc_macro_fn_like lint. RuleSet cache v10 covers 137 dense IDs, 74 modules, 177 templates, 43 streaming templates and 66 Step::EDITION rules.",
+      "files": [
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/large_result.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/marks.rs",
+        "crates/blaze-lint/src/message.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/blaze_edition_proc_macro.rs",
+        "crates/blaze-lint/src/rules/discarded_error.rs",
+        "crates/blaze-lint/src/rules/ignored_fallible_result.rs",
+        "crates/blaze-lint/src/rules/lossy_map_err.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/unused_non_unit_return.rs",
+        "crates/blaze-lint/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -171,6 +192,7 @@
     "H153 preserves forbid(unsafe_code), removes Stage-0 let-chains and finite-enum wildcards, and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates, and 56 edition rules (#4054).",
     "H222 completes the production panic-free & Stage-0 sweep (removing 4 first_chunk calls, recursive attribute traversal, and inactive cfg_attr suppression), hardens Rules 122-126 (v2), and adds Rule 127 unchecked_nan_partial_cmp_sort (127 dense Rule IDs consuming final u128 bit, 33 streaming templates, 57 edition rules, RuleSet cache v7) (#4110).",
     "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
-    "H328 Pack 2 raises the RuleSet cache version to v9 with 133 dense rule IDs, 70 module rules, 173 templates, 39 streaming templates and 63 Step::EDITION rules. The 256-bit RuleMask retains bit zero as reserved."
+    "H328 Pack 2 raises the RuleSet cache version to v9 with 133 dense rule IDs, 70 module rules, 173 templates, 39 streaming templates and 63 Step::EDITION rules. The 256-bit RuleMask retains bit zero as reserved.",
+    "H362 Pack 3 adds suppression, edition, production and partition fixtures. Verification was static only. Rule 137 limits calls to known standard-library paths because the token pass cannot infer arbitrary return types."
   ]
 }

@@ -60,3 +60,31 @@ fn check_attr(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, mut at: usize, end: 
         at = view.closing(at).unwrap_or(at) + 1;
     }
 }
+
+/// Keep function-like definitions distinct from the derive lint in the
+/// legacy pass. The Blaze policy below owns all three forms when active.
+pub(crate) const FN_LIKE: Module = Module {
+    rule: Rule::ProcMacroFnLike,
+    template: Template::ProcMacroFnLike,
+    name: "proc-macro-fn-like",
+    lint: "proc_macro_fn_like",
+    version: 1,
+    exempt: TestBits::ANY,
+    kinds: &[Kind {
+        name: "proc-macro-fn-like",
+        message: "Use a comptime function for function-like procedural macros.",
+    }],
+};
+
+pub(crate) const NO_MACROS: Module = Module {
+    rule: Rule::NoMacrosInBlazeEdition,
+    template: Template::NoMacrosInBlazeEdition,
+    name: "no-macros-in-blaze-edition",
+    lint: "no_macros_in_blaze_edition",
+    version: 1,
+    exempt: TestBits::NONE,
+    kinds: &[Kind {
+        name: "no-macros-in-blaze-edition",
+        message: "Blaze editions deny macro definitions. Use `#[blaze::reflect]`, `inline for` and `comptime` instead.",
+    }],
+};

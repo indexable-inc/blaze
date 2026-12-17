@@ -290,14 +290,14 @@ impl RootMarks {
             out[at] = levels[at];
             at += 1;
         }
-        out[LintLevels::KEY_BYTES] = (self.uniq as u8)
-            | (self.no_std as u8) << 1
-            | (self.sans_io as u8) << 2
-            | (self.driver as u8) << 3
-            | (self.trust_unsafe as u8) << 4
-            | (self.declared_test as u8) << 5
-            | (self.constant_time as u8) << 6
-            | (self.blaze_edition as u8) << 7;
+        out[LintLevels::KEY_BYTES] = u8::from(self.uniq)
+            | u8::from(self.no_std) << 1
+            | u8::from(self.sans_io) << 2
+            | u8::from(self.driver) << 3
+            | u8::from(self.trust_unsafe) << 4
+            | u8::from(self.declared_test) << 5
+            | u8::from(self.constant_time) << 6
+            | u8::from(self.blaze_edition) << 7;
         let file_marks = self.file_marks.0.to_le_bytes();
         out[LintLevels::KEY_BYTES + 1] = file_marks[0];
         out[LintLevels::KEY_BYTES + 2] = file_marks[1];
@@ -324,9 +324,8 @@ impl RootMarks {
 
     /// `base` and the token rules the marks ask for: each untyped rule whose lint is warned, denied or
     /// forbidden, `sans-io-core` in a core, `mut-ref` when `uniq` is set, and `constant-time` in
-    /// a constant-time crate/mod. An `allow` takes no rule out: it still runs and its findings
-    /// print at [`Level::Off`] ([`RootMarks::levels`]), so the set is the same function of the
-    /// marks whatever they allow.
+    /// a constant-time crate/mod. Allowed rules normally still run at [`Level::Off`]. When a
+    /// file lowers the macro policy, the mandatory edition gates own its definitions instead.
     pub const fn rules(&self, base: RuleSet) -> RuleSet {
         let mut rules = base;
         let mut at = 0;
@@ -347,7 +346,13 @@ impl RootMarks {
         if self.constant_time {
             rules = rules.with(Rule::ConstantTime);
         }
-        rules.with_edition(self.blaze_edition)
+        let mut rules = rules.with_edition(self.blaze_edition);
+        if rules.macro_policy(self.blaze_edition)
+            && matches!(self.levels.of(Rule::NoMacrosInBlazeEdition), Some(LevelSet::Allow | LevelSet::Warn))
+        {
+            rules.enabled = rules.enabled.without(Rule::NoMacrosInBlazeEdition.bit());
+        }
+        rules
     }
 
     /// `base` with each level the marks set: a denied or forbidden rule an error, a warned one
@@ -368,9 +373,8 @@ impl RootMarks {
                     Some(LevelSet::Warn) => levels[at] = Level::Advice,
                     Some(LevelSet::Allow) => levels[at] = Level::Off,
                     None if self.blaze_edition && (
-                        RuleSet::SAFETY_MASK.contains(rule)
+                        (RuleSet::DEFAULT_DENY_MASK.contains(rule) && BlazeEdition::LATEST.is_blaze_safe_by_default())
                         || (matches!(rule, Rule::WildcardEnumMatch) && BlazeEdition::LATEST.denies_finite_enum_wildcards())
-                        || (matches!(rule, Rule::PreferExpectOverAllow) && BlazeEdition::LATEST.is_blaze_safe_by_default())
                     ) => levels[at] = Level::Error,
                     None => {}
                 }
@@ -527,7 +531,7 @@ impl<'t> Iterator for Sig<'t> {
         loop {
             let token = self.tokens.next()?;
             let start = self.pos;
-            self.pos = start.checked_add(token.len as usize)?;
+            self.pos = start.checked_add(crate::index(token.len))?;
             if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
                 continue;
             }

@@ -42,6 +42,8 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+#![allow(internal_features, reason = "read repr integer tags with the safe discriminant_value intrinsic")]
+#![feature(const_convert, const_trait_impl, core_intrinsics)]
 #![feature(allocator_api, variant_count, register_tool, custom_inner_attributes)]
 // `#![blaze::spelling_table = ".."]` on rules/path_by_spelling.rs: the module rules' file marks.
 #![register_tool(blaze)]
@@ -125,7 +127,7 @@ impl Span {
     /// The selected text, empty for reversed, out-of-bounds or non-UTF-8 boundaries.
     #[inline]
     pub fn of<'t>(self, text: &'t str) -> &'t str {
-        text.get(self.start as usize..self.end as usize).unwrap_or("")
+        text.get(index(self.start)..index(self.end)).unwrap_or("")
     }
 
     #[inline]
@@ -146,10 +148,24 @@ pub struct Run {
     pub to: u32,
 }
 
+// Source offsets fit every supported target's pointer width. Keep the
+// reverse operation explicit for the low word of a wire-format length.
+#[inline]
+const fn index(offset: u32) -> usize {
+    let [a, b, c, d] = offset.to_le_bytes();
+    usize::from(u16::from_le_bytes([a, b])) | (usize::from(u16::from_le_bytes([c, d])) << 16)
+}
+
+#[inline]
+const fn low_u32(value: usize) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
 impl Run {
     #[inline]
     pub const fn len(self) -> usize {
-        self.to.saturating_sub(self.from) as usize
+        index(self.to.saturating_sub(self.from))
     }
 
     #[inline]
@@ -159,7 +175,7 @@ impl Run {
 
     #[inline]
     fn range(self) -> core::ops::Range<usize> {
-        self.from as usize..self.to as usize
+        index(self.from)..index(self.to)
     }
 }
 
@@ -589,9 +605,8 @@ pub enum Rule {
     SilentStoreErrorDrop = 113,
     /// Rest pattern hides fields from a cache-key digest.
     IncompleteKeyHashDestructure = 114,
-    /// A discarded underscore-prefixed `map_err` binding. When both rules run,
-    /// `SwallowedErrorCause` retains its existing bare-parameter diagnostics.
-    LossyMapErr = 115,
+    /// The existing function-like procedural macro lint, distinct from derive.
+    ProcMacroFnLike = 115,
     /// An eager error constructor passed to `Option::ok_or`.
     EagerOkOrConstruct = 116,
     /// A large payload, multiple inline errors, or an inline cause of unknown size.
@@ -628,6 +643,14 @@ pub enum Rule {
     UncheckedIndexInProd = 132,
     /// An unsafe block or declaration without an explicit opt-in in a Blaze edition.
     ForbidUnsafeByDefault = 133,
+    /// Declarative or procedural macro definition in a safe Blaze edition.
+    NoMacrosInBlazeEdition = 134,
+    /// Discarded wildcard or unused underscore binding in a production error conversion.
+    LossyMapErr = 135,
+    /// A wildcard binding discards a fallible operation in production.
+    IgnoredFallibleResult = 136,
+    /// A standalone, syntactically non-unit value in Blaze production code.
+    UnusedNonUnitReturn = 137,
 }
 
 impl Rule {
@@ -665,9 +688,9 @@ impl Rule {
         // Bounded: one turn per built-in rule.
         while b < Rule::BUILT_IN.len() {
             let r = Rule::BUILT_IN[b];
-            assert!(!filled[r as usize - 1], "a built-in rule's id is taken once");
-            all[r as usize - 1] = r;
-            filled[r as usize - 1] = true;
+            assert!(!filled[r.index() - 1], "a built-in rule's id is taken once");
+            all[r.index() - 1] = r;
+            filled[r.index() - 1] = true;
             b += 1;
         }
         let mut m = 0;
@@ -675,10 +698,10 @@ impl Rule {
         // a compile error.
         while m < rules::MODULES.len() {
             let r = rules::MODULES[m].rule;
-            assert!(!filled[r as usize - 1], "a module rule's id is taken once");
-            assert!(rules::MODULES[m].template.rule() as u16 == r.id(), "module template routes to its own rule");
-            all[r as usize - 1] = r;
-            filled[r as usize - 1] = true;
+            assert!(!filled[r.index() - 1], "a module rule's id is taken once");
+            assert!(rules::MODULES[m].template.rule().id() == r.id(), "module template routes to its own rule");
+            all[r.index() - 1] = r;
+            filled[r.index() - 1] = true;
             m += 1;
         }
         assert!(
@@ -688,7 +711,7 @@ impl Rule {
         let mut check = 0;
         // Bounded: one turn per rule. `Levels` and `Cost` index by `id - 1`.
         while check < Rule::COUNT {
-            assert!(filled[check] && all[check] as usize == check + 1, "Rule::ALL is in id order without a gap");
+            assert!(filled[check] && all[check].index() == check + 1, "Rule::ALL is in id order without a gap");
             assert!(!all[check].name().is_empty(), "every rule has a name");
             check += 1;
         }
@@ -779,7 +802,12 @@ impl Rule {
 
     #[inline]
     pub const fn id(self) -> u16 {
-        self as u16
+        core::intrinsics::discriminant_value(&self)
+    }
+
+    /// The one-based rule id widened for indexing masks and tables.
+    const fn index(self) -> usize {
+        usize::from(self.id())
     }
 
     pub const fn name(self) -> &'static str {
@@ -877,7 +905,8 @@ impl Rule {
             | Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
             | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend | Rule::UncheckedNanPartialCmpSort
             | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen
-            | Rule::UnwrapExpectInProd | Rule::UncheckedIndexInProd | Rule::ForbidUnsafeByDefault => {
+            | Rule::UnwrapExpectInProd | Rule::UncheckedIndexInProd | Rule::ForbidUnsafeByDefault
+            | Rule::ProcMacroFnLike | Rule::NoMacrosInBlazeEdition | Rule::IgnoredFallibleResult | Rule::UnusedNonUnitReturn => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -944,7 +973,7 @@ impl Rule {
     /// The rule's bit in a [`RuleSet`] and in `LintLevels`' masks. Bit zero is reserved.
     #[inline]
     pub const fn bit(self) -> RuleMask {
-        RuleMask::bit(self as u8)
+        RuleMask::bit(self.id().to_le_bytes()[0])
     }
 
     /// The test code a site in exempts it from this rule: allocs.rs reads only `#[cfg(test)]`
@@ -1245,8 +1274,7 @@ pub enum Template {
     SilentStoreErrorDrop = 1113,
     /// The `..` that omits fields from a cache-key input pattern.
     IncompleteKeyHashDestructure = 1114,
-    /// The unused parameter of a lossy error conversion.
-    LossyMapErr = 1115,
+    ProcMacroFnLike = 1115,
     FailOpenBudgetBreak = 1118,
     BoolStateAcrossTry = 1119,
     LossyIoInDigest = 1120,
@@ -1263,9 +1291,18 @@ pub enum Template {
     UnwrapExpectInProd = 1131,
     UncheckedIndexInProd = 1132,
     ForbidUnsafeByDefault = 1133,
+    NoMacrosInBlazeEdition = 1134,
+    LossyMapErr = 1135,
+    IgnoredFallibleResult = 1136,
+    UnusedNonUnitReturn = 1137,
 }
 
 impl Template {
+    /// The stable diagnostic tag encoded in finding records.
+    pub const fn id(self) -> u16 {
+        core::intrinsics::discriminant_value(&self)
+    }
+
     pub const fn rule(self) -> Rule {
         self.metadata().0
     }
@@ -1402,7 +1439,8 @@ impl Template {
             | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
             | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
             | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
-            | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault => {
+            | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault
+            | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult | Template::UnusedNonUnitReturn => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -1466,7 +1504,8 @@ impl<'a, T> LintOutput<'a, T> {
         fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
             value.drop_with(alloc);
         }
-        Self(LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))))
+        let release: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+        Self(LinearGuard::new((value, alloc), release))
     }
 
     fn columns_mut(#[blaze::consumes] &mut self) -> &mut T {
@@ -1900,15 +1939,15 @@ impl Scope {
         let clone_above = if c.clone_above.dist == 0 {
             0u64
         } else {
-            let d = if c.clone_above.dist > 8 { 8 } else { c.clone_above.dist } as u64;
-            let m = c.clone_above.mark as u64;
+            let d = u64::from(if c.clone_above.dist > 8 { 8 } else { c.clone_above.dist });
+            let m = u64::from(core::intrinsics::discriminant_value(&c.clone_above.mark));
             let m = if m > 4 { 4 } else { m };
             1 + (d - 1) * 5 + m
         };
         let clone_after = match c.clone_after {
             None => 0u64,
             Some(mark) => {
-                let m = mark as u64;
+                let m = u64::from(core::intrinsics::discriminant_value(&mark));
                 1 + if m > 4 { 4 } else { m }
             }
         };
@@ -1917,48 +1956,48 @@ impl Scope {
         let safety_above = if c.safety_above.dist == 0 {
             0u64
         } else {
-            let d = if c.safety_above.dist > 8 { 8 } else { c.safety_above.dist } as u64;
-            let hit = matches!(c.safety_above.mark, Mark::Safety) as u64;
+            let d = u64::from(if c.safety_above.dist > 8 { 8 } else { c.safety_above.dist });
+            let hit = u64::from(matches!(c.safety_above.mark, Mark::Safety));
             1 + (d - 1) * 2 + hit
         };
         // 17 * 2 = 34 < 64 (fits in 6 bits: bits 17..23).
-        let safety_bits = safety_above * 2 + (c.safety_after as u64);
+        let safety_bits = safety_above * 2 + u64::from(c.safety_after);
         let seqcst_above = if c.seqcst_above.dist == 0 {
             0u64
         } else {
-            let d = if c.seqcst_above.dist > 8 { 8 } else { c.seqcst_above.dist } as u64;
-            let hit = matches!(c.seqcst_above.mark, Mark::SeqCst) as u64;
+            let d = u64::from(if c.seqcst_above.dist > 8 { 8 } else { c.seqcst_above.dist });
+            let hit = u64::from(matches!(c.seqcst_above.mark, Mark::SeqCst));
             1 + (d - 1) * 2 + hit
         };
         // 17 * 2 = 34 < 64 (6 bits: low 4 in bits 23..27, high 2 in bits 62..64).
-        let seqcst_bits = seqcst_above * 2 + (c.seqcst_after as u64);
-        let low = (self.test.0 as u64)
-            | (self.block as u64) << 2
-            | (self.assoc as u64) << 5
-            | (self.in_module as u64) << 6
-            | (self.bin_root as u64) << 7
-            | (self.build_script as u64) << 8
+        let seqcst_bits = seqcst_above * 2 + u64::from(c.seqcst_after);
+        let low = u64::from(self.test.0)
+            | u64::from(core::intrinsics::discriminant_value(&self.block)) << 2
+            | u64::from(self.assoc) << 5
+            | u64::from(self.in_module) << 6
+            | u64::from(self.bin_root) << 7
+            | u64::from(self.build_script) << 8
             | clone_bits << 9
             | safety_bits << 17
             | (seqcst_bits & 0xF) << 23
-            | (c.recursion_above as u64) << 27
-            | (self.sans_io as u64) << 35
-            | ((self.own_heads.0 & 0x7F) as u64) << 36
-            | (self.constant_time as u64) << 43
-            | ((self.statics & 0x7FFF) as u64) << 44
-            | (self.in_hermetic as u64) << 59
-            | (self.lock_reason as u64) << 60
-            | (self.trust_unsafe as u64) << 61
+            | u64::from(c.recursion_above) << 27
+            | u64::from(self.sans_io) << 35
+            | u64::from(self.own_heads.0 & 0x7F) << 36
+            | u64::from(self.constant_time) << 43
+            | u64::from(self.statics & 0x7FFF) << 44
+            | u64::from(self.in_hermetic) << 59
+            | u64::from(self.lock_reason) << 60
+            | u64::from(self.trust_unsafe) << 61
             | (seqcst_bits >> 4) << 62;
-        let base = (low as u128)
-            | (self.marks.0 as u128) << 64
-            | (self.query as u128) << 80
-            | (self.in_fmt_impl as u128) << 81
-            | (self.unsafe_proven as u128) << 82
-            | (self.blaze_edition as u128) << 83
-            | (self.cap_types as u128) << 84
-            | (self.has_digest_context as u128) << 100
-            | ((self.impl_copy_params & 0x03FF_FFFF) as u128) << 101;
+        let base = u128::from(low)
+            | u128::from(self.marks.0) << 64
+            | u128::from(self.query) << 80
+            | u128::from(self.in_fmt_impl) << 81
+            | u128::from(self.unsafe_proven) << 82
+            | u128::from(self.blaze_edition) << 83
+            | u128::from(self.cap_types) << 84
+            | u128::from(self.has_digest_context) << 100
+            | u128::from(self.impl_copy_params & 0x03FF_FFFF) << 101;
         let lo = base.to_le_bytes();
         let hi = self.battery_bound.to_le_bytes();
         let mut out = [0u8; ScopeKey::BYTES];
@@ -2046,13 +2085,13 @@ impl RuleMask {
     #[inline]
     const fn bit(id: u8) -> Self {
         let mut mask = Self::EMPTY;
-        mask.0[(id / 64) as usize] = 1u64 << (id % 64);
+        mask.0[usize::from(id / 64)] = 1u64 << (id % 64);
         mask
     }
 
     #[inline]
     const fn contains(self, rule: Rule) -> bool {
-        let id = rule as usize;
+        let id = rule.index();
         self.0[id / 64] & (1u64 << (id % 64)) != 0
     }
 
@@ -2091,9 +2130,9 @@ impl RuleMask {
     fn pop_first(&mut self) -> Option<u8> {
         for (index, word) in self.0.iter_mut().enumerate() {
             if *word != 0 {
-                let id = index * 64 + word.trailing_zeros() as usize;
+                let id = index * 64 + crate::index(word.trailing_zeros());
                 *word &= *word - 1;
-                return Some(id as u8);
+                return Some(id.to_le_bytes()[0]);
             }
         }
         None
@@ -2115,7 +2154,16 @@ impl RuleSet {
         Rule::UnwrapExpectInProd,
         Rule::UncheckedIndexInProd,
         Rule::ForbidUnsafeByDefault,
+        Rule::NoMacrosInBlazeEdition,
+        Rule::UnusedNonUnitReturn,
     ]).enabled;
+    /// Defaults enabled even at the Rust step for safe Blaze packages.
+    /// Error handling rules can also run in Rust packages at Edition and Strict.
+    pub(crate) const DEFAULT_DENY_MASK: RuleMask = Self::SAFETY_MASK
+        .union(Rule::PreferExpectOverAllow.bit())
+        .union(Rule::LossyMapErr.bit())
+        .union(Rule::IgnoredFallibleResult.bit());
+
     /// Every rule that applies exclusively on Blaze editions (`.bl` / `blaze-2026.11` /
     /// `blaze-2027`, complete no-op on Rust 2015–2024): the mandatory unsuppressible gates in
     /// [`Self::BLAZE_EDITION_MASK`], [`Self::SAFETY_MASK`], and
@@ -2161,7 +2209,7 @@ impl RuleSet {
         let enabled = if blaze_edition {
             let gates = self.enabled.union(Self::BLAZE_EDITION_MASK);
             if edition::BlazeEdition::LATEST.is_blaze_safe_by_default() {
-                gates.union(Self::SAFETY_MASK).union(Rule::PreferExpectOverAllow.bit())
+                gates.union(Self::DEFAULT_DENY_MASK)
             } else {
                 gates
             }
@@ -2174,6 +2222,12 @@ impl RuleSet {
     #[inline]
     pub const fn runs(&self, rule: Rule) -> bool {
         self.enabled.contains(rule)
+    }
+
+    /// Only an active definition policy can take over from the legacy macro checks.
+    pub(crate) const fn macro_policy(&self, blaze_edition: bool) -> bool {
+        blaze_edition && edition::BlazeEdition::LATEST.is_blaze_safe_by_default()
+            && self.runs(Rule::NoMacrosInBlazeEdition)
     }
 
     /// Whether direct use items must supply name bindings to sibling lint units.
@@ -2210,8 +2264,8 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 9");
-        hasher.update(&(Rule::COUNT as u32).to_le_bytes());
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 10");
+        hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
                 hasher.update(&rule.id().to_le_bytes());
@@ -2219,9 +2273,9 @@ impl RuleSet {
             }
         }
         for rename in self.renames {
-            hasher.update(&[rename.owner as u8]);
+            hasher.update(&[core::intrinsics::discriminant_value(&rename.owner)]);
             for part in [rename.old, rename.new, rename.suffix] {
-                hasher.update(&(part.len() as u32).to_le_bytes());
+                hasher.update(&low_u32(part.len()).to_le_bytes());
                 hasher.update(part.as_bytes());
             }
         }
@@ -2248,11 +2302,11 @@ impl Levels {
     pub const ADVICE: Levels = Levels([Level::Advice; Rule::COUNT]);
 
     pub const fn of(&self, rule: Rule) -> Level {
-        self.0[rule as usize - 1]
+        self.0[rule.index() - 1]
     }
 
     pub const fn with(mut self, rule: Rule, level: Level) -> Levels {
-        self.0[rule as usize - 1] = level;
+        self.0[rule.index() - 1] = level;
         self
     }
 }
@@ -2306,7 +2360,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 63] = [
+    pub const EDITION: [Rule; 66] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2345,6 +2399,7 @@ impl Step {
         Rule::PreferExpectOverAllow,
         Rule::SwallowedErrorCause,
         Rule::LossyMapErr,
+        Rule::IgnoredFallibleResult,
         Rule::EagerOkOrConstruct,
         Rule::LargeResultErr,
         Rule::SilentStoreErrorDrop,
@@ -2370,6 +2425,8 @@ impl Step {
         Rule::UnwrapExpectInProd,
         Rule::UncheckedIndexInProd,
         Rule::ForbidUnsafeByDefault,
+        Rule::NoMacrosInBlazeEdition,
+        Rule::UnusedNonUnitReturn,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2449,7 +2506,10 @@ impl Step {
                 .with(Rule::UnorderedMapIterInCodegen)
                 .with(Rule::UnwrapExpectInProd)
                 .with(Rule::UncheckedIndexInProd)
-                .with(Rule::ForbidUnsafeByDefault),
+                .with(Rule::ForbidUnsafeByDefault)
+                .with(Rule::NoMacrosInBlazeEdition)
+                .with(Rule::IgnoredFallibleResult)
+                .with(Rule::UnusedNonUnitReturn),
         }
     }
 
@@ -2488,6 +2548,10 @@ impl Step {
             .with(Rule::UnwrapExpectInProd, edition_error)
             .with(Rule::UncheckedIndexInProd, edition_error)
             .with(Rule::ForbidUnsafeByDefault, edition_error)
+            .with(Rule::NoMacrosInBlazeEdition, edition_error)
+            .with(Rule::LossyMapErr, edition_error)
+            .with(Rule::IgnoredFallibleResult, edition_error)
+            .with(Rule::UnusedNonUnitReturn, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)
@@ -2536,13 +2600,13 @@ impl Cost {
     /// The sites tried for `rule`.
     #[inline]
     pub const fn of(&self, rule: Rule) -> u32 {
-        self.0[rule as usize - 1]
+        self.0[rule.index() - 1]
     }
 
     /// One more site tried for `rule`.
     #[inline]
     pub(crate) fn add(&mut self, rule: Rule) {
-        let at = rule as usize - 1;
+        let at = rule.index() - 1;
         self.0[at] = self.0[at].saturating_add(1);
     }
 
