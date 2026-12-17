@@ -53,15 +53,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let t0 = Instant::now();
             let pic = render(&tape, view, PictureOpts { alloc, scratch: alloc, .. })
                 .map_err(|e| format!("render {frames} frames at {side} px: {e:?}"))?;
-            let ns = t0.elapsed().as_nanos().max(1) as f64;
+            let seconds = t0.elapsed().as_secs_f64().max(1e-9);
             let s = pic.stats;
             println!(
                 "| {frames} | {} | {} | {} | {:.0} | {:.3e} | {} | {} |",
                 tape.len(),
                 u64::from(side) * u64::from(side),
                 s.boxes,
-                ns / s.boxes.max(1) as f64,
-                s.rays as f64 / (ns / 1e9),
+                seconds * 1e9 / f64::from(u32::try_from(s.boxes.max(1))?),
+                f64::from(u32::try_from(s.rays)?) / seconds,
                 s.hits,
                 s.most_steps,
             );

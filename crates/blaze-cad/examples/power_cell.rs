@@ -404,11 +404,11 @@ fn build_power_cell<'a>(
     // 12. Camera-aware fidelity check on the housing across Aiming, Carried, and Inspect views.
     let rig = GameCameraRig::standard_views(&bounds, 480, 480, alloc)
         .map_err(|err| format!("camera rig: {err:?}"))?;
-    let [aiming, carried, inspect, ..] = rig.as_slice() else {
+    let [aiming, carried, inspect, ..] = rig.get().as_slice() else {
         return Err("camera rig missing gameplay views".into());
     };
     let cam_list = [aiming.1, carried.1, inspect.1];
-    let housing = asset.parts.as_slice().first().ok_or("missing housing")?;
+    let housing = asset.get().parts.as_slice().first().ok_or("missing housing")?;
     let seams = [SeamSpec::new("service_bay_seam", derived.seam_feature.region, Length::mm(1.2), Length::mm(3.0))];
     let decal_specs = [DecalSpec::new(
         "stencil_07",
@@ -453,8 +453,8 @@ fn main() -> Result<(), String> {
     let rev2 = build_power_cell(alloc, 11.0, 512)?;
     let rev2_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    let housing1 = rev1.asset.parts.as_slice().first().ok_or("missing first revision housing")?;
-    let housing2 = rev2.asset.parts.as_slice().first().ok_or("missing second revision housing")?;
+    let housing1 = rev1.asset.get().parts.as_slice().first().ok_or("missing first revision housing")?;
+    let housing2 = rev2.asset.get().parts.as_slice().first().ok_or("missing second revision housing")?;
     println!("=== POWER CELL REV 1 (shoulder flare = 4.0 mm) [{rev1_ms:.0} ms] ===");
     println!("  cell.outer_face:  origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
         rev1.outer_frame.origin.x * 1e3, rev1.outer_frame.origin.y * 1e3, rev1.outer_frame.origin.z * 1e3,
@@ -464,7 +464,7 @@ fn main() -> Result<(), String> {
         rev1.shoulder_frame.normal.x, rev1.shoulder_frame.normal.y, rev1.shoulder_frame.normal.z);
     println!("  cover clearance:  {}", if rev1.interference_passed { "PASS (0.2 mm)" } else { "FAIL" });
     println!("  decal texels:     {}", housing1.baked.as_ref().map_or(0, |b| b.decal_texels));
-    println!("{}", Shown(&rev1.asset.report));
+    println!("{}", Shown(&rev1.asset.get().report));
     println!("{}", Shown(&rev1.camera_report));
 
     println!("=== POWER CELL REV 2 (curvature edit: shoulder flare = 11.0 mm) [{rev2_ms:.0} ms] ===");
@@ -476,19 +476,19 @@ fn main() -> Result<(), String> {
         rev2.shoulder_frame.normal.x, rev2.shoulder_frame.normal.y, rev2.shoulder_frame.normal.z);
     println!("  cover clearance:  {}", if rev2.interference_passed { "PASS (0.2 mm)" } else { "FAIL" });
     println!("  decal texels:     {}", housing2.baked.as_ref().map_or(0, |b| b.decal_texels));
-    println!("{}", Shown(&rev2.asset.report));
+    println!("{}", Shown(&rev2.asset.get().report));
 
     // Write exported GLBs and baked texture maps.
-    std::fs::write(out_dir.join("power_cell_v1.glb"), &rev1.asset.glb[..])
+    std::fs::write(out_dir.join("power_cell_v1.glb"), rev1.asset.get().glb.as_slice())
         .map_err(|err| format!("write v1 glb: {err}"))?;
-    std::fs::write(out_dir.join("power_cell_v2.glb"), &rev2.asset.glb[..])
+    std::fs::write(out_dir.join("power_cell_v2.glb"), rev2.asset.get().glb.as_slice())
         .map_err(|err| format!("write v2 glb: {err}"))?;
     if let Some(ref baked) = housing2.baked {
-        std::fs::write(out_dir.join("housing_base_colour.png"), &baked.base_colour.png[..])
+        std::fs::write(out_dir.join("housing_base_colour.png"), baked.base_colour.get().png.as_slice())
             .map_err(|err| format!("write base: {err}"))?;
-        std::fs::write(out_dir.join("housing_metallic_roughness.png"), &baked.metallic_roughness.png[..])
+        std::fs::write(out_dir.join("housing_metallic_roughness.png"), baked.metallic_roughness.get().png.as_slice())
             .map_err(|err| format!("write mr: {err}"))?;
-        std::fs::write(out_dir.join("housing_normal.png"), &baked.normal.png[..])
+        std::fs::write(out_dir.join("housing_normal.png"), baked.normal.get().png.as_slice())
             .map_err(|err| format!("write normal: {err}"))?;
     }
 
@@ -497,7 +497,7 @@ fn main() -> Result<(), String> {
     let union_bounds = rev1.bounds.union(&rev2.bounds);
     let rig = GameCameraRig::standard_views(&union_bounds, 360, 360, alloc)
         .map_err(|err| format!("rig: {err:?}"))?;
-    let [aiming, carried, inspect, _, _, zebra, ..] = rig.as_slice() else {
+    let [aiming, carried, inspect, _, _, zebra, ..] = rig.get().as_slice() else {
         return Err("camera rig missing inspection views".into());
     };
     let chosen = [
@@ -513,18 +513,19 @@ fn main() -> Result<(), String> {
         scratch: alloc,
         ..
     };
-    let rendered_v2 = render_glb_views(&rev2.asset.glb, &chosen, preview_opts)
+    let rendered_v2 = render_glb_views(&rev2.asset.get().glb, &chosen, preview_opts)
         .map_err(|err| format!("render v2 glb views: {err:?}"))?;
-    std::fs::write(out_dir.join("power_cell_v2_contact_sheet.png"), &rendered_v2.contact_sheet_png[..])
+    std::fs::write(out_dir.join("power_cell_v2_contact_sheet.png"), rendered_v2.contact_sheet_png.get().as_slice())
         .map_err(|err| format!("write contact sheet: {err}"))?;
 
-    let cmp_views = [chosen[2], chosen[3]];
-    let compared = compare_glb_revisions(&rev1.asset.glb, &rev2.asset.glb, &cmp_views, preview_opts)
+    let [_, _, inspect_view, zebra_view] = chosen;
+    let cmp_views = [inspect_view, zebra_view];
+    let compared = compare_glb_revisions(&rev1.asset.get().glb, &rev2.asset.get().glb, &cmp_views, preview_opts)
         .map_err(|err| format!("compare revisions: {err:?}"))?;
-    std::fs::write(out_dir.join("power_cell_v1_vs_v2.png"), &compared.sheet_png[..])
+    std::fs::write(out_dir.join("power_cell_v1_vs_v2.png"), compared.sheet_png.get().as_slice())
         .map_err(|err| format!("write comparison: {err}"))?;
 
-    for v in compared.views.iter() {
+    for v in compared.views.get().iter() {
         println!(
             "  revision diff [{}]: rms={:.4}, max_delta={}, changed={:.1}%",
             v.name.as_str(),
@@ -555,7 +556,7 @@ fn main() -> Result<(), String> {
     let png = direct
         .png(PngOpts { level: blaze_deflate::Level::Fast, limits: blaze_cad_out::Limits::SHIPPED, alloc, scratch: alloc })
         .map_err(|err| format!("encode direct png: {err:?}"))?;
-    std::fs::write(out_dir.join("power_cell_v2_direct.png"), &png[..])
+    std::fs::write(out_dir.join("power_cell_v2_direct.png"), png.as_slice())
         .map_err(|err| format!("write direct: {err}"))?;
 
     println!("wrote artifacts to {}", out_dir.display());

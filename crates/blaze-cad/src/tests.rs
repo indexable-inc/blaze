@@ -679,7 +679,7 @@ fn exported_child_keeps_assembly_frame_under_mirrored_parent() {
         model.graph_ref(), model.parts(),
         ExportOpts { alloc, scratch: alloc, tolerance: Length::mm(1.0), .. }, None,
     ).expect("export");
-    let scene = blaze_cad_out::read_glb(&exported.glb, blaze_cad_out::GlbReadOpts {
+    let scene = blaze_cad_out::read_glb(&exported.get().glb, blaze_cad_out::GlbReadOpts {
         up: blaze_cad_out::Up::Z, limits: blaze_cad_out::Limits::SHIPPED, alloc, scratch: alloc,
     }).expect("read");
     let scene = LinearGuard::new(scene, |value| value.drop_with(alloc));
@@ -733,11 +733,11 @@ fn export_glb_gpu_optimized_lods_colliders_materials_and_hierarchy() {
 
     let out1 = export_glb(model.graph_ref(), model.parts(), opts, None).expect("export glb");
     let out2 = export_glb(model.graph_ref(), model.parts(), opts, None).expect("export glb deterministic");
-    assert_eq!(out1.glb.as_slice(), out2.glb.as_slice(), "GLB export must be byte-identical");
-    assert_eq!(out1.counts.len(), 2);
-    assert!(out1.triangles() > 0);
+    assert_eq!(out1.get().glb.as_slice(), out2.get().glb.as_slice(), "GLB export must be byte-identical");
+    assert_eq!(out1.get().counts.len(), 2);
+    assert!(out1.get().triangles() > 0);
 
-    let json = glb_json_chunk(&out1.glb);
+    let json = glb_json_chunk(&out1.get().glb);
     assert!(json.contains("\"steel\""), "missing steel material: {json}");
     assert!(json.contains("\"copper\""), "missing copper material: {json}");
     assert!(json.contains("\"children\":[1]"), "missing parent->child hierarchy: {json}");
@@ -770,7 +770,7 @@ fn export_glb_gpu_optimized_lods_colliders_materials_and_hierarchy() {
         None,
     )
     .expect("export decomposed collider glb");
-    let decomp_json = glb_json_chunk(&decomp_out.glb);
+    let decomp_json = glb_json_chunk(&decomp_out.get().glb);
     assert!(decomp_json.contains("\"collider\":{\"kind\":\"hulls\""), "missing decomposed collider: {decomp_json}");
 
     // Verify Tipsify vertex-cache optimization directly reduces or keeps low ACMR on a meshed sphere.
@@ -1523,26 +1523,27 @@ fn game_asset_workflow_budgets_fidelity_report_and_mesh_preview() {
     )
     .expect("build game asset");
 
-    assert!(asset.report.budget_passed, "budget must pass:\n{}", Shown(&asset.report));
+    let report = &asset.get().report;
+    assert!(report.budget_passed, "budget must pass:\n{}", Shown(report));
     assert!(asset.triangles() <= 6_000, "total {} exceeded 6000", asset.triangles());
-    assert!(asset.report.parts[1].written_triangles <= 1_500, "roof exceeded explicit 1500 cap");
+    assert!(report.parts[1].written_triangles <= 1_500, "roof exceeded explicit 1500 cap");
     // Open-ended rectangular tube (top & bottom open) with 3 side cutouts (2 windows + door)
     // has 5 openings connecting inside to outside, so its exact topological genus is 5 - 1 = 4!
-    assert_eq!(asset.report.parts[0].holes, Some(4), "walls must preserve all openings (genus 4):\n{}", Shown(&asset.report));
-    assert_eq!(asset.report.parts[2].holes, Some(1), "chimney must preserve its flue hole:\n{}", Shown(&asset.report));
-    assert!(asset.report.fidelity_passed, "fidelity checks must pass:\n{}", Shown(&asset.report));
+    assert_eq!(report.parts[0].holes, Some(4), "walls must preserve all openings (genus 4):\n{}", Shown(report));
+    assert_eq!(report.parts[2].holes, Some(1), "chimney must preserve its flue hole:\n{}", Shown(report));
+    assert!(report.fidelity_passed, "fidelity checks must pass:\n{}", Shown(report));
 
     // The first part's LOD and hull meshes precede the roof in the paired GLB.
-    let walls = &asset.report.parts[0];
+    let walls = &report.parts[0];
     assert_eq!(walls.collider_hulls, 1);
     let roof_index = 1 + walls.lod_count + walls.collider_hulls;
     let prefab = asset.export_flecs_prefab(&materials, &[], blaze_cad_out::FlecsOpts {
         prefab_name: "Cabin", asset_uri: "cabin.glb", alloc: heap(), scratch: heap(), ..
     }).expect("prefab");
     let roof_ref: FixedString<64> = test_text(format_args!("node: \"roof\", mesh_index: {roof_index} }}"));
-    assert!(core::str::from_utf8(&prefab).expect("UTF-8").contains(roof_ref.as_str()));
+    assert!(core::str::from_utf8(prefab.get().as_slice()).expect("UTF-8").contains(roof_ref.as_str()));
 
-    let report_text: FixedString<8192> = test_text(format_args!("{}", Shown(&asset.report)));
+    let report_text: FixedString<8192> = test_text(format_args!("{}", Shown(report)));
     assert!(report_text.contains("walls") && report_text.contains("roof") && report_text.contains("chimney"));
     assert!(report_text.contains("TOTAL (3 parts)"));
     assert!(report_text.contains("fidelity=PASS"));
@@ -1666,13 +1667,14 @@ fn per_feature_fidelity_targets_preserve_geometry_report_and_highlight_misses() 
         None,
     )
     .expect("build protected asset");
-    let text: FixedString<8192> = test_text(format_args!("{}", Shown(&asset.report)));
-    assert!(asset.report.budget_passed, "budget must pass:\n{text}");
-    assert!(asset.report.fidelity_passed, "fidelity must pass:\n{text}");
-    assert_eq!(asset.report.parts[0].holes, Some(1), "keyhole genus must stay 1:\n{text}");
-    assert_eq!(asset.report.features.len(), 2, "expected 2 feature reports:\n{text}");
-    assert!(asset.missed_highlights.is_empty(), "passing asset must have 0 missed highlights");
-    assert_eq!(asset.all_highlights.len(), 2, "all_highlights should include both passing outlines");
+    let data = asset.get();
+    let text: FixedString<8192> = test_text(format_args!("{}", Shown(&data.report)));
+    assert!(data.report.budget_passed, "budget must pass:\n{text}");
+    assert!(data.report.fidelity_passed, "fidelity must pass:\n{text}");
+    assert_eq!(data.report.parts[0].holes, Some(1), "keyhole genus must stay 1:\n{text}");
+    assert_eq!(data.report.features.len(), 2, "expected 2 feature reports:\n{text}");
+    assert!(data.missed_highlights.is_empty(), "passing asset must have 0 missed highlights");
+    assert_eq!(data.all_highlights.len(), 2, "all_highlights should include both passing outlines");
     assert!(text.contains("FEATURES") && text.contains("keyhole_top") && text.contains("mating_45"));
 
     // 2) Intentionally over-tight/starved target misses tolerance and auto-highlights in preview!
@@ -1702,8 +1704,8 @@ fn per_feature_fidelity_targets_preserve_geometry_report_and_highlight_misses() 
         None,
     )
     .expect("build missed asset");
-    assert!(!missed.report.fidelity_passed, "impossible target must fail fidelity");
-    assert_eq!(missed.missed_highlights.len(), 1, "missed feature must populate missed_highlights");
+    assert!(!missed.get().report.fidelity_passed, "impossible target must fail fidelity");
+    assert_eq!(missed.get().missed_highlights.len(), 1, "missed feature must populate missed_highlights");
 
     let view = View {
         eye: mm3(0.0, -420.0, 80.0),
@@ -1717,7 +1719,7 @@ fn per_feature_fidelity_targets_preserve_geometry_report_and_highlight_misses() 
         .preview(STEEL_ONLY, view, MeshPictureOpts { alloc: heap(), scratch: heap(), .. })
         .expect("auto highlighted preview");
     let plain_pic = picture_mesh(
-        missed.parts[0].mesh.view(),
+        missed.get().parts[0].mesh.view(),
         STEEL_ONLY,
         view,
         MeshPictureOpts { alloc: heap(), scratch: heap(), .. },
@@ -1763,7 +1765,7 @@ fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy
     );
     if !matches!(typo_res, Err(ModelError::UnknownFeaturePart { .. })) {
         return Err(Broken::Oracle(CadBroken::UnknownPartResult {
-            got: typo_res.map(|a| a.report.checked_features),
+            got: typo_res.map(|a| a.get().report.checked_features),
         }));
     }
 
@@ -1788,7 +1790,7 @@ fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy
         None,
     )
     .map_err(harness)?;
-    let partial_res = unchecked.report.check_publish_planted(
+    let partial_res = unchecked.get().report.check_publish_planted(
         PublishCheckOpts { require_fidelity: false, require_all_features: true, .. },
         plant,
     );
@@ -1829,8 +1831,7 @@ fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy
         None,
     )
     .map_err(harness)?;
-    let fail_res = failed_asset
-        .report
+    let fail_res = failed_asset.get().report
         .check_publish_planted(PublishCheckOpts { require_budget: false, require_all_features: true, .. }, plant);
     if !matches!(fail_res, Err(PublishFailure::FeatureFailed { .. })) {
         return Err(Broken::Oracle(CadBroken::PublishWrong {
@@ -1865,8 +1866,7 @@ fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy
         None,
     )
     .map_err(harness)?;
-    let over_res = over_asset
-        .report
+    let over_res = over_asset.get().report
         .check_publish_planted(PublishCheckOpts { require_fidelity: false, require_all_features: false, .. }, plant);
     if !matches!(over_res, Err(PublishFailure::BudgetExceeded { .. })) {
         return Err(Broken::Oracle(CadBroken::PublishWrong {
@@ -1960,8 +1960,8 @@ fn strict_export_validation_and_publish_gate_enforce_all_requested_targets() {
     assert_eq!(proof.parts(), 1);
     assert_eq!(proof.requested_features(), 1);
     assert_eq!(proof.passed_features(), 1);
-    assert_eq!(asset.publish_glb(proof).len(), asset.glb.len());
-    let rep_text: FixedString<8192> = test_text(format_args!("{}", Shown(&asset.report)));
+    assert_eq!(asset.publish_glb(proof).len(), asset.get().glb.len());
+    let rep_text: FixedString<8192> = test_text(format_args!("{}", Shown(&asset.get().report)));
     assert!(rep_text.contains("features=1/1"), "report must show passed/requested features:\n{rep_text}");
 
     // 5) `require_non_empty_features` blocks publishing when no targets were declared.
@@ -2113,8 +2113,8 @@ fn atlas_composites_decals_as_straight_alpha_and_preserves_linear_channels() {
     let clear = Material { base_colour: [0.0, 0.0, 1.0, 0.0], ..STEEL };
     let opts = BakeOpts { size: 4, gutter_px: 0, alloc: heap(), scratch: heap(), .. };
     let maps = bake_surface_maps(&mesh, &[clear], None, &[decal], &[], opts).expect("baked");
-    assert_eq!(&maps.base_colour.rgba[..4], &[255, 0, 0, 128]);
-    assert_eq!(&maps.metallic_roughness.rgba[..4], &[255, 0, 255, 255]);
+    assert_eq!(&maps.base_colour.get().rgba[..4], &[255, 0, 0, 128]);
+    assert_eq!(&maps.metallic_roughness.get().rgba[..4], &[255, 0, 255, 255]);
     let bad = Material { metallic: f64::NAN, ..clear };
     assert!(matches!(bake_surface_maps(&mesh, &[bad], None, &[], &[], opts), Err(ModelError::Argument { .. })));
 }
@@ -2415,7 +2415,7 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
         .expect("build asset");
 
         // Verify textured GLB contains embedded PNG textures and UVs/tangents via actual read_glb!
-        let loaded = read_glb(&asset.glb, GlbReadOpts { up: Up::Z, limits: blaze_cad_out::Limits::SHIPPED, alloc: heap(), scratch: heap() })
+        let loaded = read_glb(&asset.get().glb, GlbReadOpts { up: Up::Z, limits: blaze_cad_out::Limits::SHIPPED, alloc: heap(), scratch: heap() })
             .expect("read_glb");
         let loaded = LinearGuard::new(loaded, |value| value.drop_with(heap()));
         assert_eq!(loaded.parts.len(), 2);
@@ -2423,18 +2423,18 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
         let h_mesh = loaded.parts[0].mesh.as_ref().expect("housing mesh");
         assert!(h_mesh.view().uvs().is_some(), "housing GLB must carry TEXCOORD_0");
         assert!(h_mesh.view().tangents().is_some(), "housing GLB must carry TANGENT");
-        let h_baked = asset.parts[0].baked.as_ref().expect("housing baked");
-        let role = asset.parts[0].baked_role.expect("housing baked role");
+        let h_baked = asset.get().parts[0].baked.as_ref().expect("housing baked");
+        let role = asset.get().parts[0].baked_role.expect("housing baked role");
         // The original material and its neutral-factor atlas both require blending.
-        assert_eq!(glb_json_chunk(&asset.glb).matches("\"alphaMode\":\"BLEND\"").count(), 2);
+        assert_eq!(glb_json_chunk(&asset.get().glb).matches("\"alphaMode\":\"BLEND\"").count(), 2);
         let textures = loaded.materials[usize::try_from(role.0).expect("material index")].textures;
         assert_eq!(textures.normal_scale, 1.0, "XY strength is already in the PNG");
         let image = &loaded.images[usize::try_from(textures.normal.expect("normal map")).expect("image index")];
-        assert_eq!(image.rgba.as_slice(), h_baked.normal.rgba.as_slice());
+        assert_eq!(image.rgba.as_slice(), h_baked.normal.get().rgba.as_slice());
         let prefab = asset.export_flecs_prefab(&MATS, &[], blaze_cad_out::FlecsOpts {
             prefab_name: "Device", asset_uri: "device.glb", alloc: heap(), scratch: heap(), ..
         }).expect("prefab");
-        assert!(core::str::from_utf8(&prefab).expect("UTF-8").contains("(cad.UsesMaterial, materials_Device.housing)"));
+        assert!(core::str::from_utf8(prefab.get().as_slice()).expect("UTF-8").contains("(cad.UsesMaterial, materials_Device.housing)"));
         assert!(h_baked.decal_texels > 0, "07 decal must bake onto curved housing shoulder");
         assert!(h_baked.covered_texels > 0);
 
@@ -2458,10 +2458,11 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
 
     // Render BOTH actual exported GLBs side-by-side from saved game cameras (Inspect + Zebra)!
     let rig = GameCameraRig::standard_views(&b1.union(&b2), 96, 96, heap()).expect("rig");
+    let rig = rig.get().as_slice();
     let views = [(Some(rig[2].0), rig[2].1), (Some(rig[5].0), rig[5].1)];
     let cmp = compare_glb_revisions(
-        &rev1.glb,
-        &rev2.glb,
+        &rev1.get().glb,
+        &rev2.get().glb,
         &views,
         GlbPreviewOpts {
             supersample: 1,
@@ -2472,10 +2473,11 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
         },
     )
     .expect("compare glb revisions");
-    assert_eq!(cmp.views.len(), 2);
-    assert!(cmp.views[0].rms_error > 0.0, "Inspect view must detect curvature change between Rev 1 and Rev 2");
-    assert!(cmp.views[1].rms_error > 0.0, "Zebra view must detect curvature change between Rev 1 and Rev 2");
-    assert!(!cmp.sheet_png.is_empty());
+    let views = cmp.views.get().as_slice();
+    assert_eq!(views.len(), 2);
+    assert!(views[0].rms_error > 0.0, "Inspect view must detect curvature change between Rev 1 and Rev 2");
+    assert!(views[1].rms_error > 0.0, "Zebra view must detect curvature change between Rev 1 and Rev 2");
+    assert!(!cmp.sheet_png.get().is_empty());
 
     // Also test selective variable-radius rounding (`round_selected_edges`) on a sharp block.
     let mut m3 = Model::new(ModelOpts { alloc: heap(), .. });
@@ -2537,9 +2539,9 @@ fn game_asset_pbr_cc0_sdf_bake_flecs_v42_and_pbr_preview_end_to_end() {
     .expect("synth cc0");
 
     let images = [
-        TextureImage { name: "hull_albedo", data: ImageData::Rgba8 { width: 64, height: 64, pixels: &pack.albedo.pixels } },
-        TextureImage { name: "hull_normal", data: ImageData::Rgba8 { width: 64, height: 64, pixels: &pack.normal.pixels } },
-        TextureImage { name: "hull_orm", data: ImageData::Rgba8 { width: 64, height: 64, pixels: &pack.orm.pixels } },
+        TextureImage { name: "hull_albedo", data: ImageData::Rgba8 { width: 64, height: 64, pixels: pack.textures().albedo.pixels.as_slice() } },
+        TextureImage { name: "hull_normal", data: ImageData::Rgba8 { width: 64, height: 64, pixels: pack.textures().normal.pixels.as_slice() } },
+        TextureImage { name: "hull_orm", data: ImageData::Rgba8 { width: 64, height: 64, pixels: pack.textures().orm.pixels.as_slice() } },
     ];
     let materials = [
         Material {
@@ -2591,15 +2593,14 @@ fn game_asset_pbr_cc0_sdf_bake_flecs_v42_and_pbr_preview_end_to_end() {
     )
     .expect("build pbr game asset");
 
-    for part in asset.parts.iter() {
+    for part in asset.get().parts.iter() {
         let v = part.mesh.view();
         assert!(v.uvs().is_some(), "part {} must have TEXCOORD_0", part.name.as_str());
         assert!(v.tangents().is_some(), "part {} must have TANGENT", part.name.as_str());
         assert!(v.colours().is_some(), "part {} must have baked SDF COLOR_0", part.name.as_str());
     }
 
-    let json_len = usize::try_from(u32::from_le_bytes([asset.glb[12], asset.glb[13], asset.glb[14], asset.glb[15]])).expect("GLB byte length");
-    let gltf_json = core::str::from_utf8(&asset.glb[20..20 + json_len]).expect("valid utf8 gltf json");
+    let gltf_json = glb_json_chunk(asset.get().glb.as_slice());
     for needle in [
         "\"TEXCOORD_0\"",
         "\"TANGENT\"",
@@ -2628,7 +2629,7 @@ fn game_asset_pbr_cc0_sdf_bake_flecs_v42_and_pbr_preview_end_to_end() {
             },
         )
         .expect("export flecs");
-    let flecs_txt = core::str::from_utf8(&flecs).expect("valid utf8 flecs");
+    let flecs_txt = core::str::from_utf8(flecs.get().as_slice()).expect("valid utf8 flecs");
     for needle in [
         "module ships",
         "@tree ChildOf",

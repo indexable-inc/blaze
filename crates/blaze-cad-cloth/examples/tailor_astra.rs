@@ -22,7 +22,7 @@ use std::time::Instant;
 use blaze_cad_cloth::{
     BodySloper, COBRA_BUCKLE_DEFAULT, COLLAR_CLASP_DEFAULT, CanonicalPose, Curve2D, ElasticSpec,
     Fabric, GarmentIntegrityOpts, GarmentMesh, HardwareKind, HardwareMount, InternalSeamSpec, MeshCollider,
-    MorphTarget, PanelSpec, PatternSet, PinSpec, SeamSpec, SolverOpts, StudioAngle, SubEdge, SurfacePatchSpec,
+    MorphTarget, PanelEdge, PanelSpec, PatternSet, PinSpec, SeamSpec, SolverOpts, StudioAngle, SubEdge, SurfacePatchSpec,
     UnifiedCollider, Wrap3D, append_cad_solid_to_garment, body_clearance_check, build_chest_beacon_dual_tapes,
     build_chest_beacon_tape_at, build_cloth_mesh, build_cobra_buckle_dual_tapes, build_collar_clasp_dual_tapes,
     compute_psd_corrective_deltas, cull_occluded_inner_layer, export_pattern_svg, find_joint_pos,
@@ -33,17 +33,12 @@ use blaze_cad_cloth::{
 };
 use blaze_cad_field::{Placement, Scratch};
 use blaze_math::Vec3;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_units::Length;
 
-fn v<'a>(alloc: Alloc<'a>, items: &[SubEdge]) -> Result<Vec<SubEdge, Alloc<'a>>, AllocFailure> {
-    let mut out = Vec::new_in(alloc);
-    out.try_extend_from_slice(items)?;
-    Ok(out)
-}
-
-fn push<T>(vec: &mut Vec<T, Alloc<'_>>, val: T) -> Result<(), AllocFailure> {
-    vec.try_push(val).map_err(|error| error.why)
+fn vertex(positions: &[Vec3], index: u32) -> Result<Vec3, String> {
+    let i = usize::try_from(index).map_err(|error| format!("vertex index {index}: {error}"))?;
+    positions.get(i).copied().ok_or_else(|| format!("missing vertex {index} of {}", positions.len()))
 }
 
 /// Build the SOTA 3-layer Spacefarer Crew Outfit 2D pattern set aligned to the posed A-pose arms.
@@ -56,19 +51,19 @@ fn build_spacefarer_patterns<'a>(
     r_dir: Vec3,
     r_len: f64,
 ) -> Result<PatternSet<'a>, AllocFailure> {
-    let mut ps = PatternSet::new(alloc);
+    let mut patterns = PatternSet::new(alloc);
 
     // 0: mat_jacket, 1: mat_trousers, 2: mat_undershirt, 3: mat_cordura,
     // 4: mat_leather, 5: mat_metal, 6: mat_dark
     let mut jacket_canvas = Fabric::COTTON_CANVAS;
     jacket_canvas.bending_stiffness = 0.00028;
-    push(&mut ps.fabrics, jacket_canvas)?;
-    push(&mut ps.fabrics, Fabric::MILITARY_TWILL)?;
-    push(&mut ps.fabrics, Fabric::RIB_JERSEY)?;
-    push(&mut ps.fabrics, Fabric::BALLISTIC_CORDURA)?;
-    push(&mut ps.fabrics, Fabric::FULL_GRAIN_LEATHER)?;
-    push(&mut ps.fabrics, Fabric::TITANIUM_HARDWARE)?;
-    push(&mut ps.fabrics, Fabric::DARK_POLYMER)?;
+    patterns.push_fabric(jacket_canvas)?;
+    patterns.push_fabric(Fabric::MILITARY_TWILL)?;
+    patterns.push_fabric(Fabric::RIB_JERSEY)?;
+    patterns.push_fabric(Fabric::BALLISTIC_CORDURA)?;
+    patterns.push_fabric(Fabric::FULL_GRAIN_LEATHER)?;
+    patterns.push_fabric(Fabric::TITANIUM_HARDWARE)?;
+    patterns.push_fabric(Fabric::DARK_POLYMER)?;
 
     // ============================================================================================
     // LAYER 0: WARM HEATHER-STONE RIBBED CREWNECK UNDERSHIRT (mat_undershirt = 2)
@@ -84,16 +79,15 @@ fn build_spacefarer_patterns<'a>(
             ("shirt_front", "hem_f", "neck_f", 0.130, 0.0, "side_l", "side_r", "sh_l", "sh_r"),
             ("shirt_back", "hem_b", "neck_b", 0.018, core::f64::consts::PI, "side_r", "side_l", "sh_r", "sh_l"),
         ] {
-            push(
-                &mut ps.panels,
+            patterns.push_panel(
                 PanelSpec {
                     name,
                     layer: 0,
                     fabric_idx: 2,
                     lining_fabric_idx: None,
-                    bottom: v(alloc, &[SubEdge::new(hem, Curve2D::line([-hw, 0.0], [hw, 0.0]), 16)])?,
-                    right: v(alloc, &[SubEdge::new(right, Curve2D::line([hw, 0.0], [hw * 0.90, h_tot - 0.025]), 14)])?,
-                    top: v(
+                    bottom: PanelEdge::new(alloc, &[SubEdge::new(hem, Curve2D::line([-hw, 0.0], [hw, 0.0]), 16)])?,
+                    right: PanelEdge::new(alloc, &[SubEdge::new(right, Curve2D::line([hw, 0.0], [hw * 0.90, h_tot - 0.025]), 14)])?,
+                    top: PanelEdge::new(
                         alloc,
                         &[
                             SubEdge::new(sh_l, Curve2D::line([-hw * 0.90, h_tot - 0.025], [-neck_hw, h_tot]), 5),
@@ -101,7 +95,7 @@ fn build_spacefarer_patterns<'a>(
                             SubEdge::new(sh_r, Curve2D::line([neck_hw, h_tot], [hw * 0.90, h_tot - 0.025]), 5),
                         ],
                     )?,
-                    left: v(alloc, &[SubEdge::new(left, Curve2D::line([-hw, 0.0], [-hw * 0.90, h_tot - 0.025]), 14)])?,
+                    left: PanelEdge::new(alloc, &[SubEdge::new(left, Curve2D::line([-hw, 0.0], [-hw * 0.90, h_tot - 0.025]), 14)])?,
                     wrap: Wrap3D::VerticalCylinder {
                         center_x: 0.0,
                         center_z: 0.014,
@@ -130,12 +124,12 @@ fn build_spacefarer_patterns<'a>(
             s.reversed = rev;
             s.max_ease = 0.08;
             s.topstitch_depth = Length::mm(0.4);
-            push(&mut ps.seams, s)?;
+            patterns.push_seam(s)?;
         }
-        push(&mut ps.pins, PinSpec { panel: "shirt_front", edge: "neck_f", stiffness: 0.40, sewing_only: false })?;
-        push(&mut ps.pins, PinSpec { panel: "shirt_back", edge: "neck_b", stiffness: 0.40, sewing_only: false })?;
-        push(&mut ps.elastics, ElasticSpec { panel: "shirt_front", edge: "neck_f", rest_scale: 0.92 })?;
-        push(&mut ps.elastics, ElasticSpec { panel: "shirt_back", edge: "neck_b", rest_scale: 0.92 })?;
+        patterns.push_pin(PinSpec { panel: "shirt_front", edge: "neck_f", stiffness: 0.40, sewing_only: false })?;
+        patterns.push_pin(PinSpec { panel: "shirt_back", edge: "neck_b", stiffness: 0.40, sewing_only: false })?;
+        patterns.push_elastic(ElasticSpec { panel: "shirt_front", edge: "neck_f", rest_scale: 0.92 })?;
+        patterns.push_elastic(ElasticSpec { panel: "shirt_back", edge: "neck_b", rest_scale: 0.92 })?;
     }
 
     // ============================================================================================
@@ -166,7 +160,7 @@ fn build_spacefarer_patterns<'a>(
             };
 
             let front_left_edges = if is_right {
-                v(
+                PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("inseam", Curve2D::quad([u_ank_l, 0.0], [u_ank_l * 1.12, v_crotch * 0.50], [u_cr_l, v_crotch]), 28),
@@ -174,7 +168,7 @@ fn build_spacefarer_patterns<'a>(
                     ],
                 )?
             } else {
-                v(
+                PanelEdge::new(
                     alloc,
                     &[SubEdge::new(
                         "outseam",
@@ -185,7 +179,7 @@ fn build_spacefarer_patterns<'a>(
             };
 
             let front_right_edges = if is_right {
-                v(
+                PanelEdge::new(
                     alloc,
                     &[SubEdge::new(
                         "outseam",
@@ -194,7 +188,7 @@ fn build_spacefarer_patterns<'a>(
                     )],
                 )?
             } else {
-                v(
+                PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("inseam", Curve2D::quad([u_ank_r, 0.0], [u_ank_r * 1.12, v_crotch * 0.50], [u_cr_r, v_crotch]), 28),
@@ -203,16 +197,15 @@ fn build_spacefarer_patterns<'a>(
                 )?
             };
 
-            push(
-                &mut ps.panels,
+            patterns.push_panel(
                 PanelSpec {
                     name: name_f,
                     layer: 1,
                     fabric_idx: 1,
                     lining_fabric_idx: None,
-                    bottom: v(alloc, &[SubEdge::new("ankle", Curve2D::line([u_ank_l, 0.0], [u_ank_r, 0.0]), 14)])?,
+                    bottom: PanelEdge::new(alloc, &[SubEdge::new("ankle", Curve2D::line([u_ank_l, 0.0], [u_ank_r, 0.0]), 14)])?,
                     right: front_right_edges,
-                    top: v(alloc, &[SubEdge::new("waist", Curve2D::line([u_wst_l, v_waist], [u_wst_r, v_waist]), 14)])?,
+                    top: PanelEdge::new(alloc, &[SubEdge::new("waist", Curve2D::line([u_wst_l, v_waist], [u_wst_r, v_waist]), 14)])?,
                     left: front_left_edges,
                     wrap: Wrap3D::VerticalCylinder {
                         center_x: cx,
@@ -238,7 +231,7 @@ fn build_spacefarer_patterns<'a>(
             };
 
             let back_left_edges = if is_right {
-                v(
+                PanelEdge::new(
                     alloc,
                     &[SubEdge::new(
                         "outseam",
@@ -247,7 +240,7 @@ fn build_spacefarer_patterns<'a>(
                     )],
                 )?
             } else {
-                v(
+                PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("inseam", Curve2D::quad([bu_ank_l, 0.0], [bu_ank_l * 1.12, v_crotch * 0.50], [bu_cr_l, v_crotch]), 28),
@@ -257,7 +250,7 @@ fn build_spacefarer_patterns<'a>(
             };
 
             let back_right_edges = if is_right {
-                v(
+                PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("inseam", Curve2D::quad([bu_ank_r, 0.0], [bu_ank_r * 1.12, v_crotch * 0.50], [bu_cr_r, v_crotch]), 28),
@@ -265,7 +258,7 @@ fn build_spacefarer_patterns<'a>(
                     ],
                 )?
             } else {
-                v(
+                PanelEdge::new(
                     alloc,
                     &[SubEdge::new(
                         "outseam",
@@ -275,16 +268,15 @@ fn build_spacefarer_patterns<'a>(
                 )?
             };
 
-            push(
-                &mut ps.panels,
+            patterns.push_panel(
                 PanelSpec {
                     name: name_b,
                     layer: 1,
                     fabric_idx: 1,
                     lining_fabric_idx: None,
-                    bottom: v(alloc, &[SubEdge::new("ankle", Curve2D::line([bu_ank_l, 0.0], [bu_ank_r, 0.0]), 14)])?,
+                    bottom: PanelEdge::new(alloc, &[SubEdge::new("ankle", Curve2D::line([bu_ank_l, 0.0], [bu_ank_r, 0.0]), 14)])?,
                     right: back_right_edges,
-                    top: v(alloc, &[SubEdge::new("waist", Curve2D::line([bu_wst_l, v_waist + 0.022], [bu_wst_r, v_waist + 0.022]), 14)])?,
+                    top: PanelEdge::new(alloc, &[SubEdge::new("waist", Curve2D::line([bu_wst_l, v_waist + 0.022], [bu_wst_r, v_waist + 0.022]), 14)])?,
                     left: back_left_edges,
                     wrap: Wrap3D::VerticalCylinder {
                         center_x: cx,
@@ -306,25 +298,24 @@ fn build_spacefarer_patterns<'a>(
             let mut s_out = SeamSpec::flat(if is_right { "r_outseam" } else { "l_outseam" }, name_f, "outseam", name_b, "outseam");
             s_out.max_ease = 0.08;
             s_out.topstitch_depth = Length::mm(1.0);
-            push(&mut ps.seams, s_out)?;
+            patterns.push_seam(s_out)?;
 
             let mut s_in = SeamSpec::flat(if is_right { "r_inseam" } else { "l_inseam" }, name_f, "inseam", name_b, "inseam");
             s_in.max_ease = 0.08;
             s_in.topstitch_depth = Length::mm(0.8);
-            push(&mut ps.seams, s_in)?;
+            patterns.push_seam(s_in)?;
 
-            push(&mut ps.pins, PinSpec { panel: name_f, edge: "waist", stiffness: 0.55, sewing_only: false })?;
-            push(&mut ps.pins, PinSpec { panel: name_b, edge: "waist", stiffness: 0.55, sewing_only: false })?;
-            push(&mut ps.elastics, ElasticSpec { panel: name_f, edge: "waist", rest_scale: 0.90 })?;
-            push(&mut ps.elastics, ElasticSpec { panel: name_b, edge: "waist", rest_scale: 0.90 })?;
+            patterns.push_pin(PinSpec { panel: name_f, edge: "waist", stiffness: 0.55, sewing_only: false })?;
+            patterns.push_pin(PinSpec { panel: name_b, edge: "waist", stiffness: 0.55, sewing_only: false })?;
+            patterns.push_elastic(ElasticSpec { panel: name_f, edge: "waist", rest_scale: 0.90 })?;
+            patterns.push_elastic(ElasticSpec { panel: name_b, edge: "waist", rest_scale: 0.90 })?;
             // Boot-blousing ankle drawcord gathers the +26 mm extra inseam right over mag_boots!
-            push(&mut ps.elastics, ElasticSpec { panel: name_f, edge: "ankle", rest_scale: 0.90 })?;
-            push(&mut ps.elastics, ElasticSpec { panel: name_b, edge: "ankle", rest_scale: 0.90 })?;
+            patterns.push_elastic(ElasticSpec { panel: name_f, edge: "ankle", rest_scale: 0.90 })?;
+            patterns.push_elastic(ElasticSpec { panel: name_b, edge: "ankle", rest_scale: 0.90 })?;
 
             // Crisp architectural box-pleated cargo pocket with detached overhanging flap!
             let (pkt_s0, pkt_s1, snap_s) = if is_right { (0.48, 0.96, 0.72) } else { (0.04, 0.52, 0.28) };
-            push(
-                &mut ps.patches,
+            patterns.push_patch(
                 SurfacePatchSpec {
                     name: if is_right { "cargo_pkt_r" } else { "cargo_pkt_l" },
                     panel: name_f,
@@ -346,8 +337,7 @@ fn build_spacefarer_patterns<'a>(
                 (if is_right { "cargo_snap_r1" } else { "cargo_snap_l1" }, snap_s - 0.11),
                 (if is_right { "cargo_snap_r2" } else { "cargo_snap_l2" }, snap_s + 0.11),
             ] {
-                push(
-                    &mut ps.hardware,
+                patterns.push_hardware(
                     HardwareMount {
                         name,
                         panel: name_f,
@@ -361,8 +351,7 @@ fn build_spacefarer_patterns<'a>(
             }
 
             // Flat stitched Cordura articulated knee patch.
-            push(
-                &mut ps.patches,
+            patterns.push_patch(
                 SurfacePatchSpec {
                     name: if is_right { "knee_patch_r" } else { "knee_patch_l" },
                     panel: name_f,
@@ -386,8 +375,7 @@ fn build_spacefarer_patterns<'a>(
                 (if is_right { "belt_rf" } else { "belt_lf" }, name_f),
                 (if is_right { "belt_rb" } else { "belt_lb" }, name_b),
             ] {
-                push(
-                    &mut ps.patches,
+                patterns.push_patch(
                     SurfacePatchSpec {
                         name,
                         panel,
@@ -411,16 +399,15 @@ fn build_spacefarer_patterns<'a>(
         let mut s_fly = SeamSpec::flat("front_fly", "leg_l_front", "fly", "leg_r_front", "fly");
         s_fly.max_ease = 0.06;
         s_fly.topstitch_depth = Length::mm(1.2);
-        push(&mut ps.seams, s_fly)?;
+        patterns.push_seam(s_fly)?;
 
         let mut s_seat = SeamSpec::flat("back_seat", "leg_l_back", "seat", "leg_r_back", "seat");
         s_seat.max_ease = 0.06;
         s_seat.topstitch_depth = Length::mm(1.2);
-        push(&mut ps.seams, s_seat)?;
+        patterns.push_seam(s_seat)?;
 
         // Tailored BDU front-fly J-stitch placket shield overlapping cleanly across `front_fly`!
-        push(
-            &mut ps.patches,
+        patterns.push_patch(
             SurfacePatchSpec {
                 name: "trouser_fly_shield",
                 panel: "leg_r_front",
@@ -473,29 +460,28 @@ fn build_spacefarer_patterns<'a>(
         };
 
         // --- Front Left Jacket Panel (X < 0) ---
-        push(
-            &mut ps.panels,
+        patterns.push_panel(
             PanelSpec {
                 name: "jacket_front_l",
                 layer: 2,
                 fabric_idx: 0,
                 lining_fabric_idx: Some(3),
-                bottom: v(alloc, &[SubEdge::new("hem_fl", Curve2D::line([-hem_hw, 0.0], [0.0, 0.0]), 15)])?,
-                right: v(
+                bottom: PanelEdge::new(alloc, &[SubEdge::new("hem_fl", Curve2D::line([-hem_hw, 0.0], [0.0, 0.0]), 15)])?,
+                right: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("cf_zip", Curve2D::line([0.0, 0.0], [0.0, v_zip]), 24),
                         SubEdge::new("cf_vneck", Curve2D::quad([0.0, v_zip], [-0.010, v_zip + 0.025], [-0.018, v_zip + 0.048]), 8),
                     ],
                 )?,
-                top: v(
+                top: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("sh_l", Curve2D::line([-chest_hw * 0.92, v_sh - 0.020], [-neck_hw - 0.012, v_sh]), 10),
                         SubEdge::new("neck_l", Curve2D::quad([-neck_hw - 0.012, v_sh], [-neck_hw * 0.65, v_zip + 0.055], [-0.018, v_zip + 0.048]), 5),
                     ],
                 )?,
-                left: v(
+                left: PanelEdge::new(
                     alloc,
                     &[
                         // Tailored curved waist contour along side seam!
@@ -510,29 +496,28 @@ fn build_spacefarer_patterns<'a>(
         )?;
 
         // --- Front Right Jacket Panel (X > 0) ---
-        push(
-            &mut ps.panels,
+        patterns.push_panel(
             PanelSpec {
                 name: "jacket_front_r",
                 layer: 2,
                 fabric_idx: 0,
                 lining_fabric_idx: Some(3),
-                bottom: v(alloc, &[SubEdge::new("hem_fr", Curve2D::line([0.0, 0.0], [hem_hw, 0.0]), 15)])?,
-                right: v(
+                bottom: PanelEdge::new(alloc, &[SubEdge::new("hem_fr", Curve2D::line([0.0, 0.0], [hem_hw, 0.0]), 15)])?,
+                right: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("side_r", Curve2D::quad([hem_hw, 0.0], [waist_hw, v_pit * 0.52], [chest_hw * 0.96, v_pit]), 20),
                         SubEdge::new("armscye_rf", Curve2D::quad([chest_hw * 0.96, v_pit], [chest_hw * 0.84, v_pit + 0.095], [chest_hw * 0.92, v_sh - 0.020]), 12),
                     ],
                 )?,
-                top: v(
+                top: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("neck_r", Curve2D::quad([0.018, v_zip + 0.048], [neck_hw * 0.65, v_zip + 0.055], [neck_hw + 0.012, v_sh]), 5),
                         SubEdge::new("sh_r", Curve2D::line([neck_hw + 0.012, v_sh], [chest_hw * 0.92, v_sh - 0.020]), 10),
                     ],
                 )?,
-                left: v(
+                left: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("cf_zip", Curve2D::line([0.0, 0.0], [0.0, v_zip]), 24),
@@ -546,22 +531,21 @@ fn build_spacefarer_patterns<'a>(
         )?;
 
         // --- Back Jacket Panel ---
-        push(
-            &mut ps.panels,
+        patterns.push_panel(
             PanelSpec {
                 name: "jacket_back",
                 layer: 2,
                 fabric_idx: 0,
                 lining_fabric_idx: Some(3),
-                bottom: v(alloc, &[SubEdge::new("hem_b", Curve2D::line([-hem_hw, 0.0], [hem_hw, 0.0]), 30)])?,
-                right: v(
+                bottom: PanelEdge::new(alloc, &[SubEdge::new("hem_b", Curve2D::line([-hem_hw, 0.0], [hem_hw, 0.0]), 30)])?,
+                right: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("side_l", Curve2D::quad([hem_hw, 0.0], [waist_hw, v_pit * 0.52], [chest_hw * 0.96, v_pit]), 20),
                         SubEdge::new("armscye_lb", Curve2D::quad([chest_hw * 0.96, v_pit], [chest_hw * 0.86, v_pit + 0.095], [chest_hw * 0.92, v_sh - 0.020]), 12),
                     ],
                 )?,
-                top: v(
+                top: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("sh_r", Curve2D::line([-chest_hw * 0.92, v_sh - 0.020], [-neck_hw - 0.012, v_sh]), 10),
@@ -569,7 +553,7 @@ fn build_spacefarer_patterns<'a>(
                         SubEdge::new("sh_l", Curve2D::line([neck_hw + 0.012, v_sh], [chest_hw * 0.92, v_sh - 0.020]), 10),
                     ],
                 )?,
-                left: v(
+                left: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("side_r", Curve2D::quad([-hem_hw, 0.0], [-waist_hw, v_pit * 0.52], [-chest_hw * 0.96, v_pit]), 20),
@@ -585,7 +569,7 @@ fn build_spacefarer_patterns<'a>(
         let mut s_cf = SeamSpec::flat("jacket_cf_zip", "jacket_front_l", "cf_zip", "jacket_front_r", "cf_zip");
         s_cf.max_ease = 0.02;
         s_cf.topstitch_depth = Length::mm(1.2);
-        push(&mut ps.seams, s_cf)?;
+        patterns.push_seam(s_cf)?;
 
         for (name, pa, ea, pb, eb, rev) in [
             ("jacket_side_l", "jacket_front_l", "side_l", "jacket_back", "side_l", false),
@@ -597,20 +581,19 @@ fn build_spacefarer_patterns<'a>(
             s.reversed = rev;
             s.max_ease = 0.08;
             s.topstitch_depth = Length::mm(1.0);
-            push(&mut ps.seams, s)?;
+            patterns.push_seam(s)?;
         }
 
         // --- Structured Tailored Standing Field Collar (Forward-Leaning Neck Contour + Throat Ease!) ---
         let col_hw = 0.184;
         let col_h = 0.054;
-        push(
-            &mut ps.panels,
+        patterns.push_panel(
             PanelSpec {
                 name: "jacket_collar",
                 layer: 2,
                 fabric_idx: 0,
                 lining_fabric_idx: Some(3),
-                bottom: v(
+                bottom: PanelEdge::new(
                     alloc,
                     &[
                         SubEdge::new("c_neck_r", Curve2D::line([-col_hw, 0.0], [-col_hw * 0.54, 0.0]), 5),
@@ -618,8 +601,8 @@ fn build_spacefarer_patterns<'a>(
                         SubEdge::new("c_neck_l", Curve2D::line([col_hw * 0.54, 0.0], [col_hw, 0.0]), 5),
                     ],
                 )?,
-                right: v(alloc, &[SubEdge::new("c_end_l", Curve2D::quad([col_hw, 0.0], [col_hw * 0.97, col_h * 0.52], [col_hw * 0.91, col_h * 0.90]), 6)])?,
-                top: v(
+                right: PanelEdge::new(alloc, &[SubEdge::new("c_end_l", Curve2D::quad([col_hw, 0.0], [col_hw * 0.97, col_h * 0.52], [col_hw * 0.91, col_h * 0.90]), 6)])?,
+                top: PanelEdge::new(
                     alloc,
                     &[SubEdge::new(
                         "c_top",
@@ -627,7 +610,7 @@ fn build_spacefarer_patterns<'a>(
                         20,
                     )],
                 )?,
-                left: v(alloc, &[SubEdge::new("c_end_r", Curve2D::quad([-col_hw, 0.0], [-col_hw * 0.97, col_h * 0.52], [-col_hw * 0.91, col_h * 0.90]), 6)])?,
+                left: PanelEdge::new(alloc, &[SubEdge::new("c_end_r", Curve2D::quad([-col_hw, 0.0], [-col_hw * 0.97, col_h * 0.52], [-col_hw * 0.91, col_h * 0.90]), 6)])?,
                 wrap: Wrap3D::VerticalCylinder {
                     center_x: 0.0,
                     center_z: -0.024,
@@ -654,10 +637,10 @@ fn build_spacefarer_patterns<'a>(
             s.max_ease = 0.65;
             s.topstitch_depth = Length::mm(0.8);
             s.fold_angle_rad = 0.0;
-            push(&mut ps.seams, s)?;
+            patterns.push_seam(s)?;
         }
-        push(&mut ps.elastics, ElasticSpec { panel: "jacket_collar", edge: "c_top", rest_scale: 0.94 })?;
-        push(&mut ps.pins, PinSpec { panel: "jacket_collar", edge: "c_top", stiffness: 0.45, sewing_only: false })?;
+        patterns.push_elastic(ElasticSpec { panel: "jacket_collar", edge: "c_top", rest_scale: 0.94 })?;
+        patterns.push_pin(PinSpec { panel: "jacket_collar", edge: "c_top", stiffness: 0.45, sewing_only: false })?;
 
         // --- 2-Piece Contoured A-Pose Sleeves + Ballistic Cordura Cuffs ---
         // Extra +26 mm longitudinal slack above cuffs creates authentic forearm/elbow gathering folds!
@@ -700,33 +683,31 @@ fn build_spacefarer_patterns<'a>(
             let f_wrap = make_wrap(ang_f, 0.0, 0.090, 0.086, -0.088, -0.080);
             let b_wrap = make_wrap(ang_b, 0.0, 0.090, 0.086, -0.088, -0.080);
 
-            push(
-                &mut ps.panels,
+            patterns.push_panel(
                 PanelSpec {
                     name: sf_name,
                     layer: 2,
                     fabric_idx: 0,
                     lining_fabric_idx: None,
-                    bottom: v(alloc, &[SubEdge::new("cap", Curve2D::line([f_u_lo_cap, 0.0], [f_u_hi_cap, 0.0]), 12)])?,
-                    right: v(alloc, &[SubEdge::new("edge_hi", Curve2D::line([f_u_hi_cap, 0.0], [f_u_hi_cuff, body_len_2d]), 22)])?,
-                    top: v(alloc, &[SubEdge::new("wrist", Curve2D::line([f_u_lo_cuff, body_len_2d], [f_u_hi_cuff, body_len_2d]), 12)])?,
-                    left: v(alloc, &[SubEdge::new("edge_lo", Curve2D::line([f_u_lo_cap, 0.0], [f_u_lo_cuff, body_len_2d]), 22)])?,
+                    bottom: PanelEdge::new(alloc, &[SubEdge::new("cap", Curve2D::line([f_u_lo_cap, 0.0], [f_u_hi_cap, 0.0]), 12)])?,
+                    right: PanelEdge::new(alloc, &[SubEdge::new("edge_hi", Curve2D::line([f_u_hi_cap, 0.0], [f_u_hi_cuff, body_len_2d]), 22)])?,
+                    top: PanelEdge::new(alloc, &[SubEdge::new("wrist", Curve2D::line([f_u_lo_cuff, body_len_2d], [f_u_hi_cuff, body_len_2d]), 12)])?,
+                    left: PanelEdge::new(alloc, &[SubEdge::new("edge_lo", Curve2D::line([f_u_lo_cap, 0.0], [f_u_lo_cuff, body_len_2d]), 22)])?,
                     wrap: f_wrap,
                     flip_normal: false,
                     ..
                 },
             )?;
-            push(
-                &mut ps.panels,
+            patterns.push_panel(
                 PanelSpec {
                     name: sb_name,
                     layer: 2,
                     fabric_idx: 0,
                     lining_fabric_idx: None,
-                    bottom: v(alloc, &[SubEdge::new("cap", Curve2D::line([f_u_lo_cap, 0.0], [f_u_hi_cap, 0.0]), 12)])?,
-                    right: v(alloc, &[SubEdge::new("edge_hi", Curve2D::line([f_u_hi_cap, 0.0], [f_u_hi_cuff, body_len_2d]), 22)])?,
-                    top: v(alloc, &[SubEdge::new("wrist", Curve2D::line([f_u_lo_cuff, body_len_2d], [f_u_hi_cuff, body_len_2d]), 12)])?,
-                    left: v(alloc, &[SubEdge::new("edge_lo", Curve2D::line([f_u_lo_cap, 0.0], [f_u_lo_cuff, body_len_2d]), 22)])?,
+                    bottom: PanelEdge::new(alloc, &[SubEdge::new("cap", Curve2D::line([f_u_lo_cap, 0.0], [f_u_hi_cap, 0.0]), 12)])?,
+                    right: PanelEdge::new(alloc, &[SubEdge::new("edge_hi", Curve2D::line([f_u_hi_cap, 0.0], [f_u_hi_cuff, body_len_2d]), 22)])?,
+                    top: PanelEdge::new(alloc, &[SubEdge::new("wrist", Curve2D::line([f_u_lo_cuff, body_len_2d], [f_u_hi_cuff, body_len_2d]), 12)])?,
+                    left: PanelEdge::new(alloc, &[SubEdge::new("edge_lo", Curve2D::line([f_u_lo_cap, 0.0], [f_u_lo_cuff, body_len_2d]), 22)])?,
                     wrap: b_wrap,
                     flip_normal: false,
                     ..
@@ -737,33 +718,31 @@ fn build_spacefarer_patterns<'a>(
             let cuff_w_end = w_cuff * 0.84;
             let cf_wrap = make_wrap(ang_f, body_len_3d, 0.052, 0.050, -0.04, -0.04);
             let cb_wrap = make_wrap(ang_b, body_len_3d, 0.052, 0.050, -0.04, -0.04);
-            push(
-                &mut ps.panels,
+            patterns.push_panel(
                 PanelSpec {
                     name: cf_name,
                     layer: 2,
                     fabric_idx: 3,
                     lining_fabric_idx: Some(3),
-                    bottom: v(alloc, &[SubEdge::new("join", Curve2D::line([-w_cuff * 0.5, 0.0], [w_cuff * 0.5, 0.0]), 12)])?,
-                    right: v(alloc, &[SubEdge::new("edge_hi", Curve2D::line([w_cuff * 0.5, 0.0], [cuff_w_end * 0.5, cuff_len]), 5)])?,
-                    top: v(alloc, &[SubEdge::new("hem", Curve2D::line([-cuff_w_end * 0.5, cuff_len], [cuff_w_end * 0.5, cuff_len]), 12)])?,
-                    left: v(alloc, &[SubEdge::new("edge_lo", Curve2D::line([-w_cuff * 0.5, 0.0], [-cuff_w_end * 0.5, cuff_len]), 5)])?,
+                    bottom: PanelEdge::new(alloc, &[SubEdge::new("join", Curve2D::line([-w_cuff * 0.5, 0.0], [w_cuff * 0.5, 0.0]), 12)])?,
+                    right: PanelEdge::new(alloc, &[SubEdge::new("edge_hi", Curve2D::line([w_cuff * 0.5, 0.0], [cuff_w_end * 0.5, cuff_len]), 5)])?,
+                    top: PanelEdge::new(alloc, &[SubEdge::new("hem", Curve2D::line([-cuff_w_end * 0.5, cuff_len], [cuff_w_end * 0.5, cuff_len]), 12)])?,
+                    left: PanelEdge::new(alloc, &[SubEdge::new("edge_lo", Curve2D::line([-w_cuff * 0.5, 0.0], [-cuff_w_end * 0.5, cuff_len]), 5)])?,
                     wrap: cf_wrap,
                     flip_normal: false,
                     ..
                 },
             )?;
-            push(
-                &mut ps.panels,
+            patterns.push_panel(
                 PanelSpec {
                     name: cb_name,
                     layer: 2,
                     fabric_idx: 3,
                     lining_fabric_idx: Some(3),
-                    bottom: v(alloc, &[SubEdge::new("join", Curve2D::line([-w_cuff * 0.5, 0.0], [w_cuff * 0.5, 0.0]), 12)])?,
-                    right: v(alloc, &[SubEdge::new("edge_hi", Curve2D::line([w_cuff * 0.5, 0.0], [cuff_w_end * 0.5, cuff_len]), 5)])?,
-                    top: v(alloc, &[SubEdge::new("hem", Curve2D::line([-cuff_w_end * 0.5, cuff_len], [cuff_w_end * 0.5, cuff_len]), 12)])?,
-                    left: v(alloc, &[SubEdge::new("edge_lo", Curve2D::line([-w_cuff * 0.5, 0.0], [-cuff_w_end * 0.5, cuff_len]), 5)])?,
+                    bottom: PanelEdge::new(alloc, &[SubEdge::new("join", Curve2D::line([-w_cuff * 0.5, 0.0], [w_cuff * 0.5, 0.0]), 12)])?,
+                    right: PanelEdge::new(alloc, &[SubEdge::new("edge_hi", Curve2D::line([w_cuff * 0.5, 0.0], [cuff_w_end * 0.5, cuff_len]), 5)])?,
+                    top: PanelEdge::new(alloc, &[SubEdge::new("hem", Curve2D::line([-cuff_w_end * 0.5, cuff_len], [cuff_w_end * 0.5, cuff_len]), 12)])?,
+                    left: PanelEdge::new(alloc, &[SubEdge::new("edge_lo", Curve2D::line([-w_cuff * 0.5, 0.0], [-cuff_w_end * 0.5, cuff_len]), 5)])?,
                     wrap: cb_wrap,
                     flip_normal: false,
                     ..
@@ -772,15 +751,15 @@ fn build_spacefarer_patterns<'a>(
 
             let mut sl1 = SeamSpec::flat(if is_right { "sl_r_1" } else { "sl_l_1" }, sf_name, "edge_lo", sb_name, "edge_hi");
             sl1.max_ease = 0.04;
-            push(&mut ps.seams, sl1)?;
+            patterns.push_seam(sl1)?;
             let mut sl2 = SeamSpec::flat(if is_right { "sl_r_2" } else { "sl_l_2" }, sf_name, "edge_hi", sb_name, "edge_lo");
             sl2.max_ease = 0.04;
-            push(&mut ps.seams, sl2)?;
+            patterns.push_seam(sl2)?;
 
-            push(&mut ps.seams, SeamSpec::flat(if is_right { "cf_r_1" } else { "cf_l_1" }, cf_name, "edge_lo", cb_name, "edge_hi"))?;
-            push(&mut ps.seams, SeamSpec::flat(if is_right { "cf_r_2" } else { "cf_l_2" }, cf_name, "edge_hi", cb_name, "edge_lo"))?;
-            push(&mut ps.seams, SeamSpec::flat(if is_right { "cf_r_jf" } else { "cf_l_jf" }, sf_name, "wrist", cf_name, "join"))?;
-            push(&mut ps.seams, SeamSpec::flat(if is_right { "cf_r_jb" } else { "cf_l_jb" }, sb_name, "wrist", cb_name, "join"))?;
+            patterns.push_seam(SeamSpec::flat(if is_right { "cf_r_1" } else { "cf_l_1" }, cf_name, "edge_lo", cb_name, "edge_hi"))?;
+            patterns.push_seam(SeamSpec::flat(if is_right { "cf_r_2" } else { "cf_l_2" }, cf_name, "edge_hi", cb_name, "edge_lo"))?;
+            patterns.push_seam(SeamSpec::flat(if is_right { "cf_r_jf" } else { "cf_l_jf" }, sf_name, "wrist", cf_name, "join"))?;
+            patterns.push_seam(SeamSpec::flat(if is_right { "cf_r_jb" } else { "cf_l_jb" }, sb_name, "wrist", cb_name, "join"))?;
 
             let (front_torso, arm_f, arm_b, rev_f, rev_b) = if is_right {
                 ("jacket_front_r", "armscye_rf", "armscye_rb", false, true)
@@ -791,22 +770,21 @@ fn build_spacefarer_patterns<'a>(
             sc_f.reversed = rev_f;
             sc_f.max_ease = 0.25;
             sc_f.topstitch_depth = Length::mm(1.0);
-            push(&mut ps.seams, sc_f)?;
+            patterns.push_seam(sc_f)?;
 
             let mut sc_b = SeamSpec::flat(if is_right { "arm_rb" } else { "arm_lb" }, "jacket_back", arm_b, sb_name, "cap");
             sc_b.reversed = rev_b;
             sc_b.max_ease = 0.25;
             sc_b.topstitch_depth = Length::mm(1.0);
-            push(&mut ps.seams, sc_b)?;
+            patterns.push_seam(sc_b)?;
 
-            push(&mut ps.elastics, ElasticSpec { panel: cf_name, edge: "hem", rest_scale: 0.88 })?;
-            push(&mut ps.elastics, ElasticSpec { panel: cb_name, edge: "hem", rest_scale: 0.88 })?;
-            push(&mut ps.pins, PinSpec { panel: cf_name, edge: "hem", stiffness: 0.35, sewing_only: true })?;
-            push(&mut ps.pins, PinSpec { panel: cb_name, edge: "hem", stiffness: 0.35, sewing_only: true })?;
+            patterns.push_elastic(ElasticSpec { panel: cf_name, edge: "hem", rest_scale: 0.88 })?;
+            patterns.push_elastic(ElasticSpec { panel: cb_name, edge: "hem", rest_scale: 0.88 })?;
+            patterns.push_pin(PinSpec { panel: cf_name, edge: "hem", stiffness: 0.35, sewing_only: true })?;
+            patterns.push_pin(PinSpec { panel: cb_name, edge: "hem", stiffness: 0.35, sewing_only: true })?;
 
             // Crisp flat-stitched Cordura elbow reinforcement patch on BOTH back sleeves!
-            push(
-                &mut ps.patches,
+            patterns.push_patch(
                 SurfacePatchSpec {
                     name: if is_right { "elbow_r" } else { "elbow_l" },
                     panel: sb_name,
@@ -827,8 +805,7 @@ fn build_spacefarer_patterns<'a>(
 
             // Sleek Cordura upper-sleeve utility / pen pocket on left bicep (`sleeve_l_f`)!
             if !is_right {
-                push(
-                    &mut ps.patches,
+                patterns.push_patch(
                     SurfacePatchSpec {
                         name: "sleeve_util_pkt_l",
                         panel: sf_name,
@@ -846,8 +823,7 @@ fn build_spacefarer_patterns<'a>(
                         box_pleat: true,
                     },
                 )?;
-                push(
-                    &mut ps.hardware,
+                patterns.push_hardware(
                     HardwareMount {
                         name: "sleeve_pkt_snap_l",
                         panel: sf_name,
@@ -867,8 +843,7 @@ fn build_spacefarer_patterns<'a>(
             ("jacket_front_l", 0.25, 0.68, 0.31, "epaulette_l", "epaulette_snap_l"),
             ("jacket_front_r", 0.32, 0.75, 0.69, "epaulette_r", "epaulette_snap_r"),
         ] {
-            push(
-                &mut ps.patches,
+            patterns.push_patch(
                 SurfacePatchSpec {
                     name: nm_p,
                     panel,
@@ -886,8 +861,7 @@ fn build_spacefarer_patterns<'a>(
                     box_pleat: false,
                 },
             )?;
-            push(
-                &mut ps.hardware,
+            patterns.push_hardware(
                 HardwareMount {
                     name: nm_s,
                     panel,
@@ -901,8 +875,7 @@ fn build_spacefarer_patterns<'a>(
         }
 
         // --- Architectural Field Jacket Details (Crisp Box-Pleat Pockets, Detached Flaps, Placket) ---
-        push(
-            &mut ps.patches,
+        patterns.push_patch(
             SurfacePatchSpec {
                 name: "storm_placket",
                 panel: "jacket_front_r",
@@ -922,8 +895,7 @@ fn build_spacefarer_patterns<'a>(
         )?;
         // Flexible molded dark aerospace zipper teeth tape running cleanly along `jacket_front_l::cf_zip`
         // (deforms smoothly with the spine & waist, tucked right against the Cordura storm placket!).
-        push(
-            &mut ps.patches,
+        patterns.push_patch(
             SurfacePatchSpec {
                 name: "main_zipper_tape",
                 panel: "jacket_front_l",
@@ -947,8 +919,7 @@ fn build_spacefarer_patterns<'a>(
             ("placket_snap_2", 0.54),
             ("placket_snap_3", 0.75),
         ] {
-            push(
-                &mut ps.hardware,
+            patterns.push_hardware(
                 HardwareMount {
                     name,
                     panel: "jacket_front_r",
@@ -960,8 +931,7 @@ fn build_spacefarer_patterns<'a>(
                 },
             )?;
         }
-        push(
-            &mut ps.hardware,
+        patterns.push_hardware(
             HardwareMount {
                 name: "main_zipper_pull",
                 panel: "jacket_front_r",
@@ -980,8 +950,7 @@ fn build_spacefarer_patterns<'a>(
             (false, "jacket_front_l", 0.26, 0.80, 0.53, "hip_pkt_l", "hip_snap_l"),
             (false, "jacket_front_r", 0.20, 0.74, 0.47, "hip_pkt_r", "hip_snap_r"),
         ] {
-            push(
-                &mut ps.patches,
+            patterns.push_patch(
                 SurfacePatchSpec {
                     name: nm_p,
                     panel,
@@ -999,8 +968,7 @@ fn build_spacefarer_patterns<'a>(
                     box_pleat: true,
                 },
             )?;
-            push(
-                &mut ps.hardware,
+            patterns.push_hardware(
                 HardwareMount {
                     name: nm_s,
                     panel,
@@ -1015,8 +983,7 @@ fn build_spacefarer_patterns<'a>(
 
         // Flat-stitched Cordura back shoulder yoke (kept strictly across scapulae, well inside the
         // armscye hinge so extreme rifle-aim deltoid rotation never lifts a corner into silhouette!).
-        push(
-            &mut ps.patches,
+        patterns.push_patch(
             SurfacePatchSpec {
                 name: "back_yoke",
                 panel: "jacket_back",
@@ -1039,17 +1006,16 @@ fn build_spacefarer_patterns<'a>(
         // cinch strap stitched directly onto `jacket_back` at left & right vertical bar-tack seams!
         let tab_hw = 0.154; // proud tailored military cinch arc across s=0.27..0.73 strictly outside jacket_back!
         let tab_h = 0.042;
-        push(
-            &mut ps.panels,
+        patterns.push_panel(
             PanelSpec {
                 name: "back_cinch_tab",
                 layer: 2,
                 fabric_idx: 3,
                 lining_fabric_idx: Some(3),
-                bottom: v(alloc, &[SubEdge::new("tab_bot", Curve2D::line([-tab_hw, 0.0], [tab_hw, 0.0]), 12)])?,
-                right: v(alloc, &[SubEdge::new("tab_r", Curve2D::line([tab_hw, 0.0], [tab_hw, tab_h]), 3)])?,
-                top: v(alloc, &[SubEdge::new("tab_top", Curve2D::line([-tab_hw, tab_h], [tab_hw, tab_h]), 12)])?,
-                left: v(alloc, &[SubEdge::new("tab_l", Curve2D::line([-tab_hw, 0.0], [-tab_hw, tab_h]), 3)])?,
+                bottom: PanelEdge::new(alloc, &[SubEdge::new("tab_bot", Curve2D::line([-tab_hw, 0.0], [tab_hw, 0.0]), 12)])?,
+                right: PanelEdge::new(alloc, &[SubEdge::new("tab_r", Curve2D::line([tab_hw, 0.0], [tab_hw, tab_h]), 3)])?,
+                top: PanelEdge::new(alloc, &[SubEdge::new("tab_top", Curve2D::line([-tab_hw, tab_h], [tab_hw, tab_h]), 12)])?,
+                left: PanelEdge::new(alloc, &[SubEdge::new("tab_l", Curve2D::line([-tab_hw, 0.0], [-tab_hw, tab_h]), 3)])?,
                 wrap: Wrap3D::VerticalCylinder {
                     center_x: 0.0,
                     center_z: 0.014,
@@ -1066,8 +1032,7 @@ fn build_spacefarer_patterns<'a>(
                 ..
             },
         )?;
-        push(
-            &mut ps.internal_seams,
+        patterns.push_internal_seam(
             InternalSeamSpec {
                 name: "cinch_tack_l",
                 sub_panel: "back_cinch_tab",
@@ -1083,8 +1048,7 @@ fn build_spacefarer_patterns<'a>(
                 topstitch_depth: Length::mm(1.0),
             },
         )?;
-        push(
-            &mut ps.internal_seams,
+        patterns.push_internal_seam(
             InternalSeamSpec {
                 name: "cinch_tack_r",
                 sub_panel: "back_cinch_tab",
@@ -1102,7 +1066,7 @@ fn build_spacefarer_patterns<'a>(
         )?;
     }
 
-    Ok(ps)
+    Ok(patterns)
 }
 
 fn main() -> Result<(), String> {
@@ -1133,8 +1097,8 @@ fn main() -> Result<(), String> {
         .map_err(|error| format!("merge full mannequin: {error:?}"))?;
     let boots_glb = read_glb_skeleton_mesh(&boots_bytes, None, alloc, alloc)
         .map_err(|error| format!("parse boots: {error:?}"))?;
-    read_glb_skeleton_mesh(&wrist_bytes, None, alloc, alloc)
-        .map_err(|error| format!("parse wrist_unit: {error:?}"))?;
+    drop(read_glb_skeleton_mesh(&wrist_bytes, None, alloc, alloc)
+        .map_err(|error| format!("parse wrist_unit: {error:?}"))?);
 
     // 1. Pose COMPLETE head-to-toe MetaHuman (`body + head`) into relaxed A-POSE!
     let arm_drop_rad = 0.60;
@@ -1172,8 +1136,8 @@ fn main() -> Result<(), String> {
     // 2. Measure BodySloper & build COMPLETE head-to-toe BVH colliders directly from the unified
     //    `full_mannequin` (`body + head`) so neck, trapezius, collarbone, and body share one exact
     //    skinned geometry & 57-joint weight field!
-    let full_body_pos = &posed.positions;
-    let full_body_tris = &full_mannequin.triangles;
+    let full_body_pos = posed.get().positions.as_slice();
+    let full_body_tris = full_mannequin.get().triangles.as_slice();
 
     let sloper = BodySloper::measure(full_body_pos, l_sleeve_start, l_hand, r_sleeve_start, r_hand, alloc)
         .map_err(|error| format!("measure sloper: {error:?}"))?;
@@ -1197,11 +1161,11 @@ fn main() -> Result<(), String> {
     )
     .map_err(|error| format!("build patterns: {error:?}"))?;
     match seam_ease_check(&patterns) {
-        Ok(()) => println!("[PASS] seam_ease_check: all {} seams matched within ease tolerances!", patterns.seams.len()),
+        Ok(()) => println!("[PASS] seam_ease_check: all {} seams matched within ease tolerances!", patterns.get().seams.len()),
         Err(f) => return Err(format!("[FAIL] seam_ease_check: {f:?}")),
     }
     let svg = export_pattern_svg(&patterns, alloc).map_err(|error| format!("svg: {error:?}"))?;
-    std::fs::write(output.join("blaze-cloth-pattern.svg"), &svg[..])
+    std::fs::write(output.join("blaze-cloth-pattern.svg"), svg.as_slice())
         .map_err(|error| format!("write pattern svg: {error:?}"))?;
 
     // 4. Build complete head-to-toe A-pose BVH colliders directly from the unified `full_mannequin`!
@@ -1209,7 +1173,7 @@ fn main() -> Result<(), String> {
         .map_err(|error| format!("full raw bvh: {error:?}"))?;
     let body_modesty_col = MeshCollider::build(full_body_pos, full_body_tris, true, alloc)
         .map_err(|error| format!("modesty bvh: {error:?}"))?;
-    let boots_col = MeshCollider::build_open_sheet(&boots_glb.positions, &boots_glb.triangles, alloc)
+    let boots_col = MeshCollider::build_open_sheet(&boots_glb.get().positions, &boots_glb.get().triangles, alloc)
         .map_err(|error| format!("boots bvh: {error:?}"))?;
 
     let mut cad_scratch = Scratch::new(alloc);
@@ -1240,7 +1204,7 @@ fn main() -> Result<(), String> {
     );
     assembled.append_draped_layer(&shirt_cloth, &patterns, 1, alloc)
         .map_err(|error| format!("append 0: {error:?}"))?;
-    let shirt_col = MeshCollider::build_open_sheet(&shirt_cloth.pos, &shirt_cloth.triangles, alloc)
+    let shirt_col = MeshCollider::build_open_sheet(&shirt_cloth.get().pos, &shirt_cloth.get().triangles, alloc)
         .map_err(|error| format!("shirt bvh: {error:?}"))?;
 
     // ==================== LAYER 1: 4-PANEL CARGO TROUSERS ====================
@@ -1284,7 +1248,7 @@ fn main() -> Result<(), String> {
     );
     assembled.append_draped_layer(&trouser_cloth, &patterns, 2, alloc)
         .map_err(|error| format!("append 1: {error:?}"))?;
-    let trouser_col = MeshCollider::build_open_sheet(&trouser_cloth.pos, &trouser_cloth.triangles, alloc)
+    let trouser_col = MeshCollider::build_open_sheet(&trouser_cloth.get().pos, &trouser_cloth.get().triangles, alloc)
         .map_err(|error| format!("trouser bvh: {error:?}"))?;
 
     // ==================== LAYER 2: A-POSE FIELD JACKET (Conformed + CAD Co-Sim!) ====================
@@ -1303,11 +1267,15 @@ fn main() -> Result<(), String> {
     }
     seam_alignment_check(&jacket_cloth, &patterns).map_err(|error| format!("layer 2 seam alignment: {error:?}"))?;
     // Print any seam whose initial 3D gap exceeds 45 mm so every seam is verified tight!
-    for (si, seam) in patterns.seams.iter().enumerate() {
+    let jacket = jacket_cloth.get();
+    for (si, seam) in patterns.get().seams.iter().enumerate() {
+        let seam_index = u32::try_from(si).map_err(|error| format!("seam index {si}: {error}"))?;
         let mut max_g = 0.0f64;
-        for pair in jacket_cloth.seam_pairs.iter() {
-            if pair.seam_idx as usize == si {
-                max_g = max_g.max((jacket_cloth.init_pos[pair.a as usize] - jacket_cloth.init_pos[pair.b as usize]).length());
+        for pair in jacket.seam_pairs.iter() {
+            if pair.seam_idx == seam_index {
+                let a = vertex(&jacket.init_pos, pair.a)?;
+                let b = vertex(&jacket.init_pos, pair.b)?;
+                max_g = max_g.max((a - b).length());
             }
         }
         if max_g > 0.045 {
@@ -1320,7 +1288,8 @@ fn main() -> Result<(), String> {
     let chest_x = sl_chest.cx - 0.085;
     let chest_z = sl_chest.cz - sl_chest.rz - 0.010;
     // Length::m stores signed nanometres. Reject non-finite or out-of-range shifts.
-    if !(chest_x.abs() * 1e9 < i64::MAX as f64 && chest_z.abs() * 1e9 < i64::MAX as f64) {
+    let grid_limit_nm = 2.0_f64.powi(63);
+    if !(chest_x.abs() * 1e9 < grid_limit_nm && chest_z.abs() * 1e9 < grid_limit_nm) {
         return Err("chest plate placement exceeds the nanometre grid".into());
     }
     let chest_plate_tape = build_chest_beacon_tape_at(
@@ -1375,14 +1344,15 @@ fn main() -> Result<(), String> {
     // Compile & mesh exact two-tone CSG aerospace hardware (`mat_dark` = 6 matte polymer/anodized
     // housing + `mat_metal` = 5 brushed titanium bezels, antennas, lock bars & grip ridges)!
     let t_cad = Instant::now();
-    let before_hardware = assembled.triangles.len();
+    let before_hardware = assembled.get().triangles.len();
     {
         // 1. Two-Tone Tactical Cobra Belt Buckle on front waist belt (`leg_r_front`).
-        if let Some(p_belt) = trouser_cloth.panels.iter().find(|p| p.name == "leg_r_front") {
+        if let Some(p_belt) = trouser_cloth.get().panels.iter().find(|p| p.name == "leg_r_front") {
             let (pos, nrm, tu, tv) = sample_panel_frame(&trouser_cloth, p_belt, 0.03, 0.964);
+            let [width, height, _] = COBRA_BUCKLE_DEFAULT;
             let (frame_dark, lock_metal) = build_cobra_buckle_dual_tapes(
-                COBRA_BUCKLE_DEFAULT[0],
-                COBRA_BUCKLE_DEFAULT[1],
+                width,
+                height,
                 Length::mm(7.5),
                 alloc,
                 alloc,
@@ -1416,7 +1386,7 @@ fn main() -> Result<(), String> {
             .map_err(|error| format!("mesh cobra titanium lock: {error:?}"))?;
         }
         // 2. Two-Tone Spacefarer Chest Comms / Telemetry Beacon on upper-left chest (`jacket_front_l`).
-        if let Some(p_chest) = jacket_cloth.panels.iter().find(|p| p.name == "jacket_front_l") {
+        if let Some(p_chest) = jacket_cloth.get().panels.iter().find(|p| p.name == "jacket_front_l") {
             let (pos, nrm, tu, tv) = sample_panel_frame(&jacket_cloth, p_chest, 0.56, 0.775);
             let (housing_dark, accent_metal) = build_chest_beacon_dual_tapes(
                 Length::mm(34.0),
@@ -1454,14 +1424,15 @@ fn main() -> Result<(), String> {
             .map_err(|error| format!("mesh beacon titanium accents: {error:?}"))?;
         }
         // 3. Two-Tone Collar Magnetic Clasp on right standing collar throat band (`jacket_collar`).
-        if let Some(p_col) = jacket_cloth.panels.iter().find(|p| p.name == "jacket_collar") {
+        if let Some(p_col) = jacket_cloth.get().panels.iter().find(|p| p.name == "jacket_collar") {
             let (pos, nrm, tu, tv) = sample_panel_frame(&jacket_cloth, p_col, 0.11, 0.36);
             let tv_lvl = (Vec3::new(0.0, 1.0, 0.0) - nrm * nrm.y).normalized().unwrap_or(tv);
             let tu_lvl = tv_lvl.cross(nrm).normalized().unwrap_or(tu);
+            let [width, height, thickness] = COLLAR_CLASP_DEFAULT;
             let (bar_dark, ridges_metal) = build_collar_clasp_dual_tapes(
-                COLLAR_CLASP_DEFAULT[0],
-                COLLAR_CLASP_DEFAULT[1],
-                COLLAR_CLASP_DEFAULT[2],
+                width,
+                height,
+                thickness,
                 alloc,
                 alloc,
             )
@@ -1494,41 +1465,12 @@ fn main() -> Result<(), String> {
             .map_err(|error| format!("mesh collar clasp titanium ridges: {error:?}"))?;
         }
     }
-    let cad_tris = assembled.triangles.len() - before_hardware;
+    let cad_tris = assembled.get().triangles.len() - before_hardware;
     println!("Two-Tone Blaze-CAD Hardware (Cobra Buckle + Chest Beacon + Collar Clasp): {} tris ({:.0} ms)", cad_tris, t_cad.elapsed().as_secs_f64() * 1e3);
 
     // Cull hidden lower/shoulder undershirt faces AND any undershirt vertex climbing above the
     // collarbone neck line (`Y > 1.468`) so the sunlit MetaHuman neck & throat show cleanly!
-    let before_cull = assembled.triangles.len();
-    cull_occluded_inner_layer(&mut assembled, 0, 1.305, -1.0, 0.095);
-    // Keep undershirt strictly below collarbone neck height (`Y <= 1.468`) for a crisp crewneck!
-    {
-        let mut w = 0usize;
-        for r in 0..assembled.triangles.len() {
-            let tri = assembled.triangles[r];
-            let keep = if assembled.tri_layer[r] == 0 {
-                let my = assembled.positions[tri[0] as usize]
-                    .y
-                    .max(assembled.positions[tri[1] as usize].y)
-                    .max(assembled.positions[tri[2] as usize].y);
-                my <= 1.468
-            } else {
-                true
-            };
-            if keep {
-                assembled.triangles[w] = tri;
-                assembled.tri_fabric[w] = assembled.tri_fabric[r];
-                assembled.tri_layer[w] = assembled.tri_layer[r];
-                assembled.tri_panel[w] = assembled.tri_panel[r];
-                w += 1;
-            }
-        }
-        assembled.triangles.truncate(w);
-        assembled.tri_fabric.truncate(w);
-        assembled.tri_layer.truncate(w);
-        assembled.tri_panel.truncate(w);
-    }
-    let culled = before_cull - assembled.triangles.len();
+    let culled = cull_occluded_inner_layer(&mut assembled, 0, 1.305, -1.0, 0.095, 1.468);
     assembled.recompute_smooth_normals();
 
     // 5. Apply 1 pass of Crease-Preserving Loop Subdivision + Curvature Wear/Micro-AO Baking!
@@ -1544,8 +1486,8 @@ fn main() -> Result<(), String> {
     }
     println!(
         "Crease-Preserving Loop Subdiv + COLOR_0 Curvature Bake: {} -> {} tris (culled {} shirt tris) in {:.0} ms",
-        assembled.triangles.len(),
-        refined.triangles.len(),
+        assembled.get().triangles.len(),
+        refined.get().triangles.len(),
         culled,
         t_sub.elapsed().as_secs_f64() * 1e3
     );
@@ -1568,17 +1510,21 @@ fn main() -> Result<(), String> {
     }
 
     // Combine A-pose unified body+head (hiding occluded lower crotch tris just like ASTRA's importer)!
-    let mut preview_body_tris = Vec::new_in(alloc);
-    let body_tri_count = body_glb.triangles.len();
-    for (ti, &t) in full_mannequin.triangles.iter().enumerate() {
+    let mut preview_body_tris = LinearGuard::new(cap::Vec::<[u32; 3]>::new(), move |tris| tris.drop_with(alloc));
+    let body_tri_count = body_glb.get().triangles.len();
+    for (ti, &t) in full_body_tris.iter().enumerate() {
         if ti < body_tri_count {
-            let c = (posed.positions[t[0] as usize] + posed.positions[t[1] as usize] + posed.positions[t[2] as usize])
+            let [a, b, c] = t;
+            let center = (vertex(full_body_pos, a)? + vertex(full_body_pos, b)? + vertex(full_body_pos, c)?)
                 * (1.0 / 3.0);
-            if c.x.abs() < 0.08 && c.y > 0.72 && c.y < 0.98 && c.z < -0.08 {
+            if center.x.abs() < 0.08 && center.y > 0.72 && center.y < 0.98 && center.z < -0.08 {
                 continue;
             }
         }
-        push(&mut preview_body_tris, t).map_err(|error| format!("collect preview triangles: {error:?}"))?;
+        with alloc = alloc {
+            preview_body_tris.try_push(t)
+                .map_err(|error| format!("collect preview triangles: {:?}", error.why))?;
+        };
     }
 
     let t_pic = Instant::now();
@@ -1590,11 +1536,11 @@ fn main() -> Result<(), String> {
     ] {
         let png = render_studio_preview_png(
             full_body_pos,
-            &preview_body_tris,
-            &boots_glb.positions,
-            &boots_glb.triangles,
+            preview_body_tris.as_slice(),
+            &boots_glb.get().positions,
+            &boots_glb.get().triangles,
             &refined,
-            &patterns.fabrics,
+            &patterns.get().fabrics,
             angle,
             640,
             960,
@@ -1602,8 +1548,9 @@ fn main() -> Result<(), String> {
             alloc,
         )
         .map_err(|error| format!("render preview: {error:?}"))?;
-        std::fs::write(output.join(path), &png[..]).map_err(|error| format!("write {path}: {error}"))?;
+        std::fs::write(output.join(path), png.as_slice()).map_err(|error| format!("write {path}: {error}"))?;
     }
+    drop(preview_body_tris);
     println!("Rendered 4 A-pose studio previews (640x960) in {:.1} s", t_pic.elapsed().as_secs_f64());
 
     // 7. Exact inverse-LBS unskin back to T-pose bind pose + Multi-Pose Corrective PSD Morph Targets!
@@ -1684,21 +1631,22 @@ fn main() -> Result<(), String> {
     ];
     let glb_bytes = write_skinned_glb_with_morphs(
         &bind_garment,
-        &patterns.fabrics,
-        &body_glb.joints,
-        &weights.joints_0,
-        &weights.weights_0,
+        &patterns.get().fabrics,
+        &body_glb.get().joints,
+        &weights.get().joints_0,
+        &weights.get().weights_0,
         &morphs,
         alloc,
         alloc,
     )
     .map_err(|error| format!("write skinned glb with morphs: {error:?}"))?;
     let out_glb = output.join("sewn_outfit.glb");
-    std::fs::write(&out_glb, &glb_bytes[..]).map_err(|error| format!("save sewn_outfit.glb: {error:?}"))?;
+    let glb_size = u32::try_from(glb_bytes.len()).map_err(|error| format!("GLB length: {error}"))?;
+    std::fs::write(&out_glb, glb_bytes.as_slice()).map_err(|error| format!("save sewn_outfit.glb: {error:?}"))?;
     println!(
         "Exported inverse-skinned bind glTF 2.0 (COLOR_0 + 2 PSD morphs) -> {} ({:.1} KiB) | Total elapsed: {:.1} s",
         out_glb.display(),
-        glb_bytes.len() as f64 / 1024.0,
+        f64::from(glb_size) / 1024.0,
         t_start.elapsed().as_secs_f64()
     );
     Ok(())

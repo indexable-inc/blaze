@@ -31,26 +31,27 @@ pub fn subdivide_cloth_loop<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<GarmentMesh<'a>, ClothError> {
-    let n_verts = mesh.positions.len();
-    let n_tris = mesh.triangles.len();
+    let geometry = mesh.get();
+    let n_verts = geometry.positions.len();
+    let n_tris = geometry.triangles.len();
     if !mesh.valid_topology()
-        || mesh.normals.len() != n_verts
-        || mesh.uvs.len() != n_verts
-        || mesh.rigid_anchor.len() != n_verts
-        || (!mesh.rest_pos_m.is_empty() && mesh.rest_pos_m.len() != n_verts)
-        || (!mesh.colors.is_empty() && mesh.colors.len() != n_verts)
-        || mesh.tri_layer.len() != n_tris
-        || mesh.tri_fabric.len() != n_tris
-        || ((!mesh.panels.is_empty() || !mesh.tri_panel.is_empty()) && !mesh.valid_panel_assignments())
+        || geometry.normals.len() != n_verts
+        || geometry.uvs.len() != n_verts
+        || geometry.rigid_anchor.len() != n_verts
+        || (!geometry.rest_pos_m.is_empty() && geometry.rest_pos_m.len() != n_verts)
+        || (!geometry.colors.is_empty() && geometry.colors.len() != n_verts)
+        || geometry.tri_layer.len() != n_tris
+        || geometry.tri_fabric.len() != n_tris
+        || ((!geometry.panels.is_empty() || !geometry.tri_panel.is_empty()) && !mesh.valid_panel_assignments())
     {
         return Err(ClothError::Invalid("Loop subdivision mesh topology or attribute counts"));
     }
     // Leave headroom for the squared norm of a sum of up to u32::MAX face cross products.
     if !crease_cos_threshold.is_finite()
-        || mesh.positions.iter().any(|&p| !(p.dot(p) <= 1e140))
-        || mesh.normals.iter().any(|&n| !n.dot(n).is_finite())
-        || mesh.rigid_anchor.iter().flatten().any(|&p| !p.dot(p).is_finite())
-        || mesh.uvs.iter().chain(mesh.rest_pos_m.iter()).any(|&uv| !uv.dot(uv).is_finite())
+        || geometry.positions.iter().any(|&p| !(p.dot(p) <= 1e140))
+        || geometry.normals.iter().any(|&n| !n.dot(n).is_finite())
+        || geometry.rigid_anchor.iter().flatten().any(|&p| !p.dot(p).is_finite())
+        || geometry.uvs.iter().chain(geometry.rest_pos_m.iter()).any(|&uv| !uv.dot(uv).is_finite())
     {
         return Err(ClothError::Invalid("Loop subdivision geometry or crease threshold"));
     }
@@ -61,10 +62,10 @@ pub fn subdivide_cloth_loop<'a>(
 
     // 1. Precompute face unit normals.
     let mut face_nrm = Scratch::new(scratch);
-    for &[a, b, c] in mesh.triangles.iter() {
-        let pa = at(&mesh.positions, idx(a))?;
-        let pb = at(&mesh.positions, idx(b))?;
-        let pc = at(&mesh.positions, idx(c))?;
+    for &[a, b, c] in geometry.triangles.iter() {
+        let pa = at(&geometry.positions, idx(a))?;
+        let pb = at(&geometry.positions, idx(b))?;
+        let pc = at(&geometry.positions, idx(c))?;
         let n = (pb - pa).cross(pc - pa).normalized().unwrap_or(Vec3::new(0.0, 0.0, -1.0));
         push(&mut face_nrm, n)?;
     }
@@ -86,8 +87,8 @@ pub fn subdivide_cloth_loop<'a>(
     }
     let mut half_edges = Scratch::new(scratch);
     let mut out_count = 0usize;
-    for (ti, &tri) in mesh.triangles.iter().enumerate() {
-        let cloth = at(&mesh.tri_layer, ti)? <= max_cloth_layer;
+    for (ti, &tri) in geometry.triangles.iter().enumerate() {
+        let cloth = at(&geometry.tri_layer, ti)? <= max_cloth_layer;
         if cloth && collapsed(tri) {
             continue;
         }
@@ -100,7 +101,7 @@ pub fn subdivide_cloth_loop<'a>(
             continue;
         }
         let [a, b, c] = tri;
-        let fab = at(&mesh.tri_fabric, ti)?;
+        let fab = at(&geometry.tri_fabric, ti)?;
         for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
             let ru = mesh.weld_of(u);
             let rv = mesh.weld_of(v);
@@ -138,17 +139,17 @@ pub fn subdivide_cloth_loop<'a>(
     }
 
     let mut out = GarmentMesh::new(alloc);
-    out.triangles.try_reserve_exact(out_count)?;
-    with alloc = alloc { out.columns_mut().panels.try_extend_from_slice(&mesh.panels)? };
+    out.reserve_triangles(out_count, !geometry.tri_panel.is_empty())?;
+    with alloc = alloc { out.columns_mut().panels.try_extend_from_slice(&geometry.panels)? };
     // Copy original vertices first (even vertices will be updated on welded roots & synced).
     for i in 0..n_verts {
         let r = mesh.weld_of(crate::checked_int::<u32, _>(i, ClothError::Invalid("Loop vertex index"))?);
-        let uv = at(&mesh.uvs, i)?;
-        let rp = mesh.rest_pos_m.get(i).copied().unwrap_or(uv);
+        let uv = at(&geometry.uvs, i)?;
+        let rp = geometry.rest_pos_m.get(i).copied().unwrap_or(uv);
         out.append_vertex(
-            at(&mesh.positions, idx(r))?, at(&mesh.normals, idx(r))?,
+            at(&geometry.positions, idx(r))?, at(&geometry.normals, idx(r))?,
             (uv, rp),
-            mesh.colors.get(i).copied().unwrap_or([0, 255, 0, 128]), at(&mesh.rigid_anchor, i)?, r,
+            geometry.colors.get(i).copied().unwrap_or([0, 255, 0, 128]), at(&geometry.rigid_anchor, i)?, r,
         )?;
     }
 
@@ -162,10 +163,10 @@ pub fn subdivide_cloth_loop<'a>(
         *at_mut(is_cloth_root.as_mut_slice(), r_lo)? = true;
         *at_mut(is_cloth_root.as_mut_slice(), r_hi)? = true;
 
-        let p_lo = at(&mesh.positions, r_lo)?;
-        let p_hi = at(&mesh.positions, r_hi)?;
-        let n_lo = at(&mesh.normals, r_lo)?;
-        let n_mid = (n_lo + at(&mesh.normals, r_hi)?).normalized().unwrap_or(n_lo);
+        let p_lo = at(&geometry.positions, r_lo)?;
+        let p_hi = at(&geometry.positions, r_hi)?;
+        let n_lo = at(&geometry.normals, r_lo)?;
+        let n_mid = (n_lo + at(&geometry.normals, r_hi)?).normalized().unwrap_or(n_lo);
 
         // Only a pair of faces with matching material and sufficiently close normals can be smooth.
         let smooth_opposites = if let [left, right] = group {
@@ -176,8 +177,8 @@ pub fn subdivide_cloth_loop<'a>(
         };
 
         let mid_pos = if let Some((a, b)) = smooth_opposites {
-            let p_opp0 = at(&mesh.positions, idx(a))?;
-            let p_opp1 = at(&mesh.positions, idx(b))?;
+            let p_opp0 = at(&geometry.positions, idx(a))?;
+            let p_opp1 = at(&geometry.positions, idx(b))?;
             (p_lo + p_hi) * 0.375 + (p_opp0 + p_opp1) * 0.125
         } else {
             (p_lo + p_hi) * 0.5
@@ -207,23 +208,23 @@ pub fn subdivide_cloth_loop<'a>(
             previous = Some(key);
             let rlo = idx(es.raw_lo);
             let rhi = idx(es.raw_hi);
-            let uv_lo = at(&mesh.uvs, rlo)?;
-            let uv_hi = at(&mesh.uvs, rhi)?;
+            let uv_lo = at(&geometry.uvs, rlo)?;
+            let uv_hi = at(&geometry.uvs, rhi)?;
             let uv_mid = (uv_lo + uv_hi) * 0.5;
-            let rest_lo = mesh.rest_pos_m.get(rlo).copied().unwrap_or(uv_lo);
-            let rest_hi = mesh.rest_pos_m.get(rhi).copied().unwrap_or(uv_hi);
+            let rest_lo = geometry.rest_pos_m.get(rlo).copied().unwrap_or(uv_lo);
+            let rest_hi = geometry.rest_pos_m.get(rhi).copied().unwrap_or(uv_hi);
             let rest_mid = (rest_lo + rest_hi) * 0.5;
-            let c_lo = mesh.colors.get(rlo).copied().unwrap_or([0, 255, 0, 128]);
-            let c_hi = mesh.colors.get(rhi).copied().unwrap_or([0, 255, 0, 128]);
+            let c_lo = geometry.colors.get(rlo).copied().unwrap_or([0, 255, 0, 128]);
+            let c_hi = geometry.colors.get(rhi).copied().unwrap_or([0, 255, 0, 128]);
             let mut c_mid = [0; 4];
             for ((dst, a), b) in c_mid.iter_mut().zip(c_lo).zip(c_hi) {
                 // Floor of the average without overflowing the byte sum.
                 *dst = (a & b) + ((a ^ b) >> 1);
             }
-            if out.positions.len() >= crate::MAX_ELEMENTS {
+            if out.get().positions.len() >= crate::MAX_ELEMENTS {
                 return Err(ClothError::Invalid("Loop midpoint vertex count"));
             }
-            let mid_vert = crate::checked_int::<u32, _>(out.positions.len(), ClothError::Invalid("Loop midpoint index"))?;
+            let mid_vert = crate::checked_int::<u32, _>(out.get().positions.len(), ClothError::Invalid("Loop midpoint index"))?;
             if canon_mid_vert == u32::MAX {
                 canon_mid_vert = mid_vert;
             }
@@ -236,11 +237,11 @@ pub fn subdivide_cloth_loop<'a>(
     // 4. Update even (original) cloth vertices on canonical welded roots using Loop smooth /
     //    crease / corner rules, then synchronize every UV-split seam twin bit-for-bit!
     for i in 0..n_verts {
-        let r = mesh.weld_rep.get(i).copied().map(idx).unwrap_or(i);
-        if r != i || !at(is_cloth_root.as_slice(), r)? || at(&mesh.rigid_anchor, r)?.is_some() {
+        let r = geometry.weld_rep.get(i).copied().map(idx).unwrap_or(i);
+        if r != i || !at(is_cloth_root.as_slice(), r)? || at(&geometry.rigid_anchor, r)?.is_some() {
             continue;
         }
-        let p = at(&mesh.positions, r)?;
+        let p = at(&geometry.positions, r)?;
         let cdeg = at(crease_deg.as_slice(), r)?;
         if cdeg == 0 {
             let n = at(smooth_deg.as_slice(), r)?;
@@ -253,8 +254,8 @@ pub fn subdivide_cloth_loop<'a>(
         }
     }
     for i in 0..n_verts {
-        let r = mesh.weld_rep.get(i).copied().map(idx).unwrap_or(i);
-        let position = at(&out.positions, r)?;
+        let r = geometry.weld_rep.get(i).copied().map(idx).unwrap_or(i);
+        let position = at(&out.get().positions, r)?;
         *at_mut(&mut out.columns_mut().positions, i)? = position;
     }
 
@@ -269,10 +270,10 @@ pub fn subdivide_cloth_loop<'a>(
     };
 
     // 5. Emit 4 subdivided triangles per cloth triangle, and pass hardware triangles straight through.
-    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-        let fab = at(&mesh.tri_fabric, ti)?;
-        let layer = at(&mesh.tri_layer, ti)?;
-        let pid = mesh.tri_panel.get(ti).copied();
+    for (ti, &[a, b, c]) in geometry.triangles.iter().enumerate() {
+        let fab = at(&geometry.tri_fabric, ti)?;
+        let layer = at(&geometry.tri_layer, ti)?;
+        let pid = geometry.tri_panel.get(ti).copied();
         if layer <= max_cloth_layer {
             if collapsed([a, b, c]) {
                 continue;

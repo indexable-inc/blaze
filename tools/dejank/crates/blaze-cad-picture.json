@@ -96,19 +96,23 @@
         "crates/blaze-cad-picture/src/quad.rs",
         "crates/blaze-cad-picture/src/tests.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Borrow PBR depth samples and remove benchmark casts.",
+      "mechanism": "finish_pbr_frame copies the validated prefix of &[f64]. Full and tiled tests compare retained depth samples. Picture::png forwards to the guarded encoder. The benchmark checks counters and measures elapsed seconds.",
+      "files": [
+        "crates/blaze-cad-picture/examples/cost.rs",
+        "crates/blaze-cad-picture/src/lib.rs",
+        "crates/blaze-cad-picture/src/mesh.rs",
+        "crates/blaze-cad-picture/src/tests.rs",
+        "crates/blaze-cad/examples/pbr_hero.rs"
+      ]
     }
   ],
   "open": [
-    {
-      "lane": "H431",
-      "severity": "P2",
-      "summary": "finish_pbr_frame accepts an owned legacy depth vector and copies its validated prefix to cap storage.",
-      "files": [
-        "crates/blaze-cad-picture/src/mesh.rs",
-        "crates/blaze-cad-picture/src/tests.rs"
-      ],
-      "blocked_by": "The unowned crates/blaze-cad/examples/pbr_hero.rs:157 passes a legacy depth vector by value."
-    },
     {
       "severity": "P2",
       "summary": "Coincident triangle bounds can still cause linear BVH traversal per ray. SDF PBR shading retains Studio substitution.",
@@ -147,10 +151,11 @@
     "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran.",
     "H364 Static review only. No builds or tests ran. No macro_rules! or allow attributes remain in src, and production has no wildcard map_err closures, let _ bindings or as casts.",
     "H399 Static inspection only. No builds, compiler checks or tests ran. Production has no explicit unwrap, expect, panic or assert calls. Pack 1-4 FiniteF32 and FiniteF64 validation awaits dependency wiring. blaze-std already re-exports this crate through its CAD feature, so wiring must avoid a dependency cycle.",
-    "H431 static audit of #4262 found no outstanding signature or teardown mismatches. CAD and cloth use explicit picture access. Example callers read guarded PNGs by length or slice. The cost example blocks the package edition change. Migrating the owned depth vector in finish_pbr_frame remains a follow-up with pbr_hero.rs. LegacyVecInBlazeEdition does not match plain Vec. No builds or tests ran."
+    "H431 static audit of #4262 found no outstanding signature or teardown mismatches. CAD and cloth use explicit picture access. Example callers read guarded PNGs by length or slice. The cost example blocks the package edition change. Migrating the owned depth vector in finish_pbr_frame remains a follow-up with pbr_hero.rs. LegacyVecInBlazeEdition does not match plain Vec. No builds or tests ran.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "examples/cost.rs uses std::time::Instant and std::error::Error (lines 10, 17, 35), formats and prints through std, and casts counters to f64 with as (lines 56, 63, 64)."
+    "Rust std host I/O in examples remains. cost uses Rust std timing, boxed errors, formatting and console output."
   ]
 }

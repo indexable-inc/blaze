@@ -1,6 +1,6 @@
 //! Fabric grain & physical rest dimensions strictly independent of texture UVs (`TEXCOORD_0`).
 //!
-//! Why physical rest coordinates (`GarmentMesh::rest_pos_m`) must be decoupled from texture UVs:
+//! Why physical rest coordinates (`GarmentColumns::rest_pos_m`) must be decoupled from texture UVs:
 //! - Artists freely rescale, rotate, tile, or atlas texture UVs (`TEXCOORD_0`) for weave scale,
 //!   camo patterns, or trim sheets without changing the physical textile's warp/weft grainline or
 //!   metres-per-edge rest length.
@@ -29,7 +29,7 @@ use crate::{ClothError, at, at_mut, push};
 ///   pattern coordinates by `-grain_angle_rad` so `+x` is always true weft and `+y` is always
 ///   true warp.
 /// - `uv_scale`, `uv_rotation_rad`, `uv_offset`: artistic texture-space transform applied ONLY to
-///   `GarmentMesh::uvs` (`TEXCOORD_0`), never affecting `rest_pos_m` or cloth strain!
+///   `GarmentColumns::uvs` (`TEXCOORD_0`), never affecting `rest_pos_m` or cloth strain!
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct FabricGrain {
     pub grain_angle_rad: f64,
@@ -94,7 +94,7 @@ impl Default for FabricGrain {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GrainPlant {
     None,
-    /// Planted bug: erroneously reads `garment.uvs` (`TEXCOORD_0`) instead of `garment.rest_pos_m`.
+    /// Planted bug: erroneously reads `garment.get().uvs` (`TEXCOORD_0`) instead of `garment.get().rest_pos_m`.
     UseTextureUvsInsteadOfRest,
 }
 
@@ -167,9 +167,9 @@ pub struct KneeGatherOpts<'a, 's> {
     pub scratch: Alloc<'s>,
 }
 
-/// Arbitrarily rescale, rotate, and translate texture UVs (`GarmentMesh::uvs` / `TEXCOORD_0`)
+/// Arbitrarily rescale, rotate, and translate texture UVs (`GarmentColumns::uvs` / `TEXCOORD_0`)
 /// globally (`panel_name == None`) or for a specific named panel (`Some(name)`), without touching
-/// physical grain rest coordinates (`GarmentMesh::rest_pos_m`).
+/// physical grain rest coordinates (`GarmentColumns::rest_pos_m`).
 pub fn set_garment_texture_uv_transform(
     garment: &mut GarmentMesh<'_>,
     panel_name: Option<&str>,
@@ -192,7 +192,8 @@ pub fn set_garment_texture_uv_transform(
 
     // Mark all selected vertices in one triangle pass. Validate the transformed values
     // before writing so overflow cannot leave a partially transformed panel.
-    let n = garment.uvs.len();
+    let geometry = garment.get();
+    let n = geometry.uvs.len();
     let mut bits = crate::Scratch::new(garment.allocator());
     if let Some(target) = panel_name {
         if n > crate::MAX_ELEMENTS {
@@ -201,15 +202,15 @@ pub fn set_garment_texture_uv_transform(
         if !garment.valid_panel_assignments() {
             return Err(ClothError::Invalid("missing UV panel assignments"));
         }
-        if !garment.panels.iter().any(|panel| panel.name == target) {
+        if !geometry.panels.iter().any(|panel| panel.name == target) {
             return Err(ClothError::Invalid("unknown UV target panel"));
         }
         let words = n / 64 + usize::from(n % 64 != 0);
         for _ in 0..words {
             push(&mut bits, 0u64)?;
         }
-        for (tri, &id) in garment.triangles.iter().zip(garment.tri_panel.iter()) {
-            let panel = at(&garment.panels, usize::from(id))?;
+        for (tri, &id) in geometry.triangles.iter().zip(geometry.tri_panel.iter()) {
+            let panel = at(&geometry.panels, usize::from(id))?;
             if panel.name == target {
                 for &index in tri {
                     let v = idx(index);
@@ -224,7 +225,7 @@ pub fn set_garment_texture_uv_transform(
     let selected = |i: usize| -> Result<bool, ClothError> {
         Ok(panel_name.is_none() || at(bits.as_slice(), i >> 6)? & (1u64 << (i & 63)) != 0)
     };
-    for (i, &uv) in garment.uvs.iter().enumerate() {
+    for (i, &uv) in geometry.uvs.iter().enumerate() {
         if selected(i)? && !finite_uv(xform(uv)) {
             return Err(ClothError::Invalid("UV transform overflow"));
         }
@@ -349,7 +350,7 @@ fn eval_tri_strain(
     ))
 }
 
-/// Measure exact continuum fabric strain strictly from physical `GarmentMesh::rest_pos_m` (never
+/// Measure exact continuum fabric strain strictly from physical `GarmentColumns::rest_pos_m` (never
 /// texture UVs `TEXCOORD_0`), identifying taut warp zones and compressed fold-gathering zones.
 pub fn measure_cloth_strain<'a>(
     garment: &GarmentMesh<'_>,
@@ -370,11 +371,12 @@ pub fn measure_cloth_strain_planted<'a>(
     alloc: Alloc<'a>,
     plant: impl Planted<GrainPlant>,
 ) -> Result<StrainReport, ClothError> {
-    let positions = posed_positions.unwrap_or(&garment.positions);
+    let geometry = garment.get();
+    let positions = posed_positions.unwrap_or(&geometry.positions);
     let use_uvs = plant.has(GrainPlant::UseTextureUvsInsteadOfRest);
-    let rest_coords: &[Vec2] = if use_uvs { &garment.uvs } else { &garment.rest_pos_m };
+    let rest_coords: &[Vec2] = if use_uvs { &geometry.uvs } else { &geometry.rest_pos_m };
 
-    if !garment.valid_topology() || positions.len() != garment.positions.len()
+    if !garment.valid_topology() || positions.len() != geometry.positions.len()
         || rest_coords.len() != positions.len() || !positions.iter().all(|&p| finite_point(p))
         || !rest_coords.iter().all(|&p| finite_uv(p))
         || !taut_threshold.is_finite() || !compress_threshold.is_finite()
@@ -384,7 +386,7 @@ pub fn measure_cloth_strain_planted<'a>(
     }
     let mut triangles = crate::Scratch::new(alloc);
     let mut panels = crate::Scratch::new(alloc);
-    for pm in garment.panels.iter() {
+    for pm in geometry.panels.iter() {
         push(
             &mut panels,
             PanelStrainSummary {
@@ -406,11 +408,11 @@ pub fn measure_cloth_strain_planted<'a>(
     let mut taut_count = 0u32;
     let mut compressed_count = 0u32;
 
-    for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
+    for (ti, &[ia, ib, ic]) in geometry.triangles.iter().enumerate() {
         let a = idx(ia);
         let b = idx(ib);
         let c = idx(ic);
-        let panel_id = at(&garment.tri_panel, ti)?;
+        let panel_id = at(&geometry.tri_panel, ti)?;
         let (st, valid) = eval_tri_strain(
             crate::checked_int::<u32, _>(ti, ClothError::Invalid("strain triangle index"))?,
             panel_id,
@@ -427,7 +429,7 @@ pub fn measure_cloth_strain_planted<'a>(
             continue;
         }
 
-        if at(&garment.panels, usize::from(panel_id))?.kind == PanelKind::Hardware {
+        if at(&geometry.panels, usize::from(panel_id))?.kind == PanelKind::Hardware {
             continue;
         }
 
@@ -504,18 +506,19 @@ pub fn relax_compression_zones<'a>(
     if idx(opts.iterations) > crate::MAX_ITERATIONS {
         return Err(ClothError::Invalid("compression iteration limit"));
     }
-    if !garment.valid_topology() || n_verts != garment.positions.len()
-        || garment.rest_pos_m.len() != n_verts || garment.rigid_anchor.len() != n_verts
-        || garment.tri_layer.len() != garment.triangles.len() || !garment.valid_panel_assignments()
+    let geometry = garment.get();
+    if !garment.valid_topology() || n_verts != geometry.positions.len()
+        || geometry.rest_pos_m.len() != n_verts || geometry.rigid_anchor.len() != n_verts
+        || geometry.tri_layer.len() != geometry.triangles.len() || !garment.valid_panel_assignments()
         || !posed_positions.iter().all(|&p| finite_point(p))
-        || !garment.rest_pos_m.iter().all(|&p| finite_uv(p))
+        || !geometry.rest_pos_m.iter().all(|&p| finite_uv(p))
         || !opts.taut_stiffness.is_finite() || !opts.gather_damping.is_finite()
     {
         return Err(ClothError::Invalid("compression topology, coordinates or stiffness"));
     }
     let mut pos = crate::Scratch::new(opts.alloc);
     pos.try_extend_from_slice(posed_positions)?;
-    if n_verts == 0 || garment.triangles.is_empty() {
+    if n_verts == 0 || geometry.triangles.is_empty() {
         return Ok(pos.into_vec());
     }
 
@@ -532,22 +535,22 @@ pub fn relax_compression_zones<'a>(
         push(&mut is_soft_root, false)?;
     }
 
-    for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
-        if at(&garment.tri_layer, ti)? > 2 {
+    for (ti, &[ia, ib, ic]) in geometry.triangles.iter().enumerate() {
+        if at(&geometry.tri_layer, ti)? > 2 {
             continue;
         }
         let ra = garment.weld_of(ia);
         let rb = garment.weld_of(ib);
         let rc = garment.weld_of(ic);
         for root in [ra, rb, rc] {
-            if at(&garment.rigid_anchor, idx(root))?.is_none() {
+            if at(&geometry.rigid_anchor, idx(root))?.is_none() {
                 *at_mut(is_soft_root.as_mut_slice(), idx(root))? = true;
             }
         }
         for (u, v, ru, rv) in [(ia, ib, ra, rb), (ib, ic, rb, rc), (ic, ia, rc, ra)] {
             if ru != rv {
                 let (lo, hi) = if ru < rv { (ru, rv) } else { (rv, ru) };
-                let rl = (at(&garment.rest_pos_m, idx(v))? - at(&garment.rest_pos_m, idx(u))?).length();
+                let rl = (at(&geometry.rest_pos_m, idx(v))? - at(&geometry.rest_pos_m, idx(u))?).length();
                 if !rl.is_finite() {
                     return Err(ClothError::Invalid("non-finite rest length"));
                 }
@@ -610,8 +613,8 @@ pub fn relax_compression_zones<'a>(
         gathered.as_mut_slice().fill(empty);
 
         // 1. Evaluate per-triangle physical strain from `rest_pos_m` and smooth normals.
-        for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
-            if at(&garment.tri_layer, ti)? > 2 {
+        for (ti, &[ia, ib, ic]) in geometry.triangles.iter().enumerate() {
+            if at(&geometry.tri_layer, ti)? > 2 {
                 continue;
             }
             let ra = idx(garment.weld_of(ia));
@@ -628,13 +631,13 @@ pub fn relax_compression_zones<'a>(
 
             let (st, valid) = eval_tri_strain(
                 crate::checked_int::<u32, _>(ti, ClothError::Invalid("strain triangle index"))?,
-                at(&garment.tri_panel, ti)?,
+                at(&geometry.tri_panel, ti)?,
                 pa,
                 pb,
                 pc,
-                at(&garment.rest_pos_m, idx(ia))?,
-                at(&garment.rest_pos_m, idx(ib))?,
-                at(&garment.rest_pos_m, idx(ic))?,
+                at(&geometry.rest_pos_m, idx(ia))?,
+                at(&geometry.rest_pos_m, idx(ib))?,
+                at(&geometry.rest_pos_m, idx(ic))?,
             )?;
             if valid {
                 let comp = (0.96 - st.principal_min).max(0.0);
@@ -728,7 +731,7 @@ pub fn relax_compression_zones<'a>(
                 let comp_slide = cdir * (lap.dot(cdir) * 0.25 * alpha);
                 let gather_shift = lap * (0.35 * alpha) + comp_slide;
                 // Keep pleats strictly inward/compact (non-ballooning, mean <= 0 along nrm).
-                let phase = at(&garment.rest_pos_m, i)?.y * 120.0;
+                let phase = at(&geometry.rest_pos_m, i)?.y * 120.0;
                 if !phase.is_finite() {
                     return Err(ClothError::Invalid("compression fold phase overflow"));
                 }

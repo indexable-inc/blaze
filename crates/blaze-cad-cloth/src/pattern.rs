@@ -14,7 +14,7 @@
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, round, sin};
-use blaze_own::{Alloc, AllocFailure, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_text::Writes;
 use blaze_units::Length;
 
@@ -352,7 +352,7 @@ pub struct SurfacePatchSpec {
     pub flap_fraction: f64,
     /// Optional corner chamfer at the bottom corners (classic military field pocket bevel).
     pub bottom_chamfer: f64,
-    /// Fabric index in `PatternSet::fabrics` for the pocket body.
+    /// Fabric index in `PatternColumns::fabrics` for the pocket body.
     pub fabric_idx: usize,
     /// Optional distinct fabric index for the flap (e.g. ballistic Cordura flap on canvas pocket).
     pub flap_fabric_idx: Option<usize>,
@@ -385,6 +385,17 @@ pub struct HardwareMount {
     pub fabric_idx: usize,
 }
 
+/// Each side owns its storage while the remaining sides are still fallible.
+pub struct PanelEdge<'a>(Scratch<'a, SubEdge>);
+
+impl<'a> PanelEdge<'a> {
+    pub fn new(alloc: Alloc<'a>, items: &[SubEdge]) -> Result<Self, AllocFailure> {
+        let mut edge = Scratch::new(alloc);
+        edge.try_extend_from_slice(items)?;
+        Ok(Self(edge))
+    }
+}
+
 /// A 4-sided curvilinear garment pattern panel.
 pub struct PanelSpec<'a> {
     pub name: &'static str,
@@ -393,10 +404,10 @@ pub struct PanelSpec<'a> {
     pub fabric_idx: usize,
     /// Optional inner lining fabric index used when rim-solidifying near open edges.
     pub lining_fabric_idx: Option<usize>,
-    pub bottom: Vec<SubEdge, Alloc<'a>>,
-    pub right: Vec<SubEdge, Alloc<'a>>,
-    pub top: Vec<SubEdge, Alloc<'a>>,
-    pub left: Vec<SubEdge, Alloc<'a>>,
+    pub bottom: PanelEdge<'a>,
+    pub right: PanelEdge<'a>,
+    pub top: PanelEdge<'a>,
+    pub left: PanelEdge<'a>,
     pub wrap: Wrap3D,
     /// Whether this panel's outer surface normal should be flipped (`false` = `du x dv` points outward).
     pub flip_normal: bool,
@@ -417,10 +428,10 @@ impl<'a> PanelSpec<'a> {
 
     pub fn side_edges(&self, side: Side) -> &[SubEdge] {
         match side {
-            Side::Bottom => &self.bottom,
-            Side::Right => &self.right,
-            Side::Top => &self.top,
-            Side::Left => &self.left,
+            Side::Bottom => self.bottom.0.as_slice(),
+            Side::Right => self.right.0.as_slice(),
+            Side::Top => self.top.0.as_slice(),
+            Side::Left => self.left.0.as_slice(),
         }
     }
 
@@ -546,33 +557,100 @@ pub struct InternalSeamSpec {
 }
 
 /// Complete parametric garment pattern collection.
-pub struct PatternSet<'a> {
-    pub fabrics: Vec<Fabric, Alloc<'a>>,
-    pub panels: Vec<PanelSpec<'a>, Alloc<'a>>,
-    pub seams: Vec<SeamSpec, Alloc<'a>>,
-    pub internal_seams: Vec<InternalSeamSpec, Alloc<'a>>,
-    pub pins: Vec<PinSpec, Alloc<'a>>,
-    pub elastics: Vec<ElasticSpec, Alloc<'a>>,
-    pub patches: Vec<SurfacePatchSpec, Alloc<'a>>,
-    pub hardware: Vec<HardwareMount, Alloc<'a>>,
+pub struct PatternSet<'a>(crate::Storage<'a, PatternColumns<'a>>);
+
+#[blaze::linear]
+pub struct PatternColumns<'a> {
+    pub fabrics: cap::Vec<Fabric>,
+    pub panels: cap::Vec<PanelSpec<'a>>,
+    pub seams: cap::Vec<SeamSpec>,
+    pub internal_seams: cap::Vec<InternalSeamSpec>,
+    pub pins: cap::Vec<PinSpec>,
+    pub elastics: cap::Vec<ElasticSpec>,
+    pub patches: cap::Vec<SurfacePatchSpec>,
+    pub hardware: cap::Vec<HardwareMount>,
+}
+
+impl DropWith<Alloc<'_>> for PatternColumns<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.fabrics.drop_with(alloc);
+        // Dropping the panel elements releases each side through its original grant.
+        self.panels.drop_with(alloc);
+        self.seams.drop_with(alloc);
+        self.internal_seams.drop_with(alloc);
+        self.pins.drop_with(alloc);
+        self.elastics.drop_with(alloc);
+        self.patches.drop_with(alloc);
+        self.hardware.drop_with(alloc);
+    }
 }
 
 impl<'a> PatternSet<'a> {
     pub fn new(alloc: Alloc<'a>) -> Self {
-        Self {
-            fabrics: Vec::new_in(alloc),
-            panels: Vec::new_in(alloc),
-            seams: Vec::new_in(alloc),
-            internal_seams: Vec::new_in(alloc),
-            pins: Vec::new_in(alloc),
-            elastics: Vec::new_in(alloc),
-            patches: Vec::new_in(alloc),
-            hardware: Vec::new_in(alloc),
-        }
+        Self(crate::owned(PatternColumns {
+            fabrics: cap::Vec::new(),
+            panels: cap::Vec::new(),
+            seams: cap::Vec::new(),
+            internal_seams: cap::Vec::new(),
+            pins: cap::Vec::new(),
+            elastics: cap::Vec::new(),
+            patches: cap::Vec::new(),
+            hardware: cap::Vec::new(),
+        }, alloc))
+    }
+
+    pub fn get(&self) -> &PatternColumns<'a> {
+        &self.0.0
+    }
+
+    /// Mutate panel parameters without granting access to the backing allocation.
+    pub fn panels_mut(&mut self) -> &mut [PanelSpec<'a>] {
+        self.0.0.panels.as_mut_slice()
+    }
+
+    pub fn push_fabric(&mut self, value: Fabric) -> Result<(), AllocFailure> {
+        let (columns, alloc) = &mut *self.0;
+        crate::push_in(&mut columns.fabrics, value, *alloc)
+    }
+
+    pub fn push_panel(&mut self, value: PanelSpec<'a>) -> Result<(), AllocFailure> {
+        let (columns, alloc) = &mut *self.0;
+        crate::push_in(&mut columns.panels, value, *alloc)
+    }
+
+    pub fn push_seam(&mut self, value: SeamSpec) -> Result<(), AllocFailure> {
+        let (columns, alloc) = &mut *self.0;
+        crate::push_in(&mut columns.seams, value, *alloc)
+    }
+
+    pub fn push_internal_seam(&mut self, value: InternalSeamSpec) -> Result<(), AllocFailure> {
+        let (columns, alloc) = &mut *self.0;
+        crate::push_in(&mut columns.internal_seams, value, *alloc)
+    }
+
+    pub fn push_pin(&mut self, value: PinSpec) -> Result<(), AllocFailure> {
+        let (columns, alloc) = &mut *self.0;
+        crate::push_in(&mut columns.pins, value, *alloc)
+    }
+
+    pub fn push_elastic(&mut self, value: ElasticSpec) -> Result<(), AllocFailure> {
+        let (columns, alloc) = &mut *self.0;
+        crate::push_in(&mut columns.elastics, value, *alloc)
+    }
+
+    pub fn push_patch(&mut self, value: SurfacePatchSpec) -> Result<(), AllocFailure> {
+        let (columns, alloc) = &mut *self.0;
+        crate::push_in(&mut columns.patches, value, *alloc)
+    }
+
+    pub fn push_hardware(&mut self, value: HardwareMount) -> Result<(), AllocFailure> {
+        let (columns, alloc) = &mut *self.0;
+        crate::push_in(&mut columns.hardware, value, *alloc)
     }
 
     pub fn find_panel(&self, name: &str) -> Option<(usize, &PanelSpec<'a>)> {
-        self.panels.iter().enumerate().find(|(_, p)| p.name == name)
+        self.get().panels.iter().enumerate().find(|(_, p)| p.name == name)
     }
 }
 
@@ -597,13 +675,13 @@ pub(crate) struct PatternIndex<'a> {
 
 impl<'a> PatternIndex<'a> {
     pub(crate) fn new(patterns: &'a PatternSet<'_>, alloc: Alloc<'a>) -> Result<Self, SeamEaseFinding> {
-        if patterns.panels.len() > MAX_ELEMENTS {
+        if patterns.get().panels.len() > MAX_ELEMENTS {
             return Err(SeamEaseFinding::Alloc(AllocFailure::CapacityOverflow {
-                what: "pattern panels", len: 0, additional: patterns.panels.len(),
+                what: "pattern panels", len: 0, additional: patterns.get().panels.len(),
             }));
         }
         let mut index = Self { panels: Scratch::new(alloc), edges: Scratch::new(alloc) };
-        for (i, panel) in patterns.panels.iter().enumerate() {
+        for (i, panel) in patterns.get().panels.iter().enumerate() {
             crate::push(&mut index.panels, (panel.name, i)).map_err(SeamEaseFinding::Alloc)?;
             for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
                 let mut offset = 0u32;
@@ -633,7 +711,7 @@ impl<'a> PatternIndex<'a> {
         for (a, b) in index.edges.as_slice().iter().zip(index.edges.as_slice().iter().skip(1)) {
             if a.0 == b.0 {
                 let (i, edge) = a.0;
-                let panel = patterns.panels.get(i).map_or("<invalid panel index>", |p| p.name);
+                let panel = patterns.get().panels.get(i).map_or("<invalid panel index>", |p| p.name);
                 return Err(SeamEaseFinding::InvalidEdge { panel, edge });
             }
         }
@@ -657,8 +735,8 @@ impl<'a> PatternIndex<'a> {
 /// Blaze-style deterministic check verifying every seam's panel/edge existence, exact 1-to-1
 /// vertex count match, and tailoring ease ratio (`|len_a - len_b| / min(len_a, len_b)`).
 pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding> {
-    let index = PatternIndex::new(patterns, *patterns.panels.allocator())?;
-    for seam in patterns.seams.iter() {
+    let index = PatternIndex::new(patterns, patterns.0.1)?;
+    for seam in patterns.get().seams.iter() {
         let pa = index.panel(seam.panel_a)
             .ok_or(SeamEaseFinding::MissingPanel { seam: seam.name, panel: seam.panel_a })?;
         let pb = index.panel(seam.panel_b)
@@ -721,9 +799,9 @@ pub fn export_pattern_svg<'a>(
     let cell_w = 620.0f64; // mm
     let cell_h = 1120.0f64; // mm
     let margin = 45.0f64; // mm
-    let Ok(count) = u32::try_from(patterns.panels.len()) else {
+    let Ok(count) = u32::try_from(patterns.get().panels.len()) else {
         return Err(AllocFailure::CapacityOverflow {
-            what: "SVG panels", len: 0, additional: patterns.panels.len(),
+            what: "SVG panels", len: 0, additional: patterns.get().panels.len(),
         });
     };
     let rows = count / cols + u32::from(count % cols != 0);
@@ -743,7 +821,7 @@ pub fn export_pattern_svg<'a>(
     // Panel names may share a single backing string but are escaped on every use.
     let mut name_bytes = MAX_ELEMENTS;
     let mut remaining = MAX_ELEMENTS;
-    for (index, panel) in (0..count).zip(patterns.panels.iter()) {
+    for (index, panel) in (0..count).zip(patterns.get().panels.iter()) {
         name_bytes = name_bytes.checked_sub(panel.name.len()).ok_or(AllocFailure::CapacityOverflow {
             what: "SVG panel names", len: MAX_ELEMENTS - name_bytes, additional: panel.name.len(),
         })?;
@@ -789,7 +867,7 @@ pub fn export_pattern_svg<'a>(
         let cu = 0.5 * min_u + 0.5 * max_u;
         let cv = 0.5 * min_v + 0.5 * max_v;
 
-        let colour = patterns.fabrics.get(panel.fabric_idx).map(|f| f.base_colour).unwrap_or([0.5, 0.5, 0.5]);
+        let colour = patterns.get().fabrics.get(panel.fabric_idx).map(|f| f.base_colour).unwrap_or([0.5, 0.5, 0.5]);
         let [r, g, b] = colour.map(|v| if v.is_finite() { crate::trunc_i64(v.clamp(0.0, 1.0) * 255.0) } else { 0 });
 
         out.push_str("<path d=\"");

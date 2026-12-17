@@ -15,6 +15,7 @@ mod hull_model;
 use std::time::Instant;
 
 use blaze_cad::prelude::*;
+use blaze_cad::u64_f64;
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64().max(1e-9) * 1e3
@@ -44,7 +45,7 @@ fn main() -> Result<(), ModelError> {
                 "| {run} | {} | {} | {:.0} | {} | {} | {} | {} | {:.3e} |",
                 part.name.as_str(),
                 s.boxes,
-                ns / s.boxes.max(1) as f64,
+                ns / u64_f64(s.boxes.max(1)),
                 s.pieces,
                 s.recomputed,
                 s.reused,
@@ -64,7 +65,7 @@ fn main() -> Result<(), ModelError> {
         let t = Instant::now();
         let c = min_wall(model.graph_ref(), part, MinWallOpts { wall: Length::mm(6.0), scratch: alloc, .. })?;
         let e = ms(t);
-        println!("| {name} | {} | {:.0} | {e:.1} | {} |", c.boxes, e * 1e6 / c.boxes.max(1) as f64, Shown(&c.verdict));
+        println!("| {name} | {} | {:.0} | {e:.1} | {} |", c.boxes, e * 1e6 / u64_f64(c.boxes.max(1)), Shown(&c.verdict));
     }
     // A moved part keeps its check's key (the check reads the part's own frame), so its record
     // is read, not recomputed.
@@ -82,7 +83,7 @@ fn main() -> Result<(), ModelError> {
     let t = Instant::now();
     let c = fits_within(model.graph(), whole, envelope.weaken(), FitOpts { scratch: alloc, tolerance: Length::mm(1.0), .. })?;
     let e = ms(t);
-    println!("| fits_within envelope | {} | {:.0} | {e:.1} | {} |", c.boxes, e * 1e6 / c.boxes.max(1) as f64, Shown(&c.verdict));
+    println!("| fits_within envelope | {} | {:.0} | {e:.1} | {} |", c.boxes, e * 1e6 / u64_f64(c.boxes.max(1)), Shown(&c.verdict));
 
     println!();
     println!("| picture | rays/s | segments | ns/segment | ms |");
@@ -92,11 +93,12 @@ fn main() -> Result<(), ModelError> {
         let pic = picture(model.graph_ref(), whole, hull_model::view(side, side), PictureOpts { alloc, scratch: alloc, .. })?;
         let e = ms(t);
         let s = pic.stats;
-        println!("| {side} x {side} | {:.3e} | {} | {:.0} | {e:.1} |", s.rays as f64 / (e / 1e3), s.boxes, e * 1e6 / s.boxes.max(1) as f64);
+        println!("| {side} x {side} | {:.3e} | {} | {:.0} | {e:.1} |", u64_f64(s.rays) / (e / 1e3), s.boxes, e * 1e6 / u64_f64(s.boxes.max(1)));
     }
 
     let t = Instant::now();
     let out = export_glb(model.graph_ref(), model.parts(), ExportOpts { alloc, scratch: alloc, tolerance, .. }, Some(&mut cache))?;
+    let out = out.get();
     let meshed: u64 = out.counts.iter().map(|c| u64::from(c.meshed)).sum();
     println!();
     println!(

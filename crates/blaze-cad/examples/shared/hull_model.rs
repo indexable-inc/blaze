@@ -60,8 +60,9 @@ pub(crate) fn build(model: &mut Model<'_>, gap: f64) -> Result<(Hull, PartId), M
     // that its rounded top and bottom edges are clear of the plate).
     let plate = g.cuboid(BoxOpts { size: mm3(LENGTH, 2.0 * RADIUS, DECK), name: Some("deck plate"), .. })?;
     let plate = g.place(plate, up(DECK / 2.0))?;
+    let [width, height] = OPENING;
     let opening = g.cuboid(BoxOpts {
-        size: mm3(OPENING[0], OPENING[1], 100.0),
+        size: mm3(width, height, 100.0),
         round: mm(OPENING_CORNER),
         name: Some("hatch opening"),
     })?;
@@ -70,7 +71,7 @@ pub(crate) fn build(model: &mut Model<'_>, gap: f64) -> Result<(Hull, PartId), M
 
     // The cover: in the opening, `gap` in from it, standing proud of the deck.
     let cover = g.cuboid(BoxOpts {
-        size: mm3(OPENING[0] - 2.0 * gap, OPENING[1] - 2.0 * gap, 30.0),
+        size: mm3(width - 2.0 * gap, height - 2.0 * gap, 30.0),
         round: mm(10.0),
         name: Some("hatch cover"),
     })?;

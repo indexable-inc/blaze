@@ -129,6 +129,7 @@
     "H364 static review only. No macro_rules, allow attributes, wildcard error mappings, ignored results or production casts remain. No builds or tests ran.",
     "H399 found no production unwrap, expect, panic, assert or panicking allocation or ID constructors to port. Preserved the explorer_* C ABI used by the JS host in crates/blaze-ecs-explorer/src/explorer.rs, including null on allocation failure or slot exhaustion. No external caller blocks these migrations.",
     "H399 Pack 1–4 adoption of Align for arena alignment and FiniteF32 for graph inputs awaits blaze-std dependency wiring. The host consumes UTF-8 JSON and has no LEB128 decoder. Static source and call-site review only. No builds, compiler checks or tests ran.",
-    "H431 static review of #4262 found no mismatched calls in the C ABI, ExplorerApp, shader writers or wasm32 tests. The arena capability covers refused allocations, pending boxes, nested input teardown and app release. The JS host signatures are unchanged. No examples or test std imports. The unsafe boundary and generated GPU interfaces still block the edition flip."
+    "H431 static review of #4262 found no mismatched calls in the C ABI, ExplorerApp, shader writers or wasm32 tests. The arena capability covers refused allocations, pending boxes, nested input teardown and app release. The JS host signatures are unchanged. No examples or test std imports. The unsafe boundary and generated GPU interfaces still block the edition flip.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. The unsafe Wasm ABI and GPU procedural macros still block migration. No additional production cast, indexing or panic sites found in the requested audit."
   ]
 }

@@ -677,16 +677,17 @@ pub fn append_cad_solid_to_garment(
         return Ok(0);
     }
 
-    let base = garment.positions.len();
-    let faces = garment.triangles.len();
+    let geometry = garment.get();
+    let base = geometry.positions.len();
+    let faces = geometry.triangles.len();
     let nv = src_pos.len();
     let nt = src_tris.len();
     if base.checked_add(nv).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
         || faces.checked_add(nt).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
         || src_nrm.len() != nv || src_tris.iter().flatten().any(|&v| blaze_int::idx(v) >= nv)
-        || garment.normals.len() != base || garment.uvs.len() != base || garment.rest_pos_m.len() != base
-        || garment.colors.len() != base || garment.rigid_anchor.len() != base || garment.weld_rep.len() != base
-        || garment.tri_fabric.len() != faces || garment.tri_panel.len() != faces || garment.tri_layer.len() != faces
+        || geometry.normals.len() != base || geometry.uvs.len() != base || geometry.rest_pos_m.len() != base
+        || geometry.colors.len() != base || geometry.rigid_anchor.len() != base || geometry.weld_rep.len() != base
+        || geometry.tri_fabric.len() != faces || geometry.tri_panel.len() != faces || geometry.tri_layer.len() != faces
     {
         return Err(MeshError::OutOfRange.into());
     }

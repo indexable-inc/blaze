@@ -135,18 +135,21 @@
         "crates/blaze-cad-field/src/lib.rs",
         "crates/blaze-cad-field/src/tests.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Propagate interval scratch allocation failures and guard benchmark buffers.",
+      "mechanism": "eval_box delegates to eval_box_with using NoPlant. All callers handle the Result. The cost example uses capability storage and cast-free measurement. The allocation refusal test now exercises choice storage.",
+      "files": [
+        "crates/blaze-cad-field/examples/cost.rs",
+        "crates/blaze-cad-field/src/eval.rs",
+        "crates/blaze-cad-field/src/tests.rs"
+      ]
     }
   ],
   "open": [
-    {
-      "lane": "H399",
-      "severity": "P2",
-      "summary": "eval_box still has an infallible scratch allocation contract. eval_box_with accepts NoPlant and returns allocation failure.",
-      "files": [
-        "crates/blaze-cad-field/src/eval.rs"
-      ],
-      "blocked_by": "Whole-port requires editing crates/blaze-cad-field/examples/cost.rs:79, outside the allowed src tree. No outside-crate caller blocks the curve output changes. crates/gpu/examples/storm_vessel/shipyard.rs:15,19 constructs BezierCurve3 and calls eval, both unchanged. crates/blaze-std/src/cad.rs re-exports the field module."
-    },
     {
       "severity": "P2",
       "summary": "Legacy scalar evaluators retain IEEE float behavior for compatibility (try_eval_point/try_eval_grad added); handles do not carry graph-instance identity",
@@ -178,10 +181,11 @@
     "H364 reviewed the explicit graph and level implementations and error propagation. Static review only. No builds or tests ran.",
     "H399 replaced numeric as casts in tests.rs and eval.rs fixtures with checked grid counts, bounded integer conversions and the shared fixed-point conversion.",
     "H399 reviewed source, capability signatures and callers only. No compilation, checks or tests ran. Pack 1–4 FiniteF64 and WireSlice adoption awaits dependency wiring that avoids a cycle with the blaze-std CAD facade.",
-    "H431 static review traced #4262 graph, curve, encoding, evaluation and inspection calls, error conversions and guard teardown. No source or manifest edition blocker identified. The cost example requires a separate port and still uses the infallible eval_box signature at line 79. No build or tests ran."
+    "H431 static review traced #4262 graph, curve, encoding, evaluation and inspection calls, error conversions and guard teardown. No source or manifest edition blocker identified. The cost example requires a separate port and still uses the infallible eval_box signature at line 79. No build or tests ran.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "examples/cost.rs uses std::time::Instant (11), Box<dyn std::error::Error> (36), implicit Vec and vec! buffers (21, 47, 57), and numeric as f64 casts (49–51, 66–67, 71, 76, 89, 93–95)."
+    "Rust std host I/O in examples remains. cost uses Rust std timing, boxed errors and console output."
   ]
 }

@@ -69,26 +69,24 @@ pub struct SynthesizedPack<'a>(
     LinearGuard<(PackTextures, Alloc<'a>), for<'b> fn((PackTextures, Alloc<'b>))>,
 );
 
-impl core::ops::Deref for SynthesizedPack<'_> {
-    type Target = PackTextures;
-
-    fn deref(&self) -> &PackTextures {
-        &self.0.0
-    }
-}
-
 impl core::fmt::Debug for SynthesizedPack<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&**self, f)
+        core::fmt::Debug::fmt(self.textures(), f)
     }
 }
 
-impl<'a> SynthesizedPack<'a> {
+impl SynthesizedPack<'_> {
+    /// Borrow the original maps for export without transferring their storage.
+    pub fn textures(&self) -> &PackTextures {
+        &self.0.0
+    }
+
     pub fn view(&self, normal_scale: f64, hex_tile: bool) -> Cc0PackView<'_> {
+        let maps = self.textures();
         Cc0PackView {
-            albedo: Some(self.albedo.view()),
-            normal: Some(self.normal.view()),
-            orm: Some(self.orm.view()),
+            albedo: Some(maps.albedo.view()),
+            normal: Some(maps.normal.view()),
+            orm: Some(maps.orm.view()),
             normal_scale,
             hex_tile,
             uv_scale: [1.0, 1.0],

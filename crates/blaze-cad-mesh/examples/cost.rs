@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 #![feature(default_field_values)]
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use blaze_cad_field::{BoxOpts, CompileOpts, Graph, GraphOpts, Outside, Placement, Solid, SphereOpts, Tape, compile};
 use blaze_cad_mesh::{MeshOpts, Meshed, PieceCache, PieceCacheOpts, mesh, mesh_cached};
@@ -34,19 +34,21 @@ fn model<'a>(alloc: Alloc<'a>, frames: u32, moved: Option<u32>) -> Result<Tape<'
     Ok(compile(&g, acc.id(), CompileOpts { alloc, .. })?)
 }
 
-fn row(what: &str, m: &Meshed<'_>, ns: f64) {
+fn row(what: &str, m: &Meshed<'_>, elapsed: Duration) -> Result<(), core::num::TryFromIntError> {
+    let seconds = elapsed.as_secs_f64().max(1e-9);
     let s = m.stats;
     println!(
         "| {what} | {} | {} | {:.0} | {} | {} | {} | {:.3e} | {:?} |",
         s.boxes,
         s.leaves,
-        ns / s.boxes.max(1) as f64,
+        seconds * 1e9 / f64::from(u32::try_from(s.boxes.max(1))?),
         s.pieces,
         s.recomputed,
         s.triangles,
-        f64::from(s.triangles) / (ns / 1e9),
+        f64::from(s.triangles) / seconds,
         m.vertex_bound,
     );
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -61,13 +63,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let t0 = Instant::now();
         let scratch = mesh(&before, o).map_err(|e| format!("mesh {frames} frames at {tolerance} mm: {e:?}"))?;
-        row(&format!("{frames} frames, {tolerance} mm, from scratch"), &scratch, t0.elapsed().as_nanos().max(1) as f64);
+        let elapsed = t0.elapsed();
+        row(&format!("{frames} frames, {tolerance} mm, from scratch"), &scratch, elapsed)?;
 
         let mut cache = PieceCache::new(PieceCacheOpts { alloc, .. });
-        mesh_cached(&before, o, &mut cache).map_err(|e| format!("cache {frames} frames at {tolerance} mm: {e:?}"))?;
+        drop(mesh_cached(&before, o, &mut cache).map_err(|e| format!("cache {frames} frames at {tolerance} mm: {e:?}"))?);
         let t1 = Instant::now();
         let edited = mesh_cached(&after, o, &mut cache).map_err(|e| format!("remesh {frames} frames at {tolerance} mm: {e:?}"))?;
-        row(&format!("{frames} frames, {tolerance} mm, one frame moved, cached"), &edited, t1.elapsed().as_nanos().max(1) as f64);
+        let elapsed = t1.elapsed();
+        row(&format!("{frames} frames, {tolerance} mm, one frame moved, cached"), &edited, elapsed)?;
     }
     Ok(())
 }

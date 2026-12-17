@@ -18,7 +18,7 @@ use blaze_cad_mesh::{FeatureRegion, MeshView};
 use blaze_cad_out::{Material, Matrix, Transform};
 use blaze_math::{Aabb3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_pbr::{
     Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, PostProcessOpts, SmartMaterial, SurfaceMasks, SurfacePbr,
     TextureView, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous, dominant_light, eval_direct_brdf,
@@ -705,11 +705,11 @@ impl PreparedMeshSceneRef<'_> {
 /// Finish a full linear HDR + G-buffer PBR frame (produced by one or more parallel calls to
 /// [`PreparedMeshScene::render_pbr_rows`]): runs edge-preserving À-Trous denoising (when
 /// `pbr.denoise` is true), dual-radius HDR optical bloom, subtle vignette, and AgX/ACES tone
-/// mapping.
+/// mapping. The picture copies the frame's depth samples into its own allocation.
 pub fn finish_pbr_frame<'a>(
     hdr: &mut [[f64; 3]],
     gbuf: &[GBufferPixel],
-    depth: Vec<f64, Alloc<'a>>,
+    depth: &[f64],
     width: u32,
     height: u32,
     pbr: &PbrOpts,
@@ -724,7 +724,6 @@ pub fn finish_pbr_frame<'a>(
     let values = depth.get(..n).ok_or(PictureError::Unbounded)?;
     let mut owned = crate::work_vec(n, alloc)?;
     with alloc = alloc { owned.try_extend_from_slice(values) }?;
-    drop(depth);
     finish_frame(hdr, gbuf, owned, width, height, pbr, stats, alloc, scratch)
 }
 

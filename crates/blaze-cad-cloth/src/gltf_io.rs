@@ -71,10 +71,8 @@ impl JointDef<'_> {
 /// A parsed glTF mesh + optional skin skeleton.
 pub struct LoadedGlb<'a>(pub(crate) crate::Storage<'a, GlbColumns<'a>>);
 
-impl<'a> core::ops::Deref for LoadedGlb<'a> {
-    type Target = GlbColumns<'a>;
-
-    fn deref(&self) -> &Self::Target {
+impl<'a> LoadedGlb<'a> {
+    pub fn get(&self) -> &GlbColumns<'a> {
         &self.0.0
     }
 }
@@ -854,10 +852,8 @@ fn push_components<const N: usize>(
     Ok(())
 }
 
-fn push_bytes(bin: &mut impl crate::Push<u8>, src: &[u8]) -> Result<(), GltfIoError> {
-    for &b in src {
-        push(bin, b)?;
-    }
+fn push_bytes(bin: &mut Scratch<'_, u8>, src: &[u8]) -> Result<(), GltfIoError> {
+    bin.try_extend_from_slice(src)?;
     Ok(())
 }
 
@@ -906,22 +902,23 @@ fn emit_skinned_glb(
     scratch: Alloc<'_>,
     mut emit: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
 ) -> Result<(), GltfIoError> {
-    let n_verts = mesh.positions.len();
+    let geometry = mesh.get();
+    let n_verts = geometry.positions.len();
     let has_skin = !joints.is_empty() && skin_joints.len() == n_verts && skin_weights.len() == n_verts;
-    let has_color = mesh.colors.len() == n_verts && n_verts > 0;
-    let has_rest_pos = mesh.rest_pos_m.len() == n_verts && n_verts > 0;
-    let has_panels = !mesh.panels.is_empty() && mesh.tri_panel.len() == mesh.triangles.len();
+    let has_color = geometry.colors.len() == n_verts && n_verts > 0;
+    let has_rest_pos = geometry.rest_pos_m.len() == n_verts && n_verts > 0;
+    let has_panels = !geometry.panels.is_empty() && geometry.tri_panel.len() == geometry.triangles.len();
 
-    if n_verts == 0 || n_verts > MAX_ELEMENTS || mesh.triangles.is_empty() || mesh.triangles.len() > MAX_ELEMENTS
-        || fabrics.len() > 65536 || mesh.panels.len() > 65536 || morph_targets.len() > 65536
+    if n_verts == 0 || n_verts > MAX_ELEMENTS || geometry.triangles.is_empty() || geometry.triangles.len() > MAX_ELEMENTS
+        || fabrics.len() > 65536 || geometry.panels.len() > 65536 || morph_targets.len() > 65536
         || n_verts.checked_mul(morph_targets.len()).ok_or(GltfIoError::OutOfBounds)? > MAX_ELEMENTS
-        || mesh.normals.len() != n_verts || mesh.uvs.len() != n_verts
-        || (!mesh.colors.is_empty() && !has_color) || (!mesh.rest_pos_m.is_empty() && !has_rest_pos)
-        || mesh.tri_fabric.len() != mesh.triangles.len()
-        || (!has_panels && (!mesh.panels.is_empty() || !mesh.tri_panel.is_empty()))
-        || mesh.panels.iter().enumerate().any(|(i, p)| usize::from(p.id) != i || usize::from(p.fabric_idx) >= fabrics.len())
-        || mesh.tri_panel.iter().any(|&p| usize::from(p) >= mesh.panels.len())
-        || mesh.triangles.iter().flatten().any(|&v| blaze_int::idx(v) >= n_verts)
+        || geometry.normals.len() != n_verts || geometry.uvs.len() != n_verts
+        || (!geometry.colors.is_empty() && !has_color) || (!geometry.rest_pos_m.is_empty() && !has_rest_pos)
+        || geometry.tri_fabric.len() != geometry.triangles.len()
+        || (!has_panels && (!geometry.panels.is_empty() || !geometry.tri_panel.is_empty()))
+        || geometry.panels.iter().enumerate().any(|(i, p)| usize::from(p.id) != i || usize::from(p.fabric_idx) >= fabrics.len())
+        || geometry.tri_panel.iter().any(|&p| usize::from(p) >= geometry.panels.len())
+        || geometry.triangles.iter().flatten().any(|&v| blaze_int::idx(v) >= n_verts)
         || (!has_skin && (!joints.is_empty() || !skin_joints.is_empty() || !skin_weights.is_empty()))
         || joints.len() > 65536
     {
@@ -968,7 +965,7 @@ fn emit_skinned_glb(
     let pos_off = bin.len();
     let mut pmin = [f64::INFINITY; 3];
     let mut pmax = [f64::NEG_INFINITY; 3];
-    for &p in mesh.positions.iter() {
+    for &p in geometry.positions.iter() {
         push_components(&mut bin, [p.x, p.y, p.z], Some((&mut pmin, &mut pmax)))?;
     }
 
@@ -981,7 +978,7 @@ fn emit_skinned_glb(
 
     // 1: NORMAL (f32 VEC3)
     let nrm_off = bin.len();
-    for &n in mesh.normals.iter() {
+    for &n in geometry.normals.iter() {
         let u = n.normalized().ok_or(GltfIoError::UnsupportedAccessor)?;
         push_components(&mut bin, [u.x, u.y, u.z], None)?;
     }
@@ -994,7 +991,7 @@ fn emit_skinned_glb(
 
     // 2: TEXCOORD_0 (f32 VEC2)
     let uv_off = bin.len();
-    for &uv in mesh.uvs.iter() {
+    for &uv in geometry.uvs.iter() {
         push_components(&mut bin, [uv.x, uv.y], None)?;
     }
     let uv_len = bin.len() - uv_off;
@@ -1008,7 +1005,7 @@ fn emit_skinned_glb(
     let mut rest_pos_acc = None;
     if has_rest_pos {
         let rp_off = bin.len();
-        for &rp in mesh.rest_pos_m.iter() {
+        for &rp in geometry.rest_pos_m.iter() {
             push_components(&mut bin, [rp.x, rp.y], None)?;
         }
         let rp_len = bin.len() - rp_off;
@@ -1023,7 +1020,7 @@ fn emit_skinned_glb(
     let mut color_acc = None;
     if has_color {
         let c_off = bin.len();
-        for &c in mesh.colors.iter() {
+        for &c in geometry.colors.iter() {
             push_bytes(&mut bin, &c)?;
         }
         let c_len = bin.len() - c_off;
@@ -1118,10 +1115,10 @@ fn emit_skinned_glb(
     for _ in fabrics {
         push(&mut first_tri, None)?;
     }
-    for _ in mesh.triangles.iter() {
+    for _ in geometry.triangles.iter() {
         push(&mut next_tri, None)?;
     }
-    for (ti, &fi) in mesh.tri_fabric.iter().enumerate().rev() {
+    for (ti, &fi) in geometry.tri_fabric.iter().enumerate().rev() {
         let head = first_tri.as_mut_slice().get_mut(usize::from(fi)).ok_or(GltfIoError::OutOfBounds)?;
         *next_tri.as_mut_slice().get_mut(ti).ok_or(GltfIoError::OutOfBounds)? = *head;
         *head = Some(ti);
@@ -1135,7 +1132,7 @@ fn emit_skinned_glb(
         let idx_off = bin.len();
         let use_u32 = n_verts >= 65535;
         while let Some(ti) = cursor {
-            let triangle = mesh.triangles.get(ti).ok_or(GltfIoError::OutOfBounds)?;
+            let triangle = geometry.triangles.get(ti).ok_or(GltfIoError::OutOfBounds)?;
             cursor = *next_tri.as_slice().get(ti).ok_or(GltfIoError::OutOfBounds)?;
             count += 1;
             for &vertex in triangle {
@@ -1147,7 +1144,7 @@ fn emit_skinned_glb(
                 }
             }
             if has_panels {
-                push(&mut emitted_tri_panels, *mesh.tri_panel.get(ti).ok_or(GltfIoError::OutOfBounds)?)?;
+                push(&mut emitted_tri_panels, *geometry.tri_panel.get(ti).ok_or(GltfIoError::OutOfBounds)?)?;
             }
         }
         let idx_len = bin.len() - idx_off;
@@ -1206,8 +1203,8 @@ fn emit_skinned_glb(
     for len in joints.iter().map(|j| j.name().len())
         .chain(active_fabrics.as_slice().iter().map(|fab| fab.name.len()))
         .chain(morph_targets.iter().map(|mt| mt.name.len()))
-        .chain(mesh.panels.iter().map(|p| p.name.len()))
-        .chain(mesh.panels.iter().filter_map(|p| p.host_panel).map(str::len))
+        .chain(geometry.panels.iter().map(|p| p.name.len()))
+        .chain(geometry.panels.iter().filter_map(|p| p.host_panel).map(str::len))
     {
         name_bytes = name_bytes.checked_sub(len).ok_or(GltfIoError::OutOfBounds)?;
     }
@@ -1314,7 +1311,7 @@ fn emit_skinned_glb(
                 j.s(",");
             }
             j.s("\"blaze_panels\":{\"panels\":[");
-            for (idx, pm) in mesh.panels.iter().enumerate() {
+            for (idx, pm) in geometry.panels.iter().enumerate() {
                 if idx > 0 { j.s(","); }
                 j.s("{\"id\":");
                 j.u(pm.id);

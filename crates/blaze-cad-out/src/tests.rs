@@ -2702,7 +2702,7 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
                 PngOpts { level, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
             )
             .expect("png encode");
-            let decoded = crate::guard(crate::decode_png(&encoded, Limits::SHIPPED, heap(), heap()).expect("png decode"), heap());
+            let decoded = crate::guard(crate::decode_png(encoded.as_slice(), Limits::SHIPPED, heap(), heap()).expect("png decode"), heap());
             assert_eq!(decoded.width, w);
             assert_eq!(decoded.height, h);
             assert_eq!(decoded.kind, kind);
@@ -2907,7 +2907,7 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
             normal_scale: 1.0,
         },
     ];
-    let png_slices: [&[u8]; 3] = [&base_png[..], &mr_png[..], &norm_png[..]];
+    let png_slices = [base_png.as_slice(), mr_png.as_slice(), norm_png.as_slice()];
     let scene = Scene { parts: &parts, materials: &mats, .. };
     let tex_pack = TexturePack { png_images: &png_slices, material_textures: &mat_textures };
 

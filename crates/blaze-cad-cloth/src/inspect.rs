@@ -63,7 +63,7 @@ impl DropWith<Alloc<'_>> for PanelClickReport {
 }
 
 /// Cast a ray `(origin, dir)` through `garment` (using `posed_positions` when provided, else bind
-/// `garment.positions`), returning all positive-`t` intersections sorted deterministically
+/// `garment.get().positions`), returning all positive-`t` intersections sorted deterministically
 /// front-to-back with visible/underneath layer separation and source CAD pattern piece lookup.
 /// Invalid topology, inconsistent metadata or an invalid direction produce no hits.
 /// An empty fabric catalog leaves fabric names unknown.
@@ -75,14 +75,15 @@ pub fn inspect_garment_ray<'a>(
     dir: Vec3,
     alloc: Alloc<'a>,
 ) -> Result<PanelClickReport, AllocFailure> {
-    let positions = posed_positions.unwrap_or(&garment.positions);
-    let n = garment.triangles.len();
+    let geometry = garment.get();
+    let positions = posed_positions.unwrap_or(&geometry.positions);
+    let n = geometry.triangles.len();
     // A partial table or pose must never alias another panel or fabric.
     let valid = garment.valid_topology() && garment.valid_panel_assignments()
-        && positions.len() == garment.positions.len()
-        && (garment.rest_pos_m.is_empty() || garment.rest_pos_m.len() == positions.len())
-        && garment.tri_layer.len() == n && garment.tri_fabric.len() == n
-        && (fabrics.is_empty() || garment.tri_fabric.iter().all(|&f| usize::from(f) < fabrics.len()));
+        && positions.len() == geometry.positions.len()
+        && (geometry.rest_pos_m.is_empty() || geometry.rest_pos_m.len() == positions.len())
+        && geometry.tri_layer.len() == n && geometry.tri_fabric.len() == n
+        && (fabrics.is_empty() || geometry.tri_fabric.iter().all(|&f| usize::from(f) < fabrics.len()));
     let empty = || PanelClickReport {
         hits: Vec::new(),
         visible: None,
@@ -94,14 +95,14 @@ pub fn inspect_garment_ray<'a>(
     let Some(d_hat) = dir.normalized().filter(|_| valid) else { return Ok(empty()) };
 
     let mut hits = crate::Scratch::new(alloc);
-    let has_rest = garment.rest_pos_m.len() == positions.len();
+    let has_rest = geometry.rest_pos_m.len() == positions.len();
 
     // Exact double-sided Möller-Trumbore ray-triangle intersection across all garment triangles.
     const EPS_DET: f64 = 1e-12;
     const EPS_BARY: f64 = 1e-9;
     const EPS_T: f64 = 1e-9;
 
-    for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
+    for (ti, &[ia, ib, ic]) in geometry.triangles.iter().enumerate() {
         let [a, b, c] = [ia, ib, ic].map(idx);
         let (Some(&v0), Some(&v1), Some(&v2)) = (positions.get(a), positions.get(b), positions.get(c)) else {
             return Ok(empty());
@@ -138,7 +139,7 @@ pub fn inspect_garment_ray<'a>(
         let position = origin + d_hat * t;
         let Some(normal) = e1.cross(e2).normalized() else { continue };
         let rest_pos_m = if has_rest {
-            let rest = &garment.rest_pos_m;
+            let rest = &geometry.rest_pos_m;
             let (Some(&r0), Some(&r1), Some(&r2)) = (rest.get(a), rest.get(b), rest.get(c)) else {
                 return Ok(empty());
             };
@@ -154,11 +155,11 @@ pub fn inspect_garment_ray<'a>(
             continue;
         }
         let (Some(&panel_id), Some(&fabric_idx), Some(&layer)) =
-            (garment.tri_panel.get(ti), garment.tri_fabric.get(ti), garment.tri_layer.get(ti))
+            (geometry.tri_panel.get(ti), geometry.tri_fabric.get(ti), geometry.tri_layer.get(ti))
         else {
             return Ok(empty());
         };
-        let Some(panel) = garment.panels.get(usize::from(panel_id)) else { return Ok(empty()) };
+        let Some(panel) = geometry.panels.get(usize::from(panel_id)) else { return Ok(empty()) };
         let (panel_name, kind, host_panel) = (panel.name, panel.kind, panel.host_panel);
         let fabric_name = fabrics.get(usize::from(fabric_idx)).map_or("unknown", |f| f.name);
         let Ok(tri) = u32::try_from(ti) else { return Ok(empty()) };

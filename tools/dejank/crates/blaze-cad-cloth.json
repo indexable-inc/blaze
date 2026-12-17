@@ -186,6 +186,33 @@
         "crates/blaze-cad-cloth/src/subdiv.rs",
         "crates/blaze-cad-cloth/src/tests.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Move pattern edges, pattern columns and garment triangles to capability storage and remove five Deref implementations.",
+      "mechanism": "PanelEdge guards each side during construction. PatternSet grows each column with its original grant. GarmentMesh reserves the triangle and metadata columns together and culls them in one pass. Added allocation refusal coverage. Tailoring uses checked geometry and explicit borrows.",
+      "files": [
+        "crates/blaze-cad-cloth/examples/tailor_astra.rs",
+        "crates/blaze-cad-cloth/src/cad_gear.rs",
+        "crates/blaze-cad-cloth/src/detail.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-cloth/src/grain.rs",
+        "crates/blaze-cad-cloth/src/inspect.rs",
+        "crates/blaze-cad-cloth/src/lib.rs",
+        "crates/blaze-cad-cloth/src/mesh2d.rs",
+        "crates/blaze-cad-cloth/src/pattern.rs",
+        "crates/blaze-cad-cloth/src/pose_sweep.rs",
+        "crates/blaze-cad-cloth/src/preview.rs",
+        "crates/blaze-cad-cloth/src/psd.rs",
+        "crates/blaze-cad-cloth/src/remesh.rs",
+        "crates/blaze-cad-cloth/src/skin.rs",
+        "crates/blaze-cad-cloth/src/sloper.rs",
+        "crates/blaze-cad-cloth/src/solver.rs",
+        "crates/blaze-cad-cloth/src/subdiv.rs",
+        "crates/blaze-cad-cloth/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -198,15 +225,6 @@
         "crates/blaze-cad-cloth/src/gltf_io.rs"
       ],
       "blocked_by": null
-    },
-    {
-      "lane": "H399",
-      "severity": "P2",
-      "summary": "PanelSpec edges, PatternSet columns and four writable GarmentMesh triangle columns retain stored-allocator vectors for tailor_astra.",
-      "files": [
-        "crates/blaze-cad-cloth/examples/tailor_astra.rs"
-      ],
-      "blocked_by": "Multi-crate whole-port with crates/blaze-cad-cloth/examples/tailor_astra.rs. Lines 39–46 define v and push<T> with legacy vectors. build_spacefarer_patterns constructs PanelSpec.bottom/right/top/left and pushes PatternSet.fabrics/panels/seams/internal_seams/pins/elastics/patches/hardware. Lines 1519–1529 directly compact and truncate GarmentMesh.triangles/tri_fabric/tri_layer/tri_panel."
     }
   ],
   "placement": {
@@ -231,11 +249,11 @@
     "H345 static verification found no production numeric or raw-pointer as casts. No compilation or tests ran.",
     "H364 Static review only, no builds or tests. No macro_rules! or allow attributes in src. No production wildcard map_err, let _ bindings or as casts.",
     "H399 static source and caller inspection only. No builds, compiler checks or tests ran. The blaze-std CAD facade re-exports cloth. Pack 1–4 FiniteF32/FiniteF64 and WireSlice adoption awaits dependency wiring that avoids a blaze-std CAD feature cycle. The example already compacts tri_panel with the other triangle columns.",
-    "H431 reviewed #4262 source, tests, CAD facade re-exports and the tailor_astra example statically. No additional caller mismatch identified. The five public Deref implementations must stay until the example can use explicit column views. Stored-allocator Vec is separate migration work and is not among LegacyVecInBlazeEdition’s named types. No compilation or tests ran."
+    "H431 reviewed #4262 source, tests, CAD facade re-exports and the tailor_astra example statically. No additional caller mismatch identified. The five public Deref implementations must stay until the example can use explicit column views. Stored-allocator Vec is separate migration work and is not among LegacyVecInBlazeEdition’s named types. No compilation or tests ran.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "examples/tailor_astra.rs borrows columns through public Deref implementations for PosedMannequin (1175), LoadedGlb (1176), ClothMesh (1243), GarmentMesh (1510) and SkinnedWeights (1689–1690).",
-    "examples/tailor_astra.rs uses std path, time, environment, process and filesystem APIs (19–20, 1109–1126, 1204, 1605, 1697), numeric as casts (1309–1323, 1510–1513, 1575, 1701) and unchecked indexing (1310, 1384–1385, 1462–1464, 1508–1522, 1575)."
+    "Rust std host I/O in examples remains. tailor_astra uses Rust std paths, arguments, process exit, filesystem access, timing and console output."
   ]
 }

@@ -162,7 +162,7 @@ mod tests {
             h,
         )
         .unwrap();
-        let view = Cc0PackView { normal: Some(pack.normal.view()), ..Cc0PackView::default() };
+        let view = Cc0PackView { normal: Some(pack.textures().normal.view()), ..Cc0PackView::default() };
         assert_eq!(view.uv_scale, [1.0, 1.0]);
         assert_eq!(view.normal_scale, 1.0);
         // From row 0 to row 2 the board rises out of the lap groove.
@@ -188,10 +188,11 @@ mod tests {
             h,
         )
         .expect("synth b");
-        assert_eq!(&*a.albedo.pixels, &*b.albedo.pixels);
-        assert_eq!(&*a.normal.pixels, &*b.normal.pixels);
-        assert_eq!(&*a.orm.pixels, &*b.orm.pixels);
-        let non_flat = a.normal.pixels.chunks_exact(4).filter(|p| p[0] != 128 || p[1] != 128).count();
+        let (a, b) = (a.textures(), b.textures());
+        assert_eq!(a.albedo.pixels.as_slice(), b.albedo.pixels.as_slice());
+        assert_eq!(a.normal.pixels.as_slice(), b.normal.pixels.as_slice());
+        assert_eq!(a.orm.pixels.as_slice(), b.orm.pixels.as_slice());
+        let non_flat = a.normal.pixels.chunks_exact(4).filter(|p| !p.starts_with(&[128, 128])).count();
         assert!(non_flat > 500, "synthesized wood normal map must have rich grain/plank relief: {non_flat}");
 
         // Hex tiling returns valid finite normalized colors.
@@ -208,7 +209,7 @@ mod tests {
             let alloc = erased.handle();
             let kind = ProceduralKind::BrushedMetal { base_rgb: [0.5; 3], roughness: 0.3 };
             let pack = synthesize_cc0_pack(kind, 16, alloc, alloc)?;
-            assert_eq!(pack.orm.pixels.len(), 16 * 16 * 4);
+            assert_eq!(pack.textures().orm.pixels.len(), 16 * 16 * 4);
             let hdr = [[2.0; 3]; 16];
             let pixels = post_process_hdr(&hdr, 4, 4, PostProcessOpts::DEFAULT, alloc, alloc)?;
             pixels.drop_with(alloc);

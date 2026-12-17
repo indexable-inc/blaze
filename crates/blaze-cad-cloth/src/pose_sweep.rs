@@ -324,8 +324,9 @@ pub fn pose_sweep_check_planted<'a>(
     opts: PoseSweepOpts<'a, '_, '_>,
     plant: impl Planted<PoseSweepPlant>,
 ) -> Result<PoseSweepReport, ClothError> {
-    let n_verts = garment.positions.len();
-    let n_tris = garment.triangles.len();
+    let geometry = garment.get();
+    let n_verts = geometry.positions.len();
+    let n_tris = geometry.triangles.len();
     let scratch = opts.scratch;
 
     if opts.frames_per_motion == 0 || opts.motions.is_empty() {
@@ -337,16 +338,16 @@ pub fn pose_sweep_check_planted<'a>(
     if opts.max_lining_breakthrough < Length::ZERO || opts.max_pocket_pull_away < Length::ZERO {
         return Err(Invalid("negative sweep tolerance"));
     }
-    if n_tris == 0 || !valid_mesh(&garment.positions, &garment.triangles)
-        || !garment.positions.iter().copied().all(contact_point_valid)
-        || garment.tri_layer.len() != n_tris || garment.tri_panel.len() != n_tris
+    if n_tris == 0 || !valid_mesh(&geometry.positions, &geometry.triangles)
+        || !geometry.positions.iter().copied().all(contact_point_valid)
+        || geometry.tri_layer.len() != n_tris || geometry.tri_panel.len() != n_tris
     {
         return Err(Invalid("sweep garment mesh or triangle columns"));
     }
-    if body_glb.triangles.is_empty() || !valid_mesh(&body_glb.positions, &body_glb.triangles) {
+    if body_glb.get().triangles.is_empty() || !valid_mesh(&body_glb.get().positions, &body_glb.get().triangles) {
         return Err(Invalid("sweep body mesh"));
     }
-    check_skin(n_verts, &weights.joints_0, &weights.weights_0, body_glb.joints.len())?;
+    check_skin(n_verts, &weights.get().joints_0, &weights.get().weights_0, body_glb.get().joints.len())?;
     for &(deltas, weight) in morph_deltas {
         if deltas.len() != n_verts || !weight.is_finite() || !deltas.iter().copied().all(finite_point) {
             return Err(Invalid("sweep morph target"));
@@ -364,7 +365,7 @@ pub fn pose_sweep_check_planted<'a>(
     let mut patches = Scratch::new(scratch);
     let mut anchors = Scratch::new(scratch);
     let mut names = Scratch::new(scratch);
-    for (i, pm) in garment.panels.iter().enumerate() {
+    for (i, pm) in geometry.panels.iter().enumerate() {
         if usize::from(pm.id) != i {
             return Err(Invalid("sweep panel id"));
         }
@@ -377,7 +378,7 @@ pub fn pose_sweep_check_planted<'a>(
     }
     names.as_mut_slice().sort_unstable();
     let mut host_ids = Scratch::new(scratch);
-    for pm in garment.panels.iter() {
+    for pm in geometry.panels.iter() {
         if pm.kind == PanelKind::SurfacePatch {
             let name = pm.host_panel.ok_or(Invalid("missing sweep patch host"))?;
             let i = names.as_slice().partition_point(|&(n, _)| n < name);
@@ -400,8 +401,8 @@ pub fn pose_sweep_check_planted<'a>(
     }
     let mut tri_kind = Scratch::new(scratch);
     let mut layers = [false; 256];
-    for ((&tri, &pid), &layer) in garment.triangles.iter().zip(garment.tri_panel.iter()).zip(garment.tri_layer.iter()) {
-        let pm = garment.panels.get(usize::from(pid)).ok_or(Invalid("sweep triangle panel"))?;
+    for ((&tri, &pid), &layer) in geometry.triangles.iter().zip(geometry.tri_panel.iter()).zip(geometry.tri_layer.iter()) {
+        let pm = geometry.panels.get(usize::from(pid)).ok_or(Invalid("sweep triangle panel"))?;
         push(&mut tri_kind, pm.kind)?;
         if pm.kind == PanelKind::PatternPiece {
             *layers.get_mut(usize::from(layer)).ok_or(Invalid("sweep layer"))? = true;
@@ -416,7 +417,7 @@ pub fn pose_sweep_check_planted<'a>(
     for &hid in host_ids.as_slice().iter() {
         let h = usize::from(hid);
         let host_tris = panel_tris.as_slice().get(h).ok_or(Invalid("sweep host triangles"))?;
-        let host = host_collider(&garment.positions, host_tris.as_slice(), scratch)?;
+        let host = host_collider(&geometry.positions, host_tris.as_slice(), scratch)?;
         let host_anchors = anchors.as_mut_slice().get_mut(h).ok_or(Invalid("sweep host anchors"))?;
         for &patch in patches.as_slice().get(h).ok_or(Invalid("sweep host patches"))?.as_slice().iter() {
             let patch_tris = panel_tris.as_slice().get(usize::from(patch)).ok_or(Invalid("sweep patch triangles"))?;
@@ -427,7 +428,7 @@ pub fn pose_sweep_check_planted<'a>(
                     if seen.replace(patch) == Some(patch) {
                         continue;
                     }
-                    let p = *garment.positions.get(i).ok_or(Invalid("sweep patch position"))?;
+                    let p = *geometry.positions.get(i).ok_or(Invalid("sweep patch position"))?;
                     let rest_dist_m = host.query(p).signed_dist.abs();
                     if !rest_dist_m.is_finite() || rest_dist_m == f64::MAX {
                         return Err(Invalid("sweep pocket rest distance"));
@@ -467,15 +468,15 @@ pub fn pose_sweep_check_planted<'a>(
             let posed_body = pose_body_at(body_glb, motion, phase, scratch)?;
 
             // Skin every garment vertex with exact LBS (+ phase-scaled morph_deltas).
-            let influences = weights.joints_0.iter().zip(weights.weights_0.iter());
-            let vertices = posed_garment.as_mut_slice().iter_mut().zip(garment.positions.iter());
+            let influences = weights.get().joints_0.iter().zip(weights.get().weights_0.iter());
+            let vertices = posed_garment.as_mut_slice().iter_mut().zip(geometry.positions.iter());
             for (i, ((posed, &position), (&joints, &blend))) in vertices.zip(influences).enumerate() {
                 let mut p_bind = position;
                 for &(deltas, w) in morph_deltas.iter() {
                     let delta = *deltas.get(i).ok_or(Invalid("sweep morph vertex"))?;
                     p_bind = p_bind + delta * (w * phase);
                 }
-                *posed = lbs_point(p_bind, joints, blend, &posed_body.skin_mats)?;
+                *posed = lbs_point(p_bind, joints, blend, &posed_body.get().skin_mats)?;
                 if !contact_point_valid(*posed) {
                     return Err(Invalid("posed garment exceeds contact coordinate range"));
                 }
@@ -485,7 +486,7 @@ pub fn pose_sweep_check_planted<'a>(
 
             // --- Check A: Body Penetration ---
             if check_body {
-                let body_col = MeshCollider::build(&posed_body.positions, &body_glb.triangles, false, scratch)?;
+                let body_col = MeshCollider::build(&posed_body.get().positions, &body_glb.get().triangles, false, scratch)?;
                 let mut worst_pen_sd = f64::INFINITY;
                 let mut worst_pen_hit: Option<PoseSweepHit> = None;
                 for (vi, (&p, &panel)) in posed_garment.as_slice().iter().zip(vert_panel.as_slice().iter()).enumerate() {
@@ -527,7 +528,7 @@ pub fn pose_sweep_check_planted<'a>(
                 let mut worst_bt_m = 0.0f64;
                 let mut worst_bt_hit: Option<PoseSweepHit> = None;
                 let point = |v| posed_garment.as_slice().get(idx(v)).copied().ok_or(Invalid("sweep layer vertex"));
-                let triangles = garment.triangles.iter().zip(garment.tri_layer.iter()).zip(tri_kind.as_slice().iter());
+                let triangles = geometry.triangles.iter().zip(geometry.tri_layer.iter()).zip(tri_kind.as_slice().iter());
                 for (outer_layer, &present) in (0u8..=u8::MAX).zip(layers.iter()) {
                     if !present {
                         continue;
@@ -594,8 +595,8 @@ pub fn pose_sweep_check_planted<'a>(
                             if dn > max_breakthrough_m && dn > worst_bt_m {
                                 worst_bt_m = dn;
                                 let &orig_outer_ti = outer_orig_idx.as_slice().get(idx(local_outer_ti)).ok_or(Invalid("sweep outer id"))?;
-                                let &inner_panel = garment.tri_panel.get(inner_ti).ok_or(Invalid("sweep inner panel"))?;
-                                let &outer_panel = garment.tri_panel.get(idx(orig_outer_ti)).ok_or(Invalid("sweep outer panel"))?;
+                                let &inner_panel = geometry.tri_panel.get(inner_ti).ok_or(Invalid("sweep inner panel"))?;
+                                let &outer_panel = geometry.tri_panel.get(idx(orig_outer_ti)).ok_or(Invalid("sweep outer panel"))?;
                                 worst_bt_hit = Some(PoseSweepHit {
                                     motion,
                                     frame,

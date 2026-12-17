@@ -27,7 +27,7 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
 // Bound generated mesh columns and solver passes before growing scratch storage.
 const MAX_ELEMENTS: usize = 1 << 22;
@@ -131,34 +131,16 @@ impl<'a, T> Scratch<'a, T> {
     }
 }
 
-/// Shared fallible writes to public output columns and scoped scratch columns.
-trait Push<T> {
-    fn append_one(&mut self, value: T) -> Result<(), AllocFailure>;
-}
-
-impl<T> Push<T> for Scratch<'_, T> {
-    #[inline]
-    fn append_one(&mut self, value: T) -> Result<(), AllocFailure> {
-        let (values, grant) = &mut *self.0;
-        push_in(values, value, *grant)
-    }
-}
-
-impl<T> Push<T> for Vec<T, Alloc<'_>> {
-    #[inline]
-    fn append_one(&mut self, value: T) -> Result<(), AllocFailure> {
-        self.try_push(value).map_err(|e| e.why)
-    }
-}
-
+/// Append one item using the column's original grant. A refused item drops here.
 #[inline]
 fn push_in<T>(v: &mut cap::Vec<T>, value: T, alloc: Alloc<'_>) -> Result<(), AllocFailure> {
     with alloc = alloc { v.try_push(value).map_err(|refused| refused.why) }
 }
 
 #[inline]
-fn push<T>(v: &mut impl Push<T>, x: T) -> Result<(), AllocFailure> {
-    v.append_one(x)
+fn push<T>(v: &mut Scratch<'_, T>, x: T) -> Result<(), AllocFailure> {
+    let (values, grant) = &mut *v.0;
+    push_in(values, x, *grant)
 }
 
 #[inline]
@@ -270,7 +252,7 @@ pub use mesh2d::{
     ClothMesh, InternalStitch, Mesh2DError, PanelSlice, build_cloth_mesh, recompute_normals, sample_panel_frame,
 };
 pub use pattern::{
-    Curve2D, ElasticSpec, HardwareKind, HardwareMount, InternalSeamSpec, PanelSpec, PatternSet, PinSpec,
+    Curve2D, ElasticSpec, HardwareKind, HardwareMount, InternalSeamSpec, PanelEdge, PanelSpec, PatternSet, PinSpec,
     SeamEaseFinding, SeamSpec, Side, SubEdge, SurfacePatchSpec, Wrap3D, export_pattern_svg, seam_ease_check,
 };
 pub use pose_sweep::{

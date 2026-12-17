@@ -629,9 +629,7 @@ impl<'a> Picture<'a> {
 
     /// The picture as a PNG file's bytes.
     pub fn png<'b>(&self, o: PngOpts<'b, '_>) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'b>>, PngError> {
-        let alloc = o.alloc;
-        let bytes = blaze_cad_out::png_planted(self.image(), o, NoPlant)?;
-        Ok(LinearGuard::new(bytes, move |bytes| bytes.drop_with(alloc)))
+        blaze_cad_out::png(self.image(), o)
     }
 }
 

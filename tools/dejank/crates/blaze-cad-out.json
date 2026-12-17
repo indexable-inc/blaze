@@ -5,7 +5,7 @@
   "last_pr": 4083,
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "examples/cost.rs uses std at lines 10, 14 and 44, slices the RNG word with [..4] at line 27 and casts a float with as u8 at line 33."
+    "Rust std host I/O in examples remains. cost uses Rust std timing, boxed errors, formatting and console output."
   ],
   "fixed": [
     {
@@ -155,6 +155,19 @@
         "crates/blaze-cad-out/src/lib.rs",
         "crates/blaze-cad-out/src/tests.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Guard the PNG result and benchmark pixels and remove the legacy byte sink.",
+      "mechanism": "png guards the output of png_planted. The benchmark destructures noise bytes and computes the truncated disc intensity one bit at a time.",
+      "files": [
+        "crates/blaze-cad-out/examples/cost.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -179,15 +192,14 @@
     {
       "lane": "H399",
       "severity": "P2",
-      "summary": "png retains its stored-allocator byte result for the benchmark. Codec buffers still pass through the legacy vector required by blaze-deflate.",
+      "summary": "PNG and ZIP codec scratch buffers still use allocator-carrying vectors.",
       "files": [
         "crates/blaze-cad-out/src/png.rs",
-        "crates/blaze-cad-out/src/sink.rs",
         "crates/blaze-cad-out/src/threemf.rs",
         "crates/blaze-cad-out/src/tests.rs",
         "crates/blaze-cad-out/src/io_tests.rs"
       ],
-      "blocked_by": "Multi-crate whole-port. crates/blaze-cad-out/examples/cost.rs:54 calls png without releasing a linear result. crates/blaze-deflate/src/lib.rs:67,79,119,143 require &mut Vec<u8, B> in deflate, zlib, inflate and unzlib. Callers are threemf::write_deterministic_zip, png::write_png, png::decode_png, tests::decode_png_oracle, tests::craft_png_with_filters and io_tests::parse_and_verify_zip (ZIP buffer at io_tests.rs:359,397)."
+      "blocked_by": "blaze-deflate requires allocator-carrying output vectors for deflate, zlib, inflate and unzlib. Migration needs the codec API and its PNG, 3MF and test callers together."
     }
   ],
   "placement": {
@@ -211,6 +223,7 @@
     "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran.",
     "H364 Static review only, no builds or tests. No macro_rules! or allow attributes in src. No production wildcard map_err, let _ bindings or as casts.",
     "H399 static source and call-site inspection only. No build, compiler check or test run. No blaze-std dependency. Pack 1–4 WireSlice for binary reads, Depth for JSON and finite floats for geometry await dependency wiring that avoids the optional blaze-std CAD facade cycle.",
-    "H431 inspected #4262 statically, including guards on partial imports and rejected rows. No pre-existing call-site mismatch found. The example blocks a package flip. Test oracles in tests.rs still import alloc for formatting, owned diagnostic strings and vectors. The simulator returns Vec from Tape::vec and consumes String in Broken::Harness. Stored-allocator PNG and codec boundaries remain open above. LegacyVecInBlazeEdition does not name plain Vec. No build or tests ran."
+    "H431 inspected #4262 statically, including guards on partial imports and rejected rows. No pre-existing call-site mismatch found. The example blocks a package flip. Test oracles in tests.rs still import alloc for formatting, owned diagnostic strings and vectors. The simulator returns Vec from Tape::vec and consumes String in Broken::Harness. Stored-allocator PNG and codec boundaries remain open above. LegacyVecInBlazeEdition does not name plain Vec. No build or tests ran.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
   ]
 }

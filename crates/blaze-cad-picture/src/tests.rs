@@ -1591,18 +1591,18 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
 
     let mut hdr_full = plane(n, [0.0f64; 3]);
     let mut gbuf_full = plane(n, GBufferPixel::SKY);
-    let mut depth_full = blaze_own::Vec::from_elem_in(f64::INFINITY, n, heap());
+    let mut depth_full = plane(n, f64::INFINITY);
     let st_full = scene_ref
         .render_pbr_rows(view, &params, &pbr, 0, view.height, &mut hdr_full, &mut gbuf_full, &mut depth_full)
         .expect("full band");
-    let pic_full = finish_pbr_frame(&mut hdr_full, &gbuf_full, depth_full, view.width, view.height, &pbr, st_full, heap(), heap())
+    let pic_full = finish_pbr_frame(&mut hdr_full, &gbuf_full, &depth_full, view.width, view.height, &pbr, st_full, heap(), heap())
         .expect("finish full");
 
     let mid = view.height / 2;
     let split = crate::idx(mid * view.width);
     let mut hdr_tiled = plane(n, [0.0f64; 3]);
     let mut gbuf_tiled = plane(n, GBufferPixel::SKY);
-    let mut depth_tiled = blaze_own::Vec::from_elem_in(f64::INFINITY, n, heap());
+    let mut depth_tiled = plane(n, f64::INFINITY);
     let (h0, h1) = hdr_tiled.split_at_mut(split);
     let (g0, g1) = gbuf_tiled.split_at_mut(split);
     let (d0, d1) = depth_tiled.split_at_mut(split);
@@ -1611,10 +1611,12 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
     let mut st_sum = st0;
     st_sum.rays += st1.rays;
     st_sum.hits += st1.hits;
-    let pic_tiled = finish_pbr_frame(&mut hdr_tiled, &gbuf_tiled, depth_tiled, view.width, view.height, &pbr, st_sum, heap(), heap())
+    let pic_tiled = finish_pbr_frame(&mut hdr_tiled, &gbuf_tiled, &depth_tiled, view.width, view.height, &pbr, st_sum, heap(), heap())
         .expect("finish tiled");
 
     assert_eq!(pic_full.pixels(), pic_tiled.pixels(), "tiled parallel bands must match full frame bit-for-bit");
+    assert_eq!(pic_full.depth(), depth_full.as_slice());
+    assert_eq!(pic_tiled.depth(), depth_tiled.as_slice());
 }
 
 #[test]

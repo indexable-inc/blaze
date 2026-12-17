@@ -81,17 +81,17 @@ fn pose_head<'a>(
     posed: &PosedMannequin<'_>,
     out: &mut Scratch<'a, Vec3>,
 ) -> Result<(), ClothError> {
-    let rigid = if !head.positions.is_empty() && head.joints_0.is_empty() {
-        let j = body.joints.iter().position(|j| j.name() == b"head")
+    let rigid = if !head.get().positions.is_empty() && head.get().joints_0.is_empty() {
+        let j = body.get().joints.iter().position(|j| j.name() == b"head")
             .ok_or(Invalid("missing head joint"))?;
-        Some(at(&posed.skin_mats, j)?)
+        Some(at(&posed.get().skin_mats, j)?)
     } else {
         None
     };
-    for (i, &p) in head.positions.iter().enumerate() {
+    for (i, &p) in head.get().positions.iter().enumerate() {
         let m = match rigid {
             Some(m) => m,
-            None => blended_mat4(at(&head.joints_0, i)?, at(&head.weights_0, i)?, &posed.skin_mats)?,
+            None => blended_mat4(at(&head.get().joints_0, i)?, at(&head.get().weights_0, i)?, &posed.get().skin_mats)?,
         };
         let hp = mul_point(m, p);
         if !finite(hp) { return Err(Invalid("PSD head transform")); }
@@ -159,37 +159,38 @@ pub fn compute_psd_corrective_deltas<'a>(
     scratch: Alloc<'_>,
 ) -> Result<(LinearGuard<cap::Vec<Vec3>, impl FnOnce(cap::Vec<Vec3>) + use<'a>>, PsdReport), ClothError> {
     check_merge(body_glb, head_glb)?;
-    if !bind_garment.valid_topology() || bind_garment.tri_layer.len() != bind_garment.triangles.len()
-        || bind_garment.rigid_anchor.len() != bind_garment.positions.len() || body_glb.triangles.is_empty() {
+    let geometry = bind_garment.get();
+    if !bind_garment.valid_topology() || geometry.tri_layer.len() != geometry.triangles.len()
+        || geometry.rigid_anchor.len() != geometry.positions.len() || body_glb.get().triangles.is_empty() {
         return Err(Invalid("PSD mesh dimensions"));
     }
     // Validate before allocating the solver arrays. Leave one cell on each side
     // for the signed neighbor offsets used during patch transfer.
     let radius = 0.036;
     let inv_cell = 1.0 / radius;
-    for &p in bind_garment.positions.iter() {
+    for &p in geometry.positions.iter() {
         let extent = p.x.abs().max(p.y.abs()).max(p.z.abs()) * inv_cell;
         if !extent.is_finite() || extent >= f64::from(i32::MAX) {
             return Err(Invalid("PSD grid coordinate"));
         }
     }
-    check_skin(bind_garment.positions.len(), &weights.joints_0, &weights.weights_0, body_glb.joints.len())?;
+    check_skin(geometry.positions.len(), &weights.get().joints_0, &weights.get().weights_0, body_glb.get().joints.len())?;
     let posed = pose_body_canonical(body_glb, pose, scratch)?;
-    let n_verts = bind_garment.positions.len();
+    let n_verts = geometry.positions.len();
 
     // Build COMPLETE posed body + POSED head/neck collider (skinning `head_glb` with the exact
-    // same `posed.skin_mats` so cheek-weld neck tilt & head turn are physically collided!).
+    // same `posed.get().skin_mats` so cheek-weld neck tilt & head turn are physically collided!).
     let mut col_pos = Scratch::new(scratch);
     let mut col_tris = Scratch::new(scratch);
-    for &p in posed.positions.iter() {
+    for &p in posed.get().positions.iter() {
         push(&mut col_pos, p)?;
     }
-    for &t in body_glb.triangles.iter() {
+    for &t in body_glb.get().triangles.iter() {
         push(&mut col_tris, t)?;
     }
     let hbase = crate::checked_int::<u32, _>(col_pos.len(), Invalid("PSD body vertex count"))?;
     pose_head(body_glb, head_glb, &posed, &mut col_pos)?;
-    for &[a, b, c] in head_glb.triangles.iter() {
+    for &[a, b, c] in head_glb.get().triangles.iter() {
         push(&mut col_tris, [hbase + a, hbase + b, hbase + c])?;
     }
     let posed_col = MeshCollider::build(col_pos.as_slice(), col_tris.as_slice(), true, scratch)?;
@@ -204,7 +205,7 @@ pub fn compute_psd_corrective_deltas<'a>(
         push(&mut in_cloth_layer, false)?;
         push(&mut in_patch_layer, false)?;
     }
-    for (tri, &layer) in bind_garment.triangles.iter().zip(bind_garment.tri_layer.iter()) {
+    for (tri, &layer) in geometry.triangles.iter().zip(geometry.tri_layer.iter()) {
         let flags = if layer <= 2 { in_cloth_layer.as_mut_slice() } else { in_patch_layer.as_mut_slice() };
         for &vertex in tri {
             *at_mut(flags, idx(bind_garment.weld_of(vertex)))? = true;
@@ -221,10 +222,10 @@ pub fn compute_psd_corrective_deltas<'a>(
     let mut is_patch_root = Scratch::new(scratch);
     for i in 0..n_verts {
         let r = idx(bind_garment.weld_of(crate::checked_int::<u32, _>(i, Invalid("PSD vertex index"))?));
-        let m = blended_mat4(at(&weights.joints_0, r)?, at(&weights.weights_0, r)?, &posed.skin_mats)?;
-        let p = mul_point(m, at(&bind_garment.positions, r)?);
+        let m = blended_mat4(at(&weights.get().joints_0, r)?, at(&weights.get().weights_0, r)?, &posed.get().skin_mats)?;
+        let p = mul_point(m, at(&geometry.positions, r)?);
         if !finite(p) { return Err(Invalid("PSD garment transform")); }
-        let free = r == i && at(&bind_garment.rigid_anchor, r)?.is_none();
+        let free = r == i && at(&geometry.rigid_anchor, r)?.is_none();
         push(&mut posed_pos, p)?;
         push(&mut prev_pos, p)?;
         push(&mut lbs_pos, p)?;
@@ -243,7 +244,7 @@ pub fn compute_psd_corrective_deltas<'a>(
         rest_len: f64,
     }
     let mut tri_edges = Scratch::new(scratch);
-    for (&[a, b, c], &layer) in bind_garment.triangles.iter().zip(bind_garment.tri_layer.iter()) {
+    for (&[a, b, c], &layer) in geometry.triangles.iter().zip(geometry.tri_layer.iter()) {
         if layer > 2 {
             continue;
         }
@@ -269,14 +270,14 @@ pub fn compute_psd_corrective_deltas<'a>(
         while sorted.next_if(same_edge).is_some() {
             nonmanifold = true;
         }
-        let rl = (at(&bind_garment.positions, idx(hi))? - at(&bind_garment.positions, idx(lo))?).length();
+        let rl = (at(&geometry.positions, idx(hi))? - at(&geometry.positions, idx(lo))?).length();
         if !rl.is_finite() { return Err(Invalid("PSD stretch length")); }
         if rl > 1e-5 {
             push(&mut edges, EdgeRest { a: lo, b: hi, rest_len: rl })?;
         }
         if let Some((_, _, opp1)) = second {
             if !nonmanifold && opp0 != opp1 {
-                let bl = (at(&bind_garment.positions, idx(opp1))? - at(&bind_garment.positions, idx(opp0))?).length();
+                let bl = (at(&geometry.positions, idx(opp1))? - at(&geometry.positions, idx(opp0))?).length();
                 if !bl.is_finite() { return Err(Invalid("PSD bend length")); }
                 if bl > 1e-5 {
                     push(&mut bend_edges, EdgeRest { a: opp0, b: opp1, rest_len: bl })?;
@@ -309,7 +310,7 @@ pub fn compute_psd_corrective_deltas<'a>(
                 initial_pen += 1;
                 act = 1.0;
             }
-            let moved = (at(lbs_pos.as_slice(), i)? - at(&bind_garment.positions, i)?).length();
+            let moved = (at(lbs_pos.as_slice(), i)? - at(&geometry.positions, i)?).length();
             if !moved.is_finite() { return Err(Invalid("PSD motion overflow")); }
             if moved > 0.003 {
                 act = act.max(((moved - 0.003) / 0.025).clamp(0.0, 1.0));
@@ -524,14 +525,14 @@ pub fn compute_psd_corrective_deltas<'a>(
             continue;
         }
         let p_bind_relaxed = invert_affine_point(at(vert_mats.as_slice(), i)?, at(posed_pos.as_slice(), i)?)?;
-        let mut d = p_bind_relaxed - at(&bind_garment.positions, i)?;
+        let mut d = p_bind_relaxed - at(&geometry.positions, i)?;
         let dl = d.length();
         if !dl.is_finite() { return Err(Invalid("PSD delta overflow")); }
         if dl > max_delta {
             d = d * (max_delta / dl);
         }
         let final_d = if dl > 0.00015 { d } else { Vec3::ZERO };
-        let final_posed = mul_point(at(vert_mats.as_slice(), i)?, at(&bind_garment.positions, i)? + final_d);
+        let final_posed = mul_point(at(vert_mats.as_slice(), i)?, at(&geometry.positions, i)? + final_d);
         if !finite(final_posed) { return Err(Invalid("PSD final transform")); }
         let q = posed_col.query(final_posed);
         if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(Invalid("PSD final clearance")); }
@@ -562,7 +563,7 @@ pub fn compute_psd_corrective_deltas<'a>(
     for i in 0..n_verts {
         if at(is_cloth_root.as_slice(), i)? {
             let id = crate::checked_int::<u32, _>(i, Invalid("PSD vertex index"))?;
-            push(&mut cloth_grid, (cell_key(at(&bind_garment.positions, i)?)?, id))?;
+            push(&mut cloth_grid, (cell_key(at(&geometry.positions, i)?)?, id))?;
         }
     }
     cloth_grid.as_mut_slice().sort_unstable();
@@ -574,7 +575,7 @@ pub fn compute_psd_corrective_deltas<'a>(
         if !at(is_patch_root.as_slice(), i)? {
             continue;
         }
-        let bp = at(&bind_garment.positions, i)?;
+        let bp = at(&geometry.positions, i)?;
         let (cx, cy, cz) = cell_key(bp)?;
         let mut w_sum = 0.0f64;
         let mut d_acc = Vec3::ZERO;
@@ -593,7 +594,7 @@ pub fn compute_psd_corrective_deltas<'a>(
                         pair_budget = pair_budget.checked_sub(1)
                             .ok_or(Invalid("PSD patch candidate budget"))?;
                         let ci = idx(vertex);
-                        let diff = at(&bind_garment.positions, ci)? - bp;
+                        let diff = at(&geometry.positions, ci)? - bp;
                         let d2 = diff.dot(diff);
                         if d2 <= max_r2 {
                             let w = 1.0 / (d2 + sigma2);
@@ -659,39 +660,40 @@ pub fn verify_posed_collar_clearance(
     min_clear_m: f64,
     scratch: Alloc<'_>,
 ) -> Result<f64, crate::skin::ClearanceFinding> {
+    let geometry = bind_garment.get();
     if !min_clear_m.is_finite() || !bind_garment.valid_topology()
-        || bind_garment.tri_layer.len() != bind_garment.triangles.len() || head_glb.triangles.is_empty()
-        || psd_deltas.len() != bind_garment.positions.len() || !psd_deltas.iter().all(|&v| finite(v)) {
+        || geometry.tri_layer.len() != geometry.triangles.len() || head_glb.get().triangles.is_empty()
+        || psd_deltas.len() != geometry.positions.len() || !psd_deltas.iter().all(|&v| finite(v)) {
         return Err(unchecked_clearance());
     }
     check_merge(body_glb, head_glb).map_err(clearance_failure)?;
-    check_skin(bind_garment.positions.len(), &weights.joints_0, &weights.weights_0, body_glb.joints.len())
+    check_skin(geometry.positions.len(), &weights.get().joints_0, &weights.get().weights_0, body_glb.get().joints.len())
         .map_err(clearance_failure)?;
     let posed = pose_body_canonical(body_glb, pose, scratch).map_err(clearance_failure)?;
     let mut head_pos = Scratch::new(scratch);
     pose_head(body_glb, head_glb, &posed, &mut head_pos).map_err(clearance_failure)?;
-    let head_col = MeshCollider::build(head_pos.as_slice(), &head_glb.triangles, false, scratch).map_err(clearance_failure)?;
+    let head_col = MeshCollider::build(head_pos.as_slice(), &head_glb.get().triangles, false, scratch).map_err(clearance_failure)?;
 
     let mut worst_d = f64::INFINITY;
     let mut worst_v = 0u32;
     let mut worst_p = Vec3::ZERO;
     let mut violating = 0u32;
 
-    for (&[a, b, c], &layer) in bind_garment.triangles.iter().zip(bind_garment.tri_layer.iter()) {
+    for (&[a, b, c], &layer) in geometry.triangles.iter().zip(geometry.tri_layer.iter()) {
         if layer > 2 {
             continue;
         }
         for v in [a, b, c] {
             let vi = idx(v);
-            let bp = at(&bind_garment.positions, vi).map_err(clearance_failure)?;
+            let bp = at(&geometry.positions, vi).map_err(clearance_failure)?;
             if bp.y < 1.465 || bp.x.abs() > 0.14 {
                 continue;
             }
             let d = at(psd_deltas, vi).map_err(clearance_failure)?;
             let m = blended_mat4(
-                at(&weights.joints_0, vi).map_err(clearance_failure)?,
-                at(&weights.weights_0, vi).map_err(clearance_failure)?,
-                &posed.skin_mats,
+                at(&weights.get().joints_0, vi).map_err(clearance_failure)?,
+                at(&weights.get().weights_0, vi).map_err(clearance_failure)?,
+                &posed.get().skin_mats,
             ).map_err(clearance_failure)?;
             let p_posed = mul_point(m, bp + d);
             if !finite(p_posed) { return Err(unchecked_clearance()); }

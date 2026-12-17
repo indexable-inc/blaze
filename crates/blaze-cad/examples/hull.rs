@@ -85,15 +85,16 @@ fn main() -> Result<(), String> {
         ).map_err(|e| format!("simplify {}: {e:?}", part.name.as_str()))?;
         let t3 = Instant::now();
         let mp = mass_properties(&m.verified(), steel);
+        let [x, y, z] = mp.centre;
         total += mp.mass.as_kg();
         println!(
             "{}: {:.3} kg, {:.2} litres, centre ({:.1}, {:.1}, {:.1}) mm in its own frame",
             part.name.as_str(),
             mp.mass.as_kg(),
             mp.volume.as_m3() * 1e3,
-            mp.centre[0].as_m() * 1e3,
-            mp.centre[1].as_m() * 1e3,
-            mp.centre[2].as_m() * 1e3,
+            x.as_m() * 1e3,
+            y.as_m() * 1e3,
+            z.as_m() * 1e3,
         );
         let s = d.stats;
         println!(
@@ -125,7 +126,7 @@ fn main() -> Result<(), String> {
     let png = pic.png(blaze_cad_out::PngOpts { level: blaze_deflate::Level::Default, limits: blaze_cad_out::Limits::SHIPPED, alloc, scratch: alloc })
         .map_err(|e| format!("encode hull PNG: {e:?}"))?;
     let path = dir.join("hull.png");
-    std::fs::write(&path, &png[..]).map_err(|e| format!("write {}: {e}", path.display()))?;
+    std::fs::write(&path, png.as_slice()).map_err(|e| format!("write {}: {e}", path.display()))?;
 
     // And the file a viewer or a game engine reads (it meshes and simplifies every part again, as
     // above, then writes the glTF).
@@ -133,6 +134,7 @@ fn main() -> Result<(), String> {
     let out = export_glb(model.graph_ref(), model.parts(), ExportOpts { alloc, scratch: alloc, tolerance, density: Some(steel), .. }, None)
         .map_err(|e| format!("export hull: {e:?}"))?;
     println!("export: {:.1} ms", t_write.elapsed().as_secs_f64() * 1e3);
+    let out = out.get();
     for (part, c) in model.parts().iter().zip(out.counts.iter()) {
         println!(
             "{}: {} triangles meshed, {} written (simplified within {}, vertices within {})",
@@ -144,7 +146,7 @@ fn main() -> Result<(), String> {
         );
     }
     let path = dir.join("hull.glb");
-    std::fs::write(&path, &out.glb[..]).map_err(|e| format!("write {}: {e}", path.display()))?;
+    std::fs::write(&path, out.glb.as_slice()).map_err(|e| format!("write {}: {e}", path.display()))?;
     println!(
         "wrote {} ({} bytes) and {} ({} bytes, {} triangles)",
         dir.join("hull.png").display(),

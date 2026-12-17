@@ -840,6 +840,7 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
     curve: &SurfaceCurve<'_>,
     o: SurfaceSweepOpts<'_, '_>,
 ) -> Result<SweptSurfaceFeature, ModelError> {
+    let curve = curve.get();
     let min_pts = if curve.closed { 3 } else { 2 };
     if curve.points.len() < min_pts {
         return Err(ModelError::Argument {

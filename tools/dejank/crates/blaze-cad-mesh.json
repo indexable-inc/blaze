@@ -185,6 +185,16 @@
         "crates/blaze-cad-mesh/src/vecs.rs",
         "crates/blaze-cad-mesh/src/weld.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Remove benchmark casts and handle the cache warmup result.",
+      "mechanism": "Measure elapsed seconds with Duration and check the box count before conversion to f64.",
+      "files": [
+        "crates/blaze-cad-mesh/examples/cost.rs"
+      ]
     }
   ],
   "open": [
@@ -220,10 +230,11 @@
     "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
     "H364 reviewed contour traversal, clipping and checked conversions. Static review only. No builds or tests ran.",
     "H399 found no external callers blocking these migrations. Preserved mesh and mesh_cached for crates/blaze-cad-mesh/examples/cost.rs, PieceCache::new there and in crates/blaze-cad/examples/pbr_hero.rs, and mesh, Meshed::verified and decimate in crates/blaze-cad/examples/hull.rs. crates/blaze-std/src/cad.rs re-exports the module. Pack 1–4 FiniteF32 and FiniteF64 adoption at mesh validation and field sampling boundaries awaits blaze-std dependency wiring. Static source, ownership and call-site inspection only. No builds, compiler checks or tests ran.",
-    "H431 statically reviewed #4262 mesh callers and capability teardown. The GLB reader in blaze-cad-out uses explicit column slices. No remaining source blocker identified. The cost example still blocks a package edition change. No compilation or tests ran."
+    "H431 statically reviewed #4262 mesh callers and capability teardown. The GLB reader in blaze-cad-out uses explicit column slices. No remaining source blocker identified. The cost example still blocks a package edition change. No compilation or tests ran.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "examples/cost.rs uses std::time::Instant and std::error::Error (lines 11, 18, 52), and numeric as f64 casts at lines 43, 64 and 70."
+    "Rust std host I/O in examples remains. cost uses Rust std timing, boxed errors, formatting and console output."
   ]
 }
