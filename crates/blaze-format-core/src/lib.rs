@@ -310,14 +310,6 @@ fn field_bytes<'a, F: Record>(
     Ok(bytes)
 }
 
-/// Whether `bytes` are where a `T` can be read: its size, at its alignment.
-fn fits<T>(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-    let at = crate::raw::offset_in(bytes, buffer);
-    match bytes.len() == size_of::<T>() && bytes.as_ptr().addr() % align_of::<T>() == 0 {
-        true => Ok(()),
-        false => Err(FormatError::Invalid { at, what: "a record of the wrong size or alignment" }),
-    }
-}
 
 // SAFETY: integer without padding, valid for every bit pattern.
 unsafe impl Record for u8 {
@@ -401,7 +393,7 @@ unsafe impl Record for SchemaHash {
 unsafe impl Record for bool {
     const SCHEMA: SchemaHash = schema("bool");
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-        fits::<bool>(bytes, buffer)?;
+        raw::fits::<bool>(bytes, 1, buffer)?;
         match bytes {
             [0] | [1] => Ok(()),
             _ => Err(FormatError::Invalid {
@@ -422,10 +414,10 @@ unsafe impl<T: Record, const N: usize> Record for [T; N] {
     const SOUND: bool = T::SOUND;
     const VERIFIED: () = T::VERIFIED;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-        raw::check_slice::<T, true>(bytes, N, buffer)
+        raw::check_slice::<T, true>(&raw::fits(bytes, N, buffer)?, buffer)
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-        raw::check_slice::<T, false>(bytes, N, buffer)
+        raw::check_slice::<T, false>(&raw::fits(bytes, N, buffer)?, buffer)
     }
     fn columns<O: WordTables + ?Sized>(
         bytes: &[u8], buffer: &[u8], out: &mut O,
@@ -433,7 +425,7 @@ unsafe impl<T: Record, const N: usize> Record for [T; N] {
         if !Self::COLUMNS || size_of::<T>() == 0 {
             return Ok(());
         }
-        fits::<Self>(bytes, buffer)?;
+        raw::fits::<Self>(bytes, 1, buffer)?;
         let _scope = check_ctx::inline_columns(bytes, buffer, N)?;
         (0..N).try_for_each(|i| field_columns::<T, O>(bytes, i * size_of::<T>(), buffer, out))
     }
@@ -474,11 +466,10 @@ fn position<F>(field: &F, buffer: &[u8]) -> Result<u64, FormatError> {
 }
 
 /// The checked extent of a reference. Consumers never recompute its byte length.
-struct Destination<'a> {
+struct Destination<'a, T> {
     at: u64,
     start: usize,
-    count: usize,
-    bytes: &'a [u8],
+    layout: raw::AlignedProof<'a, T>,
 }
 
 /// Where `count` `T`s that a field at `field_at` points `offset` bytes away from start, from
@@ -486,7 +477,7 @@ struct Destination<'a> {
 /// walk checks of every reference it reaches, so a [`Verified`] reads them with no check.
 fn target<T>(
     field_at: u64, offset: i64, count: u64, buffer: &[u8],
-) -> Result<Destination<'_>, FormatError> {
+) -> Result<Destination<'_, T>, FormatError> {
     let bad = FormatError::OutOfBounds { at: field_at };
     let Some(target) = field_at.checked_add_signed(offset) else {
         return Err(bad);
@@ -494,29 +485,19 @@ fn target<T>(
     if target < wire_size(HEADER_LEN) || count > wire_size(usize::MAX >> 1) {
         return Err(bad);
     }
-    let len =
-        wire_size(size_of::<T>()).checked_mul(count).ok_or(FormatError::OutOfBounds { at: field_at })?;
-    // The bound a [`Verified`] relies on to read a target inside the bytes before its field.
     let bound = match planted::forward() {
         false => field_at,
         true => wire_size(buffer.len()),
     };
-    let Some(end) = target.checked_add(len).filter(|&end| end <= bound) else {
-        return Err(bad);
-    };
-    // The bound is at most buffer.len(), so both endpoints fit usize.
-    let (Ok(start), Ok(end), Ok(count)) = (
-        usize::try_from(target), usize::try_from(end), usize::try_from(count),
+    let (Ok(start), Ok(bound), Ok(count)) = (
+        usize::try_from(target), usize::try_from(bound), usize::try_from(count),
     ) else {
         return Err(bad);
     };
-    let Some(bytes) = buffer.get(start..end) else {
+    let Some(layout) = buffer.get(start..bound).and_then(|tail| raw::prefix::<T>(tail, count)) else {
         return Err(bad);
     };
-    match bytes.as_ptr().addr() % align_of::<T>() == 0 {
-        true => Ok(Destination { at: field_at, start, count, bytes }),
-        false => Err(bad),
-    }
+    Ok(Destination { at: field_at, start, layout })
 }
 
 impl<T, O: Offset> Rel<T, O> {
@@ -559,11 +540,11 @@ impl<T: Record, O: Offset> Rel<T, O> {
         let Some(dest) = self.destination(buffer)? else {
             return Ok(None);
         };
-        raw::view::<T, false>(dest.bytes, buffer).map(Some)
+        raw::view::<T, false>(&dest.layout, buffer).map(Some)
     }
 
     /// Field and target offsets, with this edge checked even on a memo hit.
-    fn destination<'a>(&self, buffer: &'a [u8]) -> Result<Option<Destination<'a>>, FormatError> {
+    fn destination<'a>(&self, buffer: &'a [u8]) -> Result<Option<Destination<'a, T>>, FormatError> {
         if self.is_none() {
             return Ok(None);
         }
@@ -620,7 +601,7 @@ impl<T: Record, O: Offset> Slice<T, O> {
     }
 
     /// Field offset, checked start and element count for a nonempty slice.
-    fn destination<'a>(&self, buffer: &'a [u8]) -> Result<Option<Destination<'a>>, FormatError> {
+    fn destination<'a>(&self, buffer: &'a [u8]) -> Result<Option<Destination<'a, T>>, FormatError> {
         if self.is_empty() {
             return Ok(None);
         }
@@ -634,7 +615,7 @@ impl<T: Record, O: Offset> Slice<T, O> {
         let Some(dest) = self.destination(buffer)? else {
             return Ok(&[]);
         };
-        raw::view_slice::<T, DEEP>(dest.bytes, dest.count, buffer)
+        raw::view_slice::<T, DEEP>(&dest.layout, buffer)
     }
 }
 
@@ -674,7 +655,7 @@ unsafe impl<T: Record, O: Offset> Record for Rel<T, O> {
         let Some(dest) = rel.destination(buffer)? else {
             return Ok(());
         };
-        let validate = || raw::view::<T, true>(dest.bytes, buffer).map(|_| ());
+        let validate = || raw::view::<T, true>(&dest.layout, buffer).map(|_| ());
         if T::PLAIN {
             return validate();
         }
@@ -695,7 +676,7 @@ unsafe impl<T: Record, O: Offset> Record for Rel<T, O> {
         }
         let scope = check_ctx::enter(buffer, dest.at)?;
         scope.charge(dest.at, 1)?;
-        T::columns(dest.bytes, buffer, out)
+        T::columns(dest.layout.bytes(), buffer, out)
     }
 }
 
@@ -713,8 +694,8 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
             return Ok(());
         };
         let scope = check_ctx::enter(buffer, dest.at)?;
-        scope.check::<T>(check_ctx::KIND_SLICE, dest.at, dest.start, dest.count, || {
-            raw::view_slice::<T, true>(dest.bytes, dest.count, buffer).map(|_| ())
+        scope.check::<T>(check_ctx::KIND_SLICE, dest.at, dest.start, dest.layout.count(), || {
+            raw::view_slice::<T, true>(&dest.layout, buffer).map(|_| ())
         })
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
@@ -729,14 +710,14 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
         let slice = raw::in_place::<Self>(bytes, buffer)?;
         let Some(dest) = slice.destination(buffer)? else { return Ok(()) };
         if row_words::<T>() > 0 {
-            out.push_table(WordTable { at: dest.start, rows: dest.count, stride: row_words::<T>() })?;
+            out.push_table(WordTable { at: dest.start, rows: dest.layout.count(), stride: row_words::<T>() })?;
         }
         if !T::COLUMNS || size_of::<T>() == 0 {
             return Ok(());
         }
         let scope = check_ctx::enter(buffer, dest.at)?;
-        scope.charge(dest.at, dest.count)?;
-        dest.bytes
+        scope.charge(dest.at, dest.layout.count())?;
+        dest.layout.bytes()
             .chunks_exact(size_of::<T>())
             .try_for_each(|item| T::columns(item, buffer, out))
     }
@@ -846,14 +827,13 @@ pub fn record_at<R: Record>(buffer: &[u8], at: u64) -> Result<&Verified<R>, Form
     let Ok(start) = usize::try_from(at) else { return Err(bad()) };
     let end = start
         .checked_add(size_of::<R>())
-        .filter(|&end| end <= buffer.len() && start >= HEADER_LEN)
+        .filter(|&end| start < buffer.len() && end <= buffer.len() && start >= HEADER_LEN)
         .ok_or_else(bad)?;
-    if buffer.as_ptr().addr().wrapping_add(start) % align_of::<R>() != 0 {
-        return Err(bad());
-    }
-    let _scope = check_ctx::enter(buffer, at)?;
     let prefix = buffer.get(..end).ok_or_else(bad)?;
-    raw::view::<R, true>(prefix.get(start..).ok_or_else(bad)?, buffer)?;
+    let bytes = prefix.get(start..).ok_or_else(bad)?;
+    let layout = raw::fits::<R>(bytes, 1, buffer).map_err(|_| bad())?;
+    let _scope = check_ctx::enter(buffer, at)?;
+    raw::view::<R, true>(&layout, buffer)?;
     // SAFETY: `Verified`'s invariant, for the buffer's bytes up to the `R`'s end: they start at
     // the start of `buffer`, the `R` is their last `size_of::<R>()` bytes, aligned for it
     // (checked above), and `R::check` (the deep one, `view::<R, true>`) accepted it against
@@ -1328,10 +1308,15 @@ mod check_ctx {
                 if inner.kinds.get(index) == Some(&Some(kind)) && inner.memo.get(index) == Some(&key) {
                     return Ok(true);
                 }
-                inner.visits_left = inner.visits_left.checked_sub(count).ok_or(FormatError::Invalid {
-                    at,
-                    what: "record reference graph exceeds check budget",
-                })?;
+                // A wide inline array can cost a full scan even behind a single Rel.
+                // Charge at least one visit per item and one per eight bytes.
+                let units = core::mem::size_of::<T>().div_ceil(8).max(1);
+                inner.visits_left = count.checked_mul(units)
+                    .and_then(|cost| inner.visits_left.checked_sub(cost))
+                    .ok_or(FormatError::Invalid {
+                        at,
+                        what: "record reference graph exceeds check budget",
+                    })?;
                 Ok(false)
             })?;
             if !hit {
@@ -1377,15 +1362,15 @@ mod check_ctx {
     }
 
     pub(super) fn check_utf8_range(
-        dest: super::Destination<'_>, buffer: &[u8],
+        dest: super::Destination<'_, u8>, buffer: &[u8],
     ) -> Result<(), FormatError> {
         let start = dest.start;
         let guard = enter(buffer, crate::wire_size(start))?;
-        let end = start.checked_add(dest.bytes.len())
+        let end = start.checked_add(dest.layout.bytes().len())
             .ok_or(FormatError::OutOfBounds { at: dest.at })?;
         let invalid = || FormatError::Invalid { at: crate::wire_size(start), what: "text that is not UTF-8" };
         let Some(slot) = guard.slot else {
-            return super::utf8(dest.bytes, buffer).map(|_| ());
+            return super::utf8(dest.layout.bytes(), buffer).map(|_| ());
         };
         let mut cursor = start;
         while cursor < end {

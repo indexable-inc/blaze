@@ -32,7 +32,7 @@ pub mod wire_codec;
 pub mod zero_copy;
 
 use core::alloc::Allocator;
-use core::mem::size_of;
+use core::mem::{align_of, size_of, size_of_val};
 
 use blaze_format_core::declared::{Fields, Reflected, assert_declared};
 use blaze_format_core::derive_record::usize_to_u64;
@@ -184,7 +184,8 @@ pub const SPANS_SCHEMA: SchemaHash =
 /// A [`Spans`] buffer read in place: with no `std` feature too.
 pub fn read_spans(buffer: &[u8]) -> Result<SpansRef<'_>, FormatError> {
     let root = open_as::<SpansRoot>(buffer, SPANS_SCHEMA)?;
-    Ok(SpansRef { anchor: root.anchor, spans: root.spans.follow(buffer)? })
+    let spans = field!(root, SpansRoot, spans).items().as_slice();
+    Ok(SpansRef { anchor: root.anchor, spans })
 }
 
 impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
@@ -192,16 +193,32 @@ impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
     type Ref<'a> = SpansRef<'a>;
 
     fn write<P: WriterIn>(&self, out: &mut Writer<P>) -> u64 {
-        let spans = out.push_slice(self.as_slice());
-        let at = out.next::<SpansRoot>();
-        let field = at + usize_to_u64(SpansRoot::SPANS);
-        let root = SpansRoot {
-            anchor: self.anchor,
-            spans: Slice::between(field, spans, self.spans.len()),
+        // The column and root share alignment, so there is no intervening pad.
+        // Check the entire backwards edge and reserve both before appending either.
+        const { assert!(align_of::<RelSpan>() == align_of::<SpansRoot>()) };
+        let Ok(start) = usize::try_from(out.next::<RelSpan>()) else {
+            return u64::MAX;
         };
-        let written = out.push(&root);
-        debug_assert_eq!(written, at);
-        at
+        let Some(at) = start.checked_add(size_of_val(self.as_slice())) else {
+            return u64::MAX;
+        };
+        let Some(end) = at.checked_add(size_of::<SpansRoot>()) else {
+            return u64::MAX;
+        };
+        if isize::try_from(end).is_err() {
+            return u64::MAX;
+        }
+        // SPANS lies inside the root whose end just fit.
+        let field = usize_to_u64(at + SpansRoot::SPANS);
+        let Ok(spans) = Slice::<RelSpan>::between_as(field, usize_to_u64(start), self.spans.len()) else {
+            return u64::MAX;
+        };
+        let Some(additional) = end.checked_sub(out.bytes.len()) else {
+            return u64::MAX;
+        };
+        out.bytes.reserve(additional);
+        out.push_slice(self.as_slice());
+        out.push(&SpansRoot { anchor: self.anchor, spans })
     }
 
     fn read(buffer: &[u8]) -> Result<SpansRef<'_>, FormatError> {

@@ -276,6 +276,7 @@ fn btree_cow_insert_split_delete_coalesce_and_scan() {
             assert_eq!(must_ok(decode_sort_key(k.as_slice(), TestHeap), "k"), Value::<TestHeap>::Int(expected));
         }
 
+        drop(ranged);
         // Delete 110 of 120 keys to force underflow coalescing & root collapse!
         for i in 0i64..120 {
             if i % 12 != 0 {
@@ -361,6 +362,7 @@ fn interior_leaf_split_and_failed_path_copy_require_atomic_publication() {
         );
         assert_eq!(middle.len(), 1);
         assert_eq!(middle[0].0.as_slice(), b"b");
+        drop(middle);
 
         // Only one free page remains. The leaf copy succeeds but its parent cannot be staged.
         must_ok(pager.begin_tx(), "begin replacement");
@@ -370,6 +372,91 @@ fn interior_leaf_split_and_failed_path_copy_require_atomic_publication() {
         must_ok(pager.rollback_tx(), "discard copied leaf");
         let row = must_some(must_ok(btree::get(&mut pager, root, b"b"), "get"), "row");
         assert_eq!(row.as_slice(), &[2; 3000]);
+    }
+}
+
+#[test]
+fn packed_rows_reject_truncation_excess_counts_and_length_overflow() {
+    let valid = b"BZRW01\x02\x00\x04\x01\x00\x00\x00x\x01\x01";
+    let row = must_ok(crate::record::decode_row(valid, TestHeap), "text and boolean");
+    assert_eq!(row.get(0).map(Value::as_value_ref), Some(ValueRef::Text("x")));
+    for end in 0..valid.len() {
+        let prefix = must_some(valid.get(..end), "prefix");
+        assert!(matches!(
+            crate::record::decode_row(prefix, TestHeap),
+            Err(DbError::CorruptRecord { .. })
+        ));
+    }
+    for bytes in [
+        &b"BZRW01\xff\xff\x00"[..],
+        &b"BZRW01\x01\x00\x04\xff\xff\xff\xff"[..],
+        &b"BZRW01\x01\x00\x05\xff\xff\xff\xff"[..],
+        &b"BZRW01\x01\x00\x00\x00"[..],
+    ] {
+        assert!(matches!(
+            crate::record::decode_row(bytes, TestHeap),
+            Err(DbError::CorruptRecord { .. })
+        ));
+    }
+}
+
+#[test]
+fn checksummed_tree_rejects_self_edges_and_unbounded_cells() {
+    with alloc = heap().alloc() {
+        let mut sim = boxed_sim::<16, 16>();
+        let mut pager = must_ok(Pager::format(DriverRef(&mut *sim), TestHeap), "format");
+        for (kind, count) in [(2, 1), (1, u16::MAX), (1, 1)] {
+            must_ok(pager.begin_tx(), "begin");
+            let pba = must_ok(pager.alloc_page(), "reserve");
+            let txg = pager.active_txg();
+            let mut image = Block4K::ZERO;
+            let raw = image.as_bytes_mut();
+            if kind == 2 {
+                // The address cycle must be detected before following the bogus child tag.
+                let child = PageRef { pba, txg, tag: 1 };
+                must_some(raw.get_mut(32..56), "left child").copy_from_slice(&child.to_le_bytes());
+            } else {
+                must_some(raw.get_mut(32..36), "cell lengths").fill(0xff);
+            }
+            let root = btree::finalize_btree_page(&mut image, kind, count, pba, txg);
+            must_ok(pager.write_page(root, image), "stage authenticated corruption");
+            let err = must_err(btree::count(&mut pager, root), "invalid tree");
+            assert!(matches!(err, DbError::CorruptPage { page, .. } if page == pba));
+            if kind == 2 {
+                assert_eq!(err, DbError::CorruptPage { page: pba, reason: "invalid internal child" });
+            }
+            assert_eq!(btree::get(&mut pager, root, b"k").err(), Some(err));
+            assert_eq!(btree::insert(&mut pager, root, b"k", b"v").err(), Some(err));
+            assert_eq!(pager.commit_tx(), Err(err));
+            must_ok(pager.rollback_tx(), "discard");
+        }
+    }
+}
+
+#[test]
+fn valid_local_separators_cannot_extend_a_lookup_beyond_the_height_limit() {
+    with alloc = heap().alloc() {
+        let mut sim = boxed_sim::<80, 8>();
+        let mut pager = must_ok(Pager::format(DriverRef(&mut *sim), TestHeap), "format");
+        must_ok(pager.begin_tx(), "begin");
+        let mut root = must_ok(btree::insert(&mut pager, PageRef::EMPTY, &[0], b"x"), "leaf").root_pba;
+        for key in 1u8..=32 {
+            let right = must_ok(btree::insert(&mut pager, PageRef::EMPTY, &[key], b"y"), "sibling");
+            let pba = must_ok(pager.alloc_page(), "reserve");
+            let mut image = Block4K::ZERO;
+            let raw = image.as_bytes_mut();
+            must_some(raw.get_mut(32..56), "left").copy_from_slice(&root.to_le_bytes());
+            must_some(raw.get_mut(56..58), "length").copy_from_slice(&1u16.to_le_bytes());
+            must_some(raw.get_mut(58..82), "right").copy_from_slice(&right.root_pba.to_le_bytes());
+            *must_some(raw.get_mut(82), "separator") = key;
+            root = btree::finalize_btree_page(&mut image, 2, 1, pba, pager.active_txg());
+            must_ok(pager.write_page(root, image), "stage");
+        }
+        assert!(matches!(
+            btree::get(&mut pager, root, &[0]),
+            Err(DbError::CorruptPage { reason: "excessive B+Tree depth", .. })
+        ));
+        must_ok(pager.rollback_tx(), "discard");
     }
 }
 
@@ -1713,7 +1800,8 @@ fn trim_failure_keeps_published_pages_and_catalog_through_next_commit_and_crash(
             assert_eq!(db.rollback_raw(), Err(DbError::NoActiveTransaction));
             assert!(matches!(db.pager.tx_state(), TxState::Published { txg: g } if *g == txg));
             let root = must_some(db.catalog().find_table("users"), "users").1.root_pba;
-            assert_eq!(must_some(db.committed_catalog.find_table("users"), "users").1.root_pba, root);
+            assert!(db.rollback_catalog.is_none());
+            assert_eq!(must_some(db.catalog.find_table("users"), "users").1.root_pba, root);
             let scores = must_ok(read_all_scores(&mut db, schema), "read scores");
             assert_eq!(scores.as_slice(), &[(1, 10), (2, 20)]);
 
@@ -1748,8 +1836,9 @@ fn trim_failure_keeps_published_pages_and_catalog_through_next_commit_and_crash(
             assert_eq!(db.rollback_raw(), Err(DbError::CommitInProgress));
             let next_root = must_some(db.catalog().find_table("users"), "users").1.root_pba;
             assert_ne!(next_root.pba, root.pba);
+            assert!(db.rollback_catalog.is_none());
             assert_eq!(
-                must_some(db.committed_catalog.find_table("users"), "users").1.root_pba,
+                must_some(db.catalog.find_table("users"), "users").1.root_pba,
                 next_root
             );
             assert_eq!(db.step_commit_phase(NoPlant), Ok(PagerCommitPhase::Done));
@@ -1765,6 +1854,87 @@ fn trim_failure_keeps_published_pages_and_catalog_through_next_commit_and_crash(
             assert_eq!(db.txg(), txg + 1);
             let scores = must_ok(read_all_scores(&mut db, schema), "read scores");
             assert_eq!(scores.as_slice(), &expected);
+        }
+    });
+}
+
+#[test]
+fn snapshot_allocation_failure_leaves_idle_and_rollback_never_allocates() {
+    with alloc = heap().alloc() {
+        let mut sim = boxed_sim::<32, 16>();
+        let fail = blaze_own::testing::FailAt::never(TestHeap);
+        let mut db = must_ok(Database::create(DriverRef(&mut *sim), &fail), "format");
+        must_ok(db.create_table(&users_table()), "seed");
+        let generation = db.txg();
+        fail.fail_at(fail.seen());
+        assert!(matches!(db.begin_raw(), Err(DbError::AllocFailed(_))));
+        assert!(matches!(db.pager.tx_state(), TxState::Idle));
+        assert!(db.rollback_catalog.is_none());
+        let mut tx = must_ok(db.begin(), "retry");
+        must_ok(tx.create_table(&orders_table()), "stage table");
+        let before = fail.seen();
+        fail.fail_at(before);
+        must_ok(tx.rollback(), "restore");
+        assert_eq!(fail.seen(), before);
+        assert_eq!(db.txg(), generation);
+        assert!(db.catalog().find_table("users").is_some());
+        assert!(db.catalog().find_table("orders").is_none());
+    }
+}
+
+#[test]
+fn torn_alternate_slot_after_data_sync_recovers_previous_catalog_and_rows() {
+    with_shop_schema(|schema| with alloc = heap().alloc() {
+        let mut sim = boxed_sim::<32, 16>();
+        let mut db = seeded_db(DriverRef(&mut *sim), schema);
+        let generation = db.txg();
+        let root = db.pager.catalog_root_pba();
+        must_ok(db.begin_raw(), "begin");
+        must_ok(db.query_sql_in_raw_tx(schema, INSERT_SECOND, &[]), "stage");
+        let next = must_ok(db.prepare_commit(), "prepare").next_superblock();
+        assert_eq!(db.step_commit_phase(NoPlant), Ok(PagerCommitPhase::SyncDataBarrier));
+        assert_eq!(db.step_commit_phase(NoPlant), Ok(PagerCommitPhase::WriteSuperblock));
+        assert_eq!(db.txg(), generation);
+        drop(db);
+
+        // The device persisted the new header and digest but left the previous trailer.
+        let slot = Lba(next.txg & 1);
+        let mut torn = Block4K::ZERO;
+        must_ok(sim.read_block(slot, &mut torn).map_err(DbError::from), "old alternate");
+        let complete = next.encode();
+        must_some(torn.as_bytes_mut().get_mut(..160), "header")
+            .copy_from_slice(must_some(complete.as_bytes().get(..160), "new header"));
+        assert!(crate::Superblock::verify_and_decode(next.txg & 1, &torn).is_err());
+        must_ok(sim.write_unsynced(slot, &torn).map_err(DbError::from), "tear");
+        must_ok(sim.sync_platter().map_err(DbError::from), "persist prefix");
+        let _ = sim.crash(0);
+        let mut recovered = must_ok(Database::open(DriverRef(&mut *sim), TestHeap), "recover");
+        assert_eq!(recovered.txg(), generation);
+        assert_eq!(recovered.pager.catalog_root_pba(), root);
+        let rows = must_ok(read_all_scores(&mut recovered, schema), "previous rows");
+        assert_eq!(rows.as_slice(), &[(1, 10)]);
+        must_ok(recovered.query_sql(schema, INSERT_SECOND, &[]), "overwrite torn slot");
+        assert_eq!(recovered.txg(), next.txg);
+    });
+}
+
+#[test]
+fn mutable_driver_access_requires_reopen_at_every_publication_phase() {
+    with_shop_schema(|schema| with alloc = heap().alloc() {
+        for steps in 0..=4 {
+            let mut sim = boxed_sim::<32, 16>();
+            let mut db = seeded_db(DriverRef(&mut *sim), schema);
+            must_ok(db.begin_raw(), "begin");
+            must_ok(db.query_sql_in_raw_tx(schema, INSERT_SECOND, &[]), "stage");
+            must_ok(db.prepare_commit(), "prepare");
+            for _ in 0..steps {
+                must_ok(db.step_commit_phase(NoPlant), "advance publication");
+            }
+            let _ = db.driver_mut();
+            let refused = DbError::ReopenRequired;
+            assert_eq!(db.step_commit_phase(NoPlant), Err(refused));
+            assert_eq!(db.rollback_raw(), Err(refused));
+            assert_eq!(db.begin_raw(), Err(refused));
         }
     });
 }

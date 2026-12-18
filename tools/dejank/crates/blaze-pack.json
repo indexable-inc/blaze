@@ -1,6 +1,6 @@
 {
   "crate": "blaze-pack",
-  "lane": "H555",
+  "lane": "H599",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
     "src/pack.rs implements Deref for FileBytes. crates/blaze-fetch/examples/read.rs:71-72 and 118-119 use it for len and iter. Those callers need explicit as_slice() before removal."
@@ -10,6 +10,18 @@
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H599",
+      "severity": "P1",
+      "summary": "Keep PackView opening linear and allocation-free, validate Unicode names during tree construction and cap decompression independently of record metadata.",
+      "mechanism": "Both readers check byte order, exact duplicates and file ancestors in O(N) record bytes using a fixed prefix bitset. Builder and tree::check_in share O(N log N) Unicode case and NFD collision checks. Reject compressed rows above the shipped 64 MiB output limit before frame inspection and clamp both decoders to the smaller of that limit and the row length. Check archive coverage, roll back failed builder writes, publish magic last and propagate plan allocation failures.",
+      "files": [
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/tree.rs",
+        "crates/blaze-pack/src/plan.rs"
+      ]
+    },
     {
       "pr": null,
       "lane": "H555",
@@ -154,9 +166,10 @@
     "notes": "Clean #![no_std] content-addressed pack/tree/plan crate decoupled from network fetch and unpackers. H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
+    "H599 static review only. PackView::open and open_verified use zero allocations and O(N) time in record bytes for path, range, frame metadata and digest checks. open_verified trusts the outer digest and defers link checks. Both readers verify compressed contents on extraction under an independent 64 MiB output cap per file. Builder and tree::check_in enforce Unicode case and normalization uniqueness in O(N log N). No builds or tests ran.",
     "H546 static review only. On 64-bit targets PackView shrinks from 80 to 64 bytes and the default heap Builder from 15384 to 15368 bytes. Row stays at 64 bytes. Public signatures, BLZFPK05 encoding and dictionary bytes are unchanged. No internal data macro calls. No builds or tests ran.",
     "H460 static audit and edits only. No local builds, checks or tests ran. Found no caller mismatch for #4292's PackRefused::FileEncoding or PlanRefused::PackageIndex changes.",
-    "Path prefix folding in blaze-pack is linear in depth with deterministic sorting (#3881).",
+    "Tree validation folds each path once and interns components in listing order using an ordered map.",
     "All 7 source files audited (blake3.rs, casefold.rs, and cut.rs required no changes); zero remaining in-crate P0/P1 findings (#3941).",
     "Unicode path collision checks are enforced at pack build time; zero-copy PackView readers validate canonical byte order, bounds, decompression limits, and digests without repeating Unicode folding (#3941).",
     "Deduplication #2 ready: crates/blaze-pack/src/tree.rs exposes canonical `HEADER`, `Kind`, `TreeEntry`, `TreeProblem`, `ParseProblem`, `bad_path`, `fold_in`, `casefold_char`, `check_in`, `listing_in`, and `parse_in` with full `blaze tree 3` parity so 258-LOC crates/blaze-fetch/src/tree.rs can be dropped in one PR; cross-crate seams with blaze-tar and blaze-build-script verified (#3973)."

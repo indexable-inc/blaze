@@ -18,7 +18,7 @@ use bstd::digest::Blake3;
 use bstd::storage::{BLOCK_SIZE, Block4K, BlockDriver};
 
 use crate::error::DbError;
-use crate::pager::{PageRef, Pager};
+use crate::pager::{BITMAP_DATA_BYTES, PageRef, Pager, bitmap_is_set, set_bitmap_bit};
 
 const CATALOG_PAGE_MAGIC: [u8; 8] = *b"BZCT02\0\0";
 const CATALOG_TRAILER_MAGIC: [u8; 8] = *b"20TCZB\0\0";
@@ -157,7 +157,47 @@ impl<A: Allocator + Copy> Catalog<A> {
         Self { alloc, tables: cap::Vec::new(), indexes: cap::Vec::new() }
     }
 
-    /// Deep-clones this catalog for transaction rollback.
+    /// Prepare a detached rollback snapshot before exposing a write transaction.
+    /// Every partial table owns its column buffer even if a name allocation fails.
+    pub(crate) fn try_clone_in(&self, owner: A) -> Result<Self, DbError> {
+        let mut catalog = Self::empty(owner);
+        let heap = Erased::new(owner);
+        with (alloc = heap.handle()) {
+            catalog.tables.try_reserve_exact(self.tables.len())?;
+            catalog.indexes.try_reserve_exact(self.indexes.len())?;
+            for source in self.tables.as_slice() {
+                let mut table = CatalogTable {
+                    name: source.name.try_clone_in(owner)?,
+                    columns: cap::Vec::new(),
+                    root_pba: source.root_pba,
+                    next_rowid: source.next_rowid,
+                    pk_col_index: source.pk_col_index,
+                };
+                table.columns.try_reserve_exact(source.columns.len())?;
+                for column in source.columns.as_slice() {
+                    table.columns.try_push(CatalogColumn {
+                        name: column.name.try_clone_in(owner)?,
+                        storage: column.storage,
+                        nullable: column.nullable,
+                        primary_key: column.primary_key,
+                    })?;
+                }
+                catalog.tables.try_push(table)?;
+            }
+            for index in self.indexes.as_slice() {
+                catalog.indexes.try_push(CatalogIndex {
+                    name: index.name.try_clone_in(owner)?,
+                    table_name: index.table_name.try_clone_in(owner)?,
+                    column_index: index.column_index,
+                    unique: index.unique,
+                    root_pba: index.root_pba,
+                })?;
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// Deep-clones this catalog into the supplied allocator.
     #[must_use]
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> Catalog<B> {
         let mut catalog = Catalog::empty(alloc);
@@ -363,10 +403,8 @@ impl<A: Allocator + Copy> Catalog<A> {
         let heap = Erased::new(owner);
         with (alloc = heap.handle()) {
             let mut stream = cap::Vec::new();
-            let mut pages = cap::Vec::new();
-            walk_catalog(pager, root_pba, |pba, chunk| {
+            let mut pages = walk_catalog(pager, root_pba, |chunk| {
                 with (alloc = heap.handle()) {
-                    pages.try_push(pba)?;
                     stream.try_extend_from_slice(chunk)?;
                 }
                 Ok(())
@@ -480,11 +518,7 @@ impl<A: Allocator + Copy> Catalog<A> {
                 return Err(DbError::CorruptCatalog { reason: "catalog exceeds 1024-page limit" });
             }
 
-            let mut old_pbas = cap::Vec::new();
-            walk_catalog(pager, old_root_pba, |pba, _| {
-                with (alloc = heap.handle()) { old_pbas.try_push(pba)?; }
-                Ok(())
-            })?;
+            let old_pbas = walk_catalog(pager, old_root_pba, |_| Ok(()))?;
 
             // The tag for each page covers its successor's complete reference.
             let txg = pager.active_txg();
@@ -532,16 +566,17 @@ fn unique_names<'a, T>(
 fn walk_catalog<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     root: PageRef,
-    mut visit: impl FnMut(u64, &[u8]) -> Result<(), DbError>,
-) -> Result<(), DbError> {
+    mut visit: impl FnMut(&[u8]) -> Result<(), DbError>,
+) -> Result<cap::Vec<u64>, DbError> using alloc: Alloc<'_> {
     pager.require_readable()?;
     if root != pager.catalog_root_pba() {
         return Err(DbError::CorruptCatalog { reason: "catalog root differs from pager" });
     }
     let mut current = root;
-    let mut hops = 0;
+    let mut pages = cap::Vec::new();
+    let mut visited = [0u8; BITMAP_DATA_BYTES];
     while current != PageRef::EMPTY {
-        if hops >= MAX_CATALOG_PAGES {
+        if pages.len() >= MAX_CATALOG_PAGES {
             return Err(DbError::CorruptCatalog { reason: "catalog chain exceeds page limit" });
         }
         // A save rewrites the entire chain. Later empty transactions can retain it.
@@ -549,12 +584,16 @@ fn walk_catalog<D: BlockDriver, A: Allocator + Copy>(
             return Err(DbError::CorruptCatalog { reason: "mixed catalog generations" });
         }
         let block = pager.read_ref(current)?;
-        let (next, chunk) = verify_catalog_page(current.pba, &block)?;
-        visit(current.pba, chunk)?;
-        current = next;
-        hops += 1;
+        if bitmap_is_set(&visited, current.pba) {
+            return Err(DbError::CorruptCatalog { reason: "catalog chain cycle" });
+        }
+        set_bitmap_bit(&mut visited, current.pba);
+        let page = verify_catalog_page(current.pba, &block)?;
+        pages.try_push(current.pba)?;
+        visit(page.chunk)?;
+        current = page.next;
     }
-    Ok(())
+    Ok(pages)
 }
 
 fn encode_catalog_stream<A: Allocator + Copy>(
@@ -750,7 +789,15 @@ fn encode_catalog_page(
     (PageRef { pba, txg, tag }, block)
 }
 
-fn verify_catalog_page(expected_pba: u64, block: &Block4K) -> Result<(PageRef, &[u8]), DbError> {
+struct VerifiedCatalogPage<'a> {
+    next: PageRef,
+    chunk: &'a [u8],
+}
+
+fn verify_catalog_page(
+    expected_pba: u64,
+    block: &Block4K,
+) -> Result<VerifiedCatalogPage<'_>, DbError> {
     let raw = block.as_bytes();
     if raw.get(0..8).unwrap_or(&[]) != CATALOG_PAGE_MAGIC {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid catalog magic" });
@@ -797,7 +844,7 @@ fn verify_catalog_page(expected_pba: u64, block: &Block4K) -> Result<(PageRef, &
     if padding.iter().any(|&b| b != 0) {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "nonzero catalog padding" });
     }
-    Ok((next, chunk))
+    Ok(VerifiedCatalogPage { next, chunk })
 }
 
 fn catalog_page_tag(prefix: &[u8], body: &[u8]) -> u64 {

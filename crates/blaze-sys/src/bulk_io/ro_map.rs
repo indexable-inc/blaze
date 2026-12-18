@@ -5,10 +5,10 @@ use core::{ops::Deref, ptr::NonNull};
 use super::{BulkError, BulkOp, BulkStats};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-use crate::linux::{Advice, CWD, MapFlags, OpenFlags, Prot, madvise, mmap, munmap, openat, task::fstat as stat_fd};
+use crate::linux::{Advice, CWD, MapFlags, OpenFlags, Prot, madvise, mmap, munmap, task::fstat as stat_fd};
 #[cfg(target_os = "macos")]
 use crate::posix::{
-    io::{Advice, CWD, MapFlags, OpenFlags, Prot, madvise, mmap, munmap, openat},
+    io::{Advice, CWD, MapFlags, OpenFlags, Prot, madvise, mmap, munmap},
     proc::stat_fd,
 };
 #[cfg(unix)]
@@ -49,19 +49,17 @@ impl SealedRoMap {
             use crate::windows::{
                 Handle, OwnedHandle,
                 foundation::GENERIC_READ,
-                fs::{FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, OPEN_EXISTING, create_file, get_file_size},
+                fs::{FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, OPEN_EXISTING, get_file_size},
                 memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY, create_file_mapping_read_only, map_view_read_only},
             };
 
             let mut buffer = [0; 1024];
             let path = super::windows::wide_path(path, &mut buffer, 0)?;
             // `CreateFileMappingW(PAGE_READONLY)` requires `GENERIC_READ`.
-            let raw = create_file(
+            let file = OwnedHandle::create_file(
                 path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
             ).map_err(|error| BulkError::Os { op: BulkOp::Open, errno: error.to_errno() })?;
-            // SAFETY: create_file returned a new, unowned kernel handle.
-            let file = unsafe { OwnedHandle::from_raw(raw) };
             let size = get_file_size(file.handle())
                 .map_err(|error| BulkError::Os { op: BulkOp::Stat, errno: error.to_errno() })?;
             let len = checked_len(size)?;
@@ -109,7 +107,7 @@ impl SealedRoMap {
             all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
         ))]
         {
-            let file = openat(dir, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
+            let file = crate::posix::io::PrivateOpen::Follow(OpenFlags::READ).open_at(dir, path, 0)
                 .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
             let len = checked_len(file_size(file.fd())?)?;
             // SAFETY: caller upholds the immutable backing-file contract.
@@ -141,9 +139,9 @@ impl SealedRoMap {
             if len == 0 {
                 return Ok(Self::empty());
             }
-            if len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
-                return Err(BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" });
-            }
+            let len = super::slab::AlignedByteLen::<1>::new(len)
+                .ok_or(BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" })?
+                .get();
             if crate::usize_to_u64(len) > file_size(fd)? {
                 return Err(BulkError::InvalidArg {
                     op: BulkOp::RoMap,

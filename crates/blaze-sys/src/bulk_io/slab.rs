@@ -23,14 +23,50 @@ use crate::windows::memory::{
 /// registrations (`IORING_REGISTER_BUFFERS`).
 static NEXT_SLAB_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Rounds `value` up to a multiple of `align` (a power of two), returning `None` on overflow.
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn align_up(value: usize, align: usize) -> Option<usize> {
-    let mask = align.wrapping_sub(1);
-    match value.checked_add(mask) {
-        Some(added) => Some(added & !mask),
-        None => None,
+/// A nonempty byte count divisible by a power of two and representable as
+/// a slice length. The OS must separately guarantee a live, aligned base.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AlignedByteLen<const ALIGN: usize>(usize);
+
+impl<const ALIGN: usize> AlignedByteLen<ALIGN> {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn new(bytes: usize) -> Option<Self> {
+        if ALIGN.is_power_of_two() && bytes != 0
+            && bytes <= usize::from_ne_bytes(isize::MAX.to_ne_bytes())
+            && bytes & ALIGN.wrapping_sub(1) == 0
+        {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    #[blaze::noalloc]
+    fn reservation(self) -> Result<usize, BulkError> {
+        self.get().checked_add(ALIGN).and_then(Self::new).map(Self::get)
+            .ok_or(BulkError::InvalidArg {
+                op: BulkOp::SlabAlloc,
+                what: "over-allocated slab length exceeds isize::MAX",
+            })
+    }
+
+    #[blaze::noalloc]
+    fn rounded(bytes: usize) -> Option<Self> {
+        let mask = ALIGN.wrapping_sub(1);
+        Self::new(bytes.checked_add(mask)? & !mask)
     }
 }
 
@@ -44,7 +80,7 @@ pub struct FixedSlabPool {
     reserve_base: NonNull<core::ffi::c_void>,
     slot_bytes: usize,
     slot_count: usize,
-    total_len: usize,
+    total_len: AlignedByteLen<SLAB_ALIGN>,
     backing: SlabBacking,
 }
 
@@ -66,16 +102,10 @@ impl FixedSlabPool {
             op: BulkOp::SlabAlloc,
             what: "slab pool byte length overflows usize",
         })?;
-        let total_len = align_up(raw_bytes, SLAB_ALIGN).ok_or(BulkError::InvalidArg {
+        let total_len = AlignedByteLen::<SLAB_ALIGN>::rounded(raw_bytes).ok_or(BulkError::InvalidArg {
             op: BulkOp::SlabAlloc,
-            what: "aligned slab pool length overflows usize",
+            what: "aligned slab pool length exceeds isize::MAX",
         })?;
-        if total_len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
-            return Err(BulkError::InvalidArg {
-                op: BulkOp::SlabAlloc,
-                what: "slab pool exceeds isize::MAX",
-            });
-        }
 
         // Only uniqueness is needed. Reusing an ID could select stale registered pages
         // if the OS also recycles this pool's virtual address.
@@ -165,7 +195,7 @@ impl FixedSlabPool {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn total_bytes(&self) -> usize {
-        self.total_len
+        self.total_len.get()
     }
 
     /// OS VM backing selected when this pool was created.
@@ -285,7 +315,7 @@ impl Drop for FixedSlabPool {
         {
             // SAFETY: `self` uniquely owns `[self.base, self.base + self.total_len)` and no
             // borrows can outlive `Drop`.
-            if let Err(_errno) = unsafe { munmap(self.base, self.total_len) } {
+            if let Err(_errno) = unsafe { munmap(self.base, self.total_len.get()) } {
                 // Drop has no error channel. The OS reclaims leaked pages at process exit.
             }
         }
@@ -304,11 +334,9 @@ impl Drop for FixedSlabPool {
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
 #[blaze::noalloc]
-fn alloc_aligned_unix(total_len: usize) -> Result<NonNull<u8>, BulkError> {
-    let over_len = total_len.checked_add(SLAB_ALIGN).ok_or(BulkError::InvalidArg {
-        op: BulkOp::SlabAlloc,
-        what: "over-allocated slab length overflows usize",
-    })?;
+fn alloc_aligned_unix(length: AlignedByteLen<SLAB_ALIGN>) -> Result<NonNull<u8>, BulkError> {
+    let total_len = length.get();
+    let over_len = length.reservation()?;
     // SAFETY: anonymous private mapping at a kernel-chosen address; nothing aliases it.
     let raw = unsafe {
         mmap(
@@ -352,7 +380,8 @@ fn alloc_aligned_unix(total_len: usize) -> Result<NonNull<u8>, BulkError> {
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[blaze::noalloc]
-fn alloc_linux(total_len: usize, policy: SlabPolicy) -> Result<(NonNull<u8>, SlabBacking), BulkError> {
+fn alloc_linux(length: AlignedByteLen<SLAB_ALIGN>, policy: SlabPolicy) -> Result<(NonNull<u8>, SlabBacking), BulkError> {
+    let total_len = length.get();
     if matches!(policy, SlabPolicy::HugePagePreferred | SlabPolicy::StrictHugetlb) {
         let flags = MapFlags::PRIVATE
             | MapFlags::ANONYMOUS
@@ -368,7 +397,7 @@ fn alloc_linux(total_len: usize, policy: SlabPolicy) -> Result<(NonNull<u8>, Sla
         }
     }
 
-    let aligned = alloc_aligned_unix(total_len)?;
+    let aligned = alloc_aligned_unix(length)?;
     if matches!(policy, SlabPolicy::HugePagePreferred | SlabPolicy::TransparentHugePage) {
         // SAFETY: `aligned..aligned + total_len` is our freshly mapped 2 MiB-aligned anonymous region.
         if unsafe { madvise(aligned, total_len, Advice::HugePage) }.is_ok() {
@@ -381,12 +410,10 @@ fn alloc_linux(total_len: usize, policy: SlabPolicy) -> Result<(NonNull<u8>, Sla
 #[cfg(windows)]
 #[blaze::noalloc]
 fn alloc_windows(
-    total_len: usize,
+    length: AlignedByteLen<SLAB_ALIGN>,
 ) -> Result<(NonNull<core::ffi::c_void>, NonNull<u8>), BulkError> {
-    let reserve_len = total_len.checked_add(SLAB_ALIGN).ok_or(BulkError::InvalidArg {
-        op: BulkOp::SlabAlloc,
-        what: "Windows reservation length overflows usize",
-    })?;
+    let total_len = length.get();
+    let reserve_len = length.reservation()?;
     // SAFETY: null base creates a fresh uncommitted virtual reservation owned exclusively by us.
     let raw = unsafe { VirtualAlloc(core::ptr::null(), reserve_len, MEM_RESERVE, PAGE_NOACCESS) };
     let Some(reserve_base) = NonNull::new(raw) else {

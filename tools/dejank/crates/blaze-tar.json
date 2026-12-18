@@ -1,12 +1,25 @@
 {
   "crate": "blaze-tar",
-  "lane": "H555",
+  "lane": "H599",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H599",
+      "severity": "P1",
+      "summary": "Reject parent targets and impossible archive offsets before publication. Make premature EOF terminal.",
+      "mechanism": "Checked blocks, headers, extension frames, paths and indexed entries gate events. Reader and writer share checked padded extents. Whole-entry writes reserve all bytes before publication. Static review only.",
+      "files": [
+        "crates/blaze-tar/src/path.rs",
+        "crates/blaze-tar/src/read.rs",
+        "crates/blaze-tar/src/write.rs",
+        "crates/blaze-tar/src/tests.rs"
+      ]
+    },
     {
       "pr": null,
       "lane": "H555",

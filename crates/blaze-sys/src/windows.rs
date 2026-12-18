@@ -310,6 +310,7 @@ pub const UNBUILT: &[&str] = &[];
 /// An owned Win32 kernel [`Handle`]; closed with `CloseHandle` on [`Drop`] unless consumed by
 /// [`close`] or [`OwnedHandle::into_raw`].
 #[repr(transparent)]
+#[must_use = "dropping the owner closes the resource"]
 pub struct OwnedHandle(Handle);
 
 impl OwnedHandle {
@@ -336,6 +337,7 @@ impl OwnedHandle {
     /// Transfers ownership out without closing the handle.
     #[blaze::noalloc]
     #[blaze::nopanic]
+    #[must_use = "the caller now owns the single close obligation"]
     pub fn into_raw(self) -> Handle {
         let raw = self.0;
         core::mem::forget(self);
@@ -355,6 +357,7 @@ impl Drop for OwnedHandle {
 /// An owned Winsock [`Socket`]; closed with `closesocket` on [`Drop`] unless released with
 /// [`OwnedSocket::into_raw`].
 #[repr(transparent)]
+#[must_use = "dropping the owner closes the resource"]
 pub struct OwnedSocket(Socket);
 
 impl OwnedSocket {
@@ -380,6 +383,7 @@ impl OwnedSocket {
     /// Transfers ownership out without closing the socket.
     #[blaze::noalloc]
     #[blaze::nopanic]
+    #[must_use = "the caller now owns the single close obligation"]
     pub fn into_raw(self) -> Socket {
         let raw = self.0;
         core::mem::forget(self);

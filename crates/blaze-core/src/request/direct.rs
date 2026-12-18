@@ -639,10 +639,8 @@ impl<'a> InMemoryDirectFs<'a> {
     }
 
     fn path_in_dir(path: &FileName, dir: &DirName) -> bool {
-        match dir {
-            DirName::Root => true,
-            DirName::Named(prefix) => path.is_under(prefix),
-        }
+        // A directory sync covers its own entries, never the contents of a child directory.
+        path.as_str().rsplit_once('/').map(|(parent, _)| parent) == dir.name().map(FileName::as_str)
     }
 }
 
@@ -801,27 +799,37 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
     }
 
     fn sync_dir(&mut self, dir: &DirName) -> Result<(), FsError> {
-        let mut i = 0;
-        while i < self.durable.len() {
-            if self.durable.get(i).is_some_and(|d| Self::path_in_dir(&d.path, dir)) {
-                self.durable.remove_swap(i).drop_with(self.alloc);
-            } else {
-                i += 1;
+        // Keep the old snapshot intact until every replacement has been allocated.
+        // Roll back only the appended suffix if a reserve or copy fails.
+        let before = self.durable.len();
+        let teardown = self.alloc;
+        let mut staged = LinearGuard::new(&mut self.durable, |files| {
+            for i in (before..files.len()).rev() {
+                files.remove_swap(i).drop_with(teardown);
             }
-        }
+        });
         for entry in self.live.as_slice() {
             if Self::path_in_dir(&entry.path, dir) {
                 with alloc = self.alloc {
                     // Take the slot before transferring an owned byte buffer.
-                    self.durable.reserve(1);
-                    self.durable.push(DurableFile {
+                    let no_space = |_| FsError::NoSpace { path: entry.path.share() };
+                    staged.try_reserve(1).map_err(no_space)?;
+                    let bytes = Vec::try_from_slice(entry.flushed_bytes.as_slice()).map_err(no_space)?;
+                    staged.push(DurableFile {
                         path: entry.path.share(),
                         ino: entry.ino,
-                        bytes: Vec::from_slice(entry.flushed_bytes.as_slice()),
+                        bytes,
                         modified_ns: entry.modified_ns,
                         changed_ns: entry.changed_ns,
                     });
                 }
+            }
+        }
+        // Reverse order keeps the unvisited prefix intact across swap removals.
+        let files = LinearGuard::dismiss(staged);
+        for i in (0..before).rev() {
+            if files.get(i).is_some_and(|d| Self::path_in_dir(&d.path, dir)) {
+                files.remove_swap(i).drop_with(teardown);
             }
         }
         Ok(())

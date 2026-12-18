@@ -17,16 +17,59 @@ use crate::{
     read::Tag,
 };
 
+/// The borrowed normal form cannot change during index traversal.
+#[derive(Clone, Copy)]
+pub(crate) struct VerifiedPath<'a>(&'a [u8]);
+
+impl<'a> VerifiedPath<'a> {
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+
+/// A relative symbolic target with no parent steps. Visit directory obligations
+/// in wire order so an earlier traversal refusal wins over a later parent.
+pub(crate) struct VerifiedLinkTarget<'a>(&'a [u8]);
+
+impl<'a> VerifiedLinkTarget<'a> {
+    pub(crate) fn check<E>(
+        raw: &'a [u8],
+        most: u32,
+        error: fn(PathWhy) -> E,
+        mut directory: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        if raw.is_empty() {
+            return Err(error(PathWhy::Empty));
+        }
+        path_length(raw, most).map_err(error)?;
+        syntax(raw).map_err(error)?;
+        let mut parts = raw.split(|&b| b == b'/').peekable();
+        while let Some(part) = parts.next() {
+            match part {
+                b"" | b"." => {}
+                b".." => return Err(error(PathWhy::Parent)),
+                part if parts.peek().is_some() => directory(part)?,
+                _ => {}
+            }
+        }
+        Ok(Self(raw))
+    }
+
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+
 /// `raw` in normal form, written to `out` (cleared first). An empty result is the top
 /// directory itself, which only a directory entry may name. `plant` is the seam.
-pub(crate) fn normalize<E>(
+pub(crate) fn normalize<'a, E>(
     raw: &[u8],
     most: u32,
-    out: &mut Vec<u8>,
+    out: &'a mut Vec<u8>,
     plant: impl Planted<TarPlant>,
     path: fn(PathWhy) -> E,
     failure: fn(AllocFailure) -> E,
-) -> Result<(), E> using alloc: Alloc<'_> {
+) -> Result<VerifiedPath<'a>, E> using alloc: Alloc<'_> {
     out.clear();
     path_length(raw, most).map_err(path)?;
     syntax(raw).map_err(path)?;
@@ -43,7 +86,7 @@ pub(crate) fn normalize<E>(
             }
         }
     }
-    Ok(())
+    Ok(VerifiedPath(out.as_slice()))
 }
 
 pub(crate) fn path_length(bytes: &[u8], most: u32) -> Result<(), PathWhy> {
@@ -55,7 +98,7 @@ pub(crate) fn path_length(bytes: &[u8], most: u32) -> Result<(), PathWhy> {
 }
 
 /// What any path or target may not hold.
-pub(crate) fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
+fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
     // A caller may strip an archive's top directory. Reject drive prefixes
     // at component boundaries, even after dots or a stripped directory.
     if raw.first() == Some(&b'/')
@@ -76,6 +119,16 @@ pub(crate) fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
         return Err(PathWhy::Repository);
     }
     core::str::from_utf8(raw).map(|_| ()).map_err(PathWhy::NotUtf8)
+}
+
+/// Issued only after the entry and all target obligations are indexed.
+/// In particular a hard link has an exact prior file, never just an alias.
+pub(crate) struct IndexedEntry(Tag);
+
+impl IndexedEntry {
+    pub(crate) fn tag(self) -> Tag {
+        self.0
+    }
 }
 
 /// A component trie. Each edge owns just one name, so a deep path never copies all
@@ -198,9 +251,9 @@ impl Paths {
         Ok(())
     }
 
-    fn walk(&mut self, path: &[u8], plant: impl Planted<TarPlant>) -> Result<usize, Why> using alloc: Alloc<'_> {
+    fn walk(&mut self, path: VerifiedPath<'_>, plant: impl Planted<TarPlant>) -> Result<usize, Why> using alloc: Alloc<'_> {
         let mut id = 0;
-        for part in path.split(|&b| b == b'/') {
+        for part in path.bytes().split(|&b| b == b'/') {
             self.directory(id, Role::Parent, plant)?;
             id = self.child(id, part)?;
         }
@@ -213,13 +266,13 @@ impl Paths {
 
     pub(crate) fn record(
         &mut self,
-        path: &[u8],
+        path: VerifiedPath<'_>,
         tag: Tag,
         target: &[u8],
         resolved: &mut Vec<u8>,
         most: u32,
         plant: impl Planted<TarPlant>,
-    ) -> Result<(), Why> using alloc: Alloc<'_> {
+    ) -> Result<IndexedEntry, Why> using alloc: Alloc<'_> {
         if self.nodes.is_empty() {
             self.nodes.try_push(Node { parent: 0, role: Role::Directory, alias: 0, alias_role: AliasRole::Occupied })
                 .map_err(|e| Why::Alloc(e.why))?;
@@ -252,14 +305,14 @@ impl Paths {
             Tag::File => Role::File,
             Tag::Symlink => Role::Symlink,
             Tag::HardLink => {
-                normalize(target, most, resolved, plant, Why::Target, Why::Alloc)?;
-                if resolved.is_empty() {
+                let source = normalize(target, most, resolved, plant, Why::Target, Why::Alloc)?;
+                if source.bytes().is_empty() {
                     return Err(Why::Target(PathWhy::Empty));
                 }
                 if target.ends_with(b"/") || target.ends_with(b"/.") {
                     return Err(Why::Target(PathWhy::NotNormal));
                 }
-                let source = self.walk(resolved, plant)?;
+                let source = self.walk(source, plant)?;
                 if self.node(source)?.role != Role::File {
                     return Err(Why::HardLinkTarget);
                 }
@@ -272,24 +325,29 @@ impl Paths {
             let parent = node.parent;
             self.resolve(parent, path, target, most, resolved, plant)?;
         }
-        Ok(())
+        Ok(IndexedEntry(tag))
     }
 
     fn resolve(
         &mut self,
         mut id: usize,
-        link: &[u8],
+        link: VerifiedPath<'_>,
         target: &[u8],
         most: u32,
         out: &mut Vec<u8>,
         plant: impl Planted<TarPlant>,
     ) -> Result<(), Why> using alloc: Alloc<'_> {
         out.clear();
-        if target.is_empty() {
-            return Err(Why::Target(PathWhy::Empty));
-        }
-        path_length(target, most).map_err(Why::Target)?;
-        syntax(target).map_err(Why::Target)?;
+        let link = link.bytes();
+        let target = VerifiedLinkTarget::check(
+            target,
+            most,
+            |why| if why == PathWhy::Parent { Why::TargetEscapes } else { Why::Target(why) },
+            |part| {
+                id = self.child(id, part)?;
+                self.directory(id, Role::TargetParent, plant)
+            },
+        )?.bytes();
         let space = link.len().checked_add(target.len()).ok_or(Why::Alloc(AllocFailure::CapacityOverflow {
             what: "resolved tar link", len: link.len(), additional: target.len(),
         }))?;
@@ -297,16 +355,10 @@ impl Paths {
         if let Some(slash) = link.iter().rposition(|&b| b == b'/') {
             out.extend_from_slice(link.get(..slash).ok_or(Why::TargetEscapes)?);
         }
-        let mut parts = target.split(|&b| b == b'/').peekable();
-        while let Some(part) = parts.next() {
+        for part in target.split(|&b| b == b'/') {
             match part {
                 b"" | b"." => {}
-                b".." => return Err(Why::TargetEscapes),
                 part => {
-                    id = self.child(id, part)?;
-                    if parts.peek().is_some() {
-                        self.directory(id, Role::TargetParent, plant)?;
-                    }
                     if !out.is_empty() {
                         out.push(b'/');
                     }

@@ -103,14 +103,13 @@ pub(crate) const MOST: usize = 1024;
 pub struct Opens {
     /// Files opened for reads into memory.
     pub opened: u64,
-    /// Descriptors closed: past the bound, or let go because the driver changed their file.
+    /// Opens released by the table. A reader may still hold its own reference.
     pub closed: u64,
 }
 
 /// The descriptors kept open, shared by a driver's file threads.
 pub(crate) struct Descriptors {
     table: Table<File>,
-    opened: AtomicU64,
     /// Every read opens its file and keeps nothing: the control of the test that a thousand
     /// reads open a file once.
     #[cfg(test)]
@@ -161,13 +160,18 @@ struct Found<H> {
 
 /// What keeps the table's descriptors open: the half under its lock.
 struct Owned<H> {
+    /// Successful opens accounted at admission, including those immediately released.
+    /// Each entry in `files` owns exactly one outstanding table hold. Thus a
+    /// removal releases its hold without a separate counter update on any exit.
+    opened: u64,
     files: Map<Key, Arc<H>, FixedState, Global>,
     /// Evicted descriptors kept open by [`TablePlant::Lingers`] alone: empty in shipped code.
     lingering: std::vec::Vec<Arc<H>, Global>,
 }
 
 /// A miss's open begun: what the table had forgotten when it began ([`Table::opening`]).
-#[derive(Clone, Copy, Debug)]
+#[must_use = "consume this generation once when admitting the opened descriptor"]
+#[derive(Debug)]
 pub(crate) struct Opening {
     forgets: u64,
 }
@@ -182,8 +186,6 @@ pub(crate) struct Table<H> {
     tick: AtomicU64,
     /// Moves once per forget, under the lock, before its removals.
     forgets: AtomicU64,
-    /// Descriptors let go: evicted, forgotten, or opened by a read and not kept.
-    closed: AtomicU64,
 }
 
 impl<H: Send + Sync + 'static> Table<H> {
@@ -195,6 +197,7 @@ impl<H: Send + Sync + 'static> Table<H> {
             owned: Lock::new(
                 "core.descriptors",
                 Owned {
+                    opened: 0,
                     files: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
                     lingering: std::vec::Vec::new_in(Global),
                 },
@@ -202,7 +205,6 @@ impl<H: Send + Sync + 'static> Table<H> {
             bound,
             tick: AtomicU64::new(0),
             forgets: AtomicU64::new(0),
-            closed: AtomicU64::new(0),
         }
     }
 
@@ -233,12 +235,12 @@ impl<H: Send + Sync + 'static> Table<H> {
     /// kept one, and `opened` closes as this call returns; one a forget may have let go while it
     /// opened is the read's alone, kept by nothing.
     pub(crate) fn keep(&self, key: Key, opening: Opening, opened: Arc<H>, plant: impl Planted<TablePlant>) -> Arc<H> {
-        if self.bound == 0 {
-            self.closed.fetch_add(1, Ordering::Relaxed);
-            return opened;
-        }
         let (file, let_go) = {
             let mut owned = self.owned.lock();
+            owned.opened = owned.opened.saturating_add(1);
+            if self.bound == 0 {
+                return opened;
+            }
             let pinned = self.found.pin();
             if let Some(held) = owned.files.get(&key) {
                 let held = Arc::clone(held); // clone: a refcount, the read's hold
@@ -249,22 +251,22 @@ impl<H: Send + Sync + 'static> Table<H> {
             } else if self.forgets.load(Ordering::Relaxed) != opening.forgets && !plant.has(TablePlant::KeptAfterForget) {
                 // Relaxed: forgets move under the lock held here. The open may be of the file a
                 // forget let go: the read takes it, the table does not keep it.
-                self.closed.fetch_add(1, Ordering::Relaxed);
                 return opened;
             } else {
                 let mut evicted = None;
                 if owned.files.len() >= self.bound && !plant.has(TablePlant::PastBound) {
                     // The oldest stamp; under the lock both halves hold the same keys.
                     let oldest = pinned.iter().min_by_key(|(_, found)| found.used.load(Ordering::Relaxed)).map(|((name, cache, access), _)| (name.share(), *cache, *access)); // clone: two refcounts, once a descriptor closed
-                    if let Some(oldest) = oldest {
-                        pinned.remove(&oldest);
-                        evicted = owned.files.remove(&oldest);
-                    }
+                    // A miss may proceed uncached, never over budget, even if the
+                    // weak half could not supply a matching eviction candidate.
+                    let Some(oldest) = oldest else { return opened };
+                    pinned.remove(&oldest);
+                    let Some(held) = owned.files.remove(&oldest) else { return opened };
+                    evicted = Some(held);
                 }
                 if plant.has(TablePlant::Lingers) {
                     if let Some(evicted) = evicted.take() {
                         owned.lingering.push(evicted);
-                        self.closed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 let now = self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -274,9 +276,6 @@ impl<H: Send + Sync + 'static> Table<H> {
                 (opened, evicted)
             }
         };
-        if let_go.is_some() {
-            self.closed.fetch_add(1, Ordering::Relaxed);
-        }
         // Closed outside the lock; a read through it still holds its own count, and the
         // descriptor closes as that read ends.
         drop(let_go);
@@ -293,20 +292,11 @@ impl<H: Send + Sync + 'static> Table<H> {
         if owned.files.is_empty() {
             return;
         }
-        let before = owned.files.len();
         // The found half first: a read that finds the entry after this upgrades nothing once the
         // strong count below is let go, and opens anew.
         // Both accesses of each name: a read's descriptor and a write's.
         self.found.pin().retain(|(kept, _, _), _| !kept.is_under(name));
         owned.files.retain(|(kept, _, _), _| !kept.is_under(name));
-        let gone = before - owned.files.len();
-        drop(owned);
-        self.closed.fetch_add(crate::wide_len(gone), Ordering::Relaxed);
-    }
-
-    /// Descriptors let go since the table was made.
-    pub(crate) fn closed(&self) -> u64 {
-        self.closed.load(Ordering::Relaxed)
     }
 
     /// How many descriptors are kept open now.
@@ -336,7 +326,6 @@ impl Descriptors {
     pub(crate) fn bounded(bound: usize) -> Descriptors {
         Descriptors {
             table: Table::new(bound),
-            opened: AtomicU64::new(0),
             #[cfg(test)]
             bypass: core::sync::atomic::AtomicBool::new(false),
         }
@@ -361,7 +350,10 @@ impl Descriptors {
         #[cfg(test)]
         if self.bypass.load(Ordering::Relaxed) {
             // alloc: the control's open, kept by nothing.
-            return self.open(root, name, cache, access).map(Arc::new);
+            let file = self.open(root, name, cache, access)?;
+            let mut owned = self.table.owned.lock();
+            owned.opened = owned.opened.saturating_add(1);
+            return Ok(file);
         }
         let key = (name.share(), cache, access); // clone: a refcount
         if let Some(file) = self.table.get(&key) {
@@ -370,13 +362,12 @@ impl Descriptors {
         // Opened outside the lock: an open is the slow part, and other threads' reads of kept
         // files go on meanwhile.
         let opening = self.table.opening();
-        // alloc: the shared owner, once a file opened.
-        let opened = Arc::new(self.open(root, name, cache, access)?);
+        let opened = self.open(root, name, cache, access)?;
         Ok(self.table.keep(key, opening, opened, NoPlant))
     }
 
-    /// `name` opened for positional reads, and writes for [`Access::Write`], counted.
-    fn open(&self, root: &Path, name: &FileName, cache: Cache, access: Access) -> io::Result<File> {
+    /// `name` opened for positional reads, and writes for [`Access::Write`].
+    fn open(&self, root: &Path, name: &FileName, cache: Cache, access: Access) -> io::Result<Arc<File>> {
         let opened = blaze_mem::scratch::with_path(|path| {
             path.push(root);
             path.push(name.as_str());
@@ -384,11 +375,11 @@ impl Descriptors {
         })
         // alloc: an error path.
         .map_err(|error| io::Error::new(error.kind(), format!("{name}: {error}")))?;
-        self.opened.fetch_add(1, Ordering::Relaxed);
         // The meter (D169): an open, on the thread that ran the read that needed it (the
         // asker's for an inline call, an IO thread's for a queued one).
         blaze_meter::call(blaze_meter::Call::Open);
-        Ok(opened)
+        // alloc: on refusal the moved File closes before any table hold exists.
+        Arc::try_new(opened).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
     }
 
     /// The descriptors of `name` and of everything under it closed: the driver is about to
@@ -398,7 +389,9 @@ impl Descriptors {
     }
 
     pub(crate) fn opens(&self) -> Opens {
-        Opens { opened: self.opened.load(Ordering::Relaxed), closed: self.table.closed() }
+        // One snapshot: independently sampled counters could report closed > opened.
+        let owned = self.table.owned.lock();
+        Opens { opened: owned.opened, closed: owned.opened - crate::wide_len(owned.files.len()) }
     }
 
     /// How many descriptors are kept open now.

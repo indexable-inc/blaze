@@ -527,6 +527,31 @@ pub struct History<A: Allocator + Copy> {
     alloc: A,
 }
 
+/// All readable units matched whole versions, including every unit whose
+/// only version was durable. Hold both borrows until recovery commits.
+#[must_use]
+struct RecoveredImage<'a, A: Allocator + Copy> {
+    history: &'a mut History<A>,
+    image: &'a [u8],
+    unreadable: Option<u64>,
+}
+
+impl<A: Allocator + Copy> RecoveredImage<'_, A> {
+    fn commit(self) {
+        let chunks = self.image.chunks_exact(self.history.unit);
+        for (n, (versions, got)) in self.history.units.iter_mut().zip(chunks).enumerate() {
+            if self.unreadable != Some(wide_len(n)) {
+                // Validation witnessed a nonempty list of unit-sized versions.
+                // Reuse its durable slot so commit itself cannot allocate.
+                if let Some(durable) = versions.first_mut() {
+                    durable.copy_from_slice(got);
+                    versions.truncate(1);
+                }
+            }
+        }
+    }
+}
+
 /// A write the oracle cannot judge: not whole atomic units of its device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NotWholeUnits {
@@ -606,6 +631,20 @@ impl<A: Allocator + Copy> History<A> {
     /// As [`History::seen`], unit `unreadable` not judged (a latent error kept the reader from
     /// it; its bytes in `image` are anything): it keeps every version it had.
     pub fn seen_but(&mut self, image: &[u8], crashed: bool, unreadable: Option<u64>) -> Result<(), Seen> {
+        if let Some(recovered) = self.validate_image(image, crashed, unreadable)? {
+            recovered.commit();
+        }
+        Ok(())
+    }
+
+    /// A rejected image leaves the entire history intact, even if only
+    /// the final unit was torn. A live read never authorizes recovery.
+    fn validate_image<'a>(
+        &'a mut self,
+        image: &'a [u8],
+        crashed: bool,
+        unreadable: Option<u64>,
+    ) -> Result<Option<RecoveredImage<'a, A>>, Seen> {
         if self.unit == 0 {
             return Err(Seen::ReadDiffers { unit: 0 });
         }
@@ -613,7 +652,7 @@ impl<A: Allocator + Copy> History<A> {
         if image.len() != expected {
             return Err(Seen::ReadDiffers { unit: wide_len(image.len().min(expected) / self.unit) });
         }
-        for (n, (versions, got)) in self.units.iter_mut().zip(image.chunks(self.unit)).enumerate() {
+        for (n, (versions, got)) in self.units.iter().zip(image.chunks_exact(self.unit)).enumerate() {
             let unit = wide_len(n);
             if unreadable == Some(unit) {
                 continue;
@@ -626,10 +665,6 @@ impl<A: Allocator + Copy> History<A> {
                 continue;
             }
             if versions.iter().any(|version| version.as_slice() == got) {
-                let mut kept = Vec::with_capacity_in(self.unit, self.alloc);
-                kept.extend_from_slice(got);
-                versions.clear();
-                versions.push(kept);
                 continue;
             }
             if versions.len() == 1 {
@@ -645,7 +680,10 @@ impl<A: Allocator + Copy> History<A> {
                 false => Seen::NotWritten { unit },
             });
         }
-        Ok(())
+        Ok(match crashed {
+            true => Some(RecoveredImage { history: self, image, unreadable }),
+            false => None,
+        })
     }
 }
 

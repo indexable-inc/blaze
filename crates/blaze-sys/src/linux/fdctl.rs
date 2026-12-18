@@ -15,6 +15,7 @@ use core::{
 use super::{
     IoSlice, IoSliceMut, OpenFlags, OwnedFd,
     fs::{arg, owned},
+    net::IovecCount,
     nr, raw,
 };
 use crate::{Errno, Fd, Path};
@@ -249,6 +250,7 @@ pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Errno> {
+    let count = IovecCount::checked(into.len())?;
     if i64::try_from(at).is_err() {
         return Err(Errno::Inval);
     }
@@ -261,7 +263,7 @@ pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Err
             nr::PREADV,
             arg(fd),
             into.as_mut_ptr().expose_provenance(),
-            into.len(),
+            usize::from(count.get()),
             low,
             high,
         )
@@ -276,6 +278,7 @@ pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Err
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
+    let count = IovecCount::checked(from.len())?;
     if i64::try_from(at).is_err() {
         return Err(Errno::Inval);
     }
@@ -287,7 +290,7 @@ pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
             nr::PWRITEV,
             arg(fd),
             from.as_ptr().expose_provenance(),
-            from.len(),
+            usize::from(count.get()),
             low,
             high,
         )

@@ -236,6 +236,7 @@ impl Aux {
     pub fn from_proc() -> Result<Aux, AuxError> {
         use crate::linux::auxv::ROOM;
         use crate::linux::{CWD, OpenFlags, OpenHow, Resolve, fstatfs, openat, openat2, read, retry_intr, task};
+        use crate::posix::io::PrivateOpen;
         // The table supplies addresses used as data and code. Pin the procfs root.
         let flags = OpenFlags::PATH.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
         let proc_dir = crate::Path::new(const { crate::cstr_from_nul(b"/proc\0") });
@@ -245,7 +246,7 @@ impl Aux {
         if retry_intr(|| fstatfs(root.fd())).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC || root_stat.st_ino != 1 {
             return Err(AuxError::Invalid { field: "procfs root" });
         }
-        let flags = OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC).with(OpenFlags::NO_FOLLOW);
+        let flags = PrivateOpen::NoFollow(OpenFlags::READ).flags();
         let path = crate::Path::new(const { crate::cstr_from_nul(b"self/auxv\0") });
         let how = OpenHow::new(flags, 0, Resolve::NO_XDEV);
         let file = match retry_intr(|| openat2(root.fd(), path, &how)) {

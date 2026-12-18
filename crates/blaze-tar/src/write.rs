@@ -16,9 +16,9 @@ use blaze_own::{
 
 use crate::{
     error::{Name, PathWhy},
-    path::{normalize, syntax},
+    path::{VerifiedLinkTarget, normalize},
     plant::TarPlant,
-    read::{BLOCK, padding},
+    read::{BLOCK, VerifiedExtent, padding},
 };
 
 /// What to write.
@@ -26,7 +26,7 @@ use crate::{
 pub enum Make<'a> {
     File { exec: bool },
     Dir,
-    /// A symbolic link to `target`, written as given (the reader checks it).
+    /// A relative symbolic link without parent steps. The reader checks archive-wide conflicts.
     Symlink { target: &'a str },
 }
 
@@ -72,9 +72,9 @@ impl core::error::Error for WriteError {}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
     /// Between entries: the next is begun, or the archive finished.
-    Between,
+    Between { at: u64 },
     /// An entry is open: `written` of its `size` bytes so far.
-    Open { name: Name, size: u64, written: u64 },
+    Open { name: Name, size: u64, written: u64, next: u64 },
     /// The end blocks are written: nothing more is taken.
     Finished,
 }
@@ -82,6 +82,10 @@ enum Stage {
 /// The tar writer: [`Writer::begin`], [`Writer::data`] to the size given, [`Writer::end`], for
 /// each entry, then [`Writer::finish`]. `P` is the plant seam (D165): shipped code names
 /// [`Writer`], this with [`NoPlant`].
+///
+/// Each call either appends its complete output or leaves both bytes and stage
+/// unchanged. After a failed streaming call retry from the same position.
+/// Only a successful finish makes the accumulated stream a complete archive.
 pub struct PlantedWriter<P> {
     stage: Stage,
     plant: P,
@@ -94,7 +98,13 @@ pub type Writer = PlantedWriter<NoPlant>;
 const OCTAL_MOST: u64 = (1 << 33) - 1;
 const PAX_NAME: &[u8] = b"././@PaxHeader";
 
-/// Reserve the whole header group before publishing any part of it.
+enum Payload<'a> {
+    Stream(u64),
+    Complete(&'a [u8]),
+}
+
+/// A refused reservation leaves the byte stream unchanged. After success,
+/// appending up to the reserved count (including padding) cannot fail.
 pub(crate) trait Output {
     fn room(&mut self, additional: usize) -> Result<(), AllocFailure>;
     fn extend_reserved(&mut self, bytes: &[u8]);
@@ -118,7 +128,7 @@ impl<B: Allocator> Output for Vec<u8, B> {
     }
 
     fn pad(&mut self, size: u64) {
-        // Both callers reserved a full block. Padding is at most BLOCK - 1.
+        // The reservation includes exactly this padding.
         self.resize(self.len() + usize::from(padding(size)), 0);
     }
 }
@@ -133,7 +143,7 @@ impl PlantedWriter<NoPlant> {
 impl<P: Planted<TarPlant>> PlantedWriter<P> {
     /// [`Writer::new`] with its plant seam: `plant` is a control's [`TarPlant`].
     pub const fn new_planted(plant: P) -> PlantedWriter<P> {
-        PlantedWriter { stage: Stage::Between, plant }
+        PlantedWriter { stage: Stage::Between { at: 0 }, plant }
     }
 
     /// An entry's header (and a pax header before it, if its names need one).
@@ -155,17 +165,34 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         size: u64,
         out: &mut impl Output,
     ) -> Result<(), WriteError> using alloc: Alloc<'_> {
+        self.publish(path, make, Payload::Stream(size), out)
+    }
+
+    /// Stage and output commit together. All fallible work ends at room().
+    fn publish(
+        &mut self,
+        path: &str,
+        make: Make<'_>,
+        payload: Payload<'_>,
+        out: &mut impl Output,
+    ) -> Result<(), WriteError> using alloc: Alloc<'_> {
+        let size = match &payload {
+            Payload::Stream(size) => *size,
+            Payload::Complete(bytes) => bytes.len().widen_to::<u64>(),
+        };
         let name = Name::of(path.as_bytes());
         let fail = |why| WriteError { name, why };
-        if self.stage != Stage::Between {
+        let Stage::Between { at } = self.stage else {
             return Err(fail(WriteWhy::Order));
-        }
+        };
         let mut full = cap::Vec::new();
-        normalize(path.as_bytes(), u32::MAX, &mut full, self.plant, WriteWhy::Path, WriteWhy::Alloc).map_err(fail)?;
-        if full.is_empty() {
+        let verified = normalize(
+            path.as_bytes(), u32::MAX, &mut full, self.plant, WriteWhy::Path, WriteWhy::Alloc,
+        ).map_err(fail)?;
+        if verified.bytes().is_empty() {
             return Err(fail(WriteWhy::Path(PathWhy::Empty)));
         }
-        if full.as_slice() != path.as_bytes() {
+        if verified.bytes() != path.as_bytes() {
             return Err(fail(WriteWhy::Path(PathWhy::NotNormal)));
         }
         if size != 0 && !matches!(make, Make::File { .. }) {
@@ -173,11 +200,8 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         }
         let target = match make {
             Make::Symlink { target } => {
-                if target.is_empty() {
-                    return Err(fail(WriteWhy::Target(PathWhy::Empty)));
-                }
-                syntax(target.as_bytes()).map_err(|why| fail(WriteWhy::Target(why)))?;
-                target.as_bytes()
+                VerifiedLinkTarget::check(target.as_bytes(), u32::MAX, WriteWhy::Target, |_| Ok(()))
+                    .map_err(fail)?.bytes()
             }
             Make::File { .. } | Make::Dir => b"",
         };
@@ -188,7 +212,15 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         let split = split(&full);
         let long_link = target.len() > 100;
         let big = size > OCTAL_MOST;
-        let allocation_error = |e| fail(WriteWhy::Alloc(e));
+        let add = |len: usize, additional: usize| {
+            len.checked_add(additional).ok_or_else(|| fail(WriteWhy::Alloc(
+                AllocFailure::CapacityOverflow { what: "tar output", len, additional },
+            )))
+        };
+        let reserve = match &payload {
+            Payload::Stream(_) => BLOCK,
+            Payload::Complete(bytes) => add(add(BLOCK, bytes.len())?, usize::from(padding(size)))?,
+        };
         // PAX supplies the complete names. A byte prefix might cut a UTF-8 scalar
         // or turn a component like `..file` into a parent step in the base header.
         let (prefix, name_part) = split.unwrap_or((&[], b"PaxEntry"));
@@ -204,7 +236,11 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             false => size,
         };
         let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), link).map_err(fail)?;
-        if split.is_none() || long_link || big {
+        let advance = |offset, len| {
+            VerifiedExtent::new(offset, len).map(|extent| extent.next())
+                .ok_or_else(|| fail(WriteWhy::Size { declared: len, written: 0 }))
+        };
+        let next = if split.is_none() || long_link || big {
             let mut records = cap::Vec::new();
             if split.is_none() {
                 pax_record(b"path", &full, &mut records).map_err(fail)?;
@@ -220,22 +256,27 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             let records_len = records.len().widen_to::<u64>();
             let pax = header(b"", PAX_NAME, b'x', 0o644, records_len, b"").map_err(fail)?;
             // Reserve through the entry header before publishing a pax override.
-            let reserve = (3 * BLOCK).checked_add(records.len()).ok_or_else(|| {
-                fail(WriteWhy::Alloc(AllocFailure::CapacityOverflow {
-                    what: "tar pax header",
-                    len: 3 * BLOCK,
-                    additional: records.len(),
-                }))
-            })?;
-            out.room(reserve).map_err(allocation_error)?;
+            let meta = add(add(BLOCK, records.len())?, usize::from(padding(records_len)))?;
+            let next = advance(advance(at, records_len)?, size)?;
+            out.room(add(meta, reserve)?).map_err(|e| fail(WriteWhy::Alloc(e)))?;
             out.extend_reserved(&pax);
             out.extend_reserved(&records);
             out.pad(records_len);
+            next
         } else {
-            out.room(BLOCK).map_err(allocation_error)?;
-        }
+            let next = advance(at, size)?;
+            out.room(reserve).map_err(|e| fail(WriteWhy::Alloc(e)))?;
+            next
+        };
         out.extend_reserved(&block);
-        self.stage = Stage::Open { name, size, written: 0 };
+        match payload {
+            Payload::Stream(_) => self.stage = Stage::Open { name, size, written: 0, next },
+            Payload::Complete(bytes) => {
+                out.extend_reserved(bytes);
+                out.pad(size);
+                self.stage = Stage::Between { at: next };
+            }
+        }
         Ok(())
     }
 
@@ -245,7 +286,7 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
     }
 
     pub(crate) fn data_into(&mut self, bytes: &[u8], out: &mut impl Output) -> Result<(), WriteError> {
-        let Stage::Open { name, size, written } = &mut self.stage else {
+        let Stage::Open { name, size, written, .. } = &mut self.stage else {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         };
         let len = bytes.len().widen_to::<u64>();
@@ -267,15 +308,15 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
     }
 
     pub(crate) fn end_into(&mut self, out: &mut impl Output) -> Result<(), WriteError> {
-        let Stage::Open { name, size, written } = self.stage else {
+        let Stage::Open { name, size, written, next } = self.stage else {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         };
         if written != size {
             return Err(WriteError { name, why: WriteWhy::Size { declared: size, written } });
         }
-        out.room(BLOCK).map_err(|e| WriteError { name, why: WriteWhy::Alloc(e) })?;
+        out.room(usize::from(padding(size))).map_err(|e| WriteError { name, why: WriteWhy::Alloc(e) })?;
         out.pad(size);
-        self.stage = Stage::Between;
+        self.stage = Stage::Between { at: next };
         Ok(())
     }
 
@@ -285,7 +326,7 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
     }
 
     pub(crate) fn finish_into(&mut self, out: &mut impl Output) -> Result<(), WriteError> {
-        if self.stage != Stage::Between {
+        if !matches!(self.stage, Stage::Between { .. }) {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         }
         out.append(&[0; 2 * BLOCK]).map_err(|e| WriteError { name: Name::NONE, why: WriteWhy::Alloc(e) })?;
@@ -312,12 +353,7 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         bytes: &[u8],
         out: &mut impl Output,
     ) -> Result<(), WriteError> using alloc: Alloc<'_> {
-        let size = bytes.len().widen_to::<u64>();
-        self.begin_into(path, make, size, out)?;
-        if matches!(make, Make::File { .. }) {
-            self.data_into(bytes, out)?;
-        }
-        self.end_into(out)
+        self.publish(path, make, Payload::Complete(bytes), out)
     }
 }
 

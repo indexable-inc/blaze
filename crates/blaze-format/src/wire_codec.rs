@@ -283,17 +283,35 @@ fn wire_len32(what: &'static str, len: usize, inline: usize) -> Result<u32, Wire
     Ok(value)
 }
 
+/// Binds the checked magic, version, method and flags to their original frame.
+/// The decoded size limit and payload digest are separate obligations.
+#[derive(Clone, Copy, Debug)]
+struct VerifiedWireHeader<'a> {
+    header: WireHeader,
+    wire: &'a [u8],
+}
+
+impl<'a> VerifiedWireHeader<'a> {
+    fn parse(wire: &'a [u8]) -> Result<Self, WireCodecError> {
+        Ok(Self { header: inspect_header(wire)?, wire })
+    }
+
+    fn body(&self) -> &'a [u8] {
+        &self.wire[HEADER_LEN..]
+    }
+}
+
 /// A borrowed code envelope. Only raw frames expose verified bytes without decoding.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedCodeFrame<'a> {
-    header: WireHeader,
-    wire: &'a [u8],
+    frame: VerifiedWireHeader<'a>,
 }
 
 /// Inspect code framing without allocation. Nonempty entropy streams still require
 /// decoding to validate stream termination and the digest of the decoded bytes.
 pub fn inspect_code_frame(wire: &[u8]) -> Result<CheckedCodeFrame<'_>, WireCodecError> {
-    let header = inspect_header(wire)?;
+    let frame = VerifiedWireHeader::parse(wire)?;
+    let header = frame.header;
     match header.kind {
         PayloadKind::Aarch64Code | PayloadKind::X86_64Code => {}
         PayloadKind::MonotonicU32 | PayloadKind::MonotonicU64 | PayloadKind::SymbolIds
@@ -301,7 +319,7 @@ pub fn inspect_code_frame(wire: &[u8]) -> Result<CheckedCodeFrame<'_>, WireCodec
             return Err(WireCodecError::Malformed { what: "expected a code payload", at: 8 });
         }
     }
-    let body = &wire[HEADER_LEN..];
+    let body = frame.body();
     match header.method {
         Method::Raw => {
             if u64::try_from(body.len()) != Ok(header.uncompressed_len) {
@@ -328,25 +346,25 @@ pub fn inspect_code_frame(wire: &[u8]) -> Result<CheckedCodeFrame<'_>, WireCodec
             return Err(WireCodecError::Malformed { what: "invalid code method", at: 9 });
         }
     }
-    Ok(CheckedCodeFrame { header, wire })
+    Ok(CheckedCodeFrame { frame })
 }
 
 impl<'a> CheckedCodeFrame<'a> {
     pub fn header(&self) -> WireHeader {
-        self.header
+        self.frame.header
     }
 
     pub fn wire(&self) -> &'a [u8] {
-        self.wire
+        self.frame.wire
     }
 
     /// Encoded bytes, including any transforms applied before compression.
     pub fn body(&self) -> &'a [u8] {
-        &self.wire[HEADER_LEN..]
+        self.frame.body()
     }
 
     pub fn is_compressed(&self) -> bool {
-        self.header.method != Method::Raw
+        self.header().method != Method::Raw
     }
 
     pub fn verified_raw_payload(&self) -> Option<&'a [u8]> {
@@ -359,16 +377,14 @@ impl<'a> CheckedCodeFrame<'a> {
         max_decoded_bytes: u64,
         out: &mut cap::Vec<u8>,
     ) -> Result<WireHeader, WireCodecError> using alloc: Alloc<'_> {
-        let Some(raw) = self.verified_raw_payload() else {
-            return decode_payload_inner(self.wire, max_decoded_bytes, out, DecodePlant::None);
-        };
         out.clear();
-        self.header.decoded_len(max_decoded_bytes)?;
-        if let Err(err) = out.try_extend_from_slice(raw) {
-            out.clear();
-            return Err(err.into());
+        // Inspection verified the digest for raw and empty streams.
+        if self.is_compressed() && self.header().uncompressed_len != 0 {
+            return decode_frame(self.frame, max_decoded_bytes, out, DecodePlant::None);
         }
-        Ok(self.header)
+        self.header().decoded_len(max_decoded_bytes)?;
+        out.try_extend_from_slice(self.body())?;
+        Ok(self.header())
     }
 }
 
@@ -530,6 +546,7 @@ fn encode_frame(
     raw: &[u8],
     out: &mut impl FrameOutput,
 ) -> Result<EncodedMeta, WireCodecError> using alloc: Alloc<'_> {
+    out.clear();
     let digest = payload_digest(kind, raw);
     let raw_len_u64 = usize_to_u64(raw.len());
 
@@ -646,7 +663,6 @@ fn encode_frame(
     hdr[16..24].copy_from_slice(&raw_len_u64.to_le_bytes());
     hdr[24..56].copy_from_slice(&digest.0);
 
-    out.clear();
     out.try_reserve(wire_len)?;
     out.try_extend_from_slice(&hdr)?;
     out.try_extend_from_slice(body_slice)?;
@@ -739,9 +755,18 @@ fn decode_payload_inner(
     plant: DecodePlant,
 ) -> Result<WireHeader, WireCodecError> using alloc: Alloc<'_> {
     out.clear();
-    let header = inspect_header(wire)?;
+    decode_frame(VerifiedWireHeader::parse(wire)?, max_decoded_bytes, out, plant)
+}
+
+fn decode_frame(
+    frame: VerifiedWireHeader<'_>,
+    max_decoded_bytes: u64,
+    out: &mut impl FrameOutput,
+    plant: DecodePlant,
+) -> Result<WireHeader, WireCodecError> using alloc: Alloc<'_> {
+    let header = frame.header;
     let expected_len = header.decoded_len(max_decoded_bytes)?;
-    let body = &wire[HEADER_LEN..];
+    let body = frame.body();
     let mut stage = cap::Vec::new();
 
     let result: Result<(), WireCodecError> = (|| {
@@ -1642,6 +1667,15 @@ fn rans_starts(frequencies: &[u32; 256]) -> [u32; 256] {
 /// Encode `input` with canonical 4-way interleaved 12-bit rANS into `out` (cleared first).
 pub fn rans4_encode_into(input: &[u8], out: &mut cap::Vec<u8>) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     out.clear();
+    if let Err(err) = encode_rans_stream(input, out) {
+        // Renormalization can fail after the state slots have been reserved.
+        out.clear();
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn encode_rans_stream(input: &[u8], out: &mut cap::Vec<u8>) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     if input.is_empty() {
         return Ok(());
     }
@@ -1715,8 +1749,14 @@ pub fn rans4_encode_into(input: &[u8], out: &mut cap::Vec<u8>) -> Result<(), Wir
 }
 
 /// Decode a canonical 4-way interleaved 12-bit rANS stream into an exact-length `output` slice.
+/// A failed stream never exposes a partially decoded prefix.
 pub fn rans4_decode(input: &[u8], output: &mut [u8]) -> Result<(), WireCodecError> {
-    rans4_decode_with(input, output.len(), move || Ok(output))
+    let dst = &mut *output;
+    let result = rans4_decode_with(input, dst.len(), move || Ok(dst));
+    if result.is_err() {
+        output.fill(0);
+    }
+    result
 }
 
 fn rans4_decode_into(
@@ -1725,11 +1765,15 @@ fn rans4_decode_into(
     buf: &mut impl FrameOutput,
 ) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     buf.clear();
-    rans4_decode_with(input, len, move || {
-        let dst = buf;
+    let dst = &mut *buf;
+    let result = rans4_decode_with(input, len, move || {
         dst.try_resize_zeroed(len)?;
         Ok(&mut **dst)
-    })
+    });
+    if result.is_err() {
+        buf.clear();
+    }
+    result
 }
 
 // Materialize the destination only after validating the table and initial states.
@@ -1760,9 +1804,14 @@ fn rans4_decode_with<'a>(
         return Err(WireCodecError::Malformed { what: "invalid rANS present symbol count", at: 0 });
     }
     let header_bytes = 2 + present * 3 + RANS_LANES * 4;
-    let (header_slice, mut stream) = input
-        .split_at_checked(header_bytes)
-        .ok_or(WireCodecError::Malformed { what: "truncated rANS frequency table or states", at: 0 })?;
+    if header_bytes > input.len() {
+        return Err(WireCodecError::Malformed { what: "truncated rANS frequency table or states", at: 0 });
+    }
+    let (header_slice, mut stream) = input.split_at(header_bytes);
+    // Each symbol consumes at most one whole 16-bit renormalization word.
+    if stream.len() % 2 != 0 || stream.len() / 2 > len {
+        return Err(WireCodecError::Malformed { what: "invalid rANS word count", at: usize_to_u64(header_bytes) });
+    }
 
     let mut frequencies = [0u32; 256];
     let mut sym_table = [0u8; idx(RANS_TOTAL)];
@@ -1857,25 +1906,25 @@ fn push_varint_u32(mut v: u32, out: &mut cap::Vec<u8>) -> Result<(), WireCodecEr
 
 fn read_varint_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, WireCodecError> {
     let mut val = 0u32;
-    let mut shift = 0u32;
-    for _ in 0..5 {
+    let mut next = *pos;
+    for shift in [0u32, 7, 14, 21, 28] {
         let b = *bytes
-            .get(*pos)
-            .ok_or(WireCodecError::Malformed { what: "truncated LZ77 varint", at: usize_to_u64(*pos) })?;
-        *pos += 1;
+            .get(next)
+            .ok_or(WireCodecError::Malformed { what: "truncated LZ77 varint", at: usize_to_u64(next) })?;
         if shift == 28 && (b & 0xF0) != 0 {
-            return Err(WireCodecError::Malformed { what: "LZ77 varint overflows u32", at: usize_to_u64(*pos - 1) });
+            return Err(WireCodecError::Malformed { what: "LZ77 varint overflows u32", at: usize_to_u64(next) });
         }
         if shift > 0 && b == 0 {
-            return Err(WireCodecError::Malformed { what: "non-canonical overlong LZ77 varint", at: usize_to_u64(*pos - 1) });
+            return Err(WireCodecError::Malformed { what: "non-canonical overlong LZ77 varint", at: usize_to_u64(next) });
         }
         val |= u32::from(b & 0x7F) << shift;
+        next += 1;
         if (b & 0x80) == 0 {
+            *pos = next;
             return Ok(val);
         }
-        shift += 7;
     }
-    Err(WireCodecError::Malformed { what: "unterminated LZ77 varint", at: usize_to_u64(*pos) })
+    Err(WireCodecError::Malformed { what: "unterminated LZ77 varint", at: usize_to_u64(next) })
 }
 
 fn lz_rans4_encode(
@@ -2047,24 +2096,29 @@ fn lz_rans4_encode(
     Ok(())
 }
 
-fn decode_substream_or_borrow<'a>(
-    wire: &'a [u8],
-    raw_len: usize,
-    is_rans: u8,
-    buf: &'a mut cap::Vec<u8>,
-) -> Result<&'a [u8], WireCodecError> using alloc: Alloc<'_> {
-    match is_rans {
-        0 => {
-            if wire.len() != raw_len {
-                return Err(WireCodecError::Malformed { what: "raw LZ77 sub-stream length mismatch", at: 0 });
+/// A directory entry sliced from the frame before any scratch allocation.
+#[derive(Clone, Copy)]
+enum CheckedSubstream<'a> {
+    Raw(&'a [u8]),
+    Rans { wire: &'a [u8], len: usize },
+}
+
+impl<'a> CheckedSubstream<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Raw(bytes) => bytes.len(),
+            Self::Rans { len, .. } => len,
+        }
+    }
+
+    fn decode(self, buf: &'a mut cap::Vec<u8>) -> Result<&'a [u8], WireCodecError> using alloc: Alloc<'_> {
+        match self {
+            Self::Raw(bytes) => Ok(bytes),
+            Self::Rans { wire, len } => {
+                rans4_decode_into(wire, len, buf)?;
+                Ok(buf.as_slice())
             }
-            Ok(wire)
         }
-        1 => {
-            rans4_decode_into(wire, raw_len, buf)?;
-            Ok(buf.as_slice())
-        }
-        _ => Err(WireCodecError::Malformed { what: "unknown LZ77 sub-stream mode", at: 0 }),
     }
 }
 
@@ -2081,34 +2135,41 @@ fn lz_rans4_decode(
         return Err(WireCodecError::Malformed { what: "truncated LzRans4 sub-stream directory", at: 0 });
     }
 
-    let mut raw_lens = [0usize; LZ_SUBSTREAM_COUNT];
-    let mut wire_lens = [0usize; LZ_SUBSTREAM_COUNT];
-    let mut modes = [0u8; LZ_SUBSTREAM_COUNT];
-    let mut wire_starts = [0usize; LZ_SUBSTREAM_COUNT];
+    let mut streams = [CheckedSubstream::Raw(&[]); LZ_SUBSTREAM_COUNT];
     let mut cursor = hdr_total;
 
     for i in 0..LZ_SUBSTREAM_COUNT {
         let h_off = i * LZ_SUBSTREAM_HDR_BYTES;
-        raw_lens[i] = idx(u32::from_le_bytes([body[h_off], body[h_off + 1], body[h_off + 2], body[h_off + 3]]));
-        wire_lens[i] = idx(u32::from_le_bytes([body[h_off + 4], body[h_off + 5], body[h_off + 6], body[h_off + 7]]));
-        modes[i] = body[h_off + 8];
-        if modes[i] > 1 {
-            return Err(WireCodecError::Malformed { what: "invalid LzRans4 sub-stream mode", at: usize_to_u64(h_off + 8) });
-        }
-        wire_starts[i] = cursor;
-        cursor = cursor.checked_add(wire_lens[i]).ok_or(WireCodecError::Malformed {
+        let len = idx(u32::from_le_bytes([body[h_off], body[h_off + 1], body[h_off + 2], body[h_off + 3]]));
+        let wire_len = idx(u32::from_le_bytes([body[h_off + 4], body[h_off + 5], body[h_off + 6], body[h_off + 7]]));
+        let end = cursor.checked_add(wire_len).ok_or(WireCodecError::Malformed {
             what: "LzRans4 sub-stream offset overflow",
             at: usize_to_u64(h_off),
         })?;
-        if cursor > body.len() {
-            return Err(WireCodecError::Malformed { what: "truncated LzRans4 sub-stream payload", at: usize_to_u64(h_off) });
-        }
+        let wire = body.get(cursor..end).ok_or(WireCodecError::Malformed {
+            what: "truncated LzRans4 sub-stream payload",
+            at: usize_to_u64(h_off),
+        })?;
+        streams[i] = match body[h_off + 8] {
+            0 if wire_len == len => CheckedSubstream::Raw(wire),
+            0 => return Err(WireCodecError::Malformed {
+                what: "raw LZ77 sub-stream length mismatch",
+                at: usize_to_u64(h_off),
+            }),
+            1 => CheckedSubstream::Rans { wire, len },
+            _ => return Err(WireCodecError::Malformed {
+                what: "invalid LzRans4 sub-stream mode",
+                at: usize_to_u64(h_off + 8),
+            }),
+        };
+        cursor = end;
     }
     if cursor != body.len() {
         return Err(WireCodecError::Malformed { what: "trailing bytes after LzRans4 sub-streams", at: usize_to_u64(cursor) });
     }
 
     // Strict pre-allocation bounds derived from `expected_len` (already checked <= `max_decoded_bytes`).
+    let raw_lens = streams.map(CheckedSubstream::len);
     let tok_max = expected_len / LZ_MIN_MATCH + 1;
     // Each extra length covers at least 15 output bytes. A second varint
     // byte requires another 128 bytes, and subsequent thresholds only grow.
@@ -2127,7 +2188,14 @@ fn lz_rans4_decode(
             most: usize_to_u64(expected_len),
         });
     }
-    if raw_lens[2] != raw_lens[3] || raw_lens[2] > raw_lens[0] {
+    // Each match consumes one offset and produces at least four bytes.
+    // Only the final token may consist entirely of literals.
+    let matches = raw_lens[2];
+    if matches != raw_lens[3]
+        || matches > raw_lens[0]
+        || raw_lens[0] - matches > 1
+        || matches > (expected_len - raw_lens[1]) / LZ_MIN_MATCH
+    {
         return Err(WireCodecError::Malformed { what: "LzRans4 offset stream lengths inconsistent", at: 0 });
     }
     if raw_lens[4] > extra_max {
@@ -2144,36 +2212,11 @@ fn lz_rans4_decode(
     let mut offsets_hi = cap::Vec::new();
     let mut extra_lens = cap::Vec::new();
 
-    let tok_slice = decode_substream_or_borrow(
-        &body[wire_starts[0]..wire_starts[0] + wire_lens[0]],
-        raw_lens[0],
-        modes[0],
-        &mut tokens,
-    )?;
-    let lit_slice = decode_substream_or_borrow(
-        &body[wire_starts[1]..wire_starts[1] + wire_lens[1]],
-        raw_lens[1],
-        modes[1],
-        &mut literals,
-    )?;
-    let lo_slice = decode_substream_or_borrow(
-        &body[wire_starts[2]..wire_starts[2] + wire_lens[2]],
-        raw_lens[2],
-        modes[2],
-        &mut offsets_lo,
-    )?;
-    let hi_slice = decode_substream_or_borrow(
-        &body[wire_starts[3]..wire_starts[3] + wire_lens[3]],
-        raw_lens[3],
-        modes[3],
-        &mut offsets_hi,
-    )?;
-    let extra_slice = decode_substream_or_borrow(
-        &body[wire_starts[4]..wire_starts[4] + wire_lens[4]],
-        raw_lens[4],
-        modes[4],
-        &mut extra_lens,
-    )?;
+    let tok_slice = streams[0].decode(&mut tokens)?;
+    let lit_slice = streams[1].decode(&mut literals)?;
+    let lo_slice = streams[2].decode(&mut offsets_lo)?;
+    let hi_slice = streams[3].decode(&mut offsets_hi)?;
+    let extra_slice = streams[4].decode(&mut extra_lens)?;
 
     let mut lit_pos = 0usize;
     let mut off_pos = 0usize;

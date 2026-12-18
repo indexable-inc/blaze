@@ -22,12 +22,22 @@ use core::{fmt, mem::size_of};
 use blaze_format_core::derive_record::usize_to_u64;
 use blaze_leb128::LebError;
 
+#[cfg(any(test, feature = "std"))]
+use self::frame::FrameSink;
+
 /// Reads fields front to back out of `bytes`, every read bounds-checked.
 #[derive(Clone, Copy, Debug)]
 pub struct Reader<'a> {
     whole: &'a [u8],
     // Only advances past bytes already checked to exist, or seeks within whole.
     at: usize,
+}
+
+/// A complete length-prefixed payload and its checked successor. Constructed on
+/// a copy of the reader so neither a short body nor bad UTF-8 consumes a prefix.
+struct VerifiedFrame<'a> {
+    payload: &'a [u8],
+    end: usize,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -287,49 +297,37 @@ impl<'a> Reader<'a> {
     /// A `u32` length, then that many bytes.
     #[inline]
     pub fn bytes_u32(&mut self) -> Result<&'a [u8], Error> {
-        let start = self.at;
-        let len = self.u32()?;
-        self.prefixed(start, u64::from(len))
+        self.prefixed(Self::u32)
     }
 
     /// A `u64` length, then that many bytes.
     #[inline]
     pub fn bytes_u64(&mut self) -> Result<&'a [u8], Error> {
-        let start = self.at;
-        let len = self.u64()?;
-        self.prefixed(start, len)
+        self.prefixed(Self::u64)
     }
 
     /// An unsigned LEB128 length, then that many bytes.
     #[inline]
     pub fn bytes_uleb(&mut self) -> Result<&'a [u8], Error> {
-        let start = self.at;
-        let len = self.uleb()?;
-        self.prefixed(start, len)
+        self.prefixed(Self::uleb)
     }
 
     /// A `u32` length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_u32(&mut self) -> Result<&'a str, Error> {
-        let start = self.at;
-        let bytes = self.bytes_u32()?;
-        self.utf8(start, bytes)
+        self.utf8(Self::u32)
     }
 
     /// A `u64` length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_u64(&mut self) -> Result<&'a str, Error> {
-        let start = self.at;
-        let bytes = self.bytes_u64()?;
-        self.utf8(start, bytes)
+        self.utf8(Self::u64)
     }
 
     /// An unsigned LEB128 length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_uleb(&mut self) -> Result<&'a str, Error> {
-        let start = self.at;
-        let bytes = self.bytes_uleb()?;
-        self.utf8(start, bytes)
+        self.utf8(Self::uleb)
     }
 
     /// The bytes up to the next NUL, moving past the NUL too.
@@ -350,25 +348,19 @@ impl<'a> Reader<'a> {
     /// bytes that are not there.
     #[inline]
     pub fn count_u32(&mut self, each: usize) -> Result<usize, Error> {
-        let start = self.at;
-        let count = self.u32()?;
-        self.counted(start, u64::from(count), each)
+        self.counted(Self::u32, each)
     }
 
     /// A `u64` count, as [`Reader::count_u32`].
     #[inline]
     pub fn count_u64(&mut self, each: usize) -> Result<usize, Error> {
-        let start = self.at;
-        let count = self.u64()?;
-        self.counted(start, count, each)
+        self.counted(Self::u64, each)
     }
 
     /// An unsigned LEB128 count, as [`Reader::count_u32`].
     #[inline]
     pub fn count_uleb(&mut self, each: usize) -> Result<usize, Error> {
-        let start = self.at;
-        let count = self.uleb()?;
-        self.counted(start, count, each)
+        self.counted(Self::uleb, each)
     }
 
     #[inline]
@@ -379,37 +371,58 @@ impl<'a> Reader<'a> {
         read(self.whole, &mut self.at).map_err(|error| self.fail(Wanted::Leb(error)))
     }
 
-    /// The `len` bytes after a length read from `start`; on an error, back at `start`.
     #[inline]
-    fn prefixed(&mut self, start: usize, len: u64) -> Result<&'a [u8], Error> {
+    fn frame<N: Into<u64>>(
+        mut self,
+        prefix: impl FnOnce(&mut Self) -> Result<N, Error>,
+    ) -> Result<VerifiedFrame<'a>, Error> {
+        let len: u64 = prefix(&mut self)?.into();
         let Ok(len) = usize::try_from(len) else {
-            return Err(self.reset(start, Wanted::Bytes { len: usize::MAX, left: self.left() }));
+            return Err(self.short(usize::MAX));
         };
-        match self.take(len) {
-            Ok(bytes) => Ok(bytes),
-            Err(error) => {
-                self.at = start;
-                Err(error)
-            }
-        }
+        let payload = self.take(len)?;
+        Ok(VerifiedFrame { payload, end: self.at })
     }
 
     #[inline]
-    fn utf8(&mut self, start: usize, bytes: &'a [u8]) -> Result<&'a str, Error> {
-        match core::str::from_utf8(bytes) {
-            Ok(text) => Ok(text),
-            Err(_) => Err(self.reset(start, Wanted::Utf8 { len: bytes.len() })),
-        }
+    fn prefixed<N: Into<u64>>(
+        &mut self,
+        prefix: impl FnOnce(&mut Self) -> Result<N, Error>,
+    ) -> Result<&'a [u8], Error> {
+        let frame = self.frame(prefix)?;
+        self.at = frame.end;
+        Ok(frame.payload)
     }
 
     #[inline]
-    fn counted(&mut self, start: usize, count: u64, each: usize) -> Result<usize, Error> {
+    fn utf8<N: Into<u64>>(
+        &mut self,
+        prefix: impl FnOnce(&mut Self) -> Result<N, Error>,
+    ) -> Result<&'a str, Error> {
+        let frame = self.frame(prefix)?;
+        let text = core::str::from_utf8(frame.payload).map_err(|_| Error {
+            at: frame.end,
+            wanted: Wanted::Utf8 { len: frame.payload.len() },
+        })?;
+        self.at = frame.end;
+        Ok(text)
+    }
+
+    #[inline]
+    fn counted<N: Into<u64>>(
+        &mut self,
+        prefix: impl FnOnce(&mut Self) -> Result<N, Error>,
+        each: usize,
+    ) -> Result<usize, Error> {
+        let mut next = *self;
+        let count: u64 = prefix(&mut next)?.into();
         if let Ok(n) = usize::try_from(count) {
-            if n.checked_mul(each.max(1)).is_some_and(|need| need <= self.left()) {
+            if n.checked_mul(each.max(1)).is_some_and(|need| need <= next.left()) {
+                self.at = next.at;
                 return Ok(n);
             }
         }
-        Err(self.reset(start, Wanted::Count { count, left: self.left() }))
+        Err(next.fail(Wanted::Count { count, left: next.left() }))
     }
 
     #[cold]
@@ -425,14 +438,6 @@ impl<'a> Reader<'a> {
             at: self.whole.len(),
             wanted: Wanted::Bytes { len: at - self.whole.len(), left: 0 },
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn reset(&mut self, start: usize, wanted: Wanted) -> Error {
-        let error = self.fail(wanted);
-        self.at = start;
-        error
     }
 
     #[cold]
@@ -464,10 +469,7 @@ pub trait Put {
     /// A `u32` length, then `bytes`. Panics past `u32::MAX` bytes: the format can't say so.
     #[inline]
     fn put_bytes_u32(&mut self, bytes: &[u8]) {
-        let Ok(len) = u32::try_from(bytes.len()) else {
-            panic!("at most u32::MAX bytes behind a u32 length");
-        };
-        self.put_u32(len);
+        self.put_u32(frame::length_u32(bytes));
         self.put_bytes(bytes);
     }
     /// A `u64` length, then `bytes`.
@@ -552,37 +554,40 @@ impl Put for std::vec::Vec<u8> {
     }
 
     #[inline]
+    fn put_bytes_u32(&mut self, bytes: &[u8]) {
+        self.append_frame(&frame::length_u32(bytes).to_le_bytes(), bytes);
+    }
+
+    #[inline]
     fn put_bytes_u64(&mut self, bytes: &[u8]) {
-        self.put_u64(usize_to_u64(bytes.len()));
-        self.extend_from_slice(bytes);
+        self.append_frame(&usize_to_u64(bytes.len()).to_le_bytes(), bytes);
     }
 
     #[inline]
     fn put_bytes_uleb(&mut self, bytes: &[u8]) {
-        self.put_uleb(usize_to_u64(bytes.len()));
-        self.extend_from_slice(bytes);
+        let (prefix, len) = blaze_leb128::encode_u64(usize_to_u64(bytes.len()));
+        self.append_frame(&prefix[..len], bytes);
     }
 
     #[inline]
     fn put_cstr(&mut self, bytes: &[u8]) {
         assert!(!bytes.contains(&0), "a C string holding a NUL");
-        self.extend_from_slice(bytes);
-        self.push(0);
+        self.append_frame(bytes, &[0]);
     }
 
     #[inline]
     fn pad_to(&mut self, multiple: usize) {
-        self.resize(self.len().next_multiple_of(multiple), 0);
+        self.resize(frame::padded_len(self.len(), multiple), 0);
     }
 
     #[inline]
     fn patch_u32(&mut self, at: usize, value: u32) {
-        self[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        frame::patch(self.as_mut_slice(), at, &value.to_le_bytes());
     }
 
     #[inline]
     fn patch_u64(&mut self, at: usize, value: u64) {
-        self[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        frame::patch(self.as_mut_slice(), at, &value.to_le_bytes());
     }
 }
 

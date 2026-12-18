@@ -186,6 +186,7 @@ mod on_macos {
     /// std::os::fd::OwnedFd for blaze-sys's calls.
     #[derive(Debug)]
     #[repr(transparent)]
+    #[must_use = "dropping the owner closes the descriptor"]
     pub struct OwnedFd(c_int);
 
     impl OwnedFd {
@@ -210,6 +211,7 @@ mod on_macos {
         /// The descriptor's number, no longer owned: nothing closes it.
         #[blaze::noalloc]
         #[blaze::nopanic]
+        #[must_use = "the caller now owns the single close obligation"]
         pub fn into_raw(self) -> c_int {
             let raw = self.0;
             core::mem::forget(self);
@@ -1004,7 +1006,7 @@ pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Errno> {
-    let count = super::c_count(into.len())?;
+    let count = c_int::from(on_macos::IovecCount::checked(into.len())?.get());
     let Ok(at) = i64::try_from(at) else {
         return Err(Errno::Inval);
     };
@@ -1021,7 +1023,7 @@ pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Err
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
-    let count = super::c_count(from.len())?;
+    let count = c_int::from(on_macos::IovecCount::checked(from.len())?.get());
     let Ok(at) = i64::try_from(at) else {
         return Err(Errno::Inval);
     };

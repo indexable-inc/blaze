@@ -449,7 +449,10 @@ fn a_zero_sized_root_still_needs_a_position_inside_the_buffer() {
     const ROOT: usize =
         Reflected::<crate::Header>::checked_offset::<{ Reflected::<crate::Header>::COUNT }>("root");
     buffer.set_int(ROOT, 8, end);
-    assert_eq!(crate::header(buffer.bytes()), Err(FormatError::OutOfBounds { at: crate::wire_size(buffer.len) }));
+    let end = crate::wire_size(buffer.len);
+    let error = FormatError::OutOfBounds { at: end };
+    assert_eq!(crate::header(buffer.bytes()).err(), Some(error.clone()));
+    assert_eq!(crate::record_at::<Empty>(buffer.bytes(), end).err(), Some(error));
 }
 
 #[test]
@@ -478,7 +481,12 @@ fn a_zero_sized_slice_checks_and_follows_at_maximum_count() {
         assert_eq!(opened.err(), Some(FormatError::OutOfBounds { at }));
     } else {
         let rows = must_ok(opened, "zero-sized elements occupy no bytes");
-        assert_eq!(rows.items().len(), count);
+        let items = rows.items();
+        assert_eq!(items.len(), count);
+        assert_eq!(items.as_slice().len(), count);
+        let last = must_some(items.get(count - 1), "last zero-sized item");
+        assert_eq!(Verified::at(last), Verified::at(rows));
+        assert!(items.get(count).is_none());
         assert_eq!(must_ok(rows.follow(buffer.bytes()), "shallow slice").len(), count);
     }
 }

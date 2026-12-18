@@ -567,13 +567,18 @@ impl Put for Vec<u8> {
 
     #[inline]
     fn put_bytes_u64(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
+        // Infallible Put retains the allocator's failure policy, but fails before
+        // publishing a prefix. The payload is at most isize::MAX bytes.
+        self.reserve(bytes.len().saturating_add(size_of::<u64>()));
         self.put_u64(crate::derive_record::usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
     }
 
     #[inline]
     fn put_bytes_uleb(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
-        leb::write_u64_in(self, crate::derive_record::usize_to_u64(bytes.len()));
+        let len = crate::derive_record::usize_to_u64(bytes.len());
+        self.reserve(bytes.len().saturating_add(leb::len_u64(len)));
+        leb::write_u64_in(self, len);
         self.extend_from_slice(bytes);
     }
 

@@ -159,16 +159,8 @@ impl<T: Record, O: Offset> Verified<Rel<T, O>> {
         if offset == O::ZERO {
             return None;
         }
-        // The walk checked `HEADER_LEN <= target` and `target + size_of::<T>() <= field`, so
-        // neither sum leaves `0..=Verified::at(self)`.
-        let Ok(distance) = usize::try_from(offset.distance().unsigned_abs()) else {
-            return None;
-        };
-        let target = Verified::at(self).checked_sub(distance)?;
-        // SAFETY: the invariant for a `Rel` (the module's comment): a nonzero offset was checked
-        // to reach a `T` aligned for it, ending at or before this field and so inside these
-        // bytes, which the deep check accepted.
-        Some(unsafe { self.within::<T>(target + size_of::<T>()) })
+        // SAFETY: the deep check followed this non-null edge to exactly one T.
+        unsafe { Items::<T>::backward(self, offset, 1) }.get(0)
     }
 }
 
@@ -177,21 +169,8 @@ impl<T: Record, O: Offset> Verified<Slice<T, O>> {
     #[inline]
     pub fn items(&self) -> Items<'_, T> {
         let slice = Verified::get(self);
-        if slice.is_empty() {
-            return Items { bytes: &[], len: 0, of: PhantomData };
-        }
-        let len = slice.count();
-        // A nonempty slice points backwards by at most its field position.
-        let Ok(distance) = usize::try_from(slice.offset.distance().unsigned_abs()) else {
-            return Items { bytes: &[], len: 0, of: PhantomData };
-        };
-        let start = Verified::at(self) - distance;
-        let end = start + len * size_of::<T>();
-        // The invariant for a `Slice`: `len` `T`s from the target, ending at or before
-        // this field and so inside these bytes (`end` is in range); `Items` holds them as its
-        // last `len * size_of::<T>()` bytes, each aligned and accepted by the deep check.
-        let (bytes, _) = self.checked_bytes.split_at(end);
-        Items { bytes, len, of: PhantomData }
+        // SAFETY: the deep check accepted this exact offset and count for T.
+        unsafe { Items::backward(self, slice.offset, slice.count()) }
     }
 }
 
@@ -199,15 +178,9 @@ impl<T: Record, const N: usize> Verified<[T; N]> {
     /// Element `index`, `None` past the end.
     #[inline]
     pub fn index(&self, index: usize) -> Option<&Verified<T>> {
-        match index < N {
-            // SAFETY: element `index` ends `(index + 1) * size_of::<T>()` bytes into the array,
-            // inside it; an array's elements are each aligned as it is (a size is a multiple of
-            // its alignment), and its deep check accepted each at its place.
-            true => Some(unsafe {
-                self.within::<T>(Verified::at(self) + (index + 1) * size_of::<T>())
-            }),
-            false => None,
-        }
+        // The array ends this prefix and shares its alignment with T. The
+        // deep check accepted all N elements, including the zero-stride case.
+        Items::<T> { bytes: &self.checked_bytes, len: N, of: PhantomData }.get(index)
     }
 }
 
@@ -305,6 +278,32 @@ pub struct Items<'a, T> {
 const _: () = assert!(size_of::<Items<'static, u8>>() == 24);
 
 impl<'a, T: Record> Items<'a, T> {
+    /// # Safety
+    /// For a nonempty edge, the deep walk checked these exact `len` aligned Ts
+    /// at `offset` from the start of `field`, ending no later than that start.
+    #[inline]
+    unsafe fn backward<R: Record, O: Offset>(
+        field: &'a Verified<R>, offset: O, len: usize,
+    ) -> Self {
+        let empty = Self { bytes: &[], len: 0, of: PhantomData };
+        if len == 0 {
+            return empty;
+        }
+        // An accepted edge has size <= distance <= field position. Subtract
+        // the gap to its end directly, also for ZSTs with a nonzero count.
+        let Ok(distance) = usize::try_from(offset.distance().unsigned_abs()) else {
+            return empty;
+        };
+        let size = len * size_of::<T>();
+        // The forward-edge control deliberately weakens the walk. Never let
+        // such a proof project a different, unchecked target in a test.
+        #[cfg(test)]
+        assert!(offset.distance() <= 0 && size <= distance, "invalid planted edge");
+        let end = Verified::at(field) - (distance - size);
+        let (bytes, _) = field.checked_bytes.split_at(end);
+        Self { bytes, len, of: PhantomData }
+    }
+
     #[inline(always)]
     pub fn len(&self) -> usize {
         self.len
@@ -343,13 +342,11 @@ impl<'a, T: Record> Items<'a, T> {
 
     /// Each item as a proof, in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a Verified<T>> + 'a {
-        let start = self.start();
         let bytes = self.bytes;
-        (0..self.len).map(move |index| {
-            let count = index + 1;
-            // The range covers only validated items, including zero-sized ones.
-            let (prefix, _) = bytes.split_at(start + count * size_of::<T>());
-            // SAFETY: the prefix ends after item count - 1 of the checked slice.
+        (0..self.len).rev().map(move |trailing| {
+            let (prefix, _) = bytes.split_at(bytes.len() - trailing * size_of::<T>());
+            // SAFETY: removing exactly the later items leaves the checked item
+            // last, with the same aligned address even at zero stride.
             unsafe { Verified::assume(prefix) }
         })
     }

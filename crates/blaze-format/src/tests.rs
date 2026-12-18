@@ -474,11 +474,11 @@ fn text_that_is_not_utf8_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "leaves the buffer")]
-fn following_into_another_buffer_panics() {
+fn following_into_another_buffer_is_refused() {
     let (a, b) = (aligned(&written(1)), aligned(&written(1)));
     let root = must_ok(open::<Root>(&a), "open");
-    root.numbers.get(&b);
+    assert!(root.numbers.follow(&b).is_err());
+    assert!(root.numbers.get(&b).is_empty());
 }
 
 #[test]

@@ -1118,19 +1118,25 @@ pub use self::fault::{
 mod tests {
     use super::{By, InterruptCore, InterruptGlobal, SignalDecision, SignalEvent, SignalMode};
     #[cfg(unix)]
+    use super::{COMMAND_MODE, FOREGROUND_MODE, Readers};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::{
-        COMMAND_MODE, CommandInterrupt, CommandInterruptOpts, EMERGENCY_TTY_RESTORE, FOREGROUND_MODE,
-        ForegroundGuard, INTERRUPT, Readers, Requests, native, pin_active_wake_fd,
+        CommandInterrupt, CommandInterruptOpts, EMERGENCY_TTY_RESTORE, ForegroundGuard, INTERRUPT,
+        Requests, native, pin_active_wake_fd,
     };
     #[cfg(unix)]
     use core::sync::atomic::{AtomicU64, Ordering};
     #[cfg(unix)]
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::AsRawFd;
     #[cfg(unix)]
-    use crate::{ok, some};
+    use crate::ok;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use std::os::fd::AsFd;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use crate::some;
     #[cfg(unix)]
     use crate::raw::retry_intr;
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use crate::run_signals::{ParentSignals, SignalError};
 
     #[test]
@@ -1159,7 +1165,7 @@ mod tests {
 
     // Exercise process-global installations within the existing signal test
     // so separate tests cannot race to own the same signal dispositions.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn wake_pin_expires_at_reinstall() {
         use blaze_sys::posix::io::{self, PollEvents, PollFd};
         use blaze_sys::Fd;
@@ -1318,7 +1324,7 @@ mod tests {
         assert_eq!(term_first.on_signal(SignalEvent::Interrupt), SignalDecision::ForceAbort);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn real_os_sigint_first_wake_child_cleanup_foreground_and_double_sigint_force_abort() {
         use std::ffi::OsString;

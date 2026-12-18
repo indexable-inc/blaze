@@ -43,6 +43,8 @@ pub trait WriteBuffer: Sized {
     type In: WriterIn<Buffer = Self>;
     fn len(&self) -> usize;
     fn clear(&mut self);
+    /// Preserve the logical bytes, including on failure. On return, appending
+    /// up to `additional` bytes by resize or extension needs no allocation.
     fn reserve(&mut self, additional: usize);
     fn extend_from_slice(&mut self, bytes: &[u8]);
     /// Makes the length `len`, new bytes `fill`.
@@ -163,6 +165,26 @@ pub(crate) fn padded_len(at: usize, multiple: usize) -> Option<usize> {
     }
 }
 
+/// The padding and payload together fit one addressable byte slice.
+struct CheckedAppend {
+    at: usize,
+    additional: usize,
+}
+
+impl CheckedAppend {
+    fn new(len: usize, align: usize, payload: usize) -> Option<Self> {
+        if align > ALIGN {
+            return None;
+        }
+        let at = padded_len(len, align)?;
+        let end = at.checked_add(payload)?;
+        if isize::try_from(end).is_err() {
+            return None;
+        }
+        Some(Self { at, additional: end - len })
+    }
+}
+
 impl<P: WriterIn> Writer<P> {
     /// The writer `opts` describe: its buffer in `opts.alloc`, its header naming `opts.schema`.
     /// [`Writer::finish`] hands back a `P::Buffer`.
@@ -182,6 +204,7 @@ impl<P: WriterIn> Writer<P> {
         P: WriterIn<Buffer = B>,
     {
         bytes.clear();
+        bytes.reserve(HEADER_LEN);
         bytes.extend_from_slice(&MAGIC);
         bytes.extend_from_slice(&schema.0.0);
         bytes.resize(HEADER_LEN, 0);
@@ -196,51 +219,49 @@ impl<P: WriterIn> Writer<P> {
     /// [`Rel`]: crate::Rel
     /// [`Slice`]: crate::Slice
     pub fn next<T: Record>(&self) -> u64 {
-        if align_of::<T>() > ALIGN {
-            return u64::MAX;
-        }
-        padded_len(self.bytes.len(), align_of::<T>())
-            .map(crate::derive_record::usize_to_u64)
+        CheckedAppend::new(self.bytes.len(), align_of::<T>(), 0)
+            .map(|plan| crate::derive_record::usize_to_u64(plan.at))
             .unwrap_or(u64::MAX)
     }
 
     /// Pads with zeros to a multiple of `align`, at most [`ALIGN`], and says where that is.
     /// Returns `u64::MAX` without writing for zero or unsupported alignment.
     pub fn pad(&mut self, align: usize) -> u64 {
-        if align == 0 || align > ALIGN {
+        self.append(align, &[])
+    }
+
+    fn append(&mut self, align: usize, payload: &[u8]) -> u64 {
+        let Some(plan) = CheckedAppend::new(self.bytes.len(), align, payload.len()) else {
             return u64::MAX;
-        }
-        let Some(at) = padded_len(self.bytes.len(), align) else { return u64::MAX };
-        self.bytes.resize(at, 0);
-        crate::derive_record::usize_to_u64(at)
+        };
+        // Reserve before publishing even the padding, including the byte
+        // that gives a standalone zero-sized record a distinct position.
+        self.bytes.reserve(plan.additional);
+        self.bytes.resize(plan.at, 0);
+        self.bytes.extend_from_slice(payload);
+        crate::derive_record::usize_to_u64(plan.at)
     }
 
     /// Where `value` was written, from the buffer's start.
     pub fn push<T: Record>(&mut self, value: &T) -> u64 {
-        let at = self.push_slice(core::slice::from_ref(value));
-        if at != u64::MAX && size_of::<T>() == 0 {
+        let bytes = raw::bytes_of(core::slice::from_ref(value));
+        if size_of::<T>() == 0 {
             // A standalone record needs a position before the end for finish() and
             // strictly before the next Rel field, where offset zero means NONE.
-            self.bytes.extend_from_slice(&[0]);
+            return self.append(align_of::<T>(), &[0]);
         }
-        at
+        self.append(align_of::<T>(), bytes)
     }
 
     pub fn push_slice<T: Record>(&mut self, values: &[T]) -> u64 {
-        let at = self.pad(align_of::<T>());
-        if at != u64::MAX {
-            self.bytes.extend_from_slice(raw::bytes_of(values));
-        }
-        at
+        self.append(align_of::<T>(), raw::bytes_of(values))
     }
 
     /// Where `bytes` were written, at a multiple of [`ALIGN`]: a buffer of this format held
     /// inside another (a record's payload) is then opened where it is, with no copy, since
     /// [`crate::open`] takes only a buffer aligned to [`ALIGN`].
     pub fn push_buffer(&mut self, bytes: &[u8]) -> u64 {
-        let at = self.pad(ALIGN);
-        self.bytes.extend_from_slice(bytes);
-        at
+        self.append(ALIGN, bytes)
     }
 
     /// Where `text` was written, for a [`crate::Str`] of `text.len()` bytes.
@@ -258,12 +279,17 @@ impl<P: WriterIn> Writer<P> {
             return self.bytes;
         }
         let len = self.pad(ALIGN);
-        if let Some(slot) = self.bytes.as_mut_slice().get_mut(LEN_AT..ROOT_AT) {
-            slot.copy_from_slice(&len.to_le_bytes());
+        if len == u64::MAX {
+            self.bytes.clear();
+            return self.bytes;
         }
-        if let Some(slot) = self.bytes.as_mut_slice().get_mut(ROOT_AT..HEADER_LEN) {
-            slot.copy_from_slice(&root.to_le_bytes());
-        }
+        let Some(fields) = self.bytes.as_mut_slice().get_mut(LEN_AT..HEADER_LEN) else {
+            self.bytes.clear();
+            return self.bytes;
+        };
+        let (length, offset) = fields.split_at_mut(ROOT_AT - LEN_AT);
+        length.copy_from_slice(&len.to_le_bytes());
+        offset.copy_from_slice(&root.to_le_bytes());
         self.bytes
     }
 }

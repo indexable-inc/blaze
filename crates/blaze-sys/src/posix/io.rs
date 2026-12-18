@@ -26,6 +26,34 @@ mod random;
 mod real;
 mod time;
 
+/// Process descriptors always request atomic close-on-exec. The policy covers
+/// the final component only. Follow permits traversal subject to other flags.
+#[must_use]
+pub enum PrivateOpen {
+    Follow(OpenFlags),
+    NoFollow(OpenFlags),
+}
+
+impl PrivateOpen {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(crate) fn flags(self) -> OpenFlags {
+        let flags = match self {
+            Self::Follow(flags) => flags,
+            Self::NoFollow(flags) => flags.with(OpenFlags::NO_FOLLOW),
+        };
+        flags.with(OpenFlags::CLOSE_ON_EXEC)
+    }
+
+    /// Linux O_PATH with NoFollow can open the link itself.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn open_at(self, dir: crate::Fd, path: crate::Path<'_>, mode: u32) -> Result<OwnedFd, crate::Errno> {
+        let flags = self.flags();
+        super::retry_intr(|| openat(dir, path, flags, mode))
+    }
+}
+
 pub use event::{PollEvents, PollFd, poll};
 #[cfg(target_os = "linux")]
 pub use event::{

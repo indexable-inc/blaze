@@ -410,9 +410,6 @@ struct Cut {
     name: FileName,
     /// How many of them, from the first, are kept whole.
     kept: usize,
-    /// How many of them, from the first, may have landed in part: at least `kept`. The tear
-    /// is drawn after the barriers have had their say ([`Sim::crash_cut`]).
-    upto: usize,
     /// What landed of the changes after those kept whole: the disk world's own value.
     torn: crate::world::disk::Torn,
 }
@@ -1224,20 +1221,20 @@ impl Sim {
         ordered.extend(files.iter().map(|(_, file)| (file.stamps.as_slice(), file.barriers.as_slice())));
         keep_ordered(&ordered, names, self.planted(host::Plant::BarriersNotKept), &mut drawn);
         let mut cuts: Vec<Cut> = Vec::with_capacity_in(files.len().min(RESERVE), Global);
-        for ((name, _), (kept, upto)) in files.iter().zip(&drawn) {
-            // clone: a crash, not an op: the name the cut is of.
-            cuts.push(Cut { name: (*name).share(), kept: *kept, upto: *upto, torn: crate::world::disk::Torn::Nothing });
-        }
         // The tears, drawn last, file by file in the order of the names: of the changes after
         // those kept whole, up to `upto`, the file's length between the two files they leave
         // (the longer, the shorter or any between, one in three each), then whether every sector under it landed (a clean cut, one in three), else each
         // sector on its own.
-        for ((_, file), cut) in files.iter().zip(&mut cuts) {
-            if cut.upto <= cut.kept {
+        for ((name, file), (kept, upto)) in files.iter().zip(drawn) {
+            // Only a tear carries an upper bound. The durable prefix and the
+            // changes forced by barriers are outside its candidate interval.
+            let name = (*name).share();
+            if upto <= kept {
+                cuts.push(Cut { name, kept, torn: crate::world::disk::Torn::Nothing });
                 continue;
             }
-            let old = file.len_after(cut.kept);
-            let new = file.len_after(cut.upto);
+            let old = file.len_after(kept);
+            let new = file.len_after(upto);
             let (low, high) = (old.min(new), old.max(new));
             // The ends weighed as heavily as everything between: a file whose length grew
             // whole (its end there, its middle any) is the case a reader must check for.
@@ -1254,7 +1251,8 @@ impl Sim {
                 true => landed.resize(count, true),
                 false => landed.extend((0..count).map(|_| self.rng.one_in(2))),
             }
-            cut.torn = crate::world::disk::Torn::Sectors { upto: cut.upto, len, landed };
+            let torn = crate::world::disk::Torn::Sectors { upto, len, landed };
+            cuts.push(Cut { name, kept, torn });
         }
         Cuts { files: cuts, undone }
     }
@@ -1265,7 +1263,7 @@ impl Sim {
     fn crash_with(&mut self, cuts: Cuts) {
         // The machine comes back as another boot.
         self.boot = self.draw_boot();
-        for Cut { name, kept, torn, .. } in cuts.files {
+        for Cut { name, kept, torn } in cuts.files {
             let Some(file) = self.files.get_mut(&name) else { continue };
             match torn {
                 crate::world::disk::Torn::Nothing => file.sync(kept),

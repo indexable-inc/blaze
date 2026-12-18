@@ -10,8 +10,11 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher, git_oid::Oid};
-use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, Int as _, String, Vec, cap};
+use blaze_manifest::lock::{Checksum, Lock, LockId, LockPackage, LockSource};
+use blaze_own::{
+    Alloc, AllocFailure, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, FixedString, LinearGuard,
+    String, Vec, cap,
+};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 /// The record key's domain of a registry crate's files. A change to the record's form
@@ -106,6 +109,7 @@ impl Show for Skip<'_> {
 /// A lock whose text cannot be made into a URL or a key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlanRefused<'l> {
+    Alloc(AllocFailure),
     PackageIndex { line: u32, name: &'l str, cause: core::num::TryFromIntError },
     Name { line: u32, name: &'l str },
     Version { line: u32, name: &'l str },
@@ -117,6 +121,10 @@ pub enum PlanRefused<'l> {
 impl Show for PlanRefused<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let (line, name, what) = match *self {
+            PlanRefused::Alloc(cause) => {
+                out.put_display(&cause);
+                return;
+            }
             PlanRefused::PackageIndex { line, name, .. } => (line, name, "a package index beyond 32 bits"),
             PlanRefused::Name { line, name } => (line, name, "a crate name that is not [A-Za-z0-9_-]{1,64}"),
             PlanRefused::Version { line, name } => (line, name, "a version that is not [0-9A-Za-z.+-]{1,64}"),
@@ -173,9 +181,13 @@ pub fn plan_with_registries<'l, 'a, 'id>(
     alloc: Alloc<'a>,
     reg_alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<PlannedWithRegistries<'l, 'a, 'id>, PlanRefused<'l>> {
-    fn normalize(url: &str) -> &str {
-        url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/')
-    }
+    // Every id, path count and per-commit multiplicity is bounded by this count.
+    let packages = match lock.packages.last() {
+        None => 0,
+        Some(last) => u32::try_from(lock.packages.len()).map_err(|cause| PlanRefused::PackageIndex {
+            line: last.line, name: last.name.as_str(), cause,
+        })?,
+    };
     let mut units = Vec::new_in(alloc);
     let mut skipped = Vec::new_in(alloc);
     let mut paths = 0u32;
@@ -184,74 +196,119 @@ pub fn plan_with_registries<'l, 'a, 'id>(
     let mut git_units = BTreeMap::new_in(alloc);
     let mut registries = BTreeSet::new_in(alloc);
     for allowed in allowed_sparse_registries {
-        registries.insert(normalize(allowed));
+        registries.try_insert(normalize(allowed)).map_err(|e| PlanRefused::Alloc(e.why))?;
     }
     // Version strings belong to the plan even when the registry storage is separate.
     let plan_alloc = alloc;
     with alloc = *reg_alloc.alloc() {
-        let mut unit_registries = cap::Vec::new();
+        let mut unit_registries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(*reg_alloc.alloc()));
         for (at, package) in lock.packages.iter().enumerate() {
-            let name = package.name.as_str();
-            let line = package.line;
-            match &package.source {
-                LockSource::Path => paths = paths.saturating_add(1),
-                LockSource::Registry { url, sparse } => {
-                    let registry_url = if package.source.is_crates_io() {
-                        None
-                    } else if *sparse && registries.contains(normalize(url.as_str())) {
-                        Some(url.as_str())
-                    } else {
-                        skipped.push(Skip::OtherRegistry { name, index: url.as_str() });
-                        continue;
-                    };
-                    let hex = match &package.checksum {
-                        Checksum::Sha256(hex) => hex.as_str(),
-                        Checksum::Absent => {
-                            skipped.push(Skip::NoChecksum { name });
-                            continue;
-                        }
-                    };
-                    if !crate_name(name) {
-                        return Err(PlanRefused::Name { line, name });
-                    }
-                    let mut version = String::new_in(plan_alloc);
-                    version.put_display(&package.version);
-                    if !version_text(&version) {
-                        return Err(PlanRefused::Version { line, name });
-                    }
-                    let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
-                    let index = u32::try_from(at).map_err(|cause| PlanRefused::PackageIndex { line, name, cause })?;
-                    units.push(Unit::Crate { package: LockId(index), name, version, sha256 });
-                    unit_registries.push(registry_url);
+            let entry = VerifiedLockEntry::read(at, package, &registries, plan_alloc)?;
+            let (unit, registry) = match entry {
+                VerifiedLockEntry::Path => {
+                    paths += 1;
+                    continue;
                 }
-                LockSource::Git { url, commit, .. } => {
-                    let repo = url.as_str();
-                    if !repo.starts_with("https://") {
-                        skipped.push(Skip::GitNotHttps { name, repo });
-                        continue;
-                    }
-                    if !repo_url(repo) {
-                        return Err(PlanRefused::Repo { line, name });
-                    }
-                    let commit = commit_id(commit.as_str()).ok_or(PlanRefused::Commit { line, name })?;
-                    let index = *git_units.get_or_insert_with(&commit, |key| (*key, units.len()));
-                    if index == units.len() {
-                        units.push(Unit::Git { repo, commit, packages: 1 });
-                        unit_registries.push(None);
-                    } else {
+                VerifiedLockEntry::Skip(reason) => {
+                    skipped.try_push(reason).map_err(|e| PlanRefused::Alloc(e.why))?;
+                    continue;
+                }
+                VerifiedLockEntry::Crate { package, name, version, sha256, registry } => {
+                    (Unit::Crate { package, name, version, sha256 }, registry)
+                }
+                VerifiedLockEntry::Git { repo, commit } => {
+                    let index = *git_units.try_get_or_insert_with(&commit, |key| (*key, units.len()))
+                        .map_err(|e| PlanRefused::Alloc(e.why))?;
+                    if index != units.len() {
                         let Some(Unit::Git { packages, .. }) = units.get_mut(index) else {
-                            return Err(PlanRefused::Commit { line, name });
+                            return Err(PlanRefused::Commit { line: package.line, name: package.name.as_str() });
                         };
-                        *packages = packages.saturating_add(1);
+                        *packages += 1;
+                        continue;
                     }
+                    (Unit::Git { repo, commit, packages: 1 }, None)
                 }
-            }
+            };
+            units.try_push(unit).map_err(|e| PlanRefused::Alloc(e.why))?;
+            unit_registries.try_push(registry).map_err(|e| PlanRefused::Alloc(e.why))?;
         }
         Ok(PlannedWithRegistries {
-            plan: Plan { units, skipped, packages: lock.packages.len().saturate::<u32>(), paths },
-            unit_registries,
+            plan: Plan { units, skipped, packages, paths },
+            unit_registries: LinearGuard::dismiss(unit_registries),
             _registry_brand: reg_alloc.brand(),
         })
+    }
+}
+
+fn normalize(url: &str) -> &str {
+    url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/')
+}
+
+/// Only the fetchable cases carry URL components and decoded identities. Keep the
+/// registry decision attached to the crate until both output columns are emitted.
+enum VerifiedLockEntry<'l, 'a> {
+    Path,
+    Skip(Skip<'l>),
+    Crate {
+        package: LockId,
+        name: &'l str,
+        version: String<Alloc<'a>>,
+        sha256: [u8; 32],
+        registry: Option<&'l str>,
+    },
+    Git { repo: &'l str, commit: Oid },
+}
+
+impl<'l, 'a> VerifiedLockEntry<'l, 'a> {
+    fn read(
+        at: usize,
+        package: &'l LockPackage<'_>,
+        registries: &BTreeSet<&str, Alloc<'_>>,
+        alloc: Alloc<'a>,
+    ) -> Result<Self, PlanRefused<'l>> {
+        let name = package.name.as_str();
+        let line = package.line;
+        match &package.source {
+            LockSource::Path => Ok(Self::Path),
+            LockSource::Registry { url, sparse } => {
+                let registry = if package.source.is_crates_io() {
+                    None
+                } else if *sparse && registries.contains(normalize(url.as_str())) {
+                    Some(url.as_str())
+                } else {
+                    return Ok(Self::Skip(Skip::OtherRegistry { name, index: url.as_str() }));
+                };
+                let hex = match &package.checksum {
+                    Checksum::Sha256(hex) => hex.as_str(),
+                    Checksum::Absent => return Ok(Self::Skip(Skip::NoChecksum { name })),
+                };
+                if !crate_name(name) {
+                    return Err(PlanRefused::Name { line, name });
+                }
+                let mut buf = FixedString::<64>::new();
+                buf.put_display(&package.version);
+                let text = buf.text().map_err(|_| PlanRefused::Version { line, name })?;
+                if !version_text(text) {
+                    return Err(PlanRefused::Version { line, name });
+                }
+                let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
+                let index = u32::try_from(at).map_err(|cause| PlanRefused::PackageIndex { line, name, cause })?;
+                let version = String::try_from_str_in(text, alloc).map_err(PlanRefused::Alloc)?;
+                Ok(Self::Crate { package: LockId(index), name, version, sha256, registry })
+            }
+            LockSource::Git { url, commit, .. } => {
+                let repo = url.as_str();
+                if !repo.starts_with("https://") {
+                    return Ok(Self::Skip(Skip::GitNotHttps { name, repo }));
+                }
+                if !repo_url(repo) {
+                    return Err(PlanRefused::Repo { line, name });
+                }
+                let bytes = blaze_hex::decode_lower_array::<20>(commit.as_str().as_bytes())
+                    .map_err(|_| PlanRefused::Commit { line, name })?;
+                Ok(Self::Git { repo, commit: Oid(bytes) })
+            }
+        }
     }
 }
 
@@ -287,13 +344,6 @@ pub fn repo_url(url: &str) -> bool {
         }
     };
     !host.is_empty() && !host.starts_with('.')
-}
-
-fn commit_id(hex: &str) -> Option<Oid> {
-    if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return None;
-    }
-    Oid::parse_hex(hex.as_bytes())
 }
 
 /// 64 lowercase hex digits as 32 bytes.

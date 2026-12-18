@@ -205,7 +205,7 @@ pub enum ClaimError {
     Full { capacity: u32 },
     /// The slot's key was still being written after [`SPIN_MOST`] rounds.
     Reserving { at: At },
-    /// A push onto the slot's waiter stack lost [`SPIN_MOST`] races.
+    /// The task already has a wait in flight, or the push lost [`SPIN_MOST`] races.
     Contended { at: At },
     /// A task id at or past the table's task rows.
     NoSuchTask { task: TaskId, tasks: u32 },
@@ -220,7 +220,7 @@ impl fmt::Display for ClaimError {
         match *self {
             ClaimError::Full { capacity } => write!(f, "the claim table's {capacity} slots all hold other keys (rule 18: a table has a cap)"),
             ClaimError::Reserving { at } => write!(f, "claim slot {}: its key was still being written after {SPIN_MOST} rounds (rule 18)", at.0),
-            ClaimError::Contended { at } => write!(f, "claim slot {}: a wait lost {SPIN_MOST} pushes onto its waiters (rule 18)", at.0),
+            ClaimError::Contended { at } => write!(f, "claim slot {}: task already waiting or push lost {SPIN_MOST} races", at.0),
             ClaimError::NoSuchTask { task, tasks } => write!(f, "task {} is past the claim table's {tasks} task rows", task.0),
             ClaimError::NoSuchSlot { at, capacity } => write!(f, "claim slot {} is past the table's {capacity} slots", at.0),
             ClaimError::Memory { slots, tasks } => write!(f, "the claim table's room ({slots} slots, {tasks} task rows) could not be had"),
@@ -449,14 +449,22 @@ impl<A: Allocator> ClaimTable<A> {
         let row = self.task(me)?;
         let slot = self.slot(at)?;
         let edge = u64::from(at.0) + 1;
+        // A row has one intrusive link. Only its first wait may write next
+        // until Rest::step reads it and clears the edge. A repeated push
+        // could otherwise link the task to itself or splice two stacks.
+        let reserve = || {
+            row.waiting_on.compare_exchange(0, edge, SeqCst, SeqCst)
+                .map(|_| ())
+                .map_err(|_| ClaimError::Contended { at })
+        };
         let cycle = match self.plant {
             ClaimPlant::WalkBeforeEdge => {
                 let cycle = self.closes(at, me);
-                row.waiting_on.store(edge, SeqCst);
+                reserve()?;
                 cycle
             }
             ClaimPlant::None | ClaimPlant::ReserveByStore | ClaimPlant::CloseByLoad => {
-                row.waiting_on.store(edge, SeqCst);
+                reserve()?;
                 self.closes(at, me)
             }
         };

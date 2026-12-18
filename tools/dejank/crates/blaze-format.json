@@ -1,11 +1,26 @@
 {
   "crate": "blaze-format",
-  "lane": "H555",
+  "lane": "H599",
   "status": "clean",
   "edition_2026_11_ready": false,
   "wave": 2,
   "last_pr": 3906,
   "fixed": [
+    {
+      "lane": "H599",
+      "pr": null,
+      "severity": "P1",
+      "summary": "Validate frames and flat sections once and publish only complete images.",
+      "mechanism": "VerifiedFrame commits cursor reads after validation. VerifiedWireHeader and CheckedSubstream bind decoders to checked bytes. Reserve complete fields, project verified spans and defer flat directory version publication until finish. Source review only.",
+      "files": [
+        "crates/blaze-format/src/cursor.rs",
+        "crates/blaze-format/src/cursor/frame.rs",
+        "crates/blaze-format/src/lib.rs",
+        "crates/blaze-format/src/tests.rs",
+        "crates/blaze-format/src/wire_codec.rs",
+        "crates/blaze-format/src/zero_copy.rs"
+      ]
+    },
     {
       "lane": "H555",
       "pr": null,

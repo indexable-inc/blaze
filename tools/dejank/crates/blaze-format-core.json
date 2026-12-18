@@ -1,6 +1,6 @@
 {
   "crate": "blaze-format-core",
-  "lane": "H555",
+  "lane": "H599",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
     "src/declared.rs exports record! and __record_fields! and src/verified.rs exports field!.",
@@ -14,6 +14,24 @@
   "wave": 2,
   "last_pr": 3906,
   "fixed": [
+    {
+      "lane": "H599",
+      "pr": null,
+      "severity": "P1",
+      "summary": "Bind typed record reads to checked extents and reserve complete writes.",
+      "mechanism": "AlignedProof gates record and slice views. Charge wide DAG misses by size, reject standalone ZSTs at EOF, validate LEB tails and commit derived cursors and streamed columns after success. Source review only.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/placed.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs"
+      ]
+    },
     {
       "lane": "H555",
       "pr": null,

@@ -448,6 +448,25 @@ pub fn set_last_error(code: u32) {
     unsafe { SetLastError(code) }
 }
 
+impl super::OwnedHandle {
+    /// Opens a non-inheritable file and takes its sole close obligation before
+    /// returning. Use `windows::close` to observe close errors or drop for cleanup.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn create_file(
+        path: super::fs::WideCStr<'_>,
+        access: u32,
+        share: super::fs::FILE_SHARE_MODE,
+        disposition: super::fs::FILE_CREATION_DISPOSITION,
+        flags: super::fs::FILE_FLAGS_AND_ATTRIBUTES,
+    ) -> Result<Self, WinError> {
+        let raw = super::fs::create_file(path, access, share, disposition, flags)?;
+        // SAFETY: CreateFileW with null security attributes returned a fresh
+        // non-inherited kernel handle with no outstanding operations.
+        Ok(unsafe { Self::from_raw(raw) })
+    }
+}
+
 /// `CloseHandle`: closes `handle` on success. A protected handle can remain open on failure.
 ///
 /// # Safety

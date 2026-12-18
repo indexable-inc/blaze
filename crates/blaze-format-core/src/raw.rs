@@ -38,15 +38,33 @@ pub(crate) fn offset_in(bytes: &[u8], buffer: &[u8]) -> u64 {
     crate::derive_record::usize_to_u64(bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()))
 }
 
-fn fits<T>(bytes: &[u8], len: usize, buffer: &[u8]) -> Result<(), FormatError> {
-    let size = size_of::<T>().checked_mul(len);
-    match size == Some(bytes.len()) && bytes.as_ptr().addr() % core::mem::align_of::<T>() == 0 {
-        true => Ok(()),
-        false => Err(FormatError::Invalid {
+/// Layout only. A typed read still requires Record validation or AnyBits.
+pub(super) struct AlignedProof<'a, T> {
+    bytes: &'a [u8],
+    len: usize,
+    of: core::marker::PhantomData<T>,
+}
+
+pub(super) fn fits<'a, T>(
+    bytes: &'a [u8], len: usize, buffer: &[u8],
+) -> Result<AlignedProof<'a, T>, FormatError> {
+    match prefix::<T>(bytes, len) {
+        Some(layout) if layout.bytes.len() == bytes.len() => Ok(layout),
+        Some(_) | None => Err(FormatError::Invalid {
             at: offset_in(bytes, buffer),
             what: "a record of the wrong size or alignment",
         }),
     }
+}
+
+/// The caller bounds the available bytes (for a backward edge, at the field).
+/// Multiplication and slicing establish the exact extent without adding endpoints.
+pub(super) fn prefix<T>(available: &[u8], len: usize) -> Option<AlignedProof<'_, T>> {
+    let bytes = available.get(..size_of::<T>().checked_mul(len)?)?;
+    if bytes.as_ptr().addr() % core::mem::align_of::<T>() != 0 {
+        return None;
+    }
+    Some(AlignedProof { bytes, len, of: core::marker::PhantomData })
 }
 
 /// The bytes of `values`.
@@ -61,12 +79,14 @@ pub(crate) fn bytes_of<T: Record>(values: &[T]) -> &[u8] {
 /// `bytes`, a part of `buffer`, as a `T`, once [`Record::check`] accepts them when `DEEP`
 /// (with all they reach: what [`crate::open`] runs), else [`Record::check_shallow`] (which
 /// a [`Record::SHALLOW_PLAIN`] `T` needs none of).
-pub(crate) fn view<'a, T: Record, const DEEP: bool>(
-    bytes: &'a [u8],
-    buffer: &[u8],
+pub(super) fn view<'a, T: Record, const DEEP: bool>(
+    layout: &AlignedProof<'a, T>, buffer: &[u8],
 ) -> Result<&'a T, FormatError> {
     const { T::VERIFIED };
-    fits::<T>(bytes, 1, buffer)?;
+    let bytes = layout.bytes;
+    if layout.len != 1 {
+        return Err(FormatError::OutOfBounds { at: offset_in(bytes, buffer) });
+    }
     match DEEP {
         true => T::check(bytes, buffer)?,
         false if !T::SHALLOW_PLAIN => T::check_shallow(bytes, buffer)?,
@@ -81,38 +101,44 @@ pub(crate) fn view<'a, T: Record, const DEEP: bool>(
 /// `bytes`, a part of `buffer`, as `len` `T`s, once each is checked as [`view`] checks one
 /// (or at once for a [`Record::PLAIN`] `T`, or one [`Record::SHALLOW_PLAIN`] when not `DEEP`,
 /// which any bytes are).
-pub(crate) fn view_slice<'a, T: Record, const DEEP: bool>(
-    bytes: &'a [u8],
-    len: usize,
-    buffer: &[u8],
+pub(super) fn view_slice<'a, T: Record, const DEEP: bool>(
+    layout: &AlignedProof<'a, T>, buffer: &[u8],
 ) -> Result<&'a [T], FormatError> {
-    const { T::VERIFIED };
-    check_slice::<T, DEEP>(bytes, len, buffer)?;
+    check_slice::<T, DEEP>(layout, buffer)?;
+    let (bytes, len) = (layout.bytes, layout.len);
     // SAFETY: check_slice checked size, alignment and the validity of each element,
     // including the single shared range for zero-sized elements. The slice borrows bytes.
     Ok(unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), len) })
 }
 
 /// Arrays and slices validate the same sequence of element ranges.
-pub(crate) fn check_slice<T: Record, const DEEP: bool>(
-    bytes: &[u8],
-    len: usize,
-    buffer: &[u8],
+pub(super) fn check_slice<T: Record, const DEEP: bool>(
+    layout: &AlignedProof<'_, T>, buffer: &[u8],
 ) -> Result<(), FormatError> {
-    fits::<T>(bytes, len, buffer)?;
-    let size = size_of::<T>();
-    // All zero-sized elements name the same empty range, even at the maximum wire count.
-    let checks = if size == 0 { len.min(1) } else { len };
-    match DEEP {
-        true if !T::PLAIN => {
-            (0..checks).try_for_each(|i| crate::check_field::<T>(bytes, i * size, buffer))?
-        }
-        false if !T::SHALLOW_PLAIN => {
-            (0..checks).try_for_each(|i| crate::check_field_shallow::<T>(bytes, i * size, buffer))?
-        }
-        true | false => {}
+    const { T::VERIFIED };
+    if layout.len == 0 || T::PLAIN || (!DEEP && T::SHALLOW_PLAIN) {
+        return Ok(());
     }
-    Ok(())
+    let validate = |item: &[u8]| match DEEP {
+        true => T::check(item, buffer),
+        false => T::check_shallow(item, buffer),
+    };
+    // ZSTs share one empty range. Otherwise size is a multiple of alignment,
+    // so each complete chunk inherits the first element's layout proof.
+    match size_of::<T>() {
+        0 => validate(layout.bytes),
+        size => layout.bytes.chunks_exact(size).try_for_each(validate),
+    }
+}
+
+impl<'a, T> AlignedProof<'a, T> {
+    pub(super) fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.len
+    }
 }
 
 /// `bytes`, a part of `buffer`, as an `H`, which any bytes of its size are.
@@ -120,9 +146,9 @@ pub(crate) fn in_place<'a, H: AnyBits>(
     bytes: &'a [u8],
     buffer: &[u8],
 ) -> Result<&'a H, FormatError> {
-    fits::<H>(bytes, 1, buffer)?;
+    let layout = fits::<H>(bytes, 1, buffer)?;
     // SAFETY: `fits` checked size and alignment, and `AnyBits` makes every such bytes an `H`.
-    Ok(unsafe { &*bytes.as_ptr().cast::<H>() })
+    Ok(unsafe { &*layout.bytes.as_ptr().cast::<H>() })
 }
 
 /// The one byte of `value`, a fieldless enum one byte long: its discriminant. What a
@@ -198,10 +224,19 @@ unsafe fn initialize_blocks(
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes_of, in_place, try_block_storage, view, view_slice};
+    use super::{bytes_of, in_place, try_block_storage};
     use crate::{FormatError, Record, Rel, Slice, must_ok};
     use blaze_own::AllocFailure;
 
+    fn view<'a, T: Record, const DEEP: bool>(bytes: &'a [u8], buffer: &[u8]) -> Result<&'a T, FormatError> {
+        super::view::<T, DEEP>(&super::fits(bytes, 1, buffer)?, buffer)
+    }
+
+    fn view_slice<'a, T: Record, const DEEP: bool>(
+        bytes: &'a [u8], count: usize, buffer: &[u8],
+    ) -> Result<&'a [T], FormatError> {
+        super::view_slice::<T, DEEP>(&super::fits(bytes, count, buffer)?, buffer)
+    }
     /// 64 bytes at an address aligned to 16, as a buffer is.
     #[repr(C, align(16))]
     struct Buffer([u8; 64]);

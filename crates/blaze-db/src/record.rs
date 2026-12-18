@@ -21,6 +21,7 @@ use blaze_own::{Alloc, Erased, String, ThinArcSlice, cap::Vec};
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sql::schema::Table;
 
+use crate::catalog::CatalogTable;
 use crate::error::DbError;
 use crate::exec::Row;
 
@@ -260,29 +261,24 @@ pub fn validate_value_for_column(
     nullable: bool,
     column_index: u32,
 ) -> Result<(), DbError> {
-    match val {
-        ValueRef::Null => {
-            if !nullable {
-                return Err(DbError::NullConstraintViolation { column_index });
-            }
-            Ok(())
+    if let ValueRef::Real(r) = val {
+        if !r.is_finite() {
+            return Err(DbError::NonFiniteReal);
         }
-        ValueRef::Real(r) => {
-            if !r.is_finite() {
-                return Err(DbError::NonFiniteReal);
-            }
-            if expected != Storage::Real {
-                return Err(DbError::TypeMismatch { expected, found: Some(Storage::Real) });
-            }
-            Ok(())
-        }
-        ValueRef::Boolean(_) | ValueRef::Integer(_) | ValueRef::Text(_) | ValueRef::Blob(_) => {
-            let found = val.storage();
-            if found != Some(expected) {
-                return Err(DbError::TypeMismatch { expected, found });
-            }
-            Ok(())
-        }
+    }
+    validate_storage(val.storage(), expected, nullable, column_index)
+}
+
+fn validate_storage(
+    found: Option<Storage>,
+    expected: Storage,
+    nullable: bool,
+    column_index: u32,
+) -> Result<(), DbError> {
+    match found {
+        None if !nullable => Err(DbError::NullConstraintViolation { column_index }),
+        Some(actual) if actual != expected => Err(DbError::TypeMismatch { expected, found }),
+        None | Some(_) => Ok(()),
     }
 }
 
@@ -371,103 +367,144 @@ pub fn decode_row<A: Allocator + Copy>(
     bytes: &[u8],
     alloc: A,
 ) -> Result<Row<A>, DbError> {
-    if bytes.len() < 8 {
-        return Err(DbError::CorruptRecord { reason: "row shorter than BZRW01 header" });
-    }
-    if bytes.len() > MAX_ROW_BYTES {
-        return Err(DbError::CorruptRecord { reason: "row exceeds MAX_ROW_BYTES" });
-    }
-    let Some(magic) = bytes.get(0..6) else {
-        return Err(DbError::CorruptRecord { reason: "missing BZRW01 magic" });
-    };
-    if magic != ROW_MAGIC {
-        return Err(DbError::CorruptRecord { reason: "bad BZRW01 row magic" });
-    }
-    let col_count = usize::from(read_u16_le(bytes, 6)?);
-    // Every encoded column consumes at least 1 byte (its tag); bound before allocating.
-    if col_count > bytes.len() - 8 {
-        return Err(DbError::CorruptRecord { reason: "row column count exceeds payload bytes" });
-    }
-    let mut cursor = 8usize;
-    let mut row = Row::new(alloc);
-    let heap = Erased::new(alloc);
-    with (alloc = heap.handle()) { row.values.try_reserve_exact(col_count)?; }
+    Ok(VerifiedRecord::parse(bytes, alloc, None)?.into_row())
+}
 
-    for _ in 0..col_count {
-        let Some(&tag) = bytes.get(cursor) else {
-            return Err(DbError::CorruptRecord { reason: "truncated row column tag" });
-        };
-        cursor += 1;
-        let value = match tag {
-            TAG_NULL => Value::Null,
-            TAG_BOOL => {
-                let Some(&b) = bytes.get(cursor) else {
-                    return Err(DbError::CorruptRecord { reason: "truncated bool value" });
-                };
-                cursor += 1;
-                let flag = match b {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(DbError::CorruptRecord { reason: "invalid bool byte" }),
-                };
-                Value::Bool(flag)
-            }
-            TAG_INT => {
-                let raw = read_u64_le(bytes, cursor)?;
-                cursor += 8;
-                Value::Int(i64::from_le_bytes(raw.to_le_bytes()))
-            }
-            TAG_REAL => {
-                let bits = read_u64_le(bytes, cursor)?;
-                cursor += 8;
-                let r = f64::from_bits(bits);
-                if !r.is_finite() {
-                    return Err(DbError::CorruptRecord { reason: "non-finite f64 in row" });
-                }
-                // The writer normalizes zero. Do not hide a changed sign bit before
-                // the executor compares the row against its primary and index keys.
-                if bits == (-0.0f64).to_bits() {
-                    return Err(DbError::CorruptRecord { reason: "noncanonical real in row" });
-                }
-                Value::Real(r)
-            }
-            TAG_TEXT => {
-                let len_u32 = read_u32_le(bytes, cursor)?;
-                cursor += 4;
-                let len = len_u32.widen_to::<usize>();
-                let Some(end) = cursor.checked_add(len) else {
-                    return Err(DbError::CorruptRecord { reason: "text length overflow" });
-                };
-                let Some(slice) = bytes.get(cursor..end) else {
-                    return Err(DbError::CorruptRecord { reason: "truncated text payload" });
-                };
-                cursor = end;
-                let text = str::from_utf8(slice)
-                    .map_err(|source| DbError::InvalidUtf8 { field: "text column", source })?;
-                Value::Text(String::try_from_str_in(text, alloc)?)
-            }
-            TAG_BLOB => {
-                let len_u32 = read_u32_le(bytes, cursor)?;
-                cursor += 4;
-                let len = len_u32.widen_to::<usize>();
-                let Some(end) = cursor.checked_add(len) else {
-                    return Err(DbError::CorruptRecord { reason: "blob length overflow" });
-                };
-                let Some(slice) = bytes.get(cursor..end) else {
-                    return Err(DbError::CorruptRecord { reason: "truncated blob payload" });
-                };
-                cursor = end;
-                Value::Blob(ThinArcSlice::try_from_slice_in(slice, alloc)?)
-            }
-            _ => return Err(DbError::CorruptRecord { reason: "unknown row value tag" }),
-        };
-        with (alloc = heap.handle()) { row.values.try_push(value)?; }
+/// Complete canonical BZRW01 record. Only the parser can construct one.
+/// The owning row drops all decoded fields if a later field fails validation.
+#[must_use]
+pub(crate) struct VerifiedRecord<A: Allocator>(Row<A>);
+
+impl<A: Allocator + Copy> VerifiedRecord<A> {
+    pub(crate) fn as_slice(&self) -> &[Value<A>] {
+        self.0.as_slice()
     }
 
-    if cursor != bytes.len() {
-        return Err(DbError::CorruptRecord { reason: "trailing bytes after packed row" });
+    pub(crate) fn into_row(self) -> Row<A> {
+        self.0
     }
-    Ok(row)
+
+    /// The public codec has no catalog. Engine reads supply the table so width
+    /// is checked before reservation and each field is checked as it arrives.
+    pub(crate) fn parse(
+        bytes: &[u8],
+        alloc: A,
+        table: Option<&CatalogTable<A>>,
+    ) -> Result<Self, DbError> {
+        if bytes.len() < 8 {
+            return Err(DbError::CorruptRecord { reason: "row shorter than BZRW01 header" });
+        }
+        if bytes.len() > MAX_ROW_BYTES {
+            return Err(DbError::CorruptRecord { reason: "row exceeds MAX_ROW_BYTES" });
+        }
+        let Some(magic) = bytes.get(0..6) else {
+            return Err(DbError::CorruptRecord { reason: "missing BZRW01 magic" });
+        };
+        if magic != ROW_MAGIC {
+            return Err(DbError::CorruptRecord { reason: "bad BZRW01 row magic" });
+        }
+        let col_count = usize::from(read_u16_le(bytes, 6)?);
+        // Every encoded column consumes at least 1 byte (its tag); bound before allocating.
+        if col_count > bytes.len() - 8 {
+            return Err(DbError::CorruptRecord { reason: "row column count exceeds payload bytes" });
+        }
+        if let Some(table) = table {
+            if col_count != table.columns.len() {
+                return Err(DbError::SchemaMismatch { reason: "row column count mismatch" });
+            }
+        }
+        let mut cursor = 8usize;
+        let mut row = Row::new(alloc);
+        let heap = Erased::new(alloc);
+        with (alloc = heap.handle()) { row.values.try_reserve_exact(col_count)?; }
+
+        for index in 0..col_count {
+            let Some(&tag) = bytes.get(cursor) else {
+                return Err(DbError::CorruptRecord { reason: "truncated row column tag" });
+            };
+            cursor += 1;
+            let value = match tag {
+                TAG_NULL => Value::Null,
+                TAG_BOOL => {
+                    let Some(&b) = bytes.get(cursor) else {
+                        return Err(DbError::CorruptRecord { reason: "truncated bool value" });
+                    };
+                    cursor += 1;
+                    let flag = match b {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(DbError::CorruptRecord { reason: "invalid bool byte" }),
+                    };
+                    Value::Bool(flag)
+                }
+                TAG_INT => {
+                    let raw = read_u64_le(bytes, cursor)?;
+                    cursor += 8;
+                    Value::Int(i64::from_le_bytes(raw.to_le_bytes()))
+                }
+                TAG_REAL => {
+                    let bits = read_u64_le(bytes, cursor)?;
+                    cursor += 8;
+                    let r = f64::from_bits(bits);
+                    if !r.is_finite() {
+                        return Err(DbError::CorruptRecord { reason: "non-finite f64 in row" });
+                    }
+                    // The writer normalizes zero. Do not hide a changed sign bit before
+                    // the executor compares the row against its primary and index keys.
+                    if bits == (-0.0f64).to_bits() {
+                        return Err(DbError::CorruptRecord { reason: "noncanonical real in row" });
+                    }
+                    Value::Real(r)
+                }
+                TAG_TEXT => {
+                    let len_u32 = read_u32_le(bytes, cursor)?;
+                    cursor += 4;
+                    let len = len_u32.widen_to::<usize>();
+                    let Some(end) = cursor.checked_add(len) else {
+                        return Err(DbError::CorruptRecord { reason: "text length overflow" });
+                    };
+                    let Some(slice) = bytes.get(cursor..end) else {
+                        return Err(DbError::CorruptRecord { reason: "truncated text payload" });
+                    };
+                    cursor = end;
+                    let text = str::from_utf8(slice)
+                        .map_err(|source| DbError::InvalidUtf8 { field: "text column", source })?;
+                    Value::Text(String::try_from_str_in(text, alloc)?)
+                }
+                TAG_BLOB => {
+                    let len_u32 = read_u32_le(bytes, cursor)?;
+                    cursor += 4;
+                    let len = len_u32.widen_to::<usize>();
+                    let Some(end) = cursor.checked_add(len) else {
+                        return Err(DbError::CorruptRecord { reason: "blob length overflow" });
+                    };
+                    let Some(slice) = bytes.get(cursor..end) else {
+                        return Err(DbError::CorruptRecord { reason: "truncated blob payload" });
+                    };
+                    cursor = end;
+                    Value::Blob(ThinArcSlice::try_from_slice_in(slice, alloc)?)
+                }
+                _ => return Err(DbError::CorruptRecord { reason: "unknown row value tag" }),
+            };
+            if let Some(table) = table {
+                let column = table.columns.get(index).ok_or(DbError::CorruptCatalog {
+                    reason: "missing row column",
+                })?;
+                validate_storage(
+                    value.storage(),
+                    column.storage,
+                    column.nullable && !column.primary_key,
+                    u32::try_from(index)?,
+                )?;
+            }
+            row.try_push(value)?;
+        }
+
+        if cursor != bytes.len() {
+            return Err(DbError::CorruptRecord { reason: "trailing bytes after packed row" });
+        }
+        Ok(Self(row))
+    }
 }
 
 // ============================================================================
@@ -577,6 +614,20 @@ pub fn encode_composite_index_key(
     out.try_reserve_exact(32)?;
     append_sort_key(indexed_val, &mut out)?;
     append_sort_key(pk_val, &mut out)?;
+    Ok(out)
+}
+
+/// The executor passes the primary key already checked against its table row.
+pub(crate) fn encode_index_with_pk(
+    val: ValueRef<'_>,
+    pk_key: &[u8],
+) -> Result<Vec<u8>, DbError> using alloc: Alloc<'_> {
+    let mut out = encode_sort_key(val)?;
+    let len = out.len().checked_add(pk_key.len()).ok_or(DbError::IntegerOverflow)?;
+    if len > MAX_KEY_BYTES {
+        return Err(DbError::KeyTooLarge { len, max: MAX_KEY_BYTES });
+    }
+    out.try_extend_from_slice(pk_key)?;
     Ok(out)
 }
 

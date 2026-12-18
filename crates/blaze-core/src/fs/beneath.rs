@@ -19,7 +19,7 @@ use blaze_sys::{
     posix::{io as sys_io, proc as sys_proc, types::off_t},
 };
 #[cfg(unix)]
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
 use crate::{FileName, threads::inline::LentRead};
 
@@ -267,6 +267,11 @@ fn refused(route: BeneathRoute, rel: &FileName, error: io::Error) -> io::Error {
 /// component-by-component via `openat`).
 #[cfg(unix)]
 pub(crate) fn open_beneath_readonly(root_dir: &RootDir, root: &Path, rel: &FileName) -> io::Result<File> {
+    open_beneath(root_dir, root, rel, Leaf::File).map(File::from)
+}
+
+#[cfg(unix)]
+fn open_beneath(root_dir: &RootDir, root: &Path, rel: &FileName, leaf: Leaf) -> io::Result<OwnedFd> {
     let route = beneath_route()?;
     let owned_root;
     let base_fd: BorrowedFd<'_> = match root_dir.as_fd() {
@@ -280,9 +285,13 @@ pub(crate) fn open_beneath_readonly(root_dir: &RootDir, root: &Path, rel: &FileN
         #[cfg(target_os = "linux")]
         BeneathRoute::Openat2 => {
             use blaze_sys::linux::OpenFlags;
-            openat2_beneath(base_fd, rel, OpenFlags::READ | OpenFlags::NONBLOCK).map(File::from)
+            let kind = match leaf {
+                Leaf::File => OpenFlags::NONBLOCK,
+                Leaf::Directory => OpenFlags::DIRECTORY,
+            };
+            openat2_beneath(base_fd, rel, OpenFlags::READ | kind)
         }
-        BeneathRoute::Walk { .. } => walk_openat_nofollow(base_fd, rel),
+        BeneathRoute::Walk { .. } => walk_beneath(base_fd, rel, leaf),
     };
     opened.map_err(|error| refused(route, rel, error))
 }
@@ -322,47 +331,46 @@ fn openat2_beneath(
     })
 }
 
+/// Only the final component may be a non-directory. Neither choice can
+/// relax close-on-exec or link confinement, even for a reopened cursor.
 #[cfg(unix)]
-fn walk_openat_nofollow(base_fd: BorrowedFd<'_>, rel: &FileName) -> io::Result<File> {
-    let raw_rel = rel.as_str();
-    let mut parts = raw_rel.split('/').peekable();
-    let mut owned_cur: Option<OwnedFd> = None;
+#[derive(Clone, Copy)]
+enum Leaf {
+    File,
+    Directory,
+}
 
+#[cfg(unix)]
+fn walk_beneath(base: BorrowedFd<'_>, rel: &FileName, leaf: Leaf) -> io::Result<OwnedFd> {
+    let mut parts = rel.as_str().split('/').peekable();
+    let mut current: Option<OwnedFd> = None;
     while let Some(part) = parts.next() {
         if part.is_empty() || part == "." || part == ".." {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative path component"));
         }
-        let is_last = parts.peek().is_none();
-        let dir_raw = match &owned_cur {
-            Some(fd) => fd.as_raw_fd(),
-            None => base_fd.as_raw_fd(),
+        let dir = match &current {
+            Some(fd) => fd.as_fd(),
+            None => base,
         };
-        let flags = if is_last {
-            sys_io::OpenFlags::READ
-                | sys_io::OpenFlags::NO_FOLLOW
-                | sys_io::OpenFlags::CLOSE_ON_EXEC
-                | sys_io::OpenFlags::NONBLOCK
-        } else {
-            sys_io::OpenFlags::READ
-                | sys_io::OpenFlags::DIRECTORY
-                | sys_io::OpenFlags::NO_FOLLOW
-                | sys_io::OpenFlags::CLOSE_ON_EXEC
-        };
-        let next_fd = openat_one(dir_raw, part, flags)?;
-        if is_last {
-            return Ok(File::from(next_fd));
-        }
-        owned_cur = Some(next_fd);
+        let kind = if parts.peek().is_none() { leaf } else { Leaf::Directory };
+        current = Some(openat_one(dir, part, kind)?);
     }
-    Err(io::Error::new(io::ErrorKind::InvalidInput, "empty relative path"))
+    current.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty relative path"))
 }
 
 #[cfg(unix)]
-fn openat_one(dir_fd: RawFd, component: &str, flags: sys_io::OpenFlags) -> io::Result<OwnedFd> {
+fn openat_one(dir: BorrowedFd<'_>, component: &str, kind: Leaf) -> io::Result<OwnedFd> {
+    let flags = sys_io::OpenFlags::READ
+        | sys_io::OpenFlags::NO_FOLLOW
+        | sys_io::OpenFlags::CLOSE_ON_EXEC
+        | match kind {
+            Leaf::File => sys_io::OpenFlags::NONBLOCK,
+            Leaf::Directory => sys_io::OpenFlags::DIRECTORY,
+        };
     super::with_c_path(Path::new(component), |cpath| {
         let mut interrupted = 0;
         loop {
-            match sys_io::openat(Fd::new(dir_fd), SysPath::new(cpath), flags, 0) {
+            match sys_io::openat(Fd::new(dir.as_raw_fd()), SysPath::new(cpath), flags, 0) {
                 Ok(fd) => {
                     #[expect(unsafe_code, reason = "transferring sole ownership of freshly opened fd from blaze-sys")]
                     // SAFETY: `sys_io::openat` returned a freshly opened descriptor owned exclusively by `fd`.
@@ -512,45 +520,7 @@ pub(crate) fn read_confined_into_vec<A: Allocator>(
 /// RESOLVE_NO_SYMLINKS)`, or component-by-component `openat(O_DIRECTORY | O_NOFOLLOW)`).
 #[cfg(unix)]
 fn open_beneath_dir(root_dir: &RootDir, root: &Path, rel: &FileName) -> io::Result<OwnedFd> {
-    let route = beneath_route()?;
-    let owned_root;
-    let base_fd: BorrowedFd<'_> = match root_dir.as_fd() {
-        Some(fd) => fd,
-        None => {
-            owned_root = open_dir_fd(root)?;
-            owned_root.as_fd()
-        }
-    };
-    let opened = match route {
-        #[cfg(target_os = "linux")]
-        BeneathRoute::Openat2 => {
-            use blaze_sys::linux::OpenFlags;
-            openat2_beneath(base_fd, rel, OpenFlags::READ | OpenFlags::DIRECTORY)
-        }
-        BeneathRoute::Walk { .. } => walk_dir_nofollow(base_fd, rel),
-    };
-    opened.map_err(|error| refused(route, rel, error))
-}
-
-/// [`BeneathRoute::Walk`] for a directory: each component `openat(O_DIRECTORY | O_NOFOLLOW)`.
-#[cfg(unix)]
-fn walk_dir_nofollow(base_fd: BorrowedFd<'_>, rel: &FileName) -> io::Result<OwnedFd> {
-    let mut owned_cur: Option<OwnedFd> = None;
-    let flags = sys_io::OpenFlags::READ
-        | sys_io::OpenFlags::DIRECTORY
-        | sys_io::OpenFlags::NO_FOLLOW
-        | sys_io::OpenFlags::CLOSE_ON_EXEC;
-    for part in rel.as_str().split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative directory component"));
-        }
-        let dir_raw = match &owned_cur {
-            Some(fd) => fd.as_raw_fd(),
-            None => base_fd.as_raw_fd(),
-        };
-        owned_cur = Some(openat_one(dir_raw, part, flags)?);
-    }
-    owned_cur.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty relative directory"))
+    open_beneath(root_dir, root, rel, Leaf::Directory)
 }
 
 /// Walks every non-`.` / non-`..` entry of an open directory descriptor via `getdents64` on Linux.
@@ -753,11 +723,7 @@ pub(crate) fn sweep_parts_confined(
         // Reopen the pinned directory with its own cursor. A duplicate would
         // share an offset, and resolving the original path can change roots.
         None => match root_dir.as_fd() {
-            Some(fd) => openat_one(
-                fd.as_raw_fd(),
-                ".",
-                sys_io::OpenFlags::READ | sys_io::OpenFlags::DIRECTORY | sys_io::OpenFlags::CLOSE_ON_EXEC,
-            ),
+            Some(fd) => openat_one(fd, ".", Leaf::Directory),
             None => open_dir_fd(root),
         },
     };

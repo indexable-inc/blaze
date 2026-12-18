@@ -434,6 +434,13 @@ fn writer_refuses_to_discard_data_and_keeps_pax_base_fields_valid() {
             assert_eq!(err.why, crate::WriteWhy::Size { declared: 0, written: 1 });
             assert!(sink.0.is_empty());
         }
+        let escape = Make::Symlink { target: "d/../outside" };
+        let err = must_err(writer.entry_into("p", escape, &[], &mut sink), "parent target");
+        assert_eq!(err.why, crate::WriteWhy::Target(PathWhy::Parent));
+        let file = Make::File { exec: false };
+        let err = must_err(writer.begin_into("p", file, u64::MAX, &mut sink), "archive cursor overflow");
+        assert!(matches!(err.why, crate::WriteWhy::Size { .. }));
+        assert!(sink.0.is_empty());
         let path = format!("{}é", "p".repeat(99));
         let target = format!("{}é", "t".repeat(99));
         must_ok(writer.entry_into(&path, Make::Symlink { target: &target }, &[], &mut sink), "long link");
@@ -453,11 +460,16 @@ fn failed_growth_releases_pax_buffers_and_component_keys() {
 
     let path = format!("Pkg/{}", "A".repeat(160));
     let target = "target".repeat(20);
+    let file_path = format!("data/{path}");
     must_ok(
         every_failure(&heap(), |alloc| {
             // Exercise the public caller-owned output boundary under allocation refusal.
             let mut out = blaze_own::Vec::new_in(alloc);
             let mut writer = crate::Writer::new();
+            if let Err(error) = writer.entry(&file_path, Make::File { exec: false }, &[1; 4097], &mut out) {
+                assert!(out.is_empty());
+                return Err(error);
+            }
             writer.entry(&path, Make::Symlink { target: &target }, &[], &mut out)?;
             writer.begin("file", Make::File { exec: false }, 1, &mut out)?;
             writer.data(b"x", &mut out)?;
@@ -601,6 +613,17 @@ fn hard_links_require_a_prior_file_and_unambiguous_names() {
     assert_eq!(refused(&[raw(b'0', b"./C:/x", b"", b"")], LIMITS), Why::Path(PathWhy::Absolute));
     assert_eq!(refused(&[raw(b'2', b"l", b"../C:/x", b"")], LIMITS), Why::Target(PathWhy::Absolute));
     assert_eq!(refused(&[raw(b'L', b"long", b"", b"x\0y\0"), file()], LIMITS), Why::Path(PathWhy::Nul));
+}
+
+#[test]
+fn premature_eof_is_terminal() {
+    let mut reader = crate::Reader::new_in(LIMITS, heap());
+    assert_eq!(must_ok(reader.step(&[0; 512]), "one zero block").consumed, 512);
+    let error = must_err(reader.finish(), "missing second block");
+    assert_eq!(error.why, Why::Truncated);
+    assert_eq!(reader.step(&[0; 512]), Err(error));
+    assert_eq!(reader.offset(), 512);
+    assert_eq!(reader.finish(), Err(error));
 }
 
 #[test]
