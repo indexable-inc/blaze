@@ -236,6 +236,7 @@
     "H466 edition_2026_11_ready=true (static review only). Added unrun tests for hostile CBOR, invalid graph references and vector payloads, deep comments and multi-hash literals.",
     "H504 Static review found no local macro definitions, value or fields macros, or unwrap or expect calls. The CLI still invokes bstd::path!, a declarative macro defined in blaze-std, so edition readiness remains unconfirmed.",
     "H534 static review confirmed all 11 CLI path conversions preserve compile-time validation. Edition readiness remains unverified because blaze-ctx inherits edition 2024 from apps/Cargo.toml and no builds or tests ran.",
-    "H549. The CLI validates constants with RelPath::new and converts them with Path::from_rel. Tree traversal uses RelPath::parse. Static review only."
+    "H549. The CLI validates constants with RelPath::new and converts them with Path::from_rel. Tree traversal uses RelPath::parse. Static review only.",
+    "H594 The standalone blaze-ctx accepts an optional ctx token before the command and its flags."
   ]
 }

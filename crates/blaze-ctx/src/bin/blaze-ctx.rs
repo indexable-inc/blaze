@@ -84,6 +84,7 @@ struct Run<'w> {
 /// Why a command failed, naming what and where. `'r` is the command line's.
 enum CtxError<'r> {
     UnknownCommand(&'r str),
+    GrantAfterSubcommand,
     FlagWantsValue { flag: &'static str, wants: &'static str },
     UnknownFormat(&'r str),
     BadBudget(&'r str, core::num::ParseIntError),
@@ -118,6 +119,9 @@ impl fmt::Display for CtxError<'_> {
             CtxError::UnknownCommand(other) => {
                 write!(f, "unknown subcommand {other:?} (expected index|query|outline|area|map)")
             }
+            CtxError::GrantAfterSubcommand => f.write_str(
+                "--grant must appear before the subcommand: `blaze-ctx --grant root=<dir> <subcommand> ..`",
+            ),
             CtxError::FlagWantsValue { flag, wants } => write!(f, "{flag} requires {wants}"),
             CtxError::UnknownFormat(val) => write!(f, "unsupported format {val:?} (expected 'tab' or 'json')"),
             CtxError::BadBudget(val, error) => write!(f, "invalid --budget {val:?}: expected positive integer ({error})"),
@@ -193,11 +197,17 @@ struct OwnedRepo<'f> {
 }
 
 impl Run<'_> {
+    /// The mux forwards `ctx` before the subcommand. Direct calls omit it.
+    fn command_index(args: &Args) -> usize {
+        if args.get(1) == Some("ctx") { 2 } else { 1 }
+    }
+
     fn command<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> using alloc: Alloc<'static> {
-        let Some(cmd) = args.get(1) else {
+        let Some(cmd) = args.get(Self::command_index(args)) else {
             return self.print_usage();
         };
         match cmd {
+            "--grant" => Err(CtxError::GrantAfterSubcommand),
             "-h" | "--help" | "help" => self.print_usage(),
             "index" => self.cmd_index(args),
             "query" => self.cmd_query(args),
@@ -224,7 +234,7 @@ impl Run<'_> {
             .map_err(CtxError::Out)
     }
 
-    /// The flags and positional arguments after the subcommand (argument 1).
+    /// The flags and positional arguments after the subcommand.
     fn parse_flags<'r>(&self, args: &'r Args, allow_budget: bool, allow_stale: bool) -> Result<Flags<'r>, CtxError<'r>>
         using alloc: Alloc<'static>
     {
@@ -235,7 +245,7 @@ impl Run<'_> {
             expand_hops: true,
             include_stale: false,
         };
-        let mut i = 2usize;
+        let mut i = Self::command_index(args) + 1;
         while let Some(arg) = args.get(i) {
             match arg {
                 "--" => {

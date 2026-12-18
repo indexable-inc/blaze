@@ -279,6 +279,7 @@
     "H444 Static review. Reviewed #4277 pipeline, syntax, session rendering and tests against both blaze-tool-repl stage callers. They handle and release ReplError. The generated entry points match the selected edition and preserve the driver splice marker. No source fix or edition regression identified. No direct blaze-std dependency.",
     "H465 Static review added rollback and recovery coverage for type function redefinition and failed pipeline input, plus malformed closure snapshots, duplicate escaped request keys and concatenated frames. No builds or tests executed.",
     "H504 Static review found all affected calls in tests. REPL runtime behavior is unchanged.",
-    "H510 source review of Pre-HC13 blaze-2026.11 production violations 12 -> 0."
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 12 -> 0.",
+    "H594 Static review confirmed blaze-tool-repl already owns the blaze-repl binary. The sans-IO session library stays unchanged."
   ]
 }

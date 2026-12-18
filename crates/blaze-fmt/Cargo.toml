@@ -14,8 +14,13 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[[bin]]
+name = "blaze-fmt"
+path = "src/bin/blaze-fmt.rs"
+doctest = false
+
 [dependencies]
-blaze-own.workspace = true
+blaze-own = { workspace = true, features = ["std"] }
 # Config values, `--file-lines` and `--json` through blaze-data; `std` for the impls of std's
 # `String`, `Vec` and `PathBuf`, which the crate still holds.
 blaze-data = { workspace = true, features = ["std"] }
