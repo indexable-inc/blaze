@@ -50,7 +50,7 @@ use blaze_sim::{Config as SimConfig, Tape};
 
 use super::{
     Serial,
-    core::{CLEANUP_SLICES_MOST, CURSOR_BYTES, Committed, FOOTER_PIECE, INDEX_CHUNK, INDEX_PIECE, MERGE_BUFFER, MERGE_CHUNKS_IN_FLIGHT, Plain, PlainConfig, Plant, Sliced, TAGS, TIER_FLOOR_BYTES, TIER_SEGMENTS_MOST, TierPlant, TierRow, Tiers},
+    core::{CLEANUP_SLICES_MOST, CURSOR_BYTES, Committed, INDEX_CHUNK, INDEX_PIECE, MERGE_BUFFER, MERGE_CHUNKS_IN_FLIGHT, Plain, PlainConfig, Plant, Sliced, TAGS, TIER_FLOOR_BYTES, TIER_SEGMENTS_MOST, TierPlant, TierRow, Tiers},
     driven::{Cut, Driven, LocalDir},
     format::{self, Entry, FORMAT, SEGMENT_FORMAT, Slot, check_segment, seal_segment},
     handle::{LaneId, PlainStore},
@@ -180,7 +180,7 @@ impl Meter {
             return;
         }
         let piece = blaze_int::Cast::<u64, u32>::truncate(tag.0);
-        if piece == 0 || piece == FOOTER_PIECE {
+        if piece >= 2 * INDEX_PIECE {
             return;
         }
         let len = blaze_int::Cast::<usize, u64>::widen(bytes.len());
@@ -5074,6 +5074,432 @@ fn reused_semi_join_tracks_dead_resurrection_without_touching_live_roots() {
     let res = must_ok(store.commit_with(&[]), "commit resurrection");
     let dead_touched = must_some(store.core().segment_touched(dead_seg_id), "dead seg after");
     assert_eq!(dead_touched, res.generation, "resurrected dead key must mark its segment touched");
+}
+
+#[test]
+fn reverse_reach_probes_only_pending_keys_after_reopen() {
+    let mut baseline = None;
+    for count in [10u32, 100] {
+        let root = test_root();
+        let mut c = cfg(1, 1, false, &root);
+        c.liveness = super::core::Liveness::Reached;
+        let sim = Sim::new(781, Faults::default());
+        let mut store = must_ok(Driven::with(sim, Path::new("/sim"), c, &root), "open");
+        store.disable_auto_merge();
+        let pending = [key(1001), key(1002), key(1003)];
+        for k in pending.into_iter().chain([key(1004), key(1005), key(1006)]) {
+            must_ok(store.put(k, Namespace::LOCAL, TAG, b"dead"), "put unrooted");
+        }
+        let dead = must_ok(store.commit_with(&[]), "commit unrooted").segments[0];
+        // Expire position zero, so shifting the suffix would charge every unrelated root.
+        let short_key = key(1007);
+        must_ok(store.put(short_key, Namespace::LOCAL, TAG, b"short"), "put expiring leaf");
+        let short_index = must_ok(store.index(&[short_key]), "short index");
+        must_ok(store.root_through("short", &[short_index], 1_000_000_000), "short lease");
+        let short = must_ok(store.commit_with(&[]), "commit short lease").segments[0];
+        for n in 0..count {
+            let k = key(n);
+            must_ok(store.put(k, Namespace::LOCAL, TAG, &n.to_le_bytes()), "put leaf");
+            let name = format!("other-{n}");
+            if n % 4 == 0 {
+                let index = must_ok(store.index(&[k]), "index");
+                must_ok(store.root_through(&name, &[index], super::core::ROOT_LIFE_NS), "indexed root");
+            } else if n % 4 == 1 {
+                must_ok(store.root(&name, &[k]), "direct root");
+            } else {
+                let singleton = if n % 4 == 2 { k } else { must_ok(store.index(&[k]), "standalone index") };
+                store.core_mut().set_foreign_root_for_test(&name, singleton, super::core::ROOT_LIFE_NS);
+            }
+        }
+        let live = must_ok(store.commit_with(&[]), "commit unrelated roots").segments[0];
+        let mut c = cfg(2, 1, false, &root);
+        c.liveness = super::core::Liveness::Reached;
+        let mut store = must_ok(Driven::with(store.into_driver(), Path::new("/sim"), c, &root), "reload index");
+        store.disable_auto_merge();
+        let start = store.core().reverse_work();
+        must_ok(store.root("resurrect", &pending), "root dead keys");
+        let before = store.core().reverse_probes();
+        let after = must_ok(store.commit_with(&[]), "commit resurrection");
+        assert_eq!(store.core().reverse_probes(), (before.0 + pending.len(), before.1), "{count} unrelated roots");
+        assert_eq!(store.core().segment_touched(dead), Some(after.generation));
+        assert_ne!(must_some(store.core().segment_touched(live), "live segment"), after.generation);
+        let reopened = store.core().reverse_work() - start;
+
+        // Replace one indexed root. Its leaf becomes dead while another root
+        // still witnesses key(1). Both segments must be handled independently.
+        let start = store.core().reverse_work();
+        must_ok(store.root("other-0", &[key(1), key(1004)]), "replace indexed root");
+        let replaced = must_ok(store.commit_with(&[]), "publish replacement");
+        assert_eq!(store.core().segment_touched(dead), Some(replaced.generation));
+        assert_ne!(store.core().segment_touched(live), Some(replaced.generation));
+        let replacement = store.core().reverse_work() - start;
+
+        let start = store.core().reverse_work();
+        must_ok(store.root("after-replacement", &[key(0), key(1005)]), "recover former leaf");
+        let restored = must_ok(store.commit_with(&[]), "commit after replacement");
+        assert_eq!(store.core().segment_touched(live), Some(restored.generation));
+        assert_eq!(store.core().segment_touched(dead), Some(restored.generation));
+        let post_replacement = store.core().reverse_work() - start;
+        assert_eq!(store.core().reverse_probes().1, before.1, "replacement must retain coverage");
+
+        assert_eq!(store.core().roots_expiring().first().map(|row| row.0.as_str()), Some("short"));
+        store.driver().advance(Duration::from_secs(2));
+        let start = store.core().reverse_work();
+        must_ok(store.root("recover-short", &[short_key]), "recover expired leaf");
+        let before_expiry = store.core().reverse_probes();
+        let expired = must_ok(store.commit_with(&[]), "prune expired witness");
+        let expiry = store.core().reverse_work() - start;
+        assert_eq!(store.core().root_target("short"), None);
+        assert_eq!(store.core().segment_touched(short), Some(expired.generation));
+        let pruned = store.core().reverse_probes();
+        assert_eq!(pruned, (before_expiry.0 + 1, before_expiry.1), "expiry must retain coverage");
+
+        let start = store.core().reverse_work();
+        assert_eq!(store.core().root_named("other-2"), Some(key(2)));
+        must_ok(store.root("after-expiry", &[key(1006), key(2)]), "dead leaf and surviving singleton");
+        let last = must_ok(store.commit_with(&[]), "commit after expiry");
+        assert_eq!(store.core().segment_touched(dead), Some(last.generation));
+        assert_eq!(store.core().reverse_probes(), (pruned.0 + 2, pruned.1));
+        let post_expiry = store.core().reverse_work() - start;
+
+        let work = [reopened, replacement, post_replacement, expiry, post_expiry];
+        // Each edit names at most three leaves and one prior root.
+        // Allow all mapping retries, but no work proportional to unrelated rows.
+        assert!(work.iter().all(|&units| (1..=128).contains(&units)), "query work {work:?}");
+        // Expiry updates the rank tree, whose height can differ between runs.
+        let before_expiry = [reopened, replacement, post_replacement];
+        if let Some(smaller) = baseline {
+            assert_eq!(before_expiry, smaller, "extra unrelated roots must add no query work before expiry");
+        } else {
+            baseline = Some(before_expiry);
+        }
+    }
+}
+
+#[test]
+fn root_row_work_is_independent_of_early_removal_batches() {
+    let root = test_root();
+    let mut c = cfg(1, 1, false, &root);
+    c.liveness = super::core::Liveness::Reached;
+    let mut store = must_ok(Driven::with(Sim::new(788, Faults::default()), Path::new("/sim"), c, &root), "open");
+    store.disable_auto_merge();
+    for n in 0..63u32 {
+        let leaf = key(n);
+        must_ok(store.put(leaf, Namespace::LOCAL, TAG, &n.to_le_bytes()), "put leaf");
+        must_ok(store.root(&format!("rank-{n}"), &[leaf]), "root leaf");
+    }
+    must_ok(store.commit_with(&[]), "publish roots");
+    let rows = store.core().roots();
+    assert_eq!(rows.len(), 63);
+    let (tail, expected) = must_some(rows.last(), "last root");
+    let start = store.core().reverse_work();
+    assert_eq!(store.core().root_named(tail), Some(*expected));
+    assert_eq!(store.core().reverse_work() - start, 0, "dense slots need no rank probes");
+
+    // Stay below the checkpoint limit. Slot 62 has five set bits, so its
+    // exclusive prefix always takes five probes even as its manifest row shifts.
+    for (name, _) in rows.iter().take(24) {
+        store.unroot(name);
+        must_ok(store.commit_with(&[]), "remove first surviving root");
+        assert_eq!(store.core().root_named(name), None);
+        let start = store.core().reverse_work();
+        assert_eq!(store.core().root_named(tail), Some(*expected));
+        assert_eq!(store.core().reverse_work() - start, 5, "lookup after removing {name}");
+    }
+
+    // Appending slot 63 creates a node covering the entire sparse prefix.
+    must_ok(store.root("bridge", &[key(60), key(61)]), "append slot 63");
+    must_ok(store.commit_with(&[]), "publish bridge");
+    let last = must_ok(store.root("last", &[key(61), key(62)]), "append slot 64");
+    must_ok(store.commit_with(&[]), "publish last");
+    let start = store.core().reverse_work();
+    assert_eq!(store.core().root_named("last"), Some(last));
+    assert_eq!(store.core().reverse_work() - start, 1);
+
+    // Retiring 33 of 65 slots in total should restore dense positions.
+    for (name, _) in rows.iter().skip(24).take(9) {
+        store.unroot(name);
+    }
+    must_ok(store.commit_with(&[]), "compact root positions");
+    let start = store.core().reverse_work();
+    assert_eq!(store.core().root_named("last"), Some(last));
+    assert_eq!(store.core().reverse_work() - start, 0);
+}
+
+#[test]
+fn reverse_reach_replacing_one_shared_leaf_witness_has_bounded_work() {
+    let mut baseline = None;
+    for count in [10u32, 100] {
+        let root = test_root();
+        let mut c = cfg(1, 1, false, &root);
+        c.liveness = super::core::Liveness::Reached;
+        let mut store = must_ok(Driven::with(Sim::new(787, Faults::default()), Path::new("/sim"), c, &root), "open");
+        store.disable_auto_merge();
+        let shared = key(2001);
+        must_ok(store.put(shared, Namespace::LOCAL, TAG, b"shared"), "shared leaf");
+        let segment = must_ok(store.commit_with(&[]), "isolate shared leaf").segments[0];
+        for n in 0..count {
+            // Distinct root keys force one posting per witness, even after alias coalescing.
+            let unique = key(n);
+            must_ok(store.put(unique, Namespace::LOCAL, TAG, &n.to_le_bytes()), "private leaf");
+            must_ok(store.root(&format!("witness-{n}"), &[shared, unique]), "share leaf");
+        }
+        must_ok(store.commit_with(&[]), "publish witnesses");
+        let start = store.core().reverse_work();
+        must_ok(store.root("witness-0", &[key(0)]), "replace one witness");
+        must_ok(store.commit_with(&[]), "remove one posting");
+        let work = store.core().reverse_work() - start;
+        assert!((1..=128).contains(&work), "replacement work {work}");
+        if let Some(smaller) = baseline {
+            assert_eq!(work, smaller, "unrelated witnesses must add no removal work");
+        } else {
+            baseline = Some(work);
+        }
+        let before = store.core().reverse_probes();
+        must_ok(store.root("reuse", &[shared]), "reuse shared leaf");
+        let commit = must_ok(store.commit_with(&[]), "verify remaining witnesses");
+        assert_eq!(store.core().reverse_probes(), (before.0 + 1, before.1));
+        assert_ne!(must_some(store.core().segment_touched(segment), "shared segment"), commit.generation);
+    }
+}
+
+#[test]
+fn reverse_reach_expires_tied_leases_but_keeps_a_live_alias() {
+    let root = test_root();
+    let mut c = cfg(1, 1, false, &root);
+    c.liveness = super::core::Liveness::Reached;
+    let mut store = must_ok(Driven::with(Sim::new(785, Faults::default()), Path::new("/sim"), c, &root), "open");
+    store.disable_auto_merge();
+    let shared = key(1501);
+    let dead = key(1502);
+    must_ok(store.put(shared, Namespace::LOCAL, TAG, b"shared"), "put shared leaf");
+    let live_segment = must_ok(store.commit_with(&[]), "isolate shared leaf").segments[0];
+    must_ok(store.put(dead, Namespace::LOCAL, TAG, b"short"), "put expiring leaf");
+    // Expire the first representative, so verification must find its surviving alias.
+    let alias = must_ok(store.root_for("alias", &[shared], 1_000_000_000), "short alias");
+    let permanent = must_ok(store.root("permanent", &[shared]), "permanent root");
+    assert_eq!(alias, permanent);
+    must_ok(store.root_for("short", &[dead], 1_000_000_000), "short root");
+    let dead_segment = must_ok(store.commit_with(&[]), "publish tied leases").segments[0];
+    let rows = store.core().roots_expiring();
+    let expiry = |name: &str| must_some(rows.iter().find(|row| row.0 == name), "lease row").2;
+    assert_eq!(expiry("alias"), expiry("short"));
+
+    store.driver().advance(Duration::from_secs(2));
+    must_ok(store.root("recover", &[shared, dead]), "recover both leaves");
+    let before = store.core().reverse_probes();
+    let commit = must_ok(store.commit_with(&[]), "expire both short leases");
+    assert_eq!(store.core().reverse_probes(), (before.0 + 2, before.1));
+    assert_eq!(store.core().root_named("alias"), None);
+    assert_eq!(store.core().root_named("short"), None);
+    assert_eq!(store.core().root_named("permanent"), Some(permanent));
+    assert_eq!(store.core().segment_touched(dead_segment), Some(commit.generation));
+    assert_ne!(must_some(store.core().segment_touched(live_segment), "live segment"), commit.generation);
+}
+
+#[test]
+fn reverse_reach_rejects_a_posting_for_an_opaque_root() {
+    use super::sidecar::{SidecarBuilder, root_filter_digest};
+    use crate::ribbon::Width;
+
+    let root = test_root();
+    let mut c = cfg(1, 1, false, &root);
+    c.liveness = super::core::Liveness::Reached;
+    let mut store = must_ok(Driven::with(Sim::new(786, Faults::default()), Path::new("/sim"), c, &root), "open");
+    store.disable_auto_merge();
+    let dead = key(1601);
+    let opaque = key(1602);
+    must_ok(store.put(dead, Namespace::LOCAL, TAG, b"dead"), "put dead leaf");
+    let segment = must_ok(store.commit_with(&[]), "commit unrooted").segments[0];
+    must_ok(store.put(opaque, Namespace::LOCAL, TAG, &dead.0.0), "put opaque bytes");
+    store.core_mut().set_foreign_root_for_test("opaque", opaque, super::core::ROOT_LIFE_NS);
+    must_ok(store.commit_with(&[]), "publish opaque root");
+
+    // Forge a CRC-valid direct-key posting without changing the manifest or its coverage.
+    let mut builder = SidecarBuilder::with_width(2, Width::Ten);
+    builder.insert(&opaque.0.0);
+    builder.insert(&dead.0.0);
+    let forged = builder.finish(&root_filter_digest(&opaque.0)).with_reach(opaque.0, &[], &dead.0.0);
+    let mut sim = store.into_driver();
+    let file = must_some(FileName::new("plain/ribbon"), "ribbon path");
+    // The first complete reverse frame wins over later duplicates.
+    let mut bytes = forged.as_slice().to_vec();
+    bytes.extend_from_slice(&sim.contents(&file));
+    sim.change(&file, &bytes);
+
+    let mut c = cfg(2, 1, false, &root);
+    c.liveness = super::core::Liveness::Reached;
+    let mut store = must_ok(Driven::with(sim, Path::new("/sim"), c, &root), "reload forged posting");
+    store.disable_auto_merge();
+    assert_eq!(store.core().root_named("opaque"), Some(opaque));
+    must_ok(store.root("recover", &[dead]), "recover dead leaf");
+    let before = store.core().reverse_probes();
+    let commit = must_ok(store.commit_with(&[]), "commit resurrection");
+    let after = store.core().reverse_probes();
+    assert!(after.0 > before.0, "probe the forged posting");
+    assert!(after.1 > before.1, "opaque bytes cannot certify reachability");
+    assert_eq!(store.core().segment_touched(segment), Some(commit.generation));
+}
+
+#[test]
+fn reverse_reach_rechecks_a_crc_valid_forged_leaf() {
+    use blaze_ids::crc32c;
+    use super::sidecar::{FLAG_REVERSE, MAGIC, RECORD_HEADER};
+
+    let root = test_root();
+    let mut c = cfg(1, 1, false, &root);
+    c.liveness = super::core::Liveness::Reached;
+    let mut store = must_ok(Driven::with(Sim::new(784, Faults::default()), Path::new("/sim"), c, &root), "open");
+    store.disable_auto_merge();
+    let dead = key(1401);
+    let live = key(1402);
+    must_ok(store.put(dead, Namespace::LOCAL, TAG, b"dead"), "put dead leaf");
+    let segment = must_ok(store.commit_with(&[]), "commit unrooted").segments[0];
+    must_ok(store.put(live, Namespace::LOCAL, TAG, b"live"), "put live leaf");
+    let index = must_ok(store.index(&[live]), "live index");
+    let witness = must_ok(store.root_through("live", &[index], super::core::ROOT_LIFE_NS), "live root");
+    must_ok(store.commit_with(&[]), "publish witness");
+
+    // The frame contains exactly the root, its sole index and its sole leaf.
+    // Keep both the coverage certificate and the authoritative records intact.
+    let mut sim = store.into_driver();
+    let file = must_some(FileName::new("plain/ribbon"), "ribbon path");
+    let mut bytes = sim.contents(&file);
+    let at = must_some(bytes.windows(RECORD_HEADER).position(|head| {
+        head.starts_with(&MAGIC) && head[8..40] == witness.0.0 && head[56..60] == FLAG_REVERSE.to_le_bytes()
+    }), "persisted reverse frame");
+    let body = at + RECORD_HEADER;
+    let leaf = body + 64;
+    let end = leaf + 32;
+    assert_eq!(bytes[leaf..end], live.0.0);
+    bytes[leaf..end].copy_from_slice(&dead.0.0);
+    let crc = crc32c::extend(crc32c::crc32c(&bytes[at..at + 60]), &bytes[body..end]);
+    bytes[at + 60..body].copy_from_slice(&crc.to_le_bytes());
+    sim.change(&file, &bytes);
+
+    let mut c = cfg(2, 1, false, &root);
+    c.liveness = super::core::Liveness::Reached;
+    let mut store = must_ok(Driven::with(sim, Path::new("/sim"), c, &root), "reload forged posting");
+    store.disable_auto_merge();
+    must_ok(store.root("resurrect", &[dead]), "resurrect dead leaf");
+    let before = store.core().reverse_probes();
+    let commit = must_ok(store.commit_with(&[]), "commit resurrection");
+    let after = store.core().reverse_probes();
+    assert!(after.0 > before.0, "probe the CRC-valid candidate");
+    assert!(after.1 > before.1, "reject its claim and fall back to exact traversal");
+    assert_eq!(store.core().segment_touched(segment), Some(commit.generation));
+}
+
+#[test]
+fn reverse_reach_tracks_replacement_and_the_last_alias() {
+    let root = test_root();
+    let mut c = cfg(1, 1, false, &root);
+    c.liveness = super::core::Liveness::Reached;
+    let mut store = must_ok(Driven::with(Sim::new(783, Faults::default()), Path::new("/sim"), c, &root), "open");
+    store.disable_auto_merge();
+    let old = key(1301);
+    let new = key(1302);
+    must_ok(store.put(old, Namespace::LOCAL, TAG, b"old"), "old leaf");
+    must_ok(store.root("main", &[old]), "first name");
+    must_ok(store.root("alias", &[old]), "second name");
+    let segment = must_ok(store.commit_with(&[]), "publish aliases").segments[0];
+    must_ok(store.put(new, Namespace::LOCAL, TAG, b"new"), "new leaf");
+    must_ok(store.root("main", &[new]), "replace first name");
+    must_ok(store.commit_with(&[]), "publish replacement");
+    must_ok(store.root("both", &[old, new]), "share leaves");
+    let shared = must_ok(store.commit_with(&[]), "reuse via alias");
+    assert_ne!(must_some(store.core().segment_touched(segment), "old segment"), shared.generation);
+    store.unroot("alias");
+    store.unroot("both");
+    must_ok(store.commit_with(&[]), "drop final witnesses");
+
+    let mut c = cfg(2, 1, false, &root);
+    c.liveness = super::core::Liveness::Reached;
+    let mut store = must_ok(Driven::with(store.into_driver(), Path::new("/sim"), c, &root), "reload");
+    must_ok(store.root("again", &[old, new]), "restore both");
+    let before = store.core().reverse_probes();
+    let restored = must_ok(store.commit_with(&[]), "resurrect old leaf");
+    let after = store.core().reverse_probes();
+    assert!(after.0 > before.0);
+    assert_eq!(after.1, before.1);
+    assert_eq!(store.core().segment_touched(segment), Some(restored.generation));
+}
+
+#[test]
+fn reverse_reach_ignores_expired_witnesses_and_rejects_damaged_frames() {
+    use blaze_ids::crc32c;
+    use super::sidecar::{FLAG_COVERAGE, FLAG_REVERSE, MAGIC, RECORD_HEADER};
+
+    // Keep the expired and shared leaves in different segments so a missed
+    // shared witness cannot be hidden by a legitimate resurrection touch.
+    for (damage, expire) in [
+        ("intact", false), ("intact", true),
+        ("torn", false), ("corrupt", false), ("stale generation", false), ("wrong roots", false),
+        ("torn", true), ("corrupt", true), ("stale generation", true), ("wrong roots", true),
+    ] {
+        let root = test_root();
+        let mut c = cfg(1, 1, false, &root);
+        c.liveness = super::core::Liveness::Reached;
+        let sim = Sim::new(782, Faults::default());
+        let mut store = must_ok(Driven::with(sim, Path::new("/sim"), c, &root), "open");
+        store.disable_auto_merge();
+        let expired = key(1201);
+        let shared = key(1202);
+        must_ok(store.put(expired, Namespace::LOCAL, TAG, b"expired"), "put expiring leaf");
+        let index = must_ok(store.index(&[expired]), "short index");
+        must_ok(store.root_through("short", &[index], 1_000_000_000), "short lease");
+        let short = must_ok(store.commit_with(&[]), "commit short lease").segments[0];
+        must_ok(store.put(shared, Namespace::LOCAL, TAG, b"shared"), "put shared leaf");
+        let index = must_ok(store.index(&[shared]), "long index");
+        let long_root = must_ok(store.root_through("long", &[index], super::core::ROOT_LIFE_NS), "long lease");
+        let long = must_ok(store.commit_with(&[]), "commit long lease").segments[0];
+        let mut sim = store.into_driver();
+        if damage != "intact" {
+            let file = must_some(FileName::new("plain/ribbon"), "ribbon path");
+            let mut bytes = sim.contents(&file);
+            let start = must_some(bytes.windows(RECORD_HEADER).position(|head| {
+                head.starts_with(&MAGIC) && head[8..40] == long_root.0.0 && head[56..60] == FLAG_REVERSE.to_le_bytes()
+            }), "persisted reverse witness");
+            let body = start + RECORD_HEADER;
+            if damage == "torn" {
+                bytes.truncate(body + 1);
+            } else if damage == "corrupt" {
+                bytes[body] ^= 1;
+            } else {
+                // A stale but internally valid certificate must miss even when
+                // all individual postings are intact and pass their own CRCs.
+                let at = must_some(bytes.windows(RECORD_HEADER).rposition(|head| {
+                    head.starts_with(&MAGIC) && head[56..60] == FLAG_COVERAGE.to_le_bytes()
+                }), "coverage certificate");
+                let payload = at + RECORD_HEADER;
+                let changed = if damage == "wrong roots" { at + 8 } else { payload };
+                bytes[changed] ^= 1;
+                let crc = crc32c::extend(crc32c::crc32c(&bytes[at..at + 60]), &bytes[payload..payload + 16]);
+                bytes[at + 60..payload].copy_from_slice(&crc.to_le_bytes());
+            }
+            sim.change(&file, &bytes);
+        }
+        let mut c = cfg(2, 1, false, &root);
+        c.liveness = super::core::Liveness::Reached;
+        let mut store = must_ok(Driven::with(sim, Path::new("/sim"), c, &root), "reload witnesses");
+        store.disable_auto_merge();
+        if expire {
+            store.driver().advance(Duration::from_secs(2));
+        }
+        must_ok(store.root("new", &[expired, shared]), "reuse both leaves");
+        let before = store.core().reverse_probes();
+        let commit = must_ok(store.commit_with(&[]), "commit after expiry");
+        let after = store.core().reverse_probes();
+        if damage != "intact" {
+            assert!(after.1 > before.1, "{damage} record must trigger fallback");
+        }
+        let touched = must_some(store.core().segment_touched(short), "short-lived segment");
+        assert_eq!(touched == commit.generation, expire, "{damage}");
+        if !expire && damage == "intact" {
+            assert_eq!(after, (before.0 + 2, before.1), "both leaves have live witnesses");
+        }
+        assert_ne!(must_some(store.core().segment_touched(long), "shared segment"), commit.generation, "{damage}");
+    }
 }
 
 #[test]
