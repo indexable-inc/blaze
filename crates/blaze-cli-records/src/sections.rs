@@ -64,6 +64,19 @@ pub fn next_section(payload: &[u8]) -> usize {
     (payload.len() + (ALIGN - 1)) & !(ALIGN - 1)
 }
 
+/// Plan disjoint, aligned section ranges. A zero cell length gives the exact
+/// prefix size before the cell table is encoded. Reject sizes larger than a slice.
+pub fn layout(lens: [usize; SECTIONS]) -> Option<[(usize, usize); SECTIONS]> {
+    let mut places = [(0, 0); SECTIONS];
+    let mut end = HEAD;
+    for (place, len) in places.iter_mut().zip(lens) {
+        let at = end.checked_add(ALIGN - 1)? & !(ALIGN - 1);
+        end = at.checked_add(len)?;
+        *place = (at, len);
+    }
+    (end <= usize::MAX / 2).then_some(places)
+}
+
 /// One section of the payload, in its order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -192,12 +205,10 @@ fn word(head: &[u8; HEAD], at: usize) -> u64 {
 /// items, tests, expansions, links) each at a 16-aligned place. A function of its arguments only: the same crate
 /// gives the same bytes on any machine.
 pub fn write<A: Allocator + Copy>(unresolved: u32, parts: [&[u8]; SECTIONS], alloc: A) -> blaze_own::Box<[u8], A> {
-    let capacity = parts.iter().try_fold(HEAD, |end, part| {
-        (end.checked_add(ALIGN - 1)? & !(ALIGN - 1)).checked_add(part.len())
-    });
     let mut payload = blaze_own::Vec::new_in(alloc);
-    if let Some(size) = capacity {
-        payload.reserve_exact(size);
+    if let Some(places) = layout(parts.map(|part| part.len())) {
+        let (at, len) = places[SECTIONS - 1];
+        payload.reserve_exact(at + len);
     }
     payload.extend_from_slice(&MAGIC);
     payload.extend_from_slice(&FORM.to_le_bytes());
@@ -256,12 +267,151 @@ pub fn sections(payload: &[u8]) -> Result<Sections<'_>, SectionsError> {
 }
 
 /// The `CrateScope` kind's part lookup ([`blaze_drive::CellOf`]): the cell's digest in the
-/// payload's cell table, one binary search, or absent.
+/// payload's cell table, or absent after checking the complete table.
 pub fn cell_of(payload: &[u8], cell: blaze_drive::Cell) -> Result<blaze_drive::Seen, blaze_drive::CellRefused> {
     let parts = sections(payload).map_err(|_| blaze_drive::CellRefused { what: "a `CrateScope` payload whose sections do not read (names/sections.rs)" })?;
-    match blaze_scope::names_cells::seen_in(parts.cells, cell.0) {
-        Ok(Some(digest)) => Ok(blaze_drive::Seen::Is(digest)),
-        Ok(None) => Ok(blaze_drive::Seen::Absent),
-        Err(_) => Err(blaze_drive::CellRefused { what: "a `CrateScope` cell table that is not whole rows (names/sections.rs)" }),
+    cell_of_encoded(CellEncoding::FlatRows(parts.cells), cell)
+}
+
+/// The enclosing record determines the encoding. Any four bytes, including
+/// the directory magic, can be the first bytes of a flat cell key.
+#[derive(Clone, Copy, Debug)]
+pub enum CellEncoding<'a> {
+    FlatRows(&'a [u8]),
+    VerifiedFlat(blaze_scope::names_cells::VerifiedFlatTable<'a>),
+    RadixDirectory(&'a [u8]),
+    VerifiedDirectory(blaze_scope::names_cells::VerifiedDirectory<'a>),
+}
+
+/// Look up a cell in a standalone directory, outside the form-7 payload.
+pub fn cell_of_directory(directory: &[u8], cell: blaze_drive::Cell) -> Result<blaze_drive::Seen, blaze_drive::CellRefused> {
+    cell_of_encoded(CellEncoding::RadixDirectory(directory), cell)
+}
+
+/// Reuse the ordering check at ingestion for a single binary search.
+pub fn cell_of_verified_flat(table: blaze_scope::names_cells::VerifiedFlatTable<'_>, cell: blaze_drive::Cell) -> Result<blaze_drive::Seen, blaze_drive::CellRefused> {
+    cell_of_encoded(CellEncoding::VerifiedFlat(table), cell)
+}
+
+/// Reuse the full validation at ingestion and visit only the requested path.
+pub fn cell_of_verified_directory(directory: blaze_scope::names_cells::VerifiedDirectory<'_>, cell: blaze_drive::Cell) -> Result<blaze_drive::Seen, blaze_drive::CellRefused> {
+    cell_of_encoded(CellEncoding::VerifiedDirectory(directory), cell)
+}
+
+/// Look up a cell in the given section bytes. A refused lookup cannot prove absence.
+pub fn cell_of_encoded(cells: CellEncoding<'_>, cell: blaze_drive::Cell) -> Result<blaze_drive::Seen, blaze_drive::CellRefused> {
+    use blaze_scope::names_cells::{seen_in, seen_in_directory};
+    let malformed_flat = |_| blaze_drive::CellRefused { what: "a malformed scope cell flat table (names/sections.rs)" };
+    let malformed = |_| blaze_drive::CellRefused { what: "a malformed scope cell radix directory (names/sections.rs)" };
+    let digest = match cells {
+        CellEncoding::FlatRows(rows) => seen_in(rows, cell.0).map_err(malformed_flat)?,
+        CellEncoding::VerifiedFlat(table) => table.seen(cell.0).map_err(malformed_flat)?,
+        CellEncoding::RadixDirectory(directory) => seen_in_directory(directory, cell.0).map_err(malformed)?,
+        CellEncoding::VerifiedDirectory(directory) => directory.seen(cell.0).map_err(malformed)?,
+    };
+    Ok(digest.map_or(blaze_drive::Seen::Absent, blaze_drive::Seen::Is))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CellEncoding, HEAD, SECTIONS, cell_of, cell_of_directory, cell_of_encoded, cell_of_verified_directory, cell_of_verified_flat, layout, next_section, write};
+    use blaze_drive::{Cell, Seen};
+    use blaze_scope::names_cells::{CellDirectory, CellsError, DIRECTORY_MAGIC, TABLE_ROW, VerifiedDirectory, VerifiedFlatTable, expand_digest};
+
+    #[test]
+    fn unsorted_or_duplicate_flat_keys_cannot_prove_absence() {
+        let key_2 = [2; 16];
+        let mut unsorted = [0; 2 * TABLE_ROW];
+        unsorted[..16].copy_from_slice(&key_2);
+        for second in [[1; 16], key_2] {
+            unsorted[TABLE_ROW..TABLE_ROW + 16].copy_from_slice(&second);
+            assert!(matches!(VerifiedFlatTable::check(&unsorted), Err(CellsError::NotATable { at: TABLE_ROW })));
+            assert!(cell_of_encoded(CellEncoding::FlatRows(&unsorted), Cell(key_2)).is_err());
+        }
+    }
+
+    #[test]
+    fn planned_prefix_matches_streamed_sections() {
+        let lens = [1, 0, 16, 17, 0, 31, 15, 0];
+        let mut payload = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+        payload.resize(HEAD, 0);
+        let streamed = lens.map(|len| {
+            let at = next_section(&payload);
+            payload.resize(at + len, 0);
+            (at, len)
+        });
+        assert_eq!(layout(lens), Some(streamed));
+        assert_eq!(layout([usize::MAX; SECTIONS]), None);
+    }
+
+    #[test]
+    fn form_seven_accepts_directory_magic_in_a_flat_key() -> Result<(), CellsError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut key = [0; 16];
+        key[..4].copy_from_slice(&DIRECTORY_MAGIC);
+        let directory = CellDirectory::build_from_rows(&[(key, [1; 16]), ([255; 16], [2; 16])], alloc)?;
+        let root = directory.current_root();
+        let flat = directory.write_flat_rows(root, alloc)?;
+        let verified = VerifiedFlatTable::check(&flat)?;
+        assert_eq!(verified.rows(), 2);
+        let encoded = directory.encode_at(root, alloc)?;
+        let payload = write(0, [&[], &[], &[], &[], &[], &[], &[], &flat], alloc);
+        for (cell, expected) in [
+            (Cell(key), Seen::Is(expand_digest([1; 16]))),
+            (Cell([255; 16]), Seen::Is(expand_digest([2; 16]))),
+            (Cell([0; 16]), Seen::Absent),
+            (Cell([128; 16]), Seen::Absent),
+        ] {
+            assert_eq!(cell_of(&payload, cell), Ok(expected));
+            assert_eq!(cell_of_encoded(CellEncoding::FlatRows(&flat), cell), Ok(expected));
+            assert_eq!(cell_of_verified_flat(verified, cell), Ok(expected));
+            assert_eq!(cell_of_encoded(CellEncoding::RadixDirectory(&encoded), cell), Ok(expected));
+            assert_eq!(cell_of_directory(&encoded, cell), Ok(expected));
+        }
+        assert!(cell_of_directory(&flat, Cell(key)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_sibling_refuses_absence_at_the_root() -> Result<(), CellsError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let rows = [([0x00; 16], [1; 16]), ([0x01; 16], [2; 16]), ([0xf0; 16], [3; 16])];
+        let directory = CellDirectory::build_from_rows(&rows, alloc)?;
+        let mut bytes = directory.encode_at(directory.current_root(), alloc)?;
+        let verified = VerifiedDirectory::check(&bytes)?;
+        assert_eq!(verified.rows(), 3);
+        for (key, digest) in rows {
+            assert_eq!(cell_of_verified_directory(verified, Cell(key)), Ok(Seen::Is(expand_digest(digest))));
+        }
+        let absent = Cell([0x80; 16]);
+        assert_eq!(cell_of_verified_directory(verified, absent), Ok(Seen::Absent));
+        assert_eq!(cell_of_directory(&bytes, absent), Ok(Seen::Absent));
+
+        // BZCD v1 header, root branch head, two offsets, then child depth and mask.
+        let child = 16 + 19 + 2 * 4;
+        assert_eq!(bytes.get(child..child + 3), Some([1, 3, 0].as_slice()));
+        let at = child + 1;
+        *bytes.get_mut(at).ok_or(CellsError::NotATable { at })? = 0;
+        assert!(VerifiedDirectory::check(&bytes).is_err());
+        assert!(cell_of_directory(&bytes, absent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_directory_never_proves_absence() -> Result<(), CellsError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let directory = CellDirectory::build_from_rows(&[([0; 16], [1; 16]), ([1; 16], [2; 16])], alloc)?;
+        let mut bytes = directory.encode_at(directory.current_root(), alloc)?;
+        let absent = Cell([255; 16]);
+        for end in 0..bytes.len() {
+            assert!(cell_of_directory(&bytes[..end], absent).is_err());
+        }
+        bytes[0] ^= 1;
+        assert!(cell_of_encoded(CellEncoding::RadixDirectory(&bytes), absent).is_err());
+        bytes[0] ^= 1;
+        bytes.push(0);
+        assert!(cell_of_directory(&bytes, absent).is_err());
+        assert!(cell_of_encoded(CellEncoding::FlatRows(&[0; 31]), absent).is_err());
+        Ok(())
     }
 }

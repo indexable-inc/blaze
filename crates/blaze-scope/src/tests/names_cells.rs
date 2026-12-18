@@ -22,6 +22,11 @@ use crate::graph::Sysroot;
 use crate::names::{Written, path};
 use crate::items_record::{ItemsRecord, TextOf, encode as items_encode};
 use crate::names_cells::{Log, Logged, NameCell, Section, beginning_digest, first_16, seen_by_record, seen_in, table};
+use crate::names_cells::{
+    CellDelta, CellDirectory, CellOp, CellsError, DirectoryRoot, DirtySnapshot, TABLE_ROW,
+    VerifiedDirectory, VerifiedExpansions, VerifiedItems, VerifiedNames, VerifiedOwned, VerifiedWhole,
+    diff_dirty_cells, seen_in_directory,
+};
 use crate::names_record::{LoadNames, NamesRecord, RecordNames, Verified, encode};
 use crate::resolve::aligned;
 use crate::task::Serial;
@@ -110,16 +115,16 @@ fn trait_queries_report_the_layer_of_an_unheld_scope() {
     }).collect();
     let all = RecordNames::new(&keys, Loaded(bytes.clone()), g);
     let Some(k0) = all.try_record(0).unwrap_or_else(|e| panic!("open k0: {e:?}")) else { panic!("missing k0") };
-    let a = k0.scope(k0.root_module()).expect("root").get(Namespace::Types, "a").expect("a").def.key;
-    let t = k0.scope(a).expect("a").get(Namespace::Types, "T").expect("T").def.key;
+    let a = k0.scope(k0.root_module()).unwrap_or_else(|| panic!("missing root")).get(Namespace::Types, "a").unwrap_or_else(|| panic!("missing a")).def.key;
+    let t = k0.scope(a).unwrap_or_else(|| panic!("missing a")).get(Namespace::Types, "T").unwrap_or_else(|| panic!("missing T")).def.key;
     let Some(user) = all.try_record(2).unwrap_or_else(|e| panic!("open user: {e:?}")) else { panic!("missing user") };
     let module = user.root_module();
-    let both = user.scope(module).expect("user root").get(Namespace::Types, "both").expect("both").def.key;
-    let prelude = user.crate_root().head().prelude.expect("core::prelude::rust_2021");
-    assert_eq!(&traits_in_scope::<&str, _>(&all, module, g).expect("prelude traits")[..], &[t]);
-    assert_eq!(&traits_exported_for::<&str, _>(&all, prelude, module, g).expect("glob traits")[..], &[t]);
-    assert_eq!(&traits_exported_for::<&str, _>(&all, a, module, g).expect("foreign glob")[..], &[t]);
-    assert_eq!(traits_exported_for::<&str, _>(&all, a, k0.root_module(), g).expect("same crate").len(), 2);
+    let both = user.scope(module).unwrap_or_else(|| panic!("missing user root")).get(Namespace::Types, "both").unwrap_or_else(|| panic!("missing both")).def.key;
+    let prelude = user.crate_root().head().prelude.unwrap_or_else(|| panic!("missing core::prelude::rust_2021"));
+    assert_eq!(&traits_in_scope::<&str, _>(&all, module, g).unwrap_or_else(|e| panic!("prelude traits: {e:?}"))[..], &[t]);
+    assert_eq!(&traits_exported_for::<&str, _>(&all, prelude, module, g).unwrap_or_else(|e| panic!("glob traits: {e:?}"))[..], &[t]);
+    assert_eq!(&traits_exported_for::<&str, _>(&all, a, module, g).unwrap_or_else(|e| panic!("foreign glob: {e:?}"))[..], &[t]);
+    assert_eq!(traits_exported_for::<&str, _>(&all, a, k0.root_module(), g).unwrap_or_else(|e| panic!("same crate: {e:?}")).len(), 2);
 
     let missing = |origin: ItemKey, target: ItemKey, layer: Unheld| {
         Some(PathError { module: origin, at: 0, why: Why::NotRead { module: target, layer } })
@@ -134,7 +139,7 @@ fn trait_queries_report_the_layer_of_an_unheld_scope() {
     let user_only = RecordNames::new(&keys[2..], Loaded(bytes[2..].to_vec()), g);
     for (world, target) in [(&user_only, prelude), (&without_k0, a)] {
         assert_eq!(traits_in_scope::<&str, _>(world, module, g).err(), missing(module, target, Unheld::Prelude { builtin: None }));
-        assert!(traits_exported_for::<&str, _>(world, module, both, g).expect("no re-export of the prelude").is_empty());
+        assert!(traits_exported_for::<&str, _>(world, module, both, g).unwrap_or_else(|e| panic!("no re-export of the prelude: {e:?}")).is_empty());
     }
     assert_eq!(traits_in_scope::<&str, _>(&user_only, prelude, g).err(), missing(prelude, prelude, Unheld::Step));
     assert_eq!(traits_exported_for::<&str, _>(&user_only, prelude, module, g).err(), missing(module, prelude, Unheld::Step));
@@ -170,7 +175,7 @@ impl Side {
             let read = move |of: TextOf<'_>| -> Option<&'static str> { matches!(of, TextOf::File { index: 0, .. }).then_some(text) };
             let cells = table(&record, Some((&items, &read)), &wholes, g).unwrap_or_else(|e| panic!("crate {i}'s items cells: {e:?}"));
             if texts.0[i].len() == 1 {
-                let direct = crate::names_cells::crate_table(s.names, bytes, items_bytes, &wholes, bump).expect("solved cells");
+                let direct = crate::names_cells::crate_table(s.names, bytes, items_bytes, &wholes, bump).unwrap_or_else(|e| panic!("solved cells: {e:?}"));
                 assert_eq!(direct[..], cells[..], "crate {i}'s solved outline and FileItems yield different cells");
             }
             side.with_items.push(cells.to_vec());
@@ -200,18 +205,20 @@ impl Side {
     }
 }
 
+fn rows(t: &[u8]) -> Vec<([u8; 16], [u8; 16])> {
+    assert_eq!(t.len() % TABLE_ROW, 0);
+    t.chunks_exact(TABLE_ROW)
+        .map(|r| {
+            let (mut k, mut d) = ([0; 16], [0; 16]);
+            k.copy_from_slice(&r[..16]);
+            d.copy_from_slice(&r[16..]);
+            (k, d)
+        })
+        .collect()
+}
+
 /// The keys of the rows two tables do not share: a cell added, gone or holding another digest.
 fn moved(before: &[u8], after: &[u8]) -> Vec<[u8; 16]> {
-    let rows = |t: &[u8]| -> Vec<([u8; 16], [u8; 16])> {
-        t.chunks_exact(crate::names_cells::TABLE_ROW)
-            .map(|r| {
-                let (mut k, mut d) = ([0; 16], [0; 16]);
-                k.copy_from_slice(&r[..16]);
-                d.copy_from_slice(&r[16..]);
-                (k, d)
-            })
-            .collect()
-    };
     let (b, a) = (rows(before), rows(after));
     let mut out: Vec<[u8; 16]> = b.iter().filter(|r| !a.contains(r)).chain(a.iter().filter(|r| !b.contains(r))).map(|r| r.0).collect();
     out.sort_unstable();
@@ -280,14 +287,14 @@ fn judge(before: &Side, after: &Side, drop_bindings: bool) -> (Vec<std::string::
 }
 
 #[test]
-fn a_private_fn_added_moves_its_own_binding_cell_alone() {
+fn a_private_fn_added_moves_its_own_binding_cell_alone() -> Result<(), CellsError> {
     let (before, after) = (Side::solve(&BEFORE), Side::solve(&AFTER));
     assert_eq!(before.keys, after.keys, "the crates' keys moved with a private fn");
     let a = {
         let g = blaze_own::testing::heap().alloc();
         let root = before.record(0).root_module();
         let found = path(&before.record(0), root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["a"] }, g);
-        found.expect("resolve name").whole(1).unwrap_or_else(|| panic!("k0 has no module `a`: {found:?}")).key
+        found.unwrap_or_else(|e| panic!("resolve name: {e:?}")).whole(1).unwrap_or_else(|| panic!("k0 has no module `a`: {found:?}")).key
     };
     let added = NameCell::Binding { module: a, name: cell_key(Namespace::Values, "added") }.key();
     let k0 = moved(&before.tables[0], &after.tables[0]);
@@ -303,13 +310,13 @@ fn a_private_fn_added_moves_its_own_binding_cell_alone() {
     // The items cells: the new item's row and the coarse whole section; no other item's row
     // (an item's place is not its cell).
     let z = path(&after.record(0), a, Namespace::Values, Written { kind: PathKind::Plain, segments: &["added"] }, blaze_own::testing::heap().alloc());
-    let z = z.expect("resolve name").whole(1).unwrap_or_else(|| panic!("`added` does not resolve in `a`: {z:?}")).key;
+    let z = z.unwrap_or_else(|e| panic!("resolve name: {e:?}")).whole(1).unwrap_or_else(|| panic!("`added` does not resolve in `a`: {z:?}")).key;
     // `mod a { .. }` as an item of the items record: its row's key, not its scope's.
     let a_item = {
-        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).unwrap_or_else(|e| panic!("frame: {e:?}"));
         let erased = blaze_own::Erased::new(&frame);
         let items = super::items_record::one_file(after.items[0], K0_ADDED, erased.bump());
-        (0..items.items()).filter_map(|i| items.item_at(i).expect("read item row")).find(|row| row.kind == ItemKind::Module && row.name == Some("a")).map(|row| row.key)
+        (0..items.items()).filter_map(|i| items.item_at(i).unwrap_or_else(|e| panic!("read item row: {e:?}"))).find(|row| row.kind == ItemKind::Module && row.name == Some("a")).map(|row| row.key)
     };
     let a_item = a_item.unwrap_or_else(|| panic!("k0's items record has no row of `mod a`"));
     // The row of `mod a` holds its head only (`module_head`): the fn added inside it moves the
@@ -321,7 +328,7 @@ fn a_private_fn_added_moves_its_own_binding_cell_alone() {
     std::println!("NAMES CELLS: with the items record, {} cell(s) of k0 moved (floor 4: the binding, the item row, its prefix's beginning, the whole section)", items_moved.len());
     assert!(!items_moved.contains(&NameCell::Item { key: a_item }.key()), "the row of `mod a` moved with an item added inside it");
     let mut candidates: Vec<(std::string::String, [u8; 16])> = std::vec![("Item(added)".into(), NameCell::Item { key: z }.key()), ("Beginning(added)".into(), NameCell::Beginning { first: first_16(z) }.key())];
-    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).unwrap_or_else(|e| panic!("frame: {e:?}"));
     let erased = blaze_own::Erased::new(&frame);
     let items_after = super::items_record::one_file(after.items[0], K0_ADDED, erased.bump());
     for i in 0..items_after.items() {
@@ -337,12 +344,16 @@ fn a_private_fn_added_moves_its_own_binding_cell_alone() {
     let which: Vec<std::string::String> = items_moved.iter().map(|k| candidates.iter().find(|c| c.1 == *k).map_or(format!("{k:?}"), |c| c.0.clone())).collect();
     assert_eq!(items_moved, floor, "k0's moved cells with its items are not the floor: {which:?}");
     assert_eq!(before.with_items[1], after.with_items[1], "k1's items cells moved");
+    check_item_edit(&before, &after, 0, K0, K0_ADDED)?;
+    check_item_edit(&after, &before, 0, K0_ADDED, K0)?;
+    check_item_edit(&before, &after, 1, K1, K1)?;
 
     let (unsound, disagree, dirtied, walks) = judge(&before, &after, false);
     std::println!("NAMES CELLS: {dirtied} of {walks} walks consulted a moved cell");
     assert!(unsound.is_empty(), "walks whose answer moved with no logged cell moved:\n{}", unsound.join("\n"));
     assert!(disagree.is_empty(), "cells whose table and record digests differ:\n{}", disagree.join("\n"));
     assert!(dirtied > 0, "no walk consulted the new binding: the family does not ask `added`");
+    Ok(())
 }
 
 /// A module's head ends at its body or its `;`, past attributes and comments whose brackets,
@@ -479,12 +490,12 @@ fn the_items_search_cells_agree_with_the_record() {
             let in_table = seen_in(&side.with_items[krate], cell.key()).unwrap_or_else(|e| panic!("crate {krate}'s table: {e:?}"));
             let by_record = seen_by_record(&record, Some((&items, &read)), &wholes, cell).unwrap_or_else(|e| panic!("{cell:?}: {e:?}"));
             assert_eq!(in_table, by_record, "crate {krate} {cell:?}: the table and the record disagree");
-            match (cell, in_table) {
-                (_, None) => absent += 1,
-                (NameCell::MemberOf { .. }, Some(_)) => members += 1,
-                (NameCell::VariantOf { .. }, Some(_)) => variants += 1,
-                (NameCell::Beginning { .. }, Some(_)) => beginnings += 1,
-                _ => {}
+            if in_table.is_none() {
+                absent += 1;
+            } else {
+                members += usize::from(matches!(cell, NameCell::MemberOf { .. }));
+                variants += usize::from(matches!(cell, NameCell::VariantOf { .. }));
+                beginnings += usize::from(matches!(cell, NameCell::Beginning { .. }));
             }
         }
     }
@@ -712,14 +723,14 @@ fn impl_rows_and_files_cells_stand_on_private_fn_and_move_on_own_change() {
     let files_cell = NameCell::Files { krate };
 
     let lookup = |side: &Side, cell: NameCell| -> Option<ContentId> {
-        let table_val = seen_in(&side.with_items[0], cell.key()).expect("seen_in");
-        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let table_val = seen_in(&side.with_items[0], cell.key()).unwrap_or_else(|e| panic!("seen_in: {e:?}"));
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).unwrap_or_else(|e| panic!("frame: {e:?}"));
         let erased = blaze_own::Erased::new(&frame);
         let items = super::items_record::one_file(side.items[0], "", erased.bump());
         let record = side.record(0);
         let read = |_: TextOf<'_>| -> Option<&str> { None };
         let wholes = [(Section::Items, side.items[0])];
-        let rec_val = seen_by_record(&record, Some((&items, &read)), &wholes, cell).expect("seen_by_record");
+        let rec_val = seen_by_record(&record, Some((&items, &read)), &wholes, cell).unwrap_or_else(|e| panic!("seen_by_record: {e:?}"));
         assert_eq!(table_val, rec_val, "table and seen_by_record disagree on {cell:?}");
         table_val
     };
@@ -750,22 +761,22 @@ fn extensions_and_cfg_atoms_cells_stand_on_private_fn_and_move_on_own_change() {
         let solved = super::items_record::solve_one(src, None);
         let bump = super::SyncFrame::leaked();
         let g = bump.alloc();
-        let names_bytes = aligned(&encode(blaze_own::Arena::of(bump), solved).expect("encode names"), bump);
-        let items_bytes = aligned(&items_encode(solved, g).expect("encode items"), bump);
+        let names_bytes = aligned(&encode(blaze_own::Arena::of(bump), solved).unwrap_or_else(|e| panic!("encode names: {e:?}")), bump);
+        let items_bytes = aligned(&items_encode(solved, g).unwrap_or_else(|e| panic!("encode items: {e:?}")), bump);
         let wholes = [(Section::Items, items_bytes)];
-        let tbl = crate::names_cells::crate_table(solved, names_bytes, items_bytes, &wholes, bump).expect("crate_table");
+        let tbl = crate::names_cells::crate_table(solved, names_bytes, items_bytes, &wholes, bump).unwrap_or_else(|e| panic!("crate_table: {e:?}"));
         let cell = cell_of(solved.key.prefix());
-        let table_val = seen_in(&tbl, cell.key()).expect("seen_in");
-        let record = NamesRecord::open(Verified::check(names_bytes).expect("verify names"));
-        let mut items = crate::items_record::ItemsRecord::open(items_bytes, g).expect("open items");
+        let table_val = seen_in(&tbl, cell.key()).unwrap_or_else(|e| panic!("seen_in: {e:?}"));
+        let record = NamesRecord::open(Verified::check(names_bytes).unwrap_or_else(|e| panic!("verify names: {e:?}")));
+        let mut items = crate::items_record::ItemsRecord::open(items_bytes, g).unwrap_or_else(|e| panic!("open items: {e:?}"));
         items.use_solved_texts(solved, bump);
         let read = |of: TextOf<'_>| -> Option<&str> {
             match of {
                 TextOf::File { index: 0, .. } => Some(src),
-                _ => None,
+                TextOf::File { .. } | TextOf::Expansion { .. } => None,
             }
         };
-        let rec_val = seen_by_record(&record, Some((&items, &read)), &wholes, cell).expect("seen_by_record");
+        let rec_val = seen_by_record(&record, Some((&items, &read)), &wholes, cell).unwrap_or_else(|e| panic!("seen_by_record: {e:?}"));
         assert_eq!(table_val, rec_val, "crate_table and seen_by_record disagree on {cell:?}");
         table_val
     };
@@ -793,22 +804,22 @@ fn exports_cell_is_absent_without_exports_and_moves_only_on_exported_fns() {
         let solved = super::items_record::solve_one(src, None);
         let bump = super::SyncFrame::leaked();
         let g = bump.alloc();
-        let names_bytes = aligned(&encode(blaze_own::Arena::of(bump), solved).expect("encode names"), bump);
-        let items_bytes = aligned(&items_encode(solved, g).expect("encode items"), bump);
+        let names_bytes = aligned(&encode(blaze_own::Arena::of(bump), solved).unwrap_or_else(|e| panic!("encode names: {e:?}")), bump);
+        let items_bytes = aligned(&items_encode(solved, g).unwrap_or_else(|e| panic!("encode items: {e:?}")), bump);
         let wholes = [(Section::Items, items_bytes)];
-        let tbl = crate::names_cells::crate_table(solved, names_bytes, items_bytes, &wholes, bump).expect("crate_table");
+        let tbl = crate::names_cells::crate_table(solved, names_bytes, items_bytes, &wholes, bump).unwrap_or_else(|e| panic!("crate_table: {e:?}"));
         let cell = NameCell::Exports { krate: solved.key.prefix() };
-        let table_val = seen_in(&tbl, cell.key()).expect("seen_in");
-        let record = NamesRecord::open(Verified::check(names_bytes).expect("verify names"));
-        let mut items = crate::items_record::ItemsRecord::open(items_bytes, g).expect("open items");
+        let table_val = seen_in(&tbl, cell.key()).unwrap_or_else(|e| panic!("seen_in: {e:?}"));
+        let record = NamesRecord::open(Verified::check(names_bytes).unwrap_or_else(|e| panic!("verify names: {e:?}")));
+        let mut items = crate::items_record::ItemsRecord::open(items_bytes, g).unwrap_or_else(|e| panic!("open items: {e:?}"));
         items.use_solved_texts(solved, bump);
         let read = |of: TextOf<'_>| -> Option<&str> {
             match of {
                 TextOf::File { index: 0, .. } => Some(src),
-                _ => None,
+                TextOf::File { .. } | TextOf::Expansion { .. } => None,
             }
         };
-        let rec_val = seen_by_record(&record, Some((&items, &read)), &wholes, cell).expect("seen_by_record");
+        let rec_val = seen_by_record(&record, Some((&items, &read)), &wholes, cell).unwrap_or_else(|e| panic!("seen_by_record: {e:?}"));
         assert_eq!(table_val, rec_val, "crate_table and seen_by_record disagree on Exports");
         table_val
     };
@@ -836,9 +847,9 @@ fn wasm_import_module_flag_is_recorded_and_moves_item_cell() {
     let rec_wasm = super::items_record::one_file(items_wasm, WASM_IMP, g);
     let find_unlink = |rec: &ItemsRecord<'static>| {
         (0..rec.items())
-            .filter_map(|i| rec.item_at(i).expect("read item row"))
+            .filter_map(|i| rec.item_at(i).unwrap_or_else(|e| panic!("read item row: {e:?}")))
             .find(|r| r.name == Some("unlink"))
-            .expect("unlink row")
+            .unwrap_or_else(|| panic!("missing unlink row"))
     };
     let row_plain = find_unlink(&rec_plain);
     let row_wasm = find_unlink(&rec_wasm);
@@ -847,10 +858,10 @@ fn wasm_import_module_flag_is_recorded_and_moves_item_cell() {
 
     let digest = |names: &'static [u8], items_bytes: &'static [u8], text: &'static str, key: ItemKey| -> Option<ContentId> {
         let items = super::items_record::one_file(items_bytes, text, g);
-        let record = NamesRecord::open(Verified::check(names).expect("names"));
+        let record = NamesRecord::open(Verified::check(names).unwrap_or_else(|e| panic!("names: {e:?}")));
         let read = move |of: TextOf<'_>| -> Option<&'static str> { matches!(of, TextOf::File { index: 0, .. }).then_some(text) };
         let wholes = [(Section::Items, items_bytes)];
-        seen_by_record(&record, Some((&items, &read)), &wholes, NameCell::Item { key }).expect("item cell")
+        seen_by_record(&record, Some((&items, &read)), &wholes, NameCell::Item { key }).unwrap_or_else(|e| panic!("item cell: {e:?}"))
     };
     assert_ne!(
         digest(names_plain, items_plain, PLAIN, row_plain.key),
@@ -1012,15 +1023,15 @@ pub mod g {
     let glob_mod = {
         let glob_root = before.record(3).root_module();
         path(&before.record(3), glob_root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["g"] }, g)
-            .expect("glob mod `g`")
+            .unwrap_or_else(|e| panic!("glob mod `g`: {e:?}"))
             .whole(1)
-            .expect("whole `g`")
+            .unwrap_or_else(|| panic!("missing whole `g`"))
             .key
     };
     let bstd_mem = path(&before.record(1), bstd_root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["mem"] }, g)
-        .expect("bstd::mem")
+        .unwrap_or_else(|e| panic!("bstd::mem: {e:?}"))
         .whole(1)
-        .expect("whole mem")
+        .unwrap_or_else(|| panic!("missing whole mem"))
         .key;
 
     // 1. Explicit `bstd::mem::Alloc` walk logs ONLY per-symbol `Binding` cells on `bstd`
@@ -1083,7 +1094,7 @@ pub mod g {
         .explicit_dep_modules
         .iter()
         .find(|r| r.crate_prefix == bstd_prefix && r.module == Some(bstd_root))
-        .expect("DepModuleRead for bstd_root");
+        .unwrap_or_else(|| panic!("missing DepModuleRead for bstd_root"));
     assert!(!bstd_root_mod_read.structural, "explicit import must not mark bstd_root structural");
     assert_eq!(
         bstd_root_mod_read.bloom,
@@ -1157,7 +1168,7 @@ pub mod g {
     //    moves when `pub trait AddedTrait {}` is added to `bstd`.
     let log_traits = Log::new(g);
     let logged_traits = Logged { world: &world_after, log: &log_traits };
-    let _ = crate::names::traits_in_scope::<&str, _>(&logged_traits, glob_mod, g).expect("traits_in_scope");
+    let _ = crate::names::traits_in_scope::<&str, _>(&logged_traits, glob_mod, g).unwrap_or_else(|e| panic!("traits_in_scope: {e:?}"));
     let trait_cells = log_traits.cells(g);
     assert!(
         trait_cells.iter().any(|(_, c)| *c == NameCell::Module { module: bstd_root }),
@@ -1167,4 +1178,431 @@ pub mod g {
         trait_cells.iter().any(|(_, c)| after.seen(*c) != with_trait.seen(*c)),
         "adding `pub trait AddedTrait` to globbed bstd MUST move a logged cell"
     );
+}
+
+/// Probe both generations' keys, so a lost tombstone cannot pass a present-only walk.
+fn check_generation(dir: &CellDirectory<'_>, root: DirectoryRoot, flat: &[u8], other: &[u8]) -> Result<(), CellsError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    assert_eq!(&dir.write_flat_rows(root, alloc)?[..], flat);
+    let encoded = dir.encode_at(root, alloc)?;
+    let verified = VerifiedDirectory::check(&encoded)?;
+    assert_eq!(blaze_own::blaze_int::idx(verified.rows()), flat.len() / TABLE_ROW);
+    let checked = crate::names_cells::VerifiedFlatTable::check(flat)?;
+    assert_eq!(checked.rows(), flat.len() / TABLE_ROW);
+    let mut reversed = rows(checked.bytes());
+    assert!(reversed.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    reversed.reverse();
+    let rebuilt = CellDirectory::build_from_rows(&reversed, alloc)?;
+    assert_eq!(encoded[..], rebuilt.encode_at(rebuilt.current_root(), alloc)?[..]);
+    for key in reversed.iter().chain(rows(other).iter()).map(|row| row.0).chain([[0; 16], [255; 16]]) {
+        let expected = checked.seen(key)?;
+        assert_eq!(dir.get_at(root, key)?, expected);
+        if root == dir.current_root() {
+            assert_eq!(dir.get(key), expected);
+        }
+        assert_eq!(verified.seen(key)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn copied_and_borrowed_sections_publish_identical_crate_tables() -> Result<(), CellsError> {
+    let solved = super::items_record::solve_one("#![no_core]\npub fn a() {}\n", None);
+    let bump = super::SyncFrame::leaked();
+    let names = encode(blaze_own::Arena::of(bump), solved).unwrap_or_else(|e| panic!("encode names: {e:?}"));
+    let items = items_encode(solved, bump.alloc()).unwrap_or_else(|e| panic!("encode items: {e:?}"));
+    let sections = [(Section::Names, &names[..]), (Section::Items, &items[..]), (Section::Expansions, &[][..])];
+    let raw = crate::names_cells::crate_table(solved, &names, &items, &sections, bump)?;
+    let [names_ref, items_ref, expansions_ref] = sections.map(|(section, bytes)| VerifiedWhole::compute(section, bytes));
+    assert!(matches!(VerifiedNames::from_whole(items_ref, bump), Err(CellsError::WholeMismatch)));
+    assert!(matches!(VerifiedItems::from_whole(names_ref, bump), Err(CellsError::WholeMismatch)));
+    let (result, calls) = crate::names_cells::count_section_hashes(|| {
+        crate::names_cells::crate_table_with_wholes(solved, names_ref, items_ref, Some(expansions_ref), bump)
+    });
+    let borrowed = result?;
+    assert_eq!(calls, 0);
+    let mut payload = blaze_own::Vec::new_in(bump.alloc());
+    let mut append = crate::names_cells::VerifiedAppend::new(&mut payload);
+    assert_eq!(append.push_aligned(1, &[7])?, (0, 1));
+    let (start, len, names_slot) = append.push_verified(16, VerifiedOwned::compute(Section::Names, blaze_own::Vec::from_slice_in(&names, bump.alloc())))?;
+    assert_eq!((start, len), (16, names_ref.bytes().len()));
+    let (at, size, items_slot) = append.push_verified(8, VerifiedOwned::compute(Section::Items, blaze_own::Vec::from_slice_in(&items, bump.alloc())))?;
+    assert_eq!((at, size), ((start + len).next_multiple_of(8), items_ref.bytes().len()));
+    let (end, empty, expansions_slot) = append.push_verified(16, VerifiedOwned::compute(Section::Expansions, [0u8; 0]))?;
+    assert_eq!((end, empty), ((at + size).next_multiple_of(16), 0));
+    let proofs = append.finish();
+    let names_copy = proofs.get(names_slot).ok_or(CellsError::WholeMismatch)?;
+    let items_copy = proofs.get(items_slot).ok_or(CellsError::WholeMismatch)?;
+    let expansions_copy = proofs.get(expansions_slot).ok_or(CellsError::WholeMismatch)?;
+    assert_eq!((names_copy, items_copy, expansions_copy), (names_ref, items_ref, expansions_ref));
+    let copied = crate::names_cells::crate_table_with_wholes(solved, names_copy, items_copy, Some(expansions_copy), bump)?;
+    assert_eq!(&payload[1..16], &[0; 15]);
+    assert_eq!(payload.len(), end);
+    assert_eq!(raw[..], borrowed[..]);
+    assert_eq!(raw[..], copied[..]);
+    Ok(())
+}
+
+#[test]
+fn owned_whole_copies_only_to_an_exact_destination() -> Result<(), CellsError> {
+    let mut dst = [0; 3];
+    let address = dst.as_ptr();
+    let owned = VerifiedOwned::compute(Section::Items, [1, 2, 3]);
+    let digest = owned.digest();
+    let proof = owned.copy_into(&mut dst)?;
+    assert_eq!(proof.bytes(), &[1, 2, 3]);
+    assert_eq!(proof.bytes().as_ptr(), address);
+    assert_eq!(proof.digest(), digest);
+    assert_eq!(proof, VerifiedWhole::compute(Section::Items, &[1, 2, 3]));
+    assert!(matches!(VerifiedExpansions::from_whole(proof), Err(CellsError::WholeMismatch)));
+    for len in [2, 4] {
+        let mut wrong = [9; 4];
+        let owned = VerifiedOwned::compute(Section::Items, [1, 2, 3]);
+        assert!(matches!(owned.copy_into(&mut wrong[..len]), Err(CellsError::WholeMismatch)));
+        assert_eq!(wrong, [9; 4]);
+    }
+    Ok(())
+}
+
+fn check_item_edit(before: &Side, after: &Side, k: usize, old_text: &'static str, new_text: &'static str) -> Result<(), CellsError> {
+    let bump = super::SyncFrame::leaked();
+    let alloc = bump.alloc();
+    let old = VerifiedNames::open(before.bytes[k])?;
+    let new = VerifiedNames::open(after.bytes[k])?;
+    let open = |bytes: &'static [u8], text: &'static str| {
+        VerifiedItems::open_with_files(bytes, alloc, move |index, _, _, edition, blaze| {
+            assert_eq!(index, 0);
+            crate::items_record::CurrentFile::from_text_with_edition(index, text, edition, blaze, bump).map(Some)
+        })
+    };
+    let old_items = open(before.items[k], old_text)?;
+    let new_items = open(after.items[k], new_text)?;
+    let read_old = |of: TextOf<'_>| matches!(of, TextOf::File { index: 0, .. }).then_some(old_text);
+    let read_new = |of: TextOf<'_>| matches!(of, TextOf::File { index: 0, .. }).then_some(new_text);
+    let wholes = [(Section::Items, before.items[k]), (Section::Names, before.bytes[k])];
+    use crate::names_cells::count_section_hashes;
+    let (result, calls) = count_section_hashes(|| CellDirectory::from_raw_table(old.record(), Some((old_items.record(), &read_old)), &wholes, alloc));
+    let (raw, raw_stats) = result?;
+    assert_eq!(raw_stats.sections_hashed, calls);
+    assert_eq!(calls, wholes.len());
+    let old_flat = raw.write_flat_rows(raw.current_root(), alloc)?;
+    let new_flat = table(new.record(), Some((new_items.record(), &read_new)), &[(Section::Items, after.items[k]), (Section::Names, after.bytes[k])], alloc)?;
+    let prev = DirtySnapshot::verified(&old, Some((&old_items, &read_old)), None)?;
+    let next = DirtySnapshot::verified(&new, Some((&new_items, &read_new)), None)?;
+    let (result, calls) = count_section_hashes(|| CellDirectory::from_snapshot(&prev, alloc));
+    let (mut dir, initial) = result?;
+    assert_eq!(initial.sections_hashed, calls);
+    assert_eq!(calls, 0);
+    let prior = dir.current_root();
+    let (result, calls) = count_section_hashes(|| dir.publish_dirty_records_from(prior, &prev, &next));
+    let (fork, fork_stats) = result?;
+    assert_eq!(fork_stats.sections_hashed, calls);
+    assert_eq!(calls, 0);
+    assert_eq!(dir.current_root(), prior);
+    check_generation(&dir, fork, &new_flat, &old_flat)?;
+    let (result, calls) = count_section_hashes(|| dir.publish_dirty_records_from(fork, &next, &prev));
+    let (restored, reverse) = result?;
+    assert_eq!(reverse.sections_hashed, calls);
+    assert_eq!(calls, 0);
+    assert_eq!(dir.current_root(), prior);
+    check_generation(&dir, restored, &old_flat, &new_flat)?;
+    let (result, calls) = count_section_hashes(|| dir.publish_dirty_records(&prev, &next));
+    let stats = result?;
+    assert_eq!(stats.sections_hashed, calls);
+    assert_eq!(calls, 0);
+    assert_eq!(stats.cells_set + stats.cells_removed, moved(&old_flat, &new_flat).len());
+    if k == 1 {
+        assert_eq!((stats.cells_set, stats.cells_removed, stats.nodes_written), (0, 0, 0));
+        let reads = core::cell::Cell::new(0);
+        let counted = |of: TextOf<'_>| {
+            reads.set(reads.get() + 1);
+            read_old(of)
+        };
+        // An empty directory still has a whole cell, distinct from no section.
+        let expansions = VerifiedExpansions::open(&[])?;
+        let without = DirtySnapshot::verified(&old, Some((&old_items, &counted)), None)?;
+        let with = DirtySnapshot::verified(&old, Some((&old_items, &counted)), Some(&expansions))?;
+        let unchanged = DirtySnapshot::verified(&new, Some((&new_items, &counted)), None)?;
+        assert_eq!(reads.replace(0), 3);
+        assert!(diff_dirty_cells(without, unchanged, alloc)?.is_empty());
+        let added = diff_dirty_cells(without, with, alloc)?;
+        let whole = VerifiedWhole::compute(Section::Expansions, &[]);
+        let key = NameCell::Whole { krate: old.record().key().prefix(), section: Section::Expansions }.key();
+        assert_eq!(added.as_slice(), &[CellDelta::from((key, whole.cell_digest()))]);
+        assert!(diff_dirty_cells(with, with, alloc)?.is_empty());
+        assert_eq!(reads.get(), 0);
+        let pools = dir.pool_lengths();
+        assert!(matches!(dir.publish_dirty_records_from(prior, &with, &with), Err(CellsError::SnapshotMismatch)));
+        assert_eq!(dir.pool_lengths(), pools);
+        assert!(matches!(VerifiedExpansions::open(&[1]), Err(CellsError::Expansions(_))));
+        let raw = (Section::Names, before.bytes[k]);
+        assert!(matches!(
+            CellDirectory::from_raw_table(old.record(), None, &[raw, raw], alloc),
+            Err(CellsError::TwoUnderOneKey { .. })
+        ));
+    }
+    check_generation(&dir, prior, &old_flat, &new_flat)?;
+    check_generation(&dir, dir.current_root(), &new_flat, &old_flat)
+}
+
+#[test]
+fn dirty_snapshot_rechecks_pinned_expansion_text() -> Result<(), CellsError> {
+    const SOURCE: &str = "#![no_core]\nmacro_rules! make { () => { pub struct Made; } }\nmake!();\n";
+    let solved = super::items_record::solve_one(SOURCE, None);
+    let bump = super::SyncFrame::leaked();
+    let names = encode(blaze_own::Arena::of(bump), solved).map_err(CellsError::Names)?;
+    let items = items_encode(solved, bump.alloc()).map_err(CellsError::Items)?;
+    let names = VerifiedNames::open(aligned(&names, bump))?;
+    let items = VerifiedItems::open_with_files(aligned(&items, bump), bump.alloc(), move |index, _, _, edition, blaze| {
+        assert_eq!(index, 0);
+        crate::items_record::CurrentFile::from_text_with_edition(index, SOURCE, edition, blaze, bump).map(Some)
+    })?;
+    assert_eq!(items.record().expansions(), 1);
+    let row = items.record().expansion_at(0).ok_or(CellsError::MissingExpansionDirectory)?;
+    let made = solved.expansions.get(&row.call).and_then(|e| e.made).ok_or(CellsError::MissingExpansionDirectory)?;
+    let bind = |text: Option<&'static str>| {
+        let read = |of: TextOf<'_>| match of {
+            TextOf::File { .. } => Some(SOURCE),
+            TextOf::Expansion { call } => {
+                assert_eq!(call, row.call);
+                text
+            }
+        };
+        DirtySnapshot::verified(&names, Some((&items, &read)), None).map(|snapshot| snapshot.fingerprint())
+    };
+    let first = bind(Some(made.text))?;
+    assert!(matches!(bind(None), Err(CellsError::SnapshotMismatch)));
+    assert!(matches!(bind(Some("pub struct Other;")), Err(CellsError::SnapshotMismatch)));
+    assert_eq!(bind(Some(made.text))?, first);
+    Ok(())
+}
+
+#[test]
+fn changed_root_text_invalidates_internal_symbols_with_identical_records() -> Result<(), CellsError> {
+    let bump = super::SyncFrame::leaked();
+    let side = Side::solve(&BEFORE);
+    let names = VerifiedNames::open(side.bytes[0])?;
+    let items = VerifiedItems::open_with_files(side.items[0], bump.alloc(), move |index, _, _, edition, blaze| {
+        crate::items_record::CurrentFile::from_text_with_edition(index, K0, edition, blaze, bump).map(Some)
+    })?;
+    let changed: &'static str = bump.alloc_str(&format!("{K0}// panic_runtime\n"));
+    let before = |of: TextOf<'_>| matches!(of, TextOf::File { index: 0, .. }).then_some(K0);
+    let after = |of: TextOf<'_>| matches!(of, TextOf::File { index: 0, .. }).then_some(changed);
+    let prev = DirtySnapshot::verified(&names, Some((&items, &before)), None)?;
+    let next = DirtySnapshot::verified(&names, Some((&items, &after)), None)?;
+    assert_ne!(prev.fingerprint(), next.fingerprint());
+    let key = NameCell::InternalSymbols { krate: names.record().key().prefix() }.key();
+    let (mut dir, _) = CellDirectory::from_snapshot(&prev, bump.alloc())?;
+    assert_eq!(dir.get(key), None);
+    dir.publish_dirty_records(&prev, &next)?;
+    assert!(dir.get(key).is_some());
+    dir.publish_dirty_records(&next, &prev)?;
+    assert_eq!(dir.get(key), None);
+    Ok(())
+}
+
+#[test]
+fn dirty_publication_rejects_foreign_unrelated_and_raw_roots() -> Result<(), CellsError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let before = Side::solve(&BEFORE);
+    let old = VerifiedNames::open(before.bytes[0])?;
+    let new = VerifiedNames::open(before.bytes[1])?;
+    let prev = DirtySnapshot::verified(&old, None, None)?;
+    let unrelated = DirtySnapshot::verified(&new, None, None)?;
+    let (mut dir, _) = CellDirectory::from_snapshot(&prev, alloc)?;
+    let (other, _) = CellDirectory::from_snapshot(&prev, alloc)?;
+    let root = dir.current_root();
+    let pools = dir.pool_lengths();
+    let flat = dir.write_flat_rows(root, alloc)?;
+    assert!(matches!(dir.publish_dirty_records_from(other.current_root(), &prev, &prev), Err(CellsError::ForeignRoot)));
+    assert!(matches!(dir.publish_dirty_records_from(root, &unrelated, &unrelated), Err(CellsError::SnapshotMismatch)));
+    assert!(matches!(dir.publish_dirty_records(&unrelated, &prev), Err(CellsError::SnapshotMismatch)));
+    assert_eq!(dir.current_root(), root);
+    assert_eq!(dir.pool_lengths(), pools);
+    check_generation(&dir, root, &flat, &[])?;
+
+    // Even a no-op raw publication relinquishes the snapshot proof.
+    let (raw, _) = dir.publish_deltas_from(root, &[])?;
+    assert!(matches!(dir.publish_dirty_records_from(raw, &prev, &prev), Err(CellsError::SnapshotMismatch)));
+    assert_eq!(dir.current_root(), root);
+    dir.publish_deltas(&[])?;
+    let current = dir.current_root();
+    assert!(matches!(dir.publish_dirty_records(&prev, &prev), Err(CellsError::SnapshotMismatch)));
+    assert_eq!(dir.current_root(), current);
+    assert_eq!(dir.pool_lengths(), pools);
+    check_generation(&dir, current, &flat, &[])
+}
+
+#[test]
+fn dirty_binding_writes_are_bounded_as_siblings_grow() -> Result<(), CellsError> {
+    use core::fmt::Write;
+    let bump = super::SyncFrame::leaked();
+    let alloc = blaze_own::testing::heap().alloc();
+    for size in [10, 100] {
+        let mut siblings = format!("{K0}");
+        for i in 0..size {
+            assert!(writeln!(&mut siblings, "fn sibling_{i}() {{}}").is_ok());
+        }
+        let solve = |edit: &str| {
+            let text: &'static str = bump.alloc_str(&format!("{siblings}{edit}"));
+            let files: &'static [(&'static str, &'static str)] = bump.alloc_slice_copy(&[("/k0/lib.rs", text)]);
+            let texts = Texts(bump.alloc_slice_copy(&[files, BEFORE.0[1]]));
+            Side::solve(bump.alloc_val(texts))
+        };
+        let absent = solve("");
+        let private = solve("fn changed() {}");
+        let public = solve("pub fn changed() {}");
+        let key = NameCell::Binding { module: absent.record(0).root_module(), name: cell_key(Namespace::Values, "changed") }.key();
+        let whole = NameCell::Whole { krate: absent.keys[0].prefix(), section: Section::Names }.key();
+        let flat = |side: &Side| table(&side.record(0), None, &[(Section::Names, side.bytes[0])], alloc);
+        let seed = VerifiedNames::open(absent.bytes[0])?;
+        let (mut dir, _) = CellDirectory::from_snapshot(&DirtySnapshot::verified(&seed, None, None)?, alloc)?;
+        let original = dir.current_root();
+        for (before, after, counts) in [(&absent, &private, (2, 0)), (&private, &public, (2, 0)), (&public, &absent, (1, 1))] {
+            let old = VerifiedNames::open(before.bytes[0])?;
+            let new = VerifiedNames::open(after.bytes[0])?;
+            let prev = DirtySnapshot::verified(&old, None, None)?;
+            let next = DirtySnapshot::verified(&new, None, None)?;
+            let prior = dir.current_root();
+            let deltas = diff_dirty_cells(prev, next, alloc)?;
+            assert_eq!(deltas.len(), 2);
+            assert!(deltas.iter().any(|delta| delta.key == key));
+            assert!(deltas.iter().any(|delta| delta.key == whole));
+            let before_flat = flat(before)?;
+            let after_flat = flat(after)?;
+            let mut replay = CellDirectory::build_from_rows(&rows(&before_flat), alloc)?;
+            let manual = replay.publish_deltas(&deltas)?;
+            let semantic = dir.publish_dirty_records(&prev, &next)?;
+            for stats in [manual, semantic] {
+                assert_eq!((stats.cells_set, stats.cells_removed), counts);
+                assert_eq!(stats.sections_hashed, 0);
+                assert_eq!(stats.leaves_written, counts.0);
+                assert_eq!(stats.nodes_written, stats.leaves_written + stats.branches_written);
+                assert!(stats.nodes_written <= 33 * deltas.len());
+            }
+            assert_eq!(replay.write_flat_rows(replay.current_root(), alloc)?[..], after_flat[..]);
+            check_generation(&dir, prior, &before_flat, &after_flat)?;
+            check_generation(&dir, dir.current_root(), &after_flat, &before_flat)?;
+        }
+        check_generation(&dir, original, &flat(&absent)?, &flat(&public)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn foreign_roots_cannot_read_or_publish_even_with_matching_pool_indices() -> Result<(), CellsError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let key = [7; 16];
+    let a = CellDirectory::build_from_rows(&[(key, [1; 16])], alloc)?;
+    let mut b = CellDirectory::build_from_rows(&[(key, [2; 16])], alloc)?;
+    let foreign = a.current_root();
+    let local = b.current_root();
+    let pools = b.pool_lengths();
+    let flat = b.write_flat_rows(local, alloc)?;
+    assert_ne!(foreign, local);
+    assert!(matches!(b.get_at(foreign, key), Err(CellsError::ForeignRoot)));
+    assert!(matches!(b.write_flat_rows(foreign, alloc), Err(CellsError::ForeignRoot)));
+    assert!(matches!(b.encode_at(foreign, alloc), Err(CellsError::ForeignRoot)));
+    let remove = CellDelta { key, op: CellOp::Remove };
+    assert!(matches!(b.publish_deltas_from(foreign, &[remove]), Err(CellsError::ForeignRoot)));
+    assert!(matches!(b.publish_deltas_from(foreign, &[]), Err(CellsError::ForeignRoot)));
+    assert_eq!(b.current_root(), local);
+    assert_eq!(b.pool_lengths(), pools);
+    assert_eq!(b.get(key), seen_in(&flat, key)?);
+    check_generation(&b, local, &flat, &[])
+}
+
+#[test]
+fn all_32_nibbles_branch_on_the_deepest_update() -> Result<(), CellsError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let key = [0; 16];
+    // One sibling at every depth prevents path compression. The nearest
+    // sibling (1) shares 31 nibbles with zero.
+    let mut entries = Vec::from([(key, [1; 16])]);
+    for depth in 0..32 {
+        entries.push(((1u128 << (4 * depth)).to_be_bytes(), [2; 16]));
+    }
+    let mut dir = CellDirectory::build_from_rows(&entries, alloc)?;
+    let original = dir.current_root();
+    let before = dir.write_flat_rows(original, alloc)?;
+    let update = dir.publish_deltas(&[CellDelta::from((key, [3; 16]))])?;
+    assert_eq!((update.branches_written, update.leaves_written, update.nodes_written), (32, 1, 33));
+    let changed = dir.current_root();
+    let after = dir.write_flat_rows(changed, alloc)?;
+    assert_ne!(dir.get_at(original, key)?, dir.get_at(changed, key)?);
+    let remove = dir.publish_deltas(&[CellDelta { key, op: CellOp::Remove }])?;
+    assert_eq!((remove.cells_removed, remove.branches_written, remove.leaves_written), (1, 31, 0));
+    let collapsed = dir.current_root();
+    let remaining = dir.write_flat_rows(collapsed, alloc)?;
+    assert_eq!(collapsed.rows(), 32);
+    assert_eq!(dir.get(key), None);
+    assert!(dir.get(1u128.to_be_bytes()).is_some());
+    check_generation(&dir, original, &before, &after)?;
+    check_generation(&dir, changed, &after, &remaining)?;
+    check_generation(&dir, collapsed, &remaining, &after)
+}
+
+#[test]
+fn duplicate_batch_rolls_back_and_last_nibble_splits_collapse() -> Result<(), CellsError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let a = [0; 16];
+    let b = 1u128.to_be_bytes();
+    let row = (a, [5; 16]);
+    assert!(matches!(CellDirectory::build_from_rows(&[row, row], alloc), Err(CellsError::TwoUnderOneKey { key }) if key == a));
+    let mut dir = CellDirectory::build_from_rows(&[row, (b, [6; 16])], alloc)?;
+    let prior = dir.current_root();
+    let pools = dir.pool_lengths();
+    // The low bucket appends a leaf and branch before the high bucket fails.
+    let high = [255; 16];
+    let remove = CellDelta { key: high, op: CellOp::Remove };
+    let set = CellDelta { key: high, op: CellOp::Set([9; 16]) };
+    let change = CellDelta { key: a, op: CellOp::Set([8; 16]) };
+    assert!(matches!(dir.publish_deltas(&[change, set, remove]), Err(CellsError::TwoUnderOneKey { key }) if key == high));
+    assert_eq!(dir.current_root(), prior);
+    assert_eq!(dir.pool_lengths(), pools);
+    let flat = dir.write_flat_rows(prior, alloc)?;
+    let stats = dir.publish_deltas(&[CellDelta { key: a, op: CellOp::Remove }])?;
+    assert_eq!((stats.cells_removed, stats.nodes_written), (1, 0));
+    assert_eq!(dir.get(a), None);
+    assert_eq!(dir.get(b), dir.get_at(prior, b)?);
+    dir.publish_deltas(&[CellDelta { key: b, op: CellOp::Remove }])?;
+    let empty = dir.current_root();
+    let (fork, stats) = dir.publish_deltas_from(prior, &[CellDelta::from(row), remove])?;
+    assert_eq!(dir.current_root(), empty);
+    assert_eq!((stats.unchanged_skips, stats.nodes_written), (2, 0));
+    check_generation(&dir, empty, &[], &flat)?;
+    check_generation(&dir, fork, &flat, &[])?;
+    check_generation(&dir, prior, &flat, &[])
+}
+
+/// Keep the length and magic intact while corrupting one structural fact at a time.
+#[test]
+fn radix_verification_checks_every_branch_edge() -> Result<(), CellsError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let first = [0; 16];
+    let dir = CellDirectory::build_from_rows(&[(first, [1; 16]), (1u128.to_be_bytes(), [2; 16])], alloc)?;
+    let bytes = dir.encode_at(dir.current_root(), alloc)?;
+    // Version 1 has a 16-byte header. This branch splits at nibble 31, then
+    // contains a two-byte mask, a 16-byte prefix and two four-byte child ends.
+    let root = 16;
+    let offsets = root + 1 + 2 + 16;
+    let child = offsets + 8;
+    for (pos, value) in [
+        (4, 2),                 // unsupported version
+        (8, 1),                 // wrong leaf count
+        (root, 33),             // excessive depth
+        (root + 1, 1),          // unary branch
+        (offsets - 1, 1),       // nonzero padding after the prefix
+        (offsets, 0),           // backwards child offset
+        (offsets + 4, 255),     // sibling past the end
+        (child, 31),            // depth did not increase
+        (child + 1, 1),         // mismatched prefix
+        (child + 16, 1),        // key in wrong slot
+    ] {
+        let mut bad = bytes.to_vec();
+        bad[pos] = value;
+        assert!(VerifiedDirectory::check(&bad).is_err(), "accepted corruption at {pos}");
+        assert!(seen_in_directory(&bad, first).is_err(), "queried corruption at {pos}");
+    }
+    Ok(())
 }
