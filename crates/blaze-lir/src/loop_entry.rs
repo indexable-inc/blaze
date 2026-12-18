@@ -59,7 +59,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, Erased, cap};
 use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
@@ -87,7 +87,7 @@ pub enum Plant {
 /// Why no variant is made, naming the thing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LoopEntryError {
-    /// The header is block 0 or no block of the function.
+    /// The header is invalid for the function or its descriptor is absent from the plan.
     Header { header: u32 },
     /// The function's entry block is reached from the header.
     EntryReached { header: u32 },
@@ -162,6 +162,650 @@ fn write<T>(column: &mut [T], index: usize, value: T) -> Result<(), LoopEntryErr
     Ok(())
 }
 
+/// Whether a loop-entry word can encode a value of this type.
+pub fn is_passable_ty(ty: Ty, ptr_bits: u32) -> bool {
+    word_form(ty, ptr_bits).is_some()
+}
+
+/// One eligible loop header and its range in [`OsrPlan::all_live_keys`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OsrHeaderDesc {
+    pub header: Block,
+    pub live_start: u32,
+    pub live_len: u32,
+}
+
+/// Traversal counts independent of allocator and machine speed.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct OsrPlanWork {
+    /// Blocks visited by the planner, excluding shared CFG analysis internals.
+    pub blocks_visited: u64,
+    /// CFG edges examined for back edges and by the two shared searches.
+    pub edges_traversed: u64,
+    /// Instructions scanned for uses in the union of candidate regions.
+    pub insts_scanned: u64,
+    /// Seeds, stack pops and predecessor probes across all backward liveness walks.
+    pub walk_steps: u64,
+}
+
+/// Loop entries in reachable order, sharing one flat array of live keys.
+pub struct OsrPlan<'a> {
+    headers: cap::Vec<OsrHeaderDesc>,
+    live: cap::Vec<LiveKey>,
+    work: OsrPlanWork,
+    alloc: Alloc<'a>,
+}
+
+impl Drop for OsrPlan<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.headers.clear_and_free();
+            self.live.clear_and_free();
+        }
+    }
+}
+
+impl OsrPlan<'_> {
+    pub fn headers(&self) -> &[OsrHeaderDesc] {
+        self.headers.as_slice()
+    }
+
+    /// Return keys only for a header and range recorded in this plan.
+    pub fn live_keys(&self, desc: OsrHeaderDesc) -> Result<&[LiveKey], LoopEntryError> {
+        let headers = self.headers();
+        // Empty rows precede the unique non-empty row at the same offset.
+        let pos = headers.partition_point(|h| {
+            (h.live_start, h.live_len > 0) < (desc.live_start, desc.live_len > 0)
+        });
+        let found = if desc.live_len > 0 {
+            headers.get(pos) == Some(&desc)
+        } else {
+            headers.get(pos..).unwrap_or_default()
+                .iter()
+                .take_while(|h| h.live_start == desc.live_start && h.live_len == 0)
+                .any(|h| *h == desc)
+        };
+        if !found {
+            return Err(LoopEntryError::Header { header: desc.header.0 });
+        }
+        let start = index(desc.live_start)?;
+        let len = index(desc.live_len)?;
+        let end = start.checked_add(len).ok_or(LoopEntryError::TooLarge)?;
+        self.all_live_keys().get(start..end).ok_or(LoopEntryError::TooLarge)
+    }
+
+    /// Visit each header and its keys in constant time per row, including empty rows.
+    pub fn entries(&self) -> impl Iterator<Item = Result<(OsrHeaderDesc, &[LiveKey]), LoopEntryError>> + '_ {
+        let live = self.all_live_keys();
+        self.headers().iter().map(move |&desc| {
+            let start = index(desc.live_start)?;
+            let len = index(desc.live_len)?;
+            let end = start.checked_add(len).ok_or(LoopEntryError::TooLarge)?;
+            let keys = live.get(start..end).ok_or(LoopEntryError::TooLarge)?;
+            Ok((desc, keys))
+        })
+    }
+
+    pub fn all_live_keys(&self) -> &[LiveKey] {
+        self.live.as_slice()
+    }
+
+    pub fn work(&self) -> OsrPlanWork {
+        self.work
+    }
+
+    /// Construct the variant using the same key order as the emitted poll.
+    pub fn entry_variant<A: Allocator + Copy>(
+        &self,
+        view: View<'_>,
+        desc: OsrHeaderDesc,
+        alloc: A,
+    ) -> Result<Func<A>, LoopEntryError> {
+        entry_variant(view, desc.header, self.live_keys(desc)?, alloc)
+    }
+}
+
+struct HeaderKeys<'a> {
+    // None permanently excludes the header. During scatter each surviving
+    // count becomes the next write position in that header's slice.
+    counts: GuardedVec<'a, Option<usize>>,
+    pairs: GuardedVec<'a, (u32, LiveKey)>,
+    remaining: usize,
+    max_live: usize,
+}
+
+impl HeaderKeys<'_> {
+    fn record(&mut self, h: u32, key: LiveKey, passable: bool) -> Result<(), LoopEntryError> {
+        if h == NONE {
+            return Ok(());
+        }
+        let i = index(h)?;
+        let Some(count) = read(&self.counts, i)? else { return Ok(()) };
+        if !passable || count >= self.max_live {
+            write(&mut self.counts, i, None)?;
+            self.remaining = self.remaining.checked_sub(1).ok_or(LoopEntryError::TooLarge)?;
+        } else {
+            write(&mut self.counts, i, Some(count + 1))?;
+            self.pairs.push((h, key));
+        }
+        Ok(())
+    }
+
+    fn scatter(&mut self, candidates: &[u32], plan: &mut OsrPlan<'_>) -> Result<(), LoopEntryError> {
+        let mut total = 0u32;
+        for (h, &block) in candidates.iter().enumerate() {
+            let Some(count) = read(&self.counts, h)? else { continue };
+            let live_len = number(count)?;
+            let desc = OsrHeaderDesc { header: Block(block), live_start: total, live_len };
+            write(&mut self.counts, h, Some(index(total)?))?;
+            total = total.checked_add(live_len).ok_or(LoopEntryError::TooLarge)?;
+            with alloc = plan.alloc { plan.headers.push(desc); }
+        }
+        let len = index(total)?;
+        with alloc = plan.alloc { plan.live.resize(len, LiveKey(0)); }
+        // Walks visit keys in ascending order and stamp each block once per
+        // key. Stable scatter therefore produces strictly increasing rows.
+        for &(h, key) in self.pairs.iter() {
+            let i = index(h)?;
+            let Some(next) = read(&self.counts, i)? else { continue };
+            write(plan.live.as_mut_slice(), next, key)?;
+            write(&mut self.counts, i, Some(next + 1))?;
+        }
+        Ok(())
+    }
+}
+
+/// Plan OSR for a verified function using the emitter's reachable block order,
+/// inverse positions (`NONE` for unreachable blocks), and instruction owners.
+/// The caller excludes frame layouts that cannot support fixed-offset polls.
+pub fn plan_osr_entries<'a>(
+    view: &View<'_>,
+    reachable_order: &[usize],
+    ord_pos: &[u32],
+    inst_block: &[u32],
+    max_live: usize,
+    alloc: Alloc<'a>,
+) -> Result<OsrPlan<'a>, LoopEntryError> {
+    let mut plan = OsrPlan {
+        headers: cap::Vec::new(),
+        live: cap::Vec::new(),
+        work: OsrPlanWork::default(),
+        alloc,
+    };
+    let limit = index(NONE)?;
+    if view.blocks() <= 1
+        || view.len().checked_add(view.slots.len()).is_none_or(|it| it >= limit)
+        || Ty::int(view.head.ptr_bits).is_none()
+        || read(view.sigs, index(view.head.sig)?)?.bits & SigRec::VARIADIC != 0
+    {
+        return Ok(plan);
+    }
+    let cfg = osr_cfg(view, reachable_order, ord_pos, &mut plan.work, alloc)?;
+    let remaining = cfg.candidates.len();
+    if remaining == 0 {
+        return Ok(plan);
+    }
+    let uses = osr_uses(view, inst_block, &cfg.region, &mut plan.work, alloc)?;
+    let effective_max_live = max_live.min(usize::from(u16::MAX));
+    let mut keys = HeaderKeys {
+        counts: guard_filled(remaining, Some(0), alloc),
+        pairs: scratch_vec(0, alloc),
+        remaining,
+        max_live: effective_max_live,
+    };
+    walk_osr_keys(view, inst_block, &cfg, &uses, &mut keys, &mut plan.work, alloc)?;
+    keys.scatter(&cfg.candidates, &mut plan)?;
+    Ok(plan)
+}
+
+fn normal_successor(view: &View<'_>, at: usize) -> Option<Block> {
+    let op = view.op(at);
+    if !matches!(op, Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
+        return None;
+    }
+    let mut operands = view.operands(at);
+    operands.word(); // callee or asm row
+    if op != Op::AsmBr {
+        operands.sig();
+    }
+    Some(operands.block())
+}
+
+struct OsrCfg<'a> {
+    cfg: crate::cfg::CfgAnalysis<Alloc<'a>>,
+    candidates: GuardedVec<'a, u32>,
+    header_idx: GuardedVec<'a, u32>,
+    region: GuardedVec<'a, bool>,
+}
+
+/// Share the verified function's CFG and dominators. Two multi-block searches suffice regardless of
+/// the number of headers or how much of their downstream code overlaps.
+fn osr_cfg<'a>(
+    view: &View<'_>,
+    order: &[usize],
+    ord_pos: &[u32],
+    work: &mut OsrPlanWork,
+    alloc: Alloc<'a>,
+) -> Result<OsrCfg<'a>, LoopEntryError> {
+    let n = view.blocks();
+    let cfg = crate::cfg::CfgAnalysis::build(view, alloc);
+    if !cfg.dom_settled {
+        return Err(LoopEntryError::Output(VerifyError {
+            at: verify::At::Block(0),
+            rule: "OSR dominator tree did not settle",
+        }));
+    }
+
+    let mut seen_order = guard_filled(n, false, alloc);
+    let mut prev_pos = None;
+    for &b in order {
+        work.blocks_visited += 1;
+        if b >= n || read(&seen_order, b)? {
+            continue;
+        }
+        let src_pos = read(ord_pos, b)?;
+        if src_pos == NONE {
+            continue;
+        }
+        if prev_pos.is_some_and(|p| src_pos <= p) {
+            return Err(LoopEntryError::Output(VerifyError {
+                at: verify::At::Block(number(b)?),
+                rule: "non-increasing OSR block position",
+            }));
+        }
+        prev_pos = Some(src_pos);
+        write(&mut seen_order, b, true)?;
+    }
+    if !read(&seen_order, 0)? {
+        return Err(LoopEntryError::Output(VerifyError {
+            at: verify::At::Block(0),
+            rule: "entry block missing from OSR block order",
+        }));
+    }
+
+    let mut back_edge = guard_filled(n, false, alloc);
+    let mut invoke_normal = guard_filled(n, false, alloc);
+    for &src in cfg.rpo.as_slice() {
+        work.blocks_visited += 1;
+        // Selection can fold away arms that entry_variant still copies.
+        // Only back edges depend on the emitted order.
+        let sb = index(src)?;
+        if read(&seen_order, sb)? {
+            let src_pos = read(ord_pos, sb)?;
+            for &dst in cfg.succs(src) {
+                work.edges_traversed += 1;
+                let db = index(dst)?;
+                if dst != 0
+                    && let Some(&dst_pos) = ord_pos.get(db)
+                    && dst_pos != NONE
+                    && dst_pos <= src_pos
+                {
+                    write(&mut back_edge, db, true)?;
+                }
+            }
+        }
+        if !view.block(Block(src)).is_empty()
+            && let Some(normal) = normal_successor(view, view.terminator(Block(src)))
+        {
+            // A variant head cannot add a predecessor to a normal return block.
+            write(&mut invoke_normal, normal.index(), true)?;
+        }
+    }
+
+    // Any header that can get back to block zero would copy the original entry.
+    let mut reaches_entry = guard_filled(n, false, alloc);
+    let mut queue = scratch_vec(0, alloc);
+    write(&mut reaches_entry, 0, true)?;
+    queue.push(0u32);
+    let mut head = 0;
+    while let Some(&cur) = queue.get(head) {
+        head += 1;
+        work.blocks_visited += 1;
+        for &pred in cfg.preds(cur) {
+            work.edges_traversed += 1;
+            let p = index(pred)?;
+            if !read(&reaches_entry, p)? {
+                write(&mut reaches_entry, p, true)?;
+                queue.push(pred);
+            }
+        }
+    }
+
+    let mut header_idx = guard_filled(n, NONE, alloc);
+    let mut candidates = scratch_vec(0, alloc);
+    let mut region = guard_filled(n, false, alloc);
+    queue.clear();
+    for &b in order {
+        work.blocks_visited += 1;
+        if b < n
+            && read(&seen_order, b)?
+            && read(&header_idx, b)? == NONE
+            && read(&back_edge, b)?
+            && !read(&reaches_entry, b)?
+            && !read(&invoke_normal, b)?
+        {
+            let block = number(b)?;
+            if view.block_kind(Block(block)) != BlockKind::Normal {
+                continue;
+            }
+            write(&mut header_idx, b, number(candidates.len())?)?;
+            write(&mut region, b, true)?;
+            candidates.push(block);
+            queue.push(block);
+        }
+    }
+
+    // Only uses reachable from at least one candidate can contribute a row.
+    head = 0;
+    while let Some(&cur) = queue.get(head) {
+        head += 1;
+        work.blocks_visited += 1;
+        for &dst in cfg.succs(cur) {
+            work.edges_traversed += 1;
+            let db = index(dst)?;
+            if !read(&region, db)? {
+                write(&mut region, db, true)?;
+                queue.push(dst);
+            }
+        }
+    }
+    Ok(OsrCfg { cfg, candidates, header_idx, region })
+}
+
+/// Use sites grouped by value or slot number.
+struct Buckets<'a> {
+    offsets: GuardedVec<'a, usize>,
+    pairs: GuardedVec<'a, (u32, u32)>,
+    data: GuardedVec<'a, u32>,
+}
+
+impl<'a> Buckets<'a> {
+    fn new(n: usize, alloc: Alloc<'a>) -> Self {
+        Self {
+            offsets: guard_filled(n, 0, alloc),
+            pairs: scratch_vec(0, alloc),
+            data: scratch_vec(0, alloc),
+        }
+    }
+
+    fn push(&mut self, row: u32, block: u32) -> Result<(), LoopEntryError> {
+        let count = self.offsets.get_mut(index(row)?).ok_or(LoopEntryError::TooLarge)?;
+        *count = count.checked_add(1).ok_or(LoopEntryError::TooLarge)?;
+        self.pairs.push((row, block));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), LoopEntryError> {
+        // Prefix sums give row ends. Scatter backwards to leave row starts in
+        // the same column, preserving insertion order without a cursor copy.
+        let mut end = 0usize;
+        for count in self.offsets.iter_mut() {
+            end = end.checked_add(*count).ok_or(LoopEntryError::TooLarge)?;
+            *count = end;
+        }
+        self.data.resize(end, 0);
+        while let Some((row, block)) = self.pairs.pop() {
+            let cursor = self.offsets.get_mut(index(row)?).ok_or(LoopEntryError::TooLarge)?;
+            *cursor = cursor.checked_sub(1).ok_or(LoopEntryError::TooLarge)?;
+            write(&mut self.data, *cursor, block)?;
+        }
+        with alloc = self.pairs.1 { self.pairs.0.clear_and_free() }
+        Ok(())
+    }
+
+    fn row(&self, at: usize) -> Result<&[u32], LoopEntryError> {
+        let start = read(&self.offsets, at)?;
+        let end = self.offsets.get(at + 1).copied().unwrap_or(self.data.len());
+        self.data.get(start..end).ok_or(LoopEntryError::TooLarge)
+    }
+}
+
+struct OsrUses<'a> {
+    values: Buckets<'a>,
+    slots: Buckets<'a>,
+    overflow: GuardedVec<'a, u32>,
+}
+
+fn osr_uses<'a>(
+    view: &View<'_>,
+    inst_block: &[u32],
+    region: &[bool],
+    work: &mut OsrPlanWork,
+    alloc: Alloc<'a>,
+) -> Result<OsrUses<'a>, LoopEntryError> {
+    let n = number(view.len())?;
+    let mut values = Buckets::new(view.len(), alloc);
+    let mut slots = Buckets::new(view.slots.len(), alloc);
+    let mut overflow = scratch_vec(0, alloc);
+    let mut last_value = guard_filled(view.len(), NONE, alloc);
+    let mut last_slot = guard_filled(view.slots.len(), NONE, alloc);
+    for b in 0..view.blocks() {
+        if !read(region, b)? {
+            continue;
+        }
+        work.blocks_visited += 1;
+        let block = number(b)?;
+        for inst in view.block(Block(block)) {
+            work.insts_scanned += 1;
+            if view.op(inst) == Op::SlotAddr {
+                let slot = view.operands(inst).slot().0;
+                let si = index(slot)?;
+                if n.checked_add(slot).is_none_or(|k| k == NONE) || si >= view.slots.len() {
+                    if overflow.last() != Some(&block) {
+                        overflow.push(block);
+                    }
+                } else if read(&last_slot, si)? != block {
+                    write(&mut last_slot, si, block)?;
+                    slots.push(slot, block)?;
+                }
+                continue;
+            }
+            // Local instructions kill their uses before entry. Parameters
+            // are live at their own header, so keep those seeds.
+            let mut record = |v: u32| -> Result<(), LoopEntryError> {
+                let vi = index(v)?;
+                if vi >= view.len() || read(&last_value, vi)? == block {
+                    return Ok(());
+                }
+                if read(inst_block, vi)? == block && view.op(vi) != Op::Param {
+                    return Ok(());
+                }
+                write(&mut last_value, vi, block)?;
+                values.push(v, block)
+            };
+            let mut result = Ok(());
+            view.each_value(inst, |v| {
+                if result.is_ok() {
+                    result = record(v);
+                }
+            });
+            result?;
+        }
+    }
+    values.finish()?;
+    slots.finish()?;
+    Ok(OsrUses { values, slots, overflow })
+}
+
+/// Reverse RPO visits children before their immediate dominators. Mark only
+/// parents so a candidate never counts as its own strict descendant.
+fn refresh_dom_cands(
+    cfg: &crate::cfg::CfgAnalysis<Alloc<'_>>,
+    header_idx: &[u32],
+    counts: &[Option<usize>],
+    dom_has_cand: &mut [bool],
+) -> Result<(), LoopEntryError> {
+    dom_has_cand.fill(false);
+    for &block in cfg.rpo.as_slice().iter().rev() {
+        let b = index(block)?;
+        let h = read(header_idx, b)?;
+        let eligible = h != NONE && read(counts, index(h)?)?.is_some();
+        if (eligible || read(dom_has_cand, b)?) && block != 0 {
+            let parent = cfg.idom(block);
+            if parent != NONE && parent != block {
+                write(dom_has_cand, index(parent)?, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walk from all uses of one key together. A block receives that key at most
+/// once, even when the uses converge or a back edge returns to a seed.
+fn walk_osr_keys(
+    view: &View<'_>,
+    inst_block: &[u32],
+    cfg: &OsrCfg<'_>,
+    uses: &OsrUses<'_>,
+    keys: &mut HeaderKeys<'_>,
+    work: &mut OsrPlanWork,
+    alloc: Alloc<'_>,
+) -> Result<(), LoopEntryError> {
+    #[derive(Clone, Copy)]
+    enum Source {
+        InvalidSlot,
+        Value { def: u32, external: bool },
+        Slot,
+    }
+
+    let mut seen = guard_filled(view.blocks(), 0u32, alloc);
+    let mut unkilled_count = guard_filled(view.blocks(), 0usize, alloc);
+    let mut group_seen = guard_filled(view.blocks(), 0u32, alloc);
+    let mut group_count = guard_filled(view.blocks(), 0usize, alloc);
+    let mut group_stamp = 0u32;
+    let mut last_group = None;
+    let mut stack = scratch_vec(0, alloc);
+    let mut stamp = 0u32;
+    let mut walk = |seeds: &[u32], source: Source, key: LiveKey, passable: bool,
+                    keys: &mut HeaderKeys<'_>| -> Result<u64, LoopEntryError> {
+        let start = work.walk_steps;
+        if stamp == u32::MAX {
+            seen.fill(0);
+            stamp = 1;
+        } else {
+            stamp += 1;
+        }
+        // Consecutive internal definitions with the same kill boundary can
+        // share saturation. Slots and external values have no regional kill.
+        let group = match source {
+            Source::Value { def, external: false } => Some(def),
+            Source::Value { external: true, .. } | Source::Slot | Source::InvalidSlot => None,
+        };
+        if group != last_group {
+            if group_stamp == u32::MAX {
+                group_seen.fill(0);
+                group_stamp = 1;
+            } else {
+                group_stamp += 1;
+            }
+            last_group = group;
+        }
+        let limit = keys.max_live;
+        let advance = |count: usize| {
+            if passable { count.saturating_add(1) } else { limit.saturating_add(1) }
+        };
+        let mut visit = |block: u32, stack: &mut GuardedVec<'_, u32>| -> Result<(), LoopEntryError> {
+            let b = index(block)?;
+            // Saturated unkilled walks already disqualified every candidate
+            // that can reach this block, even for later internal values.
+            let count = read(&unkilled_count, b)?;
+            if count > limit || !read(&cfg.region, b)? || read(&seen, b)? == stamp {
+                return Ok(());
+            }
+            write(&mut seen, b, stamp)?;
+            if let Some(def) = group {
+                if block == def {
+                    return Ok(());
+                }
+                let gc = if read(&group_seen, b)? == group_stamp {
+                    read(&group_count, b)?
+                } else {
+                    0
+                };
+                if gc > limit {
+                    return Ok(());
+                }
+                write(&mut group_seen, b, group_stamp)?;
+                write(&mut group_count, b, advance(gc))?;
+            } else {
+                write(&mut unkilled_count, b, advance(count))?;
+            }
+            stack.push(block);
+            Ok(())
+        };
+        for &seed in seeds {
+            work.walk_steps += 1;
+            visit(seed, &mut stack)?;
+        }
+        while let Some(block) = stack.pop() {
+            work.walk_steps += 1;
+            let b = index(block)?;
+            keys.record(read(&cfg.header_idx, b)?, key, passable)?;
+            for &pred in cfg.cfg.preds(block) {
+                work.walk_steps += 1;
+                visit(pred, &mut stack)?;
+            }
+        }
+        Ok(work.walk_steps - start)
+    };
+
+    let mut dom_has_cand = guard_filled(view.blocks(), false, alloc);
+    refresh_dom_cands(&cfg.cfg, &cfg.header_idx, &keys.counts, &mut dom_has_cand)?;
+    let mut last_remaining = keys.remaining;
+    let mut steps_since_refresh = 0u64;
+    let refresh_cost = u64::try_from(view.blocks()).map_err(|_| LoopEntryError::TooLarge)?;
+    if !uses.overflow.is_empty() {
+        steps_since_refresh += walk(&uses.overflow, Source::InvalidSlot, LiveKey(0), false, keys)?;
+    }
+    // Key order is also insertion order in each header's output bucket.
+    for vi in 0..view.len() {
+        if keys.remaining == 0 {
+            break;
+        }
+        let seeds = uses.values.row(vi)?;
+        if seeds.is_empty() {
+            continue;
+        }
+        // Eligibility only shrinks. Stale marks cost extra walks, so charge
+        // each linear refresh to at least one block count of prior work.
+        if keys.remaining < last_remaining && steps_since_refresh >= refresh_cost {
+            refresh_dom_cands(&cfg.cfg, &cfg.header_idx, &keys.counts, &mut dom_has_cand)?;
+            last_remaining = keys.remaining;
+            steps_since_refresh = 0;
+        }
+        let def = read(inst_block, vi)?;
+        let def_i = index(def)?;
+        let is_param = view.op(vi) == Op::Param;
+        let passable = is_passable_ty(Ty(read(view.tys, vi)?), view.head.ptr_bits);
+        let key = LiveKey(number(vi)?);
+        // A used parameter is live at its own entry. Every other live-in
+        // header must be strictly dominated by the SSA definition.
+        if is_param {
+            keys.record(read(&cfg.header_idx, def_i)?, key, passable)?;
+        }
+        if !read(&dom_has_cand, def_i)? || (is_param && seeds == [def]) {
+            continue;
+        }
+        let source = Source::Value { def, external: !read(&cfg.region, def_i)? };
+        steps_since_refresh += walk(seeds, source, key, passable, keys)?;
+    }
+    let base = number(view.len())?;
+    for si in 0..view.slots.len() {
+        if keys.remaining == 0 {
+            break;
+        }
+        let seeds = uses.slots.row(si)?;
+        if !seeds.is_empty() {
+            let key = base.checked_add(number(si)?).ok_or(LoopEntryError::TooLarge)?;
+            if key == NONE {
+                return Err(LoopEntryError::TooLarge);
+            }
+            walk(seeds, Source::Slot, LiveKey(key), true, keys)?;
+        }
+    }
+    Ok(())
+}
+
 /// The variant of `view` entered at `header` with the words of `live` (the module's "The
 /// convention"), every buffer in `alloc`. `view` must be verified (`crate::verify`).
 pub fn entry_variant<A: Allocator + Copy>(
@@ -226,14 +870,7 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     let mut normal_result = guard_filled(blocks, NONE, grant);
     for (b, _) in region.iter().enumerate().filter(|(_, reached)| **reached) {
         let at = view.terminator(Block(number(b)?));
-        let op = view.op(at);
-        if matches!(op, Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
-            let mut operands = view.operands(at);
-            operands.word(); // callee or asm row
-            if op != Op::AsmBr {
-                operands.sig();
-            }
-            let normal = operands.block();
+        if let Some(normal) = normal_successor(&view, at) {
             if normal == header {
                 // The variant's head would introduce a second predecessor.
                 return Err(LoopEntryError::Header { header: header.0 });
@@ -433,7 +1070,7 @@ fn rows<'a>(view: &View<'_>, live: &[LiveKey], grant: Alloc<'a>) -> Result<Guard
         let at = index(key)?;
         if at < values {
             let ty = Ty(read(view.tys, at)?);
-            if word_form(ty, view.head.ptr_bits).is_none() {
+            if !is_passable_ty(ty, view.head.ptr_bits) {
                 return Err(LoopEntryError::Unpassable { value: key, ty: ty.0 });
             }
             rows.push(Row::Value(key));
@@ -808,5 +1445,360 @@ impl<A: Allocator + Copy> RewriteSink for LoopRewrite<'_, '_, '_, A> {
 
     fn push_words(&mut self, words: &[u32]) {
         self.emit.func.extra.extend_from_slice(words);
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use blaze_own::{Erased, testing::TestHeap};
+
+    use super::{LiveKey, LoopEntryError, OsrHeaderDesc, block_of, number, plan_osr_entries};
+    use crate::{
+        BlockKind, Builder, Flags, Full, IntCond, Op, Ty,
+        builder::{Param, Variadic},
+        func::{Conv, NONE, SlotKind},
+        tests::must_ok_msg,
+        verify::{At, VerifyError},
+    };
+
+    #[test]
+    fn missing_entry_and_non_increasing_positions_are_rejected() -> Result<(), LoopEntryError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let [entry, exit] = [(); 2].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        b.jump((exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+
+        let func = must_ok_msg(b.finish_checked(), "entry and exit verify");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let orders: [&[usize]; 2] = [&[], &[1]];
+        for order in orders {
+            assert_eq!(
+                plan_osr_entries(&view, order, &[0, 1], &defs, 1, alloc).err(),
+                Some(LoopEntryError::Output(VerifyError {
+                    at: At::Block(0),
+                    rule: "entry block missing from OSR block order",
+                })),
+            );
+        }
+        for positions in [[1, 0], [0, 0]] {
+            assert_eq!(
+                plan_osr_entries(&view, &[0, 1], &positions, &defs, 1, alloc).err(),
+                Some(LoopEntryError::Output(VerifyError {
+                    at: At::Block(1),
+                    rule: "non-increasing OSR block position",
+                })),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_order_and_folded_exit_preserve_live_keys() -> Result<(), LoopEntryError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, header, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        b.jump((header, &[]));
+        b.begin(header);
+        let again = b.iconst(Ty::I1, 1);
+        b.br(Flags::NONE, again, (header, &[]), (exit, &[]));
+        b.begin(exit);
+        b.ret(&[n]);
+
+        let func = must_ok_msg(b.finish_checked(), "loop with live exit value verifies");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let order = [0, 1, 1, 2, 2, usize::MAX];
+        let plan = plan_osr_entries(&view, &order, &[0, 1, 3], &defs, 1, alloc)?;
+        assert_eq!(plan.work().insts_scanned, 3); // iconst, br, ret
+        let desc = OsrHeaderDesc { header, live_start: 0, live_len: 1 };
+        assert_eq!(plan.headers(), &[desc]);
+        assert_eq!(plan.all_live_keys(), &[LiveKey(n.0)]);
+
+        // Selection folds the branch, but the variant still copies the only use of n.
+        let folded = plan_osr_entries(&view, &[0, 1], &[0, 1, NONE], &defs, 1, alloc)?;
+        assert_eq!(folded.headers(), &[desc]);
+        assert_eq!(folded.live_keys(desc)?, &[LiveKey(n.0)]);
+        let _variant = folded.entry_variant(view, desc, TestHeap)?;
+        Ok(())
+    }
+
+    #[test]
+    fn backward_unwind_edge_does_not_make_cleanup_an_osr_header() -> Result<(), LoopEntryError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let callee = b.reference(crate::func::RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        let cleanup = b.create_block(BlockKind::Cleanup);
+        let call = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.jump((call, &[]));
+        b.begin(cleanup);
+        let exception = b.param(Ty::PTR);
+        b.resume(exception);
+        b.begin(call);
+        let result = b.invoke(Flags::NONE, callee, sig, &[], exit, cleanup);
+        b.begin(exit);
+        b.ret(&[result]);
+
+        let func = must_ok_msg(b.finish_checked(), "backward unwind edge verifies");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let plan = plan_osr_entries(&view, &[0, 1, 2, 3], &[0, 1, 2, 3], &defs, 1, alloc)?;
+        assert!(plan.headers().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_rows_share_an_offset_but_require_a_recorded_header() -> Result<(), LoopEntryError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let [entry, first, second, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        b.jump((first, &[]));
+        for (header, next) in [(first, second), (second, exit)] {
+            b.begin(header);
+            let again = b.iconst(Ty::I1, 0);
+            b.br(Flags::NONE, again, (header, &[]), (next, &[]));
+        }
+        b.begin(exit);
+        b.ret(&[]);
+
+        let func = must_ok_msg(b.finish_checked(), "sequential loops without live inputs verify");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let plan = plan_osr_entries(&view, &[0, 1, 2, 3], &[0, 1, 2, 3], &defs, 1, alloc)?;
+        let empty = |header| OsrHeaderDesc { header, live_start: 0, live_len: 0 };
+        assert_eq!(plan.headers(), &[empty(first), empty(second)]);
+        assert!(plan.live_keys(empty(second))?.is_empty());
+        assert_eq!(plan.live_keys(empty(exit)), Err(LoopEntryError::Header { header: exit.0 }));
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_definition_does_not_dominate_inner_header() -> Result<(), LoopEntryError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, outer, left, use_left, inner, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        b.jump((outer, &[]));
+        b.begin(outer);
+        let zero = b.iconst(Ty::I64, 0);
+        let choose = b.icmp(IntCond::Eq, n, zero);
+        b.br(Flags::NONE, choose, (left, &[]), (inner, &[]));
+        b.begin(left);
+        let sibling = b.iconst(Ty::I64, 1);
+        b.jump((use_left, &[]));
+        b.begin(use_left);
+        let more = b.icmp(IntCond::Ult, n, sibling);
+        b.br(Flags::NONE, more, (outer, &[]), (exit, &[]));
+        b.begin(inner);
+        let two = b.iconst(Ty::I64, 2);
+        let repeat = b.icmp(IntCond::Ult, n, two);
+        b.br(Flags::NONE, repeat, (inner, &[]), (outer, &[]));
+        b.begin(exit);
+        b.ret(&[n]);
+
+        // The inner loop can reach use_left, but only through the definition
+        // of sibling. Its earlier layout position does not make it live-in.
+        let func = must_ok_msg(b.finish_checked(), "sibling branches verify");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let plan = plan_osr_entries(&view, &[0, 1, 2, 3, 4, 5], &[0, 1, 2, 3, 4, 5], &defs, 1, alloc)?;
+        assert_eq!(plan.headers(), &[
+            OsrHeaderDesc { header: outer, live_start: 0, live_len: 1 },
+            OsrHeaderDesc { header: inner, live_start: 1, live_len: 1 },
+        ]);
+        assert_eq!(plan.all_live_keys(), &[LiveKey(n.0), LiveKey(n.0)]);
+        // The inner header cannot borrow the outer header's in-bounds range.
+        for live_start in [0, u32::MAX] {
+            let invalid = OsrHeaderDesc { header: inner, live_start, live_len: 1 };
+            assert_eq!(
+                plan.entry_variant(view, invalid, TestHeap).err(),
+                Some(LoopEntryError::Header { header: inner.0 }),
+            );
+        }
+        for &desc in plan.headers() {
+            let _variant = plan.entry_variant(view, desc, TestHeap)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loop_body_definitions_need_no_walk_to_the_header() -> Result<(), LoopEntryError> {
+        const N: usize = 64;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let [entry, header] = [(); 2].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        b.jump((header, &[]));
+        b.begin(header);
+        let values = [(); N].map(|_| {
+            let body = b.create_block(BlockKind::Normal);
+            b.jump((body, &[]));
+            b.begin(body);
+            b.iconst(Ty::I64, u128::from(body.0))
+        });
+        let [tail, exit] = [(); 2].map(|_| b.create_block(BlockKind::Normal));
+        b.jump((tail, &[]));
+        b.begin(tail);
+        for value in values {
+            let _sum = b.binary(Op::Add, Flags::NONE, value, value);
+        }
+        let again = b.iconst(Ty::I1, 0);
+        b.br(Flags::NONE, again, (header, &[]), (exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+
+        let func = must_ok_msg(b.finish_checked(), "loop body chain verifies");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let order: [usize; N + 4] = core::array::from_fn(|i| i);
+        let positions = order.map(|i| must_ok_msg(number(i), "chain position fits u32"));
+        let plan = plan_osr_entries(&view, &order, &positions, &defs, 1, alloc)?;
+        assert_eq!(plan.headers(), &[OsrHeaderDesc { header, live_start: 0, live_len: 0 }]);
+        assert!(plan.all_live_keys().is_empty());
+        assert_eq!(plan.work().walk_steps, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn external_values_saturate_before_rewalking_the_chain() -> Result<(), LoopEntryError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let [entry, first, middle, tail, second, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let mut next = 0u128;
+        let values = [(); 200].map(|_| {
+            next += 1;
+            b.iconst(Ty::I64, next)
+        });
+        b.jump((first, &[]));
+        b.begin(first);
+        b.jump((middle, &[]));
+        b.begin(middle);
+        b.jump((tail, &[]));
+        b.begin(tail);
+        for value in values {
+            let _sum = b.binary(Op::Add, Flags::NONE, value, value);
+        }
+        let again = b.iconst(Ty::I1, 0);
+        b.br(Flags::NONE, again, (first, &[]), (second, &[]));
+        b.begin(second);
+        let repeat = b.iconst(Ty::I1, 0);
+        b.br(Flags::NONE, repeat, (second, &[]), (exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+
+        let func = must_ok_msg(b.finish_checked(), "sequential loops with external values verify");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let order = [0, 1, 2, 3, 4, 5];
+        let plan = plan_osr_entries(&view, &order, &[0, 1, 2, 3, 4, 5], &defs, 1, alloc)?;
+        assert_eq!(plan.headers(), &[OsrHeaderDesc { header: second, live_start: 0, live_len: 0 }]);
+        // One seed per value. Only two walks pop three blocks and probe
+        // four predecessors (including the entry edge and back edge).
+        assert_eq!(plan.work().walk_steps, 200 + 2 * (3 + 4));
+        Ok(())
+    }
+
+    #[test]
+    fn slot_saturation_stops_at_the_predecessor() -> Result<(), LoopEntryError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let [local_a, local_b, shared] = [(); 3].map(|_| b.slot(8, 3, SlotKind::Temp));
+        let [entry, first, second, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        b.jump((first, &[]));
+        b.begin(first);
+        for slot in [local_a, local_b, shared] {
+            let _addr = b.slot_addr(slot);
+        }
+        let again = b.iconst(Ty::I1, 0);
+        b.br(Flags::NONE, again, (first, &[]), (second, &[]));
+        b.begin(second);
+        let _addr = b.slot_addr(shared);
+        let _alias = b.slot_addr(shared);
+        let repeat = b.iconst(Ty::I1, 0);
+        b.br(Flags::NONE, repeat, (second, &[]), (exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+
+        let func = must_ok_msg(b.finish_checked(), "sequential slot loops verify");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let plan = plan_osr_entries(&view, &[0, 1, 2, 3], &[0, 1, 2, 3], &defs, 1, alloc)?;
+        let desc = OsrHeaderDesc { header: second, live_start: 0, live_len: 1 };
+        assert_eq!(plan.headers(), &[desc]);
+        assert_eq!(plan.live_keys(desc)?, &[LiveKey(number(view.len())? + shared.0)]);
+        let _variant = plan.entry_variant(view, desc, TestHeap)?;
+        Ok(())
+    }
+
+    #[test]
+    fn header_definitions_die_before_the_live_limit_applies() -> Result<(), LoopEntryError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let zero = b.iconst(Ty::I64, 0);
+        b.jump((header, &[zero]));
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let one = b.iconst(Ty::I64, 1);
+        let two = b.iconst(Ty::I64, 2);
+        let limit = b.iconst(Ty::I64, 32);
+        b.jump((body, &[]));
+        b.begin(body);
+        let step = b.binary(Op::Add, Flags::NONE, one, two);
+        let next = b.binary(Op::Add, Flags::NONE, i, step);
+        let more = b.icmp(IntCond::Ult, next, limit);
+        b.br(Flags::NONE, more, (header, &[next]), (exit, &[]));
+        b.begin(exit);
+        b.ret(&[next]);
+
+        let func = must_ok_msg(b.finish_checked(), "cross-block temporaries verify");
+        let view = func.view();
+        let scratch = Erased::new(TestHeap);
+        let alloc = scratch.handle();
+        let defs = block_of(&view, alloc)?;
+        let plan = plan_osr_entries(&view, &[0, 1, 2, 3], &[0, 1, 2, 3], &defs, 1, alloc)?;
+        let desc = OsrHeaderDesc { header, live_start: 0, live_len: 1 };
+        assert_eq!(plan.headers(), &[desc]);
+        assert_eq!(plan.live_keys(desc)?, &[LiveKey(i.0)]);
+        let _variant = plan.entry_variant(view, desc, TestHeap)?;
+        Ok(())
     }
 }
