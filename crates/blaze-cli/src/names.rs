@@ -38,6 +38,7 @@ use blaze_fetch::pack::PackView;
 use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::Alloc;
+use blaze_scope::names_cells::{Section, VerifiedAppend, VerifiedOwned, VerifiedSlot, VerifiedWhole};
 use blaze_unit_graph::{Records, StoreSources};
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use blaze_world::{Fetched, Listed, Tree, World, WorldError};
@@ -1063,11 +1064,7 @@ struct ScopeRecord {
     items_out: ContentId,
 }
 
-fn copy_to_kept(src: &[u8], kept: blaze_own::SharedAlloc<'static>) -> std::vec::Vec<u8, blaze_own::SharedAlloc<'static>> {
-    let mut out = std::vec::Vec::with_capacity_in(src.len(), kept);
-    out.extend_from_slice(src);
-    out
-}
+type KeptBytes = blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>;
 
 fn append_section<A: core::alloc::Allocator>(
     payload: &mut blaze_own::Vec<u8, A>,
@@ -1083,11 +1080,9 @@ fn append_section<A: core::alloc::Allocator>(
     }
 }
 
-fn section_slice<'p>(payload: &'p [u8], places: &[(usize, usize); sections::SECTIONS], idx: usize) -> &'p [u8] {
-    places
-        .get(idx)
-        .and_then(|&(at, len)| at.checked_add(len).and_then(|end| payload.get(at..end)))
-        .unwrap_or(&[])
+fn section_slice<'p>(payload: &'p [u8], places: &[(usize, usize); sections::SECTIONS], idx: usize) -> Option<&'p [u8]> {
+    let &(at, len) = places.get(idx)?;
+    payload.get(at..at.checked_add(len)?)
 }
 
 /// Outlier threshold above which a parallel section or zstd-chunk scratch frame trims excess
@@ -1097,17 +1092,51 @@ fn section_slice<'p>(payload: &'p [u8], places: &[(usize, usize); sections::SECT
 const SECTION_SCRATCH_TRIM_AT: usize = 16 << 20;
 const SECTION_SCRATCH_KEEP: usize = 4 << 20;
 
+enum KeptSection {
+    Raw(KeptBytes),
+    Surface(VerifiedOwned<KeptBytes>),
+}
+
+impl KeptSection {
+    fn new(section: Section, bytes: KeptBytes, has_surface: bool) -> Self {
+        if has_surface {
+            Self::Surface(VerifiedOwned::compute(section, bytes))
+        } else {
+            Self::Raw(bytes)
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Raw(bytes) => bytes.as_slice(),
+            Self::Surface(proof) => proof.as_bytes(),
+        }
+    }
+
+    fn append(self, dst: &mut VerifiedAppend<'_, Global>) -> Result<((usize, usize), Option<VerifiedSlot>), blaze_scope::names_cells::CellsError> {
+        match self {
+            Self::Raw(bytes) => Ok((dst.push_aligned(sections::ALIGN, &bytes)?, None)),
+            Self::Surface(proof) => {
+                let (start, len, slot) = dst.push_verified(sections::ALIGN, proof)?;
+                Ok(((start, len), Some(slot)))
+            }
+        }
+    }
+}
+
 fn encode_expansions_section<'a>(
+    has_surface: bool,
     cx: &Cx,
     workers: core::num::NonZeroU32,
     names: &blaze_scope::resolve::CrateNames<'a>,
     crate_name: &str,
     metered: &metered::Metered<'_>,
     kept: blaze_own::SharedAlloc<'static>,
-) -> Result<(std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>, crate::work::Extras, ContentId), Unwritten> {
+) -> Result<(KeptSection, crate::work::Extras, ContentId), Unwritten> {
     metered.with_scratch(|scratch| {
         with alloc = scratch.alloc() {
-            encode_expansions_in(cx, workers, names, crate_name, kept)
+            let (dir_kept, extras, digest) = encode_expansions_in(cx, workers, names, crate_name, kept)?;
+            Ok((KeptSection::new(Section::Expansions, dir_kept, has_surface), extras, digest))
         }
     })
 }
@@ -1118,7 +1147,7 @@ fn encode_expansions_in(
     names: &blaze_scope::resolve::CrateNames<'_>,
     crate_name: &str,
     kept: blaze_own::SharedAlloc<'static>,
-) -> Result<(std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>, crate::work::Extras, ContentId), Unwritten> using alloc: Alloc<'_> {
+) -> Result<(KeptBytes, crate::work::Extras, ContentId), Unwritten> using alloc: Alloc<'_> {
     let unwritten = |why: &str| Unwritten { crate_name: crate_name.into(), section: "expansions", why: why.into() };
     let g = Global;
     let prepared = blaze_scope::expansion_records::prepare(names, alloc)
@@ -1204,13 +1233,13 @@ fn encode_expansions_in(
         expansions_hash.id(&entry.call.0).id(&entry.record);
     }
     let expansions_out = expansions_hash.finish();
-    let dir_kept = copy_to_kept(&dir_bytes[..], kept);
+    let dir_kept = KeptBytes::from_slice_in(&dir_bytes[..], kept);
     let extras = crate::work::Extras { records, calls, released: None };
     Ok((dir_kept, extras, expansions_out))
 }
 
 struct TestsSection {
-    bytes: std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>,
+    bytes: KeptBytes,
     refused: Option<blaze_own::String<blaze_own::SharedAlloc<'static>>>,
     marks: std::vec::Vec<(u16, Unresolved)>,
 }
@@ -1244,7 +1273,7 @@ fn encode_tests_section<'a>(
         (false, _) | (true, None) => std::vec::Vec::new(),
     };
     let bytes = tests_record.as_ref().map_or(&[][..], |section| &section.bytes[..]);
-    TestsSection { bytes: copy_to_kept(bytes, kept), refused: tests_refused, marks: test_marks }
+    TestsSection { bytes: KeptBytes::from_slice_in(bytes, kept), refused: tests_refused, marks: test_marks }
 }
 
 /// A section of a resolved crate's record that could not be written: the crate's failure.
@@ -1380,14 +1409,13 @@ impl blaze_scope::items_record::ItemsPar for ItemsWorkers<'_> {
 
 #[expect(clippy::too_many_arguments, reason = "section encoder inputs, each named")]
 fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_scope::crate_scope::CrateScope<'a>, crate_name: &str, member: bool, has_surface: bool, waits: &blaze_scope::waits_on::WaitsOn<'_, 'a>, metered: &metered::Metered<'_>, kept: blaze_own::SharedAlloc<'static>, force_par: bool, worker_scratch: usize) -> Result<ScopeRecord, Unwritten> {
-    use sections::ALIGN;
     const PLACES: usize = 16;
     let unwritten = |section: &'static str, why: std::string::String| Unwritten { crate_name: crate_name.into(), section, why };
     let par_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
     let mut findings = PathFindings::new_in(kept);
     let mut places = [(0usize, 0usize); sections::SECTIONS];
 
-    let (mut payload, unresolved, tests_refused, test_marks, extras, expansions_out, names_out, items_out) = if force_par || par_workers > 1 {
+    let (mut payload, unresolved, tests_refused, test_marks, extras, expansions_out, names_out, items_out, pending) = if force_par || par_workers > 1 {
         let names_ref = done.names.frozen();
         let scope = cx.scope();
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
@@ -1402,7 +1430,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 let bytes = names_ref.encode_names(erased.arena())
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::text::format(kept, core::format_args!("{error:?}")).as_str().into() })?;
                 let digest = ContentId::of(NAMES_OUT_DOMAIN, &bytes);
-                Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
+                Ok::<_, Unwritten>((KeptSection::new(Section::Names, KeptBytes::from_slice_in(&bytes, kept), has_surface), digest))
             };
             local.reset();
             if local.committed() > SECTION_SCRATCH_TRIM_AT {
@@ -1429,7 +1457,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 let bytes = encoded
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "items", why: blaze_own::text::format(kept, core::format_args!("{error:?}")).as_str().into() })?;
                 let digest = ContentId::of(ITEMS_OUT_DOMAIN, &bytes);
-                Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
+                Ok::<_, Unwritten>((KeptSection::new(Section::Items, KeptBytes::from_slice_in(&bytes, kept), has_surface), digest))
             };
             local.reset();
             if local.committed() > SECTION_SCRATCH_TRIM_AT {
@@ -1458,7 +1486,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 let bump = erased.bump();
                 let links = blaze_ladder::native_links::scope_table(done.names, bump)
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "link table", why: blaze_own::text::format(kept, core::format_args!("{error:?}")).as_str().into() })?;
-                Ok::<_, Unwritten>(copy_to_kept(&links, kept))
+                Ok::<_, Unwritten>(KeptBytes::from_slice_in(&links, kept))
             };
             local.reset();
             if local.committed() > SECTION_SCRATCH_TRIM_AT {
@@ -1470,7 +1498,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         let unresolved_count = u32::try_from(done.names.notes.len())
             .unwrap_or(u32::MAX)
             .saturating_add(unresolved(done.names, member, waits, &mut findings));
-        let sec5_res = encode_expansions_section(cx, workers, done.names, crate_name, metered, kept);
+        let sec5_res = encode_expansions_section(has_surface, cx, workers, done.names, crate_name, metered, kept);
 
         let sec2_res = sec2_job.join(cx);
         let sec3_res = sec3_job.join(cx);
@@ -1486,65 +1514,21 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             return Err(unwritten("scope_record", blaze_own::text::format(kept, core::format_args!("{why}")).as_str().into()));
         }
 
-        // Pre-size `payload` once (exact for non-surface crates; with modest cell-table headroom
-        // for workspace crates), append sections 0..=6 and drop each intermediate `Vec` right
-        // after copying its bytes so they are freed BEFORE Section 7 (`cells`) encodes.
-        let lens = [done.record.len(), 0, sec2.len(), sec3.len(), sec4.len(), sec5.len(), sec6.len(), 0];
-        let mut total_len = sections::HEAD;
-        for len in lens {
-            total_len = total_len.checked_add(ALIGN - 1).map(|end| end & !(ALIGN - 1))
-                .and_then(|at| at.checked_add(len)).filter(|&end| end <= (usize::MAX >> 1))
-                .ok_or_else(|| unwritten("payload", "section lengths overflow".into()))?;
-        }
+        // Reserve through the aligned start of cells, initializing only the header.
+        let lens = [done.record.len(), 0, sec2.bytes().len(), sec3.bytes().len(), sec4.len(), sec5.bytes().len(), sec6.len(), 0];
+        places = blaze_cli_records::sections::layout(lens)
+            .ok_or_else(|| unwritten("payload", "section lengths overflow".into()))?;
+        let [_, _, _, _, _, _, _, (sec7_start, _)] = places;
+        let mut total_len = sec7_start;
         if has_surface {
-            let sec7_est = (sec2.len().saturating_add(sec3.len()) / 4).saturating_add(4096);
+            let sec7_est = (sec2.bytes().len().saturating_add(sec3.bytes().len()) / 4).saturating_add(4096);
             total_len = total_len.checked_add(sec7_est).filter(|&end| end <= (usize::MAX >> 1))
                 .ok_or_else(|| unwritten("payload", "cell table reservation overflow".into()))?;
         }
         let mut payload = blaze_own::Vec::with_capacity_in(total_len, Global);
         payload.resize(sections::HEAD, 0);
-        append_section(&mut payload, &mut places, 0, &done.record);
-        append_section(&mut payload, &mut places, 1, &[]);
-        append_section(&mut payload, &mut places, 2, sec2.as_slice());
-        drop(sec2);
-        append_section(&mut payload, &mut places, 3, sec3.as_slice());
-        drop(sec3);
-        append_section(&mut payload, &mut places, 4, sec4.as_slice());
-        drop(sec4);
-        append_section(&mut payload, &mut places, 5, sec5.as_slice());
-        drop(sec5);
-        append_section(&mut payload, &mut places, 6, sec6.as_slice());
-        drop(sec6);
-
-        // Section 7 (`cells`) reads Sections 2, 3, and 5 directly out of `payload` and streams
-        // straight from scratch into `payload` without allocating an extra `kept` buffer.
-        if has_surface {
-            metered.with_scratch(|scratch| {
-                let bytes = {
-                    let names_bytes = section_slice(&payload, &places, 2);
-                    let items_bytes = section_slice(&payload, &places, 3);
-                    let expansions_bytes = section_slice(&payload, &places, 5);
-                    let wholes = [
-                        (blaze_scope::names_cells::Section::Names, names_bytes),
-                        (blaze_scope::names_cells::Section::Items, items_bytes),
-                        (blaze_scope::names_cells::Section::Expansions, expansions_bytes),
-                    ];
-                    blaze_scope::names_cells::crate_table(done.names, names_bytes, items_bytes, &wholes, scratch)
-                        .map_err(|error| unwritten("cell table", blaze_own::text::format(scratch.alloc(), core::format_args!("{error:?}")).as_str().into()))?
-                };
-                let at = sections::next_section(&payload);
-                let final_len = at.checked_add(bytes.len()).filter(|&end| end <= (usize::MAX >> 1))
-                    .ok_or_else(|| unwritten("payload", "cell table length overflow".into()))?;
-                if final_len > payload.capacity() {
-                    payload.reserve_exact(final_len - payload.len());
-                }
-                append_section(&mut payload, &mut places, 7, &bytes);
-                Ok(())
-            })?;
-        } else {
-            append_section(&mut payload, &mut places, 7, &[]);
-        }
-        (payload, unresolved_count, tests_refused, test_marks, extras, expansions_out, names_out, items_out)
+        let pending = Some((sec2, sec3, sec4, sec5, sec6));
+        (payload, unresolved_count, tests_refused, test_marks, extras, expansions_out, names_out, items_out, pending)
     } else {
         let unresolved_count = u32::try_from(done.names.notes.len())
             .unwrap_or(u32::MAX)
@@ -1565,7 +1549,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 .map_err(|error| unwritten("names", std::format!("{error:?}")))?;
             let digest = ContentId::of(NAMES_OUT_DOMAIN, &bytes);
             append_section(&mut payload, &mut places, 2, &bytes);
-            Ok(digest)
+            Ok::<_, Unwritten>(digest)
         })?;
         // Section 3: Items.
         let items_out = metered.with_scratch(|scratch| {
@@ -1573,7 +1557,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 .map_err(|error| unwritten("items", std::format!("{error:?}")))?;
             let digest = ContentId::of(ITEMS_OUT_DOMAIN, &bytes);
             append_section(&mut payload, &mut places, 3, &bytes);
-            Ok(digest)
+            Ok::<_, Unwritten>(digest)
         })?;
         // Section 4: Tests.
         let (tests_refused, test_marks) = metered.with_scratch(|scratch| {
@@ -1581,9 +1565,10 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             append_section(&mut payload, &mut places, 4, bytes.as_slice());
             (refused, marks)
         });
-        // Section 5: Expansions.
-        let (dir_bytes, extras, expansions_out) = encode_expansions_section(cx, workers, done.names, crate_name, metered, kept)?;
-        append_section(&mut payload, &mut places, 5, dir_bytes.as_slice());
+        // Section 5: Expansions. As with names and items, hash the final payload
+        // slice below, so the serial encoder needs no owned proof.
+        let (dir_bytes, extras, expansions_out) = encode_expansions_section(false, cx, workers, done.names, crate_name, metered, kept)?;
+        append_section(&mut payload, &mut places, 5, dir_bytes.bytes());
         drop(dir_bytes);
         // Section 6: Link table.
         metered.with_scratch(|scratch| {
@@ -1592,35 +1577,61 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             append_section(&mut payload, &mut places, 6, &links);
             Ok(())
         })?;
-        // Section 7: Cell table.
-        if has_surface {
-            metered.with_scratch(|scratch| {
-                let bytes = {
-                    let names_bytes = section_slice(&payload, &places, 2);
-                    let items_bytes = section_slice(&payload, &places, 3);
-                    let expansions_bytes = section_slice(&payload, &places, 5);
-                    let wholes = [
-                        (blaze_scope::names_cells::Section::Names, names_bytes),
-                        (blaze_scope::names_cells::Section::Items, items_bytes),
-                        (blaze_scope::names_cells::Section::Expansions, expansions_bytes),
-                    ];
-                    blaze_scope::names_cells::crate_table(done.names, names_bytes, items_bytes, &wholes, scratch)
-                        .map_err(|error| unwritten("cell table", blaze_own::text::format(scratch.alloc(), core::format_args!("{error:?}")).as_str().into()))?
-                };
-                let at = sections::next_section(&payload);
-                let final_len = at.checked_add(bytes.len()).filter(|&end| end <= (usize::MAX >> 1))
-                    .ok_or_else(|| unwritten("payload", "cell table length overflow".into()))?;
-                if final_len > payload.capacity() {
-                    payload.reserve_exact(final_len - payload.len());
+        (payload, unresolved_count, tests_refused, test_marks, extras, expansions_out, names_out, items_out, None)
+    };
+    metered.with_scratch(|scratch| {
+        let bytes = {
+            let cell_error = |error| unwritten("cell table", blaze_own::text::format(scratch.alloc(), core::format_args!("{error:?}")).as_str().into());
+            let invalid = || unwritten("payload", "invalid section layout".into());
+            let proofs = if let Some((sec2, sec3, sec4, sec5, sec6)) = pending {
+                let mut dst = VerifiedAppend::new(&mut payload);
+                let p0 = dst.push_aligned(sections::ALIGN, &done.record).map_err(cell_error)?;
+                let p1 = dst.push_aligned(sections::ALIGN, &[]).map_err(cell_error)?;
+                let (p2, names) = sec2.append(&mut dst).map_err(cell_error)?;
+                let (p3, items) = sec3.append(&mut dst).map_err(cell_error)?;
+                let p4 = dst.push_aligned(sections::ALIGN, &sec4).map_err(cell_error)?;
+                drop(sec4);
+                let (p5, expansions) = sec5.append(&mut dst).map_err(cell_error)?;
+                let p6 = dst.push_aligned(sections::ALIGN, &sec6).map_err(cell_error)?;
+                drop(sec6);
+                let p7 = dst.push_aligned(sections::ALIGN, &[]).map_err(cell_error)?;
+                if places != [p0, p1, p2, p3, p4, p5, p6, p7] {
+                    return Err(invalid());
                 }
-                append_section(&mut payload, &mut places, 7, &bytes);
-                Ok(())
-            })?;
+                let verified = dst.finish();
+                (names.and_then(|s| verified.get(s)), items.and_then(|s| verified.get(s)), expansions.and_then(|s| verified.get(s)))
+            } else if has_surface {
+                (
+                    Some(VerifiedWhole::compute(Section::Names, section_slice(&payload, &places, 2).ok_or_else(invalid)?)),
+                    Some(VerifiedWhole::compute(Section::Items, section_slice(&payload, &places, 3).ok_or_else(invalid)?)),
+                    Some(VerifiedWhole::compute(Section::Expansions, section_slice(&payload, &places, 5).ok_or_else(invalid)?)),
+                )
+            } else {
+                (None, None, None)
+            };
+            if has_surface {
+                let (Some(names), Some(items), Some(expansions)) = proofs else {
+                    return Err(unwritten("cell table", "missing verified sections".into()));
+                };
+                Some(blaze_scope::names_cells::crate_table_with_wholes(done.names, names, items, Some(expansions), scratch)
+                    .map_err(cell_error)?)
+            } else {
+                None
+            }
+        };
+        if let Some(bytes) = bytes {
+            let at = sections::next_section(&payload);
+            let final_len = at.checked_add(bytes.len()).filter(|&end| end <= (usize::MAX >> 1))
+                .ok_or_else(|| unwritten("payload", "cell table length overflow".into()))?;
+            if final_len > payload.capacity() {
+                payload.reserve_exact(final_len - payload.len());
+            }
+            append_section(&mut payload, &mut places, 7, &bytes);
         } else {
             append_section(&mut payload, &mut places, 7, &[]);
         }
-        (payload, unresolved_count, tests_refused, test_marks, extras, expansions_out, names_out, items_out)
-    };
+        Ok::<(), Unwritten>(())
+    })?;
     metered.trim_scratch();
     if let Some(head) = payload.get_mut(..sections::HEAD) {
         if let Some(dst) = head.get_mut(0..4) {
@@ -1646,7 +1657,8 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         }
     }
     #[cfg(test)]
-    sections::watch_tests(crate_name, &payload, section_slice(&payload, &places, 4));
+    sections::watch_tests(crate_name, &payload, section_slice(&payload, &places, 4)
+        .ok_or_else(|| unwritten("payload", "invalid tests section".into()))?);
     Ok(ScopeRecord { payload, findings, unresolved, tests_refused: tests_refused.map(|s| s.as_str().into()), test_marks, expansions: extras, expansions_out, names_out, items_out })
 }
 

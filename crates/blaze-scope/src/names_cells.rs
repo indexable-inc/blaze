@@ -35,8 +35,8 @@
 //!
 //! WHO WRITES AND WHO READS. [`table`] writes a crate's cell table from its names record:
 //! sorted (key, digest) rows, [`TABLE_ROW`] bytes each, every cell a walk can name that holds
-//! something. [`seen_in`] is the lookup a reader's part is decided by: one binary search of the
-//! table, `None` for a cell absent. [`Logged`] is the walk's world wrapped at the one seam
+//! something. [`seen_in`] checks the table before searching. [`VerifiedFlatTable::seen`] reuses
+//! that check for repeated searches. [`Logged`] is the walk's world wrapped at the one seam
 //! (rule 78, names/seam.rs): every `scope`, `get`, `chain`, flag, root and variant read logs its
 //! cell, so what a walk consulted is complete by construction (rule 21): a read the seam does
 //! not see cannot reach the walk. The reader never logs a digest: its digest is decided from
@@ -643,7 +643,30 @@ fn take_ordinals(list: &[ItemKey], cursor: &mut usize, key: ItemKey) -> core::op
 
 /// What `Whole(section)` holds: the digest of the section's bytes as the record holds them.
 pub fn whole_digest(section: Section, bytes: &[u8]) -> ContentId {
-    norm_digest(Hasher::of(&DIGESTS).update(&[8, section.byte()]).part(bytes).finish())
+    norm_digest(section_digest(section, bytes))
+}
+
+// Observe the shared hash operation independently of PublishStats. Each test
+// measures a difference so concurrent tests and nested measurements stay isolated.
+#[cfg(test)]
+std::thread_local! {
+    static SECTION_HASH_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_section_hashes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    SECTION_HASH_CALLS.with(|calls| {
+        let before = calls.get();
+        let result = run();
+        (result, calls.get() - before)
+    })
+}
+
+// Keep all 256 bits until projection into a table row.
+fn section_digest(section: Section, bytes: &[u8]) -> ContentId {
+    #[cfg(test)]
+    SECTION_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
+    Hasher::of(&DIGESTS).update(&[8, section.byte()]).part(bytes).finish()
 }
 
 fn binding_digest(binding: Binding) -> ContentId {
@@ -847,6 +870,17 @@ fn textual_cell_digest(view: ScopeView<'_>) -> ContentId {
 /// Why a cell table was not written or a lookup refused.
 #[derive(Debug)]
 pub enum CellsError {
+    MissingExpansionDirectory,
+    /// The root indexes another directory's node and child pools.
+    ForeignRoot,
+    /// The base was not published from the supplied previous records.
+    SnapshotMismatch,
+    /// The proof names another section or the destination has the wrong length.
+    WholeMismatch,
+    /// Section alignment is unsupported or the padded range exceeds a slice.
+    InvalidSectionLayout { align: usize, offset: usize, len: usize },
+    /// All process-local directory identities have been issued.
+    DirectoryIdsExhausted,
     /// Two cells of one crate under one key (rule 21): a collision of 128 bits, refused.
     TwoUnderOneKey { key: [u8; 16] },
     /// A table's bytes are not whole rows in increasing key order.
@@ -870,6 +904,681 @@ pub enum CellsError {
 /// row of a crate several times `core`'s size (rule 18: every table has a cap).
 pub const MAX_ROWS: usize = 1 << 24;
 
+type NodeId = u32;
+
+#[derive(Clone, Copy)]
+enum CellNode {
+    Leaf { key: [u8; 16], digest: [u8; 16] },
+    Branch { mask: u16, depth: u8, prefix: [u8; 16], children_start: u32 },
+}
+
+/// A snapshot in its originating directory. Appends never invalidate older roots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryRoot {
+    directory_id: usize,
+    node: Option<NodeId>,
+    rows: u32,
+    generation: u64,
+    snapshot_fingerprint: Option<ContentId>,
+}
+
+impl DirectoryRoot {
+    pub fn rows(self) -> u32 {
+        self.rows
+    }
+
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellOp {
+    Set([u8; 16]),
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellDelta {
+    pub key: [u8; 16],
+    pub op: CellOp,
+}
+
+impl From<([u8; 16], [u8; 16])> for CellDelta {
+    fn from((key, digest): ([u8; 16], [u8; 16])) -> Self {
+        Self { key, op: CellOp::Set(digest) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PublishStats {
+    pub nodes_written: usize,
+    pub leaves_written: usize,
+    pub branches_written: usize,
+    /// Full section byte walks performed during this publication, excluding carried digests.
+    pub sections_hashed: usize,
+    pub cells_set: usize,
+    pub cells_removed: usize,
+    pub unchanged_skips: usize,
+    pub total_rows: usize,
+}
+
+static NEXT_DIRECTORY_ID: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+
+/// Nodes and their packed, ascending child lists are immutable after publication.
+pub struct CellDirectory<'a> {
+    id: usize,
+    nodes: GuardedVec<'a, CellNode>,
+    children: GuardedVec<'a, NodeId>,
+    current_root: DirectoryRoot,
+    last_generation: u64,
+}
+
+fn nibble(key: [u8; 16], depth: u8) -> u8 {
+    let byte = key[usize::from(depth / 2)];
+    if depth % 2 == 0 { byte >> 4 } else { byte & 15 }
+}
+
+fn prefix_at(key: [u8; 16], depth: u8) -> [u8; 16] {
+    let mut prefix = [0; 16];
+    let end = usize::from(depth / 2);
+    prefix[..end].copy_from_slice(&key[..end]);
+    if depth % 2 != 0 {
+        prefix[end] = key[end] & 0xf0;
+    }
+    prefix
+}
+
+fn pool_index(len: usize) -> Result<u32, CellsError> {
+    u32::try_from(len).map_err(|_| CellsError::TooManyRows { rows: len })
+}
+
+// Each swap finalizes one slot in its destination bucket. Only 16 endpoints
+// live across recursion, independent of batch size.
+fn distribute<T: Copy + Into<CellDelta>>(batch: &mut [T], depth: u8) -> [usize; 16] {
+    let bucket = |entry: T| {
+        let delta: CellDelta = entry.into();
+        usize::from(nibble(delta.key, depth))
+    };
+    let mut ends = [0usize; 16];
+    for &entry in batch.iter() {
+        ends[bucket(entry)] += 1;
+    }
+    let mut next = [0usize; 16];
+    for i in 1..16 {
+        next[i] = ends[i - 1];
+        ends[i] += next[i];
+    }
+    for i in 0..16 {
+        while next[i] < ends[i] {
+            let destination = bucket(batch[next[i]]);
+            batch.swap(next[i], next[destination]);
+            next[destination] += 1;
+        }
+    }
+    ends
+}
+
+impl<'a> CellDirectory<'a> {
+    pub fn new(alloc: Alloc<'a>) -> Result<Self, CellsError> {
+        use core::sync::atomic::Ordering::Relaxed;
+
+        // A root can outlive its pool. Never recycle an ID, even on 32-bit targets.
+        let id = NEXT_DIRECTORY_ID.fetch_update(Relaxed, Relaxed, |next| next.checked_add(1))
+            .map_err(|_| CellsError::DirectoryIdsExhausted)?;
+        Ok(Self {
+            id,
+            nodes: GuardedVec::new_in(alloc),
+            children: GuardedVec::new_in(alloc),
+            last_generation: 0,
+            current_root: DirectoryRoot { directory_id: id, node: None, rows: 0, generation: 0, snapshot_fingerprint: None },
+        })
+    }
+
+    fn check_root(&self, root: DirectoryRoot) -> Result<(), CellsError> {
+        if root.directory_id != self.id {
+            return Err(CellsError::ForeignRoot);
+        }
+        Ok(())
+    }
+
+    pub fn current_root(&self) -> DirectoryRoot {
+        self.current_root
+    }
+
+    pub fn pool_lengths(&self) -> (usize, usize) {
+        (self.nodes.len(), self.children.len())
+    }
+
+    pub fn build_from_rows(rows: &[CellRow], alloc: Alloc<'a>) -> Result<Self, CellsError> {
+        if rows.len() > MAX_ROWS {
+            return Err(CellsError::TooManyRows { rows: rows.len() });
+        }
+        let mut copy = GuardedVec::from_slice_in(rows, alloc);
+        Self::build_from_mut_rows(&mut copy, alloc)
+    }
+
+    fn build_from_mut_rows(rows: &mut [CellRow], alloc: Alloc<'a>) -> Result<Self, CellsError> {
+        Self::seed(rows, alloc).map(|(directory, _)| directory)
+    }
+
+    fn seed(rows: &mut [CellRow], alloc: Alloc<'a>) -> Result<(Self, PublishStats), CellsError> {
+        if rows.len() > MAX_ROWS {
+            return Err(CellsError::TooManyRows { rows: rows.len() });
+        }
+        let mut directory = Self::new(alloc)?;
+        directory.nodes.reserve(rows.len());
+        directory.children.reserve(rows.len());
+        let (root, stats) = directory.publish_batch(directory.current_root, rows)?;
+        directory.current_root = root;
+        Ok((directory, stats))
+    }
+
+    fn node(&self, id: NodeId) -> Result<CellNode, CellsError> {
+        self.nodes.get(idx(id)).copied().ok_or(CellsError::NotATable { at: idx(id) })
+    }
+
+    fn child_slice(&self, children_start: u32, mask: u16) -> Result<&[NodeId], CellsError> {
+        let start = idx(children_start);
+        self.children.get(start..start.saturating_add(idx(mask.count_ones())))
+            .ok_or(CellsError::NotATable { at: start })
+    }
+
+    pub fn get(&self, key: [u8; 16]) -> Option<ContentId> {
+        self.lookup(self.current_root.node?, key)
+    }
+
+    pub fn get_at(&self, root: DirectoryRoot, key: [u8; 16]) -> Result<Option<ContentId>, CellsError> {
+        self.check_root(root)?;
+        Ok(root.node.and_then(|id| self.lookup(id, key)))
+    }
+
+    fn lookup(&self, mut id: NodeId, key: [u8; 16]) -> Option<ContentId> {
+        loop {
+            match *self.nodes.get(idx(id))? {
+                CellNode::Leaf { key: found, digest } => return (found == key).then(|| expand_digest(digest)),
+                CellNode::Branch { mask, depth, prefix, children_start } => {
+                    let bit = 1u16 << nibble(key, depth);
+                    if mask & bit == 0 || prefix_at(key, depth) != prefix {
+                        return None;
+                    }
+                    id = *self.children.get(idx(children_start) + idx((mask & (bit - 1)).count_ones()))?;
+                }
+            }
+        }
+    }
+
+    pub fn publish_deltas(&mut self, deltas: &[CellDelta]) -> Result<PublishStats, CellsError> {
+        let (root, stats) = self.publish_deltas_from(self.current_root, deltas)?;
+        self.current_root = root;
+        Ok(stats)
+    }
+
+    /// Create an unstamped branch, leaving the current root untouched.
+    pub fn publish_deltas_from(&mut self, base: DirectoryRoot, deltas: &[CellDelta]) -> Result<(DirectoryRoot, PublishStats), CellsError> {
+        self.check_root(base)?;
+        if let [delta] = deltas {
+            return self.publish_batch(base, &mut [*delta]);
+        }
+        let mut batch = GuardedVec::from_slice_in(deltas, self.nodes.allocator());
+        self.publish_batch(base, batch.as_mut_slice())
+    }
+
+    fn publish_batch<T: Copy + Into<CellDelta>>(&mut self, base: DirectoryRoot, batch: &mut [T]) -> Result<(DirectoryRoot, PublishStats), CellsError> {
+        self.check_root(base)?;
+        let (nodes, children) = self.pool_lengths();
+        let mut stats = PublishStats { total_rows: idx(base.rows), ..PublishStats::default() };
+        let result = self.edit(base.node, batch, &mut stats).and_then(|node| {
+            if stats.total_rows > MAX_ROWS {
+                return Err(CellsError::TooManyRows { rows: stats.total_rows });
+            }
+            let generation = self.last_generation.checked_add(1)
+                .ok_or(CellsError::NotATable { at: nodes })?;
+            Ok(DirectoryRoot { directory_id: self.id, node, rows: pool_index(stats.total_rows)?, generation, snapshot_fingerprint: None })
+        });
+        match result {
+            Ok(root) => {
+                stats.nodes_written = self.nodes.len() - nodes;
+                stats.branches_written = stats.nodes_written - stats.leaves_written;
+                self.last_generation = root.generation;
+                Ok((root, stats))
+            }
+            Err(error) => {
+                self.nodes.truncate(nodes);
+                self.children.truncate(children);
+                Err(error)
+            }
+        }
+    }
+
+    fn append_node(&mut self, node: CellNode) -> Result<Option<NodeId>, CellsError> {
+        let id = pool_index(self.nodes.len())?;
+        self.nodes.push(node);
+        Ok(Some(id))
+    }
+
+    // Split the union of one old subtree and the edits at their first
+    // differing nibble. A split above the old branch keeps it in one bucket.
+    fn edit<T: Copy + Into<CellDelta>>(
+        &mut self, old: Option<NodeId>, batch: &mut [T], stats: &mut PublishStats,
+    ) -> Result<Option<NodeId>, CellsError> {
+        let Some(&first) = batch.first() else { return Ok(old) };
+        let first: CellDelta = first.into();
+        let node = old.map(|id| self.node(id)).transpose()?;
+        let (key, limit) = match node {
+            None => (first.key, LEAF_DEPTH),
+            Some(CellNode::Leaf { key, .. }) => (key, LEAF_DEPTH),
+            Some(CellNode::Branch { prefix, depth, .. }) => (prefix, depth),
+        };
+        let mut differences = 0u128;
+        for &entry in batch.iter() {
+            let delta: CellDelta = entry.into();
+            differences |= u128::from_be_bytes(key) ^ u128::from_be_bytes(delta.key);
+        }
+        let common = u8::try_from(differences.leading_zeros() / 4)
+            .map_err(|_| CellsError::NotATable { at: 0 })?;
+        let depth = limit.min(common);
+        if depth == LEAF_DEPTH {
+            if batch.len() != 1 {
+                return Err(CellsError::TwoUnderOneKey { key });
+            }
+            match first.op {
+                CellOp::Remove => {
+                    if old.is_some() {
+                        stats.cells_removed += 1;
+                        stats.total_rows = stats.total_rows.checked_sub(1).ok_or(CellsError::NotATable { at: 0 })?;
+                    } else {
+                        stats.unchanged_skips += 1;
+                    }
+                    return Ok(None);
+                }
+                CellOp::Set(digest) => {
+                    if matches!(node, Some(CellNode::Leaf { digest: prior, .. }) if prior == digest) {
+                        stats.unchanged_skips += 1;
+                        return Ok(old);
+                    }
+                    if old.is_none() {
+                        stats.total_rows += 1;
+                    }
+                    stats.cells_set += 1;
+                    stats.leaves_written += 1;
+                    return self.append_node(CellNode::Leaf { key, digest });
+                }
+            }
+        }
+
+        let mut prior = [None; 16];
+        if depth < limit {
+            prior[usize::from(nibble(key, depth))] = old;
+        } else if let Some(CellNode::Branch { mut mask, children_start, .. }) = node {
+            for &id in self.child_slice(children_start, mask)? {
+                prior[idx(mask.trailing_zeros())] = Some(id);
+                mask &= mask - 1;
+            }
+        }
+        let ends = distribute(batch, depth);
+        let mut start = 0;
+        let mut packed = [0u32; 16];
+        let mut mask = 0u16;
+        let mut changed = false;
+        for (edge, &end) in ends.iter().enumerate() {
+            let child = if start == end {
+                prior[edge]
+            } else {
+                self.edit(prior[edge], &mut batch[start..end], stats)?
+            };
+            changed |= child != prior[edge];
+            if let Some(id) = child {
+                packed[idx(mask.count_ones())] = id;
+                mask |= 1u16 << edge;
+            }
+            start = end;
+        }
+        if !changed {
+            return Ok(old);
+        }
+        let count = idx(mask.count_ones());
+        if count == 0 {
+            return Ok(None);
+        }
+        if count == 1 {
+            return Ok(Some(packed[0]));
+        }
+        let children_start = pool_index(self.children.len())?;
+        pool_index(self.children.len().saturating_add(count))?;
+        self.children.extend_from_slice(&packed[..count]);
+        self.append_node(CellNode::Branch { mask, depth, prefix: prefix_at(key, depth), children_start })
+    }
+
+    pub fn write_flat_rows<'b>(&self, root: DirectoryRoot, alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, CellsError> {
+        self.check_root(root)?;
+        let mut out = GuardedVec::with_capacity_in(idx(root.rows) * TABLE_ROW, alloc);
+        if let Some(id) = root.node {
+            self.write_subtree(id, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn write_subtree(&self, id: NodeId, out: &mut GuardedVec<'_, u8>) -> Result<(), CellsError> {
+        match self.node(id)? {
+            CellNode::Leaf { key, digest } => {
+                out.extend_from_slice(&key);
+                out.extend_from_slice(&digest);
+            }
+            CellNode::Branch { mask, children_start, .. } => {
+                for &child in self.child_slice(children_start, mask)? {
+                    self.write_subtree(child, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A full section digest and the immutable bytes it authenticates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VerifiedWhole<'a> {
+    section: Section,
+    digest: ContentId,
+    bytes: &'a [u8],
+}
+
+impl<'a> VerifiedWhole<'a> {
+    pub fn compute(section: Section, bytes: &'a [u8]) -> Self {
+        Self { section, digest: section_digest(section, bytes), bytes }
+    }
+
+    pub fn section(self) -> Section {
+        self.section
+    }
+
+    pub fn digest(self) -> ContentId {
+        self.digest
+    }
+
+    pub fn cell_digest(self) -> [u8; 16] {
+        cell_digest(self.digest)
+    }
+
+    pub fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
+// AsRef alone permits a different slice on every call. Only these buffers can
+// transfer their digest without rehashing. The private module seals the trait.
+mod stable {
+    pub trait Bytes: AsRef<[u8]> {}
+
+    impl<A: core::alloc::Allocator> Bytes for blaze_own::Vec<u8, A> {}
+    impl<A: core::alloc::Allocator> Bytes for blaze_own::Box<[u8], A> {}
+    impl<const N: usize> Bytes for [u8; N] {}
+    impl<const N: usize> Bytes for &[u8; N] {}
+    impl Bytes for &[u8] {}
+}
+
+/// A worker's owned section. Construction requires a sealed stable buffer so
+/// `digest()` and `as_bytes()` always describe the exact same bytes.
+pub struct VerifiedOwned<B> {
+    section: Section,
+    digest: ContentId,
+    buf: B,
+}
+
+impl<B: stable::Bytes> VerifiedOwned<B> {
+    pub fn compute(section: Section, buf: B) -> Self {
+        Self { section, digest: section_digest(section, buf.as_ref()), buf }
+    }
+
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
+    pub fn digest(&self) -> ContentId {
+        self.digest
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.buf.as_ref()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_bytes().is_empty()
+    }
+
+    pub fn into_inner(self) -> B {
+        self.buf
+    }
+
+    pub fn copy_into<'d>(self, dst: &'d mut [u8]) -> Result<VerifiedWhole<'d>, CellsError> {
+        let src = self.buf.as_ref();
+        if dst.len() != src.len() {
+            return Err(CellsError::WholeMismatch);
+        }
+        dst.copy_from_slice(src);
+        drop(self.buf);
+        Ok(VerifiedWhole { section: self.section, digest: self.digest, bytes: &*dst })
+    }
+}
+
+/// A selector, never a source of digest or offset authority.
+#[derive(Clone, Copy)]
+pub struct VerifiedSlot(Section);
+
+impl VerifiedSlot {
+    fn index(self) -> usize {
+        match self.0 {
+            Section::Names => 0,
+            Section::Items => 1,
+            Section::Expansions => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Appended {
+    digest: ContentId,
+    start: usize,
+    len: usize,
+}
+
+/// Keep offsets across reallocations. Only finishing can lend the copied bytes.
+pub struct VerifiedAppend<'p, A: core::alloc::Allocator> {
+    dst: &'p mut blaze_own::Vec<u8, A>,
+    slots: [Option<Appended>; 3],
+}
+
+impl<'p, A: core::alloc::Allocator> VerifiedAppend<'p, A> {
+    pub fn new(dst: &'p mut blaze_own::Vec<u8, A>) -> Self {
+        Self { dst, slots: [None; 3] }
+    }
+
+    pub fn push_aligned(&mut self, align: usize, slice: &[u8]) -> Result<(usize, usize), CellsError> {
+        let offset = self.dst.len();
+        let len = slice.len();
+        let invalid = CellsError::InvalidSectionLayout { align, offset, len };
+        if !align.is_power_of_two() || align > 16 {
+            return Err(invalid);
+        }
+        let mask = align - 1;
+        // Both offset and len are slice lengths, at most isize::MAX.
+        let start = (offset + mask) & !mask;
+        if start > (usize::MAX >> 1) - len {
+            return Err(invalid);
+        }
+        self.dst.resize(start, 0);
+        self.dst.extend_from_slice(slice);
+        Ok((start, len))
+    }
+
+    pub fn push_verified<B: stable::Bytes>(
+        &mut self,
+        align: usize,
+        owned: VerifiedOwned<B>,
+    ) -> Result<(usize, usize, VerifiedSlot), CellsError> {
+        let slot = VerifiedSlot(owned.section());
+        let digest = owned.digest();
+        if !matches!(self.slots.get(slot.index()), Some(None)) {
+            return Err(CellsError::WholeMismatch);
+        }
+        let (start, len) = self.push_aligned(align, owned.as_bytes())?;
+        drop(owned);
+        *self.slots.get_mut(slot.index()).ok_or(CellsError::WholeMismatch)? = Some(Appended { digest, start, len });
+        Ok((start, len, slot))
+    }
+
+    pub fn finish(self) -> VerifiedSections<'p> {
+        VerifiedSections { bytes: self.dst.as_slice(), slots: self.slots }
+    }
+}
+
+/// Immutable payload and the ranges copied from stable, authenticated inputs.
+pub struct VerifiedSections<'p> {
+    bytes: &'p [u8],
+    slots: [Option<Appended>; 3],
+}
+
+impl<'p> VerifiedSections<'p> {
+    pub fn get(&self, slot: VerifiedSlot) -> Option<VerifiedWhole<'p>> {
+        let &Appended { digest, start, len } = self.slots.get(slot.index())?.as_ref()?;
+        let bytes = self.bytes.get(start..start.checked_add(len)?)?;
+        Some(VerifiedWhole { section: slot.0, digest, bytes })
+    }
+}
+
+/// Record and whole cell opened together from one immutable input.
+pub struct VerifiedNames<'m> {
+    record: NamesRecord<'m>,
+    whole: VerifiedWhole<'m>,
+}
+
+impl<'m> VerifiedNames<'m> {
+    pub fn from_whole<'b, 'r>(whole: VerifiedWhole<'m>, bump: Bump<'b>) -> Result<VerifiedNames<'r>, CellsError>
+    where
+        'm: 'r,
+        'b: 'r,
+    {
+        if whole.section() != Section::Names {
+            return Err(CellsError::WholeMismatch);
+        }
+        let bytes = aligned_ref(whole.bytes(), bump);
+        let record = NamesRecord::open(Verified::check(bytes).map_err(CellsError::Names)?);
+        Ok(VerifiedNames { record, whole })
+    }
+
+    pub fn open(bytes: &'m [u8]) -> Result<Self, CellsError> {
+        let record = NamesRecord::open(Verified::check(bytes).map_err(CellsError::Names)?);
+        Ok(Self { record, whole: VerifiedWhole::compute(Section::Names, bytes) })
+    }
+
+    pub fn record(&self) -> &NamesRecord<'m> {
+        &self.record
+    }
+}
+
+pub struct VerifiedItems<'a> {
+    record: ItemsRecord<'a>,
+    whole: VerifiedWhole<'a>,
+}
+
+impl<'a> VerifiedItems<'a> {
+    pub fn from_whole(whole: VerifiedWhole<'a>, bump: Bump<'a>) -> Result<Self, CellsError> {
+        if whole.section() != Section::Items {
+            return Err(CellsError::WholeMismatch);
+        }
+        let record = ItemsRecord::open(aligned_ref(whole.bytes(), bump), bump.alloc()).map_err(CellsError::Items)?;
+        Ok(Self { record, whole })
+    }
+
+    pub fn from_whole_solved<'n: 'a>(whole: VerifiedWhole<'a>, names: &CrateNames<'n>, bump: Bump<'a>) -> Result<Self, CellsError> {
+        let mut items = Self::from_whole(whole, bump)?;
+        items.record.use_solved_texts(names, bump);
+        Ok(items)
+    }
+
+    pub fn open(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Self, CellsError> {
+        let record = ItemsRecord::open(bytes, alloc).map_err(CellsError::Items)?;
+        Ok(Self { record, whole: VerifiedWhole::compute(Section::Items, bytes) })
+    }
+
+    pub fn open_with_files(
+        bytes: &'a [u8],
+        alloc: Alloc<'a>,
+        source: impl Fn(u32, crate::package_path::PackagePath<'a>, ContentId, blaze_surface::Edition, Option<edition::BlazeEdition>)
+            -> Result<Option<crate::items_record::CurrentFile<'a>>, ItemsRecordError> + 'a,
+    ) -> Result<Self, CellsError> {
+        let record = ItemsRecord::open_with_files(bytes, alloc, source).map_err(CellsError::Items)?;
+        Ok(Self { record, whole: VerifiedWhole::compute(Section::Items, bytes) })
+    }
+
+    pub fn record(&self) -> &ItemsRecord<'a> {
+        &self.record
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct VerifiedExpansions<'a> {
+    directory: Directory<'a>,
+    whole: VerifiedWhole<'a>,
+}
+
+impl<'a> VerifiedExpansions<'a> {
+    pub fn open(bytes: &'a [u8]) -> Result<Self, CellsError> {
+        Self::from_whole(VerifiedWhole::compute(Section::Expansions, bytes))
+    }
+
+    pub fn from_whole(whole: VerifiedWhole<'a>) -> Result<Self, CellsError> {
+        if whole.section() != Section::Expansions {
+            return Err(CellsError::WholeMismatch);
+        }
+        let directory = Directory::open(whole.bytes()).map_err(CellsError::Expansions)?;
+        Ok(Self { directory, whole })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SectionHashes<'a> {
+    names: Option<VerifiedWhole<'a>>,
+    items: Option<VerifiedWhole<'a>>,
+    expansions: Option<VerifiedExpansions<'a>>,
+}
+
+type CellRow = ([u8; 16], [u8; 16]);
+
+impl<'a> SectionHashes<'a> {
+    fn collect(krate: [u8; 8], sources: &[(Section, &'a [u8])]) -> Result<(Self, usize), CellsError> {
+        let mut out = Self::default();
+        let mut hashed = 0;
+        for &(section, bytes) in sources {
+            let whole = VerifiedWhole::compute(section, bytes);
+            hashed += 1;
+            let duplicated = match section {
+                Section::Names => out.names.replace(whole).is_some(),
+                Section::Items => out.items.replace(whole).is_some(),
+                Section::Expansions => out.expansions.replace(VerifiedExpansions::from_whole(whole)?).is_some(),
+            };
+            if duplicated {
+                return Err(CellsError::TwoUnderOneKey { key: NameCell::Whole { krate, section }.key() });
+            }
+        }
+        Ok((out, hashed))
+    }
+
+    fn expansion_whole(&self) -> Option<VerifiedWhole<'a>> {
+        self.expansions.map(|proof| proof.whole)
+    }
+
+    fn rows(&self, krate: [u8; 8], rows: &mut GuardedVec<'_, CellRow>) {
+        for whole in [self.names, self.items, self.expansion_whole()].into_iter().flatten() {
+            rows.push((NameCell::Whole { krate, section: whole.section() }.key(), whole.cell_digest()));
+        }
+    }
+}
+
 /// The cell table of a crate just solved, from the two records written of it: what the crate's
 /// `CrateScope` record files beside them (blaze-cli names.rs). Item texts are read from the
 /// solve's own files and expansions; each of `wholes` is a [`NameCell::Whole`].
@@ -882,13 +1591,34 @@ where
     let record = NamesRecord::open(Verified::check(aligned_ref(names_record, bump)).map_err(CellsError::Names)?);
     let mut items = ItemsRecord::open(aligned_ref(items_record, bump), alloc).map_err(CellsError::Items)?;
     items.use_solved_texts(names, bump);
-    let read = |of: TextOf<'_>| -> Option<&'i str> {
-        match of {
-            TextOf::File { index, .. } => names.files.get(idx(index)).map(|file| file.text),
-            TextOf::Expansion { call } => names.expansions.get(&call).and_then(|expansion| expansion.made).map(|made| made.text),
-        }
-    };
+    let read = |of: TextOf<'_>| -> Option<&'i str> { solved_text(names, of) };
     table(&record, Some((&items, &read)), wholes, alloc)
+}
+
+fn solved_text<'n>(names: &CrateNames<'n>, of: TextOf<'_>) -> Option<&'n str> {
+    match of {
+        TextOf::File { index, .. } => names.files.get(idx(index)).map(|file| file.text),
+        TextOf::Expansion { call } => names.expansions.get(&call).and_then(|expansion| expansion.made).map(|made| made.text),
+    }
+}
+
+/// Open records exclusively from the bytes carried by the worker proofs.
+pub fn crate_table_with_wholes<'n, 'i, 'b>(
+    names: &CrateNames<'n>,
+    names_whole: VerifiedWhole<'_>,
+    items_whole: VerifiedWhole<'i>,
+    expansions_whole: Option<VerifiedWhole<'_>>,
+    bump: Bump<'b>,
+) -> Result<GuardedVec<'b, u8>, CellsError>
+where
+    'n: 'i,
+    'b: 'i,
+{
+    let record = VerifiedNames::from_whole(names_whole, bump)?;
+    let items = VerifiedItems::from_whole_solved(items_whole, names, bump)?;
+    let expansions = expansions_whole.map(VerifiedExpansions::from_whole).transpose()?;
+    let read = |of: TextOf<'_>| -> Option<&'i str> { solved_text(names, of) };
+    table_with_wholes(&record, Some((&items, &read)), expansions.as_ref(), bump.alloc())
 }
 
 /// The cell table of `record`'s crate: every cell with something in it, sorted by key, as
@@ -896,200 +1626,577 @@ where
 /// every owner's members, every expansion); each of `wholes` is a [`NameCell::Whole`] over
 /// those bytes.
 pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>, wholes: &[(Section, &[u8])], alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, CellsError> {
-    // The estimate can overcount shared keys. Bound the reservation, leaving
-    // the actual row count to encode_rows.
-    let est = wholes.len()
-        .saturating_add(record.modules().len().saturating_mul(4))
-        .saturating_add(record.enums().len())
-        .saturating_add(1)
-        .saturating_add(items.map_or(0, |(it, _)| {
-            it.items().saturating_mul(3)
-                .saturating_add(it.modules().saturating_mul(2))
-                .saturating_add(it.expansions())
-                .saturating_add(it.owned_members())
-                .saturating_add(it.variant_rows())
-        }))
-        .min(MAX_ROWS);
-    let mut rows = GuardedVec::with_capacity_in(est, alloc);
-    let krate = record.key().prefix();
-    for (section, bytes) in wholes {
-        rows.push((NameCell::Whole { krate, section: *section }.key(), cell_digest(whole_digest(*section, bytes))));
+    let (directory, _) = CellDirectory::from_raw_table(record, items, wholes, alloc)?;
+    directory.write_flat_rows(directory.current_root(), alloc)
+}
+
+pub fn table_with_wholes<'i, 'b>(
+    names: &VerifiedNames<'_>,
+    items: Option<(&VerifiedItems<'i>, ReadText<'_, 'i>)>,
+    expansions: Option<&VerifiedExpansions<'_>>,
+    alloc: Alloc<'b>,
+) -> Result<GuardedVec<'b, u8>, CellsError> {
+    let directory = table_directory_with_wholes(names, items, expansions, alloc)?;
+    directory.write_flat_rows(directory.current_root(), alloc)
+}
+
+pub fn table_directory_with_wholes<'i, 'b>(
+    names: &VerifiedNames<'_>,
+    items: Option<(&VerifiedItems<'i>, ReadText<'_, 'i>)>,
+    expansions: Option<&VerifiedExpansions<'_>>,
+    alloc: Alloc<'b>,
+) -> Result<CellDirectory<'b>, CellsError> {
+    let snapshot = DirtySnapshot::verified(names, items, expansions)?;
+    CellDirectory::from_snapshot(&snapshot, alloc).map(|(directory, _)| directory)
+}
+
+impl<'b> CellDirectory<'b> {
+    /// Raw whole cells are hashed here. The resulting root has no verified snapshot.
+    pub fn from_raw_table<'i>(
+        record: &NamesRecord<'_>,
+        items: Option<(&ItemsRecord<'i>, ReadText<'_, 'i>)>,
+        wholes: &[(Section, &[u8])],
+        alloc: Alloc<'b>,
+    ) -> Result<(Self, PublishStats), CellsError> {
+        let (hashes, count) = SectionHashes::collect(record.key().prefix(), wholes)?;
+        let items = items.map(|(record, read)| (record, TableText::Raw(read)));
+        let (directory, mut stats) = TableRecords { record, items, hashes }.build(alloc)?;
+        stats.sections_hashed = count;
+        Ok((directory, stats))
     }
-    if let Some((items, read)) = items {
-        // Keep each table's keys once, in order, for both the item join and Beginning.
-        let mut item_keys = GuardedVec::with_capacity_in(items.items(), alloc);
-        let mut module_keys = GuardedVec::with_capacity_in(items.modules(), alloc);
-        let mut variant_keys = GuardedVec::with_capacity_in(items.variant_rows(), alloc);
-        let mut owner = 0;
-        for i in 0..items.items() {
-            if let Some(row) = items.item_at(i).map_err(CellsError::Items)? {
-                item_keys.push(row.key);
-                if let Some(members) = items.members_for_item(&mut owner, row.key).map_err(CellsError::Items)? {
-                    let digest = members_digest(items, members, read).map_err(CellsError::Items)?;
-                    rows.push((NameCell::Members { owner: row.key }.key(), cell_digest(digest)));
+
+    /// Seed a directory using only previously verified section digests.
+    pub fn from_snapshot(snapshot: &DirtySnapshot<'_, '_, '_>, alloc: Alloc<'b>) -> Result<(Self, PublishStats), CellsError> {
+        let (mut directory, stats) = snapshot.records.build(alloc)?;
+        directory.current_root.snapshot_fingerprint = Some(snapshot.fingerprint());
+        Ok((directory, stats))
+    }
+}
+
+impl TableRecords<'_, '_, '_> {
+    fn build<'b>(&self, alloc: Alloc<'b>) -> Result<(CellDirectory<'b>, PublishStats), CellsError> {
+        let Self { record, items, hashes } = *self;
+        let krate = record.key().prefix();
+        // The estimate can overcount shared keys. Bound the reservation, leaving
+        // the actual row count to the directory builder.
+        let est = 3usize
+            .saturating_add(record.modules().len().saturating_mul(4))
+            .saturating_add(record.enums().len())
+            .saturating_add(1)
+            .saturating_add(items.map_or(0, |(it, _)| {
+                it.items().saturating_mul(3)
+                    .saturating_add(it.modules().saturating_mul(2))
+                    .saturating_add(it.expansions())
+                    .saturating_add(it.owned_members())
+                    .saturating_add(it.variant_rows())
+            }))
+            .min(MAX_ROWS);
+        let mut rows = GuardedVec::with_capacity_in(est, alloc);
+        hashes.rows(krate, &mut rows);
+        if let Some((items, read)) = items {
+            item_rows(krate, items, &|of| read.get(of), &mut rows, alloc)?;
+            expansion_rows(items, &hashes, &mut rows)?;
+            rows.push((NameCell::Links { krate }.key(), cell_digest(links_digest(record, items)?)));
+        }
+        each_ancestry(record, alloc, |module, anonymous, chain, scope| {
+            if let Some(digest) = module_digest(chain, anonymous, scope) {
+                rows.push((NameCell::Module { module }.key(), cell_digest(digest)));
+            }
+            if let Some(view) = scope {
+                rows.push((NameCell::Textual { module }.key(), cell_digest(textual_cell_digest(view))));
+                for entry in view.bindings() {
+                    let cell = NameCell::Binding { module, name: cell_key(entry.ns, entry.name) };
+                    rows.push((cell.key(), cell_digest(binding_digest(entry.binding))));
                 }
             }
-        }
-        for i in 0..items.modules() {
-            if let Some(row) = items.module_at(i).map_err(CellsError::Items)? {
-                module_keys.push(row.key);
+        }).map_err(CellsError::Names)?;
+        for owner in record.enums() {
+            if let Some(digest) = variants_digest(record, owner) {
+                rows.push((NameCell::Variants { owner }.key(), cell_digest(digest)));
             }
         }
-        // Exactly one Item for each key in the union. On duplicate rows preserve the
-        // record reader's choice of ordinal, while Beginning still sees every copy.
-        let (mut i, mut m) = (0, 0);
-        while let Some(&key) = item_keys.get(i).into_iter().chain(module_keys.get(m)).min() {
-            let ii = take_ordinals(&item_keys, &mut i, key);
-            let mm = take_ordinals(&module_keys, &mut m, key);
-            let item = match ii.len() {
-                0 => None,
-                1 => items.item_at(ii.start).map_err(CellsError::Items)?,
-                _ => items.item(key).map_err(CellsError::Items)?,
-            };
-            let module = match mm.len() {
-                0 => None,
-                1 => items.module_at(mm.start).map_err(CellsError::Items)?,
-                _ => items.module(key).map_err(CellsError::Items)?,
-            };
-            if let Some(digest) = item_rows_digest(items, item, module, read).map_err(CellsError::Items)? {
-                rows.push((NameCell::Item { key }.key(), cell_digest(digest)));
+        rows.push((NameCell::Root { krate: record.key().prefix() }.key(), cell_digest(root_digest(record))));
+        CellDirectory::seed(&mut rows, alloc)
+    }
+}
+
+fn encode_rows<'b>(rows: &mut [CellRow]) -> Result<GuardedVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
+    let directory = CellDirectory::build_from_mut_rows(rows, alloc)?;
+    directory.write_flat_rows(directory.current_root(), alloc)
+}
+
+fn expansion_rows(items: &ItemsRecord<'_>, hashes: &SectionHashes<'_>, rows: &mut GuardedVec<'_, CellRow>) -> Result<(), CellsError> {
+    for i in 0..items.expansions() {
+        if let Some(row) = items.expansion_at(i) {
+            if let Some(digest) = expansion_digest(Some(row), hashes.expansions.as_ref().map(|proof| &proof.directory))? {
+                rows.push((NameCell::Expansion { call: row.call }.key(), cell_digest(digest)));
             }
-        }
-        let directory = directory_of(wholes)?;
-        for i in 0..items.expansions() {
-            if let Some(row) = items.expansion_at(i) {
-                if let Some(digest) = expansion_digest(Some(row), directory.as_ref())? {
-                    rows.push((NameCell::Expansion { call: row.call }.key(), cell_digest(digest)));
-                }
-            }
-        }
-        // MemberOf takes the last row of each run, exactly as member_owner does.
-        let mut i = 0;
-        let mut next = if items.owned_members() == 0 { None } else { items.owned_key_at(0).map_err(CellsError::Items)? };
-        while let Some(member) = next {
-            while next == Some(member) {
-                i += 1;
-                next = items.owned_key_at(i).map_err(CellsError::Items)?;
-            }
-            if let Some(answer) = items.member_owner_at(i - 1, member).map_err(CellsError::Items)? {
-                rows.push((NameCell::MemberOf { member }.key(), cell_digest(member_of_digest(answer))));
-            }
-        }
-        // VariantOf needs only the first two homes (two means refused). Beginning
-        // includes the entire run, even when more than two homes were present.
-        let mut next = items.variant_at(0).map_err(CellsError::Items)?;
-        while let Some((variant, owner, index)) = next {
-            let mut run = [(owner, index); 2];
-            let mut n = 0;
-            while let Some((key, owner, index)) = next {
-                if key != variant {
-                    break;
-                }
-                variant_keys.push(key);
-                if n < 2 {
-                    run[n] = (owner, index);
-                    n += 1;
-                }
-                next = items.variant_at(variant_keys.len()).map_err(CellsError::Items)?;
-            }
-            if let Some(digest) = variant_of_digest(&run[..n]) {
-                rows.push((NameCell::VariantOf { variant }.key(), cell_digest(digest)));
-            }
-        }
-        let mut lists = [&item_keys[..], &module_keys[..], &variant_keys[..]];
-        for (list, what) in lists.iter().zip(["the item rows", "the module rows", "the variant rows"]) {
-            if list.windows(2).any(|pair| pair[0] > pair[1]) {
-                return Err(CellsError::Unsorted { what });
-            }
-        }
-        while let Some(first) = lists.iter().filter_map(|list| list.first()).min().copied().map(first_16) {
-            if let Some(digest) = take_beginning(first, &mut lists) {
-                rows.push((NameCell::Beginning { first }.key(), cell_digest(digest)));
-            }
-        }
-        if let Some(digest) = lang_digest(items).map_err(CellsError::Items)? {
-            rows.push((NameCell::Lang { krate }.key(), cell_digest(digest)));
-        }
-        if let Some(digest) = incoherent_digest(items) {
-            rows.push((NameCell::Incoherent { krate }.key(), cell_digest(digest)));
-        }
-        if let Some(digest) = internal_symbols_digest(items, read).map_err(CellsError::Items)? {
-            rows.push((NameCell::InternalSymbols { krate }.key(), cell_digest(digest)));
-        }
-        rows.push((NameCell::Links { krate }.key(), cell_digest(links_digest(record, items)?)));
-        if let Some(digest) = impl_rows_digest(items).map_err(CellsError::Items)? {
-            rows.push((NameCell::ImplRows { krate }.key(), cell_digest(digest)));
-        }
-        if let Some(digest) = files_digest(items).map_err(CellsError::Items)? {
-            rows.push((NameCell::Files { krate }.key(), cell_digest(digest)));
-        }
-        if let Some(digest) = extensions_digest(items, read).map_err(CellsError::Items)? {
-            rows.push((NameCell::Extensions { krate }.key(), cell_digest(digest)));
-        }
-        if let Some(digest) = cfg_atoms_digest(items).map_err(CellsError::Items)? {
-            rows.push((NameCell::CfgAtoms { krate }.key(), cell_digest(digest)));
-        }
-        if let Some(digest) = exports_digest(items, read).map_err(CellsError::Items)? {
-            rows.push((NameCell::Exports { krate }.key(), cell_digest(digest)));
         }
     }
+    Ok(())
+}
+
+fn item_rows<'a>(
+    krate: [u8; 8],
+    items: &ItemsRecord<'a>,
+    read: ReadText<'_, 'a>,
+    rows: &mut GuardedVec<'_, CellRow>,
+    alloc: Alloc<'_>,
+) -> Result<(), CellsError> {
+    // Keep each table's keys once, in order, for both the item join and Beginning.
+    let mut item_keys = GuardedVec::with_capacity_in(items.items(), alloc);
+    let mut module_keys = GuardedVec::with_capacity_in(items.modules(), alloc);
+    let mut variant_keys = GuardedVec::with_capacity_in(items.variant_rows(), alloc);
+    let mut owner = 0;
+    for i in 0..items.items() {
+        if let Some(row) = items.item_at(i).map_err(CellsError::Items)? {
+            item_keys.push(row.key);
+            if let Some(members) = items.members_for_item(&mut owner, row.key).map_err(CellsError::Items)? {
+                let digest = members_digest(items, members, read).map_err(CellsError::Items)?;
+                rows.push((NameCell::Members { owner: row.key }.key(), cell_digest(digest)));
+            }
+        }
+    }
+    for i in 0..items.modules() {
+        if let Some(row) = items.module_at(i).map_err(CellsError::Items)? {
+            module_keys.push(row.key);
+        }
+    }
+    // Exactly one Item for each key in the union. On duplicate rows preserve the
+    // record reader's choice of ordinal, while Beginning still sees every copy.
+    let (mut i, mut m) = (0, 0);
+    while let Some(&key) = item_keys.get(i).into_iter().chain(module_keys.get(m)).min() {
+        let ii = take_ordinals(&item_keys, &mut i, key);
+        let mm = take_ordinals(&module_keys, &mut m, key);
+        let item = match ii.len() {
+            0 => None,
+            1 => items.item_at(ii.start).map_err(CellsError::Items)?,
+            2.. => items.item(key).map_err(CellsError::Items)?,
+        };
+        let module = match mm.len() {
+            0 => None,
+            1 => items.module_at(mm.start).map_err(CellsError::Items)?,
+            2.. => items.module(key).map_err(CellsError::Items)?,
+        };
+        if let Some(digest) = item_rows_digest(items, item, module, read).map_err(CellsError::Items)? {
+            rows.push((NameCell::Item { key }.key(), cell_digest(digest)));
+        }
+    }
+    // MemberOf takes the last row of each run, exactly as member_owner does.
+    let mut i = 0;
+    let mut next = if items.owned_members() == 0 { None } else { items.owned_key_at(0).map_err(CellsError::Items)? };
+    while let Some(member) = next {
+        while next == Some(member) {
+            i += 1;
+            next = items.owned_key_at(i).map_err(CellsError::Items)?;
+        }
+        if let Some(answer) = items.member_owner_at(i - 1, member).map_err(CellsError::Items)? {
+            rows.push((NameCell::MemberOf { member }.key(), cell_digest(member_of_digest(answer))));
+        }
+    }
+    // VariantOf needs only the first two homes (two means refused). Beginning
+    // includes the entire run, even when more than two homes were present.
+    let mut next = items.variant_at(0).map_err(CellsError::Items)?;
+    while let Some((variant, owner, index)) = next {
+        let mut run = [(owner, index); 2];
+        let mut n = 0;
+        while let Some((key, owner, index)) = next {
+            if key != variant {
+                break;
+            }
+            variant_keys.push(key);
+            if n < 2 {
+                run[n] = (owner, index);
+                n += 1;
+            }
+            next = items.variant_at(variant_keys.len()).map_err(CellsError::Items)?;
+        }
+        if let Some(digest) = variant_of_digest(&run[..n]) {
+            rows.push((NameCell::VariantOf { variant }.key(), cell_digest(digest)));
+        }
+    }
+    let mut lists = [&item_keys[..], &module_keys[..], &variant_keys[..]];
+    for (list, what) in lists.iter().zip(["the item rows", "the module rows", "the variant rows"]) {
+        if list.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err(CellsError::Unsorted { what });
+        }
+    }
+    while let Some(first) = lists.iter().filter_map(|list| list.first()).min().copied().map(first_16) {
+        if let Some(digest) = take_beginning(first, &mut lists) {
+            rows.push((NameCell::Beginning { first }.key(), cell_digest(digest)));
+        }
+    }
+    if let Some(digest) = lang_digest(items).map_err(CellsError::Items)? {
+        rows.push((NameCell::Lang { krate }.key(), cell_digest(digest)));
+    }
+    if let Some(digest) = incoherent_digest(items) {
+        rows.push((NameCell::Incoherent { krate }.key(), cell_digest(digest)));
+    }
+    if let Some(digest) = internal_symbols_digest(items, read).map_err(CellsError::Items)? {
+        rows.push((NameCell::InternalSymbols { krate }.key(), cell_digest(digest)));
+    }
+    if let Some(digest) = impl_rows_digest(items).map_err(CellsError::Items)? {
+        rows.push((NameCell::ImplRows { krate }.key(), cell_digest(digest)));
+    }
+    if let Some(digest) = files_digest(items).map_err(CellsError::Items)? {
+        rows.push((NameCell::Files { krate }.key(), cell_digest(digest)));
+    }
+    if let Some(digest) = extensions_digest(items, read).map_err(CellsError::Items)? {
+        rows.push((NameCell::Extensions { krate }.key(), cell_digest(digest)));
+    }
+    if let Some(digest) = cfg_atoms_digest(items).map_err(CellsError::Items)? {
+        rows.push((NameCell::CfgAtoms { krate }.key(), cell_digest(digest)));
+    }
+    if let Some(digest) = exports_digest(items, read).map_err(CellsError::Items)? {
+        rows.push((NameCell::Exports { krate }.key(), cell_digest(digest)));
+    }
+    Ok(())
+}
+
+fn delta(rows: &mut GuardedVec<'_, CellDelta>, key: [u8; 16], before: Option<[u8; 16]>, after: Option<[u8; 16]>) {
+    if before != after {
+        rows.push(CellDelta { key, op: after.map_or(CellOp::Remove, CellOp::Set) });
+    }
+}
+
+type ModuleCells<'m> = (bool, Option<Ancestry>, Option<ScopeView<'m>>);
+
+fn module_cells<'m, 'b>(record: &NamesRecord<'m>, alloc: Alloc<'b>) -> Result<GuardedVec<'b, (ItemKey, ModuleCells<'m>)>, CellsError> {
+    let mut rows = GuardedVec::with_capacity_in(record.modules().len(), alloc);
     each_ancestry(record, alloc, |module, anonymous, chain, scope| {
-        if let Some(digest) = module_digest(chain, anonymous, scope) {
-            rows.push((NameCell::Module { module }.key(), cell_digest(digest)));
+        rows.push((module, (anonymous, chain, scope)));
+    }).map_err(CellsError::Names)?;
+    Ok(rows)
+}
+
+fn diff_names(old: &NamesRecord<'_>, new: &NamesRecord<'_>, out: &mut GuardedVec<'_, CellDelta>, alloc: Alloc<'_>) -> Result<(), CellsError> {
+    let left = module_cells(old, alloc)?;
+    let right = module_cells(new, alloc)?;
+    merge_rows(left.iter().copied(), right.iter().copied(), |module, before, after| {
+        let structural = |(anonymous, chain, scope)| module_digest(chain, anonymous, scope).map(cell_digest);
+        delta(out, NameCell::Module { module }.key(), before.and_then(structural), after.and_then(structural));
+        let a = before.and_then(|row| row.2);
+        let b = after.and_then(|row| row.2);
+        let textual = |view| cell_digest(textual_cell_digest(view));
+        delta(out, NameCell::Textual { module }.key(), a.map(textual), b.map(textual));
+        merge_rows(
+            a.iter().flat_map(|scope| bindings(scope, None)),
+            b.iter().flat_map(|scope| bindings(scope, None)),
+            |(ns, name), prior, next| {
+                if prior != next {
+                    let key = NameCell::Binding { module, name: cell_key(ns, name) }.key();
+                    let digest = |binding| cell_digest(binding_digest(binding));
+                    delta(out, key, prior.map(digest), next.map(digest));
+                }
+            },
+        );
+    });
+    merge_rows(old.enums().map(|key| (key, ())), new.enums().map(|key| (key, ())), |owner, a, b| {
+        delta(out, NameCell::Variants { owner }.key(),
+            a.and_then(|()| variants_digest(old, owner)).map(cell_digest),
+            b.and_then(|()| variants_digest(new, owner)).map(cell_digest));
+    });
+    Ok(())
+}
+
+// The item reader joins several differently ordered streams. Match their emitted
+// cells by key, retaining stream order for both updates and tombstones.
+fn diff_rows(old: &[CellRow], new: &[CellRow], out: &mut GuardedVec<'_, CellDelta>, alloc: Alloc<'_>) -> Result<(), CellsError> {
+    if old == new {
+        return Ok(());
+    }
+    let mut index = with alloc = alloc { guard(Map::<[u8; 16], Option<[u8; 16]>>::with_capacity(old.len()), alloc) };
+    for &(key, digest) in old {
+        let prior = with alloc = alloc { index.0.insert(key, Some(digest)) };
+        if prior.is_some() {
+            return Err(CellsError::TwoUnderOneKey { key });
         }
-        if let Some(view) = scope {
-            rows.push((NameCell::Textual { module }.key(), cell_digest(textual_cell_digest(view))));
-            for entry in view.bindings() {
-                let cell = NameCell::Binding { module, name: cell_key(entry.ns, entry.name) };
-                rows.push((cell.key(), cell_digest(binding_digest(entry.binding))));
+    }
+    for &(key, digest) in new {
+        let prior = with alloc = alloc { index.0.insert(key, None) };
+        if prior == Some(None) {
+            return Err(CellsError::TwoUnderOneKey { key });
+        }
+        delta(out, key, prior.flatten(), Some(digest));
+    }
+    for &(key, _) in old {
+        if let Some(Some(_)) = index.0.get(&key) {
+            out.push(CellDelta { key, op: CellOp::Remove });
+        }
+    }
+    Ok(())
+}
+
+/// Only records opened with their own proofs can skip a semantic walk.
+#[derive(Clone, Copy)]
+pub struct DirtySnapshot<'r, 'm, 'i> {
+    records: TableRecords<'r, 'm, 'i>,
+    texts_digest: Option<ContentId>,
+    snapshot_fingerprint: ContentId,
+}
+
+// Span reads use the record's cached file snapshots and checked expansions.
+// Only the root file is also queried directly for crate-level attributes.
+#[derive(Clone, Copy)]
+enum TableText<'r, 'i> {
+    Raw(ReadText<'r, 'i>),
+    Bound { root: Option<&'i str> },
+}
+
+impl<'r, 'i> TableText<'r, 'i> {
+    fn get(self, of: TextOf<'_>) -> Option<&'i str> {
+        match self {
+            Self::Raw(read) => read(of),
+            Self::Bound { root } => match of {
+                TextOf::File { index, .. } => root.filter(|_| index == 0),
+                TextOf::Expansion { .. } => None,
+            },
+        }
+    }
+
+    fn bind(items: &ItemsRecord<'i>, read: ReadText<'r, 'i>) -> Result<(Self, ContentId), CellsError> {
+        static TEXTS: Domain = Domain::new("blaze v2 names dirty texts 1");
+        let mut h = Hasher::of(&TEXTS);
+        let mut root = None;
+        let add_text = |h: &mut Hasher, text: Option<&str>| {
+            h.update(&[u8::from(text.is_some())]);
+            if let Some(text) = text {
+                h.part(text.as_bytes());
+            }
+        };
+        for i in 0..items.files() {
+            let index = pool_index(i)?;
+            let file = items.file(index).map_err(CellsError::Items)?
+                .ok_or(CellsError::Items(ItemsRecordError::Short { what: "a file row", at: i }))?;
+            let text = read(TextOf::File { index, path: file.path });
+            if index == 0 {
+                root = text;
+            }
+            h.update(&[0]).update(&index.to_le_bytes()).part(file.path.as_str().as_bytes()).id(&file.id);
+            add_text(&mut h, text);
+        }
+        for i in 0..items.expansions() {
+            let row = items.expansion_at(i)
+                .ok_or(CellsError::Items(ItemsRecordError::Short { what: "an expansion row", at: i }))?;
+            let text = read(TextOf::Expansion { call: row.call });
+            // A previous bind may have pinned this expansion without consulting this reader.
+            let pinned = items.whole(crate::resolve::At::Expansion(row.call), &|_| text)
+                .map_err(CellsError::Items)?;
+            if text != Some(pinned) {
+                return Err(CellsError::SnapshotMismatch);
+            }
+            h.update(&[1]).id(&row.call.0);
+            add_text(&mut h, Some(pinned));
+        }
+        Ok((Self::Bound { root }, h.finish()))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TableRecords<'r, 'm, 'i> {
+    record: &'r NamesRecord<'m>,
+    items: Option<(&'r ItemsRecord<'i>, TableText<'r, 'i>)>,
+    hashes: SectionHashes<'r>,
+}
+
+impl<'r, 'm, 'i> DirtySnapshot<'r, 'm, 'i> {
+    pub fn fingerprint(&self) -> ContentId {
+        self.snapshot_fingerprint
+    }
+
+    pub fn verified(
+        names: &'r VerifiedNames<'m>,
+        items: Option<(&'r VerifiedItems<'i>, ReadText<'r, 'i>)>,
+        expansions: Option<&VerifiedExpansions<'r>>,
+    ) -> Result<Self, CellsError> {
+        static SNAPSHOTS: Domain = Domain::new("blaze v2 names dirty snapshot 2");
+        let hashes = SectionHashes {
+            names: Some(names.whole),
+            items: items.map(|(proof, _)| proof.whole),
+            expansions: expansions.copied(),
+        };
+        let mut fingerprint = Hasher::of(&SNAPSHOTS);
+        fingerprint.id(&names.whole.digest());
+        for optional in [hashes.items, hashes.expansion_whole()] {
+            match optional {
+                Some(whole) => {
+                    fingerprint.update(&[1]).id(&whole.digest());
+                }
+                None => {
+                    fingerprint.update(&[0]);
+                }
             }
         }
-    }).map_err(CellsError::Names)?;
-    for owner in record.enums() {
-        if let Some(digest) = variants_digest(record, owner) {
-            rows.push((NameCell::Variants { owner }.key(), cell_digest(digest)));
-        }
+        let (items, texts_digest) = match items {
+            Some((proof, read)) => {
+                let (bound, digest) = TableText::bind(proof.record(), read)?;
+                fingerprint.id(&digest);
+                (Some((proof.record(), bound)), Some(digest))
+            }
+            None => (None, None),
+        };
+        Ok(Self {
+            records: TableRecords { record: names.record(), items, hashes },
+            texts_digest,
+            snapshot_fingerprint: fingerprint.finish(),
+        })
     }
-    rows.push((NameCell::Root { krate: record.key().prefix() }.key(), cell_digest(root_digest(record))));
-    with alloc = alloc { encode_rows(&mut rows) }
 }
 
-fn encode_rows<'b>(rows: &mut [([u8; 16], [u8; 16])]) -> Result<GuardedVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
-    if rows.len() > MAX_ROWS {
-        return Err(CellsError::TooManyRows { rows: rows.len() });
-    }
-    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut bytes = GuardedVec::with_capacity_in(rows.len() * TABLE_ROW, alloc);
-    for (i, (key, digest)) in rows.iter().enumerate() {
-        if i > 0 && rows[i - 1].0 == *key {
-            return Err(CellsError::TwoUnderOneKey { key: *key });
+impl TableRecords<'_, '_, '_> {
+    fn changed_rows(
+        &self,
+        changes: &SectionChanges,
+        rows: &mut GuardedVec<'_, CellRow>,
+        alloc: Alloc<'_>,
+    ) -> Result<(), CellsError> {
+        let krate = self.record.key().prefix();
+        self.hashes.rows(krate, rows);
+        if changes.names {
+            rows.push((NameCell::Root { krate }.key(), cell_digest(root_digest(self.record))));
         }
-        bytes.extend_from_slice(key);
-        bytes.extend_from_slice(digest);
+        if let Some((items, read)) = self.items {
+            if changes.items {
+                item_rows(krate, items, &|of| read.get(of), rows, alloc)?;
+            }
+            if changes.items || changes.expansions {
+                expansion_rows(items, &self.hashes, rows)?;
+            }
+            if changes.items || changes.names {
+                rows.push((NameCell::Links { krate }.key(), cell_digest(links_digest(self.record, items)?)));
+            }
+        }
+        Ok(())
     }
-    Ok(bytes)
 }
 
-/// What the table holds at `key`: its digest, or `None` for a cell absent. One binary search.
-pub fn seen_in(table: &[u8], key: [u8; 16]) -> Result<Option<ContentId>, CellsError> {
+struct SectionChanges {
+    names: bool,
+    items: bool,
+    expansions: bool,
+}
+
+/// Compare generations even when their records live in different arenas.
+pub fn diff_dirty_cells<'b>(
+    prev: DirtySnapshot<'_, '_, '_>,
+    next: DirtySnapshot<'_, '_, '_>,
+    alloc: Alloc<'b>,
+) -> Result<GuardedVec<'b, CellDelta>, CellsError> {
+    let texts_changed = prev.texts_digest != next.texts_digest;
+    let (prev, next) = (prev.records, next.records);
+    let different_crate = prev.record.key() != next.record.key();
+    // Comparing VerifiedWhole directly would walk the section bytes on a digest hit.
+    let changes = SectionChanges {
+        names: different_crate || prev.hashes.names.map(VerifiedWhole::digest) != next.hashes.names.map(VerifiedWhole::digest),
+        items: different_crate || texts_changed
+            || prev.hashes.items.map(VerifiedWhole::digest) != next.hashes.items.map(VerifiedWhole::digest),
+        expansions: prev.hashes.expansion_whole().map(VerifiedWhole::digest) != next.hashes.expansion_whole().map(VerifiedWhole::digest),
+    };
+    let mut out = GuardedVec::new_in(alloc);
+    if !changes.names && !changes.items && !changes.expansions {
+        return Ok(out);
+    }
+    if changes.names {
+        diff_names(prev.record, next.record, &mut out, alloc)?;
+    }
+    let mut before = GuardedVec::new_in(alloc);
+    let mut after = GuardedVec::new_in(alloc);
+    prev.changed_rows(&changes, &mut before, alloc)?;
+    next.changed_rows(&changes, &mut after, alloc)?;
+    diff_rows(&before, &after, &mut out, alloc)?;
+    Ok(out)
+}
+
+impl CellDirectory<'_> {
+    /// Branch from a verified generation without moving the current root.
+    pub fn publish_dirty_records_from(
+        &mut self,
+        base: DirectoryRoot,
+        prev: &DirtySnapshot<'_, '_, '_>,
+        next: &DirtySnapshot<'_, '_, '_>,
+    ) -> Result<(DirectoryRoot, PublishStats), CellsError> {
+        self.check_root(base)?;
+        if base.snapshot_fingerprint != Some(prev.fingerprint()) {
+            return Err(CellsError::SnapshotMismatch);
+        }
+        let mut deltas = diff_dirty_cells(*prev, *next, self.nodes.allocator())?;
+        let (mut root, stats) = self.publish_batch(base, deltas.as_mut_slice())?;
+        root.snapshot_fingerprint = Some(next.fingerprint());
+        Ok((root, stats))
+    }
+
+    pub fn publish_dirty_records(
+        &mut self,
+        prev: &DirtySnapshot<'_, '_, '_>,
+        next: &DirtySnapshot<'_, '_, '_>,
+    ) -> Result<PublishStats, CellsError> {
+        let (root, stats) = self.publish_dirty_records_from(self.current_root, prev, next)?;
+        self.current_root = root;
+        Ok(stats)
+    }
+}
+
+/// Check all rows before binary search can establish absence.
+pub fn verify_flat_table(table: &[u8]) -> Result<usize, CellsError> {
     if table.len() % TABLE_ROW != 0 {
         return Err(CellsError::NotATable { at: table.len() });
     }
-    let (mut lo, mut hi) = (0usize, table.len() / TABLE_ROW);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let row = &table[mid * TABLE_ROW..(mid + 1) * TABLE_ROW];
-        match row[..16].cmp(&key[..]) {
-            core::cmp::Ordering::Less => lo = mid + 1,
-            core::cmp::Ordering::Greater => hi = mid,
-            core::cmp::Ordering::Equal => {
-                let mut digest = [0; 16];
-                digest.copy_from_slice(&row[16..]);
-                return Ok(Some(expand_digest(digest)));
+    let rows = table.len() / TABLE_ROW;
+    if rows > MAX_ROWS {
+        return Err(CellsError::TooManyRows { rows });
+    }
+    let mut previous = None;
+    for (index, row) in table.chunks_exact(TABLE_ROW).enumerate() {
+        let (key, _) = row.split_at(16);
+        if previous.is_some_and(|prev| prev >= key) {
+            return Err(CellsError::NotATable { at: index * TABLE_ROW });
+        }
+        previous = Some(key);
+    }
+    Ok(rows)
+}
+
+/// Complete, bounded rows with strictly increasing keys.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedFlatTable<'a>(&'a [u8], usize);
+
+impl<'a> VerifiedFlatTable<'a> {
+    pub fn check(table: &'a [u8]) -> Result<Self, CellsError> {
+        Ok(Self(table, verify_flat_table(table)?))
+    }
+
+    pub fn rows(self) -> usize {
+        self.1
+    }
+
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// One binary search, without rechecking sibling rows.
+    pub fn seen(self, key: [u8; 16]) -> Result<Option<ContentId>, CellsError> {
+        let (mut lo, mut hi) = (0usize, self.rows());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = mid * TABLE_ROW;
+            let row = self.bytes().get(at..at + TABLE_ROW).ok_or(CellsError::NotATable { at })?;
+            let (candidate, bytes) = row.split_at(16);
+            match candidate.cmp(&key) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => {
+                    let digest = bytes.try_into().map_err(|_| CellsError::NotATable { at })?;
+                    return Ok(Some(expand_digest(digest)));
+                }
             }
         }
+        Ok(None)
     }
-    Ok(None)
+}
+
+/// For repeated queries retain the proof returned by [`VerifiedFlatTable::check`].
+pub fn seen_in(table: &[u8], key: [u8; 16]) -> Result<Option<ContentId>, CellsError> {
+    VerifiedFlatTable::check(table)?.seen(key)
 }
 
 /// Where a walk through [`Logged`] puts each cell it consults: the names half of a task's
@@ -1640,7 +2747,7 @@ fn mod_impl_rows_all_in<'b>(items: &ItemsRecord<'_>) -> Result<GuardedVec<'b, (I
 /// is supplied, every crate-level metadata cell (`Lang`, `Incoherent`, `InternalSymbols`, `Links`,
 /// `Files`, `Extensions`, `CfgAtoms`, `Exports`). When `read` is `None` and `cell_table` is
 /// supplied, text-dependent digests (`InternalSymbols`, `Extensions`, `Exports`) are read directly
-/// from `cell_table` in O(log N) without re-reading source texts.
+/// from `cell_table` after one validation pass without re-reading source texts.
 pub fn crate_meta_digest<'a>(
     record: &NamesRecord<'_>,
     items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>,
@@ -1657,6 +2764,7 @@ fn crate_meta_digest_inner<'a>(
     let mut h = Hasher::of(&DIGESTS);
     h.update(&[24]).id(&norm_digest(root_digest(record)));
     if let Some((items, read_opt)) = items {
+        let cell_table = cell_table.map(VerifiedFlatTable::check).transpose()?;
         h.update(&[1]);
         let mut hash_opt = |tag: u8, opt: Option<ContentId>| match opt {
             Some(id) => {
@@ -1670,7 +2778,7 @@ fn crate_meta_digest_inner<'a>(
         hash_opt(13, incoherent_digest(items));
         let internal_syms = match (read_opt, cell_table) {
             (Some(read), _) => internal_symbols_digest(items, read).map_err(CellsError::Items)?,
-            (None, Some(tbl)) => seen_in(tbl, NameCell::InternalSymbols { krate }.key())?,
+            (None, Some(tbl)) => tbl.seen(NameCell::InternalSymbols { krate }.key())?,
             (None, None) => None,
         };
         hash_opt(15, internal_syms);
@@ -1678,14 +2786,14 @@ fn crate_meta_digest_inner<'a>(
         hash_opt(18, files_digest(items).map_err(CellsError::Items)?);
         let exts = match (read_opt, cell_table) {
             (Some(read), _) => extensions_digest(items, read).map_err(CellsError::Items)?,
-            (None, Some(tbl)) => seen_in(tbl, NameCell::Extensions { krate }.key())?,
+            (None, Some(tbl)) => tbl.seen(NameCell::Extensions { krate }.key())?,
             (None, None) => None,
         };
         hash_opt(19, exts);
         hash_opt(20, cfg_atoms_digest(items).map_err(CellsError::Items)?);
         let exps = match (read_opt, cell_table) {
             (Some(read), _) => exports_digest(items, read).map_err(CellsError::Items)?,
-            (None, Some(tbl)) => seen_in(tbl, NameCell::Exports { krate }.key())?,
+            (None, Some(tbl)) => tbl.seen(NameCell::Exports { krate }.key())?,
             (None, None) => None,
         };
         hash_opt(21, exps);
@@ -1929,13 +3037,21 @@ fn diff_modules<'b>(
 
 #[cfg(test)]
 mod interface_tests {
-    use super::*;
+    use super::{InterfaceCell, NameCell, bloom_may_contain, diff_module_exports, diff_module_scope, mod_export_bloom, name_bloom_bits};
+    use crate::guarded::guard;
+    use crate::names_record::NamesRecordError;
     use crate::resolve::aligned;
+    use blaze_id::{ContentId, ItemKey};
+    use blaze_own::{Alloc, Bump};
     use blaze_own::testing::{TestArena, TestArenaOpts};
-    use blaze_surface::{BindingState, Def, Origin, ScopeBuilder, ScopeEntry, Visibility};
+    use blaze_surface::{Binding, BindingState, Def, DefKind, Namespace, Origin, RefusedWhy, ScopeBuilder, ScopeEntry, ScopeView, Visibility};
 
     fn key(tag: &str) -> ItemKey {
         ItemKey(ContentId::of("interface cell test key", tag.as_bytes()))
+    }
+
+    fn read_scope<'a>(module: ItemKey, bytes: &[u8], bump: Bump<'a>) -> Result<ScopeView<'a>, NamesRecordError> {
+        ScopeView::read(aligned(bytes, bump)).map_err(|error| NamesRecordError::Scope { module, error })
     }
 
     fn make_scope<'a>(
@@ -1943,7 +3059,7 @@ mod interface_tests {
         bindings: &[(Namespace, &'a str, Def, Visibility)],
         globs: &[blaze_surface::GlobEdge],
         alloc: Alloc<'a>,
-    ) -> blaze_surface::RecordBytes<'a> {
+    ) -> Result<blaze_surface::RecordBytes<'a>, NamesRecordError> {
         let mut storage = guard(ScopeBuilder::new(module), alloc);
         let sb = &mut storage.0;
         with alloc = alloc {
@@ -1956,7 +3072,7 @@ mod interface_tests {
         }
         sb.bindings.sort_unstable_by(|a, b| (a.ns, a.name).cmp(&(b.ns, b.name)));
         sb.globs.sort_unstable();
-        sb.write(alloc).expect("write scope")
+        sb.write(alloc).map_err(NamesRecordError::Write)
     }
 
     #[test]
@@ -1984,7 +3100,7 @@ mod interface_tests {
     }
 
     #[test]
-    fn diff_module_scope_detects_bindings_traits_and_globs() {
+    fn diff_module_scope_detects_bindings_traits_and_globs() -> Result<(), NamesRecordError> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
@@ -1995,7 +3111,7 @@ mod interface_tests {
         let tr_t = Def { key: key("trait_t"), kind: DefKind::Trait };
         let src_g = key("glob_src");
 
-        let s1_bytes = make_scope(m, &[(Namespace::Values, "alpha", fn_a, Visibility::Public)], &[], alloc);
+        let s1_bytes = make_scope(m, &[(Namespace::Values, "alpha", fn_a, Visibility::Public)], &[], alloc)?;
         let s2_bytes = make_scope(
             m,
             &[
@@ -2004,7 +3120,7 @@ mod interface_tests {
             ],
             &[],
             alloc,
-        );
+        )?;
         let s3_bytes = make_scope(
             m,
             &[
@@ -2013,18 +3129,18 @@ mod interface_tests {
             ],
             &[],
             alloc,
-        );
+        )?;
         let s4_bytes = make_scope(
             m,
             &[(Namespace::Values, "alpha", fn_a, Visibility::Public)],
             &[blaze_surface::GlobEdge { source: Def::module(src_g), vis: Visibility::Public, expansion: 0 }],
             alloc,
-        );
+        )?;
 
-        let v1 = ScopeView::read(aligned(&s1_bytes, bump)).expect("v1");
-        let v2 = ScopeView::read(aligned(&s2_bytes, bump)).expect("v2");
-        let v3 = ScopeView::read(aligned(&s3_bytes, bump)).expect("v3");
-        let v4 = ScopeView::read(aligned(&s4_bytes, bump)).expect("v4");
+        let v1 = read_scope(m, &s1_bytes, bump)?;
+        let v2 = read_scope(m, &s2_bytes, bump)?;
+        let v3 = read_scope(m, &s3_bytes, bump)?;
+        let v4 = read_scope(m, &s4_bytes, bump)?;
 
         // Identical scopes: zero diff.
         assert_eq!(diff_module_scope(Some(&v1), Some(&v1)), (false, 0));
@@ -2044,10 +3160,11 @@ mod interface_tests {
         let (gt_g, bits_g) = diff_module_scope(Some(&v1), Some(&v4));
         assert!(gt_g, "adding a glob edge must set globs_or_traits");
         assert_eq!(bits_g, 0);
+        Ok(())
     }
 
     #[test]
-    fn export_diff_includes_parent_visibility_and_anonymous_traits() {
+    fn export_diff_includes_parent_visibility_and_anonymous_traits() -> Result<(), NamesRecordError> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
@@ -2055,10 +3172,10 @@ mod interface_tests {
         let module = key("child");
         let parent = Visibility::Restricted(key("parent"));
         let def = Def { key: key("trait"), kind: DefKind::Trait };
-        let local = make_scope(module, &[(Namespace::Types, "T", def, Visibility::Restricted(module))], &[], alloc);
-        let shared = make_scope(module, &[(Namespace::Types, "T", def, parent)], &[], alloc);
-        let a = ScopeView::read(aligned(&local, bump)).expect("local");
-        let b = ScopeView::read(aligned(&shared, bump)).expect("parent visible");
+        let local = make_scope(module, &[(Namespace::Types, "T", def, Visibility::Restricted(module))], &[], alloc)?;
+        let shared = make_scope(module, &[(Namespace::Types, "T", def, parent)], &[], alloc)?;
+        let a = read_scope(module, &local, bump)?;
+        let b = read_scope(module, &shared, bump)?;
         let bits = name_bloom_bits(Namespace::Types, "T");
         assert_eq!(diff_module_exports(module, None, None, Some(&a), Some(&b)), (true, bits));
         assert_eq!(diff_module_exports(module, None, None, Some(&b), Some(&a)), (true, bits));
@@ -2071,13 +3188,14 @@ mod interface_tests {
                 vis: parent,
             });
         }
-        let bytes = anon.0.write(alloc).expect("write anonymous import");
-        let c = ScopeView::read(aligned(&bytes, bump)).expect("anonymous import");
+        let bytes = anon.0.write(alloc).map_err(NamesRecordError::Write)?;
+        let c = read_scope(module, &bytes, bump)?;
         assert_eq!(diff_module_exports(module, None, None, Some(&a), Some(&c)), (true, 0));
+        Ok(())
     }
 
     #[test]
-    fn mod_exports_soundness_covers_chain_refused_and_export_bloom() {
+    fn mod_exports_soundness_covers_chain_refused_and_export_bloom() -> Result<(), NamesRecordError> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
@@ -2089,7 +3207,7 @@ mod interface_tests {
         let fn_pub2 = Def { key: key("fn_pub2"), kind: DefKind::Other };
         let src_g = key("glob_src");
 
-        let s_base = make_scope(m, &[(Namespace::Values, "alpha", fn_a, Visibility::Public)], &[], alloc);
+        let s_base = make_scope(m, &[(Namespace::Values, "alpha", fn_a, Visibility::Public)], &[], alloc)?;
         let s_priv = make_scope(
             m,
             &[
@@ -2098,7 +3216,7 @@ mod interface_tests {
             ],
             &[],
             alloc,
-        );
+        )?;
         let s_pub2 = make_scope(
             m,
             &[
@@ -2107,13 +3225,13 @@ mod interface_tests {
             ],
             &[],
             alloc,
-        );
+        )?;
         let s_glob = make_scope(
             m,
             &[(Namespace::Values, "alpha", fn_a, Visibility::Public)],
             &[blaze_surface::GlobEdge { source: Def::module(src_g), vis: Visibility::Public, expansion: 0 }],
             alloc,
-        );
+        )?;
         let mut sb_refused = guard(ScopeBuilder::new(m), alloc);
         with alloc = alloc {
             sb_refused.0.bindings.push(ScopeEntry {
@@ -2127,13 +3245,13 @@ mod interface_tests {
                 why: RefusedWhy::Expansion,
             });
         }
-        let s_refused = sb_refused.0.write(alloc).expect("write refused scope");
+        let s_refused = sb_refused.0.write(alloc).map_err(NamesRecordError::Write)?;
 
-        let v_base = ScopeView::read(aligned(&s_base, bump)).expect("v_base");
-        let v_priv = ScopeView::read(aligned(&s_priv, bump)).expect("v_priv");
-        let v_pub2 = ScopeView::read(aligned(&s_pub2, bump)).expect("v_pub2");
-        let v_glob = ScopeView::read(aligned(&s_glob, bump)).expect("v_glob");
-        let v_refused = ScopeView::read(aligned(&s_refused, bump)).expect("v_refused");
+        let v_base = read_scope(m, &s_base, bump)?;
+        let v_priv = read_scope(m, &s_priv, bump)?;
+        let v_pub2 = read_scope(m, &s_pub2, bump)?;
+        let v_glob = read_scope(m, &s_glob, bump)?;
+        let v_refused = read_scope(m, &s_refused, bump)?;
 
         let chain1 = [m, root];
         let chain2 = [m, key("other_parent"), root];
@@ -2163,8 +3281,8 @@ mod interface_tests {
             ],
             &[blaze_surface::GlobEdge { source: Def::module(src_g), vis: Visibility::Public, expansion: 0 }],
             alloc,
-        );
-        let v_shadow = ScopeView::read(aligned(&shadow, bump)).expect("glob with local shadow");
+        )?;
+        let v_shadow = read_scope(m, &shadow, bump)?;
         let changed = (false, name_bloom_bits(Namespace::Values, "secret"));
         assert_eq!(diff_module_exports(m, None, None, Some(&v_glob), Some(&v_shadow)), changed);
         assert_eq!(diff_module_exports(m, None, None, Some(&v_shadow), Some(&v_glob)), changed);
@@ -2176,8 +3294,8 @@ mod interface_tests {
             ],
             &[blaze_surface::GlobEdge { source: Def::module(src_g), vis: Visibility::Public, expansion: 0 }],
             alloc,
-        );
-        let v_type = ScopeView::read(aligned(&type_shadow, bump)).expect("glob with a private type");
+        )?;
+        let v_type = read_scope(m, &type_shadow, bump)?;
         let shadowed = (true, name_bloom_bits(Namespace::Types, "T"));
         assert_eq!(diff_module_scope(Some(&v_glob), Some(&v_type)), shadowed);
         assert_eq!(diff_module_exports(m, None, None, Some(&v_type), Some(&v_glob)), shadowed);
@@ -2185,5 +3303,222 @@ mod interface_tests {
         let b = mod_export_bloom(&v_priv, m);
         assert!(bloom_may_contain(b, Namespace::Values, "alpha"));
         assert_eq!(b, name_bloom_bits(Namespace::Values, "alpha"));
+        Ok(())
     }
+}
+
+/// BZCD v1 is independent of the flat CrateScope section. All integers are
+/// little endian. The header carries magic, version, leaf count and byte length.
+/// A leaf is depth 32, key and digest. A branch is depth, mask, zero-padded
+/// prefix and one exclusive end offset per set bit, relative to the branch.
+/// Children immediately follow in bit order. Each offset therefore bounds a
+/// disjoint DFS subtree, with no pointers into another generation or arena.
+pub const DIRECTORY_MAGIC: [u8; 4] = *b"BZCD";
+pub const DIRECTORY_VERSION: u32 = 1;
+const DIRECTORY_HEADER: usize = 16;
+const LEAF_DEPTH: u8 = 32;
+const LEAF_SIZE: usize = 1 + TABLE_ROW;
+const BRANCH_HEAD: usize = 1 + 2 + 16;
+
+impl CellDirectory<'_> {
+    pub fn encode_at<'b>(&self, root: DirectoryRoot, alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, CellsError> {
+        self.check_root(root)?;
+        let mut out = GuardedVec::with_capacity_in(DIRECTORY_HEADER + idx(root.rows) * LEAF_SIZE, alloc);
+        out.extend_from_slice(&DIRECTORY_MAGIC);
+        out.extend_from_slice(&DIRECTORY_VERSION.to_le_bytes());
+        out.extend_from_slice(&root.rows.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        if let Some(id) = root.node {
+            self.encode_subtree(id, &mut out)?;
+        }
+        let len = out.len();
+        write_directory_offset(&mut out, 12, len)?;
+        Ok(out)
+    }
+
+    fn encode_subtree(&self, id: NodeId, out: &mut GuardedVec<'_, u8>) -> Result<(), CellsError> {
+        match self.node(id)? {
+            CellNode::Leaf { key, digest } => {
+                out.push(LEAF_DEPTH);
+                out.extend_from_slice(&key);
+                out.extend_from_slice(&digest);
+            }
+            CellNode::Branch { mask, depth, prefix, children_start } => {
+                let start = out.len();
+                out.push(depth);
+                out.extend_from_slice(&mask.to_le_bytes());
+                out.extend_from_slice(&prefix);
+                let children = self.child_slice(children_start, mask)?;
+                let offsets = out.len();
+                out.resize(offsets + 4 * children.len(), 0);
+                for (rank, &child) in children.iter().enumerate() {
+                    self.encode_subtree(child, out)?;
+                    let end = out.len() - start;
+                    write_directory_offset(out, offsets + 4 * rank, end)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_directory_offset(bytes: &mut [u8], at: usize, value: usize) -> Result<(), CellsError> {
+    let word = u32::try_from(value).map_err(|_| CellsError::NotATable { at })?;
+    bytes.get_mut(at..at + 4).ok_or(CellsError::NotATable { at })?.copy_from_slice(&word.to_le_bytes());
+    Ok(())
+}
+
+fn directory_field<const N: usize>(bytes: &[u8], pos: usize, base: usize) -> Result<[u8; N], CellsError> {
+    let field = bytes.get(pos..pos + N).ok_or(CellsError::NotATable { at: base + pos })?;
+    field.try_into().map_err(|_| CellsError::NotATable { at: base + pos })
+}
+
+fn directory_rows(bytes: &[u8]) -> Result<u32, CellsError> {
+    if directory_field::<4>(bytes, 0, 0)? != DIRECTORY_MAGIC || u32::from_le_bytes(directory_field(bytes, 4, 0)?) != DIRECTORY_VERSION {
+        return Err(CellsError::NotATable { at: 0 });
+    }
+    let rows = u32::from_le_bytes(directory_field(bytes, 8, 0)?);
+    let n = idx(rows);
+    if n > MAX_ROWS {
+        return Err(CellsError::TooManyRows { rows: n });
+    }
+    if idx(u32::from_le_bytes(directory_field(bytes, 12, 0)?)) != bytes.len() {
+        return Err(CellsError::NotATable { at: 12 });
+    }
+    // Every non-root node has exactly one incoming four-byte offset.
+    // Each branch contributes between one and fifteen extra leaves.
+    if n == 0 {
+        if bytes.len() != DIRECTORY_HEADER {
+            return Err(CellsError::NotATable { at: DIRECTORY_HEADER });
+        }
+    } else {
+        let branch_bytes = bytes.len().checked_sub(DIRECTORY_HEADER + n * LEAF_SIZE + (n - 1) * 4)
+            .ok_or(CellsError::NotATable { at: 8 })?;
+        let branches = branch_bytes / (BRANCH_HEAD + 4);
+        if branch_bytes % (BRANCH_HEAD + 4) != 0 || branches >= n || branches * 15 < n - 1 {
+            return Err(CellsError::NotATable { at: 8 });
+        }
+    }
+    Ok(rows)
+}
+
+/// A missing query requests a complete verification walk. Verified lookups
+/// use the bitmap rank to jump directly to the selected child.
+/// Strictly increasing depth bounds both walks to 33 stack frames.
+fn visit_directory(
+    bytes: &[u8],
+    base: usize,
+    query: Option<[u8; 16]>,
+    leaves: &mut u32,
+) -> Result<Option<ContentId>, CellsError> {
+    let invalid = || CellsError::NotATable { at: base };
+    let depth = *bytes.first().ok_or_else(invalid)?;
+    if depth > LEAF_DEPTH {
+        return Err(invalid());
+    }
+    let prefix = directory_field::<16>(bytes, if depth == LEAF_DEPTH { 1 } else { 3 }, base)?;
+    if depth == LEAF_DEPTH {
+        if bytes.len() != LEAF_SIZE {
+            return Err(invalid());
+        }
+        *leaves += 1;
+        return if query == Some(prefix) {
+            Ok(Some(expand_digest(directory_field(bytes, 17, base)?)))
+        } else {
+            Ok(None)
+        };
+    }
+    let mut mask = u16::from_le_bytes(directory_field(bytes, 1, base)?);
+    if mask.count_ones() < 2 || prefix_at(prefix, depth) != prefix {
+        return Err(invalid());
+    }
+    let mut offset = BRANCH_HEAD;
+    let mut start = offset + 4 * idx(mask.count_ones());
+    if let Some(key) = query {
+        let bit = 1u16 << nibble(key, depth);
+        if mask & bit == 0 || prefix_at(key, depth) != prefix {
+            return Ok(None);
+        }
+        let rank = idx((mask & (bit - 1)).count_ones());
+        let at = offset + 4 * rank;
+        if rank != 0 {
+            start = idx(u32::from_le_bytes(directory_field(bytes, at - 4, base)?));
+        }
+        let end = idx(u32::from_le_bytes(directory_field(bytes, at, base)?));
+        let child = bytes.get(start..end).ok_or_else(invalid)?;
+        return visit_directory(child, base + start, query, leaves);
+    }
+    while mask != 0 {
+        let edge = u8::try_from(mask.trailing_zeros()).map_err(|_| invalid())?;
+        mask &= mask - 1;
+        let end = idx(u32::from_le_bytes(directory_field(bytes, offset, base)?));
+        let child = bytes.get(start..end).ok_or(CellsError::NotATable { at: base + offset })?;
+        let child_depth = *child.first().ok_or(CellsError::NotATable { at: base + offset })?;
+        if child_depth <= depth || child_depth > LEAF_DEPTH
+            || (child_depth == LEAF_DEPTH && child.len() != LEAF_SIZE)
+            || (child_depth < LEAF_DEPTH && child.len() < BRANCH_HEAD + 8 + 2 * LEAF_SIZE)
+        {
+            return Err(CellsError::NotATable { at: base + offset });
+        }
+        // Even an absent edge must be justified by the actual child keys.
+        // A damaged mask could otherwise redirect a present key to a miss.
+        let child_key = directory_field::<16>(child, if child_depth == LEAF_DEPTH { 1 } else { 3 }, base + start)?;
+        if prefix_at(child_key, depth) != prefix || nibble(child_key, depth) != edge {
+            return Err(CellsError::NotATable { at: base + start });
+        }
+        visit_directory(child, base + start, None, leaves)?;
+        start = end;
+        offset += 4;
+    }
+    if start != bytes.len() {
+        return Err(CellsError::NotATable { at: base + start });
+    }
+    Ok(None)
+}
+
+/// Validate the entire directory, including the compressed prefixes of every
+/// child. Two or more distinct edges prove the branch depth is minimal.
+pub fn verify_directory(bytes: &[u8]) -> Result<u32, CellsError> {
+    let rows = directory_rows(bytes)?;
+    let mut leaves = 0;
+    if rows != 0 {
+        let body = bytes.get(DIRECTORY_HEADER..).ok_or(CellsError::NotATable { at: DIRECTORY_HEADER })?;
+        visit_directory(body, DIRECTORY_HEADER, None, &mut leaves)?;
+    }
+    if leaves != rows {
+        return Err(CellsError::NotATable { at: 8 });
+    }
+    Ok(rows)
+}
+
+/// Proof that every branch, including siblings outside a lookup path, checked.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedDirectory<'a>(&'a [u8], u32);
+
+impl<'a> VerifiedDirectory<'a> {
+    pub fn check(bytes: &'a [u8]) -> Result<Self, CellsError> {
+        Ok(Self(bytes, verify_directory(bytes)?))
+    }
+
+    pub fn rows(self) -> u32 {
+        self.1
+    }
+
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Follow just the selected child at each depth.
+    pub fn seen(self, key: [u8; 16]) -> Result<Option<ContentId>, CellsError> {
+        if self.rows() == 0 {
+            return Ok(None);
+        }
+        let body = self.bytes().get(DIRECTORY_HEADER..).ok_or(CellsError::NotATable { at: DIRECTORY_HEADER })?;
+        visit_directory(body, DIRECTORY_HEADER, Some(key), &mut 0)
+    }
+}
+
+/// For repeated queries retain the proof returned by [`VerifiedDirectory::check`].
+pub fn seen_in_directory(bytes: &[u8], key: [u8; 16]) -> Result<Option<ContentId>, CellsError> {
+    VerifiedDirectory::check(bytes)?.seen(key)
 }
