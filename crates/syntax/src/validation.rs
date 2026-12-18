@@ -21,14 +21,25 @@ use crate::{
 };
 
 pub(crate) fn validate(root: Node<'_>, extensions: Extensions, errors: &mut Vec<SyntaxError>) {
+    validate_subtree(root, extensions, errors, &mut Vec::new(), &mut Vec::new());
+}
+
+fn validate_subtree<'t>(
+    root: Node<'t>,
+    extensions: Extensions,
+    errors: &mut Vec<SyntaxError>,
+    chains: &mut Vec<(Node<'t>, bool)>,
+    prefixes: &mut Vec<(Node<'t>, bool)>,
+) {
     let _p = blaze_trace::info_span!(target: "blaze", "parser::validate").entered();
     // FIXME:
     // * Add validation of doc comments are being attached to nodes
 
-    let mut chains = Vec::new();
-    let mut prefixes = Vec::new();
+    // Retain capacity across bodies, but never carry ancestor facts between them.
+    chains.clear();
+    prefixes.clear();
     for node in root.descendants() {
-        validate_node(node, extensions, errors, &mut chains, &mut prefixes);
+        validate_node(node, extensions, errors, chains, prefixes);
     }
 }
 
@@ -46,6 +57,8 @@ pub(crate) fn validate_outline(
     let mut lazies = lazies.iter().peekable();
     let mut chains = Vec::new();
     let mut prefixes = Vec::new();
+    let mut body_chains = Vec::new();
+    let mut body_prefixes = Vec::new();
     let mut preorder = root.preorder();
     while let Some(event) = preorder.next() {
         let WalkEvent::Enter(node) = event else { continue };
@@ -54,7 +67,7 @@ pub(crate) fn validate_outline(
                 lazies.next();
                 preorder.skip_subtree();
                 if body(at, errors) {
-                    validate(node, extensions, errors);
+                    validate_subtree(node, extensions, errors, &mut body_chains, &mut body_prefixes);
                 }
                 continue;
             }

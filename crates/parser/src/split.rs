@@ -39,9 +39,13 @@ impl ChunkPar for SerialChunkPar {
 // Roughly 100 KiB of events at the usual 3.1 events per input token.
 pub(super) const TARGET: usize = 4096;
 
+// Empty means a single chunk. Its two endpoints live on the caller's stack.
 fn cuts(input: Tokens<'_>, start: usize, target: usize) -> Vec<usize> {
-    let mut cuts = Vec::with_capacity(2);
-    cuts.push(start);
+    let mut cuts = Vec::new();
+    // An interior cut must be at least target tokens away and strictly before EOF.
+    if input.len().saturating_sub(start) <= target {
+        return cuts;
+    }
     let mut last = start;
     let mut depth = 0usize;
     for at in start..input.len() {
@@ -62,11 +66,19 @@ fn cuts(input: Tokens<'_>, start: usize, target: usize) -> Vec<usize> {
         }
         let next = at + 1;
         if depth == 0 && next - last >= target && next < input.len() {
+            if cuts.is_empty() {
+                cuts.push(start);
+            }
             cuts.push(next);
             last = next;
+            if input.len() - last <= target {
+                break;
+            }
         }
     }
-    cuts.push(input.len());
+    if !cuts.is_empty() {
+        cuts.push(input.len());
+    }
     cuts
 }
 
@@ -134,7 +146,9 @@ fn indexed(
     if input.kind(cursor) == EOF {
         return;
     }
-    let cuts = cuts(input, cursor, target);
+    let single = [cursor, input.len()];
+    let boundaries = cuts(input, cursor, target);
+    let cuts = if boundaries.is_empty() { single.as_slice() } else { boundaries.as_slice() };
     let count = cuts.len() - 1;
     // Store in reverse so iteration releases each event buffer in source order.
     let chunks = par.map_chunks::<(usize, EventSink)>(count, &|index: usize| {

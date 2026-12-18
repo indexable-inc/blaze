@@ -1496,6 +1496,10 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
     if nested.end != NestedEnd::Whole {
         return true;
     }
+    if nested.items.is_empty() && nested.calls.is_empty() && nested.head_calls.is_empty() {
+        feed(&[0]);
+        return false;
+    }
 
     let blocks_len = nested.blocks.len();
     let mut written = vector::<bool>(alloc);
@@ -1525,10 +1529,6 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
         let Ok(index) = usize::try_from(b) else { return false };
         written.get(index).copied().unwrap_or(false)
     };
-    if nested.items.is_empty() && nested.calls.is_empty() && nested.head_calls.is_empty() {
-        feed(&[0]);
-        return false;
-    }
 
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum DigestEvent {
@@ -1546,10 +1546,13 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
             events.push((block.close, DigestEvent::Close));
         }
     }
+    let mut unwritten_count = 0usize;
     for (i, item) in nested.items.iter().enumerate() {
         let Ok(i_u32) = u32::try_from(i) else { return true };
         if is_written(item.block) {
             events.push((item.range.start, DigestEvent::Item(i_u32)));
+        } else {
+            unwritten_count += 1;
         }
     }
     for (i, call) in nested.calls.iter().enumerate() {
@@ -1635,7 +1638,6 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
 
     // Tag `7`: local items in unwritten blocks (`fn`, `const`, `static`, `use`, `macro_rules!`,
     // `macro`, `extern`) plus any enclosing ancestor `#[cfg]` gates.
-    let unwritten_count = nested.items.iter().filter(|i| !is_written(i.block)).count();
     feed(&[7]);
     feed(&u32::try_from(unwritten_count).unwrap_or(u32::MAX).to_le_bytes());
     if unwritten_count == 0 {
@@ -1645,6 +1647,7 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
     // The scanner appends parents before their children. An ungated block passes
     // through its parent's key so inserting an inert scope cannot move the digest.
     let mut inherited = vector::<[u8; 32]>(alloc);
+    inherited.reserve_exact(blocks_len);
     for block in nested.blocks.iter() {
         let parent = match block.parent {
             Some(p) => {

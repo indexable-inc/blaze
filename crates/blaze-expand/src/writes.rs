@@ -277,8 +277,10 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
                     return out;
                 };
                 let local_inner = def.at().local_inner == LocalInner::Yes;
+                let mut frags = guard(CapVec::<Option<Frag>>::new(), alloc);
                 for arm in program.arms.iter() {
-                    let mut frags = guard(CapVec::<Option<Frag>>::from_elem(None, wide(arm.binders)), alloc);
+                    frags.0.clear();
+                    frags.0.resize(wide(arm.binders), None);
                     let mut at = wide(arm.locs);
                     while let Some(loc) = program.locs.get(at) {
                         match *loc {

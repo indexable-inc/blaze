@@ -30,8 +30,7 @@
 #![blaze::sans_io]
 
 use blaze_id::{ContentId, ItemKey};
-use crate::guarded::{GuardedVec, guard};
-use blaze_own::cap::Vec;
+use crate::guarded::GuardedVec;
 use blaze_own::{ABTreeMap, ABTreeSet, Alloc, blaze_int::idx};
 
 use super::groups::{ABSENT, NameGroup, RecordError, globs_cell, scope_in};
@@ -300,44 +299,76 @@ impl<'a, R: core::fmt::Debug + MemberRefusalOf, F:FnMut(Members<'_>) -> Result<S
     }
 }
 
+/// Follow reverse reads from the seeds in both `seen` and `todo`, visiting each reader once.
+fn include_readers<'a, K: Copy + Ord>(
+    reverse: &ABTreeMap<'a, K, GuardedVec<'a, K>>,
+    seen: &mut ABTreeSet<'a, K>,
+    todo: &mut GuardedVec<'a, K>,
+) {
+    while let Some(target) = todo.pop() {
+        if let Some(readers) = reverse.get(&target) {
+            for &reader in readers.iter() {
+                if seen.insert(reader) {
+                    todo.push(reader);
+                }
+            }
+        }
+    }
+}
+
 /// The modules outside `asked` on a cycle of reads with it: of the groups `got`'s reads reach
 /// through the records, those that read back into `asked`. Each group visited once.
 fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupRecords) -> GuardedVec<'a, ItemKey> using alloc: Alloc<'a> {
     let inside = |k: ItemKey| asked.binary_search(&k).is_ok();
     // Forward: each group outside reached, by its first member.
     let mut reached: ABTreeMap<'a, ItemKey, GroupRef<'_>> = ABTreeMap::new_in(alloc);
-    let mut todo = guard(Vec::<ItemKey>::new(), alloc);
+    let mut todo: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
+    let mut on: ABTreeSet<'a, ItemKey> = ABTreeSet::new_in(alloc);
     for g in got.iter() {
-        todo.0.extend_from_iter(g.cells_read.iter().map(|r| r.0).filter(|&t| !inside(t)));
+        todo.extend(g.cells_read.iter().map(|r| r.0).filter(|&t| !inside(t)));
     }
-    while let Some(t) = todo.0.pop() {
+    while let Some(t) = todo.pop() {
         let Some(r) = records.group_of(t) else { continue };
         let Some(&first) = r.members.first() else { continue };
         if reached.contains_key(&first) || r.members.iter().any(|&m| inside(m)) {
             continue;
         }
         reached.insert(first, r);
-        todo.0.extend_from_iter(r.cells_read.iter().map(|x| x.0).filter(|&u| !inside(u)));
-    }
-    // Backward: those that read `asked`, or a group already on the cycle; a round per group.
-    let mut on: ABTreeSet<'a, ItemKey> = ABTreeSet::new_in(alloc);
-    for _ in 0..=reached.len() {
-        let mut grew = false;
-        for (&first, r) in reached.iter() {
-            if on.contains(&first) {
+        let mut previous = None;
+        for &(table, _, _) in r.cells_read {
+            // Adjacent cells of one table lead to the same group.
+            if previous == Some(table) {
                 continue;
             }
-            let back = r.cells_read.iter().any(|x| inside(x.0) || records.group_of(x.0).and_then(|q| q.members.first()).map_or(false, |m| on.contains(m)));
-            if back {
+            previous = Some(table);
+            if inside(table) {
                 on.insert(first);
-                grew = true;
+            } else {
+                todo.push(table);
             }
-        }
-        if !grew {
-            break;
         }
     }
     let mut out: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
+    // No path can return without a direct read of `asked`.
+    if on.is_empty() {
+        return out;
+    }
+    let mut reverse: ABTreeMap<'a, ItemKey, GuardedVec<'a, ItemKey>> = ABTreeMap::new_in(alloc);
+    for (&first, r) in reached.iter() {
+        if on.contains(&first) {
+            todo.push(first);
+            continue;
+        }
+        for &(table, _, _) in r.cells_read {
+            if let Some(&target) = records.group_of(table).and_then(|q| q.members.first()) {
+                let readers = reverse.entry(target).or_insert_with(|| GuardedVec::new_in(alloc));
+                if readers.last() != Some(&first) {
+                    readers.push(first);
+                }
+            }
+        }
+    }
+    include_readers(&reverse, &mut on, &mut todo);
     for first in on.iter() {
         if let Some(r) = reached.get(first) {
             out.extend(r.members.iter().copied());
@@ -478,7 +509,7 @@ impl<'a> Now<'a> {
         while let Some(s) = todo.pop() {
             self.reads_of(s, &mut edges);
             for &t in edges.iter() {
-                if reach.insert(t) {
+                if reach.insert(t) && t != slot {
                     todo.push(t);
                 }
             }
@@ -487,25 +518,21 @@ impl<'a> Now<'a> {
         if !reach.contains(&slot) {
             return out;
         }
-        // Backward within `reach`: those that reach `slot`; a round per slot at most.
-        let mut back: ABTreeSet<'a, usize> = ABTreeSet::new_in(alloc);
-        back.insert(slot);
-        for _ in 0..=reach.len() {
-            let mut grew = false;
-            for &s in reach.iter() {
-                if back.contains(&s) {
-                    continue;
-                }
+        // Only cyclic walks need reverse edges. Expand each predecessor once,
+        // even when the slot order runs against the direction of the cycle.
+        let mut reverse: ABTreeMap<'a, usize, GuardedVec<'a, usize>> = ABTreeMap::new_in(alloc);
+        for &s in reach.iter() {
+            if s != slot {
                 self.reads_of(s, &mut edges);
-                if edges.iter().any(|t| back.contains(t)) {
-                    back.insert(s);
-                    grew = true;
+                for &t in edges.iter() {
+                    reverse.entry(t).or_insert_with(|| GuardedVec::new_in(alloc)).push(s);
                 }
-            }
-            if !grew {
-                break;
             }
         }
+        let mut back: ABTreeSet<'a, usize> = ABTreeSet::new_in(alloc);
+        back.insert(slot);
+        todo.push(slot);
+        include_readers(&reverse, &mut back, &mut todo);
         out.push(slot);
         out.extend(back.iter().copied().filter(|&s| s != slot));
         out
@@ -574,7 +601,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
                 asked.extend(g.members.iter().copied().filter(|&m| own_of(edit.own, m).is_some()));
                 if asked.is_empty() {
                     // Every member is gone: what it defined is absent now.
-                    let moved = replace(&mut now, &[slot], &[], &mut replaced_old, old_slots);
+                    let moved = replace(&mut now, &[slot], GuardedVec::new_in(alloc), &mut replaced_old, old_slots);
                     enter_readers(&mut now, &moved, &mut queue, &mut skipped);
                     continue;
                 }
@@ -620,7 +647,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
                 }
             }
             let first = got.len();
-            let moved = replace(&mut now, &gone, &got, &mut replaced_old, old_slots);
+            let moved = replace(&mut now, &gone, got, &mut replaced_old, old_slots);
             let new_slots = now.slots.len() - first..now.slots.len();
             enter_readers(&mut now, &moved, &mut queue, &mut skipped);
             // A merge the records show: a new group on a cycle of reads.
@@ -646,7 +673,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
         }
     }
     let mut groups: GuardedVec<'a, NameGroup<'a>> = GuardedVec::new_in(alloc);
-    groups.extend(now.slots.iter().flatten().cloned());
+    groups.extend(now.slots.into_iter().flatten());
     groups.sort_unstable_by_key(|g| g.members.first().copied());
     let replaced = u32::try_from(replaced_old.len()).map_err(|_| EditError::TooManyEntries { most: idx(u32::MAX) })?;
     Ok(Edited { groups, entered, replaced })
@@ -654,7 +681,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
 
 /// Replaces the groups at `gone` by `got`: the cells whose value moved, each with its value now
 /// (recorded in `latest`).
-fn replace<'a>(now: &mut Now<'a>, gone: &[usize], got: &[NameGroup<'a>], replaced_old: &mut ABTreeSet<'a, usize>, old_slots: usize) -> GuardedVec<'a, [u8; 16]> {
+fn replace<'a>(now: &mut Now<'a>, gone: &[usize], got: GuardedVec<'a, NameGroup<'a>>, replaced_old: &mut ABTreeSet<'a, usize>, old_slots: usize) -> GuardedVec<'a, [u8; 16]> {
     let alloc = now.alloc;
     let mut before: ABTreeMap<'a, [u8; 16], ContentId> = ABTreeMap::new_in(alloc);
     for &s in gone.iter() {
@@ -671,11 +698,11 @@ fn replace<'a>(now: &mut Now<'a>, gone: &[usize], got: &[NameGroup<'a>], replace
         }
     }
     let mut after: ABTreeMap<'a, [u8; 16], ContentId> = ABTreeMap::new_in(alloc);
-    for g in got.iter() {
+    for g in got {
         for &(cell, d) in g.defines.iter() {
             after.insert(cell, d);
         }
-        now.add(g.clone());
+        now.add(g);
     }
     let mut moved: GuardedVec<'a, [u8; 16]> = GuardedVec::new_in(alloc);
     for (&cell, &d) in before.iter() {

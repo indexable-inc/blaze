@@ -1127,6 +1127,10 @@ impl<'a> TokenStream<'a> {
             }
             let node =
                 *from.contexts().get(wide(node_at)).ok_or(StreamError::NoSuchContext { ctx: cur.0 })?;
+            // A single mark already has a portable parent. No reversal or partial chain to undo.
+            if marks.0.is_empty() && node.parent.node().is_none() {
+                return self.context(node);
+            }
             with alloc = alloc {
                 reserve_table(&mut marks.0, 1, Table::Contexts)?;
                 marks.0.push(node.mark);
@@ -1166,12 +1170,20 @@ impl<'a> TokenStream<'a> {
         range: core::ops::Range<usize>,
         alloc: Alloc<'b>,
     ) -> Result<TokenStream<'b>, StreamError> {
-        if self.tokens().get(range.clone()).is_none() {
-            return Err(StreamError::TooLarge { table: Table::Tokens });
-        }
+        let tokens = self.tokens().get(range.clone()).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
         let mut out = TokenStream::new_in(alloc);
-        for at in range {
-            out.push_from(self, at)?;
+        // The destination only grows, so a run can share its first imported context.
+        let mut previous = None;
+        for (at, token) in range.zip(tokens) {
+            let ctx = match previous {
+                Some((source, imported)) if source == token.ctx => imported,
+                Some(_) | None => {
+                    let imported = out.import_ctx(self, token.ctx)?;
+                    previous = Some((token.ctx, imported));
+                    imported
+                }
+            };
+            out.push_whole(token.kind, self.whole_at(at), ctx)?;
         }
         Ok(out)
     }

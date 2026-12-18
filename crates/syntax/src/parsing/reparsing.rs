@@ -453,18 +453,17 @@ impl Edit<'_> {
             true => tree.parent(covering)?,
             false => covering,
         };
-        let ancestors = || core::iter::successors(Some(start), |&it| tree.parent(it));
+        let ancestors = |node: u32| core::iter::successors(Some(node), move |&it| tree.parent(it));
         // Editing a nested block can make a formerly eager body lazy. Recheck
         // the whole outer body before accepting a replacement in an outline.
-        let skip = if self.outline {
-            ancestors().enumerate().filter(|&(_, it)| self.is_fn_body(it)).last()
-                .map_or(0, |(depth, _)| depth)
+        let candidate = if self.outline {
+            ancestors(start).filter(|&it| self.is_fn_body(it)).last().unwrap_or(start)
         } else {
-            0
+            start
         };
         // An ancestor holding another edit is parsed again with it, as is every one above it.
         let in_bounds = |&at: &u32| self.new_range(tree.range(at)).is_some();
-        ancestors().skip(skip).take_while(in_bounds).find_map(|at| {
+        ancestors(candidate).take_while(in_bounds).find_map(|at| {
             let in_full = !self.outline;
             let kind = self.kind(at);
             let first_child = tree.children_with_tokens(at).next().map(|it| self.kind(it));
@@ -502,7 +501,7 @@ impl Edit<'_> {
         let text = range.checked_slice(self.new_source)?;
         let lexed = LexedStr::new(self.edition, text);
         if !braced(&lexed, self.edition)
-            || !self.same_start(at, &lexed)
+            || !self.same_start(at, &lexed, false)
             || !self.lexes_alone(at, &lexed)
         {
             return None;
@@ -541,13 +540,12 @@ impl Edit<'_> {
         // a struct literal's when an identifier and a `:` follow); a list of items, fields or
         // variants is its parent's last part.
         let looked_into = matches!(kind, BLOCK_EXPR | RECORD_EXPR_FIELD_LIST | MATCH_ARM_LIST);
-        if !braced(&lexed, self.edition)
-            || (looked_into && !self.same_start(at, &lexed))
+        let input = braced_input(&lexed, self.edition)?;
+        if (looked_into && !self.same_start(at, &lexed, false))
             || !self.lexes_alone(at, &lexed)
         {
             return None;
         }
-        let input = lexed.to_input(self.edition);
         let tokens =
             input.tokens().with_extensions(self.extensions).with_verification(self.verification);
         // clone: a count of the new text, which the node's tree shares
@@ -587,8 +585,7 @@ impl Edit<'_> {
         // Trivia after an item are its parent's; a parse of the item alone would take them.
         if lexed.is_empty()
             || lexed.kind(lexed.len() - 1).is_trivia()
-            || !self.same_leading_trivia(at, &lexed)
-            || !self.same_start(at, &lexed)
+            || !self.same_start(at, &lexed, true)
             || !self.lexes_alone(at, &lexed)
         {
             return None;
@@ -605,7 +602,7 @@ impl Edit<'_> {
         // A `{ ... }` list's parse takes the tokens up to the `}` closing it: a `{` left open
         // in the item may be closed past the tokens it is given, and a `}` it does not open
         // may close a list of an item before it.
-        let (unclosed, stray) = unpaired_curlies(&lexed);
+        let (unclosed, stray, item_tokens) = item_shape(&lexed);
         if stray || (unclosed && ahead < tree.source().len()) {
             return None;
         }
@@ -621,8 +618,7 @@ impl Edit<'_> {
             false => Reparser::top_level_item().parse_outline(tokens),
         };
         let (output, first, n_tokens) = output.into_first_node()?;
-        let tokens = (0..lexed.len()).filter(|&it| !lexed.kind(it).is_trivia()).count();
-        if first != kind || n_tokens != tokens {
+        if first != kind || n_tokens != item_tokens {
             return None;
         }
         // A node entered after the item's last token (an empty `ERROR` at the end of the
@@ -644,30 +640,24 @@ impl Edit<'_> {
         self.parsed(at, Some(with), errors)
     }
 
-    /// Leading comments and whitespace decide attachment across the item boundary.
-    /// In particular, dropping all leading comments can change the preceding item's trivia.
-    fn same_leading_trivia(&self, at: u32, new: &LexedStr<'_>) -> bool {
-        let old_text = &self.tree.source()[self.tree.range(at)];
-        if !new.kind(0).is_trivia() && !old_text.starts_with('/') {
-            return true;
-        }
-        let old = LexedStr::new(self.edition, old_text);
-        leading_trivia(&old).eq(leading_trivia(new))
-    }
-
     /// Whether node `at`'s first [`LOOKAHEAD`] tokens are those of `new`, its new text. When the
     /// edit starts past them and the two tokens after them, the old text is the same up to there
     /// and lexes to the same tokens (the lexer reads at most a character past a token to end
-    /// it), so it is not lexed.
-    fn same_start(&self, at: u32, new: &LexedStr<'_>) -> bool {
+    /// it). Items also need the leading trivia check for comment attachment.
+    fn same_start(&self, at: u32, new: &LexedStr<'_>, item: bool) -> bool {
         let range = self.tree.range(at);
         let edit = usize::from(self.delete.start() - range.start());
         let last = (0..new.len()).filter(|&it| !new.kind(it).is_trivia()).nth(LOOKAHEAD - 1);
-        if last.map_or(false, |i| i + 2 < new.len() && new.text_range(i + 2).end <= edit) {
+        let unchanged =
+            last.map_or(false, |i| i + 2 < new.len() && new.text_range(i + 2).end <= edit);
+        let check_trivia =
+            item && (new.kind(0).is_trivia() || self.tree.source()[range].starts_with('/'));
+        if unchanged && !check_trivia {
             return true;
         }
         let old = LexedStr::new(self.edition, &self.tree.source()[range]);
-        first_tokens(&old).eq(first_tokens(new))
+        (!check_trivia || leading_trivia(&old).eq(leading_trivia(new)))
+            && (unchanged || first_tokens(&old).eq(first_tokens(new)))
     }
 
     /// Whether `new`, the new text of node `at`, lexes alone as it does between the tokens
@@ -762,20 +752,29 @@ fn leading_trivia<'a>(
 /// none of the tokens that make a block's parse take a brace as a plain token
 /// ([`parser::lazy_block_len`]).
 pub(crate) fn braced(lexed: &LexedStr<'_>, edition: Edition) -> bool {
-    if lexed.is_empty() || lexed.kind(0) != SyntaxKind::L_CURLY || lexed.kind(lexed.len() - 1) != SyntaxKind::R_CURLY {
-        return false;
-    }
-    let input = lexed.to_input(edition);
-    let Ok(len) = u32::try_from(input.len()) else { return false };
-    parser::lazy_block_len(&input, 0) == Some(len)
+    braced_input(lexed, edition).is_some()
 }
 
-/// Whether a `{` of `lexed` has no `}` of `lexed` closing it, and whether a `}` of it closes
-/// no `{` of it, each `}` closing the nearest `{` before it not yet closed.
-fn unpaired_curlies(lexed: &LexedStr<'_>) -> (bool, bool) {
+/// Keep the checked input for callers that also parse the block.
+fn braced_input(lexed: &LexedStr<'_>, edition: Edition) -> Option<parser::Input> {
+    if lexed.is_empty() || lexed.kind(0) != SyntaxKind::L_CURLY || lexed.kind(lexed.len() - 1) != SyntaxKind::R_CURLY {
+        return None;
+    }
+    let input = lexed.to_input(edition);
+    let Ok(len) = u32::try_from(input.len()) else { return None };
+    if parser::lazy_block_len(&input, 0) != Some(len) {
+        return None;
+    }
+    Some(input)
+}
+
+/// Unclosed opens, stray closes and the number of non-trivia tokens before lookahead.
+fn item_shape(lexed: &LexedStr<'_>) -> (bool, bool, usize) {
     let (mut open, mut stray) = (0usize, false);
+    let mut tokens = 0usize;
     for at in 0..lexed.len() {
         let kind = lexed.kind(at);
+        tokens += usize::from(!kind.is_trivia());
         if kind == SyntaxKind::L_CURLY {
             open += 1;
         } else if kind == SyntaxKind::R_CURLY {
@@ -786,7 +785,7 @@ fn unpaired_curlies(lexed: &LexedStr<'_>) -> (bool, bool) {
             }
         }
     }
-    (open > 0, stray)
+    (open > 0, stray, tokens)
 }
 
 /// The smallest element of `tree` whose range holds `range`, never in a lazy node's part:

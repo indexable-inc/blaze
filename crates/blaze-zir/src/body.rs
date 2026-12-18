@@ -472,7 +472,7 @@ fn spelled_words<'a>(text: &str, edition: Edition) -> Option<SpelledWords<'a>> u
     }
     let pw = blaze_expand::parser_words(&folded, alloc);
     let n = pw.words.len().checked_sub(parser::Tokens::PAD)?;
-    let mut ranges = guard(Vec::<Range>::with_capacity(n.min(1024)), alloc);
+    let mut ranges = guard(Vec::<Range>::with_capacity(n), alloc);
     for source in pw.source_tokens(&folded) {
         let span = places.get(..folded.len())?.get(source.start..source.end)?;
         ranges.push(Range::new(span.first()?.0, span.last()?.1));

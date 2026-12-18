@@ -3,6 +3,7 @@
 
 use blaze_blake3::Hasher;
 use blaze_expand::HoleOf;
+use blaze_ids::Domain;
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use parser::SyntaxKind as K;
 
@@ -54,6 +55,8 @@ pub const FINGERPRINT_EXPANSION_SIG_DOMAIN: &str = "blaze ZIR span-free expansio
 pub const FINGERPRINT_BODY_DOMAIN: &str = "blaze ZIR span-free item body 1";
 pub const FINGERPRINT_EXPANSION_BODY_DOMAIN: &str = "blaze ZIR span-free expansion body 3";
 pub const FINGERPRINT_IDENTITY_DOMAIN: &str = "blaze ZIR span-free item identity 1";
+
+static IDENTITY: Domain = Domain::new(FINGERPRINT_IDENTITY_DOMAIN);
 
 fn kind(view: ZirView<'_>, item: usize) -> ItemKind {
     // Invalid queries must not hide body dependencies from the cutoff oracle.
@@ -809,7 +812,7 @@ struct HashKeys<'a> {
 
 impl<'a> HashKeys<'a> {
     fn new(view: ZirView<'_>) -> Self using alloc: Alloc<'a> {
-        let mut owner_generic = guard(Vec::<u8>::with_capacity(view.item_kind.len().min(INITIAL_ROWS)), alloc);
+        let mut owner_generic = guard(Vec::<u8>::with_capacity(view.item_kind.len()), alloc);
         for item in 0..view.item_kind.len() {
             let generic = matches!(kind(view, item), ItemKind::Impl | ItemKind::Trait)
                 && declares_generics(view, item);
@@ -883,7 +886,7 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
     // Keep the previous columns intact until all fallible growth has finished.
     file.item_sig_hash.reserve(item_count.saturating_sub(file.item_sig_hash.len()));
     file.item_body_hash.reserve(item_count.saturating_sub(file.item_body_hash.len()));
-    let mut order = guard(Vec::<usize>::with_capacity(item_count.min(INITIAL_ROWS)), alloc);
+    let mut order = guard(Vec::<usize>::with_capacity(item_count), alloc);
     for item in 0..item_count {
         order.push(item);
     }
@@ -896,11 +899,18 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
         file.item_body_hash.push(body.0);
     }
     drop(keys);
-    order.sort_unstable_by(|&a, &b| sibling_key(file, a).cmp(&sibling_key(file, b)).then(a.cmp(&b)));
+    // Reopen the surface and topology once for the entire sort.
+    {
+        let view = file.view();
+        order.sort_unstable_by(|&a, &b| sibling_key(&view, a).cmp(&sibling_key(&view, b)).then(a.cmp(&b)));
+    }
     let mut previous = None;
     let mut count = 0u32;
     for &item in order.iter() {
-        if previous.is_some_and(|prior| sibling_key(file, prior) == sibling_key(file, item)) {
+        if previous.is_some_and(|prior| {
+            let view = file.view();
+            sibling_key(&view, prior) == sibling_key(&view, item)
+        }) {
             count = count.saturating_add(1);
         } else {
             count = 0;
@@ -913,21 +923,15 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
 
 #[inline]
 #[blaze::max_complexity(O(1))]
-fn item_name_bytes(file: &ZirFile, item: usize) -> &[u8] {
-    file.view().item_name_text(item).as_bytes()
-}
-
-#[inline]
-#[blaze::max_complexity(O(1))]
-fn sibling_key(file: &ZirFile, item: usize) -> (u32, u8, &[u8], [u8; 32]) {
-    let name = item_name_bytes(file, item);
-    let head = if name.is_empty() { file.item_sig_hash.get(item).copied().unwrap_or_default() } else { [0; 32] };
-    (file.item_parent.get(item).copied().unwrap_or(NONE), file.item_kind.get(item).copied().unwrap_or(u8::MAX), name, head)
+fn sibling_key<'a>(view: &ZirView<'a>, item: usize) -> (u32, u8, &'a [u8], [u8; 32]) {
+    let name = view.item_name_text(item).as_bytes();
+    let head = if name.is_empty() { view.item_sig_hash.get(item).copied().unwrap_or_default() } else { [0; 32] };
+    (view.item_parent.get(item).copied().unwrap_or(NONE), view.item_kind.get(item).copied().unwrap_or(u8::MAX), name, head)
 }
 
 /// Hash the local name (or unnamed signature) and sibling ordinal at each scope.
 pub fn item_identity_key(view: ZirView<'_>, item: usize) -> ItemIdentityKey {
-    let mut hash = Hasher::new_derive_key(FINGERPRINT_IDENTITY_DOMAIN);
+    let mut hash = Hasher::new_from_context_key(IDENTITY.context_key());
     let mut step = item;
     loop {
         let name = view.item_name_text(step);
@@ -1256,7 +1260,7 @@ fn cutoff_rows<'a, P: FingerprintPolicy>(view: ZirView<'_>) -> Guarded<'a, Vec<C
     } else {
         None
     };
-    let mut rows = guard(Vec::<CutoffRow>::with_capacity(view.item_kind.len().min(INITIAL_ROWS)), alloc);
+    let mut rows = guard(Vec::<CutoffRow>::with_capacity(view.item_kind.len()), alloc);
     for item in 0..view.item_kind.len() {
         let (sig, body) = match &keys {
             Some(keys) => {

@@ -439,7 +439,14 @@ impl<'a> OriginColumn<'a> {
     pub(crate) fn write_in(&self, mut put: impl FnMut(&[u8])) -> Result<(), ColumnError> using alloc: Alloc<'_> {
         let mut storage = guard(Vec::<[u8; MARK]>::new(), alloc);
         let marks = &mut storage.0;
-        marks.extend_from_iter(self.rows().iter().filter_map(|r| r.mark.map(TextMark::to_bytes)));
+        // Collapse runs before materializing the 84-byte keys. Unmarked rows need no key.
+        let mut previous = None;
+        for mark in self.rows().iter().filter_map(|row| row.mark.as_ref()) {
+            if previous != Some(mark) {
+                marks.push(mark.to_bytes());
+                previous = Some(mark);
+            }
+        }
         marks.sort_unstable();
         marks.dedup();
         put(&place32(self.rows().len())?.to_le_bytes());
@@ -447,12 +454,20 @@ impl<'a> OriginColumn<'a> {
         for mark in marks.iter() {
             put(mark);
         }
+        let mut cached = None;
         for (position, row) in self.rows().iter().enumerate() {
             let (tag, value) = row.origin.tag();
-            let index = match row.mark {
+            let index = match row.mark.as_ref() {
                 // Every row's mark was put in the table above: a miss is this writer's bug, named.
-                Some(mark) => place32(marks.binary_search(&mark.to_bytes())
-                    .map_err(|insertion| ColumnError::MissingMark { row: position, insertion })?)?,
+                Some(mark) => match cached {
+                    Some((last, index)) if last == mark => index,
+                    Some(_) | None => {
+                        let index = place32(marks.binary_search(&mark.to_bytes())
+                            .map_err(|insertion| ColumnError::MissingMark { row: position, insertion })?)?;
+                        cached = Some((mark, index));
+                        index
+                    }
+                },
                 None => NO_MARK,
             };
             for word in [row.start, row.end, tag, value, index] {
