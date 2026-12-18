@@ -21,7 +21,7 @@ use blaze_paths::{BLAZE_BIN, LAUNCHER_BIN, FACT_SHIM_BIN};
 pub const DEFAULT_KEEP_RECENT: usize = 5;
 const SNAPSHOT_HASH_HEX_LEN: usize = 16;
 type ShortHash = [u8; SNAPSHOT_HASH_HEX_LEN];
-type Json<'a> = Value<Alloc<'a>>;
+pub(crate) type Json<'a> = Value<Alloc<'a>>;
 
 #[derive(Clone, Copy)]
 pub enum BinShelfIgnore {
@@ -51,6 +51,14 @@ impl ShelfRoot {
 
     pub fn from_blaze_dir(blaze_dir: PathBuf) -> Self {
         Self { blaze_dir }
+    }
+
+    pub fn store_dir(&self) -> PathBuf {
+        self.blaze_dir.join(blaze_paths::home::names::STORE)
+    }
+
+    pub fn bootstrap_tags(&self) -> crate::bootstrap_tags::BootstrapTagStore {
+        crate::bootstrap_tags::BootstrapTagStore::from_store_dir(self.store_dir())
     }
 
     fn bins_dir(&self) -> PathBuf {
@@ -153,7 +161,7 @@ fn io_err(what: &'static str, path: &Path, source: io::Error) -> BinShelfError {
     BinShelfError::Io { what, path: path.to_path_buf(), source }
 }
 
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, BinShelfError> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, BinShelfError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -161,11 +169,11 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, BinShelfError> {
     }
 }
 
-fn digest(bytes: &[u8]) -> [u8; 64] {
+pub(crate) fn digest(bytes: &[u8]) -> [u8; 64] {
     blaze_hex::encode_array::<32, 64>(&blaze_blake3::hash(bytes))
 }
 
-fn hash_str(bytes: &[u8]) -> &str {
+pub(crate) fn hash_str(bytes: &[u8]) -> &str {
     // Only the hex encoder and parse_hash_name produce these bytes. Keep
     // malformed text distinguishable from every valid snapshot selector.
     core::str::from_utf8(bytes).unwrap_or("<invalid digest>")
@@ -217,15 +225,15 @@ pub struct GenerationRecord {
     pinned: bool,
 }
 
-fn json_text<'a>(text: &str, alloc: Alloc<'a>) -> Json<'a> {
+pub(crate) fn json_text<'a>(text: &str, alloc: Alloc<'a>) -> Json<'a> {
     Value::Text(blaze_own::String::from_str_in(text, alloc))
 }
 
-fn json_number<'a>(number: u64) -> Json<'a> {
+pub(crate) fn json_number<'a>(number: u64) -> Json<'a> {
     Value::Int(Int::from_u64(number))
 }
 
-fn json_object<'a, const N: usize>(fields: [(&str, Json<'a>); N], alloc: Alloc<'a>) -> Json<'a> {
+pub(crate) fn json_object<'a, const N: usize>(fields: [(&str, Json<'a>); N], alloc: Alloc<'a>) -> Json<'a> {
     let mut map = Map::new_in(alloc);
     for (key, value) in fields {
         drop(map.insert(blaze_own::String::from_str_in(key, alloc), value));
@@ -461,7 +469,7 @@ fn legacy_retention(root: &ShelfRoot, keep_recent: usize, current: Option<&Short
 
 static TEMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-fn temp_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn temp_path(dir: &Path, name: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     dir.join(std::format!(".{name}.{pid}.{seq}.tmp"))
@@ -492,7 +500,7 @@ fn atomic_replace_symlink_with_fault(_: &Path, _: &str, _: &Path, _: SwitchFault
     Err(BinShelfError::UnsupportedPlatform)
 }
 
-fn publish(tmp: &Path, dst: &Path) -> Result<(), BinShelfError> {
+pub(crate) fn publish(tmp: &Path, dst: &Path) -> Result<(), BinShelfError> {
     if let Err(e) = fs::rename(tmp, dst) {
         if let Err(clean) = fs::remove_file(tmp) {
             bstd::error::ignored(clean, BinShelfIgnore::TempCleanup);
@@ -502,8 +510,14 @@ fn publish(tmp: &Path, dst: &Path) -> Result<(), BinShelfError> {
     Ok(())
 }
 
-fn sync_dir(dir: &Path) -> Result<(), BinShelfError> {
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), BinShelfError> {
     fs::File::open(dir).and_then(|file| file.sync_all()).map_err(|e| io_err("syncing directory", dir, e))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_: &Path) -> Result<(), BinShelfError> {
+    Err(BinShelfError::UnsupportedPlatform)
 }
 
 fn write_generations<'a>(
@@ -534,7 +548,7 @@ fn write_generations<'a>(
     sync_dir(&bins)
 }
 
-fn write_snapshot_file(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), BinShelfError> {
+pub(crate) fn write_snapshot_file(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), BinShelfError> {
     let path = dir.join(name);
     let mut file = fs::File::create_new(&path).map_err(|e| io_err("creating snapshot file", &path, e))?;
     file.write_all(bytes).map_err(|e| io_err("writing snapshot file", &path, e))?;
@@ -693,7 +707,7 @@ pub struct PromoteOutcome {
     pub already_present: bool,
 }
 
-fn read_binary(path: &Path) -> Result<Vec<u8>, BinShelfError> {
+pub(crate) fn read_binary(path: &Path) -> Result<Vec<u8>, BinShelfError> {
     fs::read(path).map_err(|e| io_err("reading binary", path, e))
 }
 
