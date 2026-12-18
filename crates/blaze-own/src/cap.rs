@@ -1,7 +1,7 @@
 //! Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator containers
 //! (`docs/plan/design/using-alloc-unification.md`, Option A Wave 1).
 //!
-//! Every container here stores **zero allocator bytes**. Vectors and strings share the
+//! The linear containers store **zero allocator bytes**. Vectors and strings share the
 //! indexed buffer implementation in `crate::indexed_vec::RawParts`.
 //!
 //! | type | `I` | size (64-bit) | `Option<Self>` | notes |
@@ -63,6 +63,10 @@ use core::{
         Ordering::{Acquire, Relaxed, Release},
     },
 };
+
+mod owned;
+pub use owned::{Owned, OwnedBox, OwnedSoa, OwnedString, OwnedVec, Owner, OwnerAlloc, SharedOwned};
+pub use crate::MayDangleDropWith;
 
 use crate::{
     Alloc, Arena, Brand, BrandedAlloc, Bump, DropWith, Heap4Plant, LenIdx, Pack,
@@ -4491,6 +4495,8 @@ impl_field_drop!([T, const K: usize] Buckets<T, K>, items);
 #[blaze::holds]
 pub struct BucketWriter<T, const K: usize> {
     slots: CompactVec<MaybeUninit<T>>,
+    // Initialized prefixes own T even though MaybeUninit suppresses drop glue.
+    _owns: PhantomData<T>,
     write_at: [u32; K],
     ends: [u32; K],
 }
@@ -4511,7 +4517,7 @@ impl<T, const K: usize> BucketWriter<T, K> {
             *end = total;
         }
         let slots = CompactVec::try_with_uninit_len(Cast::<u32, usize>::widen(total))?;
-        Ok(Self { slots, write_at, ends })
+        Ok(Self { slots, write_at, ends, _owns: PhantomData })
     }
 
     #[track_caller]
@@ -4602,7 +4608,7 @@ impl<'a, T, const K: usize> DropWith<Alloc<'a>> for BucketWriter<T, K> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: Alloc<'a>) {
-        let Self { slots: VecIdx { mut raw }, write_at, ends } = self;
+        let Self { slots: VecIdx { mut raw }, write_at, ends, .. } = self;
         let _dealloc = DeallocGuard {
             ptr: raw.ptr_non_null().cast(),
             layout: raw.current_layout(),
@@ -4618,7 +4624,7 @@ impl<'a, T, const K: usize> DropWith<Bump<'a>> for BucketWriter<T, K> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, _cx: Bump<'a>) {
-        let Self { slots: VecIdx { mut raw }, write_at, ends } = self;
+        let Self { slots: VecIdx { mut raw }, write_at, ends, .. } = self;
         // SAFETY: Consuming the writer yields its exclusive slots and matching cursors.
         unsafe { Self::drop_written(raw.as_mut_ptr(), &write_at, &ends) };
     }
@@ -4628,7 +4634,7 @@ impl<'a, T, const K: usize> DropWith<Arena<'a>> for BucketWriter<T, K> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, _cx: Arena<'a>) {
-        let Self { slots: VecIdx { mut raw }, write_at, ends } = self;
+        let Self { slots: VecIdx { mut raw }, write_at, ends, .. } = self;
         // SAFETY: Consuming the writer yields its exclusive slots and matching cursors.
         unsafe { Self::drop_written(raw.as_mut_ptr(), &write_at, &ends) };
     }

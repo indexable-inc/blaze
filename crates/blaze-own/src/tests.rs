@@ -81,6 +81,7 @@ mod arena;
 // `cap::BitCol`, `cap::SmallTagCol`, branded indexing,
 // and ergonomics helpers) with zero-leak `Counting::assert_empty()` and `blaze-sim` property tests.
 mod unmanaged_dod;
+mod cap_owned;
 mod cap_soundness;
 
 // ---------------------------------------------------------------------------------------------

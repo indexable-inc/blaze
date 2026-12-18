@@ -210,10 +210,11 @@ pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
 pub use buckets::{BucketBuilder, BucketCounts, BucketsIter};
 pub use boxed::{Box, CallOnce};
 pub use brand::{
-    Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, replace_linear, swap_linear,
+    Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, MayDangleDropWith, replace_linear, swap_linear,
     take_option, with_brand,
 };
 pub use btree::{BTreeMap, BTreeSet};
+pub use cap::{Owned, OwnedBox, OwnedSoa, OwnedString, OwnedVec, SharedOwned};
 pub use byte_cursor::{
     ByteCursor, PatchSlot, RevBitCursor, ScratchBuf, ScratchFull, SeqExecCtx, SeqLeafResult,
     SeqOp, SliceWriter, common_prefix_len,
