@@ -1,0 +1,19 @@
+@font-face {
+  font-family:"Fira Code";
+  src:url(../fonts/FiraCode-Regular.woff2) format("woff2");
+  font-weight:400;
+  font-display:swap;
+}
+code {
+  font-family:"Fira Code",monospace;
+  font-variant-ligatures:common-ligatures contextual;
+  font-feature-settings:"calt" 1, "liga" 1;
+}
+pre code .keyword {color:#ffc568}
+pre code .type {color:#8ddbd3}
+pre code .lifetime {color:#d5b5ff}
+pre code .number, pre code .boolean {color:#ffa27c}
+pre code .string {color:#b8dc91}
+pre code .function, pre code .variant {color:#97caff}
+pre code .property, pre code .variable {color:#f0ecdc}
+pre code .punctuation {color:#afbead}

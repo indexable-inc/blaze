@@ -1,6 +1,6 @@
-//! Pure Blaze HTML renderer for docs & RFC pages (`/install`, `/rfcs`, `/rfcs/*`, `/404`).
+//! Pure Blaze HTML renderer for /install and /404.
 //!
-//! Queries `SiteWorld` (`blaze-ecs` `Parent` hierarchy, `DependsOn`, `Cites`, `Status`, `NavGroup`)
+//! Queries `SiteWorld` (`blaze-ecs` `Parent` hierarchy, `Cites`, `NavGroup`)
 //! directly — zero external Flecs WASM runtime!
 
 use blaze_ecs::Entity;
@@ -12,13 +12,13 @@ use crate::RenderBuffer;
 use crate::highlight::highlight_into;
 use crate::html::{Citations, HtmlDoc, render_inline, write_escaped, write_href};
 use crate::schema::{
-    Block, Cites, CodeLang, DependsOn, Description, NavGroup, NavItem, NavLink, PageRoute,
-    RefEntry, RfcNumber, Served, Status, StatusKind, TabTitle, Title,
+    Block, Cites, CodeLang, Description, NavGroup, NavItem, NavLink, PageRoute,
+    RefEntry, Served, TabTitle, Title,
 };
 use crate::world::{ALL_REFS, SiteWorld};
 use crate::SiteGenError;
 
-/// Render one documentation or RFC page from its `blaze-ecs` entity.
+/// Render one documentation page from its `blaze-ecs` entity.
 pub(crate) fn render_doc_page<'a>(
     sw: &SiteWorld<'a>,
     page_ent: Entity,
@@ -34,7 +34,6 @@ pub(crate) fn render_doc_page<'a>(
     let title = sw.world.get::<Title>(page_ent)?.map(|t| t.text).unwrap_or("blaze");
     let tab_title = sw.world.get::<TabTitle>(page_ent)?.map(|t| t.text);
     let desc = sw.world.get::<Description>(page_ent)?.map(|d| d.text).unwrap_or("");
-    let rfc_num = sw.world.get::<RfcNumber>(page_ent)?.map(|n| n.value);
 
     let mut doc = HtmlDoc::new_in(24 * 1024, alloc);
     doc.raw("<html lang=\"en\" data-assets=\"");
@@ -66,9 +65,9 @@ pub(crate) fn render_doc_page<'a>(
     doc.raw("<div class=\"scrim\" data-drawer-close></div>\n<div class=\"pane\">\n");
     doc.raw("<div class=\"mbar\"><a class=\"menubtn\" href=\"#menu\" data-drawer-open>Menu</a><a class=\"mbrand\" href=\"");
     write_href(&mut doc.buf, served, "/");
-    doc.raw("\"><span class=\"logo\"><img src=\"");
-    write_href(&mut doc.buf, served, "/brand/lockup-dark.png");
-    doc.raw("\" width=\"112\" height=\"32\" alt=\"blaze\" /></span></a><button type=\"button\" class=\"menubtn\" data-search-open>Search</button></div>\n");
+    doc.raw("\">");
+    super::home::write_wordmark(&mut doc.buf, served, true);
+    doc.raw("</a><button type=\"button\" class=\"menubtn\" data-search-open>Search</button></div>\n");
 
     // Desktop topline
     doc.raw("<div class=\"topline\"><button type=\"button\" class=\"tl-btn tl-side\" data-side-toggle aria-label=\"Toggle sidebar\" aria-pressed=\"false\">&#9776;</button></div>\n");
@@ -81,14 +80,8 @@ pub(crate) fn render_doc_page<'a>(
     doc.raw("\">blaze</a><span>/</span><span>");
     write_escaped(&mut doc.buf, title);
     doc.raw("</span></div>\n<h1>");
-    if let Some(num) = rfc_num {
-        format_into(&mut doc.buf, format_args!("RFC {num:04}: "));
-    }
     write_escaped(&mut doc.buf, title);
     doc.raw("</h1>\n");
-
-    // Status + DependsOn metadata line (for RFCs)
-    render_page_meta(sw, page_ent, served, &mut doc.buf, alloc)?;
     doc.raw("</header>\n");
 
     // Render all child content blocks under `page_ent`
@@ -108,7 +101,7 @@ pub(crate) fn render_doc_page<'a>(
     // Search dialog (driven by `crates/blaze-site-wasm` over `search.json`)
     doc.raw("<dialog class=\"search\" id=\"search-dialog\" data-search-url=\"");
     write_href(&mut doc.buf, served, "/search.json");
-    doc.raw("\"><form method=\"dialog\"><input type=\"search\" id=\"search-input\" placeholder=\"Search docs and RFCs...\" autocomplete=\"off\" spellcheck=\"false\" /></form><ul id=\"search-results\"></ul></dialog>\n");
+    doc.raw("\"><form method=\"dialog\"><input type=\"search\" id=\"search-input\" placeholder=\"Search docs...\" autocomplete=\"off\" spellcheck=\"false\" /></form><ul id=\"search-results\"></ul></dialog>\n");
     doc.raw("</body>\n</html>\n");
     Ok(doc.finish()?)
 }
@@ -122,9 +115,9 @@ fn render_sidebar<'a>(
 ) -> Result<(), SiteGenError> {
     out.push_str("<aside class=\"side\" id=\"menu\">\n<div class=\"sidetop\"><a class=\"brand\" href=\"");
     write_href(out, served, "/");
-    out.push_str("\"><span class=\"logo\"><img src=\"");
-    write_href(out, served, "/brand/lockup-dark.png");
-    out.push_str("\" width=\"112\" height=\"32\" alt=\"blaze\" /></span></a><a class=\"closebtn\" href=\"#\" data-drawer-close aria-label=\"Close menu\">&times;</a></div>\n");
+    out.push_str("\">");
+    super::home::write_wordmark(out, served, true);
+    out.push_str("</a><a class=\"closebtn\" href=\"#\" data-drawer-close aria-label=\"Close menu\">&times;</a></div>\n");
     out.push_str("<button type=\"button\" class=\"searchbtn\" data-search-open><span>Search</span><kbd>&#8984;K</kbd></button>\n<div class=\"scrollbox\"><nav class=\"navlist\" aria-label=\"Sidebar\">\n");
 
     // Render each `NavGroup` child under `nav_root`
@@ -167,25 +160,6 @@ fn render_sidebar<'a>(
             write_escaped(out, label);
             out.push_str("</span></a>");
 
-            // If this page is `/rfcs`, nest its sorted RFC children underneath
-            if page_ent == sw.page_rfcs {
-                let rfcs = collect_sorted_rfcs(sw, alloc)?;
-                if !rfcs.is_empty() {
-                    out.push_str("<div class=\"kids\">");
-                    for &(num, rfc_ent, rfc_title, rfc_url) in rfcs.as_slice() {
-                        out.push_str("<a class=\"row\" href=\"");
-                        write_href(out, served, rfc_url);
-                        out.push('"');
-                        if rfc_ent == current {
-                            out.push_str(" aria-current=\"page\"");
-                        }
-                        format_into(out, format_args!("><span class=\"num\">{num:04}</span><span class=\"label\">"));
-                        write_escaped(out, rfc_title);
-                        out.push_str("</span></a>");
-                    }
-                    out.push_str("</div>");
-                }
-            }
             out.push_str("</div>\n");
         }
 
@@ -204,88 +178,7 @@ fn render_sidebar<'a>(
 
     out.push_str("</nav></div>\n<div class=\"foot\"><a href=\"");
     write_href(out, served, "/");
-    out.push_str("\">Home</a><a href=\"");
-    write_href(out, served, "/paper.pdf");
-    out.push_str("\">Paper</a></div>\n</aside>\n");
-    Ok(())
-}
-
-type RfcRow = (u32, Entity, &'static str, &'static str);
-
-fn collect_sorted_rfcs<'a>(
-    sw: &SiteWorld<'a>,
-    alloc: Alloc<'a>,
-) -> Result<LinearGuard<Vec<RfcRow>, impl FnOnce(Vec<RfcRow>) + 'a>, SiteGenError> {
-    let mut out = LinearGuard::new(Vec::new(), move |v: Vec<RfcRow>| v.drop_with(alloc));
-    for &rfc_ent in sw.world.parent_children_slice(sw.page_rfcs) {
-        if let (Some(num), Some(title), Some(route)) = (
-            sw.world.get::<RfcNumber>(rfc_ent)?,
-            sw.world.get::<Title>(rfc_ent)?,
-            sw.world.get::<PageRoute>(rfc_ent)?,
-        ) {
-            with alloc = alloc {
-                out.try_push((num.value, rfc_ent, title.text, route.url)).map_err(|r| r.why)?;
-            }
-        }
-    }
-    out.as_mut_slice().sort_unstable_by_key(|r| r.0);
-    Ok(out)
-}
-
-fn render_page_meta<'a>(
-    sw: &SiteWorld<'a>,
-    page_ent: Entity,
-    served: Served,
-    out: &mut RenderBuffer<'a>,
-    alloc: Alloc<'a>,
-) -> Result<(), SiteGenError> {
-    let status_rel = sw.world.relation_entity_id::<Status>();
-    let dep_rel = sw.world.relation_entity_id::<DependsOn>();
-
-    let mut status_kind: Option<StatusKind> = None;
-    if let Some(rel) = status_rel {
-        with alloc = alloc {
-            let targets = sw.world.targets_of(page_ent, rel)?;
-            let first = targets.as_slice().first().copied();
-            targets.drop_with(alloc);
-            if let Some(t) = first {
-                status_kind = sw.world.get::<StatusKind>(t)?.copied();
-            }
-        }
-    }
-
-    if let Some(st) = status_kind {
-        out.push_str("<p class=\"meta\"><span class=\"status ");
-        write_escaped(out, st.css_class);
-        out.push_str("\">");
-        write_escaped(out, st.label);
-        out.push_str("</span>");
-    }
-    let mut has_deps = false;
-    if let Some(rel) = dep_rel {
-        with alloc = alloc {
-            let targets = LinearGuard::new(sw.world.targets_of(page_ent, rel)?, |v| v.drop_with(alloc));
-            for &t in targets.as_slice() {
-                if let (Some(route), Some(title)) = (sw.world.get::<PageRoute>(t)?, sw.world.get::<Title>(t)?) {
-                    if has_deps {
-                        out.push_str(", ");
-                    } else {
-                        out.push_str(if status_kind.is_some() { " &middot; " } else { "<p class=\"meta\">" });
-                        out.push_str("<span>Depends on </span>");
-                        has_deps = true;
-                    }
-                    out.push_str("<a href=\"");
-                    write_href(out, served, route.url);
-                    out.push_str("\">");
-                    write_escaped(out, title.text);
-                    out.push_str("</a>");
-                }
-            }
-        }
-    }
-    if status_kind.is_some() || has_deps {
-        out.push_str("</p>\n");
-    }
+    out.push_str("\">Home</a></div>\n</aside>\n");
     Ok(())
 }
 
@@ -480,25 +373,6 @@ fn render_block<'a>(
             out.push_str("</div>\n");
         }
         Block::Pick { .. } => {}
-        Block::RfcIndex => {
-            let rfcs = collect_sorted_rfcs(sw, alloc)?;
-            out.push_str("<ul class=\"rfc-index\">\n");
-            for &(num, rfc_ent, rfc_title, rfc_url) in rfcs.as_slice() {
-                let rfc_desc = sw.world.get::<Description>(rfc_ent)?.map(|d| d.text).unwrap_or("");
-                format_into(out, format_args!("<li><span class=\"num\">{num:04}</span><a href=\""));
-                write_href(out, served, rfc_url);
-                out.push_str("\"><strong>");
-                write_escaped(out, rfc_title);
-                out.push_str("</strong></a>");
-                if !rfc_desc.is_empty() {
-                    out.push_str("<br /><span class=\"dim\">");
-                    write_escaped(out, rfc_desc);
-                    out.push_str("</span>");
-                }
-                out.push_str("</li>\n");
-            }
-            out.push_str("</ul>\n");
-        }
         Block::References => {
             if !cites.order.is_empty() {
                 out.push_str("<section id=\"references\"><h2>References</h2><ol class=\"references\">\n");

@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e1612">
+<title>Language features · Blaze Docs</title>
+<meta name="description" content="Blaze extends Rust with new ways to check how values are used and generate code at compile time.">
+<link rel="icon" href="/blaze/brand/icon.svg" type="image/svg+xml">
+<link rel="preload" href="/blaze/fonts/Jersey10-Regular-subset.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/blaze/fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/blaze/docs/docs.css">
+<link rel="stylesheet" href="/blaze/docs/syntax.css">
+</head>
+<body>
+<main>
+<article>
+<header>
+  <img class="art" src="/blaze/brand/first-fire.webp" alt="" width="1200" height="675" fetchpriority="high">
+  <nav aria-label="Site">
+    <a class="brand" href="/blaze/"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/blaze/brand/lockup-dark.png"><img src="/blaze/brand/fire/header-dark.webp" width="688" height="368" alt="Blaze"></picture></a>
+    <a class="back" href="/blaze/"><span>Back to Blaze</span><svg aria-hidden="true" viewBox="0 0 16 14" width="16" height="14" fill="currentColor" shape-rendering="crispEdges"><path d="M8 0h2v2H8zM10 2h2v2h-2zM12 4h2v2h-2zM0 6h16v2H0zM12 8h2v2h-2zM10 10h2v2h-2zM8 12h2v2H8z"/></svg></a>
+  </nav>
+  <div class="title">
+    <p class="label">Blaze Docs</p>
+    <h1>Language features</h1>
+  </div>
+</header>
+<div class="layout">
+<nav class="contents" aria-label="Documentation">
+  <a href="/blaze/docs/">Why we made Blaze</a>
+  <a href="/blaze/docs/language/" aria-current="page">Language features</a>
+  <ul class="sections">
+    <li><a href="#linear-types">Linear types</a></li>
+    <li><a href="#compile-time-reflection">Compile-time reflection</a></li>
+    <li><a href="#field-borrowing">Field borrowing</a></li>
+    <li><a href="#scoped-capabilities">Scoped capabilities</a></li>
+    <li><a href="#error-unions">Error unions</a></li>
+    <li><a href="#range-types">Range types</a></li>
+    <li><a href="#field-defaults">Field defaults</a></li>
+    <li><a href="#gpu-kernels">GPU kernels</a></li>
+  </ul>
+  <details>
+    <summary>On this page</summary>
+    <ul class="sections">
+      <li><a href="#linear-types">Linear types</a></li>
+      <li><a href="#compile-time-reflection">Compile-time reflection</a></li>
+      <li><a href="#field-borrowing">Field borrowing</a></li>
+      <li><a href="#scoped-capabilities">Scoped capabilities</a></li>
+      <li><a href="#error-unions">Error unions</a></li>
+      <li><a href="#range-types">Range types</a></li>
+      <li><a href="#field-defaults">Field defaults</a></li>
+      <li><a href="#gpu-kernels">GPU kernels</a></li>
+    </ul>
+  </details>
+  <a href="/blaze/docs/how-it-works/">How it works</a>
+</nav>
+<div class="essay">
+  <p class="lead">Blaze extends Rust with new ways to check how values are used and generate code at compile time.</p>
+  <p>These examples are excerpts from larger programs.</p>
+
+  <h2 id="linear-types">Linear types</h2>
+  <p>A transaction shouldn’t disappear just because a function returns early. Mark its type with <code>#[blaze::linear]</code> to make the compiler check that.</p>
+<pre tabindex="0" aria-label="Linear transaction type"><code><span class="punctuation">#[</span><span class="lifetime">blaze</span><span class="punctuation">::</span><span class="lifetime">linear</span><span class="punctuation">]</span>
+<span class="keyword">pub</span> <span class="keyword">struct</span> <span class="type">Txn</span> <span class="punctuation">{</span> <span class="property">id</span><span class="punctuation">:</span> <span class="type">u32</span> <span class="punctuation">}</span></code></pre>
+  <p>Suppose <code>Txn::open</code> starts a transaction and <code>commit</code> consumes it. Can you spot the exit that skips commit?</p>
+<pre tabindex="0" aria-label="Transaction with an early return"><code><span class="keyword">let</span> <span class="variable">t</span> <span class="punctuation">=</span> <span class="type">Txn</span><span class="punctuation">::</span><span class="function">open</span><span class="punctuation">();</span>
+<span class="keyword">let</span> <span class="variable">v</span> <span class="punctuation">=</span> <span class="variable">x</span><span class="punctuation">?;</span>
+<span class="variable">t</span><span class="punctuation">.</span><span class="function">commit</span><span class="punctuation">();</span>
+<span class="variant">Ok</span><span class="punctuation">(</span><span class="variable">v</span><span class="punctuation">)</span></code></pre>
+  <p>Blaze rejects this code. If <code>x</code> is an error, <code>?</code> returns while <code>t</code> is still open. Here you can move the fallible step before opening the transaction.</p>
+<pre tabindex="0" aria-label="Transaction opened after the fallible step"><code><span class="keyword">let</span> <span class="variable">v</span> <span class="punctuation">=</span> <span class="variable">x</span><span class="punctuation">?;</span>
+<span class="keyword">let</span> <span class="variable">t</span> <span class="punctuation">=</span> <span class="type">Txn</span><span class="punctuation">::</span><span class="function">open</span><span class="punctuation">();</span>
+<span class="variable">t</span><span class="punctuation">.</span><span class="function">commit</span><span class="punctuation">();</span>
+<span class="variant">Ok</span><span class="punctuation">(</span><span class="variable">v</span><span class="punctuation">)</span></code></pre>
+
+  <h2 id="compile-time-reflection">Compile-time reflection</h2>
+  <p>Apply a patch to a struct without writing a case for every field. Here <code>dst</code> is a mutable reference to the struct, and <code>patch_map</code> holds the edits by name.</p>
+<pre tabindex="0" aria-label="Compile-time reflection"><code><span class="keyword">inline</span> <span class="keyword">for</span> <span class="punctuation">(</span><span class="variable">name</span><span class="punctuation">,</span> <span class="variable">field</span><span class="punctuation">)</span> <span class="iterator keyword">in</span> <span class="variable">dst</span> <span class="punctuation">{</span>
+    <span class="keyword">if</span> <span class="keyword">let</span> <span class="variant">Some</span><span class="punctuation">(</span><span class="variable">sub</span><span class="punctuation">)</span> <span class="punctuation">=</span> <span class="patch variable">patch_map</span><span class="punctuation">.</span><span class="function">get</span><span class="punctuation">(</span><span class="variable">name</span><span class="punctuation">)</span> <span class="punctuation">{</span>
+        <span class="variable">field</span><span class="punctuation">.</span><span class="function">patch_value</span><span class="punctuation">(</span><span class="variable">sub</span><span class="punctuation">)?;</span>
+    <span class="punctuation">}</span>
+<span class="punctuation">}</span></code></pre>
+  <p>Blaze expands the loop at compile time and checks each field separately. At runtime, only fields named in the patch change.</p>
+  <p class="source"><a href="https://github.com/indexable-inc/blaze/blob/77246cffac/crates/blaze-ecs/src/reflect_extended.rs#L68-L85">View the implementation</a></p>
+
+  <h2 id="field-borrowing">Field borrowing</h2>
+  <p>In the <code>blaze-2026.11</code> edition, Blaze can see which fields a method in the same crate borrows. If <code>bump_a</code> only changes <code>s.a</code>, you can keep a mutable reference to <code>s.b</code> across the call.</p>
+<pre tabindex="0" aria-label="Borrowing separate fields"><code><span class="keyword">let</span> <span class="variable">held</span> <span class="punctuation">=</span> <span class="punctuation">&amp;</span><span class="keyword">mut</span> <span class="variable">s</span><span class="punctuation">.</span><span class="property">b</span><span class="punctuation">;</span>
+<span class="variable">s</span><span class="punctuation">.</span><span class="function">bump_a</span><span class="punctuation">();</span>
+<span class="punctuation">*</span><span class="variable">held</span> <span class="punctuation">=</span> <span class="number">42</span><span class="punctuation">;</span></code></pre>
+  <p>If <code>bump_a</code> also writes to <code>s.b</code>, the compiler rejects the overlap.</p>
+
+  <h2 id="scoped-capabilities">Scoped capabilities</h2>
+  <p>Declare a resource with <code>using</code>. A <code>with</code> block supplies it to the calls inside.</p>
+<pre tabindex="0" aria-label="Supplying a scoped capability"><code><span class="keyword">fn</span> <span class="function">bump</span><span class="punctuation">(</span><span class="variable">n</span><span class="punctuation">:</span> <span class="type">u32</span><span class="punctuation">)</span> <span class="provider keyword">using</span> <span class="variable">log</span><span class="punctuation">:</span> <span class="punctuation">&amp;</span><span class="keyword">mut</span> <span class="type">MutLog</span> <span class="punctuation">{</span>
+    <span class="variable">log</span><span class="punctuation">.</span><span class="property">total</span> <span class="punctuation">+=</span> <span class="variable">n</span><span class="punctuation">;</span>
+<span class="punctuation">}</span>
+
+<span class="keyword">with</span> <span class="variable">log</span> <span class="punctuation">=</span> <span class="punctuation">&amp;</span><span class="keyword">mut</span> <span class="variable">my_log</span> <span class="punctuation">{</span>
+    <span class="function">bump</span><span class="punctuation">(</span><span class="number">10</span><span class="punctuation">);</span>
+    <span class="function">bump</span><span class="punctuation">(</span><span class="number">25</span><span class="punctuation">);</span>
+<span class="punctuation">};</span></code></pre>
+  <p>Both calls update the same log. Without a matching provider, the call fails to compile.</p>
+
+  <h2 id="error-unions">Error unions</h2>
+  <p>Suppose <code>read</code> can fail with <code>ErrA</code> and <code>parse</code> can fail with <code>ErrB</code>. The <code>|</code> in the return type lets <code>load</code> pass either error back to its caller with <code>?</code>.</p>
+<pre tabindex="0" aria-label="Error handling"><code><span class="keyword">fn</span> <span class="function">load</span><span class="punctuation">(</span><span class="variable">mode</span><span class="punctuation">:</span> <span class="type">u32</span><span class="punctuation">)</span><span class="returns"> <span class="punctuation">-&gt;</span></span> <span class="type">Result</span><span class="punctuation">&lt;</span><span class="type">u32</span><span class="punctuation">,</span> <span class="type">ErrA</span> <span class="punctuation">|</span> <span class="type">ErrB</span><span class="punctuation">&gt;</span> <span class="punctuation">{</span>
+    <span class="keyword">let</span> <span class="variable">a</span> <span class="punctuation">=</span> <span class="function">read</span><span class="punctuation">(</span><span class="variable">mode</span><span class="punctuation">)?;</span>
+    <span class="keyword">let</span> <span class="variable">b</span> <span class="punctuation">=</span> <span class="function">parse</span><span class="punctuation">(</span><span class="variable">a</span><span class="punctuation">)?;</span>
+    <span class="type">Result</span><span class="punctuation">::</span><span class="variant">Ok</span><span class="punctuation">(</span><span class="variable">b</span><span class="punctuation">)</span>
+<span class="punctuation">}</span></code></pre>
+
+  <h2 id="range-types">Range types</h2>
+  <p>A percentage can be anywhere from 0 to 100. You can put that rule in the type.</p>
+<pre tabindex="0" aria-label="Bounded number"><code><span class="type">u32</span> <span class="keyword">is</span> <span class="number">0</span><span class="punctuation">..=</span><span class="number">100</span></code></pre>
+  <p>Both endpoints are included. A value like <code>101</code> falls outside the type.</p>
+
+  <h2 id="field-defaults">Field defaults</h2>
+  <p>Set defaults on the struct. Callers only need to supply the fields that have no default or the ones they want to override.</p>
+<pre tabindex="0" aria-label="Struct declaration"><code><span class="keyword">pub</span> <span class="keyword">struct</span> <span class="type">ConnectOpts</span> <span class="punctuation">{</span>
+    <span class="keyword">pub</span> <span class="property">host</span><span class="punctuation">:</span> <span class="punctuation">&amp;</span><span class="lifetime">'static</span> <span class="type">str</span><span class="punctuation">,</span>
+    <span class="keyword">pub</span> <span class="property">port</span><span class="punctuation">:</span> <span class="type">u16</span> <span class="punctuation">=</span> <span class="number">443</span><span class="punctuation">,</span>
+    <span class="keyword">pub</span> <span class="property">tls</span><span class="punctuation">:</span> <span class="type">bool</span> <span class="punctuation">=</span> <span class="boolean">true</span><span class="punctuation">,</span>
+<span class="punctuation">}</span></code></pre>
+  <p>If <code>connect</code> takes a <code>ConnectOpts</code>, this call uses port 443 with TLS enabled.</p>
+<pre tabindex="0" aria-label="Connection"><code><span class="keyword">let</span> <span class="variable">b</span> <span class="punctuation">=</span> <span class="function">connect</span><span class="punctuation">(.{</span><span class="field"> <span class="property">host</span><span class="punctuation">:</span> <span class="string">"ix.dev"</span></span> <span class="end"><span class="punctuation">});</span></span></code></pre>
+
+  <h2 id="gpu-kernels">GPU kernels</h2>
+  <p class="status">In development</p>
+  <p>The goal is to write kernels in the same Rust project as the CPU code that calls them. Blaze has a CPU path for testing kernels and can emit shader code. Running the same kernel across Metal, Vulkan and CUDA is still a work in progress.</p>
+  <footer><a class="back" rel="prev" href="/blaze/docs/"><span>Why we made Blaze</span><svg aria-hidden="true" viewBox="0 0 16 14" width="16" height="14" fill="currentColor" shape-rendering="crispEdges"><path d="M8 0h2v2H8zM10 2h2v2h-2zM12 4h2v2h-2zM0 6h16v2H0zM12 8h2v2h-2zM10 10h2v2h-2zM8 12h2v2H8z"/></svg></a>
+    <a class="next" rel="next" href="/blaze/docs/how-it-works/"><span>How it works</span><svg aria-hidden="true" viewBox="0 0 16 14" width="16" height="14" fill="currentColor" shape-rendering="crispEdges"><path d="M8 0h2v2H8zM10 2h2v2h-2zM12 4h2v2h-2zM0 6h16v2H0zM12 8h2v2h-2zM10 10h2v2h-2zM8 12h2v2H8z"/></svg></a></footer>
+</div>
+</div>
+</article>
+</main>
+</body>
+</html>

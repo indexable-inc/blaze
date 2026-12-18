@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e1612">
+<title>Why we made Blaze · Blaze Docs</title>
+<meta name="description" content="We made Blaze for developers who work on large Rust projects, on their own or with coding agents.">
+<link rel="icon" href="/blaze/brand/icon.svg" type="image/svg+xml">
+<link rel="preload" href="/blaze/fonts/Jersey10-Regular-subset.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/blaze/fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/blaze/docs/docs.css">
+<link rel="stylesheet" href="/blaze/docs/syntax.css">
+</head>
+<body>
+<main>
+<article>
+<header>
+  <img class="art" src="/blaze/brand/first-fire.webp" alt="" width="1200" height="675" fetchpriority="high">
+  <nav aria-label="Site">
+    <a class="brand" href="/blaze/"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/blaze/brand/lockup-dark.png"><img src="/blaze/brand/fire/header-dark.webp" width="688" height="368" alt="Blaze"></picture></a>
+    <a class="back" href="/blaze/"><span>Back to Blaze</span><svg aria-hidden="true" viewBox="0 0 16 14" width="16" height="14" fill="currentColor" shape-rendering="crispEdges"><path d="M8 0h2v2H8zM10 2h2v2h-2zM12 4h2v2h-2zM0 6h16v2H0zM12 8h2v2h-2zM10 10h2v2h-2zM8 12h2v2H8z"/></svg></a>
+  </nav>
+  <div class="title">
+    <p class="label">Blaze Docs</p>
+    <h1>Why we made Blaze</h1>
+  </div>
+</header>
+<div class="layout">
+<nav class="contents" aria-label="Documentation">
+  <a href="/blaze/docs/" aria-current="page">Why we made Blaze</a>
+  <a href="/blaze/docs/language/">Language features</a>
+  <a href="/blaze/docs/how-it-works/">How it works</a>
+</nav>
+<div class="essay">
+  <p class="lead">We made Blaze for developers who work on large Rust projects, on their own or with coding agents.</p>
+  <p>Writing code can take seconds. Finding out whether it works can take minutes. When several agents try different fixes at once, each can end up building and testing the same code.</p>
+  <p>We’re building a Rust compiler and runtime that make it as quick to try an idea in a large project as it is in a small script.</p>
+
+  <h2>What we believe</h2>
+  <p><strong>Don’t repeat work.</strong> If two agents need the same build or test result, they should be able to share it. When code changes, redo only the work that depends on it.</p>
+  <p><strong>Write for CPUs and GPUs in the same language.</strong> Start with the Rust you already have. You should be able to try a change in a running program, write GPU kernels alongside CPU code and ship efficient machine code for both.</p>
+  <p><strong>Let the language and standard library evolve.</strong> If a better API prevents a common mistake, we should be willing to break the old one.</p>
+  <p><strong>People decide what matters.</strong> A model can try thousands of ways to make a benchmark faster. We choose the benchmark. Does it measure how long someone actually waits after an edit?</p>
+
+  <h2>Objections and replies</h2>
+  <h3>Why not just buy more compute?</h3>
+  <p>More machines help when the work is independent. They also let ten agents compile the same dependency ten times. We’d rather do that work once and use the extra machines to try more ideas.</p>
+
+  <h3>Won’t breaking changes make existing Rust harder to use?</h3>
+  <p>They can. That’s why teams should be able to stay on their current edition. When they choose to move, the new API should come with a tool that updates existing code.</p>
+
+  <h3>What if the tests take longer than the build?</h3>
+  <p>Then a faster build solves only part of the problem. We care about the time from an edit to a test result. For teams running several agents, we also care about how many changes they can verify in an hour.</p>
+  <footer><a class="next" rel="next" href="/blaze/docs/language/"><span>Language features</span><svg aria-hidden="true" viewBox="0 0 16 14" width="16" height="14" fill="currentColor" shape-rendering="crispEdges"><path d="M8 0h2v2H8zM10 2h2v2h-2zM12 4h2v2h-2zM0 6h16v2H0zM12 8h2v2h-2zM10 10h2v2h-2zM8 12h2v2H8z"/></svg></a></footer>
+</div>
+</div>
+</article>
+</main>
+</body>
+</html>

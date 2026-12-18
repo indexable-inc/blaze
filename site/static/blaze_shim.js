@@ -5,7 +5,6 @@ const enc = new TextEncoder();
 const dec = new TextDecoder('utf-8', {fatal: true});
 const lifetime = new AbortController();
 const {signal} = lifetime;
-const copyTimers = new Map();
 const scores = ['cargo', 'blaze'].map(name => ({
   bar: `[data-bar="${name}"]`, value: `[data-v="${name}"]`, pct: name + 'Pct', text: name + 'Text',
 }));
@@ -51,22 +50,42 @@ function applyPatches(raw, source) {
   if (raw) JSON.parse(raw).forEach(p => applyPatch(p, source));
 }
 
-async function copyText(source, text) {
-  clearTimeout(copyTimers.get(source));
-  copyTimers.delete(source);
+// A new request or platform switch invalidates both pending writes and their feedback.
+let activeCopy;
+function clearCopy() {
+  if (!activeCopy) return;
+  const {source, status, timer} = activeCopy;
+  clearTimeout(timer);
   delete source.dataset.state;
-  await navigator.clipboard.writeText(text);
-  if (signal.aborted || (source.dataset.copy && source.dataset.copy !== text)) return;
+  if (status) status.textContent = '';
+  activeCopy = null;
+}
+
+async function copyCommand(source, text) {
+  clearCopy();
+  const status = source.closest('.install')?.querySelector('[data-cmd-said]');
+  const request = {source, status};
+  activeCopy = request;
+  const focus = document.activeElement;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    if (activeCopy !== request) return;
+    source.dataset.state = 'failed';
+    if (status) status.textContent = 'Copy unavailable. Select and copy the command manually.';
+    const line = source.querySelector('.cmd-line') || source.closest('.cmd')?.querySelector('pre code');
+    if (line && document.activeElement === focus) document.getSelection()?.selectAllChildren(line);
+    return;
+  }
+  if (activeCopy !== request) return;
   source.dataset.state = 'copied';
-  clearTimeout(copyTimers.get(source));
-  copyTimers.set(source, setTimeout(() => {
-    delete source.dataset.state;
-    copyTimers.delete(source);
-  }, 1800));
+  if (status) status.textContent = 'Copied';
+  request.timer = setTimeout(clearCopy, 1800);
 }
 
 function applyPatch(p, source) {
   if (p.op === 'os') {
+    clearCopy();
     for (const box of document.querySelectorAll('.install')) {
       box.dataset.os = p.a;
       for (const tab of box.querySelectorAll('button.os-tab[data-os-pick]')) {
@@ -83,13 +102,14 @@ function applyPatch(p, source) {
       }
     }
   } else if (p.op === 'copy') {
-    copyText(source, p.a).catch(report);
+    copyCommand(source, p.a).catch(report);
   } else if (p.op === 'pick') {
     for (const btn of document.querySelectorAll('button.pick[data-pick]')) {
       const on = btn.dataset.pick === p.a;
       btn.setAttribute('aria-pressed', String(on));
       btn.toggleAttribute('data-running', on && p.b === 'running');
     }
+    setReplayLabel(p.a, p.b === 'running');
     if (rafId !== null) cancelAnimationFrame(rafId);
     rafId = p.b === 'running' ? requestAnimationFrame(tick) : null;
   } else if (p.op === 'bars') {
@@ -100,18 +120,21 @@ function applyPatch(p, source) {
       const label = row.querySelector(value);
       if (label) label.textContent = p[text];
     }
-    if (p.done) row.removeAttribute('data-running');
+    if (p.done) {
+      row.removeAttribute('data-running');
+      setReplayLabel(p.target, false);
+    }
   } else if (p.op === 'sidebar') {
     document.documentElement.classList.toggle('side-shut', p.a === 'shut');
   } else if (p.op === 'drawer') {
     document.querySelector('.side')?.classList.toggle('open', p.a === 'open');
-  } else if (p.op === 'path_cursor') {
-    const idx = Number(p.a);
-    document.querySelectorAll('.paths .path').forEach((el, i) => el.classList.toggle('path-on', i === idx));
-  } else if (p.op === 'tip') {
-    const pop = document.getElementById('tip-pop');
-    if (pop) { pop.textContent = p.b; pop.hidden = p.a !== 'show'; }
   }
+}
+
+function setReplayLabel(project, running) {
+  const label = document.querySelector('[data-run-label]');
+  label.textContent = running ? 'Skip' : 'Replay';
+  label.closest('button').setAttribute('aria-label', running ? `Skip ${project} replay` : `Replay ${project}`);
 }
 
 function tick(now) {
@@ -137,6 +160,8 @@ async function boot() {
   wasm = inst.instance.exports;
   handle = wasm.site_wasm_new() >>> 0;
   if (!handle) throw new Error('Could not allocate WASM client');
+  for (const row of document.querySelectorAll('button.pick[data-pick]')) row.disabled = false;
+  document.querySelector('.board-run')?.removeAttribute('hidden');
 
   document.addEventListener('click', (e) => {
     const os = e.target.closest?.('button.os-tab[data-os-pick]');
@@ -152,13 +177,16 @@ async function boot() {
     if (e.target.closest?.('[data-search-open]')) openSearch();
   }, {signal});
 
-  document.addEventListener('pointerover', (e) => {
-    const tip = e.target.closest?.('[data-tip]');
-    if (tip) dispatch(8, tip.dataset.tip || '');
-  }, {signal});
-  document.addEventListener('pointerout', (e) => {
-    if (e.target.closest?.('[data-tip]')) dispatch(9, '');
-  }, {signal});
+  const paths = [...document.querySelectorAll('nav.paths a.path')];
+  for (const [index, path] of paths.entries()) {
+    path.addEventListener('keydown', e => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      paths[(index + step + paths.length) % paths.length].focus();
+    }, {signal});
+  }
 
   document.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openSearch(); }
@@ -241,8 +269,7 @@ window.addEventListener('pagehide', event => {
   if (event.persisted) return;
   lifetime.abort();
   if (rafId !== null) cancelAnimationFrame(rafId);
-  for (const timer of copyTimers.values()) clearTimeout(timer);
-  copyTimers.clear();
+  clearCopy();
   if (handle) wasm.site_wasm_free(handle);
   handle = 0;
   wasm = null;

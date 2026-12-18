@@ -3,6 +3,7 @@
 #![expect(blaze::std_use, reason = "truncate_utf8 is a pure string operation from Blaze's std::safety")]
 
 mod docs;
+mod guide;
 mod home;
 
 use blaze_own::cap::Vec;
@@ -17,14 +18,28 @@ use crate::schema::{PageRoute, Served, Title};
 use crate::world::SiteWorld;
 use crate::{BuildInputs, GeneratedFile, RenderBuffer, SiteGenError};
 
+/// The three illustrated guides share a navigation bar and their own styles.
+/// Keep each page's file, canonical route and search title together.
+const GUIDES: &[(&str, &str, &str, &str)] = &[
+    ("/docs/", "docs/index.html", "Why we made Blaze", include_str!("docs/index.html")),
+    ("/docs/language/", "docs/language/index.html", "Language features", include_str!("docs/language/index.html")),
+    ("/docs/how-it-works/", "docs/how-it-works/index.html", "How it works", include_str!("docs/how-it-works/index.html")),
+];
+const PAGE_STYLES: &[(&str, &str)] = &[
+    ("install-help.css", include_str!("install-help.css")),
+    ("docs/docs.css", include_str!("docs/docs.css")),
+    ("docs/syntax.css", include_str!("docs/syntax.css")),
+    ("docs/how-it-works/diagrams.css", include_str!("docs/how-it-works/diagrams.css")),
+];
+
 /// Format the first `hex_len` lowercase hex characters of a SHA-256 digest.
 pub(crate) fn sha256_hex_prefix<'a>(bytes: &[u8], hex_len: usize, alloc: Alloc<'a>) -> RenderBuffer<'a> {
     let digest = blaze_sha256::digest(bytes);
     let len = hex_len.min(64);
     let mut out = RenderBuffer::new_in(len, alloc);
-    for &b in digest.iter().take(len / 2 + len % 2) {
-        for digit in [b >> 4, b & 0x0f] {
-            if out.text.len() == len {
+    for (index, &b) in digest.iter().take(len / 2 + len % 2).enumerate() {
+        for (half, digit) in [b >> 4, b & 0x0f].into_iter().enumerate() {
+            if index * 2 + half == len {
                 break;
             }
             out.push(char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }));
@@ -84,7 +99,7 @@ pub fn render_all<'a>(
         v.drop_with_alloc_elems(alloc)
     });
 
-    // 1. Generate all 4 typed CSS stylesheets (zero hand-written .css files!)
+    // 1. Generate styles and fingerprint the assets.
     let site_css = css::emit_site_css(alloc)?;
     let home_css = css::emit_home_css(alloc)?;
     let explore_css = css::emit_explore_css(alloc)?;
@@ -94,6 +109,9 @@ pub fn render_all<'a>(
     let mut assets_hasher = Sha256::new();
     assets_hasher.update(site_css.as_str()?.as_bytes());
     assets_hasher.update(home_css.as_str()?.as_bytes());
+    for &(_, style) in PAGE_STYLES {
+        assets_hasher.update(style.as_bytes());
+    }
     assets_hasher.update(inputs.shim_js_bytes);
     assets_hasher.update(inputs.wasm_bytes);
     let assets_digest = assets_hasher.finish();
@@ -130,8 +148,6 @@ pub fn render_all<'a>(
 
         let html = if page_ent == sw.page_index {
             home::render_home(sw, served, inputs, alloc)?
-        } else if page_ent == sw.page_charter {
-            home::render_charter(sw, served, inputs, alloc)?
         } else {
             docs::render_doc_page(sw, page_ent, served, assets_hex.as_str()?, alloc)?
         };
@@ -149,6 +165,33 @@ pub fn render_all<'a>(
         }
 
         push_text_file(&mut files, route.file, html, false, alloc)?;
+    }
+    for &(url, file, title, html) in GUIDES {
+        // Include every topic, even when a long first example fills the search snippet.
+        let mut topics = RenderBuffer::new_in(512, alloc);
+        topics.push_str(title);
+        let description = html.split_once("<meta name=\"description\" content=\"")
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .ok_or(SiteGenError::InvalidData { what: "missing guide description" })?.0;
+        topics.push(' ');
+        topics.push_str(description);
+        for heading in html.split("<h2").skip(1) {
+            let (_, body) = heading.split_once('>')
+                .ok_or(SiteGenError::InvalidData { what: "missing guide heading" })?;
+            let (label, _) = body.split_once("</h2>")
+                .ok_or(SiteGenError::InvalidData { what: "unclosed guide heading" })?;
+            topics.push(' ');
+            topics.push_str(label);
+        }
+        append_search_entries(&mut search_json, &mut search_count, served.base, url, title, topics.as_str()?, alloc)?;
+        let mut page = RenderBuffer::new_in(html.len(), alloc);
+        page.push_str(html);
+        push_text_file(&mut files, file, page, false, alloc)?;
+    }
+    for &(file, style) in PAGE_STYLES {
+        let mut sheet = RenderBuffer::new_in(style.len(), alloc);
+        sheet.push_str(style);
+        push_text_file(&mut files, file, sheet, false, alloc)?;
     }
     search_json.push(']');
     push_text_file(&mut files, "search.json", search_json, false, alloc)?;
@@ -173,6 +216,13 @@ pub fn render_all<'a>(
                 write_xml_escaped(&mut sm, route.url);
                 sm.push_str("</loc></url>\n");
             }
+        }
+        for &(url, _, _, _) in GUIDES {
+            sm.push_str("<url><loc>");
+            write_xml_escaped(&mut sm, served.origin);
+            write_xml_escaped(&mut sm, served.base);
+            write_xml_escaped(&mut sm, url);
+            sm.push_str("</loc></url>\n");
         }
         sm.push_str("</urlset>\n");
         push_text_file(&mut files, "sitemap.xml", sm, false, alloc)?;
@@ -218,11 +268,11 @@ fn push_json_str<'a>(out: &mut RenderBuffer<'a>, s: &str) {
 }
 
 /// Strip HTML tags and collapse whitespace into a concise plain-text snippet for `search.json`.
-fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut RenderBuffer<'a>) {
+fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut RenderBuffer<'a>) -> Result<(), SiteGenError> {
     let mut in_tag = false;
     let mut prev_space = true;
     for ch in html.chars() {
-        if out.text.len() >= max_bytes {
+        if out.as_str()?.len() >= max_bytes {
             break;
         }
         match ch {
@@ -247,6 +297,7 @@ fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut RenderBuffer<'
             }
         }
     }
+    Ok(())
 }
 
 fn append_search_entries<'a>(
@@ -278,7 +329,7 @@ fn append_search_entries<'a>(
         .unwrap_or(html);
     const MAX_SNIPPET_BYTES: usize = 600;
     let mut snippet = RenderBuffer::new_in(MAX_SNIPPET_BYTES + 3, alloc);
-    strip_html_snippet(body, MAX_SNIPPET_BYTES, &mut snippet);
+    strip_html_snippet(body, MAX_SNIPPET_BYTES, &mut snippet)?;
     push_json_str(out, truncate_utf8(snippet.as_str()?, MAX_SNIPPET_BYTES));
     out.push('}');
     Ok(())

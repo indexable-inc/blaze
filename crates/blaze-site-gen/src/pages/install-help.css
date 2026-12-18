@@ -1,0 +1,24 @@
+.install-token { color:#97caff; cursor:help; touch-action:manipulation }
+.install-token[data-ink="gold"] { color:#ffc663 }
+.install-token[data-ink="cream"] { color:#f5e8c8 }
+.install-token[data-ink="leaf"] { color:#b8dc91 }
+.install-token:is(:focus-visible,[data-explaining]) { text-decoration:underline; text-underline-offset:.23em }
+.install-token:focus-visible,.cmd-hint:focus-visible { outline:1px solid #ffc663; outline-offset:2px }
+.cmd-hint:focus-visible .cmd-key { display:inline }
+.install-tip {
+  position:fixed; z-index:10000; box-sizing:border-box; width:max-content;
+  max-width:min(315px,100vw - 24px); padding:10px 13px;
+  color:#f5e8c8; background:#101d17; border:1px solid #6f805f;
+  box-shadow:0 3px #0a110e; font:400 15px/1.45 var(--sans,system-ui,sans-serif);
+  text-wrap:pretty;
+}
+.install-tip[hidden] { display:none }
+.install-tip b { color:#ffc663; font:400 13px/1.5 var(--pixel,monospace) }
+.install-tip div { display:grid; grid-template-columns:max-content 1fr; gap:10px; align-items:baseline }
+@media (prefers-color-scheme: light) {
+  .cmd-box .install-token { color:#125795 }
+  .cmd-box .install-token[data-ink="gold"] { color:#915000 }
+  .cmd-box .install-token[data-ink="cream"] { color:#494640 }
+  .cmd-box .install-token[data-ink="leaf"] { color:#386627 }
+  .cmd-box .install-token:focus-visible { outline-color:#915000 }
+}
