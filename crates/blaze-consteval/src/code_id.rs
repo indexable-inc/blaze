@@ -49,62 +49,269 @@ impl Drop for MacroInputs<'_> {
     }
 }
 
-/// Skip documentation attributes whose Markdown includes need not be in a
-/// source pack. Return the first token of any other attribute to the caller.
-/// `Some(None)` means EOF. An unterminated doc attribute returns `None`.
-fn next_code_token<'t>(tokens: &mut impl Iterator<Item = &'t str>) -> Option<Option<&'t str>> {
-    let mut word = tokens.next();
-    while word == Some("#") {
-        word = tokens.next();
-        if word == Some("!") {
-            word = tokens.next();
-        }
-        if word == Some("[") {
-            word = tokens.next();
-            if word != Some("doc") {
-                continue;
-            }
-            let mut depth = 1usize;
-            while depth != 0 {
-                let token = tokens.next()?;
-                if token == "[" {
-                    depth = depth.checked_add(1)?;
-                } else if token == "]" {
-                    depth -= 1;
-                }
-            }
-            word = tokens.next();
-        }
-    }
-    Some(word)
+/// Only a matcher can turn an arbitrary identifier into a call. Once inside
+/// one, even apparent builtins and attributes are tokens it can recapture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Context {
+    Code,
+    Matcher,
+    Ignore,
+    Predicate,
+    Attribute,
+    Conditional,
+    AttributeTail,
+    Doc,
+    Derive,
 }
 
-/// A matcher sees every token, including attributes and nested invocations.
-/// Only an adjacent identifier, bang and opening delimiter start a token tree.
-#[derive(Default)]
+fn arguments(name: &str) -> Context {
+    // assert_eq!, debug_assert! and friends are library macro_rules!
+    // definitions. They retain matcher semantics like other templates.
+    match name.strip_prefix("r#").unwrap_or(name) {
+        "stringify" => Context::Ignore,
+        "cfg" | "include" | "include_str" | "include_bytes" | "env" | "option_env" | "concat"
+        | "compile_error" | "file" | "line" | "column" | "module_path" | "format_args"
+        | "format_args_nl" | "assert" => Context::Code,
+        _ => Context::Matcher,
+    }
+}
+
+// The lexer already split the tokens. Keep non-ASCII starts such as ℘
+// (XID_Start but not alphabetic) even without a Unicode identifier table.
+fn possible_ident_start(c: char) -> bool {
+    !c.is_ascii() || c == '_' || c.is_ascii_alphabetic()
+}
+
+fn macro_name(word: &str) -> bool {
+    word.starts_with("r#")
+        || (word != "_" && word.starts_with(possible_ident_start)
+            && (!blaze_comptime::is_rust_keyword(word)
+                || matches!(word, "async" | "await" | "dyn" | "try" | "gen" | "abstract" | "final"
+                    | "macro" | "override" | "priv" | "typeof" | "unsized" | "virtual")))
+}
+
+fn host_read_name(name: &str) -> bool {
+    matches!(name, "include" | "include_str" | "include_bytes" | "env" | "option_env")
+}
+
+#[derive(Clone, Copy)]
+enum Path {
+    Bare,
+    Root,
+    Standard,
+    Relative,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    context: Context,
+    depth: usize,
+    close: u8,
+}
+
+/// One frame per change of interpretation. Uniform groups only need a
+/// counter. For mixed delimiters, remember exceptions to the frame's
+/// default closer in two bits per nesting level, clearing them on pop.
 struct MacroNesting {
-    arguments: usize,
-    identifier: bool,
-    bang: bool,
+    parents: [Frame; 512],
+    level: usize,
+    current: Frame,
+    exceptions: [u64; 512],
+    first_mixed: Option<usize>,
+    depth: usize,
+    segment: Path,
+    path: Path,
+    dollar: bool,
+}
+
+struct Word<'t> {
+    text: &'t str,
+    call: bool,
+    dynamic: bool,
+    forwarded: bool,
+    attribute: bool,
 }
 
 impl MacroNesting {
-    fn next<'t>(&mut self, tokens: &mut impl Iterator<Item = &'t str>) -> Option<Option<&'t str>> {
-        let word = if self.arguments == 0 { next_code_token(tokens)? } else { tokens.next() };
-        let Some(word) = word else { return Some(None) };
-        if matches!(word, "(" | "[" | "{") && (self.bang || self.arguments != 0) {
-            self.arguments = self.arguments.checked_add(1)?;
-        } else if matches!(word, ")" | "]" | "}") {
-            self.arguments = self.arguments.saturating_sub(1);
+    fn new() -> Self {
+        let root = Frame { context: Context::Code, depth: 0, close: 0 };
+        Self {
+            parents: [root; 512],
+            level: 0,
+            current: root,
+            exceptions: [0; 512],
+            first_mixed: None,
+            depth: 0,
+            segment: Path::Root,
+            path: Path::Bare,
+            dollar: false,
         }
-        self.bang = self.identifier && word == "!";
-        // Keep possible macro names conservative across editions, including
-        // `gen` before 2024 and reserved words the scanner has always tracked.
-        self.identifier = word.starts_with("r#")
-            || (word != "_" && word.starts_with(|c: char| c == '_' || c.is_alphabetic())
-                && (!blaze_comptime::is_rust_keyword(word)
-                    || matches!(word, "gen" | "abstract" | "final" | "macro" | "override" | "priv" | "typeof" | "unsized" | "virtual")));
-        Some(Some(word))
+    }
+
+    fn enter(&mut self, open: &str, context: Context) -> Option<()> {
+        let close = match open {
+            "(" => b')',
+            "[" => b']',
+            "{" => b'}',
+            _ => return None,
+        };
+        if context != self.current.context || context == Context::Predicate {
+            *self.parents.get_mut(self.level)? = self.current;
+            self.level = self.level.checked_add(1)?;
+            self.current = Frame { context, depth: 0, close };
+        }
+        if self.current.depth == 0 {
+            self.current.close = close;
+        } else if close != self.current.close {
+            let code = if close == b')' { 1u64 } else if close == b']' { 2 } else { 3 };
+            let base = *self.first_mixed.get_or_insert(self.depth);
+            let offset = self.depth.checked_sub(base)?;
+            *self.exceptions.get_mut(offset / 32)? |= code << (2 * (offset % 32));
+        }
+        self.current.depth = self.current.depth.checked_add(1)?;
+        self.depth = self.depth.checked_add(1)?;
+        self.segment = Path::Root;
+        Some(())
+    }
+
+    fn leave(&mut self) -> Option<u8> {
+        self.depth = self.depth.checked_sub(1)?;
+        self.current.depth = self.current.depth.checked_sub(1)?;
+        let mut close = self.current.close;
+        if let Some(base) = self.first_mixed {
+            let offset = self.depth.checked_sub(base)?;
+            if offset == 0 {
+                self.first_mixed = None;
+            }
+            // Beyond the bitmap only default closers could have entered.
+            if let Some(bits) = self.exceptions.get_mut(offset / 32) {
+                let shift = 2 * (offset % 32);
+                match (*bits >> shift) & 3 {
+                    1 => close = b')',
+                    2 => close = b']',
+                    3 => close = b'}',
+                    _ => {}
+                }
+                *bits &= !(3u64 << shift);
+            }
+        }
+        if self.current.depth == 0 && self.level != 0 {
+            self.level = self.level.checked_sub(1)?;
+            self.current = *self.parents.get(self.level)?;
+        }
+        Some(close)
+    }
+
+    fn next<'t>(
+        &mut self,
+        tokens: &mut core::iter::Peekable<impl Iterator<Item = &'t str>>,
+    ) -> Option<Option<Word<'t>>> {
+        use Context::{Attribute, AttributeTail, Code, Conditional, Derive, Doc, Ignore, Matcher, Predicate};
+        while let Some(text) = tokens.next() {
+            // LexedStr splits :: into two tokens. Unknown module paths may
+            // refer to user macros even when their final name is familiar.
+            let path = self.path;
+            let user_path = matches!(path, Path::Other | Path::Root);
+            let variable = self.dollar;
+            self.dollar = text == "$";
+            let split_path = text == ":" && tokens.peek() == Some(&":");
+            self.path = if split_path || text == "::" { self.segment } else { Path::Bare };
+            if split_path {
+                tokens.next()?;
+            }
+            self.segment = if matches!(path, Path::Root) && matches!(text, "core" | "std") {
+                Path::Standard
+            } else if (matches!(path, Path::Bare) && !variable && matches!(text, "core" | "std" | "bstd"))
+                || (matches!(path, Path::Root) && text == "bstd")
+            {
+                Path::Relative
+            } else if macro_name(text) || matches!(text, "self" | "crate" | "super") {
+                Path::Other
+            } else {
+                Path::Root
+            };
+            if matches!(text, ")" | "]" | "}") {
+                if self.current.context == Predicate || text.as_bytes() != [self.leave()?] {
+                    return None;
+                }
+                continue;
+            }
+            if matches!(text, "(" | "[" | "{") {
+                let inner = match self.current.context {
+                    Ignore | Predicate | Doc => Ignore,
+                    Matcher => Matcher,
+                    Code | Attribute | Conditional | AttributeTail | Derive => Code,
+                };
+                self.enter(text, inner)?;
+                continue;
+            }
+            if text == "," && matches!(self.current.context, Predicate | AttributeTail) {
+                self.current.context = Conditional;
+                continue;
+            }
+            if matches!(self.current.context, Ignore | Predicate | Doc) {
+                continue;
+            }
+            if text == "#" && self.current.context != Matcher {
+                if tokens.peek() == Some(&"!") {
+                    tokens.next()?;
+                }
+                if tokens.peek() == Some(&"[") {
+                    self.enter(tokens.next()?, Attribute)?;
+                    continue;
+                }
+            }
+            let name = text.strip_prefix("r#").unwrap_or(text);
+            let path_prefix = matches!(tokens.peek().copied(), Some(":" | "::"));
+            let mut attribute = self.current.context == Derive && macro_name(text) && !path_prefix;
+            if matches!(self.current.context, Attribute | Conditional) {
+                let standalone = self.current.context == Attribute;
+                if path_prefix || matches!(text, ":" | "::") {
+                    continue;
+                }
+                self.current.context = AttributeTail;
+                if !user_path && name == "doc" {
+                    // Markdown includes need not be in the source pack.
+                    if standalone {
+                        self.current.context = Doc;
+                    }
+                    continue;
+                }
+                if !user_path && matches!(name, "cfg" | "cfg_attr" | "derive") && tokens.peek() == Some(&"(") {
+                    let inner = if name == "cfg_attr" { Predicate } else if name == "derive" { Derive } else { Ignore };
+                    self.enter(tokens.next()?, inner)?;
+                    continue;
+                }
+                attribute = user_path || !matches!(name, "inline" | "test" | "allow" | "warn" | "deny" | "forbid" | "expect");
+            }
+            let forwarded = self.current.context == Matcher;
+            let mut call = false;
+            if macro_name(text) && tokens.peek() == Some(&"!") {
+                tokens.next()?;
+                if matches!(tokens.peek().copied(), Some("(" | "[" | "{")) {
+                    call = true;
+                    let inner = if forwarded || variable || user_path
+                        || (name == "stringify" && matches!(path, Path::Relative))
+                    {
+                        Matcher
+                    } else {
+                        arguments(name)
+                    };
+                    self.enter(tokens.next()?, inner)?;
+                    if name == "cfg" && inner == Code && matches!(tokens.peek().copied(), Some(")" | "]" | "}")) {
+                        return None;
+                    }
+                } else if !forwarded && !variable && matches!(name, "cfg" | "stringify" | "include" | "include_bytes" | "include_str" | "env" | "option_env")
+                    && tokens.peek() != Some(&"=")
+                {
+                    return None;
+                }
+            }
+            let text = if split_path { "::" } else { text };
+            return Some(Some(Word { text, call, dynamic: call && variable, forwarded, attribute }));
+        }
+        (self.depth == 0).then_some(None)
     }
 }
 
@@ -155,7 +362,14 @@ impl<'a> DeferredReads<'a> {
     }
 
     pub fn alias(&mut self, original: &str, alias: &str) -> Option<()> {
-        if matches!(original.strip_prefix("r#").unwrap_or(original), "include" | "include_str" | "include_bytes" | "env" | "option_env") {
+        if arguments(alias) != Context::Matcher && original != alias {
+            return self.opaque(alias);
+        }
+        self.reference(original, alias)
+    }
+
+    fn reference(&mut self, original: &str, alias: &str) -> Option<()> {
+        if host_read_name(original.strip_prefix("r#").unwrap_or(original)) {
             return self.opaque(alias);
         }
         self.edge(Self::symbol(original), Self::symbol(alias))
@@ -190,6 +404,11 @@ impl<'a> DeferredReads<'a> {
     }
 
     pub fn template<'t>(&mut self, name: &str, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
+        // Definitions and imports can arrive after calls, even via merge.
+        // A user definition can reinterpret the arguments we skipped.
+        if arguments(name) != Context::Matcher {
+            self.opaque(name)?;
+        }
         self.calls(Some(name), tokens, false)
     }
 
@@ -218,29 +437,58 @@ impl<'a> DeferredReads<'a> {
         let mut source = tokens.fuse();
         let mut tokens = source.by_ref().take(usize::try_from(crate::Limits::DEFAULT.steps).ok()?).peekable();
         let mut previous = "";
-        let mut nesting = MacroNesting::default();
+        let mut nesting = MacroNesting::new();
         let mut in_use = false;
-        while let Some(word) = nesting.next(&mut tokens)? {
+        while let Some(Word { text: word, call, dynamic, forwarded, attribute }) = nesting.next(&mut tokens)? {
+            if dynamic {
+                self.opaque(template?)?;
+                continue;
+            }
             // A held block has no crate-level decls. Read its imports from
             // the current tokens, including grouped and chained renames.
             // Keep scanning the entire tree: calls may precede the import.
             match word {
+                "macro_rules" | "macro" if !forwarded => {
+                    if let Some(&name) = tokens.peek() {
+                        if arguments(name) != Context::Matcher {
+                            self.opaque(name)?;
+                        }
+                    }
+                }
                 "use" if tokens.peek() != Some(&"<") => in_use = true,
                 ";" => in_use = false,
-                "as" if in_use && previous != "self" => {
+                "as" if in_use => {
                     let alias = tokens.peek().copied()?;
                     if alias != "_" {
-                        self.alias(previous, alias)?;
+                        if previous == "self" || arguments(alias) != Context::Matcher {
+                            self.opaque(alias)?;
+                        } else {
+                            self.alias(previous, alias)?;
+                        }
                     }
                 }
                 _ => {}
             }
             let word = word.strip_prefix("r#").unwrap_or(word);
+            let after_colon = previous == ":";
             previous = word;
+            // A template can supply the bang as a token tree. Peek here
+            // because the nesting scanner skips intervening delimiters.
+            if let Some(caller) = template {
+                if !call && tokens.peek() == Some(&"$") {
+                    if host_read_name(word) {
+                        self.opaque(caller)?;
+                        continue;
+                    } else if !after_colon && macro_name(word) {
+                        self.reference(word, caller)?;
+                        continue;
+                    }
+                }
+            }
             // Even the name in a nested literal call can be captured and
             // re-invoked with a different argument by the outer matcher.
-            if nesting.arguments != 0 {
-                if !word.starts_with(|c: char| c == '_' || c.is_alphabetic()) {
+            if forwarded {
+                if !word.starts_with(possible_ident_start) {
                     continue;
                 }
                 // A forwarded env builtin can only observe the hashed inventory.
@@ -251,11 +499,11 @@ impl<'a> DeferredReads<'a> {
                     self.opaque(template?)?;
                     continue;
                 }
-            } else if tokens.peek() != Some(&"!") {
+            } else if !call && !attribute {
                 continue;
             }
             if let Some(caller) = template {
-                self.alias(word, caller)?;
+                self.reference(word, caller)?;
             } else {
                 self.deferred.try_reserve(1).ok()?;
                 self.deferred.insert(Self::symbol(word));
@@ -295,27 +543,14 @@ pub fn macro_inputs<'t, 'a>(
     let mut source = tokens.fuse();
     let mut tokens = source.by_ref().take(usize::try_from(crate::Limits::DEFAULT.steps).ok()?).peekable();
     let mut reads = MacroInputs(Vec::new(), alloc);
-    let mut nesting = MacroNesting::default();
-    while let Some(word) = nesting.next(&mut tokens)? {
+    let mut nesting = MacroNesting::new();
+    while let Some(Word { text: word, call, dynamic, .. }) = nesting.next(&mut tokens)? {
         let name = word.strip_prefix("r#").unwrap_or(word);
-        if !matches!(name, "include" | "include_str" | "include_bytes" | "env" | "option_env")
-            || tokens.peek() != Some(&"!")
-        {
+        if !host_read_name(name) || dynamic || !call {
             continue;
         }
         // The literal parser consumes the balanced call as a unit.
-        nesting.identifier = false;
-        tokens.next()?;
-        let open = tokens.next()?;
-        let close = if open == "(" {
-            ")"
-        } else if open == "[" {
-            "]"
-        } else if open == "{" {
-            "}"
-        } else {
-            return None;
-        };
+        let close = nesting.leave()?;
         let mut value = LinearGuard::new(String::new(), move |s| s.drop_with(alloc));
         let mut part = tokens.next()?;
         let concat = part == "concat";
@@ -351,7 +586,7 @@ pub fn macro_inputs<'t, 'a>(
         if end == "," {
             end = tokens.next()?;
             // env! accepts a second literal as its diagnostic message.
-            if name == "env" && end != close {
+            if name == "env" && end.as_bytes() != [close] {
                 if end.starts_with('b') {
                     return None;
                 }
@@ -362,7 +597,7 @@ pub fn macro_inputs<'t, 'a>(
                 }
             }
         }
-        if end != close {
+        if end.as_bytes() != [close] {
             return None;
         }
         with alloc = alloc { reads.0.try_reserve(1) }.ok()?;
@@ -586,6 +821,227 @@ mod tests {
         assert!(macro_inputs(["include", "!", "(", "b\"a\"", ")"].into_iter(), alloc).is_none());
         assert!(macro_inputs(["option_env", "!", "(", "\"A\"", ",", "\"B\"", ")"].into_iter(), alloc).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn cfg_predicates_and_quoted_tokens_never_demand_templates() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            "cfg ! ( test )",
+            "Flags { enabled : cfg ! ( test ) }",
+            "cfg ! ( not ( test ) )",
+            "cfg ! ( all ( test , not ( feature = \"x\" ) ) )",
+            "core : : cfg ! ( test )",
+            "core :: cfg ! ( not ( test ) )",
+            "std :: cfg ! ( test )",
+            ": : core : : cfg ! ( not ( test ) )",
+            ":: std :: cfg ! [ test ]",
+            "bstd :: cfg ! { test }",
+            "# [ cfg ( test ) ] # ! [ cfg ( not ( test ) ) ]",
+            "# [ cfg_attr ( test , inline ) ]",
+            "# ! [ cfg_attr ( not ( test ) , inline ) ]",
+            "# [ cfg_attr ( all ( test , unix ) , cfg_attr ( test , inline ) , derive ( Clone ) ) ]",
+            "# [ doc = include_str ! ( \"outer\" ) ] # ! [ doc = include_str ! ( \"inner\" ) ]",
+            "stringify ! ( test )",
+            ":: std :: stringify ! { include_str ! ( \"secret\" ) use env as test ; }",
+            ": : core : : stringify ! ( env ! ( \"SECRET\" ) )",
+            "concat ! ( stringify ! [ test ! ( ) ] , \"x\" )",
+            "concat ! ( test , file ! ( ) , line ! ( ) , column ! ( ) , module_path ! ( ) )",
+            "compile_error ! ( stringify ! ( test ) )",
+            "r#cfg ! ( r#test )",
+            "assert ! ( x . test == test )",
+            "format_args ! ( \"{}\" , test :: value )",
+            "let test : test = x . test ;",
+        ] {
+            let mut reads = DeferredReads::new(alloc);
+            reads.template("test", "include_str ! ( \"x\" )".split_whitespace()).ok_or("test template")?;
+            reads.template("wrapper", source.split_whitespace()).ok_or("wrapper template")?;
+            reads.body("wrapper ! ( )".split_whitespace()).ok_or("wrapper call")?;
+            reads.body(source.split_whitespace()).ok_or("body")?;
+            assert!(reads.complete().is_some(), "{source}");
+            assert!(macro_inputs(source.split_whitespace(), alloc).ok_or("literal scan")?.is_empty(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_doc_reads_do_not_invoke_predicate_names() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let source = "# [ cfg_attr ( test , doc = include_str ! ( \"foo\" ) ) ]";
+        let mut graph = DeferredReads::new(alloc);
+        graph.template("test", "include_str ! ( \"x\" )".split_whitespace()).ok_or("test macro")?;
+        graph.body(source.split_whitespace()).ok_or("conditional doc")?;
+        assert!(graph.complete().is_some());
+        let inputs = macro_inputs(source.split_whitespace(), alloc).ok_or("conditional read")?;
+        assert!(matches!(&*inputs, [MacroInput::Include(path)] if path.as_str() == "foo"));
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_macro_paths_and_cfg_calls_preserve_nested_reads() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            "( $ stringify : ident ) => { $ stringify ! ( include_str ! ( \"secret\" ) ) }",
+            "core :: stringify ! ( include_str ! ( \"secret\" ) )",
+            "std : : stringify ! ( include_str ! ( \"secret\" ) )",
+            "bstd :: stringify ! ( include_str ! ( \"secret\" ) )",
+            "user :: core :: stringify ! ( include_str ! ( \"secret\" ) )",
+            "core :: cfg ! ( include_str ! ( \"secret\" ) )",
+            "mod core { macro_rules ! cfg { ( $ x : expr ) => { $ x } } } core :: cfg ! ( include_str ! ( \"secret\" ) )",
+        ] {
+            let inputs = macro_inputs(source.split_whitespace(), alloc).ok_or("nested read")?;
+            assert!(matches!(&*inputs, [MacroInput::Include(path)] if path.as_str() == "secret"), "{source}");
+        }
+        let mut graph = DeferredReads::new(alloc);
+        graph.opaque("test").ok_or("test macro")?;
+        graph.template("wrapper", "$ cfg ! ( test )".split_whitespace()).ok_or("wrapper")?;
+        graph.body("wrapper ! ( )".split_whitespace()).ok_or("wrapper call")?;
+        assert!(graph.complete().is_none());
+        let shadow = "macro_rules ! cfg { ( $ m : ident ) => { $ m ! ( ) } } cfg ! ( test )";
+        let mut local = DeferredReads::new(alloc);
+        local.opaque("test").ok_or("test macro")?;
+        assert!(local.body(shadow.split_whitespace()).is_none() || local.complete().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_and_edition_specific_names_demand_templates() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for name in ["℘", "async", "await", "dyn", "try"] {
+            for call in [[name, "!", "(", ")"].as_slice(), &["invoke", "!", "(", name, ")"]] {
+                let mut graph = DeferredReads::new(alloc);
+                graph.opaque(name).ok_or("opaque macro")?;
+                graph.body(call.iter().copied()).ok_or("call")?;
+                assert!(graph.complete().is_none(), "{call:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn substituted_bang_demands_only_host_read_templates() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for name in ["include_str", "r#include_str", "include", "include_bytes", "env", "option_env"] {
+            let mut graph = DeferredReads::new(alloc);
+            let template = ["(", "$", "bang", ":", "tt", ")", "=>", "{", name, "$", "bang", "(", "\"secret\"", ")", "}"];
+            graph.template("read", template.into_iter()).ok_or("read template")?;
+            graph.body("read ! ( ! )".split_whitespace()).ok_or("read call")?;
+            assert!(graph.complete().is_none(), "{name}");
+        }
+        for load in [
+            "( $ bang : tt ) => { read $ bang ( \"secret\" ) }",
+            "( $ bang : tt ) => { crate : : read $ bang ( \"secret\" ) }",
+        ] {
+            let mut graph = DeferredReads::new(alloc);
+            graph.body("use std :: include_str as read ;".split_whitespace()).ok_or("read import")?;
+            graph.template("load", load.split_whitespace()).ok_or("load template")?;
+            graph.body("load ! ( ! ) ;".split_whitespace()).ok_or("load call")?;
+            assert!(graph.complete().is_none(), "{load}");
+        }
+        let mut graph = DeferredReads::new(alloc);
+        graph.opaque("tt").ok_or("unrelated macro")?;
+        let ordinary = "( $ a : tt $ b : tt ) => { ( $ a , $ b , cfg ! ( test ) ) }";
+        graph.template("pair", ordinary.split_whitespace()).ok_or("pair template")?;
+        graph.body("pair ! ( 1 2 )".split_whitespace()).ok_or("pair call")?;
+        assert!(graph.complete().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn ten_thousand_nested_delimiters_need_no_allocation() -> Result<(), &'static str> {
+        let empty = blaze_own::Inline::<0>::new();
+        let erased = blaze_own::Erased::new(&empty);
+        let tokens = ["(", "{"].into_iter().cycle().take(10_000)
+            .chain(["}", ")"].into_iter().cycle().take(10_000));
+        let inputs = macro_inputs(tokens, erased.handle()).ok_or("delimiter scan")?;
+        assert!(inputs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_delimiters_share_one_mode_at_depth_ten_thousand() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let tokens = ["(", "{"].into_iter().cycle().take(10_000)
+            .chain(["include_str", "!", "[", "\"deep\"", "]"])
+            .chain(["}", ")"].into_iter().cycle().take(10_000));
+        let mut graph = DeferredReads::new(alloc);
+        graph.body(tokens.clone()).ok_or("deep body")?;
+        assert!(graph.complete().is_some());
+        let inputs = macro_inputs(tokens, alloc).ok_or("deep read")?;
+        assert!(matches!(&*inputs, [MacroInput::Include(path)] if path.as_str() == "deep"));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_predicate_or_quoted_group_is_inert() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            "cfg ! ( test ) ; test ! ( )",
+            "cfg ! ( test ! ( ) )",
+            "mod core { macro_rules ! cfg { ( $ x : expr ) => { $ x } } } core :: cfg ! ( test )",
+            "use provider :: forward :: { self as stringify } ; stringify ! ( include_str ! ( \"secret\" ) )",
+            "use provider :: { self as cfg } ; cfg ! ( test )",
+            "concat ! ( test ! ( ) , \"x\" )",
+            "env ! ( test ! ( ) )",
+            "assert_eq ! ( test ! ( ) , 1 )",
+            "invoke ! ( test )",
+            "invoke ! ( stringify ! ( test ) )",
+            "custom :: cfg ! ( test )",
+            "# [ real_attr ]",
+            "# [ cfg_attr ( test , real_attr ) ]",
+            "# [ cfg_attr ( any ( test , unix ) , doc = \"x\" , real_attr ( ) ) ]",
+            "# [ cfg_attr ( test , cfg_attr ( unix , derive ( real_attr ) ) ) ]",
+            "# [ cfg_attr ( test , custom ( test ! ( ) ) ) ]",
+        ] {
+            let mut reads = DeferredReads::new(alloc);
+            reads.opaque("test").ok_or("test macro")?;
+            reads.opaque("real_attr").ok_or("attribute")?;
+            reads.body(source.split_whitespace()).ok_or("body")?;
+            assert!(reads.complete().is_none(), "{source}");
+        }
+        let source = "concat ! ( stringify ! ( env ! ( \"NO\" ) ) , env ! ( \"YES\" ) )";
+        let reads = macro_inputs(source.split_whitespace(), alloc).ok_or("nested environment")?;
+        assert!(matches!(&*reads, [MacroInput::Env(name)] if name.as_str() == "YES"));
+        Ok(())
+    }
+
+    #[test]
+    fn late_shadows_cannot_authorize_skipped_arguments() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for name in ["cfg", "stringify", "concat"] {
+            let mut app = DeferredReads::new(alloc);
+            app.body([name, "!", "(", "test", ")"].into_iter()).ok_or("call")?;
+            let mut lib = DeferredReads::new(alloc);
+            lib.template(name, "$ m ! ( )".split_whitespace()).ok_or("shadow")?;
+            app.merge(&lib).ok_or("merge")?;
+            assert!(app.complete().is_none());
+            let mut imported = DeferredReads::new(alloc);
+            imported.alias("forward", name).ok_or("rename")?;
+            imported.body([name, "!", "(", "test", ")"].into_iter()).ok_or("call")?;
+            assert!(imported.complete().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mode_changes_still_have_a_hard_limit() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let tokens = ["#", "[", "custom", "("].into_iter().cycle().take(4 * 257)
+            .chain([")", "]"].into_iter().cycle().take(2 * 257));
+        assert!(DeferredReads::new(alloc).body(tokens.clone()).is_none());
+        assert!(macro_inputs(tokens, alloc).is_none());
+    }
+
+    #[test]
+    fn malformed_skipped_groups_refuse_both_scans() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            "cfg !", "cfg ! ( )", "cfg ! ( test", "cfg ! ( not ( test ] )",
+            "stringify ! [ ( ] )", "# [ cfg ( test )", "# [ cfg_attr ( test ) ]",
+        ] {
+            assert!(DeferredReads::new(alloc).body(source.split_whitespace()).is_none(), "{source}");
+            assert!(macro_inputs(source.split_whitespace(), alloc).is_none(), "{source}");
+        }
     }
 
     #[test]

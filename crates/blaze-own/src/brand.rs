@@ -186,6 +186,29 @@ pub trait DropWith<C>: Sized {
     fn drop_with(self, cx: C);
 }
 
+/// Contextual teardown suitable for a `#[may_dangle]` owner.
+///
+/// # Safety
+/// Given a live matching context, moving `Self` into `drop_with` and executing
+/// it (including unwind paths) must be valid even after borrowed payloads
+/// expire. Only access live storage metadata, release storage through the
+/// context and run ordinary drop glue on owned values. Never inspect payloads,
+/// invoke their methods or dispatch to arbitrary contextual destructors.
+/// Every value receiving drop glue must be visible to dropck through owning
+/// fields or `PhantomData`, including values behind pointers or in partial buffers.
+/// A safe `DropWith` alone can read a borrowed field and gives no such guarantee.
+///
+/// ```compile_fail,E0277
+/// use blaze_own::{Alloc, DropWith, MayDangleDropWith};
+/// struct Reader<'n>(&'n str);
+/// impl DropWith<Alloc<'_>> for Reader<'_> {
+///     fn drop_with(self, _: Alloc<'_>) { assert!(!self.0.is_empty()); }
+/// }
+/// fn eligible<T: for<'a> MayDangleDropWith<Alloc<'a>>>() {}
+/// eligible::<Reader<'static>>();
+/// ```
+pub unsafe trait MayDangleDropWith<C>: DropWith<C> {}
+
 impl<T: DropWith<C>, C> DropWith<C> for Option<T> {
     #[inline]
     fn drop_with(self, cx: C) {
@@ -271,6 +294,7 @@ impl<T, F: FnOnce(T)> DerefMut for LinearGuard<T, F> {
     }
 }
 
+// Neither parameter may dangle. The arbitrary closure can inspect T and its captures.
 impl<T, F: FnOnce(T)> Drop for LinearGuard<T, F> {
     #[inline]
     fn drop(&mut self) {
