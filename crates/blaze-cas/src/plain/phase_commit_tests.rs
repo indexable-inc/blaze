@@ -1033,6 +1033,1062 @@ fn compaction_conflict_refreshes_manifest_in_place_without_reopen() {
     }
 }
 
+/// Stop before submitting the target effect. The preceding completions, including
+/// the lock acquisition and manifest writes, all come from the real Sim driver.
+fn park_flip(
+    sim: &mut Sim,
+    store: &mut super::core::Plain<&Frame>,
+    effects: &mut super::core::EffectList,
+    op: u8,
+    index: u32,
+) -> blaze_core::Tag {
+    park_effect(sim, store, effects, |store, effect| effect.tag() == store.tag(op, index))
+}
+
+fn park_effect(
+    sim: &mut Sim,
+    store: &mut super::core::Plain<&Frame>,
+    effects: &mut super::core::EffectList,
+    target: impl Fn(&super::core::Plain<&Frame>, &blaze_core::Effect) -> bool,
+) -> blaze_core::Tag {
+    use blaze_core::{Driver, wait::Deadline};
+
+    let mut done = Vec::new();
+    loop {
+        if let Some(effect) = effects.iter().find(|effect| target(store, effect)) {
+            return effect.tag();
+        }
+        assert!(!effects.is_empty() || sim.in_flight() != 0, "missing effect: {:?}", store.broken());
+        sim.submit(effects);
+        sim.poll(&mut done, Deadline::NEVER);
+        for completion in done.drain(..) {
+            store.complete(completion, sim.wall_ns(), effects);
+        }
+    }
+}
+
+#[test]
+fn opening_cannot_acknowledge_directory_sync_before_writing_cache_tag() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, HEAD_MAKE, Plain};
+
+    let root = test_root();
+    let mut sim = Sim::new(170, Faults::default());
+    let mut store = Plain::new(cfg(1, &root), &root);
+    let mut effects = EffectList::new();
+    store.open_whole(&mut effects);
+    // Settle the independent sidecar probe before parking the cache tag write.
+    let probe = must_some(effects.last(), "sidecar probe").tag();
+    assert!(matches!(effects.last(), Some(Effect::Map { .. })));
+    let mapped = run_parked(&mut sim, &mut effects, probe);
+    store.complete(mapped, sim.wall_ns(), &mut effects);
+    let pending = park_flip(&mut sim, &mut store, &mut effects, HEAD_MAKE, 0);
+    assert!(matches!(effects.as_slice(), [Effect::Write { tag, .. }] if *tag == pending));
+    let mut emitted = EffectList::new();
+    let tag = store.tag(HEAD_MAKE, 3);
+    store.complete(Completion { tag, done: Done::Synced }, sim.wall_ns(), &mut emitted);
+    assert!(matches!(store.broken(), Some(StoreError::Unasked { op: HEAD_MAKE, index: 3, .. })));
+    assert!(emitted.is_empty());
+    let write = run_parked(&mut sim, &mut effects, pending);
+    store.complete(write, sim.wall_ns(), &mut emitted);
+    assert!(emitted.is_empty());
+}
+
+#[test]
+fn replayed_initial_head_read_cannot_complete_the_post_creation_read() {
+    use blaze_core::{Completion, Done, Effect};
+    use super::core::{EffectList, HEAD_READ, Plain};
+
+    let root = test_root();
+    let mut sim = Sim::new(174, Faults::default());
+    let mut store = Plain::new(cfg(1, &root), &root);
+    let mut effects = EffectList::new();
+    store.open_whole(&mut effects);
+    let probe = must_some(effects.last(), "sidecar probe").tag();
+    let mapped = run_parked(&mut sim, &mut effects, probe);
+    store.complete(mapped, sim.wall_ns(), &mut effects);
+    let initial = store.tag(HEAD_READ, 0);
+    let first = run_parked(&mut sim, &mut effects, initial);
+    assert_eq!(first.done, Done::Read(Vec::new()));
+    store.complete(first, sim.wall_ns(), &mut effects);
+    let pending = park_flip(&mut sim, &mut store, &mut effects, HEAD_READ, 1);
+    assert!(matches!(effects.as_slice(), [Effect::ReadAll { file, .. }] if file == store.head_file()));
+
+    // The original read saw no head. Replaying it must leave the new read pending.
+    let mut emitted = EffectList::new();
+    store.complete(Completion { tag: initial, done: Done::Read(Vec::new()) }, sim.wall_ns(), &mut emitted);
+    assert!(store.broken().is_none() && !store.ready() && emitted.is_empty());
+    let reread = run_parked(&mut sim, &mut effects, pending);
+    store.complete(reread, sim.wall_ns(), &mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+    assert!(store.ready(), "{:?}", store.broken());
+}
+
+fn seed_two_segments(root: &Frame) -> Sim {
+    use super::core::{EffectList, Plain};
+
+    let mut sim = Sim::new(176, Faults::default());
+    let mut effects = EffectList::new();
+    let mut config = cfg(1, root);
+    config.writes.push(Namespace::PUBLIC);
+    config.reads.push(Namespace::PUBLIC);
+    let mut writer = Plain::new(config, root);
+    writer.open_whole(&mut effects);
+    settle(&mut sim, &mut writer, &mut effects);
+    must_ok(writer.put(record(1), Namespace::LOCAL, TAG, b"one"), "put");
+    must_ok(writer.put(record(2), Namespace::PUBLIC, TAG, b"two"), "put");
+    must_ok(writer.commit(&[], sim.wall_ns(), &mut effects), "commit");
+    settle(&mut sim, &mut writer, &mut effects);
+    assert!(matches!(writer.take_committed(), Some(Ok(_))));
+    sim
+}
+
+fn reopen_two_segments(root: &Frame) -> (Sim, super::core::Plain<&Frame>, super::core::EffectList) {
+    use super::core::{EffectList, Plain};
+
+    let mut sim = seed_two_segments(root);
+    let mut effects = EffectList::new();
+    let mut store = Plain::new(cfg(2, root), root);
+    store.open_whole(&mut effects);
+    let probe = must_some(effects.last(), "sidecar probe").tag();
+    let mapped = run_parked(&mut sim, &mut effects, probe);
+    store.complete(mapped, sim.wall_ns(), &mut effects);
+    (sim, store, effects)
+}
+
+#[test]
+fn last_map_serial_cannot_wrap_to_a_retired_request() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use blaze_own::Share;
+    use super::core::{EffectList, Plain, Probe};
+
+    let root = test_root();
+    let mut sim = seed_two_segments(&root);
+    let mut effects = EffectList::new();
+    let mut config = cfg(2, &root);
+    config.reads.push(Namespace::PUBLIC);
+    let mut store = Plain::new(config, &root);
+    store.open(&mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+
+    assert_eq!(must_ok(store.find_newest(Namespace::LOCAL, &record(1), sim.wall_ns(), &mut effects), "first probe"), Probe::Map);
+    let [Effect::Map { tag, .. }] = effects.as_slice() else { panic!("expected one map") };
+    let first = *tag;
+    assert_eq!(first.0 & u64::from(u32::MAX), 0);
+    let mapped = run_parked(&mut sim, &mut effects, first);
+    let Done::Mapped(map) = &mapped.done else { panic!("missing first mapping") };
+    let replay = Completion { tag: first, done: Done::Mapped(map.share()) };
+    store.complete(mapped, sim.wall_ns(), &mut effects);
+    assert!(store.ready() && effects.is_empty());
+
+    // Leave just enough room for one single-row probe in the already open view.
+    store.set_map_serial_for_test(u64::from(u32::MAX));
+    assert_eq!(must_ok(store.find_newest(Namespace::PUBLIC, &record(2), sim.wall_ns(), &mut effects), "last probe"), Probe::Map);
+    let [Effect::Map { tag, .. }] = effects.as_slice() else { panic!("expected final map") };
+    let last = *tag;
+    assert_eq!(last.0, first.0 + u64::from(u32::MAX));
+    let mapped = run_parked(&mut sim, &mut effects, last);
+    assert!(matches!(&mapped.done, Done::Mapped(_)));
+    store.complete(mapped, sim.wall_ns(), &mut effects);
+    assert!(matches!(store.broken(), Some(StoreError::Other { what: "map tag space exhausted" })));
+    assert!(!store.ready() && effects.is_empty());
+    store.complete(replay, sim.wall_ns(), &mut effects);
+    assert!(matches!(store.broken(), Some(StoreError::Other { what: "map tag space exhausted" })));
+    assert!(!store.ready() && effects.is_empty());
+}
+
+#[test]
+fn exhausted_map_queue_rejects_a_probe_even_after_ready() {
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, Plain};
+
+    let root = test_root();
+    let mut sim = seed_two_segments(&root);
+    let mut effects = EffectList::new();
+    let mut store = Plain::new(cfg(2, &root), &root);
+    store.open(&mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+    assert!(store.ready());
+
+    // Bypass the Ready transition's headroom check to exercise the queue itself.
+    store.set_map_serial_for_test(u64::from(u32::MAX) + 1);
+    must_ok(store.find_newest(Namespace::LOCAL, &record(1), sim.wall_ns(), &mut effects), "probe dispatch");
+    assert!(matches!(store.broken(), Some(StoreError::Other { what: "map tag space exhausted" })));
+    assert!(matches!(
+        store.find_newest(Namespace::LOCAL, &record(1), sim.wall_ns(), &mut effects),
+        Err(StoreError::Other { what: "map tag space exhausted" })
+    ));
+    assert!(!store.ready() && effects.is_empty());
+}
+
+#[test]
+fn replayed_map_cannot_settle_the_other_segment() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use blaze_own::Share;
+
+    let root = test_root();
+    let (mut sim, mut store, mut effects) = reopen_two_segments(&root);
+    let first = park_effect(&mut sim, &mut store, &mut effects, |_, e| matches!(e, Effect::Map { .. }));
+    assert!(matches!(effects.as_slice(), [Effect::Map { .. }, Effect::Map { .. }]));
+    let tag = must_some(effects.last(), "second map").tag();
+    let mapped = run_parked(&mut sim, &mut effects, tag);
+    let Done::Mapped(map) = &mapped.done else { panic!("missing segment mapping") };
+    let replay = Completion { tag, done: Done::Mapped(map.share()) };
+    store.complete(mapped, sim.wall_ns(), &mut effects);
+    assert!(store.broken().is_none() && !store.ready());
+    store.complete(replay, sim.wall_ns(), &mut effects);
+    assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+    assert!(matches!(effects.as_slice(), [Effect::Map { tag: pending, .. }] if *pending == first && first != tag));
+}
+
+#[test]
+fn segment_map_requires_the_issued_serial_and_kind() {
+    use blaze_core::{Completion, Done, Effect, IoError};
+    use blaze_keyed::store::StoreError;
+
+    let root = test_root();
+    for wrong_serial in [false, true] {
+        let (mut sim, mut store, mut effects) = reopen_two_segments(&root);
+        // Segment writes can exhaust their packed serials without blocking MAP.
+        store.exhaust_segment_tags_for_test();
+        let first = park_effect(&mut sim, &mut store, &mut effects, |_, e| matches!(e, Effect::Map { .. }));
+        let second = must_some(effects.last(), "second map").tag();
+        assert_ne!(first, second);
+        let bad = if wrong_serial {
+            Completion { tag: blaze_core::Tag(second.0.wrapping_add(1)), done: Done::Failed(IoError("unissued map".into())) }
+        } else {
+            Completion { tag: first, done: Done::Synced }
+        };
+        store.complete(bad, sim.wall_ns(), &mut effects);
+        assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+        assert!(matches!(effects.as_slice(), [Effect::Map { tag: a, .. }, Effect::Map { tag: b, .. }]
+            if *a == first && *b == second));
+    }
+}
+
+#[test]
+fn sidecar_map_requires_the_issued_index_and_kind() {
+    use blaze_core::{Completion, Done, Effect, IoError};
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, Plain};
+
+    let root = test_root();
+    for wrong_index in [false, true] {
+        let mut store = Plain::new(cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        let Some(Effect::Map { tag, .. }) = effects.last() else { panic!("missing sidecar map") };
+        let bad = if wrong_index {
+            Completion { tag: blaze_core::Tag(tag.0.wrapping_add(1)), done: Done::Failed(IoError("wrong index".into())) }
+        } else {
+            Completion { tag: *tag, done: Done::Synced }
+        };
+        store.complete(bad, 0, &mut effects);
+        assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+        assert!(store.sidecar_loading_for_test());
+    }
+}
+
+fn park_orphan_listing(root: &Frame) -> (Sim, super::core::Plain<&Frame>, super::core::EffectList, blaze_core::Tag) {
+    use blaze_core::{Completion, Done, Effect, IoError};
+
+    // Lose the only generation's log. Its absence starts a separate scan
+    // for orphaned segments, even though both requests list the same dir.
+    let (mut sim, mut store, mut effects) = reopen_two_segments(root);
+    let read = park_effect(&mut sim, &mut store, &mut effects, |_, e| matches!(e, Effect::Read { .. }));
+    assert!(matches!(effects.pop(), Some(Effect::Read { tag, .. }) if tag == read));
+    let failed = Done::Failed(IoError("missing manifest log".into()));
+    store.complete(Completion { tag: read, done: failed }, sim.wall_ns(), &mut effects);
+    let Some(Effect::List { tag, .. }) = effects.pop() else { panic!("expected log check") };
+    store.complete(Completion { tag, done: Done::Listed(Vec::new()) }, sim.wall_ns(), &mut effects);
+    assert!(matches!(effects.as_slice(), [Effect::List { .. }]));
+    (sim, store, effects, tag)
+}
+
+#[test]
+fn orphan_footers_require_an_outstanding_read() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::FOOTER_READ;
+
+    let root = test_root();
+    for listed in [false, true] {
+        let (mut sim, mut store, mut effects, _) = park_orphan_listing(&root);
+        let tag = if listed {
+            let list = must_some(effects.last(), "orphan list").tag();
+            let listing = run_parked(&mut sim, &mut effects, list);
+            store.complete(listing, sim.wall_ns(), &mut effects);
+            assert!(matches!(effects.as_slice(), [Effect::Read { .. }, Effect::Read { .. }]));
+            let tag = must_some(effects.pop(), "second footer").tag();
+            store.complete(Completion { tag, done: Done::Read(Vec::new()) }, sim.wall_ns(), &mut effects);
+            assert!(store.broken().is_none() && !store.ready());
+            tag
+        } else {
+            store.tag(FOOTER_READ, 0)
+        };
+        store.complete(Completion { tag, done: Done::Read(Vec::new()) }, sim.wall_ns(), &mut effects);
+        assert!(matches!(store.broken(), Some(StoreError::Unasked { op: FOOTER_READ, .. })));
+        assert_eq!(effects.len(), 1);
+    }
+}
+
+#[test]
+fn replayed_log_check_cannot_complete_orphan_enumeration() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::EffectList;
+
+    let root = test_root();
+    let (sim, mut store, effects, tag) = park_orphan_listing(&root);
+    let mut emitted = EffectList::new();
+    store.complete(Completion { tag, done: Done::Listed(Vec::new()) }, sim.wall_ns(), &mut emitted);
+    assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+    assert!(!store.ready() && emitted.is_empty());
+    assert!(matches!(effects.as_slice(), [Effect::List { tag: pending, .. }] if *pending != tag));
+}
+
+#[test]
+fn replayed_listing_cannot_complete_a_second_no_op_compaction() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, Plain};
+
+    let root = test_root();
+    let mut sim = Sim::new(177, Faults::default());
+    let mut store = Plain::new(cfg(1, &root), &root);
+    let mut effects = EffectList::new();
+    store.open_whole(&mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+
+    assert!(store.compact(&mut effects));
+    let Some(Effect::List { tag, .. }) = effects.pop() else { panic!("expected first listing") };
+    let listed = || Completion { tag, done: Done::Listed(Vec::new()) };
+    store.complete(listed(), sim.wall_ns(), &mut effects);
+    assert!(store.ready() && effects.is_empty());
+    assert_eq!(must_some(store.take_sliced(), "first slice").segments, 0);
+
+    assert!(store.compact(&mut effects));
+    assert!(matches!(effects.as_slice(), [Effect::List { .. }]));
+    store.complete(listed(), sim.wall_ns(), &mut effects);
+    assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+    assert!(matches!(effects.as_slice(), [Effect::List { tag: pending, .. }] if *pending != tag));
+}
+
+#[test]
+fn replayed_sealing_barrier_cannot_settle_another_segment() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, Plain};
+
+    let root = test_root();
+    let mut sim = Sim::new(171, Faults::default());
+    let mut store = Plain::new(cfg(1, &root), &root);
+    let mut effects = EffectList::new();
+    store.open_whole(&mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+    for n in 0..2 {
+        must_ok(store.put(record(n), Namespace::LOCAL, TAG, &value(n)), "put");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
+        settle(&mut sim, &mut store, &mut effects);
+        assert!(matches!(store.take_committed(), Some(Ok(_))));
+    }
+    let generation = store.generation();
+    assert!(store.seal(&mut effects));
+    let [Effect::Barrier { tag: pending, .. }, Effect::Barrier { tag: first, .. }] = effects.as_slice() else {
+        panic!("expected two segment barriers");
+    };
+    let (pending, first) = (*pending, *first);
+    assert_ne!(pending, first);
+    let mut emitted = EffectList::new();
+    let completion = run_parked(&mut sim, &mut effects, first);
+    assert_eq!(completion.done, Done::Ordered);
+    store.complete(completion, sim.wall_ns(), &mut emitted);
+    assert!(store.broken().is_none() && emitted.is_empty());
+    store.complete(Completion { tag: first, done: Done::Ordered }, sim.wall_ns(), &mut emitted);
+    assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+    assert!(emitted.is_empty());
+    let remaining = run_parked(&mut sim, &mut effects, pending);
+    assert_eq!(remaining.done, Done::Ordered);
+    store.complete(remaining, sim.wall_ns(), &mut emitted);
+    assert!(emitted.is_empty());
+    assert_eq!(store.generation(), generation);
+}
+
+#[test]
+fn replayed_sealing_barrier_cannot_seal_a_compacted_replacement() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, Plain};
+
+    let root = test_root();
+    let mut sim = Sim::new(173, Faults::default());
+    let mut store = Plain::new(cfg(1, &root), &root);
+    let mut effects = EffectList::new();
+    store.open_whole(&mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+    for n in 0..6 {
+        must_ok(store.put(record(n), Namespace::LOCAL, TAG, &value(n)), "put");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
+        settle(&mut sim, &mut store, &mut effects);
+        assert!(matches!(store.take_committed(), Some(Ok(_))));
+    }
+    let originals = store.segments();
+    assert!(store.seal(&mut effects));
+    let Some(Effect::Barrier { tag, .. }) = effects.first() else {
+        panic!("expected a barrier for row zero");
+    };
+    let prior = *tag;
+    settle(&mut sim, &mut store, &mut effects);
+    assert_eq!(store.sealed_segments().len(), originals.len());
+
+    // Merge the whole tier so the new file takes row zero in the same handle.
+    assert!(store.compact(&mut effects));
+    settle(&mut sim, &mut store, &mut effects);
+    let merged = store.segments();
+    let [(id, _)] = merged.as_slice() else {
+        panic!("expected one compacted segment");
+    };
+    assert!(originals.iter().all(|(old, _)| old != id));
+    let generation = store.generation();
+    assert!(store.seal(&mut effects));
+    let Some(Effect::Barrier { tag, .. }) = effects.last() else {
+        panic!("expected a barrier for the replacement");
+    };
+    let pending = *tag;
+    let mut emitted = EffectList::new();
+    store.complete(Completion { tag: prior, done: Done::Ordered }, sim.wall_ns(), &mut emitted);
+    assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+    assert_ne!(prior, pending);
+    assert!(emitted.is_empty());
+    while let Some(effect) = effects.last() {
+        let tag = effect.tag();
+        let completion = run_parked(&mut sim, &mut effects, tag);
+        store.complete(completion, sim.wall_ns(), &mut emitted);
+        assert!(emitted.is_empty());
+    }
+    assert_eq!(store.generation(), generation);
+    assert!(store.sealed_segments().is_empty());
+}
+
+#[test]
+fn exhausted_segment_tags_release_the_completed_private_write() {
+    use blaze_core::{Done, Effect};
+    use blaze_own::Share;
+    use blaze_keyed::store::StoreError;
+    use super::{core::{CommitScope, EffectList, Plain, SIDECAR_CLEANUP}, par::Serial};
+
+    for stage in [false, true] {
+        let root = test_root();
+        let mut sim = Sim::new(172, Faults::default());
+        let mut store = Plain::new(cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        let generation = store.generation();
+        must_ok(store.put(record(1), Namespace::LOCAL, TAG, b"one"), "put");
+        if stage {
+            must_ok(store.commit_scoped_par(CommitScope::StagePayloads, &[], &[], sim.wall_ns(), &Serial, &mut effects), "stage");
+        } else {
+            must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
+        }
+        let pending = park_effect(&mut sim, &mut store, &mut effects, |_, effect| matches!(effect, Effect::WriteUnsynced { .. }));
+        let [Effect::WriteUnsynced { file, .. }] = effects.as_slice() else {
+            panic!("expected one private write");
+        };
+        let private = FileName::share(file);
+        let written = run_parked(&mut sim, &mut effects, pending);
+        assert_eq!(written.done, Done::Written);
+        store.exhaust_segment_tags_for_test();
+        store.complete(written, sim.wall_ns(), &mut effects);
+        assert!(matches!(store.broken(), Some(StoreError::Other { what: "segment tag space exhausted" })));
+        assert!(matches!(effects.as_slice(), [Effect::Remove { file, tag }]
+            if file == &private && *tag == store.tag(SIDECAR_CLEANUP, 1)));
+        finish_drain(&mut sim, &mut store, &mut effects, generation);
+    }
+}
+
+#[test]
+fn exhausted_second_segment_tags_remove_the_first_staged_file() {
+    use blaze_core::{Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use blaze_own::Share;
+    use super::core::{EffectList, Plain, SIDECAR_CLEANUP};
+
+    for streamed in [false, true] {
+        let root = test_root();
+        let mut sim = Sim::new(173, Faults::default());
+        let mut config = cfg(1, &root);
+        config.writes.push(Namespace::PUBLIC);
+        config.reads.push(Namespace::PUBLIC);
+        let mut store = Plain::new(config, &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        let generation = store.generation();
+        if streamed {
+            store.set_commit_piece_bytes(64);
+        }
+        // Distinct namespaces force two segments in one commit.
+        must_ok(store.put(record(1), Namespace::LOCAL, TAG, &[41; 1024]), "local");
+        must_ok(store.put(record(2), Namespace::PUBLIC, TAG, &[42; 1024]), "public");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
+        let pending = park_effect(&mut sim, &mut store, &mut effects, |_, effect| matches!(effect, Effect::Barrier { .. }));
+        let [Effect::Barrier { file, .. }] = effects.as_slice() else {
+            panic!("expected the first segment's barrier");
+        };
+        let private = FileName::share(file);
+        let ordered = run_parked(&mut sim, &mut effects, pending);
+        assert_eq!(ordered.done, Done::Ordered);
+        store.exhaust_segment_tags_for_test();
+        store.complete(ordered, sim.wall_ns(), &mut effects);
+        assert!(matches!(store.broken(), Some(StoreError::Other { what: "segment tag space exhausted" })));
+        assert!(matches!(effects.as_slice(), [Effect::Remove { file, tag }]
+            if file == &private && *tag == store.tag(SIDECAR_CLEANUP, 1)));
+        finish_drain(&mut sim, &mut store, &mut effects, generation);
+    }
+}
+
+#[test]
+fn exhausted_rename_tag_removes_both_private_commit_files() {
+    check_rename_cleanup(true);
+}
+
+#[test]
+fn failed_issued_rename_removes_both_private_commit_files() {
+    check_rename_cleanup(false);
+}
+
+fn check_rename_cleanup(exhaust_tags: bool) {
+    use blaze_core::{Completion, Done, Effect, IoError};
+    use blaze_keyed::store::StoreError;
+    use blaze_own::Share;
+    use super::core::{EffectList, Plain, SIDECAR_CLEANUP};
+
+    let root = test_root();
+    let mut sim = Sim::new(175, Faults::default());
+    let mut config = cfg(1, &root);
+    config.writes.push(Namespace::PUBLIC);
+    config.reads.push(Namespace::PUBLIC);
+    let mut store = Plain::new(config, &root);
+    let mut effects = EffectList::new();
+    store.open_whole(&mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+    let generation = store.generation();
+    must_ok(store.put(record(1), Namespace::LOCAL, TAG, b"one"), "local");
+    must_ok(store.put(record(2), Namespace::PUBLIC, TAG, b"two"), "public");
+    must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
+
+    // Keep the first file staged in Why::Commit::done. Only the second
+    // barrier should attempt the planted rename outside the lock.
+    let mut files = Vec::new();
+    for second in [false, true] {
+        let pending = park_effect(&mut sim, &mut store, &mut effects, |_, effect| matches!(effect, Effect::Barrier { .. }));
+        let [Effect::Barrier { file, .. }] = effects.as_slice() else {
+            panic!("expected a private segment barrier");
+        };
+        files.push(FileName::share(file));
+        let ordered = run_parked(&mut sim, &mut effects, pending);
+        assert_eq!(ordered.done, Done::Ordered);
+        if second {
+            store.skip_unlink_guard_for_test();
+            if exhaust_tags {
+                store.exhaust_segment_tags_for_test();
+            }
+        }
+        store.complete(ordered, sim.wall_ns(), &mut effects);
+    }
+    if exhaust_tags {
+        assert!(matches!(store.broken(), Some(StoreError::Other { what: "segment tag space exhausted" })));
+    } else {
+        let Some(Effect::RenameUnsynced { from, tag, .. }) = effects.pop() else { panic!("expected rename") };
+        assert_eq!(files.last(), Some(&from));
+        let done = Done::Failed(IoError("injected rename failure".into()));
+        store.complete(Completion { tag, done }, sim.wall_ns(), &mut effects);
+        assert!(matches!(store.broken(), Some(StoreError::Io { error, .. }) if error.contains("injected rename failure")));
+    }
+    assert_eq!(effects.len(), 2);
+    for private in files {
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::Remove { file, tag }
+            if file == &private && *tag == store.tag(SIDECAR_CLEANUP, 1))));
+    }
+    finish_drain(&mut sim, &mut store, &mut effects, generation);
+}
+
+#[test]
+fn staged_barrier_zero_cannot_acknowledge_barrier_one() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::{core::{CommitScope, EffectList, Plain, SIDECAR_CLEANUP}, par::Serial};
+
+    for (index, done) in [(0, Done::Ordered), (1, Done::Written), (1, Done::Synced)] {
+        let root = test_root();
+        let mut sim = Sim::new(166, Faults::default());
+        let mut store = Plain::new(cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        let generation = store.generation();
+        for n in 0..2 {
+            must_ok(store.put(record(n), Namespace::LOCAL, TAG, &value(n)), "put");
+            must_ok(store.commit_scoped_par(CommitScope::StagePayloads, &[], &[], sim.wall_ns(), &Serial, &mut effects), "stage");
+            settle(&mut sim, &mut store, &mut effects);
+            assert!(matches!(store.take_committed(), Some(Ok(_))));
+        }
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "order staged files");
+        let [Effect::Barrier { tag: first, .. }, Effect::Barrier { tag: second, .. }] = effects.as_slice() else {
+            panic!("expected two staged barriers");
+        };
+        let (zero, one) = (*first, *second);
+        assert_ne!(zero, one);
+        let mut emitted = EffectList::new();
+        effects.reverse();
+        let first = run_parked(&mut sim, &mut effects, zero);
+        assert_eq!(first.done, Done::Ordered);
+        store.complete(first, sim.wall_ns(), &mut emitted);
+        assert!(store.broken().is_none() && emitted.is_empty());
+        let tag = if index == 0 { zero } else { one };
+        store.complete(Completion { tag, done }, sim.wall_ns(), &mut emitted);
+        assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+        assert!(emitted.is_empty());
+        store.complete(Completion { tag: zero, done: Done::Synced }, sim.wall_ns(), &mut emitted);
+        assert!(emitted.is_empty());
+        let second = run_parked(&mut sim, &mut effects, one);
+        assert_eq!(second.done, Done::Ordered);
+        store.complete(second, sim.wall_ns(), &mut emitted);
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted.iter().all(|e| matches!(e, Effect::Remove { tag, .. } if *tag == store.tag(SIDECAR_CLEANUP, 1))));
+        assert_eq!(store.generation(), generation);
+        assert!(store.take_committed().is_none());
+        // Ordering precedes lock acquisition, so only private cleanup is legal.
+        finish_drain(&mut sim, &mut store, &mut emitted, generation);
+    }
+}
+
+#[test]
+fn streamed_segment_header_cannot_acknowledge_a_payload_piece() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, Plain};
+
+    let root = test_root();
+    let mut sim = Sim::new(168, Faults::default());
+    let mut store = Plain::new(cfg(1, &root), &root);
+    let mut effects = EffectList::new();
+    store.open_whole(&mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+    let generation = store.generation();
+    store.set_commit_piece_bytes(64);
+    must_ok(store.put(record(1), Namespace::LOCAL, TAG, &[42; 1024]), "stream a segment");
+    must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
+    let tag = park_effect(&mut sim, &mut store, &mut effects, |_, effect| matches!(effect, Effect::WriteAt { at: 0, .. }));
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::WriteAt { at, .. } if *at > 0)));
+    let mut emitted = EffectList::new();
+    let header = must_some(effects.iter().position(|e| e.tag() == tag), "header");
+    let last = effects.len().saturating_sub(1);
+    effects.swap(header, last);
+    let completion = run_parked(&mut sim, &mut effects, tag);
+    assert_eq!(completion.done, Done::Written);
+    store.complete(completion, sim.wall_ns(), &mut emitted);
+    assert!(store.broken().is_none());
+    let issued = emitted.len();
+    store.complete(Completion { tag, done: Done::Written }, sim.wall_ns(), &mut emitted);
+    assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+    assert_eq!(emitted.len(), issued);
+    effects.append(&mut emitted);
+    while let Some(effect) = effects.last() {
+        assert!(matches!(effect, Effect::WriteAt { .. }));
+        let pending = effect.tag();
+        let completion = run_parked(&mut sim, &mut effects, pending);
+        assert_eq!(completion.done, Done::Written);
+        store.complete(completion, sim.wall_ns(), &mut emitted);
+        assert!(effects.is_empty() || emitted.is_empty());
+    }
+    assert_eq!(store.generation(), generation);
+    assert!(store.take_committed().is_none());
+    assert!(emitted.iter().all(|e| matches!(e, Effect::Remove { tag, .. } if *tag == store.tag(super::core::SIDECAR_CLEANUP, 1))));
+    finish_drain(&mut sim, &mut store, &mut emitted, generation);
+}
+
+#[test]
+fn segment_completion_requires_current_tag_and_kind() {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, Plain};
+
+    for (barrier, stale, done) in [
+        (false, true, Done::Written),
+        (false, false, Done::Synced),
+        (true, true, Done::Ordered),
+        (true, false, Done::Written),
+        (true, false, Done::Synced),
+    ] {
+        let target = |_: &Plain<&Frame>, effect: &Effect| if barrier {
+            matches!(effect, Effect::Barrier { .. })
+        } else {
+            matches!(effect, Effect::WriteUnsynced { .. })
+        };
+        let root = test_root();
+        let mut sim = Sim::new(167, Faults::default());
+        let mut store = Plain::new(cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        must_ok(store.put(record(1), Namespace::LOCAL, TAG, b"one"), "put first");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "first commit");
+        let previous = park_effect(&mut sim, &mut store, &mut effects, target);
+        settle(&mut sim, &mut store, &mut effects);
+        assert!(matches!(store.take_committed(), Some(Ok(_))));
+        let generation = store.generation();
+        must_ok(store.put(record(2), Namespace::LOCAL, TAG, b"two"), "put second");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "second commit");
+        let current = park_effect(&mut sim, &mut store, &mut effects, target);
+        assert_ne!(previous, current);
+        let tag = if stale { previous } else { current };
+        let mut emitted = EffectList::new();
+        store.complete(Completion { tag, done }, sim.wall_ns(), &mut emitted);
+        assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+        assert!(emitted.is_empty());
+        assert_eq!(store.generation(), generation);
+        assert!(store.take_committed().is_none());
+        assert_eq!(effects.len(), 1);
+        let genuine = run_parked(&mut sim, &mut effects, current);
+        assert_eq!(genuine.done, if barrier { Done::Ordered } else { Done::Written });
+        store.complete(genuine, sim.wall_ns(), &mut emitted);
+        assert!(emitted.iter().all(|e| matches!(e, Effect::Remove { tag, .. } if *tag == store.tag(super::core::SIDECAR_CLEANUP, 1))));
+        let reopened = finish_drain(&mut sim, &mut store, &mut emitted, generation);
+        assert_eq!(must_some(reopened.get(&record(1)), "prior record").bytes, b"one");
+        assert!(reopened.get(&record(2)).is_none());
+    }
+}
+
+#[test]
+fn sidecar_append_and_seal_barrier_drain_before_unlock() {
+    use blaze_core::{Completion, Done, Effect};
+    use super::core::{EffectList, Plain};
+
+    for (seal, done) in [(false, Done::Written), (true, Done::Written), (true, Done::Synced)] {
+        let root = test_root();
+        let mut sim = Sim::new(169, Faults::default());
+        let mut store = Plain::new(cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        must_ok(store.put(record(1), Namespace::LOCAL, TAG, b"one"), "put");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
+        if seal {
+            settle(&mut sim, &mut store, &mut effects);
+            assert!(matches!(store.take_committed(), Some(Ok(_))));
+            assert!(store.seal(&mut effects));
+        }
+        let tag = park_effect(&mut sim, &mut store, &mut effects, |_, effect| if seal {
+            matches!(effect, Effect::Barrier { file, .. } if file.as_str().ends_with("/ribbon"))
+        } else {
+            matches!(effect, Effect::Append { file, .. } if file.as_str().ends_with("/ribbon"))
+        });
+        let terminal: fn() -> Done = if seal { || Done::Ordered } else { || Done::Appended };
+        let prior = store.generation();
+        let reopened = assert_flip_drain(&mut sim, &mut store, &mut effects, terminal, tag, Completion { tag, done }, prior);
+        if seal {
+            assert_eq!(must_some(reopened.get(&record(1)), "prior sealed input").bytes, b"one");
+        } else {
+            assert!(reopened.get(&record(1)).is_none());
+        }
+    }
+}
+
+/// Submit one request at a time so the test controls completion order, including
+/// which unlink is still outstanding when the duplicate acknowledgement arrives.
+fn run_parked(
+    sim: &mut Sim,
+    effects: &mut super::core::EffectList,
+    tag: blaze_core::Tag,
+) -> blaze_core::Completion {
+    use blaze_core::{Driver, wait::Deadline};
+
+    assert_eq!(sim.in_flight(), 0);
+    let effect = must_some(effects.pop(), "parked request");
+    assert_eq!(effect.tag(), tag);
+    sim.submit(&mut vec![effect]);
+    let mut done = Vec::new();
+    assert_eq!(sim.poll(&mut done, Deadline::NEVER), 1);
+    assert_eq!(sim.in_flight(), 0);
+    let completion = must_some(done.pop(), "parked completion");
+    assert_eq!(completion.tag, tag);
+    completion
+}
+
+/// Reopen the same filesystem without a power cut. An outstanding slot write
+/// can become visible even when the failed handle never accepts publication.
+fn finish_drain<'f>(
+    sim: &mut Sim,
+    store: &mut super::core::Plain<&'f Frame>,
+    effects: &mut super::core::EffectList,
+    expected: u64,
+) -> super::core::Plain<&'f Frame> {
+    use blaze_core::{Done, Effect};
+    use super::core::Plain;
+
+    effects.reverse();
+    let mut extra = Vec::new();
+    while let Some(effect) = effects.last() {
+        let tag = effect.tag();
+        let expected_done = if matches!(effect, Effect::Unlock { .. }) { Done::Unlocked } else { Done::Removed };
+        let completion = run_parked(sim, effects, tag);
+        assert_eq!(completion.done, expected_done);
+        store.complete(completion, sim.wall_ns(), &mut extra);
+        assert!(extra.is_empty(), "cleanup issued additional effects");
+    }
+    // A fresh open may itself publish an orphan-recovery stamp. Inspect the
+    // head before that repair, then check the generation read by the opener.
+    let head = sim.contents(store.head_file());
+    let disk = super::format::read_head(&head);
+    if expected == 0 {
+        assert!(matches!(disk, super::format::HeadRead::Fresh { torn: None }));
+    } else {
+        assert!(matches!(disk, super::format::HeadRead::Committed(slot, _, None) if slot.generation == expected));
+    }
+    let root = *store.alloc();
+    let mut reopened = Plain::new(cfg(3, root), root);
+    reopened.open_whole(effects);
+    settle(sim, &mut reopened, effects);
+    assert!(reopened.ready(), "{:?}", reopened.broken());
+    assert_eq!(reopened.report().whole, (expected != 0).then_some(expected));
+    if expected != 0 {
+        assert_eq!(reopened.generation(), expected);
+        assert!(reopened.report().lost.is_empty(), "{:?}", reopened.report());
+    }
+    reopened
+}
+
+/// A wrong success at the pending tag must not drain the real operation.
+/// Replay the terminal completion too, to catch a second unlock.
+fn assert_flip_drain<'f>(
+    sim: &mut Sim,
+    store: &mut super::core::Plain<&'f Frame>,
+    effects: &mut super::core::EffectList,
+    terminal: fn() -> blaze_core::Done,
+    pending: blaze_core::Tag,
+    injected: blaze_core::Completion,
+    expected: u64,
+) -> super::core::Plain<&'f Frame> {
+    use blaze_core::{Completion, Done, Effect};
+    use blaze_keyed::store::StoreError;
+    use super::core::{EffectList, SIDECAR_CLEANUP, UNLOCK};
+
+    let generation = store.generation();
+    let mut emitted = EffectList::new();
+    let now = sim.wall_ns();
+    let unrelated = store.tag(UNLOCK, 1);
+    for completion in [
+        injected,
+        Completion { tag: unrelated, done: Done::Unlocked },
+        Completion { tag: pending, done: Done::Truncated },
+    ] {
+        store.complete(completion, now, &mut emitted);
+        assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+        assert!(emitted.is_empty(), "premature cleanup at {pending:?}");
+        assert_eq!(store.generation(), generation);
+    }
+    assert_eq!(effects.len(), 1);
+    let already_unlocking = matches!(effects.first(), Some(Effect::Unlock { .. }));
+    let genuine = run_parked(sim, effects, pending);
+    assert_eq!(genuine.done, terminal());
+    for completion in [genuine, Completion { tag: pending, done: terminal() }] {
+        store.complete(completion, sim.wall_ns(), &mut emitted);
+        assert!(emitted.iter().all(|effect| matches!(effect, Effect::Unlock { .. })
+            || matches!(effect, Effect::Remove { tag, .. } if *tag == store.tag(SIDECAR_CLEANUP, 1))));
+        assert_eq!(emitted.iter().filter(|e| matches!(e, Effect::Unlock { .. })).count(), usize::from(!already_unlocking));
+        assert!(matches!(store.broken(), Some(StoreError::Unasked { .. })));
+        assert_eq!(store.generation(), generation);
+        assert!(store.take_committed().is_none());
+    }
+    finish_drain(sim, store, &mut emitted, expected)
+}
+
+#[test]
+fn full_commit_keeps_head_sync_across_policy_changes() {
+    use blaze_core::Effect;
+    use super::core::{CommitDurability, EffectList, HEAD_SYNC, Plain, SLOT_WRITE};
+
+    for at_slot in [false, true] {
+        let root = test_root();
+        let mut sim = Sim::new(170, Faults::default());
+        let mut store = Plain::new(cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        store.set_commit_durability(CommitDurability::Full);
+        must_ok(store.put(record(1), Namespace::LOCAL, TAG, b"one"), "put");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
+        if at_slot {
+            park_flip(&mut sim, &mut store, &mut effects, SLOT_WRITE, 0);
+        }
+        store.set_commit_durability(CommitDurability::Unsynced);
+        let sync = park_flip(&mut sim, &mut store, &mut effects, HEAD_SYNC, 0);
+        assert!(matches!(effects.as_slice(), [Effect::Sync { file, tag }] if *tag == sync && file == store.head_file()));
+        assert!(store.take_committed().is_none());
+        settle(&mut sim, &mut store, &mut effects);
+        assert!(matches!(store.take_committed(), Some(Ok(_))));
+    }
+}
+
+#[test]
+fn flip_rejects_wrong_kind_step_and_order() {
+    use blaze_core::{Completion, Done};
+    use super::core::{CommitDurability, EffectList, HEAD_SYNC, Plain, RETIRE_FILE, SLOT_WRITE, UNLOCK};
+
+    for (mode, stage, injected, index, done) in [
+        (CommitDurability::Full, SLOT_WRITE, SLOT_WRITE, 0, Done::Synced),
+        (CommitDurability::Full, SLOT_WRITE, SLOT_WRITE, 1, Done::Written),
+        (CommitDurability::Full, SLOT_WRITE, SLOT_WRITE, 2, Done::Written),
+        (CommitDurability::Full, SLOT_WRITE, HEAD_SYNC, 0, Done::Synced),
+        (CommitDurability::Full, HEAD_SYNC, SLOT_WRITE, 0, Done::Written),
+        (CommitDurability::Full, HEAD_SYNC, HEAD_SYNC, 0, Done::Written),
+        (CommitDurability::Full, HEAD_SYNC, HEAD_SYNC, 1, Done::Synced),
+        (CommitDurability::Full, HEAD_SYNC, RETIRE_FILE, 0, Done::Removed),
+        (CommitDurability::Full, UNLOCK, HEAD_SYNC, 0, Done::Synced),
+        (CommitDurability::Full, UNLOCK, UNLOCK, 0, Done::Removed),
+        (CommitDurability::Full, UNLOCK, UNLOCK, 1, Done::Unlocked),
+        (CommitDurability::Unsynced, SLOT_WRITE, SLOT_WRITE, 0, Done::Synced),
+        (CommitDurability::Unsynced, SLOT_WRITE, UNLOCK, 0, Done::Unlocked),
+        (CommitDurability::Unsynced, UNLOCK, HEAD_SYNC, 0, Done::Synced),
+        (CommitDurability::Barrier, UNLOCK, UNLOCK, 0, Done::Ordered),
+    ] {
+        let root = test_root();
+        let mut sim = Sim::new(162, Faults::default());
+        let mut store = Plain::new(cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        store.set_commit_durability(mode);
+        must_ok(store.put(record(1), Namespace::LOCAL, TAG, b"one"), "put");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "start flip");
+        let pending = park_flip(&mut sim, &mut store, &mut effects, stage, 0);
+        let tag = store.tag(injected, index);
+        let terminal: fn() -> Done = if stage == SLOT_WRITE {
+            || Done::Written
+        } else if stage == HEAD_SYNC {
+            || Done::Synced
+        } else {
+            assert_eq!(stage, UNLOCK);
+            || Done::Unlocked
+        };
+        let next = store.generation().saturating_add(1);
+        let reopened = assert_flip_drain(&mut sim, &mut store, &mut effects, terminal, pending, Completion { tag, done }, next);
+        assert_eq!(must_some(reopened.get(&record(1)), "published record").bytes, b"one");
+    }
+}
+
+#[test]
+fn fresh_head_cannot_skip_or_repeat_preparation_writes() {
+    use blaze_core::{Completion, Done};
+    use super::core::{EffectList, Plain, SLOT_WRITE};
+
+    for (step, injected) in [(1, 2), (1, 0), (2, 1), (2, 0)] {
+        let root = test_root();
+        let mut sim = Sim::new(165, Faults::default());
+        let mut store = Plain::new(cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        must_ok(store.put(record(1), Namespace::LOCAL, TAG, b"one"), "put");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "first flip");
+        let pending = park_flip(&mut sim, &mut store, &mut effects, SLOT_WRITE, step);
+        let tag = store.tag(SLOT_WRITE, injected);
+        let prior = store.generation();
+        let reopened = assert_flip_drain(&mut sim, &mut store, &mut effects, || Done::Written, pending, Completion { tag, done: Done::Written }, prior);
+        assert!(reopened.get(&record(1)).is_none());
+    }
+}
+
+#[test]
+fn previous_flip_cannot_acknowledge_the_next_slot() {
+    use blaze_core::{Completion, Done};
+    use super::core::{EffectList, Plain, SLOT_WRITE};
+
+    let root = test_root();
+    let mut sim = Sim::new(163, Faults::default());
+    let mut store = Plain::new(cfg(1, &root), &root);
+    let mut effects = EffectList::new();
+    store.open_whole(&mut effects);
+    settle(&mut sim, &mut store, &mut effects);
+    must_ok(store.put(record(1), Namespace::LOCAL, TAG, b"one"), "first");
+    must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "first flip");
+    let stale = park_flip(&mut sim, &mut store, &mut effects, SLOT_WRITE, 0);
+    settle(&mut sim, &mut store, &mut effects);
+    assert!(matches!(store.take_committed(), Some(Ok(_))));
+    must_ok(store.put(record(2), Namespace::LOCAL, TAG, b"two"), "second");
+    must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "second flip");
+    let current = park_flip(&mut sim, &mut store, &mut effects, SLOT_WRITE, 0);
+    assert_ne!(stale, current);
+    let next = store.generation().saturating_add(1);
+    let reopened = assert_flip_drain(&mut sim, &mut store, &mut effects, || Done::Written, current, Completion { tag: stale, done: Done::Written }, next);
+    assert_eq!(must_some(reopened.get(&record(1)), "first record").bytes, b"one");
+    assert_eq!(must_some(reopened.get(&record(2)), "second record").bytes, b"two");
+}
+
+#[test]
+fn retirement_consumes_each_index_once_before_unlock() {
+    use core::time::Duration;
+    use blaze_core::{Completion, Done, Effect};
+    use super::core::{EffectList, GRACE_NS, HEAD_SYNC, LEASE_NS, Plain, RETIRE_FILE, UNLOCK};
+
+    for (op, index, done) in [
+        (RETIRE_FILE, 0, Done::Removed), // replay index zero
+        (RETIRE_FILE, 1, Done::Written),
+        (UNLOCK, 0, Done::Unlocked),
+        (HEAD_SYNC, 0, Done::Synced),
+    ] {
+        let root = test_root();
+        let mut writer = must_ok(
+            Driven::with(Sim::new(164, Faults::default()), Path::new("/sim"), reached_cfg(1, &root), &root),
+            "writer",
+        );
+        for n in 0..6 {
+            must_ok(writer.put(record(n), Namespace::LOCAL, TAG, &value(n)), "seed retired file");
+            must_ok(writer.commit_with(&[]), "seed commit");
+        }
+        assert!(must_ok(writer.fold_tiered_slice(), "fold six segments"));
+        must_ok(writer.commit_with(&[]), "retire originals");
+        let mut sim = writer.into_driver();
+        sim.advance(Duration::from_nanos(LEASE_NS + GRACE_NS + 1));
+        let mut config = reached_cfg(2, &root);
+        config.durable = true;
+        let mut store = Plain::new(config, &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        store.handed();
+        let now = sim.wall_ns();
+        store.set_external_reader_since(None, now);
+        assert!(must_ok(store.plan_gc(now), "expired leases").retired_ready >= 2);
+        assert!(store.compact(&mut effects));
+        park_flip(&mut sim, &mut store, &mut effects, RETIRE_FILE, 0);
+        let pending = store.tag(RETIRE_FILE, 1);
+        assert!(effects.iter().any(|e| e.tag() == pending));
+        let mut emitted = EffectList::new();
+        // Leave exactly one removal outstanding. An unchecked counter would
+        // reach zero on the replay and release the lock over a pending unlink.
+        let position = must_some(effects.iter().position(|e| e.tag() == pending), "last unlink");
+        effects.swap(0, position);
+        while effects.len() > 1 {
+            let effect = must_some(effects.last(), "retirement");
+            assert!(matches!(effect, Effect::Remove { .. }));
+            let tag = effect.tag();
+            let completion = run_parked(&mut sim, &mut effects, tag);
+            assert_eq!(completion.done, Done::Removed);
+            store.complete(completion, sim.wall_ns(), &mut emitted);
+            assert!(store.broken().is_none() && emitted.is_empty());
+        }
+        let tag = store.tag(op, index);
+        let next = store.generation().saturating_add(1);
+        assert_flip_drain(&mut sim, &mut store, &mut effects, || Done::Removed, pending, Completion { tag, done }, next);
+    }
+}
+
 /// The invariant (rules 26, 43):
 /// 1. Under [`CommitDurability::Full`] (`durable: true`), foreground phase commits order every
 ///    segment and manifest log via [`Effect::Barrier`] (`F_BARRIERFSYNC` on macOS, `fdatasync` on

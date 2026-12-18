@@ -5,8 +5,13 @@
 //! entry count, the three index byte lengths, flags, and CRC-32C. Integers are
 //! little-endian. The body is Ribbon, PtrHash, optional u32 row indices, then RE-PGM.
 //! The CRC covers the header before its own field and the unpadded body.
+//! Reverse frames use the Ribbon length for the digest list and entry count
+//! for the number of index keys. A coverage frame closes each rooted batch
+//! with the projected distinct-root fingerprint, generation and root count.
+//! The head publishes the generation. Ahead-of-head certificates are misses.
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::discarded_error)]
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -37,6 +42,10 @@ pub(crate) const VERSION: u32 = 2;
 pub(crate) const RECORD_HEADER: usize = 64;
 pub(crate) const FLAG_HAS_ROWS: u32 = 1;
 pub(crate) const FLAG_SEALED_ACCEL: u32 = 2;
+// A second BLPR frame following a root filter. Its digest is the immutable
+// root key. The body lists the root, followed indexes, then all leaf keys.
+pub(super) const FLAG_REVERSE: u32 = 4;
+pub(super) const FLAG_COVERAGE: u32 = 8;
 const ALIGN: usize = 16;
 const CRC_AT: usize = 60;
 const STATE_UNVERIFIED: u8 = 0;
@@ -78,12 +87,53 @@ fn digest_prefix(key: &[u8; 32]) -> u64 {
 pub(crate) struct SidecarRecord(CapVec<u8>);
 
 impl SidecarRecord {
+    fn copy_frame(bytes: &[u8]) -> Self {
+        with (alloc = SIDECAR_OWNER.handle()) { Self(CapVec::from_slice(bytes)) }
+    }
+
     pub(crate) fn new() -> Self {
         Self(CapVec::new())
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.0.as_slice()
+    }
+
+    pub(super) fn with_reach(
+        mut self,
+        root: ContentId,
+        indexes: &[([u8; 32], &[u8])],
+        direct: &[u8],
+    ) -> Self {
+        let size = indexes.iter().try_fold(32usize, |sum, (_, keys)| {
+            sum.checked_add(32)?.checked_add(keys.len())
+        }).and_then(|n| n.checked_add(direct.len()));
+        let Some(size) = size else { return self };
+        let Ok(len) = size.narrow::<u32>() else { return self };
+        let Ok(count) = indexes.len().narrow::<u32>() else { return self };
+        if self.as_slice().is_empty() {
+            return self;
+        }
+        let mut frame = Self::new();
+        frame.extend_from_slice(&MAGIC);
+        frame.extend_from_slice(&VERSION.to_le_bytes());
+        frame.extend_from_slice(&root.0);
+        for field in [count, len, 0, 0, FLAG_REVERSE, 0] {
+            frame.extend_from_slice(&field.to_le_bytes());
+        }
+        frame.extend_from_slice(&root.0);
+        for (index, _) in indexes {
+            frame.extend_from_slice(index);
+        }
+        frame.extend_from_slice(direct);
+        for (_, keys) in indexes {
+            frame.extend_from_slice(keys);
+        }
+        let Some(crc) = checked_record_crc(frame.as_slice(), frame.as_slice().len()) else { return self };
+        let Some(field) = frame.as_mut_slice().get_mut(CRC_AT..RECORD_HEADER) else { return self };
+        field.copy_from_slice(&crc.to_le_bytes());
+        self.extend_from_slice(frame.as_slice());
+        self
     }
 
     fn extend_from_slice(&mut self, bytes: &[u8]) {
@@ -662,7 +712,188 @@ impl SidecarDelta {
     }
 }
 
+// The manifest publishes membership. Persist immutable postings once per
+// content-addressed root, so a failed flip leaves only unreferenced frames.
+// A query pins a generation and the exact selected set of root identities
+// (a collision-free fingerprint), including aliases while one is live.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Coverage {
+    fingerprint: [u8; 32],
+    distinct: u64,
+}
+
+impl Coverage {
+    // Each distinct content identity contributes exactly once. This is a
+    // fast rejection check only. The query verifies positive postings against mapped records.
+    fn toggle(&mut self, digest: &[u8; 32], present: bool) {
+        for (byte, delta) in self.fingerprint.iter_mut().zip(digest) {
+            *byte ^= *delta;
+        }
+        if present {
+            self.distinct += 1;
+        } else {
+            self.distinct -= 1;
+        }
+    }
+
+    pub(super) fn projected(distinct: &[ContentId]) -> Self {
+        let mut coverage = Self::default();
+        for digest in distinct {
+            coverage.toggle(&digest.0, true);
+        }
+        coverage
+    }
+
+    fn digest(&self) -> ContentId {
+        ContentId::of("blaze plain reverse coverage 1", &self.fingerprint)
+    }
+
+    pub(super) fn append(self, generation: u64, bytes: &mut Vec<u8>) {
+        if self.distinct == 0 {
+            return;
+        }
+        let start = bytes.len();
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&self.digest().0);
+        for field in [0, 16, 0, 0, FLAG_COVERAGE] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        let mut body = [0u8; 16];
+        let (number, count) = body.split_at_mut(8);
+        number.copy_from_slice(&generation.to_le_bytes());
+        count.copy_from_slice(&self.distinct.to_le_bytes());
+        let Some(header) = bytes.get(start..) else { return };
+        let crc = crc32c::extend(crc32c::crc32c(header), &body);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&body);
+    }
+
+    fn verify(self, digest: ContentId, layout: SidecarRef, record: &[u8]) -> Option<u64> {
+        if digest != self.digest() || layout.entry_count != 0 || layout.ribbon_len != 16
+            || layout.ptrhash_len != 0 || layout.repgm_len != 0
+            || checked_record_crc(record, record.len()) != Some(layout.crc)
+        {
+            return None;
+        }
+        let body = record.get(RECORD_HEADER..)?;
+        let generation = u64::from_le_bytes(*crate::prefix::<8>(body)?);
+        (body.get(8..)? == self.distinct.to_le_bytes()).then_some(generation)
+    }
+}
+
+// Most keys have one owner. Avoid a heap allocation per leaf in that case.
+enum Witnesses {
+    One(ContentId),
+    Shared {
+        roots: blaze_own::Vec<ContentId, Kept>,
+        positions: DigestMap<usize>,
+    },
+}
+
+impl Witnesses {
+    fn add(&mut self, filter: ContentId) {
+        match self {
+            Self::One(first) => {
+                if *first != filter {
+                    let mut positions = digest_map();
+                    positions.insert(first.0, 0);
+                    positions.insert(filter.0, 1);
+                    *self = Self::Shared {
+                        roots: blaze_own::Vec::from_array_in([*first, filter], SIDECAR_ALLOC),
+                        positions,
+                    };
+                }
+            }
+            Self::Shared { roots, positions } => {
+                if !positions.contains_key(&filter.0) {
+                    positions.insert(filter.0, roots.len());
+                    roots.push(filter);
+                }
+            }
+        }
+    }
+
+    fn remove_last(&mut self, filter: &ContentId, count: &mut impl FnMut()) -> bool {
+        match self {
+            Self::One(root) => root == filter,
+            Self::Shared { roots, positions } => {
+                // A frame can mention a key repeatedly. Only its first removal
+                // moves the tail witness, whose slot is the only one to repair.
+                count();
+                let Some(slot) = positions.remove(&filter.0) else { return false };
+                count();
+                if let Some(last) = roots.pop()
+                    && let Some(hole) = roots.as_mut_slice().get_mut(slot)
+                {
+                    count();
+                    *hole = last;
+                    count();
+                    positions.insert(last.0, slot);
+                }
+                if let [only] = roots.as_slice() {
+                    *self = Self::One(*only);
+                }
+                false
+            }
+        }
+    }
+}
+
+struct ReverseIndex {
+    coverage: Coverage,
+    generation: Option<u64>,
+    frames: DigestMap<SidecarRecord>,
+    postings: DigestMap<Witnesses>,
+    #[cfg(test)]
+    posting_work: usize,
+    bytes: u64,
+}
+
+impl ReverseIndex {
+    fn admit(&mut self, filter: ContentId, root: ContentId, layout: SidecarRef, record: &[u8]) {
+        if layout.flags != FLAG_REVERSE || layout.ptrhash_len != 0 || layout.repgm_len != 0
+            || layout.ribbon_len % 32 != 0 || layout.entry_count.widen_to::<usize>() >= layout.ribbon_len / 32
+            || record.len() != layout.record_len || checked_record_crc(record, record.len()) != Some(layout.crc)
+            || self.frames.contains_key(&filter.0)
+        {
+            return;
+        }
+        let Some(body) = record.get(RECORD_HEADER..) else { return };
+        if !body.starts_with(&root.0) {
+            return;
+        }
+        let frame = SidecarRecord::copy_frame(record);
+        for key in body.chunks_exact(32).filter_map(crate::prefix::<32>) {
+            self.postings.entry(*key).or_insert(Witnesses::One(filter)).add(filter);
+        }
+        self.bytes += record.len().widen_to::<u64>();
+        self.frames.insert(filter.0, frame);
+    }
+
+    fn discard(&mut self, filter: &ContentId) {
+        let mut count = || {
+            #[cfg(test)]
+            {
+                self.posting_work = self.posting_work.saturating_add(1);
+            }
+        };
+        count();
+        let Some(frame) = self.frames.remove(&filter.0) else { return };
+        self.bytes -= frame.as_slice().len().widen_to::<u64>();
+        let Some(body) = frame.as_slice().get(RECORD_HEADER..) else { return };
+        for key in body.chunks_exact(32).filter_map(crate::prefix::<32>) {
+            count();
+            if self.postings.get_mut(key).is_some_and(|roots| roots.remove_last(filter, &mut count)) {
+                count();
+                self.postings.remove(key);
+            }
+        }
+    }
+}
+
 pub(crate) struct SidecarIndex {
+    reverse: ReverseIndex,
     root_digests: DigestMap<ContentId>,
     filter_refs: DigestMap<usize>,
     segments: DigestMap<LiveSegment>,
@@ -678,6 +909,12 @@ pub(crate) struct SidecarIndex {
 impl SidecarIndex {
     pub(crate) fn new() -> Self {
         Self {
+            reverse: ReverseIndex {
+                coverage: Coverage::default(), generation: None,
+                frames: digest_map(), postings: digest_map(), bytes: 0,
+                #[cfg(test)]
+                posting_work: 0,
+            },
             mapping: None,
             shared: None,
             entries: digest_map(),
@@ -689,6 +926,43 @@ impl SidecarIndex {
             mapped_bytes: 0,
             torn_tail: false,
         }
+    }
+
+    pub(super) fn next_coverage(&self, delta: &SidecarDelta) -> Coverage {
+        let mut next = self.reverse.coverage;
+        for (digest, &refs) in delta.filters.iter() {
+            if self.filter_refs.contains_key(digest) != (refs != 0) {
+                next.toggle(digest, refs != 0);
+            }
+        }
+        next
+    }
+
+    pub(super) fn bind_generation(&mut self, generation: u64) {
+        self.reverse.generation = Some(generation);
+    }
+
+    // Admission establishes frame coverage, never the truth of a posting.
+    pub(super) fn covers_roots(&self, generation: u64) -> bool {
+        self.reverse.generation == Some(generation)
+            && self.reverse.frames.len() == self.filter_refs.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn posting_work(&self) -> usize {
+        self.reverse.posting_work
+    }
+
+    pub(super) fn candidates(&self, key: &[u8; 32]) -> &[ContentId] {
+        match self.reverse.postings.get(key) {
+            None => &[],
+            Some(Witnesses::One(filter)) => core::slice::from_ref(filter),
+            Some(Witnesses::Shared { roots, .. }) => roots.as_slice(),
+        }
+    }
+
+    pub(super) fn reverse_frame(&self, digest: &ContentId) -> Option<&[u8]> {
+        self.reverse.frames.get(&digest.0).map(SidecarRecord::as_slice)
     }
 
     pub(crate) fn set_mapping(&mut self, map: Mapping) {
@@ -710,12 +984,24 @@ impl SidecarIndex {
             let digest = self.intern_root(&root.key);
             *self.filter_refs.entry(digest.0).or_insert(0) += 1;
         }
+        for digest in self.filter_refs.keys() {
+            self.reverse.coverage.toggle(digest, true);
+        }
         let Some(map) = self.mapping.take() else { return };
         let states = with (alloc = SIDECAR_OWNER.handle()) {
             let mut states = CapVec::with_capacity(self.segments.len() + self.filter_refs.len());
             let mut at = 0;
             while let Some((digest, mut layout)) = SidecarRef::parse(map.bytes(), at, states.len()) {
-                if self.segments.get(&digest.0).is_some_and(|seg| seg.count == layout.entry_count)
+                if layout.flags == FLAG_COVERAGE {
+                    self.reverse.generation = map.bytes().get(at..at + layout.record_len)
+                        .and_then(|record| self.reverse.coverage.verify(digest, layout, record));
+                } else if layout.flags == FLAG_REVERSE {
+                    if let Some(&filter) = self.root_digests.get(&digest.0)
+                        && let Some(record) = map.bytes().get(at..at + layout.record_len)
+                    {
+                        self.reverse.admit(filter, digest, layout, record);
+                    }
+                } else if self.segments.get(&digest.0).is_some_and(|seg| seg.count == layout.entry_count)
                     || (layout.entry_count == 0 && self.filter_refs.contains_key(&digest.0))
                 {
                     match self.entries.get(&digest.0) {
@@ -747,11 +1033,25 @@ impl SidecarIndex {
         // Verify CRC and accelerator layout once before admitting into `SidecarOwned`, ensuring
         // `PtrHashRef::from_verified_bytes` and `RePgmView::from_verified_bytes` only ever read
         // proved sidecar bytes.
-        if !layout.valid(record.as_slice()) {
+        let Some(bytes) = record.as_slice().get(..layout.record_len) else { return };
+        if !layout.valid(bytes) {
             return;
         }
-        let owned = Arc::new_in(SidecarOwned { record, layout }, SIDECAR_ALLOC);
         self.discard(&digest);
+        if let Some(tail) = record.as_slice().get(layout.record_len..)
+            && let Some((root, reverse)) = SidecarRef::parse(tail, 0, 0)
+            && self.root_digests.get(&root.0) == Some(&digest)
+        {
+            self.reverse.admit(digest, root, reverse, tail);
+        }
+        // Truncating a combined frame would keep the reverse bytes' capacity
+        // alive in every snapshot that holds the filter.
+        let record = if bytes.len() == record.as_slice().len() {
+            record
+        } else {
+            SidecarRecord::copy_frame(bytes)
+        };
+        let owned = Arc::new_in(SidecarOwned { record, layout }, SIDECAR_ALLOC);
         self.live_bytes += layout.record_len.widen_to::<u64>();
         self.entries.insert(digest.0, SnapshotSidecar::Owned(owned));
         self.missing_sidecar_segs.remove(&digest.0);
@@ -768,6 +1068,7 @@ impl SidecarIndex {
     }
 
     fn discard(&mut self, digest: &ContentId) {
+        self.reverse.discard(digest);
         if let Some(old) = self.entries.remove(&digest.0) {
             self.live_bytes -= Self::record_len(&old);
         }
@@ -808,6 +1109,9 @@ impl SidecarIndex {
                 self.filter_refs.get(&digest.0).copied().unwrap_or(0)
                     .saturating_add(added).saturating_sub(removed)
             });
+            if self.filter_refs.contains_key(&digest.0) != (refs != 0) {
+                self.reverse.coverage.toggle(&digest.0, refs != 0);
+            }
             if refs == 0 {
                 self.root_digests.remove(key);
                 self.filter_refs.remove(&digest.0);
@@ -972,7 +1276,7 @@ impl SidecarIndex {
     }
 
     pub(super) fn live_bytes(&self) -> u64 {
-        self.live_bytes
+        self.live_bytes.saturating_add(self.reverse.bytes)
     }
 
     /// Rebuild membership independently of the incremental edits at simulation checkpoints.
@@ -1008,7 +1312,7 @@ impl SidecarIndex {
     }
 
     pub(super) fn needs_compact(&self, pending_bytes: u64, urgent: bool) -> bool {
-        let live = self.live_bytes.saturating_add(pending_bytes);
+        let live = self.live_bytes().saturating_add(pending_bytes);
         let (factor, slack) = if urgent { (4, 1 << 20) } else { (2, 64 << 10) };
         self.mapped_bytes > live.saturating_mul(factor).saturating_add(slack)
     }
@@ -1025,6 +1329,47 @@ mod tests {
     };
     use crate::{must_ok, must_some};
     use blaze_keyed::kind::Namespace;
+
+    #[test]
+    fn owned_frames_split_capacity_and_charge_witness_relocation() {
+        let mut index = SidecarIndex::new();
+        let leaf = [42u8; 32];
+        let mut total = 0u64;
+        for n in 1..=3u8 {
+            let root = ContentId([n; 32]);
+            let digest = index.intern_root(&root);
+            let mut builder = SidecarBuilder::with_width(2, Width::Ten);
+            builder.insert(&root.0);
+            builder.insert(&leaf);
+            let combined = builder.finish(&digest).with_reach(root, &[], &leaf);
+            total += combined.as_slice().len().widen_to::<u64>();
+            index.insert_owned(combined, |_| false);
+            assert_eq!(index.live_bytes(), total);
+            let owned = match index.entries.get(&digest.0) {
+                Some(super::SnapshotSidecar::Owned(filter)) => Some(filter),
+                Some(super::SnapshotSidecar::Mapped(_)) | None => None,
+            };
+            let filter = must_some(owned, "owned filter");
+            let frame = must_some(index.reverse.frames.get(&digest.0), "reverse frame");
+            assert_eq!(filter.record.0.capacity(), filter.layout.record_len);
+            assert_eq!(frame.0.capacity(), frame.as_slice().len());
+        }
+        // Frame lookup and two private root operations cost three. The
+        // shared leaf costs three more for lookup, position removal and pop.
+        // Removing the first witness also moves and repairs the tail.
+        for (n, work, remaining) in [(1u8, 8, 2), (2, 6, 1), (3, 5, 0)] {
+            let digest = root_filter_digest(&ContentId([n; 32]));
+            let filter = must_some(index.raw_record_digest(&digest), "filter");
+            let reverse = must_some(index.reverse_frame(&digest), "reverse");
+            total -= (filter.len() + reverse.len()).widen_to::<u64>();
+            let before = index.posting_work();
+            index.discard(&digest);
+            assert_eq!(index.posting_work() - before, work);
+            assert_eq!(index.candidates(&leaf).len(), remaining);
+            assert_eq!(index.live_bytes(), total);
+        }
+        assert_eq!(total, 0);
+    }
 
     #[test]
     fn oversized_root_filters_are_refused_before_key_collection() {
