@@ -79,9 +79,8 @@ fn writer() -> u32 {
     u32::from_ne_bytes(blaze_sys::posix::thread::getpid().to_ne_bytes())
 }
 
-/// What tells this process's temporary names from every other's on Windows: its id (no
-/// blaze-sys form of `GetCurrentProcessId` yet).
-#[cfg(windows)]
+/// Use the standard process id where blaze-sys lacks a native binding.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn writer() -> u32 {
     std::process::id()
 }
@@ -176,10 +175,7 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
         }
     }
     if missing > 0 {
-        match parent.parent() {
-            Some(grand) if !grand.as_os_str().is_empty() => sync_dir(grand)?,
-            Some(_) | None => sync_dir(parent)?,
-        }
+        sync_dir_of(parent)?;
     }
     Ok(())
 }
@@ -298,58 +294,115 @@ pub(crate) fn truncate_existing(path: &Path, len: u64) -> io::Result<()> {
 
 /// `bytes` as the whole of `path`: written to a temporary file next to it, synced, renamed over
 /// it, and the directory synced, so the new name survives a crash. On macOS, orders the temp
-/// file with `F_BARRIERFSYNC` before `commit_rename` issues a single `F_FULLFSYNC` on the
+/// file with `F_BARRIERFSYNC` before `RenamedPath::commit` issues a single `F_FULLFSYNC` on the
 /// directory (avoiding double `F_FULLFSYNC`).
 #[cfg(unix)]
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
-        write_via_temporary(path, temporary, bytes, true)
+        write_via_temporary(path, temporary, bytes).map(|_| ())
     })
 }
 
 /// Only a successful exclusive create gives this writer a temporary name to clean up.
 /// In particular a collision can belong to a different writer or a prior process.
 #[cfg(unix)]
-fn write_via_temporary(path: &Path, temporary: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
-    let open = || OpenOptions::new().write(true).create_new(true).open(temporary);
-    let mut file = if sync {
-        making_parent_synced(path, open)?
-    } else {
-        making_parent_unsynced(path, open)?
-    };
-    let written = file.write_all(bytes).and_then(|()| {
-        if sync {
-            // durable: `write_atomically` is `Effect::Write` carried out: the bytes are ordered
-            // before the rename on macOS (`F_BARRIERFSYNC`), then `commit_rename` flushes with
-            // one `F_FULLFSYNC`.
-            #[cfg(target_os = "macos")]
-            {
-                use std::os::fd::AsRawFd as _;
-                crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(file.as_raw_fd())))
-                    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                crate::raw::retry_io(|| file.sync_all())
-            }
-        } else {
-            Ok(())
-        }
-    });
+fn write_via_temporary(path: &Path, temporary: &Path, bytes: &[u8]) -> io::Result<DurableCommit> {
+    let file = making_parent_synced(path, || create_temporary(temporary))?;
+    let mut staged = StagedFile { file, name: Temporary(temporary), target: path };
+    staged.file.write_all(bytes)?;
+    staged.sync()?.rename()?.commit()
+}
+
+#[cfg(unix)]
+fn create_temporary(path: &Path) -> io::Result<File> {
+    // Unix create_new uses O_CREAT | O_EXCL (no leaf symlink traversal)
+    // and std opens the descriptor close-on-exec.
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+#[cfg(unix)]
+fn write_unsynced_via_temporary(path: &Path, temporary: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = making_parent_unsynced(path, || create_temporary(temporary))?;
+    let name = Temporary(temporary);
+    file.write_all(bytes)?;
     drop(file);
-    if let Err(error) = written {
-        _ = std::fs::remove_file(temporary);
-        return Err(error);
+    name.publish(path)
+}
+
+/// Exclusive creation grants cleanup authority until publication. Requires
+/// a stable parent and a temporary name private to the writer.
+#[cfg(unix)]
+struct Temporary<'a>(&'a Path);
+
+#[cfg(unix)]
+impl Drop for Temporary<'_> {
+    fn drop(&mut self) {
+        // Best effort on write, sync or rename failure, including unwind.
+        _ = std::fs::remove_file(self.0);
     }
-    if sync {
-        commit_rename(temporary, path)
-    } else {
-        let renamed = std::fs::rename(temporary, path);
-        if renamed.is_err() {
-            _ = std::fs::remove_file(temporary);
+}
+
+#[cfg(unix)]
+impl Temporary<'_> {
+    fn publish(self, target: &Path) -> io::Result<()> {
+        std::fs::rename(self.0, target)?;
+        // The old name is free for reuse even if directory sync fails.
+        core::mem::forget(self);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[must_use]
+struct StagedFile<'a> {
+    file: File,
+    name: Temporary<'a>,
+    target: &'a Path,
+}
+
+#[cfg(unix)]
+#[must_use]
+struct SyncedFile<'a>(Temporary<'a>, &'a Path);
+
+#[cfg(unix)]
+#[must_use]
+struct RenamedPath<'a>(&'a Path);
+
+#[cfg(unix)]
+#[must_use]
+struct DurableCommit;
+
+#[cfg(unix)]
+impl<'a> StagedFile<'a> {
+    fn sync(self) -> io::Result<SyncedFile<'a>> {
+        // durable: order the complete file before namespace publication.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd as _;
+            crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(self.file.as_raw_fd())))
+                .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
         }
-        renamed
+        #[cfg(not(target_os = "macos"))]
+        crate::raw::retry_io(|| self.file.sync_all())?;
+        drop(self.file);
+        Ok(SyncedFile(self.name, self.target))
+    }
+}
+
+#[cfg(unix)]
+impl<'a> SyncedFile<'a> {
+    fn rename(self) -> io::Result<RenamedPath<'a>> {
+        self.0.publish(self.1)?;
+        Ok(RenamedPath(self.1))
+    }
+}
+
+#[cfg(unix)]
+impl RenamedPath<'_> {
+    fn commit(self) -> io::Result<DurableCommit> {
+        sync_dir_of(self.0)?;
+        Ok(DurableCommit)
     }
 }
 
@@ -361,7 +414,7 @@ fn write_via_temporary(path: &Path, temporary: &Path, bytes: &[u8], sync: bool) 
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
-        write_via_temporary(path, temporary, bytes, false)
+        write_unsynced_via_temporary(path, temporary, bytes)
     })
 }
 
@@ -378,16 +431,6 @@ pub(crate) fn rename_unsynced(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// `from` renamed to `to`, and `to`'s directory synced.
-#[cfg(unix)]
-pub(crate) fn commit_rename(from: &Path, to: &Path) -> io::Result<()> {
-    if let Err(error) = std::fs::rename(from, to) {
-        _ = std::fs::remove_file(from);
-        return Err(error);
-    }
-    sync_dir_of(to)
-}
-
 /// `from` renamed over `to`, made the new name durably; `from` is left as it was when the
 /// rename fails.
 #[cfg(unix)]
@@ -402,9 +445,9 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         if let (Some(was), Some(is)) = (from.parent(), to.parent()) {
-            if was != is && !was.as_os_str().is_empty() {
+            if was != is {
                 use std::os::fd::AsRawFd as _;
-                let dir = File::open(was)?;
+                let dir = File::open(if was.as_os_str().is_empty() { Path::new(".") } else { was })?;
                 crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(dir.as_raw_fd())))
                     .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
             }
@@ -1356,11 +1399,12 @@ pub(crate) use crate::iocp::files::{
 pub use crate::iocp::files::write_unsynced;
 
 #[cfg(unix)]
-fn sync_dir_of(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir_of(path: &Path) -> io::Result<()> {
     match path.parent() {
         // durable: the directory's sync of `Effect::Write` and `Effect::Rename`: the new name survives a crash
         Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
-        Some(_) | None => Ok(()),
+        Some(_) => sync_dir(Path::new(".")),
+        None => Err(io::Error::new(io::ErrorKind::InvalidInput, "publication has no parent")),
     }
 }
 
@@ -2200,7 +2244,8 @@ mod tests {
     use super::{
         Names, OpenOptions, SWEEP_CHUNK, Stamp, barrier, io, link, making_parent_unsynced,
         open_dir, remove, rename, seal, set_mode, stamp_at, stamps, stat, sweepers, sync,
-        sync_existing, truncate_existing, write_atomically, write_back, write_via_temporary,
+        sync_existing, truncate_existing, write_atomically, write_back, write_unsynced_via_temporary,
+        write_via_temporary,
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::{open_source, prewarm};
@@ -2214,7 +2259,12 @@ mod tests {
         ok(std::fs::write(&target, b"old"));
         ok(std::fs::write(&temporary, b"other"));
         for sync in [true, false] {
-            let error = write_via_temporary(&target, &temporary, b"new", sync).unwrap_err();
+            let result = if sync {
+                write_via_temporary(&target, &temporary, b"new").map(|_| ())
+            } else {
+                write_unsynced_via_temporary(&target, &temporary, b"new")
+            };
+            let error = result.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
             assert_eq!(ok(std::fs::read(&temporary)), b"other");
             assert_eq!(ok(std::fs::read(&target)), b"old");
@@ -2462,7 +2512,7 @@ mod tests {
         ok(std::fs::remove_dir_all(root));
     }
 
-    /// `write_atomically` (macOS `F_BARRIERFSYNC` + single `F_FULLFSYNC` in `commit_rename`)
+    /// `write_atomically` (macOS `F_BARRIERFSYNC` + single `F_FULLFSYNC` in `RenamedPath::commit`)
     /// creates nested parent directories, writes exact bytes, atomically replaces existing
     /// contents, leaves no temporary files behind, and cross-directory `rename` succeeds.
     #[test]

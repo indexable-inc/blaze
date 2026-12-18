@@ -1,7 +1,22 @@
 //! Where a column of records was written, for the [`Slice`] of a record written after it.
 #![blaze::sans_io]
 
-use crate::{Offset, Record, Slice, Unfit, Writer, WriterIn};
+use crate::{Offset, Record, Slice, Unfit, WriteBuffer, Writer, WriterIn};
+
+/// A streamed column has no trusted size to reserve up front. Until the
+/// iterator completes, discard its whole prefix on failure or unwind.
+struct PendingColumn<'a, P: WriterIn> {
+    out: &'a mut Writer<P>,
+    rollback: Option<usize>,
+}
+
+impl<P: WriterIn> Drop for PendingColumn<'_, P> {
+    fn drop(&mut self) {
+        if let Some(len) = self.rollback {
+            self.out.bytes.resize(len, 0);
+        }
+    }
+}
 
 /// Where a column was written: nowhere when it is empty.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,15 +37,21 @@ impl Placed {
     }
 
     /// Writes at most `len` records without allocating from the claimed count. The returned
-    /// column always describes the actual values written. Tests check the caller's count.
+    /// column describes the actual values written, or has `at == u64::MAX` if
+    /// placement failed and the column was discarded. Tests check the caller's count.
     pub fn push_each<T: Record, P: WriterIn>(
         out: &mut Writer<P>,
         len: usize,
         mut values: impl Iterator<Item = T>,
     ) -> Placed {
+        let mut pending = PendingColumn { rollback: Some(out.bytes.len()), out };
         let mut column = Placed::EMPTY;
         for value in values.by_ref().take(len) {
-            let at = out.push_slice(core::slice::from_ref(&value));
+            let at = pending.out.push_slice(core::slice::from_ref(&value));
+            if at == u64::MAX {
+                // Preserve the invalid offset rather than publishing a shorter column.
+                return Placed { at, len };
+            }
             if column.len == 0 {
                 column.at = at;
             }
@@ -41,6 +62,8 @@ impl Placed {
             assert_eq!(column.len, len, "too few values for column");
             assert!(values.next().is_none(), "too many values for column");
         }
+        drop(values);
+        pending.rollback = None;
         column
     }
 

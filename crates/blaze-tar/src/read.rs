@@ -22,6 +22,7 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use blaze_own::{
     Alloc, Erased, Int as _, cap::Vec,
@@ -30,7 +31,7 @@ use blaze_own::{
 
 use crate::{
     error::{Error, Field, Name, PathWhy, Why},
-    path::{Paths, normalize, path_length},
+    path::{IndexedEntry, Paths, normalize, path_length},
     plant::TarPlant,
 };
 
@@ -40,6 +41,85 @@ pub(crate) fn padding(size: u64) -> u16 {
     // A tar block is 2^9 bytes. The low nine bits of -size give its padding.
     let [lo, hi, ..] = size.wrapping_neg().to_le_bytes();
     u16::from_le_bytes([lo, hi]) & 511
+}
+
+/// The next header and both mandatory end blocks fit in the archive cursor.
+/// Padding is computed from the body alone, without rounding size upward.
+pub(crate) struct VerifiedExtent {
+    next: u64,
+    pad: u16,
+}
+
+impl VerifiedExtent {
+    pub(crate) fn new(at: u64, size: u64) -> Option<Self> {
+        let pad = padding(size);
+        let next = at.checked_add(BLOCK.widen_to::<u64>())?.checked_add(size)?.checked_add(u64::from(pad))?;
+        next.checked_add((2 * BLOCK).widen_to::<u64>())?;
+        Some(Self { next, pad })
+    }
+
+    pub(crate) fn next(&self) -> u64 {
+        self.next
+    }
+}
+
+/// Only complete, checksummed non-end blocks can be decoded.
+struct VerifiedBlock<'a>(&'a [u8; BLOCK]);
+
+impl<'a> VerifiedBlock<'a> {
+    fn check(h: &'a [u8; BLOCK]) -> Result<Self, Why> {
+        // Historical implementations summed signed chars. Both conventions
+        // count the checksum field as eight spaces.
+        let mut computed = 0u64;
+        let mut signed = 0i32;
+        for (i, &byte) in h.iter().enumerate() {
+            let b = if (148..156).contains(&i) { b' ' } else { byte };
+            computed += u64::from(b);
+            signed += i32::from(i8::from_ne_bytes([b]));
+        }
+        let checksum = h.get(148..156).ok_or(Why::Truncated)?;
+        if !checksum.iter().any(u8::is_ascii_digit) || *checksum.first().ok_or(Why::Truncated)? & 0x80 != 0 {
+            return Err(Why::Number(Field::Checksum));
+        }
+        let stored = number(checksum, Field::Checksum)?;
+        if stored != computed && u64::try_from(signed) != Ok(stored) {
+            return Err(Why::Checksum { stored, computed });
+        }
+        Ok(Self(h))
+    }
+
+    fn decode(self) -> Result<VerifiedHeader<'a>, Why> {
+        let h = self.0;
+        let kind = *h.get(156).ok_or(Why::Truncated)?;
+        let size = number(h.get(124..136).ok_or(Why::Truncated)?, Field::Size)?;
+        Ok(VerifiedHeader { block: self, kind, size })
+    }
+}
+
+struct VerifiedHeader<'a> {
+    block: VerifiedBlock<'a>,
+    kind: u8,
+    size: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Extension {
+    LongName,
+    LongLink,
+    Pax,
+    Global,
+}
+
+impl VerifiedHeader<'_> {
+    fn extension(&self) -> Option<Extension> {
+        match self.kind {
+            b'L' => Some(Extension::LongName),
+            b'K' => Some(Extension::LongLink),
+            b'x' => Some(Extension::Pax),
+            b'g' => Some(Extension::Global),
+            _ => None,
+        }
+    }
 }
 
 /// Whether an archive may hold links.
@@ -118,7 +198,7 @@ enum State {
     Header,
     /// One zero block was read: the block being taken must be zero too, the archive's end.
     SecondZero,
-    Meta { kind: u8, left: u64, pad: u64 },
+    Meta { kind: Extension, left: u64, pad: u64 },
     Body { left: u64, pad: u64 },
     Skip { left: u64 },
     Failed(Why),
@@ -136,7 +216,7 @@ pub(crate) enum Tag {
 /// What the machine found, before it is lent out as an [`Event`].
 enum Out {
     Need,
-    Entry,
+    Entry { indexed: IndexedEntry, size: u64, mode: u32, mtime: u64 },
     Data { from: usize, to: usize, last: bool },
     End,
 }
@@ -159,6 +239,9 @@ impl Overrides {
 pub struct PlantedReader<A: Allocator, P> {
     alloc: A,
     inner: ReaderState<P>,
+    // finish takes a shared borrow. Only step can advance the cursor, so
+    // this one-way EOF latch publishes no other memory.
+    truncated: AtomicBool,
 }
 
 struct ReaderState<P> {
@@ -170,13 +253,10 @@ struct ReaderState<P> {
     pending: Option<Overrides>,
     raw: Vec<u8>,
     path: Vec<u8>,
+    diagnostic: Name,
     target: Vec<u8>,
     resolved: Vec<u8>,
     paths: Paths,
-    tag: Tag,
-    size: u64,
-    mode: u32,
-    mtime: u64,
     /// Bytes of the archive taken, the entry's header offset and index, and the files' total.
     offset: u64,
     entry_at: u64,
@@ -207,24 +287,24 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             pending: None,
             raw: Vec::new(),
             path: Vec::new(),
+            diagnostic: Name::NONE,
             target: Vec::new(),
             resolved: Vec::new(),
             paths: Paths::new(),
-            tag: Tag::File,
-            size: 0,
-            mode: 0,
-            mtime: 0,
             offset: 0,
             entry_at: 0,
             entries: 0,
             total: 0,
             plant,
         };
-        PlantedReader { alloc, inner: state }
+        PlantedReader { alloc, inner: state, truncated: AtomicBool::new(false) }
     }
 
     /// Takes what it can of `input`. After a refusal, every step and finish return that error.
     pub fn step<'a>(&'a mut self, input: &'a [u8]) -> Result<Step<'a>, Error> {
+        if self.truncated.load(Ordering::Relaxed) {
+            return Err(self.truncation());
+        }
         let erased = Erased::new(&self.alloc);
         with alloc = erased.handle() { self.inner.step(input) }
     }
@@ -262,9 +342,9 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
                 let bytes = input.get(from..to).ok_or(Why::Truncated)?;
                 Ok(Some(Event::Data { bytes, last }))
             }
-            Out::Entry => {
+            Out::Entry { indexed, size, mode, mtime } => {
                 let path = core::str::from_utf8(&self.path).map_err(|e| Why::Path(PathWhy::NotUtf8(e)))?;
-                let kind = match self.tag {
+                let kind = match indexed.tag() {
                     Tag::File => Kind::File,
                     Tag::Dir => Kind::Dir,
                     Tag::Symlink => Kind::Symlink {
@@ -273,7 +353,7 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
                     },
                     Tag::HardLink => Kind::HardLink { target: target_text(&self.resolved)? },
                 };
-                Ok(Some(Event::Entry(Entry { path, kind, size: self.size, mode: self.mode, mtime: self.mtime })))
+                Ok(Some(Event::Entry(Entry { path, kind, size, mode, mtime })))
             }
         });
         match event {
@@ -357,7 +437,8 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
 
     /// A whole header block: an end block, a metadata header, or an entry (`Some`).
     fn header(&mut self) -> Result<Option<Out>, Why> using alloc: Alloc<'_> {
-        let h = &self.header;
+        let bytes = self.header;
+        let h = &bytes;
         let second = self.state == State::SecondZero;
         if h.iter().all(|&b| b == 0) {
             if self.pending.is_some() {
@@ -372,58 +453,44 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
         if second {
             return Err(Why::EndBlock);
         }
-        self.path.clear();
+        self.diagnostic = Name::NONE;
         self.entries = self.entries.checked_add(1).ok_or(Why::EntriesOver { most: self.limits.most_entries })?;
         if self.entries > self.limits.most_entries {
             return Err(Why::EntriesOver { most: self.limits.most_entries });
         }
-        // Historical implementations summed signed chars. Both conventions
-        // count the checksum field as eight spaces.
-        let mut computed = 0u64;
-        let mut signed = 0i32;
-        for (i, &byte) in h.iter().enumerate() {
-            let b = if (148..156).contains(&i) { b' ' } else { byte };
-            computed += u64::from(b);
-            signed += i32::from(i8::from_ne_bytes([b]));
-        }
-        let checksum = h.get(148..156).ok_or(Why::Truncated)?;
-        if !checksum.iter().any(u8::is_ascii_digit) || *checksum.first().ok_or(Why::Truncated)? & 0x80 != 0 {
-            return Err(Why::Number(Field::Checksum));
-        }
-        let stored = number(checksum, Field::Checksum)?;
-        if stored != computed && u64::try_from(signed) != Ok(stored) {
-            return Err(Why::Checksum { stored, computed });
-        }
-        let kind = *h.get(156).ok_or(Why::Truncated)?;
-        let size = number(h.get(124..136).ok_or(Why::Truncated)?, Field::Size)?;
-        match kind {
-            b'L' | b'K' | b'x' | b'g' => {
+        let header = VerifiedBlock::check(h)?.decode()?;
+        match header.extension() {
+            Some(kind) => {
+                let size = header.size;
                 if size > u64::from(self.limits.most_meta) {
                     return Err(Why::MetaOver { size, most: self.limits.most_meta });
                 }
                 // GNU names contain at most the path and one terminating NUL.
                 // Refuse an impossible length before buffering any of it.
                 let most = self.limits.most_path;
-                if matches!(kind, b'L' | b'K') && size > u64::from(most) + 1 {
+                if matches!(kind, Extension::LongName | Extension::LongLink) && size > u64::from(most) + 1 {
                     let why = PathWhy::TooLong { len: u32::try_from(size).unwrap_or(u32::MAX), most };
-                    return Err(if kind == b'L' { Why::Path(why) } else { Why::Target(why) });
+                    return Err(if kind == Extension::LongName { Why::Path(why) } else { Why::Target(why) });
                 }
-                let pad = u64::from(padding(size));
-                self.entry_at.checked_add(BLOCK.widen_to::<u64>() + pad)
-                    .and_then(|offset| offset.checked_add(size))
-                    .ok_or(Why::Number(Field::Size))?;
+                let extent = VerifiedExtent::new(self.entry_at, size).ok_or(Why::Number(Field::Size))?;
+                let pad = u64::from(extent.pad);
                 // Grow only as bytes arrive. A truncated header alone must
                 // never allocate its entire claimed payload.
                 self.meta.clear();
                 self.state = State::Meta { kind, left: size, pad };
                 Ok(None)
             }
-            _ => self.entry_header(kind, size),
+            None => self.entry_header(header),
         }
     }
 
-    fn entry_header(&mut self, kind: u8, header_size: u64) -> Result<Option<Out>, Why> using alloc: Alloc<'_> {
-        let h = self.header;
+    fn entry_header(&mut self, header: VerifiedHeader<'_>) -> Result<Option<Out>, Why> using alloc: Alloc<'_> {
+        let VerifiedHeader { block, kind, size: header_size } = header;
+        let h = block.0;
+        let mode = number(h.get(100..108).ok_or(Why::Truncated)?, Field::Mode)?;
+        let [lo, hi, ..] = mode.to_le_bytes();
+        let mode = u32::from(u16::from_le_bytes([lo, hi]) & 0o7777);
+        let mtime = number(h.get(136..148).ok_or(Why::Truncated)?, Field::Mtime)?;
         let ustar = h.get(257..263).ok_or(Why::Truncated)? == b"ustar\0";
         let overrides = self.pending.take().unwrap_or(Overrides::EMPTY);
         let name = cstring(h.get(..100).ok_or(Why::Truncated)?).map_err(Why::Path)?;
@@ -445,12 +512,7 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
         }
         // A pax `size` stands for the header's (which holds at most 8 GiB in octal).
         let size = overrides.size.unwrap_or(header_size);
-        let pad = u64::from(padding(size));
-        let mode = number(h.get(100..108).ok_or(Why::Truncated)?, Field::Mode)?;
-        let [lo, hi, ..] = mode.to_le_bytes();
-        self.mode = u32::from(u16::from_le_bytes([lo, hi]) & 0o7777);
-        self.mtime = number(h.get(136..148).ok_or(Why::Truncated)?, Field::Mtime)?;
-        self.tag = match kind {
+        let tag = match kind {
             0 | b'0' | b'7' if !ustar && self.raw.last() == Some(&b'/') => Tag::Dir,
             0 | b'0' | b'7' => Tag::File,
             b'5' => Tag::Dir,
@@ -459,17 +521,17 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
             b'3' | b'4' | b'6' => return Err(Why::Device(kind)),
             other => return Err(Why::Kind(other)),
         };
-        if overrides.link && !matches!(self.tag, Tag::Symlink | Tag::HardLink) {
+        if overrides.link && !matches!(tag, Tag::Symlink | Tag::HardLink) {
             return Err(Why::PaxRecord);
         }
         if self.raw.is_empty() {
             return Err(Why::Path(PathWhy::Empty));
         }
         // The name first, so a refusal from here on names the entry.
-        self.path.try_extend_from_slice(&self.raw).map_err(Why::Alloc)?;
-        normalize(&self.raw, self.limits.most_path, &mut self.resolved, self.plant, Why::Path, Why::Alloc)?;
-        core::mem::swap(&mut self.path, &mut self.resolved);
-        let file = self.tag == Tag::File;
+        self.diagnostic = Name::of(&self.raw);
+        let path = normalize(&self.raw, self.limits.most_path, &mut self.path, self.plant, Why::Path, Why::Alloc)?;
+        self.diagnostic = Name::of(path.bytes());
+        let file = tag == Tag::File;
         if file {
             if size > self.limits.most_entry {
                 return Err(Why::EntryOver { size, most: self.limits.most_entry });
@@ -478,21 +540,20 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
             if self.total > self.limits.most_total {
                 return Err(Why::TotalOver { most: self.limits.most_total });
             }
-            self.entry_at.checked_add(BLOCK.widen_to::<u64>() + pad)
-                .and_then(|offset| offset.checked_add(size))
-                .ok_or(Why::Number(Field::Size))?;
         } else if size != 0 || header_size != 0 {
             // Consuming a body on a link or directory would hide the next
             // header from readers that honor the type's zero-length layout.
             return Err(Why::Number(Field::Size));
         }
-        if self.path.is_empty() && self.tag != Tag::Dir {
+        let extent = VerifiedExtent::new(self.entry_at, size).ok_or(Why::Number(Field::Size))?;
+        let pad = u64::from(extent.pad);
+        if path.bytes().is_empty() && tag != Tag::Dir {
             return Err(Why::Path(PathWhy::Empty));
         }
-        if self.tag != Tag::Dir && (self.raw.ends_with(b"/") || self.raw.ends_with(b"/.")) {
+        if tag != Tag::Dir && (self.raw.ends_with(b"/") || self.raw.ends_with(b"/.")) {
             return Err(Why::Path(PathWhy::NotNormal));
         }
-        if matches!(self.tag, Tag::Symlink | Tag::HardLink) {
+        if matches!(tag, Tag::Symlink | Tag::HardLink) {
             if self.limits.links == Links::Refuse {
                 return Err(Why::LinksRefused);
             }
@@ -502,36 +563,29 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
                 self.target.try_extend_from_slice(link).map_err(Why::Alloc)?;
             }
         }
-        if !self.path.is_empty() {
-            self.paths.record(&self.path, self.tag, &self.target, &mut self.resolved, self.limits.most_path, self.plant)?;
-        }
-        self.size = size;
-        self.state = match size {
-            0 => State::Skip { left: 0 },
-            _ => State::Body { left: size, pad },
-        };
-        if self.path.is_empty() {
-            // The top directory itself (`./`): nothing to make.
+        if path.bytes().is_empty() {
+            // The top directory has no body and needs no index entry.
+            self.state = State::Header;
             return Ok(None);
         }
-        Ok(Some(Out::Entry))
+        let indexed = self.paths.record(path, tag, &self.target, &mut self.resolved, self.limits.most_path, self.plant)?;
+        self.state = match size {
+            0 => State::Header,
+            _ => State::Body { left: size, pad },
+        };
+        Ok(Some(Out::Entry { indexed, size, mode, mtime }))
     }
 
     /// A metadata header's bytes taken into the next entry's extensions.
-    fn extension(&mut self, kind: u8) -> Result<(), Why> using alloc: Alloc<'_> {
+    fn extension(&mut self, kind: Extension) -> Result<(), Why> using alloc: Alloc<'_> {
         let mut data = self.meta.as_slice();
-        let global = kind == b'g';
+        let global = kind == Extension::Global;
         if data.is_empty() || (global && self.pending.is_some()) {
             return Err(Why::PaxRecord);
         }
         let mut fields = self.pending.take().unwrap_or(Overrides::EMPTY);
         while !data.is_empty() {
-            let (key, val, len) = match kind {
-                b'L' => (b"path".as_slice(), data.strip_suffix(b"\0").unwrap_or(data), data.len()),
-                b'K' => (b"linkpath".as_slice(), data.strip_suffix(b"\0").unwrap_or(data), data.len()),
-                b'x' | b'g' => pax_record(data)?,
-                other => return Err(Why::Kind(other)),
-            };
+            let VerifiedRecord { key, val, rest } = kind.record(data)?;
             // Global headers can carry archive-wide metadata (e.g. git's
             // commit comment), but POSIX forbids these per-entry keys.
             match key {
@@ -570,7 +624,7 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
                 _ if val.contains(&0) => return Err(Why::PaxRecord),
                 _ => {}
             }
-            data = data.get(len..).ok_or(Why::PaxRecord)?;
+            data = rest;
         }
         if !global {
             self.pending = Some(fields);
@@ -586,22 +640,29 @@ fn target_text(bytes: &[u8]) -> Result<&str, Why> {
 impl<P> ReaderState<P> {
     fn error(&self, why: Why) -> Error {
         let entry = if let Why::EntriesOver { most } = why { most } else { self.entries.saturating_sub(1) };
-        Error { entry, at: self.entry_at, name: Name::of(&self.path), why }
+        Error { entry, at: self.entry_at, name: self.diagnostic, why }
     }
 }
 
 impl<A: Allocator, P> PlantedReader<A, P> {
-    /// The input ended: an error unless the archive did.
+    /// Declare EOF. A premature EOF permanently refuses subsequent input.
     pub fn finish(&self) -> Result<(), Error> {
         match self.inner.state {
             State::End => Ok(()),
             State::Failed(why) => Err(self.inner.error(why)),
-            State::Header | State::SecondZero | State::Meta { .. } | State::Body { .. } | State::Skip { .. } => Err(Error {
-                entry: self.inner.entries.saturating_sub(1),
-                at: self.inner.offset,
-                name: Name::NONE,
-                why: Why::Truncated,
-            }),
+            State::Header | State::SecondZero | State::Meta { .. } | State::Body { .. } | State::Skip { .. } => {
+                self.truncated.store(true, Ordering::Relaxed);
+                Err(self.truncation())
+            }
+        }
+    }
+
+    fn truncation(&self) -> Error {
+        Error {
+            entry: self.inner.entries.saturating_sub(1),
+            at: self.inner.offset,
+            name: Name::NONE,
+            why: Why::Truncated,
         }
     }
 
@@ -661,8 +722,28 @@ fn decimal(bytes: &[u8]) -> Result<u64, Why> {
     })
 }
 
-/// One pax record at the start of `data`: its key, its value and its whole length.
-fn pax_record(data: &[u8]) -> Result<(&[u8], &[u8], usize), Why> {
+/// A framed extension record. The suffix is strictly shorter than the input,
+/// so applying a record cannot repeat it or skip into a subsequent value.
+struct VerifiedRecord<'a> {
+    key: &'a [u8],
+    val: &'a [u8],
+    rest: &'a [u8],
+}
+
+impl Extension {
+    fn record(self, data: &[u8]) -> Result<VerifiedRecord<'_>, Why> {
+        match self {
+            Extension::LongName | Extension::LongLink => {
+                let key: &[u8] = if self == Extension::LongName { b"path" } else { b"linkpath" };
+                let val = data.strip_suffix(b"\0").unwrap_or(data);
+                Ok(VerifiedRecord { key, val, rest: &[] })
+            }
+            Extension::Pax | Extension::Global => pax_record(data),
+        }
+    }
+}
+
+fn pax_record(data: &[u8]) -> Result<VerifiedRecord<'_>, Why> {
     let digits = data.split(|&b| b == b' ').next().ok_or(Why::PaxRecord)?;
     let Ok(len) = usize::try_from(decimal(digits)?) else {
         return Err(Why::Number(Field::Pax));
@@ -677,5 +758,5 @@ fn pax_record(data: &[u8]) -> Result<(&[u8], &[u8], usize), Why> {
     if key.is_empty() || key.iter().any(|b| b.is_ascii_control() || *b == b' ') {
         return Err(Why::PaxRecord);
     }
-    Ok((key, value, len))
+    Ok(VerifiedRecord { key, val: value, rest: data.get(len..).ok_or(Why::PaxRecord)? })
 }

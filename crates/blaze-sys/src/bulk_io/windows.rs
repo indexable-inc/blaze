@@ -15,8 +15,8 @@ use crate::windows::{
         CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION,
         FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
         FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, PositionedIo, WideCStr, create_file, flush_file_buffers,
-        read_at, set_end_of_file,
+        OPEN_EXISTING, PositionedIo, WideCStr, flush_file_buffers,
+        set_end_of_file,
     },
 };
 
@@ -68,6 +68,19 @@ fn retry(
     Ok(())
 }
 
+// Synchronous handles let read_at supply an offset without pending I/O at close.
+#[blaze::noalloc]
+fn open_input(path: WideCStr<'_>) -> Result<OwnedHandle, BulkError> {
+    OwnedHandle::create_file(
+        path,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+    )
+    .map_err(|error| os_error(BulkOp::Open, error))
+}
+
 /// Reads files into the caller's slab using synchronous file handles and explicit offsets.
 pub struct WindowsBulkReader<'a> {
     stats: Stats<'a>,
@@ -103,18 +116,8 @@ impl WindowsBulkReader<'_> {
             .ok_or(BulkError::BufferTooSmall { needed: request.max_bytes, capacity })?;
         let mut path_units = [0; 1024];
         let path = wide_path(request.path, &mut path_units, index)?;
-        // The positioned wrappers require synchronous handles. Passing an OVERLAPPED
-        // to them supplies the offset without making the operation asynchronous.
-        let raw = create_file(
-            path,
-            FILE_READ_DATA | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-        )
-        .map_err(|error| os_error(BulkOp::Open, error))?;
-        // SAFETY: CreateFileW returned a new, open file handle.
-        let file = unsafe { OwnedHandle::from_raw(raw) };
+        let file = open_input(path)?;
+        let mut io = PositionedIo::new(&file).map_err(|error| os_error(BulkOp::ReadFixed, error))?;
 
         let mut progress =
             ReadProgress::new(buffer.len(), request.expected_len, crate::u32_to_usize(u32::MAX));
@@ -126,17 +129,21 @@ impl WindowsBulkReader<'_> {
                     let Some(chunk) = buffer.get_mut(offset..end) else {
                         return Err(BulkError::BufferTooSmall { needed: end, capacity: buffer.len() });
                     };
-                    let result = read_at(file.handle(), crate::usize_to_u64(offset), chunk)
+                    let result = io.read_at(crate::usize_to_u64(offset), chunk)
                         .map_err(WinError::to_errno);
                     progress.on_read(result, stats);
                 }
                 ReadAction::ProbeCap { offset } => {
                     let mut probe = [0u8; 1];
-                    let result = read_at(file.handle(), offset, &mut probe)
+                    let result = io.read_at(offset, &mut probe)
                         .map_err(WinError::to_errno);
                     progress.on_probe(result, stats);
                 }
-                ReadAction::Complete(outcome) => return Ok(outcome),
+                ReadAction::Complete(outcome) => {
+                    drop(io);
+                    crate::windows::close(file).map_err(|error| os_error(BulkOp::Close, error))?;
+                    return Ok(outcome);
+                }
                 ReadAction::Error(err) => return Err(err),
             }
         }
@@ -226,16 +233,14 @@ fn open_output(
     let mut path_units = [0; 1024];
     let path = wide_path(path, &mut path_units, 0)?;
     // GENERIC_WRITE includes FILE_WRITE_DATA and is required for FlushFileBuffers.
-    let raw = create_file(
+    OwnedHandle::create_file(
         path,
         GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         disposition,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
     )
-    .map_err(|error| os_error(BulkOp::Open, error))?;
-    // SAFETY: CreateFileW returned a new, open file handle.
-    Ok(unsafe { OwnedHandle::from_raw(raw) })
+    .map_err(|error| os_error(BulkOp::Open, error))
 }
 
 #[blaze::noalloc]
@@ -279,8 +284,11 @@ fn write_all(
                     expected: bytes.len(),
                 });
             }
+            Ok(n) if n > window => {
+                return Err(BulkError::Os { op: BulkOp::WriteFixed, errno: Errno::Overflow });
+            }
             Ok(n) => {
-                transferred = transferred.saturating_add(n);
+                transferred += n;
                 if n == window {
                     continue;
                 }
@@ -468,17 +476,12 @@ pub(super) fn read_host_file_chunked(
 ) -> Result<u64, BulkError> {
     let mut path_units = [0u16; 1024];
     let wide = wide_path(path, &mut path_units, 0)?;
-    let raw = create_file(
-        wide,
-        FILE_READ_DATA | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-    )
-    .map_err(|error| os_error(BulkOp::Open, error))?;
-    // SAFETY: `create_file` returned a new owned file handle.
-    let file = unsafe { OwnedHandle::from_raw(raw) };
-    read_chunks(pool, stats, on_chunk, crate::u32_to_usize(u32::MAX), |buf, offset| {
-        read_at(file.handle(), offset, buf).map_err(WinError::to_errno)
-    })
+    let file = open_input(wide)?;
+    let mut io = PositionedIo::new(&file).map_err(|error| os_error(BulkOp::ReadFixed, error))?;
+    let total = read_chunks(pool, stats, on_chunk, crate::u32_to_usize(u32::MAX), |buf, offset| {
+        io.read_at(offset, buf).map_err(WinError::to_errno)
+    })?;
+    drop(io);
+    crate::windows::close(file).map_err(|error| os_error(BulkOp::Close, error))?;
+    Ok(total)
 }

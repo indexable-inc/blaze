@@ -103,6 +103,9 @@ const KEEP: u32 = OpenFlags::READ_WRITE.with(OpenFlags::APPEND).bits();
 const POSITIONAL_KEEP: u32 = OpenFlags::READ_WRITE.bits();
 /// How a directory is opened to be synced.
 const DIR: u32 = OpenFlags::READ.with(OpenFlags::DIRECTORY).bits();
+/// Stay below Linux MAX_RW_COUNT so the kernel cannot treat a capped
+/// prefix as a complete write and run the linked rename.
+const MAX_WRITE_CHUNK: u32 = 1 << 30;
 
 /// The open of `path` with `flags` and `mode`, into `slot` of the table (no `O_CLOEXEC`: the
 /// kernel refuses it for a slot, which no `exec` inherits) or, with [`NO_SLOT`], to a
@@ -627,7 +630,7 @@ impl Uring {
             return Ok(Step::Ends(failed(res)));
         }
         let bytes = self.ops.buf_mut(id).ok_or("request buffer")?;
-        if res > 0 && filled(bytes, res) {
+        if res > 0 && filled(bytes, res)? {
             return Ok(Step::Again);
         }
         Ok(Step::Ends(Some(Done::Read(mem::take(bytes)))))
@@ -930,12 +933,17 @@ impl Uring {
                     *sqes.get_mut(1)? = open(name(0)?, flags, 0o644, temporary, SQE_IO_LINK, ud(1));
                     n = 2;
                 }
+                let len = left.min(MAX_WRITE_CHUNK);
+                let last = len.to_usize() == tail.len();
                 *sqes.get_mut(n)? = Sqe {
                     off: hot.done,
                     addr: rest,
-                    len: left,
-                    ..on_slot(OP_WRITE, temporary, SQE_IO_LINK, ud(2))
+                    len,
+                    ..on_slot(OP_WRITE, temporary, if last { SQE_IO_LINK } else { 0 }, ud(2))
                 };
+                if !last {
+                    return Some(n + 1);
+                }
                 *sqes.get_mut(n + 1)? = sync_of(hot, temporary, SQE_IO_LINK, ud(3));
                 *sqes.get_mut(n + 2)? =
                     two_names(OP_RENAMEAT, name(0)?, name(1)?, SQE_IO_LINK, ud(4));
@@ -1192,7 +1200,7 @@ impl Uring {
         if res < 0 {
             return Ok(Step::Ends(failed(res)));
         }
-        let put = self.progress(id, res);
+        let put = self.progress(id, res, len)?;
         self.ops.get_mut(id).ok_or("request header")?.phase = OPENED;
         match (put < len, res) {
             (false, _) => self.close_written(id),
@@ -1239,14 +1247,23 @@ impl Uring {
         }
         let [_, _, wrote, synced, renamed, dir] = results;
         let len = self.ops.buf(id).ok_or("request buffer")?.len();
-        let put = usize::try_from(hot.done).map_err(|_| "write offset out of range")?;
         // A short write breaks the chain; the rest is asked again, with the links after it.
-        if wrote > 0 && wrote.unsigned_abs().to_usize() < len.saturating_sub(put) {
-            self.progress(id, wrote);
-            self.ops.get_mut(id).ok_or("request header")?.phase = OPENED;
-            return Ok(Step::Again);
-        }
-        let wrote = if wrote == 0 && put < len { -i32::from(Errno::Io.raw()) } else { wrote };
+        let wrote = if wrote < 0 {
+            wrote
+        } else if wrote.unsigned_abs() > MAX_WRITE_CHUNK {
+            // A nonfinal chunk has no linked rename. Check its cap here,
+            // then let progress enforce the remaining buffer length.
+            -i32::from(Errno::Io.raw())
+        } else {
+            match self.progress(id, wrote, len) {
+                Ok(put) if put == len => wrote,
+                Ok(_) if wrote > 0 => {
+                    self.ops.get_mut(id).ok_or("request header")?.phase = OPENED;
+                    return Ok(Step::Again);
+                }
+                Ok(_) | Err(_) => -i32::from(Errno::Io.raw()),
+            }
+        };
         if let Some(res) = [wrote, synced, renamed].into_iter().find(|it| *it < 0) {
             self.ops.get_mut(id).ok_or("request header")?.phase = UNLINKING;
             self.ops.cold_mut(id).ok_or("request detail")?.at = u64::from(res.unsigned_abs());
@@ -1692,11 +1709,7 @@ impl Uring {
         // request's arena, which the request holds while in flight.
         let made = unsafe { self.paths.name(arena_of(&hot), at) }.ok_or_else(invalid_request)?;
         let made = std::path::Path::new(std::ffi::OsStr::from_bytes(made.to_bytes()));
-        match made.parent().filter(|it| !it.as_os_str().is_empty()) {
-            // durable: the folders rule; a directory's own name is its parent's.
-            Some(parent) => crate::fs::sync_dir(parent),
-            None => Ok(()),
-        }
+        crate::fs::sync_dir_of(made)
     }
 
     /// The next directory of the request `id`'s path to make, past [`Cold::at`] of it, put

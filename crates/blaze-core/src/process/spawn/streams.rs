@@ -14,10 +14,10 @@
 use std::{
     ffi::OsStr,
     io,
-    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+    os::fd::{OwnedFd, RawFd},
 };
 
-use super::{Plan, Program, StartError, open, pipe};
+use super::{ExecSource, Plan, Program, StartError, open, pipe};
 #[cfg(target_os = "linux")]
 use crate::busy::while_busy;
 use crate::process::linked::run::{Input, Output, Streams};
@@ -52,12 +52,12 @@ pub(in crate::process) fn spawn_streams(program: &Program<'_>, start: &Start<'_>
     let plan = Plan::named(program, start.arg0)?;
     let stdin_child = match start.streams.stdin {
         Input::Null => open(c"/dev/null", blaze_sys::posix::io::OpenFlags::READ)?,
-        Input::Inherit => inherited(0)?,
-        Input::Fd(fd) => inherited(fd.raw())?,
+        Input::Inherit => ExecSource::inherited(0)?,
+        Input::Fd(fd) => ExecSource::inherited(fd.raw())?,
     };
     let (stdout, stdout_child) = output(start.streams.stdout, 1)?;
     let (stderr, stderr_child) = output(start.streams.stderr, 2)?;
-    let fds = [stdin_child.as_raw_fd(), stdout_child.as_raw_fd(), stderr_child.as_raw_fd()];
+    let fds = [&stdin_child, &stdout_child, &stderr_child];
     // The child's ends close when this returns: by then the child has its own copies.
     #[cfg(target_os = "linux")]
     {
@@ -86,25 +86,16 @@ pub(in crate::process) fn spawn_streams(program: &Program<'_>, start: &Start<'_>
 }
 
 /// One output stream: the caller's read end (a pipe only) and the child's end.
-fn output(chosen: Output, own: RawFd) -> io::Result<(Option<OwnedFd>, OwnedFd)> {
+fn output(chosen: Output, own: RawFd) -> io::Result<(Option<OwnedFd>, ExecSource)> {
     match chosen {
         Output::Pipe => {
             let (read, write) = pipe()?;
-            Ok((Some(read), write))
+            Ok((Some(read.into_parent()), write))
         }
         Output::Null => Ok((None, open(c"/dev/null", blaze_sys::posix::io::OpenFlags::WRITE)?)),
-        Output::Inherit => Ok((None, inherited(own)?)),
-        Output::Fd(fd) => Ok((None, inherited(fd.raw())?)),
+        Output::Inherit => Ok((None, ExecSource::inherited(own)?)),
+        Output::Fd(fd) => Ok((None, ExecSource::inherited(fd.raw())?)),
     }
-}
-
-/// A copy of this process's descriptor `own` (0, 1 or 2) past 2, closed on exec.
-fn inherited(own: RawFd) -> io::Result<OwnedFd> {
-    // On a closed `own` the call fails with EBADF, which is returned.
-    let copied = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(own), 3, true))
-        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
-    // SAFETY: the call made it; owned once from here, handed from blaze-sys's owner.
-    Ok(unsafe { OwnedFd::from_raw_fd(copied.into_raw()) })
 }
 
 #[cfg(test)]

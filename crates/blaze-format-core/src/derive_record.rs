@@ -323,6 +323,7 @@ fn pad_zeros_to(
     out: &mut ByteVec<u8>,
     record_start: usize,
     target_rel_offset: usize,
+    payload_len: usize,
     field: &'static str,
 ) -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
     let current_rel = out
@@ -336,6 +337,10 @@ fn pad_zeros_to(
             expected: target_rel_offset,
             found: current_rel,
         })?;
+    let additional = pad.checked_add(payload_len)
+        .ok_or(DeriveRecordError::LengthOverflow { field })?;
+    // Reserve both parts before publishing any padding.
+    out.try_reserve(additional).map_err(DeriveRecordError::AllocFailed)?;
     if pad == 0 {
         return Ok(());
     }
@@ -384,6 +389,7 @@ pub fn write_preamble(
     total_len: u64,
     schema_hash: SchemaHash,
 ) -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
+    out.try_reserve(PREAMBLE_LEN).map_err(DeriveRecordError::AllocFailed)?;
     extend_checked(out, &magic)?;
     extend_checked(out, &version.to_le_bytes())?;
     extend_checked(out, &flags.to_le_bytes())?;
@@ -586,8 +592,8 @@ pub trait PodRow: Copy + Sized + 'static {
     const ALIGN: usize;
     /// Deterministic BLAKE3 [`SchemaHash`] of this row type.
     const SCHEMA: SchemaHash;
-    /// Set to `true` to run [`Self::validate_row`] on every row.
-    /// Plain all-bit-patterns-valid POD rows leave this `false` for O(1) slice validation.
+    /// Set to `true` if any full-width bit pattern can fail to decode or needs validation.
+    /// All-bit-patterns-valid rows keep O(1) slice validation and size hints.
     const NEEDS_ROW_VALIDATION: bool = false;
 
     /// Encodes `self` into `out` in canonical little-endian order (must append `Self::WIRE_SIZE` bytes).
@@ -596,12 +602,14 @@ pub trait PodRow: Copy + Sized + 'static {
         out: &mut ByteVec<u8>,
     ) -> Result<(), DeriveRecordError> using alloc: Alloc<'_>;
 
-    /// Decodes one row from `bytes` (which has length `Self::WIRE_SIZE`).
+    /// Deterministically decodes one row from `bytes` (which has length `Self::WIRE_SIZE`).
     fn decode_row(bytes: &[u8]) -> Option<Self>;
 
     /// Optional per-row invariant check executed once during full validation when [`Self::NEEDS_ROW_VALIDATION`] is `true`.
-    fn validate_row(_bytes: &[u8]) -> Result<(), DeriveRecordError> {
-        Ok(())
+    fn validate_row(bytes: &[u8]) -> Result<(), DeriveRecordError> {
+        Self::decode_row(bytes).map(|_| ()).ok_or(DeriveRecordError::InvalidRowLayout {
+            field: "rows", wire_size: Self::WIRE_SIZE, align: Self::ALIGN,
+        })
     }
 }
 
@@ -659,6 +667,12 @@ impl<'b, R: PodRow> fmt::Debug for RowSlice<'b, R> {
 impl<'b, R: PodRow> RowSlice<'b, R> {
     /// Checks that the entire buffer consists of exactly `count` valid rows.
     pub fn new(bytes: &'b [u8], count: usize) -> Result<Self, DeriveRecordError> {
+        let rows = Self::extent(bytes, count)?;
+        validate_rows_if_needed::<R>(bytes)?;
+        Ok(rows)
+    }
+
+    fn extent(bytes: &'b [u8], count: usize) -> Result<Self, DeriveRecordError> {
         let field = "rows";
         check_row_layout(field, R::WIRE_SIZE, R::ALIGN)?;
         if count.checked_mul(R::WIRE_SIZE) != Some(bytes.len()) {
@@ -666,7 +680,6 @@ impl<'b, R: PodRow> RowSlice<'b, R> {
                 field, offset: 0, len: usize_to_u64(count),
             });
         }
-        validate_rows_if_needed::<R>(bytes)?;
         Ok(RowSlice { bytes, marker: PhantomData })
     }
 
@@ -703,7 +716,7 @@ impl<'b, R: PodRow> RowSlice<'b, R> {
         R::decode_row(raw)
     }
 
-    /// Iterates over all rows with zero heap allocation.
+    /// Iterates up to the first undecodable row without allocating.
     #[inline]
     pub const fn iter(&self) -> RowIter<'b, R> {
         RowIter { rows: *self }
@@ -732,7 +745,9 @@ impl<'b, R: PodRow> Iterator for RowIter<'b, R> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (raw, rest) = self.rows.bytes.split_at_checked(R::WIRE_SIZE)?;
+        let bytes = core::mem::take(&mut self.rows.bytes);
+        let raw = bytes.get(..R::WIRE_SIZE)?;
+        let rest = bytes.get(R::WIRE_SIZE..)?;
         let row = R::decode_row(raw)?;
         self.rows.bytes = rest;
         Some(row)
@@ -740,7 +755,14 @@ impl<'b, R: PodRow> Iterator for RowIter<'b, R> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.rows.len();
+        // Segment opens skip validation. Count only what next() can yield.
+        let rem = if R::NEEDS_ROW_VALIDATION {
+            self.rows.bytes.chunks_exact(R::WIRE_SIZE)
+                .position(|raw| R::decode_row(raw).is_none())
+                .unwrap_or(self.rows.len())
+        } else {
+            self.rows.len()
+        };
         (rem, Some(rem))
     }
 }
@@ -795,12 +817,15 @@ impl<'b, R: SortedPodRow> fmt::Debug for SortedRowSlice<'b, R> {
 impl<'b, R: SortedPodRow> SortedRowSlice<'b, R> {
     /// Checks the row extent, row invariants and non-decreasing key order.
     pub fn new(bytes: &'b [u8], count: usize) -> Result<Self, DeriveRecordError> {
-        Self::check_order("rows", RowSlice::new(bytes, count)?)
+        Self::check_order("rows", RowSlice::extent(bytes, count)?)
     }
 
     fn check_order(field: &'static str, rows: RowSlice<'b, R>) -> Result<Self, DeriveRecordError> {
         let mut prev_key: Option<R::Key> = None;
         for (index, raw) in rows.bytes.chunks_exact(R::WIRE_SIZE).enumerate() {
+            if R::NEEDS_ROW_VALIDATION {
+                R::validate_row(raw)?;
+            }
             let key = R::key_from_wire(raw).ok_or(DeriveRecordError::InvalidRowLayout {
                 field, wire_size: R::WIRE_SIZE, align: R::ALIGN,
             })?;
@@ -1017,28 +1042,30 @@ impl<T: RecordScalar> FieldSpec for T {
     #[inline]
     fn open_full<'b>(
         field: &'static str,
-        _bytes: &'b [u8],
+        bytes: &'b [u8],
         header_cursor: &mut usize,
-        _payload_cursor: &mut usize,
-        _payload_end: usize,
+        payload_cursor: &mut usize,
+        payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        *header_cursor = header_cursor
-            .checked_add(T::WIRE_SIZE)
-            .ok_or(DeriveRecordError::LengthOverflow { field })?;
-        Ok(())
+        Self::open_segment_o1(field, bytes, header_cursor, *payload_cursor, payload_end)
     }
 
     #[inline]
     fn open_segment_o1<'b>(
         field: &'static str,
-        _bytes: &'b [u8],
+        bytes: &'b [u8],
         header_cursor: &mut usize,
-        _header_len: usize,
-        _payload_end: usize,
+        header_len: usize,
+        payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        *header_cursor = header_cursor
+        let next = header_cursor
             .checked_add(T::WIRE_SIZE)
             .ok_or(DeriveRecordError::LengthOverflow { field })?;
+        let available = header_len.min(payload_end).min(bytes.len());
+        if next > available {
+            return Err(DeriveRecordError::Truncated { needed: next, actual: available });
+        }
+        *header_cursor = next;
         Ok(())
     }
 
@@ -1221,6 +1248,7 @@ impl<T: ScalarRow> SortedPodRow for T {
 #[inline]
 fn write_descriptor(plan: EncodePlan, out: &mut ByteVec<u8>) -> Result<(), DeriveRecordError>
 using alloc: Alloc<'_> {
+    out.try_reserve(DESCRIPTOR_LEN).map_err(DeriveRecordError::AllocFailed)?;
     extend_checked(out, &usize_to_u64(plan.offset).to_le_bytes())?;
     extend_checked(out, &usize_to_u64(plan.count).to_le_bytes())
 }
@@ -1279,46 +1307,66 @@ fn check_row_layout(
     Ok(())
 }
 
-fn open_slice_full<'b>(
-    field: &'static str,
+/// A complete descriptor, its whole-row extent and the two successor positions.
+/// Commit only after validating the field contents so a failed open consumes nothing.
+struct CheckedSlice<'b> {
     bytes: &'b [u8],
-    header_cursor: &mut usize,
-    payload_cursor: &mut usize,
-    payload_end: usize,
-    elem_size: usize,
-    elem_align: usize,
-) -> Result<&'b [u8], DeriveRecordError> {
-    check_row_layout(field, elem_size, elem_align)?;
-    let (offset_u64, count_u64) = read_descriptor(field, bytes, header_cursor)?;
-    let (Ok(offset), Ok(count)) = (usize::try_from(offset_u64), usize::try_from(count_u64)) else {
-        return Err(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 });
-    };
-    if offset % elem_align != 0 {
-        return Err(DeriveRecordError::MisalignedSlice { field, offset, align: elem_align });
+    header_next: usize,
+    payload_next: usize,
+}
+
+impl<'b> CheckedSlice<'b> {
+    fn open(
+        field: &'static str,
+        bytes: &'b [u8],
+        mut header: usize,
+        lower: usize,
+        payload_end: usize,
+        elem_size: usize,
+        elem_align: usize,
+    ) -> Result<Self, DeriveRecordError> {
+        check_row_layout(field, elem_size, elem_align)?;
+        let (raw_offset, raw_count) = read_descriptor(field, bytes, &mut header)?;
+        let invalid = || DeriveRecordError::InvalidRange {
+            field, offset: raw_offset, len: raw_count,
+        };
+        let offset = usize::try_from(raw_offset).map_err(|_| invalid())?;
+        let count = usize::try_from(raw_count).map_err(|_| invalid())?;
+        if offset % elem_align != 0 {
+            return Err(DeriveRecordError::MisalignedSlice { field, offset, align: elem_align });
+        }
+        let len = count.checked_mul(elem_size).ok_or_else(invalid)?;
+        let end = offset.checked_add(len).ok_or_else(invalid)?;
+        if header > lower || offset < lower || end > payload_end || payload_end > bytes.len() {
+            return Err(invalid());
+        }
+        let slice = bytes.get(offset..end).ok_or_else(invalid)?;
+        Ok(Self { bytes: slice, header_next: header, payload_next: end })
     }
-    let expected_offset = align_up(*payload_cursor, elem_align, field)?;
-    if offset != expected_offset {
-        return Err(DeriveRecordError::NonCanonicalOffset {
-            field,
-            expected: expected_offset,
-            found: offset,
-        });
+
+    fn full(
+        field: &'static str,
+        bytes: &'b [u8],
+        header: usize,
+        payload: usize,
+        payload_end: usize,
+        elem_size: usize,
+        elem_align: usize,
+    ) -> Result<Self, DeriveRecordError> {
+        let checked = Self::open(field, bytes, header, payload, payload_end, elem_size, elem_align)?;
+        let expected = align_up(payload, elem_align, field)?;
+        let found = checked.payload_next - checked.bytes.len();
+        if found != expected {
+            return Err(DeriveRecordError::NonCanonicalOffset { field, expected, found });
+        }
+        verify_zero_padding(bytes, payload, found)?;
+        Ok(checked)
     }
-    verify_zero_padding(bytes, *payload_cursor, offset)?;
-    let byte_len = count
-        .checked_mul(elem_size)
-        .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
-    let end = offset
-        .checked_add(byte_len)
-        .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
-    if end > payload_end {
-        return Err(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 });
+
+    fn commit(self, header: &mut usize, payload: &mut usize) {
+        *header = self.header_next;
+        *payload = self.payload_next;
     }
-    let slice = bytes
-        .get(offset..end)
-        .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
-    *payload_cursor = end;
-    Ok(slice)
 }
 
 fn open_slice_o1<'b>(
@@ -1330,29 +1378,11 @@ fn open_slice_o1<'b>(
     elem_size: usize,
     elem_align: usize,
 ) -> Result<&'b [u8], DeriveRecordError> {
-    check_row_layout(field, elem_size, elem_align)?;
-    let (offset_u64, count_u64) = read_descriptor(field, bytes, header_cursor)?;
-    let (Ok(offset), Ok(count)) = (usize::try_from(offset_u64), usize::try_from(count_u64)) else {
-        return Err(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 });
-    };
-    if offset % elem_align != 0 {
-        return Err(DeriveRecordError::MisalignedSlice { field, offset, align: elem_align });
-    }
-    if offset < header_len {
-        return Err(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 });
-    }
-    let byte_len = count
-        .checked_mul(elem_size)
-        .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
-    let end = offset
-        .checked_add(byte_len)
-        .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
-    if end > payload_end {
-        return Err(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 });
-    }
-    bytes
-        .get(offset..end)
-        .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })
+    let checked = CheckedSlice::open(
+        field, bytes, *header_cursor, header_len, payload_end, elem_size, elem_align,
+    )?;
+    *header_cursor = checked.header_next;
+    Ok(checked.bytes)
 }
 
 impl FieldSpec for Bytes {
@@ -1392,7 +1422,7 @@ impl FieldSpec for Bytes {
         record_start: usize,
         out: &mut ByteVec<u8>,
     ) -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
-        pad_zeros_to(out, record_start, plan.offset, field)?;
+        pad_zeros_to(out, record_start, plan.offset, input.len(), field)?;
         extend_checked(out, input)
     }
 
@@ -1403,7 +1433,10 @@ impl FieldSpec for Bytes {
         payload_cursor: &mut usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        open_slice_full(field, bytes, header_cursor, payload_cursor, payload_end, 1, 1)
+        let checked = CheckedSlice::full(field, bytes, *header_cursor, *payload_cursor, payload_end, 1, 1)?;
+        let slice = checked.bytes;
+        checked.commit(header_cursor, payload_cursor);
+        Ok(slice)
     }
 
     fn open_segment_o1<'b>(
@@ -1463,7 +1496,7 @@ impl FieldSpec for Str {
         record_start: usize,
         out: &mut ByteVec<u8>,
     ) -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
-        pad_zeros_to(out, record_start, plan.offset, field)?;
+        pad_zeros_to(out, record_start, plan.offset, input.len(), field)?;
         extend_checked(out, input.as_bytes())
     }
 
@@ -1474,12 +1507,12 @@ impl FieldSpec for Str {
         payload_cursor: &mut usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let slice =
-            open_slice_full(field, bytes, header_cursor, payload_cursor, payload_end, 1, 1)?;
-        let text = core::str::from_utf8(slice).map_err(|err| DeriveRecordError::InvalidUtf8 {
+        let checked = CheckedSlice::full(field, bytes, *header_cursor, *payload_cursor, payload_end, 1, 1)?;
+        let text = core::str::from_utf8(checked.bytes).map_err(|err| DeriveRecordError::InvalidUtf8 {
             field,
             valid_up_to: err.valid_up_to(),
         })?;
+        checked.commit(header_cursor, payload_cursor);
         Ok(StrField::Verified(text))
     }
 
@@ -1528,12 +1561,20 @@ fn write_rows_payload<R: PodRow>(
     record_start: usize,
     out: &mut ByteVec<u8>,
 ) -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
-    pad_zeros_to(out, record_start, plan.offset, field)?;
+    check_row_layout(field, R::WIRE_SIZE, R::ALIGN)?;
+    let payload_len = rows.len().checked_mul(R::WIRE_SIZE)
+        .ok_or(DeriveRecordError::LengthOverflow { field })?;
+    let start = out.len();
+    pad_zeros_to(out, record_start, plan.offset, payload_len, field)?;
     for row in rows {
         let before = out.len();
-        row.encode_row(out)?;
+        if let Err(error) = row.encode_row(out) {
+            out.truncate(start);
+            return Err(error);
+        }
         let written = out.len().saturating_sub(before);
         if written != R::WIRE_SIZE {
+            out.truncate(start);
             return Err(DeriveRecordError::RowEncodeLengthMismatch {
                 field,
                 expected: R::WIRE_SIZE,
@@ -1596,16 +1637,18 @@ impl<R: PodRow> FieldSpec for Rows<R> {
         payload_cursor: &mut usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let slice = open_slice_full(
+        let checked = CheckedSlice::full(
             field,
             bytes,
-            header_cursor,
-            payload_cursor,
+            *header_cursor,
+            *payload_cursor,
             payload_end,
             R::WIRE_SIZE,
             R::ALIGN,
         )?;
+        let slice = checked.bytes;
         validate_rows_if_needed::<R>(slice)?;
+        checked.commit(header_cursor, payload_cursor);
         Ok(RowSlice { bytes: slice, marker: PhantomData })
     }
 
@@ -1687,8 +1730,13 @@ impl<R: SortedPodRow> FieldSpec for SortedRows<R> {
         payload_cursor: &mut usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let rows = Rows::<R>::open_full(field, bytes, header_cursor, payload_cursor, payload_end)?;
-        SortedRowSlice::check_order(field, rows)
+        let checked = CheckedSlice::full(
+            field, bytes, *header_cursor, *payload_cursor, payload_end, R::WIRE_SIZE, R::ALIGN,
+        )?;
+        let rows = RowSlice { bytes: checked.bytes, marker: PhantomData };
+        let sorted = SortedRowSlice::check_order(field, rows)?;
+        checked.commit(header_cursor, payload_cursor);
+        Ok(sorted)
     }
 
     fn open_segment_o1<'b>(
@@ -1732,6 +1780,7 @@ mod tests {
     }
 
     impl PodRow for SymRow {
+        const NEEDS_ROW_VALIDATION: bool = true;
         const WIRE_SIZE: usize = 16;
         const ALIGN: usize = 8;
         const SCHEMA: SchemaHash = schema_of(&[
@@ -1765,10 +1814,14 @@ mod tests {
             if bytes.len() != Self::WIRE_SIZE {
                 return None;
             }
+            let flags = read_le_u32(bytes, 12)?;
+            if flags == u32::MAX {
+                return None;
+            }
             Some(SymRow {
                 key: read_le_u64(bytes, 0)?,
                 offset: read_le_u32(bytes, 8)?,
-                flags: read_le_u32(bytes, 12)?,
+                flags,
             })
         }
     }
@@ -2224,6 +2277,36 @@ mod tests {
             Err(DeriveRecordError::UnsortedRows { field: "rows", index: 1 })
         );
         assert_eq!(SortedRowSlice::<u8>::new(&[1, 1], 2).map(|rows| rows.iter().len()), Ok(2));
+    }
+
+    #[test]
+    fn segment_iterator_counts_only_the_decodable_prefix() -> Result<(), DeriveRecordError> {
+        let words = [
+            16u64.to_le_bytes(), 3u64.to_le_bytes(),
+            1u64.to_le_bytes(), [0; 8],
+            2u64.to_le_bytes(), [0xff; 8],
+            3u64.to_le_bytes(), [0; 8],
+        ];
+        let bytes = words.as_flattened();
+        let mut header = 0;
+        let rows = Rows::<SymRow>::open_segment_o1(
+            "entries", bytes, &mut header, super::DESCRIPTOR_LEN, bytes.len(),
+        )?;
+        assert_eq!(rows.len(), 3);
+        assert!(super::RowSlice::<SymRow>::new(rows.as_bytes(), 3).is_err());
+        let mut sorted_header = 0;
+        let sorted = SortedRows::<SymRow>::open_segment_o1(
+            "entries", bytes, &mut sorted_header, super::DESCRIPTOR_LEN, bytes.len(),
+        )?;
+        assert_eq!(sorted.iter().len(), 1);
+        let mut iter = rows.iter();
+        assert_eq!(iter.size_hint(), (1, Some(1)));
+        assert_eq!(iter.next().map(|row| row.key), Some(1));
+        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
+        Ok(())
     }
 
     #[test]

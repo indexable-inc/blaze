@@ -1739,6 +1739,7 @@ enum Stage {
     /// Not yet started, and a kill came first: killed as it starts.
     Killed,
     /// Started and not yet reaped: its pid is no one else's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Running(blaze_sys::posix::types::pid_t),
     /// Exited, or never started: nothing to kill.
     Exited,
@@ -1750,12 +1751,14 @@ impl Life {
         let mut stage = lock(&self.0);
         match *stage {
             Stage::Starting => *stage = Stage::Killed,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Stage::Running(pid) => crate::process::kill(pid),
             Stage::Killed | Stage::Exited => {}
         }
     }
 
     /// `pid` started: killed at once where a kill came first.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn started(&self, pid: blaze_sys::posix::types::pid_t) {
         let mut stage = lock(&self.0);
         if let Stage::Killed = *stage {
@@ -2004,8 +2007,19 @@ impl Errand {
     }
 }
 
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn run_process(
+    _root: &Path,
+    _command: Box<crate::Command>,
+    _confine: Option<&Arc<dyn Confine>>,
+    life: &Life,
+) -> io::Result<crate::Exit> {
+    life.exited();
+    Err(io::Error::new(io::ErrorKind::Unsupported, "process spawning is unavailable on this Unix target"))
+}
+
 /// `command` started, fed its input, read and reaped, on this thread.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_process(
     root: &Path,
     command: Box<crate::Command>,

@@ -6,6 +6,28 @@
   "last_pr": 3893,
   "fixed": [
     {
+      "lane": "H599",
+      "severity": "P1",
+      "summary": "Carry descriptor and handle ownership and I/O bounds through syscall boundaries.",
+      "mechanism": "PrivateOpen requests atomic close-on-exec. OwnedHandle::create_file wraps Windows file opens. #[must_use] marks the single-close obligation for OwnedFd and OwnedHandle. AlignedByteLen bounds mappings and padded slabs. IovecCount guards preadv/pwritev.",
+      "files": [
+        "crates/blaze-sys/src/bulk_io/linux.rs",
+        "crates/blaze-sys/src/bulk_io/macos.rs",
+        "crates/blaze-sys/src/bulk_io/ro_map.rs",
+        "crates/blaze-sys/src/bulk_io/slab.rs",
+        "crates/blaze-sys/src/bulk_io/windows.rs",
+        "crates/blaze-sys/src/facts.rs",
+        "crates/blaze-sys/src/hv_guest_ram.rs",
+        "crates/blaze-sys/src/iovec.rs",
+        "crates/blaze-sys/src/linux/fdctl.rs",
+        "crates/blaze-sys/src/linux/fs.rs",
+        "crates/blaze-sys/src/posix/io.rs",
+        "crates/blaze-sys/src/posix/io/fd.rs",
+        "crates/blaze-sys/src/windows.rs",
+        "crates/blaze-sys/src/windows/foundation.rs"
+      ]
+    },
+    {
       "pr": 3877,
       "lane": "H12",
       "severity": "P1",
@@ -464,6 +486,7 @@
     "notes": "Wave-3 cross-crate tuple audit (H74) verified blaze-sys syscall/errno/FD ownership seams clean with zero new blaze-sys changes required; existing sys::linux::fs::ftruncate sufficed to close the Effect::TruncateExisting TOCTOU in blaze-core."
   },
   "conclusions": [
+    "H599 source review only. blaze-core owns the cross-platform durable commit sequence. Slab reservation sizing is limited to Windows, macOS and Linux on aarch64 or x86_64.",
     "validate_write_ranges runs in O(N) on sorted non-overlapping slices (#3877).",
     "Linux sampler slot rollback/generation checks, RDMA probe_uverbs_present getdents64 loop/bounds, unaligned CMSG reads, Linux process/uring ownership, macOS Mach send refs, and Windows pending file-lock lifetimes are fixed (#3893).",
     "Cross-crate seam verification (H74): Linux raw negative-to-positive errno conversion (linux/raw.rs), platform errno discrimination (errno.rs), Win32/Winsock and NTSTATUS conversion (win_pure.rs, windows.rs), single-close FD ownership (linux/fs.rs, posix/io/fd.rs), and Linux fdctl CLOEXEC are source-verified clean; blaze-core Effect::TruncateExisting/SyncExisting closed the prior TOCTOU note using existing blaze-sys primitives.",

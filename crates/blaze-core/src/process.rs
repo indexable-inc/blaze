@@ -1,49 +1,53 @@
-//! Starting the process of an [`crate::Effect::Spawn`] and making its [`Exit`], for every
-//! driver on Unix. A driver starts it here, writes its input, reads its output and learns that
-//! it exited in its own way (a thread that blocks, the ring and a pidfd, a kqueue), then reaps
-//! it and asks [`Finish::exited`].
+//! Starting a process for [`crate::Effect::Spawn`] and making its [`crate::Exit`] on Linux
+//! and macOS. A driver starts it here, writes its input and reads its output. It detects
+//! exit with a blocking thread, the ring and a pidfd, or a kqueue, then reaps the child
+//! through `Finish::exited`.
 //!
 //! The process's memory is held by the system where a limit is asked for: a cgroup of its own
 //! on Linux, which it joins before it runs its program, and on macOS a watch of its footprint.
 //! Where none can be made, it is not started.
 //!
-//! Every child [`start`] made is listed ([`unreaped`]) from its start until [`reap`], the one
+//! Every child `start` made is listed ([`unreaped`]) from its start until [`reap`], the one
 //! place a child is reaped, takes it out: so a child is reaped once, and one nothing reaps (its
 //! driver's loop stuck in a turn, as the daemon's was inside a maintain pass on 72e9a0dd; or its
-//! [`Finish`] dropped unreaped) is named, with what waits for its exit, by whoever asks.
+//! `Finish` dropped unreaped) is named, with what waits for its exit, by whoever asks.
 
-#[cfg_attr(
-    any(target_os = "linux", target_os = "macos"),
-    expect(unsafe_code, reason = "adopt descriptors and pass live argument buffers to vfork or posix_spawn")
-)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "adopt descriptors and pass live argument buffers to vfork or posix_spawn")]
 mod spawn;
 
 pub mod linked;
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
 use blaze_own::{Alloc, AllocFailure, DropWith, cap};
-use blaze_sys::{Errno, Fd, posix::{io::{PollEvents, PollFd}, proc, types::pid_t}};
+use blaze_sys::{Errno, posix::types::pid_t};
 use std::{
     fmt, io,
-    os::fd::OwnedFd,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    path::PathBuf,
     thread::ThreadId,
     time::{Duration, Instant},
 };
 
-use crate::lock::Lock;
+use crate::{Tag, lock::Lock};
 
-use crate::{Command, Confine, Confined, Exit, Sandbox, Tag};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use blaze_sys::{Fd, posix::{io::{PollEvents, PollFd}, proc}};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{
+    os::fd::OwnedFd,
+    path::Path,
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::{Command, Confine, Confined, Exit, Sandbox};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// A process started, its pipes the driver's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct Started {
     pub(crate) pid: pid_t,
     /// Readable once it exits; made with it, so it names this process and no later one.
@@ -57,6 +61,7 @@ pub(crate) struct Started {
 }
 
 /// What is needed to say how the process ended, once it has.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct Finish {
     pub(crate) command: Box<Command>,
     // dyn: the platform's sandbox, given by whoever owns it; asked once per spawn.
@@ -65,14 +70,14 @@ pub(crate) struct Finish {
     limit: Limit,
     /// Its place in [`CHILDREN`] until it is reaped.
     listed: Listed,
-    /// When [`start`] began, what its sandbox took, and when the spawn call returned: what a
+    /// When `start` began, what its sandbox took, and when the spawn call returned: what a
     /// [`crate::reaped::Reaped`] says of it.
     spawned: Instant,
     sandbox: Option<Duration>,
     executed: Instant,
 }
 
-/// The children [`start`] made that [`reap`] has not reaped, in the order they started: a few
+/// The children `start` made that [`reap`] has not reaped, in the order they started: a few
 /// hundred at most (the spawns in flight), each a field update under the lock, which no wait
 /// is made under.
 #[expect(
@@ -84,7 +89,7 @@ static CHILDREN: Lock<Vec<Child>> = Lock::new("core.process.children", Vec::new(
 /// A child as [`CHILDREN`] lists it.
 struct Child {
     pid: pid_t,
-    /// Its start's number ([`RUNS`]): a pid is reused once reaped, a run never is.
+    /// Its start's number (`RUNS`): a pid is reused once reaped, a run never is.
     run: u64,
     program: PathBuf,
     waiter: Waiter,
@@ -129,7 +134,7 @@ pub enum Waiter {
     /// A driver's spawn effect of this tag: its loop reaps the child as it polls, and the
     /// asker of the effect waits for the completion.
     Effect(Tag),
-    /// No one: its driver dropped its [`Finish`] without reaping it.
+    /// No one: its driver dropped its `Finish` without reaping it.
     Abandoned,
 }
 
@@ -223,14 +228,16 @@ pub fn unreaped() -> Result<cap::Vec<Unreaped>, AllocFailure> using alloc: Alloc
     Ok(report)
 }
 
-/// A child's place in [`CHILDREN`], held by its [`Finish`]: dropped once [`reap`] took the
+/// A child's place in [`CHILDREN`], held by its `Finish`: dropped once [`reap`] took the
 /// child out, it does nothing; dropped with the child still listed, the child stays listed as
 /// [`Waiter::Abandoned`], a zombie or a running process no one will reap.
 struct Listed {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pid: pid_t,
     run: u64,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Listed {
     fn new(pid: pid_t, run: u64, program: &Path) -> Listed {
         let program = program.to_path_buf(); // alloc: the program's path, once per spawn, what a stall report names it by
@@ -264,6 +271,7 @@ fn unlist(pid: pid_t) {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum Limit {
     None,
     #[cfg(target_os = "linux")]
@@ -275,6 +283,7 @@ enum Limit {
 /// `command` started: in its sandbox, made by `confine`, unless the sandbox is off; with its
 /// memory held where a limit is asked for. Its input is in `finish.command.stdin`, for the
 /// driver to write to `stdin`. A sandboxed one gets a directory of its own under `spawns`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn start(
     spawns: &Path,
     command: Box<Command>,
@@ -350,7 +359,7 @@ pub(crate) fn start(
     };
     #[cfg(target_os = "linux")]
     let procs = cgroup.as_ref().map(crate::cgroup::Cgroup::procs);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     let procs = None;
     let spawned = spawn::spawn(&program, !command.stdin.is_empty(), procs).map_err(|error| {
         removing(io::Error::new(
@@ -401,6 +410,7 @@ pub(crate) fn start(
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Finish {
     /// What waits for the child's exit from now on: the driver's spawn effect `tag`, whose
     /// loop reaps it ([`unreaped`] names it so).
@@ -504,6 +514,7 @@ impl Finish {
 }
 
 /// CPU time as a duration: none for negative values no kernel gives.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cpu_duration(sec: i64, usec: i64) -> Duration {
     let secs = u64::try_from(sec).unwrap_or(0);
     let micros = u32::try_from(usec).unwrap_or(0);
@@ -537,7 +548,7 @@ fn rusage_fields(rusage: &blaze_sys::posix::thread::rusage) -> (u64, Duration, D
 }
 
 /// Reaps `pid`, waiting until it has exited: its status and what it used. The one reap of a
-/// child [`start`] made: it leaves [`unreaped`]'s list here, reaped, or found reaped already
+/// child `start` made: it leaves [`unreaped`]'s list here, reaped, or found reaped already
 /// (`ECHILD`, which names the second reap as the error it is).
 pub(crate) fn reap(pid: pid_t) -> io::Result<(core::ffi::c_int, blaze_sys::posix::thread::rusage)> {
     // On Linux a `wait4(WNOHANG)`, and where the child still runs, its exit waited for on the
@@ -578,6 +589,7 @@ pub(crate) fn reap(pid: pid_t) -> io::Result<(core::ffi::c_int, blaze_sys::posix
 }
 
 /// Waits until `pid` has exited without reaping it, so its pid is not another's until it is.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn wait_exited(pid: pid_t) -> io::Result<()> {
     // On Linux `IORING_OP_WAITID` on the thread's wait ring.
     #[cfg(target_os = "linux")]
@@ -589,7 +601,7 @@ pub(crate) fn wait_exited(pid: pid_t) -> io::Result<()> {
             Err(error) => Err(io::Error::from(error)),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     loop {
         match crate::raw::wait_exited(pid) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -599,11 +611,13 @@ pub(crate) fn wait_exited(pid: pid_t) -> io::Result<()> {
 }
 
 /// Signals `pid`, which has not been reaped, so no one else's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn kill(pid: pid_t) {
     crate::raw::kill(pid);
 }
 
 /// What one read of a pipe takes at most.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CHUNK: usize = 16 << 10;
 
 /// Writes `input` to `stdin` and reads `stdout` and `stderr` until both end, on this thread in
@@ -611,6 +625,7 @@ const CHUNK: usize = 16 << 10;
 /// each said. A process that ends without reading all of its input, or a pipe that fails, is
 /// not an error of the driver's: what was read is what it said, and its end says how it went.
 /// Fails only where the loop cannot wait, and then the process is the caller's to kill.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn communicate(
     stdin: Option<OwnedFd>,
     input: &[u8],

@@ -82,7 +82,9 @@ pub use crate::record::{MAX_KEY_BYTES, MAX_ROW_BYTES, ROW_MAGIC, Value};
 pub struct Database<D: BlockDriver, A: Allocator + Copy> {
     pager: Pager<D, A>,
     catalog: Catalog<A>,
-    committed_catalog: Catalog<A>,
+    // Owned from begin through the superblock sync. Neither rollback nor
+    // publication may allocate, even if the allocator is already exhausted.
+    rollback_catalog: Option<Catalog<A>>,
     alloc: A,
 }
 
@@ -100,8 +102,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     ) -> Result<Self, DbError> {
         let pager = Pager::format_with_cache(driver, cache_slots, alloc)?;
         let catalog = Catalog::empty(alloc);
-        let committed_catalog = Catalog::empty(alloc);
-        Ok(Self { pager, catalog, committed_catalog, alloc })
+        Ok(Self { pager, catalog, rollback_catalog: None, alloc })
     }
 
     /// Opens an existing formatted database, recovering the highest valid alternating superblock
@@ -126,8 +127,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         let mut pager = Pager::open_with_cache(driver, read_only, cache_slots, alloc)?;
         let cat_root = pager.catalog_root_pba();
         let catalog = Catalog::load(&mut pager, cat_root, alloc)?;
-        let committed_catalog = catalog.clone_in(alloc);
-        Ok(Self { pager, catalog, committed_catalog, alloc })
+        Ok(Self { pager, catalog, rollback_catalog: None, alloc })
     }
 
     /// Opens an existing formatted database, or formats a verified all-zero uninitialized volume.
@@ -159,7 +159,10 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     #[inline]
     #[must_use]
     pub const fn catalog(&self) -> &Catalog<A> {
-        if self.pager.is_in_tx() { &self.catalog } else { &self.committed_catalog }
+        match &self.rollback_catalog {
+            Some(saved) if !self.pager.is_in_tx() => saved,
+            Some(_) | None => &self.catalog,
+        }
     }
 
     /// Returns pager I/O and cache statistics.
@@ -177,6 +180,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     }
 
     /// Mutably borrows the underlying block driver (primarily for DST fault injection).
+    /// During a prepared commit this invalidates the plan and requires reopening the database.
     #[inline]
     pub fn driver_mut(&mut self) -> &mut D {
         self.pager.driver_mut()
@@ -272,7 +276,13 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     /// Low-level transaction start (paired with [`Self::commit_planted`] / [`Self::prepare_commit`]
     /// for step-by-step crash DST).
     pub fn begin_raw(&mut self) -> Result<(), DbError> {
-        self.pager.begin_tx()
+        self.pager.begin_tx()?;
+        let pager = ScopeGuard::new(&mut self.pager, |pager| {
+            pager.rollback_if_possible();
+        });
+        self.rollback_catalog = Some(self.catalog.try_clone_in(self.alloc)?);
+        pager.defuse();
+        Ok(())
     }
 
     /// Executes a checked statement inside an already-active raw transaction without committing.
@@ -320,7 +330,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
             | PagerCommitPhase::WriteSuperblock
             | PagerCommitPhase::SyncSuperblock => {}
             PagerCommitPhase::TrimRetired | PagerCommitPhase::Done => {
-                self.committed_catalog = self.catalog.clone_in(self.alloc);
+                self.rollback_catalog = None;
             }
         }
         Ok(phase)
@@ -330,7 +340,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     pub fn commit_planted<P: Planted<PagerPlant>>(&mut self, plant: P) -> Result<u64, DbError> {
         let result = self.pager.commit_tx_planted(plant);
         if let Ok(_) | Err(DbError::CommittedWithTrimError { .. }) = result {
-            self.committed_catalog = self.catalog.clone_in(self.alloc);
+            self.rollback_catalog = None;
         }
         result
     }
@@ -338,13 +348,19 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     /// Rolls back the active raw transaction and restores the committed catalog.
     pub fn rollback_raw(&mut self) -> Result<(), DbError> {
         self.pager.rollback_tx()?;
-        self.catalog = self.committed_catalog.clone_in(self.alloc);
+        self.restore_catalog();
         Ok(())
     }
 
     fn rollback_if_possible(&mut self) {
         if self.pager.rollback_if_possible() {
-            self.catalog = self.committed_catalog.clone_in(self.alloc);
+            self.restore_catalog();
+        }
+    }
+
+    fn restore_catalog(&mut self) {
+        if let Some(saved) = self.rollback_catalog.take() {
+            self.catalog = saved;
         }
     }
 

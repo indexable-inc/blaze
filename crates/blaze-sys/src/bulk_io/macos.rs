@@ -2,7 +2,7 @@
 
 use crate::posix::io::{
     AllocateFlags, CWD, Fstore, OpenFlags, OwnedFd, PosMode, barrier_fsync, ftruncate, full_fsync,
-    openat, pread, preallocate, pwrite,
+    PrivateOpen, pread, preallocate, pwrite,
 };
 use crate::posix::proc::stat_fd;
 use crate::{Errno, Fd};
@@ -106,7 +106,7 @@ impl MacosBulkReader<'_> {
         };
         let mut path_buffer = [0; UNIX_PATH_BYTES];
         let path = unix_path(request.path, &mut path_buffer, index)?;
-        let file = openat(self.dir, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
+        let file = PrivateOpen::Follow(OpenFlags::READ).open_at(self.dir, path, 0)
             .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
         let fd = file.fd();
         let mut progress =
@@ -212,7 +212,7 @@ impl MacosSliceWriter<'static> {
 fn open_output(dir: Fd, path: &[u8], flags: OpenFlags) -> Result<OwnedFd, BulkError> {
     let mut buffer = [0; UNIX_PATH_BYTES];
     let path = unix_path(path, &mut buffer, 0)?;
-    openat(dir, path, OpenFlags::WRITE | OpenFlags::CLOSE_ON_EXEC | flags, 0o666)
+    PrivateOpen::Follow(OpenFlags::WRITE | flags).open_at(dir, path, 0o666)
         .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })
 }
 
@@ -440,7 +440,7 @@ pub(super) fn read_host_file_chunked(
 ) -> Result<u64, BulkError> {
     let mut path_buf = [0u8; UNIX_PATH_BYTES];
     let sys_path = unix_path(path, &mut path_buf, 0)?;
-    let file = openat(CWD, sys_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
+    let file = PrivateOpen::Follow(OpenFlags::READ).open_at(CWD, sys_path, 0)
         .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
     read_chunks(pool, stats, on_chunk, crate::u32_to_usize(u32::from_ne_bytes(i32::MAX.to_ne_bytes())), |buf, offset| {
         pread(file.fd(), buf, offset)

@@ -83,16 +83,17 @@ pub(super) fn spare_of(bytes: &mut Vec<u8>) -> (u64, u32) {
 
 /// `res` bytes the kernel read into `bytes`' spare capacity ([`spare_of`]) counted in its
 /// length; whether there is room for more.
-pub(super) fn filled(bytes: &mut Vec<u8>, res: i32) -> bool {
+pub(super) fn filled(bytes: &mut Vec<u8>, res: i32) -> Result<bool, &'static str> {
     let spare = bytes.capacity() - bytes.len();
-    // The kernel's count, clamped to the room it was given, so a wrong one never counts bytes
-    // past the allocation.
-    let got = usize::try_from(res).unwrap_or(0).min(spare);
+    let got = usize::try_from(res).map_err(|_| "negative read count")?;
+    if got > spare {
+        return Err("read exceeds spare capacity");
+    }
     // SAFETY: the read was given the `spare` bytes after `bytes.len()` (`spare_of`) and its
     // completion says the kernel wrote the first `res` of them; `got` is at most that and at
     // most `spare`, so every byte now in the length is initialized and inside the allocation.
     unsafe { bytes.set_len(bytes.len() + got) };
-    bytes.len() < bytes.capacity()
+    Ok(bytes.len() < bytes.capacity())
 }
 
 /// The asker's memory a [`Kind::ReadInto`] or [`Kind::WriteFrom`] reads into or writes from:
@@ -815,10 +816,16 @@ impl Uring {
     }
 
     /// `res` more bytes of the request `id` done; how many are, in all.
-    pub(super) fn progress(&mut self, id: Id, res: i32) -> usize {
-        let Some(hot) = self.ops.get_mut(id) else { return 0 };
-        hot.done = hot.done.saturating_add(u64::try_from(res).unwrap_or(0));
-        usize::try_from(hot.done).unwrap_or(usize::MAX)
+    pub(super) fn progress(&mut self, id: Id, res: i32, len: usize) -> Result<usize, &'static str> {
+        let hot = self.ops.get_mut(id).ok_or("missing request")?;
+        let count = u64::try_from(res).map_err(|_| "negative byte count")?;
+        let next = hot.done.checked_add(count).ok_or("byte count overflow")?;
+        let done = usize::try_from(next).map_err(|_| "byte count out of range")?;
+        if done > len {
+            return Err("completion exceeds request");
+        }
+        hot.done = next;
+        Ok(done)
     }
 
     /// What the result `res` of link `link` of the request `id` means for it.
@@ -849,7 +856,8 @@ impl Uring {
                     return Step::Ends(failed(res));
                 }
                 let Some(bytes) = self.ops.buf_mut(id) else { return invalid_request() };
-                if res > 0 && filled(bytes, res) {
+                let Ok(more) = filled(bytes, res) else { return invalid_request() };
+                if res > 0 && more {
                     return Step::Again;
                 }
                 Step::Ends(Some(Done::Read(mem::take(bytes))))
@@ -858,9 +866,10 @@ impl Uring {
                 if res < 0 {
                     return Step::Ends(failed(res));
                 }
-                let put = self.progress(id, res);
                 let Some(bytes) = self.ops.buf(id) else { return invalid_request() };
-                match (put < bytes.len(), res) {
+                let len = bytes.len();
+                let Ok(put) = self.progress(id, res, len) else { return invalid_request() };
+                match (put < len, res) {
                     (false, _) => Step::Ends(Some(Done::Appended)),
                     (true, 0) => Step::Ends(failed(-i32::from(Errno::Io.raw()))),
                     (true, _) => Step::Again,
@@ -870,18 +879,14 @@ impl Uring {
                 if res < 0 {
                     return Step::Ends(failed(res));
                 }
-                let Ok(read) = u32::try_from(self.progress(id, res)) else {
-                    return invalid_request();
-                };
                 let Some(cold) = self.ops.cold(id) else { return invalid_request() };
                 let (_, len) = memory_of(cold);
+                let Ok(done) = self.progress(id, res, len.to_usize()) else { return invalid_request() };
+                let Ok(read) = u32::try_from(done) else { return invalid_request() };
                 // The end of the file: nothing more, or, around the page cache, a read that
                 // ended short of a whole block (the next, at an unaligned offset, is refused).
                 let ended = res == 0
                     || (hot.flags & DIRECT != 0 && u64::from(read) % crate::DIRECT_ALIGN != 0);
-                if read > len {
-                    return invalid_request();
-                }
                 if read < len && !ended {
                     Step::Again
                 } else {
@@ -892,10 +897,11 @@ impl Uring {
                 if res < 0 {
                     return Step::Ends(failed(res));
                 }
-                let put = crate::wide_len(self.progress(id, res));
                 let Some(cold) = self.ops.cold(id) else { return invalid_request() };
                 let (_, len) = memory_of(cold);
-                match (put < u64::from(len), res) {
+                let len = len.to_usize();
+                let Ok(put) = self.progress(id, res, len) else { return invalid_request() };
+                match (put < len, res) {
                     (false, _) => Step::Ends(Some(Done::Written)),
                     (true, 0) => Step::Ends(failed(-i32::from(Errno::Io.raw()))),
                     (true, _) => Step::Again,
@@ -973,7 +979,11 @@ impl Uring {
                     self.spoil(spawn, format!("writing its input: {why}")); // alloc: an error.
                     return Step::Ends(None);
                 }
-                match self.progress(id, res) < len {
+                let Ok(put) = self.progress(id, res, len) else {
+                    self.spoil(spawn, "input completion exceeds request".to_owned());
+                    return Step::Ends(None);
+                };
+                match put < len {
                     true => Step::Again,
                     false => Step::Ends(None),
                 }
@@ -1246,7 +1256,10 @@ impl Uring {
                 }
                 return self.unsent(id, res.saturating_neg());
             }
-            return match (self.progress(id, res) < len, res) {
+            let Ok(put) = self.progress(id, res, len) else {
+                return self.unsent(id, i32::from(Errno::Io.raw()));
+            };
+            return match (put < len, res) {
                 (false, _) => {
                     // Its bytes are the asker's again: the kernel reads them no more.
                     let Some(mut bytes) = self.ops.buf_mut(id).map(mem::take) else {
@@ -1259,6 +1272,8 @@ impl Uring {
                 (true, _) => Step::Again,
             };
         }
+        // An invalid count fails the send, but outstanding notifications still own the pages.
+        let oversized = flags & CQE_F_NOTIF == 0 && res > 0 && self.progress(id, res, len).is_err();
         let len = crate::wide_len(len);
         let Some(hot) = self.ops.get_mut(id) else { return invalid_request() };
         let mut errno = 0;
@@ -1268,13 +1283,11 @@ impl Uring {
                 return Step::Again;
             }
         } else {
-            if res > 0 {
-                hot.done = hot.done.saturating_add(u64::from(res.unsigned_abs()));
-            }
             errno = match res {
                 // No bytes sent. Keep any outstanding notification obligations below.
                 _ if res == -i32::from(Errno::Intr.raw()) => 0,
                 _ if res < 0 => res.saturating_neg(),
+                _ if oversized => i32::from(Errno::Io.raw()),
                 0 if hot.done < len => i32::from(Errno::Io.raw()),
                 _ => 0,
             };
@@ -1970,7 +1983,7 @@ mod completion_tests {
             // SAFETY: simulate the kernel initializing the first byte of the spare
             // region just lent, with no intervening access or reallocation.
             unsafe { (addr as *mut u8).write(byte) };
-            assert_eq!(filled(&mut bytes, 1), remaining > 1);
+            assert_eq!(filled(&mut bytes, 1), Ok(remaining > 1));
         }
         assert_eq!(bytes, [1, 2, 3]);
     }

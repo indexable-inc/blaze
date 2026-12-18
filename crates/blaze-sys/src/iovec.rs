@@ -1,3 +1,25 @@
+/// Linux UIO_MAXIOV and Darwin IOV_MAX both cap a single vector call at
+/// 1024 entries. Check the full slice length before lowering to an ABI count.
+#[must_use]
+pub(super) struct IovecCount(u16);
+
+impl IovecCount {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(super) fn checked(len: usize) -> Result<Self, crate::Errno> {
+        match u16::try_from(len) {
+            Ok(n) if n <= 1024 => Ok(Self(n)),
+            Ok(_) | Err(_) => Err(crate::Errno::Inval),
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(super) fn get(self) -> u16 {
+        self.0
+    }
+}
+
 /// `struct iovec` over bytes to send or write (sys/_types/_iovec_t.h on macOS). replaces libc::iovec.
 #[derive(Clone, Copy)]
 #[repr(C)]

@@ -1,9 +1,8 @@
 //! A process started linked to its parent: given descriptors of the parent's (a socket on its
 //! descriptor 3, as the test zygote and the run parent hand their child), leading a process
 //! group of its own, waited for by a deadline and ended with all it started by one signal to
-//! the group. The one spawn path ([`super::spawn::spawn_with`]) starts it; it is listed among
-//! the children not reaped ([`super::unreaped`]) from its start to its reap, as every child of
-//! [`super::start`] is.
+//! the group. On Linux and macOS the native spawn path starts it and lists it among
+//! the children not reaped ([`super::unreaped`]) from its start to its reap.
 //!
 //! What it does not do is refused by name ([`LinkOp`]): a sandbox (`Sandbox::On`: the
 //! sandbox's helper joins this surface later, never by starting the program outside it), a
@@ -20,7 +19,7 @@
 //! [`crate::wait::until`]; both by the deadline asked, never forever, and both leave the child
 //! unreaped until [`super::reap`], so its pid (and its group's id) is no one else's until then.
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
 /// The parent's end of a socket pair given to the child as descriptor 3, read and written by
@@ -66,8 +65,7 @@ pub struct Link<'a> {
 
 pub use crate::linked_types::{Exit, LinkError, LinkOp, OsError, Waited};
 
-/// A linked child just started ([`run::start_run`]): the child, and the read ends of the
-/// streams asked as [`run::Output::Pipe`], each given once, here (there is no second take).
+/// A linked child just started and the read ends of its piped streams, each given once.
 pub struct Started {
     pub child: LinkedChild,
     pub stdout: Option<OwnedFd>,
@@ -119,6 +117,7 @@ pub struct LinkedChild {
 /// asked, listed until reaped; no input, its output and error piped to the caller (given once,
 /// in [`Piped`]). [`run::start_run`] with [`run::Streams::PIPED`]: its refusals are that
 /// function's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn start_linked(command: &Command, link: &Link<'_>) -> Result<Piped, LinkError> {
     let run = run::RunLink {
         inherit: link.inherit,
@@ -134,6 +133,17 @@ pub fn start_linked(command: &Command, link: &Link<'_>) -> Result<Piped, LinkErr
         // `child` drops here: killed and reaped.
         (None, _) | (Some(_), None) => Err(child.error(LinkOp::NoPipe, 0)),
     }
+}
+
+/// Linked spawning is unavailable on this system.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn start_linked(command: &Command, _link: &Link<'_>) -> Result<Piped, LinkError> {
+    Err(LinkError {
+        // clone: an error path, the program's path.
+        program: command.program.clone(),
+        op: LinkOp::Spawn,
+        os: i32::from(Errno::NoSys.raw()),
+    })
 }
 
 impl LinkedChild {
@@ -347,6 +357,7 @@ fn os_of(error: &io::Error) -> i32 {
     error.raw_os_error().unwrap_or(0)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wait_os(error: &crate::wait::WaitError) -> i32 {
     error.io_error().and_then(io::Error::raw_os_error).unwrap_or(0)
 }

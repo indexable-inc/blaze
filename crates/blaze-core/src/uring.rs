@@ -831,18 +831,40 @@ impl Drop for Mapping {
     }
 }
 
+/// A complete, aligned power-of-two array in one of Ring's retained mappings.
+/// Keep the mask with its base so submission and completion masks cannot mix.
+struct RingSlots<T> {
+    base: *mut T,
+    mask: u32,
+}
+
+impl<T> RingSlots<T> {
+    fn checked(map: &Mapping, offset: u32, count: u32, mask: u32) -> io::Result<Self> {
+        if !count.is_power_of_two() || mask != count - 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring ring mask"));
+        }
+        let base = map.checked_at::<T>(offset)?;
+        let available = map.len - offset.to_usize();
+        if count.to_usize().checked_mul(size_of::<T>()).map_or(true, |n| n > available) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated io_uring array"));
+        }
+        Ok(Self { base, mask })
+    }
+
+    fn slot(&self, counter: u32) -> *mut T {
+        self.base.wrapping_add((counter & self.mask).to_usize())
+    }
+}
+
 /// The ring: its file, the mappings and where in them the kernel's counters are.
 struct Ring {
     sq_head: *const AtomicU32,
     sq_tail: *const AtomicU32,
     sq_flags: *const AtomicU32,
-    sq_mask: u32,
-    sq_entries: u32,
-    sqes: *mut Sqe,
+    sqes: RingSlots<Sqe>,
     cq_head: *const AtomicU32,
     cq_tail: *const AtomicU32,
-    cq_mask: u32,
-    cqes: *const Cqe,
+    cqes: RingSlots<Cqe>,
     /// The tail of the requests written, ahead of the kernel's until [`Ring::publish`] stores
     /// it there: one store, and one move of the cache line the kernel's thread polls, for every
     /// request of a step.
@@ -940,20 +962,14 @@ impl Ring {
         let sq_mask = unsafe { *rings.checked_at::<u32>(sq.ring_mask)? };
         // SAFETY: as above, the completion ring's mask at `cq.ring_mask`.
         let cq_mask = unsafe { *rings.checked_at::<u32>(cq.ring_mask)? };
-        if sq_mask != params.sq_entries - 1 || cq_mask != params.cq_entries - 1 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring ring mask"));
-        }
         Ok(Ring {
             sq_head: rings.checked_at::<AtomicU32>(sq.head)?.cast_const(),
             sq_tail: rings.checked_at::<AtomicU32>(sq.tail)?.cast_const(),
             sq_flags: rings.checked_at::<AtomicU32>(sq.flags)?.cast_const(),
-            sq_mask,
-            sq_entries: params.sq_entries,
-            sqes: sqes.checked_at(0)?,
+            sqes: RingSlots::checked(&sqes, 0, params.sq_entries, sq_mask)?,
             cq_head: rings.checked_at::<AtomicU32>(cq.head)?.cast_const(),
             cq_tail: rings.checked_at::<AtomicU32>(cq.tail)?.cast_const(),
-            cq_mask,
-            cqes: rings.checked_at::<Cqe>(cq.cqes)?.cast_const(),
+            cqes: RingSlots::checked(&rings, cq.cqes, params.cq_entries, cq_mask)?,
             sq_local: 0,
             sq_shown: 0,
             sq_seen: 0,
@@ -968,7 +984,7 @@ impl Ring {
     /// the next [`Ring::publish`].
     fn push(&mut self, sqes: &[Sqe]) -> bool {
         let Ok(wanted) = u32::try_from(sqes.len()) else { return false };
-        let Some(limit) = self.sq_entries.checked_sub(wanted) else { return false };
+        let Some(limit) = (self.sqes.mask + 1).checked_sub(wanted) else { return false };
         if self.sq_local.wrapping_sub(self.sq_seen) > limit {
             // SAFETY: `sq_head` points at the kernel's `AtomicU32` in `rings`, mapped while
             // `self` lives; the kernel moves it, so only atomic loads.
@@ -978,11 +994,9 @@ impl Ring {
             }
         }
         for (n, sqe) in (0..wanted).zip(sqes) {
-            let at = self.sq_local.wrapping_add(n) & self.sq_mask;
-            // SAFETY: `at` is masked by `sq_mask`, so below `sq_entries`, the length of the SQE
-            // array.
-            let slot = unsafe { self.sqes.add(at.to_usize()) };
-            // SAFETY: slots from the kernel's tail on are not the kernel's until `publish`
+            let slot = self.sqes.slot(self.sq_local.wrapping_add(n));
+            // SAFETY: RingSlots bounds the aligned slot in _maps. Slots from the kernel's
+            // tail on are not the kernel's until `publish`
             // stores a tail past them, and the room check above keeps them behind its head; if
             // it read one early it would see a torn request.
             unsafe { slot.write(*sqe) };
@@ -1054,9 +1068,9 @@ impl Ring {
     /// Completion `at` of [`Ring::completions`]: its `user_data`, its result and its flags
     /// ([`CQE_F_MORE`], [`CQE_F_BUFFER`] and the buffer's id, [`CQE_F_NOTIF`]).
     fn cqe(&self, at: u32) -> (u64, i32, u32) {
-        // SAFETY: masked by `cq_mask`, so below the completion ring's `cq_entries`.
-        let cqe = unsafe { self.cqes.add((at & self.cq_mask).to_usize()) };
-        // SAFETY: entries from the head to the tail `completions` read are posted (its acquire)
+        let cqe = self.cqes.slot(at);
+        // SAFETY: RingSlots bounds the aligned slot in _maps. Entries from the head to
+        // the tail `completions` read are posted (its acquire)
         // and the kernel does not reuse one until `consume` stores a head past it; the copy is
         // made before that.
         let Cqe { user_data, res, flags } = unsafe { cqe.read() };

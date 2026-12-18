@@ -593,6 +593,31 @@
       "files": [
         "crates/blaze-core/src/interrupt/fault.rs"
       ]
+    },
+    {
+      "lane": "H599",
+      "severity": "P1",
+      "summary": "Enforce ordered Unix replacement and check descriptor, ring and crash-recovery invariants.",
+      "mechanism": "Consume staged file and directory sync witnesses, count table holds under lock, constrain confined opens and spawn sources, reserve waiter links once and validate recovery before committing. Cap each temporary file write at 1 GiB, reject completions beyond the submitted chunk with EIO and unlink cleanup, and link publication only to the final chunk. Roll back snapshot staging and return FsError::NoSpace if allocation fails. Align the linked interrupt test with Linux and macOS spawning and the raw wait_exited helper with its macOS caller.",
+      "files": [
+        "crates/blaze-core/src/claim_table.rs",
+        "crates/blaze-core/src/descriptors.rs",
+        "crates/blaze-core/src/fs.rs",
+        "crates/blaze-core/src/fs/beneath.rs",
+        "crates/blaze-core/src/interrupt.rs",
+        "crates/blaze-core/src/process.rs",
+        "crates/blaze-core/src/process/linked.rs",
+        "crates/blaze-core/src/process/spawn.rs",
+        "crates/blaze-core/src/process/spawn/streams.rs",
+        "crates/blaze-core/src/raw.rs",
+        "crates/blaze-core/src/request/direct.rs",
+        "crates/blaze-core/src/sim.rs",
+        "crates/blaze-core/src/sim/block.rs",
+        "crates/blaze-core/src/threads.rs",
+        "crates/blaze-core/src/uring.rs",
+        "crates/blaze-core/src/uring/files.rs",
+        "crates/blaze-core/src/uring/flight.rs"
+      ]
     }
   ],
   "open": [],
@@ -602,6 +627,7 @@
     "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) cleared all in-scope blaze-core P0/P1 findings across interrupt.rs, interrupt/fault.rs, and temp.rs. H175 keeps mapping checks and unsafe access contracts in the runtime backends and watch startup errors in footprint.rs. H210 closed remaining Stage-0 split_at_checked/let-chain traps and hardened ARM64 WakePipe/wait-ring ordering, EINTR retries (excluding close()), and RAII FD/handle cleanup across all 38 touched modules. H373 gives each Linux I/O column its own fixed-address reservation and keeps teardown with the vector owner."
   },
   "conclusions": [
+    "H599 fixed skipped relative-parent sync, duplicate waiter links, descriptor remap collisions and partial recovery updates. Static review only. Table releases count cache holds, and Unix replacement assumes a stable parent and private temporary name.",
     "Rendezvous channel uses monotonic ticket pairing with checked timeout deadlines (#3877).",
     "UDP CMSG parsing bounds-checks all control payloads and Linux fs sync/truncate calls retry EINTR (#3877).",
     "Inotify ungrown watch-growth starvation, read_open_into_vec i32::MAX growth-probe skip, and Wave-2 io_uring/IOCP/request-handler/watch races are fixed (#3893).",

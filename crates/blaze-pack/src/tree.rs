@@ -42,6 +42,14 @@ impl Kind {
             .into_iter()
             .find(|it| it.name() == name)
     }
+
+    fn bad_length(self, len: u64) -> Option<&'static str> {
+        match self {
+            Kind::Link if len == 0 => Some("is a link with an empty target"),
+            Kind::Submodule if len != 20 => Some("is a submodule whose length is not 20 bytes"),
+            Kind::File | Kind::Exec | Kind::Link | Kind::Submodule => None,
+        }
+    }
 }
 
 /// One borrowed entry for [`listing_in`].
@@ -136,21 +144,41 @@ pub fn bad_path(path: &str) -> Option<&'static str> {
     })
 }
 
-/// `path` folded for a caseless, normalization-insensitive compare (Unicode 16, D145):
-/// NFD -> full case fold (`casefold::FOLD`) -> NFD.
-pub fn fold_in<'a>(path: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
-    let mut folded = String::try_with_capacity_in(path.len().min(4096), alloc)?;
-    for it in blaze_unicode::nfd_chars(path) {
-        match casefold_char(it) {
-            Some(text) => folded.try_push_str(text)?,
-            None => folded.try_push(it)?,
+/// Borrowed proof of the path grammar. Uniqueness requires the entire tree.
+#[derive(Clone, Copy)]
+pub(crate) struct VerifiedTreePath<'p>(&'p str);
+
+impl<'p> VerifiedTreePath<'p> {
+    pub(crate) fn check(path: &'p str) -> Result<Self, &'static str> {
+        match bad_path(path) {
+            Some(why) => Err(why),
+            None => Ok(Self(path)),
         }
     }
-    let mut decomposed = String::try_with_capacity_in(folded.len().min(4096), alloc)?;
-    for ch in blaze_unicode::nfd_chars(folded.as_str()) {
-        decomposed.try_push(ch)?;
+
+    pub(crate) fn as_str(&self) -> &'p str {
+        self.0
     }
-    Ok(decomposed)
+}
+
+/// Unicode 16 D145, streamed without scratch space. On NFD input every
+/// nonidentity mapping in FOLD emits only NFD starters (see table invariant
+/// below). Inserting starters can split a sorted run but cannot disorder it,
+/// so the final NFD pass is the identity.
+fn folded_chars(path: &str) -> impl Iterator<Item = char> + '_ {
+    blaze_unicode::nfd_chars(path).flat_map(|ch| {
+        let mapping = casefold_char(ch);
+        mapping.is_none().then_some(ch).into_iter().chain(mapping.unwrap_or("").chars())
+    })
+}
+
+/// `path` folded for a caseless, normalization-insensitive compare (Unicode 16, D145).
+pub fn fold_in<'a>(path: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
+    let mut folded = String::try_with_capacity_in(path.len().min(4096), alloc)?;
+    for ch in folded_chars(path) {
+        folded.try_push(ch)?;
+    }
+    Ok(folded)
 }
 
 /// Full Unicode case-fold table lookup (statuses C and F of `CaseFolding.txt`).
@@ -168,23 +196,54 @@ enum Name<'p> {
 
 /// Checks every canonical tree rule over `entries` (already sorted by path bytes).
 pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), TreeProblem> {
+    verify_in(entries, alloc).map(|_| ())
+}
+
+/// Both constructors establish grammar, entry lengths and byte order before
+/// interning names. A duplicate file is caught by the component check.
+struct OrderedTree<'e, 'p>(&'e [TreeEntry<'p>]);
+
+/// A collision-free tree. The borrow freezes both order and spelling for
+/// the duration of encoding or digest computation.
+pub(crate) struct VerifiedTree<'e, 'p>(&'e [TreeEntry<'p>]);
+
+impl VerifiedTree<'_, '_> {
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let mut listing = blaze_ids::b3::Hasher::new();
+        listing.update(HEADER.as_bytes());
+        for entry in self.0 {
+            hash_entry(&mut listing, entry);
+        }
+        listing.finalize()
+    }
+}
+
+pub(crate) fn verify_in<'e, 'p>(
+    entries: &'e [TreeEntry<'p>],
+    alloc: Alloc<'_>,
+) -> Result<VerifiedTree<'e, 'p>, TreeProblem> {
     let mut previous = None;
     for entry in entries {
-        let why = bad_path(entry.path).or_else(|| {
-            (entry.kind == Kind::Link && entry.len == 0)
-                .then_some("is a link with an empty target")
-        }).or_else(|| {
-            (entry.kind == Kind::Submodule && entry.len != 20)
-                .then_some("is a submodule whose length is not 20 bytes")
-        }).or_else(|| {
+        let path = VerifiedTreePath::check(entry.path).map_err(|why| TreeProblem::Path {
+            path: Cut::of(entry.path.as_bytes()), why,
+        })?;
+        let why = entry.kind.bad_length(entry.len).or_else(|| {
             previous.is_some_and(|path: &str| path > entry.path)
                 .then_some("is out of byte order")
         });
         if let Some(why) = why {
             return Err(TreeProblem::Path { path: Cut::of(entry.path.as_bytes()), why });
         }
-        previous = Some(entry.path);
+        previous = Some(path.as_str());
     }
+    verify_names_in(OrderedTree(entries), alloc)
+}
+
+fn verify_names_in<'e, 'p>(
+    ordered: OrderedTree<'e, 'p>,
+    alloc: Alloc<'_>,
+) -> Result<VerifiedTree<'e, 'p>, TreeProblem> {
+    let entries = ordered.0;
     // Intern components in listing order. The first conflicting entry determines the
     // diagnostic, including which descendant established a directory before a file.
     // Fold once per path and borrow keys from that storage, even for deep paths.
@@ -199,10 +258,15 @@ pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), T
         for (entry, key) in entries.iter().zip(folded.iter()) {
             let path = entry.path;
             let mut parent = None;
-            let mut start = 0;
+            let mut start = 0usize;
             // NFD and full case folding preserve every slash.
             for (part, spelling) in key.as_str().split('/').zip(path.split('/')) {
-                let end = start + spelling.len();
+                // Each spelling consumes a disjoint part of the borrowed
+                // path. Advance across a separator only when one remains.
+                let end = start.checked_add(spelling.len()).ok_or_else(|| TreeProblem::Path {
+                    path: Cut::of(path.as_bytes()),
+                    why: "has a component offset overflow",
+                })?;
                 let file = end == path.len();
                 let id = names.len();
                 match names.entry((parent, part)) {
@@ -236,10 +300,12 @@ pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), T
                         }
                     },
                 }
-                start = end + 1;
+                if end < path.len() {
+                    start = end + 1;
+                }
             }
         }
-        Ok(())
+        Ok(VerifiedTree(entries))
     }
 }
 
@@ -249,10 +315,10 @@ pub fn listing_in<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, TreeProblem> {
     entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    check_in(entries, alloc)?;
+    let verified = verify_in(entries, alloc)?;
     let mut out = String::new_in(alloc);
     out.try_push_str(HEADER).map_err(TreeProblem::Alloc)?;
-    for entry in entries.iter() {
+    for entry in verified.0 {
         with_entry_parts(entry, |parts| {
             parts.into_iter().try_for_each(|part| out.try_push_str(part))
         }).map_err(TreeProblem::Alloc)?;
@@ -343,11 +409,15 @@ pub fn parse_in<'p, 'a>(
         let len = len.bytes().try_fold(0u64, |n, digit| {
             n.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
         }).ok_or(refused("has a length past 64 bits"))?;
-        if kind == Kind::Submodule && len != 20 {
-            return Err(refused("is a submodule whose length is not 20 bytes"));
-        }
-        if bad_path(path).is_some() {
-            return Err(refused("has a path a tree can't have"));
+        let path = VerifiedTreePath::check(path)
+            .map_err(|_| refused("has a path a tree can't have"))?.as_str();
+        if let Some(why) = kind.bad_length(len) {
+            if kind == Kind::Link {
+                return Err(ParseProblem::Tree(TreeProblem::Path {
+                    path: Cut::of(path.as_bytes()), why,
+                }));
+            }
+            return Err(refused(why));
         }
         if entries.last().is_some_and(|it| it.path.as_bytes() >= path.as_bytes()) {
             return Err(refused("is not after the line before it"));
@@ -361,7 +431,7 @@ pub fn parse_in<'p, 'a>(
             why: "does not end in a newline",
         });
     }
-    check_in(&entries, alloc).map_err(ParseProblem::Tree)?;
+    verify_names_in(OrderedTree(&entries), alloc).map_err(ParseProblem::Tree)?;
     Ok(entries)
 }
 
@@ -372,6 +442,22 @@ mod tests {
 
     use super::{HEADER, Kind, ParseProblem, TreeEntry, TreeProblem, check_in, listing_in, parse_in};
     use crate::{Blake3, must_ok};
+
+    #[test]
+    fn reachable_fold_mappings_preserve_nfd_and_separators() {
+        let mut previous = None;
+        for &(key, mapping) in crate::casefold::FOLD {
+            assert!(previous < Some(key));
+            previous = Some(key);
+            assert_ne!(key, '/');
+            assert!(!mapping.is_empty() && !mapping.contains('/'));
+            let mut buf = [0u8; 4];
+            if blaze_unicode::nfd_chars(key.encode_utf8(&mut buf)).eq(core::iter::once(key)) {
+                assert!(mapping.chars().all(|ch| blaze_unicode::combining_class(ch) == 0));
+                assert!(blaze_unicode::nfd_chars(mapping).eq(mapping.chars()));
+            }
+        }
+    }
 
     fn file(path: &str) -> TreeEntry<'_> {
         TreeEntry { path, kind: Kind::File, blake3: Blake3([0xab; 32]), len: 0 }

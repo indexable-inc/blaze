@@ -14,10 +14,11 @@ use crate::{
         RsrcRegister, RsrcUpdate2, SetupFlags, UringParams, fdatasync,
         fdctl::{FallocateFlags, fallocate},
         fsync, ftruncate, io_uring_enter, io_uring_register, io_uring_setup, mmap, munmap,
-        openat, pread, signal::abort,
+        pread, signal::abort,
     },
 };
 
+use crate::posix::io::PrivateOpen;
 use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
@@ -890,7 +891,7 @@ pub struct LinuxSliceWriter<'a> {
 fn open_output_linux(dir: Fd, path: &[u8], flags: OpenFlags) -> Result<OwnedFd, BulkError> {
     let mut buffer = [0u8; UNIX_PATH_BYTES];
     let path = unix_path(path, &mut buffer, 0)?;
-    openat(dir, path, OpenFlags::WRITE | OpenFlags::CLOSE_ON_EXEC | flags, 0o666)
+    PrivateOpen::Follow(OpenFlags::WRITE | flags).open_at(dir, path, 0o666)
         .map_err(|errno| os(BulkOp::Open, errno))
 }
 
@@ -1267,7 +1268,7 @@ pub(super) fn read_host_file_chunked(
 ) -> Result<u64, BulkError> {
     let mut path_buf = [0u8; UNIX_PATH_BYTES];
     let sys_path = unix_path(path, &mut path_buf, 0)?;
-    let file = openat(CWD, sys_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
+    let file = PrivateOpen::Follow(OpenFlags::READ).open_at(CWD, sys_path, 0)
         .map_err(|errno| os(BulkOp::Open, errno))?;
     read_chunks(pool, stats, on_chunk, MAX_RW_BYTES, |buf, offset| {
         pread(file.fd(), buf, offset)

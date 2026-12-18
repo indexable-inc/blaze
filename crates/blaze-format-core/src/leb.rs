@@ -248,6 +248,45 @@ pub fn put_padded_i64(place: &mut [u8], value: i64) -> Result<(), LebError> {
     Ok(())
 }
 
+/// After eight continuation bytes only bits 56..64 remain. Validate the
+/// terminator before packing those bits, including for a skip of either kind.
+enum Encoding {
+    Signed,
+    Unsigned,
+    Either,
+}
+
+struct VerifiedTail {
+    high: u8,
+    len: usize,
+}
+
+impl VerifiedTail {
+    #[inline]
+    fn read(rest: &[u8], encoding: Encoding) -> Result<Self, LebError> {
+        let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
+        if ninth < 0x80 {
+            let high = match encoding {
+                Encoding::Signed => ninth | ((ninth & 0x40) << 1),
+                Encoding::Unsigned | Encoding::Either => ninth,
+            };
+            return Ok(Self { high, len: 9 });
+        }
+        let tenth = *rest.get(9).ok_or(LebError::Truncated)?;
+        let valid = match encoding {
+            Encoding::Signed => matches!(tenth, 0 | 0x7f),
+            Encoding::Unsigned => tenth <= 1,
+            Encoding::Either => matches!(tenth, 0 | 1 | 0x7f),
+        };
+        if !valid {
+            return Err(LebError::Overflow);
+        }
+        // The ninth continuation bit already occupies the bit-63 position.
+        let high = if tenth == 0 { ninth & 0x7f } else { ninth };
+        Ok(Self { high, len: MAX_LEN })
+    }
+}
+
 /// An unsigned value at the start of `rest`, with how many bytes it took.
 #[inline]
 fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
@@ -265,22 +304,15 @@ fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
         let stop = ends.trailing_zeros();
         return Ok((compact(word & (u64::MAX >> (63 - stop))), idx(stop / 8 + 1)));
     }
-    let low = compact(word);
-    let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
-    if ninth < 0x80 {
-        return Ok((low | (u64::from(ninth) << 56), 9));
-    }
-    match *rest.get(9).ok_or(LebError::Truncated)? {
-        tenth @ 0..=1 => Ok((low | (u64::from(ninth & 0x7f) << 56) | (u64::from(tenth) << 63), 10)),
-        _ => Err(LebError::Overflow),
-    }
+    let tail = VerifiedTail::read(rest, Encoding::Unsigned)?;
+    Ok((compact(word) | (u64::from(tail.high) << 56), tail.len))
 }
 
 /// A value in `rest`, fewer than 8 bytes: its bits, its length, and its bit count.
 #[inline]
 fn decode_short(rest: &[u8]) -> Result<(u64, usize, usize), LebError> {
     let mut value = 0;
-    for (at, &byte) in rest.iter().enumerate() {
+    for (at, &byte) in rest.iter().take(7).enumerate() {
         value |= u64::from(byte & 0x7f) << (7 * at);
         if byte < 0x80 {
             return Ok((value, at + 1, 7 * (at + 1)));
@@ -310,18 +342,9 @@ fn decode_i64(rest: &[u8]) -> Result<(i64, usize), LebError> {
         let value = compact(word & (u64::MAX >> (63 - stop)));
         return Ok((i64::from_le_bytes((value << unused).to_le_bytes()) >> unused, idx(len)));
     }
-    let low = compact(word);
-    let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
-    if ninth < 0x80 {
-        return Ok((i64::from_le_bytes(((low | (u64::from(ninth) << 56)) << 1).to_le_bytes()) >> 1, 9));
-    }
-    match *rest.get(9).ok_or(LebError::Truncated)? {
-        tenth @ (0 | 0x7f) => {
-            let high = (u64::from(ninth & 0x7f) << 56) | (u64::from(tenth & 1) << 63);
-            Ok((i64::from_le_bytes((low | high).to_le_bytes()), 10))
-        }
-        _ => Err(LebError::Overflow),
-    }
+    let tail = VerifiedTail::read(rest, Encoding::Signed)?;
+    let bits = compact(word) | (u64::from(tail.high) << 56);
+    Ok((i64::from_le_bytes(bits.to_le_bytes()), tail.len))
 }
 
 /// Reads an unsigned value at `*at` in `bytes`, moving `*at` past it.
@@ -380,13 +403,7 @@ pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
     let rest = bytes.get(*at..).ok_or(LebError::Truncated)?;
     let len = match crate::derive_record::read_le_array::<8>(rest, 0) {
         Some(word) => match !u64::from_le_bytes(word) & STOPS {
-            0 => match rest.get(8..MAX_LEN.min(rest.len())).unwrap_or(&[]) {
-                [ninth, ..] if *ninth < 0x80 => 9,
-                // Bit 63 alone (unsigned) or its sign extension (signed).
-                [_, 0 | 1 | 0x7f] => 10,
-                [_, _] => return Err(LebError::Overflow),
-                _ => return Err(LebError::Truncated),
-            },
+            0 => VerifiedTail::read(rest, Encoding::Either)?.len,
             ends => idx(ends.trailing_zeros() / 8 + 1),
         },
         None => rest.iter().position(|&byte| byte < 0x80).ok_or(LebError::Truncated)? + 1,
@@ -417,7 +434,19 @@ fn skip_accepts_exactly_the_union_of_signed_and_unsigned_last_bytes() {
     let mut bytes = [0x80; MAX_LEN];
     for last in 0..=u8::MAX {
         bytes[MAX_LEN - 1] = last;
-        let valid = read_u64(&bytes, &mut 0).is_ok() || read_i64(&bytes, &mut 0).is_ok();
+        let unsigned = match last {
+            0 => Ok(0),
+            1 => Ok(1u64 << 63),
+            _ => Err(LebError::Overflow),
+        };
+        let signed = match last {
+            0 => Ok(0),
+            0x7f => Ok(i64::MIN),
+            _ => Err(LebError::Overflow),
+        };
+        assert_eq!(read_u64(&bytes, &mut 0), unsigned);
+        assert_eq!(read_i64(&bytes, &mut 0), signed);
+        let valid = unsigned.is_ok() || signed.is_ok();
         let mut at = 0;
         assert_eq!(skip(&bytes, &mut at), if valid { Ok(()) } else { Err(LebError::Overflow) });
         assert_eq!(at, if valid { MAX_LEN } else { 0 });

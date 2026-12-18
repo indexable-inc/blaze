@@ -49,13 +49,15 @@ pub(crate) use unix::{
     retry_io, set_nonblocking, stat_at, timespec, utimens, write,
 };
 #[cfg(all(unix, not(target_os = "linux")))]
-pub(crate) use unix::{wait4, wait_exited};
+pub(crate) use unix::wait4;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::{idle_io, own_footprint, statfs};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{eventfd, ficlone, uname};
 #[cfg(target_os = "macos")]
-pub(crate) use unix::{FrameworkImage, attrs_bulk, chmod_no_follow, fclonefileat, footprint, no_cache, touch};
+pub(crate) use unix::{
+    FrameworkImage, attrs_bulk, chmod_no_follow, fclonefileat, footprint, no_cache, touch, wait_exited,
+};
 
 #[cfg(unix)]
 mod unix {
@@ -161,7 +163,7 @@ mod unix {
     }
 
     /// Linux waits for a child on its wait ring (`blaze_core::wait::exited`).
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     /// One `waitid(WEXITED | WNOWAIT)` of `pid`: returns once it has exited, leaving it
     /// unreaped. `EINTR` is the caller's to retry.
     pub(crate) fn wait_exited(pid: pid_t) -> io::Result<()> {

@@ -247,11 +247,13 @@ impl<'a, K: FlatPod + Ord, V: FlatPod> ZeroCopyTable<'a, K, V> {
     }
 
     pub fn from_bytes(bytes: &'a [u8], magic: [u8; 8]) -> Result<Self, ZeroCopyError> {
-        let dir = FlatSectionDir::from_bytes(bytes, magic)?;
+        let mut columns = [None, None];
+        let dir = FlatSectionDir::scan(bytes, magic, &mut columns)?;
         if dir.len() != 2 {
             return Err(SectionCount);
         }
-        Self::new(dir.section(0)?, dir.section(1)?)
+        let [keys, values] = columns;
+        Self::new(keys.ok_or(SectionCount)?.typed()?, values.ok_or(SectionCount)?.typed()?)
     }
 
     pub fn len(&self) -> usize { self.keys.len() }
@@ -327,8 +329,32 @@ fn entry(bytes: &[u8; ENTRY]) -> Result<(usize, usize, usize, u16), ZeroCopyErro
     Ok((offset, count, width, tag))
 }
 
+/// Borrow only the payload of a column admitted by the directory walk.
+/// Each sealed tag fixes a unique stride, already checked against COLUMNS.
+struct CheckedSection<'a> {
+    bytes: &'a [u8],
+    tag: u16,
+}
+
+impl<'a> CheckedSection<'a> {
+    fn typed<T: FlatPod>(self) -> Result<ZeroCopySlice<'a, T>, ZeroCopyError> {
+        if self.tag != T::TAG {
+            return Err(ColumnType);
+        }
+        Ok(ZeroCopySlice { bytes: self.bytes, kind: PhantomData })
+    }
+}
+
 impl<'a> FlatSectionDir<'a> {
     pub fn from_bytes(bytes: &'a [u8], magic: [u8; 8]) -> Result<Self, ZeroCopyError> {
+        Self::scan(bytes, magic, &mut [])
+    }
+
+    fn scan(
+        bytes: &'a [u8],
+        magic: [u8; 8],
+        columns: &mut [Option<CheckedSection<'a>>],
+    ) -> Result<Self, ZeroCopyError> {
         let (prefix, rest) = bytes.split_first_chunk::<8>().ok_or(Truncated)?;
         if prefix != &magic {
             return Err(BadMagic);
@@ -346,7 +372,7 @@ impl<'a> FlatSectionDir<'a> {
         let header_end = end_of(HEADER, count, ENTRY)?;
         let entries = bytes.get(HEADER..header_end).ok_or(Truncated)?.as_chunks::<ENTRY>().0;
         let mut next = header_end;
-        for record in entries {
+        for (index, record) in entries.iter().enumerate() {
             let (offset, len, width, tag) = entry(record)?;
             if !offset.is_multiple_of(ALIGN) {
                 return Err(UnalignedSection);
@@ -361,6 +387,9 @@ impl<'a> FlatSectionDir<'a> {
             next = align_up(end, ALIGN)?;
             if bytes.get(end..next).ok_or(Truncated)?.iter().any(|&b| b != 0) {
                 return Err(BadPadding);
+            }
+            if let Some(slot) = columns.get_mut(index) {
+                *slot = Some(CheckedSection { bytes: bytes.get(offset..end).ok_or(Truncated)?, tag });
             }
         }
         if next != bytes.len() {
@@ -403,8 +432,10 @@ impl<'a> FlatSectionWriter<'a> {
         if header_end > bytes.len() {
             return Err(Truncated);
         }
+        // Invalidate even a reused image until every entry and payload is complete.
+        // The enclosing extent still owns durable publication and authentication.
+        bytes[8..10].fill(0);
         bytes[..8].copy_from_slice(&magic);
-        bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
         bytes[10..12].copy_from_slice(&ENDIAN.to_le_bytes());
         bytes[12..16].copy_from_slice(&n.to_le_bytes());
         Ok(Self { bytes, next: header_end, index: 0, count: n })
@@ -442,6 +473,7 @@ impl<'a> FlatSectionWriter<'a> {
         if self.index != self.count {
             return Err(SectionCount);
         }
+        self.bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
         Ok(&self.bytes[..self.next])
     }
 }
@@ -588,5 +620,10 @@ mod tests {
         let table = must_ok(Table::from_bytes(must_ok(w.finish(), "finish table"), MAGIC), "from_bytes");
         assert!(table.is_empty());
         assert_eq!(table.lookup(&0), None);
+        // The old second entry still describes a valid empty column.
+        let mut w = must_ok(FlatSectionWriter::new(&mut bytes, MAGIC, 2), "reuse");
+        must_ok(w.push::<u32>(&[]), "replace first section");
+        assert_eq!(w.finish(), Err(SectionCount));
+        assert_eq!(Table::from_bytes(&bytes, MAGIC).err(), Some(UnsupportedVersion));
     }
 }

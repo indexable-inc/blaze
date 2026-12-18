@@ -9,6 +9,7 @@ use crate::{Errno, Fd, Path, Timespec};
 /// [`close`] is the form that reports it.
 #[derive(Debug)]
 #[repr(transparent)]
+#[must_use = "dropping the owner closes the descriptor"]
 pub struct OwnedFd(i32);
 
 impl OwnedFd {
@@ -34,6 +35,7 @@ impl OwnedFd {
     /// The descriptor's number, no longer owned: nothing closes it.
     #[blaze::noalloc]
     #[blaze::nopanic]
+    #[must_use = "the caller now owns the single close obligation"]
     pub fn into_raw(self) -> i32 {
         let raw = self.0;
         core::mem::forget(self);
