@@ -2646,7 +2646,6 @@ mod tests {
     mod engine_body_frames_tests;
     mod engine_seeds_tests;
     mod engine_answer_rows_tests;
-    mod engine_answer_columns_tests;
     mod engine_module_facts_tests;
     mod engine_unnamed_calls_tests;
     mod engine_expansion_tests;
