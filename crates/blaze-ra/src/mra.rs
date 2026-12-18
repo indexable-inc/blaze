@@ -1934,6 +1934,22 @@ fn compute_sparse_vreg_liveness_with<'a>(
         }
     }
 
+    // Direct def-to-use edges need no transpose. Reuse the finished use
+    // offsets for the all-empty range rows, including the terminal offset.
+    if pass_blocks.is_empty() {
+        let mut pass_through_off = use_off;
+        pass_through_off.as_mut_slice().fill(0);
+        let (def_lo_off, def_lo_vregs) = build_u32_csr(n_blocks, def_and_live_out_pairs.as_slice(), alloc)?;
+        return Ok(SparseVRegLiveness {
+            forced_spill,
+            def_lo_off,
+            def_lo_vregs,
+            pass_through_off,
+            pass_through_ranges: pass_blocks,
+            vreg_crosses_hot,
+        });
+    }
+
     // Bucket by block, then transpose in linearization order. Stable CSR insertion
     // gives each global a sorted row without comparison sorting its segments.
     let (by_block, globals) = build_u32_csr(n_blocks, pass_blocks.as_slice(), alloc)?;
@@ -3049,6 +3065,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             *rank = 0;
         }
         for &root in func.block_order.iter() {
+            if slice_at(block_ord_pos, to_idx(root.0), NONE_U32) != 0 {
+                continue;
+            }
             stack.push(balloc, (root, false));
             while let Some((block, leaving)) = stack.pop() {
                 let rank = block_ord_pos.get_mut(to_idx(block.0)).ok_or(MRaError::FunctionTooLarge)?;
@@ -3064,14 +3083,15 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 stack.push(balloc, (block, true));
                 for &succ in func.block_succs(block).iter().rev() {
                     // An edge to a completed sibling in a diamond is not a loop.
-                    if slice_at(block_ord_pos, to_idx(succ.0), NONE_U32) == 1 {
+                    let state = *block_ord_pos.get(to_idx(succ.0)).ok_or(MRaError::FunctionTooLarge)?;
+                    if state == 1 {
                         block_flags.get_mut(to_idx(block.0)).ok_or(MRaError::FunctionTooLarge)?.set(BlockRaFlags::HAS_BACKEDGE);
                         if block_raw_weight(opts.block_weights, block) > COLD_EXIT_WEIGHT_MAX
                             && block_raw_weight(opts.block_weights, succ) >= HOT_BLOCK_WEIGHT_MIN
                         {
                             block_flags.get_mut(to_idx(block.0)).ok_or(MRaError::FunctionTooLarge)?.set(BlockRaFlags::HOT_BACKEDGE);
                         }
-                    } else {
+                    } else if state == 0 {
                         stack.push(balloc, (succ, false));
                     }
                 }

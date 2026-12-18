@@ -404,16 +404,24 @@ pub fn plan_module_abi<'a>(
         if !csr_valid {
             break;
         }
-        let edge_start = adj.len();
+        // Until the prefix sum, rev_offsets[1..] is free for caller stamps.
+        // First occurrence order suffices: pinning only compares SCC IDs.
         for &callee in input.direct_callees {
             if callee >= n {
                 continue;
             }
+            let Some(stamp) = rev_offsets.get_mut(callee + 1) else { continue };
+            if *stamp == caller_idx + 1 {
+                continue;
+            }
+            *stamp = caller_idx + 1;
             if let Ok(callee_u32) = u32::try_from(callee) {
                 with alloc = alloc { adj.push(callee_u32); };
+                if let Some(cnt) = rev_cursor.get_mut(callee) {
+                    *cnt += 1;
+                }
             }
         }
-        dedup_sorted_tail(&mut adj, edge_start);
         let Ok(next_off) = u32::try_from(adj.len()) else {
             // Discard the partial graph before computing reverse caller lists.
             adj_offsets.fill(0);
@@ -421,12 +429,6 @@ pub fn plan_module_abi<'a>(
             csr_valid = false;
             break;
         };
-        for &callee_u32 in adj.get(edge_start..).unwrap_or(&[]) {
-            let Ok(cidx) = usize::try_from(callee_u32) else { continue };
-            if let Some(cnt) = rev_cursor.get_mut(cidx) {
-                *cnt += 1;
-            }
-        }
         if let Some(slot) = adj_offsets.get_mut(caller_idx + 1) {
             *slot = next_off;
         }
@@ -466,7 +468,7 @@ pub fn plan_module_abi<'a>(
     }
 
     // Compute Tarjan SCC ID per function (deterministic reverse topological order).
-    let complete = csr_valid && {
+    let complete = csr_valid && opts.enable_scc_pinning && total_edges != 0 && {
         let sccs = LinearGuard::new(
             tarjan_sccs(n, adj_offsets, &adj, alloc),
             |order| order.drop_with(alloc),
@@ -474,16 +476,10 @@ pub fn plan_module_abi<'a>(
         assign_scc_ids(&sccs, fn_scc)
     };
     drop(adj);
-    if !complete {
-        // No proven cycles or call chains. Isolate every function and disable pinning.
-        for (node, id) in fn_scc.iter_mut().enumerate() {
-            *id = node;
-        }
-    }
 
     // Phase 3: Rule 5 — Global SCC / call-chain pass-through pointer pinning.
     let mut stats = ZeroAbiStats::default();
-    if complete && opts.enable_scc_pinning {
+    if complete {
         stats.pinned_scc_params = compute_scc_pinned_params(fns, fn_scc, &mut plans, alloc);
     }
 
@@ -492,6 +488,9 @@ pub fn plan_module_abi<'a>(
         let rev_start = rev_offsets.get(callee).copied().unwrap_or(0);
         let rev_end = rev_offsets.get(callee + 1).copied().unwrap_or(rev_start);
         let callers = rev_adj.get(rev_start..rev_end).unwrap_or(&[]);
+        if callers.is_empty() {
+            continue;
+        }
         let (gpr_order, avoided_gpr) = compute_gpr_avoidance_order(fns, callers);
         let (fp_order, avoided_fp) = compute_fp_avoidance_order(fns, callers);
         stats.avoided_clobber_regs += avoided_gpr + avoided_fp;
@@ -507,15 +506,15 @@ pub fn plan_module_abi<'a>(
             plan.conv = CallConvKind::PinnedScc;
         }
 
-        let (gpr_args, fp_args) = count_sig_arg_classes(input.view);
-        let has_internal_caller =
-            rev_offsets.get(idx + 1).copied().unwrap_or(0) > rev_offsets.get(idx).copied().unwrap_or(0);
         match plan.conv {
             CallConvKind::CAbi => {}
             CallConvKind::InternalFast | CallConvKind::PinnedScc => {
                 stats.internal_fast_fns += 1;
-                if has_internal_caller && is_internal_fast_eligible(input, gpr_args, fp_args) {
-                    stats.wide_arg_fast_fns += 1;
+                if rev_offsets.get(idx + 1).copied().unwrap_or(0) > rev_offsets.get(idx).copied().unwrap_or(0) {
+                    let (gpr_args, fp_args) = count_sig_arg_classes(input.view);
+                    if is_internal_fast_eligible(input, gpr_args, fp_args) {
+                        stats.wide_arg_fast_fns += 1;
+                    }
                 }
             }
             CallConvKind::ColdPreserveAll => {
@@ -558,28 +557,6 @@ fn assign_scc_ids(sccs: &SccOrder, ids: &mut [usize]) -> bool {
         }
     }
     visited == ids.len()
-}
-
-/// Deduplicates `adj[edge_start..]` in ascending order in place.
-fn dedup_sorted_tail(adj: &mut cap::Vec<u32>, edge_start: usize) {
-    if let Some(slice) = adj.get_mut(edge_start..) {
-        slice.sort_unstable();
-    }
-    let mut write = edge_start;
-    let mut prev: Option<u32> = None;
-    for read in edge_start..adj.len() {
-        let Some(&val) = adj.get(read) else {
-            break;
-        };
-        if prev != Some(val) {
-            if let Some(dst) = adj.get_mut(write) {
-                *dst = val;
-            }
-            write += 1;
-            prev = Some(val);
-        }
-    }
-    adj.truncate(write);
 }
 
 /// Returns `true` when `view` can soundly use `CallConvKind::ColdPreserveAll` without breaking
@@ -791,16 +768,6 @@ const fn align_up(off: u32, align: u32) -> u32 {
     off.saturating_add(mask) & !mask
 }
 
-/// Looks up whether `param_index` is pinned to a fixed GPR.
-fn find_pinned_reg(pinned: &[PinnedReg], param_index: u16) -> Option<u8> {
-    for entry in pinned {
-        if entry.param_index == param_index {
-            return Some(entry.reg);
-        }
-    }
-    None
-}
-
 /// Allocate an entire argument or exhaust the bank. Standard AAPCS64
 /// aligns pairs to even registers, while Apple and InternalFast pack them.
 pub(super) fn take_arg_gpr(
@@ -832,7 +799,9 @@ fn assign_slots(
     max_fast_ret: u8,
 ) -> (usize, usize) using alloc: Alloc<'_> {
     let conv = plan.conv;
-    let pinned = &plan.pinned_globals;
+    // Pinning emits unique entries sorted by parameter index.
+    let mut pinned = plan.pinned_globals.iter();
+    let mut next_pin = pinned.next();
     let (params, rets) = sig_slices(view, view.head.sig);
 
     // Cold calls use C argument locations and the selector's full return banks.
@@ -854,9 +823,6 @@ fn assign_slots(
             (max_fast_gpr, max_fast_fp, max_fast_ret, max_fast_ret)
         }
     };
-
-    // Baseline AAPCS64 stack-arg count for exact `stack_args_eliminated` accounting.
-    let c_abi_stack_args = count_c_abi_stack_args(params);
 
     // Check if an explicit `ParamKind::Sret` parameter can be promoted to multi-register returns.
     let promoted_sret_words = if fast && rets.is_empty() {
@@ -883,9 +849,12 @@ fn assign_slots(
             continue;
         }
 
-        if let Some(pinned_reg) = u16::try_from(p_idx).ok().and_then(|p| find_pinned_reg(pinned, p)) {
-            param_slots.push(ArgSlot::Gpr(pinned_reg));
-            continue;
+        if let Some(pin) = next_pin {
+            if usize::from(pin.param_index) == p_idx {
+                param_slots.push(ArgSlot::Gpr(pin.reg));
+                next_pin = pinned.next();
+                continue;
+            }
         }
 
         let ty = Ty(param.ty);
@@ -917,10 +886,11 @@ fn assign_slots(
         }
     }
 
-    let stack_saved = if conv == CallConvKind::CAbi {
+    // ColdPreserveAll uses the same argument locations as the C ABI.
+    let stack_saved = if !fast {
         0
     } else {
-        c_abi_stack_args.saturating_sub(custom_stack_args)
+        count_c_abi_stack_args(params).saturating_sub(custom_stack_args)
     };
 
     // Assign return slots (expanding compound return types into their scalar/vector members).

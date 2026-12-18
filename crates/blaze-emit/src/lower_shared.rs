@@ -8,8 +8,7 @@ use crate::opt::enc_x64::{self as x64, Cc, R10, RAX, RDX};
 use crate::opt::mfunc::{FpAluOp, MFunc, MInstFlags, MOp, MReg, VReg, VRegClass, VecAluOp};
 use crate::opt::misel::{
     SplatKind, conversion_vector_kind, emit_materialize_int_const, emit_narrow_mask_raw,
-    emit_scalar_rotate_var_raw, emit_vec_extract_raw, materialize_vec16_bytes_raw, push_vec_alu,
-    quiet_numeric_operand,
+    emit_scalar_rotate_var_raw, emit_vec_extract_raw, push_vec_alu, quiet_numeric_operand,
 };
 use crate::opt::x86_64::patch_here;
 use crate::scalar::u8_of;
@@ -208,11 +207,15 @@ fn emit_vec_alu_raw(
                 return Err("invalid vector shift lane size");
             }
             // NEON reads a signed byte. LIR reduces counts modulo the lane width first.
-            let mut bytes = [0; 16];
-            for byte in bytes.iter_mut().step_by(1usize << elem_size) {
-                *byte = (8u8 << elem_size) - 1;
+            let mask = mfunc.alloc_vreg(VRegClass::Vec128);
+            let lane_mask = (8u8 << elem_size) - 1;
+            if elem_size == 0 {
+                let mov = VecAluOp::MoviImm { imm8: lane_mask };
+                push_vec_alu(mfunc, mask, mov, MReg::vec(0), None, 0);
+            } else {
+                let scalar = emit_materialize_int_const(mfunc, u64::from(lane_mask), elem_size == 3);
+                push_vec_alu(mfunc, mask, VecAluOp::DupGen, MReg::V(scalar), None, elem_size);
             }
-            let mask = materialize_vec16_bytes_raw(mfunc, bytes);
             let counts = mfunc.alloc_vreg(VRegClass::Vec128);
             push_vec_alu(mfunc, counts, VecAluOp::And, count, Some(MReg::V(mask)), 0);
             rm = Some(if matches!(op, Op::Lshr | Op::Ashr) {

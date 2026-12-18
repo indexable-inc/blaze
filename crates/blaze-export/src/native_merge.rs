@@ -561,21 +561,20 @@ fn resolve_direct(
     add_underscore: bool,
 ) -> Result<Vec<(u32, u64)>, MergeError> using alloc: Alloc<'_> {
     let mut direct = LinearGuard::new(Vec::new(), |v| v.free());
-    let mut mangled = LinearGuard::new(Vec::new(), |v| v.free());
     for (k, import) in laid.imports.iter().enumerate() {
-        let needle: &[u8] = if add_underscore {
-            if let Some(rest) = import.name.as_bytes().strip_prefix(&[blaze_native::resolve::VERBATIM]) {
-                rest
-            } else {
-                mangled.clear();
-                mangled.try_push(b'_').map_err(|e| MergeError::Alloc(e.why))?;
-                mangled.try_extend_from_slice(import.name.as_bytes()).map_err(MergeError::Alloc)?;
-                mangled.as_slice()
-            }
+        let raw = import.name.as_bytes();
+        let verbatim = raw.strip_prefix(&[blaze_native::resolve::VERBATIM]);
+        let found = if add_underscore && verbatim.is_none() {
+            // Compare against the virtual Mach-O prefix without copying the name.
+            image.exports.binary_search_by(|&(name, _)| match name.split_first() {
+                Some((&first, tail)) => first.cmp(&b'_').then_with(|| tail.cmp(raw)),
+                None => core::cmp::Ordering::Less,
+            })
         } else {
-            import.name.as_bytes().strip_prefix(&[blaze_native::resolve::VERBATIM]).unwrap_or(import.name.as_bytes())
+            let needle = verbatim.unwrap_or(raw);
+            image.exports.binary_search_by(|&(name, _)| name.cmp(needle))
         };
-        if let Ok(i) = image.exports.binary_search_by(|&(name, _)| name.cmp(needle)) {
+        if let Ok(i) = found {
             let export = image.exports.get(i).ok_or(MergeError::Shape {
                 what: "missing native export row", at: u64_of_usize(i, "a native export row")?,
             })?;

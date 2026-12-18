@@ -548,6 +548,16 @@ impl<'a, 'r> Plan<'a, 'r> {
         self.rows.reserve(kept_count);
         self.by_test.reserve(kept_count);
         for (one, asked_dispatch) in asked {
+            let selected = self.lets_through(&one);
+            let candidate = candidates.get(&one.test).copied();
+            // A filtered test only needs its head when a moved ask might
+            // unsettle a previous pass.
+            if !selected {
+                self.filtered = self.filtered.saturating_add(1);
+                if candidate.is_none() {
+                    continue;
+                }
+            }
             let (head, kept_dispatch) = match kept.binary_search_by(|row| split(row).0.test.cmp(&one.test)) {
                 Ok(row) => {
                     let (record, dispatch) = split(kept.get(row).ok_or(PlanError::HeadOrder { row })?);
@@ -555,15 +565,13 @@ impl<'a, 'r> Plan<'a, 'r> {
                 }
                 Err(_) => (None, None),
             };
-            let candidate = candidates.get(&one.test).copied();
             // A kept pass of a test not decided here, whose asks moved, is unsettled so the head
             // stays valid at the new state.
             let unsettle = matches!((head, candidate), (Some(Kept { last: Last::Passed { .. }, .. }), Some(_)));
             let head = head.filter(|_| !matches!(
                 (asked_dispatch, kept_dispatch), (Some(a), Some(b)) if a != b
             ));
-            if !self.lets_through(&one) {
-                self.filtered = self.filtered.saturating_add(1);
+            if !selected {
                 if unsettle {
                     out.extend([Effect::Unsettle { test: one.test }]);
                 }

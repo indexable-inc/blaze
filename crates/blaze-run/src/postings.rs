@@ -101,9 +101,15 @@ impl core::error::Error for PostingsError {}
 /// The record's bytes for `pairs`, in any order and with repeats: sorted and each once, so equal
 /// sets give equal bytes. The buffer is in `alloc`.
 pub fn encode<'b>(pairs: &[(Ask, TestId)], alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, PostingsError> {
-    let mut rows = with alloc = alloc { GuardedVec::from_slice(pairs) };
-    rows.sort_unstable();
-    rows.dedup();
+    let mut scratch;
+    let rows = if pairs.iter().zip(pairs.iter().skip(1)).all(|(a, b)| a < b) {
+        pairs
+    } else {
+        scratch = with alloc = alloc { GuardedVec::from_slice(pairs) };
+        scratch.sort_unstable();
+        scratch.dedup();
+        scratch.as_slice()
+    };
     let count = u32::try_from(rows.len()).map_err(|_| PostingsError::TooMany { rows: rows.len() })?;
     let len = rows.len().checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
         .filter(|&n| isize::try_from(n).is_ok())

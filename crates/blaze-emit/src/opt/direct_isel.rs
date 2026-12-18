@@ -1507,6 +1507,8 @@ impl<'a> DirectFastIselSink<'a> {
                 start
             }
         };
+        // Every argument needs at least one pair, and i128 needs two.
+        with alloc = self.columns.alloc { out_pairs.reserve(arg_words.len()); }
         for (k, &w) in arg_words.iter().enumerate() {
             let Some(&(ty, lo, hi)) = self.columns.param_vregs.get(start + k) else {
                 self.fail_unsupported(op, inst, "missing parameter registers");

@@ -12109,11 +12109,17 @@ fn plan_osr_loops<'a>(
         if !at(has_back_edge.as_slice(), hdr_b, false) {
             continue;
         }
-        in_loop.as_mut_slice().fill(false);
+        // Keep the queue as the exact set of marked blocks, including on early exits.
+        // Disjoint loops then pay only for their own reachable subgraphs.
+        for &b in work.as_slice() {
+            set(in_loop.as_mut_slice(), b, false);
+        }
         work.0.clear();
         set(in_loop.as_mut_slice(), hdr_b, true);
         with alloc = alloc { work.0.push(hdr_b); }
-        while let Some(b) = work.0.pop() {
+        let mut head = 0usize;
+        while let Some(&b) = work.as_slice().get(head) {
+            head += 1;
             for_each_succ(view, b, |db| {
                 if !at(in_loop.as_slice(), db, true) {
                     set(in_loop.as_mut_slice(), db, true);
@@ -12132,10 +12138,8 @@ fn plan_osr_loops<'a>(
         let hdr_params = view.params(Block(hdr_u32));
         let mut eligible = true;
 
-        for b in 0..n_blocks {
-            if !at(in_loop.as_slice(), b, false) {
-                continue;
-            }
+        // Keys are sorted and deduplicated before assigning cells, independent of BFS order.
+        for &b in work.as_slice() {
             let blk = Block(u32_of(b).unwrap_or(0));
             for inst in view.block(blk) {
                 if view.op(inst) == Op::SlotAddr {

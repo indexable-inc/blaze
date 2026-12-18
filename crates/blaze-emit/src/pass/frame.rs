@@ -493,8 +493,9 @@ pub(crate) fn layout_cells<'a>(
     }
 
     // 4. Counting-sort all valued instructions by ascending `lo` in O(N).
-    let mut bucket_head = with alloc = scratch { filled(n, NONE) };
-    let mut bucket_next = with alloc = scratch { filled(n, NONE) };
+    // Block ownership is dead. Each start is read once before its slot becomes a link.
+    let mut bucket_head = block_of;
+    bucket_head.as_mut_slice().fill(NONE);
     // Iterate in reverse so each bucket list comes out in ascending `v` order (deterministic).
     for v in (0..n).rev() {
         if class.as_slice().get(v).copied() == Some(CellClass::None) {
@@ -502,12 +503,13 @@ pub(crate) fn layout_cells<'a>(
         }
         let start = idx(get_u32(lo.as_slice(), v));
         let prev = get_u32(bucket_head.as_slice(), start);
-        set_u32(bucket_next.as_mut_slice(), v, prev);
+        set_u32(lo.as_mut_slice(), v, prev);
         set_u32(bucket_head.as_mut_slice(), start, u32_of(v));
     }
+    let bucket_next = lo;
 
     // 5. Linear scan with binary min-heap on `hi` and O(1) per-class free lists.
-    let mut assigned = with alloc = scratch { filled(n, NONE) };
+    // cell_at holds class-local slots until step 6 converts them to byte offsets in place.
     let mut active = with alloc = scratch { super::scratch_vec(cap::Vec::<ActiveCell>::new()) };
     let mut free_w8 = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
     let mut free_w16 = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
@@ -531,7 +533,7 @@ pub(crate) fn layout_cells<'a>(
                 let Some(done) = heap_pop(&mut active.0) else { break };
                 let v = idx(done.value);
                 let bounds = EmitError::Record { why: "active cell outside the value table" };
-                let slot = *assigned.as_slice().get(v).ok_or(bounds)?;
+                let slot = *cell_at.as_slice().get(v).ok_or(bounds)?;
                 match *class.as_slice().get(v).ok_or(bounds)? {
                     CellClass::W8 => free_w8.0.push(slot),
                     CellClass::W16 => free_w16.0.push(slot),
@@ -577,7 +579,7 @@ pub(crate) fn layout_cells<'a>(
                 }),
                 CellClass::None => continue,
             };
-            set_u32(assigned.as_mut_slice(), v, slot);
+            set_u32(cell_at.as_mut_slice(), v, slot);
             with alloc = scratch {
                 heap_push(&mut active.0, ActiveCell { hi: get_u32(hi.as_slice(), v), value });
             }
@@ -597,7 +599,7 @@ pub(crate) fn layout_cells<'a>(
     }
 
     for v in 0..n {
-        let slot = get_u32(assigned.as_slice(), v);
+        let slot = get_u32(cell_at.as_slice(), v);
         match class.as_slice().get(v).copied().unwrap_or(CellClass::None) {
             CellClass::None => {}
             CellClass::W8 => {

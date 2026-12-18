@@ -259,7 +259,15 @@ impl<'a> Promote<'a> {
             what: "invalid promotion cluster for batch size",
             value: Cast::<usize, u64>::widen(self.ready.len()),
         };
-        let order = with alloc = self.edges.1 { self.order().ok_or(invalid)? };
+        let batch;
+        let order: &[usize] = match self.ready.len() {
+            0 => return Ok(()),
+            1 => &[0],
+            _ => {
+                batch = with alloc = self.edges.1 { self.order().ok_or(invalid)? };
+                batch.as_slice()
+            }
+        };
         // Offsets first, committed only once the whole batch fits.
         let mut next = self.next;
         let mut laid = GuardedVec::with_capacity_in(order.len(), self.edges.1);
@@ -290,10 +298,6 @@ impl<'a> Promote<'a> {
     /// The ready batch's order, as indices into `ready` (see the module's documentation).
     fn order(&self) -> Option<GuardedVec<'a, usize>> using alloc: Alloc<'a> {
         let count = self.ready.len();
-        // The batch's slots, sorted: an edge's caller is found in the batch by a search.
-        let mut by_slot = LinearGuard::new(Vec::with_capacity(count), |v: Vec<(SlotId, usize)>| v.drop_with(alloc));
-        by_slot.extend_from_iter(self.ready.iter().enumerate().map(|(at, it)| (it.slot, at)));
-        by_slot.sort_unstable();
         // The head stays at its leader's original index. Keep each cluster's
         // density with its tail so sorting never dereferences a table index.
         #[derive(Clone, Copy)]
@@ -312,6 +316,19 @@ impl<'a> Promote<'a> {
             let weight = self.samples(record.slot)?;
             clusters.push(Cluster { head: at, tail: at, slot: record.slot, weight, bytes: record.len });
         }
+        // Without sampled calls each cluster stays a singleton.
+        if self.edges.0.is_empty() {
+            clusters.sort_unstable_by(densest_first);
+            let mut order = GuardedVec::with_capacity(count);
+            for cluster in clusters.iter() {
+                order.push(cluster.head);
+            }
+            return Some(order);
+        }
+        // The batch's slots, sorted: an edge's caller is found in the batch by a search.
+        let mut by_slot = LinearGuard::new(Vec::with_capacity(count), |v: Vec<(SlotId, usize)>| v.drop_with(alloc));
+        by_slot.extend_from_iter(self.ready.iter().enumerate().map(|(at, it)| (it.slot, at)));
+        by_slot.sort_unstable();
         let mut nodes = GuardedVec::from_slice(clusters.as_slice());
         nodes.sort_unstable_by(densest_first);
         let mut leader = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));

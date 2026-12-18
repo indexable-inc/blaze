@@ -280,12 +280,29 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         return Err(shape("TLS relocations with no TLS template", tls_at));
     }
 
-    // The relocations.
+    // Validate the dynamic symbol range and table size before allocating.
     let n_imports = image.imports.len();
     let first_export = add(usize_to_u64(n_imports), 1)?;
     let symoffset = u32::try_from(first_export).map_err(|cause| SoError::Integer {
         what: "the first exported symbol index in 32 bits", len: first_export, at: None, cause,
     })?;
+    let n_exports = image.exports.len();
+    if n_exports == 0 {
+        return Err(shape("an image that exports nothing (the descriptor is always exported)", data.at));
+    }
+    let n_exports32 = u32::try_from(n_exports).map_err(|cause| SoError::Integer {
+        what: "the export count in 32 bits", len: usize_to_u64(n_exports), at: None, cause,
+    })?;
+    let last_symbol = add(usize_to_u64(n_imports), u64::from(n_exports32))?;
+    let last_symbol = u32::try_from(last_symbol).map_err(|cause| SoError::Integer {
+        what: "the last exported symbol index in 32 bits", len: last_symbol, at: None, cause,
+    })?;
+    let symbol_count = add(u64::from(last_symbol), 1)?;
+    let symbol_bytes = symbol_count.checked_mul(SYM)
+        .ok_or(SoError::TooLarge { what: ".dynsym entries", len: symbol_count })?;
+    let symbol_capacity = index_of(symbol_bytes)?;
+
+    // The relocations.
     let mut relative = LinearGuard::new(Vec::<Rela>::new(), move |v| v.drop_with(alloc));
     let mut other = LinearGuard::new(Vec::<Rela>::new(), move |v| v.drop_with(alloc));
     let mut launcher_cells = LinearGuard::new(Vec::<u64>::new(), move |v| v.drop_with(alloc));
@@ -349,7 +366,10 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         })?;
         other.push(Rela { at, info: kind, addend });
     }
-    other.sort_unstable_by_key(|r| (r.at, r.info));
+    // Imports are a subsequence of the strictly address-ordered fixups.
+    if !image.tls.is_empty() {
+        other.sort_unstable_by_key(|r| (r.at, r.info));
+    }
     for (prior, next) in other.iter().zip(other.iter().skip(1)) {
         let width = if prior.info == rel_tlsdesc { 16 } else { 8 };
         if add(prior.at, width)? > next.at {
@@ -414,34 +434,48 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     for n in needed.iter() {
         needed_at.push(intern(&mut dynstr, n.as_bytes())?);
     }
-    let mut dynsym = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    let mut dynsym = LinearGuard::new(Vec::<u8>::try_with_capacity(symbol_capacity)
+        .map_err(SoError::Alloc)?, move |v| v.drop_with(alloc));
     dynsym.try_resize(index_of(SYM)?, 0).map_err(SoError::Alloc)?;
     for import in image.imports.iter() {
         let name = intern(&mut dynstr, import.name)?;
         let bind = if import.weak { STB_WEAK } else { STB_GLOBAL };
         sym(&mut dynsym, name, (bind << 4) | STT_NOTYPE, 0, 0);
     }
-    let n_exports = image.exports.len();
-    if n_exports == 0 {
-        return Err(shape("an image that exports nothing (the descriptor is always exported)", data.at));
-    }
-    let n_exports32 = u32::try_from(n_exports).map_err(|cause| SoError::Integer {
-        what: "the export count in 32 bits", len: usize_to_u64(n_exports), at: None, cause,
-    })?;
-    let last_symbol = add(usize_to_u64(n_imports), u64::from(n_exports32))?;
-    let last_symbol = u32::try_from(last_symbol).map_err(|cause| SoError::Integer {
-        what: "the last exported symbol index in 32 bits", len: last_symbol, at: None, cause,
-    })?;
     let nbuckets = (n_exports32 / 4).max(1);
     let mask_words = (n_exports32 / 8 + u32::from(n_exports32 % 8 != 0)).next_power_of_two();
-    // (bucket, index in `image.exports`, hash): the hashed symbols' order.
-    let mut order = LinearGuard::new(Vec::<(u32, usize, u32)>::try_with_capacity(n_exports).map_err(SoError::Alloc)?, move |v| v.drop_with(alloc));
-    for (k, &(name, _)) in image.exports.iter().enumerate() {
+    // Stable counting sort by bucket. Forward insertion preserves the original
+    // export index as the tie-breaker, even when two full hashes collide.
+    let mut buckets = LinearGuard::new(Vec::<u32>::try_from_elem(0, index_of(u64::from(nbuckets))?)
+        .map_err(SoError::Alloc)?, move |v| v.drop_with(alloc));
+    let mut chains = LinearGuard::new(Vec::<u32>::try_with_capacity(n_exports).map_err(SoError::Alloc)?, move |v| v.drop_with(alloc));
+    for &(name, _) in image.exports.iter() {
         let h = gnu_hash(name);
-        order.push((h % nbuckets, k, h));
+        chains.push(h);
+        let b = u64::from(h % nbuckets);
+        let count = buckets.get_mut(index_of(b)?).ok_or(shape("GNU hash bucket", b))?;
+        *count += 1;
     }
-    order.sort_unstable();
-    for &(_, k, _) in order.iter() {
+    let mut start = 0u32;
+    for count in buckets.iter_mut() {
+        let len = *count;
+        *count = start;
+        start += len;
+    }
+    let mut order = LinearGuard::new(Vec::<(u32, u32, u32)>::try_from_elem((0, 0, 0), n_exports)
+        .map_err(SoError::Alloc)?, move |v| v.drop_with(alloc));
+    for (k, &h) in (0..n_exports32).zip(chains.iter()) {
+        let b = h % nbuckets;
+        let cursor = buckets.get_mut(index_of(u64::from(b))?).ok_or(shape("GNU hash bucket", u64::from(b)))?;
+        let slot = u64::from(*cursor);
+        *order.get_mut(index_of(slot)?).ok_or(shape("GNU hash slot", slot))? = (b, k, h);
+        *cursor += 1;
+    }
+    // Reuse the histogram and cached hash storage for the on-disk tables.
+    buckets.as_mut_slice().fill(0);
+    chains.clear();
+    for &(_, index, _) in order.iter() {
+        let k = index_of(u64::from(index))?;
         let (name, at) = *image.exports.get(k).ok_or(shape("ELF export index", usize_to_u64(k)))?;
         let found = sections.iter().position(|(region, s)| region.is_some() && at.checked_sub(s.addr).map_or(false, |d| d < s.size));
         let found = found.or_else(|| sections.iter().position(|(region, s)| region.is_some() && at.checked_sub(s.addr) == Some(s.size)));
@@ -464,9 +498,6 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     // `.gnu.hash`: header, bloom words, buckets, chains (glibc's `_dl_setup_hash` reads it so).
     let mut bloom = LinearGuard::new(Vec::<u64>::new(), move |v| v.drop_with(alloc));
     bloom.try_resize(index_of(u64::from(mask_words))?, 0).map_err(SoError::Alloc)?;
-    let mut buckets = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
-    buckets.try_resize(index_of(u64::from(nbuckets))?, 0).map_err(SoError::Alloc)?;
-    let mut chains = LinearGuard::new(Vec::<u32>::try_with_capacity(n_exports).map_err(SoError::Alloc)?, move |v| v.drop_with(alloc));
     let mut symbols = order.iter().zip(symoffset..=last_symbol).peekable();
     while let Some((&(b, _, h), index)) = symbols.next() {
         let word = u64::from((h / 64) % mask_words);
@@ -479,30 +510,18 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         let last_in_bucket = symbols.peek().map_or(true, |(n, _)| n.0 != b);
         chains.push((h & !1) | u32::from(last_in_bucket));
     }
-    let mut hash = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
-    bytes::u32(&mut hash, nbuckets);
-    bytes::u32(&mut hash, symoffset);
-    bytes::u32(&mut hash, mask_words);
-    bytes::u32(&mut hash, BLOOM_SHIFT);
-    for &w in bloom.iter() {
-        bytes::u64(&mut hash, w);
-    }
-    for &b in buckets.iter() {
-        bytes::u32(&mut hash, b);
-    }
-    for &c in chains.iter() {
-        bytes::u32(&mut hash, c);
-    }
-
-    drop(bloom);
-    drop(buckets);
-    drop(chains);
+    drop(order);
 
     // Load 3 (`.rela.dyn`, `.gnu.hash`, `.dynsym`, `.dynstr`) right after the file bytes, at the
     // next free page of address space with its offset's congruence.
     let n_rela = add(usize_to_u64(relative.len()), usize_to_u64(other.len()))?;
     let rela_size = n_rela.checked_mul(RELA).ok_or(SoError::TooLarge { what: ".rela.dyn entries", len: n_rela })?;
-    let mut meta = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    // Four header words, 64-bit bloom words, then 32-bit buckets and chains.
+    let hash_len = 16 + 8 * u64::from(mask_words) + 4 * (u64::from(nbuckets) + u64::from(n_exports32));
+    let tables_len = add(up(rela_size, 8)?, up(hash_len, 8)?)?;
+    let capacity = add(tables_len, add(symbol_bytes, usize_to_u64(dynstr.len()))?)?;
+    let mut meta = LinearGuard::new(Vec::<u8>::try_with_capacity(index_of(capacity)?)
+        .map_err(SoError::Alloc)?, move |v| v.drop_with(alloc));
     for r in relative.iter().chain(other.iter()) {
         meta.extend_from_slice(&elf::rela(r.at, r.info, u64::from_le_bytes(r.addend.to_le_bytes())));
     }
@@ -511,7 +530,22 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     bytes::pad(&mut meta, 8, invalid,
         SoError::Alloc)?;
     let hash_at = usize_to_u64(meta.len());
-    meta.extend_from_slice(&hash);
+    bytes::u32(&mut meta, nbuckets);
+    bytes::u32(&mut meta, symoffset);
+    bytes::u32(&mut meta, mask_words);
+    bytes::u32(&mut meta, BLOOM_SHIFT);
+    for &w in bloom.iter() {
+        bytes::u64(&mut meta, w);
+    }
+    for &b in buckets.iter() {
+        bytes::u32(&mut meta, b);
+    }
+    for &c in chains.iter() {
+        bytes::u32(&mut meta, c);
+    }
+    drop(bloom);
+    drop(buckets);
+    drop(chains);
     let invalid = shape("ELF metadata alignment", usize_to_u64(meta.len()));
     bytes::pad(&mut meta, 8, invalid,
         SoError::Alloc)?;
@@ -556,7 +590,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     // The tables' sections, then `.shstrtab` and the section headers after everything loaded.
     let tables: [(&str, u32, u64, u64, u64, u64, u32, u32, u64, u64); 5] = [
         (".rela.dyn", SHT_RELA, SHF_ALLOC, meta_vaddr, meta_off, rela_len, dynsym_index, 0, 8, RELA),
-        (".gnu.hash", SHT_GNU_HASH, SHF_ALLOC, hash_addr, add(meta_off, hash_at)?, usize_to_u64(hash.len()), dynsym_index, 0, 8, 0),
+        (".gnu.hash", SHT_GNU_HASH, SHF_ALLOC, hash_addr, add(meta_off, hash_at)?, hash_len, dynsym_index, 0, 8, 0),
         // `sh_info`: the first non-local symbol, after the null one.
         (".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsym_addr, add(meta_off, dynsym_at)?, usize_to_u64(dynsym.len()), dynstr_index, 1, 8, SYM),
         (".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr_addr, add(meta_off, dynstr_at)?, usize_to_u64(dynstr.len()), 0, 0, 1, 0),

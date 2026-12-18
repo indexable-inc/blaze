@@ -605,12 +605,14 @@ fn cap_pressure(
 
 fn interference<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     heads: &[u32], events: &[Event], loc: &[AllocLoc], out: &mut Vec<Edge<()>>, planted_any: &mut bool,
+    mut discover: impl FnMut(usize, u32) -> Result<(), MRaError>,
 ) -> Result<(), MRaError> using alloc: Alloc<'_> {
     let mut planted = None;
-    sweep(heads, events, |active, v, _point| {
+    sweep(heads, events, |active, v, point| {
         if slice_at(loc, to_idx(v), AllocLoc::Unassigned) != AllocLoc::Unassigned {
             return Ok(());
         }
+        discover(to_idx(v), point)?;
         active.insert(v)?;
         for &u in active.vertices().iter().take(to_idx(active.len) - 1) {
             let pair = (u.min(v), u.max(v));
@@ -713,11 +715,21 @@ fn hinted_register(
         return None;
     }
     let mut weights = [0u64; 32];
+    let mut best = 0u32;
+    let mut best_weight = 0;
     let mut add = |hw, weight| {
-        if available & reg_bit(hw) != 0 {
+        let bit = reg_bit(hw);
+        if available & bit != 0 {
             // reg_bit returns zero for every index outside this 32-entry bank.
             if let Some(score) = weights.get_mut(usize::from(hw)) {
                 *score = score.saturating_add(weight);
+                // Scores only increase. Keep all ties for the low-register rule.
+                if *score > best_weight {
+                    best = bit;
+                    best_weight = *score;
+                } else if *score != 0 && *score == best_weight {
+                    best |= bit;
+                }
             }
         }
     };
@@ -726,16 +738,6 @@ fn hinted_register(
     for &(u, weight) in affinity_row(copies) {
         if let Some(hw) = reg_hw(slice_at(loc, u, AllocLoc::Unassigned)) {
             add(hw, weight);
-        }
-    }
-    let mut best = 0u32;
-    let mut best_weight = 0;
-    for (hw, weight) in (0u8..32).zip(weights) {
-        if weight > best_weight {
-            best = reg_bit(hw);
-            best_weight = weight;
-        } else if weight != 0 && weight == best_weight {
-            best |= reg_bit(hw);
         }
     }
     let [hw, ..] = best.trailing_zeros().to_le_bytes();
@@ -890,21 +892,17 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
         // earlier interfering definition dominates this definition and
         // is live here, so those neighbors form a clique. Multi-def edge
         // copies are checked explicitly below.
-        for (point, &head) in heads.as_slice().iter().skip(1).step_by(2).enumerate() {
-            let mut next = head;
-            while let Some(event) = events.as_slice().get(to_idx(next)) {
-                let v = to_idx(event.vertex);
-                if *loc.get(v).ok_or(MRaError::FunctionTooLarge)? == AllocLoc::Unassigned {
-                    let m = *meta.get(v).ok_or(MRaError::FunctionTooLarge)?;
-                    let &(start, _) = meta_ranges(ranges, m).first().ok_or(MRaError::FunctionTooLarge)?;
-                    if to_idx(start) == point {
-                        vertices.0.push(v);
-                    }
+        interference::<PLANT_SKIP_CONFLICT_EDGE>(
+            heads.as_slice(), events.as_slice(), loc, &mut edges.0, planted,
+            |v, point| {
+                let m = *meta.get(v).ok_or(MRaError::FunctionTooLarge)?;
+                let &(start, _) = meta_ranges(ranges, m).first().ok_or(MRaError::FunctionTooLarge)?;
+                if start == point {
+                    vertices.0.push(v);
                 }
-                next = event.next_start;
-            }
-        }
-        interference::<PLANT_SKIP_CONFLICT_EDGE>(heads.as_slice(), events.as_slice(), loc, &mut edges.0, planted)?;
+                Ok(())
+            },
+        )?;
     }
     if vertices.is_empty() {
         return Ok(());

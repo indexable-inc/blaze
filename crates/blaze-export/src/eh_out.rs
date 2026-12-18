@@ -315,9 +315,15 @@ struct MemberUnwind<'r> {
     frame: Option<Frame>,
     rows: &'r [UnwindRow],
     code_len: u32,
+    // One bit per landing action, fitting beside the optional frame.
+    actions: u8,
 }
 
 impl<'r> MemberUnwind<'r> {
+    const CLEANUP: u8 = 1;
+    const CATCH: u8 = 2;
+    const TERMINATE: u8 = 4;
+
     fn frame(&self) -> Option<Frame> {
         self.frame
     }
@@ -327,7 +333,7 @@ impl<'r> MemberUnwind<'r> {
     }
 
     fn lands(&self) -> bool {
-        self.rows.iter().any(|r| r.action != Action::Continue)
+        self.actions != 0
     }
 }
 
@@ -618,25 +624,17 @@ impl<'a> SliceWriter<'a> {
 }
 
 fn action_entries(unwind: &MemberUnwind<'_>) -> (u64, u64) {
-    let has = |want: Action| unwind.rows.iter().any(|row| row.action == want);
-    let catch = if has(Action::Catch) { 1 } else { 0 };
-    let terminate = if has(Action::Terminate) { 1 + 2 * catch } else { 0 };
+    let catch = u64::from(unwind.actions & MemberUnwind::CATCH != 0);
+    let terminate = if unwind.actions & MemberUnwind::TERMINATE != 0 { 1 + 2 * catch } else { 0 };
     (catch, terminate)
 }
 
-/// Exact byte length of `blaze_code::eh::lsda_table(unwind, ..)` computed in O(rows) with zero allocation.
+/// Exact byte length of `blaze_code::eh::lsda_table(unwind, ..)` in O(1) from cached actions.
 fn lsda_table_len(unwind: &MemberUnwind<'_>) -> usize {
     let (catch, terminate) = action_entries(unwind);
     let typed = catch != 0 || terminate != 0;
-    let mut table = 0usize;
-    for row in unwind.rows {
-        let entry = match row.action {
-            Action::Catch => catch,
-            Action::Terminate => terminate,
-            Action::Continue | Action::Cleanup => 0,
-        };
-        table += 12 + uleb_len(entry);
-    }
+    // Three u32 fields and one ULEB byte (action index 0, 1 or 3).
+    let table = unwind.rows.len() * 13;
     let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
     let types = if typed { 4 } else { 0 };
     let table_u64 = usize_to_u64(table);
@@ -655,15 +653,7 @@ fn write_lsda_into_slice(unwind: &MemberUnwind<'_>, out: &mut [u8]) -> usize {
     let mut w = SliceWriter::new(out);
     let (catch, terminate) = action_entries(unwind);
     let typed = catch != 0 || terminate != 0;
-    let mut table = 0usize;
-    for row in unwind.rows {
-        let entry = match row.action {
-            Action::Catch => catch,
-            Action::Terminate => terminate,
-            Action::Continue | Action::Cleanup => 0,
-        };
-        table += 12 + uleb_len(entry);
-    }
+    let table = unwind.rows.len() * 13;
     let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
     let types = if typed { 4 } else { 0 };
     let table_u64 = usize_to_u64(table);
@@ -848,9 +838,13 @@ fn tables_par<R: ExportRunner>(
     lsda_splits.push(0);
     let mut except_len = 0usize;
     let mut landing = 0u32;
+    let mut fde_count = 0usize;
     for (k, (&c, &m)) in covered.iter().zip(meta.iter()).enumerate() {
         if m.has_frame != c.unwind.frame().is_some() {
             return Err(ExportError::IncompleteWorker { what: "EH frame metadata" });
+        }
+        if m.has_frame && (m.lands || (!platform.is_windows() && platform != Platform::MacosArm64)) {
+            fde_count += 1;
         }
         let lsda = if m.lands {
             if personality_at.is_none() {
@@ -930,8 +924,11 @@ fn tables_par<R: ExportRunner>(
 
     let cie_len = cie_bytes.len();
     let mut fde_cursor = cie_len;
-    let mut fde_entries = LinearGuard::new(Vec::new(), |v: Vec<(usize, u32, usize)>| v.free()); // (k, CIE back reference, fde_start)
-    let mut fde_splits = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.free());
+    // (k, CIE back reference, fde_start) and one boundary per entry plus the origin.
+    let mut fde_entries = LinearGuard::new(Vec::try_with_capacity(fde_count)
+        .map_err(|cause| ExportError::Allocation { what: "FDE entries", cause })?, |v: Vec<(usize, u32, usize)>| v.free());
+    let mut fde_splits = LinearGuard::new(Vec::try_with_capacity(fde_count.saturating_add(1))
+        .map_err(|cause| ExportError::Allocation { what: "FDE splits", cause })?, |v: Vec<usize>| v.free());
     fde_splits.push(0);
     let mut functions = 0u32;
     for (k, (&m, g)) in meta.iter().zip(given.iter_mut()).enumerate() {
@@ -1499,8 +1496,19 @@ fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow], platform: Platform) 
     let code_len = u32::try_from(m.record.code().len())
         .map_err(|cause| ExportError::Integer { cause, what: "a function's code length", len: crate::par::usize_to_u64(m.record.code().len()) })?;
     let frame = m.record.unwind_frame();
+    // Share action discovery across range validation, LSDA sizing and emission.
+    let mut actions = 0u8;
+    for row in rows {
+        actions |= match row.action {
+            Action::Continue => 0,
+            Action::Cleanup => MemberUnwind::CLEANUP,
+            Action::Catch => MemberUnwind::CATCH,
+            Action::Terminate => MemberUnwind::TERMINATE,
+        };
+    }
+    let unwind = MemberUnwind { frame, rows, code_len, actions };
     // DW_EH_PE_sdata4 also governs the FDE's address_range field.
-    if frame.is_some() && !platform.is_windows() && (platform != Platform::MacosArm64 || rows.iter().any(|row| row.action != Action::Continue)) {
+    if frame.is_some() && !platform.is_windows() && (platform != Platform::MacosArm64 || unwind.lands()) {
         i32::try_from(code_len).map_err(|cause| ExportError::Integer { cause, what: "FDE address range", len: u64::from(code_len) })?;
     }
     match platform {
@@ -1512,7 +1520,7 @@ fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow], platform: Platform) 
         }
         Platform::LinuxArm64 | Platform::MacosArm64 | Platform::WindowsArm64 => unwind::of_rows(frame, rows, code_len),
     }.map_err(|error| ExportError::UnwindRows { symbol: m.symbol, error })?;
-    Ok(MemberUnwind { frame, rows, code_len })
+    Ok(unwind)
 }
 
 /// The bytes the tables of `functions` take at most, measured before layout: every function's
