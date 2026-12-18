@@ -168,6 +168,7 @@
     "H444 Static review. Reviewed #4277 step and evaluation responses through blaze-tool-mcp. The driver forwards the optional edition and releases the response after borrowing it. Partial output and failure diagnostics remain distinct. No source fix or edition regression identified. No direct blaze-std dependency.",
     "H465 Static review. The stdio driver already drains oversized lines and rejects incomplete frames. The core retains strict JSON decoding, preserves valid request IDs on parameter errors and leaves metadata and capability extensions open.",
     "H504 Static review found all affected calls in tests. MCP request handling is unchanged.",
-    "H510 source review of Pre-HC13 blaze-2026.11 production violations 14 -> 0."
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 14 -> 0.",
+    "H594 Static review confirmed blaze-tool-mcp already owns the blaze-mcp binary. The sans-IO protocol library stays unchanged."
   ]
 }

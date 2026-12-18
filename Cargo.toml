@@ -111,6 +111,8 @@ std-allow-rust = [
     "blaze-lir",
     "blaze-manifest",
     "blaze-mem",
+    # Tiny Git-style mux binary: zero-dep std OS exec dispatcher (must not depend on bstd/blaze-std/compiler).
+    "blaze-mux",
     "blaze-new",
     "blaze-own",
     "blaze-pqc",
@@ -490,6 +492,7 @@ blaze-mcp = { path = "crates/blaze-mcp" }
 blaze-mem = { path = "crates/blaze-mem" }
 blaze-memchr = { path = "crates/blaze-memchr" }
 blaze-meter = { path = "crates/blaze-meter" }
+blaze-mux = { path = "crates/blaze-mux" }
 blaze-native = { path = "crates/blaze-native" }
 blaze-native-object = { path = "crates/blaze-native-object" }
 blaze-new = { path = "crates/blaze-new" }

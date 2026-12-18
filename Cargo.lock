@@ -1955,6 +1955,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-mux"
+version = "0.0.0"
+
+[[package]]
 name = "blaze-native"
 version = "0.0.0"
 dependencies = [
