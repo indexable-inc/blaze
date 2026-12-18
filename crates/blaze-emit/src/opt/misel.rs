@@ -57,7 +57,7 @@ use super::layout::{
     BlockLayout, compute_block_layout, compute_block_layout_with_bpg2,
     compute_block_layout_with_pgo, compute_fast_block_layout,
 };
-use super::lir_helpers::{for_each_succ, for_each_use, result_branch};
+use super::lir_helpers::{for_each_use, result_branch};
 use super::mfunc::{
     AddrMode, DEFAULT_RET_LIVE_GPRS, EncodedMFunc, FpAluOp, LocalStubKind, LogicalKind, MBlock,
     MCond, MEncodeError, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MLseOp, MNoteKind, MOp, MReg,
@@ -12052,16 +12052,9 @@ fn match_ext_operand(view: &View<'_>, ci: usize, flags: &[SelInstFlags]) -> Opti
     Some((src, ext))
 }
 
-/// Returns `true` when a LIR value type fits in one 64-bit word under `loop_entry`'s OSR convention.
-#[inline]
-fn is_osr_passable_ty(ty: Ty) -> bool {
-    is_scalar_int_or_ptr(ty) || is_scalar_fp(ty)
-}
-
 /// Identifies OSR-eligible loop headers and allocates 8-byte stack cells for every live value
 /// required at each header, advancing `cursor` and returning `(osr_headers, osr_live_keys,
 /// is_osr_hdr, osr_cell_off)`.
-#[expect(clippy::too_many_arguments, reason = "internal OSR loop planner passes flat slices directly")]
 fn plan_osr_loops<'a>(
     view: &View<'_>,
     reachable_order: &[usize],
@@ -12075,6 +12068,8 @@ fn plan_osr_loops<'a>(
     ScratchVecGuard<'a, bool>,
     ScratchVecGuard<'a, u32>,
 ), TierError> {
+    use blaze_lir::loop_entry::{LoopEntryError, plan_osr_entries};
+
     let n_blocks = view.blocks();
     let n_insts = view.len();
     let mut osr_headers = guard_scratch(cap::Vec::new(), alloc);
@@ -12082,148 +12077,59 @@ fn plan_osr_loops<'a>(
     let mut is_osr_hdr = with alloc = alloc { scratch_vec(cap::Vec::from_elem(false, n_blocks)) };
     let mut osr_cell_off = with alloc = alloc { scratch_vec(cap::Vec::from_elem(NONE_U32, n_insts)) };
 
-    let fn_sig = view.sig(SigId(view.head.sig));
-    if (fn_sig.bits & SigRec::VARIADIC) != 0 || n_blocks <= 1 {
-        return Ok((osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off));
-    }
-
-    let mut has_back_edge = with alloc = alloc { scratch_vec(cap::Vec::from_elem(false, n_blocks)) };
-    for &src_b in reachable_order.iter() {
-        let src_p = at(ord_pos, src_b, NONE_U32);
-        for_each_succ(view, src_b, |db| {
-            let dst_p = at(ord_pos, db, NONE_U32);
-            if db != 0 && src_p != NONE_U32 && dst_p != NONE_U32 && dst_p <= src_p {
-                set(has_back_edge.as_mut_slice(), db, true);
-            }
-        });
-    }
-
-    let mut in_loop = with alloc = alloc { scratch_vec(cap::Vec::from_elem(false, n_blocks)) };
-    let mut work = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(n_blocks.min(128))) };
-    let mut keys = guard_scratch(cap::Vec::new(), alloc);
-    let Some(n_insts_u32) = u32_of(n_insts) else {
-        return Ok((osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off));
+    let too_large = TierError::TooLarge { tier: TIER, what: "osr live map" };
+    let plan_error = |error| {
+        let refused = |inst, what| TierError::Refused { tier: TIER, inst, what };
+        match error {
+            LoopEntryError::TooLarge => too_large,
+            LoopEntryError::Header { .. } => refused(None, "invalid OSR header"),
+            LoopEntryError::EntryReached { .. } => refused(None, "OSR header reaches entry"),
+            LoopEntryError::Unsorted { .. } => refused(None, "unsorted OSR live map"),
+            LoopEntryError::Key { .. } => refused(None, "invalid OSR key"),
+            LoopEntryError::Unpassable { value, .. } => refused(Some(value), "unpassable OSR value"),
+            LoopEntryError::NotInMap { .. } => refused(None, "incomplete OSR live map"),
+            LoopEntryError::RowSlotOperand { inst } => refused(Some(inst), "unsupported OSR slot use"),
+            LoopEntryError::Variadic => refused(None, "variadic OSR function"),
+            LoopEntryError::Output(why) => refused(None, why.rule),
+        }
     };
+    let plan = plan_osr_entries(view, reachable_order, ord_pos, inst_block, OSR_MAX_LIVE, alloc)
+        .map_err(plan_error)?;
 
-    for &hdr_b in reachable_order.iter() {
-        if !at(has_back_edge.as_slice(), hdr_b, false) {
-            continue;
-        }
-        // Keep the queue as the exact set of marked blocks, including on early exits.
-        // Disjoint loops then pay only for their own reachable subgraphs.
-        for &b in work.as_slice() {
-            set(in_loop.as_mut_slice(), b, false);
-        }
-        work.0.clear();
-        set(in_loop.as_mut_slice(), hdr_b, true);
-        with alloc = alloc { work.0.push(hdr_b); }
-        let mut head = 0usize;
-        while let Some(&b) = work.as_slice().get(head) {
-            head += 1;
-            for_each_succ(view, b, |db| {
-                if !at(in_loop.as_slice(), db, true) {
-                    set(in_loop.as_mut_slice(), db, true);
-                    with alloc = alloc { work.0.push(db); }
-                }
-            });
-        }
-        // Entry block 0 reachable from header is refused by `loop_entry::entry_variant`.
-        if at(in_loop.as_slice(), 0, false) {
-            continue;
-        }
-
-        keys.0.clear();
-        let hdr_u32 = u32_of(hdr_b).unwrap_or(0);
-        let hdr_pos = at(ord_pos, hdr_b, NONE_U32);
-        let hdr_params = view.params(Block(hdr_u32));
-        let mut eligible = true;
-
-        // Keys are sorted and deduplicated before assigning cells, independent of BFS order.
-        for &b in work.as_slice() {
-            let blk = Block(u32_of(b).unwrap_or(0));
-            for inst in view.block(blk) {
-                if view.op(inst) == Op::SlotAddr {
-                    let slot = view.operands(inst).slot();
-                    if let Some(sk) = n_insts_u32.checked_add(slot.0) {
-                        with alloc = alloc { keys.0.push(sk); }
-                    } else {
-                        eligible = false;
-                    }
-                    continue;
-                }
-                for_each_use(view, inst, |v| {
-                    let vi = to_idx(v);
-                    if vi >= n_insts {
-                        return;
-                    }
-                    let def_b = to_idx(at(inst_block, vi, 0));
-                    let is_hdr_param = def_b == hdr_b && hdr_params.contains(&vi);
-                    let def_pos = at(ord_pos, def_b, NONE_U32);
-                    let outside_or_enclosing =
-                        !at(in_loop.as_slice(), def_b, false) || (def_b != hdr_b && def_b != b && def_pos < hdr_pos);
-                    if is_hdr_param || outside_or_enclosing {
-                        with alloc = alloc { keys.0.push(v); }
-                    }
-                });
-            }
-        }
-        if !eligible {
-            continue;
-        }
-
-        keys.as_mut_slice().sort_unstable();
-        keys.0.dedup();
-        if keys.len() > OSR_MAX_LIVE {
-            continue;
-        }
-        for &k in keys.as_slice().iter() {
-            if k < n_insts_u32 && !is_osr_passable_ty(ty_at(view, to_idx(k))) {
-                eligible = false;
-                break;
-            }
-        }
-        if !eligible {
-            continue;
-        }
-
-        // Allocate 8-byte aligned OSR cells for every live value key of this eligible header.
+    // Stage offsets by row. A header that runs out of frame space must leave
+    // even its first fresh cell available to later, smaller headers.
+    let mut offsets = [NONE_U32; OSR_MAX_LIVE];
+    'headers: for entry in plan.entries() {
+        let (desc, keys) = entry.map_err(plan_error)?;
+        let staged = offsets.get_mut(..keys.len()).ok_or(too_large)?;
         let mut next_cursor = *cursor;
-        let mut cell_ok = true;
-        for &k in keys.as_slice().iter() {
-            if k < n_insts_u32 && at(osr_cell_off.as_slice(), to_idx(k), NONE_U32) == NONE_U32 {
-                let Some(aligned) = align_up_u32(next_cursor, 8) else {
-                    cell_ok = false;
-                    break;
-                };
-                let Some(end) = aligned.checked_add(8) else {
-                    cell_ok = false;
-                    break;
-                };
-                set(osr_cell_off.as_mut_slice(), to_idx(k), aligned);
+        for (key, offset) in keys.iter().zip(staged.iter_mut()) {
+            let vi = to_idx(key.0);
+            *offset = NONE_U32;
+            if vi < n_insts && at(osr_cell_off.as_slice(), vi, NONE_U32) == NONE_U32 {
+                let Some(aligned) = align_up_u32(next_cursor, 8) else { continue 'headers };
+                let Some(end) = aligned.checked_add(8) else { continue 'headers };
+                *offset = aligned;
                 next_cursor = end;
             }
         }
-        if !cell_ok {
-            continue;
-        }
-        *cursor = next_cursor;
 
-        let live_start = u32_of(osr_live_keys.len()).ok_or(TierError::TooLarge {
-            tier: TIER,
-            what: "osr live map",
-        })?;
-        let live_len = u32_of(keys.len()).ok_or(TierError::TooLarge {
-            tier: TIER,
-            what: "osr live map",
-        })?;
-        set(is_osr_hdr.as_mut_slice(), hdr_b, true);
+        // Skipped headers leave no gap in the emitted row table.
+        let live_start = u32_of(osr_live_keys.len()).ok_or(too_large)?;
+        *cursor = next_cursor;
+        set(is_osr_hdr.as_mut_slice(), to_idx(desc.header.0), true);
         with alloc = alloc {
-            osr_live_keys.0.extend_from_slice(keys.as_slice());
+            for (key, &offset) in keys.iter().zip(staged.iter()) {
+                if offset != NONE_U32 {
+                    set(osr_cell_off.as_mut_slice(), to_idx(key.0), offset);
+                }
+                osr_live_keys.0.push(key.0);
+            }
             osr_headers.0.push(OsrHeaderSpec {
-                lir_blk: hdr_u32,
+                lir_blk: desc.header.0,
                 mblk: MBlock(0),
                 live_start,
-                live_len,
+                live_len: desc.live_len,
             });
         }
     }
@@ -21657,6 +21563,298 @@ mod tests {
         let view = must_ok_msg(blaze_tier::record::read(&bytes), "encoded OSR record must read cleanly");
         assert_eq!(view.polls(), 1);
         assert_eq!(view.loops(), 1);
+    }
+
+    #[test]
+    fn osr_cell_overflow_leaves_space_for_a_smaller_header() {
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let first = b.create_block(BlockKind::Normal);
+        let second = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        b.jump((first, &[]));
+        b.begin(first);
+        let again = b.icmp(IntCond::Ult, x, y);
+        b.br(Flags::NONE, again, (first, &[]), (second, &[]));
+        b.begin(second);
+        let zero = b.iconst(Ty::I64, 0);
+        let repeat = b.icmp(IntCond::Eq, y, zero);
+        b.br(Flags::NONE, repeat, (second, &[]), (exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+        let func = must_ok_msg(b.finish_checked(), "OSR cell overflow fixture");
+        let view = func.view();
+        let mut defs = Vec::new_in(alloc);
+        for block in [entry, first, second, exit] {
+            for _ in view.block(block) {
+                defs.push(block.0);
+            }
+        }
+
+        // Only one aligned cell fits. The first header needs x and y, the second only y.
+        let start = u32::MAX - 15;
+        let mut cursor = start;
+        let (headers, keys, selected, cells) = must_ok_msg(
+            super::plan_osr_loops(&view, &[0, 1, 2, 3], &[0, 1, 2, 3], defs.as_slice(), &mut cursor, alloc),
+            "OSR cell overflow planning",
+        );
+        assert_eq!(cursor, start + 8);
+        assert_eq!(cells.as_slice().get(x.index()), Some(&super::NONE_U32));
+        assert_eq!(cells.as_slice().get(y.index()), Some(&start));
+        assert_eq!(selected.as_slice(), &[false, false, true, false]);
+        assert_eq!(keys.as_slice(), &[y.0]);
+        assert_eq!(headers.len(), 1);
+        let header = must_some(headers.as_slice().first());
+        assert_eq!((header.lir_blk, header.live_start, header.live_len), (second.0, 0, 1));
+    }
+
+    // Deliberately slow forward oracle. Cut a definition out of the graph to
+    // distinguish enclosing definitions from unrelated earlier siblings.
+    fn osr_flood(view: blaze_lir::View<'_>, header: u32, stop: Option<u32>) -> Vec<u32, Alloc<'static>> {
+        let mut queue = Vec::new_in(test_alloc());
+        queue.push(header);
+        let mut head = 0;
+        while let Some(&block) = queue.as_slice().get(head) {
+            head += 1;
+            blaze_lir::cfg::for_each_succ(&view, block, |dst| {
+                if Some(dst) != stop && !queue.as_slice().contains(&dst) {
+                    queue.push(dst);
+                }
+            });
+        }
+        queue
+    }
+
+    // All fixture blocks are reachable in layout order.
+    fn check_osr_plan(view: blaze_lir::View<'_>, expected: usize) -> blaze_lir::loop_entry::OsrPlan<'static> {
+        use blaze_lir::loop_entry::{LiveKey, is_passable_ty, plan_osr_entries};
+        use blaze_lir::{Block, Value};
+        use super::{OSR_MAX_LIVE, to_idx, u32_of};
+
+        let alloc = test_alloc();
+        let mut order = Vec::new_in(alloc);
+        let mut positions = Vec::new_in(alloc);
+        let mut defs = Vec::new_in(alloc);
+        let mut headers = Vec::new_in(alloc);
+        for b in 0..view.blocks() {
+            let src = must_some(u32_of(b));
+            order.push(b);
+            positions.push(src);
+            for _ in view.block(Block(src)) {
+                defs.push(src);
+            }
+            blaze_lir::cfg::for_each_succ(&view, src, |dst| {
+                if dst != 0 && dst <= src {
+                    headers.push(dst);
+                }
+            });
+        }
+        assert_eq!(osr_flood(view, 0, None).len(), order.len());
+        let plan = must_ok(plan_osr_entries(
+            &view, order.as_slice(), positions.as_slice(), defs.as_slice(), OSR_MAX_LIVE, alloc,
+        ));
+        assert_eq!(plan.headers().len(), expected);
+        let mut actual = plan.headers().iter();
+        for &h in positions.as_slice() {
+            if !headers.as_slice().contains(&h) {
+                continue;
+            }
+            let region = osr_flood(view, h, None);
+            if region.as_slice().contains(&0) {
+                continue;
+            }
+            let mut keys = Vec::new_in(alloc);
+            let n = must_some(u32_of(view.len()));
+            for &b in region.as_slice() {
+                for inst in view.block(Block(b)) {
+                    if view.op(inst) == Op::SlotAddr {
+                        keys.push(LiveKey(must_some(n.checked_add(view.operands(inst).slot().0))));
+                        continue;
+                    }
+                    view.each_value(inst, |v| {
+                        let vi = to_idx(v);
+                        let def = *must_some(defs.as_slice().get(vi));
+                        let header_param = def == h && view.params(Block(h)).contains(&vi);
+                        let outside = !region.as_slice().contains(&def);
+                        let enclosing = def != h && def != b && !outside
+                            && osr_flood(view, h, Some(def)).as_slice().contains(&b);
+                        if header_param || outside || enclosing {
+                            keys.push(LiveKey(v));
+                        }
+                    });
+                }
+            }
+            keys.as_mut_slice().sort_unstable();
+            keys.dedup();
+            if keys.len() > OSR_MAX_LIVE || keys.as_slice().iter().any(|k| {
+                k.0 < n && !is_passable_ty(view.ty(Value(k.0)), view.head.ptr_bits)
+            }) {
+                continue;
+            }
+            let desc = *must_some(actual.next());
+            assert_eq!(desc.header, Block(h));
+            assert_eq!(must_ok(plan.live_keys(desc)), keys.as_slice());
+            let _variant = must_ok_msg(plan.entry_variant(view, desc, alloc), "planned OSR variant verifies");
+        }
+        assert!(actual.next().is_none());
+        plan
+    }
+
+    #[test]
+    fn osr_nested_early_exit_and_unpassable_inner_live_in() {
+        for ty in [Ty::I64, Ty::I128] {
+            let mut b: Builder<_, Full> = Builder::new_in(64, test_alloc());
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let slot = b.slot(8, 3, SlotKind::Temp);
+            let entry = b.create_block(BlockKind::Normal);
+            let outer = b.create_block(BlockKind::Normal);
+            let inner = b.create_block(BlockKind::Normal);
+            let latch = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            b.jump((outer, &[n, n]));
+            b.begin(outer);
+            let i = b.param(Ty::I64);
+            let unused = b.param(Ty::I64);
+            let one = b.iconst(Ty::I64, 1);
+            let next = b.binary(Op::Sub, Flags::NONE, i, one);
+            let limit = b.iconst(ty, 7);
+            let early = b.icmp(IntCond::Ult, i, one);
+            b.br(Flags::NONE, early, (exit, &[]), (inner, &[]));
+            b.begin(inner);
+            let addr = b.slot_addr(slot);
+            b.store(Flags::NONE, i, addr, 0, MemAttrs::aligned(3));
+            let zero = b.iconst(ty, 0);
+            let repeat = b.icmp(IntCond::Eq, zero, limit);
+            b.br(Flags::NONE, repeat, (inner, &[]), (latch, &[]));
+            b.begin(latch);
+            b.jump((outer, &[next, next]));
+            b.begin(exit);
+            b.ret(&[i]);
+            let func = must_ok(b.finish_checked());
+            let plan = check_osr_plan(func.view(), if ty == Ty::I64 { 2 } else { 1 });
+            let outer_desc = *must_some(plan.headers().first());
+            assert_eq!(outer_desc.header, outer);
+            assert!(must_ok(plan.live_keys(outer_desc)).iter().any(|k| k.0 == i.0));
+            assert!(plan.all_live_keys().iter().all(|k| k.0 != unused.0));
+        }
+    }
+
+    #[test]
+    fn osr_capacity_applies_after_local_definitions_kill_uses() {
+        for external in [false, true] {
+            let alloc = test_alloc();
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            let header = b.create_block(BlockKind::Normal);
+            let body = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            if !external {
+                b.jump((header, &[]));
+                b.begin(header);
+            }
+            let mut terms = Vec::new_in(alloc);
+            for i in 0..=super::OSR_MAX_LIVE {
+                let constant = b.iconst(Ty::I64, u128::from(must_some(super::u32_of(i))));
+                // The constant dies locally. Only the sum crosses into the body.
+                terms.push(b.binary(Op::Add, Flags::NONE, constant, constant));
+            }
+            if external {
+                b.jump((header, &[]));
+                b.begin(header);
+            }
+            b.jump((body, &[]));
+            b.begin(body);
+            let zero = b.iconst(Ty::I64, 0);
+            let mut sum = zero;
+            for &term in terms.as_slice() {
+                sum = b.binary(Op::Add, Flags::NONE, sum, term);
+            }
+            let repeat = b.icmp(IntCond::Eq, sum, zero);
+            b.br(Flags::NONE, repeat, (header, &[]), (exit, &[]));
+            b.begin(exit);
+            b.ret(&[sum]);
+            let func = must_ok(b.finish_checked());
+            let plan = check_osr_plan(func.view(), usize::from(!external));
+            assert!(plan.all_live_keys().is_empty());
+        }
+    }
+
+    fn sequential_osr_work(count: usize, dynamic: bool) -> u64 {
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let slot = b.slot(8, 3, SlotKind::Temp);
+        let entry = b.create_block(BlockKind::Normal);
+        let mut header = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        if dynamic {
+            let size = b.iconst(Ty::I64, 16);
+            let ptr = b.dyn_alloca(size, size);
+            b.store(Flags::NONE, n, ptr, 0, MemAttrs::aligned(3));
+        }
+        b.jump((header, &[n]));
+        for _ in 0..count {
+            let after = b.create_block(BlockKind::Normal);
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let addr = b.slot_addr(slot);
+            b.store(Flags::NONE, i, addr, 0, MemAttrs::aligned(3));
+            let one = b.iconst(Ty::I64, 1);
+            let next = b.binary(Op::Sub, Flags::NONE, i, one);
+            let repeat = b.icmp(IntCond::Ult, one, i);
+            b.br(Flags::NONE, repeat, (header, &[next]), (after, &[n]));
+            header = after;
+        }
+        b.begin(header);
+        let result = b.param(Ty::I64);
+        b.ret(&[result]);
+        let func = must_ok(b.finish_checked());
+        let view = func.view();
+        // Dynamic frames are excluded by the selector before calling the LIR planner.
+        let plan = check_osr_plan(view, count);
+        let opts = MIseOpts { fast_mode: true, call_mode: CallMode::GotSlot, ..default_opts() };
+        let (out, _, _) = must_ok(emit_mfunc_ssa_a64(must_ok(verify(view)), &NoNames, opts, alloc));
+        let expected = if dynamic { 0 } else { count };
+        assert_eq!(out.loops.len(), expected);
+        assert_eq!(out.polls.len(), expected);
+        assert_eq!(out.live.len(), 3 * expected);
+        for (row, entry) in out.loops.iter().zip(plan.entries()) {
+            let (_, keys) = must_ok(entry);
+            let first = super::to_idx(row.first);
+            let rows = must_some(out.live.as_slice().get(first..first + super::to_idx(row.count)));
+            assert!(rows.iter().map(|r| r.value).eq(keys.iter().map(|k| k.0)));
+        }
+        let _sealed = must_ok(blaze_tier::record::seal(out));
+        let work = plan.work();
+        assert_eq!(work.insts_scanned, must_ok(u64::try_from(view.len() - view.block(entry).len())));
+        work.blocks_visited + work.edges_traversed + work.insts_scanned + work.walk_steps
+    }
+
+    #[test]
+    fn osr_sequential_fixed_width_scales_linearly_and_seals() {
+        let small = f64::from(must_ok(u32::try_from(sequential_osr_work(10, false))));
+        let large = f64::from(must_ok(u32::try_from(sequential_osr_work(100, false))));
+        let exponent = (large / small).ln() / 10.0_f64.ln();
+        assert!(exponent <= 1.15, "OSR work exponent {exponent}");
+    }
+
+    #[test]
+    fn osr_dynamic_frames_suppress_all_sequential_headers() {
+        sequential_osr_work(2, true);
     }
 
     /// Regression for `misel mra: UndefinedVReg` and `mverify: InvalidTerminatorPlacement` under
