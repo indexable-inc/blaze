@@ -258,7 +258,8 @@ unpack_archive() {
     _arc_path="$1"
     _arc_name="$2"
     mkdir -p "$tmp/unpacked"
-    # Accept a single release tree of regular files and directories only.
+    # Accept a single release tree of regular files and directories, plus the
+    # top-level blaze symlink to the versioned binary recent archives ship.
     LC_ALL=C tar -tf "$_arc_path" > "$tmp/names" &&
         LC_ALL=C awk '
             $0 == "." || $0 == "./" { if (seen["."]++) exit 1; next }
@@ -268,7 +269,10 @@ unpack_archive() {
             ("x" parts[1]) != root || seen["x" $0]++ { exit 1 }
             END { if (!length(root)) exit 1 }' "$tmp/names" &&
         LC_ALL=C tar -tvf "$_arc_path" > "$tmp/types" &&
-        awk '!/^[-d]/ || / link to / { exit 1 }' "$tmp/types" ||
+        awk '
+            /^[-d]/ && !/ link to / { next }
+            /^l/ && $7 == "->" && $8 !~ /\// && $8 !~ /^\./ && $6 ~ /^[^\/]+\/blaze$/ { next }
+            { exit 1 }' "$tmp/types" ||
         fail "$_arc_name must contain one release folder with regular files and directories only."
     # -o: as root, tar gives files the archive's owner, which a container's user namespace may not have.
     # tar tells .tar.xz from .tar.gz itself.

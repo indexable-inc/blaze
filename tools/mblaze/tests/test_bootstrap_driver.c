@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
     /* 1. Compile tools/mblaze/bootstrap.c standalone under strict C99 + ASan/UBSan */
     CHECK(run_cmd(
         "cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion "
-        "-fsanitize=address,undefined -fno-sanitize-recover=all "
+        "-fsanitize=address,undefined -fno-sanitize-recover=all -no-pie "
         "tools/mblaze/bootstrap.c -o /tmp/mblaze_test_bs_driver"
     ));
 

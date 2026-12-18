@@ -1,3 +1,10 @@
+#ifndef _WIN32
+#if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
+#undef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "arena.h"
 #include "ast.h"
 #include "core_prelude.h"
@@ -23,6 +30,27 @@
 #else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+
+/* resolve_expr_inner is a single switch over every expression kind; under
+ * ASan/UBSan at -O0 its frame is ~400 KiB with clang-14, and nested
+ * expressions recurse through it, so even shallow fixtures need >4 MiB of
+ * stack (tests/60_abi_layout_contract.rs needs >4.6 MiB there). Run the
+ * compiler on a worker thread with an explicit stack so deep inputs
+ * resolve instead of overflowing the default main-thread stack, whatever
+ * RLIMIT_STACK the host/container imposes. Direct path is the fallback
+ * when pthreads are unavailable (e.g. _WIN32, pre-2.34 glibc, which would
+ * need a -pthread link this Makefile does not pass). */
+#if !defined(_WIN32) && defined(__has_include)
+#  if __has_include(<pthread.h>)
+#    define MB_HAVE_PTHREAD 1
+#  endif
+#endif
+#if defined(MB_HAVE_PTHREAD) && defined(__GLIBC__) && __GLIBC__ == 2 && __GLIBC_MINOR__ < 34
+#  undef MB_HAVE_PTHREAD
+#endif
+#if defined(MB_HAVE_PTHREAD)
+#include <pthread.h>
 #endif
 
 static void print_usage(FILE *out) {
@@ -552,7 +580,7 @@ static int check_crate(void *ctx, size_t index, FILE *unused) {
     return status;
 }
 
-int main(int argc, char **argv) {
+static int mblaze_main(int argc, char **argv) {
     CompileOptions opts = {0};
     const char *ws_dir = NULL;
     const char *ws_pkg = NULL;
@@ -1131,4 +1159,41 @@ cleanup:
     mb_arena_free_all(&arena);
     free(src);
     return exit_code;
+}
+
+#if defined(MB_HAVE_PTHREAD)
+typedef struct MbMainArgs {
+    int argc;
+    char **argv;
+    int result;
+} MbMainArgs;
+
+static void *mblaze_main_thread(void *ctx) {
+    MbMainArgs *args = (MbMainArgs *)ctx;
+    args->result = mblaze_main(args->argc, args->argv);
+    return NULL;
+}
+#endif
+
+int main(int argc, char **argv) {
+#if defined(MB_HAVE_PTHREAD)
+    {
+        MbMainArgs args;
+        pthread_attr_t attr;
+        pthread_t thread;
+        args.argc = argc;
+        args.argv = argv;
+        args.result = 1;
+        if (pthread_attr_init(&attr) == 0) {
+            const int spawned =
+                pthread_attr_setstacksize(&attr, (size_t)(256u * 1024u * 1024u)) == 0 &&
+                pthread_create(&thread, &attr, mblaze_main_thread, &args) == 0;
+            (void)pthread_attr_destroy(&attr);
+            if (spawned && pthread_join(thread, NULL) == 0) {
+                return args.result;
+            }
+        }
+    }
+#endif
+    return mblaze_main(argc, argv);
 }

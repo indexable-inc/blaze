@@ -96,7 +96,7 @@ jobs:
 
   publish:
     needs: attest
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     permissions:

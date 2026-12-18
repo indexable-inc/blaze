@@ -112,7 +112,7 @@ static void test_compile(const char *cc, const char *source, const char *out,
     const char *args[] = {
         cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
         "-Wconversion", "-Wsign-conversion", "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all", define, source, "-o", out, NULL
+        "-fno-sanitize-recover=all", "-no-pie", define, source, "-o", out, NULL
     };
     TEST_CHECK(test_run(args) == 0);
 }
@@ -162,7 +162,7 @@ static const char *const TEST_MOCK_LINES[] = {
     " k=snprintf(c,sizeof(c),\"%s.c\",v[9]); if(k<0 || (size_t)k>=sizeof(c)) return 1;\n",
     " { char *a[]={mb,src,\"-o\",c,NULL}; if(run(a)!=0) return 1; }\n",
     " { char *a[]={cc,\"-std=c99\",\"-O2\",\"-fsanitize=address,undefined\",\n",
-    "   \"-fno-sanitize-recover=all\",\"-I\",rt,c,\"-o\",v[9],NULL}; return run(a); }\n}\n",
+    "   \"-fno-sanitize-recover=all\",\"-no-pie\",\"-I\",rt,c,\"-o\",v[9],NULL}; return run(a); }\n}\n",
     "#endif\n",
     "int main(int n, char **v) {\n",
     "#ifdef TEST_STAGE1\n",
