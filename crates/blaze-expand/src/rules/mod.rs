@@ -482,6 +482,8 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
             def: defs,
             program: &mut program,
             scratch: guard(CapVec::new(), Alloc::of(frame)),
+            open: guard(CapVec::new(), Alloc::of(frame)),
+            flat: guard(CapVec::new(), Alloc::of(frame)),
             declarations: guard(CapVec::new(), Alloc::of(frame)),
             binder_slots: guard(CapVec::new(), Alloc::of(frame)),
             body: Src { close: &body_close.0, base: 0 },
@@ -600,11 +602,25 @@ impl Cur<'_> {
     }
 }
 
+enum Close {
+    Group(Delim),
+    Repeat { rep: u32, body: u32 },
+}
+
+struct FlatFrame {
+    at: usize,
+    to: usize,
+    close: Option<Close>,
+}
+
 struct Compiler<'p, 'd, 'f> {
     def: Def<'d>,
     program: &'p mut Program<'d>,
     /// A pattern's operations while it is read, before they become matcher locations.
     scratch: Guarded<'f, CapVec<Op>>,
+    /// Both walks drain their stacks on success. Reuse the frame storage across arms.
+    open: Guarded<'f, CapVec<(Cur<'f>, usize)>>,
+    flat: Guarded<'f, CapVec<FlatFrame>>,
     /// The current arm's names in declaration order. Cache hashes for table growth.
     declarations: Guarded<'f, CapVec<(DefTok, u64)>>,
     binder_slots: Guarded<'f, CapVec<u32>>,
@@ -863,16 +879,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
 
     /// The scratch's pattern operations as matcher locations.
     fn flatten(&mut self) -> Result<(), Stop> using alloc: Alloc<'_> {
-        enum Close {
-            Group(Delim),
-            Repeat { rep: u32, body: u32 },
-        }
-        struct FlatFrame {
-            at: usize,
-            to: usize,
-            close: Option<Close>,
-        }
-        let mut storage = guard(CapVec::<FlatFrame>::new(), Alloc::of(self.frame));
+        let mut storage = blaze_own::replace_linear(&mut self.flat, guard(CapVec::new(), Alloc::of(self.frame)));
         let stack = &mut storage.0;
         let mut repetitions = 0usize;
         with alloc = Alloc::of(self.frame) {
@@ -960,6 +967,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 | Op::Concat { .. } => return Err(INVALID_RULE.into()),
             }
         }
+        self.flat = storage;
         Ok(())
     }
 
@@ -1042,11 +1050,9 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             return Err(Stop::Deep);
         }
         // Each open level: the enclosing level's cursor after it, and its operation's index.
-        let mut storage = guard(CapVec::<(Cur<'f>, usize)>::new(), alloc);
-        let open = &mut storage.0;
         loop {
             if c.is_empty() {
-                let Some((outer, at)) = open.pop() else { return Ok(()) };
+                let Some((outer, at)) = self.open.0.pop() else { return Ok(()) };
                 let end = self.ops_len(mode);
                 self.set_end(mode, at, end)?;
                 c = outer;
@@ -1063,10 +1069,10 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                     self.push_op(mode, op);
                 }
                 Next::Open { at, inner } => {
-                    if depth + open.len() + 1 > DEPTH_BOUND {
+                    if depth + self.open.0.len() + 1 > DEPTH_BOUND {
                         return Err(Stop::Deep);
                     }
-                    open.push((c, at));
+                    self.open.0.push((c, at));
                     c = inner;
                 }
             }

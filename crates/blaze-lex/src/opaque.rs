@@ -35,7 +35,7 @@ fn regex_literal(bytes: &[u8]) -> Option<Literal> {
     let mut at = quote + 1;
     // A failed comparison examines only hashes up to the next non-hash,
     // so even a long delimiter with many partial matches costs linear time.
-    while let Some(offset) = bytes.get(at..)?.iter().position(|&b| b == b'"') {
+    while let Some(offset) = blaze_memchr::memchr(b'"', bytes.get(at..)?) {
         at += offset + 1;
         if bytes.get(at..)?.starts_with(hashes) {
             return Some(Literal { len: at + hashes.len(), error });

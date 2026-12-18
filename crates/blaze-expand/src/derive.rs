@@ -72,7 +72,12 @@ pub(crate) fn expand(
             "`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type: each read of it makes a second value, so no check can hold it to being ended once; remove `Copy` (and a derived `Clone`, if nothing needs it) from the type",
         );
     }
-    let mut w = W { out, input, adt: &adt, facts };
+    let alloc = out.alloc;
+    let mut w = W {
+        out, input, adt: &adt, facts,
+        text: Buf::new_in(alloc),
+        normalized: Buf::new_in(alloc),
+    };
     match which {
         BuiltinDerive::Copy => w.derive_copy(),
         BuiltinDerive::Eq => w.derive_eq(),
@@ -249,6 +254,8 @@ struct W<'w, 'c, 'a> {
     input: &'c TokenStream<'c>,
     adt: &'w Adt<'a>,
     facts: DeriveFacts,
+    text: Buf<'a>,
+    normalized: Buf<'a>,
 }
 
 type Written = Result<(), ExpandError>;
@@ -281,47 +288,37 @@ impl<'a> W<'_, '_, 'a> {
         Ok(())
     }
 
-    /// A made identifier whose name `name` writes.
-    fn made_ident(&mut self, name: impl FnOnce(&mut Buf<'a>) -> Written) -> Written {
-        let mut text = Buf::new_in(self.out.alloc);
-        name(&mut text)?;
-        let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
-        let mut scratch = Buf::new_in(self.out.alloc);
-        self.out.made(ident, Ident(text.as_str()).nfc(&mut scratch)?, MADE)
-    }
-
     /// The binding of field `field` of `side`: the field's name, or `f{i}` for tuple field `i`,
     /// then the side's suffix.
     fn binding(&mut self, field: usize, side: Side) -> Written {
         let (input, adt) = (self.input, self.adt);
         let field = adt.fields().get(field).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
-        self.made_ident(|text| {
-            match field.name {
-                Some(at) => text.push_output(input.text_at(at))?,
-                None => text.format_output(format_args!("f{}", field.index))?,
-            }
-            text.push_output(side.suffix())?;
-            Ok(())
-        })
+        self.text.clear();
+        match field.name {
+            Some(at) => self.text.push_output(input.text_at(at))?,
+            None => self.text.format_output(format_args!("f{}", field.index))?,
+        }
+        self.text.push_output(side.suffix())?;
+        let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
+        self.out.made(ident, Ident(self.text.as_str()).nfc(&mut self.normalized)?, MADE)
     }
 
     /// A made string literal of the name the item's token `at` is (`r#` not included).
     fn name_literal(&mut self, at: usize) -> Written {
-        let mut text = Buf::new_in(self.out.alloc);
-        let mut scratch = Buf::new_in(self.out.alloc);
-        literal::escape_str(Ident(self.input.text_at(at)).nfc(&mut scratch)?, &mut text)?;
+        self.text.clear();
+        literal::escape_str(Ident(self.input.text_at(at)).nfc(&mut self.normalized)?, &mut self.text)?;
         let kind =
             TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
-        self.out.made(kind, text.as_str(), MADE)
+        self.out.made(kind, self.text.as_str(), MADE)
     }
 
     /// A made integer literal, a tuple field's index.
     fn index_literal(&mut self, value: usize) -> Written {
-        let mut text = Buf::new_in(self.out.alloc);
-        text.format_output(format_args!("{value}"))?;
+        self.text.clear();
+        self.text.format_output(format_args!("{value}"))?;
         let kind =
             TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, spacing: Spacing::Alone };
-        self.out.made(kind, text.as_str(), MADE)
+        self.out.made(kind, self.text.as_str(), MADE)
     }
 
     /// `#[automatically_derived] impl<..> Trait for Name<..> where ..`, the trait's path

@@ -781,10 +781,14 @@ fn prefixed(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
         (b"r", Some(b'"')) => raw_string(bytes, at, run, SyntaxKind::STRING, classes),
         (b"br", Some(b'#' | b'"')) => raw_string(bytes, at, run, SyntaxKind::BYTE_STRING, classes),
         (b"b", Some(b'"')) => {
-            let (close, _) = close_quote(bytes, run + 1, classes)?;
+            let (close, escaped) = close_quote(bytes, run + 1, classes)?;
             let end = suffix_end(bytes, close + 1, classes)?;
-            clean_str(text.get(run + 1..close)?, Mode::ByteStr)
-                .then_some((SyntaxKind::BYTE_STRING, end - at))
+            let content = text.get(run + 1..close)?;
+            let clean = match escaped {
+                true => clean_str(content, Mode::ByteStr),
+                false => content.is_ascii() && !classes.bare_cr(bytes, run + 1..close),
+            };
+            clean.then_some((SyntaxKind::BYTE_STRING, end - at))
         }
         (b"b", Some(b'\'')) => {
             let close = close_single(bytes, run + 1)?;

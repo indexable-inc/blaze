@@ -1575,21 +1575,21 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// `tops` alone (each with its `mod` lines, its children not made).
     fn make_modules_in<F: ScopeFacts<Name = N>>(&mut self, facts: &F, tops: &[ItemKey], extent: Extent) -> Result<GuardedVec<'a, ModId>, CellError> {
         let alloc = self.alloc;
-        let mut keys: ABTreeSet<'a, ItemKey> = ABTreeSet::new_in(alloc);
         let mut todo: GuardedVec<'a, ItemKey> = GuardedVec::from_slice_in(tops, alloc);
-        let mut unread: ABTreeSet<'a, ItemKey> = ABTreeSet::new_in(alloc);
-        let mut lines: ABTreeMap<'a, ItemKey, GuardedVec<'a, (ItemKey, bool)>> = ABTreeMap::new_in(alloc);
+        // Presence marks a visited module. None is unread, distinct from a leaf with no lines.
+        let mut lines: ABTreeMap<'a, ItemKey, Option<GuardedVec<'a, (ItemKey, bool)>>> = ABTreeMap::new_in(alloc);
         while let Some(m) = todo.pop() {
-            if self.by_key.contains_key(&m) || !keys.insert(m) {
+            if self.by_key.contains_key(&m) {
                 continue;
             }
+            let blaze_own::btree::Entry::Vacant(entry) = lines.entry(m) else { continue };
             // The module tree record's lines: no text of it is lowered for them.
             let mut own: GuardedVec<'a, (ItemKey, bool)> = GuardedVec::new_in(alloc);
             if facts.mod_lines(m, &mut own) {
                 if extent == Extent::Subtrees {
                     todo.extend(own.iter().map(|l| l.0));
                 }
-                lines.insert(m, own);
+                entry.insert(Some(own));
                 continue;
             }
             match facts.with_decls(m, |d| {
@@ -1606,16 +1606,17 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 Err(SurfaceError::NoRecord { .. })
                     if self.plant != CellPlant::UnreadModuleRefuses && !(self.modules.is_empty() && tops.first() == Some(&m)) =>
                 {
-                    unread.insert(m);
+                    entry.insert(None);
                     self.unread.push(m);
                     continue;
                 }
                 Err(error) => return Err(CellError::Facts { module: m, error }),
             }
-            lines.insert(m, own);
+            entry.insert(Some(own));
         }
-        let mut made: GuardedVec<'a, ModId> = GuardedVec::new_in(alloc);
-        for &k in keys.iter() {
+        let mut made: GuardedVec<'a, ModId> = GuardedVec::with_capacity_in(lines.len(), alloc);
+        for (k, own) in lines {
+            let unread = own.is_none();
             let id = self.next_module_id(k).ok_or_else(|| CellError::Facts {
                 module: k,
                 error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "module id limit", item: k }),
@@ -1623,13 +1624,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             self.by_key.insert(k, id);
             self.modules.push(Module {
                 // An unread module has none: nothing of its text is known.
-                lines: lines.remove(&k),
+                lines: own,
                 key: k,
                 origin: ModuleOrigin::Named,
                 name: None,
                 parent: None,
                 no_implicit_prelude: false,
-                depth: if unread.contains(&k) { 1 } else { 0 },
+                depth: if unread { 1 } else { 0 },
                 expansion_depth: 0,
                 jump: None,
                 normal: id,
@@ -1648,10 +1649,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 uses: 0,
                 foreign: false,
                 is_enum: false,
-                unread: unread.contains(&k),
+                unread,
                 answered: Answered::Text,
             });
-            if !unread.contains(&k) {
+            if !unread {
                 made.push(id);
             }
         }

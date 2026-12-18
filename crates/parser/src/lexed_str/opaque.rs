@@ -28,7 +28,7 @@ pub(crate) fn scan(bytes: &[u8]) -> Option<Literal> {
     let mut at = quote + 1;
     // A failed comparison examines only hashes up to the next non-hash,
     // so even a long delimiter with many partial matches costs linear time.
-    while let Some(offset) = bytes.get(at..)?.iter().position(|&b| b == b'"') {
+    while let Some(offset) = crate::line_break::find_byte(bytes.get(at..)?, b'"') {
         at += offset + 1;
         if bytes.get(at..)?.starts_with(hashes) {
             return Some(Literal { len: at + hashes.len(), error });

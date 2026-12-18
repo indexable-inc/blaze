@@ -265,7 +265,12 @@ impl<'a> LexedStr<'a> {
             return "";
         }
         let lo = self.text_start(r.start);
-        let hi = lo + (r.start..r.end).map(|i| self.raw_len(i)).sum::<usize>();
+        // Reuse lo for short ranges. A distant end has its own checkpoint.
+        let hi = if r.end - r.start >= CHECKPOINT {
+            self.text_start(r.end)
+        } else {
+            lo + (r.start..r.end).map(|i| self.raw_len(i)).sum::<usize>()
+        };
         self.text.get(lo..hi).unwrap_or("")
     }
 

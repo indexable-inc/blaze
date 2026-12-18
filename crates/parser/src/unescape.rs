@@ -257,7 +257,12 @@ pub fn check_for_errors(src: &str, mode: Mode, mut error: impl FnMut(Range<usize
         Mode::Str => unescape_str(src, errors(&mut error)),
         Mode::ByteStr => unescape_byte_str(src, errors(&mut error)),
         Mode::CStr => unescape_c_str(src, errors(&mut error)),
-        Mode::RawStr => check_raw_str(src, errors(&mut error)),
+        Mode::RawStr => {
+            // A bare CR is the only error in a raw Unicode string.
+            if crate::line_break::find_byte(src.as_bytes(), b'\r').is_some() {
+                check_raw_str(src, errors(&mut error));
+            }
+        }
         Mode::RawByteStr => check_raw_byte_str(src, errors(&mut error)),
         Mode::RawCStr => check_raw_c_str(src, errors(&mut error)),
     }

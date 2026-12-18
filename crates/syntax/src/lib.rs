@@ -280,11 +280,12 @@ impl<T> Parse<T> {
             errors.extend_from_slice(e);
         }
         let root = self.root();
-        if !self.outline {
+        let tree = self.syntax_tree().flat();
+        // With no bodies to skip, scan the flat nodes directly in preorder.
+        if !self.outline || tree.lazy_nodes().is_empty() {
             validation::validate(root, self.extensions, errors);
             return;
         }
-        let tree = self.syntax_tree().flat();
         let mut kept = LAZIES.replace(Scratch::new());
         let lazies = kept.take();
         lazies.extend(tree.lazies().map(|at| (tree.range(at), at)));
