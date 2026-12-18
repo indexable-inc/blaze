@@ -590,6 +590,7 @@ fn compute_block_use_def(
 struct LoopAnalysis<'a> {
     /// Per-instruction flag: `true` if the instruction closes a loop-carried recurrence.
     is_recurrence: ScratchVecGuard<'a, bool>,
+    recurrences_boosted: u32,
     /// Per-block flag: `true` if the basic block lies inside any natural loop.
     in_loop_block: ScratchVecGuard<'a, bool>,
 }
@@ -607,7 +608,7 @@ fn analyze_loop_recurrences<'a>(
     let mut summary_ready = with alloc = alloc { scratch_vec(Vec::from_elem(false, n_blocks)) };
 
     if n_ops == 0 || n_blocks == 0 || func.block_order.is_empty() {
-        return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
+        return LoopAnalysis { is_recurrence, recurrences_boosted: 0, in_loop_block: summary_ready };
     }
 
     BrandedAlloc::scope(alloc, |cx| {
@@ -622,11 +623,11 @@ fn analyze_loop_recurrences<'a>(
 
         // 1. Find all loop backedges `b -> h` (`order_pos[h] <= order_pos[b]`).
         //    Chain each header's latches in exact FIFO order via `header_backedge_ends[h]` `(head, tail)`
-        //    so loop-body collection is O(|headers| + |backedges|) instead of O(|headers| * |backedges|),
-        //    and pre-size `headers` and `backedges` to avoid interleaved bump-arena doubling.
-        let mut header_backedge_ends = LinearGuard::new(BrandedVec::from_elem_in(cx, (usize::MAX, usize::MAX), n_blocks), |v| v.free(cx));
-        let mut backedges = LinearGuard::new(BrandedVec::<(usize, usize)>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
-        let mut headers = LinearGuard::new(BrandedVec::<usize>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        //    so loop-body collection is O(|headers| + |backedges|) instead of O(|headers| * |backedges|).
+        //    Delay all three buffers until the first backedge, then reserve once for the function.
+        let mut header_backedge_ends = LinearGuard::new(BrandedVec::<(usize, usize)>::new(), |v| v.free(cx));
+        let mut backedges = LinearGuard::new(BrandedVec::<(usize, usize)>::new(), |v| v.free(cx));
+        let mut headers = LinearGuard::new(BrandedVec::<usize>::new(), |v| v.free(cx));
 
         for &blk in func.block_order.iter() {
             let b = to_idx(blk.0);
@@ -640,6 +641,11 @@ fn analyze_loop_recurrences<'a>(
             for_each_block_succ(func, blk, |succ| {
                 let h = to_idx(succ.0);
                 if h < n_blocks && at(&order_pos, h, usize::MAX) <= b_pos {
+                    if header_backedge_ends.is_empty() {
+                        header_backedge_ends.resize(cx, n_blocks, (usize::MAX, usize::MAX));
+                        backedges.reserve(cx, n_blocks);
+                        headers.reserve(cx, n_blocks);
+                    }
                     let (head, tail) = at(&header_backedge_ends, h, (usize::MAX, usize::MAX));
                     let edge_idx = backedges.len();
                     backedges.push(cx, (b, usize::MAX));
@@ -657,7 +663,7 @@ fn analyze_loop_recurrences<'a>(
         }
 
         if headers.is_empty() {
-            return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
+            return LoopAnalysis { is_recurrence, recurrences_boosted: 0, in_loop_block: summary_ready };
         }
 
         let num_vregs = func.vreg_class().len();
@@ -690,6 +696,7 @@ fn analyze_loop_recurrences<'a>(
         let mut def_v = LinearGuard::new(BrandedVec::<u64>::new(), |v| v.free(cx));
         let mut live_in_v = LinearGuard::new(BrandedVec::<u64>::new(), |v| v.free(cx));
 
+        let mut recurrences_boosted = 0u32;
         for &h in headers.iter() {
             let h_pos = at(&order_pos, h, usize::MAX);
             loop_blocks.clear();
@@ -968,7 +975,13 @@ fn analyze_loop_recurrences<'a>(
                     if !is_sched_barrier(func, i)
                         && needed.hits_unexcluded(&consumed_later, regs.phys_gpr_defs, regs.phys_fp_defs, vdefs)
                     {
-                        set(is_recurrence.as_mut_slice(), i, true);
+                        // Nested loops can identify the same instruction.
+                        if let Some(mark) = is_recurrence.as_mut_slice().get_mut(i) {
+                            if !*mark {
+                                *mark = true;
+                                recurrences_boosted = recurrences_boosted.saturating_add(1);
+                            }
+                        }
                     }
 
                     // Kill defined registers from `needed` (earlier defs of the same reg are overwritten).
@@ -991,7 +1004,7 @@ fn analyze_loop_recurrences<'a>(
             }
         }
 
-        LoopAnalysis { is_recurrence, in_loop_block: summary_ready }
+        LoopAnalysis { is_recurrence, recurrences_boosted, in_loop_block: summary_ready }
     })
 }
 
@@ -2789,28 +2802,23 @@ pub fn schedule_mfunc<'a>(
 
     // 1. Exact loop-carried recurrence & natural-loop analysis across all backedges `b -> h`.
     let loop_analysis = analyze_loop_recurrences(func, target, alloc);
-    for &boosted in loop_analysis.is_recurrence.as_slice() {
-        if boosted {
-            stats.recurrences_boosted = stats.recurrences_boosted.saturating_add(1);
-        }
-    }
+    stats.recurrences_boosted = loop_analysis.recurrences_boosted;
 
     // 1b. Precompute bounded SSA backward liveness when scheduling pre-RA (`func.is_ssa == true`).
     let mut ssa_live = SsaLiveness::new(func, target, alloc);
 
     // 2. Schedule every unique block in `block_order`, splitting at barriers and into <= 128-inst
     //    windows (walked from last window down to first so backward SSA liveness stays exact).
-    let mut visited_block = with alloc = alloc { scratch_vec(Vec::from_elem(false, n_blocks)) };
+    // Disjoint ranges above imply unique nonempty blocks. Empty ranges are skipped below.
     let num_ord = func.block_order.len();
     for ord_idx in 0..num_ord {
         let Some(&blk) = func.block_order.get(ord_idx) else {
             continue;
         };
         let b = to_idx(blk.0);
-        if b >= n_blocks || at(visited_block.as_slice(), b, true) {
+        if b >= n_blocks {
             continue;
         }
-        set(visited_block.as_mut_slice(), b, true);
 
         let range = func.block_inst_range(blk);
         let b_start = range.start.min(n_ops);

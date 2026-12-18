@@ -762,14 +762,14 @@ fn plan<'a, R: ExportRunner>(
         }
     }
     let mut holes = LinearGuard::new(Vec::<(u64, FreeHole)>::new(), move |v| v.drop_with(alloc));
+    let mut move_count = 0usize;
     if let Some(table) = updated.as_mut() {
-        let mut has_moves = false;
         for edit in edits.iter() {
             if let Some(old) = previous.slot_of(edit.symbol) {
                 if usize_to_u64(edit.record.code().len()) > old.slot_cap
                     || (policy == PlacementPolicy::ActivateGot && old.at == old.home_at)
                 {
-                    has_moves = true;
+                    move_count += 1;
                     if old.at != old.home_at {
                         holes.try_push((old.at, FreeHole { at: old.at, cap: 0 }))
                             .map_err(|err| ExportError::Allocation { what: "retired slots", cause: err.why })?;
@@ -777,10 +777,11 @@ fn plan<'a, R: ExportRunner>(
                 }
             }
         }
-        if has_moves {
+        if move_count != 0 {
+            holes.try_reserve_exact(table.free_holes().len())
+                .map_err(|cause| ExportError::Allocation { what: "free slots", cause })?;
             for &hole in table.free_holes() {
-                holes.try_push((hole.at, hole))
-                    .map_err(|err| ExportError::Allocation { what: "free slots", cause: err.why })?;
+                holes.push((hole.at, hole));
             }
             holes.sort_unstable_by_key(|row| row.0);
             if holes.iter().zip(holes.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
@@ -812,7 +813,8 @@ fn plan<'a, R: ExportRunner>(
     splits.push(0);
     let mut placements = LinearGuard::new(Vec::try_with_capacity(changed.len())
             .map_err(|cause| ExportError::Allocation { what: "patch rows", cause })?, move |v| v.drop_with(alloc));
-    let mut moves = LinearGuard::new(Vec::<(crate::layout::SlotEntry, u64)>::new(), move |v| v.drop_with(alloc));
+    let mut moves = LinearGuard::new(Vec::<(crate::layout::SlotEntry, u64)>::try_with_capacity(move_count)
+        .map_err(|cause| ExportError::Allocation { what: "patch moves", cause })?, move |v| v.drop_with(alloc));
     let text_end = previous.text_at.checked_add(previous.text_len).ok_or(Refusal::ImageMismatch)?;
     let in_text = |at: u64, cap: u64| {
         at >= previous.text_at && at.checked_add(cap).is_some_and(|end| end <= text_end)
@@ -911,8 +913,7 @@ fn plan<'a, R: ExportRunner>(
             if !in_text(at, cap) || !in_text(old.home_at, old.home_cap) {
                 return Err(Refusal::ImageMismatch.into());
             }
-            moves.try_push((old, at))
-                .map_err(|err| ExportError::Allocation { what: "patch moves", cause: err.why })?;
+            moves.push((old, at));
             (at, cap)
         };
         if record.is_x86_64() != x86 || at % alignment != 0 {

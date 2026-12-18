@@ -500,45 +500,57 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
     for (section, (out, len)) in counts.iter_mut().zip(lengths).enumerate() {
         *out = section_count(section, len)?;
     }
-    // The targets by value through an index list; equal targets become one; every index renumbered.
-    // finish_emission bounded the target count before these scratch allocations.
-    let too_many = FormError::TooLarge { what: section_name(TARGETS) };
-    let mut order = LinearGuard::new(cap::Vec::<u32>::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
-    for i in 0..e.targets.len() {
-        order.push(u32::try_from(i).map_err(|_| too_many)?);
-    }
-    let target = |index: u32| e.targets.get(idx(index));
-    order.sort_unstable_by(|&a, &b| target(a).cmp(&target(b)));
-    let mut renumber = LinearGuard::new(cap::Vec::from_elem(0u32, e.targets.len()), move |v| v.drop_with(alloc));
-    let mut sorted = LinearGuard::new(cap::Vec::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
-    for &old in order.iter() {
-        let old = idx(old);
-        let &t = e.targets.get(old).ok_or(too_many)?;
-        if sorted.last() != Some(&t) {
-            sorted.push(t);
+    if e.targets.iter().zip(e.targets.iter().skip(1)).all(|(a, b)| a < b) {
+        // Identity numbering needs no scratch. Preserve the original error
+        // order before words are sorted or names are rebuilt.
+        let relocs = e.relocs.iter().map(|r| (r.at, r.target));
+        let words = e.words.iter().map(|w| (w.at, w.target));
+        for (at, target) in relocs.chain(words) {
+            if target != OWN_CODE && target != OWN_RELRO && idx(target) >= e.targets.len() {
+                return Err(FormError::NoSuchTarget { at, target });
+            }
         }
-        let last = sorted.len().checked_sub(1).ok_or(too_many)?;
-        *renumber.get_mut(old).ok_or(too_many)? = u32::try_from(last).map_err(|_| too_many)?;
-    }
-    drop(order);
-    for reloc in e.relocs.iter_mut() {
-        if reloc.target == OWN_CODE || reloc.target == OWN_RELRO {
-            continue;
+    } else {
+        // The targets by value through an index list; equal targets become one; every index renumbered.
+        // finish_emission bounded the target count before these scratch allocations.
+        let too_many = FormError::TooLarge { what: section_name(TARGETS) };
+        let mut order = LinearGuard::new(cap::Vec::<u32>::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
+        for i in 0..e.targets.len() {
+            order.push(u32::try_from(i).map_err(|_| too_many)?);
         }
-        let missing = FormError::NoSuchTarget { at: reloc.at, target: reloc.target };
-        let index = idx(reloc.target);
-        reloc.target = *renumber.get(index).ok_or(missing)?;
-    }
-    for word in e.words.iter_mut() {
-        if word.target == OWN_CODE || word.target == OWN_RELRO {
-            continue;
+        let target = |index: u32| e.targets.get(idx(index));
+        order.sort_unstable_by(|&a, &b| target(a).cmp(&target(b)));
+        let mut renumber = LinearGuard::new(cap::Vec::from_elem(0u32, e.targets.len()), move |v| v.drop_with(alloc));
+        let mut sorted = LinearGuard::new(cap::Vec::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
+        for &old in order.iter() {
+            let old = idx(old);
+            let &t = e.targets.get(old).ok_or(too_many)?;
+            if sorted.last() != Some(&t) {
+                sorted.push(t);
+            }
+            let last = sorted.len().checked_sub(1).ok_or(too_many)?;
+            *renumber.get_mut(old).ok_or(too_many)? = u32::try_from(last).map_err(|_| too_many)?;
         }
-        let missing = FormError::NoSuchTarget { at: word.at, target: word.target };
-        let index = idx(word.target);
-        word.target = *renumber.get(index).ok_or(missing)?;
+        drop(order);
+        for reloc in e.relocs.iter_mut() {
+            if reloc.target == OWN_CODE || reloc.target == OWN_RELRO {
+                continue;
+            }
+            let missing = FormError::NoSuchTarget { at: reloc.at, target: reloc.target };
+            let index = idx(reloc.target);
+            reloc.target = *renumber.get(index).ok_or(missing)?;
+        }
+        for word in e.words.iter_mut() {
+            if word.target == OWN_CODE || word.target == OWN_RELRO {
+                continue;
+            }
+            let missing = FormError::NoSuchTarget { at: word.at, target: word.target };
+            let index = idx(word.target);
+            word.target = *renumber.get(index).ok_or(missing)?;
+        }
+        drop(renumber);
+        replace_linear(&mut e.targets, LinearGuard::dismiss(sorted)).drop_with(alloc);
     }
-    drop(renumber);
-    replace_linear(&mut e.targets, LinearGuard::dismiss(sorted)).drop_with(alloc);
     e.words.sort_unstable_by_key(|w| (w.at, w.target, w.addend));
     e.pads.sort_unstable_by_key(|p| (p.start, p.len, p.landing, p.action));
     e.unwind.sort_unstable_by_key(|r| (r.start, r.len, r.landing, r.action.code()));
@@ -2358,6 +2370,9 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
     // A relro word and an Abs64 relocation never share a byte: both lists are sorted by offset.
     let mut w = 0usize;
     for i in 0..r.relocs() {
+        if w == r.words() {
+            break;
+        }
         let x = r.reloc(i);
         if !x.in_relro {
             continue;
@@ -2628,32 +2643,35 @@ fn check_slots(r: &impl Rows) -> Result<(), FormError> {
     }
     // The first slot at or after the 4-byte slot holding a reference's first byte is the only
     // one it can share a byte with (the slots are sorted, 4 bytes, 4-aligned, apart).
-    let overlap = |part: PositionPart, at: u32, len: u32| -> Result<(), FormError> {
+    // References are monotone within each part. Words start a separate
+    // relro walk so relocation errors still take precedence.
+    let overlap = |cursor: &mut usize, part: PositionPart, at: u32, len: u32| -> Result<(), FormError> {
         let key = (part, at & !3);
-        let (mut lo, mut hi) = (0usize, slots);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let s = r.slot(mid);
-            match (s.part, s.at) < key {
-                true => lo = mid + 1,
-                false => hi = mid,
+        while *cursor < slots {
+            let s = r.slot(*cursor);
+            if (s.part, s.at) >= key {
+                if s.part == part && u64::from(s.at) < u64::from(at) + u64::from(len) {
+                    return Err(FormError::SlotOverlapsReference { part, at: s.at });
+                }
+                break;
             }
-        }
-        if lo < slots {
-            let s = r.slot(lo);
-            if s.part == part && u64::from(s.at) < u64::from(at) + u64::from(len) {
-                return Err(FormError::SlotOverlapsReference { part, at: s.at });
-            }
+            *cursor += 1;
         }
         Ok(())
     };
+    let mut code = 0;
+    let mut relro = 0;
     for i in 0..r.relocs() {
         let x = r.reloc(i);
-        let part = if x.in_relro { PositionPart::Relro } else { PositionPart::Code };
-        overlap(part, x.at, field_len(x.kind))?;
+        if x.in_relro {
+            overlap(&mut relro, PositionPart::Relro, x.at, field_len(x.kind))?;
+        } else {
+            overlap(&mut code, PositionPart::Code, x.at, field_len(x.kind))?;
+        }
     }
+    let mut words = 0;
     for i in 0..r.words() {
-        overlap(PositionPart::Relro, r.word(i).at, 8)?;
+        overlap(&mut words, PositionPart::Relro, r.word(i).at, 8)?;
     }
     Ok(())
 }

@@ -860,6 +860,7 @@ impl<'a> TpdeLivenessPlan<'a> {
         let mut use_count = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0u32, num_vals)) };
         let mut max_loop_depth = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0u32, num_vals)) };
         let mut is_loop_phi = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0u8, num_vals)) };
+        let mut max_latch_rpo = with alloc = alloc { scratch_vec(cap::Vec::from_elem(NONE, rpo_order.len())) };
 
         for (rank_usize, &b) in rpo_order.as_slice().iter().enumerate() {
             let r = crate::scalar::u32_or_max(rank_usize);
@@ -896,6 +897,11 @@ impl<'a> TpdeLivenessPlan<'a> {
             // Block parameters of each successor are defined by the edge parallel-copy emitted at
             // the end of predecessor `b` (at RPO rank `r` and loop depth `b_depth`).
             for &succ in cfg.succs(b) {
+                // Ranks increase, so the last back-edge to each header is its furthest latch.
+                let sr = crate::scalar::at(rpo_rank.as_slice(), to_idx(succ), NONE);
+                if sr != NONE && sr <= r {
+                    crate::scalar::set_at(max_latch_rpo.as_mut_slice(), to_idx(sr), r);
+                }
                 for p in view.params(Block(succ)) {
                     if let Some(first) = first_rpo.as_mut_slice().get_mut(p) {
                         *first = (*first).min(r);
@@ -910,22 +916,6 @@ impl<'a> TpdeLivenessPlan<'a> {
             }
         }
 
-        // Extend live intervals across loop back-edges in linear time.
-        let mut max_latch_rpo = with alloc = alloc { scratch_vec(cap::Vec::from_elem(NONE, rpo_order.len())) };
-        for (rank_usize, &b) in rpo_order.as_slice().iter().enumerate() {
-            let r = crate::scalar::u32_or_max(rank_usize);
-            for &s in cfg.succs(b) {
-                let sr = crate::scalar::at(rpo_rank.as_slice(), to_idx(s), NONE);
-                if sr != NONE && sr <= r {
-                    let sri = to_idx(sr);
-                    if let Some(latch) = max_latch_rpo.as_mut_slice().get_mut(sri) {
-                        if *latch == NONE || *latch < r {
-                            *latch = r;
-                        }
-                    }
-                }
-            }
-        }
         // Prefix maximum at rank r is the furthest latch of a loop entered by r.
         // Conservatively extend cross-block values to that latch. This affects only
         // pin priority: the sink uses exact source counts, never interval endpoints.
@@ -1075,16 +1065,16 @@ fn select_pinned_regs<'a>(
     eligible: impl Fn(usize) -> bool,
     alloc: Alloc<'a>,
 ) -> (ScratchVecGuard<'a, u8>, u8, u32) {
-    let mut candidates = with alloc = alloc { scratch_vec(cap::Vec::<PinCandidate>::with_capacity(PIN_POOL.len())) };
+    let mut candidates: [Option<PinCandidate>; PIN_POOL.len()] = [None; PIN_POOL.len()];
     let ranges = first_rpo.iter().zip(last_rpo);
     let hotness = use_count.iter().zip(loop_depth).zip(is_loop_phi);
     for (v, ((&first, &last), ((&count, &depth), &is_phi))) in ranges.zip(hotness).take(num_vals).enumerate() {
-        if count == 0 || first == NONE || !eligible(v) {
+        if count == 0 || first == NONE {
             continue;
         }
         let phi = is_phi != 0;
         let crosses = last > first;
-        if !phi && !(crosses && depth > 0) {
+        if (!phi && !(crosses && depth > 0)) || !eligible(v) {
             continue;
         }
         // Prioritize innermost loop-header φs first, then inner-loop invariants / cross-block defs.
@@ -1094,17 +1084,12 @@ fn select_pinned_regs<'a>(
         let uses = u64::from(count.min(1 << 20));
         let priority = tier_bonus | depth_score | (uses.saturating_mul(16).saturating_add(span));
         if let Ok(val) = u32::try_from(v) {
-            // A fixed four-element leaderboard keeps ties in value order.
-            let pos = candidates.as_slice().partition_point(|c| c.priority >= priority);
-            if pos < PIN_POOL.len() {
-                if candidates.len() == PIN_POOL.len() {
-                    with alloc = alloc { let _ = candidates.0.pop(); }
-                }
-                with alloc = alloc {
-                    candidates.0.push(PinCandidate { val, is_loop_phi: phi, priority });
-                };
-                if let Some(tail) = candidates.as_mut_slice().get_mut(pos..) {
-                    tail.rotate_right(1);
+            // Insert after ties, then shift the entire suffix to preserve earlier ties too.
+            let mut carry = Some(PinCandidate { val, is_loop_phi: phi, priority });
+            for slot in candidates.iter_mut().skip_while(|slot| slot.is_some_and(|c| c.priority >= priority)) {
+                core::mem::swap(slot, &mut carry);
+                if carry.is_none() {
+                    break;
                 }
             }
         }
@@ -1113,7 +1098,7 @@ fn select_pinned_regs<'a>(
     let mut pinned_reg = with alloc = alloc { scratch_vec(cap::Vec::from_elem(NONE_REG, num_vals)) };
     let mut pinned_count: usize = 0;
     let mut pinned_loop_phis: u32 = 0;
-    for (cand, reg) in candidates.as_slice().iter().zip(PIN_POOL) {
+    for (cand, reg) in candidates.iter().flatten().zip(PIN_POOL) {
         crate::scalar::set_at(pinned_reg.as_mut_slice(), to_idx(cand.val), reg);
         pinned_count += 1;
         if cand.is_loop_phi {
@@ -1311,8 +1296,8 @@ impl<'a> DirectEncodeSink<'a> {
             tick: 0,
             block_at: guard_scratch(cap::Vec::new(), alloc),
             cur_block: None,
-            fixups: guard_scratch(cap::Vec::with_capacity(32), alloc),
-            moves: guard_scratch(cap::Vec::with_capacity(16), alloc),
+            fixups: guard_scratch(cap::Vec::new(), alloc),
+            moves: guard_scratch(cap::Vec::new(), alloc),
             copy_locations: guard_scratch(cap::Vec::new(), alloc),
         } };
         if sink.emit_frame {
@@ -1995,6 +1980,9 @@ impl<'a> DirectEncodeSink<'a> {
     fn emit_branch_to(&mut self, word: u32, field: Field, target: MBlock) {
         let at = self.here();
         with alloc = self.out.allocator() {
+            if self.fixups.is_empty() {
+                self.fixups.0.reserve(32);
+            }
             self.fixups.0.push(BranchFixup { at, field, target_block: target.0 });
         };
         self.put(word);
@@ -2272,6 +2260,9 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
             with alloc = self.out.allocator() {
                 while self.copy_locations.len() <= di.max(si) {
                     self.copy_locations.0.push(CopyLocation::default());
+                }
+                if self.moves.is_empty() {
+                    self.moves.0.reserve(pairs.len());
                 }
                 self.moves.0.push(dst_loc);
             };

@@ -854,13 +854,21 @@ pub(super) fn lower_parallel_copy_locs(
         }
     }
     if pending.len() <= 16 {
-        // Reuse the bounded destination scratch as the live source list.
-        let mut locations = [sp; 16];
+        // GPR and FP registers have distinct bits. Keep exact equality for
+        // other locations, including SP and spill slots of different widths.
+        let reg_mask = |loc| match loc {
+            CopyLoc::Reg(reg) => preg_mask(reg),
+            CopyLoc::Spill { .. } | CopyLoc::Remat { .. } => 0,
+        };
+        let mut destinations = 0u64;
         for (i, &(dst, _)) in pending.as_slice().iter().enumerate() {
-            if locations.get(..i).ok_or(invalid)?.contains(&dst) {
+            let bit = reg_mask(dst);
+            if destinations & bit != 0
+                || (bit == 0 && pending.as_slice().get(..i).ok_or(invalid)?.iter().any(|&(d, _)| d == dst))
+            {
                 return Err(MRaError::InvalidParallelCopy { inst });
             }
-            *locations.get_mut(i).ok_or(invalid)? = dst;
+            destinations |= bit;
         }
         for i in (0..pending.len()).rev() {
             let (dst, src) = *pending.as_slice().get(i).ok_or(invalid)?;
@@ -873,13 +881,15 @@ pub(super) fn lower_parallel_copy_locs(
         let mut fanout = GprFanout([NO_REG; 31]);
         while let Some(&(_, src)) = pending.as_slice().first() {
             let mut live = protected;
-            for (i, &(_, s)) in pending.as_slice().iter().enumerate() {
+            let mut sources = 0u64;
+            for &(_, s) in pending.as_slice() {
                 live |= scratch_bit(s);
-                *locations.get_mut(i).ok_or(invalid)? = s;
+                sources |= reg_mask(s);
             }
             let mut ready = None;
             for (i, &(dst, _)) in pending.as_slice().iter().enumerate() {
-                if !locations.get(..pending.len()).ok_or(invalid)?.contains(&dst) {
+                let bit = reg_mask(dst);
+                if sources & bit == 0 && (bit != 0 || !pending.as_slice().iter().any(|&(_, s)| s == dst)) {
                     ready = Some(i);
                     break;
                 }
@@ -1218,7 +1228,8 @@ fn allocate_fast<'a>(
             *input |= *output & written_phys;
             *output = 0;
         }
-        let mut worklist = scratch_vec(cap::Vec::new());
+        // External-use validation needs the full block capacity anyway.
+        let mut worklist = scratch_vec(cap::Vec::with_capacity(if has_external_use { n_blocks } else { 0 }));
         super::propagate_phys(
             func,
             LivenessPhase::PhysLive,
@@ -1240,7 +1251,6 @@ fn allocate_fast<'a>(
             let mut live_in_epoch = scratch_vec(cap::Vec::new());
             def_epoch.0.resize(n_blocks, 0u32);
             live_in_epoch.0.resize(n_blocks, 0u32);
-            worklist.0.reserve(n_blocks);
             for vi in 0..n_vregs {
                 let roots = subslice(
                     uses.as_slice(),

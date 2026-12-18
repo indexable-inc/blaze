@@ -4283,7 +4283,7 @@ fn emit_x64_body<'a>(
     let mut code = scratch_vec(cap::Vec::with_capacity(len * 6 + 32));
     let mut patches =
         scratch_vec(cap::Vec::with_capacity(block_order.len().saturating_mul(2)));
-    let mut jt_patches = scratch_vec(cap::Vec::<JumpTablePatch>::with_capacity(16));
+    let mut jt_patches = scratch_vec(cap::Vec::<JumpTablePatch>::new());
     let mut guard_patches = scratch_vec(cap::Vec::new());
     let mut out = Emitted::new_in(alloc);
     out.is_x86_64 = true;
@@ -4461,6 +4461,8 @@ fn emit_x64_body<'a>(
     // Marshal SysV64 / Win64 entry arguments (registers + incoming stack slots + byval) into allocated locs.
     let mut moves = scratch_vec(cap::Vec::<(X64Loc, X64Loc)>::with_capacity(16));
     let mut const_writes = scratch_vec(cap::Vec::<(X64Loc, u64)>::with_capacity(8));
+    let mut remat = scratch_vec(cap::Vec::<(XReg, u32)>::new());
+    let mut win64_byval_reg_leas = scratch_vec(cap::Vec::<(XReg, i32)>::new());
     {
         #[derive(Clone, Copy)]
         enum IncomingStack {
@@ -4690,6 +4692,8 @@ fn emit_x64_body<'a>(
                 &mut guard_patches.0,
                 &mut moves.0,
                 &mut const_writes.0,
+                &mut remat.0,
+                &mut win64_byval_reg_leas.0,
                 inst,
                 op,
                 fp_ty,
@@ -8492,6 +8496,8 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
     guard_patches: &mut cap::Vec<usize>,
     moves: &mut cap::Vec<(X64Loc, X64Loc)>,
     const_writes: &mut cap::Vec<(X64Loc, u64)>,
+    remat: &mut cap::Vec<(XReg, u32)>,
+    win64_byval_reg_leas: &mut cap::Vec<(XReg, i32)>,
     inst: usize,
     op: Op,
     fp_ty: Option<bool>,
@@ -8828,12 +8834,12 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     };
                     moves.clear();
                     const_writes.clear();
-                    let mut remat = scratch_vec(cap::Vec::<(XReg, u32)>::new());
+                    remat.clear();
                     if !is_direct {
                         let cv = at_u32(view.extra, at);
                         let target = at_loc(loc_of, to_idx(cv));
                         if target == X64Loc::None {
-                            remat.0.push((R11, cv));
+                            remat.push((R11, cv));
                         } else {
                             moves.push((X64Loc::Gpr(R11), target));
                         }
@@ -8844,7 +8850,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let mut sext_bits = [0u32; 16];
                     let (mut gk, mut fk, mut sb) = (0usize, 0usize, 0u32);
                     let mut win64_byval_cur = 0u64;
-                    let mut win64_byval_reg_leas = scratch_vec(cap::Vec::<(XReg, i32)>::new());
+                    win64_byval_reg_leas.clear();
                     // First pass: copy `byval` aggregates and store stacked outgoing args before register moves!
                     for k in 0..argc {
                         let av = at_u32(view.extra, args_at + k);
@@ -8861,7 +8867,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                 let dst = X64Loc::Gpr(reg);
                                 let src = at_loc(loc_of, avi);
                                 if src == X64Loc::None {
-                                    remat.0.push((reg, av));
+                                    remat.push((reg, av));
                                 } else {
                                     moves.push((dst, src));
                                 }
@@ -8911,7 +8917,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                 win64_byval_cur = win64_byval_cur.saturating_add(u64::from(size));
                                 let src_r = ctx.load_gpr(&mut code.0, av, R11)?;
                                 X64EmitCtx::emit_byval_copy(&mut code.0, copy_off, src_r, size)?;
-                                win64_byval_reg_leas.0.push((reg, copy_off));
+                                win64_byval_reg_leas.push((reg, copy_off));
                             }
                             X64ArgLoc::Win64ByvalStack { stack_off, size, align } => {
                                 let a = (1u64 << align.min(12)).max(16);
@@ -9126,16 +9132,23 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                             Cc::Ne
                         }
                     };
-                    if then_argc == 0 && else_argc == 0 {
-                        // Preserve the original condition when both edges fall through to the same block.
-                        if next_block == Some(to_idx(then_b)) && then_b != else_b {
-                            let disp_at = x64::jcc_rel32(&mut (&mut code.0, alloc), cc.invert());
-                            patches.push(Rel32Patch { disp_at, target_block: else_b });
-                        } else {
-                            let disp_at = x64::jcc_rel32(&mut (&mut code.0, alloc), cc);
-                            patches.push(Rel32Patch { disp_at, target_block: then_b });
-                            jump_unless_next(&mut code.0, patches, else_b);
+                    // Branch directly to a copy-free edge. Only the fallthrough executes copies.
+                    // With two copy-free edges, keep the original condition for identical targets.
+                    let then_falls_through = next_block == Some(to_idx(then_b)) && then_b != else_b;
+                    if else_argc == 0 && (then_argc != 0 || then_falls_through) {
+                        let disp_at = x64::jcc_rel32(&mut (&mut code.0, alloc), cc.invert());
+                        patches.push(Rel32Patch { disp_at, target_block: else_b });
+                        if then_argc != 0 {
+                            ctx.emit_edge_x64(&mut code.0, moves, const_writes, then_b, at + 3, then_argc)?;
                         }
+                        jump_unless_next(&mut code.0, patches, then_b);
+                    } else if then_argc == 0 {
+                        let disp_at = x64::jcc_rel32(&mut (&mut code.0, alloc), cc);
+                        patches.push(Rel32Patch { disp_at, target_block: then_b });
+                        if else_argc != 0 {
+                            ctx.emit_edge_x64(&mut code.0, moves, const_writes, else_b, else_at + 2, else_argc)?;
+                        }
+                        jump_unless_next(&mut code.0, patches, else_b);
                     } else {
                         let skip_then = x64::jcc_rel32(&mut (&mut code.0, alloc), cc.invert());
                         ctx.emit_edge_x64(&mut code.0, moves, const_writes, then_b, at + 3, then_argc)?;
@@ -9159,22 +9172,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let width_words = to_idx(scrut_ty.const_words());
                     let wide = is_i128_ty(scrut_ty);
 
-                    // Check if all case targets have zero edge arguments so we can emit an O(1) PIC jump table!
-                    let mut all_cases_zero_args = true;
-                    if !wide {
-                        let mut pos = cases_at + 1;
-                        for _ in 0..num_cases {
-                            pos += width_words;
-                            let case_argc = to_idx(at_u32(view.extra, pos + 1));
-                            if case_argc != 0 {
-                                all_cases_zero_args = false;
-                                break;
-                            }
-                            pos += 2 + case_argc;
-                        }
-                    }
-
-                    let dense = if !wide && all_cases_zero_args {
+                    let dense = if !wide {
                         dense_switch_plan(&view, inst)
                     } else {
                         None
@@ -9222,7 +9220,11 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         let table_base = code.len();
                         patch_x64_delta(code.as_mut_slice(), lea_disp, lea_disp + 4, table_base)?;
                         let mut targets = scratch_vec(cap::Vec::from_elem(default_block, span));
-                        let mut is_default_slot = scratch_vec(cap::Vec::from_elem(true, span));
+                        let mut is_default_slot = scratch_vec(cap::Vec::new());
+                        if default_stub_off.is_some() {
+                            is_default_slot.0.resize(span, true);
+                        }
+                        jt_patches.reserve(span);
                         let mut pos = cases_at + 1;
                         for _ in 0..num_cases {
                             let mut case_val = 0u64;
@@ -9235,7 +9237,9 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                             pos += 2 + case_argc;
                             let slot = to_idx(case_val - min_v);
                             set_at(targets.as_mut_slice(), slot, case_block);
-                            set_at(is_default_slot.as_mut_slice(), slot, false);
+                            if default_stub_off.is_some() {
+                                set_at(is_default_slot.as_mut_slice(), slot, false);
+                            }
                         }
                         for slot in 0..span {
                             let entry_at = code.len();
@@ -9335,7 +9339,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         }
                     } else if retc == 2 {
                         moves.clear();
-                        let mut remat = scratch_vec(cap::Vec::<(XReg, u32)>::new());
+                        remat.clear();
                         let (mut gr, mut fr) = (0usize, 0usize);
                         let register_count = if constant_tag.is_some() { 1 } else { 2 };
                         for ridx in 0..register_count {
@@ -9351,7 +9355,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                 let reg = if gr == 0 { RAX } else { RDX };
                                 gr += 1;
                                 if src == X64Loc::None {
-                                    remat.0.push((reg, rv));
+                                    remat.push((reg, rv));
                                 } else {
                                     moves.push((X64Loc::Gpr(reg), src));
                                 }

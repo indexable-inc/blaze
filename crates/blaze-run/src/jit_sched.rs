@@ -1698,22 +1698,23 @@ impl<'a> JitScheduler<'a> {
         // Collect unique `(run, symbol)` keys that have deferred OSR loops so each hot symbol
         // escalates by exactly +1 per tick (capped at `OSR_URGENCY_MAX = 7`), then dispatch
         // newly eligible loops outermost-first (`loop_depth` ascending, `seq` ascending).
-        let mut syms = LinearGuard::new(CapVec::<JobKey>::new(), |v| v.drop_with(alloc));
+        // Preserve first encounter order even as dispatch swap-removes loops.
+        // Eligibility is monotone in depth, so the shallowest loop decides
+        // whether this symbol needs a dispatch scan at all.
+        let mut syms = OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: None });
         for d in self.osr_deferred.iter() {
             let jk = JobKey { run: d.key.run, symbol: d.key.symbol };
-            if !syms.as_slice().contains(&jk) {
-                syms.push(jk);
-            }
+            let (_, depth) = syms.get_or_insert_with(jk, || d.loop_depth);
+            *depth = (*depth).min(d.loop_depth);
         }
-        for jk in syms.as_slice().iter().copied() {
-            if let Some(u) = self.osr_urgency.get_mut(&jk) {
-                if *u < OSR_URGENCY_MAX {
-                    *u += 1;
-                }
-            } else {
-                self.osr_urgency.insert(jk, 1);
+        for (&jk, &depth) in syms.iter() {
+            let (_, urgency) = self.osr_urgency.get_or_insert_with(jk, || 0);
+            if *urgency < OSR_URGENCY_MAX {
+                *urgency += 1;
             }
-            self.dispatch_eligible_osr_for(jk, out);
+            if osr_eligible(*urgency, depth) {
+                self.dispatch_eligible_osr_for(jk, out);
+            }
         }
     }
 

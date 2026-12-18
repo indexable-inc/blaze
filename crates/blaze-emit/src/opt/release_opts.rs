@@ -430,6 +430,7 @@ fn tail_call_sites<'a>(
 ///
 /// Returns `Some((min_val, span))` where `span = max_val - min_val + 1` when:
 /// - `num_cases >= 4`
+/// - Case edges need no argument copies. The default edge can use a shared stub.
 /// - `max_val - min_val <= 255` and `span <= num_cases * 2 + 4` (dense enough to be compact).
 pub(crate) fn dense_switch_plan(view: &View<'_>, inst: usize) -> Option<(u64, usize)> {
     let at = idx(*view.data.get(inst)?);
@@ -454,7 +455,10 @@ pub(crate) fn dense_switch_plan(view: &View<'_>, inst: usize) -> Option<(u64, us
         }
         pos += width_words;
         let case_argc = idx(*view.extra.get(pos + 1)?);
-        pos += 2 + case_argc;
+        if case_argc != 0 {
+            return None;
+        }
+        pos += 2;
         if case_val < min_v {
             min_v = case_val;
         }

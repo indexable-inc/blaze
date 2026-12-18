@@ -32,6 +32,7 @@ type Bail = TpdeX64Bail;
 // Stay below a guard page including the frame record. Larger bodies need
 // the full selector's frame layout and spill-slot reuse.
 const MAX_FRAME: u32 = 4064;
+const MAX_BLOCKS: usize = 256;
 
 fn home(v: u32) -> i32 {
     // Verified SSA references satisfy v < view.len(). The MAX_FRAME gate in
@@ -268,14 +269,15 @@ fn edge(
 /// Only visit terminators to schedule blocks. Mark on entry (not enqueue)
 /// so sibling cross-edges participate in the DFS finish order.
 fn postorder<'a>(view: View<'_>, alloc: Alloc<'a>) -> Result<ScratchVecGuard<'a, u32>, Bail> {
-    let mut seen = with alloc = alloc { guard_scratch(cap::Vec::from_elem(false, view.blocks()), alloc) };
+    let mut seen = [false; MAX_BLOCKS];
+    let seen = seen.get_mut(..view.blocks()).ok_or(Bail::Limit)?;
     let mut order = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.blocks()), alloc) };
     let mut work = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.blocks()), alloc) };
     with alloc = alloc { work.0.push((0u32, false)); }
     while let Some((b, exit)) = work.0.pop() {
         if exit {
             with alloc = alloc { order.0.push(b); }
-        } else if !core::mem::replace(seen.as_mut_slice().get_mut(to_idx(b)).ok_or(Bail::Abi)?, true) {
+        } else if !core::mem::replace(seen.get_mut(to_idx(b)).ok_or(Bail::Abi)?, true) {
             with alloc = alloc { work.0.push((b, true)); }
             blaze_lir::cfg::for_each_succ(&view, b, |succ| {
                 with alloc = alloc { work.0.push((succ, false)); }
@@ -293,7 +295,7 @@ pub(crate) fn emit<'a>(
         return Err(Bail::Abi);
     }
     if view.len() > to_idx(MAX_FRAME / 8) || view.slots.len() > 128
-        || view.blocks() > 256 || view.extra.len() > 16_384
+        || view.blocks() > MAX_BLOCKS || view.extra.len() > 16_384
     {
         return Err(Bail::Limit);
     }
@@ -332,15 +334,22 @@ fn emit_body<'a>(
     let mut outgoing = 0;
     let mut second = guard_scratch(cap::Vec::<i32>::new(), alloc);
     let mut patches = guard_scratch(cap::Vec::<(usize, u32)>::new(), alloc);
-    let mut offsets = guard_scratch(cap::Vec::<(usize, u32)>::with_capacity(view.blocks()), alloc);
     let mut rows = guard_scratch(cap::Vec::new(), alloc);
-    // #3710: source ordinals count original Unreachable terminators, including
-    // dead blocks. The DFS and the machine layout can both differ from this order.
-    let mut ordinal = 0u32;
-    for b in 0..view.blocks() {
-        offsets.0.push((0usize, ordinal));
-        ordinal += u32::from(view.op(view.terminator(Block(u32_of(b)))) == Op::Unreachable);
-    }
+    let mut entry = [(0usize, 0u32)];
+    let mut table = guard_scratch(cap::Vec::<(usize, u32)>::new(), alloc);
+    let offsets: &mut [(usize, u32)] = if view.blocks() == 1 {
+        &mut entry
+    } else {
+        table.0.reserve_exact(view.blocks());
+        // #3710: source ordinals count original Unreachable terminators, including
+        // dead blocks. The DFS and the machine layout can both differ from this order.
+        let mut ordinal = 0u32;
+        for b in 0..view.blocks() {
+            table.0.push((0usize, ordinal));
+            ordinal += u32::from(view.op(view.terminator(Block(u32_of(b)))) == Op::Unreachable);
+        }
+        table.as_mut_slice()
+    };
     let order = if view.blocks() == 1 { guard_scratch(cap::Vec::new(), alloc) } else { postorder(view, alloc)? };
     let blocks: &[u32] = if order.is_empty() { &[0u32] } else { order.as_slice() };
     for (index, &b) in blocks.iter().enumerate().rev() {
@@ -348,7 +357,7 @@ fn emit_body<'a>(
         if view.block_kind(Block(b)).is_landing() {
             return Err(Bail::Abi);
         }
-        offsets.as_mut_slice().get_mut(to_idx(b)).ok_or(Bail::Abi)?.0 = code.len();
+        offsets.get_mut(to_idx(b)).ok_or(Bail::Abi)?.0 = code.len();
         for i in view.block(Block(b)) {
             let op = view.op(i);
             let ty = Ty(*view.tys.get(i).ok_or(Bail::Abi)?);
@@ -476,7 +485,7 @@ fn emit_body<'a>(
                 }
                 x64::ret(&mut (&mut code.0, alloc));
             } else if op == Op::Unreachable {
-                emit_x64_intrinsic_trap(&mut code.0, &mut out, Some(offsets.as_slice().get(to_idx(b)).ok_or(Bail::Abi)?.1)).map_err(Bail::Error)?;
+                emit_x64_intrinsic_trap(&mut code.0, &mut out, Some(offsets.get(to_idx(b)).ok_or(Bail::Abi)?.1)).map_err(Bail::Error)?;
             } else if op == Op::Trap {
                 x64::ud2(&mut (&mut code.0, alloc));
             } else {
@@ -490,7 +499,7 @@ fn emit_body<'a>(
     }
     code.as_mut_slice().get_mut(frame_at..frame_at + 4).ok_or(Bail::Limit)?.copy_from_slice(&frame.to_le_bytes());
     for &(at, target) in patches.as_slice() {
-        patch_rel32(code.as_mut_slice(), at, offsets.as_slice().get(to_idx(target)).ok_or(Bail::Abi)?.0).map_err(Bail::Error)?;
+        patch_rel32(code.as_mut_slice(), at, offsets.get(to_idx(target)).ok_or(Bail::Abi)?.0).map_err(Bail::Error)?;
     }
     out.frame = frame;
     out.unwind_frame = Some(Frame::PLAIN);

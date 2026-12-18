@@ -479,15 +479,37 @@ fn inc_op_vreg_counts(op: &MOp, copy_pairs: &[(MReg, MReg)], counts: &mut [u32],
     }
 }
 
-fn compute_vreg_counts<'a>(func: &MFunc<'_>, alloc: Alloc<'a>, role: VRegRole) -> ScratchVecGuard<'a, u32> {
+fn vreg_counters<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> ScratchVecGuard<'a, u32> {
     if !func.is_ssa || func.vreg_class().is_empty() {
         return guard_scratch(Vec::new(), alloc);
     }
-    let mut counts = with alloc = alloc { scratch_vec(Vec::from_elem(0u32, func.vreg_class().len())) };
+    with alloc = alloc { scratch_vec(Vec::from_elem(0u32, func.vreg_class().len())) }
+}
+
+fn compute_vreg_counts<'a>(func: &MFunc<'_>, alloc: Alloc<'a>, role: VRegRole) -> ScratchVecGuard<'a, u32> {
+    let mut counts = vreg_counters(func, alloc);
+    if counts.is_empty() {
+        return counts;
+    }
     for op in func.ops.iter() {
         inc_op_vreg_counts(op, &func.copy_pairs, counts.as_mut_slice(), role);
     }
     counts
+}
+
+fn compute_vreg_defs_and_uses<'a>(
+    func: &MFunc<'_>,
+    alloc: Alloc<'a>,
+) -> (ScratchVecGuard<'a, u32>, ScratchVecGuard<'a, u32>) {
+    let mut defs = vreg_counters(func, alloc);
+    let mut uses = vreg_counters(func, alloc);
+    if !defs.is_empty() {
+        for op in func.ops.iter() {
+            inc_op_vreg_counts(op, &func.copy_pairs, defs.as_mut_slice(), VRegRole::Def);
+            inc_op_vreg_counts(op, &func.copy_pairs, uses.as_mut_slice(), VRegRole::Use);
+        }
+    }
+    (defs, uses)
 }
 
 /// Resolves `v` to the root of its acyclic `remap` forest, path-compressing every visited edge
@@ -1128,8 +1150,7 @@ fn cse_global_multi_inst_mov_imm<'a>(
         }
     }
 
-    let def_counts = compute_vreg_counts(func, alloc, VRegRole::Def);
-    let use_counts = compute_vreg_counts(func, alloc, VRegRole::Use);
+    let (def_counts, use_counts) = compute_vreg_defs_and_uses(func, alloc);
 
     // Count multi-instruction `MovImm` candidates in deterministic encounter order (no HashMap).
     let mut table = [GlobalImmEntry::EMPTY; GLOBAL_IMM_TABLE_CAP];
@@ -1499,8 +1520,7 @@ impl<'a> ZeroUpper32<'a> {
 /// `SubImm`-into-`CmpImm` fusion, flag fusion, `Ubfm` LSR+UBFX fusion, and single-use shift-into-
 /// ALU fusion (works identically on both SSA `VReg`s and post-RA `PReg`s).
 fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptStats) {
-    let mut vreg_uses = compute_vreg_counts(func, alloc, VRegRole::Use);
-    let vreg_defs = compute_vreg_counts(func, alloc, VRegRole::Def);
+    let (vreg_defs, mut vreg_uses) = compute_vreg_defs_and_uses(func, alloc);
     let flags_out = nzcv_live_out(func, alloc);
     let mut zero_hi = ZeroUpper32::new(func, alloc);
     let mut live_after = guard_scratch(Vec::new(), alloc);

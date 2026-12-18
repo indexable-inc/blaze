@@ -349,6 +349,13 @@ impl<'id, 'a> Parent<'id, 'a> {
     fn index_functions(functions: &[Function]) -> Result<BTreeMap<InstanceKey, CodeId>, Error>
     using alloc: Alloc<'a>
     {
+        if functions.iter().zip(functions.iter().skip(1)).all(|(a, b)| a.instance < b.instance) {
+            let mut ids = BTreeMap::new();
+            for function in functions {
+                ids.insert(function.instance, function.code);
+            }
+            return Ok(ids);
+        }
         let mut pairs = LinearGuard::new(Vec::with_capacity(functions.len()), |v| v.drop_with(alloc));
         pairs.extend_from_iter(functions.iter().map(|function| (function.instance, function.code)));
         pairs.sort_unstable_by_key(|(instance, _)| *instance);

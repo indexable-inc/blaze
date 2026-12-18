@@ -183,6 +183,8 @@ pub(crate) struct Assembler<'out, 'syms, 's, A: Allocator> {
     /// The statement so far, its comments gone.
     statement: [u8; STATEMENT_MOST],
     len: usize,
+    /// True until the first non-whitespace byte of this statement.
+    blank: bool,
     /// The line the statement is on (from 1) and the line the reader is on.
     statement_line: u32,
     line: u32,
@@ -203,6 +205,7 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
             slash: false,
             statement: [0; STATEMENT_MOST],
             len: 0,
+            blank: true,
             statement_line: 1,
             line: 1,
         }
@@ -318,6 +321,7 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                                 self.definitions.0.push(Local::new(&mut self.spellings.0, token, self.out.bytes.len(), self.statement_line));
                             };
                             self.len = 0;
+                            self.blank = true;
                         }
                         Ok(())
                     }
@@ -328,7 +332,7 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                         }
                         Dialect::Elf => self.end_statement(),
                     },
-                    b'#' if self.blank() => {
+                    b'#' if self.blank => {
                         self.lex = Lex::LineComment;
                         Ok(())
                     }
@@ -338,13 +342,7 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
         }
     }
 
-    /// Whether the statement so far is only blanks.
-    fn blank(&self) -> bool {
-        self.statement.iter().take(self.len).all(u8::is_ascii_whitespace)
-    }
-
     fn push(&mut self, byte: u8) -> Result<(), AsmError> {
-        let blank = self.blank();
         let Some(slot) = self.statement.get_mut(self.len) else {
             return Err(AsmError {
                 line: self.statement_line,
@@ -352,8 +350,9 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                 token: AsmToken::of(&self.statement),
             });
         };
-        if blank {
+        if self.blank {
             self.statement_line = self.line;
+            self.blank = byte.is_ascii_whitespace();
         }
         *slot = byte;
         self.len += 1;
@@ -371,10 +370,11 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
         let len = core::mem::replace(&mut self.len, 0);
         let line = self.statement_line;
         self.statement_line = self.line;
-        let text = trim(self.statement.get(..len).unwrap_or(&self.statement));
-        if text.is_empty() {
+        if self.blank {
             return Ok(());
         }
+        self.blank = true;
+        let text = trim(self.statement.get(..len).unwrap_or(&self.statement));
         let instruction = table::assemble(text).map_err(|(why, token)| AsmError { line, why, token: AsmToken::of(token) })?;
         match instruction {
             table::Instruction::Word(word) => self.out.bytes.extend_from_slice(&word.to_le_bytes()),
