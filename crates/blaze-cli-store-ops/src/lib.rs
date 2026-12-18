@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bin_shelf;
+pub mod bootstrap_tags;
 pub mod code_store;
 pub mod env_secret;
 pub mod git_replay;

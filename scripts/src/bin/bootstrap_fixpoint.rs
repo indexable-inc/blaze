@@ -1,4 +1,5 @@
-//! Verify that two successive self-hosted builds produce the same executable.
+//! Bootstrap with --work DIR [--from latest|REF] or audit the full chain with --from-scratch.
+//! A prior tag builds one bundle. Scratch publication requires all HC13 promotion gates.
 //! `{"command":"hc13","work":"/absolute/fresh/directory"}` builds through Stage 4,
 //! archives cold profiles for Stages 2–4, runs smoke and writes a promotion receipt. A skipped
 //! smoke leaves the result ineligible for promotion. Keep work outside the checkout.
@@ -37,9 +38,533 @@ mod atomic;
 mod file_chunks;
 
 const SCRIPT: &str = "bootstrap_fixpoint";
-const FACT_SHIM: &str = "blaze-fact-shim";
+const FACT_SHIM: &str = blaze_paths::FACT_SHIM_BIN;
 const SHIM_REFUSAL: &str = "started outside blaze's native runner";
 const SHIM_TIMEOUT: Duration = Duration::from_secs(10);
+
+mod tag_store {
+    use super::{VerifiedBuild, Fields, File, Hex, Input, InputError, Path, PathBuf, SystemTime,
+        Hasher, Read, Write, atomic, file_chunks, fs, hc13_digest, input, io, json, path_result};
+    use blaze_paths::{BLAZE_BIN, FACT_SHIM_BIN, LAUNCHER_BIN, env_vars, home};
+
+    const MAX_INDEX_BYTES: usize = 256 << 20;
+    const SCHEMA: &str = "blaze-bootstrap-tags/v1";
+
+    pub(super) fn default_store() -> Result<PathBuf, String> {
+        let var = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        if let Some(root) = var(env_vars::BLAZE_HOME) {
+            return Ok(root.join(home::names::STORE));
+        }
+        var(env_vars::HOME).or_else(|| var(env_vars::USERPROFILE))
+            .map(|root| root.join(home::STORE))
+            .ok_or_else(|| "set BLAZE_HOME, HOME, USERPROFILE or --store".into())
+    }
+
+    fn validate_name(s: &str, field: &str) -> Result<(), InputError> {
+        if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(InputError(format!("invalid {field} {s:?}")));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_version(version: &str) -> Result<(), InputError> {
+        if version == "0.0.0" {
+            return Err(InputError("invalid bootstrap version 0.0.0".into()));
+        }
+        validate_name(version, "version")
+    }
+
+    fn lower_hex(s: &str) -> bool {
+        s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }
+
+    pub(super) fn git_id(s: &str) -> bool {
+        matches!(s.len(), 40 | 64) && lower_hex(s)
+    }
+
+    fn digest(fields: &Fields<'_>, name: &str) -> Result<Option<String>, InputError> {
+        if fields.get(name).is_none() {
+            return Err(InputError(format!("missing {}", fields.at(name))));
+        }
+        let value = fields.str_or_null(name)?;
+        if value.as_ref().is_some_and(|s| s.len() != 64 || !lower_hex(s)) {
+            return Err(InputError(format!("invalid {}", fields.at(name))));
+        }
+        Ok(value)
+    }
+
+    fn required_digest(fields: &Fields<'_>, name: &str) -> Result<String, InputError> {
+        digest(fields, name)?.ok_or_else(|| InputError(format!("null {}", fields.at(name))))
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum BootstrapSelector {
+        Latest,
+        Ref(String),
+    }
+
+    impl BootstrapSelector {
+        pub(super) fn parse(value: &str) -> Result<Self, InputError> {
+            validate_name(value, "bootstrap selector")?;
+            Ok(if value == "latest" { Self::Latest } else { Self::Ref(value.into()) })
+        }
+
+        pub(super) fn name(&self) -> &str {
+            match self {
+                Self::Latest => "latest",
+                Self::Ref(value) => value,
+            }
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub(super) enum BootstrapProvenance {
+        FromScratch,
+        FromPrior { parent_digest: String },
+    }
+
+    impl Input for BootstrapProvenance {
+        const FIELDS: &'static [&'static str] = &["kind", "parent_digest"];
+
+        fn parse(f: &Fields<'_>) -> Result<Self, InputError> {
+            match f.str("kind", None)?.as_str() {
+                "from_scratch" if f.get("parent_digest").is_none() => Ok(Self::FromScratch),
+                "from_prior" => Ok(Self::FromPrior { parent_digest: required_digest(f, "parent_digest")? }),
+                kind => Err(InputError(format!("invalid bootstrap provenance {kind}"))),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct TaggedBootstrapBin {
+        version: String,
+        git_commit: String,
+        git_commit_short: String,
+        tree_digest: String,
+        pub(super) binary_digest: String,
+        launcher_digest: Option<String>,
+        fact_shim_digest: Option<String>,
+        target_triple: String,
+        provenance: BootstrapProvenance,
+        pub(super) published_at_epoch_s: u64,
+    }
+
+    impl Input for TaggedBootstrapBin {
+        const FIELDS: &'static [&'static str] = &[
+            "version", "git_commit", "git_commit_short", "tree_digest", "binary_digest",
+            "launcher_digest", "fact_shim_digest", "target_triple", "provenance", "published_at_epoch_s",
+        ];
+
+        fn parse(f: &Fields<'_>) -> Result<Self, InputError> {
+            let git_commit = f.str("git_commit", None)?;
+            let git_commit_short = f.str("git_commit_short", None)?;
+            if !git_id(&git_commit) || !(7..=16).contains(&git_commit_short.len())
+                || !git_commit.starts_with(&git_commit_short)
+            {
+                return Err(InputError("invalid bootstrap git commit or short prefix".into()));
+            }
+            let version = f.str("version", None)?;
+            let target_triple = f.str("target_triple", None)?;
+            validate_version(&version)?;
+            validate_name(&target_triple, "target_triple")?;
+            Ok(Self {
+                version, git_commit, git_commit_short, target_triple,
+                binary_digest: required_digest(f, "binary_digest")?,
+                tree_digest: required_digest(f, "tree_digest")?,
+                launcher_digest: digest(f, "launcher_digest")?,
+                fact_shim_digest: digest(f, "fact_shim_digest")?,
+                provenance: f.object_required("provenance")?,
+                published_at_epoch_s: f.get("published_at_epoch_s").and_then(|v| v.as_u64())
+                    .ok_or_else(|| InputError("invalid published_at_epoch_s".into()))?,
+            })
+        }
+    }
+
+    impl TaggedBootstrapBin {
+        pub(super) fn json(&self) -> json::Value {
+            let provenance = match &self.provenance {
+                BootstrapProvenance::FromScratch => json::object([("kind", json::text("from_scratch"))]),
+                BootstrapProvenance::FromPrior { parent_digest } => json::object([
+                    ("kind", json::text("from_prior")), ("parent_digest", json::text(parent_digest)),
+                ]),
+            };
+            json::object([
+                ("version", json::text(&self.version)), ("git_commit", json::text(&self.git_commit)),
+                ("git_commit_short", json::text(&self.git_commit_short)),
+                ("tree_digest", json::text(&self.tree_digest)),
+                ("binary_digest", json::text(&self.binary_digest)),
+                ("launcher_digest", json::of(&self.launcher_digest)),
+                ("fact_shim_digest", json::of(&self.fact_shim_digest)),
+                ("target_triple", json::text(&self.target_triple)),
+                ("provenance", provenance), ("published_at_epoch_s", json::of(&self.published_at_epoch_s)),
+            ])
+        }
+
+        fn files(&self) -> [(&'static str, Option<&str>); 3] {
+            [
+                (BLAZE_BIN, Some(&self.binary_digest)),
+                (LAUNCHER_BIN, self.launcher_digest.as_deref()),
+                (FACT_SHIM_BIN, self.fact_shim_digest.as_deref()),
+            ]
+        }
+
+        fn verify(&self, dir: &Path) -> Result<(), String> {
+            if !path_result(dir, dir.symlink_metadata())?.is_dir() {
+                return Err(format!("invalid blob directory {}", dir.display()));
+            }
+            for (name, expected) in self.files() {
+                let path = dir.join(name);
+                if file_digest(&path)?.as_deref() != expected {
+                    return Err(format!("bootstrap BLAKE3 mismatch or missing file {}", path.display()));
+                }
+                #[cfg(unix)]
+                if expected.is_some() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let meta = path_result(&path, fs::symlink_metadata(&path))?;
+                    if !meta.is_file() || meta.permissions().mode() & 0o100 == 0 {
+                        return Err(format!("bootstrap file lacks owner execute permission: {}", path.display()));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct Index {
+        latest: Option<String>,
+        entries: Vec<TaggedBootstrapBin>,
+    }
+
+    impl Input for Index {
+        const FIELDS: &'static [&'static str] = &["schema", "latest", "entries"];
+
+        fn parse(f: &Fields<'_>) -> Result<Self, InputError> {
+            f.one_of("schema", &[SCHEMA], None)?;
+            let latest = digest(f, "latest")?;
+            let entries = f.objects::<TaggedBootstrapBin>("entries", true)?;
+            if latest.as_ref().is_some_and(|id| !entries.iter().any(|e| &e.binary_digest == id)) {
+                return Err(InputError("dangling latest bootstrap digest".into()));
+            }
+            Ok(Self { latest, entries })
+        }
+    }
+
+    fn ensure_dir(parent: &Path, name: impl AsRef<Path>) -> Result<PathBuf, String> {
+        let path = parent.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return path_result(&path, Err(e)),
+        }
+        require_dir(&path)?;
+        sync_dir(parent)?;
+        Ok(path)
+    }
+
+    fn require_dir(path: &Path) -> Result<(), String> {
+        if !path_result(path, fs::symlink_metadata(path))?.is_dir() {
+            return Err(format!("expected non-symlink directory {}", path.display()));
+        }
+        Ok(())
+    }
+
+    fn regular_file(path: &Path) -> Result<bool, String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(format!("expected non-symlink regular file {}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => path_result(path, Err(e)),
+        }
+    }
+
+    fn create_dir_durable(path: &Path) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for ancestor in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+            match ancestor.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => break,
+                Ok(_) => return Err(format!("expected non-symlink directory {}", ancestor.display())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(ancestor),
+                Err(e) => return path_result(ancestor, Err(e)),
+            }
+        }
+        if missing.is_empty() {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            sync_dir(parent)?;
+        }
+        for child in missing.into_iter().rev() {
+            let parent = child.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let name = child.file_name().ok_or_else(|| format!("invalid directory {}", child.display()))?;
+            ensure_dir(parent, name)?;
+        }
+        Ok(())
+    }
+
+    fn open(store: &Path, publish: bool) -> Result<(Option<File>, PathBuf, Index), String> {
+        let empty = || Index { latest: None, entries: Vec::new() };
+        let root = if publish {
+            create_dir_durable(store)?;
+            ensure_dir(store, "bootstrap-tags")?
+        } else {
+            let root = store.join("bootstrap-tags");
+            require_dir(store)?;
+            match root.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, root, empty())),
+                Err(e) => return path_result(&root, Err(e)),
+                Ok(_) => require_dir(&root)?,
+            }
+            if !regular_file(&root.join("index.json"))? {
+                return Ok((None, root, empty()));
+            }
+            root
+        };
+        let path = root.join(".lock");
+        let existing_lock = || {
+            if !regular_file(&path)? {
+                return Err(format!("missing bootstrap lock {}", path.display()));
+            }
+            path_result(&path, File::options().read(true).write(publish).open(&path))
+        };
+        let lock = if publish {
+            match File::create_new(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => existing_lock()?,
+                Err(e) => return path_result(&path, Err(e)),
+            }
+        } else {
+            existing_lock()?
+        };
+        if publish {
+            path_result(&path, lock.lock())?;
+        } else {
+            path_result(&path, lock.lock_shared())?;
+        }
+        let path = root.join("index.json");
+        let index = if regular_file(&path)? {
+            let file = path_result(&path, File::open(&path))?;
+            if !path_result(&path, file.metadata())?.is_file() {
+                return Err(format!("expected regular file {}", path.display()));
+            }
+            let limit = u64::try_from(MAX_INDEX_BYTES).map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            path_result(&path, file.take(limit + 1).read_to_end(&mut bytes))?;
+            if bytes.len() > MAX_INDEX_BYTES {
+                return Err(format!("{} exceeds {MAX_INDEX_BYTES} byte reader limit", path.display()));
+            }
+            let value = json::parse_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            input::of::<Index>(&value, "bootstrap-tags").map_err(|e| format!("{}: {}", path.display(), e.0))?
+        } else {
+            empty()
+        };
+        Ok((Some(lock), root, index))
+    }
+
+    pub(super) struct ResolvedBootstrapBin {
+        pub(super) entry: TaggedBootstrapBin,
+        pub(super) binary_path: PathBuf,
+    }
+
+    pub(super) fn resolve(store: &Path, selector: &BootstrapSelector, target: &str)
+        -> Result<ResolvedBootstrapBin, String>
+    {
+        let (_lock, root, index) = open(store, false)?;
+        let key = selector.name();
+        let missing = || format!("no bootstrap tag {key:?} for {target} in {}", root.display());
+        let rank = |e: &TaggedBootstrapBin| -> Option<u8> {
+            if e.target_triple != target {
+                return None;
+            }
+            match selector {
+                BootstrapSelector::Latest => Some(u8::from(index.latest.as_ref() != Some(&e.binary_digest))),
+                BootstrapSelector::Ref(s) => {
+                    if s == &e.binary_digest { Some(0) }
+                    else if s == &e.git_commit { Some(1) }
+                    else if s == &e.version { Some(2) }
+                    else if s.len() >= 4 && lower_hex(s)
+                        && [&e.binary_digest, &e.git_commit, &e.tree_digest].iter().any(|v| v.starts_with(s.as_str()))
+                    { Some(3) } else { None }
+                }
+            }
+        };
+        let best = index.entries.iter().filter_map(rank).min().ok_or_else(missing)?;
+        let mut matches = index.entries.iter().filter(|e| rank(e) == Some(best));
+        let entry = match selector {
+            // A pin follows publication order even if the clock moved backwards.
+            BootstrapSelector::Latest if best == 0 => matches.next_back().ok_or_else(missing)?,
+            // Only the target fallback ranks by time, taking the last entry on ties.
+            BootstrapSelector::Latest => matches.max_by_key(|e| e.published_at_epoch_s).ok_or_else(missing)?,
+            BootstrapSelector::Ref(_) => {
+                let entry = matches.next_back().ok_or_else(missing)?;
+                if matches.any(|e| e.binary_digest != entry.binary_digest) {
+                    return Err(format!("ambiguous bootstrap tag {key:?} for {target}"));
+                }
+                entry
+            }
+        }.clone();
+        let blobs = root.join("blobs");
+        require_dir(&blobs)?;
+        let dir = blobs.join(&entry.binary_digest);
+        entry.verify(&dir)?;
+        Ok(ResolvedBootstrapBin { entry, binary_path: dir.join(BLAZE_BIN) })
+    }
+
+    pub(super) fn file_digest(path: &Path) -> Result<Option<String>, String> {
+        if !regular_file(path)? {
+            return Ok(None);
+        }
+        hc13_digest(path).map(|(hash, _)| Some(Hex(&hash).to_string()))
+    }
+
+    #[cfg(unix)]
+    fn sync_dir(dir: &Path) -> Result<(), String> {
+        path_result(dir, File::open(dir).and_then(|file| file.sync_all()))
+    }
+
+    #[cfg(not(unix))]
+    fn sync_dir(_dir: &Path) -> Result<(), String> {
+        Err("bootstrap tag publication requires Unix directory durability".into())
+    }
+
+    fn copy_bundle(entry: &TaggedBootstrapBin, binary: &Path, dir: &Path) -> Result<(), String> {
+        for (name, expected) in entry.files() {
+            if let Some(expected) = expected {
+                let source = if name == BLAZE_BIN { binary.to_owned() } else { binary.with_file_name(name) };
+                if !regular_file(&source)? {
+                    return Err(format!("missing bootstrap file {}", source.display()));
+                }
+                let dest = dir.join(name);
+                let mut file = path_result(&dest, File::create_new(&dest))?;
+                let mut hash = Hasher::new();
+                file_chunks::visit(&source, |chunk| {
+                    path_result(&dest, file.write_all(chunk))?;
+                    hash.update(chunk);
+                    Ok(())
+                })?;
+                if Hex(&hash.finalize()).to_string() != expected {
+                    return Err(format!("bootstrap BLAKE3 mismatch copying {}", source.display()));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    path_result(&dest, file.set_permissions(fs::Permissions::from_mode(0o555)))?;
+                }
+                path_result(&dest, file.sync_all())?;
+            }
+        }
+        Ok(())
+    }
+
+    impl ResolvedBootstrapBin {
+        pub(super) fn materialize(&self, work: &Path) -> Result<PathBuf, String> {
+            let dir = work.join("resolved-compiler");
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&dir)
+            };
+            #[cfg(not(unix))]
+            let created = fs::DirBuilder::new().create(&dir);
+            path_result(&dir, created)?;
+            copy_bundle(&self.entry, &self.binary_path, &dir)?;
+            Ok(dir.join(BLAZE_BIN))
+        }
+    }
+
+    fn install(blobs: &Path, entry: &TaggedBootstrapBin, binary: &Path) -> Result<(), String> {
+        let dir = blobs.join(&entry.binary_digest);
+        match dir.symlink_metadata() {
+            Ok(_) => {
+                entry.verify(&dir)?;
+                return sync_dir(blobs);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return path_result(&dir, Err(e)),
+        }
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(|e| e.to_string())?;
+        let tmp = blobs.join(format!(".stage-{}-{}", std::process::id(), stamp.as_nanos()));
+        path_result(&tmp, fs::create_dir(&tmp))?;
+        let stage = || {
+            copy_bundle(entry, binary, &tmp)?;
+            entry.verify(&tmp)?;
+            sync_dir(&tmp)?;
+            path_result(&dir, fs::rename(&tmp, &dir))
+        };
+        if let Err(error) = stage() {
+            fs::remove_dir_all(&tmp).map_err(|e| format!("{error}, removing {}: {e}", tmp.display()))?;
+            return Err(error);
+        }
+        sync_dir(blobs)
+    }
+
+    pub(super) fn publish(
+        store: &Path, build: &VerifiedBuild, version: &str, target: &str,
+        provenance: BootstrapProvenance, set_latest: bool,
+    ) -> Result<TaggedBootstrapBin, String> {
+        if build.checkout.dirty {
+            return Err(super::DIRTY_PUBLICATION.into());
+        }
+        validate_version(version).map_err(|e| e.0)?;
+        let (_lock, root, mut index) = open(store, true)?;
+        let binary = &build.binary;
+        let git = &build.checkout;
+        let entry = TaggedBootstrapBin {
+            version: version.into(), target_triple: target.into(), provenance,
+            git_commit: git.commit.clone(),
+            git_commit_short: git.commit.get(..12).ok_or("invalid commit")?.into(),
+            tree_digest: git.tree_digest.clone(),
+            binary_digest: Hex(&build.hash).to_string(),
+            launcher_digest: build.launcher_digest.clone(),
+            fact_shim_digest: build.fact_shim_digest.clone(),
+            published_at_epoch_s: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?.as_secs(),
+        };
+        input::of::<TaggedBootstrapBin>(&entry.json(), "publication").map_err(|e| e.0)?;
+        for (name, expected) in entry.files() {
+            let path = if name == BLAZE_BIN { binary.clone() } else { binary.with_file_name(name) };
+            if file_digest(&path)?.as_deref() != expected {
+                return Err(format!("{} changed after verification", path.display()));
+            }
+        }
+        let mut stored = None;
+        for prior in &index.entries {
+            if prior.binary_digest == entry.binary_digest {
+                if prior.launcher_digest != entry.launcher_digest || prior.fact_shim_digest != entry.fact_shim_digest {
+                    return Err(format!("conflicting bootstrap companions for {}", entry.binary_digest));
+                }
+                if prior.version == entry.version && prior.git_commit == entry.git_commit
+                    && prior.tree_digest == entry.tree_digest && prior.target_triple == entry.target_triple
+                    && prior.provenance == entry.provenance
+                {
+                    stored = Some(prior);
+                }
+            }
+        }
+        let blobs = ensure_dir(&root, "blobs")?;
+        install(&blobs, &entry, binary)?;
+        if set_latest || index.latest.is_none() {
+            index.latest = Some(entry.binary_digest.clone());
+        }
+        let published = match stored {
+            Some(prior) => prior.clone(),
+            None => {
+                index.entries.push(entry.clone());
+                entry
+            }
+        };
+        let value = json::object([
+            ("schema", json::text(SCHEMA)), ("latest", json::of(&index.latest)),
+            ("entries", json::list(index.entries.iter().map(TaggedBootstrapBin::json))),
+        ]);
+        let path = root.join("index.json");
+        let serialized = json::to_string(&value);
+        if serialized.len() > MAX_INDEX_BYTES {
+            return Err(format!("{} exceeds {MAX_INDEX_BYTES} byte reader limit", path.display()));
+        }
+        regular_file(&path)?;
+        path_result(&path, atomic::write(&path, serialized.as_bytes()))?;
+        sync_dir(&root)?;
+        Ok(published)
+    }
+}
 
 struct Verify {
     blaze: PathBuf,
@@ -232,7 +757,102 @@ impl Hc13 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BootstrapMode {
+    FromPrior(tag_store::BootstrapSelector),
+    FromScratch,
+}
+
+struct BootstrapAsk {
+    mode: BootstrapMode,
+    build: Hc13,
+    store: Option<PathBuf>,
+    version: Option<String>,
+}
+
+impl BootstrapAsk {
+    fn parse(fields: &Fields<'_>) -> Result<Self, InputError> {
+        for key in ["stage0", "stage0_driver", "stage1"] {
+            if fields.get(key).is_some() {
+                return Err(InputError(format!("{key} is only available for hc13")));
+            }
+        }
+        if fields.bool("allow_external_stages", Some(false))? {
+            return Err(InputError("allow_external_stages is only available for hc13".into()));
+        }
+        let from = fields.str_or_null("from")?;
+        let mode = if fields.bool("from_scratch", Some(false))? {
+            if from.is_some() {
+                return Err(InputError("--from and --from-scratch are mutually exclusive".into()));
+            }
+            BootstrapMode::FromScratch
+        } else {
+            BootstrapMode::FromPrior(tag_store::BootstrapSelector::parse(from.as_deref().unwrap_or("latest"))?)
+        };
+        let store = fields.str_or_null("store")?;
+        if store.as_ref().is_some_and(|s| s.trim().is_empty() || s.contains('\0')) {
+            return Err(InputError("invalid store path".into()));
+        }
+        let version = fields.str_or_null("version")?;
+        if let Some(value) = &version {
+            tag_store::validate_version(value)?;
+        }
+        let build = Hc13::parse(fields)?;
+        match &mode {
+            BootstrapMode::FromScratch => {
+                if !build.run_smoke {
+                    return Err(InputError("from_scratch requires smoke verification (cannot combine with --no-smoke / run_smoke: false)".into()));
+                }
+            }
+            BootstrapMode::FromPrior(_) => {
+                if fields.get("allow_missing_baseline").is_some() || fields.get("kpis_path").is_some() {
+                    return Err(InputError("--allow-missing-baseline and --kpis-path require --from-scratch".into()));
+                }
+            }
+        }
+        Ok(Self { mode, build, store: store.map(PathBuf::from), version })
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<Asked, InputError> {
+    if args.is_empty() {
+        return Err(InputError("usage: bootstrap_fixpoint JSON | FILE | - | selftest | --work DIR".into()));
+    }
+    if matches!(args, [arg] if arg == "selftest") {
+        return Ok(Asked::Selftest);
+    }
+    // Translate the small flag vocabulary into the same strict command parser.
+    let mut fields = std::collections::BTreeMap::new();
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let (key, value) = match flag {
+            "--from-scratch" if inline.is_none() => ("from_scratch", json::of(&true)),
+            "--no-smoke" if inline.is_none() => ("run_smoke", json::of(&false)),
+            "--allow-missing-baseline" if inline.is_none() => ("allow_missing_baseline", json::of(&true)),
+            "--work" | "--tree" | "--from" | "--store" | "--version" | "--kpis-path" => {
+                let value = inline
+                    .or_else(|| rest.next().filter(|s| !s.starts_with("--")))
+                    .ok_or_else(|| InputError(format!("missing value for {flag}")))?;
+                let key = if flag == "--kpis-path" { "kpis_path" } else { flag.trim_start_matches("--") };
+                (key, json::text(value))
+            }
+            // A lone filename may start with "--". Only the flags above are reserved.
+            _ if args.len() == 1 => return input::read(arg).and_then(|v| input::of::<Asked>(&v, "")),
+            other => return Err(InputError(format!("unexpected argument {other:?}"))),
+        };
+        if fields.insert(key, value).is_some() {
+            return Err(InputError(format!("duplicate {flag}")));
+        }
+    }
+    if !fields.contains_key("work") {
+        return Err(InputError("missing --work".into()));
+    }
+    input::of::<Asked>(&json::object(fields), "")
+}
+
 enum Asked {
+    Bootstrap(BootstrapAsk),
     Verify(Verify),
     Inspect(Inspect),
     Hc13(Hc13),
@@ -241,6 +861,7 @@ enum Asked {
 
 impl Input for Asked {
     const FIELDS: &'static [&'static str] = &[
+        "from", "from_scratch", "store", "version",
         "command", "blaze", "work", "tree", "package", "bin", "target", "build_mode",
         "require_pgo_cold_section", "fact_shim", "timeout_secs", "binary", "compare_with",
         "cc", "jobs", "stage0", "stage0_driver", "stage1", "pgo_profile", "kpis_path",
@@ -248,9 +869,10 @@ impl Input for Asked {
     ];
 
     fn parse(fields: &Fields<'_>) -> Result<Self, InputError> {
-        let command = fields.one_of("command", &["verify", "inspect", "hc13", "selftest"], Some("verify"))?;
+        let default = if fields.get("blaze").is_some() { "verify" } else { "bootstrap" };
+        let command = fields.one_of("command", &["bootstrap", "verify", "inspect", "hc13", "selftest"], Some(default))?;
         let allowed: &[&str] = match command.as_str() {
-            "hc13" => &[
+            "hc13" | "bootstrap" => &[
                 "command", "work", "tree", "package", "bin", "target", "cc", "jobs", "stage0",
                 "stage0_driver", "stage1", "pgo_profile", "kpis_path", "receipt_out", "run_smoke",
                 "allow_missing_baseline", "allow_external_stages", "stall_secs", "progress_secs", "require_pgo_cold_section", "fact_shim",
@@ -260,21 +882,29 @@ impl Input for Asked {
                 "require_pgo_cold_section", "fact_shim", "timeout_secs",
             ],
             "inspect" => &["command", "binary", "compare_with", "require_pgo_cold_section", "fact_shim"],
-            _ => &["command"],
+            "selftest" => &["command"],
+            other => return Err(InputError(format!("unknown command {other}"))),
         };
         for &name in Self::FIELDS {
-            if !allowed.contains(&name) && fields.get(name).is_some() {
+            let available = match name {
+                "from" | "from_scratch" | "store" | "version" => command == "bootstrap",
+                "require_pgo_cold_section" if command == "bootstrap" => false,
+                field => allowed.contains(&field),
+            };
+            if !available && fields.get(name).is_some() {
                 return Err(InputError(format!("{} is unavailable for {command}", fields.at(name))));
             }
         }
         match command.as_str() {
+            "bootstrap" => BootstrapAsk::parse(fields).map(Self::Bootstrap),
             "hc13" => Hc13::parse(fields).map(Self::Hc13),
             "verify" => {
                 let mode = fields.one_of("build_mode", &["aot-experimental", "bundle", "release"], Some("aot-experimental"))?;
                 let mode = match mode.as_str() {
                     "bundle" => BuildMode::Bundle,
                     "release" => BuildMode::Release,
-                    _ => BuildMode::Aot,
+                    "aot-experimental" => BuildMode::Aot,
+                    other => return Err(InputError(format!("unknown build mode {other}"))),
                 };
                 let timeout = positive(fields, "timeout_secs", 900)?;
                 let (package, bin) = build_names(fields)?;
@@ -295,9 +925,295 @@ impl Input for Asked {
                 compare_with: fields.str_or_null("compare_with")?.map(PathBuf::from),
                 gates: Gates::parse(fields)?,
             })),
-            _ => Ok(Self::Selftest),
+            "selftest" => Ok(Self::Selftest),
+            other => Err(InputError(format!("unknown command {other}"))),
         }
     }
+}
+
+fn bootstrap_input_selftest() -> Result<(), String> {
+    use tag_store::BootstrapSelector;
+
+    let parse = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        parse_args(&args).map_err(|e| e.0)
+    };
+    let check = |args: &[&str], expected: &BootstrapMode| -> Result<(), String> {
+        let Asked::Bootstrap(ask) = parse(args)? else {
+            return Err(format!("wrong command for {args:?}"));
+        };
+        if &ask.mode != expected || ask.build.work != Path::new("w") {
+            return Err(format!("wrong bootstrap mode or work for {args:?}"));
+        }
+        Ok(())
+    };
+    let latest = BootstrapMode::FromPrior(BootstrapSelector::Latest);
+    check(&["--work", "w"], &latest)?;
+    check(&[r#"{"work":"w"}"#], &latest)?;
+    for value in ["latest", "0.1", "0123456789abcdef0123456789abcdef01234567"] {
+        let expected = if value == "latest" { latest.clone() }
+            else { BootstrapMode::FromPrior(BootstrapSelector::Ref(value.into())) };
+        check(&["--work=w", "--from", value], &expected)?;
+        check(&["--work=w", &format!("--from={value}")], &expected)?;
+        check(&[&format!(r#"{{"command":"bootstrap","work":"w","from":"{value}"}}"#)], &expected)?;
+    }
+    check(&["--work=w", "--from-scratch"], &BootstrapMode::FromScratch)?;
+    for args in [
+        &["--work=w", "--from-scratch", "--allow-missing-baseline", "--kpis-path", "ledger"][..],
+        &["--work=w", "--from-scratch", "--allow-missing-baseline", "--kpis-path=ledger"][..],
+    ] {
+        let Asked::Bootstrap(ask) = parse(args)? else {
+            return Err(format!("wrong command for {args:?}"));
+        };
+        if ask.mode != BootstrapMode::FromScratch || !ask.build.allow_missing_baseline
+            || ask.build.kpis_path != Path::new("ledger")
+        {
+            return Err(format!("lost baseline options for {args:?}"));
+        }
+    }
+    check(&[r#"{"work":"w","from_scratch":true,"from":null}"#], &BootstrapMode::FromScratch)?;
+    let temp = TempDir::new("bootstrap-input-").map_err(|e| e.to_string())?;
+    let file = temp.path().join("request.json");
+    path_result(&file, fs::write(&file, r#"{"work":"w"}"#))?;
+    check(&[&path_arg(&file)?], &latest)?;
+    let Err(error) = parse(&["--missing-request.json"]) else {
+        return Err("accepted missing request file".into());
+    };
+    if !error.contains("--missing-request.json") || error.contains("unexpected argument") {
+        return Err(format!("expected a request file read error, got {error}"));
+    }
+    let release = temp.path().join("crates/blaze-cli/RELEASE");
+    if workspace_version(temp.path()).is_ok() {
+        return Err("accepted missing RELEASE".into());
+    }
+    let dir = release.parent().ok_or("missing RELEASE parent")?;
+    path_result(dir, fs::create_dir_all(dir))?;
+    for invalid in ["  ", "0.0.0\n"] {
+        path_result(&release, fs::write(&release, invalid))?;
+        if workspace_version(temp.path()).is_ok() {
+            return Err(format!("accepted RELEASE {invalid:?}"));
+        }
+    }
+    path_result(&release, fs::write(&release, "0.3-dev\n"))?;
+    if workspace_version(temp.path())? != "0.3-dev" {
+        return Err("incorrect RELEASE version".into());
+    }
+    for fields in [
+        r#""stage0":"m""#, r#""stage1":"s""#, r#""stage0":"m","stage0_driver":"d""#,
+        r#""allow_external_stages":true"#,
+    ] {
+        for scratch in [true, false] {
+            let bad = format!(r#"{{"command":"bootstrap","work":"w","from_scratch":{scratch},{fields}}}"#);
+            if parse(&[&bad]).is_ok() {
+                return Err(format!("accepted {bad}"));
+            }
+        }
+        let hc13 = format!(r#"{{"command":"hc13","work":"w",{fields}}}"#);
+        if !matches!(parse(&[&hc13])?, Asked::Hc13(_)) {
+            return Err(format!("wrong command for {hc13}"));
+        }
+    }
+    let Asked::Bootstrap(custom) = parse(&["--work=w", "--tree=t", "--store=s", "--version=v", "--no-smoke"])? else {
+        return Err("wrong command for custom bootstrap".into());
+    };
+    if custom.build.run_smoke || custom.build.tree != Path::new("t")
+        || custom.store.as_deref() != Some(Path::new("s")) || custom.version.as_deref() != Some("v")
+    {
+        return Err("incorrect bootstrap flag overrides".into());
+    }
+    if !matches!(parse(&["--from-scratch"]), Err(error) if error == "missing --work") {
+        return Err("expected --from-scratch to require --work".into());
+    }
+    for bad in [
+        "", "--work w --bogus", "--work=w --version=0.0.0",
+        "--work=w --from-scratch --no-smoke", "--work=w --allow-missing-baseline",
+        "--work=w --from latest --kpis-path ledger", "--work=w --from=v --allow-missing-baseline",
+        "--work=w --from latest --from-scratch", "--work=w --from=a --from=b",
+        "--work=w --from-scratch --from-scratch", "--work=w --from=", "--work=w --from",
+        "--work=w --unknown", "--work=w junk", "--from latest", "--work=w --work=w",
+    ] {
+        if parse(&bad.split_whitespace().collect::<Vec<_>>()).is_ok() {
+            return Err(format!("accepted {bad}"));
+        }
+    }
+    for bad in [
+        r#"{"command":"bootstrap","work":"w","from":"latest","from_scratch":true}"#,
+        r#"{"command":"bootstrap","work":"w","from_scratch":true,"run_smoke":false}"#,
+        r#"{"work":"w","stage0":"m"}"#, r#"{"work":"w","stage1":"s"}"#,
+        r#"{"work":"w","stage0_driver":"d"}"#, r#"{"work":"w","from":"a b"}"#,
+        r#"{"work":"w","from":""}"#, r#"{"work":"w","from_scratch":"true"}"#,
+    ] {
+        if parse(&[bad]).is_ok() {
+            return Err(format!("accepted {bad}"));
+        }
+    }
+    for base in [
+        r#""command":"verify","blaze":"b","work":"w""#, r#""command":"inspect","binary":"b""#,
+        r#""command":"hc13","work":"w""#, r#""command":"selftest""#,
+    ] {
+        for extra in [r#""from":"latest""#, r#""from_scratch":false"#, r#""store":"s""#, r#""version":"v""#] {
+            let bad = format!("{{{base},{extra}}}");
+            if parse(&[&bad]).is_ok() {
+                return Err(format!("accepted {bad}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tag_store_selftest() -> Result<(), String> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tag_store::{BootstrapProvenance, BootstrapSelector, publish, resolve};
+
+    let temp = TempDir::new("bootstrap-tags-").map_err(|e| e.to_string())?;
+    let store = temp.path().join("nested/home/store");
+    let target = "aarch64-apple-darwin";
+    let lookup = |key: &str| resolve(&store, &BootstrapSelector::parse(key).map_err(|e| e.0)?, target);
+    let fixture = |name: &str, commit: String, tree_digest: String| -> Result<VerifiedBuild, String> {
+        let dir = temp.path().join(name);
+        path_result(&dir, fs::create_dir(&dir))?;
+        let binary = dir.join(blaze_paths::BLAZE_BIN);
+        path_result(&binary, fs::write(&binary, name))?;
+        Ok(VerifiedBuild {
+            hash: hc13_digest(&binary)?.0, binary, launcher_digest: None, fact_shim_digest: None,
+            checkout: Checkout { commit, tree_id: "a".repeat(40), tree_digest, dirty: false },
+        })
+    };
+    let first = fixture("first", "abcd".repeat(10), "1".repeat(64))?;
+    let old = publish(&store, &first, "0.1", target, BootstrapProvenance::FromScratch, true)?;
+    if lookup("latest")?.entry.binary_digest != old.binary_digest {
+        return Err("scratch publication did not set latest".into());
+    }
+    let mut next = fixture("second", format!("abcd{}", "e".repeat(36)), "2".repeat(64))?;
+    for name in [blaze_paths::LAUNCHER_BIN, blaze_paths::FACT_SHIM_BIN] {
+        let path = next.binary.with_file_name(name);
+        path_result(&path, fs::write(&path, name))?;
+    }
+    let prior = || BootstrapProvenance::FromPrior { parent_digest: old.binary_digest.clone() };
+    if publish(&store, &next, "0.2", target, prior(), true).is_ok() {
+        return Err("accepted companions added after verification".into());
+    }
+    let launcher = next.binary.with_file_name(blaze_paths::LAUNCHER_BIN);
+    next.launcher_digest = tag_store::file_digest(&launcher)?;
+    next.fact_shim_digest = tag_store::file_digest(&next.binary.with_file_name(FACT_SHIM))?;
+    let new = publish(&store, &next, "0.2", target, prior(), true)?;
+    for key in ["0.1", &first.checkout.commit, &old.binary_digest, "111111111111", "abcdabcd"] {
+        if lookup(key)?.entry.binary_digest != old.binary_digest {
+            return Err(format!("incorrect tag for {key}"));
+        }
+    }
+    path_result(&launcher, fs::write(&launcher, "changed launcher"))?;
+    if publish(&store, &next, "0.2", target, prior(), true).is_ok() {
+        return Err("reused blob after launcher changed".into());
+    }
+    path_result(&launcher, fs::write(&launcher, blaze_paths::LAUNCHER_BIN))?;
+    let shim = next.binary.with_file_name(FACT_SHIM);
+    path_result(&shim, fs::remove_file(&shim))?;
+    if publish(&store, &next, "0.2", target, prior(), true).is_ok() {
+        return Err("reused blob after fact shim disappeared".into());
+    }
+    path_result(&shim, fs::write(&shim, FACT_SHIM))?;
+    let repeated = publish(&store, &next, "0.2", target, prior(), true)?;
+    if json::to_string(&repeated.json()) != json::to_string(&new.json()) {
+        return Err("republication changed the stored bootstrap tag".into());
+    }
+    let latest = lookup("latest")?;
+    let private = latest.materialize(temp.path())?;
+    if latest.entry.binary_digest != new.binary_digest || lookup("missing").is_ok()
+        || lookup("abc").is_ok() || !matches!(lookup("abcd"), Err(e) if e.contains("ambiguous"))
+        || resolve(&store, &BootstrapSelector::Latest, "other").is_ok()
+    {
+        return Err("incorrect latest, target, missing or ambiguous tag resolution".into());
+    }
+    let linux = "x86_64-unknown-linux-gnu";
+    let other = fixture("linux", "c".repeat(40), "3".repeat(64))?;
+    let linux_entry = publish(&store, &other, "0.2", linux, BootstrapProvenance::FromScratch, true)?;
+    if lookup("latest")?.entry.binary_digest != new.binary_digest
+        || resolve(&store, &BootstrapSelector::Latest, linux)?.entry.binary_digest != linux_entry.binary_digest
+    {
+        return Err("latest did not respect target".into());
+    }
+    let root = store.join("bootstrap-tags");
+    let blobs = root.join("blobs");
+    let saved = temp.path().join("saved");
+    for path in [
+        store.clone(),
+        root.clone(), root.join(".lock"), root.join("index.json"), blobs.clone(),
+        blobs.join(&new.binary_digest), latest.binary_path.clone(),
+        latest.binary_path.with_file_name(blaze_paths::LAUNCHER_BIN),
+        latest.binary_path.with_file_name(FACT_SHIM),
+    ] {
+        path_result(&path, fs::rename(&path, &saved))?;
+        path_result(&path, symlink(&saved, &path))?;
+        if lookup("latest").is_ok() || publish(&store, &next, "0.2", target, prior(), true).is_ok() {
+            return Err(format!("accepted symlink {}", path.display()));
+        }
+        path_result(&path, fs::remove_file(&path))?;
+        path_result(&path, fs::rename(&saved, &path))?;
+    }
+    for path in [latest.binary_path.with_file_name(blaze_paths::LAUNCHER_BIN),
+        latest.binary_path.with_file_name(blaze_paths::FACT_SHIM_BIN), latest.binary_path.clone()]
+    {
+        let bytes = path_result(&path, fs::read(&path))?;
+        path_result(&path, fs::set_permissions(&path, fs::Permissions::from_mode(0o444)))?;
+        if !matches!(lookup("latest"), Err(e) if e.contains("execute permission"))
+            || !matches!(publish(&store, &next, "0.2", target, prior(), true),
+                Err(e) if e.contains("execute permission"))
+        {
+            return Err(format!("accepted non-executable {}", path.display()));
+        }
+        path_result(&path, fs::remove_file(&path))?;
+        if lookup("latest").is_ok() {
+            return Err(format!("accepted missing {}", path.display()));
+        }
+        path_result(&path, fs::write(&path, b"tampered"))?;
+        let copy = private.with_file_name(path.file_name().ok_or("missing artifact name")?);
+        if path_result(&copy, fs::read(&copy))? != bytes
+            || path_result(&copy, copy.metadata())?.permissions().mode() & 0o777 != 0o555
+        {
+            return Err(format!("private compiler bundle changed at {}", copy.display()));
+        }
+        let retry = TempDir::new("bootstrap-retry-").map_err(|e| e.to_string())?;
+        if !matches!(latest.materialize(retry.path()), Err(e) if e.contains("BLAKE3 mismatch")) {
+            return Err(format!("copied changed store artifact {}", path.display()));
+        }
+        if !matches!(lookup("latest"), Err(e) if e.contains("BLAKE3 mismatch"))
+            || publish(&store, &next, "0.2", target, prior(), true).is_ok()
+        {
+            return Err(format!("accepted tampered {}", path.display()));
+        }
+        path_result(&path, fs::write(&path, bytes))?;
+        path_result(&path, fs::set_permissions(&path, fs::Permissions::from_mode(0o555)))?;
+    }
+    let mut earlier = new.clone();
+    earlier.published_at_epoch_s = 200;
+    let mut later = new;
+    later.published_at_epoch_s = 100;
+    let index = json::object([
+        ("schema", json::text("blaze-bootstrap-tags/v1")),
+        ("latest", json::text(&later.binary_digest)),
+        ("entries", json::list([earlier.json(), later.json()].into_iter())),
+    ]);
+    let path = root.join("index.json");
+    path_result(&path, fs::write(&path, json::to_string(&index)))?;
+    if lookup("latest")?.entry.published_at_epoch_s != 100 {
+        return Err("pinned latest ignored publication order after clock rollback".into());
+    }
+    let lock = root.join(".lock");
+    path_result(&lock, fs::remove_file(&lock))?;
+    if !matches!(lookup("latest"), Err(e) if e.contains("missing bootstrap lock")) {
+        return Err("indexed registry did not require a lock".into());
+    }
+    path_result(&path, fs::remove_file(&path))?;
+    if !matches!(lookup("latest"), Err(e) if e.contains("no bootstrap tag")) {
+        return Err("empty registry required a lock".into());
+    }
+    path_result(&root, fs::rename(&root, &saved))?;
+    if !matches!(lookup("latest"), Err(e) if e.contains("no bootstrap tag")) {
+        return Err("missing registry did not resolve as empty".into());
+    }
+    Ok(())
 }
 
 fn hc13_input_selftest() -> Result<(), String> {
@@ -546,6 +1462,19 @@ fn discovered_shim(binary: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
+fn verify_companions(binary: &Path) -> Result<(Option<String>, Option<String>), String> {
+    let launcher = tag_store::file_digest(&binary.with_file_name(blaze_paths::LAUNCHER_BIN))?;
+    let shim = binary.with_file_name(FACT_SHIM);
+    let digest = tag_store::file_digest(&shim)?;
+    if digest.is_some() {
+        check_fact_shim(&shim)?;
+        if tag_store::file_digest(&shim)? != digest {
+            return Err(format!("{} changed during verification", shim.display()));
+        }
+    }
+    Ok((launcher, digest))
+}
+
 fn gate_binary(path: &Path, bytes: &[u8], cold: bool, alloc: Alloc<'_>) -> Result<(), String> {
     check_release_gates(bytes, cold, alloc).map_err(|why| format!("{}: {why}", path.display()))
 }
@@ -590,7 +1519,7 @@ impl Stage {
 }
 
 fn stage_siblings(bootstrap: &Path, out: &Path) -> Result<(), String> {
-    for name in ["blaze-launcher", FACT_SHIM] {
+    for name in [blaze_paths::LAUNCHER_BIN, FACT_SHIM] {
         let source = bootstrap.with_file_name(name);
         let dest = out.join(name);
         match dest.symlink_metadata() {
@@ -615,11 +1544,14 @@ fn stage_siblings(bootstrap: &Path, out: &Path) -> Result<(), String> {
 fn host_target() -> Option<&'static str> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("aarch64", "macos") => Some("aarch64-apple-darwin"),
-        ("aarch64", "linux") => Some("aarch64-unknown-linux-gnu"),
-        ("x86_64", "linux") => Some("x86_64-unknown-linux-gnu"),
+        ("x86_64", "macos") => Some("x86_64-apple-darwin"),
+        ("aarch64", "linux") if cfg!(target_env = "gnu") => Some("aarch64-unknown-linux-gnu"),
+        ("x86_64", "linux") if cfg!(target_env = "gnu") => Some("x86_64-unknown-linux-gnu"),
+        ("aarch64", "linux") if cfg!(target_env = "musl") => Some("aarch64-unknown-linux-musl"),
+        ("x86_64", "linux") if cfg!(target_env = "musl") => Some("x86_64-unknown-linux-musl"),
         ("aarch64", "windows") if cfg!(target_env = "msvc") => Some("aarch64-pc-windows-msvc"),
         ("x86_64", "windows") if cfg!(target_env = "msvc") => Some("x86_64-pc-windows-msvc"),
-        _ => None,
+        (_, _) => None,
     }
 }
 
@@ -702,7 +1634,7 @@ impl Pipeline<'_> {
     }
 
     fn build(&self, number: u8, compiler: &Path) -> Result<(Built, Option<perf::Perf>), String> {
-        let label = format!("stage{number}");
+        let label = if number == 1 { "hop1".to_owned() } else { format!("stage{number}") };
         let stage = Stage::create(self.work, &label, &format!("home-s{number}"))?;
         let mut cmd = Command::new(compiler);
         cmd.current_dir(self.tree).args(["build", "-p"]).arg(&self.ask.package)
@@ -742,7 +1674,7 @@ impl Pipeline<'_> {
         let stage_end = SystemTime::now();
         let mut binary = Built::measured(stage.out.join(&self.ask.bin), &cold)?;
         // Only a compiler that emitted no bootstrap markers may use the CLI file.
-        let profile = match cold.bootstrap_profile {
+        let profile = match cold.bootstrap_profile.filter(|_| number != 1) {
             Some(markers) => markers,
             None => {
                 let (after, bytes) = snapshot()?
@@ -766,11 +1698,15 @@ impl Pipeline<'_> {
         };
         let archive = self.work.join(format!("{label}.profile.txt"));
         let mut report = perf::analyze(
-            &profile, cold.wall_ms, 0.0, 0.0, cold.rss_mb, cold.cpu_ms, self.cores,
+            &profile, cold.wall_ms, None, None, cold.rss_mb, cold.cpu_ms, self.cores,
         ).map_err(|error| format!("{}: {error}", archive.display()))?;
         path_result(&archive, atomic::write(&archive, profile.as_bytes()))?;
         binary.rss_mb = report.rss_mb;
         binary.profile_captured = true;
+        if number == 1 {
+            stage_siblings(compiler, &stage.out)?;
+            return Ok((binary, Some(report)));
+        }
         if number == 4 {
             stage_siblings(compiler, &stage.out)?;
             return Ok((binary, None));
@@ -803,8 +1739,8 @@ impl Pipeline<'_> {
                 }
             }
         }
-        report.warm_ms = warm.wall_ms;
-        report.probe_edit_ms = self.edit_probe(number, &binary.path, &stage.home)?;
+        report.warm_ms = Some(warm.wall_ms);
+        report.probe_edit_ms = Some(self.edit_probe(number, &binary.path, &stage.home)?);
         Ok((binary, Some(report)))
     }
 
@@ -900,7 +1836,7 @@ impl Pipeline<'_> {
         Ok(stats)
     }
 
-    fn smoke(&self, binary: &Path, tree_id: &str) -> Result<(), String> {
+    fn smoke(&self, binary: &Path, tree_id: &str, home: &Path) -> Result<(), String> {
         let work = self.work.join("smoke-work");
         path_result(&work, fs::create_dir(&work))?;
         let input = json::object([
@@ -911,7 +1847,7 @@ impl Pipeline<'_> {
         let mut cmd = Command::new(binary);
         cmd.current_dir(self.tree).args(["run", "-q", "-p", "scripts", "--bin", "smoke", "--"])
             .arg(json::to_string(&input));
-        self.execute("smoke", &mut cmd, &self.work.join("home-s3"))?;
+        self.execute("smoke", &mut cmd, home)?;
         let path = work.join("quote.txt");
         let quote = path_result(&path, fs::read_to_string(&path))?;
         let verify = json::object([("verify", json::object([
@@ -920,7 +1856,7 @@ impl Pipeline<'_> {
         let mut verifier = Command::new(binary);
         verifier.current_dir(self.tree).args(["run", "-q", "-p", "scripts", "--bin", "smoke", "--"])
             .arg(json::to_string(&verify));
-        self.execute("smoke-verify", &mut verifier, &self.work.join("home-s3"))?;
+        self.execute("smoke-verify", &mut verifier, home)?;
         let mut hash = blaze_sha256::Sha256::new();
         file_chunks::visit(binary, |chunk| {
             hash.update(chunk);
@@ -929,7 +1865,7 @@ impl Pipeline<'_> {
         let expected = Hex(&hash.finish()).to_string();
         let mut digests = quote.lines().filter_map(|line| line.strip_prefix("binary "));
         if digests.next() != Some(expected.as_str()) || digests.next().is_some() {
-            return Err(format!("{}: expected exactly one Stage-3 binary SHA-256 {expected}", path.display()));
+            return Err(format!("{}: expected exactly one binary SHA-256 {expected}", path.display()));
         }
         Ok(())
     }
@@ -967,7 +1903,33 @@ impl Built {
     }
 }
 
-fn checkout(tree: &Path) -> Result<(String, bool), String> {
+struct Checkout {
+    commit: String,
+    tree_id: String,
+    tree_digest: String,
+    dirty: bool,
+}
+
+struct VerifiedBuild {
+    binary: PathBuf,
+    hash: [u8; 32],
+    launcher_digest: Option<String>,
+    fact_shim_digest: Option<String>,
+    checkout: Checkout,
+}
+
+impl Checkout {
+    fn recheck(&mut self, tree: &Path) -> Result<(), String> {
+        let after = checkout(tree)?;
+        if self.commit != after.commit || self.tree_id != after.tree_id || self.tree_digest != after.tree_digest {
+            return Err(format!("checkout changed during bootstrap in {}", tree.display()));
+        }
+        self.dirty |= after.dirty;
+        Ok(())
+    }
+}
+
+fn checkout(tree: &Path) -> Result<Checkout, String> {
     let git = |args: &[&str]| {
         let output = Command::new("git").current_dir(tree).args(args).output()
             .map_err(|e| format!("{}: git {args:?}: {e}", tree.display()))?;
@@ -977,13 +1939,19 @@ fn checkout(tree: &Path) -> Result<(String, bool), String> {
         }
         Ok(output.stdout)
     };
-    let id = String::from_utf8(git(&["rev-parse", "--verify", "HEAD^{tree}"])?)
-        .map_err(|e| format!("reading git tree: {e}"))?;
-    let id = id.trim();
-    if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid git tree digest {id:?}"));
-    }
-    Ok((id.to_owned(), !git(&["status", "--porcelain"])?.is_empty()))
+    let id = |rev: &str| -> Result<String, String> {
+        let raw = String::from_utf8(git(&["rev-parse", "--verify", rev])?).map_err(|e| e.to_string())?;
+        let value = raw.trim();
+        if !tag_store::git_id(value) {
+            return Err(format!("invalid git {rev} digest {value:?}"));
+        }
+        Ok(value.into())
+    };
+    let commit = id("HEAD")?;
+    let tree_id = id("HEAD^{tree}")?;
+    let tree_digest = Hex(&blaze_blake3::hash(&git(&["ls-tree", "-r", "-z", "--full-tree", "HEAD"])?)).to_string();
+    let dirty = !git(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty();
+    Ok(Checkout { commit, tree_id, tree_digest, dirty })
 }
 
 const RECEIPT_SCHEMA: &str = "blaze-hc13-promotion-receipt/v1";
@@ -1080,6 +2048,12 @@ fn resolved(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn destinations(ask: &Hc13, tree: &Path, kpis: &Path) -> Result<(PathBuf, PathBuf), String> {
+    build_destinations(ask, tree, kpis, "hc13-promotion-receipt.json", true)
+}
+
+fn build_destinations(ask: &Hc13, tree: &Path, kpis: &Path, receipt: &str, make: bool)
+    -> Result<(PathBuf, PathBuf), String>
+{
     let work = resolved(&ask.work)?;
     if work.starts_with(tree) {
         return Err(format!("work {} is inside checkout {}", work.display(), tree.display()));
@@ -1087,14 +2061,14 @@ fn destinations(ask: &Hc13, tree: &Path, kpis: &Path) -> Result<(PathBuf, PathBu
     if path_result(&work, work.try_exists())? && path_result(&work, fs::read_dir(&work))?.next().is_some() {
         return Err(format!("work {} must be empty", work.display()));
     }
-    if ask.stage0.is_none() && ask.stage1.is_none() {
+    if make && ask.stage0.is_none() && ask.stage1.is_none() {
         for path in [tree, &work] {
             if !path_arg(path)?.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-./+".contains(&b)) {
                 return Err(format!("unsafe Make path {}", path.display()));
             }
         }
     }
-    let default_receipt = work.join("hc13-promotion-receipt.json");
+    let default_receipt = work.join(receipt);
     let out = ask.receipt_out.as_ref().unwrap_or(&default_receipt);
     let name = out.file_name().ok_or("receipt_out needs a filename")?;
     let parent = resolved(out.parent().ok_or("receipt_out needs a parent")?)?;
@@ -1136,27 +2110,154 @@ fn read_ledger(path: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-fn run_hc13(ask: &Hc13, alloc: Alloc<'_>) -> Result<(), String> {
+fn prepare_pipeline<'a>(ask: &'a Hc13, tree: &'a Path, work: &'a Path, out: &Path)
+    -> Result<Pipeline<'a>, String>
+{
+    path_result(work, fs::create_dir_all(work))?;
+    if resolved(work)? != work || path_result(work, fs::read_dir(work))?.next().is_some() {
+        return Err(format!("work {} changed during setup", work.display()));
+    }
+    let parent = out.parent().ok_or("receipt_out needs a parent")?;
+    if parent.starts_with(work) && parent != work {
+        path_result(parent, fs::create_dir_all(parent))?;
+    }
+    Ok(Pipeline { ask, tree, work, cores: logical_cores()? })
+}
+
+fn logical_cores() -> Result<f64, String> {
+    let cores = std::thread::available_parallelism().map_err(|e| format!("logical cores: {e}"))?;
+    Ok(f64::from(u32::try_from(cores.get()).map_err(|e| format!("logical cores: {e}"))?))
+}
+
+fn workspace_version(tree: &Path) -> Result<String, String> {
+    let path = tree.join("crates/blaze-cli/RELEASE");
+    let hint = r#"pass --version <ver> or "version": "<ver>" explicitly"#;
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}, {hint}", path.display()))?;
+    let version = text.trim();
+    tag_store::validate_version(version)
+        .map_err(|e| format!("{}: {}, {hint}", path.display(), e.0))?;
+    Ok(version.into())
+}
+
+const DIRTY_PUBLICATION: &str = "refusing to publish bootstrap binary from dirty git tree";
+
+fn run_bootstrap(request: &BootstrapAsk, alloc: Alloc<'_>) -> Result<(), String> {
+    use tag_store::BootstrapProvenance;
+
+    let ask = &request.build;
+    // Preserve store components so publication can reject symlink ancestors.
+    let store = match &request.store {
+        Some(path) => path.clone(),
+        None => tag_store::default_store()?,
+    };
+    let target = host_target().ok_or("unsupported bootstrap host triple")?;
+    let version = match &request.version {
+        Some(version) => version.clone(),
+        None => workspace_version(&ask.tree)?,
+    };
+    let selector = match &request.mode {
+        BootstrapMode::FromScratch => {
+            if !ask.allow_missing_baseline {
+                let kpis = ask.tree.join(&ask.kpis_path);
+                let ledger = read_ledger(&kpis)?;
+                let cores = logical_cores()?;
+                if !perf::has_baseline(&ledger, &ask.package, cores)? {
+                    return Err(format!("no complete cold nominal KPI baseline for {} ({cores} cores) in {}. Supply --kpis-path <path> or --allow-missing-baseline",
+                        ask.package, kpis.display()));
+                }
+            }
+            let build = run_hc13(ask, alloc)?;
+            let entry = tag_store::publish(&store, &build, &version, target, BootstrapProvenance::FromScratch, true)?;
+            return writeln!(io::stdout().lock(), "published Stage-3 {} as latest", entry.binary_digest)
+                .map_err(|e| e.to_string());
+        }
+        BootstrapMode::FromPrior(selector) => selector,
+    };
+    let prior = tag_store::resolve(&store, selector, target)?;
+    let tree = path_result(&ask.tree, ask.tree.canonicalize())?;
+    let (work, out) = build_destinations(ask, &tree, &tree.join(&ask.kpis_path), "bootstrap-hop-receipt.json", false)?;
+    let mut git = checkout(&tree)?;
+    let pipeline = prepare_pipeline(ask, &tree, &work, &out)?;
+    let compiler = prior.materialize(&work)?;
+    let (built, report) = pipeline.build(1, &compiler)?;
+    let perf = report.ok_or("missing hop performance measurements")?;
+    let (hash, _) = built.gated_record(ask.gates.cold, alloc)?;
+    if let Some(shim) = &ask.gates.fact_shim {
+        check_fact_shim(shim)?;
+    }
+    let (launcher_digest, fact_shim_digest) = verify_companions(&built.path)?;
+    let run_smoke = || -> Result<(), String> {
+        let home = work.join("home-s1");
+        let hello = work.join("hello.rs");
+        path_result(&hello, fs::write(&hello, r#"fn main() { println!("hello bootstrap"); }"#))?;
+        let mut cmd = Command::new(&built.path);
+        cmd.current_dir(&work).arg("run").arg(&hello);
+        pipeline.execute("hello", &mut cmd, &home)?;
+        let stdout = work.join("hello.out");
+        if path_result(&stdout, fs::read_to_string(&stdout))?.trim() != "hello bootstrap" {
+            return Err(log_error(&work.join("hello"), "unexpected hello.rs stdout"));
+        }
+        pipeline.smoke(&built.path, &git.tree_id, &home)
+    };
+    let smoke = ask.run_smoke.then(run_smoke);
+    git.recheck(&tree)?;
+    let parent = out.parent().ok_or("receipt_out needs a parent")?;
+    if path_result(parent, parent.canonicalize())? != parent {
+        return Err(format!("receipt parent {} changed during bootstrap", parent.display()));
+    }
+    let profile = path_arg(&work.join("hop1.profile.txt"))?;
+    let build = VerifiedBuild { binary: built.path, hash, launcher_digest, fact_shim_digest, checkout: git };
+    let parent_digest = prior.entry.binary_digest;
+    let provenance = BootstrapProvenance::FromPrior { parent_digest: parent_digest.clone() };
+    let skipped = if build.checkout.dirty {
+        Some(DIRTY_PUBLICATION)
+    } else {
+        match &smoke {
+            None => Some("smoke disabled"),
+            Some(Err(_)) => Some("smoke failed"),
+            Some(Ok(())) => None,
+        }
+    };
+    let published = match skipped {
+        Some(_) => json::Value::Null,
+        None => tag_store::publish(&store, &build, &version, target, provenance, true)?.json(),
+    };
+    let binary_digest = Hex(&build.hash).to_string();
+    let receipt = json::object([
+        ("schema", json::text("blaze-bootstrap-hop-receipt/v1")), ("mode", json::text("from_prior")),
+        ("from_selector", json::text(selector.name())), ("parent_digest", json::text(&parent_digest)),
+        ("git_commit", json::text(&build.checkout.commit)), ("tree_digest", json::text(&build.checkout.tree_digest)),
+        ("git_dirty", json::of(&build.checkout.dirty)), ("binary_digest", json::text(&binary_digest)),
+        ("profile_path", json::text(&profile)), ("perf", perf.json()),
+        ("smoke_passed", json::of(&matches!(&smoke, Some(Ok(()))))), ("published", published),
+        ("publish_skipped_reason", json::of(&skipped)),
+    ]);
+    path_result(&out, atomic::publish_with(&out, false, |file| {
+        file.write_all(json::to_string_pretty(&receipt).as_bytes())
+    }))?;
+    if build.checkout.dirty {
+        return Err(DIRTY_PUBLICATION.into());
+    }
+    if let Some(result) = smoke {
+        result?;
+    }
+    let action = if skipped.is_some() { "built without publication" } else { "published" };
+    writeln!(io::stdout().lock(), "bootstrap from {} {action} {} smoke_passed={} receipt={}",
+        selector.name(), binary_digest, ask.run_smoke, out.display()).map_err(|e| e.to_string())
+}
+
+fn run_hc13(ask: &Hc13, alloc: Alloc<'_>) -> Result<VerifiedBuild, String> {
     let tree = path_result(&ask.tree, ask.tree.canonicalize())?;
     let kpis = tree.join(&ask.kpis_path);
     let (work, out) = destinations(ask, &tree, &kpis)?;
-    let (id, dirty) = checkout(&tree)?;
+    let mut git = checkout(&tree)?;
     let ledger = read_ledger(&kpis)?;
     let pgo_digest = || ask.pgo_profile.as_ref().map(|path| {
         hc13_digest(&tree.join(path)).map(|(digest, _)| Hex(&digest).to_string())
     }).transpose();
     let pgo_profile_blake3 = pgo_digest()?;
-    path_result(&work, fs::create_dir_all(&work))?;
-    if resolved(&work)? != work || path_result(&work, fs::read_dir(&work))?.next().is_some() {
-        return Err(format!("work {} changed during setup", work.display()));
-    }
+    let pipeline = prepare_pipeline(ask, &tree, &work, &out)?;
     let parent = out.parent().ok_or("receipt_out needs a parent")?;
-    if parent.starts_with(&work) && parent != work {
-        path_result(parent, fs::create_dir_all(parent))?;
-    }
-    let cores = std::thread::available_parallelism().map_err(|e| format!("logical cores: {e}"))?;
-    let cores = f64::from(u32::try_from(cores.get()).map_err(|e| format!("logical cores: {e}"))?);
-    let pipeline = Pipeline { ask, tree: &tree, work: &work, cores };
     let (zero, one) = pipeline.bootstrap()?;
     let stage0 = zero.as_ref().map(Built::digest_record).transpose()?.unwrap_or(json::Value::Null);
     let stage1 = one.digest_record()?;
@@ -1169,6 +2270,7 @@ fn run_hc13(ask: &Hc13, alloc: Alloc<'_>) -> Result<(), String> {
     let (three, perf3) = pipeline.build(3, &two.path)?;
     let stage3_perf = perf3.ok_or("missing stage3 performance measurements")?;
     let (hash3, stage3) = three.gated_record(ask.gates.cold, alloc)?;
+    let (launcher3, shim3) = verify_companions(&three.path)?;
     if pgo_digest()? != pgo_profile_blake3 {
         return Err("PGO profile changed before Stage-4".into());
     }
@@ -1176,19 +2278,14 @@ fn run_hc13(ask: &Hc13, alloc: Alloc<'_>) -> Result<(), String> {
     let (hash4, stage4) = four.gated_record(ask.gates.cold, alloc)?;
     if let Some(shim) = &ask.gates.fact_shim {
         check_fact_shim(shim)?;
-    } else {
-        for stage in [&three, &four] {
-            if let Some(shim) = discovered_shim(&stage.path)? {
-                check_fact_shim(&shim)?;
-            }
-        }
     }
+    let (launcher4, shim4) = verify_companions(&four.path)?;
     let stages = json::object([
         ("stage0", stage0), ("stage1", stage1), ("stage2", stage2),
         ("stage3", stage3), ("stage4", stage4),
     ]);
     let (baseline, regressions) = perf::compare(&ledger, &ask.package, &stage2_perf, &stage3_perf)?;
-    let smoke = if ask.run_smoke { pipeline.smoke(&three.path, &id) } else { Ok(()) };
+    let smoke = if ask.run_smoke { pipeline.smoke(&three.path, &git.tree_id, &work.join("home-s3")) } else { Ok(()) };
     if pgo_digest()? != pgo_profile_blake3 {
         return Err("PGO profile changed during HC13".into());
     }
@@ -1202,13 +2299,11 @@ fn run_hc13(ask: &Hc13, alloc: Alloc<'_>) -> Result<(), String> {
     if left.hash != hash3 || right.hash != hash4 {
         return Err("Stage-3 or Stage-4 changed after release verification".into());
     }
-    let fixpoint_equal = left.hash == right.hash && left.bytes == right.bytes;
-    let (final_id, final_dirty) = checkout(&tree)?;
-    if id != final_id {
-        return Err(format!("git tree changed during hc13 from {id} to {final_id}"));
-    }
+    let fixpoint_equal = left.hash == right.hash && left.bytes == right.bytes
+        && launcher3 == launcher4 && shim3 == shim4;
+    git.recheck(&tree)?;
     let report = Promotion {
-        tree: id, dirty: dirty || final_dirty, stages, fixpoint_equal,
+        tree: git.tree_id.clone(), dirty: git.dirty, stages, fixpoint_equal,
         smoke_passed: ask.run_smoke && smoke.is_ok(), stage2: stage2_perf, stage3: stage3_perf,
         full_chain_built: ask.stage0.is_none() && ask.stage1.is_none(),
         profile_captured: two.profile_captured && three.profile_captured && four.profile_captured,
@@ -1228,7 +2323,9 @@ fn run_hc13(ask: &Hc13, alloc: Alloc<'_>) -> Result<(), String> {
     if !report.promotable(ask) {
         return Err(format!("HC13 gate failed, see {}", out.display()));
     }
-    Ok(())
+    Ok(VerifiedBuild {
+        binary: three.path, hash: hash3, launcher_digest: launcher3, fact_shim_digest: shim3, checkout: git,
+    })
 }
 
 fn receipt_selftest() -> Result<(), String> {
@@ -1246,7 +2343,7 @@ fn receipt_selftest() -> Result<(), String> {
     let built = Built {
         path: PathBuf::new(), profile_captured: true, wall_ms: 10.0, cpu_ms: Some(20.0), rss_mb: Some(4.0),
     };
-    let sample = || perf::analyze("phases graph 1000000", 10.0, 2.0, 3.0, Some(4.0), Some(20.0), 2.0);
+    let sample = || perf::analyze("phases graph 1000000", 10.0, Some(2.0), Some(3.0), Some(4.0), Some(20.0), 2.0);
     let mut report = Promotion {
         tree: "a".repeat(40), dirty: false,
         stages: json::object([("stage0", json::Value::Null), ("stage3", built.record(&[0xab; 32], 42))]),
@@ -2090,17 +3187,18 @@ mod watch {
 }
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let Some(json) = args.next().filter(|_| args.next().is_none()) else {
-        fail(SCRIPT, "usage: bootstrap_fixpoint '<json>'");
-    };
-    let Some(json) = json.to_str() else {
-        fail(SCRIPT, "the JSON argument must be UTF-8");
+    const USAGE: &str = "usage: bootstrap_fixpoint '<json>' | FILE | - | selftest | --work DIR [--from REF | --from-scratch] [--tree DIR] [--store DIR] [--version VER] [--no-smoke]";
+    let args = std::env::args_os().skip(1).map(|arg| arg.into_string()
+        .map_err(|_| InputError("arguments must be UTF-8".into()))).collect::<Result<Vec<_>, _>>();
+    let asked = match args.and_then(|args| parse_args(&args)) {
+        Ok(asked) => asked,
+        Err(InputError(message)) => fail(SCRIPT, &format!("{message}\n{USAGE}")),
     };
     let alloc = Heap::process().alloc();
-    let result = match input::parse::<Asked>(json, SCRIPT) {
+    let result = match asked {
+        Asked::Bootstrap(ask) => run_bootstrap(&ask, alloc),
         Asked::Verify(ask) => run_verify(&ask, alloc),
-        Asked::Hc13(ask) => run_hc13(&ask, alloc),
+        Asked::Hc13(ask) => run_hc13(&ask, alloc).map(|_| ()),
         Asked::Inspect(ask) => run_inspect(&ask, alloc),
         Asked::Selftest => selftest::run(alloc),
     };
@@ -2330,6 +3428,9 @@ mod selftest {
     }
 
     pub(super) fn run(alloc: Alloc<'_>) -> Result<(), String> {
+        super::bootstrap_input_selftest()?;
+        #[cfg(unix)]
+        super::tag_store_selftest()?;
         super::hc13_input_selftest()?;
         fixpoint(alloc)?;
         super::watch::selftest()?;
@@ -2346,36 +3447,40 @@ mod selftest {
 mod tests {
     use super::{Asked, input, selftest};
 
-    #[track_caller]
-    fn must_ok(result: Result<(), String>) {
-        if let Err(error) = result {
-            panic!("bootstrap selftest failed: {error}");
-        }
-    }
-
     #[test]
-    fn streamed_hash_and_byte_diff() {
-        must_ok(selftest::fixpoint(blaze_own::testing::heap().alloc()));
-    }
-
-    #[test]
-    fn binary_release_gates() {
-        must_ok(selftest::release_gates(blaze_own::testing::heap().alloc()));
+    fn bootstrap_input() -> Result<(), String> {
+        super::bootstrap_input_selftest()
     }
 
     #[cfg(unix)]
     #[test]
-    fn fact_shim_must_refuse() {
-        must_ok(selftest::fact_shim());
+    fn bootstrap_registry() -> Result<(), String> {
+        super::tag_store_selftest()
     }
 
     #[test]
-    fn hc13_input() {
-        must_ok(super::hc13_input_selftest());
+    fn streamed_hash_and_byte_diff() -> Result<(), String> {
+        selftest::fixpoint(blaze_own::testing::heap().alloc())
     }
 
     #[test]
-    fn input_is_command_specific() {
+    fn binary_release_gates() -> Result<(), String> {
+        selftest::release_gates(blaze_own::testing::heap().alloc())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fact_shim_must_refuse() -> Result<(), String> {
+        selftest::fact_shim()
+    }
+
+    #[test]
+    fn hc13_input() -> Result<(), String> {
+        super::hc13_input_selftest()
+    }
+
+    #[test]
+    fn input_is_command_specific() -> Result<(), String> {
         let parse = |text| input::read(text).and_then(|value| input::of::<Asked>(&value, ""));
         assert!(matches!(parse(r#"{"blaze":"stage1","work":"out"}"#), Ok(Asked::Verify(_))));
         assert!(matches!(parse(r#"{"command":"inspect","binary":"stage2"}"#), Ok(Asked::Inspect(_))));
@@ -2389,6 +3494,7 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "accepted {bad}");
         }
+        Ok(())
     }
 }
 
@@ -2412,8 +3518,8 @@ mod perf {
     #[derive(Default)]
     pub(super) struct Perf {
         cold_ms: f64,
-        pub(super) warm_ms: f64,
-        pub(super) probe_edit_ms: f64,
+        pub(super) warm_ms: Option<f64>,
+        pub(super) probe_edit_ms: Option<f64>,
         pub(super) rss_mb: Option<f64>,
         phases: Vec<Phase>,
         entered_total: u64,
@@ -2460,7 +3566,7 @@ mod perf {
     }
 
     pub(super) fn analyze(
-        profile: &str, cold_ms: f64, warm_ms: f64, probe_edit_ms: f64, rss_mb: Option<f64>, cpu_ms: Option<f64>, cores: f64,
+        profile: &str, cold_ms: f64, warm_ms: Option<f64>, probe_edit_ms: Option<f64>, rss_mb: Option<f64>, cpu_ms: Option<f64>, cores: f64,
     ) -> Result<Perf, String> {
         if !cold_ms.is_finite() || cold_ms <= 0.0 || !cores.is_finite() || cores < 1.0 {
             return Err("profile requires positive measured wall time and core count".into());
@@ -2631,9 +3737,12 @@ mod perf {
             let display = |value: Option<f64>, digits: usize| {
                 value.map_or_else(|| "unavailable".to_owned(), |n| format!("{n:.digits$}"))
             };
+            let timing = |ms: Option<f64>| {
+                ms.map_or_else(|| "unmeasured".to_owned(), |n| format!("{n:.2}ms"))
+            };
             let mut text = format!(
-                "🧊 self-build {:.2}ms  🔅 no-op {:.2}ms  🔅 probe edit {:.2}ms  peak RSS {} MiB\n  top phases {}\n  wasted {}/{} ({:.1}%)  Amdahl s={} ({}/{} cores)",
-                self.cold_ms, self.warm_ms, self.probe_edit_ms, display(self.rss_mb, 1),
+                "🧊 self-build {:.2}ms  🔅 no-op {}  🔅 probe edit {}  peak RSS {} MiB\n  top phases {}\n  wasted {}/{} ({:.1}%)  Amdahl s={} ({}/{} cores)",
+                self.cold_ms, timing(self.warm_ms), timing(self.probe_edit_ms), display(self.rss_mb, 1),
                 if phases.is_empty() { "unavailable" } else { &phases },
                 self.wasted_entries, self.entered_total, self.wasted_ratio_pct,
                 display(self.serial_fraction, 3), display(self.avg_cores, 2), self.logical_cores,
@@ -2722,7 +3831,7 @@ mod perf {
         let mut missing = Vec::new();
         for (stage, p) in [("stage2", stage2), ("stage3", stage3)] {
             let measurements = [
-                ("cold_ms", Some(p.cold_ms)), ("warm_ms", Some(p.warm_ms)), ("rss_mb", p.rss_mb),
+                ("cold_ms", Some(p.cold_ms)), ("warm_ms", p.warm_ms), ("rss_mb", p.rss_mb),
             ];
             for ((metric, current), baseline) in measurements.into_iter().zip(prior.values) {
                 if let Some(current) = current.filter(|n| n.is_finite() && *n > 0.0 && baseline > 0.0) {
@@ -2830,6 +3939,12 @@ mod perf {
         number(body)?.as_i64().filter(|n| *n >= 0).ok_or_else(|| "expected nonnegative KPI i64".into())
     }
 
+    pub(super) fn has_baseline(ledger: &str, package: &str, cores: f64) -> Result<bool, String> {
+        Ok(latest(ledger, package, cores)?.is_some_and(|row| {
+            !row.revision.trim().is_empty() && row.values.iter().all(|n| n.is_finite() && *n > 0.0)
+        }))
+    }
+
     fn latest(ledger: &str, package: &str, cores: f64) -> Result<Option<Baseline>, String> {
         if ledger.len() > MAX_KPI_BYTES {
             return Err(format!("KPI table exceeds {MAX_KPI_BYTES} bytes"));
@@ -2884,7 +3999,7 @@ mod perf {
             index: read edges 9\nroot: foo (wasted_descendants=6)\nroot: bar (wasted_descendants=6)\n\
             pool avg_cores=8\nbodies: lpt tail: bodies_max_single_ms=13.5 bodies_lpt_tail_ratio=0.51 avg_cores=7\n\
             meter · most resident 1.5 GiB";
-        let p = analyze(profile, 100.0, 7.0, 9.0, None, Some(150.0), 8.0)?;
+        let p = analyze(profile, 100.0, Some(7.0), Some(9.0), None, Some(150.0), 8.0)?;
         let top = p.phases.iter().take(5).map(|v| v.name.as_str()).collect::<Vec<_>>();
         if top != ["phase:shared", "build:shared", "run:shared", "lto:shared", "link:shared"]
             || p.phases.first().is_none_or(|v| v.share_pct != 62.0)
@@ -2902,7 +4017,7 @@ mod perf {
             "engine phases (stage, wave: planned, entered)", "engine stages (entered, of which identical)",
             "engine phases (stage, wave: planned, entered)\n  Bodies bad: 1 1",
         ] {
-            if analyze(invalid, 1.0, 1.0, 1.0, None, None, 8.0).is_ok() {
+            if analyze(invalid, 1.0, Some(1.0), Some(1.0), None, None, 8.0).is_ok() {
                 return Err(format!("accepted unrecognized profile {invalid:?}"));
             }
         }
@@ -2910,17 +4025,25 @@ mod perf {
             "most resident 3 MiB", "bootstrap phase=done at_ns=123",
             "engine phases (stage, wave: planned, entered)\n  Bodies    2:       6       5",
         ] {
-            let measured = analyze(valid, 1.0, 1.0, 1.0, None, None, 8.0)?;
+            let measured = analyze(valid, 1.0, Some(1.0), Some(1.0), None, None, 8.0)?;
             if measured.entered_total != 0 || measured.wasted_entries != 0 {
                 return Err(format!("counted stage entries outside stage table {valid:?}"));
             }
         }
-        let exact = analyze("build phases graph=1ms", 3.0, 1.0, 1.0, None, None, 4.0)?;
+        let hop = analyze("build phases graph=1ms", 3.0, None, None, None, None, 4.0)?;
+        let receipt = hop.json();
+        if !matches!(receipt.get("warm_ms"), Some(Value::Null))
+            || !matches!(receipt.get("probe_edit_ms"), Some(Value::Null))
+            || hop.summary().matches("unmeasured").count() != 2
+        {
+            return Err("one-hop timings must remain unmeasured".into());
+        }
+        let exact = analyze("build phases graph=1ms", 3.0, Some(1.0), Some(1.0), None, None, 4.0)?;
         if !exact.flags().is_empty() || exact.summary().contains(">50% speedup") {
             return Err(format!("flagged exact 1.50x speedup: {}", exact.summary()));
         }
-        let fast = analyze("phases graph 42\nroot avg_cores=3\nmost resident unavailable", 1.0, 1.0, 1.0, None, None, 8.0)?;
-        let summary = analyze("run phases pre_front_ms=0\npool avg_cores=2\nmost resident 3 MiB", 1.0, 1.0, 1.0, None, None, 8.0)?;
+        let fast = analyze("phases graph 42\nroot avg_cores=3\nmost resident unavailable", 1.0, Some(1.0), Some(1.0), None, None, 8.0)?;
+        let summary = analyze("run phases pre_front_ms=0\npool avg_cores=2\nmost resident 3 MiB", 1.0, Some(1.0), Some(1.0), None, None, 8.0)?;
         if summary.serial_fraction.is_some() || summary.rss_mb != Some(3.0) {
             return Err("unsampled process CPU or profile RSS fallback incorrect".into());
         }
@@ -2934,17 +4057,17 @@ mod perf {
             }
         }
         let boundary = "build phases front=40ms small=33ms\nengine stages (entered, of which identical)\n  Bodies: 10 11";
-        let p = analyze(boundary, 100.0, 1.0, 1.0, Some(1.0), None, 4.0)?;
+        let p = analyze(boundary, 100.0, Some(1.0), Some(1.0), Some(1.0), None, 4.0)?;
         if p.wasted_entries != 10 || p.wasted_ratio_pct != 100.0 || p.flags().len() != 1
             || !p.summary().contains("build:front 40.0% (1.67x)") {
             return Err("incorrect Amdahl threshold or wasted count".into());
         }
         let local = "engine stages (entered, of which identical)\n  Bodies: 10 10\nbodies_lpt_tail_ratio=1";
-        let p = analyze(local, 100.0, 1.0, 1.0, None, Some(100.0), 2.0)?;
+        let p = analyze(local, 100.0, Some(1.0), Some(1.0), None, Some(100.0), 2.0)?;
         if !p.flags().is_empty() || !p.wasted_tasks_alert() || !p.lpt_tail_alert() {
             return Err("local bottlenecks or two-core serial estimate flagged as whole-build speedup".into());
         }
-        let p = analyze("phases graph 100000000", 100.0, 1.0, 1.0, None, Some(100.0), 4.0)?;
+        let p = analyze("phases graph 100000000", 100.0, Some(1.0), Some(1.0), None, Some(100.0), 4.0)?;
         if p.flags().len() != 2 || p.flags().iter().any(|flag| !flag.ends_with("(100.00x)")) {
             return Err("full wall shares must produce finite capped estimates".into());
         }
@@ -2954,7 +4077,7 @@ mod perf {
     fn ledger_test() -> Result<(), String> {
         let row = r#"["rev 2" "blaze-cli" 100 100 1 100 9 0 0 4 0 8 0 cold nominal 20]"#;
         let mut ledger = format!("# KPI table\n{HEADER}\n{row}\n[older blaze-cli 1 1 1 1 9 0 0 4 0 8 0 cold nominal 10]\n");
-        let sample = |n| analyze("phases graph 42", n, n, 1000.0, Some(n), None, 8.0);
+        let sample = |n| analyze("phases graph 42", n, Some(n), Some(1000.0), Some(n), None, 8.0);
         let p = sample(100.0)?;
         for (from, to) in [("8 0 cold", "4 0 cold"), ("cold", "warm"), ("nominal", "hot"), ("blaze-cli", "util")] {
             let other = row.replace(from, to).replace("20]", "30]");
@@ -2975,6 +4098,11 @@ mod perf {
             }
         }
         let partial = format!("{HEADER}{}]", row.replace("100 100", "0 100"));
+        if !has_baseline(&ledger, "blaze-cli", 8.0)? || has_baseline(&partial, "blaze-cli", 8.0)?
+            || has_baseline("", "blaze-cli", 8.0)?
+        {
+            return Err("incorrect KPI preflight".into());
+        }
         if !matches!(compare("", "blaze-cli", &p, &p)?.0, BaselineStatus::Missing { .. })
             || !matches!(compare(&partial, "blaze-cli", &p, &p)?.0, BaselineStatus::Missing { .. })
             || !matches!(compare(&partial, "blaze-cli", &p, &sample(120.0)?)?.0, BaselineStatus::Regressed { count: 2, .. }) {
