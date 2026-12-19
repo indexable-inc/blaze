@@ -157,16 +157,11 @@ impl<'a> HomeRoot<'a> {
         }
     }
 
-    /// Opens a subdirectory `rel` beneath blaze's `.blaze` root through `Fs::home`, honoring
-    /// `$BLAZE_HOME`. Accepts either bare subpaths (`"run/records"`) or `blaze_paths::home::*`
-    /// constants (`".blaze/run/records"`).
-    pub fn open_subpath(
+    fn subpath_parent_and_path(
         self,
-        cx: &Cx,
-        fs: &Fs,
         rel: &str,
         frame: &bstd::mem::Frame,
-    ) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+    ) -> Result<(&'a str, Path), bstd::fs::HomeError> {
         let (parent, folder) = self.split_for_fs()?;
         if rel.starts_with(['/', '\\']) || rel.contains(':') {
             return Err(HomeError { home: self.anchor_for_fs().into(), why: HomeWhy::Dotted });
@@ -179,7 +174,35 @@ impl<'a> HomeRoot<'a> {
             let joined = crate::guarded::format_scratch(erased.handle(), format_args!("{folder}/{rel}"));
             Path::new(joined.as_str())
         }.map_err(|error| self.invalid_path(error))?;
+        Ok((parent, path))
+    }
+
+    /// Opens a subdirectory `rel` beneath blaze's `.blaze` root through `Fs::home`, honoring
+    /// `$BLAZE_HOME`. Accepts either bare subpaths (`"run/records"`) or `blaze_paths::home::*`
+    /// constants (`".blaze/run/records"`).
+    pub fn open_subpath(
+        self,
+        cx: &Cx,
+        fs: &Fs,
+        rel: &str,
+        frame: &bstd::mem::Frame,
+    ) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+        let (parent, path) = self.subpath_parent_and_path(rel, frame)?;
         self.checked_dir(cx, fs.home(cx, parent, &path)?)
+    }
+
+    /// Opens a private owner-only subdirectory `rel` beneath blaze's `.blaze` root through
+    /// `Fs::private_home`, honoring `$BLAZE_HOME`. Accepts either bare subpaths (`"checkouts"`)
+    /// or `blaze_paths::home::*` constants (`".blaze/checkouts"`).
+    pub fn open_private_subpath(
+        self,
+        cx: &Cx,
+        fs: &Fs,
+        rel: &str,
+        frame: &bstd::mem::Frame,
+    ) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+        let (parent, path) = self.subpath_parent_and_path(rel, frame)?;
+        self.checked_dir(cx, fs.private_home(cx, parent, &path)?)
     }
 
     /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`. Accepts either
@@ -238,6 +261,30 @@ mod tests {
         let Some(link) = dir.name().child("run") else { panic!("child") };
         assert!(io.with_sim(|sim| sim.symlink(&link, "/outside")).is_some(), "simulation");
         assert!(home.open_subpath(&cx, &fs, "run/live", cx.frame()).is_err());
+    }
+
+    #[test]
+    fn open_private_subpath_honors_blaze_home_and_rejects_symlinks() {
+        let io = bstd::Io::sim(43);
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("filesystem") };
+        let home = HomeRoot::BlazeHome("/custom/blaze-home");
+        for path in ["/outside", "../outside", r"\outside", "C:/outside", "checkouts/../outside"] {
+            let result = home.open_private_subpath(&cx, &fs, path, cx.frame());
+            assert!(result.is_err_and(|error| error.why == HomeWhy::Dotted), "{path}");
+        }
+        let Ok(checkouts) = home.open_private_subpath(&cx, &fs, "checkouts", cx.frame()) else {
+            panic!("private subpath under BLAZE_HOME");
+        };
+        assert_eq!(checkouts.name().name().map(|n| n.as_str()), Some("custom/blaze-home/checkouts"));
+        let Ok(stripped) = home.open_private_subpath(&cx, &fs, ".blaze/checkouts", cx.frame()) else {
+            panic!("private subpath stripping .blaze prefix");
+        };
+        assert_eq!(stripped.name().name().map(|n| n.as_str()), Some("custom/blaze-home/checkouts"));
+        let Ok(dir) = home.open_dir(&cx, &fs) else { panic!("lazy home") };
+        let Some(link) = dir.name().child("linked") else { panic!("child") };
+        assert!(io.with_sim(|sim| sim.symlink(&link, "/outside")).is_some(), "simulation");
+        assert!(home.open_private_subpath(&cx, &fs, "linked/sub", cx.frame()).is_err());
     }
 
     #[test]

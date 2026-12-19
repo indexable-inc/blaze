@@ -1429,10 +1429,16 @@ fn make_host(
 }
 
 fn viewer_config_from_args() -> blaze_launch_rt::viewer::ViewerConfig {
-    let home = std::env::var_os("HOME")
+    let blaze_home = std::env::var_os("BLAZE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let mut cfg = blaze_launch_rt::viewer::ViewerConfig::for_home(&home);
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".blaze"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp").join(".blaze"));
+    let mut cfg = blaze_launch_rt::viewer::ViewerConfig::for_blaze_home(&blaze_home);
     let mut args = std::env::args_os().skip(2);
     while let Some(arg) = args.next() {
         if arg == "--runs-dir" {
@@ -1518,8 +1524,37 @@ mod viewer_tests {
         assert_eq!(super::sanitize_meta_value("app\nstarted_ms=0\r\0"), "app started_ms=0  ");
 
         let mut buf = [0u8; 4096];
-        let good = super::bundle_marker_cache_dir_for_home(Some(b"/Users/dev"), &mut buf);
+        let good = super::bundle_marker_cache_dir_for(None, Some(b"/Users/dev"), &mut buf);
         assert_eq!(good, Some(b"/Users/dev/.blaze/bundle-verified".as_slice()));
+
+        let mut bh_buf = [0u8; 4096];
+        let bh_good = super::bundle_marker_cache_dir_for(
+            Some(b"/var/cache/blaze/"),
+            Some(b"/Users/dev"),
+            &mut bh_buf,
+        );
+        assert_eq!(bh_good, Some(b"/var/cache/blaze/bundle-verified".as_slice()));
+
+        let mut empty_bh_buf = [0u8; 4096];
+        let empty_bh = super::bundle_marker_cache_dir_for(
+            Some(b""),
+            Some(b"/Users/dev"),
+            &mut empty_bh_buf,
+        );
+        assert_eq!(empty_bh, Some(b"/Users/dev/.blaze/bundle-verified".as_slice()));
+
+        for bad_bh in [
+            b"relative/blaze".as_slice(),
+            b"/var/../etc".as_slice(),
+            b"/var/blaze\0evil".as_slice(),
+        ] {
+            let mut fallback = [0u8; 4096];
+            let Some(out) = super::bundle_marker_cache_dir_for(Some(bad_bh), Some(b"/Users/dev"), &mut fallback) else {
+                panic!("fallback");
+            };
+            assert!(out.starts_with(b"/tmp/blaze-bundle-verified-"));
+        }
+
         for bad in [
             Some(b"".as_slice()),
             Some(b"relative/home".as_slice()),
@@ -1527,7 +1562,9 @@ mod viewer_tests {
             Some(b"/Users/dev\0evil".as_slice()),
         ] {
             let mut fallback = [0u8; 4096];
-            let out = super::bundle_marker_cache_dir_for_home(bad, &mut fallback).expect("fallback");
+            let Some(out) = super::bundle_marker_cache_dir_for(None, bad, &mut fallback) else {
+                panic!("fallback");
+            };
             assert!(out.starts_with(b"/tmp/blaze-bundle-verified-"));
         }
     }
@@ -1708,17 +1745,46 @@ fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [u8]) -> Result<(), BundleR
     Ok(())
 }
 
-fn bundle_marker_cache_dir_for_home<'a>(home: Option<&[u8]>, buf: &'a mut [u8; 4096]) -> Option<&'a [u8]> {
-    if let Some(h) = home {
-        let suffix = b"/.blaze/bundle-verified";
-        let valid_home = h.starts_with(b"/")
-            && !h.contains(&0)
-            && !h.split(|&b| b == b'/').any(|part| part == b"..");
-        let end = h.len().checked_add(suffix.len())?;
-        if valid_home && end < buf.len() {
-            buf.get_mut(..h.len())?.copy_from_slice(h);
-            buf.get_mut(h.len()..end)?.copy_from_slice(suffix);
-            return buf.get(..end);
+fn bundle_marker_cache_dir_for<'a>(
+    blaze_home: Option<&[u8]>,
+    home: Option<&[u8]>,
+    buf: &'a mut [u8; 4096],
+) -> Option<&'a [u8]> {
+    let valid_abs = |p: &[u8]| {
+        p.starts_with(b"/") && !p.contains(&0) && !p.split(|&b| b == b'/').any(|part| part == b"..")
+    };
+    let trim_trailing_slash = |mut p: &[u8]| {
+        while let Some(rest) = p.strip_suffix(b"/") {
+            if rest.is_empty() {
+                break;
+            }
+            p = rest;
+        }
+        p
+    };
+    if let Some(bh) = blaze_home.filter(|p| !p.is_empty()) {
+        let bh = trim_trailing_slash(bh);
+        let suffix = if bh == b"/" { b"bundle-verified".as_slice() } else { b"/bundle-verified".as_slice() };
+        if valid_abs(bh) {
+            if let Some(end) = bh.len().checked_add(suffix.len()) {
+                if end < buf.len() {
+                    buf.get_mut(..bh.len())?.copy_from_slice(bh);
+                    buf.get_mut(bh.len()..end)?.copy_from_slice(suffix);
+                    return buf.get(..end);
+                }
+            }
+        }
+    } else if let Some(h) = home.filter(|p| !p.is_empty()) {
+        let h = trim_trailing_slash(h);
+        let suffix = if h == b"/" { b".blaze/bundle-verified".as_slice() } else { b"/.blaze/bundle-verified".as_slice() };
+        if valid_abs(h) {
+            if let Some(end) = h.len().checked_add(suffix.len()) {
+                if end < buf.len() {
+                    buf.get_mut(..h.len())?.copy_from_slice(h);
+                    buf.get_mut(h.len()..end)?.copy_from_slice(suffix);
+                    return buf.get(..end);
+                }
+            }
         }
     }
     let tmp = b"/tmp/blaze-bundle-verified-";
@@ -1731,8 +1797,13 @@ fn bundle_marker_cache_dir_for_home<'a>(home: Option<&[u8]>, buf: &'a mut [u8; 4
 }
 
 fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<&[u8]> {
+    let blaze_home = std::env::var_os("BLAZE_HOME");
     let home = std::env::var_os("HOME");
-    bundle_marker_cache_dir_for_home(home.as_ref().map(|h| h.as_os_str().as_bytes()), buf)
+    bundle_marker_cache_dir_for(
+        blaze_home.as_ref().map(|h| h.as_os_str().as_bytes()),
+        home.as_ref().map(|h| h.as_os_str().as_bytes()),
+        buf,
+    )
 }
 
 fn force_verify_bundle_requested() -> bool {

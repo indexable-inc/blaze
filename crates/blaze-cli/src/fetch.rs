@@ -279,7 +279,7 @@ pub struct FetchEnv<'f> {
     pub cargo_home: Option<&'f str>,
     /// The checkout's root as the edge resolved it (`Served::at_edge`, one realpath; never
     /// `PWD`, rule 75). `None` in a simulated world. No stage reads it today: the shelf is opened
-    /// from `home` alone (toolchain.rs `HomeShelf::open`).
+    /// from `home` alone (toolchain.rs `HomeShelf::open_root`).
     pub start: Option<&'f str>,
     /// The toolchain this command opens, given by `main` (`blaze_toolchain::PINNED`) and never
     /// read deeper (rule 75): the target's cfg, the units' output and the names world take it.

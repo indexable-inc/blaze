@@ -224,20 +224,20 @@ pub(crate) fn run(
     let build = host.build_id()?;
     let served = crate::engine_script_reads::Served::at_edge(cx.is_simulated(), located.at, frame)
         .map_err(HelperError::Root)?;
-    // `HOME` as the program's start read it (rule 75): the socket is under blaze's folder in
-    // it, as a command's ask reaches it (journal_ask.rs `Me::of`, engine_check.rs).
-    let home_text = crate::user_home(env)?;
-    let home = crate::store::Home::of_env(cx, fs, env)?;
-    let me = Me::of(&build, served.root_text(), home_text, frame);
+    // `BLAZE_HOME` / `HOME` as the program's start read it (rule 75): the socket is under blaze's
+    // root, as a command's ask reaches it (journal_ask.rs `Me::of`, engine_check.rs).
+    let home_root = crate::home::HomeRoot::from_env(env)?;
+    let home = crate::store::Home::of(cx, fs, home_root)?;
+    let me = Me::of(&build, served.root_text(), home_root, frame);
     let socket_text = core::str::from_utf8(&me.socket_path).unwrap_or("");
     if let SocketFits::TooLong { .. } = me.socket {
         // The whole path named on its own line: the error says the counts and the limit.
+        let full_socket = home_root.map(|root| root.format_subpath(socket_text, frame));
         out.line(
             cx,
             format_args!(
-                "journal helper: {}/{}/{socket_text} cannot be a socket's path",
-                home_text.unwrap_or(""),
-                crate::store::HOME_FOLDER
+                "journal helper: {} cannot be a socket's path",
+                full_socket.as_ref().map_or(socket_text, |s| s.as_str()),
             ),
         )?;
         return Err(HelperError::SocketTooLong(me.socket).into());

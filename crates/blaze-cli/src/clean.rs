@@ -40,6 +40,8 @@ use bstd::mem::{Bytes, Frame};
 use bstd::path::{Path, PathError};
 use bstd::Cx;
 
+use crate::home::HomeRoot;
+
 /// Why clean.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
@@ -344,25 +346,25 @@ pub fn run(
     out: &bstd::out::Out,
     heap: &'static blaze_own::Heap,
 ) -> Result<bstd::entry::Status, crate::CliError> {
-    // The home, read here at the edge (rule 75).
-    let home = crate::user_home(env)?;
+    // The home root, read here at the edge (rule 75): `$BLAZE_HOME` overrides `$HOME/.blaze`.
+    let home = HomeRoot::from_env(env)?;
     run_with_store(cx, fs, args.each().skip(2), home, out, Some(StoreClean { host, rng, heap }))
 }
 
-/// [`run`] on the words after `clean` and the home `HOME` names (without opening the shared CAS
+/// [`run`] on the words after `clean` and the resolved `home` root (without opening the shared CAS
 /// store, for directory-only fixture tests).
-pub fn run_with<'w>(cx: &Cx, fs: &bstd::fs::Fs, words: impl Iterator<Item = &'w str>, home: Option<&str>, out: &bstd::out::Out) -> Result<bstd::entry::Status, crate::CliError> {
+pub fn run_with<'w>(cx: &Cx, fs: &bstd::fs::Fs, words: impl Iterator<Item = &'w str>, home: Option<HomeRoot<'_>>, out: &bstd::out::Out) -> Result<bstd::entry::Status, crate::CliError> {
     run_with_store(cx, fs, words, home, out, None)
 }
 
-/// [`run`] on the words after `clean`, the home `HOME` names, and optional shared-store cleanup
+/// [`run`] on the words after `clean`, the resolved `home` root, and optional shared-store cleanup
 /// capabilities so `blaze clean` without `--store` unroots this checkout's stored answers from
-/// `<HOME>/.blaze/store` without disturbing other checkouts.
+/// `<BLAZE_HOME>/store` or `<HOME>/.blaze/store` without disturbing other checkouts.
 pub(crate) fn run_with_store<'w>(
     cx: &Cx,
     fs: &bstd::fs::Fs,
     words: impl Iterator<Item = &'w str>,
-    home: Option<&str>,
+    home: Option<HomeRoot<'_>>,
     out: &bstd::out::Out,
     store_clean: Option<StoreClean<'_>>,
 ) -> Result<bstd::entry::Status, crate::CliError> {
@@ -391,48 +393,89 @@ pub(crate) fn run_with_store<'w>(
     let state = checkout_state(cx, &root).map_err(crate::CliError::Clean)?;
     let mut not_blazes = None;
     let mut home_root_dir = None;
-    // The home's store root, when HOME names one and it is blaze's (its cache directory tag):
-    // `--store` removes it whole; `--all` also removes derived caches under `.blaze/`;
+    let strip_blaze = matches!(home, Some(HomeRoot::BlazeHome(_)));
+    let home_row_path = |row: &crate::layout::Row| if strip_blaze { row.short() } else { row.path };
+    // The home's store root, when BLAZE_HOME/HOME names one and it is blaze's (its cache directory tag):
+    // `--store` removes it whole; `--all` also removes derived caches under the home root;
     // without either, only stores of other forms go (D160).
     let held = match home {
         None if with_store => return Err(crate::CliError::Clean(CleanError::NoHome)),
         None => None,
-        Some(home) => {
-            let below = home.trim_matches('/');
-            let below_path = Path::new(below)?;
-            let dir = match fs.home(cx, "/", &below_path) {
-                Ok(dir) => Some(dir),
-                Err(bstd::fs::HomeError {
-                    why: bstd::fs::HomeWhy::Fs(bstd::fs::FsError { kind: bstd::fs::FsKind::NotFound, .. }),
-                    ..
-                }) => None,
-                Err(error) => return Err(crate::CliError::Clean(CleanError::Home(error))),
-            };
-            match dir {
-                None => None,
-                Some(dir) => {
-                    // `Fs::open_dir` succeeds even when `below_path` does not exist yet on disk,
-                    // so verify existence through `dir.world()` (rooted at `/` natively, or the
-                    // simulation root in tests) rather than `fs.root()` (which is the checkout).
-                    let exists = match dir.world().fs() {
-                        Some(home_fs) => home_fs.root().stat(cx, &below_path)?.is_some(),
-                        None => true,
+        Some(home_root) => {
+            let opened = match home_root {
+                HomeRoot::UserHome(user_home) => {
+                    let below = user_home.trim_matches('/');
+                    let below_path = Path::new(below)?;
+                    let dir = match fs.home(cx, "/", &below_path) {
+                        Ok(dir) => Some(dir),
+                        Err(bstd::fs::HomeError {
+                            why: bstd::fs::HomeWhy::Fs(bstd::fs::FsError { kind: bstd::fs::FsKind::NotFound, .. }),
+                            ..
+                        }) => None,
+                        Err(error) => return Err(crate::CliError::Clean(CleanError::Home(error))),
                     };
-                    if !exists {
-                        None
-                    } else {
-                        let lead_str = blaze_own::text::format(frame, core::format_args!("/{below}/"));
-                        if with_all {
-                            home_root_dir = Some((dir.clone(), blaze_own::text::format(frame, core::format_args!("/{below}/"))));
+                    match dir {
+                        None => None,
+                        Some(dir) => {
+                            // `Fs::open_dir` succeeds even when `below_path` does not exist yet on disk,
+                            // so verify existence through `dir.world()` (rooted at `/` natively, or the
+                            // simulation root in tests) rather than `fs.root()` (which is the checkout).
+                            let exists = match dir.world().fs() {
+                                Some(home_fs) => home_fs.root().stat(cx, &below_path)?.is_some(),
+                                None => true,
+                            };
+                            exists.then(|| {
+                                (
+                                    dir,
+                                    blaze_own::text::format(frame, core::format_args!("/{below}/")),
+                                )
+                            })
                         }
-                        match store(cx, &dir, frame) {
-                            Ok(found) => found.map(|found| (dir, lead_str, found)),
-                            Err(refusal @ CleanError::NotTheStore { .. }) if !with_store => {
-                                not_blazes = Some(refusal);
-                                None
-                            }
-                            Err(refusal) => return Err(crate::CliError::Clean(refusal)),
+                    }
+                }
+                HomeRoot::BlazeHome(blaze_home) => {
+                    let dir = match home_root.open_dir(cx, fs) {
+                        Ok(dir) => Some(dir),
+                        Err(bstd::fs::HomeError {
+                            why: bstd::fs::HomeWhy::Fs(bstd::fs::FsError { kind: bstd::fs::FsKind::NotFound, .. }),
+                            ..
+                        }) => None,
+                        Err(error) => return Err(crate::CliError::Clean(CleanError::Home(error))),
+                    };
+                    match dir {
+                        None => None,
+                        Some(dir) => {
+                            let exists = match (dir.world().fs(), dir.name().name()) {
+                                (Some(home_fs), Some(name)) => {
+                                    home_fs.root().stat(cx, &Path::new(name.as_str())?)?.is_some()
+                                }
+                                (Some(_), None) | (None, Some(_)) | (None, None) => true,
+                            };
+                            exists.then(|| {
+                                let trimmed = blaze_home.trim_end_matches('/');
+                                (
+                                    dir,
+                                    blaze_own::text::format(frame, core::format_args!("{trimmed}/")),
+                                )
+                            })
                         }
+                    }
+                }
+            };
+            match opened {
+                None => None,
+                Some((dir, lead_str)) => {
+                    if with_all {
+                        home_root_dir = Some((dir.clone(), blaze_own::text::format(frame, core::format_args!("{}", lead_str.as_str()))));
+                    }
+                    let store_path = home_row_path(&crate::layout::STORE);
+                    match store_at(cx, &dir, store_path, frame) {
+                        Ok(found) => found.map(|found| (dir, lead_str, found)),
+                        Err(refusal @ CleanError::NotTheStore { .. }) if !with_store => {
+                            not_blazes = Some(refusal);
+                            None
+                        }
+                        Err(refusal) => return Err(crate::CliError::Clean(refusal)),
                     }
                 }
             }
@@ -442,7 +485,7 @@ pub(crate) fn run_with_store<'w>(
     // anything is removed, so a refusal removes nothing.
     if let Some((home_dir, _)) = &home_root_dir {
         for row in crate::layout::of(crate::layout::Scope::All) {
-            walk(cx, home_dir, row).map_err(crate::CliError::Clean)?;
+            walk_at(cx, home_dir, row.place, home_row_path(row)).map_err(crate::CliError::Clean)?;
         }
     }
     let mut any = false;
@@ -464,7 +507,11 @@ pub(crate) fn run_with_store<'w>(
                 any = true;
             }
             if let Some(sc) = store_clean {
-                let own_store = blaze_own::text::format(frame, core::format_args!(".blaze/{}", crate::store::plain_place::STORE_DIR));
+                let own_store = if strip_blaze {
+                    blaze_own::text::format(frame, core::format_args!("{}", crate::store::plain_place::STORE_DIR))
+                } else {
+                    blaze_own::text::format(frame, core::format_args!(".blaze/{}", crate::store::plain_place::STORE_DIR))
+                };
                 if home_dir.stat(cx, &Path::new(own_store.as_str())?)?.is_some() {
                     let checkout_rel = match &checkout {
                         crate::checkout::Checkout::Under(under) => under.as_str(),
@@ -493,7 +540,7 @@ pub(crate) fn run_with_store<'w>(
                         None => None,
                     };
                     if let Some(checkout_key) = checkout_key {
-                        let store_home = crate::store::Home::of(cx, fs, home.map(crate::store::HomeRoot::UserHome))?;
+                        let store_home = crate::store::Home::of(cx, fs, home)?;
                         let boot = crate::store::boot_or_said(cx, sc.host, out)?;
                         let facts = crate::store::Facts { boot, nonce: crate::store::nonce(sc.rng) };
                         let lent = store_home.open_store(&blaze_cas::plain::Settings::default(), facts, sc.heap.alloc())?;
@@ -515,7 +562,7 @@ pub(crate) fn run_with_store<'w>(
         // Each row's folder by its exact path, never a name matched in a listing: a folder
         // beside them that no row names is never looked at.
         for row in crate::layout::of(crate::layout::Scope::All) {
-            let Some(found) = walk(cx, &home_dir, row).map_err(crate::CliError::Clean)? else { continue };
+            let Some(found) = walk_at(cx, &home_dir, row.place, home_row_path(row)).map_err(crate::CliError::Clean)? else { continue };
             let removed = remove(cx, &home_dir, found).map_err(crate::CliError::Clean)?;
             out.line(cx, format_args!("{} ({})", Said { lead: lead.as_str(), removed: &removed }, row.holds))?;
             any = true;
@@ -523,7 +570,7 @@ pub(crate) fn run_with_store<'w>(
         // What `--all` keeps of the home, each said with why (a look only: nothing is entered
         // or removed, so a link there is no refusal).
         for (row, why) in crate::layout::kept_at_home() {
-            if home_dir.stat(cx, &Path::new(row.path)?)?.is_some() {
+            if home_dir.stat(cx, &Path::new(home_row_path(row))?)?.is_some() {
                 out.line(cx, format_args!("kept: {}: {why}", row.short()))?;
             }
         }
@@ -537,26 +584,30 @@ pub(crate) fn run_with_store<'w>(
     Ok(bstd::entry::Status::OK)
 }
 
-/// The folder layout.rs's `row` names, beneath `dir` (the root of the row's place), when it is
-/// there: each folder on its way looked at in its parent's listing, which never follows a
-/// link, and refused by name when it is not a folder. The one way `clean` finds what it
-/// removes: only a row's exact path is ever returned, never a name matched in a listing.
-fn walk(cx: &Cx, dir: &Dir<ReadWrite>, row: &crate::layout::Row) -> Result<Option<Found>, CleanError> {
-    let path = row.path;
+/// The folder `path` names beneath `dir` (the root of `place`), when it is there: each folder on
+/// its way looked at in its parent's listing, which never follows a link, and refused by name when
+/// it is not a folder.
+fn walk_at(cx: &Cx, dir: &Dir<ReadWrite>, place: Place, path: &str) -> Result<Option<Found>, CleanError> {
     let mut listing = dir.own_entries(cx)?;
     let mut start = 0;
     // Bounded by the row's path: one listing a `/` in it.
     loop {
         let end = path[start..].find('/').map_or(path.len(), |at| start + at);
         let Some(at) = listing.find(&path[start..end]) else { return Ok(None) };
-        folder(row.place, listing.kind(at), &path[..end])?;
+        folder(place, listing.kind(at), &path[..end])?;
         if end == path.len() {
-            return Ok(Some(Found { place: row.place, path: Path::new(path)? }));
+            return Ok(Some(Found { place, path: Path::new(path)? }));
         }
         let Some(next) = dir.entries(cx, &Path::new(&path[..end])?)? else { return Ok(None) };
         listing = next;
         start = end + 1;
     }
+}
+
+/// The folder layout.rs's `row` names, beneath `dir` (the root of the row's place), when it is
+/// there.
+fn walk(cx: &Cx, dir: &Dir<ReadWrite>, row: &crate::layout::Row) -> Result<Option<Found>, CleanError> {
+    walk_at(cx, dir, row.place, row.path)
 }
 
 /// The checkout's `.blaze` (layout.rs `CHECKOUT`), when it is there and blaze's: `root` is
@@ -597,7 +648,11 @@ pub fn checkout_state(cx: &Cx, root: &Dir<ReadWrite>) -> Result<Option<Found>, C
 /// The home's store root (layout.rs `STORE`), when it is there and blaze's: `home` is the home
 /// folder. `None` when there is nothing to remove.
 pub fn store(cx: &Cx, home: &Dir<ReadWrite>, frame: &Frame) -> Result<Option<Found>, CleanError> {
-    let Some(found) = walk(cx, home, &crate::layout::STORE)? else { return Ok(None) };
+    store_at(cx, home, crate::layout::STORE.path, frame)
+}
+
+fn store_at(cx: &Cx, home: &Dir<ReadWrite>, path: &str, frame: &Frame) -> Result<Option<Found>, CleanError> {
+    let Some(found) = walk_at(cx, home, Place::Home, path)? else { return Ok(None) };
     let Some(entries) = home.entries(cx, &found.path)? else { return Ok(None) };
     let refused = |why| Err(CleanError::NotTheStore { path: found.path.clone(), why });
     let Some(tag) = entries.find(blaze_cas::plain::CACHEDIR_TAG) else { return refused("holds no CACHEDIR.TAG") };
@@ -760,7 +815,7 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod store_root_tests {
-    use super::{Frame, Path, run_with};
+    use super::{Frame, HomeRoot, Path, run_with};
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
@@ -825,7 +880,7 @@ mod store_root_tests {
             "checkout root must not contain HOME"
         );
 
-        let status = run_with(&cx, &fs, ["--store"].into_iter(), Some(home_str), &out)
+        let status = run_with(&cx, &fs, ["--store"].into_iter(), Some(HomeRoot::UserHome(home_str)), &out)
             .expect("blaze clean --store from subdirectory checkout");
         assert!(matches!(status, bstd::entry::Status::OK), "expected Status::OK");
         assert!(!checkout_state.exists(), "checkout .blaze must be removed");
@@ -838,7 +893,7 @@ mod store_root_tests {
         // A nonexistent HOME still succeeds cleanly as nothing to remove.
         let missing_home = base.join("does_not_exist");
         let missing_str = missing_home.to_str().expect("UTF-8 missing home path");
-        let status_missing = run_with(&cx, &fs, ["--store"].into_iter(), Some(missing_str), &out)
+        let status_missing = run_with(&cx, &fs, ["--store"].into_iter(), Some(HomeRoot::UserHome(missing_str)), &out)
             .expect("blaze clean --store with nonexistent HOME");
         assert!(matches!(status_missing, bstd::entry::Status::OK), "expected Status::OK");
 

@@ -58,6 +58,7 @@ use core::fmt;
 
 use blaze_cli_core::env::held_str;
 use blaze_tool_rt::guarded;
+use blaze_tool_rt::home::HomeRoot;
 
 use blaze_apple_sdk::{SETTINGS, SYSTEM_VERSION, Sdk, SdkRefused, Unread, XcrunFailed};
 use blaze_ids::ContentId;
@@ -1052,18 +1053,19 @@ pub fn darwin_tree_digest(folder: &str) -> std::io::Result<ContentId> {
 /// Resolves the macOS SDK for an `aarch64-apple-darwin` target:
 /// 1. When `darwin_sysroot_env` (`BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`) is set and non-empty, or
 ///    when running on a non-macOS host (cross-compiling to macOS from Linux!), resolves the pinned
-///    Darwin sysroot via `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` / `~/.blaze/sysroots/aarch64-apple-darwin`
+///    Darwin sysroot via `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` / `<home_root>/sysroots/aarch64-apple-darwin`
 ///    and `blaze_build_script::toolchain::cross_sysroot_pin` + `VerifiedPinnedSysroot` (verifying
 ///    SHA-256 when pinned in `pins/clang.json`). When `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` is unset
-///    and `home` is set, invokes `ensure_sysroot` first to auto-fetch and SHA-256-verify Blaze's
-///    public open-source Darwin sysroot if absent, then validates `SDKSettings.json` +
-///    `SystemVersion.plist` so `.tbd` stubs and headers are ready with ZERO macOS syscalls or `xcrun`.
+///    and `home_root` is set, invokes `ensure_sysroot` first with `<home_root>/sysroots` to
+///    auto-fetch and SHA-256-verify Blaze's public open-source Darwin sysroot if absent, then
+///    validates `SDKSettings.json` + `SystemVersion.plist` so `.tbd` stubs and headers are ready
+///    with ZERO macOS syscalls or `xcrun`.
 /// 2. Only when running natively on macOS (`host_is_macos`) with `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`
 ///    unset does this fall back to `SDKROOT` / `xcrun` (`native_fallback`).
 pub fn resolve_darwin_sdk_on<'f, M: Machine>(
     host_is_macos: bool,
     darwin_sysroot_env: Option<&str>,
-    home: Option<&str>,
+    home_root: Option<HomeRoot<'_>>,
     machine: &M,
     frame: &'f Frame,
     ensure_sysroot: impl FnOnce(&str) -> Result<(), blaze_proc_macro::clang_shelf::ClangShelfError>,
@@ -1074,8 +1076,15 @@ pub fn resolve_darwin_sdk_on<'f, M: Machine>(
     if host_is_macos && !has_env_override {
         return native_fallback();
     }
-    if let Some(home_dir) = home.filter(|dir| !has_env_override && !dir.trim_end_matches('/').is_empty()) {
-        if let Err(err) = ensure_sysroot(home_dir) {
+    let sysroots_root = home_root.map(|root| {
+        root.format_subpath(blaze_build_script::toolchain::PINNED_SYSROOT_DIR_NAME, frame)
+    });
+    if let Some(root_str) = sysroots_root
+        .as_ref()
+        .map(|s| s.as_str())
+        .filter(|dir| !has_env_override && !dir.trim_end_matches('/').is_empty())
+    {
+        if let Err(err) = ensure_sysroot(root_str) {
             let msg = held_str(blaze_own::text::format(frame, core::format_args!("{err}")).as_str(), frame);
             return (Err(SdkRefused::Neither { xcrun: XcrunFailed::Failed { why: msg } }), None);
         }
@@ -1085,7 +1094,7 @@ pub fn resolve_darwin_sdk_on<'f, M: Machine>(
     let (candidate_str, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
         DARWIN_TRIPLE,
         darwin_sysroot_env,
-        home,
+        sysroots_root.as_ref().map(|s| s.as_str()),
         alloc,
     ) {
         Ok((real_path, _digest, source)) => (held_str(real_path.as_str(), frame), source),
@@ -1121,11 +1130,11 @@ pub fn resolve_darwin_sdk_on<'f, M: Machine>(
 }
 
 /// Host entry point for [`resolve_darwin_sdk_on`]: uses `cfg!(target_os = "macos")`,
-/// [`blaze_proc_macro::clang_shelf::ensure_cross_sysroot`], and `Host`.
+/// [`blaze_proc_macro::clang_shelf::ensure_cross_sysroot_at_root`], and `Host`.
 #[expect(clippy::too_many_arguments, reason = "explicit edge capabilities: shelf_mode, TLS cert places, heap, clock, frame (rule 75)")]
 pub fn resolve_darwin_sdk_for_target<'f>(
     darwin_sysroot_env: Option<&str>,
-    home: Option<&str>,
+    home_root: Option<HomeRoot<'_>>,
     shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
     tls: blaze_proc_macro::clang_shelf::TlsCertPlaces<'_>,
     heap: &'static blaze_own::Heap,
@@ -1136,18 +1145,16 @@ pub fn resolve_darwin_sdk_for_target<'f>(
     resolve_darwin_sdk_on(
         cfg!(target_os = "macos"),
         darwin_sysroot_env,
-        home,
+        home_root,
         &Host { wall_ns },
         frame,
-        |home_dir| {
-            blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
-                blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
-                    home: home_dir,
-                    target: "aarch64-apple-darwin",
-                    mode: shelf_mode,
-                    tls,
-                    heap,
-                },
+        |sysroots_root| {
+            blaze_proc_macro::clang_shelf::ensure_cross_sysroot_at_root(
+                sysroots_root,
+                "aarch64-apple-darwin",
+                shelf_mode,
+                tls,
+                heap,
                 None,
             )
             .map(|_| ())
@@ -2905,7 +2912,7 @@ mod async_sdk_tests {
     use bstd::test::BUDGET;
 
     use super::{
-        Ask, AsyncSdk, BgAsMachine, BgMachine, COMMAND_LINE_TOOLS, Content, Durable, Host, Kept, Path,
+        Ask, AsyncSdk, BgAsMachine, BgMachine, COMMAND_LINE_TOOLS, Content, Durable, HomeRoot, Host, Kept, Path,
         SdkFrom, SdkHow, SdkRefused, Stat, Unread, Unseen, XcrunEnv, XcrunFailed, resolve_darwin_sdk_on,
     };
 
@@ -3301,10 +3308,11 @@ mod async_sdk_tests {
         let (res_home, _) = resolve_darwin_sdk_on(
             false,
             None,
-            Some(must_some(home_root.to_str(), "utf8 home")),
+            Some(HomeRoot::UserHome(must_some(home_root.to_str(), "utf8 home"))),
             &host,
             &frame,
-            |_| {
+            |sysroots_root| {
+                assert!(sysroots_root.ends_with("/fake-home/.blaze/sysroots"), "{sysroots_root}");
                 ensured_called = true;
                 Ok(())
             },
@@ -3313,6 +3321,24 @@ mod async_sdk_tests {
         assert!(ensured_called, "home-default resolution must invoke ensure_sysroot hook");
         let sdk_home = must_ok(res_home, "default ~/.blaze/sysroots/aarch64-apple-darwin must resolve");
         bstd::test::assert_eq!(sdk_home.version_text(), "15.1");
+
+        let mut bh_ensured = false;
+        let (res_bh, _) = resolve_darwin_sdk_on(
+            false,
+            None,
+            Some(HomeRoot::BlazeHome(must_some(base.path().to_str(), "utf8 blaze home"))),
+            &host,
+            &frame,
+            |sysroots_root| {
+                assert!(sysroots_root.ends_with("/sysroots") && !sysroots_root.contains("/.blaze/"), "{sysroots_root}");
+                bh_ensured = true;
+                Ok(())
+            },
+            || panic!("Linux host must never invoke native fallback"),
+        );
+        assert!(bh_ensured, "BlazeHome resolution must invoke ensure_sysroot hook with <BLAZE_HOME>/sysroots");
+        let sdk_bh = must_ok(res_bh, "BLAZE_HOME/sysroots/aarch64-apple-darwin must resolve");
+        bstd::test::assert_eq!(sdk_bh.version_text(), "15.2");
 
         // 3. Linux host + missing sysroot: fails loudly naming `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`.
         let absent = base.join("absent-sdk");
@@ -3352,10 +3378,10 @@ mod async_sdk_tests {
         let (res_auto, _) = resolve_darwin_sdk_on(
             false,
             None,
-            Some(must_some(auto_home.to_str(), "utf8 auto home")),
+            Some(HomeRoot::UserHome(must_some(auto_home.to_str(), "utf8 auto home"))),
             &host,
             &frame,
-            |_home_dir| {
+            |_sysroots_root| {
                 for dir_rel in [
                     "auto-home/.blaze",
                     "auto-home/.blaze/sysroots",

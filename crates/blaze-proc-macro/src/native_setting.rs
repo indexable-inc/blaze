@@ -1273,11 +1273,24 @@ pub(crate) fn apple_sdk_key(path: &str, alloc: Alloc<'_>) -> io::Result<[u8; bla
     Ok(id.key())
 }
 
+fn has_managed_sysroot_stamps(dir: &std::path::Path) -> io::Result<bool> {
+    for stamp in [crate::clang_shelf::SYSROOT_ARCHIVE_STAMP, crate::clang_shelf::SYSROOT_TREE_STAMP] {
+        match fs::symlink_metadata(dir.join(stamp)) {
+            Ok(_) => return Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn pinned_digest(path: &str, marker: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
     // Revalidation by the native task cache must use the same tree identity
     // as resolution. Never count the self-referential tree stamp as payload.
     let dir = std::path::Path::new(path);
-    if dir.parent().map_or(false, |root| root.ends_with(toolchain::PINNED_SYSROOT_HOME_SUBDIR)) {
+    if dir.parent().is_some_and(|root| root.file_name() == Some(std::ffi::OsStr::new(toolchain::PINNED_SYSROOT_DIR_NAME)))
+        && has_managed_sysroot_stamps(dir)?
+    {
         let target = dir.file_name().and_then(|name| name.to_str())
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let pin = match toolchain::cross_sysroot_pin(CLANG_JSON, target) {
@@ -1334,30 +1347,47 @@ fn pinned_tree_digest(path: &str, marker: &str, exclude: Option<&str>, alloc: Al
 }
 
 /// Resolves and verifies a [`Sysroot::Pinned`] directory for `target` via
-/// `BLAZE_SYSROOT_<TRIPLE>` (if set) or `<home>/.blaze/sysroots/<target>`, checking the marker
+/// `BLAZE_SYSROOT_<TRIPLE>` (if set) or `<sysroots_root>/<target>` (e.g.
+/// `<BLAZE_HOME>/sysroots/<target>` or `<HOME>/.blaze/sysroots/<target>`), checking the marker
 /// from `pins/clang.json` and the archive and installed tree for managed roots.
 /// Unmanaged SDKs (including those at the default path) and targets without an archive pin use their live
 /// content digest. Returns `(canonical_path, content_sha256, source)`.
 pub fn resolve_verified_pinned_sysroot<'t, 'a>(
     target: &'t str,
     env_override: Option<&str>,
-    home: Option<&str>,
+    sysroots_root: Option<&str>,
     alloc: Alloc<'a>,
 ) -> Result<(GuardedString<'a>, [u8; 32], toolchain::PinnedSysrootSource), NativeSettingError<'a>>
 where
     't: 'a,
 {
     let pin = toolchain::cross_sysroot_pin(CLANG_JSON, target).map_err(NativeSettingError::Pin)?;
-    let (candidate, source) = toolchain::resolve_pinned_sysroot_path(target, env_override, home, alloc)
+    let (candidate, source) = toolchain::resolve_pinned_sysroot_path_in(target, env_override, sysroots_root, alloc)
         .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: with alloc = alloc { err.format_message() } })?;
     let inspect = || -> io::Result<(GuardedString<'a>, [u8; 32])> {
         let dir = std::path::Path::new(candidate.as_str());
         let real = fs::canonicalize(dir)?;
         let path = real.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        // Explicit overrides can also name the default tree. Its stamps and
-        // external receipt determine whether this is a managed installation.
+        // Only treat the path as Blaze's managed default tree when resolved from the default
+        // `sysroots_root` (or when an explicit env override points into that exact `sysroots_root`),
+        // never merely because an unrelated custom path ends in `.../sysroots/<triple>`.
+        let matches_sysroots_root = |p: &std::path::Path| {
+            let Some(root) = sysroots_root else { return false };
+            if p.file_name() != Some(std::ffi::OsStr::new(target)) {
+                return false;
+            }
+            let root_path = std::path::Path::new(root);
+            if p.parent() == Some(root_path) {
+                return true;
+            }
+            let (Ok(canon_root), Some(parent)) = (fs::canonicalize(root_path), p.parent()) else {
+                return false;
+            };
+            parent == canon_root.as_path()
+        };
         let default_tree = source == toolchain::PinnedSysrootSource::HomeDefault
-            || dir.ends_with(pin.rel_dir) || real.ends_with(pin.rel_dir);
+            || matches_sysroots_root(dir)
+            || matches_sysroots_root(&real);
         let digest = match pin.sha256 {
             Some(archive) if default_tree => default_sysroot_digest(candidate.as_str(), pin.marker, archive, alloc)?,
             Some(_) | None => pinned_digest(path, pin.marker, alloc)?,

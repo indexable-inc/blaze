@@ -478,8 +478,8 @@ impl ChangedSince for Shipped<'_> {
         let Some(Active { cwd, coverage }) = current else {
             let start = match &self.start {
                 HelperStart::None => HelperStart::None,
-                HelperStart::Detached { spawner, exe, root, home } => HelperStart::Detached {
-                    spawner: spawner.clone(), exe, root, home: *home,
+                HelperStart::Detached { spawner, exe, root, home_root } => HelperStart::Detached {
+                    spawner: spawner.clone(), exe, root, home_root: *home_root,
                 },
             };
             return crate::journal_driver::Shipped { me: self.me, start, replay: self.replay }

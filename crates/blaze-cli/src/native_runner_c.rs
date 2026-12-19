@@ -67,10 +67,10 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::Covariant;
 use blaze_own::Alloc;
 use blaze_own::cap::String;
-use blaze_proc_macro::clang_shelf::{EnsureClangShelfOpts, ShelfMode, TlsCertPlaces, ensure_clang_shelf};
+use blaze_proc_macro::clang_shelf::{ShelfMode, TlsCertPlaces, ensure_clang_shelf_at_root};
 use blaze_proc_macro::native_c::Laid;
 use blaze_proc_macro::native_c_tasks::{self, COMPILE_DEADLINE, CTasksSetting};
-use blaze_proc_macro::native_setting::{LinuxLinkInputs, OwnedNativeSetting, command_native_setting_with_link};
+use blaze_proc_macro::native_setting::{LinuxLinkInputs, OwnedNativeSetting, native_setting_for_pinned, native_setting_with_link};
 use blaze_text::{PutDisplay as _, Writes as _};
 use blaze_world::crate_list::CrateList;
 use bstd::cx::Cx;
@@ -268,7 +268,6 @@ struct Setup<'e> {
 /// whole image. The tasks' results and the setup are held on `heap` (the command's, handed in:
 /// compile results cross worker threads there, native_c_tasks.rs `CTasksSetting::heap`).
 pub(crate) struct CTasks<'e, 'f> {
-    home: Option<&'e str>,
     home_root: Option<crate::store::HomeRoot<'e>>,
     /// The checkout's canonical root directory resolved once at the command's edge
     /// (`Served::root_text`), used to locate `Place::Checkout | Place::CheckoutDep` packages.
@@ -287,7 +286,6 @@ pub(crate) struct CTasks<'e, 'f> {
 impl<'e, 'f> CTasks<'e, 'f> {
     #[expect(clippy::too_many_arguments, reason = "command-edge capability bundle for deferred C/asm tasks")]
     pub(crate) fn new(
-        home: Option<&'e str>,
         home_root: Option<crate::store::HomeRoot<'e>>,
         checkout_root: Option<&'e str>,
         target: crate::graph::TargetTriple,
@@ -298,13 +296,13 @@ impl<'e, 'f> CTasks<'e, 'f> {
         shelf_mode: ShelfMode,
         tls: TlsCertPlaces<'e>,
     ) -> CTasks<'e, 'f> {
-        CTasks { home, home_root, checkout_root, target, sdk, fs, workers, heap, shelf_mode, tls, setup: None, dirs: PackDirs::default() }
+        CTasks { home_root, checkout_root, target, sdk, fs, workers, heap, shelf_mode, tls, setup: None, dirs: PackDirs::default() }
     }
 
     /// The toolchain, set up once.
     fn setup<'w>(&mut self, cx: &Cx, scratch: &'w Frame) -> Result<&Setup<'e>, CTaskWhy<'w>> {
         if self.setup.is_none() {
-            self.setup = Some(set_up(cx, self.fs, self.home, self.home_root, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
+            self.setup = Some(set_up(cx, self.fs, self.home_root, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
         }
         self.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })
     }
@@ -357,7 +355,6 @@ fn kept_parts<'s>(scratch: &'s Frame, parts: &[&str]) -> &'s str {
 fn set_up<'e, 'w>(
     cx: &Cx,
     fs: &bstd::fs::Fs,
-    home: Option<&str>,
     home_root: Option<crate::store::HomeRoot<'_>>,
     target: crate::graph::TargetTriple,
     sdk: TargetSdk<'e>,
@@ -367,21 +364,39 @@ fn set_up<'e, 'w>(
     scratch: &'w Frame,
 ) -> Result<Setup<'e>, CTaskWhy<'w>> {
     let alloc: Alloc<'static> = heap.alloc();
-    let Some(home) = home else {
-        return Err(CTaskWhy::Setup { words: "HOME is not set, and the shelf and the work folder are beneath it" });
+    let Some(home_root) = home_root else {
+        return Err(CTaskWhy::Setup { words: "BLAZE_HOME and HOME are not set, and the shelf and the work folder are beneath them" });
     };
-    ensure_clang_shelf(
-        EnsureClangShelfOpts { home, host: crate::graph::TRIPLE, mode: shelf_mode, tls, heap },
+    let store_dir = home_root.store_dir();
+    let shelf_root_path = store_dir.join(blaze_paths::home::names::TOOLCHAIN).join("clang");
+    let shelf_root = shelf_root_path.to_str().ok_or(CTaskWhy::Setup {
+        words: "clang shelf root path is not UTF-8",
+    })?;
+    let work_path = store_dir.join(blaze_paths::home::names::NATIVE_WORK).join(WORK);
+    let work = work_path.to_str().ok_or(CTaskWhy::Setup {
+        words: "C task work folder path is not UTF-8",
+    })?;
+    let sysroots_path = store_dir.join(blaze_build_script::toolchain::PINNED_SYSROOT_DIR_NAME);
+    let sysroots_root = sysroots_path.to_str().ok_or(CTaskWhy::Setup {
+        words: "pinned sysroots root path is not UTF-8",
+    })?;
+    let ensured = ensure_clang_shelf_at_root(
+        shelf_root,
+        crate::graph::TRIPLE,
+        shelf_mode,
+        tls,
+        heap,
         None,
     )
     .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+    let shelf = ensured.shelf_dir();
     let (setting, sdk_key, linux_pin) = match sdk {
         TargetSdk::Macos(apple_sdk, snapshot) => {
-            let setting = command_native_setting_with_link(
-                home,
+            let setting = native_setting_with_link(
+                shelf,
                 apple_sdk.folder(),
                 LinuxLinkInputs::default(),
-                WORK,
+                work,
                 crate::graph::TRIPLE,
                 alloc,
             )
@@ -400,10 +415,10 @@ fn set_up<'e, 'w>(
                 |_| Some(sha256),
             )
             .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str((with alloc = alloc { err.format_message() }).as_str(), scratch) })?;
-            let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
-                home,
+            let setting = native_setting_for_pinned(
+                shelf,
                 &verified,
-                WORK,
+                work,
                 crate::graph::TRIPLE,
                 alloc,
             )
@@ -423,7 +438,7 @@ fn set_up<'e, 'w>(
                 ),
                 None => (blaze_build_script::toolchain::LINUX_HOST_SYSROOT_DIR, LinuxLinkInputs::default()),
             };
-            let setting = command_native_setting_with_link(home, sdk_folder, link, WORK, crate::graph::TRIPLE, alloc)
+            let setting = native_setting_with_link(shelf, sdk_folder, link, work, crate::graph::TRIPLE, alloc)
                 .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
             let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
                 .ok()
@@ -435,16 +450,14 @@ fn set_up<'e, 'w>(
         }
         TargetSdk::PinnedCross { env_override } => {
             if env_override.map_or(true, |v| v.trim_end_matches('/').is_empty())
-                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target.as_str()).is_ok()
+                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths_at_root(sysroots_root, target.as_str()).is_ok()
             {
-                blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
-                    blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
-                        home,
-                        target: target.as_str(),
-                        mode: shelf_mode,
-                        tls,
-                        heap,
-                    },
+                blaze_proc_macro::clang_shelf::ensure_cross_sysroot_at_root(
+                    sysroots_root,
+                    target.as_str(),
+                    shelf_mode,
+                    tls,
+                    heap,
                     None,
                 )
                 .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
@@ -452,7 +465,7 @@ fn set_up<'e, 'w>(
             let (path, sha256, source) = blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
                 target.as_str(),
                 env_override,
-                Some(home),
+                Some(sysroots_root),
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
@@ -464,10 +477,10 @@ fn set_up<'e, 'w>(
                 |_| Some(sha256),
             )
             .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str((with alloc = alloc { err.format_message() }).as_str(), scratch) })?;
-            let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
-                home,
+            let setting = native_setting_for_pinned(
+                shelf,
                 &verified,
-                WORK,
+                work,
                 crate::graph::TRIPLE,
                 alloc,
             )
@@ -492,10 +505,7 @@ fn set_up<'e, 'w>(
         .ok_or_else(|| CTaskWhy::Setup {
             words: kept_parts(scratch, &["the shelf ", setting.shelf.as_str(), " is not named by its digest"]),
         })?;
-    let area_path = home_root
-        .unwrap_or(crate::store::HomeRoot::UserHome(home))
-        .store_dir()
-        .join(blaze_build_script::outputs::FILE_AREA);
+    let area_path = store_dir.join(blaze_build_script::outputs::FILE_AREA);
     let area = area_path.to_str().ok_or_else(|| CTaskWhy::Setup {
         words: "build-script file area path is not UTF-8",
     })?;
@@ -1831,7 +1841,6 @@ mod dep_out_tests {
         let fs = io.need_fs().expect("simulated fs");
         let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).expect("simulated cx");
         let mut tasks = CTasks::new(
-            Some("/tmp/blaze-test-unused-home"),
             Some(crate::store::HomeRoot::UserHome("/tmp/blaze-test-unused-home")),
             None,
             crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),

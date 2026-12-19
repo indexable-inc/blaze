@@ -2648,7 +2648,13 @@ mod tests {
                 let path = Path::new(&format!("h/{}/{file}", crate::toolchain::SHELF)).must("shelf path");
                 fs.root().publish(&cx, &path, Content::bytes(&bytes), Durable::No).must("install fixture");
             }
-            let mut shelf = crate::toolchain::HomeShelf::open(&cx, &fs, "/h", frame).must("shelf");
+            let mut shelf = crate::toolchain::HomeShelf::open_root(
+                &cx,
+                &fs,
+                crate::home::HomeRoot::UserHome("/h"),
+                frame,
+            )
+            .must("shelf");
             let mut records: GuardedVec<'_, (ContentId, &[u8])> = GuardedVec::new_in(frame.arena().alloc());
             let mut registry = |name: &str, version: &str, byte: u8, manifest: &str| {
                 // A prefix-only checksum key must fail the archive substitution control.

@@ -40,6 +40,7 @@ use bstd::out::Out;
 use bstd::path::{Path, PathError};
 
 use crate::CliError;
+use crate::home::HomeRoot;
 use crate::run_package::Located;
 
 /// Machine-wide cache of content-addressed remote repository checkouts, beneath the user's home
@@ -215,7 +216,7 @@ pub(crate) struct GitRequest {
 /// even if HEAD moves while the attestation is being checked.
 #[expect(clippy::too_many_arguments, reason = "GitHub capabilities and a cache-miss notification")]
 pub(crate) fn resolve_run<'r>(
-    cx: &Cx, fs: &Fs, home: &str, raw: &'r str, git: GitRequest,
+    cx: &Cx, fs: &Fs, home_root: HomeRoot<'_>, raw: &'r str, git: GitRequest,
     certs: (Option<&str>, Option<&str>), heap: &'static blaze_own::Heap,
     fetching: &dyn Fn(&str),
 ) -> Result<(blaze_git::Oid, bool, &'r str), RemoteCheckoutError> {
@@ -224,18 +225,18 @@ pub(crate) fn resolve_run<'r>(
         raw: owned_str(raw, alloc),
         why: format_owned(format_args!("{error}"), alloc),
     })?;
-    let dir = checkout_cache(cx, fs, home, alloc)?;
+    let dir = checkout_cache(cx, fs, home_root, alloc)?;
     let mut http = HttpClient::new(certs.0, certs.1, heap);
     let sha = resolve_commit(cx, &dir, raw, spec, git, &mut http, alloc, &|| fetching(spec.repo))?;
     Ok((sha, has_cached_source(cx, &dir, sha, alloc)?, spec.repo))
 }
 
 fn checkout_cache(
-    cx: &Cx, fs: &Fs, home: &str, alloc: Alloc<'static>,
+    cx: &Cx, fs: &Fs, home_root: HomeRoot<'_>, alloc: Alloc<'static>,
 ) -> Result<Dir<ReadWrite>, RemoteCheckoutError> {
-    fs.private_home(cx, home, &make_path(REMOTE_CHECKOUTS, alloc)?).map_err(|error| {
+    home_root.open_private_subpath(cx, fs, REMOTE_CHECKOUTS, cx.frame()).map_err(|error| {
         RemoteCheckoutError::NoHome {
-            home: Some(owned_str(home, alloc)),
+            home: Some(owned_str(home_root.anchor_for_fs(), alloc)),
             why: format_owned(format_args!("{error}"), alloc),
         }
     })
@@ -343,7 +344,7 @@ fn publish_ref(
 pub(crate) fn prepare<'f>(
     cx: &Cx,
     fs: &Fs,
-    home_var: Option<&str>,
+    home_root: Option<HomeRoot<'_>>,
     cert_file: Option<&str>,
     cert_dir: Option<&str>,
     crates_index_override: Option<&str>,
@@ -353,7 +354,7 @@ pub(crate) fn prepare<'f>(
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
-    prepare_inner(cx, fs, home_var, cert_file, cert_dir, crates_index_override, git, raw, err, heap, frame)
+    prepare_inner(cx, fs, home_root, cert_file, cert_dir, crates_index_override, git, raw, err, heap, frame)
         .map_err(|error| CliError::RemoteCheckout(blaze_own::Box::new_in(error, heap.alloc())))
 }
 
@@ -362,7 +363,7 @@ pub(crate) fn prepare<'f>(
 pub(crate) fn prepare_inner<'f>(
     cx: &Cx,
     fs: &Fs,
-    home_var: Option<&str>,
+    home_root: Option<HomeRoot<'_>>,
     cert_file: Option<&str>,
     cert_dir: Option<&str>,
     crates_index_override: Option<&str>,
@@ -376,7 +377,7 @@ pub(crate) fn prepare_inner<'f>(
         return prepare_crate_checkout(
             cx,
             fs,
-            home_var,
+            home_root,
             cert_file,
             cert_dir,
             crates_index_override,
@@ -393,11 +394,11 @@ pub(crate) fn prepare_inner<'f>(
         raw: owned_str(raw, alloc),
         why: format_owned(format_args!("{spec_err}"), alloc),
     })?;
-    let home = home_var.ok_or_else(|| RemoteCheckoutError::NoHome {
+    let home_root = home_root.ok_or_else(|| RemoteCheckoutError::NoHome {
         home: None,
-        why: owned_str("set HOME to use remote GitHub checkouts", alloc),
+        why: owned_str("set BLAZE_HOME or HOME to use remote GitHub checkouts", alloc),
     })?;
-    let checkouts_dir = checkout_cache(cx, fs, home, alloc)?;
+    let checkouts_dir = checkout_cache(cx, fs, home_root, alloc)?;
     let mut http = HttpClient::new(cert_file, cert_dir, heap);
     let sha = resolve_commit(cx, &checkouts_dir, raw, spec, git, &mut http, alloc, &|| {})?;
     let hex_bytes = sha.hex();
@@ -412,7 +413,7 @@ pub(crate) fn prepare_inner<'f>(
     let anchor = format_owned(format_args!("pack-{sha_hex}"), alloc);
     let checkout_rel = checkout_rel_dir(anchor.as_str(), alloc);
     ensure_dir_chain(cx, &checkouts_dir, anchor.as_str(), alloc)?;
-    let mut located = open_located(cx, fs, home, checkout_rel.0.as_str(), alloc, frame)?;
+    let mut located = open_located(cx, fs, home_root, checkout_rel.0.as_str(), alloc, frame)?;
     located.source_tree = Some(std::sync::Arc::new(tree));
     Ok(located)
 }
@@ -657,7 +658,7 @@ pub(crate) use blaze_cli_prebuilt::is_loopback_http;
 fn prepare_crate_checkout<'f>(
     cx: &Cx,
     fs: &Fs,
-    home_var: Option<&str>,
+    home_root: Option<HomeRoot<'_>>,
     cert_file: Option<&str>,
     cert_dir: Option<&str>,
     crates_index_override: Option<&str>,
@@ -680,14 +681,13 @@ fn prepare_crate_checkout<'f>(
         });
     }
 
-    let home = home_var.ok_or_else(|| RemoteCheckoutError::NoHome {
+    let home_root = home_root.ok_or_else(|| RemoteCheckoutError::NoHome {
         home: None,
-        why: owned_str("set HOME to use remote crate checkouts", alloc),
+        why: owned_str("set BLAZE_HOME or HOME to use remote crate checkouts", alloc),
     })?;
-    let checkouts_path = make_path(REMOTE_CHECKOUTS, alloc)?;
-    let checkouts_dir = fs.home(cx, home, &checkouts_path).map_err(|home_err| {
+    let checkouts_dir = home_root.open_subpath(cx, fs, REMOTE_CHECKOUTS, frame).map_err(|home_err| {
         RemoteCheckoutError::NoHome {
-            home: Some(owned_str(home, alloc)),
+            home: Some(owned_str(home_root.anchor_for_fs(), alloc)),
             why: format_owned(format_args!("{home_err}"), alloc),
         }
     })?;
@@ -844,7 +844,7 @@ fn prepare_crate_checkout<'f>(
         materialize_tarball(
             cx,
             &checkouts_dir,
-            home,
+            home_root,
             leaf.as_str(),
             dl_url.as_str(),
             crate_bytes.as_slice(),
@@ -853,7 +853,7 @@ fn prepare_crate_checkout<'f>(
         )?;
     }
 
-    open_located(cx, fs, home, checkout_rel.0.as_str(), alloc, frame)
+    open_located(cx, fs, home_root, checkout_rel.0.as_str(), alloc, frame)
 }
 
 /// Maps a [`RemoteResolveError`] to [`RemoteCheckoutError::Http`] (when HTTP-caused) or
@@ -920,21 +920,20 @@ fn has_complete_crate_checkout(
     }
 }
 
-/// Opens `<home>/<checkout_rel>` through `fs.home` and returns its [`Located`] handle.
+/// Opens `<home_root>/<checkout_rel>` through `HomeRoot::open_subpath` and returns its [`Located`] handle.
 fn open_located<'f>(
     cx: &Cx,
     fs: &Fs,
-    home: &str,
+    home_root: HomeRoot<'_>,
     checkout_rel: &str,
     alloc: Alloc<'static>,
     frame: &'f Frame,
 ) -> Result<Located<'f>, RemoteCheckoutError> {
-    let rel_path = make_path(checkout_rel, alloc)?;
-    let root = fs.home(cx, home, &rel_path).map_err(|home_err| RemoteCheckoutError::NoHome {
-        home: Some(owned_str(home, alloc)),
+    let root = home_root.open_subpath(cx, fs, checkout_rel, frame).map_err(|home_err| RemoteCheckoutError::NoHome {
+        home: Some(owned_str(home_root.anchor_for_fs(), alloc)),
         why: format_owned(format_args!("opening `{checkout_rel}`: {home_err}"), alloc),
     })?;
-    let abs_at = blaze_own::text::format(frame, core::format_args!("{}/{}", home.trim_end_matches('/'), checkout_rel));
+    let abs_at = home_root.format_subpath(checkout_rel, frame);
     let at = crate::work::held_str(abs_at.as_str(), frame);
     Ok(Located { root, at, member: "", manifest: None, source_tree: None })
 }
@@ -947,7 +946,7 @@ fn open_located<'f>(
 fn materialize_tarball(
     cx: &Cx,
     checkouts_dir: &Dir<ReadWrite>,
-    home: &str,
+    home_root: HomeRoot<'_>,
     sha_hex: &str,
     url: &str,
     archive: &[u8],
@@ -990,7 +989,7 @@ fn materialize_tarball(
         }
     };
     let stage_dir = checkouts_dir.subdir(&stage_leaf_path);
-    let abs_stage = blaze_own::text::format(frame, core::format_args!("{}/{}", home.trim_end_matches('/'), stage_rel.0.as_str()));
+    let abs_stage = home_root.format_subpath(stage_rel.0.as_str(), frame);
 
     let unpack_res = unpack_tarball_into_stage(
         cx,
@@ -1782,7 +1781,7 @@ mod tests {
         let located = prepare_inner(
             &cx,
             &fs,
-            Some(TEST_HOME),
+            Some(HomeRoot::UserHome(TEST_HOME)),
             None,
             None,
             None,
@@ -1802,7 +1801,7 @@ mod tests {
         let plain_http = prepare_inner(
             &cx,
             &fs,
-            Some(TEST_HOME),
+            Some(HomeRoot::UserHome(TEST_HOME)),
             None,
             None,
             None,
@@ -1818,7 +1817,7 @@ mod tests {
         let bad_crate = prepare_inner(
             &cx,
             &fs,
-            Some(TEST_HOME),
+            Some(HomeRoot::UserHome(TEST_HOME)),
             None,
             None,
             None,
@@ -2000,7 +1999,7 @@ mod tests {
         let located = prepare_inner(
             &cx,
             &fs,
-            Some(home_str),
+            Some(HomeRoot::UserHome(home_str)),
             None,
             None,
             Some(base_url.as_str()),
@@ -2033,7 +2032,7 @@ mod tests {
         let _located2 = prepare_inner(
             &cx,
             &fs,
-            Some(home_str),
+            Some(HomeRoot::UserHome(home_str)),
             None,
             None,
             Some(base_url.as_str()),

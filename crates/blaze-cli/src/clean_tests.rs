@@ -41,7 +41,7 @@ fn clean(
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let before = io.script(|host| host.out.len()).expect("a simulated world");
     let fs = io.need_fs().expect("fs");
-    let result = super::run_with(&cx, &fs, words.iter().copied(), Some("/h"), &io.need_out().expect("out"));
+    let result = super::run_with(&cx, &fs, words.iter().copied(), Some(crate::home::HomeRoot::UserHome("/h")), &io.need_out().expect("out"));
     let alloc = blaze_own::testing::heap().alloc();
     let said = io
         .script(|host| {
@@ -620,7 +620,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
         &cx,
         &fs,
         ["ws"].into_iter(),
-        Some("/h"),
+        Some(crate::home::HomeRoot::UserHome("/h")),
         &out,
         Some(super::StoreClean { host: &host, rng: &mut rng, heap }),
     );
@@ -654,7 +654,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
         &cx,
         &fs,
         ["ws"].into_iter(),
-        Some("/h"),
+        Some(crate::home::HomeRoot::UserHome("/h")),
         &out,
         Some(super::StoreClean { host: &host, rng: &mut rng, heap }),
     );
@@ -770,4 +770,61 @@ fn clean_refuses_legacy_v2_checkout_subdir_with_unknown_file_or_link() {
     assert_eq!(said, "");
     assert!(there(&linked, WS_PROFILE.as_str()));
     assert!(there(&linked, "elsewhere/precious"));
+}
+
+#[test]
+fn clean_store_and_all_honor_blaze_home_without_touching_user_home() {
+    let io = world(&[
+        ("ws/Cargo.toml", "[package]\n"),
+        (WS_PROFILE.as_str(), "prof\n"),
+        ("custom/bh/store/CACHEDIR.TAG", TAG),
+        ("custom/bh/store/f8s4/head", "head"),
+        ("custom/bh/test/tmp/run1/out", "tmp"),
+        ("custom/bh/toolchain/abc/lib.rlib", "tc"),
+        (H_STORE_TAG.as_str(), TAG),
+        (H_STORE_HEAD.as_str(), "keep-home-store"),
+        ("h/.blaze/test/tmp/run1/out", "keep-home-tmp"),
+    ]);
+
+    let run_bh = |words: &[&str]| {
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("root cx") };
+        let Some(before) = io.script(|host| host.out.len()) else { panic!("sim") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(out) = io.need_out() else { panic!("out") };
+        let res = super::run_with(
+            &cx,
+            &fs,
+            words.iter().copied(),
+            Some(crate::home::HomeRoot::BlazeHome("/custom/bh")),
+            &out,
+        );
+        let alloc = blaze_own::testing::heap().alloc();
+        let Some(said) = io.script(|host| {
+            let Ok(text) = core::str::from_utf8(&host.out[before..]) else { panic!("utf8") };
+            with alloc = alloc {
+                guard(String::from_str(text), alloc)
+            }
+        }) else {
+            panic!("sim");
+        };
+        (res, said)
+    };
+
+    let (res, said) = run_bh(&["ws", "--store"]);
+    expect_ok(res);
+    assert!(said.0.as_str().contains("/custom/bh/store"), "{}", said.0.as_str());
+    assert!(!there(&io, "custom/bh/store/CACHEDIR.TAG"), "BLAZE_HOME store must be removed");
+    assert!(there(&io, "custom/bh/test/tmp/run1/out"), "--store must keep test/tmp");
+    assert!(there(&io, "custom/bh/toolchain/abc/lib.rlib"), "--store must keep toolchain");
+    assert!(there(&io, H_STORE_HEAD.as_str()), "$HOME/.blaze/store must be untouched");
+    assert!(there(&io, "h/.blaze/test/tmp/run1/out"), "$HOME/.blaze/test/tmp must be untouched");
+
+    let (res_all, said_all) = run_bh(&["ws", "--all"]);
+    expect_ok(res_all);
+    assert!(said_all.0.as_str().contains("/custom/bh/test/tmp"), "{}", said_all.0.as_str());
+    assert!(said_all.0.as_str().contains("kept: toolchain"), "{}", said_all.0.as_str());
+    assert!(!there(&io, "custom/bh/test/tmp/run1/out"), "--all must remove BLAZE_HOME/test/tmp");
+    assert!(there(&io, "custom/bh/toolchain/abc/lib.rlib"), "--all must keep BLAZE_HOME/toolchain");
+    assert!(there(&io, H_STORE_HEAD.as_str()), "$HOME/.blaze/store must remain untouched");
+    assert!(there(&io, "h/.blaze/test/tmp/run1/out"), "$HOME/.blaze/test/tmp must remain untouched");
 }

@@ -507,10 +507,10 @@ pub(crate) fn command(
                         if flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::RequireAttestedPrebuilt {
                             return Err(CliError::Usage("--require-attested needs an attested prebuilt reference"));
                         }
-                        let home = crate::user_home(env)?
+                        let home_root = crate::store::HomeRoot::from_env(env)?
                             .ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
                         return crate::prebuilt_run::launch_verified_executable(
-                            cx, fs, env, host, home, &flags, executable.as_slice(), raw, cx.frame(),
+                            cx, fs, env, host, home_root, &flags, executable.as_slice(), raw, cx.frame(),
                         );
                     }
                     false
@@ -532,7 +532,6 @@ pub(crate) fn command(
     // `check_for_start` or local source compile!
     let prebuilt_origin = crate::env_var(env, crate::prebuilt_run::BLAZE_PREBUILT_ORIGIN_VAR)?;
     let ix_registry_url = crate::env_var(env, crate::prebuilt_run::BLAZE_IX_REGISTRY_URL_VAR)?;
-    let prebuilt_home = crate::user_home(env)?;
     let prebuilt_home_root = crate::store::HomeRoot::from_env(env)?;
     let erased_peers = blaze_own::Erased::new(cx.frame());
     let configured_peers = with alloc = erased_peers.handle() {
@@ -561,8 +560,8 @@ pub(crate) fn command(
                 return Err(CliError::Usage("--offline needs a local .bzex01 file"));
             }
             let env = env.ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
-            let user_home = prebuilt_home.ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
-            let home = crate::store::Home::of(cx, fs, prebuilt_home_root)?;
+            let home_root = prebuilt_home_root.ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
+            let home = crate::store::Home::of(cx, fs, Some(home_root))?;
             let boot = crate::store::boot_or_said(cx, host, err)?;
             let nonce = crate::store::nonce(rng);
             let settings = blaze_cas::plain::Settings::default();
@@ -570,7 +569,7 @@ pub(crate) fn command(
             let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
             let peers = if flags.offline { &[] } else { configured_peers.as_slice() };
             let ran = crate::prebuilt_run::execute_bzex01(
-                cx, fs, env, host, err, user_home, &flags, source, peers, &mut transport, &lent,
+                cx, fs, env, host, err, home_root, &flags, source, peers, &mut transport, &lent,
                 cx.frame(),
             );
             let cleanup = crate::store::after_answer_printed(cx, lent, &home, flags.stats, clock, err);
@@ -609,7 +608,7 @@ pub(crate) fn command(
     let mut check_blocked = false;
     let lined = crate::run_line::watched_run(cx, err, clock, line, status_opts, |watch, bg, status_out| {
         if let Some(raw) = github {
-            let home = prebuilt_home.ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
+            let home_root = prebuilt_home_root.ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
             let git = crate::remote_checkout::GitRequest {
                 commit: None,
                 offline: flags.offline,
@@ -622,7 +621,7 @@ pub(crate) fn command(
                 status_out.remote_phase(label.as_str(), true);
             };
             let (commit, cached_source, repo) = crate::remote_checkout::resolve_run(
-                cx, fs, home, raw, git, certs, heap, &fetching,
+                cx, fs, home_root, raw, git, certs, heap, &fetching,
             ).map_err(|why| CliError::RemoteCheckout(blaze_own::Box::new_in(why, heap.alloc())))?;
             flags.github_commit = Some(commit);
             let hex = commit.hex();
@@ -670,7 +669,7 @@ pub(crate) fn command(
                             env,
                             host,
                             err,
-                            prebuilt_home,
+                            prebuilt_home_root,
                             &flags,
                             watch,
                             &artifact,

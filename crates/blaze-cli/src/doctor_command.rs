@@ -557,9 +557,9 @@ fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> Result<BinsFac
     Ok(facts)
 }
 
-fn toolchain_facts(cx: &Cx, fs: &Fs, user_home: Option<&str>) -> Looked {
-    let Some(user_home) = user_home else { return Looked::Missing };
-    let Ok(mut home) = toolchain::HomeShelf::open(cx, fs, user_home, cx.frame()) else {
+fn toolchain_facts(cx: &Cx, fs: &Fs, home_root: Option<HomeRoot<'_>>) -> Looked {
+    let Some(home_root) = home_root else { return Looked::Missing };
+    let Ok(mut home) = toolchain::HomeShelf::open_root(cx, fs, home_root, cx.frame()) else {
         return Looked::Invalid;
     };
     let id = blaze_toolchain::PINNED;
@@ -646,7 +646,7 @@ fn collect_doctor_snapshot(
 ) -> Result<DoctorSnapshot, CliError> {
     let home = HomeRoot::from_env(env)?;
     let mut snapshot = DoctorSnapshot {
-        pin: toolchain_facts(cx, fs, crate::user_home(env)?),
+        pin: toolchain_facts(cx, fs, home),
         ..DoctorSnapshot::default()
     };
     if let Some(home) = home {

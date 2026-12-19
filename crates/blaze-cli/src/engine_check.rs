@@ -933,10 +933,9 @@ pub(crate) fn warm_toolchain(
         WarmToolchainParsed::Run { flags, fresh, target } => (flags, fresh, target),
     };
     let request = request_frame()?;
-    let home_var = crate::user_home(env)?;
     let home_root = crate::store::HomeRoot::from_env(env)?;
     if !cx.is_simulated() {
-        if let Some(home_str) = home_var {
+        if let Some(root) = home_root {
             let shelf_mode = if flags.offline {
                 blaze_proc_macro::clang_shelf::ShelfMode::Offline
             } else {
@@ -946,14 +945,13 @@ pub(crate) fn warm_toolchain(
                 cert_file: crate::env_var(env, "SSL_CERT_FILE")?,
                 cert_dir: crate::env_var(env, "SSL_CERT_DIR")?,
             };
-            let clang_outcome = blaze_proc_macro::clang_shelf::ensure_clang_shelf(
-                blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
-                    home: home_str,
-                    host: crate::graph::TRIPLE,
-                    mode: shelf_mode,
-                    tls,
-                    heap,
-                },
+            let shelf_root = root.format_subpath(blaze_proc_macro::native_setting::SHELF_DIR, &request);
+            let clang_outcome = blaze_proc_macro::clang_shelf::ensure_clang_shelf_at_root(
+                shelf_root.as_str(),
+                crate::graph::TRIPLE,
+                shelf_mode,
+                tls,
+                heap,
                 None,
             )
             .map_err(|error| CliError::ClangShelf(blaze_own::Box::new_in(error, heap.alloc())))?;
@@ -1302,7 +1300,7 @@ pub(crate) struct LazySdk<'f> {
     linux_sysroot_env: crate::sdk::LinuxSysrootEnv<'f>,
     target: crate::graph::TargetTriple,
     darwin_sysroot_env: Option<&'f str>,
-    home: Option<&'f str>,
+    home_root: Option<crate::store::HomeRoot<'f>>,
     shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
     tls: blaze_proc_macro::clang_shelf::TlsCertPlaces<'f>,
     async_sdk: crate::sdk::AsyncSdk,
@@ -1363,7 +1361,7 @@ impl<'f> LazySdk<'f> {
             let (sdk, label) = if self.target == crate::graph::TargetTriple::Aarch64AppleDarwin {
                 crate::sdk::resolve_darwin_sdk_for_target(
                     self.darwin_sysroot_env,
-                    self.home,
+                    self.home_root,
                     self.shelf_mode,
                     self.tls,
                     self.heap,
@@ -1612,7 +1610,7 @@ fn edge_at<'l, R>(
                 let located = crate::remote_checkout::prepare(
                     cx,
                     fs,
-                    user_home_dir,
+                    home_root,
                     var("SSL_CERT_FILE")?,
                     var("SSL_CERT_DIR")?,
                     var(crate::remote_checkout::BLAZE_CRATES_INDEX_URL_VAR)?,
@@ -1723,7 +1721,7 @@ fn edge_at<'l, R>(
         linux_sysroot_env,
         target,
         darwin_sysroot_env,
-        home: user_home_dir,
+        home_root,
         shelf_mode,
         tls: blaze_proc_macro::clang_shelf::TlsCertPlaces { cert_file, cert_dir },
         async_sdk,
@@ -3807,6 +3805,7 @@ pub(crate) fn open_pinned_standing<R>(
     };
     let pinned_target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
     let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
+    let home_root = crate::store::HomeRoot::resolve(blaze_home, user_home);
     let lazy_sdk = LazySdk {
         fs,
         sdkroot,
@@ -3814,7 +3813,7 @@ pub(crate) fn open_pinned_standing<R>(
         linux_sysroot_env,
         target: pinned_target,
         darwin_sysroot_env,
-        home: user_home,
+        home_root,
         shelf_mode,
         tls: blaze_proc_macro::clang_shelf::TlsCertPlaces { cert_file, cert_dir },
         async_sdk,
@@ -3951,7 +3950,6 @@ pub(crate) fn open_pinned_standing<R>(
         native: crate::engine_native::NativeAsk {
             sdk_tree: std::sync::OnceLock::new(),
             producer: producers.get::<blaze_ids::producer::Native>(),
-            home: place.home,
             home_root: place.home_root(),
             words: frame,
             fs: fs.clone(),
@@ -5252,7 +5250,6 @@ fn check_and_open<R>(
                         native: crate::engine_native::NativeAsk {
                             sdk_tree: std::sync::OnceLock::new(),
                             producer: producers.get::<blaze_ids::producer::Native>(),
-                            home: place.home,
                             home_root: place.home_root(),
                             words: frame,
                             fs: fs.clone(),
@@ -6608,7 +6605,7 @@ fn checking<'f, 's: 'f>(
     // after the place this request saves, so the next request's replay names it. Moved below
     // the sweep or the plan's reads, such a write would be missed for good.
     let replay_journal = |chosen: &crate::journal_checkpoint::Chosen<'_>, leaves, clock: &bstd::clock::Clock| {
-        let me = crate::journal_ask::Me::of(&host.build_id()?, place.served.root_text(), place.home, frame);
+        let me = crate::journal_ask::Me::of(&host.build_id()?, place.served.root_text(), place.home_root(), frame);
         let exe = if cfg!(test) || cx.is_simulated() {
             None
         } else {
@@ -6621,7 +6618,7 @@ fn checking<'f, 's: 'f>(
                 }
             }
         };
-        let start = crate::journal_ask::HelperStart::detached(host, exe.as_deref(), place.served.root_text(), place.home);
+        let start = crate::journal_ask::HelperStart::detached(host, exe.as_deref(), place.served.root_text(), place.home_root());
         let replay = replay_policy(cx.is_simulated(), chosen, leaves);
         let strategy = crate::journal_ask::Shipped { me, start, replay };
         strategy.changed_since(cx, fs, root, opened.home.dir(), clock, chosen.places(), frame)

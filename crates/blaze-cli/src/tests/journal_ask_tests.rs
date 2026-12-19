@@ -93,10 +93,10 @@ fn a_socket_path_one_byte_over_the_limit_is_too_long() {
     let room = bstd::local::SOCKET_PATH_MOST - PAST_HOME;
     let fits = format!("/{:r<width$}", "", width = room - 1);
     assert_eq!(fits.len() + 1 + crate::store::HOME_FOLDER.len() + 1 + helper::SOCKET_PATH_BYTES + 1, bstd::local::SOCKET_PATH_MOST);
-    assert_eq!(SocketFits::of(Some(&fits)), SocketFits::Fits, "exactly the most fits");
-    assert_eq!(SocketFits::of(Some(&format!("{fits}/"))), SocketFits::Fits, "a home's trailing slash is not counted");
+    assert_eq!(SocketFits::of(Some(crate::home::HomeRoot::UserHome(&fits))), SocketFits::Fits, "exactly the most fits");
+    assert_eq!(SocketFits::of(Some(crate::home::HomeRoot::UserHome(&format!("{fits}/")))), SocketFits::Fits, "a home's trailing slash is not counted");
     let over = format!("{fits}r");
-    let too_long = SocketFits::of(Some(&over));
+    let too_long = SocketFits::of(Some(crate::home::HomeRoot::UserHome(&over)));
     assert_eq!(too_long, SocketFits::TooLong { bytes: bstd::local::SOCKET_PATH_MOST + 1, home: over.len() });
     let said = format!("{too_long}");
     assert!(said.contains(helper::SOCKET_FOLDER), "{said:?} does not name the socket's folder");
@@ -104,7 +104,17 @@ fn a_socket_path_one_byte_over_the_limit_is_too_long() {
         assert!(said.contains(&format!("{count}")), "{said:?} does not say {count}");
     }
     assert_eq!(SocketFits::of(None), SocketFits::Fits, "no home");
-    assert_eq!(SocketFits::of(Some("/homes/someone")), SocketFits::Fits, "a home on macOS");
+    assert_eq!(SocketFits::of(Some(crate::home::HomeRoot::UserHome("/homes/someone"))), SocketFits::Fits, "a home on macOS");
+
+    let bh_room = bstd::local::SOCKET_PATH_MOST - (1 + helper::SOCKET_PATH_BYTES + 1);
+    let bh_fits = format!("/{:b<width$}", "", width = bh_room - 1);
+    assert_eq!(SocketFits::of(Some(crate::home::HomeRoot::BlazeHome(&bh_fits))), SocketFits::Fits, "BLAZE_HOME exact boundary fits");
+    assert_eq!(SocketFits::of(Some(crate::home::HomeRoot::BlazeHome(&format!("{bh_fits}/")))), SocketFits::Fits, "BLAZE_HOME trailing slash ignored");
+    let bh_over = format!("{bh_fits}b");
+    assert_eq!(
+        SocketFits::of(Some(crate::home::HomeRoot::BlazeHome(&bh_over))),
+        SocketFits::TooLong { bytes: bstd::local::SOCKET_PATH_MOST + 1, home: bh_over.len() },
+    );
 }
 
 /// A checkout's socket is named by its key alone: one checkout, one name, under the folder;
@@ -115,11 +125,11 @@ fn a_socket_is_named_by_its_checkouts_key() {
     let frame = test_frame();
     let build = bstd::host::BuildId::of(b"a build").expect("a build id");
     let deep = format!("/checkout/project/{:d<200}", "");
-    let tempo = Me::of(&build, Some("/checkout/project/tempo"), Some("/homes/someone"), &frame);
-    let reth = Me::of(&build, Some("/checkout/project/reth"), Some("/homes/someone"), &frame);
-    let far = Me::of(&build, Some(&deep), Some("/homes/someone"), &frame);
+    let tempo = Me::of(&build, Some("/checkout/project/tempo"), Some(crate::home::HomeRoot::UserHome("/homes/someone")), &frame);
+    let reth = Me::of(&build, Some("/checkout/project/reth"), Some(crate::home::HomeRoot::UserHome("/homes/someone")), &frame);
+    let far = Me::of(&build, Some(&deep), Some(crate::home::HomeRoot::UserHome("/homes/someone")), &frame);
     let text = |me: &Me| std::string::String::from(core::str::from_utf8(&me.socket_path).expect("UTF-8"));
-    assert_eq!(text(&tempo), text(&Me::of(&build, Some("/checkout/project/tempo"), Some("/homes/other"), &frame)), "one checkout, one name");
+    assert_eq!(text(&tempo), text(&Me::of(&build, Some("/checkout/project/tempo"), Some(crate::home::HomeRoot::UserHome("/homes/other")), &frame)), "one checkout, one name");
     assert_ne!(text(&tempo), text(&reth), "two checkouts, two names");
     for me in [&tempo, &reth, &far] {
         let name = text(me);

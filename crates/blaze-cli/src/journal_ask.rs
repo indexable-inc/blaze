@@ -55,6 +55,7 @@ use bstd::net::{Conn, NetError, NetKind};
 use bstd::path::Path;
 
 use crate::CliError;
+use crate::home::HomeRoot;
 use crate::journal_sweep::{ChangedSince, HELPER_PLACE, HelperRow, JOURNAL_WAIT, Said, Stored, Taken};
 use crate::journal_wire::Nanos;
 use crate::journal_wire::helper::{self, AskAnswer, AskNext, AskStep, Asking, CheckoutKey, Hello, JournalAt, NotAsked, Version, WireError};
@@ -90,16 +91,16 @@ pub(crate) enum HelperStart<'a> {
         spawner: bstd::procs::Spawner,
         exe: &'a str,
         root: &'a str,
-        home: Option<&'a str>,
+        home_root: Option<HomeRoot<'a>>,
     },
 }
 
 impl<'a> HelperStart<'a> {
     /// Detached helper start when this host offers a native spawner and knows its own executable
     /// and the checkout's resolved root; otherwise [`HelperStart::None`].
-    pub(crate) fn detached(host: &bstd::host::Host, exe: Option<&'a str>, root: Option<&'a str>, home: Option<&'a str>) -> HelperStart<'a> {
+    pub(crate) fn detached(host: &bstd::host::Host, exe: Option<&'a str>, root: Option<&'a str>, home_root: Option<HomeRoot<'a>>) -> HelperStart<'a> {
         match (host.spawner(), exe, root) {
-            (Ok(spawner), Some(exe), Some(root)) => HelperStart::Detached { spawner, exe, root, home },
+            (Ok(spawner), Some(exe), Some(root)) => HelperStart::Detached { spawner, exe, root, home_root },
             (Err(_), _, _) | (Ok(_), None, _) | (Ok(_), Some(_), None) => HelperStart::None,
         }
     }
@@ -119,8 +120,11 @@ impl<'a> HelperStart<'a> {
         }
         match self {
             HelperStart::None => StartedHelper::None,
-            HelperStart::Detached { spawner, exe, root, home } => {
-                let env_pair = home.map(|home| [("HOME", home)]);
+            HelperStart::Detached { spawner, exe, root, home_root } => {
+                let env_pair = home_root.map(|home_root| match home_root {
+                    HomeRoot::BlazeHome(bh) => [("BLAZE_HOME", bh)],
+                    HomeRoot::UserHome(uh) => [("HOME", uh)],
+                });
                 let env: &[(&str, &str)] = match &env_pair {
                     Some(pair) => pair.as_slice(),
                     None => &[],
@@ -164,11 +168,11 @@ pub(crate) struct Me {
 impl Me {
     /// This build (`host.build_id()`) in the checkout whose root the command's edge resolved
     /// (engine_script_reads.rs `Served::at_edge`, `root_text`; `None` in a simulated world),
-    /// with `HOME` as the program's start read it (`None`: no home, no socket to fit).
-    pub(crate) fn of(build: &bstd::host::BuildId, root: Option<&str>, home: Option<&str>, frame: &Frame) -> Me {
+    /// with `home_root` as the program's start read it (`None`: no home, no socket to fit).
+    pub(crate) fn of(build: &bstd::host::BuildId, root: Option<&str>, home_root: Option<HomeRoot<'_>>, frame: &Frame) -> Me {
         let version = *build;
         let checkout = checkout_key(root, frame);
-        Me { version, checkout, socket_path: helper::socket_path(&checkout), socket: SocketFits::of(home) }
+        Me { version, checkout, socket_path: helper::socket_path(&checkout), socket: SocketFits::of(home_root) }
     }
 
     /// [`Me::socket_path`] as a path beneath blaze's folder in the home.
@@ -193,16 +197,22 @@ pub(crate) enum SocketFits {
     TooLong { bytes: usize, home: usize },
 }
 
-/// Bytes of a socket's absolute path past the home's own: `/`, blaze's folder, `/`, the socket
+/// Bytes of a socket's absolute path past the user home's own: `/`, blaze's folder, `/`, the socket
 /// beneath it, the NUL.
 const PAST_HOME: usize = 1 + crate::store::HOME_FOLDER.len() + 1 + helper::SOCKET_PATH_BYTES + 1;
 
+/// Bytes of a socket's absolute path past `$BLAZE_HOME`'s own: `/`, the socket beneath it, the NUL.
+const PAST_BLAZE_ROOT: usize = 1 + helper::SOCKET_PATH_BYTES + 1;
+
 impl SocketFits {
-    /// The fit under the home whose text is `home` (`None`: no home, no path to fit).
-    pub(crate) fn of(home: Option<&str>) -> SocketFits {
-        let Some(home) = home else { return SocketFits::Fits };
-        let home = home.trim_end_matches('/').len();
-        let bytes = home + PAST_HOME;
+    /// The fit under `home_root` (`None`: no home, no path to fit).
+    pub(crate) fn of(home_root: Option<HomeRoot<'_>>) -> SocketFits {
+        let Some(home_root) = home_root else { return SocketFits::Fits };
+        let (home, past) = match home_root {
+            HomeRoot::BlazeHome(bh) => (bh.trim_end_matches('/').len(), PAST_BLAZE_ROOT),
+            HomeRoot::UserHome(uh) => (uh.trim_end_matches('/').len(), PAST_HOME),
+        };
+        let bytes = home + past;
         match bytes <= bstd::local::SOCKET_PATH_MOST {
             true => SocketFits::Fits,
             false => SocketFits::TooLong { bytes, home },
@@ -865,7 +875,7 @@ mod replay_policy_tests {
         let root = fs.root();
         let clock = io.need_clock().expect("clock");
         let build = bstd::host::BuildId::of(b"test-build").expect("build id");
-        let me = Me::of(&build, Some("/checkout/small"), Some("/home/u"), &frame);
+        let me = Me::of(&build, Some("/checkout/small"), Some(HomeRoot::UserHome("/home/u")), &frame);
         let small = Asked {
             me,
             start: HelperStart::None,
@@ -902,7 +912,7 @@ mod replay_policy_tests {
         assert!(root.stat(&cx, &ignore_path).expect("stat").is_none());
 
         let build = bstd::host::BuildId::of(b"test-build").expect("build id");
-        let me = Me::of(&build, Some("/checkout/small"), Some("/home/u"), &frame);
+        let me = Me::of(&build, Some("/checkout/small"), Some(HomeRoot::UserHome("/home/u")), &frame);
         let direct = Asked {
             me,
             start: HelperStart::None,

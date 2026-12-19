@@ -42,10 +42,11 @@ use bstd::host::Host;
 use bstd::mem::Frame;
 use bstd::net::Net;
 use bstd::out::Out;
-use bstd::path::{Path, PathError as BstdPathError};
+use bstd::path::Path;
 
 use crate::CliError;
 use crate::guarded::Scratch;
+use crate::home::HomeRoot;
 use crate::profile_cmd::{self, ProfileCliError};
 use crate::store::plain_place::StoreAlloc;
 
@@ -682,8 +683,16 @@ fn with_private_executable<T>(
     let _ = name.str(".blaze-exec-").str(blaze_hex::encode_array_str::<16, 32>(&nonce, &mut hex));
     let mut base = [0; 4096];
     let directory = blaze_sys::Path::in_buffer(home.as_bytes(), &mut base).map_err(failed)?;
-    let dir = openat(CWD, directory, OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC), 0)
-        .map_err(failed)?;
+    let dir = openat(
+        CWD,
+        directory,
+        OpenFlags::READ
+            .with(OpenFlags::DIRECTORY)
+            .with(OpenFlags::CLOSE_ON_EXEC)
+            .with(OpenFlags::NO_FOLLOW),
+        0,
+    )
+    .map_err(failed)?;
     let mut buffer = [0; 96];
     let path = blaze_sys::Path::in_buffer(name.as_str().as_bytes(), &mut buffer).map_err(failed)?;
     let flags = OpenFlags::CLOSE_ON_EXEC.with(OpenFlags::NO_FOLLOW);
@@ -728,6 +737,35 @@ fn with_private_executable<T>(
     result
 }
 
+#[cfg(target_os = "macos")]
+const PREBUILT_EXEC_SUBDIR: &str = "prebuilt-exec";
+
+#[cfg(target_os = "macos")]
+fn ensure_private_exec_dir<'f>(
+    cx: &Cx,
+    fs: &Fs,
+    home_root: HomeRoot<'_>,
+    frame: &'f Frame,
+) -> Result<blaze_own::String<&'f Frame>, CliError> {
+    let failed = || stream_error_to_cli(&StreamDriverError::LaunchFailed);
+    let home_dir = home_root.open_private(cx, fs).map_err(|_: HomeError| failed())?;
+    let exec_folder = Path::new(PREBUILT_EXEC_SUBDIR).map_err(|_| failed())?;
+    let look = home_dir.look(cx, &exec_folder).map_err(|_| failed())?;
+    match look.look.kind {
+        bstd::fs::EntryKind::Dir | bstd::fs::EntryKind::Gone => {}
+        bstd::fs::EntryKind::File
+        | bstd::fs::EntryKind::Link
+        | bstd::fs::EntryKind::Other
+        | bstd::fs::EntryKind::Unknown => return Err(failed()),
+    }
+    let _ = home_dir.make_private(cx, &exec_folder).map_err(|_| failed())?;
+    let _ = home_root.open_private(cx, fs).map_err(|_: HomeError| failed())?;
+    let _ = home_root
+        .open_private_subpath(cx, fs, PREBUILT_EXEC_SUBDIR, frame)
+        .map_err(|_: HomeError| failed())?;
+    Ok(home_root.format_subpath(PREBUILT_EXEC_SUBDIR, frame))
+}
+
 #[expect(clippy::too_many_arguments, reason = "explicit command capabilities and stream coordinates")]
 fn execute_store_bundle<D: Driver>(
     watch: &dyn blaze_screen::Watch,
@@ -736,7 +774,7 @@ fn execute_store_bundle<D: Driver>(
     env: Option<&Env>,
     host: &Host,
     err: &Out,
-    user_home: &str,
+    home_root: HomeRoot<'_>,
     flags: &crate::Flags<'_>,
     source: &str,
     signed_prefix: Option<&[u8]>,
@@ -747,9 +785,7 @@ fn execute_store_bundle<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     frame: &Frame,
 ) -> Result<(Status, StreamedPrebuiltReport), CliError> {
-    let root = crate::store::HomeRoot::from_env(env)?
-        .ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
-    let home = crate::store::Home::of(cx, fs, Some(root))?;
+    let home = crate::store::Home::of(cx, fs, Some(home_root))?;
     let heap = transport.alloc;
     let profile = profile_cmd::open_profile_dir(cx, &home).map_err(|error| error.into_cli(heap))?;
     let cwd = profile_cmd::profile_cwd(cx, env)?;
@@ -763,7 +799,7 @@ fn execute_store_bundle<D: Driver>(
                 let mut launch = |program: LaunchProgram<'_>| {
                     watch.see(blaze_screen::Step::Started);
                     launch_verified_executable_during(
-                        cx, fs, env, host, user_home, flags, program, command, frame,
+                        cx, fs, env, host, home_root, flags, program, command, frame,
                         || {
                             // The child is running independently while the parent services cold ranges.
                             if let Err(error) = cold.complete_cold_prefetch() {
@@ -787,11 +823,11 @@ fn execute_store_bundle<D: Driver>(
                     let path = Path::new(leaf.as_str())?;
                     let mut relative = FixedString::<112>::new();
                     let _ = relative.str("profile/").str(leaf.as_str());
-                    let executable = root.format_subpath(relative.as_str(), frame);
+                    let executable = home_root.format_subpath(relative.as_str(), frame);
                     profile.publish_synced(cx, &path, Content::bytes(bytes))?;
                     return launch(LaunchProgram::Path(executable.as_str()));
                 }
-                with_pinned_executable(user_home, bytes, launch)
+                with_pinned_executable(cx, fs, home_root, bytes, frame, launch)
             },
         )
     })?;
@@ -817,7 +853,7 @@ pub(crate) fn execute_bzex01<D: Driver>(
     env: &Env,
     host: &Host,
     err: &Out,
-    home: &str,
+    home_root: HomeRoot<'_>,
     flags: &crate::Flags<'_>,
     source: &str,
     peers: &[ConfiguredSwarmPeer],
@@ -828,29 +864,33 @@ pub(crate) fn execute_bzex01<D: Driver>(
     let command = flags.select.bin.unwrap_or("blaze-bundle");
     transport.offline = flags.offline;
     execute_store_bundle(
-        &blaze_screen::Unwatched, cx, fs, Some(env), host, err, home, flags, source, None,
+        &blaze_screen::Unwatched, cx, fs, Some(env), host, err, home_root, flags, source, None,
         host_target_triple(), command, peers, transport, lent, frame,
     ).map(|(status, _)| status)
 }
 
 fn with_pinned_executable(
-    home: &str,
+    cx: &Cx,
+    fs: &Fs,
+    home_root: HomeRoot<'_>,
     bytes: &[u8],
+    frame: &Frame,
     launch: impl FnOnce(LaunchProgram<'_>) -> Result<Status, CliError>,
 ) -> Result<Status, CliError> {
     #[cfg(target_os = "linux")]
     {
-        let _ = home;
+        let _ = (cx, fs, home_root, frame);
         let pinned = sealed_executable(bytes)?;
         launch(LaunchProgram::Pinned(&pinned))
     }
     #[cfg(target_os = "macos")]
     {
-        with_private_executable(home, bytes, |pinned| launch(LaunchProgram::Pinned(pinned)))
+        let exec_dir = ensure_private_exec_dir(cx, fs, home_root, frame)?;
+        with_private_executable(exec_dir.as_str(), bytes, |pinned| launch(LaunchProgram::Pinned(pinned)))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (home, bytes, launch);
+        let _ = (cx, fs, home_root, bytes, frame, launch);
         Err(stream_error_to_cli(&StreamDriverError::LaunchFailed))
     }
 }
@@ -865,7 +905,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
     env: Option<&Env>,
     host: &Host,
     err: &Out,
-    home_str: Option<&str>,
+    home_root: Option<HomeRoot<'_>>,
     flags: &crate::Flags<'_>,
     watch: &dyn blaze_screen::Watch,
     artifact: &VerifiedPrebuiltArtifact,
@@ -875,7 +915,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
     chunk_store: &mut LocalCasChunkStore<'_, D>,
     frame: &Frame,
 ) -> Result<(Status, StreamedPrebuiltReport), CliError> {
-    let Some(home) = home_str else {
+    let Some(home_root) = home_root else {
         return Err(stream_error_to_cli(&StreamDriverError::LaunchFailed));
     };
     transport.offline = flags.offline;
@@ -892,7 +932,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
             return Err(stream_error_to_cli(&StreamDriverError::InvalidPrebuiltEnvelope));
         }
         return execute_store_bundle(
-            watch, cx, fs, env, host, err, home, flags, plan.payload_url.as_str(), Some(signed_prefix),
+            watch, cx, fs, env, host, err, home_root, flags, plan.payload_url.as_str(), Some(signed_prefix),
             artifact.target_triple(), artifact.bin(), peers, transport, chunk_store.lent, frame,
         );
     }
@@ -916,7 +956,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
 
         watch.see(blaze_screen::Step::Started);
         let status = launch_verified_executable(
-            cx, fs, env, host, home, flags, executable, artifact.bin(), frame,
+            cx, fs, env, host, home_root, flags, executable, artifact.bin(), frame,
         )?;
         Ok((status, report))
     })
@@ -928,28 +968,29 @@ pub(crate) fn launch_verified_executable(
     fs: &Fs,
     env: Option<&Env>,
     host: &Host,
-    home: &str,
+    home_root: HomeRoot<'_>,
     flags: &crate::Flags<'_>,
     bytes: &[u8],
     arg0: &str,
     frame: &Frame,
 ) -> Result<Status, CliError> {
     let launch = |program: LaunchProgram<'_>| {
-        launch_verified_executable_during(cx, fs, env, host, home, flags, program, arg0, frame, || {})
+        launch_verified_executable_during(cx, fs, env, host, home_root, flags, program, arg0, frame, || {})
     };
     if cx.is_simulated() {
         let digest = blaze_ids::b3::hash(bytes);
         let mut hex = [0; 64];
         let leaf = blaze_hex::encode_array_str::<32, 64>(&digest, &mut hex);
-        let dir = fs
-            .home(cx, home, &Path::new(PREBUILT_BINS_DIR)?)
+        let dir = home_root
+            .open_subpath(cx, fs, PREBUILT_BINS_DIR, frame)
             .map_err(|_: HomeError| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
         dir.publish_synced(cx, &Path::new(leaf)?, Content::bytes(bytes))?;
-        let mut path = FixedString::<512>::new();
-        let _ = path.str(home.trim_end_matches('/')).str("/").str(PREBUILT_BINS_DIR).str("/").str(leaf);
-        return launch(LaunchProgram::Path(path.text().map_err(|_| invalid_store_bundle())?));
+        let mut rel = FixedString::<128>::new();
+        let _ = rel.str(PREBUILT_BINS_DIR).str("/").str(leaf);
+        let path = home_root.format_subpath(rel.as_str(), frame);
+        return launch(LaunchProgram::Path(path.as_str()));
     }
-    with_pinned_executable(home, bytes, launch)
+    with_pinned_executable(cx, fs, home_root, bytes, frame, launch)
 }
 
 enum LaunchProgram<'a> {
@@ -983,7 +1024,7 @@ fn launch_verified_executable_during(
     fs: &Fs,
     env: Option<&Env>,
     host: &Host,
-    home: &str,
+    home_root: HomeRoot<'_>,
     flags: &crate::Flags<'_>,
     program: LaunchProgram<'_>,
     arg0: &str,
@@ -1003,12 +1044,10 @@ fn launch_verified_executable_during(
         allow_run: flags.cap_allow_run.as_slice(),
         allow_all: flags.cap_allow_all,
     };
-    let caps_rel = Path::new(PREBUILT_CAPS_DIR)
-        .map_err(|_: BstdPathError| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
-    let caps_dir = fs
-        .home(cx, home, &caps_rel)
+    let caps_dir = home_root
+        .open_subpath(cx, fs, PREBUILT_CAPS_DIR, frame)
         .map_err(|_: HomeError| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
-    let caps_abs = blaze_own::text::format(frame, core::format_args!("{}/{PREBUILT_CAPS_DIR}", home.trim_end_matches('/')));
+    let caps_abs = home_root.format_subpath(PREBUILT_CAPS_DIR, frame);
     let cap_paths = crate::cap_sandbox::materialize_cap_launch_paths(
         cx,
         fs,
@@ -1730,7 +1769,7 @@ mod tests {
             None,
             &host,
             &err,
-            Some(home_str),
+            Some(crate::store::HomeRoot::UserHome(home_str)),
             &flags,
             &blaze_screen::Unwatched,
             &art_a,
@@ -1844,7 +1883,7 @@ mod tests {
             None,
             &host,
             &err,
-            Some(home_b_str),
+            Some(crate::store::HomeRoot::UserHome(home_b_str)),
             &flags,
             &blaze_screen::Unwatched,
             &art_b,

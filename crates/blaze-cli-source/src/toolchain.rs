@@ -130,12 +130,6 @@ impl<'c, 'f> HomeShelf<'c, 'f> {
         Ok(HomeShelf { dir, cx, frame })
     }
 
-    /// The shelf under `home` (absolute, as the driver gave it), through the effect layer's
-    /// home capability (`Fs::home`): the one way a command reaches a folder outside its root.
-    pub fn open(cx: &'c Cx, fs: &Fs, home: &str, frame: &'f Frame) -> Result<HomeShelf<'c, 'f>, ShelfError> {
-        Self::open_root(cx, fs, HomeRoot::UserHome(home), frame)
-    }
-
     /// Opens the shelf under `home_root` (`$BLAZE_HOME/toolchain` or `$HOME/.blaze/toolchain`),
     /// first installing and verifying the selected toolchain on non-simulated hosts.
     pub fn open_ensured<E: ToolchainEnsureEnv>(
@@ -229,7 +223,7 @@ mod tests {
         // The simulation keeps the home beneath its one root (`Fs::home`).
         let path = must_ok(Path::new(&format!("u/me/{SHELF}/{id}")), "a path");
         must_ok(fs.root().publish(&cx, &path, Content::bytes(manifest), Durable::No), "write");
-        let mut home = must_ok(HomeShelf::open(&cx, &fs, "/u/me", frame), "the shelf");
+        let mut home = must_ok(HomeShelf::open_root(&cx, &fs, HomeRoot::UserHome("/u/me"), frame), "the shelf");
         let opened = must_ok(shelf::open_manifest(&mut home, id), "the manifest");
         assert_eq!(opened.as_ref(), manifest);
         let other = ToolchainId([3; 32]);
@@ -255,7 +249,7 @@ mod tests {
             let path = must_ok(Path::new(&format!("u/me/{SHELF}/{name}")), "a path");
             must_ok(fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No), "write");
         }
-        let mut home = must_ok(HomeShelf::open(&cx, &fs, "/u/me", frame), "the shelf");
+        let mut home = must_ok(HomeShelf::open_root(&cx, &fs, HomeRoot::UserHome("/u/me"), frame), "the shelf");
         let before = frame.used();
         let held = must_ok(home.read(&big_name, bstd::int::Cast::<usize, u64>::widen(large.len())), "the large file");
         assert!(held.mapped(), "a file of {} bytes is held as its mapping", large.len());

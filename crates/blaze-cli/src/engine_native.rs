@@ -147,8 +147,6 @@ pub(crate) struct NativeAsk<'r> {
     pub(crate) sdk_tree: std::sync::OnceLock<std::io::Result<ContentId>>,
     /// The native linker producer's id (D105): `producers.get::<Native>()`.
     pub(crate) producer: ProducerId<Native>,
-    /// `HOME`, read at the edge (needed by `blaze-proc-macro` clang shelf setup and run records).
-    pub(crate) home: Option<&'r str>,
     /// Canonical home root (`BLAZE_HOME` overriding `HOME/.blaze`): where a native script's
     /// stored archives and C caches live (`scripts::file_area`, `CTasks`).
     pub(crate) home_root: Option<crate::store::HomeRoot<'r>>,
@@ -937,7 +935,6 @@ fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
     // on macOS (Apple SDK), Linux (host `/usr` sysroot + pinned clang shelf), and cross targets
     // (`Sysroot::Pinned` via `VerifiedPinnedSysroot`).
     let mut c_tasks = Some(crate::native_runner_c::CTasks::new(
-        ask.home,
         ask.home_root,
         checkout_root,
         target,
@@ -1871,7 +1868,6 @@ mod tests {
         let ask = NativeAsk {
             sdk_tree: std::sync::OnceLock::new(),
             producer: f.producer,
-            home: None,
             home_root: None,
             words: &f.words,
             fs: f.io.need_fs().expect("files"),
@@ -2170,7 +2166,6 @@ mod tests {
         let ask = NativeAsk {
             sdk_tree: std::sync::OnceLock::new(),
             producer: f.producer,
-            home: None,
             home_root: None,
             words: &f.words,
             fs: f.io.need_fs().expect("files"),

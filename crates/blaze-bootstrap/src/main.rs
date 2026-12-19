@@ -1373,16 +1373,64 @@ fn resolve_unit_graph<'l, 'a>(
     )))
 }
 
+enum BlazeHomeEnv {
+    Set(String),
+    Unset,
+    Invalid,
+}
+
+#[cfg(mblaze)]
+fn blaze_home_env() -> BlazeHomeEnv {
+    match std::env::var("BLAZE_HOME") {
+        Ok(value) => {
+            if value.is_empty() {
+                BlazeHomeEnv::Unset
+            } else {
+                BlazeHomeEnv::Set(value)
+            }
+        }
+        Err(_) => match jit::environment_absent("BLAZE_HOME") {
+            Ok(true) => BlazeHomeEnv::Unset,
+            Ok(false) => BlazeHomeEnv::Invalid,
+            Err(_) => BlazeHomeEnv::Invalid,
+        },
+    }
+}
+
+#[cfg(not(mblaze))]
+fn blaze_home_env() -> BlazeHomeEnv {
+    match std::env::var("BLAZE_HOME") {
+        Ok(value) => {
+            if value.is_empty() {
+                BlazeHomeEnv::Unset
+            } else {
+                BlazeHomeEnv::Set(value)
+            }
+        }
+        Err(std::env::VarError::NotPresent) => BlazeHomeEnv::Unset,
+        Err(std::env::VarError::NotUnicode(_)) => BlazeHomeEnv::Invalid,
+    }
+}
+
 fn offline_records_dirs<'a>(out_dir: Option<&str>, alloc: Alloc<'a>) -> Buffer<'a, PathBuf> {
     let mut dirs: Buffer<'a, PathBuf> = Buffer::new_in(alloc);
     if let Some(out) = out_dir {
         dirs.push(Path::new(out).join("records"));
     }
-    if let Ok(home) = std::env::var("BLAZE_HOME") {
-        dirs.push(PathBuf::from(home).join("records"));
+    match blaze_home_env() {
+        BlazeHomeEnv::Set(home) => {
+            dirs.push(PathBuf::from(home).join("records"));
+            return dirs;
+        }
+        BlazeHomeEnv::Invalid => {
+            return dirs;
+        }
+        BlazeHomeEnv::Unset => {}
     }
     if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(home).join(".blaze").join("records"));
+        if !home.is_empty() {
+            dirs.push(PathBuf::from(home).join(".blaze").join("records"));
+        }
     }
     dirs
 }
@@ -1394,9 +1442,21 @@ fn resolve_sysroot_dir<'a>(
     if let Some(dir) = explicit {
         return Ok(PathBuf::from(dir));
     }
+    match blaze_home_env() {
+        BlazeHomeEnv::Set(blaze_home) => {
+            return Ok(PathBuf::from(blaze_home).join("toolchain"));
+        }
+        BlazeHomeEnv::Invalid => {
+            return Err(BootstrapError::Toolchain(fmt_msg(
+                format_args!("BLAZE_HOME is not valid UTF-8"),
+                alloc,
+            )));
+        }
+        BlazeHomeEnv::Unset => {}
+    }
     let home = std::env::var("HOME").map_err(|err| {
         BootstrapError::Toolchain(fmt_msg(
-            format_args!("--sysroot was not specified and HOME is unavailable: {}", err),
+            format_args!("--sysroot was not specified and BLAZE_HOME/HOME are unavailable: {}", err),
             alloc,
         ))
     })?;

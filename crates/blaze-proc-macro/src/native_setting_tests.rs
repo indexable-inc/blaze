@@ -791,10 +791,12 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     .required("SystemVersion.plist");
 
     let home_s = home.to_str().required("utf8 home");
+    let sysroots_root = home.join(".blaze/sysroots");
+    let sysroots_s = sysroots_root.to_str().required("utf8 sysroots root");
     let darwin_s = darwin_sdk.to_str().required("utf8 darwin sdk");
 
     let (real_path, digest, source) =
-        resolve_verified_pinned_sysroot("aarch64-apple-darwin", Some(darwin_s), Some(home_s), alloc)
+        resolve_verified_pinned_sysroot("aarch64-apple-darwin", Some(darwin_s), Some(sysroots_s), alloc)
             .required("resolve pinned darwin sysroot via env override");
     assert!(source == PinnedSysrootSource::EnvVar);
     let Ok(verified) = verify_pinned_sysroot("aarch64-apple-darwin", real_path.as_str(), source, digest, |_| Some(digest)) else {
@@ -828,7 +830,7 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     bstd::test::assert_eq!(from_table.sysroot, Sysroot::Pinned { sha256: digest });
     bstd::test::assert_eq!(from_table.sdk_version.as_str(), digest_hex.as_str());
     fs::write(darwin_sdk.join("changed.h"), b"#define VERSION 2\n").required("add cross header");
-    let (_, updated, _) = resolve_verified_pinned_sysroot("aarch64-apple-darwin", Some(darwin_s), Some(home_s), alloc)
+    let (_, updated, _) = resolve_verified_pinned_sysroot("aarch64-apple-darwin", Some(darwin_s), Some(sysroots_s), alloc)
         .required("resolve changed sysroot");
     assert_ne!(updated, digest, "a cross header changes the key even when SDK settings are unchanged");
 
@@ -836,7 +838,7 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     let Err(missing_err) = resolve_verified_pinned_sysroot(
         "aarch64-apple-darwin",
         Some(home.join("does-not-exist").to_str().required("utf8")),
-        Some(home_s),
+        Some(sysroots_s),
         alloc,
     ) else {
         panic!("missing pinned sysroot must fail loudly");
@@ -883,4 +885,75 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     );
 
     let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn custom_env_sysroot_under_sysroots_dir_without_stamps_is_not_treated_as_managed() {
+    use crate::clang_shelf::{SYSROOT_ARCHIVE_STAMP, SYSROOT_TREE_STAMP, resolve_cross_sysroot_paths_at_root};
+    use crate::native_setting::{installed_digest, pinned_digest};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let root = folder("custom-vs-managed-sysroots");
+    let target = "aarch64-apple-darwin";
+
+    let custom_sysroots = root.join("custom/sysroots");
+    let custom_dir = custom_sysroots.join(target);
+    fs::create_dir_all(&custom_dir).required("custom sysroot dir");
+    let pin = blaze_build_script::toolchain::cross_sysroot_pin(blaze_pins::CLANG_JSON, target)
+        .required("darwin cross pin");
+    fs::write(custom_dir.join(pin.marker), br#"{"Version": "15.2"}"#).required("custom marker");
+    fs::write(custom_dir.join("alt-marker.txt"), b"alt").required("alt marker");
+    if let Some(archive) = pin.sha256 {
+        let receipt_name = format!(".{}.tree.sha256", blaze_hex::Hex(&archive));
+        fs::write(custom_sysroots.join(receipt_name), format!("{}\n", "0".repeat(64)))
+            .required("unrelated sibling receipt");
+    }
+
+    let managed_sysroots = root.join("blaze-home/sysroots");
+    fs::create_dir_all(&managed_sysroots).required("managed sysroots root");
+    let custom_s = custom_dir.to_str().required("utf8 custom");
+    let managed_root_s = managed_sysroots.to_str().required("utf8 managed root");
+
+    let (custom_real, custom_digest, custom_src) =
+        resolve_verified_pinned_sysroot(target, Some(custom_s), Some(managed_root_s), alloc)
+            .required("custom env path under .../sysroots/<triple> must not be rejected as managed");
+    assert!(custom_src == PinnedSysrootSource::EnvVar);
+    assert_eq!(
+        custom_digest,
+        pinned_digest(custom_real.as_str(), pin.marker, alloc).required("live pinned_digest for custom dir"),
+    );
+    assert!(
+        pinned_digest(custom_real.as_str(), "alt-marker.txt", alloc).is_ok(),
+        "unmanaged path under .../sysroots/<triple> must not fail with wrong managed sysroot marker",
+    );
+
+    let paths = resolve_cross_sysroot_paths_at_root(managed_root_s, target).required("managed paths");
+    let managed_dir = std::path::Path::new(&paths.dir);
+    fs::create_dir_all(managed_dir).required("managed dir");
+    fs::write(managed_dir.join(paths.marker), br#"{"Version": "15.2"}"#).required("managed marker");
+    fs::write(managed_dir.join(SYSROOT_ARCHIVE_STAMP), format!("{}\n", paths.digest)).required("archive stamp");
+    assert!(
+        resolve_verified_pinned_sysroot(target, None, Some(managed_root_s), alloc).is_err(),
+        "genuine BLAZE_HOME sysroot with partial managed stamps must fail closed",
+    );
+    let expected = installed_digest(&paths.dir, paths.marker).required("installed digest");
+    let hex = format!("{}", blaze_hex::Hex(&expected));
+    fs::write(managed_dir.join(SYSROOT_TREE_STAMP), &hex).required("tree stamp");
+    fs::write(managed_dir.with_file_name(format!(".{}.tree.sha256", paths.digest)), &hex).required("receipt");
+
+    let (managed_real, managed_digest, managed_src) =
+        resolve_verified_pinned_sysroot(target, None, Some(managed_root_s), alloc)
+            .required("genuine managed BLAZE_HOME sysroot");
+    assert!(managed_src == PinnedSysrootSource::HomeDefault);
+    assert_eq!(managed_digest, expected);
+    assert_eq!(
+        managed_digest,
+        pinned_digest(managed_real.as_str(), paths.marker, alloc).required("managed pinned_digest"),
+    );
+    assert!(
+        pinned_digest(managed_real.as_str(), "alt-marker.txt", alloc).is_err(),
+        "managed dir with stamps must still reject wrong marker",
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

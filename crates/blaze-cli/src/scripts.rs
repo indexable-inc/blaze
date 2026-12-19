@@ -242,21 +242,22 @@ fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 
     };
     let erased = blaze_own::Erased::new(&scratch);
     let alloc: Alloc<'_> = erased.handle();
-    if let Some(home) = env.home.filter(|home| {
+    let sysroots_root = env.home_root().map(|root| {
+        root.format_subpath(blaze_build_script::toolchain::PINNED_SYSROOT_DIR_NAME, &scratch)
+    });
+    if let Some(root_str) = sysroots_root.as_ref().map(|s| s.as_str()).filter(|root| {
         env.target_sysroot_env.map_or(true, |v| v.trim_end_matches('/').is_empty())
-            && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target).is_ok()
+            && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths_at_root(root, target).is_ok()
     }) {
-        if let Err(err) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
-            blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
-                home,
-                target,
-                mode: env.shelf_mode,
-                tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
-                    cert_file: env.cert_file,
-                    cert_dir: env.cert_dir,
-                },
-                heap: env.heap,
+        if let Err(err) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot_at_root(
+            root_str,
+            target,
+            env.shelf_mode,
+            blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                cert_file: env.cert_file,
+                cert_dir: env.cert_dir,
             },
+            env.heap,
             None,
         ) {
             bstd::error::ignored(err, Ignore::SaidInSetup);
@@ -265,7 +266,7 @@ fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 
     match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
         target,
         env.target_sysroot_env,
-        env.home,
+        sysroots_root.as_ref().map(|s| s.as_str()),
         alloc,
     ) {
         Ok((_, observed_sha256, _)) => Some(observed_sha256),
@@ -1865,22 +1866,21 @@ fn open_native_run(
             } else {
                 None
             };
-            let cross_home = env.home;
-            if let Some(home) = cross_home.filter(|home| {
+            let sysroots_root_path = store_dir.join(blaze_build_script::toolchain::PINNED_SYSROOT_DIR_NAME);
+            let sysroots_root = sysroots_root_path.to_str();
+            if let Some(root_str) = sysroots_root.filter(|root| {
                 env.target_sysroot_env.map_or(true, |v| v.trim_end_matches('/').is_empty())
-                    && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, sysroot_target).is_ok()
+                    && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths_at_root(root, sysroot_target).is_ok()
             }) {
-                if let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
-                    blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
-                        home,
-                        target: sysroot_target,
-                        mode: env.shelf_mode,
-                        tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
-                            cert_file: env.cert_file,
-                            cert_dir: env.cert_dir,
-                        },
-                        heap: env.heap,
+                if let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot_at_root(
+                    root_str,
+                    sysroot_target,
+                    env.shelf_mode,
+                    blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                        cert_file: env.cert_file,
+                        cert_dir: env.cert_dir,
                     },
+                    env.heap,
                     None,
                 ) {
                     let mut msg = blaze_own::String::from_str_in("the native runner's pinned sysroot: ", shared);
@@ -1891,7 +1891,7 @@ fn open_native_run(
             let (sysroot_path, observed_sha256, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
                 sysroot_target,
                 env.target_sysroot_env,
-                cross_home,
+                sysroots_root,
                 scratch_alloc,
             ) {
                 Ok(found) => found,

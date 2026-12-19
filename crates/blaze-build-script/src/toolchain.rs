@@ -434,8 +434,8 @@ pub fn sysroot<'t>(text: &'t str, target: &'t str) -> Result<Sysroot, PinError<'
 /// `BLAZE_SYSROOT_<UPPER_TRIPLE>` (with `-` replaced by `_`).
 pub const PINNED_SYSROOT_ENV_PREFIX: &str = "BLAZE_SYSROOT_";
 
-/// Default home-relative folder holding installed pinned cross-sysroots (`~/.blaze/sysroots/<triple>`).
-pub const PINNED_SYSROOT_HOME_SUBDIR: &str = ".blaze/sysroots";
+/// Folder name beneath blaze's home root holding installed pinned cross-sysroots (`sysroots`).
+pub const PINNED_SYSROOT_DIR_NAME: &str = "sysroots";
 
 /// One target's cross-compilation sysroot schema entry in `pins/clang.json` (`"cross_sysroots"`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -514,24 +514,6 @@ pub fn pinned_sysroot_env_var<'a>(target: &str) -> GuardedString<'a> using alloc
 
 fn pinned_sysroot_env_chars(target: &str) -> impl Iterator<Item = char> + '_ {
     PINNED_SYSROOT_ENV_PREFIX.chars().chain(target.chars().map(|ch| if ch == '-' { '_' } else { ch.to_ascii_uppercase() }))
-}
-
-/// Computes the default pinned sysroot path `<home>/.blaze/sysroots/<target>`. Sans-IO.
-pub fn default_pinned_sysroot_dir<'a>(home: &str, target: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
-    let base = home.trim_end_matches('/');
-    let mut out = GuardedString::with_capacity_in(
-        base.len()
-            .saturating_add(PINNED_SYSROOT_HOME_SUBDIR.len())
-            .saturating_add(target.len())
-            .saturating_add(2),
-        alloc,
-    );
-    out.push_str(base);
-    out.push('/');
-    out.push_str(PINNED_SYSROOT_HOME_SUBDIR);
-    out.push('/');
-    out.push_str(target);
-    out
 }
 
 /// Where a [`Sysroot::Pinned`] directory candidate was resolved from.
@@ -667,12 +649,13 @@ impl PinnedSysrootError<'_> {
 
 /// Resolves the candidate path for a [`Sysroot::Pinned`] target without performing IO:
 /// prefers a non-empty `env_override` (`BLAZE_SYSROOT_<TRIPLE>`), otherwise
-/// `<home>/.blaze/sysroots/<target>`. Refuses loudly with [`PinnedSysrootError::NoLocation`] when
-/// neither is provided or the target or selected path is invalid.
-pub fn resolve_pinned_sysroot_path<'t, 'a>(
+/// `<sysroots_root>/<target>` (e.g. `<BLAZE_HOME>/sysroots/<target>` or `<HOME>/.blaze/sysroots/<target>`).
+/// Refuses loudly with [`PinnedSysrootError::NoLocation`] when neither is provided or the target
+/// or selected path is invalid.
+pub fn resolve_pinned_sysroot_path_in<'t, 'a>(
     target: &'t str,
     env_override: Option<&str>,
-    home: Option<&str>,
+    sysroots_root: Option<&str>,
     alloc: Alloc<'a>,
 ) -> Result<(GuardedString<'a>, PinnedSysrootSource), PinnedSysrootError<'t>> {
     if !crate::outputs::valid_output_name(target) || target.contains(['/', ':']) || target.chars().any(char::is_control) {
@@ -687,14 +670,21 @@ pub fn resolve_pinned_sysroot_path<'t, 'a>(
             return Ok((GuardedString::from_str_in(trimmed, alloc), PinnedSysrootSource::EnvVar));
         }
     }
-    let Some(home) = home else {
+    let Some(sysroots_root) = sysroots_root else {
         return Err(PinnedSysrootError::NoLocation { target });
     };
-    let trimmed_home = home.trim_end_matches('/');
-    if !trimmed_home.strip_prefix('/').is_some_and(crate::outputs::valid_output_name) {
+    let trimmed_root = sysroots_root.trim_end_matches('/');
+    if !trimmed_root.strip_prefix('/').is_some_and(crate::outputs::valid_output_name) {
         return Err(PinnedSysrootError::NoLocation { target });
     }
-    Ok((default_pinned_sysroot_dir(trimmed_home, target, alloc), PinnedSysrootSource::HomeDefault))
+    let mut out = GuardedString::with_capacity_in(
+        trimmed_root.len().saturating_add(target.len()).saturating_add(1),
+        alloc,
+    );
+    out.push_str(trimmed_root);
+    out.push('/');
+    out.push_str(target);
+    Ok((out, PinnedSysrootSource::HomeDefault))
 }
 
 /// Verifies a resolved [`Sysroot::Pinned`] directory once against `expected_sha256` (Rule 74),

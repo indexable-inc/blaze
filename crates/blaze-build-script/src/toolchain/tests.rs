@@ -6,10 +6,10 @@ use blaze_unit_graph::UnitId;
 use super::{
     CInputs, ClangPin, DETERMINISTIC_SCRIPT_ENV, Mode, NATIVE_EVERY_MODE, PinError,
     PinnedSysrootError, PinnedSysrootSource, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env,
-    clang_major, clang_pin, cross_sysroot_pin, default_pinned_sysroot_dir, depfile_reads,
+    clang_major, clang_pin, cross_sysroot_pin, depfile_reads,
     for_each_nix_lib_candidate, for_each_nix_rpath_in_flags, for_each_nix_sysroot_candidate,
     format_pinned_cross_clang_cfg, headers_digest, nix_dynamic_linker_in_flags,
-    pinned_sysroot_env_var, placement, resolve_pinned_sysroot_path, shelf_missing_for, sysroot,
+    pinned_sysroot_env_var, placement, resolve_pinned_sysroot_path_in, shelf_missing_for, sysroot,
     verify_pinned_sysroot,
 };
 use crate::native::Runner;
@@ -442,10 +442,11 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
         assert_eq!(row.rel_dir, expected_rel);
         assert_eq!(row.format, expected_fmt);
         assert_eq!((with alloc = alloc { pinned_sysroot_env_var(triple) }).as_str(), expected_env);
-        assert_eq!(
-            default_pinned_sysroot_dir("/Users/dev/", triple, alloc).as_str(),
-            std::format!("/Users/dev/{expected_rel}")
-        );
+        let Ok((resolved, src)) = resolve_pinned_sysroot_path_in(triple, None, Some("/Users/dev/.blaze/sysroots/"), alloc) else {
+            panic!("expected default sysroot path for {triple}");
+        };
+        assert!(src == PinnedSysrootSource::HomeDefault);
+        assert_eq!(resolved.as_str(), std::format!("/Users/dev/{expected_rel}"));
     }
     assert_eq!(
         cross_sysroot_pin(PIN, "riscv64-unknown-linux-gnu").err(),
@@ -484,17 +485,17 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
     let pin = cross_sysroot_pin(&pinned_table, "x86_64-unknown-linux-gnu").required("pinned cross row");
     assert_eq!(pin.sha256, Some(digest));
     for target in ["../other", "/other", "a/b", "a\0b", "C:other"] {
-        assert!(resolve_pinned_sysroot_path(target, None, Some("/Users/dev"), alloc).is_err());
+        assert!(resolve_pinned_sysroot_path_in(target, None, Some("/Users/dev/.blaze/sysroots"), alloc).is_err());
     }
     for dir in ["/opt/../other", "//server/share", "/opt/a\0b", "relative"] {
-        assert!(resolve_pinned_sysroot_path("x86_64-unknown-linux-gnu", Some(dir), Some("/Users/dev"), alloc).is_err());
+        assert!(resolve_pinned_sysroot_path_in("x86_64-unknown-linux-gnu", Some(dir), Some("/Users/dev/.blaze/sysroots"), alloc).is_err());
     }
 
-    // Precedence: explicit `BLAZE_SYSROOT_<TRIPLE>` wins over `~/.blaze/sysroots/<triple>`.
-    let Ok((env_path, env_src)) = resolve_pinned_sysroot_path(
+    // Precedence: explicit `BLAZE_SYSROOT_<TRIPLE>` wins over `<sysroots_root>/<triple>`.
+    let Ok((env_path, env_src)) = resolve_pinned_sysroot_path_in(
         "x86_64-unknown-linux-gnu",
         Some("/opt/sysroots/x64-linux/"),
-        Some("/Users/dev"),
+        Some("/Users/dev/.blaze/sysroots"),
         alloc,
     ) else {
         panic!("env override path must resolve");
@@ -502,17 +503,28 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
     assert_eq!(env_path.as_str(), "/opt/sysroots/x64-linux");
     assert!(env_src == PinnedSysrootSource::EnvVar);
 
-    // Fallback to `~/.blaze/sysroots/<triple>` when env var is unset or empty.
-    let Ok((home_path, home_src)) = resolve_pinned_sysroot_path(
+    // Fallback to `<sysroots_root>/<triple>` when env var is unset or empty.
+    let Ok((home_path, home_src)) = resolve_pinned_sysroot_path_in(
         "x86_64-unknown-linux-gnu",
         None,
-        Some("/Users/dev"),
+        Some("/Users/dev/.blaze/sysroots"),
         alloc,
     ) else {
         panic!("home default path must resolve");
     };
     assert_eq!(home_path.as_str(), "/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu");
     assert!(home_src == PinnedSysrootSource::HomeDefault);
+
+    let Ok((bh_path, bh_src)) = resolve_pinned_sysroot_path_in(
+        "x86_64-unknown-linux-gnu",
+        None,
+        Some("/var/cache/blaze/sysroots/"),
+        alloc,
+    ) else {
+        panic!("BLAZE_HOME sysroots path must resolve");
+    };
+    assert_eq!(bh_path.as_str(), "/var/cache/blaze/sysroots/x86_64-unknown-linux-gnu");
+    assert!(bh_src == PinnedSysrootSource::HomeDefault);
 
     // Verification succeeds once when SHA-256 matches and produces the Rule 74 proof token.
     let Ok(verified) = verify_pinned_sysroot(
@@ -607,9 +619,9 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
     assert!(mismatch_msg.as_str().contains(&digest_hex), "{}", mismatch_msg.as_str());
     assert!(mismatch_msg.as_str().contains(&hex(&tampered)), "{}", mismatch_msg.as_str());
 
-    // Loud refusal when neither env var nor HOME is set.
-    let Err(no_loc) = resolve_pinned_sysroot_path("aarch64-pc-windows-msvc", None, None, alloc) else {
-        panic!("missing env and HOME must fail loudly");
+    // Loud refusal when neither env var nor sysroots root is set.
+    let Err(no_loc) = resolve_pinned_sysroot_path_in("aarch64-pc-windows-msvc", None, None, alloc) else {
+        panic!("missing env and sysroots root must fail loudly");
     };
     assert!(no_loc == PinnedSysrootError::NoLocation { target: "aarch64-pc-windows-msvc" });
     let no_loc_msg = with alloc = alloc { no_loc.format_message() };

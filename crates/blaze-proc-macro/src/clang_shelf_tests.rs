@@ -1008,14 +1008,15 @@ fn pack_tar_xz(src_root: &Path, archive_path: &Path, top_dir: &str) {
 #[test]
 fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
     use crate::clang_shelf::{
-        SYSROOT_ARCHIVE_STAMP, TarXzUnpacker, ensure_cross_sysroot_with, resolve_cross_sysroot_paths,
-        resolve_cross_sysroot_paths_in_table,
+        SYSROOT_ARCHIVE_STAMP, TarXzUnpacker, ensure_cross_sysroot_with,
+        resolve_cross_sysroot_paths_at_root, resolve_cross_sysroot_paths_at_root_in_table,
     };
 
     // 1. Live `pins/clang.json` resolves the public `aarch64-apple-darwin` sysroot URL + SHA-256.
     let live_home = fresh_temp_dir("cross-sysroot-live-pin");
-    let live_paths = resolve_cross_sysroot_paths(
-        live_home.to_str().required("utf8"),
+    let live_sysroots = live_home.join(".blaze/sysroots");
+    let live_paths = resolve_cross_sysroot_paths_at_root(
+        live_sysroots.to_str().required("utf8"),
         "aarch64-apple-darwin",
     )
     .required("live aarch64-apple-darwin cross-sysroot pin");
@@ -1053,9 +1054,9 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
         archive_bytes.len()
     );
 
-    let home = work.join("home");
-    let home_s = home.to_str().required("utf8");
-    let paths = resolve_cross_sysroot_paths_in_table(&table, home_s, "aarch64-apple-darwin").required("paths");
+    let sysroots = work.join("home/.blaze/sysroots");
+    let sysroots_s = sysroots.to_str().required("utf8");
+    let paths = resolve_cross_sysroot_paths_at_root_in_table(&table, sysroots_s, "aarch64-apple-darwin").required("paths");
 
     // 3. Offline refusal before any network or disk mutations.
     let mut offline_fetcher = BytesFetcher::new(archive_bytes.clone(), 64);
@@ -1165,19 +1166,21 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
 #[test]
 fn default_sysroot_uses_live_contents_until_any_install_evidence_exists() {
     use crate::clang_shelf::{
-        SYSROOT_ARCHIVE_STAMP, SYSROOT_TREE_STAMP, ensure_cross_sysroot_with, resolve_cross_sysroot_paths,
+        SYSROOT_ARCHIVE_STAMP, SYSROOT_TREE_STAMP, ensure_cross_sysroot_with,
+        resolve_cross_sysroot_paths_at_root,
     };
     use crate::native_setting::{installed_digest, pinned_digest, resolve_verified_pinned_sysroot};
 
     let home = fresh_temp_dir("managed-resolution");
-    let home_str = home.to_str().required("utf8 home");
+    let sysroots = home.join(".blaze/sysroots");
+    let sysroots_str = sysroots.to_str().required("utf8 sysroots");
     let target = "aarch64-apple-darwin";
-    let paths = resolve_cross_sysroot_paths(home_str, target).required("archive pin");
+    let paths = resolve_cross_sysroot_paths_at_root(sysroots_str, target).required("archive pin");
     let dir = Path::new(&paths.dir);
     fs::create_dir_all(dir).required("managed root");
     fs::write(dir.join(paths.marker), b"{}").required("marker");
     let alloc = blaze_own::testing::heap().alloc();
-    let resolve = |env: Option<&str>| resolve_verified_pinned_sysroot(target, env, Some(home_str), alloc);
+    let resolve = |env: Option<&str>| resolve_verified_pinned_sysroot(target, env, Some(paths.root.as_str()), alloc);
     let (real, live, _) = resolve(None).required("user-installed SDK");
     assert_eq!(live, resolve(Some(paths.dir.as_str())).required("explicit SDK").1);
     assert_eq!(live, pinned_digest(real.as_str(), paths.marker, alloc).required("live task key"));
@@ -1216,4 +1219,41 @@ fn default_sysroot_uses_live_contents_until_any_install_evidence_exists() {
         assert!(resolve(None).is_err());
     }
     fs::remove_dir_all(&home).required("remove managed fixture");
+}
+
+#[test]
+fn blaze_home_sysroot_without_dot_blaze_uses_managed_stamps_consistently() {
+    use crate::clang_shelf::{
+        SYSROOT_ARCHIVE_STAMP, SYSROOT_TREE_STAMP, resolve_cross_sysroot_paths_at_root,
+    };
+    use crate::native_setting::{installed_digest, pinned_digest, resolve_verified_pinned_sysroot};
+
+    let blaze_home = fresh_temp_dir("managed-blaze-home");
+    let sysroots_root = blaze_home.join("sysroots");
+    let sysroots_str = sysroots_root.to_str().required("utf8 sysroots root");
+    let target = "aarch64-apple-darwin";
+    let paths = resolve_cross_sysroot_paths_at_root(sysroots_str, target).required("archive pin");
+    assert!(!paths.dir.contains("/.blaze/"), "BLAZE_HOME path must not require `.blaze`: {}", paths.dir);
+    let dir = Path::new(&paths.dir);
+    fs::create_dir_all(dir).required("managed root");
+    fs::write(dir.join(paths.marker), b"{}").required("marker");
+    fs::write(dir.join(SYSROOT_ARCHIVE_STAMP), std::format!("{}\n", paths.digest)).required("archive stamp");
+    let digest = installed_digest(&paths.dir, paths.marker).required("digest");
+    let hex = std::format!("{}", blaze_hex::Hex(&digest));
+    fs::write(dir.join(SYSROOT_TREE_STAMP), &hex).required("tree stamp");
+    let receipt = dir.with_file_name(std::format!(".{}.tree.sha256", paths.digest));
+    fs::write(&receipt, &hex).required("installer receipt");
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let (real, key, _) = resolve_verified_pinned_sysroot(target, None, Some(sysroots_str), alloc)
+        .required("resolve managed BLAZE_HOME sysroot");
+    assert_eq!(key, digest);
+    assert_eq!(
+        key,
+        resolve_verified_pinned_sysroot(target, Some(paths.dir.as_str()), None, alloc)
+            .required("resolve via explicit env var pointing at BLAZE_HOME sysroot")
+            .1,
+    );
+    assert_eq!(key, pinned_digest(real.as_str(), paths.marker, alloc).required("pinned_digest must match"));
+    fs::remove_dir_all(&blaze_home).required("remove managed blaze_home fixture");
 }

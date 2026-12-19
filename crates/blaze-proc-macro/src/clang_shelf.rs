@@ -4,7 +4,7 @@
 //! One home (rule 30) for everything that ensures the host's pinned clang shelf exists:
 //! - [`resolve_shelf_paths`] / [`resolve_shelf_paths_in_table`]: pure path resolution from
 //!   `pins/clang.json` (`<home>/.blaze/toolchain/clang/<sha256>`, download URL, archive top dir).
-//! - [`ensure_clang_shelf`] / [`ensure_clang_shelf_at_root`]: idempotent fast-path hit when
+//! - [`ensure_clang_shelf_at_root`]: idempotent fast-path hit when
 //!   the shelf already exists with every required member; crisp actionable refusal under
 //!   [`ShelfMode::Offline`] naming `blaze warm-toolchain` and the exact expected shelf path
 //!   (never falling back to an ambient host compiler, rule 3); on-demand streamed HTTPS fetch
@@ -718,33 +718,9 @@ fn report_cleanup(path: &Path, err: io::Error) {
     }
 }
 
-/// Options for [`ensure_clang_shelf`] and [`ensure_clang_shelf_at_root`].
-pub struct EnsureClangShelfOpts<'a> {
-    /// User home directory (`<home>/.blaze/toolchain/clang/<sha256>`), or shelf root when passed
-    /// to [`ensure_clang_shelf_at_root`].
-    pub home: &'a str,
-    /// Target triple (e.g. `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`).
-    pub host: &'a str,
-    /// Online vs offline policy.
-    pub mode: ShelfMode,
-    /// TLS certificate overrides from the command edge.
-    pub tls: TlsCertPlaces<'a>,
-    /// Process heap handle for `blaze-http` requests and pin-table scratch.
-    pub heap: &'static Heap,
-}
-
-/// Ensures `<home>/.blaze/toolchain/clang/<sha256>` exists for `opts.host`, fetching over HTTPS
+/// Ensures `<shelf_root>/<sha256>` (e.g. `<BLAZE_HOME>/toolchain/clang/<sha256>` or
+/// `<HOME>/.blaze/toolchain/clang/<sha256>`) exists for `host`, fetching over HTTPS
 /// and atomically unpacking with full SHA-256 verification when absent and [`ShelfMode::Online`].
-pub fn ensure_clang_shelf(
-    opts: EnsureClangShelfOpts<'_>,
-    on_progress: Option<&mut dyn FnMut(u64, u64)>,
-) -> Result<EnsureOutcome, ClangShelfError> {
-    let paths = resolve_shelf_paths(opts.home, opts.host)?;
-    ensure_with_default_transport(CLANG_JSON, &paths, opts.mode, opts.tls, opts.heap, on_progress)
-}
-
-/// Same as [`ensure_clang_shelf`], targeting an explicit shelf root folder
-/// (e.g. `<home>/.blaze/toolchain/clang`) rather than `<home>`.
 pub fn ensure_clang_shelf_at_root(
     shelf_root: &str,
     host: &str,
@@ -1410,38 +1386,16 @@ pub struct CrossSysrootPaths<'t> {
     pub digest: OwnedStr,
 }
 
-/// Options for [`ensure_cross_sysroot`].
-pub struct EnsureCrossSysrootOpts<'a> {
-    /// User home directory (`<home>/.blaze/sysroots/<target>`).
-    pub home: &'a str,
-    /// Target triple (e.g. `aarch64-apple-darwin`).
-    pub target: &'a str,
-    /// Online vs offline policy.
-    pub mode: ShelfMode,
-    /// TLS certificate overrides from the command edge.
-    pub tls: TlsCertPlaces<'a>,
-    /// Process heap handle for `blaze-http` requests.
-    pub heap: &'static Heap,
-}
-
-/// Resolves the pinned cross-sysroot paths and archive pin metadata for `target` under `home`
-/// from the compiled-in `pins/clang.json`. Returns `Err(ClangShelfError::Pin)` when `target`
-/// has no pinned `url` or `sha256` in `cross_sysroots`.
-pub fn resolve_cross_sysroot_paths<'t>(
-    home: &str,
-    target: &'t str,
-) -> Result<CrossSysrootPaths<'t>, ClangShelfError> {
-    resolve_cross_sysroot_paths_in_table(CLANG_JSON, home, target)
-}
-
-/// [`resolve_cross_sysroot_paths`] over an explicit `pin_table` JSON string.
-pub fn resolve_cross_sysroot_paths_in_table<'t>(
+/// Resolves the pinned cross-sysroot paths and archive pin metadata for `target` under an explicit
+/// `sysroots_root` directory (e.g. `<BLAZE_HOME>/sysroots` or `<HOME>/.blaze/sysroots`) from an
+/// explicit `pin_table` JSON string.
+pub fn resolve_cross_sysroot_paths_at_root_in_table<'t>(
     pin_table: &'t str,
-    home: &str,
+    sysroots_root: &str,
     target: &'t str,
 ) -> Result<CrossSysrootPaths<'t>, ClangShelfError> {
-    if home.is_empty() {
-        return Err(ClangShelfError::Pin { host: target.to_owned(), detail: "empty sysroot home".to_owned() });
+    if sysroots_root.is_empty() {
+        return Err(ClangShelfError::Pin { host: target.to_owned(), detail: "empty sysroots root".to_owned() });
     }
     let pin = toolchain::cross_sysroot_pin(pin_table, target).map_err(|error| ClangShelfError::Pin {
         host: cat_str(&[target]),
@@ -1460,13 +1414,17 @@ pub fn resolve_cross_sysroot_paths_in_table<'t>(
         host: cat_str(&[target]),
         detail: cat_str(&[CLANG_PATH, ": `cross_sysroots.", target, "` has no pinned `sha256`"]),
     })?;
-    let trimmed = home.trim_end_matches('/');
-    let root = if trimmed.is_empty() && home.starts_with('/') {
-        cat_str(&["/", toolchain::PINNED_SYSROOT_HOME_SUBDIR])
+    let trimmed = sysroots_root.trim_end_matches('/');
+    let root = if trimmed.is_empty() && sysroots_root.starts_with('/') {
+        "/".to_owned()
     } else {
-        cat_str(&[trimmed, "/", toolchain::PINNED_SYSROOT_HOME_SUBDIR])
+        trimmed.to_owned()
     };
-    let dir = cat_str(&[&root, "/", target]);
+    let dir = if root == "/" {
+        cat_str(&["/", target])
+    } else {
+        cat_str(&[&root, "/", target])
+    };
     let digest = hex_sha256(&sha256);
     Ok(CrossSysrootPaths {
         root,
@@ -1481,16 +1439,31 @@ pub fn resolve_cross_sysroot_paths_in_table<'t>(
     })
 }
 
-/// Ensures `<home>/.blaze/sysroots/<target>` exists for `opts.target`, fetching the pinned public
+/// Resolves the pinned cross-sysroot paths and archive pin metadata for `target` under an explicit
+/// `sysroots_root` directory (e.g. `<BLAZE_HOME>/sysroots` or `<HOME>/.blaze/sysroots`) from the
+/// compiled-in `pins/clang.json`.
+pub fn resolve_cross_sysroot_paths_at_root<'t>(
+    sysroots_root: &str,
+    target: &'t str,
+) -> Result<CrossSysrootPaths<'t>, ClangShelfError> {
+    resolve_cross_sysroot_paths_at_root_in_table(CLANG_JSON, sysroots_root, target)
+}
+
+/// Ensures `<sysroots_root>/<target>` (e.g. `<BLAZE_HOME>/sysroots/<target>` or
+/// `<HOME>/.blaze/sysroots/<target>`) exists for `target`, fetching the pinned public
 /// `.tar.xz` sysroot archive over HTTPS, verifying its exact SHA-256 (and size when pinned)
 /// BEFORE unpacking, and atomically installing it into place.
-pub fn ensure_cross_sysroot(
-    opts: EnsureCrossSysrootOpts<'_>,
+pub fn ensure_cross_sysroot_at_root(
+    sysroots_root: &str,
+    target: &str,
+    mode: ShelfMode,
+    tls: TlsCertPlaces<'_>,
+    heap: &'static Heap,
     on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<EnsureOutcome, ClangShelfError> {
-    let paths = resolve_cross_sysroot_paths(opts.home, opts.target)?;
-    with_fetcher(&paths.dir, paths.target, opts.tls, opts.heap, on_progress, |fetcher| {
-        ensure_cross_sysroot_with(&paths, opts.mode, fetcher, &mut TarXzUnpacker)
+    let paths = resolve_cross_sysroot_paths_at_root(sysroots_root, target)?;
+    with_fetcher(&paths.dir, paths.target, tls, heap, on_progress, |fetcher| {
+        ensure_cross_sysroot_with(&paths, mode, fetcher, &mut TarXzUnpacker)
     })
 }
 

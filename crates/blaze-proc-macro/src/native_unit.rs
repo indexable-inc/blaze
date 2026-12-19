@@ -784,20 +784,41 @@ fn create_private_cfg_dir_in<'a>(
     })
 }
 
+/// Resolves the private `cfg-tmp` directory under `$BLAZE_HOME` (when set and non-empty,
+/// without falling back to `$HOME` if invalid or non-UTF-8) or `<HOME>/.blaze/cfg-tmp`.
+fn cfg_tmp_dir<'a>(
+    blaze_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    alloc: Alloc<'a>,
+) -> Option<Guarded<'a, CapString>> {
+    let valid = |p: &str| p.starts_with('/') && !p.bytes().any(|b| b.is_ascii_whitespace());
+    if let Some(raw) = blaze_home.filter(|p| !p.is_empty()) {
+        let bh = raw.to_str()?;
+        let trimmed = bh.trim_end_matches('/');
+        if !valid(trimmed) {
+            return None;
+        }
+        return Some(with alloc = alloc { join_parts(&[trimmed, "/cfg-tmp"]) });
+    }
+    let home = home.filter(|p| !p.is_empty())?.to_str()?.trim_end_matches('/');
+    if !valid(home) {
+        return None;
+    }
+    Some(with alloc = alloc { join_parts(&[home, "/", blaze_paths::home::ROOT, "/cfg-tmp"]) })
+}
+
 /// Atomically creates a private mode-`0700` whitespace-free directory under `$XDG_RUNTIME_DIR` or
-/// `$HOME/.blaze/cfg-tmp` (never shared `/tmp`) for staging Linux `clang.cfg` when the command
-/// work directory contains ASCII whitespace.
+/// `$BLAZE_HOME/cfg-tmp` / `$HOME/.blaze/cfg-tmp` (never shared `/tmp`) for staging Linux
+/// `clang.cfg` when the command work directory contains ASCII whitespace.
 pub(crate) fn create_private_cfg_dir<'a>(
     tag: &str,
     alloc: Alloc<'a>,
 ) -> Result<(Guarded<'a, CapString>, Guarded<'a, CapString>), Guarded<'a, CapString>> {
     let xdg = var_os("XDG_RUNTIME_DIR");
+    let blaze_home = var_os(blaze_paths::env_vars::BLAZE_HOME);
     let home = var_os("HOME");
     let xdg = xdg.as_deref().and_then(|path| path.to_str()).map(|path| path.trim_end_matches('/'));
-    let home = home.as_deref().and_then(|path| path.to_str()).map(|path| path.trim_end_matches('/'));
-    let home_cfg = home
-        .filter(|home| home.starts_with('/') && !home.bytes().any(|b| b.is_ascii_whitespace()))
-        .map(|home| with alloc = alloc { join_parts(&[home, "/", blaze_paths::home::ROOT, "/cfg-tmp"]) });
+    let home_cfg = cfg_tmp_dir(blaze_home.as_deref(), home.as_deref(), alloc);
     #[cfg(unix)]
     let expected_uid = blaze_sys::posix::thread::geteuid();
     #[cfg(not(unix))]
@@ -2573,6 +2594,39 @@ pub(crate) mod tests {
             .required("must refuse when no private whitespace-free parent exists");
         assert!(err.0.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", err.0.as_str());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cfg_tmp_dir_honors_blaze_home_without_falling_back_on_invalid_blaze_home() {
+        use std::ffi::OsStr;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let bh = super::cfg_tmp_dir(Some(OsStr::new("/var/cache/blaze/")), Some(OsStr::new("/Users/dev")), alloc)
+            .required("BLAZE_HOME cfg-tmp");
+        assert_eq!(bh.0.as_str(), "/var/cache/blaze/cfg-tmp");
+
+        assert!(
+            super::cfg_tmp_dir(Some(OsStr::new("/var/has space")), Some(OsStr::new("/Users/dev")), alloc).is_none(),
+            "invalid BLAZE_HOME must not fall back to HOME",
+        );
+        assert!(
+            super::cfg_tmp_dir(Some(OsStr::new("relative/blaze")), Some(OsStr::new("/Users/dev")), alloc).is_none(),
+            "relative BLAZE_HOME must not fall back to HOME",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let bad_utf8 = OsStr::from_bytes(b"/tmp/blaze-\xff");
+            assert!(
+                super::cfg_tmp_dir(Some(bad_utf8), Some(OsStr::new("/Users/dev")), alloc).is_none(),
+                "non-UTF-8 BLAZE_HOME must not fall back to HOME",
+            );
+        }
+
+        let home = super::cfg_tmp_dir(Some(OsStr::new("")), Some(OsStr::new("/Users/dev/")), alloc)
+            .required("empty BLAZE_HOME falls back to HOME");
+        assert_eq!(home.0.as_str(), "/Users/dev/.blaze/cfg-tmp");
+        assert!(super::cfg_tmp_dir(None, None, alloc).is_none());
     }
 
     #[test]
