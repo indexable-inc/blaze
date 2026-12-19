@@ -34,6 +34,7 @@ use blaze_ids::extent::{
     EXTENT_ENTRY_LEN, ExtentEntry, ExtentKind, ExtentManifestMode, ExtentRef, MANIFEST_HEADER_LEN,
     ManifestError, ManifestHeader, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
 };
+use blaze_keyed::kind::{ReservedTag, Tag};
 use blaze_keyed::store::StoreError;
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AllocFailure, DropWith, Erased, FixedString, LinearGuard, Vec};
@@ -48,7 +49,107 @@ use crate::wire_segment::{
 
 const STARTUP_AT: usize = MANIFEST_HEADER_LEN + 8;
 /// BLPS tag for an executable page, in any segment of the bundle.
-pub const EXECUTABLE_PAGE_TAG: blaze_keyed::kind::Tag = blaze_keyed::kind::Tag(0x7ffe);
+pub const EXECUTABLE_PAGE_TAG: Tag = Tag(0x7ffe);
+/// Embedded toolchain shelf file envelope inside `BZEX01`: `b"BZSH01" || file_id(32) || bytes`.
+pub const SHELF_RECORD_MAGIC: [u8; 6] = *b"BZSH01";
+/// Domain separator for content-addressed `BZSH01` shelf record keys inside `BZEX01`.
+pub const SHELF_KEY_DOMAIN: &str = "blaze sysroot shelf file v1";
+
+/// Deterministic [`ContentId`] for a `BZSH01` shelf record wrapping `file_id`.
+pub fn shelf_record_key(file_id: &[u8; 32]) -> ContentId {
+    ContentId::of(SHELF_KEY_DOMAIN, file_id)
+}
+
+/// Decodes a `BZSH01` shelf record envelope into `(file_id, body)` after authenticating
+/// its tag, magic, and content-addressed key.
+pub fn decode_shelf_record<'a>(
+    key: ContentId,
+    tag: Tag,
+    payload: &'a [u8],
+) -> Option<([u8; 32], &'a [u8])> {
+    if tag != ReservedTag::Drive.tag() {
+        return None;
+    }
+    let header = payload.get(..38)?;
+    let (magic, id_bytes) = header.split_at(6);
+    if magic != SHELF_RECORD_MAGIC {
+        return None;
+    }
+    let file_id: [u8; 32] = id_bytes.try_into().ok()?;
+    if key != shelf_record_key(&file_id) {
+        return None;
+    }
+    let body = payload.get(38..)?;
+    Some((file_id, body))
+}
+
+/// Visits every authenticated `BZSH01` shelf record `(file_id, body)` in a verified wire segment.
+pub fn for_each_shelf_record<A: Allocator + Copy, E>(
+    segment: &VerifiedWireSegment<'_, A>,
+    mut f: impl FnMut([u8; 32], &[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    for (key, tag, payload) in segment.iter() {
+        if let Some((file_id, body)) = decode_shelf_record(key, tag, payload) {
+            f(file_id, body)?;
+        }
+    }
+    Ok(())
+}
+
+/// Seals `BZSH01` shelf records `(file_id, body)` into a public `BLPS` segment in `alloc`.
+pub fn seal_shelf_records<'a>(
+    records: &[([u8; 32], &[u8])],
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<crate::rust_alloc::vec::Vec<u8, blaze_own::Alloc<'a>>, StoreBundleError> {
+    let mut envelopes = LinearGuard::new(
+        with alloc = alloc { CapVec::<(blaze_keyed::exec::RecordRef, CapVec<u8>)>::try_with_capacity(records.len()) }?,
+        |mut v| {
+            while let Some((_, env)) = v.pop() {
+                env.drop_with(alloc);
+            }
+            v.drop_with(alloc);
+        },
+    );
+    for &(file_id, body) in records {
+        let len = 6usize
+            .checked_add(32)
+            .and_then(|n| n.checked_add(body.len()))
+            .ok_or(StoreBundleError::TooLarge {
+                what: "shelf record length",
+                len: u64::MAX,
+                most: SEGMENT_MOST,
+            })?;
+        let mut env = LinearGuard::new(
+            with alloc = alloc { CapVec::<u8>::try_with_capacity(len) }?,
+            |v| v.drop_with(alloc),
+        );
+        with alloc = alloc {
+            env.try_extend_from_slice(&SHELF_RECORD_MAGIC)?;
+            env.try_extend_from_slice(&file_id)?;
+            env.try_extend_from_slice(body)?;
+        }
+        let rec_ref = blaze_keyed::exec::RecordRef {
+            key: shelf_record_key(&file_id),
+            tag: ReservedTag::Drive.tag(),
+        };
+        with alloc = alloc {
+            if let Err(r) = envelopes.try_push((rec_ref, LinearGuard::dismiss(env))) {
+                r.value.1.drop_with(alloc);
+                return Err(r.why.into());
+            }
+        }
+    }
+    let mut refs = LinearGuard::new(
+        with alloc = alloc { CapVec::<(blaze_keyed::exec::RecordRef, &[u8])>::try_with_capacity(envelopes.len()) }?,
+        |v| v.drop_with(alloc),
+    );
+    for (rec_ref, env) in envelopes.as_slice() {
+        with alloc = alloc { refs.try_push((*rec_ref, env.as_slice())) }.map_err(|r| r.why)?;
+    }
+    let mut out = crate::rust_alloc::vec::Vec::new_in(alloc);
+    blaze_cas::plain::seal_segment(Namespace::PUBLIC, refs.as_slice(), &mut out)?;
+    Ok(out)
+}
 const FIXED_CONTRACT: usize = 8 + 4 + 8 + 3 * 64 + 8;
 const SEGMENT_CONTRACT: usize = 32 + 8 + 4;
 /// Fixed probe size before the per-segment contract and table.

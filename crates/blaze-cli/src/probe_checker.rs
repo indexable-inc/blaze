@@ -267,7 +267,7 @@ impl BlazeProbeChecker {
                 None => ProbeAnswer::Unknown(Cause::Target),
             };
         }
-        let shelf_path = self.store.join(blaze_toolchain::shelf::HOME_SHELF);
+        let shelf_path = self.store.join(blaze_paths::home::names::TOOLCHAIN);
         let mut shelf = DirShelf::new(shelf_path.to_string_lossy().into_owned());
         let Ok(manifest_file) = blaze_toolchain::shelf::open_manifest(&mut shelf, self.tc_id) else {
             return ProbeAnswer::Unknown(Cause::Sysroot { krate: GuardedString::from_str_in("manifest", alloc) });
@@ -1965,5 +1965,76 @@ mod tests {
         let (code3, err3) = run_autocfg_snippet(&probes2, "autocfg_cache_2", snippet);
         assert_eq!((code3, err3.as_str()), (0, ""));
         assert_eq!(checker2.calls(), 0, "fresh checker over persisted CAS DirStore::probes hits cache with 0 calls");
+    }
+
+    #[test]
+    fn check_print_cfg_reads_store_toolchain_shelf_without_doubled_dot_blaze() -> Result<(), std::string::String> {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let target = "aarch64-apple-darwin";
+        let manifest = crate::guarded::guard(
+            blaze_toolchain::record::write(
+                &[],
+                &[blaze_toolchain::record::TargetIn {
+                    triple: target,
+                    units: &[],
+                    cfg: &[("target_arch", Some("aarch64")), ("unix", None)],
+                }],
+                alloc,
+            )
+            .map_err(|e| std::format!("write test manifest: {e}"))?,
+            alloc,
+        );
+        let manifest_bytes = manifest.0.as_slice();
+        let tc_id = blaze_toolchain::ToolchainView::id_of_bytes(manifest_bytes);
+
+        let store_dir = std::env::temp_dir().join(std::format!(
+            "blaze-probe-checker-shelf-test-{}-{}",
+            std::process::id(),
+            tc_id.hex().as_str()
+        ));
+        if store_dir.try_exists().map_err(|e| std::format!("stat temp store: {e}"))? {
+            std::fs::remove_dir_all(&store_dir).map_err(|e| std::format!("clean temp store: {e}"))?;
+        }
+        let shelf_dir = store_dir.join(blaze_paths::home::names::TOOLCHAIN);
+        std::fs::create_dir_all(&shelf_dir).map_err(|e| std::format!("mkdir shelf: {e}"))?;
+        std::fs::write(shelf_dir.join(tc_id.hex().as_str()), manifest_bytes)
+            .map_err(|e| std::format!("write manifest: {e}"))?;
+        assert!(
+            !store_dir
+                .join(blaze_toolchain::shelf::HOME_SHELF)
+                .try_exists()
+                .map_err(|e| std::format!("stat doubled shelf: {e}"))?,
+            "test must have no doubled `<store>/.blaze/toolchain` directory"
+        );
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL));
+        let clock = io.need_clock().map_err(|e| std::format!("clock: {e:?}"))?;
+        let scripts_src = crate::producers::scripts_source().map_err(|e| std::format!("scripts source: {e}"))?;
+        let producers = crate::producers::table(&scripts_src).map_err(|e| std::format!("producer table: {e}"))?;
+        let checker = BlazeProbeChecker::new(
+            store_dir.clone(),
+            tc_id,
+            producers,
+            io.spawner(),
+            clock,
+            heap,
+        );
+        let probe = blaze_build_script::probe_check::PrintProbe {
+            what: blaze_build_script::probe_check::PrintKind::Cfg,
+            target,
+            bootstrap: None,
+        };
+        let answer = checker.check_print(&probe, alloc);
+        std::fs::remove_dir_all(&store_dir).map_err(|e| std::format!("remove temp store: {e}"))?;
+
+        match answer {
+            ProbeAnswer::Printed(out) => {
+                assert!(out.as_str().contains("target_arch=\"aarch64\"\n"), "unexpected cfg output: {}", out.as_str());
+                assert!(out.as_str().contains("unix\n"), "unexpected cfg output: {}", out.as_str());
+                Ok(())
+            }
+            other => Err(std::format!("expected ProbeAnswer::Printed for PrintKind::Cfg, got {other:?}")),
+        }
     }
 }

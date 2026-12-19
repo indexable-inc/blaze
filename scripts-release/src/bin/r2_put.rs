@@ -11,15 +11,23 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use blaze_fetch::digest::{Algo, Hashed, Hashing};
+use blaze_fetch::{PackView, digest::{Algo, Hashed, Hashing}, pack::Kind as PackKind};
 use blaze_hex::Hex;
 use blaze_mem::{Kept, Tag};
-use blaze_remote::store_bundle::{BUNDLE_HEADER_LEN, StoreBundleLimits, StreamBundleDecoder};
+use blaze_remote::store_bundle::{
+    BUNDLE_HEADER_LEN, StoreBundleLimits, StreamBundleDecoder, for_each_shelf_record,
+    seal_shelf_records,
+};
 use blaze_script::{
     TempDir, fail, fan_out,
     input::{self, Fields, Input, InputError},
 };
 use blaze_sha256::{digest, hmac};
+use blaze_toolchain::{
+    ToolchainId, ToolchainView,
+    record::source_pack_kind,
+    shelf::{MOST_MANIFEST, MOST_PACK},
+};
 
 #[path = "../regular.rs"]
 mod regular;
@@ -225,11 +233,54 @@ fn verify_bzex01(
     expected_pin: Option<&str>,
     expected_target: &str,
 ) -> Result<(Hashed, String), String> {
-    // Authenticate the directory, each compressed segment and executable page accounting
-    // while hashing the same bytes. Kept frees decode scratch at each segment boundary.
+    // Authenticate the directory, each compressed segment, executable page accounting, and
+    // embedded BZSH01 shelf manifest/pack closure while hashing the same bytes.
+    // Kept frees decode scratch at each segment boundary.
     let mut decoder = StreamBundleDecoder::new(StoreBundleLimits::DEFAULT, Kept(Tag::Store));
+    let mut saw_manifest: Option<([u8; 32], BTreeMap<[u8; 32], (u64, PackKind)>)> = None;
+    let mut seen_packs: BTreeMap<[u8; 32], (u64, PackKind)> = BTreeMap::new();
     let hashes = hash_file(path, |chunk| {
-        decoder.feed_with(chunk, |_| Ok(()))
+        decoder
+            .feed_with(chunk, |segment| {
+                for_each_shelf_record(segment, |file_id, body| {
+                    let Ok(len) = u64::try_from(body.len()) else {
+                        return Err("BZSH01 shelf record length exceeds u64");
+                    };
+                    if let Ok(view) = ToolchainView::open(body, ToolchainId(file_id)) {
+                        if len > MOST_MANIFEST {
+                            return Err("BZSH01 toolchain manifest exceeds size limit");
+                        }
+                        if saw_manifest.is_some() {
+                            return Err("duplicate BZSH01 toolchain manifest in bundle");
+                        }
+                        let mut required_packs = BTreeMap::new();
+                        for krate in view.crates() {
+                            let Some(expected_kind) = source_pack_kind(krate.pack_kind) else {
+                                return Err("invalid source pack kind in BZSH01 toolchain manifest");
+                            };
+                            if let Some(&(prev_len, prev_kind)) = required_packs.get(&krate.pack) {
+                                if prev_len != krate.pack_len || prev_kind != expected_kind {
+                                    return Err("conflicting pack metadata in BZSH01 toolchain manifest");
+                                }
+                            } else {
+                                required_packs.insert(krate.pack, (krate.pack_len, expected_kind));
+                            }
+                        }
+                        saw_manifest = Some((file_id, required_packs));
+                    } else if blaze_toolchain::shelf::pack_digest(body) == Some(file_id) {
+                        if len > MOST_PACK {
+                            return Err("BZSH01 shelf pack exceeds size limit");
+                        }
+                        let Ok(pack) = PackView::open_verified(body) else {
+                            return Err("malformed BZSH01 shelf pack in bundle");
+                        };
+                        seen_packs.insert(file_id, (len, pack.kind()));
+                    } else {
+                        return Err("invalid BZSH01 shelf record in bundle");
+                    }
+                    Ok(())
+                })
+            })
             .map_err(|e| format!("{path:?}: invalid BZEX01: {e}"))?;
         Ok(())
     })?;
@@ -251,6 +302,45 @@ fn verify_bzex01(
             "{}: BZEX01 header target {target} disagrees with filename triple {expected_target}",
             path.display()
         ));
+    }
+    if header.segment_count == 0 {
+        return Err(format!("{path:?}: BZEX01 bundle contains zero segments"));
+    }
+    let tc_id: [u8; 32] = blaze_hex::decode_lower_array(tc.as_bytes())
+        .map_err(|e| format!("{path:?}: invalid BZEX01 toolchain pin {tc}: {e}"))?;
+    let Some((manifest_id, required_packs)) = saw_manifest else {
+        return Err(format!(
+            "{path:?}: BZEX01 bundle is missing required BZSH01 toolchain manifest for {tc}"
+        ));
+    };
+    if manifest_id != tc_id {
+        return Err(format!(
+            "{path:?}: BZEX01 embedded BZSH01 manifest {} disagrees with header toolchain {tc}",
+            Hex(&manifest_id)
+        ));
+    }
+    for (pack_id, (expected_len, expected_kind)) in required_packs {
+        match seen_packs.get(&pack_id).copied() {
+            None => {
+                return Err(format!(
+                    "{path:?}: BZEX01 bundle is missing required BZSH01 source pack {}",
+                    Hex(&pack_id)
+                ));
+            }
+            Some((actual_len, _)) if actual_len != expected_len => {
+                return Err(format!(
+                    "{path:?}: BZEX01 source pack {} length {actual_len} disagrees with manifest length {expected_len}",
+                    Hex(&pack_id)
+                ));
+            }
+            Some((_, actual_kind)) if actual_kind != expected_kind => {
+                return Err(format!(
+                    "{path:?}: BZEX01 source pack {} kind {actual_kind:?} disagrees with manifest kind {expected_kind:?}",
+                    Hex(&pack_id)
+                ));
+            }
+            Some(_) => {}
+        }
     }
     Ok((hashes, tc.to_owned()))
 }
@@ -1018,14 +1108,118 @@ fn selftest() -> Result<(), String> {
     let sysroot = "sysroot-v0.2-aarch64-apple-darwin.bzex01";
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other)
         .map_err(|e| format!("allocating selftest frame: {e:?}"))?;
-    let mut bundle = blaze_own::Vec::new_in(&frame);
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    let pack_limits = blaze_fetch::pack::Limits { most_files: 8, most_bytes: 1 << 16, most_path: 128 };
+    let mut pack_builder = blaze_fetch::pack::Builder::new(
+        blaze_fetch::pack::Kind::Tree,
+        [7; 32],
+        pack_limits,
+        0,
+        alloc,
+    )
+    .map_err(|e| format!("creating selftest pack builder: {}", blaze_text::Shown(&e)))?;
+    pack_builder
+        .file("core/src/lib.rs", blaze_fetch::Mode::File, b"pub fn f() {}")
+        .map_err(|e| format!("adding selftest source file: {}", blaze_text::Shown(&e)))?;
+    let pack = pack_builder
+        .finish()
+        .map_err(|e| format!("finishing selftest pack: {}", blaze_text::Shown(&e)))?;
+    let pack_id = blaze_toolchain::shelf::pack_digest(&pack)
+        .ok_or_else(|| "selftest source pack missing digest".to_owned())?;
+    let pack_len = u64::try_from(pack.len()).map_err(|e| format!("selftest pack len: {e}"))?;
+    let tc_crates = [blaze_toolchain::record::CrateIn {
+        name: "core",
+        version: "0.0.0",
+        edition: "2024",
+        lib: "core",
+        root: "src/lib.rs",
+        dir: "core",
+        role: blaze_toolchain::record::Role::Core,
+        pack_kind: 3,
+        pack_len,
+        pack: pack_id,
+    }];
+    let manifest_raw = blaze_toolchain::record::write(&tc_crates, &[], alloc)
+        .map_err(|e| format!("writing selftest toolchain manifest: {e}"))?;
+    let manifest = blaze_own::LinearGuard::new(manifest_raw, move |v| {
+        blaze_own::DropWith::drop_with(v, alloc);
+    });
+    let manifest_bytes = manifest.as_slice();
+    let tc_id = ToolchainView::id_of_bytes(manifest_bytes);
+    let tc_pin = tc_id.hex().as_str().to_owned();
+
     let meta = blaze_remote::StoreBundleMeta {
         namespace: blaze_remote::read::Namespace::PUBLIC,
-        toolchain: &digest,
+        toolchain: &tc_pin,
         target: "aarch64-apple-darwin",
         cfg: "release",
     };
-    blaze_remote::pack_store_bundle(meta, &[], &mut bundle, &frame)
+
+    let mut empty_bundle = blaze_own::Vec::new_in(&frame);
+    blaze_remote::pack_store_bundle(meta, &[], &mut empty_bundle, &frame)
+        .map_err(|e| format!("packing empty selftest sysroot: {e}"))?;
+    let empty_path = path.join("bad-empty.bzex01");
+    write("bad-empty.bzex01", empty_bundle.as_slice())?;
+    require(
+        verify_bzex01(&empty_path, Some(&tc_pin), "aarch64-apple-darwin")
+            .is_err_and(|e| e.contains("zero segments")),
+        "reject 0-segment BZEX01 bundle",
+    )?;
+    fs::remove_file(&empty_path).map_err(|e| e.to_string())?;
+
+    let no_manifest_seg = seal_shelf_records(&[], alloc)
+        .map_err(|e| format!("sealing empty-record segment: {e}"))?;
+    let mut no_manifest_bundle = blaze_own::Vec::new_in(&frame);
+    blaze_remote::pack_store_bundle(meta, &[no_manifest_seg.as_slice()], &mut no_manifest_bundle, &frame)
+        .map_err(|e| format!("packing no-manifest selftest sysroot: {e}"))?;
+    let no_manifest_path = path.join("bad-no-manifest.bzex01");
+    write("bad-no-manifest.bzex01", no_manifest_bundle.as_slice())?;
+    require(
+        verify_bzex01(&no_manifest_path, Some(&tc_pin), "aarch64-apple-darwin")
+            .is_err_and(|e| e.contains("missing required BZSH01 toolchain manifest")),
+        "reject non-empty BZEX01 bundle missing shelf manifest",
+    )?;
+    fs::remove_file(&no_manifest_path).map_err(|e| e.to_string())?;
+
+    let missing_pack_seg = seal_shelf_records(&[(tc_id.0, manifest_bytes)], alloc)
+        .map_err(|e| format!("sealing manifest-only segment: {e}"))?;
+    let mut missing_pack_bundle = blaze_own::Vec::new_in(&frame);
+    blaze_remote::pack_store_bundle(meta, &[missing_pack_seg.as_slice()], &mut missing_pack_bundle, &frame)
+        .map_err(|e| format!("packing missing-pack selftest sysroot: {e}"))?;
+    let missing_pack_path = path.join("bad-missing-pack.bzex01");
+    write("bad-missing-pack.bzex01", missing_pack_bundle.as_slice())?;
+    require(
+        verify_bzex01(&missing_pack_path, Some(&tc_pin), "aarch64-apple-darwin")
+            .is_err_and(|e| e.contains("missing required BZSH01 source pack")),
+        "reject BZEX01 bundle missing a manifest-referenced pack",
+    )?;
+    fs::remove_file(&missing_pack_path).map_err(|e| e.to_string())?;
+
+    let mut corrupt_pack = b"not a valid BLZFPK05 pack payload".to_vec();
+    let corrupt_id = Hashed::of(Algo::Sha256, &corrupt_pack).blake3.0;
+    corrupt_pack.extend_from_slice(&corrupt_id);
+    let corrupt_pack_seg = seal_shelf_records(
+        &[(tc_id.0, manifest_bytes), (pack_id, pack.as_slice()), (corrupt_id, corrupt_pack.as_slice())],
+        alloc,
+    )
+    .map_err(|e| format!("sealing corrupt-pack segment: {e}"))?;
+    let mut corrupt_pack_bundle = blaze_own::Vec::new_in(&frame);
+    blaze_remote::pack_store_bundle(meta, &[corrupt_pack_seg.as_slice()], &mut corrupt_pack_bundle, &frame)
+        .map_err(|e| format!("packing corrupt-pack selftest sysroot: {e}"))?;
+    let corrupt_pack_path = path.join("bad-corrupt-pack.bzex01");
+    write("bad-corrupt-pack.bzex01", corrupt_pack_bundle.as_slice())?;
+    require(
+        verify_bzex01(&corrupt_pack_path, Some(&tc_pin), "aarch64-apple-darwin")
+            .is_err_and(|e| e.contains("malformed BZSH01 shelf pack")),
+        "reject corrupt non-pack blob with valid BLAKE3 footer",
+    )?;
+    fs::remove_file(&corrupt_pack_path).map_err(|e| e.to_string())?;
+
+    let valid_seg = seal_shelf_records(&[(tc_id.0, manifest_bytes), (pack_id, pack.as_slice())], alloc)
+        .map_err(|e| format!("sealing valid selftest segment: {e}"))?;
+    let mut bundle = blaze_own::Vec::new_in(&frame);
+    blaze_remote::pack_store_bundle(meta, &[valid_seg.as_slice()], &mut bundle, &frame)
         .map_err(|e| format!("packing selftest sysroot: {e}"))?;
     write(sysroot, bundle.as_slice())?;
     let hashes = Hashed::of(Algo::Sha256, bundle.as_slice());
@@ -1093,9 +1287,9 @@ fn selftest() -> Result<(), String> {
     };
     write_inventory(&"b".repeat(64), &args.tag)?;
     require(planned(&args).is_err_and(|e| e.contains("toolchain-pin")), "reject wrong CI pin")?;
-    write_inventory(&digest, "v0.3")?;
+    write_inventory(&tc_pin, "v0.3")?;
     require(planned(&args).is_err_and(|e| e.contains("release entry")), "reject wrong CI tag")?;
-    write_inventory(&digest, &args.tag)?;
+    write_inventory(&tc_pin, &args.tag)?;
     require(planned(&args)?.len() == release.len() + 1, "signed CI inventory includes provenance")?;
     write(&library, b"modified")?;
     require(planned(&args).is_err(), "reject modified signed library")?;
@@ -1105,14 +1299,14 @@ fn selftest() -> Result<(), String> {
         kind: "sysroot".to_owned(),
         dir: path.display().to_string(),
         tag: "v0.2".to_owned(),
-        pin: digest.clone(),
+        pin: tc_pin.clone(),
         run: false,
         canary_only: false,
     };
     let sysroot_puts = planned(&sysroot_args)?;
     write("SHA256SUMS", format!("{digest}  {sysroot}\n").as_bytes())?;
     require(planned(&sysroot_args).is_err(), "reject a stale sysroot inventory")?;
-    write_inventory(&digest, &args.tag)?;
+    write_inventory(&tc_pin, &args.tag)?;
     write("B3SUMS", format!("{digest}  {sysroot}\n").as_bytes())?;
     require(
         planned(&sysroot_args).is_err_and(|e| e.contains("B3SUMS")),
@@ -1123,7 +1317,7 @@ fn selftest() -> Result<(), String> {
         return Err(format!("expected one pinned sysroot upload, got {}", sysroot_puts.len()));
     };
     require(
-        keys(&sysroot_puts) == [format!("sysroot/{digest}/sysroot-aarch64-apple-darwin.bzex01")]
+        keys(&sysroot_puts) == [format!("sysroot/{tc_pin}/sysroot-aarch64-apple-darwin.bzex01")]
             && pinned_sysroot.cache == FRESH
             && pinned_sysroot.content_type == "application/octet-stream",
         "pinned sysroot R2 object key, header verification, and cache policy",
@@ -1166,7 +1360,7 @@ fn selftest() -> Result<(), String> {
     header.get_mut(16..24).ok_or("missing bundle length")?.copy_from_slice(&264u64.to_le_bytes());
     write(sysroot, header)?;
     require(
-        planned(&Args { pin: digest, ..wrong_pin_args }).is_err_and(|e| e.contains("BZEX01")),
+        planned(&Args { pin: tc_pin, ..wrong_pin_args }).is_err_and(|e| e.contains("BZEX01")),
         "refuse a sysroot missing its segment directory",
     )?;
     write("blaze-v1.0-aarch64-apple-darwin.tar.xz", b"")?;

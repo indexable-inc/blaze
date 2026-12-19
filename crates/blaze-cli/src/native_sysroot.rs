@@ -2593,7 +2593,7 @@ pub(crate) fn open_host_toolchain<'tc>(
     needs_bstd: bool,
     bump: Bump<'tc>,
 ) -> Result<Toolchain<'tc, ShelfFile>, std::string::String> {
-    let shelf_path = store.join("toolchain");
+    let shelf_path = store.join(blaze_paths::home::names::TOOLCHAIN);
     let mut shelf = DirShelf::new(shelf_path.to_string_lossy().into_owned());
     let needs = Needs { std: true, bstd: needs_bstd, proc_macro: true, test: false };
     Toolchain::open_without_std_backtrace(&mut shelf, tc_id, host_triple, needs, bump)
@@ -2615,7 +2615,7 @@ fn load_host_target_cfg(
     >,
     std::string::String,
 > {
-    let shelf_path = store.join("toolchain");
+    let shelf_path = store.join(blaze_paths::home::names::TOOLCHAIN);
     let mut shelf = DirShelf::new(shelf_path.to_string_lossy().into_owned());
     let manifest_file = blaze_toolchain::shelf::open_manifest(&mut shelf, tc_id)
         .map_err(|e| std::format!("open toolchain manifest {tc_id}: {e}"))?;

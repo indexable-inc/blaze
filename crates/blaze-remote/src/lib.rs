@@ -111,6 +111,8 @@
 // `#![blaze::sans_io]` in each core module; inert under rustc.
 #![register_tool(blaze)]
 
+extern crate alloc as rust_alloc;
+
 // The drivers' (above) and the tests'; the read path never names it.
 #[cfg(any(feature = "sign", test))]
 extern crate std;
@@ -163,9 +165,10 @@ mod tests;
 
 pub use bucket::{Bucket, Failure, Machine, Misuse, Step, drive::drive};
 pub use store_bundle::{
-    StoreBundleError, StoreBundleExpect, StoreBundleHeader, StoreBundleLimits, StoreBundleMeta,
-    StoreBundleSummary, inspect_store_bundle, pack_store_bundle, unpack_store_bundle,
-    unpack_store_bundle_checked,
+    SHELF_KEY_DOMAIN, SHELF_RECORD_MAGIC, StoreBundleError, StoreBundleExpect, StoreBundleHeader,
+    StoreBundleLimits, StoreBundleMeta, StoreBundleSummary, decode_shelf_record,
+    for_each_shelf_record, inspect_store_bundle, pack_store_bundle, seal_shelf_records,
+    shelf_record_key, unpack_store_bundle, unpack_store_bundle_checked,
 };
 #[cfg(feature = "sign")]
 pub use trust::Signer;

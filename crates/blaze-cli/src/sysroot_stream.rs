@@ -37,9 +37,10 @@ use blaze_own::{Alloc, Heap, SharedAlloc, Vec as OwnVec};
 #[cfg(any(feature = "fetch", test))]
 use bstd::int::Cast;
 use blaze_remote::store_bundle::{
-    BundleDirEntry, EXECUTABLE_PAGE_TAG, StoreBundleError, StoreBundleExpect, StoreBundleHeader, StoreBundleLimits,
-    StoreBundleMeta, StoreBundleSummary, StreamBundleDecoder, pack_startup_store_bundle,
-    pack_store_bundle, verify_stream_segment,
+    BundleDirEntry, EXECUTABLE_PAGE_TAG, SHELF_RECORD_MAGIC, StoreBundleError, StoreBundleExpect,
+    StoreBundleHeader, StoreBundleLimits, StoreBundleMeta, StoreBundleSummary, StreamBundleDecoder,
+    decode_shelf_record, pack_startup_store_bundle, pack_store_bundle, shelf_record_key,
+    verify_stream_segment,
 };
 #[cfg(any(feature = "fetch", test))]
 use blaze_remote::store_bundle::{
@@ -118,10 +119,6 @@ const WORKER_RESULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// User-Agent sent when streaming public sysroot bundles from R2.
 #[cfg(feature = "fetch")]
 const SYSROOT_USER_AGENT: &str = "blaze-sysroot-stream/1";
-
-/// Embedded toolchain shelf file envelope inside `BZEX01`: `b"BZSH01" || file_id(32) || bytes`.
-const SHELF_RECORD_MAGIC: [u8; 6] = *b"BZSH01";
-const SHELF_KEY_DOMAIN: &str = "blaze sysroot shelf file v1";
 
 /// Embedded code-pointer envelope inside `BZEX01`: `b"BZPT01" || ptr_key(32) || target_key(32)`.
 const PTR_RECORD_MAGIC: [u8; 6] = *b"BZPT01";
@@ -282,10 +279,6 @@ pub(crate) fn default_sysroot_url(releases_base: &str, toolchain: ToolchainId, t
 /// Parses a 64-character lowercase hexadecimal digest into `[u8; 32]`.
 pub(crate) fn parse_hex_32(flag: &'static str, text: &str) -> Result<[u8; 32], SysrootError> {
     blaze_hex::decode_lower_array(text.as_bytes()).map_err(|why| SysrootError::InvalidHexDigest { flag, why })
-}
-
-fn shelf_record_key(file_id: &[u8; 32]) -> ContentId {
-    ContentId::of(SHELF_KEY_DOMAIN, file_id)
 }
 
 fn pointer_record_key(ptr_key: &[u8; 32]) -> ContentId {
@@ -1046,7 +1039,7 @@ pub(crate) fn verify_warm_toolchain<D: Driver>(
 }
 
 /// Walks every record reachable from `tool.<toolchain>` in `lent` (deduplicated, preserving code
-/// pointers via `BZPT01`), optionally embeds the verified pinned toolchain shelf (`BZSH01`) from
+/// pointers via `BZPT01`), embeds the required verified pinned toolchain shelf (`BZSH01`) from
 /// `shelf_dir`, partitions into ~2 MiB canonical `BLPS` segments, packs into one deterministic
 /// `BZEX01` bundle, and atomically writes `out_path`.
 pub(crate) fn pack_sysroot_from_lent<D: Driver>(
@@ -1054,7 +1047,7 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
     toolchain: ToolchainId,
     target: TargetTriple,
     cfg: &str,
-    shelf_dir: Option<&Path>,
+    shelf_dir: &Path,
     out_path: &Path,
     alloc: Alloc<'static>,
 ) -> Result<PackReport, SysrootError> {
@@ -1126,46 +1119,47 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
         borrowed_records.push((RecordRef { key, tag: ReservedTag::Drive.tag() }, bytes));
     }
 
-    // Embed the pinned toolchain shelf (manifest + referenced source pack blobs) when present on
-    // disk so brand-new installs work 100% offline with zero tar/xz and zero loose `.rs` files.
+    // Embed the required pinned toolchain shelf (manifest + referenced source pack blobs) so
+    // brand-new installs work 100% offline with zero tar/xz and zero loose `.rs` files.
     let mut shelf_files = 0usize;
-    if let Some(dir) = shelf_dir {
-        if let Some(manifest_bytes) = read_shelf_file(dir, toolchain.0, MOST_MANIFEST)? {
-            let view = ToolchainView::open(&manifest_bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
+    let manifest_bytes = read_shelf_file(shelf_dir, toolchain.0, MOST_MANIFEST)?
+        .ok_or_else(|| SysrootError::ShelfInvalid {
+            digest: toolchain.0,
+            what: "required toolchain manifest missing",
+        })?;
+    let view = ToolchainView::open(&manifest_bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
 
-            let mut manifest_env = std::vec::Vec::with_capacity(6 + 32 + manifest_bytes.len());
-            manifest_env.extend_from_slice(&SHELF_RECORD_MAGIC);
-            manifest_env.extend_from_slice(&toolchain.0);
-            manifest_env.extend_from_slice(&manifest_bytes);
-            owned_envelopes.push((
-                RecordRef { key: shelf_record_key(&toolchain.0), tag: ReservedTag::Drive.tag() },
-                manifest_env,
-            ));
-            shelf_files += 1;
+    let mut manifest_env = std::vec::Vec::with_capacity(6 + 32 + manifest_bytes.len());
+    manifest_env.extend_from_slice(&SHELF_RECORD_MAGIC);
+    manifest_env.extend_from_slice(&toolchain.0);
+    manifest_env.extend_from_slice(&manifest_bytes);
+    owned_envelopes.push((
+        RecordRef { key: shelf_record_key(&toolchain.0), tag: ReservedTag::Drive.tag() },
+        manifest_env,
+    ));
+    shelf_files += 1;
 
-            let mut packed = VerifiedPacks::new();
-            for pack_id in view.crates().map(|c| c.pack) {
-                if packed.contains_key(&pack_id) {
-                    continue;
-                }
-                let pack_bytes = read_shelf_file(dir, pack_id, MOST_PACK)?
-                    .ok_or_else(|| SysrootError::ShelfInvalid { digest: pack_id, what: "required pack missing" })?;
-                verify_shelf_pack(pack_id, &pack_bytes)?;
-                packed.insert(pack_id, u64::try_from(pack_bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?);
-                let mut pack_env = std::vec::Vec::with_capacity(6 + 32 + pack_bytes.len());
-                pack_env.extend_from_slice(&SHELF_RECORD_MAGIC);
-                pack_env.extend_from_slice(&pack_id);
-                pack_env.extend_from_slice(&pack_bytes);
-                owned_envelopes.push((
-                    RecordRef { key: shelf_record_key(&pack_id), tag: ReservedTag::Drive.tag() },
-                    pack_env,
-                ));
-                shelf_files += 1;
-            }
-            if let Some(digest) = missing_manifest_pack(dir, toolchain, view, &mut packed)? {
-                return Err(SysrootError::ShelfInvalid { digest, what: "required pack missing" });
-            }
+    let mut packed = VerifiedPacks::new();
+    for pack_id in view.crates().map(|c| c.pack) {
+        if packed.contains_key(&pack_id) {
+            continue;
         }
+        let pack_bytes = read_shelf_file(shelf_dir, pack_id, MOST_PACK)?
+            .ok_or_else(|| SysrootError::ShelfInvalid { digest: pack_id, what: "required pack missing" })?;
+        verify_shelf_pack(pack_id, &pack_bytes)?;
+        packed.insert(pack_id, u64::try_from(pack_bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?);
+        let mut pack_env = std::vec::Vec::with_capacity(6 + 32 + pack_bytes.len());
+        pack_env.extend_from_slice(&SHELF_RECORD_MAGIC);
+        pack_env.extend_from_slice(&pack_id);
+        pack_env.extend_from_slice(&pack_bytes);
+        owned_envelopes.push((
+            RecordRef { key: shelf_record_key(&pack_id), tag: ReservedTag::Drive.tag() },
+            pack_env,
+        ));
+        shelf_files += 1;
+    }
+    if let Some(digest) = missing_manifest_pack(shelf_dir, toolchain, view, &mut packed)? {
+        return Err(SysrootError::ShelfInvalid { digest, what: "required pack missing" });
     }
 
     let mut raw_records: std::vec::Vec<(RecordRef, &[u8])> =
@@ -1788,27 +1782,19 @@ fn commit_verified_sysroot<D: Driver>(
                     at: u64::from(batch.index),
                 }));
             }
-            if rec.tag == ReservedTag::Drive.tag()
-                && rec.payload.len() >= 38
-                && rec.payload[0..6] == SHELF_RECORD_MAGIC
-            {
-                let mut file_id = [0u8; 32];
-                file_id.copy_from_slice(&rec.payload[6..38]);
-                if rec.key == shelf_record_key(&file_id) {
-                    let body = &rec.payload[38..];
-                    if file_id == toolchain.0 {
-                        if u64::try_from(body.len()).map_err(|why| SysrootError::IndexSize { what: "manifest length", why })? > MOST_MANIFEST {
-                            return Err(SysrootError::ShelfInvalid { digest: file_id, what: "manifest exceeds the shelf size limit" });
-                        }
-                        let view = ToolchainView::open(body, toolchain).map_err(SysrootError::ShelfManifest)?;
-                        shelf_manifest = Some((body, view));
-                    } else {
-                        verify_shelf_pack(file_id, body)?;
-                        shelf_packs.push((file_id, body));
+            if let Some((file_id, body)) = decode_shelf_record(rec.key, rec.tag, &rec.payload) {
+                if file_id == toolchain.0 {
+                    if u64::try_from(body.len()).map_err(|why| SysrootError::IndexSize { what: "manifest length", why })? > MOST_MANIFEST {
+                        return Err(SysrootError::ShelfInvalid { digest: file_id, what: "manifest exceeds the shelf size limit" });
                     }
-                    seg_shelf_ids.push(file_id);
-                    continue;
+                    let view = ToolchainView::open(body, toolchain).map_err(SysrootError::ShelfManifest)?;
+                    shelf_manifest = Some((body, view));
+                } else {
+                    verify_shelf_pack(file_id, body)?;
+                    shelf_packs.push((file_id, body));
                 }
+                seg_shelf_ids.push(file_id);
+                continue;
             }
             if rec.tag == ReservedTag::Drive.tag()
                 && rec.payload.len() == 70
@@ -2852,12 +2838,15 @@ pub(crate) fn run(
             } else {
                 None
             };
+            let shelf_dir = shelf_dir
+                .as_deref()
+                .ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
             let report = pack_sysroot_from_lent(
                 &opened.lent,
                 blaze_toolchain::PINNED,
                 target,
                 cfg,
-                shelf_dir.as_deref(),
+                shelf_dir,
                 Path::new(out_arg),
                 heap.alloc(),
             )
@@ -3539,7 +3528,7 @@ mod tests {
             tc,
             target,
             "release",
-            Some(&src_shelf),
+            &src_shelf,
             &bundle_path,
             alloc,
         )
@@ -3631,7 +3620,7 @@ mod tests {
             .expect("reopen extent store");
         global::assert_toolchain_hit(&reopened, heap);
         let repacked = pack_sysroot_from_lent(
-            &reopened, tc, target, "release", Some(&dst_shelf), &tmp_base.join("repacked.bzex01"), alloc,
+            &reopened, tc, target, "release", &dst_shelf, &tmp_base.join("repacked.bzex01"), alloc,
         ).expect("repack toolchain with extents");
         assert_eq!(repacked.summary.digest, packed.summary.digest);
 
@@ -3747,6 +3736,61 @@ mod tests {
 
         std::fs::remove_dir_all(&tmp_base).expect("remove test directory");
         Ok(())
+    }
+
+    #[test]
+    fn pack_sysroot_from_lent_fails_closed_when_shelf_manifest_missing() -> Result<(), std::string::String> {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let io = Io::simulated(SimWorld::new(2041, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).map_err(|e| format!("root cx: {e:?}"))?;
+        let fs = io.need_fs().map_err(|e| format!("fs: {e:?}"))?;
+        let target = TargetTriple::Aarch64AppleDarwin;
+        let tc = ToolchainId([0x42; 32]);
+
+        let src_home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/sysroot-missing-manifest")))
+            .map_err(|e| format!("src home: {e}"))?;
+        let src_lent = src_home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 404 }, alloc)
+            .map_err(|e| format!("src store: {e}"))?;
+        let drive_payload = b"core::option::Option sysroot surface record";
+        let k_drive = CasKey(ContentId::of("sysroot missing manifest drive", drive_payload));
+        src_lent
+            .put(&k_drive, Namespace::LOCAL, ReservedTag::Drive.tag(), drive_payload)
+            .map_err(|e| format!("put drive: {e}"))?;
+        let source = SegmentMembers {
+            records: std::vec![(k_drive, ReservedTag::Drive.tag())],
+            pointers: Vec::new(),
+            shelf_ids: Vec::new(),
+            receipt: None,
+        };
+        let closed = ClosedBundle::verify(&[], &[source], None)
+            .map_err(|e| format!("closed bundle: {e}"))?;
+        closed
+            .publish_toolchain_root(&src_lent, tc)
+            .map_err(|e| format!("pin toolchain: {e}"))?;
+        src_lent.commit().map_err(|e| format!("commit src: {e}"))?;
+
+        let tmp_base = std::env::temp_dir().join(format!("blaze-sysroot-missing-manifest-{}", std::process::id()));
+        if tmp_base.try_exists().map_err(|e| format!("stat temp dir: {e}"))? {
+            std::fs::remove_dir_all(&tmp_base).map_err(|e| format!("clear temp dir: {e}"))?;
+        }
+        let empty_shelf = tmp_base.join("empty-shelf");
+        std::fs::create_dir_all(&empty_shelf).map_err(|e| format!("mkdir empty shelf: {e}"))?;
+        let bundle_path = tmp_base.join("sysroot.bzex01");
+
+        let res = pack_sysroot_from_lent(&src_lent, tc, target, "release", &empty_shelf, &bundle_path, alloc);
+        std::fs::remove_dir_all(&tmp_base).map_err(|e| format!("remove temp dir: {e}"))?;
+
+        match res {
+            Err(SysrootError::ShelfInvalid { digest, what }) => {
+                assert_eq!(digest, tc.0);
+                assert_eq!(what, "required toolchain manifest missing");
+                Ok(())
+            }
+            Err(other) => Err(format!("expected ShelfInvalid for missing manifest, got: {other}")),
+            Ok(_) => Err("expected pack_sysroot_from_lent to fail when manifest is missing".to_owned()),
+        }
     }
 
     #[track_caller]
