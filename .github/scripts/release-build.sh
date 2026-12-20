@@ -106,6 +106,15 @@ build_targets() {
     args+=(--out-dir target/release)
   fi
   bounded "$seconds" "$compiler" build --aot-experimental -p "$package" --bin "$bin" "${args[@]}" --stats
+  # Multi-target Windows outputs now include .exe. Keep the staging layout
+  # shared with the older bootstrap that writes extensionless files.
+  if (( $# > 1 )); then
+    for target in "$@"; do
+      if [[ "$target" == *-pc-windows-msvc && -f "target/release/$target/$bin.exe" ]]; then
+        mv "target/release/$target/$bin.exe" "target/release/$target/$bin"
+      fi
+    done
+  fi
 }
 
 verify_canary() {
@@ -265,6 +274,17 @@ case "$1" in
     fi
     if [[ "$compiler" == blaze ]]; then
       use_native_compiler
+    fi
+    # Only the compiler built from this checkout is guaranteed to understand
+    # the new target. Run its output on Windows before building the CLI there.
+    if [[ "${RELEASE_WINDOWS_ARM64:-false}" == true ]]; then
+      target=aarch64-pc-windows-msvc
+      bootstrap=target/bootstrap/stage1/blaze-bootstrap.exe
+      mkdir -p "${bootstrap%/*}"
+      bounded 600 "$compiler" warm-toolchain --target "$target" --stats
+      bounded 12000 "$compiler" build --aot-experimental -p blaze-bootstrap --bin blaze-bootstrap \
+        --target "$target" -o "$bootstrap" --stats
+      verify_binary "$target" "$bootstrap"
     fi
     build_targets "$((3600 * ${#targets_arr[@]}))" blaze-launcher blaze-launcher "${targets_arr[@]}"
 

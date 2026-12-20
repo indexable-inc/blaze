@@ -2039,7 +2039,8 @@ fn to_pass_os(machine: Machine) -> Result<crate::Os, TierError> {
     match machine.os {
         blaze_tier::Os::MacOs => Ok(crate::Os::MacOs),
         blaze_tier::Os::Linux => Ok(crate::Os::Linux),
-        blaze_tier::Os::Device => Err(TierError::Machine { tier: TierName::Optimizer, machine }),
+        blaze_tier::Os::Windows if machine.arch == Arch::Arm64 => Ok(crate::Os::Windows),
+        blaze_tier::Os::Windows | blaze_tier::Os::Device => Err(TierError::Machine { tier: TierName::Optimizer, machine }),
     }
 }
 
@@ -2195,22 +2196,6 @@ impl Optimizer {
                 // Standalone emission has no source table. Keep intrinsic
                 // arithmetic traps and discard unresolved Unreachable ordinals.
                 apply_trap_sources(&mut emitted, &[], alloc);
-                return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
-            }
-        }
-        if self.profile == EmitProfile::Fast {
-            let abi = OptRecordAbiOpts::for_machine_fast(machine);
-            let streamed = match machine.arch {
-                Arch::X86_64 => try_tpde_stream_x64(func, names, abi, self.call_mode, alloc)?,
-                Arch::Arm64 => try_tpde_stream_a64(func, names, abi, self.call_mode, alloc)?,
-                Arch::Nvptx64 | Arch::Amdgpu => None,
-            };
-            if let Some(mut emitted) = streamed {
-                // Standalone x64 emission has no source table. Keep intrinsic
-                // arithmetic traps and discard unresolved Unreachable ordinals.
-                if machine.arch == Arch::X86_64 {
-                    apply_trap_sources(&mut emitted, &[], alloc);
-                }
                 return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
             }
         }

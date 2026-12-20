@@ -646,7 +646,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
     domain: &'static str, seed: &[u8; 32], len: usize, writer: &W, runner: &R,
 ) -> Result<[u8; 32], EmitError<W::Error>> using alloc: Alloc<'_> {
     let total = len.checked_add(seed.len()).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
-    let mut buffer = [0; READ_BYTES];
+    let mut buffer = [0u8; READ_BYTES];
     if total <= STRIPE_BYTES {
         let mut hash = Hasher::new(domain);
         hash.update(seed);
@@ -669,7 +669,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
         outcomes.push(None);
     }
     runner.try_for_each_chunk_mut(outcomes.as_mut_slice(), 1, |first, chunk| {
-        let mut scratch = [0; READ_BYTES];
+        let mut scratch = [0u8; READ_BYTES];
         for (i, outcome) in chunk.iter_mut().enumerate() {
             *outcome = Some((|| {
                 let stripe = first.checked_add(i).filter(|&idx| idx < count)

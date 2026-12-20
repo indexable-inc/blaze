@@ -202,7 +202,7 @@ fn lower_in<'a>(
     }
     let linked = Buffer::from_elem_in(true, inputs.len(), alloc);
     inspect(BootstrapWorld::from_linked(
-        names, usize::from(caller.is_some()), &sources, &extra, bump, locations, &linked, code,
+        names, usize::from(caller.is_some()), &sources, &extra, bump, alloc, locations, &linked, code,
     ));
 }
 

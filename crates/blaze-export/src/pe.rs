@@ -4689,11 +4689,11 @@ mod tests {
         let import = crate::layout::Import {
             symbol: blaze_code::record::Symbol([0; 32]), name: "a.dll!f", weak: false,
         };
-        let Ok(parts) = classify_windows_import(import) else {
+        let Ok(parts) = validated_windows_import(import) else {
             panic!("failed to classify a.dll!f");
         };
         assert_eq!(parts, ("a.dll", "f"));
-        assert!(matches!(classify_windows_import(crate::layout::Import { weak: true, ..import }),
+        assert!(matches!(validated_windows_import(crate::layout::Import { weak: true, ..import }),
             Err(ExportError::UnsupportedPlatform)));
         for name in ["", "!f", "a.dll!", "../a.dll!f"] {
             assert!(validated_windows_import(crate::layout::Import { name, ..import }).is_err());

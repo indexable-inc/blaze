@@ -1,11 +1,38 @@
-//! Copy only a checkout's pinned shelf into an isolated verification home.
+//! Copy only a checkout's verified pinned shelf into an isolated verification home.
 
-use std::path::Path;
-use blaze_toolchain::{ToolchainId, ToolchainView};
+use std::{fs::File, path::Path};
+use blaze_toolchain::{Shelf, ToolchainId, ToolchainView, shelf};
+use super::atomic;
 
-/// Seeds `dst_toolchain` with ONLY the checkout's `PINNED` toolchain manifest and its verified
-/// referenced packs from `src_toolchain` (hardlinking on the same filesystem, falling back to
-/// copying across devices so `openat2(RESOLVE_NO_SYMLINKS)` in `HomeShelf` works cleanly).
+struct AmbientShelf<'a>(&'a Path);
+
+impl Shelf for AmbientShelf<'_> {
+    type Error = std::io::Error;
+    type Bytes = Vec<u8>;
+
+    fn at(&self) -> shelf::ShelfAt {
+        shelf::ShelfAt::Elsewhere
+    }
+
+    fn size(&mut self, name: &str) -> std::io::Result<Option<u64>> {
+        match self.0.join(name).symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Ok(_) => Err(std::io::Error::other("expected a regular shelf file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read(&mut self, name: &str, size: u64) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        File::open(self.0.join(name))?.take(size).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Seeds `dst_toolchain` with private copies of the verified `PINNED` manifest and its packs.
+/// Keep the verified bytes until every claim passes so a missing pack leaves no partial shelf.
 /// Returns `Ok(true)` when the full pinned shelf was seeded, `Ok(false)` when `PINNED` or any
 /// referenced pack is absent in `src_toolchain` (leaving `blaze` to cut/fetch as usual).
 pub(super) fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst_toolchain: &Path) -> Result<bool, String> {
@@ -22,52 +49,50 @@ pub(super) fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst
     }
     let expected_id = ToolchainId(expected_bytes);
     let src_manifest = src_toolchain.join(pin_hex);
-    match src_manifest.symlink_metadata() {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err(format!("{}: expected a regular manifest", src_manifest.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
-    }
-    let manifest_bytes = match std::fs::read(&src_manifest) {
+    let mut source = AmbientShelf(src_toolchain);
+    let manifest_bytes = match shelf::open_manifest(&mut source, expected_id) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
+        Err(e) if e.why == shelf::Why::Absent => return Ok(false),
+        Err(e) => return Err(format!("{}: invalid pinned toolchain manifest: {e}", src_manifest.display())),
     };
     let view = ToolchainView::open(&manifest_bytes, expected_id)
         .map_err(|e| format!("{}: invalid pinned toolchain manifest: {e:?}", src_manifest.display()))?;
-    let mut pack_names = std::collections::BTreeSet::new();
+    let mut packs = std::collections::BTreeMap::new();
     for krate in view.crates() {
-        pack_names.insert(blaze_hex::Hex(&krate.pack).to_string());
-    }
-    for name in &pack_names {
-        let pack = src_toolchain.join(name);
-        match pack.symlink_metadata() {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("{}: {e}", pack.display())),
+        // Multiple crates can share a source pack, but must agree on its kind and size.
+        let name = blaze_hex::Hex(&krate.pack).to_string();
+        let claim = (krate.pack_kind, krate.pack_len);
+        if let Some((prior, _)) = packs.get(&name) {
+            if *prior != claim {
+                return Err(format!("{}: conflicting claims for pack {name}", src_manifest.display()));
+            }
+        } else {
+            let bytes = match shelf::open_pack(&mut source, expected_id, &krate) {
+                Ok(bytes) => bytes,
+                Err(e) if e.why == shelf::Why::Absent => return Ok(false),
+                Err(e) => return Err(format!("{}: invalid pinned toolchain pack: {e}", src_toolchain.display())),
+            };
+            packs.insert(name, (claim, bytes));
         }
     }
     std::fs::create_dir_all(dst_toolchain).map_err(|e| format!("{}: {e}", dst_toolchain.display()))?;
-    let link_or_copy = |name: &str| -> Result<(), String> {
-        let src = src_toolchain.join(name);
+    let publish = |name: &str, bytes: &[u8]| {
+        use std::io::Write;
         let dst = dst_toolchain.join(name);
-        match std::fs::hard_link(&src, &dst) {
-            Ok(()) => Ok(()),
-            Err(link) => {
-                let copy = || -> std::io::Result<u64> {
-                    let mut source = std::fs::File::open(&src)?;
-                    let mut target = std::fs::OpenOptions::new().create_new(true).write(true).open(&dst)?;
-                    std::io::copy(&mut source, &mut target)
-                };
-                copy().map(|_| ()).map_err(|e| format!("linking {} to {}: {link}; copying: {e}", src.display(), dst.display()))
+        atomic::publish_with(&dst, false, |file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
-        }
+            file.write_all(bytes)
+        })
+        .map_err(|e| format!("publishing {}: {e}", dst.display()))
     };
-    for pack in &pack_names {
-        link_or_copy(pack)?;
+    for (name, (_, bytes)) in packs {
+        publish(&name, &bytes)?;
     }
     // Install the manifest last, matching `ensure.rs`'s atomic ordering invariant.
-    link_or_copy(pin_hex)?;
+    publish(pin_hex, &manifest_bytes)?;
     Ok(true)
 }

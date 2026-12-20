@@ -2181,7 +2181,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     par.stage(crate::task::Stage::Decls);
     let at = low.at.as_slice();
     let krate = input.key;
-    let validate = |i: usize, d: &DeclsBuilder<'_, &'a str>, home: Bump<'a>| {
+    let validate = |i: usize, d: &DeclsBuilder<'_, &'a str>, home: Bump<'a>| -> Result<ModuleInfo<&'a str>, RecordError> {
         let Some((module, info)) = module_info(krate, &tree, i) else {
             return Err(RecordError::NotRead(FormatError::Invalid { at: 0, what: "invalid module or parent index" }));
         };

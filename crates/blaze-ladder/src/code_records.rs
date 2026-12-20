@@ -2104,6 +2104,69 @@ mod entry_tests {
     }
 
     #[test]
+    fn windows_arm64_records_name_the_msvc_target() {
+        let isa = Isa { arch: Arch::Arm64, os: Os::Windows, lse: false };
+        assert_eq!(super::triple(isa), "aarch64-pc-windows-msvc");
+    }
+
+    #[test]
+    fn arm64_tls_targets_match_the_runtime_in_cached_and_export_records() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = Builder::new_in(64, alloc);
+        let sig = builder.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        builder.set_signature(sig);
+        let tls = builder.reference(blaze_lir::func::RefKind::Tls, 0);
+        let entry = builder.create_block(BlockKind::Normal);
+        builder.begin(entry);
+        let ptr = builder.tls_addr(tls);
+        builder.ret(&[ptr]);
+        let func = crate::must_ok(builder.finish_verified(), "verified TLS address");
+        let item = ItemKey(1);
+        let names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[item] };
+
+        for os in [Os::Windows, Os::Linux] {
+            let isa = Isa { arch: Arch::Arm64, os, lse: false };
+            let check = |view: &RecordView<'_>| {
+                let has = |space, symbol| (0..view.targets()).any(|i| {
+                    let target = view.target(i);
+                    target.space == space && target.symbol == symbol
+                });
+                assert!(has(Space::Tls, tls_symbol(item)));
+                assert_eq!(has(Space::Static, blaze_code::tls::windows_descriptor()), os == Os::Windows);
+                assert!(!has(Space::Static, blaze_code::tls::windows_hosted_descriptor()));
+                assert_eq!(has(Space::Static, tls_desc_symbol()), os != Os::Windows);
+                assert_eq!(has(Space::Func, tls_getter_symbol()), os != Os::Windows);
+            };
+            let mut declared = super::Covariant::new(super::CapVec::new(), alloc);
+            let entry = crate::must_ok(make_entry(
+                func.verified(), &names, Routines::NONE, &mut declared, isa, alloc,
+            ), "cached TLS record");
+            check(&crate::must_ok(EntryView::read(entry.as_slice()), "decoded TLS entry").record);
+            let (code, _) = crate::must_ok(emit_code_record_for_machine(
+                func.verified(), &names, Routines::NONE, &[], export_machine(isa), alloc,
+            ), "export TLS record");
+            check(&crate::must_ok(read_record(&code), "decoded TLS export"));
+        }
+
+        let isa = Isa { arch: Arch::Arm64, os: Os::Windows, lse: false };
+        let mut declared = super::Covariant::new(super::CapVec::new(), alloc);
+        let (entry, _) = crate::must_ok(super::make_body_entry_with_vtables(
+            super::CodeBody::Lir(func.verified()), &names, &mut [],
+            Routines::NONE, &mut declared, &super::ReadList::empty(alloc),
+            &[], isa, true, alloc,
+        ), "cached hosted TLS record");
+        let view = crate::must_ok(EntryView::read(entry.as_slice()), "decoded hosted TLS entry").record;
+        let has = |space, symbol| (0..view.targets()).any(|i| {
+            let target = view.target(i);
+            target.space == space && target.symbol == symbol
+        });
+        assert!(has(Space::Tls, tls_symbol(item)));
+        assert!(has(Space::Static, blaze_code::tls::windows_hosted_descriptor()));
+        assert!(!has(Space::Static, blaze_code::tls::windows_descriptor()));
+        assert!(!has(Space::Func, tls_getter_symbol()));
+    }
+
+    #[test]
     fn aarch64_vector_predicate_select_uses_the_direct_selector() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut builder = Builder::new_in(64, alloc);

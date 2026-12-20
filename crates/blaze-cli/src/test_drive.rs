@@ -131,6 +131,8 @@ pub(crate) const TEMPS: &str = TEMPS_PATH.as_str();
 #[derive(Clone, Copy)]
 enum Ignore {
     SpeculativeRetry,
+    /// The home lookup error is reported to the caller in `OneError::HomeEnvironment`.
+    HomeEnvironment,
     /// The guard has no return channel. The event and stderr report the failure.
     CleanupReported,
     /// A refusal met after the run had already stopped with its own error ([`stopped`]).
@@ -149,6 +151,7 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SpeculativeRetry => "speculative-retry: demand can retry failed speculative verification or publication",
+            Ignore::HomeEnvironment => "home-environment: the test drive error retains the full home lookup diagnostic",
             Ignore::CleanupReported => "cleanup-reported: the guard reported the failed code flush during cleanup",
             Ignore::AfterStop => "after-stop: the run already stopped and its own error is the one returned; saying the stop, its summary or saving verified binary pairs failed after it",
             Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",

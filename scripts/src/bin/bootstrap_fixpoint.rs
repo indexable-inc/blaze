@@ -1576,14 +1576,49 @@ impl Stage {
         if let Some(target) = &ask.target {
             cmd.arg("--target").arg(target);
         }
-        let label = path_arg(&self.out)?;
-        let stats = watch::run_with_stall_watchdog(
-            &label, &mut cmd, &self.home, &self.log, ask.timeout, Duration::from_secs(30),
-        ).map_err(|error| error.to_string())?;
-        if !stats.success {
-            return Err(log_error(&self.log, "verification build failed"));
+        #[cfg(not(windows))]
+        {
+            let label = path_arg(&self.out)?;
+            let stats = watch::run_with_stall_watchdog(
+                &label, &mut cmd, &self.home, &self.log, ask.timeout, Duration::from_secs(30),
+            ).map_err(|error| error.to_string())?;
+            if !stats.success {
+                return Err(log_error(&self.log, "verification build failed"));
+            }
         }
-        let binary = self.out.join(&ask.bin);
+        #[cfg(windows)]
+        {
+            // The process-group watchdog requires Unix. Use the logged child
+            // runner and seed only the verified shelf in each fresh home.
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+                .ok_or("USERPROFILE or HOME must be set")?;
+            let path = std::env::var_os("PATH").filter(|p| !p.is_empty()).ok_or("PATH must be set")?;
+            let system = std::env::var_os("SystemRoot").ok_or("SystemRoot must be set")?;
+            let source = match std::env::var_os(blaze_paths::env_vars::BLAZE_HOME).filter(|v| !v.is_empty()) {
+                Some(base) => PathBuf::from(base).join(blaze_paths::home::names::TOOLCHAIN),
+                None => Path::new(&home).join(blaze_paths::home::TOOLCHAIN),
+            };
+            let dest = self.home.join(blaze_paths::home::names::TOOLCHAIN);
+            if !pinned_toolchain::seed_pinned_toolchain_shelf(tree, &source, &dest)? {
+                return Err(format!("missing or invalid pinned Blaze toolchain in {}", source.display()));
+            }
+            cmd.args(["--offline", "--workers", "1"]);
+            let mut argv = vec![path_arg(compiler)?];
+            for arg in cmd.get_args() {
+                argv.push(arg.to_str().ok_or("non-UTF-8 build argument")?.to_owned());
+            }
+            let env = [
+                ("SystemRoot", system.as_os_str()), ("USERPROFILE", home.as_os_str()),
+                ("TEMP", self.home.as_os_str()), ("TMP", self.home.as_os_str()),
+                ("HOME", home.as_os_str()), ("PATH", path.as_os_str()),
+                ("TERM", OsStr::new("dumb")), ("LANG", OsStr::new("C.UTF-8")),
+                (blaze_paths::env_vars::BLAZE_HOME, self.home.as_os_str()),
+            ];
+            let ended = child::run_logged(&argv, tree, &env, &self.log, ask.timeout)
+                .map_err(|why| log_error(&self.log, &why))?;
+            expect_exit(ended, 0, &self.log)?;
+        }
+        let binary = self.out.join(executable(&ask.bin));
         if !path_result(&binary, binary.symlink_metadata())?.is_file() {
             return Err(format!("{} is not a regular build artifact", binary.display()));
         }

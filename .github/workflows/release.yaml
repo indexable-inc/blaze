@@ -44,7 +44,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 240
+    timeout-minutes: 360
     outputs:
       library: ${{ steps.library.outputs.digest }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -97,6 +97,14 @@ jobs:
         env:
           BLAZE_RELEASE: ${{ steps.meta.outputs.version }}
         run: bash .github/scripts/release-build.sh build
+      # This compiler is a build input, outside the signed blaze-* inventory.
+      - name: Share the Windows ARM64 compiler built by the new Linux CLI
+        if: env.RELEASE_WINDOWS_ARM64 == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-arm64-bootstrap
+          path: target/bootstrap/stage1/blaze-bootstrap.exe
+          if-no-files-found: error
       - id: library
         run: |
           set -euo pipefail
@@ -161,32 +169,9 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  # Standalone host tools stay outside the signed blaze-* CLI inventory.
-  windows-arm64-bootstrap:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-    permissions:
-      contents: read
-    runs-on: windows-11-arm
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build and verify the native Windows ARM64 bootstrap
-        shell: bash
-        run: bash .github/scripts/windows-arm64-bootstrap.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-arm64-bootstrap
-          path: |
-            target/bootstrap/stage0/mblaze.exe
-            target/bootstrap/stage1/blaze-bootstrap.exe
-            target/bootstrap/bootstrap_chain.bzhc01
-          if-no-files-found: error
-
-  # Let the Linux release and Windows bootstrap builds run in parallel.
   smoke-windows-arm64:
-    needs: [build, windows-arm64-bootstrap]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    needs: [build]
     permissions:
       contents: read
     runs-on: windows-11-arm
@@ -198,7 +183,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-arm64-bootstrap
-          path: target/bootstrap
+          path: target/bootstrap/stage1
+      - name: Verify the native Windows ARM64 bootstrap
+        shell: bash
+        run: bash .github/scripts/windows-arm64-bootstrap.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-arm64-sysroot

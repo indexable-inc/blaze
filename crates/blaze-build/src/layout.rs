@@ -2208,7 +2208,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// `of`'s work stack: lays out the top of `todo` until it is empty, or stops at a refusal
     /// with the types being laid out still on it.
     fn of_stack(&mut self, todo: &mut CapVec<(PTy, Option<(usize, usize, bool)>)>, cx: &mut LayoutCx<'_, '_>) -> Result<(), LayoutError> {
-        let mut parts = guard(CapVec::new(), cx.scratch);
+        let mut parts = guard(CapVec::<PTy>::new(), cx.scratch);
         while let Some(frame) = todo.last_mut() {
             let (t, cursor) = *frame;
             let err = |why| LayoutError { ty: t, why };

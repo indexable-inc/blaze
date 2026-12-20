@@ -4930,7 +4930,16 @@ fn check_and_open<R>(
 ) -> Result<R, CliError> {
     let request = request_frame()?;
     edge(cx, fs, env, net, host, out, err, phases, heap, flags, None, &request, |edge, phases| {
-        let Edge { cx, root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, .. } = edge;
+        let Edge { cx, root, opts, mut shown, err, caps, shown_root, frame, mut place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, .. } = edge;
+        // Validate the active profile before any cached graph can bypass the
+        // manifest read. Keep these exact settings for both cfg and emission.
+        if crate::engine_start::defaults_to_abort(place.target)
+            && let OpenMode::Start { scope, .. } = mode
+            && let Some(profile) = scope.program_profile()
+        {
+            let manifest = crate::units::active_root_manifest(frame);
+            place.program_profile = Some(crate::engine_start::profile_settings(cx, root, manifest, profile, Some(place.target), frame)?);
+        }
         let mut fixes_applied: u32 = 0;
         let mut files_fixed: u32 = 0;
         // One store open shared across pre-check warm selection, `check_live`, and `Standing`

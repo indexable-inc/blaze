@@ -377,7 +377,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     // Only 1 and 2 may share. Caller 3 takes the address of 0 and calls 2.
     // Other identities escape via static/vtable (4, 5), export (6), entry (7, 9)
     // or a relocation in the caller's own constant (8).
-    for i in 0..9u32 {
+    for i in 0..10u32 {
         let symbol = Symbol([crate::must_ok(u8::try_from(i), "symbol byte"); 32]);
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let params = [Param::of(Ty::PTR)];
@@ -413,7 +413,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     }
     let mut statics = Buffer::new_in(alloc);
     for (space, index) in [(Space::Static, 4usize), (Space::Vtable, 5usize)] {
-        let symbol = Symbol([crate::must_ok(u8::try_from(index), "symbol byte") + 5; 32]);
+        let symbol = Symbol([crate::must_ok(u8::try_from(index), "symbol byte") + 6; 32]);
         let item = ItemKey(crate::must_ok(u128::try_from(index), "item key"));
         let target = Target { space: Space::Func, symbol: functions[index].symbol };
         let word = DataWord { at: 0, target: Some(target), addend: 0 };
@@ -437,9 +437,8 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         files: Buffer::new_in(alloc), items,
         descriptor: Symbol([11; 32]), getter: Symbol([12; 32]),
     };
-    with alloc = alloc {
-        crate::must_some(runtime.plan_shapes(TargetSpec::LinuxX86_64), "plan function shapes");
-    }
+    let pinned = with alloc = alloc { crate::must_some(runtime.plan_shapes(TargetSpec::WindowsArm64, alloc), "plan function shapes") };
+    assert_eq!(pinned.as_slice(), &[0u8, 4, 5, 7, 8, 9].map(|i| Symbol([i; 32])));
     assert_eq!(runtime.canonical(0), Some(0));
     assert_eq!(runtime.canonical(1), Some(1));
     assert_eq!(runtime.canonical(2), Some(1));
@@ -447,10 +446,10 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         assert_eq!(runtime.canonical(index), Some(index));
     }
     let stats = runtime.shapes.stats();
-    assert_eq!((stats.nominal_instances, stats.canonical_shapes), (9, 8));
-    assert_eq!((stats.address_taken, stats.externally_visible), (4, 2));
-    assert_eq!(stats.ineligible, 7);
-    assert_eq!(stats.dedup_ratio(), 1.0 / 9.0);
+    assert_eq!((stats.nominal_instances, stats.canonical_shapes), (10, 9));
+    assert_eq!((stats.address_taken, stats.externally_visible), (4, 3));
+    assert_eq!(stats.ineligible, 8);
+    assert_eq!(stats.dedup_ratio(), 1.0 / 10.0);
     let deps = crate::must_some(view.fn_emit_view(WorldFnId(3)), "function emission row").air_deps;
     let names = BootstrapNames {
         refs: (&program.functions[3], deps), imports: &[], runtime: &runtime,
@@ -1212,10 +1211,14 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
         view: &view, program: &program, files: Buffer::new_in(alloc), items,
         descriptor: Symbol([3; 32]), getter: Symbol([4; 32]),
     };
-    with alloc = alloc {
-        crate::must_some(runtime.plan_shapes(TargetSpec::LinuxArm64), "plan function shapes");
-    }
     let caller = &program.functions[0];
+    let target = if sourced { TargetSpec::WindowsArm64 } else { TargetSpec::LinuxArm64 };
+    let pinned = with alloc = alloc { crate::must_some(runtime.plan_shapes(target, alloc), "plan function shapes") };
+    if sourced {
+        assert_eq!(pinned.as_slice(), &[caller.symbol]);
+    } else {
+        assert!(pinned.is_empty());
+    }
     let row = crate::must_some(view.fn_emit_view(WorldFnId(0)), "function emission row");
     assert_eq!(emission_tier(caller.func.view().head.attrs), Tier::Optimized);
     let (result, traps) = crate::must_ok(inline_mid(caller, &runtime, arena.bump()), "inline wrapper");
@@ -1497,7 +1500,7 @@ mod cache_tests {
     struct MemoryCache(SpinMutex<Entry, Spin>);
 
     impl FnCodeCache for MemoryCache {
-        fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+        fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<(Buffer<'a, u8>, usize)> {
             let mut entry = crate::must_some(self.0.try_lock(), "lock test cache");
             let hit = (0..2).find_map(|i| {
                 decode_cache_entry(key, &entry.frames[i][..entry.lengths[i]], alloc)
@@ -1570,16 +1573,18 @@ mod cache_tests {
             view: &view, program: &program, files: Buffer::new_in(alloc), items,
             descriptor: target_tls_descriptor(target), getter: tls_getter(),
         };
-        let target = TargetSpec::LinuxArm64;
-        with alloc = alloc {
-            crate::must_some(runtime.plan_shapes(target), "plan function shapes");
+        let pinned = with alloc = alloc { crate::must_some(runtime.plan_shapes(target, alloc), "plan function shapes") };
+        if target == TargetSpec::WindowsArm64 {
+            assert_eq!(pinned.as_slice(), &[symbol]);
+        } else {
+            assert!(pinned.is_empty());
         }
-        let (bytes, tier) = crate::must_ok(
+        let (bytes, tier, code_len) = crate::must_ok(
             emit_one(&runtime, 0, target, arena.bump(), out, cache),
             "emit caller",
         );
         assert_eq!(tier, Tier::Optimized);
-        assert_eq!(code_len, read(bytes.as_slice()).unwrap().code().len());
+        assert_eq!(code_len, crate::must_ok(read(bytes.as_slice()), "read function record").code().len());
         bytes
     }
 
@@ -1674,12 +1679,13 @@ mod cache_tests {
         b.ret(&[]);
         let f = crate::must_ok(b.finish_verified(), "verify LIR body");
         let names = TlsNames(&[]);
-        let (bytes, kind) = crate::must_ok(encode_function(
+        let (bytes, kind, code_len) = crate::must_ok(encode_function(
             f.verified(), &names, &names, Tier::Fast, &[], "loop", TargetSpec::LinuxArm64,
             None, |_, _| panic!("loop has no source positions"), alloc, alloc,
         ), "encode loop");
         assert_eq!(kind, LazyEmitKind::FastEmit);
-        assert!(!crate::must_ok(read(bytes.as_slice()), "read function record").code().is_empty());
+        assert_eq!(code_len, crate::must_ok(read(bytes.as_slice()), "read function record").code().len());
+        assert_ne!(code_len, 0);
     }
 
     #[test]
@@ -1764,7 +1770,7 @@ mod cache_tests {
         for i in 0..a.unwind_rows() {
             assert_eq!(a.unwind_row(i), b.unwind_row(i));
         }
-        let edited = emit(3, Some(&cache), alloc);
+        let edited = emit(target, 3, Some(&cache), alloc);
         assert_ne!(a.code(), crate::must_ok(read(edited.as_slice()), "read function record").code());
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 2, stores: 2, corrupt: 0 });
 
@@ -1786,8 +1792,9 @@ mod cache_tests {
             encode_cache_entry(&key, record.as_slice(), alloc),
             "encode cache frame",
         );
-        let decoded = crate::must_some(decode_cache_entry(&key, &frame, alloc), "decode cache frame");
+        let (decoded, code_len) = crate::must_some(decode_cache_entry(&key, &frame, alloc), "decode cache frame");
         assert_eq!(decoded.as_slice(), record.as_slice());
+        assert_eq!(code_len, crate::must_ok(read(record.as_slice()), "read function record").code().len());
         let other = FnCacheKey([8; 32]);
         assert!(decode_cache_entry(&other, &frame, alloc).is_none());
         frame[8..40].copy_from_slice(&other.0);

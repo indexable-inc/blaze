@@ -1615,8 +1615,7 @@ fn native_layouts(isa: Isa, alloc: Alloc<'_>) -> Layouts<Alloc<'_>> {
     Layouts::with_target_layout_in(native_target(isa), alloc)
 }
 
-/// The machine the code is emitted for. Every Apple M-series core implements FEAT_LSE
-/// (Armv8.1); the code runs in this process, so its system is this one's.
+/// In-process code uses the host ABI. The Windows ARM64 baseline does not require FEAT_LSE.
 fn isa() -> Isa {
     let arch = match blaze_sys::host::ARCH {
         blaze_sys::host::HostArch::X86_64 => blaze_emit::Arch::X86_64,

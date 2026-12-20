@@ -515,6 +515,10 @@ pub(crate) fn run<A: Allocator>(
     let sig = view.sig(SigId(view.head.sig));
     let is_naked = (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0;
     let is_variadic = sig_rec.bits & SigRec::VARIADIC != 0;
+    let windows_variadic = isa.os == crate::Os::Windows && is_variadic;
+    if is_naked && windows_variadic {
+        return Err(EmitError::Signature { why: "a naked Windows ARM64 variadic definition" });
+    }
     let entry_carry = if is_naked {
         false
     } else {
@@ -786,9 +790,12 @@ fn check_sig(view: View<'_>, isa: Isa, sig: Sig<'_>) -> Result<bool, &'static st
     }
     let params = sig.params;
     let rets = sig.register_returns(carry);
-    // A variadic signature's `params` are its declared ones, checked below as any; a call's
-    // values past them are placed by pass/variadic.rs; a variadic definition is refused in
-    // `emit` (`variadic::VARIADIC_DEFINITION`).
+    let variadic = sig.bits & SigRec::VARIADIC != 0;
+    if isa.os == crate::Os::Windows && variadic && params.iter().any(|p| {
+        ParamKind::from_byte(p.kind) == Some(ParamKind::Byval) || matches!(Ty(p.ty), Ty::F16 | Ty::F128)
+    }) {
+        return Err("a Windows ARM64 variadic signature with byval, f16 or f128 parameters");
+    }
     let srets = params.iter().filter(|it| ParamKind::from_byte(it.kind) == Some(ParamKind::Sret)).count();
     if srets > 1 {
         return Err("more than one `sret` parameter");

@@ -3154,7 +3154,7 @@ impl<'id> TextEmitPlan<'id> {
             .map_err(|cause| ExportError::Integer { cause, what: "overflow arena size", len: self.overflow_len })?;
         for_each_job(runner, len.div_ceil(TEXT_SLAB_BYTES), |job| {
             let start = job * TEXT_SLAB_BYTES;
-            let mut slab = [0; TEXT_SLAB_BYTES];
+            let mut slab = [0u8; TEXT_SLAB_BYTES];
             let bytes = slab.get_mut(..TEXT_SLAB_BYTES.min(len - start)).ok_or(ExportError::IncompleteWorker { what: "overflow slab" })?;
             fill_trap_chunk(bytes, start, self.is_x86_64);
             writer.write_slice_at(text_at + (self.overflow_at - self.text_at) + usize_to_u64(start), bytes)
@@ -7002,6 +7002,97 @@ mod bolt_tests {
         }
         declare(&mut r, &BasicDeclares)?;
         Ok((name, encoded(&seal(r)?, alloc)))
+    }
+
+    #[test]
+    fn windows_arm64_tls_template_preserves_alignment_indices_and_rebases() -> TestResult {
+        use crate::input::{Data, DataPlace, DataWord, Platform};
+        use super::{FixTo, InitPlan, TlsPlan};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let (_, code) = with alloc = alloc { make_fn("entry", 1, &[], &[], &[], false, 0)? };
+        let entry = sym("entry");
+        let members = [Member { symbol: entry, record: read_v2(code.as_slice())?, tier: Some(Tier::Fast) }];
+        let descriptor = blaze_code::tls::windows_descriptor();
+        let tls = Some(TlsPlan { descriptor, initial_root: 0 });
+        let init = InitPlan { platform: Platform::WindowsArm64, ..InitPlan::default() };
+        let zero = Data {
+            target: Target { space: Space::Tls, symbol: Symbol([1; 32]) },
+            bytes: &[], align: 1, words: &[], outside: &[], place: DataPlace::Zeroed { len: 3 },
+        };
+        let words = [DataWord { at: 0, target: Some(func("entry")), addend: 0 }];
+        let value = Data {
+            target: Target { space: Space::Tls, symbol: Symbol([2; 32]) },
+            bytes: &[0, 0, 0, 0, 0, 0, 0, 0, 42], align: 16, words: &words, outside: &[], place: DataPlace::Writable,
+        };
+        let data = [value, zero];
+        let laid = with alloc = alloc {
+            super::lay_out_with_tls_par(
+                &members, &data, entry, None, crate::pe::plan_for(), 0, tls, init,
+                false, &super::SequentialExportRunner, &mut super::ExportLinkTimes::default(),
+            )?
+        };
+        let rebase = |at| -> TestResult<u64> {
+            match laid.fixups.iter().find(|f| f.at == at).ok_or("missing TLS fixup")?.to {
+                FixTo::Rebase { target } => Ok(target),
+                FixTo::Bind { .. } => Err("expected an image-relative pointer".into()),
+            }
+        };
+        let key = laid.data_home(Target { space: Space::Static, symbol: descriptor }).ok_or("missing TLS descriptor")?;
+        let directory = key + 16;
+        let start = rebase(directory)?;
+        let end = rebase(directory + 8)?;
+        assert_eq!(rebase(directory + 16)?, key);
+        let dir = usize::try_from(directory - laid.data_at)?;
+        assert_eq!(&laid.data[dir + 24..dir + 36], &[0; 12]);
+        assert_eq!(&laid.data[dir + 36..dir + 40], &0x0050_0000u32.to_le_bytes());
+        assert_eq!(start % 16, 0);
+        assert_eq!(end - start, 25);
+        assert_eq!(rebase(start + 16)?, laid.entry);
+        let rows = usize::try_from(rebase(key + 8)? - laid.const_at)?;
+        assert_eq!(&laid.konst[rows..rows + 8], &0u64.to_le_bytes());
+        assert_eq!(&laid.konst[rows + 8..rows + 16], &16u64.to_le_bytes());
+        let offset = usize::try_from(start - laid.data_at)?;
+        assert_eq!(&laid.data[offset..offset + 16], &[0; 16]);
+        assert_eq!(laid.data[offset + 24], 42);
+        with alloc = alloc { laid.free(); }
+
+        let aligned = [Data { align: 8192, ..value }, zero];
+        let laid = with alloc = alloc {
+            super::lay_out_with_tls_par(
+                &members, &aligned, entry, None, crate::pe::plan_for(), 0, tls, init,
+                false, &super::SequentialExportRunner, &mut super::ExportLinkTimes::default(),
+            )?
+        };
+        let key = laid.data_home(Target { space: Space::Static, symbol: descriptor }).ok_or("missing TLS descriptor")?;
+        let dir = usize::try_from(key + 16 - laid.data_at)?;
+        assert_eq!(&laid.data[dir + 36..dir + 40], &0x00e0_0000u32.to_le_bytes());
+        let start = match laid.fixups.iter().find(|f| f.at == key + 16).ok_or("missing TLS template")?.to {
+            FixTo::Rebase { target } => target,
+            FixTo::Bind { .. } => panic!("expected a rebased template"),
+        };
+        assert_eq!(start % 8192, 0);
+        assert!(laid.fixups.iter().any(|f| f.at == start + 8192));
+        let offset = usize::try_from(start - laid.data_at)?;
+        assert_eq!(laid.data[offset + 8192 + 8], 42);
+        with alloc = alloc { laid.free(); }
+
+        let invalid = [Data { align: 16384, ..value }];
+        let result = with alloc = alloc {
+            super::lay_out_with_tls_par(
+                &members, &invalid, entry, None, crate::pe::plan_for(), 0, tls, init,
+                false, &super::SequentialExportRunner, &mut super::ExportLinkTimes::default(),
+            )
+        };
+        match result {
+            Err(super::ExportError::DataAlign { align: 16384, .. }) => {}
+            Err(error) => panic!("unexpected Windows TLS error {error}"),
+            Ok(laid) => {
+                with alloc = alloc { laid.free(); }
+                panic!("accepted Windows TLS alignment greater than 8192");
+            }
+        }
+        Ok(())
     }
 
     type SynthGraph<'a> = [(&'static str, RecordBytes<'a>); 20];

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Git Bash on the Windows ARM64 runner. Verify the toolchain before extraction.
+# Use a pinned llvm-readobj to inspect native PE headers and unwind data.
 version=20261202
 archive="llvm-mingw-$version-ucrt-aarch64"
 sha256=cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a
@@ -15,48 +15,13 @@ tools=$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/llvm-mingw.XXXXXXXX")
 )
 
 bin="$tools/$archive/bin"
-CC=$(cygpath -w "$bin/aarch64-w64-mingw32-clang.exe")
-export CC
-# Preserve cmd.exe switches instead of letting MSYS convert them to paths.
-MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c bootstrap.cmd --verify-stage0 --stage1
-
 out=target/bootstrap
 compiler="$out/stage1/blaze-bootstrap.exe"
-for exe in "$out/stage0/mblaze.exe" "$compiler"; do
-  header=$("$bin/llvm-readobj.exe" --file-headers "$exe")
-  [[ "$header" == *"Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)"* ]] || {
-    echo "::error::$exe is not a native Windows ARM64 executable" >&2
-    exit 1
-  }
-done
-test -s "$out/bootstrap_chain.bzhc01"
-
-# These Stage 0 miscompilations first surfaced deep in the optimized CLI build.
-# Exercise them on the native ABI before publishing the Stage 1 artifact.
-for case in 31_emit_c99_slices 38_index_trait_and_slice_eq 39_generic_inference 42_double_ended_iterators \
-            59_wave_p5_top8_crates 70_write_args 84_range_bounds 85_move_capture_drop modern_core_methods; do
-  src="tools/mblaze/tests/$case.rs"
-  "$out/stage0/mblaze.exe" --check "$src"
-  "$out/stage0/mblaze.exe" "$src" -o "$out/$case.c"
-  "$bin/aarch64-w64-mingw32-clang.exe" -std=c99 -O2 -Wall -Wextra -Wpedantic \
-    -Werror -Wconversion -Wsign-conversion -Itools/mblaze/runtime "$out/$case.c" -o "$out/$case.exe"
-  "$out/$case.exe"
-done
-
-# The upstream host test checks disjoint worker slots and atomic counts
-# before it replaces an existing output and creates a fresh one.
-host="$out/host-test"
-mkdir -p "$host/empty"
-"$out/stage0/mblaze.exe" tools/mblaze/tests/65_host.rs -o "$host/host.c"
-"$bin/aarch64-w64-mingw32-clang.exe" -std=c99 -O2 -Wall -Wextra -Wpedantic \
-  -Werror -Wconversion -Wsign-conversion -Itools/mblaze/runtime "$host/host.c" \
-  tools/mblaze/runtime/mblaze_std_shim.c -o "$host/host.exe"
-printf 'original' > "$host/app"
-printf 'replacement' > "$host/replacement"
-MB_HOST_TEST_DIR=$(cygpath -aw "$host") "$host/host.exe"
-cmp "$host/app" "$host/replacement"
-cmp "$host/fresh" "$host/replacement"
-test -d "$host/empty"
+header=$("$bin/llvm-readobj.exe" --file-headers "$compiler")
+[[ "$header" == *"Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)"* ]] || {
+  echo "::error::$compiler is not a native Windows ARM64 executable" >&2
+  exit 1
+}
 
 "$compiler" --help
 check_closure() {

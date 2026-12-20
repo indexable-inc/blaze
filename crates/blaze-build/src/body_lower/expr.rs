@@ -40,7 +40,7 @@ pub(super) fn scalar_record_bits(
         return Ok(None);
     }
     record.check_for_ptr_size(ptr_bytes.bytes_u64()).map_err(|error| malformed(error.reason()))?;
-    let mut word = [0; 16];
+    let mut word = [0u8; 16];
     word.get_mut(..width_bytes).ok_or(malformed("a scalar constant wider than u128"))?
         .copy_from_slice(root.bytes);
     Ok(Some(u128::from_le_bytes(word)))

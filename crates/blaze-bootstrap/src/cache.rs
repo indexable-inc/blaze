@@ -333,7 +333,9 @@ mod tests {
             encode_cache_entry(&original, bytes.as_slice(), alloc),
             "encode cache entry",
         );
-        assert!(decode_cache_entry(&original, &frame, alloc).is_some());
+        let (hit, code_bytes) = crate::must_some(decode_cache_entry(&original, &frame, alloc), "decode cache frame");
+        assert_eq!(hit.as_slice(), bytes.as_slice());
+        assert_eq!(code_bytes, 1);
         for changed in [
             key("blaze-bootstrap-codegen-v2", target, tier, symbol, b"a", 1, 1, trap),
             key(version, TargetSpec::LinuxArm64, tier, symbol, b"a", 1, 1, trap),

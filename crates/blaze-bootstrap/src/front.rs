@@ -2276,9 +2276,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
     ) -> Result<Self, BootstrapError<'n>> {
         let mut locations = crate::scope::BodyLocations::new(names);
         let (linked, code_crates) = linked_crates(
-            names, &mut locations, crates, sources, extra_envs, bin_krate, bump.alloc(),
+            names, &mut locations, crates, sources, extra_envs, bin_krate, alloc,
         )?;
-        Self::from_linked(names, bin_krate, sources, extra_envs, bump, locations, &linked, code_crates)
+        Self::from_linked(names, bin_krate, sources, extra_envs, bump, alloc, locations, &linked, code_crates)
     }
 
     fn from_linked(
@@ -2287,11 +2287,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         sources: &'s dyn SourceTexts<'n>,
         extra_envs: &'s ExtraCrateEnvs<'n>,
         bump: Bump<'n>,
+        alloc: Alloc<'n>,
         mut locations: crate::scope::BodyLocations<'n>,
         linked: &[bool],
         code_crates: Buffer<'n, CodeCrate<'n>>,
     ) -> Result<Self, BootstrapError<'n>> {
-        let alloc = bump.alloc();
         let sysroot = names.graph().sysroot();
         let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(4096) });
         let mut raw_dylibs = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
@@ -4197,7 +4197,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 let krate = self.names.krate(info.krate);
                 let path = blaze_scope::task::parse_path_marked(text, krate.key, &|_| mark, self.alloc)
                     .ok_or_else(invalid)?;
-                let written = Written { kind: path.kind, segments: &path.segments };
+                let written = Written { kind: path.kind, segments: path.segments.as_slice() };
                 let found = self.names.path(info.module, Namespace::Types, written, self.alloc)
                     .map_err(|_| invalid())?;
                 let key = to_tc_key(found.whole(path.segments.len()).ok_or_else(invalid)?.key);
@@ -4337,6 +4337,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         preds.extend_from_slice(parent_preds);
 
         scope.signature_owner = Some(tc_key);
+        scope.signature_block = self.enclosing_blocks.get(&tc_key).copied();
         let (inputs, using_params, self_param, receiver, using_caps, fn_ptr_effects, output) = {
             let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key)?);
             collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc)

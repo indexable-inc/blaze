@@ -13624,7 +13624,9 @@ pub(super) fn insert_prologue_epilogue<'a>(
     // the canonical ARM64 compact-unwind frame:
     // `stp x29, x30, [sp, #-16]!`; `add x29, sp, #0`; `stp x(20+2k), x(19+2k), [sp, #-16]!`;
     // `stp d(9+2k), d(8+2k), [sp, #-16]!`; `sub sp, sp, #local_and_cold_bytes`.
-    let (layout, local_bytes, saved) = if has_calls || fp_anchored_sp || has_osr_loops {
+    // On Windows even a leaf that moves SP must have a frame describable in .xdata.
+    let windows_frame = windows && (saved_base != 0 || saved_gpr_mask != 0 || saved_fp_mask != 0);
+    let (layout, local_bytes, saved) = if has_calls || fp_anchored_sp || has_osr_loops || windows_frame {
         if has_dyn_alloca {
             saved_gpr_mask |= 1u32 << 28;
         }
@@ -14815,7 +14817,7 @@ mod tests {
         let machine = crate::opt::portable_machine(isa);
         assert_eq!(machine.os, Os::Windows);
         assert_eq!(machine.features, 0);
-        assert_eq!(super::to_pass_os(machine.os), isa.os);
+        assert!(matches!(crate::opt::to_pass_os(machine), Ok(os) if os == isa.os));
         let mut walk = AbiWalk::new(machine.os, false);
         let mut next = |ty: Ty| {
             let param = ParamRec { ty: ty.0, kind: ParamKind::Value as u8, ..ParamRec::default() };

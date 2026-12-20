@@ -270,6 +270,9 @@ pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
         // Outlines retain body.owner but have a synthetic entry signature.
         cx.owner_sig = source_entry.then_some(sig);
+        // Closures, coroutine bodies and outlined helpers have their own Rust ABI
+        // even when the enclosing function cannot unwind.
+        cx.nounwind = source_entry && adts.nounwind(body.owner) == Some(true);
         #[cfg(test)]
         crate::lowering_counts::visit();
         cx.function(exec, sig)?;

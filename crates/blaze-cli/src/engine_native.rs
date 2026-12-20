@@ -904,6 +904,7 @@ enum NativePlan {
 fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
     cx: &Cx,
     standing: &'task mut Standing<'r, 'm>,
+    plan: NativePlan,
     closure: &[CrateAt],
     watch: &dyn blaze_screen::Watch,
     scratch: &'s Frame,
@@ -920,17 +921,18 @@ fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
             .darwin_sysroot_env
             .map_or(false, |v| !v.trim_end_matches('/').is_empty());
     // The returned SDK lives for the command. Only the C tasks borrow the digest cache.
-    let sdk: Option<blaze_apple_sdk::Sdk<'r>> = match platform {
-        Platform::MacosArm64 => Some(standing.resolve_sdk(cx).map_err(|why| NativeError::Sdk {
+    let sdk: Option<blaze_apple_sdk::Sdk<'r>> = match plan {
+        NativePlan::Image(Platform::MacosArm64) => Some(standing.resolve_sdk(cx).map_err(|why| NativeError::Sdk {
             words: held(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str(), &standing.native),
         })?),
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
+        NativePlan::Image(Platform::LinuxArm64 | Platform::LinuxX86_64) | NativePlan::Arm64Pe => None,
     };
-    let target_sdk: crate::native_runner_c::TargetSdk<'task> = match sdk {
-        Some(sdk) if use_pinned_darwin => crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree),
-        Some(sdk) => crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree),
-        None if target.is_host() => crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver()),
-        None => crate::native_runner_c::TargetSdk::PinnedCross { env_override: standing.place.target_sysroot_env },
+    let target_sdk: Option<crate::native_runner_c::TargetSdk<'task>> = match sdk {
+        None if matches!(plan, NativePlan::Arm64Pe) => None,
+        Some(sdk) if use_pinned_darwin => Some(crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree)),
+        Some(sdk) => Some(crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree)),
+        None if target.is_host() => Some(crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver())),
+        None => Some(crate::native_runner_c::TargetSdk::PinnedCross { env_override: standing.place.target_sysroot_env }),
     };
     // Disjoint fields: the ask and the readers are shared, the store is the one mutable borrow.
     let (ask, names, graph) = (&standing.native, standing.names, standing.graph);

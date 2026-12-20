@@ -607,7 +607,7 @@ impl Cnf {
             return Ok(());
         }
         {
-            let mut alo = scratch(alloc);
+            let mut alo = scratch::<Lit>(alloc);
             alo.values_mut().try_extend_from_iter(vars.iter().copied().map(Lit::pos))?;
             self.add_owned_clause(alo.values_mut())?;
         }
@@ -1241,10 +1241,10 @@ using alloc: Alloc<'_>
 {
     // 1. Collect canonical sorted deduplicated atom universe from all inputs and branches.
     let plan = {
-        let mut universe = Elements(CapVec::new(), alloc);
+        let mut universe = Elements(CapVec::<OwnedCfgAtom>::new(), alloc);
         {
-            let mut raw = Elements(CapVec::new(), alloc);
-            let mut order = scratch(alloc);
+            let mut raw = Elements(CapVec::<Option<OwnedCfgAtom>>::new(), alloc);
+            let mut order = scratch::<usize>(alloc);
             collect_universe(atoms, constraints, &mut universe.0, &mut raw.0, order.values_mut())?;
         }
         plan_universe(atoms, constraints, fuel, &universe.0)?

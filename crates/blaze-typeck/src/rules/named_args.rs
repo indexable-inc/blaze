@@ -430,7 +430,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let opt_outs = self.reads.fn_param_positional_opt_out(site.callee)?
                 .and_then(|flags| flags.get(offset..)).unwrap_or(&[]);
             // Symmetry depends on the full declaration, including omitted defaults.
-            let mut types = crate::scratch_vec(self.alloc);
+            let mut types = crate::scratch_vec::<Option<Ty>>(self.alloc);
             for index in (0..input_len).take(fixed) {
                 let input = self.ty.list_get(site.inputs, index);
                 let ty = self.ty.resolve(input)?;
@@ -439,7 +439,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 with alloc = self.alloc { types.try_push(eligible.then_some(ty)) }
                     .map_err(|r| table_alloc(r.why))?;
             }
-            let mut specs = crate::scratch_vec(self.alloc);
+            let mut specs = crate::scratch_vec::<CallArgSpec>(self.alloc);
             let mut previous_end = 0;
             for &id in ids {
                 // Distinct insertion offsets alone cannot rule out overlapping
