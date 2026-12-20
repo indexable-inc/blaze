@@ -805,7 +805,7 @@ const Lower = struct {
                 if (c.strict) return error.SyscallForbiddenInSfi;
                 calls = true;
             },
-            .global_addr => return if (c.strict) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
+            .global_addr, .extern_addr => return if (c.strict) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
             .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => sandbox = true,
             else => {},
         };

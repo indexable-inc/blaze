@@ -405,7 +405,6 @@ test "3. Live MAP_JIT execution: grep-matcher ByteSet 256-bit stack bitset + mem
 
 test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SVC #0x80 write + exit 42" {
     const allocator = testing.allocator;
-    const io = testing.io;
 
     var mod: Module = .{};
     defer mod.deinit(allocator);
@@ -460,8 +459,14 @@ test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SV
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
 
-    const out_path = "/tmp/blaze_macho_live_test";
-    try macho.writeExecutableFile(allocator, io, out_path, &compiled, 0, "blaze_macho_live_test");
+    try verifySignedChild(&compiled, 0, "blaze_macho_live_test", "BLAZE_OK\n", 42);
+}
+
+fn verifySignedChild(compiled: *aarch64.CompiledModule, entry: ssa.FnId, comptime name: []const u8, stdout: []const u8, code: u8) !void {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const out_path = "/tmp/" ++ name;
+    try macho.writeExecutableFile(allocator, io, out_path, compiled, entry, name);
     defer std.Io.Dir.deleteFileAbsolute(io, out_path) catch {};
 
     // 1. Verify Apple `codesign --verify --strict` passes!
@@ -482,8 +487,8 @@ test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SV
     defer allocator.free(run_res.stdout);
     defer allocator.free(run_res.stderr);
 
-    try testing.expectEqualStrings("BLAZE_OK\n", run_res.stdout);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, run_res.term);
+    try testing.expectEqualStrings(stdout, run_res.stdout);
+    try testing.expectEqual(std.process.Child.Term{ .exited = code }, run_res.term);
 }
 
 // ============================================================================
@@ -808,4 +813,48 @@ test "MAP_JIT callTest catches nested indirect panic and resumes normal calls" {
     try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTest(3));
     try testing.expectEqual(jit.TestOutcome{ .panicked = 101 }, try arena.callTest(2));
     try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTest(3));
+}
+
+test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
+    const allocator = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(allocator);
+
+    var b = try SsaBuilder.init(allocator, "probe", &.{}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const sysconf = try b.externAddr(try mod.internExternSym(allocator, "sysconf"));
+    const limit = try b.callIndirect(sysconf, .u64, &.{try b.constU64(72)}); // _SC_HOST_NAME_MAX
+    const getpid = try b.externAddr(try mod.internExternSym(allocator, "getpid"));
+    const pid = try b.callIndirect(getpid, .u32, &.{});
+    const zero = try b.constU64(0);
+    const valid = try b.select(.u64, try b.cmp(.cmp_lt, zero, limit), try b.constU64(42), zero);
+    try b.ret(try b.select(.u64, try b.cmp(.cmp_lt, zero, pid), valid, zero));
+    const probe = try mod.addFunction(allocator, try b.finish());
+
+    // Only the child enters this wrapper. The JIT probe never writes to stdout.
+    var child = try SsaBuilder.init(allocator, "main", &.{}, .u64);
+    defer child.deinit();
+    const start = try child.createBlock();
+    child.switchToBlock(start);
+    try child.sealBlock(start);
+    const result = try child.call(probe, .u64, &.{});
+    const msg = "libSystem\n";
+    const ptr = try child.strPtr(try mod.addRodata(allocator, msg), msg.len);
+    _ = try child.syscall(4, &.{ try child.constU64(1), ptr, try child.constU64(msg.len) });
+    _ = try child.syscall(1, &.{result});
+    try child.ret(result);
+    const main = try mod.addFunction(allocator, try child.finish());
+
+    try opt.validateModule(allocator, &mod);
+    _ = try opt.optimizeModule(allocator, &mod);
+    try opt.validateModule(allocator, &mod);
+    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    defer compiled.deinit(allocator);
+    var arena = try jit.JitArena.load(allocator, &compiled);
+    defer arena.deinit();
+    try testing.expectEqual(@as(u64, 42), try arena.call0(probe));
+    try verifySignedChild(&compiled, main, "blaze_macho_libsystem", msg, 42);
 }

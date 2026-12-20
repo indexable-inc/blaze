@@ -203,6 +203,7 @@ pub const Workspace = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
+        graph.memory_root = true;
         try graph.register("", .{});
         try graph.resolve(&ws, gpa, opts);
         return ws;
@@ -294,7 +295,7 @@ pub const Workspace = struct {
         const ed_sym = try self.interner.intern(gpa, "2024");
 
         const root_file_id = try self.loadDiskFileAndMods(gpa, io, crate_id, root_path, true, 0, cfg_env);
-        try expandModuleTree(self, gpa, root_file_id, cfg_env);
+        try expandModuleTree(self, gpa, .{ .disk = io }, root_file_id, cfg_env);
         const tier = detectSysrootTier(&self.files.items(.ast)[root_file_id].summary);
         self.recordSysrootTier(tier);
 
@@ -320,6 +321,11 @@ pub const Workspace = struct {
         depth: u32,
         cfg_env: macro.CfgEnv,
     ) !FileId {
+        if (self.interner.lookup(file_path)) |sym| {
+            for (self.files.items(.path), self.files.items(.crate_id), 0..) |path, owner, idx| {
+                if (owner == crate_id and path.index() == sym.index()) return @intCast(idx);
+            }
+        }
         const raw_data = try readFileAnyPath(gpa, io, file_path);
         const expanded = macro.MacroEngine.expandSource(gpa, raw_data, &cfg_env, .{
             .io = io,
@@ -355,7 +361,13 @@ pub const Workspace = struct {
         });
         committed = true;
 
-        if (depth >= 16) return file_id;
+        try self.loadDiskChildren(gpa, io, file_id, is_crate_root, depth, cfg_env);
+        return file_id;
+    }
+
+    fn loadDiskChildren(self: *Workspace, gpa: Allocator, io: std.Io, file_id: FileId, is_crate_root: bool, depth: u32, cfg_env: macro.CfgEnv) anyerror!void {
+        if (depth >= 16) return;
+        const crate_id = self.files.items(.crate_id)[file_id];
 
         // Collect out-of-line `mod foo;` declarations (copy node indices first since `self.files` may grow).
         const PendingMod = struct {
@@ -378,6 +390,7 @@ pub const Workspace = struct {
                 if (f_ast.cfg_disabled_nodes.contains(node)) continue;
                 if (!self.include_tests and f_ast.cfg_test_nodes.contains(node)) continue;
                 if (tags[node] == .item_mod and rhss[node] == parser.null_node) {
+                    if (self.lookupModFile(file_id, node) != null) continue;
                     const kw_tok = toks[node];
                     const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
                     const mod_name = f_lexed.slice(f_src, name_tok);
@@ -388,6 +401,10 @@ pub const Workspace = struct {
             }
         }
 
+        if (pending.items.len == 0) return;
+        // Interning child paths may move the interner's backing bytes.
+        const file_path = try gpa.dupe(u8, self.interner.get(self.files.items(.path)[file_id]));
+        defer gpa.free(file_path);
         const parent_dir = std.fs.path.dirname(file_path) orelse ".";
         const base_name = std.fs.path.basename(file_path);
         const is_dir_root = is_crate_root or std.mem.eql(u8, base_name, "mod.rs");
@@ -402,8 +419,6 @@ pub const Workspace = struct {
             const child_fid = try self.loadDiskFileAndMods(gpa, io, crate_id, mod_path, false, depth + 1, cfg_env);
             try self.mod_files.put(gpa, (@as(u64, file_id) << 32) | @as(u64, pm.node), child_fid);
         }
-
-        return file_id;
     }
 
     const MemberMeta = struct { cfg: macro.CfgEnv, prefix: []const u8, crate_id: CrateId, lib_path: ?[]const u8 };
@@ -472,68 +487,12 @@ pub const Workspace = struct {
             slot.row = null;
         }
 
-        // Wire out-of-line `mod foo;` declarations across all files loaded in this workspace directory.
-        {
-            try ws.mod_files.ensureTotalCapacity(gpa, @intCast(batch.files.len));
-            for (batch.files, 0..) |input, fi_u| {
-                const rel = input.path;
-                const fid: FileId = @intCast(fi_u);
-                const f_ast = &ws.files.items(.ast)[fi_u];
-                const f_lexed = &ws.files.items(.lexed)[fi_u];
-                const f_src = ws.files.items(.src)[fi_u];
-                const tags = f_ast.nodes.items(.tag);
-                const toks = f_ast.nodes.items(.main_tok);
-                const rhss = f_ast.nodes.items(.rhs);
-                const tok_tags = f_lexed.tokens.items(.tag);
-
-                const base_name = std.fs.path.basename(rel);
-                const cid = ws.files.items(.crate_id)[fi_u];
-                const is_dir_root = (ws.crates.items(.root_file)[cid] == fid) or
-                    std.mem.eql(u8, base_name, "mod.rs") or
-                    std.mem.eql(u8, base_name, "lib.rs") or
-                    std.mem.eql(u8, base_name, "main.rs");
-                const stem = if (std.mem.endsWith(u8, base_name, ".rs")) base_name[0 .. base_name.len - 3] else base_name;
-
-                for (f_ast.rootItems()) |node| {
-                    if (tags[node] != .item_mod or rhss[node] != parser.null_node) continue;
-                    if (f_ast.cfg_disabled_nodes.contains(node)) continue;
-                    if (!ws.include_tests and f_ast.cfg_test_nodes.contains(node)) continue;
-                    const kw_tok = toks[node];
-                    const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
-                    const mod_name = f_lexed.slice(f_src, name_tok);
-                    if (mod_name.len == 0) continue;
-
-                    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                    const prefix = rel[0 .. rel.len - base_name.len];
-                    const child_fid: ?FileId = blk: {
-                        if (f_ast.module_paths.get(node)) |override| {
-                            const path = try std.fs.path.resolveAlloc(tmp, &.{ prefix, override });
-                            const sym = ws.interner.lookup(path) orelse break :blk null;
-                            break :blk if (by_sym[sym.index()] != NONE) by_sym[sym.index()] else null;
-                        }
-                        if (!is_dir_root) {
-                            for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
-                                const path = std.fmt.bufPrint(&buf, "{s}{s}/{s}{s}", .{ prefix, stem, mod_name, suffix }) catch continue;
-                                const sym = ws.interner.lookup(path) orelse continue;
-                                if (by_sym[sym.index()] != NONE) break :blk by_sym[sym.index()];
-                            }
-                        }
-                        for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
-                            const path = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ prefix, mod_name, suffix }) catch continue;
-                            const sym = ws.interner.lookup(path) orelse continue;
-                            if (by_sym[sym.index()] != NONE) break :blk by_sym[sym.index()];
-                        }
-                        break :blk null;
-                    };
-                    if (child_fid) |cfid| {
-                        try ws.mod_files.put(gpa, (@as(u64, fid) << 32) | @as(u64, node), cfid);
-                    }
-                }
-            }
-        }
+        graph.batch_paths = by_sym;
+        try ws.mod_files.ensureTotalCapacity(gpa, @intCast(batch.files.len));
+        for (0..batch.files.len) |i| try ws.linkBatchChildren(gpa, tmp, @intCast(i), by_sym);
 
         for (roots, members.items) |root, member| {
-            if (root != NONE) try expandModuleTree(&ws, gpa, root, member.cfg);
+            if (root != NONE) try expandModuleTree(&ws, gpa, .{ .batch = by_sym }, root, member.cfg);
         }
 
         // Compute minimal transitive sysroot closure across all active crates.
@@ -547,6 +506,65 @@ pub const Workspace = struct {
 
         try graph.resolve(&ws, gpa, opts);
         return ws;
+    }
+
+    fn linkBatchChildren(ws: *Workspace, gpa: Allocator, tmp: Allocator, fid: FileId, by_sym: []const FileId) !void {
+        const rel = ws.interner.get(ws.files.items(.path)[fid]);
+        const f_ast = &ws.files.items(.ast)[fid];
+        const f_lexed = &ws.files.items(.lexed)[fid];
+        const f_src = ws.files.items(.src)[fid];
+        const tags = f_ast.nodes.items(.tag);
+        const toks = f_ast.nodes.items(.main_tok);
+        const rhss = f_ast.nodes.items(.rhs);
+        const tok_tags = f_lexed.tokens.items(.tag);
+
+        const base_name = std.fs.path.basename(rel);
+        const cid = ws.files.items(.crate_id)[fid];
+        const is_dir_root = (ws.crates.items(.root_file)[cid] == fid) or
+            std.mem.eql(u8, base_name, "mod.rs") or
+            std.mem.eql(u8, base_name, "lib.rs") or
+            std.mem.eql(u8, base_name, "main.rs");
+        const stem = if (std.mem.endsWith(u8, base_name, ".rs")) base_name[0 .. base_name.len - 3] else base_name;
+
+        for (f_ast.rootItems()) |node| {
+            if (tags[node] != .item_mod or rhss[node] != parser.null_node) continue;
+            if (f_ast.cfg_disabled_nodes.contains(node)) continue;
+            if (!ws.include_tests and f_ast.cfg_test_nodes.contains(node)) continue;
+            if (ws.lookupModFile(fid, node) != null) continue;
+            const kw_tok = toks[node];
+            const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
+            const mod_name = f_lexed.slice(f_src, name_tok);
+            if (mod_name.len == 0) continue;
+
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const prefix = rel[0 .. rel.len - base_name.len];
+            const child_fid: ?FileId = blk: {
+                if (f_ast.module_paths.get(node)) |override| {
+                    const path = try std.fs.path.resolveAlloc(tmp, &.{ prefix, override });
+                    const sym = ws.interner.lookup(path) orelse break :blk null;
+                    if (sym.index() >= by_sym.len) break :blk null;
+                    break :blk if (by_sym[sym.index()] != NONE) by_sym[sym.index()] else null;
+                }
+                if (!is_dir_root) {
+                    for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
+                        const path = std.fmt.bufPrint(&buf, "{s}{s}/{s}{s}", .{ prefix, stem, mod_name, suffix }) catch continue;
+                        const sym = ws.interner.lookup(path) orelse continue;
+                        if (sym.index() >= by_sym.len) continue;
+                        if (by_sym[sym.index()] != NONE) break :blk by_sym[sym.index()];
+                    }
+                }
+                for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
+                    const path = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ prefix, mod_name, suffix }) catch continue;
+                    const sym = ws.interner.lookup(path) orelse continue;
+                    if (sym.index() >= by_sym.len) continue;
+                    if (by_sym[sym.index()] != NONE) break :blk by_sym[sym.index()];
+                }
+                break :blk null;
+            };
+            if (child_fid) |cfid| {
+                try ws.mod_files.put(gpa, (@as(u64, fid) << 32) | @as(u64, node), cfid);
+            }
+        }
     }
 };
 
@@ -649,6 +667,8 @@ fn envVar(name: [*:0]const u8) ?[]const u8 {
 }
 
 const CargoGraph = struct {
+    batch_paths: []const FileId = &.{},
+    memory_root: bool = false,
     lock: ?manifest.CargoLock = null,
     registry_dirs: std.ArrayListUnmanaged([]const u8) = .empty,
     tmp: Allocator,
@@ -933,10 +953,15 @@ const CargoGraph = struct {
             }
         }
         if (n != ws.crates.len) return error.CrateDependencyCycle;
-        try self.expandImports(ws, gpa);
+        var first: usize = 0;
+        while (first < ws.files.len) {
+            const end = ws.files.len;
+            try self.expandImports(ws, gpa, first);
+            first = end;
+        }
     }
 
-    fn expandImports(self: *CargoGraph, ws: *Workspace, gpa: Allocator) !void {
+    fn expandImports(self: *CargoGraph, ws: *Workspace, gpa: Allocator, first: usize) !void {
         if (ws.crate_dep_edges.items.len == 0) return;
         // Keep engine addresses stable as the temporary arena-backed maps grow.
         const Target = struct {
@@ -950,7 +975,7 @@ const CargoGraph = struct {
         }
         var imports: std.AutoHashMapUnmanaged(CrateId, std.ArrayListUnmanaged(macro.MacroImport)) = .empty;
         var files: std.ArrayListUnmanaged(usize) = .empty;
-        for (ws.files.items(.crate_id), 0..) |from, i| {
+        for (ws.files.items(.crate_id)[first..], first..) |from, i| {
             const count = ws.crates.items(.dep_len)[from];
             if (count == 0) continue;
             const start = ws.crates.items(.dep_start)[from];
@@ -984,7 +1009,7 @@ const CargoGraph = struct {
                     for (entry.value_ptr.items) |dep| {
                         if (dep.engine == &target.engine and std.mem.eql(u8, dep.alias, alias)) break;
                     } else try entry.value_ptr.append(self.tmp, .{
-                        .alias = ws.interner.get(edge.alias),
+                        .alias = try self.tmp.dupe(u8, ws.interner.get(edge.alias)),
                         .package_name = package_name,
                         .engine = &target.engine,
                     });
@@ -1018,6 +1043,14 @@ const CargoGraph = struct {
             const cfg = self.packages.items[row.crate_id].cfg;
             const src = try macro.MacroEngine.expandLexed(gpa, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps }) orelse continue;
             try replaceExpanded(ws, gpa, self.tmp, i, src, cfg);
+            if (self.memory_root and row.crate_id == 0) continue;
+            const source: ModuleSource = if (row.path.index() < self.batch_paths.len and self.batch_paths[row.path.index()] == i)
+                .{ .batch = self.batch_paths }
+            else
+                .{ .disk = self.io };
+            const before = ws.files.len;
+            try source.discover(ws, gpa, self.tmp, @intCast(i), ws.crates.items(.root_file)[row.crate_id] == i, 0, cfg);
+            ws.crates.items(.file_len)[row.crate_id] += @intCast(ws.files.len - before);
         }
     }
 };
@@ -1061,22 +1094,38 @@ fn replaceExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, src
     });
 }
 
-fn expandModuleTree(ws: *Workspace, gpa: Allocator, root: FileId, cfg: macro.CfgEnv) !void {
+const ModuleSource = union(enum) {
+    disk: std.Io,
+    batch: []const FileId,
+
+    fn discover(self: ModuleSource, ws: *Workspace, gpa: Allocator, tmp: Allocator, id: FileId, root: bool, depth: u32, cfg: macro.CfgEnv) !void {
+        switch (self) {
+            .disk => |io| try ws.loadDiskChildren(gpa, io, id, root, depth, cfg),
+            .batch => |paths| try ws.linkBatchChildren(gpa, tmp, id, paths),
+        }
+    }
+};
+
+fn expandModuleTree(ws: *Workspace, gpa: Allocator, source: ModuleSource, root: FileId, cfg: macro.CfgEnv) !void {
     var scope = macro.MacroEngine.init(gpa);
     defer scope.deinit();
-    try expandModule(ws, gpa, root, cfg, &scope, 0);
+    var ancestors: [129]FileId = undefined;
+    try expandModule(ws, gpa, source, root, cfg, &scope, &ancestors, 0);
 }
 
 // Walk declarations in source order. A normal module inherits the prefix at
 // its declaration. Only macro_use leaves its definitions in the caller.
-fn expandModule(ws: *Workspace, gpa: Allocator, id: FileId, cfg: macro.CfgEnv, scope: *macro.MacroEngine, depth: usize) !void {
-    if (depth > 128) return error.ModuleDepthExceeded;
+fn expandModule(ws: *Workspace, gpa: Allocator, source: ModuleSource, id: FileId, cfg: macro.CfgEnv, scope: *macro.MacroEngine, ancestors: []FileId, depth: u32) !void {
+    if (depth >= ancestors.len) return error.ModuleDepthExceeded;
+    if (std.mem.indexOfScalar(FileId, ancestors[0..depth], id) != null) return error.ModuleCycle;
+    ancestors[depth] = id;
     const original = ws.files.get(id);
     if (scope.defs.items.len != 0 and std.mem.indexOfScalar(u8, original.src, '!') != null) {
         if (try macro.MacroEngine.expandLexed(gpa, original.src, &original.lexed.tokens, &cfg, .{ .inherited = scope.defs.items })) |src| {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
             try replaceExpanded(ws, gpa, arena.allocator(), id, src, cfg);
+            try source.discover(ws, gpa, arena.allocator(), id, depth == 0, depth, cfg);
         }
     }
     const row = ws.files.get(id);
@@ -1089,7 +1138,7 @@ fn expandModule(ws: *Workspace, gpa: Allocator, id: FileId, cfg: macro.CfgEnv, s
         } else if (ws.lookupModFile(id, node)) |child| {
             if (ws.files.items(.crate_id)[child] != row.crate_id) continue;
             const mark = scope.defs.items.len;
-            try expandModule(ws, gpa, child, cfg, scope, depth + 1);
+            try expandModule(ws, gpa, source, child, cfg, scope, ancestors, depth + 1);
             if (!hasMacroAttr(row, kw, "macro_use")) scope.defs.shrinkRetainingCapacity(mark);
         }
     }

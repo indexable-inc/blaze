@@ -82,8 +82,11 @@ pub fn blazeTestPanicUnwind(code: u64) callconv(.c) noreturn {
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 
+extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+
 pub const JitError = error{
     EmptyImage,
+    UnresolvedExternSymbol,
     FnOutOfBounds,
     OutOfMemory,
 } || std.posix.MMapError || std.process.ProtectMemoryError;
@@ -94,6 +97,14 @@ pub const JitArena = struct {
     fn_byte_offsets: []u32,
     code_bytes: usize,
     allocator: Allocator,
+
+    fn patchAddress(buf: []u8, word_idx: u32, rd: u5, addr: u64) void {
+        const off = @as(usize, word_idx) * 4;
+        std.mem.writeInt(u32, buf[off..][0..4], aarch64.enc.movz(rd, @truncate(addr), 0), .little);
+        std.mem.writeInt(u32, buf[off + 4 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 16), 1), .little);
+        std.mem.writeInt(u32, buf[off + 8 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 32), 2), .little);
+        std.mem.writeInt(u32, buf[off + 12 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 48), 3), .little);
+    }
 
     /// Batch-stamps an entire `CompiledModule` (all functions + embedded rodata)
     /// into ONE shared Apple Silicon `MAP_JIT` arena.
@@ -128,31 +139,35 @@ pub const JitArena = struct {
         errdefer allocator.free(globals);
         @memset(globals, 0);
 
-        const patchGlobals = struct {
-            fn apply(buf: []u8, patches: []const aarch64.GlobalPatch, base_addr: usize) void {
-                for (patches) |gp| {
-                    const addr: u64 = @intCast(base_addr + gp.offset);
-                    const off: usize = @as(usize, gp.word_idx) * 4;
-                    std.mem.writeInt(u32, buf[off..][0..4], aarch64.enc.movz(gp.rd, @truncate(addr), 0), .little);
-                    std.mem.writeInt(u32, buf[off + 4 ..][0..4], aarch64.enc.movk(gp.rd, @truncate(addr >> 16), 1), .little);
-                    std.mem.writeInt(u32, buf[off + 8 ..][0..4], aarch64.enc.movk(gp.rd, @truncate(addr >> 32), 2), .little);
-                    std.mem.writeInt(u32, buf[off + 12 ..][0..4], aarch64.enc.movk(gp.rd, @truncate(addr >> 48), 3), .little);
-                }
+        // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
+        const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
+        const addresses = try allocator.alloc(usize, compiled.extern_syms.items.len);
+        defer allocator.free(addresses);
+        for (compiled.extern_syms.items, addresses) |sym, *address| {
+            var name: []const u8 = sym;
+            if (name.len != 0 and name[0] == 1) {
+                name = name[1..];
+                if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
             }
-        }.apply;
+            if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
+            const c_name = try allocator.dupeSentinel(u8, name, 0);
+            defer allocator.free(c_name);
+            address.* = @intFromPtr(dlsym(rtld_default, c_name.ptr) orelse return error.UnresolvedExternSymbol);
+        }
 
-        // Enforce strict W^X on every platform:
-        // - Darwin AArch64: MAP_JIT + pthread_jit_write_protect_np(0/1) + sys_icache_invalidate
-        // - Non-Darwin: map RW -> stamp -> protectMemory(.{ .read = true, .execute = true }) + icache sync
-        if (is_darwin and builtin.cpu.arch == .aarch64) {
-            pthread_jit_write_protect_np(0);
-            @memcpy(mem[0..raw_bytes.len], raw_bytes);
-            patchGlobals(mem, compiled.global_patches.items, @intFromPtr(globals.ptr));
+        const darwin_jit = is_darwin and builtin.cpu.arch == .aarch64;
+        if (darwin_jit) pthread_jit_write_protect_np(0);
+        @memcpy(mem[0..raw_bytes.len], raw_bytes);
+        for (compiled.global_patches.items) |gp| {
+            patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + gp.offset);
+        }
+        for (compiled.extern_patches.items) |ep| {
+            patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
+        }
+        if (darwin_jit) {
             pthread_jit_write_protect_np(1);
             sys_icache_invalidate(mem.ptr, raw_bytes.len);
         } else {
-            @memcpy(mem[0..raw_bytes.len], raw_bytes);
-            patchGlobals(mem, compiled.global_patches.items, @intFromPtr(globals.ptr));
             try std.process.protectMemory(mem, .{ .read = true, .execute = true });
             if (builtin.cpu.arch == .aarch64) {
                 // Architectural AArch64 data/instruction cache synchronization using exact

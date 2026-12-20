@@ -1027,3 +1027,60 @@ test "all token columns and counts match scalar scans through four vectors" {
         }
     }
 }
+
+pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 {
+    if (ttag == .raw_str_lit or ttag == .raw_byte_str_lit) {
+        const first_q = std.mem.indexOfScalar(u8, raw, '"') orelse return gpa.dupe(u8, "");
+        const last_q = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return gpa.dupe(u8, "");
+        if (last_q <= first_q) return gpa.dupe(u8, "");
+        return gpa.dupe(u8, raw[first_q + 1 .. last_q]);
+    }
+    const first_q = std.mem.indexOfScalar(u8, raw, '"') orelse return gpa.dupe(u8, "");
+    const last_q = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return gpa.dupe(u8, "");
+    if (last_q <= first_q) return gpa.dupe(u8, "");
+    const inner = raw[first_q + 1 .. last_q];
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.ensureTotalCapacity(gpa, inner.len);
+    var i: usize = 0;
+    while (i < inner.len) : (i += 1) {
+        if (inner[i] == '\\' and i + 1 < inner.len) {
+            i += 1;
+            switch (inner[i]) {
+                '\n', '\r' => {
+                    if (inner[i] == '\r') {
+                        if (i + 1 >= inner.len or inner[i + 1] != '\n') return error.InvalidLiteral;
+                        i += 1;
+                    }
+                    while (i + 1 < inner.len and (inner[i + 1] == ' ' or inner[i + 1] == '\t')) i += 1;
+                },
+                'n' => try buf.append(gpa, '\n'),
+                'r' => try buf.append(gpa, '\r'),
+                't' => try buf.append(gpa, '\t'),
+                '0' => try buf.append(gpa, 0),
+                '\\' => try buf.append(gpa, '\\'),
+                '"' => try buf.append(gpa, '"'),
+                '\'' => try buf.append(gpa, '\''),
+                'u' => {
+                    if (i + 1 >= inner.len or inner[i + 1] != '{') return error.InvalidLiteral;
+                    const end = std.mem.indexOfScalarPos(u8, inner, i + 2, '}') orelse return error.InvalidLiteral;
+                    const cp = std.fmt.parseInt(u21, inner[i + 2 .. end], 16) catch return error.InvalidLiteral;
+                    var bytes: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(cp, &bytes) catch return error.InvalidLiteral;
+                    try buf.appendSlice(gpa, bytes[0..len]);
+                    i = end;
+                },
+                'x' => {
+                    if (i + 2 >= inner.len) return error.InvalidLiteral;
+                    const byte = std.fmt.parseInt(u8, inner[i + 1 .. i + 3], 16) catch return error.InvalidLiteral;
+                    try buf.append(gpa, byte);
+                    i += 2;
+                },
+                else => try buf.append(gpa, inner[i]),
+            }
+        } else {
+            try buf.append(gpa, inner[i]);
+        }
+    }
+    return buf.toOwnedSlice(gpa);
+}

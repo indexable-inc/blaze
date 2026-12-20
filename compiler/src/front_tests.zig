@@ -913,3 +913,73 @@ test "workspace: qualified exported TT muncher resolves hidden helper through $c
     try testing.expect(std.mem.indexOf(u8, expanded, "other_crate::private") != null);
     try testing.expect(std.mem.indexOf(u8, expanded, "other_crate::helper") == null);
 }
+
+test "macro: cfg_if selects the first matching branch and preserves helper calls" {
+    const gpa = testing.allocator;
+    var engine = macro.MacroEngine.init(gpa);
+    defer engine.deinit();
+    _ = try engine.registerFromSource(
+        \\macro_rules! cfg_if {
+        \\    (@__items) => { selected };
+        \\    ($($tokens:tt)*) => { fallback };
+        \\}
+    );
+    const selected = try engine.expandInvocation(gpa, "cfg_if",
+        \\if #[cfg(windows)] { wrong }
+        \\else if #[cfg(any(test, all(unix, not(windows),),))] { cfg_if!(@__items) }
+        \\else if #[cfg(unix)] { wrong }
+        \\else {}
+    , &.{}, .{});
+    defer gpa.free(selected);
+    try testing.expectEqualStrings("selected", selected);
+
+    const qualified = (try macro.MacroEngine.expandSource(gpa,
+        \\dep::cfg_if! { if #[cfg(windows)] { wrong } else { chosen } }
+    , &.{}, .{ .imports = &.{.{ .alias = "dep", .package_name = "cfg-if", .engine = &engine }} })) orelse
+        return error.MissingExpansion;
+    defer gpa.free(qualified);
+    try testing.expectEqualStrings("chosen", qualified);
+
+    for ([_][]const u8{ "if #[cfg(windows)] { wrong } else {}", "if #[cfg(windows)] { wrong }" }) |args| {
+        const empty = try engine.expandInvocation(gpa, "cfg_if", args, &.{}, .{});
+        defer gpa.free(empty);
+        try testing.expectEqualStrings("", empty);
+    }
+}
+
+test "workspace: inherited cfg_if discovers nested disk modules and resolves reexports" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "a", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data =
+        \\#[macro_use] mod macros;
+        \\cfg_if! { if #[cfg(unix)] { mod a; } }
+        \\pub use self::a::*;
+        \\pub const ANSWER: i32 = VAL;
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "macros.rs", .data =
+        \\macro_rules! cfg_if {
+        \\    (if #[cfg($pred:meta)] { $item:item }) => { #[cfg($pred)] $item };
+        \\}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/mod.rs", .data =
+        \\cfg_if! { if #[cfg(unix)] { mod b; } }
+        \\pub use self::b::*;
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b.rs", .data = "pub const VAL: i32 = 72;" });
+    const path = try tmp.dir.realPathFileAlloc(io, "lib.rs", gpa);
+    defer gpa.free(path);
+    var ws = try Workspace.loadFromPath(gpa, io, path);
+    defer ws.deinit(gpa);
+    try testing.expectEqual(4, ws.files.len);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    var out = try resolve.resolveWorkspace(gpa, &ws);
+    defer out.deinit(gpa);
+    const root = ws.crates.items(.root_file)[0];
+    const val = ws.interner.lookup("VAL") orelse return error.MissingBinding;
+    const item = out.lookupInScope(out.file_scopes.items[root], val) orelse return error.MissingBinding;
+    const file = out.items.items(.file_id)[item];
+    try testing.expect(std.mem.endsWith(u8, ws.interner.get(ws.files.items(.path)[file]), "/a/b.rs"));
+}

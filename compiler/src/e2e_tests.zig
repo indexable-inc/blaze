@@ -2159,8 +2159,8 @@ fn checkRipgrep(ws: *workspace.Workspace) !void {
     var ctx = try typeck.checkWorkspace(gpa, ws, &res);
     defer ctx.deinit(gpa);
     try testing.expectEqual(105, ws.files.len);
-    // The resolver includes crate root modules and block-local types.
-    try testing.expectEqual(3178, res.items.len);
+    // The resolver includes crate root modules, extern items, and block-local items (including in const/static initializers).
+    try testing.expectEqual(3213, res.items.len);
     try testing.expectEqual(3044, ws.totalFns());
     try testing.expectEqual(0, ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + ctx.error_count);
 }
@@ -2361,4 +2361,598 @@ test "e2e 31: --target x86_64-linux compiles real Rust fn main to deterministic 
 test "e2e 32: blaze test executes upstream lexopt 0.3.2 ValueExt and Error tests" {
     try expectLockedTests("lexopt", "0.3.2", "test_value_ext", 2);
     try expectLockedTests("lexopt", "0.3.2", "test_errors", 1);
+}
+
+test "extern C sysconf and gethostname via MAP_JIT and signed Mach-O" {
+    const src =
+        \\extern "C" {
+        \\    fn sysconf(name: i32) -> i64;
+        \\    fn gethostname(buf: *mut u8, len: usize) -> i32;
+        \\    #[cfg_attr(target_os = "macos", link_name = "\x01_getpid")]
+        \\    fn renamed_pid() -> core::ffi::c_int;
+        \\}
+        \\fn main() -> u64 {
+        \\    let mut buf = [0u8; 256];
+        \\    unsafe {
+        \\        if sysconf(72) <= 0 { return 1; }
+        \\        if gethostname(buf.as_mut_ptr(), 256) != 0 { return 2; }
+        \\        if renamed_pid() <= 0 { return 4; }
+        \\    }
+        \\    if buf[0] == 0 { return 3; }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "ffi_hostname", src, "/tmp/blaze_ffi_hostname", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: Vec shifts and removed values, String and Cow append assignment" {
+    const src =
+        \\use std::borrow::Cow;
+        \\struct Pair { x: u64, y: u64 }
+        \\fn main() -> u64 {
+        \\    let mut v: Vec<u32> = vec![2, 4];
+        \\    v.insert(0, 1);
+        \\    v.insert(2, 3);
+        \\    v.insert(v.len(), 5);
+        \\    if v.len() != 5 || v[0] != 1 || v[1] != 2 || v[2] != 3 || v[3] != 4 || v[4] != 5 { return 1; }
+        \\    if v.remove(1) != 2 || v.len() != 4 || v[1] != 3 || v[2] != 4 || v[3] != 5 { return 2; }
+        \\    if v.swap_remove(0) != 1 || v.len() != 3 || v[0] != 5 || v[1] != 3 { return 3; }
+        \\    if v.swap_remove(2) != 4 || v.remove(1) != 3 || v.len() != 1 { return 4; }
+        \\
+        \\    let mut p: Vec<Pair> = Vec::new();
+        \\    p.insert(0, Pair { x: 2, y: 20 });
+        \\    p.insert(1, Pair { x: 4, y: 40 });
+        \\    p.insert(0, Pair { x: 1, y: 10 });
+        \\    p.insert(2, Pair { x: 3, y: 30 });
+        \\    if p.len() != 4 || p[0].x != 1 || p[1].y != 20 || p[2].x != 3 || p[3].y != 40 { return 5; }
+        \\    let removed = p.remove(0);
+        \\    let swapped = p.swap_remove(0);
+        \\    if removed.x != 1 || removed.y != 10 || swapped.x != 2 || swapped.y != 20 { return 6; }
+        \\    if p.len() != 2 || p[0].x != 4 || p[0].y != 40 || p[1].x != 3 || p[1].y != 30 { return 7; }
+        \\
+        \\    let mut text = String::from("a");
+        \\    text += "b";
+        \\    let ptr = &mut text;
+        \\    *ptr += "c";
+        \\    if !(text.as_str() == "abc") { return 8; }
+        \\    let mut empty = Cow::from("");
+        \\    empty += "hello";
+        \\    if !(empty.as_ref() == "hello") { return 9; }
+        \\    let mut word = Cow::Borrowed("a");
+        \\    word += "b";
+        \\    if !(word.as_ref() == "ab") { return 10; }
+        \\    let dest = &mut word;
+        \\    *dest += Cow::Borrowed("c");
+        \\    if !(word.as_ref() == "abc") { return 11; }
+        \\    0
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "vec_append", src, "/tmp/blaze_e2e_vec_append", 0);
+    try testing.expectEqual(@as(u64, 0), result.jit_ret);
+}
+
+test "e2e: blanket Sub inherits Base slots through Arc<dyn Sub>" {
+    const src =
+        \\use std::sync::Arc;
+        \\trait Base {
+        \\    fn value(&self) -> u32;
+        \\    fn skip<T>(&self, x: T) -> T { x }
+        \\    fn sized(&self) -> u32 where Self: Sized { 99 }
+        \\    fn doubled(&self) -> u32 { self.value() * 2 }
+        \\    fn borrowed<'a>(&'a self) -> u32 { self.value() + 1 }
+        \\}
+        \\trait Sub: Base + Send + Sync {}
+        \\impl<A: Base + Send + Sync> Sub for A {}
+        \\struct S1 { n: u32 }
+        \\struct S2 { n: u32 }
+        \\impl Base for S1 {
+        \\    fn value(&self) -> u32 { self.n }
+        \\}
+        \\impl Base for S2 {
+        \\    fn value(&self) -> u32 { self.n + 10 }
+        \\    fn doubled(&self) -> u32 { self.n * 3 }
+        \\}
+        \\trait Forward { fn forwarded(&self) -> u32; }
+        \\impl Forward for Arc<dyn Sub> {
+        \\    fn forwarded(&self) -> u32 { (**self).value() + 100 }
+        \\}
+        \\fn make(first: bool) -> (Arc<dyn Sub>, u32) {
+        \\    if first { return (Arc::new(S1 { n: 3 }), 7); }
+        \\    (Arc::new(S2 { n: 5 }), 9)
+        \\}
+        \\fn via_ref(arc: &Arc<dyn Sub>) -> u32 { (**arc).doubled() }
+        \\pub fn main() -> u64 {
+        \\    let (a, x) = make(true);
+        \\    let (b, y) = make(false);
+        \\    if x != 7 || y != 9 { return 1; }
+        \\    if via_ref(&a) != 6 || via_ref(&b) != 15 { return 2; }
+        \\    if a.borrowed() != 4 || b.borrowed() != 16 { return 3; }
+        \\    if a.forwarded() != 103 || b.forwarded() != 115 { return 4; }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "dyn_sub", src, "/tmp/blaze_e2e_dyn_sub", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: from_fn returns Some early and resets captures for each flat_map item" {
+    const src =
+        \\use std::iter::from_fn;
+        \\pub fn main() -> u64 {
+        \\    let mut n = 0u64;
+        \\    let all: Vec<u64> = core::iter::from_fn(move || {
+        \\        if n < 3 { n += 1; return Some(n); }
+        \\        None
+        \\    }).collect();
+        \\    if all.len() != 3 || all[0] != 1 || all[1] != 2 || all[2] != 3 { return 1; }
+        \\    let mut calls = 0u64;
+        \\    let first: Vec<u64> = from_fn(|| {
+        \\        calls += 1;
+        \\        if calls <= 3 { return Some(calls); }
+        \\        None
+        \\    }).take(2).collect();
+        \\    if calls != 2 || first.len() != 2 || first[0] != 1 || first[1] != 2 { return 2; }
+        \\    let flat: Vec<u64> = vec![2u64, 0, 1].into_iter().flat_map(move |x| {
+        \\        let mut i = 0u64;
+        \\        core::iter::from_fn(move || {
+        \\            if i < x { i += 1; return Some(i); }
+        \\            None
+        \\        })
+        \\    }).collect();
+        \\    if flat.len() != 3 || flat[0] != 1 || flat[1] != 2 || flat[2] != 1 { return 3; }
+        \\    let empty: Vec<u64> = std::iter::empty().collect();
+        \\    if empty.len() != 0 || core::iter::empty::<u64>().next().is_some() { return 4; }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "from_fn_iter", src, "/tmp/blaze_e2e_from_fn_iter", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: blanket iterator extension stores a slice cursor and zips projected items" {
+    const src =
+        \\struct WithId<I> { it: I, next_id: usize }
+        \\impl<I: Iterator + ExactSizeIterator> WithId<I> {
+        \\    fn new(it: I) -> Self {
+        \\        let _n = it.len();
+        \\        Self { it, next_id: 0 }
+        \\    }
+        \\}
+        \\impl<I: Iterator + ExactSizeIterator> Iterator for WithId<I> {
+        \\    type Item = (usize, I::Item);
+        \\    fn next(&mut self) -> Option<(usize, I::Item)> {
+        \\        match self.it.next() {
+        \\            Some(item) => {
+        \\                let id = self.next_id;
+        \\                self.next_id += 1;
+        \\                Some((id, item))
+        \\            }
+        \\            None => None,
+        \\        }
+        \\    }
+        \\}
+        \\trait IterExt: Iterator {
+        \\    fn with_ids(self) -> WithId<Self> where Self: Sized + ExactSizeIterator {
+        \\        WithId::new(self)
+        \\    }
+        \\}
+        \\impl<I: Iterator> IterExt for I {}
+        \\pub fn main() -> u64 {
+        \\    let slice: &[u32] = &[7, 11];
+        \\    let other: &[u64] = &[13, 17];
+        \\    let mut ids = slice.iter().with_ids();
+        \\    if ids.it.len() != 2 { return 1; }
+        \\    match ids.next() {
+        \\        Some((id, x)) => if id != 0 || *x != 7 { return 2; },
+        \\        None => return 3,
+        \\    }
+        \\    if ids.it.len() != 1 { return 4; }
+        \\    let (mut a, mut b) = (vec![], vec![]);
+        \\    a.push((9usize, 23u32));
+        \\    b.push(29u64);
+        \\    for ((id, x), y) in slice.iter().with_ids().zip(other.iter()) {
+        \\        a.push((id, *x));
+        \\        b.push(*y);
+        \\    }
+        \\    if a.len() != 3 || b.len() != 3 { return 5; }
+        \\    if a[2].0 != 1 || a[2].1 != 11 || b[1] != 13 || b[2] != 17 { return 6; }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "iter_ext", src, "/tmp/blaze_e2e_iter_ext", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: Index and IndexMut with a newtype on Vec, boxed slices and a user type" {
+    const src =
+        \\struct Id(u32);
+        \\impl Id {
+        \\    fn as_usize(&self) -> usize { self.0 as usize }
+        \\}
+        \\impl<T> core::ops::Index<Id> for [T] {
+        \\    type Output = T;
+        \\    fn index(&self, id: Id) -> &Self::Output { &self[id.as_usize()] }
+        \\}
+        \\impl<T> core::ops::IndexMut<Id> for [T] {
+        \\    fn index_mut(&mut self, id: Id) -> &mut Self::Output { &mut self[id.as_usize()] }
+        \\}
+        \\// Skip the header so falling through to slice or integer indexing is observable.
+        \\impl<T> core::ops::Index<Id> for Vec<T> {
+        \\    type Output = T;
+        \\    fn index(&self, id: Id) -> &Self::Output { &self[id.as_usize() + 1] }
+        \\}
+        \\impl<T> core::ops::IndexMut<Id> for Vec<T> {
+        \\    fn index_mut(&mut self, id: Id) -> &mut Self::Output { &mut self[id.as_usize() + 1] }
+        \\}
+        \\struct Last(u32);
+        \\impl<T> core::ops::Index<Last> for [T] {
+        \\    type Output = T;
+        \\    fn index(&self, id: Last) -> &T { &self[self.len() - 1 - id.0 as usize] }
+        \\}
+        \\struct Table { values: [u32; 2] }
+        \\impl core::ops::Index<Id> for Table {
+        \\    type Output = u32;
+        \\    fn index(&self, id: Id) -> &u32 { &self.values[1 - id.as_usize()] }
+        \\}
+        \\pub fn main() -> u64 {
+        \\    let mut v: Vec<usize> = vec![7usize, 11, 13];
+        \\    if v[Id(1)] != 13 { return 1; }
+        \\    v[Id(1)] = 99;
+        \\    if v[2] != 99 || v[1] != 11 { return 2; }
+        \\    if v[Last(0)] != 99 { return 6; }
+        \\    let flags: Vec<bool> = vec![true, false];
+        \\    let mut boxed_slice: Box<[bool]> = flags.into_boxed_slice();
+        \\    if !boxed_slice[Id(0)] { return 3; }
+        \\    boxed_slice[Id(1)] = true;
+        \\    if !boxed_slice[1] { return 4; }
+        \\    let table = Table { values: [3, 42] };
+        \\    let value = &table[Id(0)];
+        \\    if *value != 42 || table[Id(1)] != 3 { return 5; }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "index_id", src, "/tmp/blaze_e2e_index_id", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: inline and where Into bounds select generic From for borrowed inputs" {
+    const src =
+        \\struct Input<'h>(&'h [u8]);
+        \\impl<'h> Input<'h> {
+        \\    fn new<B: ?Sized + AsRef<[u8]>>(b: &'h B) -> Input<'h> { Input(b.as_ref()) }
+        \\    fn earliest(self, _yes: bool) -> Input<'h> { self }
+        \\    fn len(&self) -> usize { self.0.len() }
+        \\}
+        \\impl<'h, H: ?Sized + AsRef<[u8]>> From<&'h H> for Input<'h> {
+        \\    fn from(h: &'h H) -> Input<'h> { Input::new(h) }
+        \\}
+        \\fn measure<'h, I: Into<Input<'h>>>(input: I) -> usize {
+        \\    let input = input.into().earliest(true);
+        \\    input.len()
+        \\}
+        \\fn measure_where<'h, I>(input: I) -> usize where I: Into<Input<'h>> {
+        \\    let input = input.into();
+        \\    input.len()
+        \\}
+        \\pub fn main() -> u64 {
+        \\    let bytes = b"hello".as_slice();
+        \\    if Input::from(bytes).len() != 5 { return 1; }
+        \\    if measure(bytes) != 5 { return 2; }
+        \\    if measure("world!") != 6 { return 3; }
+        \\    if measure_where(&vec![1u8, 2, 3]) != 3 { return 4; }
+        \\    if measure_where(Input(b"ab")) != 2 { return 5; }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "into_bound", src, "/tmp/blaze_e2e_into_bound", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: reference blanket methods dispatch through builtin and nominal bounds" {
+    const src =
+        \\use std::os::unix::io::AsRawFd;
+        \\trait AsDesc { fn desc(&self) -> i32; }
+        \\impl<T> AsDesc for &T where T: std::os::unix::io::AsRawFd {
+        \\    fn desc(&self) -> i32 { self.as_raw_fd() }
+        \\}
+        \\fn get_desc<T: AsDesc>(x: T) -> i32 { x.desc() }
+        \\struct Number(i32);
+        \\trait Marker { fn value(&self) -> i32; }
+        \\impl Marker for Number { fn value(&self) -> i32 { self.0 } }
+        \\trait Custom { fn custom(&self) -> i32; }
+        \\impl<T> Custom for &T where T: Marker {
+        \\    fn custom(&self) -> i32 { self.value() }
+        \\}
+        \\fn get_custom<T: Custom>(x: T) -> i32 { x.custom() }
+        \\pub fn main() -> u64 {
+        \\    if get_desc(&std::io::stdout()) != 1 { return 1; }
+        \\    if get_desc(&std::io::stderr()) != 2 { return 2; }
+        \\    if get_custom(&Number(37)) != 37 { return 3; }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "ref_blanket", src, "/tmp/blaze_e2e_ref_blanket", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: infer generic closure outputs from impl Trait, where and inline bounds" {
+    const src =
+        \\struct CellWrap<T>(core::cell::UnsafeCell<T>);
+        \\impl<T> CellWrap<T> {
+        \\    fn with<R>(&self, f: impl FnOnce(*const T) -> R) -> R { f(self.0.get()) }
+        \\    fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R { f(self.0.get()) }
+        \\}
+        \\struct Bag { val: u64 }
+        \\impl Bag {
+        \\    fn bump(&mut self) -> u64 { self.val += 1; self.val }
+        \\}
+        \\fn inspect<F, R>(bag: &Bag, mut f: F) -> R where F: FnMut(&Bag) -> R { f(bag) }
+        \\fn produce<R, F: FnOnce() -> R>(f: F) -> R { f() }
+        \\fn combine<R, F: Fn(&Bag, u64) -> R>(bag: &Bag, f: F) -> R { f(bag, 1) }
+        \\pub fn main() -> u64 {
+        \\    let wrap = CellWrap(core::cell::UnsafeCell::new(Bag { val: 40 }));
+        \\    let bag = wrap.with_mut(|b| unsafe { &mut *b });
+        \\    if bag.bump() != 41 { return 1; }
+        \\    let inspected = inspect(bag, |b| b.val);
+        \\    if inspected != 41 { return 2; }
+        \\    let combined = combine(bag, |b, n| b.val + n);
+        \\    let produced = produce(|| 41u64);
+        \\    if produced != 41 { return 4; }
+        \\    let observed = wrap.with(|b| unsafe { (&*b).val });
+        \\    if observed != 41 { return 3; }
+        \\    combined
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "closure_outputs", src, "/tmp/blaze_e2e_closure_outputs", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: generic function pointers combine explicit const arguments and signature inference" {
+    const src =
+        \\fn identity<T>(x: T) -> T { x }
+        \\fn count<T, const N: usize>(_x: T) -> usize { N }
+        \\pub fn main() -> u64 {
+        \\    let id: fn(u64) -> u64 = identity;
+        \\    let n = count::<u64, 42>;
+        \\    id(n(0) as u64)
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "generic_fn_ptr", src, "/tmp/blaze_e2e_generic_fn_ptr", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: Deferred invokes inline and boxed closures through specialized function pointers" {
+    const src =
+        \\use core::mem::{MaybeUninit, size_of};
+        \\use core::ptr;
+        \\struct Deferred {
+        \\    call: unsafe fn(*mut u8),
+        \\    data: MaybeUninit<[usize; 3]>,
+        \\}
+        \\unsafe fn call<F: FnOnce()>(raw: *mut u8) {
+        \\    let f: F = ptr::read(raw.cast::<F>());
+        \\    f();
+        \\}
+        \\impl Deferred {
+        \\    unsafe fn boxed<F: FnOnce()>(raw: *mut u8) {
+        \\        let b: Box<F> = ptr::read(raw.cast::<Box<F>>());
+        \\        (*b)();
+        \\    }
+        \\    fn new<F: FnOnce()>(f: F) -> Deferred {
+        \\        let mut data: MaybeUninit<[usize; 3]> = MaybeUninit::uninit();
+        \\        if size_of::<F>() <= size_of::<[usize; 3]>() {
+        \\            unsafe { ptr::write(data.as_mut_ptr().cast::<F>(), f); }
+        \\            Deferred { call: call::<F>, data }
+        \\        } else {
+        \\            unsafe { ptr::write(data.as_mut_ptr().cast::<Box<F>>(), Box::new(f)); }
+        \\            Deferred { call: Deferred::boxed::<F>, data }
+        \\        }
+        \\    }
+        \\    fn call(mut self) {
+        \\        unsafe { (self.call)(self.data.as_mut_ptr().cast::<u8>()); }
+        \\    }
+        \\}
+        \\pub fn main() -> u64 {
+        \\    Deferred::new(|| {}).call();
+        \\    let value = core::cell::Cell::new(0u64);
+        \\    let dst = &value;
+        \\    Deferred::new(move || { dst.set(2); }).call();
+        \\    if value.get() != 2 { return 1; }
+        \\    let words = [11u64, 13u64, 7u64, 9u64];
+        \\    Deferred::new(move || {
+        \\        dst.set(dst.get() + words[0] + words[1] + words[2] + words[3]);
+        \\    }).call();
+        \\    value.get()
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "deferred", src, "/tmp/blaze_e2e_deferred", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: dispatch pointer trait methods with distinct const and mut owners" {
+    const src =
+        \\trait PtrExt: Sized {
+        \\    fn distance(self, origin: Self) -> usize;
+        \\    fn as_usize(self) -> usize;
+        \\}
+        \\impl<T> PtrExt for *const T {
+        \\    fn distance(self, origin: Self) -> usize {
+        \\        unsafe { self.offset_from(origin) as usize }
+        \\    }
+        \\    fn as_usize(self) -> usize { self as usize }
+        \\}
+        \\impl<T> PtrExt for *mut T {
+        \\    fn distance(self, origin: Self) -> usize {
+        \\        (self.as_usize() - origin.as_usize()) / core::mem::size_of::<T>()
+        \\    }
+        \\    fn as_usize(self) -> usize { self as usize }
+        \\}
+        \\pub fn main() -> u64 {
+        \\    let mut words = [0u32; 8];
+        \\    let p = words.as_mut_ptr();
+        \\    let q = p as *const u32;
+        \\    unsafe {
+        \\        if p.add(3).as_usize() - q.as_usize() != 12 { return 1; }
+        \\        if p.add(5).distance(p) != 5 { return 2; }
+        \\        if q.add(7).distance(q) != 7 { return 3; }
+        \\    }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "ptr_ext", src, "/tmp/blaze_e2e_ptr_ext", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: NEON Vector trait packs comparisons into a nibble movemask" {
+    const src =
+        \\use core::arch::aarch64::*;
+        \\trait Vector: Sized {
+        \\    const BYTES: usize;
+        \\    type Mask;
+        \\    unsafe fn load_unaligned(p: *const u8) -> Self;
+        \\    unsafe fn splat(b: u8) -> Self;
+        \\    unsafe fn cmpeq(self, rhs: Self) -> Self;
+        \\    unsafe fn movemask(self) -> Self::Mask;
+        \\}
+        \\impl Vector for uint8x16_t {
+        \\    const BYTES: usize = 16;
+        \\    type Mask = u64;
+        \\    unsafe fn load_unaligned(p: *const u8) -> Self { vld1q_u8(p) }
+        \\    unsafe fn splat(b: u8) -> Self { vdupq_n_u8(b) }
+        \\    unsafe fn cmpeq(self, rhs: Self) -> Self { vceqq_u8(self, rhs) }
+        \\    unsafe fn movemask(self) -> Self::Mask {
+        \\        let bytes = vshrn_n_u16(vreinterpretq_u16_u8(self), 4);
+        \\        let packed = vreinterpret_u64_u8(bytes);
+        \\        vget_lane_u64(vreinterpret_u64_u8(vreinterpret_u8_u64(packed)), 0)
+        \\    }
+        \\}
+        \\pub fn main() -> u64 {
+        \\    let hay = [7u8, 1, 7, 3, 4, 5, 6, 0, 7, 9, 10, 11, 12, 13, 14, 7];
+        \\    if uint8x16_t::BYTES != hay.len() { return 1; }
+        \\    unsafe {
+        \\        let v = uint8x16_t::load_unaligned(hay.as_ptr());
+        \\        let mask = v.cmpeq(uint8x16_t::splat(7)).movemask();
+        \\        if mask != 0xf000000f00000f0fu64 { return 2; }
+        \\    }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "neon_mask", src, "/tmp/blaze_e2e_neon_mask", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: NEON unsigned maxima, shifts, bitwise operations and table bounds" {
+    const src =
+        \\use core::arch::aarch64::*;
+        \\use core::arch::aarch64::uint8x16_t;
+        \\unsafe fn shift<const BITS: i32>(v: uint8x16_t) -> uint8x16_t {
+        \\    vshrq_n_u8(v, BITS)
+        \\}
+        \\unsafe fn lane(v: uint64x2_t, i: i32) -> u64 { vgetq_lane_u64(v, i) }
+        \\pub fn main() -> u64 {
+        \\    let data = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255];
+        \\    let idx = [15u8, 16, 255, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0];
+        \\    let mut dst = [0u8; 16];
+        \\    unsafe {
+        \\        let v = vld1q_u8(data.as_ptr());
+        \\        let table = vqtbl1q_u8(v, vld1q_u8(idx.as_ptr()));
+        \\        if lane(vreinterpretq_u64_u8(table), 0) != 0x07060504030000ffu64 { return 1; }
+        \\        let pairs = vreinterpretq_u64_u8(vpmaxq_u8(v, table));
+        \\        if lane(pairs, 0) != 0xff0d0b0907050301u64 { return 2; }
+        \\        if lane(pairs, 1) != 0x0e0d0b09070503ffu64 { return 3; }
+        \\        if vmaxvq_u8(v) != 255 { return 4; }
+        \\        let a = vandq_u8(v, vdupq_n_u8(15));
+        \\        let b = veorq_u8(vorrq_u8(a, vdupq_n_u8(128)), vdupq_n_u8(2));
+        \\        let shifted = shift::<2>(b);
+        \\        let ext = vextq_u8(vreinterpretq_u8_u64(pairs), shifted, 15);
+        \\        vst1q_u8(dst.as_mut_ptr(), ext);
+        \\        if dst[0] != 14 || dst[1] != 32 || dst[15] != 35 { return 5; }
+        \\        if lane(vreinterpretq_u64_u8(b), 1) != 0x8d8c8f8e89888b8au64 { return 6; }
+        \\    }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "neon_shuffle", src, "/tmp/blaze_e2e_neon_shuffle", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: transmute preserves static and runtime NEON lanes" {
+    const src =
+        \\use core::arch::aarch64::*;
+        \\use core::mem;
+        \\struct Data { multipliers: int32x4_t }
+        \\static DATA: Data = Data {
+        \\    multipliers: unsafe { mem::transmute::<[i32; 4], int32x4_t>([i32::MIN, -3, 5, 1]) },
+        \\};
+        \\pub fn main() -> u64 {
+        \\    unsafe {
+        \\        let bytes: [u8; 4] = mem::transmute(0x12345678u32);
+        \\        if bytes[0] != 120 || bytes[3] != 18 { return 1; }
+        \\        if core::mem::transmute::<[u8; 4], u32>(bytes) != 0x12345678u32 { return 2; }
+        \\        let hi = vqdmulhq_n_s32(DATA.multipliers, i32::MIN);
+        \\        let sum = vmlaq_n_s32(hi, vdupq_n_s32(1), 2);
+        \\        let lanes: [i32; 4] = mem::transmute(sum);
+        \\        if lanes[0] != -2147483647 || lanes[1] != 5 || lanes[2] != -3 || lanes[3] != 1 { return 3; }
+        \\        let raw = [0u8, 128, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255];
+        \\        let v = mem::transmute::<[u8; 16], uint8x16_t>(raw);
+        \\        let rev: [u8; 16] = mem::transmute(vrev64q_u8(v));
+        \\        if rev[0] != 7 || rev[7] != 0 || rev[8] != 255 || rev[15] != 8 { return 4; }
+        \\        let mask: [u8; 16] = mem::transmute(vcgtzq_s8(vreinterpretq_s8_u8(v)));
+        \\        if mask[0] != 0 || mask[1] != 0 || mask[2] != 255 || mask[15] != 0 { return 5; }
+        \\        let words = vreinterpret_u16_u8(vget_low_u8(v));
+        \\        let wide: [u32; 4] = mem::transmute(vshll_n_u16(words, 4));
+        \\        if wide[0] != 0x80000 || wide[3] != 0x7060 { return 6; }
+        \\    }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "neon_transmute", src, "/tmp/blaze_e2e_neon_transmute", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "e2e: nested match and if infer large tuple payloads after a leading None" {
+    const src =
+        \\struct BigPayload { vals: [u64; 4] }
+        \\enum State { Group { a: u64, b: u64 }, Alt(BigPayload) }
+        \\fn pop_group(with_alt: bool) -> u64 {
+        \\    let mut stack: Vec<State> = Vec::new();
+        \\    stack.push(State::Group { a: 3, b: 5 });
+        \\    if with_alt {
+        \\        stack.push(State::Alt(BigPayload { vals: [11, 13, 17, 19] }));
+        \\    }
+        \\    let (a, b, alt) = match stack.pop() {
+        \\        Some(State::Group { a, b }) => (a, b, None),
+        \\        Some(State::Alt(payload)) => match stack.pop() {
+        \\            Some(State::Group { a, b }) => (a, b, Some(payload)),
+        \\            None | Some(State::Alt(_)) => return 0,
+        \\        },
+        \\        None => return 0,
+        \\    };
+        \\    match alt {
+        \\        Some(mut p) => {
+        \\            p.vals[0] = 99;
+        \\            a + b + p.vals[0] + p.vals[3]
+        \\        }
+        \\        None => a + b,
+        \\    }
+        \\}
+        \\fn choose(cond: bool) -> u64 {
+        \\    let big = BigPayload { vals: [23, 29, 31, 37] };
+        \\    let (tag, alt) = if cond { (1u64, None) } else { (2u64, Some(big)) };
+        \\    match alt {
+        \\        Some(p) => tag + p.vals[0] + p.vals[3],
+        \\        None => tag,
+        \\    }
+        \\}
+        \\pub fn main() -> u64 {
+        \\    if pop_group(false) != 8 { return 1; }
+        \\    if pop_group(true) != 126 { return 2; }
+        \\    if choose(true) != 1 { return 3; }
+        \\    if choose(false) != 62 { return 4; }
+        \\    42
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "branch_payload", src, "/tmp/blaze_e2e_branch_payload", 42);
+    try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }

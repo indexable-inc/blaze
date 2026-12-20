@@ -239,7 +239,7 @@ const Graph = struct {
                 try w.inst(14, dst, if (a.len > 0) try g.use(a[0], i) else dst, if (a.len > 1) try g.use(a[1], i) else dst, 0, x.aux);
             },
             .block, .jump, .branch, .ret, .nop => return error.BadLayout,
-            .str_ptr, .fn_ptr, .global_addr, .stack_alloc, .udiv, .sdiv, .urem, .asr, .cmp_ult, .cmp_ule, .select, .syscall, .memchr, .umulh, .adds_c, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return error.UnsupportedOperation,
+            .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .udiv, .sdiv, .urem, .asr, .cmp_ult, .cmp_ule, .select, .syscall, .memchr, .umulh, .adds_c, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return error.UnsupportedOperation,
         }
     }
 
