@@ -192,6 +192,8 @@ pub const Ast = struct {
     cfg_env: macro.CfgEnv = .{},
     cfg_storage: ?std.heap.ArenaAllocator = null,
 
+    /// Active link_name string token, after cfg_attr evaluation.
+    link_names: std.AutoHashMapUnmanaged(NodeIndex, u32) = .empty,
     /// Borrowed from source during module discovery. The store persists resolved edges.
     module_paths: std.AutoHashMapUnmanaged(NodeIndex, []const u8) = .empty,
     /// Nodes excluded by a predicate other than exact #[cfg(test)].
@@ -243,6 +245,7 @@ pub const Ast = struct {
         if (self.cfg_storage) |*storage| storage.deinit();
         self.nodes.deinit(gpa);
         self.extra_data.deinit(gpa);
+        self.link_names.deinit(gpa);
         self.module_paths.deinit(gpa);
         self.cfg_disabled_nodes.deinit(gpa);
         self.cfg_test_nodes.deinit(gpa);
@@ -625,6 +628,7 @@ const Parser = struct {
 
     const OuterAttrMeta = struct {
         count: u32 = 0,
+        link_name: ?u32 = null,
         module_path: ?[]const u8 = null,
         is_cfg_disabled: bool = false,
         is_cfg_test: bool = false,
@@ -637,6 +641,7 @@ const Parser = struct {
     };
 
     fn recordAttrs(self: *Parser, meta: OuterAttrMeta, node: NodeIndex) Allocator.Error!void {
+        if (meta.link_name) |tok| try self.ast.link_names.put(self.gpa, node, tok);
         if (meta.module_path) |path| {
             if (node != null_node and self.ast.nodes.items(.tag)[node] == .item_mod)
                 try self.ast.module_paths.put(self.gpa, node, path);
@@ -672,6 +677,10 @@ const Parser = struct {
                 meta.is_should_panic = true;
             } else if (std.mem.eql(u8, attr_name, "ignore")) {
                 meta.is_ignore = true;
+            } else if (std.mem.eql(u8, attr_name, "link_name") and start + 3 == end_tok and self.tags[start + 1] == .eq and
+                (self.tags[start + 2] == .str_lit or self.tags[start + 2] == .raw_str_lit))
+            {
+                meta.link_name = start + 2;
             } else if (std.mem.eql(u8, attr_name, "path") and start + 3 == end_tok and self.tags[start + 1] == .eq and
                 (self.tags[start + 2] == .str_lit or self.tags[start + 2] == .raw_str_lit))
             {

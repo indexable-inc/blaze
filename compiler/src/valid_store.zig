@@ -1,4 +1,4 @@
-//! ZBA2 v2. Lengths are little-endian u32 except the total byte count.
+//! ZBA2 v3. Lengths are little-endian u32 except the total byte count.
 //! Root items are already a range in extra_data, indexed by node zero.
 //! All borrowed wire views expire with the Blob mapping.
 const std = @import("std");
@@ -195,7 +195,7 @@ const Large = struct {
 
 fn digest(a: Allocator, data: Bytes) !ValId {
     var h = std.crypto.hash.Blake3.init(.{});
-    h.update("blaze.zbast.v2:");
+    h.update("blaze.zbast.v3:");
     h.update(data[0..32]);
     var key: ValId = undefined;
     h.final(&key);
@@ -229,8 +229,8 @@ fn narrow(n: usize) !u32 {
     return std.math.cast(u32, n) orelse error.ZbastTooLarge;
 }
 
-const schema_version: u32 = 2;
-const maps = .{ "cfg_test_nodes", "cfg_disabled_nodes", "ignore_nodes", "should_panic_nodes", "test_nodes", "derive_flags", "match_arm_guards", "method_turbofish", "enum_variant_field_names", "default_nodes", "reprs" };
+const schema_version: u32 = 3;
+const maps = .{ "cfg_test_nodes", "cfg_disabled_nodes", "ignore_nodes", "should_panic_nodes", "test_nodes", "derive_flags", "match_arm_guards", "method_turbofish", "enum_variant_field_names", "default_nodes", "reprs", "link_names" };
 const ranges = .{ "start", "end", "name_start", "name_end", "sig_start", "sig_end", "body_start", "body_end" };
 const crate_fields = .{ "root_file", "file_start", "file_len", "dep_start", "dep_len" };
 
@@ -727,7 +727,7 @@ test "store API" {
     const bytes = try a.alloc(u8, 64 + 256 * 1024 + 37);
     defer a.free(bytes);
     for (bytes, 0..) |*b, i| b.* = @truncate(i ^ (i >> 10));
-    const key = cas.hashRaw(&("blaze.zbast.v2:".* ++ bytes[0..32].*));
+    const key = cas.hashRaw(&("blaze.zbast.v3:".* ++ bytes[0..32].*));
     var expected: ValId = undefined;
     std.crypto.hash.Blake3.hash(bytes[64..], &expected, .{ .key = key });
     try std.testing.expectEqualSlices(u8, &expected, &try digest(a, bytes));

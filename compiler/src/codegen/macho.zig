@@ -34,6 +34,8 @@ const LC_SEGMENT_64: u32 = 0x19;
 const LC_UUID: u32 = 0x1B;
 const LC_CODE_SIGNATURE: u32 = 0x1D;
 const LC_BUILD_VERSION: u32 = 0x32;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+const S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x6;
 const LC_MAIN: u32 = 0x8000_0028;
 
 const VM_PROT_NONE: u32 = 0x0;
@@ -102,11 +104,16 @@ pub fn emitExecutable(
     const main_cmd_size: u32 = 24;
     const codesig_cmd_size: u32 = 16;
 
-    const ncmds: u32 = 12;
+    const syms = compiled.extern_syms.items;
+    const has_got = syms.len != 0;
+    const data_sections: u32 = if (has_got) 2 else 1;
+    const fixups_cmd_size: u32 = if (has_got) 16 else 0;
+    const ncmds: u32 = if (has_got) 13 else 12;
     const sizeofcmds: u32 =
         seg_cmd_size + // __PAGEZERO
         (seg_cmd_size + sect_size) + // __TEXT + __text
-        (seg_cmd_size + sect_size) + // __DATA + __bss (zero-fill RW globals: argc/argv)
+        (seg_cmd_size + data_sections * sect_size) + // __DATA
+        fixups_cmd_size +
         seg_cmd_size + // __LINKEDIT
         symtab_cmd_size +
         dysymtab_cmd_size +
@@ -123,8 +130,26 @@ pub fn emitExecutable(
     const text_seg_size: u64 = alignUp64(code_off + payload.len, PAGE_SIZE);
     if (text_seg_size > std.math.maxInt(u32)) return error.ImageTooLarge;
 
-    const code_limit: usize = @intCast(text_seg_size);
-    const sig_off: u32 = @intCast(text_seg_size);
+    // Chained binds have 24-bit ordinals and DYLD_CHAINED_IMPORT has 23-bit name offsets.
+    if (syms.len > 1 << 24) return error.ImageTooLarge;
+    const got_file_size = alignUp64(syms.len * 8, PAGE_SIZE);
+    const got_pages: u16 = @intCast(got_file_size / PAGE_SIZE);
+    const fixups_off = text_seg_size + got_file_size;
+    const starts_offset = 28;
+    const segment_offset = 20; // segment count and four offsets
+    const segment_size: u32 = 22 + 2 * @as(u32, got_pages);
+    const imports_offset = alignUp32(starts_offset + segment_offset + segment_size, 4);
+    const symbols_offset = imports_offset + @as(u32, @intCast(syms.len)) * 4;
+    var pool_size: u64 = 1;
+    for (syms) |name| {
+        if (pool_size >= 1 << 23) return error.ImageTooLarge;
+        pool_size += name.len + @as(u64, if (std.mem.startsWith(u8, name, "\x01")) 0 else 2);
+    }
+    const fixups_size = if (has_got) alignUp64(symbols_offset + pool_size, 8) else 0;
+    const signature_start = alignUp64(fixups_off + fixups_size, CS_ALIGN);
+    if (signature_start > std.math.maxInt(u32)) return error.ImageTooLarge;
+    const sig_off: u32 = @intCast(signature_start);
+    const code_limit: usize = sig_off;
     const n_code_slots: usize = (code_limit + CS_PAGE_SIZE - 1) / CS_PAGE_SIZE;
     const id_len = identifier.len;
     const hash_offset_in_cd: usize = CS_CODEDIR_HDR + id_len + 1;
@@ -132,7 +157,8 @@ pub fn emitExecutable(
     const superblob_len: usize = CS_SUPERBLOB_HDR + cd_len;
     const sig_size: u32 = @intCast((superblob_len + CS_ALIGN - 1) & ~(CS_ALIGN - 1));
 
-    const linkedit_vmsize: u64 = alignUp64(sig_size, PAGE_SIZE);
+    const linkedit_size = signature_start - fixups_off + sig_size;
+    const linkedit_vmsize: u64 = alignUp64(linkedit_size, PAGE_SIZE);
     const total_file_size: usize = code_limit + sig_size;
 
     const img = try allocator.alloc(u8, total_file_size);
@@ -194,21 +220,35 @@ pub fn emitExecutable(
     // 3b. LC_SEGMENT_64 __DATA (+ zero-fill section __bss for Darwin argc/argv globals)
     const data_vmaddr: u64 = PAGEZERO_SIZE + text_seg_size;
     w.u32Le(LC_SEGMENT_64);
-    w.u32Le(seg_cmd_size + sect_size);
+    const bss_vmaddr = data_vmaddr + got_file_size;
+    w.u32Le(seg_cmd_size + data_sections * sect_size);
     w.fixedName("__DATA");
     w.u64Le(data_vmaddr); // vmaddr
-    w.u64Le(PAGE_SIZE); // vmsize (16 KiB zero-fill)
-    w.u64Le(0); // fileoff
-    w.u64Le(0); // filesize
+    w.u64Le(got_file_size + PAGE_SIZE);
+    w.u64Le(if (has_got) text_seg_size else 0);
+    w.u64Le(got_file_size);
     w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
     w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
-    w.u32Le(1); // nsects
+    w.u32Le(data_sections);
     w.u32Le(0); // flags
+
+    if (has_got) {
+        w.fixedName("__got");
+        w.fixedName("__DATA");
+        w.u64Le(data_vmaddr);
+        w.u64Le(syms.len * 8);
+        w.u32Le(@intCast(text_seg_size));
+        w.u32Le(3);
+        w.u32Le(0); // reloff
+        w.u32Le(0); // nreloc
+        w.u32Le(S_NON_LAZY_SYMBOL_POINTERS);
+        for (0..3) |_| w.u32Le(0); // reserved
+    }
 
     // section_64 __bss
     w.fixedName("__bss");
     w.fixedName("__DATA");
-    w.u64Le(data_vmaddr); // addr
+    w.u64Le(bss_vmaddr); // addr
     w.u64Le(PAGE_SIZE); // size
     w.u32Le(0); // offset
     w.u32Le(4); // align = 2^4 = 16 bytes
@@ -223,10 +263,10 @@ pub fn emitExecutable(
     w.u32Le(LC_SEGMENT_64);
     w.u32Le(seg_cmd_size);
     w.fixedName("__LINKEDIT");
-    w.u64Le(data_vmaddr + PAGE_SIZE); // vmaddr
+    w.u64Le(bss_vmaddr + PAGE_SIZE); // vmaddr
     w.u64Le(linkedit_vmsize); // vmsize
-    w.u64Le(text_seg_size); // fileoff
-    w.u64Le(sig_size); // filesize
+    w.u64Le(fixups_off); // fileoff
+    w.u64Le(linkedit_size); // filesize
     w.u32Le(VM_PROT_READ);
     w.u32Le(VM_PROT_READ);
     w.u32Le(0); // nsects
@@ -286,7 +326,14 @@ pub fn emitExecutable(
     w.u32Le(0x0001_0000); // compatibility_version (1.0.0)
     w.paddedCString(LIBSYSTEM_PATH, dylib_cmd_size - 24);
 
-    // 12. LC_CODE_SIGNATURE
+    if (has_got) {
+        w.u32Le(LC_DYLD_CHAINED_FIXUPS);
+        w.u32Le(fixups_cmd_size);
+        w.u32Le(@intCast(fixups_off));
+        w.u32Le(@intCast(fixups_size));
+    }
+
+    // LC_CODE_SIGNATURE
     w.u32Le(LC_CODE_SIGNATURE);
     w.u32Le(codesig_cmd_size);
     w.u32Le(sig_off);
@@ -295,13 +342,13 @@ pub fn emitExecutable(
     std.debug.assert(w.pos == mach_hdr_size + sizeofcmds);
 
     // Copy compiled code + embedded rodata into __TEXT.
-    @memcpy(img[@intCast(code_off) .. @intCast(code_off + payload.len)], payload);
+    @memcpy(img[@intCast(code_off)..@intCast(code_off + payload.len)], payload);
 
     // Patch `.global_addr` sites to PIE-safe PC-relative `ADRP + ADD` targeting `__DATA,__bss`
     // BEFORE SHA-256 CodeDirectory signing!
     for (compiled.global_patches.items) |gp| {
         const pc_vm: u64 = PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
-        const target_vm: u64 = data_vmaddr + gp.offset;
+        const target_vm: u64 = bss_vmaddr + gp.offset;
         const pc_page: i64 = @intCast(pc_vm >> 12);
         const target_page: i64 = @intCast(target_vm >> 12);
         const page_delta: i21 = @intCast(target_page - pc_page);
@@ -311,6 +358,57 @@ pub fn emitExecutable(
         std.mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
         std.mem.writeInt(u32, img[file_off + 8 ..][0..4], aarch64.enc.NOP, .little);
         std.mem.writeInt(u32, img[file_off + 12 ..][0..4], aarch64.enc.NOP, .little);
+    }
+
+    if (has_got) {
+        w.pos = @intCast(fixups_off);
+        w.u32Le(0); // fixups_version
+        w.u32Le(starts_offset);
+        w.u32Le(imports_offset);
+        w.u32Le(symbols_offset);
+        w.u32Le(@intCast(syms.len));
+        w.u32Le(1); // DYLD_CHAINED_IMPORT
+        w.u32Le(0); // uncompressed names
+
+        w.u32Le(4); // only __DATA has chains
+        w.u32Le(0);
+        w.u32Le(0);
+        w.u32Le(segment_offset);
+        w.u32Le(0);
+        w.u32Le(segment_size);
+        w.u16Le(@intCast(PAGE_SIZE));
+        w.u16Le(6); // DYLD_CHAINED_PTR_64_OFFSET
+        w.u64Le(text_seg_size);
+        w.u32Le(0);
+        w.u16Le(got_pages);
+        for (0..got_pages) |_| w.u16Le(0); // first slot starts each page
+
+        var got: Writer = .{ .buf = img, .pos = @intCast(text_seg_size) };
+        var pool: Writer = .{ .buf = img[@intCast(fixups_off + symbols_offset)..], .pos = 1 };
+        w.pos = @intCast(fixups_off + imports_offset);
+        for (syms, 0..) |name, k| {
+            const next: u64 = if (k + 1 < syms.len and (k + 1) % (PAGE_SIZE / 8) != 0) 2 else 0;
+            got.u64Le((@as(u64, 1) << 63) | (next << 51) | k);
+            w.u32Le((@as(u32, @intCast(pool.pos)) << 9) | 1); // libSystem ordinal
+            if (std.mem.startsWith(u8, name, "\x01")) {
+                pool.bytes(name[1..]);
+            } else {
+                pool.u8Byte('_');
+                pool.bytes(name);
+            }
+            pool.u8Byte(0);
+        }
+        std.debug.assert(pool.pos == pool_size);
+    }
+
+    for (compiled.extern_patches.items) |ep| {
+        w.pos = @intCast(code_off + @as(u64, ep.word_idx) * 4);
+        const got_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
+        const delta: i21 = @intCast((got_vm >> 12) - ((PAGEZERO_SIZE + w.pos) >> 12));
+        w.u32Le(aarch64.enc.adrp(ep.rd, delta));
+        w.u32Le(aarch64.enc.ldr64Imm(ep.rd, ep.rd, @intCast((got_vm & 0xFFF) >> 3)));
+        w.u32Le(aarch64.enc.NOP);
+        w.u32Le(aarch64.enc.NOP);
     }
 
     // Build LC_CODE_SIGNATURE (`CS_SuperBlob` + `CS_CodeDirectory`, big-endian) at `sig_off`.
@@ -351,7 +449,12 @@ pub fn emitExecutable(
     w.u8Byte(0);
 
     // Per-page FIPS 180-4 SHA-256 digests over `[0 .. code_limit)`
-    parallel_macho.hashCodePages(img[0..code_limit], img[w.pos..][0 .. n_code_slots * CS_HASH_SIZE]);
+    // Chained fixups can leave a partial final page. Sign exactly its file bytes.
+    const full_pages = code_limit / CS_PAGE_SIZE;
+    const tail = full_pages * CS_PAGE_SIZE;
+    const hashes = img[w.pos..][0 .. n_code_slots * CS_HASH_SIZE];
+    parallel_macho.hashCodePages(img[0..tail], hashes[0 .. full_pages * CS_HASH_SIZE]);
+    if (tail < code_limit) Sha256.hash(img[tail..code_limit], hashes[full_pages * CS_HASH_SIZE ..][0..CS_HASH_SIZE], .{});
 
     return img;
 }
@@ -397,6 +500,11 @@ const Writer = struct {
     inline fn u8Byte(self: *Writer, v: u8) void {
         self.buf[self.pos] = v;
         self.pos += 1;
+    }
+
+    inline fn u16Le(self: *Writer, v: u16) void {
+        std.mem.writeInt(u16, self.buf[self.pos..][0..2], v, .little);
+        self.pos += 2;
     }
 
     inline fn u32Le(self: *Writer, v: u32) void {

@@ -411,6 +411,12 @@ pub const GlobalPatch = struct {
     rd: u5,
 };
 
+pub const ExternPatch = struct {
+    word_idx: u32,
+    sym_id: u32,
+    rd: u5,
+};
+
 pub const CompiledModule = struct {
     /// Machine code words followed by 4-byte-aligned embedded rodata words.
     words: std.ArrayListUnmanaged(u32) = .empty,
@@ -421,12 +427,17 @@ pub const CompiledModule = struct {
     fn_frame_sizes: std.ArrayListUnmanaged(u16) = .empty,
     /// Patch sites for `.global_addr` (4 reserved instruction words each).
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
+    extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
+    extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,
 
     pub fn deinit(self: *CompiledModule, allocator: Allocator) void {
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
         self.fn_frame_sizes.deinit(allocator);
         self.global_patches.deinit(allocator);
+        for (self.extern_syms.items) |sym| allocator.free(sym);
+        self.extern_syms.deinit(allocator);
+        self.extern_patches.deinit(allocator);
     }
 
     pub fn asBytes(self: *const CompiledModule) []const u8 {
@@ -501,6 +512,7 @@ const FnCompiled = struct {
     addresses: std.ArrayListUnmanaged(FnAddrPatch) = .empty,
     rodata: std.ArrayListUnmanaged(RodataPatch) = .empty,
     globals: std.ArrayListUnmanaged(GlobalPatch) = .empty,
+    externs: std.ArrayListUnmanaged(ExternPatch) = .empty,
     frame: CodegenError!u16 = undefined,
 };
 
@@ -522,7 +534,7 @@ const CompileBatch = struct {
         result.* = .{};
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
-        result.frame = compileFunction(arena, scratch.allocator(), arena, &batch.module.functions.items[idx], batch.mode, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals);
+        result.frame = compileFunction(arena, scratch.allocator(), arena, &batch.module.functions.items[idx], batch.mode, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs);
     }
 };
 
@@ -532,6 +544,10 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
     var out: CompiledModule = .{};
     errdefer out.deinit(allocator);
 
+    try out.extern_syms.ensureTotalCapacity(allocator, module.extern_syms.items.len);
+    for (module.extern_syms.items) |sym| {
+        out.extern_syms.appendAssumeCapacity(try allocator.dupe(u8, sym));
+    }
     try out.fn_byte_offsets.ensureTotalCapacity(allocator, module.functions.items.len);
     try out.fn_frame_sizes.ensureTotalCapacity(allocator, module.functions.items.len);
 
@@ -576,19 +592,20 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
         for (results) |*result| {
             const base: u32 = @intCast(out.words.items.len);
             out.words.appendSliceAssumeCapacity(result.words.items);
-            inline for (.{ result.calls.items, result.addresses.items, result.rodata.items, result.globals.items }) |patches| {
+            inline for (.{ result.calls.items, result.addresses.items, result.rodata.items, result.globals.items, result.externs.items }) |patches| {
                 for (patches) |*patch| patch.word_idx += base;
             }
             try call_patches.appendSlice(scratch, result.calls.items);
             try fn_addr_patches.appendSlice(scratch, result.addresses.items);
             try rodata_patches.appendSlice(scratch, result.rodata.items);
             try out.global_patches.appendSlice(allocator, result.globals.items);
+            try out.extern_patches.appendSlice(allocator, result.externs.items);
         }
     } else {
         for (module.functions.items) |*func| {
             const start_word: u32 = @intCast(out.words.items.len);
             out.fn_byte_offsets.appendAssumeCapacity(start_word * 4);
-            const frame = try compileFunction(allocator, scratch, scratch, func, mode, &out.words, &call_patches, &fn_addr_patches, &rodata_patches, &out.global_patches);
+            const frame = try compileFunction(allocator, scratch, scratch, func, mode, &out.words, &call_patches, &fn_addr_patches, &rodata_patches, &out.global_patches, &out.extern_patches);
             out.fn_frame_sizes.appendAssumeCapacity(frame);
         }
     }
@@ -654,6 +671,7 @@ fn compileFunction(
     fn_addr_patches: *std.ArrayListUnmanaged(FnAddrPatch),
     rodata_patches: *std.ArrayListUnmanaged(RodataPatch),
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
+    extern_patches: *std.ArrayListUnmanaged(ExternPatch),
 ) CodegenError!u16 {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
@@ -1197,12 +1215,16 @@ fn compileFunction(
                     try rodata_patches.append(patch_allocator, .{ .word_idx = patch_idx, .rodata_offset = lhss[i], .rd = rd });
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
-                .global_addr => {
+                .global_addr, .extern_addr => {
                     if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
                     const rd = dstRegOr(dst, SCR0);
                     const patch_idx: u32 = @intCast(code.items.len);
                     try code.appendSlice(allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
-                    try global_patches.append(allocator, .{ .word_idx = patch_idx, .offset = lhss[i], .rd = rd });
+                    if (op == .extern_addr) {
+                        try extern_patches.append(allocator, .{ .word_idx = patch_idx, .sym_id = lhss[i], .rd = rd });
+                    } else {
+                        try global_patches.append(allocator, .{ .word_idx = patch_idx, .offset = lhss[i], .rd = rd });
+                    }
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .copy => {

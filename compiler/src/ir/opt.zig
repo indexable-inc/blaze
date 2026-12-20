@@ -291,7 +291,7 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
             const ty = tys[i];
             switch (op) {
                 .block, .nop => {},
-                .const_u64, .str_ptr, .global_addr, .stack_alloc => {},
+                .const_u64, .str_ptr, .global_addr, .extern_addr, .stack_alloc => {},
                 .param => {
                     if (auxs[i] >= func.param_count) return error.InvalidParamIndex;
                 },
@@ -628,7 +628,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
     for (ops, 0..) |op, id| local[id] = op == .stack_alloc;
     for (ops, lhss, rhss, auxs) |op, a, b, c| {
         switch (op) {
-            .load8, .load32, .load64, .param, .stack_alloc, .block, .nop, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr => {},
+            .load8, .load32, .load64, .param, .stack_alloc, .block, .nop, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => {},
             .store8, .store32, .store64 => local[b] = false,
             .phi => {
                 for (func.phi_incomings.items[a .. a + b]) |inc| local[inc.value] = false;
@@ -697,7 +697,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                             }
                         }
                     },
-                    .fn_ptr, .str_ptr, .global_addr => {
+                    .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
                         const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
                         const existing = gvnLookup(gvn_slots, gvn_mask, key);
                         if (existing != NONE) {
@@ -1357,7 +1357,7 @@ fn compactAndDce(
             }
         }
         switch (ops[id]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .stack_alloc, .block, .jump, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
             .add,
             .sub,
             .mul,
@@ -1493,7 +1493,7 @@ fn compactAndDce(
 
     for (0..new_insts.len) |idx| {
         switch (n_ops[idx]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .stack_alloc, .block, .jump, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
             .add,
             .sub,
             .mul,
@@ -1820,7 +1820,7 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
             const ni = remap[old_i];
             if (ni == NONE) continue;
             switch (n_ops[ni]) {
-                .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .stack_alloc, .block, .jump, .nop => {},
+                .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
                 .add,
                 .sub,
                 .mul,
@@ -1921,7 +1921,7 @@ fn remapSingleInstOperandsWithFixups(
     }.f;
 
     switch (inst.op) {
-        .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .stack_alloc, .block, .jump, .nop, .phi, .call, .call_indirect, .syscall => {},
+        .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop, .phi, .call, .call_indirect, .syscall => {},
         .add,
         .sub,
         .mul,

@@ -115,6 +115,7 @@ pub const Op = enum(u8) {
     i64_to_f64 = 61,
     f64_to_u64 = 62,
     f64_to_i64 = 63,
+    extern_addr = 64, // lhs indexes Module.extern_syms.
 
     pub fn isTerminator(self: Op) bool {
         return switch (self) {
@@ -148,6 +149,7 @@ pub const Op = enum(u8) {
             .str_ptr,
             .fn_ptr,
             .global_addr,
+            .extern_addr,
             .add,
             .sub,
             .mul,
@@ -375,6 +377,8 @@ pub const Module = struct {
     functions: std.ArrayListUnmanaged(Function) = .empty,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
+    extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
+    extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
 
     pub fn deinit(self: *Module, allocator: Allocator) void {
         for (self.functions.items) |*f| {
@@ -383,9 +387,31 @@ pub const Module = struct {
         self.functions.deinit(allocator);
         self.rodata.deinit(allocator);
         self.vtable_entries.deinit(allocator);
+        self.extern_sym_map.deinit(allocator);
+        for (self.extern_syms.items) |name| allocator.free(name);
+        self.extern_syms.deinit(allocator);
+    }
+
+    pub fn internExternSym(self: *Module, allocator: Allocator, name: []const u8) !u32 {
+        if (self.extern_sym_map.get(name)) |id| return id;
+        const id: u32 = @intCast(self.extern_syms.items.len);
+        try self.extern_syms.ensureUnusedCapacity(allocator, 1);
+        const owned = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned);
+        try self.extern_sym_map.put(allocator, owned, id);
+        self.extern_syms.appendAssumeCapacity(owned);
+        return id;
     }
 
     pub fn addRodata(self: *Module, allocator: Allocator, bytes: []const u8) !u32 {
+        if (bytes.len >= 4) {
+            const aligned = std.mem.alignForward(usize, self.rodata.items.len, 8);
+            const old_len = self.rodata.items.len;
+            if (aligned > old_len) {
+                try self.rodata.resize(allocator, aligned);
+                @memset(self.rodata.items[old_len..], 0);
+            }
+        }
         const offset: u32 = @intCast(self.rodata.items.len);
         try self.rodata.appendSlice(allocator, bytes);
         return offset;
@@ -874,6 +900,10 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .global_addr, .ty = .ptr, .lhs = byte_offset });
     }
 
+    pub fn externAddr(self: *SsaBuilder, sym_id: u32) !ValueId {
+        return self.emitBody(.{ .op = .extern_addr, .ty = .ptr, .lhs = sym_id });
+    }
+
     pub fn callIndirect(self: *SsaBuilder, callee_ptr: ValueId, ret_type: IrType, args: []const ValueId) !ValueId {
         return self.emitCall(.call_indirect, self.resolve(callee_ptr), ret_type, args);
     }
@@ -1074,7 +1104,7 @@ pub const SsaBuilder = struct {
         // Remap operands of every non-phi instruction.
         for (0..out.insts.len) |i| {
             switch (ops[i]) {
-                .const_u64, .param, .str_ptr, .fn_ptr, .global_addr, .stack_alloc, .block, .jump, .phi, .nop => {},
+                .const_u64, .param, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .phi, .nop => {},
                 .add,
                 .sub,
                 .mul,

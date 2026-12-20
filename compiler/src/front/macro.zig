@@ -668,8 +668,43 @@ pub const MacroEngine = struct {
         return self.expandRules(self.defs.items[def_idx], "crate", args, cfg_env, opts, depth);
     }
 
+    /// Borrow each branch once. Null delegates other forms (e.g. @__items)
+    /// to the declared rules, while an empty slice is a successful expansion.
+    fn expandCfgIf(self: *MacroEngine, args: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError!?[]const MToken {
+        const a = self.alloc();
+        var rest = args;
+        while (true) {
+            if (rest.len < 9 or rest[0].tag != .kw_if or rest[1].tag != .pound or
+                rest[2].tag != .l_bracket or !std.mem.eql(u8, rest[3].text, "cfg") or
+                rest[4].tag != .l_paren) return null;
+            const pred_end = findMatchingDelim(rest, 4);
+            const open = pred_end + 2;
+            if (open >= rest.len or rest[pred_end + 1].tag != .r_bracket or rest[open].tag != .l_brace) return null;
+            const close = findMatchingDelim(rest, open);
+            if (rest[close].tag != .r_brace) return null;
+            const tail = rest[close + 1 ..];
+            if (tail.len != 0 and (tail.len < 2 or tail[0].tag != .kw_else or
+                (tail[1].tag != .kw_if and tail[1].tag != .l_brace))) return null;
+
+            const pred = try renderTokens(a, rest[5..pred_end]);
+            if (try evalCfg(a, cfg_env, pred))
+                return try self.expandStream(rest[open + 1 .. close], cfg_env, opts, depth + 1);
+            if (tail.len == 0) return &.{};
+            rest = tail[1..];
+            if (rest[0].tag == .l_brace) {
+                const end = findMatchingDelim(rest, 0);
+                if (end + 1 != rest.len or rest[end].tag != .r_brace) return null;
+                return try self.expandStream(rest[1..end], cfg_env, opts, depth + 1);
+            }
+        }
+    }
+
     fn expandRules(self: *MacroEngine, def: MacroDef, qualifier: []const u8, args: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError![]const MToken {
         if (depth >= opts.max_depth) return error.MaxExpansionDepth;
+        // Both expandCallTokens and qualified dependency calls arrive here.
+        if (std.mem.eql(u8, def.name, "cfg_if")) {
+            if (try self.expandCfgIf(args, cfg_env, opts, depth)) |body| return body;
+        }
         const a = self.alloc();
         const call_hygiene = self.nextHygiene();
 

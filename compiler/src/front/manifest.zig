@@ -187,45 +187,41 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
             } else if (std.mem.eql(u8, header, "workspace.package")) {
                 m.has_workspace = true;
                 section = .workspace_package;
-            } else if (std.mem.eql(u8, header, "dependencies")) {
-                section = .dependencies;
-            } else if (std.mem.eql(u8, header, "dev-dependencies")) {
-                section = .dev_dependencies;
-            } else if (std.mem.eql(u8, header, "build-dependencies")) {
-                section = .build_dependencies;
-            } else if (std.mem.startsWith(u8, header, "dependencies.")) {
-                const dep_name = trimQuotes(header["dependencies.".len..]);
-                section = .dep_subtable;
-                active_dep_bucket = .normal;
-                active_dep_index = m.dependencies.items.len;
-                try m.dependencies.append(gpa, .{ .name = dep_name });
-            } else if (std.mem.startsWith(u8, header, "dev-dependencies.")) {
-                const dep_name = trimQuotes(header["dev-dependencies.".len..]);
-                section = .dep_subtable;
-                active_dep_bucket = .dev;
-                active_dep_index = m.dev_dependencies.items.len;
-                try m.dev_dependencies.append(gpa, .{ .name = dep_name });
-            } else if (std.mem.startsWith(u8, header, "build-dependencies.")) {
-                const dep_name = trimQuotes(header["build-dependencies.".len..]);
-                section = .dep_subtable;
-                active_dep_bucket = .build;
-                active_dep_index = m.build_dependencies.items.len;
-                try m.build_dependencies.append(gpa, .{ .name = dep_name });
-            } else if (std.mem.startsWith(u8, header, "target.")) {
-                if (std.mem.endsWith(u8, header, ".dependencies") and header.len > "target.".len + ".dependencies".len) {
-                    section = .target_dependencies;
-                    active_target_cfg = trimQuotes(header["target.".len .. header.len - ".dependencies".len]);
-                } else if (std.mem.endsWith(u8, header, ".dev-dependencies") and header.len > "target.".len + ".dev-dependencies".len) {
-                    section = .target_dev_dependencies;
-                    active_target_cfg = trimQuotes(header["target.".len .. header.len - ".dev-dependencies".len]);
-                } else if (std.mem.endsWith(u8, header, ".build-dependencies") and header.len > "target.".len + ".build-dependencies".len) {
-                    section = .target_build_dependencies;
-                    active_target_cfg = trimQuotes(header["target.".len .. header.len - ".build-dependencies".len]);
+            } else {
+                const dep_header = if (std.mem.startsWith(u8, header, "target.")) blk: {
+                    const target = splitDottedKey(header["target.".len..]) orelse {
+                        section = .other;
+                        continue;
+                    };
+                    active_target_cfg = trimQuotes(target.head);
+                    break :blk target.tail;
+                } else header;
+                const subtable = splitDottedKey(dep_header);
+                const kind = if (subtable) |parts| parts.head else dep_header;
+                if (std.mem.eql(u8, kind, "dependencies")) {
+                    active_dep_bucket = .normal;
+                    section = if (active_target_cfg != null) .target_dependencies else .dependencies;
+                } else if (std.mem.eql(u8, kind, "dev-dependencies")) {
+                    active_dep_bucket = .dev;
+                    section = if (active_target_cfg != null) .target_dev_dependencies else .dev_dependencies;
+                } else if (std.mem.eql(u8, kind, "build-dependencies")) {
+                    active_dep_bucket = .build;
+                    section = if (active_target_cfg != null) .target_build_dependencies else .build_dependencies;
                 } else {
                     section = .other;
+                    continue;
                 }
-            } else {
-                section = .other;
+                if (subtable) |parts| {
+                    const list = switch (active_dep_bucket) {
+                        .normal => &m.dependencies,
+                        .dev => &m.dev_dependencies,
+                        .build => &m.build_dependencies,
+                        .workspace => unreachable,
+                    };
+                    section = .dep_subtable;
+                    active_dep_index = list.items.len;
+                    try list.append(gpa, .{ .name = trimQuotes(parts.tail), .target = active_target_cfg });
+                }
             }
             continue;
         }
@@ -730,6 +726,24 @@ pub fn parseCargoLock(gpa: Allocator, src: []const u8) !CargoLock {
         if (pkg.name.len == 0 or pkg.version.len == 0) return error.InvalidCargoLock;
     }
     return lock;
+}
+
+test "target dependency subtables preserve cfg and dependency bucket" {
+    const gpa = std.testing.allocator;
+    var m = try parse(gpa,
+        \\[target.'cfg(unix)'.dependencies.libc]
+        \\version = "0.2"
+        \\[target.'cfg(unix)'.dev-dependencies.fixture]
+        \\optional = true
+        \\[target.'cfg(unix)'.build-dependencies.cc]
+        \\version = "1"
+    );
+    defer m.deinit(gpa);
+    try std.testing.expectEqualStrings("libc", m.dependencies.items[0].name);
+    try std.testing.expectEqualStrings("cfg(unix)", m.dependencies.items[0].target.?);
+    try std.testing.expectEqualStrings("0.2", m.dependencies.items[0].version.?);
+    try std.testing.expect(m.dev_dependencies.items[0].optional);
+    try std.testing.expectEqualStrings("cc", m.build_dependencies.items[0].name);
 }
 
 test "manifest feature edges and dependency requests" {
