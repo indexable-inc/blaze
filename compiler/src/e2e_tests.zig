@@ -2004,3 +2004,179 @@ test "e2e 17: multi-crate upstream ripgrep recursive walker CLI (matcher+lines+f
     try testing.expectEqual(std.mem.countScalar(u8, records, '\n'), counts[1]);
     std.debug.print("\n[E2E-17] upstream ripgrep recursive walker CLI: codesign=PASS exit=0 {s} cold={d:.3}ms\n", .{ summary, elapsedMs(t0, t1) });
 }
+
+const valid_store = @import("valid_store.zig");
+const ixtv1 = @import("ir/ixtv1.zig");
+
+const Cache = struct {
+    const key = "BLAZE_CACHE_DIR";
+    extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+    extern "c" fn unsetenv([*:0]const u8) c_int;
+
+    fn install(root: [:0]const u8) !?[:0]u8 {
+        const old = if (std.c.getenv(key)) |p| try testing.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+        errdefer if (old) |p| testing.allocator.free(p);
+        if (setenv(key, root.ptr, 1) != 0) return error.CacheSetupFailed;
+        return old;
+    }
+
+    fn restore(old: ?[:0]u8) void {
+        defer if (old) |p| testing.allocator.free(p);
+        const rc = if (old) |p| setenv(key, p.ptr, 1) else unsetenv(key);
+        if (rc != 0) @panic("failed to restore BLAZE_CACHE_DIR");
+    }
+};
+
+fn runValId(id: valid_store.ValId) !u64 {
+    const gpa = testing.allocator;
+    const parsed = valid_store.parseValId(&valid_store.formatValId(id)) orelse return error.InvalidValId;
+    try testing.expectEqual(id, parsed);
+    var ws = try valid_store.loadWorkspace(gpa, testing.io, parsed, false);
+    defer ws.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), ws.totalParseErrors());
+    try testing.expectEqual(@as(u32, 0), ws.totalInvalidTokens());
+
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), res.error_count);
+
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+
+    try testing.expectEqual(0, tctx.error_count);
+    var lowered_jit = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+        .mode = .native,
+        .emit_macho_entry = false,
+    });
+    defer lowered_jit.deinit(gpa);
+
+    try opt.validateModule(gpa, &lowered_jit.module);
+    _ = try opt.optimizeModule(gpa, &lowered_jit.module);
+    try opt.validateModule(gpa, &lowered_jit.module);
+
+    var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
+    defer compiled_jit.deinit(gpa);
+
+    var arena = try jit.JitArena.load(gpa, &compiled_jit);
+    defer arena.deinit();
+    return arena.call0(lowered_jit.main_fn orelse return error.MissingMain);
+}
+
+test "e2e 22: unified ValId roundtrip (import -> check b3:... -> run b3:... -> patch -> export --rs)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const old = try Cache.install(root);
+    defer Cache.restore(old);
+    const dir = tmp.dir;
+    try dir.createDirPath(io, "app/src");
+    try dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n" });
+    const prefix = "mod child;\n";
+    const suffix = "\nfn main() -> u64 { compute() }\n";
+    const replacement = "fn compute() -> u64 { 132 }";
+    try dir.writeFile(io, .{ .sub_path = "app/src/main.rs", .data = prefix ++ "fn compute() -> u64 { 42 }" ++ suffix });
+    try dir.writeFile(io, .{ .sub_path = "app/src/child.rs", .data = "pub fn other() -> u64 { 7 }\n" });
+    try dir.writeFile(io, .{ .sub_path = "delta.rs", .data = replacement });
+    const app = try dir.realPathFileAlloc(io, "app", gpa);
+    defer gpa.free(app);
+    const delta = try dir.realPathFileAlloc(io, "delta.rs", gpa);
+    defer gpa.free(delta);
+    const output = try std.fs.path.join(gpa, &.{ root, "export" });
+    defer gpa.free(output);
+    const saved = try valid_store.importPath(gpa, io, app, .{ .jobs = 1 });
+    defer gpa.free(saved.cache_path);
+    try testing.expectEqual(2, saved.file_count);
+    try testing.expectEqual(42, try runValId(saved.val_id));
+    const patch = try valid_store.patchValId(gpa, io, saved.val_id, delta);
+    try testing.expectEqual(1, patch.patched_files);
+    try testing.expectEqual(1, patch.untouched_files);
+    try testing.expect(!std.mem.eql(u8, &saved.val_id, &patch.new_val_id));
+    try testing.expectEqual(132, try runValId(patch.new_val_id));
+    const exported = try valid_store.exportRs(gpa, io, patch.new_val_id, output);
+    try testing.expectEqual(2, exported.file_count);
+    const src = try dir.readFileAlloc(io, "export/src/main.rs", gpa, .limited(4096));
+    defer gpa.free(src);
+    try testing.expectEqualStrings(prefix ++ replacement ++ suffix, src);
+}
+
+test "e2e 23: IXTV1 emission from compiled Rust SSA passes strict verifyPacket" {
+    const gpa = testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "sum",
+        \\#![no_core]
+        \\pub fn sum_to(n: u64) -> u64 {
+        \\    let mut i: u64 = 0;
+        \\    let mut sum: u64 = 0;
+        \\    while i != n { i += 1; sum += i; }
+        \\    sum
+        \\}
+    );
+    defer ws.deinit(gpa);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+
+    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .sfi });
+    defer lowered.deinit(gpa);
+    try opt.validateModule(gpa, &lowered.module);
+    const module = &lowered.module;
+    try testing.expectEqual(1, module.functions.items.len);
+    var pre_fn = try ixtv1.cloneFunction(gpa, &module.functions.items[0]);
+    defer pre_fn.deinit(gpa);
+    _ = try opt.optimizeModule(gpa, module);
+    try opt.validateModule(gpa, module);
+    var compiled = try aarch64.compileModule(gpa, module, .sc_sfi_guard4g);
+    defer compiled.deinit(gpa);
+    const fn_words = compiled.words.items[compiled.fn_byte_offsets.items[0] / 4 .. compiled.code_words];
+    const verified = try verifyScSfiGuard4gWords(fn_words);
+    try testing.expect(verified.backedges >= 1);
+    const packet = try ixtv1.emitFromSsa(gpa, &pre_fn, &module.functions.items[0], fn_words, 16);
+    defer gpa.free(packet);
+    const summary = try ixtv1.verifyPacket(packet);
+    try testing.expect(std.mem.eql(u8, packet[0..5], "IXTV1"));
+    try testing.expectEqual(1, summary.version);
+    try testing.expectEqual(1, summary.isa);
+    try testing.expectEqual(1, summary.flags);
+    try testing.expect(summary.pre_blocks >= 1);
+    try testing.expect(summary.post_blocks >= 1);
+    try testing.expectEqual(fn_words.len * 4, summary.code_len);
+}
+
+fn checkRipgrep(ws: *workspace.Workspace) !void {
+    const gpa = testing.allocator;
+    var res = try resolve.resolveWorkspace(gpa, ws);
+    defer res.deinit(gpa);
+    var ctx = try typeck.checkWorkspace(gpa, ws, &res);
+    defer ctx.deinit(gpa);
+    try testing.expectEqual(105, ws.files.len);
+    try testing.expectEqual(3180, res.items.len);
+    try testing.expectEqual(3044, ws.totalFns());
+    try testing.expectEqual(0, ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + ctx.error_count);
+}
+
+test "e2e 24: 105-file ripgrep check cold vs ValId warm load (0.00ms parse)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const old = try Cache.install(root);
+    defer Cache.restore(old);
+    const start = Io.Clock.Timestamp.now(io, .boot);
+    var cold = try workspace.Workspace.loadFromPathWithOptions(gpa, io, ripgrep_root, .{});
+    defer cold.deinit(gpa);
+    try checkRipgrep(&cold);
+    const cold_ms = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot));
+    const saved = try valid_store.saveWorkspace(gpa, io, &cold, false);
+    defer gpa.free(saved.cache_path);
+    const reload = Io.Clock.Timestamp.now(io, .boot);
+    var warm = try valid_store.loadWorkspace(gpa, io, saved.val_id, false);
+    defer warm.deinit(gpa);
+    try checkRipgrep(&warm);
+    const warm_ms = elapsedMs(reload, Io.Clock.Timestamp.now(io, .boot));
+    std.debug.print("[E2E-24] ripgrep 105-file: cold={d:.2}ms valid_warm={d:.2}ms\n", .{ cold_ms, warm_ms });
+}

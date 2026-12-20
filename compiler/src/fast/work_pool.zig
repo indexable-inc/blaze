@@ -1,0 +1,414 @@
+const std = @import("std");
+const A = std.mem.Allocator;
+const Atomic = std.atomic.Value;
+pub const DEFAULT_ARENA_BYTES: usize = 4 * 1024 * 1024;
+
+pub const BumpArena = struct {
+    buf: []align(64) u8,
+    offset: usize = 0,
+    pub fn init(allocator: A, capacity: usize) !BumpArena {
+        return .{ .buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), capacity) };
+    }
+    pub fn deinit(self: *BumpArena, allocator: A) void {
+        allocator.free(self.buf);
+        self.* = undefined;
+    }
+    pub inline fn reset(self: *BumpArena) void {
+        self.offset = 0;
+    }
+    pub inline fn alloc(self: *BumpArena, comptime T: type, count: usize) error{OutOfMemory}![]T {
+        const len = std.math.mul(usize, count, @sizeOf(T)) catch return error.OutOfMemory;
+        const bytes = try self.allocBytes(len, @alignOf(T));
+        const ptr: [*]T = @ptrCast(bytes.ptr);
+        return ptr[0..count];
+    }
+    pub inline fn allocBytes(self: *BumpArena, len: usize, comptime alignment: usize) error{OutOfMemory}![]align(alignment) u8 {
+        const pad = (0 -% @intFromPtr(self.buf.ptr + self.offset)) & (alignment - 1);
+        if (pad > self.remaining() or len > self.remaining() - pad) return error.OutOfMemory;
+        const start = self.offset + pad;
+        self.offset = start + len;
+        return @alignCast(self.buf[start..self.offset]);
+    }
+    pub inline fn used(self: *const BumpArena) usize {
+        return self.offset;
+    }
+    pub inline fn remaining(self: *const BumpArena) usize {
+        return self.buf.len - self.offset;
+    }
+};
+
+/// One owner, multiple thieves. Atomic slots protect delayed readers on ring reuse.
+pub fn ChaseLevDeque(comptime T: type, comptime cap_pow2: usize) type {
+    comptime std.debug.assert(cap_pow2 > 0 and (cap_pow2 & (cap_pow2 - 1)) == 0);
+    return struct {
+        const Self = @This();
+        top: Atomic(i64) align(64) = .init(0),
+        bottom: Atomic(i64) align(64) = .init(0),
+        buf: [cap_pow2]T align(64) = undefined,
+
+        fn slot(self: *Self, i: i64) *T {
+            return &self.buf[@intCast(i & (cap_pow2 - 1))];
+        }
+        /// Requires all thieves to be quiescent.
+        pub fn reset(self: *Self) void {
+            self.top.store(0, .monotonic);
+            self.bottom.store(0, .monotonic);
+        }
+        pub fn push(self: *Self, item: T) bool {
+            const b = self.bottom.load(.monotonic);
+            if (b - self.top.load(.acquire) >= cap_pow2) return false;
+            @atomicStore(T, self.slot(b), item, .monotonic);
+            self.bottom.store(b + 1, .release);
+            return true;
+        }
+        pub fn pop(self: *Self) ?T {
+            const b = self.bottom.load(.monotonic) - 1;
+            // SC store/load supplies the store-load barrier against steal.
+            self.bottom.store(b, .seq_cst);
+            const t = self.top.load(.seq_cst);
+            if (t >= b) {
+                defer self.bottom.store(b + 1, .release);
+                if (t > b) return null;
+                const item = @atomicLoad(T, self.slot(b), .monotonic);
+                if (self.top.cmpxchgStrong(t, t + 1, .seq_cst, .monotonic) != null) return null;
+                return item;
+            }
+            return @atomicLoad(T, self.slot(b), .monotonic);
+        }
+        pub fn steal(self: *Self) ?T {
+            while (true) {
+                const t = self.top.load(.seq_cst);
+                if (t >= self.bottom.load(.seq_cst)) return null;
+                const item = @atomicLoad(T, self.slot(t), .monotonic);
+                if (self.top.cmpxchgStrong(t, t + 1, .seq_cst, .monotonic) == null) return item;
+            }
+        }
+        pub fn len(self: *const Self) usize {
+            const t = self.top.load(.acquire);
+            return @intCast(std.math.clamp(self.bottom.load(.acquire) - t, 0, cap_pow2));
+        }
+    };
+}
+
+pub const WorkerCtx = struct { worker_id: usize, arena: *BumpArena };
+const WorkerSlot = struct {
+    arena: BumpArena align(64),
+};
+
+/// Single synchronous dispatcher. Callbacks must not reenter this pool.
+pub const WorkPool = struct {
+    allocator: A,
+    io: std.Io,
+    slots: []WorkerSlot,
+    threads: [63]std.Thread = undefined,
+    epoch: Atomic(u32) align(64) = .init(0),
+    sleeping_workers: Atomic(u32) align(64) = .init(0),
+    done_workers: Atomic(u32) align(64) = .init(0),
+    next_idx: Atomic(usize) align(64) = .init(0),
+    job: ?Job align(64) = null,
+    const Job = struct {
+        context: *const anyopaque,
+        run: *const fn (*WorkPool, *const anyopaque, *WorkerCtx, usize) void,
+        count: usize,
+    };
+
+    pub fn init(allocator: A, io: std.Io, num_threads: usize) !*WorkPool {
+        return initWithArena(allocator, io, num_threads, DEFAULT_ARENA_BYTES);
+    }
+
+    /// Set arena_bytes to zero when callbacks provide their own scratch storage.
+    pub fn initWithArena(allocator: A, io: std.Io, num_threads: usize, arena_bytes: usize) !*WorkPool {
+        const requested = if (num_threads == 0) std.Thread.getCpuCount() catch 4 else num_threads;
+        const n = std.math.clamp(requested, 1, 64);
+        const self = try allocator.create(WorkPool);
+        errdefer allocator.destroy(self);
+        const slots = try allocator.alloc(WorkerSlot, n);
+        errdefer allocator.free(slots);
+        self.* = .{ .allocator = allocator, .io = io, .slots = slots };
+        var ready: usize = 0;
+        errdefer for (slots[0..ready]) |*s| s.arena.deinit(allocator);
+        for (slots) |*s| {
+            s.* = .{ .arena = try BumpArena.init(allocator, arena_bytes) };
+            ready += 1;
+        }
+        var spawned: usize = 0;
+        errdefer self.stop(spawned);
+        while (spawned < n - 1) : (spawned += 1) {
+            self.threads[spawned] = try std.Thread.spawn(.{}, worker, .{ self, spawned + 1 });
+        }
+        return self;
+    }
+    fn stop(self: *WorkPool, n: usize) void {
+        self.job = null;
+        self.publish();
+        for (self.threads[0..n]) |thread| thread.join();
+    }
+    pub fn deinit(self: *WorkPool) void {
+        self.stop(self.slots.len - 1);
+        const allocator = self.allocator;
+        for (self.slots) |*s| s.arena.deinit(allocator);
+        allocator.free(self.slots);
+        allocator.destroy(self);
+    }
+    pub fn threadCount(self: *const WorkPool) usize {
+        return self.slots.len;
+    }
+    pub fn resetAllArenas(self: *WorkPool) void {
+        for (self.slots) |*s| s.arena.reset();
+    }
+    fn publish(self: *WorkPool) void {
+        // Strengthen release/acquire to SC so neither side can miss both announcements.
+        _ = self.epoch.fetchAdd(1, .seq_cst);
+        if (self.sleeping_workers.load(.seq_cst) > 0) self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+    }
+    fn worker(self: *WorkPool, id: usize) void {
+        // The first dispatch may precede thread startup.
+        var seen: u32 = 0;
+        while (true) {
+            // Phase 1: ultra-short tight spin (~3us) for sub-microsecond warm dispatches.
+            var awake = false;
+            for (0..400) |_| {
+                if (self.epoch.load(.acquire) != seen) {
+                    awake = true;
+                    break;
+                }
+                std.atomic.spinLoopHint();
+            }
+            // Phase 2: cooperative yield spin (~300us) so oversubscribed cores never convoy.
+            if (!awake) {
+                for (0..400) |_| {
+                    if (self.epoch.load(.acquire) != seen) {
+                        awake = true;
+                        break;
+                    }
+                    std.Thread.yield() catch {};
+                }
+            }
+            // Phase 3: deep park at 0% CPU via OS futex.
+            if (!awake) {
+                _ = self.sleeping_workers.fetchAdd(1, .seq_cst);
+                while (self.epoch.load(.seq_cst) == seen) self.io.futexWaitUncancelable(u32, &self.epoch.raw, seen);
+                _ = self.sleeping_workers.fetchSub(1, .seq_cst);
+            }
+            seen = self.epoch.load(.acquire);
+            self.execute(self.job orelse return, id);
+            _ = self.done_workers.fetchAdd(1, .release);
+        }
+    }
+    fn execute(self: *WorkPool, job: Job, id: usize) void {
+        var wc = WorkerCtx{ .worker_id = id, .arena = &self.slots[id].arena };
+        job.run(self, job.context, &wc, job.count);
+    }
+
+    pub fn parallelFor(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
+        self.dispatch(count, ctx, func, .static);
+    }
+    pub fn parallelForLpt(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
+        self.dispatch(count, ctx, func, .lpt);
+    }
+    pub fn parallelForSteal(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
+        self.dispatch(count, ctx, func, .steal);
+    }
+
+    /// A single-thread pool performs both roles in order.
+    pub fn dispatchSplit(self: *WorkPool, ctx: anytype, comptime worker0_fn: fn (@TypeOf(ctx), *WorkerCtx) void, comptime peer_fn: fn (@TypeOf(ctx), usize, usize, *WorkerCtx) void) void {
+        const Runner = struct {
+            fn run(_: *WorkPool, raw: *const anyopaque, wc: *WorkerCtx, peers: usize) void {
+                const arg: *const @TypeOf(ctx) = @ptrCast(@alignCast(raw));
+                if (wc.worker_id == 0) {
+                    worker0_fn(arg.*, wc);
+                    if (peers == 0) peer_fn(arg.*, 0, 1, wc);
+                } else peer_fn(arg.*, wc.worker_id - 1, peers, wc);
+            }
+        };
+        const job = Job{ .context = @ptrCast(&ctx), .run = Runner.run, .count = self.slots.len - 1 };
+        if (job.count == 0) return self.execute(job, 0);
+        self.runJob(job);
+    }
+
+    const Schedule = enum { static, steal, lpt };
+
+    fn dispatch(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void, comptime schedule: Schedule) void {
+        if (count == 0) return;
+        const n = self.slots.len;
+        if (count == 1 or n == 1) {
+            var wc = WorkerCtx{ .worker_id = 0, .arena = &self.slots[0].arena };
+            for (0..count) |i| func(ctx, i, &wc);
+            return;
+        }
+        if (schedule != .static) self.next_idx.store(0, .monotonic);
+
+        const Runner = struct {
+            fn run(pool: *WorkPool, raw: *const anyopaque, wc: *WorkerCtx, total: usize) void {
+                const arg: *const @TypeOf(ctx) = @ptrCast(@alignCast(raw));
+                const workers = pool.slots.len;
+                if (schedule == .static) {
+                    const id = wc.worker_id;
+                    if (total <= workers) {
+                        if (id < total) func(arg.*, id, wc);
+                        return;
+                    }
+                    const base = total / workers;
+                    const rem = total % workers;
+                    const lo = id * base + @min(id, rem);
+                    const hi = lo + base + @as(usize, @intFromBool(id < rem));
+                    for (lo..hi) |i| func(arg.*, i, wc);
+                    return;
+                }
+                const step: usize = if (schedule == .lpt) 1 else @max(1, total / (workers * 4));
+                // Reserve one partial chunk and one failed claim per worker.
+                const can_add = step <= (std.math.maxInt(usize) - total) / (workers + 1);
+                while (true) {
+                    const start = if (can_add) pool.next_idx.fetchAdd(step, .monotonic) else pool.claimTail(total, step);
+                    if (start >= total) return;
+                    for (start..@min(total, start +| step)) |i| func(arg.*, i, wc);
+                }
+            }
+        };
+        const job = Job{ .context = @ptrCast(&ctx), .run = Runner.run, .count = count };
+        self.runJob(job);
+    }
+
+    fn runJob(self: *WorkPool, job: Job) void {
+        const expected_done = self.slots.len - 1;
+        self.job = job;
+        self.done_workers.store(0, .monotonic);
+        self.publish();
+        self.execute(job, 0);
+        var spins: usize = 0;
+        while (self.done_workers.load(.acquire) != expected_done) : (spins += 1) {
+            if (spins < 400) {
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    // Avoid wrapping the cursor on the final unsuccessful claims.
+    fn claimTail(self: *WorkPool, total: usize, step: usize) usize {
+        var i = self.next_idx.load(.monotonic);
+        while (i < total) {
+            i = self.next_idx.cmpxchgWeak(i, i +| step, .monotonic, .monotonic) orelse return i;
+        }
+        return total;
+    }
+};
+
+pub const MappedFile = struct {
+    data: []const u8,
+    mapped_ptr: ?[*]align(std.heap.page_size_min) const u8 = null,
+    mapped_len: usize = 0,
+    backing: Backing = .empty,
+    pub const Backing = enum { empty, mmap, arena, heap };
+    pub fn deinit(self: *MappedFile, allocator: A) void {
+        switch (self.backing) {
+            .mmap => std.posix.munmap(self.mapped_ptr.?[0..self.mapped_len]),
+            .heap => allocator.free(self.data),
+            .empty, .arena => {},
+        }
+        self.* = .{ .data = "" };
+    }
+};
+pub const ReadMode = enum { mmap, pread_arena, auto };
+
+pub fn readFileMmap(path: []const u8) !MappedFile {
+    return readFile(path, .mmap, null, null);
+}
+pub fn readFilePreadArena(path: []const u8, arena: *BumpArena, fallback_alloc: A) !MappedFile {
+    return readFile(path, .pread_arena, arena, fallback_alloc);
+}
+
+fn readFile(path: []const u8, mode: ReadMode, arena: ?*BumpArena, allocator: ?A) !MappedFile {
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    while (std.c.fstat(fd, &st) != 0) {
+        if (std.c.errno(-1) != .INTR) return error.StatFailed;
+    }
+    if (!std.c.S.ISREG(st.mode)) return error.NotRegularFile;
+    const len = std.math.cast(usize, st.size) orelse return error.FileTooBig;
+    if (len == 0) return .{ .data = "" };
+    // Auto avoids mappings for small files while bounding arena consumption.
+    if (mode == .mmap or (mode == .auto and (len >= 64 * 1024 or len > arena.?.remaining()))) {
+        const map = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        return .{ .data = map, .mapped_ptr = map.ptr, .mapped_len = len, .backing = .mmap };
+    }
+    const scratch = arena.?;
+    const mark = scratch.used();
+    const heap = len > scratch.remaining();
+    const buf = if (heap) try allocator.?.alloc(u8, len) else try scratch.allocBytes(len, 1);
+    errdefer if (heap) {
+        allocator.?.free(buf);
+    } else {
+        scratch.offset = mark;
+    };
+    var off: usize = 0;
+    while (off < len) {
+        const rc = std.c.pread(fd, buf.ptr + off, @min(len - off, 1 << 30), @intCast(off));
+        if (rc < 0) {
+            if (std.c.errno(rc) == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (rc == 0) return error.UnexpectedEndOfFile;
+        off += @intCast(rc);
+    }
+    return .{ .data = buf, .backing = if (heap) .heap else .arena };
+}
+
+/// The fallback allocator must support concurrent allocation. Arena-backed
+/// results borrow storage until resetAllArenas or pool teardown.
+pub fn readFilesParallel(pool: *WorkPool, allocator: A, paths: []const []const u8, mode: ReadMode) ![]MappedFile {
+    const Batch = struct {
+        paths: []const []const u8,
+        files: []MappedFile,
+        allocator: A,
+        mode: ReadMode,
+        errors: [64]?anyerror = @splat(null),
+        fn read(batch: *@This(), i: usize, wc: *WorkerCtx) void {
+            if (batch.errors[wc.worker_id] != null) return;
+            batch.files[i] = readFile(batch.paths[i], batch.mode, wc.arena, batch.allocator) catch |err| {
+                batch.errors[wc.worker_id] = err;
+                return;
+            };
+        }
+    };
+    const files = try allocator.alloc(MappedFile, paths.len);
+    @memset(files, .{ .data = "" });
+    var marks: [64]usize = undefined;
+    for (pool.slots, 0..) |*s, i| marks[i] = s.arena.used();
+    errdefer {
+        for (files) |*file| file.deinit(allocator);
+        allocator.free(files);
+        for (pool.slots, 0..) |*s, i| s.arena.offset = marks[i];
+    }
+    var batch = Batch{ .paths = paths, .files = files, .allocator = allocator, .mode = mode };
+    pool.parallelFor(paths.len, &batch, Batch.read);
+    for (batch.errors) |failure| if (failure) |err| return err;
+    return files;
+}
+
+pub fn collectRsFiles(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
+    var dir = if (std.fs.path.isAbsolute(root_dir)) try std.Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true }) else try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    var paths: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (paths.items) |path| allocator.free(path);
+        paths.deinit(allocator);
+    }
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".rs")) continue;
+        const path = try std.fs.path.join(allocator, &.{ root_dir, entry.path });
+        errdefer allocator.free(path);
+        try paths.append(allocator, path);
+    }
+    const Order = struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    };
+    std.mem.sort([]u8, paths.items, {}, Order.less);
+    return paths.toOwnedSlice(allocator);
+}

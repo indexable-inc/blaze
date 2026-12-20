@@ -5,7 +5,7 @@
 //! - Full AAPCS64 prologue/epilogue (`stp`/`ldp x29, x30`, callee-saved frame)
 //! - Direct `BL` multi-function calls & recursion (`x0..x7`)
 //! - Sound parallel-move & critical-edge SSA phi lowering
-//! - `stack_alloc`, `load8/32/64`, `store8/32/64`, `gep`, `str_ptr` (`ADR`)
+//! - `stack_alloc`, `load8/32/64`, `store8/32/64`, `gep`, `str_ptr` (`ADRP + ADD`)
 //! - Fast inline `memchr` byte-scan loop
 //! - Raw Darwin `SVC #0x80` syscalls
 //! - `SfiAArch64_v1` 4 GiB `uxtw` mode (`[x26, w_idx, uxtw]` + `x27` fuel guard + `BTI c`)
@@ -497,12 +497,10 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
     }
 
     for (fn_addr_patches.items) |fp| {
-        const target: i64 = out.fn_byte_offsets.items[fp.target_fn];
-        const delta = target - @as(i64, fp.word_idx) * 4;
-        out.words.items[fp.word_idx] = enc.adr(fp.rd, std.math.cast(i21, delta) orelse return error.AdrOutOfRange);
+        try patchAddress(out.words.items, fp.word_idx, fp.rd, out.fn_byte_offsets.items[fp.target_fn]);
     }
 
-    // Append rodata right after code (4-byte aligned) and patch all `ADR` instructions.
+    // Append rodata right after code (4-byte aligned).
     const rodata_base_byte: i64 = @as(i64, out.code_words) * 4;
     if (module.rodata.items.len > 0) {
         const pad_words = (module.rodata.items.len + 3) / 4;
@@ -519,16 +517,21 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
     }
 
     for (rodata_patches.items) |rp| {
-        const target_byte: i64 = rodata_base_byte + @as(i64, rp.rodata_offset);
-        const pc_byte: i64 = @as(i64, rp.word_idx) * 4;
-        const byte_delta: i64 = target_byte - pc_byte;
-        if (byte_delta < std.math.minInt(i21) or byte_delta > std.math.maxInt(i21)) {
-            return error.AdrOutOfRange;
-        }
-        out.words.items[rp.word_idx] = enc.adr(rp.rd, @intCast(byte_delta));
+        try patchAddress(out.words.items, rp.word_idx, rp.rd, rodata_base_byte + rp.rodata_offset);
     }
 
     return out;
+}
+
+// Both loaders place the first word on a 4 KiB boundary.
+fn patchAddress(words: []u32, word_idx: u32, rd: u5, target_byte: i64) CodegenError!void {
+    const pc_byte: i64 = @as(i64, word_idx) * 4;
+    const pc_page: i64 = pc_byte >> 12;
+    const target_page: i64 = target_byte >> 12;
+    const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrOutOfRange;
+    const page_off: u12 = @intCast(target_byte & 0xFFF);
+    words[word_idx] = enc.adrp(rd, page_delta);
+    words[word_idx + 1] = enc.addImm(rd, rd, page_off, false);
 }
 
 fn compileFunction(
@@ -928,14 +931,15 @@ fn compileFunction(
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
                     const rd = dstRegOr(dst, SCR0);
                     const patch_idx: u32 = @intCast(code.items.len);
-                    try code.append(allocator, enc.NOP);
+                    try code.appendSlice(allocator, &.{ enc.NOP, enc.NOP });
                     try fn_addr_patches.append(scratch, .{ .word_idx = patch_idx, .target_fn = auxs[i], .rd = rd });
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .str_ptr => {
+                    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
                     const rd = dstRegOr(dst, SCR0);
                     const patch_idx: u32 = @intCast(code.items.len);
-                    try code.append(allocator, enc.NOP); // Patched to `adr rd, #delta`
+                    try code.appendSlice(allocator, &.{ enc.NOP, enc.NOP });
                     try rodata_patches.append(scratch, .{ .word_idx = patch_idx, .rodata_offset = lhss[i], .rd = rd });
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },

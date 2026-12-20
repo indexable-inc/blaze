@@ -152,8 +152,8 @@ pub const TokenTag = enum(u8) {
 
     pub fn isAnyKeywordOrIdent(self: TokenTag) bool {
         return self == .ident or self == .raw_ident or
-            (@intFromEnum(self) >= @intFromEnum(TokenTag.kw_as) and
-                @intFromEnum(self) <= @intFromEnum(TokenTag.kw_gen));
+            (@backingInt(self) >= @backingInt(TokenTag.kw_as) and
+                @backingInt(self) <= @backingInt(TokenTag.kw_gen));
     }
 };
 
@@ -229,7 +229,7 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!LexResult {
         if (c <= ' ') {
             if (c == ' ' or c == '\n' or c == '\r' or c == '\t' or c == 0x0B or c == 0x0C) {
                 i += 1;
-                while (i < n and src[i] <= ' ') : (i += 1) {}
+                if (i < n and src[i] <= ' ') i = scanRun(.space, src, i + 1);
                 continue;
             }
         }
@@ -245,11 +245,8 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!LexResult {
                         doc_comment_count += 1;
                     }
                     i += 2;
-                    if (std.mem.indexOfScalarPos(u8, src, i, '\n')) |nl| {
-                        i = nl + 1;
-                    } else {
-                        i = n;
-                    }
+                    i = scanRun(.comment, src, i);
+                    if (i < n) i += 1;
                     continue;
                 } else if (next == '*') {
                     if (i + 2 < n and (src[i + 2] == '*' or src[i + 2] == '!')) {
@@ -644,19 +641,52 @@ fn isUnicodeWhitespace(src: []const u8, idx: usize) ?usize {
     return null;
 }
 
+const Run = enum { space, comment, decimal, ident };
+const Bytes = @Vector(16, u8);
+
+/// Select the earliest terminating lane with NEON UMINV, avoiding a movemask.
+inline fn prefixLength(comptime run: Run, bytes: Bytes) usize {
+    const lanes: Bytes = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const full: Bytes = @splat(16);
+    const keep = switch (run) {
+        .space => bytes <= @as(Bytes, @splat(' ')),
+        .comment => bytes != @as(Bytes, @splat('\n')),
+        .decimal, .ident => blk: {
+            const digits = bytes -% @as(Bytes, @splat('0'));
+            const numeric = @select(u8, bytes == @as(Bytes, @splat('_')), @as(Bytes, @splat(0)), digits);
+            if (run == .decimal) break :blk numeric < @as(Bytes, @splat(10));
+            const letters = (bytes | @as(Bytes, @splat(32))) -% @as(Bytes, @splat('a'));
+            break :blk @select(u8, letters < @as(Bytes, @splat(26)), @as(Bytes, @splat(0)), numeric) < @as(Bytes, @splat(10));
+        },
+    };
+    return @reduce(.Min, @select(u8, keep, full, lanes));
+}
+
+inline fn scanRun(comptime run: Run, src: []const u8, start: usize) usize {
+    var i = start;
+    while (src.len - i >= 16) : (i += 16) {
+        const count = prefixLength(run, src[i..][0..16].*);
+        if (count != 16) return i + count;
+    }
+    while (i < src.len) : (i += 1) {
+        const c = src[i];
+        const keep = switch (run) {
+            .space => c <= ' ',
+            .comment => c != '\n',
+            .decimal => std.ascii.isDigit(c) or c == '_',
+            .ident => isIdentContAscii(c),
+        };
+        if (!keep) break;
+    }
+    return i;
+}
+
 fn scanIdentTail(src: []const u8, start: usize) usize {
     var i = start;
-    const n = src.len;
-    while (i < n) {
-        const c = src[i];
-        if (isIdentContAscii(c)) {
-            i += 1;
-        } else if (c >= 0x80) {
-            if (isUnicodeWhitespace(src, i) != null) break;
-            i = @min(n, i + utf8SeqLen(c));
-        } else {
-            break;
-        }
+    while (i < src.len) {
+        if (isIdentContAscii(src[i])) i = scanRun(.ident, src, i + 1);
+        if (i == src.len or src[i] < 0x80 or isUnicodeWhitespace(src, i) != null) break;
+        i = @min(src.len, i + utf8SeqLen(src[i]));
     }
     return i;
 }
@@ -769,7 +799,7 @@ fn scanNumber(src: []const u8, start: usize) ScanOutcome {
         }
     }
 
-    while (i < n and ((src[i] >= '0' and src[i] <= '9') or src[i] == '_')) : (i += 1) {}
+    i = scanRun(.decimal, src, i);
 
     // Fractional part: `.` followed by neither `.` nor ident-start (keeps `0..10` and `0.abs()` as int!).
     if (i < n and src[i] == '.') {
@@ -778,7 +808,7 @@ fn scanNumber(src: []const u8, start: usize) ScanOutcome {
         if (!next_is_dot and !next_is_ident) {
             is_float = true;
             i += 1;
-            while (i < n and ((src[i] >= '0' and src[i] <= '9') or src[i] == '_')) : (i += 1) {}
+            i = scanRun(.decimal, src, i);
         }
     }
 
@@ -789,7 +819,7 @@ fn scanNumber(src: []const u8, start: usize) ScanOutcome {
         if (k < n and ((src[k] >= '0' and src[k] <= '9') or src[k] == '_')) {
             is_float = true;
             i = k;
-            while (i < n and ((src[i] >= '0' and src[i] <= '9') or src[i] == '_')) : (i += 1) {}
+            i = scanRun(.decimal, src, i);
         }
     }
 
@@ -909,4 +939,30 @@ inline fn classifyKeyword(word: []const u8) TokenTag {
         11 => if (std.mem.eql(u8, word, "macro_rules")) .kw_macro_rules else .ident,
         else => .ident,
     };
+}
+
+test "SIMD runs stop at the same byte as scalar scanning in every lane" {
+    inline for (comptime std.meta.tags(Run)) |run| {
+        const fill: u8 = if (run == .space) ' ' else '0';
+        var src: [16]u8 = @splat(fill);
+        for (0..16) |lane| {
+            for (0..256) |byte| {
+                src[lane] = @intCast(byte);
+                const expected: usize = if (scanRun(run, src[lane .. lane + 1], 0) == 1) 16 else lane;
+                try std.testing.expectEqual(expected, prefixLength(run, src));
+            }
+            src[lane] = fill;
+        }
+    }
+}
+
+test "lexer preserves counts and spans across vector boundaries" {
+    const src = "///0123456789abcdef\n" ++ "                " ++ "abc_0123456789abcdefπ\u{a0}1234567890_1234567;\x01";
+    var result = try lex(std.testing.allocator, src);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(1, result.doc_comment_count);
+    try std.testing.expectEqual(1, result.invalid_count);
+    try std.testing.expectEqualStrings("abc_0123456789abcdefπ", result.slice(src, 0));
+    try std.testing.expectEqualStrings("1234567890_1234567", result.slice(src, 1));
+    try std.testing.expectEqualSlices(TokenTag, &.{ .ident, .int_lit, .semi, .invalid, .eof }, result.tokens.items(.tag));
 }
