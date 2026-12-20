@@ -99,6 +99,27 @@ pub fn build(b: *std.Build) void {
     });
     const run_ood_tests = b.addRunArtifact(ood_tests);
 
+    const pgo_tier_up_tests = b.addTest(.{
+        .name = "pgo_tier_up_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood/pgo_tier_up_tests.zig"),
+            .link_libc = true,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_pgo_tier_up_tests = b.addRunArtifact(pgo_tier_up_tests);
+
+    const x86_64_tests = b.addTest(.{
+        .name = "x86_64_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/x86_64_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_x86_64_tests = b.addRunArtifact(x86_64_tests);
+
     const ixtv1_tests = b.addTest(.{
         .name = "ixtv1_tests",
         .root_module = b.createModule(.{
@@ -128,6 +149,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tier0_tests.step);
     test_step.dependOn(&run_fast_tests.step);
     test_step.dependOn(&run_ood_tests.step);
+    test_step.dependOn(&run_pgo_tier_up_tests.step);
+    test_step.dependOn(&run_x86_64_tests.step);
     test_step.dependOn(&run_ixtv1_tests.step);
     test_step.dependOn(&run_valid_store_tests.step);
 }

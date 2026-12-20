@@ -14,6 +14,7 @@ pub const fast_simd_lex = @import("fast/simd_lex.zig");
 pub const fast_work_pool = @import("fast/work_pool.zig");
 pub const fast_parallel_macho = @import("fast/parallel_macho.zig");
 pub const ood_binary_ast = @import("ood/binary_ast.zig");
+pub const ood_pgo_tier_up = @import("ood/pgo_tier_up.zig");
 pub const cas = @import("cas.zig");
 pub const lexer = @import("front/lexer.zig");
 pub const parser = @import("front/parser.zig");
@@ -28,6 +29,8 @@ pub const opt = @import("ir/opt.zig");
 pub const aarch64 = @import("codegen/aarch64.zig");
 pub const jit = @import("codegen/jit.zig");
 pub const macho = @import("codegen/macho.zig");
+pub const x86_64 = @import("codegen/x86_64.zig");
+pub const elf64 = @import("codegen/elf64.zig");
 
 pub fn main(init: std.process.Init) u8 {
     return dispatch(init) catch |err| {
@@ -93,7 +96,7 @@ fn printUsage(w: anytype) !void {
         \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
         \\  blaze run [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats] [-- <args>...]
-        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [-o <out>] [--emit-ixtv <path.ixtv1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
         \\
     , .{});
 }
@@ -575,10 +578,13 @@ fn testReport(stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, f
     return if (failed == 0) 0 else 1;
 }
 
+const BuildTarget = enum { aarch64_macos, x86_64_sfi, x86_64_linux };
+
 fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     var target: Target = .{};
+    var build_target: BuildTarget = .aarch64_macos;
     var emit_ixtv_opt: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
     var sfi_mode = false;
@@ -595,7 +601,19 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
         if (try target.option(args, &i)) continue;
         if (tryJobs(args, &i, &jobs) catch return 1) continue;
 
-        if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
+        if (eq(arg, "--target") or std.mem.startsWith(u8, arg, "--target=")) {
+            const value = if (eq(arg, "--target")) try nextValue(args, &i) else arg["--target=".len..];
+            build_target = if (eq(value, "aarch64-macos"))
+                .aarch64_macos
+            else if (eq(value, "x86_64-sfi"))
+                .x86_64_sfi
+            else if (eq(value, "x86_64-linux"))
+                .x86_64_linux
+            else
+                return diagnose("unknown target '{s}'", .{value});
+        } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
+            continue; // Build already resolves Cargo.lock.
+        } else if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
             sfi_mode = true;
             sfi_bti = false;
         } else if (std.mem.eql(u8, arg, "--sfi=bti")) {
@@ -635,6 +653,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     if (out_path_opt == null and emit_ixtv_opt == null) return diagnose("missing -o <out> or --emit-ixtv <path>", .{});
     return emitBuild(gpa, io, stdout, .{
         .target = target,
+        .build_target = build_target,
         .out = out_path_opt,
         .packet = emit_ixtv_opt,
         .sfi = sfi_mode,
@@ -651,6 +670,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
 }
 
 const BuildOptions = struct {
+    build_target: BuildTarget = .aarch64_macos,
     target: Target,
     out: ?Bytes,
     packet: ?Bytes = null,
@@ -671,7 +691,13 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const target = options.target;
-    const sfi_mode = options.sfi;
+    const sfi_mode = switch (options.build_target) {
+        .aarch64_macos => options.sfi,
+        .x86_64_sfi => true,
+        .x86_64_linux => false,
+    };
+    if (options.build_target == .x86_64_linux and options.packet != null)
+        return diagnose("--emit-ixtv requires --target x86_64-sfi or aarch64", .{});
     const sfi_bti = options.bti;
     const show_stats = options.stats;
     const input = try Input.select(target, scratch.allocator(), io, true);
@@ -693,7 +719,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
 
     var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
         .mode = if (sfi_mode) .sfi else .native,
-        .emit_macho_entry = !sfi_mode,
+        .emit_macho_entry = options.build_target == .aarch64_macos and !sfi_mode,
         .print_error = true,
     });
     defer lowered.deinit(gpa);
@@ -707,6 +733,50 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     _ = try opt.optimizeModule(gpa, &lowered.module);
     try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
+
+    if (options.build_target != .aarch64_macos) {
+        var x86 = try x86_64.compileModule(gpa, &lowered.module, if (sfi_mode) .sfi_x86_64_v1_strict else .native);
+        defer x86.deinit(gpa);
+        const generated = Io.Clock.Timestamp.now(io, .boot);
+        if (packet_path) |dest| {
+            const packet = try x86_64.emitIxtv1Packet(gpa, &pre.?, &lowered.module.functions.items[fn_idx], x86.functionBytes(fn_idx), x86.fn_frame_sizes.items[fn_idx]);
+            defer gpa.free(packet);
+            _ = try x86_64.verifyIxtv1Packet(packet);
+            const file = try Io.Dir.createFileAbsolute(io, dest, .{});
+            defer file.close(io);
+            try file.writeStreamingAll(io, packet);
+        }
+        if (output) |abs_out| {
+            if (sfi_mode) {
+                const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
+                defer file.close(io);
+                try file.writeStreamingAll(io, x86.asBytes());
+            } else {
+                const entry_id = lowered.main_fn orelse lowered.entry_fn orelse
+                    return diagnose("no `fn main` found in {s}", .{path});
+                const elf_bytes = try elf64.emitExecutable(gpa, &x86, entry_id);
+                defer gpa.free(elf_bytes);
+                _ = try elf64.validateElf64(elf_bytes);
+                const file = try Io.Dir.createFileAbsolute(io, abs_out, .{ .permissions = .fromMode(0o755) });
+                defer file.close(io);
+                try file.writeStreamingAll(io, elf_bytes);
+                try file.setPermissions(io, .fromMode(0o755));
+            }
+        }
+        if (show_stats) {
+            const emitted = Io.Clock.Timestamp.now(io, .boot);
+            try stdout.print(
+                "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_bytes={d}\n",
+                .{
+                    @tagName(options.build_target), output orelse packet_path.?, parse_ms,
+                    elapsedMs(t1, t2), elapsedMs(t2, t3), elapsedMs(t3, t4),
+                    elapsedMs(t4, generated), elapsedMs(generated, emitted), elapsedMs(t0, emitted),
+                    ws.sysrootCrateCount(), x86.asBytes().len,
+                },
+            );
+        }
+        return 0;
+    }
 
     const cg_mode: aarch64.CodegenMode = if (!sfi_mode)
         .native

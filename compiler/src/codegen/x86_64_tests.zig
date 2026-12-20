@@ -1,0 +1,401 @@
+//! Byte-level regression tests. Decode instruction boundaries so immediate
+//! bytes and relative displacements cannot masquerade as forbidden opcodes.
+const std = @import("std");
+const ssa = @import("../ir/ssa.zig");
+const opt = @import("../ir/opt.zig");
+const tv = @import("../ir/ixtv1.zig");
+const x = @import("x86_64.zig");
+const elf = @import("elf64.zig");
+const a = std.testing.allocator;
+const expect = std.testing.expect;
+const strict = x.CodegenMode.sfi_x86_64_v1_strict;
+const Builder = ssa.SsaBuilder;
+
+fn builder(name: []const u8) !Builder {
+    var b = try Builder.init(a, name, &.{.u64}, .u64);
+    errdefer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    return b;
+}
+
+fn compute() !ssa.Function {
+    var b = try builder("compute");
+    defer b.deinit();
+    const product = try b.mul(try b.param(0), try b.constU64(3));
+    try b.ret(try b.add(product, try b.constU64(7)));
+    return b.finish();
+}
+
+fn sumTo() !ssa.Function {
+    var b = try builder("sum_to");
+    defer b.deinit();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    try b.writeVar(0, 0, try b.param(0));
+    try b.writeVar(1, 0, zero);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const n = try b.readVar(0, head);
+    const total = try b.readVar(1, head);
+    try b.branch(try b.cmp(.cmp_ne, n, zero), body, done);
+    try b.sealBlock(body);
+    b.switchToBlock(body);
+    try b.writeVar(0, body, try b.sub(n, one));
+    try b.writeVar(1, body, try b.add(total, n));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try b.sealBlock(done);
+    b.switchToBlock(done);
+    try b.ret(total);
+    return b.finish();
+}
+
+fn has(bytes: []const u8, pattern: []const u8) bool {
+    return std.mem.indexOf(u8, bytes, pattern) != null;
+}
+
+fn gp(r: u8) !void {
+    try expect(r <= 3 or (r >= 6 and r <= 12));
+}
+
+const Counts = struct {
+    shifts: usize = 0,
+    accesses: usize = 0,
+    returns: usize = 0,
+    guards: usize = 0,
+    multiplies: usize = 0,
+    adds: usize = 0,
+};
+
+fn inspect(code: []const u8, frame: u16) !Counts {
+    try expect(frame % 16 == 0);
+    var counts: Counts = .{};
+    var pc: usize = 0;
+    var zext: ?u8 = null;
+    var restored = false;
+    while (pc < code.len) {
+        const start = pc;
+        const prev = zext;
+        zext = null;
+        if (restored) try expect(code[pc] == 0xc3);
+        const was_restored = restored;
+        restored = false;
+        const rex = if (code[pc] & 0xf0 == 0x40) code[pc] else 0;
+        pc += @intFromBool(rex != 0);
+        const op = code[pc];
+        pc += 1;
+        if (start == 0 and frame != 0) try expect(rex == 0x48 and (op == 0x83 or op == 0x81) and code[pc] == 0xec);
+        switch (op) {
+            0xc3 => {
+                try expect(rex == 0 and (frame == 0 or was_restored));
+                counts.returns += 1;
+                continue;
+            },
+            0x70...0x7f, 0xeb => {
+                try expect(rex == 0 and code[pc] < 128);
+                pc += 1;
+                continue;
+            },
+            0xe9 => {
+                try expect(rex == 0);
+                if (std.mem.readInt(i32, code[pc..][0..4], .little) < 0) {
+                    try expect(start >= 10 and std.mem.eql(u8, code[start - 10 ..][0..6], "\x49\x83\xee\x01\x0f\x8c"));
+                    const rel = std.mem.readInt(u32, code[start - 4 ..][0..4], .little);
+                    const exit = start + rel;
+                    try expect(exit + @as(usize, if (frame == 0) 1 else if (frame <= 127) 5 else 8) == code.len);
+                    counts.guards += 1;
+                }
+                pc += 4;
+                continue;
+            },
+            0xb8...0xbf => {
+                try gp((op & 7) | ((rex & 1) << 3));
+                pc += if (rex & 8 != 0) @as(usize, 8) else 4;
+                continue;
+            },
+            0x0f => {
+                const second = code[pc];
+                pc += 1;
+                if (second >= 0x80 and second <= 0x8f) {
+                    try expect(rex == 0 and std.mem.readInt(i32, code[pc..][0..4], .little) >= 0);
+                    pc += 4;
+                    continue;
+                }
+                try expect(second == 0xaf);
+                counts.multiplies += 1;
+            },
+            0x01 => counts.adds += 1,
+            0x09, 0x21, 0x29, 0x31, 0x39, 0x81, 0x83, 0x85, 0x88...0x8b, 0xc1 => {},
+            else => return error.ForbiddenOpcode,
+        }
+        const m = code[pc];
+        pc += 1;
+        const r = ((m >> 3) & 7) | ((rex & 4) << 1);
+        const rm = (m & 7) | ((rex & 1) << 3);
+        if (op == 0x81 or op == 0x83) {
+            try expect(m >= 0xc0);
+            const imm = if (op == 0x83) code[pc] else std.mem.readInt(u32, code[pc..][0..4], .little);
+            pc += if (op == 0x83) @as(usize, 1) else 4;
+            if (rm == 4) {
+                try expect(rex == 0x48 and imm == frame and frame != 0);
+                try expect((start == 0 and r == 5) or (start != 0 and r == 0));
+                restored = r == 0;
+            } else if (rm == 14) {
+                try expect(rex == 0x49 and r == 5 and imm == 1);
+            } else try gp(rm);
+        } else if (op == 0xc1) {
+            try gp(rm);
+            try expect(m >= 0xc0 and code[pc] > 0 and code[pc] < 64);
+            counts.shifts += 1;
+            pc += 1;
+        } else {
+            try gp(r);
+            if (m >= 0xc0) {
+                try gp(rm);
+                if (op == 0x89 and rex & 8 == 0 and r == rm) zext = r;
+            } else {
+                try expect(op >= 0x88 and op <= 0x8b and m & 7 == 4);
+                const sib = code[pc];
+                pc += 1;
+                if (sib == 0x24 and rex & 3 == 0) {
+                    const disp: usize = switch (m >> 6) {
+                        0 => 0,
+                        1 => code[pc],
+                        2 => std.mem.readInt(u32, code[pc..][0..4], .little),
+                        else => unreachable,
+                    };
+                    pc += if (m >> 6 == 2) @as(usize, 4) else m >> 6;
+                    try expect(disp + @as(usize, if (rex & 8 != 0) 8 else if (op & 1 != 0) 4 else 1) <= frame);
+                } else {
+                    try expect(m < 64 and rex & 1 == 1 and sib & 0xc7 == 7);
+                    try expect(prev == ((sib >> 3) & 7) | ((rex & 2) << 2));
+                    counts.accesses += 1;
+                }
+            }
+        }
+    }
+    try expect(pc == code.len and code[pc - 1] == 0xc3);
+    return counts;
+}
+
+test "compute has integer multiply and add in both modes" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try compute());
+    for ([_]x.CodegenMode{ .native, strict }) |mode| {
+        var c = try x.compileModule(a, &m, mode);
+        defer c.deinit(a);
+        const bytes = c.functionBytes(0);
+        try expect(bytes[bytes.len - 1] == 0xc3 and has(bytes, "\x0f\xaf"));
+        if (mode.isSfi()) {
+            const stats = try inspect(bytes, c.fn_frame_sizes.items[0]);
+            try expect(stats.multiplies == 1 and stats.adds == 1);
+        } else try expect(std.mem.startsWith(u8, bytes, "\x55\x48\x89\xe5"));
+    }
+}
+
+test "optimized Braun loop guards backward edge and shares fuel return" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try sumTo());
+    _ = try opt.optimizeFunc(a, &m.functions.items[0]);
+    var c = try x.compileModule(a, &m, strict);
+    defer c.deinit(a);
+    const stats = try inspect(c.functionBytes(0), c.fn_frame_sizes.items[0]);
+    try expect(stats.guards == 1 and stats.returns == 2);
+}
+
+test "sandbox indexed accesses require adjacent zero extension and forbidden ops fail closed" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try builder("sandbox");
+    defer b.deinit();
+    const i = try b.param(0);
+    const v = try b.sfiLoad64(i);
+    try b.sfiStore64(i, v);
+    const byte = try b.sfiLoad8(i);
+    try b.sfiStore8(i, byte);
+    try b.ret(v);
+    _ = try m.addFunction(a, try b.finish());
+    var c = try x.compileModule(a, &m, strict);
+    defer c.deinit(a);
+    try expect((try inspect(c.functionBytes(0), c.fn_frame_sizes.items[0])).accesses == 4);
+    for (0..6) |kind| {
+        var bad: ssa.Module = .{};
+        defer bad.deinit(a);
+        var f = try builder("bad");
+        defer f.deinit();
+        const p = try f.param(0);
+        const result = switch (kind) {
+            0 => try f.load64(p, 0),
+            1 => blk: {
+                try f.store64(p, p, 0);
+                break :blk p;
+            },
+            2 => try f.globalAddr(0),
+            3 => try f.syscall(1, &.{}),
+            4 => try f.call(0, .u64, &.{p}),
+            else => try f.callIndirect(p, .u64, &.{p}),
+        };
+        try f.ret(result);
+        _ = try bad.addFunction(a, try f.finish());
+        const expected: x.CodegenError = switch (kind) {
+            0...2 => error.UnconfinedMemForbiddenInSfi,
+            3 => error.SyscallForbiddenInSfi,
+            else => error.DirectCallForbiddenInSfi,
+        };
+        try std.testing.expectError(expected, x.compileModule(a, &bad, strict));
+    }
+}
+
+test "strict diamond spills live values and uses six stages per variable shift" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try builder("pressure");
+    defer b.deinit();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const join = try b.createBlock();
+    const n = try b.param(0);
+    var live: [12]ssa.ValueId = undefined;
+    for (&live, 1..) |*slot, k| slot.* = try b.add(n, try b.constU64(k));
+    var v = try b.shl(n, try b.constU64(0));
+    v = try b.asr(v, try b.constU64(64));
+    v = try b.lsr(v, try b.constU64(5));
+    v = try b.asr(try b.shl(try b.lsr(v, n), n), n);
+    for ([_]ssa.Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule }, 0..) |op, k| {
+        v = try b.select(.u64, try b.cmp(op, v, live[k]), live[k + 6], v);
+    }
+    try b.branch(try b.cmp(.cmp_lt, n, v), left, right);
+    try b.sealBlock(left);
+    b.switchToBlock(left);
+    try b.writeVar(0, left, try b.bitXor(v, n));
+    try b.jump(join);
+    try b.sealBlock(right);
+    b.switchToBlock(right);
+    try b.writeVar(0, right, try b.bitOr(v, try b.bitAnd(n, live[0])));
+    try b.jump(join);
+    try b.sealBlock(join);
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+    _ = try m.addFunction(a, try b.finish());
+    var c = try x.compileModule(a, &m, strict);
+    defer c.deinit(a);
+    const frame = c.fn_frame_sizes.items[0];
+    try expect(frame != 0);
+    const counts = try inspect(c.functionBytes(0), frame);
+    try expect(counts.shifts == 19 and counts.guards == 0);
+}
+
+test "native call, indirect call, integer division, stack accesses and Linux write" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const callee = try m.addFunction(a, try compute());
+    var b = try builder("caller");
+    defer b.deinit();
+    const n = try b.param(0);
+    const p = try b.stackAlloc(16, 8);
+    const q = try b.call(callee, .u64, &.{n});
+    try b.store64(p, q, 8);
+    const d = try b.constU64(3);
+    const t = try b.load64(p, 8);
+    const div = try b.add(try b.udiv(t, d), try b.sdiv(t, d));
+    const result = try b.callIndirect(try b.fnPtr(callee), .u64, &.{try b.urem(div, d)});
+    const msg = try b.strPtr(try m.addRodata(a, "ok"), 2);
+    _ = try b.syscall(elf.SYS_WRITE, &.{ try b.constU64(1), msg, try b.constU64(2) });
+    try b.ret(result);
+    const caller = try m.addFunction(a, try b.finish());
+    var c = try x.compileModule(a, &m, .native);
+    defer c.deinit(a);
+    const bytes = c.functionBytes(caller);
+    try expect(has(bytes, "\x41\xff\xd3") and has(bytes, "\x48\x99") and has(bytes, "\x0f\x05"));
+    try expect(std.mem.eql(u8, c.asBytes()[c.code_len..], "ok"));
+    var calls: usize = 0;
+    for (bytes[0 .. bytes.len - 4], 0..) |op, pc| {
+        if (op != 0xe8) continue;
+        const delta = std.mem.readInt(i32, bytes[pc + 1 ..][0..4], .little);
+        const next: i64 = @intCast(c.fn_byte_offsets.items[caller] + pc + 5);
+        if (next + delta == c.fn_byte_offsets.items[callee]) calls += 1;
+    }
+    try expect(calls == 1);
+}
+
+test "deterministic ELF images have a single RX segment and Linux syscall stubs" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "entry", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.constU64(42));
+    _ = try m.addFunction(a, try b.finish());
+    var c = try x.compileModule(a, &m, .native);
+    defer c.deinit(a);
+    for ([_]bool{ false, true }) |standalone| {
+        const img = if (standalone) try elf.emitWriteAndExitExecutable(a, "hello", 7) else try elf.emitExecutable(a, &c, 0);
+        defer a.free(img);
+        const again = if (standalone) try elf.emitWriteAndExitExecutable(a, "hello", 7) else try elf.emitExecutable(a, &c, 0);
+        defer a.free(again);
+        try expect(std.mem.eql(u8, img, again));
+        const info = try elf.validateElf64(img);
+        try expect(info.wx_clean and info.entry == 0x400078 and info.phnum == 1 and info.text_offset == 0x78);
+        try expect(std.mem.readInt(u16, img[18..20], .little) == 62);
+        try expect(std.mem.readInt(u32, img[68..72], .little) == 5);
+        try expect(has(img, "\xb8\xe7\x00\x00\x00") and has(img, "\x0f\x05"));
+        if (standalone) {
+            try expect(has(img, "\xb8\x01\x00\x00\x00") and has(img, "hello"));
+        } else try expect(std.mem.eql(u8, img[0x88..][0..c.code_len], c.asBytes()));
+        img[68] |= 2;
+        if (elf.validateElf64(img)) |_| return error.AcceptedWritableCode else |_| {}
+    }
+}
+
+test "IXTV1 x86 leaf and optimized loop preserve code bytes and reject malformed packets" {
+    for ([_]bool{ false, true }) |loop| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, if (loop) try sumTo() else try compute());
+        const post = &m.functions.items[0];
+        var pre = try tv.cloneFunction(a, post);
+        defer pre.deinit(a);
+        _ = try opt.optimizeFunc(a, post);
+        var c = try x.compileModule(a, &m, strict);
+        defer c.deinit(a);
+        const code = c.functionBytes(0);
+        const packet = try x.emitIxtv1Packet(a, &pre, post, code, c.fn_frame_sizes.items[0]);
+        defer a.free(packet);
+        const info = try x.verifyIxtv1Packet(packet);
+        try expect(info.isa == 2 and info.version == 1 and info.flags == 1 and info.saved_count == 0);
+        try expect(info.pre_blocks == pre.blocks.items.len and info.post_blocks == post.blocks.items.len);
+        try expect(info.frame_size == c.fn_frame_sizes.items[0] and info.code_len == code.len and std.mem.endsWith(u8, packet, code));
+        for (0..packet.len) |end| {
+            if (x.verifyIxtv1Packet(packet[0..end])) |_| return error.AcceptedTruncation else |_| {}
+        }
+        for ([_]usize{ 5, 6, 7, 16, 21 }) |offset| {
+            const saved = packet[offset];
+            packet[offset] = 0xff;
+            if (x.verifyIxtv1Packet(packet)) |_| return error.AcceptedDiscriminant else |_| {}
+            packet[offset] = saved;
+        }
+    }
+}
+
+test "REX, SIB, zero displacements and extended fuel immediates" {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+    try x.enc.loadRsp8(&buf, a, .rsi, 0);
+    try x.enc.storeBase64(&buf, a, .r9, .r13, 0);
+    try x.enc.loadBase32(&buf, a, .rcx, .r12, -1);
+    try x.enc.sfiLoad64(&buf, a, .r9, .r12);
+    try x.enc.sfiSubFuel(&buf, a, 65535);
+    try x.enc.sfiHostcall(&buf, a, 16);
+    try std.testing.expectEqualSlices(u8, "\x40\x8a\x34\x24" ++
+        "\x4d\x89\x4d\x00" ++
+        "\x41\x8b\x4c\x24\xff" ++
+        "\x45\x89\xe4\x4f\x8b\x0c\x27" ++
+        "\x49\x81\xee\xff\xff\x00\x00" ++
+        "\x41\xff\x55\x10", buf.items);
+}

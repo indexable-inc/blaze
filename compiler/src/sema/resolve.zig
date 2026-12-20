@@ -232,6 +232,12 @@ pub const ResolveResult = struct {
         return self.type_map.get(name);
     }
 
+    pub fn scopedType(self: *const ResolveResult, scope: ScopeId, name: SymId) ?ItemId {
+        const item = self.lookupInScope(scope, name) orelse return null;
+        const kind = self.items.items(.kind)[item];
+        return if (kind == .struct_def or kind == .enum_def or kind == .union_def or kind == .type_alias) item else null;
+    }
+
     pub inline fn lookupFn(self: *const ResolveResult, name: SymId) ?ItemId {
         return self.fn_map.get(name);
     }
@@ -368,6 +374,24 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
             const node = ast_nodes[item_id];
 
             if (kind == .extern_crate) {
+                // A re-export such as `pub extern crate dep as printer` is
+                // a module edge. Resolve the source before binding its alias.
+                const source = names[item_id];
+                const cid = ws.files.items(.crate_id)[fi];
+                const start = ws.crates.items(.dep_start)[cid];
+                const len = ws.crates.items(.dep_len)[cid];
+                for (ws.crate_dep_edges.items[start..][0..len]) |edge| {
+                    if (edge.alias != source) continue;
+                    const root = ws.crates.items(.root_file)[edge.to];
+                    if (root < out.file_scopes.items.len)
+                        try out.mod_scopes.put(gpa, item_id, out.file_scopes.items[root]);
+                    break;
+                }
+                const ast = &ws.files.items(.ast)[fi];
+                const lexed = &ws.files.items(.lexed)[fi];
+                const tok = ast.nodes.items(.lhs)[node];
+                if (tok + 2 < ast.nodes.items(.rhs)[node] and lexed.tokens.items(.tag)[tok + 1] == .kw_as)
+                    names[item_id] = try ws.interner.intern(gpa, tokText(ws.files.items(.src)[fi], lexed, tok + 2));
                 resolveds[item_id] = true;
                 _ = try bindScope(gpa, &out, scope, names[item_id], item_id);
                 progress = true;
@@ -661,12 +685,12 @@ fn collectBlockItems(gpa: Allocator, ws: *const workspace.Workspace, out: *Extra
             if (node == parser.null_node or ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
             const name_tok = switch (tags[node]) {
                 .item_fn => ast.fnInfo(node).name_tok,
-                .item_const => toks[node] + 1,
+                .item_const, .item_static => toks[node] + 1,
                 else => continue,
             };
             const name = tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], name_tok);
             try out.decls.append(gpa, .{
-                .kind = if (tags[node] == .item_fn) .fn_def else .const_def,
+                .kind = if (tags[node] == .item_fn) .fn_def else if (tags[node] == .item_static) .static_def else .const_def,
                 .name = try out.record(gpa, name),
                 .scope = body.scope,
                 .node = node,

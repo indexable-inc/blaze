@@ -2379,10 +2379,29 @@ const Parser = struct {
                     if (self.peek() == .str_lit or self.peek() == .raw_str_lit) _ = self.advance();
                 }
                 if (self.eat(.kw_fn)) {
-                    if (self.peek() == .l_paren) _ = self.skipBalanced(.l_paren, .r_paren);
+                    const open = self.pos;
+                    var inputs: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                    defer inputs.deinit(self.gpa);
+                    if (self.eat(.l_paren)) {
+                        while (self.peek() != .r_paren and self.peek() != .eof) {
+                            if (self.peekAt(1) == .colon) {
+                                _ = self.advance();
+                                _ = self.advance();
+                            }
+                            if (self.eat(.dot_dot_dot)) {
+                                try inputs.append(self.gpa, null_node);
+                                break;
+                            }
+                            try inputs.append(self.gpa, try self.parseType());
+                            if (!self.eat(.comma)) break;
+                        }
+                        _ = self.eat(.r_paren);
+                    }
+                    const span = try self.pushSpan(inputs.items);
+                    const params = try self.addNode(.ty_tuple, open, span.start, span.end);
                     var ret: NodeIndex = null_node;
                     if (self.eat(.arrow)) ret = try self.parseType();
-                    break :blk try self.addNode(.ty_fn_ptr, tok, tok, ret);
+                    break :blk try self.addNode(.ty_fn_ptr, tok, params, ret);
                 }
                 // Higher-ranked trait bound `for<'a> Trait<'a>`
                 break :blk try self.parseTypePath();
