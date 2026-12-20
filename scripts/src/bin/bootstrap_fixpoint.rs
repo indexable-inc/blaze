@@ -1628,8 +1628,9 @@ impl Stage {
 
 fn stage_siblings(bootstrap: &Path, out: &Path) -> Result<(), String> {
     for name in [blaze_paths::LAUNCHER_BIN, FACT_SHIM] {
-        let source = bootstrap.with_file_name(name);
-        let dest = out.join(name);
+        let name = executable(name);
+        let source = bootstrap.with_file_name(&name);
+        let dest = out.join(&name);
         match dest.symlink_metadata() {
             Ok(_) => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
