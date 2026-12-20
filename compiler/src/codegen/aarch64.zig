@@ -1530,8 +1530,16 @@ fn compileFunction(
                         });
                     }
                     try emitParallelMoves(allocator, code, func, phi_moves.items);
-                    try emitImm64(allocator, code, 16, auxs[i]); // x16 = Darwin BSD syscall number
+                    // Darwin uses negative trap numbers for Mach and positive
+                    // syscall numbers for BSD. SSA stores the low 32 bits.
+                    const trap: i32 = @bitCast(auxs[i]);
+                    try emitImm64(allocator, code, 16, @bitCast(@as(i64, trap)));
                     try code.append(allocator, enc.svc(0x80));
+                    if (trap < 0) {
+                        // Mach returns its result directly, without BSD carry.
+                        if (dst.tag != .none) try emitStoreToLoc(allocator, code, dst, 0);
+                        continue;
+                    }
                     // Darwin returns positive errno with carry set.
                     // fork marks the child in x1. pipe returns a pair in
                     // x0/x1, packed low/high for the scalar SSA syscall ABI.

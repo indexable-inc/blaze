@@ -394,7 +394,10 @@ pub const Workspace = struct {
         const stem = if (std.mem.endsWith(u8, base_name, ".rs")) base_name[0 .. base_name.len - 3] else base_name;
 
         for (pending.items) |pm| {
-            const mod_path = try resolveModFilePath(gpa, io, parent_dir, stem, is_dir_root, pm.name) orelse continue;
+            const mod_path = if (self.files.items(.ast)[file_id].module_paths.get(pm.node)) |path|
+                try std.fs.path.resolveAlloc(gpa, &.{ parent_dir, path })
+            else
+                try resolveModFilePath(gpa, io, parent_dir, stem, is_dir_root, pm.name) orelse continue;
             defer gpa.free(mod_path);
             const child_fid = try self.loadDiskFileAndMods(gpa, io, crate_id, mod_path, false, depth + 1, cfg_env);
             try self.mod_files.put(gpa, (@as(u64, file_id) << 32) | @as(u64, pm.node), child_fid);
@@ -503,6 +506,11 @@ pub const Workspace = struct {
                     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
                     const prefix = rel[0 .. rel.len - base_name.len];
                     const child_fid: ?FileId = blk: {
+                        if (f_ast.module_paths.get(node)) |override| {
+                            const path = try std.fs.path.resolveAlloc(tmp, &.{ prefix, override });
+                            const sym = ws.interner.lookup(path) orelse break :blk null;
+                            break :blk if (by_sym[sym.index()] != NONE) by_sym[sym.index()] else null;
+                        }
                         if (!is_dir_root) {
                             for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
                                 const path = std.fmt.bufPrint(&buf, "{s}{s}/{s}{s}", .{ prefix, stem, mod_name, suffix }) catch continue;
@@ -1033,6 +1041,7 @@ fn replaceExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, src
     }
     for (ast.rootItems()) |node| {
         if (ast.nodes.items(.tag)[node] != .item_mod or ast.nodes.items(.rhs)[node] != parser.null_node) continue;
+        if (ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
         const name = lexed.slice(src, ast.nodes.items(.main_tok)[node] + 1);
         if (children.get(name)) |child| try ws.mod_files.put(gpa, prefix | node, child);
     }
@@ -1333,12 +1342,27 @@ fn hasMacroAttr(row: SourceFileRow, kw: u32, name: []const u8) bool {
 
 fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("blaze.dep.interface.v5");
+    hash.update("blaze.dep.interface.v6");
     hash.update(&cas.hashRaw(pkg.name));
     hash.update(&cas.hashRaw(pkg.version));
     hash.update(&cas.hashRaw(checksum));
     hash.update(&.{@intFromBool(is_test)});
-    for (cfg.features) |feature| hash.update(&cas.hashRaw(feature));
+    // Conditional module selection can change the entire exported interface.
+    inline for (@typeInfo(macro.CfgEnv).@"struct".field_names) |field| {
+        const value = @field(cfg, field);
+        switch (@TypeOf(value)) {
+            bool => hash.update(&.{@intFromBool(value)}),
+            []const u8 => hash.update(&cas.hashRaw(value)),
+            ?[]const u8 => {
+                hash.update(&.{@intFromBool(value != null)});
+                if (value) |v| hash.update(&cas.hashRaw(v));
+            },
+            []const []const u8 => {
+                for (value) |feature| hash.update(&cas.hashRaw(feature));
+            },
+            else => @compileError("unhandled CfgEnv field"),
+        }
+    }
     var out: cas.ContentId = undefined;
     hash.final(&out);
     return out;
