@@ -452,6 +452,18 @@ test "macro: #[cfg], #[cfg_attr], builtins, cfg_if!, s!->s2!, and transitive Tex
     defer gpa.free(env_miss);
     try testing.expectEqualStrings("None", env_miss);
 
+    const package_cfg = macro.CfgEnv{ .package_version = "1.2.3" };
+    const version_src = try macro.MacroEngine.expandSource(gpa,
+        \\option_env!("CARGO_PKG_VERSION")
+    , &package_cfg, .{}) orelse return error.TestUnexpectedResult;
+    defer gpa.free(version_src);
+    try testing.expectEqualStrings("Some(\"1.2.3\")", version_src);
+    const feature_src = try macro.MacroEngine.expandSource(gpa,
+        \\cfg!(target_feature = "neon")
+    , &package_cfg, .{}) orelse return error.TestUnexpectedResult;
+    defer gpa.free(feature_src);
+    try testing.expectEqualStrings("true", feature_src);
+
     const inc_out = try engine.expandInvocation(gpa, "include_str", "\"version.txt\"", &mac_env, opts);
     defer gpa.free(inc_out);
     try testing.expectEqualStrings("\"0.17.1-blaze\"", inc_out);
@@ -752,6 +764,39 @@ test "resolve: nested tests import parent bindings and preserve trait method ord
     try testing.expectEqual(16, tc.layoutOf(range).size);
 }
 
+test "front: host atomic widths agree across item gates and cfg expressions" {
+    const gpa = testing.allocator;
+    const src =
+        \\#[cfg(target_has_atomic = "ptr")] fn set_logger() {}
+        \\#[cfg(not(target_has_atomic = "ptr"))] fn fallback() {}
+    ;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &.{});
+    defer ast.deinit(gpa);
+    try testing.expectEqual(2, ast.rootItems().len);
+    for (ast.rootItems(), [_]bool{ false, true }) |node, disabled|
+        try testing.expectEqual(disabled, ast.cfg_disabled_nodes.contains(node));
+
+    const expanded = try macro.MacroEngine.expandSource(gpa,
+        \\cfg!(target_has_atomic = "ptr")
+    , &.{}, .{}) orelse return error.TestUnexpectedResult;
+    defer gpa.free(expanded);
+    try testing.expectEqualStrings("true", expanded);
+    inline for (.{ "target_has_atomic", "target_has_atomic_load_store", "target_has_atomic_equal_alignment" }) |key| {
+        inline for (.{ "8", "16", "32", "64", "ptr" }) |width| {
+            try testing.expect(try macro.evalCfg(gpa, &.{}, key ++ " = \"" ++ width ++ "\""));
+        }
+        try testing.expect(!(try macro.evalCfg(gpa, &.{}, key ++ " = \"128\"")));
+    }
+    try testing.expect(try macro.evalCfg(gpa, &.{},
+        \\all(target_pointer_width = "64", target_endian = "little", target_vendor = "apple", target_feature = "neon")
+    ));
+    try testing.expect(try macro.evalCfg(gpa, &.{ .target_arch = "x86_64" },
+        \\all(target_has_atomic = "ptr", target_feature = "sse2", not(target_feature = "neon"))
+    ));
+}
+
 test "front: target and feature cfg gates control workspace bindings" {
     const gpa = testing.allocator;
     const src =
@@ -786,4 +831,36 @@ test "front: target and feature cfg gates control workspace bindings" {
         const sym = ws.interner.lookup(name) orelse return error.MissingBinding;
         try testing.expect(std.mem.indexOfScalar(cas.SymId, out.items.items(.name), sym) != null);
     }
+}
+
+test "workspace: qualified exported TT muncher resolves hidden helper through $crate" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data =
+        \\#[macro_export]
+        \\macro_rules! my_macro {
+        \\    ($($t:tt)*) => { $crate::helper!(@object ($($t)*)) };
+        \\}
+        \\#[macro_export]
+        \\#[doc(hidden)]
+        \\macro_rules! helper {
+        \\    (@object ($head:tt $($tail:tt)+)) => { $crate::helper!(@object ($($tail)+)) };
+        \\    (@object ($last:tt)) => { $crate::Value::Number($last) };
+        \\}
+        \\macro_rules! private { () => { 999 } }
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "lib.rs", gpa);
+    defer gpa.free(path);
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, io, "caller",
+        \\macro_rules! helper { ($($t:tt)*) => { 0 } }
+        \\fn value() { other_crate::my_macro!({a: 1} [2, 3] 42) }
+        \\fn hidden() { other_crate::private!() }
+    , .{ .deps = &.{.{ .name = "other_crate", .path = path }} });
+    defer ws.deinit(gpa);
+    const expanded = ws.files.items(.src)[0];
+    try testing.expect(std.mem.indexOf(u8, expanded, "other_crate::Value::Number(42)") != null);
+    try testing.expect(std.mem.indexOf(u8, expanded, "other_crate::private") != null);
+    try testing.expect(std.mem.indexOf(u8, expanded, "other_crate::helper") == null);
 }

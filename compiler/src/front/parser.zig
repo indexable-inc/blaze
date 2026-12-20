@@ -205,6 +205,8 @@ pub const Ast = struct {
     enum_variant_field_names: std.AutoHashMapUnmanaged(NodeIndex, [2]u32) = .empty,
     /// Enum variants annotated with `#[default]`.
     default_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
+    /// Only semicolon structs introduce a value without a call or braces.
+    unit_structs: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     /// Representation constraints from outer attributes.
     reprs: std.AutoHashMapUnmanaged(NodeIndex, Repr) = .empty,
 
@@ -221,6 +223,7 @@ pub const Ast = struct {
         self.method_turbofish.deinit(gpa);
         self.enum_variant_field_names.deinit(gpa);
         self.default_nodes.deinit(gpa);
+        self.unit_structs.deinit(gpa);
         self.reprs.deinit(gpa);
         self.* = .{};
     }
@@ -1046,6 +1049,7 @@ const Parser = struct {
     }
 
     fn parseStructItem(self: *Parser, is_union: bool) Allocator.Error!NodeIndex {
+        var is_unit = false;
         const kw_tok = self.advance(); // struct or union
         _ = if (self.peek().isIdentLike()) self.advance() else self.pos;
         if (!is_union) self.ast.summary.struct_count += 1;
@@ -1096,12 +1100,14 @@ const Parser = struct {
                 }
                 _ = self.eat(.r_brace);
             } else {
-                _ = self.eat(.semi);
+                is_unit = self.eat(.semi) and !is_union;
             }
         }
 
         const span = try self.pushSpan(fields.items);
-        return self.addNode(if (is_union) .item_union else .item_struct, kw_tok, span.start, span.end);
+        const node = try self.addNode(if (is_union) .item_union else .item_struct, kw_tok, span.start, span.end);
+        if (is_unit) try self.ast.unit_structs.put(self.gpa, node, {});
+        return node;
     }
 
     fn parseEnumItem(self: *Parser) Allocator.Error!NodeIndex {
