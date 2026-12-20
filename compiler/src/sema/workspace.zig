@@ -413,35 +413,17 @@ pub const Workspace = struct {
         const tmp = arena.allocator();
         var graph = CargoGraph{ .tmp = tmp, .io = io };
         var members: std.ArrayListUnmanaged(MemberMeta) = .empty;
-        var batch: Batch = undefined;
+        const base = try graph.canonical(dir_path);
+        var batch = Batch{ .dir = dir, .io = io, .base_dir = base, .members = undefined, .graph = &graph, .compute_content_hashes = opts.compute_content_hashes, .shards = undefined };
         {
-            const parking = std.Io.Threaded.global_single_threaded.io();
-            if (opts.jobs == 0) Batch.mutex.lockUncancelable(parking);
-            defer if (opts.jobs == 0) Batch.mutex.unlock(parking);
-            const pool = if (opts.jobs == 0) blk: {
-                if (Batch.shared == null) Batch.shared = try pool_api.WorkPool.initWithArena(std.heap.smp_allocator, parking, @min(12, std.Thread.getCpuCount() catch 4), 0);
-                break :blk Batch.shared.?;
-            } else try pool_api.WorkPool.initWithArena(std.heap.smp_allocator, io, opts.jobs, 0);
-            defer if (opts.jobs != 0) pool.deinit();
+            const lease = try pool_api.acquirePool(io, opts.jobs);
+            defer lease.release();
+            const pool = lease.pool;
             ws.shards = try gpa.alloc(std.heap.ArenaAllocator, pool.threadCount());
             for (ws.shards) |*shard| shard.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            batch = Batch{ .dir = dir, .io = io, .base_dir = undefined, .members = undefined, .compute_content_hashes = opts.compute_content_hashes, .shards = ws.shards };
-            // Discovery needs only the root handle. Keep all caller allocations
-            // on this thread while the pool reads sources alongside the manifests.
-            var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            defer scratch.deinit();
-            var reader: ?std.Thread = if (pool.threadCount() > 1) try std.Thread.spawn(.{}, Batch.collectAsync, .{ &batch, scratch.allocator(), pool }) else null;
-            defer if (reader) |thread| thread.join();
-
-            const base = try graph.canonical(dir_path);
-            const root = (try graph.read(base)) orelse manifest.Manifest{};
-            if (root.package.name.len > 0 or root.workspace_members.items.len == 0) try graph.register(base, root);
-            for (root.workspace_members.items) |rel| {
-                const sub = try graph.canonical(try std.fs.path.join(tmp, &.{ base, rel }));
-                if (graph.dirs.contains(sub)) continue;
-                try graph.register(sub, try graph.read(sub) orelse return error.MissingMemberManifest);
-            }
-
+            batch.shards = ws.shards;
+            try batch.collect(tmp, pool);
+            const root = batch.root;
             try members.ensureTotalCapacity(tmp, graph.packages.items.len);
             try ws.crates.ensureTotalCapacity(gpa, graph.packages.items.len);
             for (graph.packages.items, 0..) |pkg, i| {
@@ -454,25 +436,22 @@ pub const Workspace = struct {
                 cfg.is_test = opts.include_tests;
                 try members.append(tmp, .{ .cfg = cfg, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.join(tmp, &.{ prefix, p }) else null });
             }
-            if (reader) |thread| {
-                thread.join();
-                reader = null;
-                if (batch.failure) |err| return err;
-            } else try batch.collect(scratch.allocator(), pool);
-            batch.base_dir = base;
             batch.members = members.items;
             try batch.parseAll(tmp, pool);
         }
-        const rel_paths = batch.paths;
         const results = batch.results;
-        try ws.files.ensureTotalCapacity(gpa, rel_paths.items.len);
+        try ws.files.ensureTotalCapacity(gpa, batch.files.len);
+        const by_sym = try tmp.alloc(FileId, ws.interner.count() + batch.files.len);
+        @memset(by_sym, NONE);
         const roots = ws.crates.items(.root_file);
-        for (rel_paths.items, results) |rel, *slot| {
+        for (batch.files, results) |input, *slot| {
+            const rel = input.path;
             if (slot.failure) |err| return err;
             var row = slot.row.?;
             const crate_id = row.crate_id;
             const file_id: FileId = @intCast(ws.files.len);
             row.path = try ws.interner.intern(gpa, rel);
+            by_sym[row.path.index()] = file_id;
             const is_root_file = if (members.items[crate_id].lib_path) |lib| std.mem.eql(u8, lib, rel) else std.mem.endsWith(u8, rel, "/lib.rs") or
                 std.mem.endsWith(u8, rel, "/main.rs") or
                 std.mem.eql(u8, rel, "lib.rs") or
@@ -491,11 +470,9 @@ pub const Workspace = struct {
 
         // Wire out-of-line `mod foo;` declarations across all files loaded in this workspace directory.
         {
-            var rel_to_fid: std.StringHashMapUnmanaged(FileId) = .empty;
-            try rel_to_fid.ensureTotalCapacity(tmp, @intCast(rel_paths.items.len));
-            try ws.mod_files.ensureTotalCapacity(gpa, @intCast(rel_paths.items.len));
-            for (rel_paths.items, 0..) |rel, i| rel_to_fid.putAssumeCapacity(rel, @intCast(i));
-            for (rel_paths.items, 0..) |rel, fi_u| {
+            try ws.mod_files.ensureTotalCapacity(gpa, @intCast(batch.files.len));
+            for (batch.files, 0..) |input, fi_u| {
+                const rel = input.path;
                 const fid: FileId = @intCast(fi_u);
                 const f_ast = &ws.files.items(.ast)[fi_u];
                 const f_lexed = &ws.files.items(.lexed)[fi_u];
@@ -514,9 +491,9 @@ pub const Workspace = struct {
                 const stem = if (std.mem.endsWith(u8, base_name, ".rs")) base_name[0 .. base_name.len - 3] else base_name;
 
                 for (f_ast.rootItems()) |node| {
+                    if (tags[node] != .item_mod or rhss[node] != parser.null_node) continue;
                     if (f_ast.cfg_disabled_nodes.contains(node)) continue;
                     if (!ws.include_tests and f_ast.cfg_test_nodes.contains(node)) continue;
-                    if (tags[node] != .item_mod or rhss[node] != parser.null_node) continue;
                     const kw_tok = toks[node];
                     const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
                     const mod_name = f_lexed.slice(f_src, name_tok);
@@ -528,12 +505,14 @@ pub const Workspace = struct {
                         if (!is_dir_root) {
                             for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
                                 const path = std.fmt.bufPrint(&buf, "{s}{s}/{s}{s}", .{ prefix, stem, mod_name, suffix }) catch continue;
-                                if (rel_to_fid.get(path)) |found| break :blk found;
+                                const sym = ws.interner.lookup(path) orelse continue;
+                                if (by_sym[sym.index()] != NONE) break :blk by_sym[sym.index()];
                             }
                         }
                         for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
                             const path = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ prefix, mod_name, suffix }) catch continue;
-                            if (rel_to_fid.get(path)) |found| break :blk found;
+                            const sym = ws.interner.lookup(path) orelse continue;
+                            if (by_sym[sym.index()] != NONE) break :blk by_sym[sym.index()];
                         }
                         break :blk null;
                     };
@@ -953,19 +932,18 @@ const Batch = struct {
     base_dir: []const u8,
     members: []const Workspace.MemberMeta,
     compute_content_hashes: bool,
-    paths: std.ArrayListUnmanaged([]u8) = .empty,
     results: []ParsedFileSlot = undefined,
     shards: []std.heap.ArenaAllocator,
     files: []Input = undefined,
-    failure: ?anyerror = null,
     tasks: []Task = undefined,
+    graph: *CargoGraph,
+    root: manifest.Manifest = undefined,
+    manifest_error: ?anyerror = null,
     const Input = struct { path: []u8, data: []u8, expand: macro.MacroEngine.Expansion };
+    const Entry = struct { path: []u8, directory: bool };
     const Task = struct {
-        path: []u8,
-        directory: bool,
-        children: std.ArrayListUnmanaged(Task) = .empty,
-        data: []u8 = undefined,
-        expand: macro.MacroEngine.Expansion = .none,
+        entry: Entry,
+        inputs: std.ArrayListUnmanaged(Input) = .empty,
         failure: ?anyerror = null,
     };
     const limit = 32 * 1024 * 1024;
@@ -1008,17 +986,22 @@ const Batch = struct {
         return .{ .path = .empty, .crate_id = crate_id, .src = data, .lexed = lexed, .ast = ast, .content_id = if (self.compute_content_hashes) cas.hashDomain("blaze.src.v1", data) else cas.zero_id, .owns_src = true, .batch_owned = true };
     }
 
-    var shared: ?*pool_api.WorkPool = null;
-    var mutex: std.Io.Mutex = .init;
-
-    fn visit(self: *Batch, task: *Task, alloc: Allocator) !void {
-        if (!task.directory) {
-            task.data = try self.read(alloc, task.path);
-            task.expand = macro.MacroEngine.expansion(task.data);
-            return;
+    fn manifests(self: *Batch) !void {
+        const graph = self.graph;
+        const base = self.base_dir;
+        const tmp = graph.tmp;
+        const root = (try graph.read(base)) orelse manifest.Manifest{};
+        if (root.package.name.len > 0 or root.workspace_members.items.len == 0) try graph.register(base, root);
+        for (root.workspace_members.items) |rel| {
+            const sub = try graph.canonical(try std.fs.path.join(tmp, &.{ base, rel }));
+            if (graph.dirs.contains(sub)) continue;
+            try graph.register(sub, try graph.read(sub) orelse return error.MissingMemberManifest);
         }
-        const root = task.path.len == 0;
-        var dir = if (root) self.dir else try self.dir.openDir(self.io, task.path, .{ .iterate = true });
+        self.root = root;
+    }
+    fn list(self: *Batch, parent: []const u8, alloc: Allocator, pending: *std.ArrayListUnmanaged(Entry)) !void {
+        const root = parent.len == 0;
+        var dir = if (root) self.dir else try self.dir.openDir(self.io, parent, .{ .iterate = true });
         defer if (!root) dir.close(self.io);
         var it = dir.iterateAssumeFirstIteration();
         while (try it.next(self.io)) |entry| {
@@ -1026,13 +1009,34 @@ const Batch = struct {
             if (directory) {
                 if (isIgnoredDir(entry.name)) continue;
             } else if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".rs")) continue;
-            const path = if (root) try alloc.dupe(u8, entry.name) else try std.fs.path.join(alloc, &.{ task.path, entry.name });
-            try task.children.append(alloc, .{ .path = path, .directory = directory });
+            const path = if (root) try alloc.dupe(u8, entry.name) else try std.fs.path.join(alloc, &.{ parent, entry.name });
+            try pending.append(alloc, .{ .path = path, .directory = directory });
+        }
+    }
+    fn walk(self: *Batch, task: *Task, alloc: Allocator) !void {
+        // Iterative DFS keeps just one directory open even on deep trees.
+        var pending: std.ArrayListUnmanaged(Entry) = .empty;
+        var entry = task.entry;
+        while (true) {
+            if (entry.directory) {
+                try self.list(entry.path, alloc, &pending);
+            } else {
+                const data = try self.read(alloc, entry.path);
+                try task.inputs.append(alloc, .{ .path = entry.path, .data = data, .expand = macro.MacroEngine.expansion(data) });
+            }
+            entry = pending.pop() orelse break;
         }
     }
     fn discover(self: *Batch, i: usize, w: *pool_api.WorkerCtx) void {
-        const task = &self.tasks[i];
-        self.visit(task, self.shards[w.worker_id].allocator()) catch |err| {
+        if (i == 0) {
+            // Only this job uses graph.tmp until the pool joins.
+            self.manifests() catch |err| {
+                self.manifest_error = err;
+            };
+            return;
+        }
+        const task = &self.tasks[i - 1];
+        self.walk(task, self.shards[w.worker_id].allocator()) catch |err| {
             task.failure = err;
         };
     }
@@ -1048,25 +1052,30 @@ const Batch = struct {
             };
         }
     };
-    fn collectAsync(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool) void {
-        self.collect(tmp, pool) catch |err| {
-            self.failure = err;
-        };
-    }
     fn collect(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool) !void {
-        // A breadth-first frontier mixes reads with discovery of deeper paths.
-        var root = [_]Task{.{ .path = &.{}, .directory = true }};
-        self.tasks = &root;
-        var inputs: std.ArrayListUnmanaged(Input) = .empty;
-        while (self.tasks.len != 0) {
-            pool.parallelForLpt(self.tasks.len, self, discover);
-            var next: std.ArrayListUnmanaged(Task) = .empty;
-            for (self.tasks) |task| {
-                if (task.failure) |err| return err;
-                if (task.directory) try next.appendSlice(tmp, task.children.items) else try inputs.append(tmp, .{ .path = task.path, .data = task.data, .expand = task.expand });
+        var entries: std.ArrayListUnmanaged(Entry) = .empty;
+        try self.list("", tmp, &entries);
+        // Expose sibling packages and source modules before assigning subtrees.
+        var i = entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = entries.items[i];
+            if (entry.directory and (std.mem.eql(u8, entry.path, "crates") or std.mem.eql(u8, entry.path, "src"))) {
+                _ = entries.swapRemove(i);
+                try self.list(entry.path, tmp, &entries);
             }
-            self.tasks = next.items;
         }
+        self.tasks = try tmp.alloc(Task, entries.items.len);
+        for (self.tasks, entries.items) |*task, entry| task.* = .{ .entry = entry };
+        pool.parallelForLpt(self.tasks.len + 1, self, discover);
+        if (self.manifest_error) |err| return err;
+        var count: usize = 0;
+        for (self.tasks) |task| {
+            if (task.failure) |err| return err;
+            count += task.inputs.items.len;
+        }
+        var inputs = try std.ArrayListUnmanaged(Input).initCapacity(tmp, count);
+        for (self.tasks) |task| inputs.appendSliceAssumeCapacity(task.inputs.items);
         self.files = inputs.items;
         std.mem.sortUnstable(Input, self.files, {}, struct {
             fn less(_: void, a: Input, b: Input) bool {
@@ -1079,11 +1088,7 @@ const Batch = struct {
         self.results = try tmp.alloc(ParsedFileSlot, n);
         @memset(self.results, .{});
         var parse = Parse{ .batch = self, .order = try tmp.alloc(usize, n) };
-        try self.paths.ensureTotalCapacity(tmp, n);
-        for (self.files, 0..) |file, i| {
-            self.paths.appendAssumeCapacity(file.path);
-            parse.order[i] = i;
-        }
+        for (parse.order, 0..) |*slot, i| slot.* = i;
         std.mem.sortUnstable(usize, parse.order, self.files, struct {
             fn larger(files: []Input, a: usize, b: usize) bool {
                 // Includes incur extra reads even when the source itself is tiny.
