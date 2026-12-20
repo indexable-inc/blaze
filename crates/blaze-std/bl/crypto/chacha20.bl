@@ -1,0 +1,210 @@
+//! RFC 8439 ChaCha20-Poly1305 with a 96-bit nonce and a full 128-bit tag.
+use super::{ct_eq, CryptoError};
+
+fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+}
+
+fn block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
+    let mut initial = [0u32; 16];
+    initial[..4].copy_from_slice(&[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+    for i in 0..8 {
+        initial[i + 4] = word(key, 4 * i);
+    }
+    initial[12] = counter;
+    for i in 0..3 {
+        initial[i + 13] = word(nonce, 4 * i);
+    }
+    let mut state = initial;
+    for _ in 0..10 {
+        for i in 0..4 {
+            quarter(&mut state, i, 4 + i, 8 + i, 12 + i);
+        }
+        for i in 0..4 {
+            quarter(&mut state, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4);
+        }
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let bytes = state[i].wrapping_add(initial[i]).to_le_bytes();
+        out[4 * i..4 * i + 4].copy_from_slice(&bytes);
+    }
+    out
+}
+
+const MAX_BYTES: u64 = 64 * (u32::MAX as u64);
+
+fn crypt(key: &[u8; 32], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let mut counter = 0u32;
+    let mut pos = 0;
+    while pos < data.len() {
+        counter += 1;
+        let stream = block(key, nonce, counter);
+        let count = (data.len() - pos).min(64);
+        for i in 0..count {
+            out[pos + i] ^= stream[i];
+        }
+        pos += count;
+    }
+    out
+}
+
+const MASK: u64 = (1 << 26) - 1;
+
+// Unpack five radix-2^26 limbs using overlapping little-endian loads.
+fn limbs(bytes: &[u8]) -> [u64; 5] {
+    [
+        (word(bytes, 0) as u64) & MASK,
+        ((word(bytes, 3) >> 2) as u64) & MASK,
+        ((word(bytes, 6) >> 4) as u64) & MASK,
+        ((word(bytes, 9) >> 6) as u64) & MASK,
+        (word(bytes, 12) >> 8) as u64,
+    ]
+}
+
+fn carry(h: &mut [u64; 5]) -> u64 {
+    for i in 0..4 {
+        h[i + 1] += h[i] >> 26;
+        h[i] &= MASK;
+    }
+    let high = h[4] >> 26;
+    h[4] &= MASK;
+    high
+}
+
+fn absorb(h: &mut [u64; 5], r: &[u64; 5], field: &[u8]) {
+    let mut pos = 0;
+    while pos < field.len() {
+        // Pad each field separately before appending the Poly1305 high bit.
+        let count = (field.len() - pos).min(16);
+        let mut padded = [0u8; 16];
+        padded[..count].copy_from_slice(&field[pos..pos + count]);
+        let n = limbs(&padded);
+        for i in 0..5 {
+            h[i] += n[i];
+        }
+        h[4] += 1 << 24;
+
+        // Fold powers of 2^130 into the low limbs using 2^130 = 5 mod p.
+        let mut product = [0u64; 5];
+        for i in 0..5 {
+            for j in 0..5 {
+                let factor = if i + j >= 5 { 5 } else { 1 };
+                product[(i + j) % 5] += h[i] * r[j] * factor;
+            }
+        }
+        let high = carry(&mut product);
+        product[0] += 5 * high;
+        product[1] += product[0] >> 26;
+        product[0] &= MASK;
+        *h = product;
+        pos += count;
+    }
+}
+
+fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let mut k = block(key, nonce, 0);
+    for i in 0..4 {
+        k[4 * i + 3] &= 15;
+    }
+    for i in 1..4 {
+        k[4 * i] &= 252;
+    }
+    let r = limbs(&k);
+    let mut h = [0u64; 5];
+    let mut lengths = [0u8; 16];
+    lengths[..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
+    lengths[8..].copy_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+    absorb(&mut h, &r, aad);
+    absorb(&mut h, &r, ciphertext);
+    absorb(&mut h, &r, &lengths);
+    for _ in 0..2 {
+        let high = carry(&mut h);
+        h[0] += 5 * high;
+    }
+
+    // Select h - p exactly when h + 5 carries out of bit 129.
+    let mut reduced = h;
+    reduced[0] += 5;
+    let select = 0u64.wrapping_sub(carry(&mut reduced));
+    let mut low = 0u128;
+    for i in 0..5 {
+        let limb = (h[i] & !select) | (reduced[i] & select);
+        low |= (limb as u128) << (26 * i);
+    }
+    let mut pad = [0u8; 16];
+    pad.copy_from_slice(&k[16..32]);
+    low.wrapping_add(u128::from_le_bytes(pad)).to_le_bytes()
+}
+
+/// Never reuse a nonce with the same key. Returns an empty vector on counter exhaustion.
+pub fn chacha20_poly1305_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    if plaintext.len() as u64 > MAX_BYTES {
+        return Vec::new();
+    }
+    let mut ciphertext = crypt(key, nonce, plaintext);
+    let mac = tag(key, nonce, aad, &ciphertext);
+    ciphertext.extend_from_slice(&mac);
+    ciphertext
+}
+
+/// Authenticate the entire ciphertext and associated data before decrypting.
+pub fn chacha20_poly1305_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let len = sealed.len().checked_sub(16).ok_or(CryptoError::AeadFailed)?;
+    if len as u64 > MAX_BYTES {
+        return Err(CryptoError::AeadFailed);
+    }
+    let ciphertext = &sealed[..len];
+    if !ct_eq(&tag(key, nonce, aad, ciphertext), &sealed[len..]) {
+        return Err(CryptoError::AeadFailed);
+    }
+    Ok(crypt(key, nonce, ciphertext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chacha20_poly1305_open, chacha20_poly1305_seal, CryptoError};
+    use super::super::{from_hex, from_hex_32};
+
+    #[test]
+    fn rfc8439_sunscreen() -> Result<(), CryptoError> {
+        let key = from_hex_32("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?;
+        let nonce = [7, 0, 0, 0, 64, 65, 66, 67, 68, 69, 70, 71];
+        let mut aad = from_hex("50515253c0c1c2c3c4c5c6c7")?;
+        let msg = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let mut sealed = chacha20_poly1305_seal(&key, &nonce, &aad, msg);
+        let expected = from_hex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")?;
+        assert_eq!(sealed, expected);
+        assert_eq!(chacha20_poly1305_open(&key, &nonce, &aad, &sealed)?.as_slice(), msg);
+        for i in [0, msg.len()] {
+            sealed[i] ^= 1;
+            assert_eq!(chacha20_poly1305_open(&key, &nonce, &aad, &sealed), Err(CryptoError::AeadFailed));
+            sealed[i] ^= 1;
+        }
+        aad[0] ^= 1;
+        assert_eq!(chacha20_poly1305_open(&key, &nonce, &aad, &sealed), Err(CryptoError::AeadFailed));
+        Ok(())
+    }
+}

@@ -1,0 +1,17 @@
+#![forbid(unsafe_code)]
+
+//! Signed channel logs and peer messaging.
+//!
+//! Verify incoming envelopes before inserting them into a trusted log.
+//! Frame checksums detect storage corruption independently of signatures.
+
+pub mod crypto;
+pub mod wal;
+pub mod net;
+
+pub use crypto::{CryptoError, Identity, NoiseSession, PeerId};
+pub use wal::{
+    ChannelDag, ChannelId, ChannelWal, CursorState, CursorStore, Envelope,
+    LiveDatagram, MediaTag, StreamFrame, ValId, WalError,
+};
+pub use net::{OpenedPacket, PeerAddr, ProtoMsg, RelayRouter};

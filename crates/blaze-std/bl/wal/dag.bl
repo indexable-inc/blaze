@@ -1,0 +1,163 @@
+//! A snapshot of one channel. Arrival order need not be causal order.
+use super::log::{ChannelWal, Envelope, ValId, WalError};
+use std::collections::{HashMap, HashSet};
+
+pub struct ChannelDag<'a> {
+    envelopes: &'a [Envelope],
+    ids: Vec<ValId>,
+    index: HashMap<ValId, usize>,
+}
+
+impl<'a> ChannelDag<'a> {
+    pub fn new(envelopes: &'a [Envelope]) -> Self {
+        let mut ids = Vec::with_capacity(envelopes.len());
+        let mut index = HashMap::new();
+        for env in envelopes {
+            let id = env.val_id();
+            index.insert(id, ids.len());
+            ids.push(id);
+        }
+        Self { envelopes, ids, index }
+    }
+
+    pub fn heads(&self) -> Vec<ValId> {
+        let mut heads = self.ids.clone();
+        let mut parents = HashSet::new();
+        for env in self.envelopes {
+            for parent in env.parents.iter().take(usize::from(env.parent_count)) {
+                parents.insert(ValId(*parent));
+            }
+        }
+        heads.retain(|id| !parents.contains(id));
+        heads.sort_unstable();
+        heads.dedup();
+        heads
+    }
+
+    /// Sequence numbers begin at one. Exhaustion cannot yield a valid successor.
+    pub fn next_seq(&self) -> u64 {
+        let mut highest = 0;
+        for env in self.envelopes {
+            highest = highest.max(env.seq);
+        }
+        assert!(highest < u64::MAX, "channel sequence exhausted");
+        highest + 1
+    }
+
+    pub fn next_parents(&self) -> Vec<ValId> {
+        let mut parents = self.heads();
+        parents.truncate(2);
+        parents
+    }
+
+    pub fn unknown_remote_heads(&self, remote_heads: &[ValId]) -> Vec<ValId> {
+        let mut unknown = Vec::new();
+        for id in remote_heads {
+            if !self.index.contains_key(id) {
+                unknown.push(*id);
+            }
+        }
+        unknown
+    }
+
+    fn lookup(&self, id: &ValId) -> Option<&Envelope> {
+        self.envelopes.get(*self.index.get(id)?)
+    }
+
+    pub fn missing_for_remote(&self, remote_heads: &[ValId]) -> Vec<Envelope> {
+        // A known head implies possession of its entire ancestry.
+        let mut known = HashSet::new();
+        let mut pending = remote_heads.to_vec();
+        while let Some(id) = pending.pop() {
+            if known.insert(id) {
+                if let Some(env) = self.lookup(&id) {
+                    for parent in env.parents.iter().take(usize::from(env.parent_count)) {
+                        pending.push(ValId(*parent));
+                    }
+                }
+            }
+        }
+
+        // Delay emission until both parents have been visited. Reuse the stack
+        // across roots so long histories cost no recursion or per-root allocation.
+        let mut missing = Vec::new();
+        let mut stack = Vec::new();
+        for root in &self.ids {
+            stack.push((*root, false));
+            while let Some((id, emit)) = stack.pop() {
+                if let Some(env) = self.lookup(&id) {
+                    if emit {
+                        missing.push(env.clone());
+                    } else if known.insert(id) {
+                        stack.push((id, true));
+                        for parent in env.parents.iter().take(usize::from(env.parent_count)) {
+                            stack.push((ValId(*parent), false));
+                        }
+                    }
+                }
+            }
+        }
+        missing
+    }
+
+    pub fn verify_and_append(
+        wal: &mut ChannelWal,
+        env: &Envelope,
+        peer_ed25519_pk: &[u8; 32],
+    ) -> Result<bool, WalError> {
+        env.verify_signature(peer_ed25519_pk)?;
+        wal.append(env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChannelDag, ChannelWal, Envelope, ValId, WalError};
+    use crate::crypto::Identity;
+    use crate::wal::KIND_MESSAGE;
+
+    #[test]
+    fn chain_fork_and_merge() {
+        let id = Identity::from_seed([2; 32]);
+        let make = |seq, parents: &[ValId], value| {
+            Envelope::sign_new(&id, [4; 32], seq, parents, KIND_MESSAGE, vec![value])
+        };
+        let root = make(1, &[], 0);
+        let left = make(2, &[root.val_id()], 1);
+        let right = make(2, &[root.val_id()], 2);
+        let chain = [root.clone(), left.clone()];
+        assert_eq!(ChannelDag::new(&[]).next_seq(), 1);
+        assert_eq!(ChannelDag::new(&chain).heads(), vec![left.val_id()]);
+        let rows = [root.clone(), left.clone(), right.clone()];
+        let fork = ChannelDag::new(&rows);
+        let mut heads = vec![left.val_id(), right.val_id()];
+        heads.sort_unstable();
+        assert_eq!(fork.heads(), heads);
+        assert_eq!(fork.next_parents(), heads);
+
+        let merge = make(fork.next_seq(), &heads, 3);
+        let merged = [merge.clone(), left.clone(), right.clone(), root];
+        let dag = ChannelDag::new(&merged);
+        assert_eq!(dag.heads(), vec![merge.val_id()]);
+        assert_eq!(dag.next_seq(), 4);
+        let unknown = ValId([7; 32]);
+        let remote = [left.val_id(), unknown];
+        assert_eq!(dag.unknown_remote_heads(&remote), vec![unknown]);
+        assert_eq!(dag.missing_for_remote(&remote), vec![right, merge]);
+        assert!(dag.missing_for_remote(&dag.heads()).is_empty());
+    }
+
+    #[test]
+    fn reject_forgery_before_append() -> Result<(), WalError> {
+        let id = Identity::from_seed([3; 32]);
+        let mut env = Envelope::sign_new(&id, [1; 32], 1, &[], KIND_MESSAGE, vec![1]);
+        let mut wal = ChannelWal::new();
+        env.sig[0] ^= 1;
+        assert!(ChannelDag::verify_and_append(&mut wal, &env, &id.ed25519_pk).is_err());
+        assert!(wal.is_empty());
+        env.sig[0] ^= 1;
+        assert!(ChannelDag::verify_and_append(&mut wal, &env, &id.ed25519_pk)?);
+        assert!(!ChannelDag::verify_and_append(&mut wal, &env, &id.ed25519_pk)?);
+        Ok(())
+    }
+}
