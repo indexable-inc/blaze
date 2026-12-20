@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "Diagnose blaze runs via `.blaze/profile.txt`, `.blaze/start.txt`, `--stats`, `--status-every`, `blaze why`, `blaze explain`, and `.orc` causal telemetry (`swarm kpi report`/`calibrate`/`ab`). Codifies the 10× fast iteration loop: multi-error collection first (`--collect-errors` / frontier scan fixing 10–20 blocker classes per rebuild), fast incremental Debug `zig build` (`~2 s`) inner loop with `-Doptimize=ReleaseFast` (`~15 s`) only at the end, and batched fast-mode Codex (`-c service_tier=fast` mandatory, `--yolo` subagents, `< 50` orchestrator steps). Covers `<30s` inner falsifiers (`canary_ladder`, `smith`, `perfladder`, `E[bugs_left] >= 2`), Prevent-by-Construction on Failure, protecting `~/.blaze/store`, and separating verified facts from guesses. Load before debugging a slow, failing, rerunning, memory-hungry, or hung build."
+description: "Diagnose blaze runs via `.blaze/profile.txt`, `.blaze/start.txt`, `--stats`, `--status-every`, `blaze why`, `blaze explain`, and `.orc` causal telemetry (`swarm kpi report`/`calibrate`/`ab`). Codifies the SOTA bottom-up multi-error hill-climbing protocol: leaf-first `blaze climb <workspace> --json` + `--collect-errors=200` ranked by Bellman EV, modular file-disjoint `lower/` parallel 6–10 fast-Codex swarm (`-c service_tier=fast` mandatory, 10-line repros, `< 2 s` incremental Debug `zig build test`), and hard `5 s` per-test JIT watchdog + differential `rustc` oracle. Covers `<30s` inner falsifiers (`E[bugs_left] >= 2`), Prevent-by-Construction on Failure, protecting `~/.blaze/store`, and separating verified facts from guesses. Load before debugging a slow, failing, rerunning, memory-hungry, or hung build."
 ---
 
 # Debugging blaze from its profile
@@ -65,10 +65,11 @@ check, or benchmark run via `blaze run -q -p scripts --bin swarm -- kpi record -
 calibrate` and the live dashboard `scripts --bin swarm -- open` (over `tools/orc/priors.tab`). Never
 call an unverified fix "the last bug" or give a tight single-point ETA over unverified steps.
 **Adversarial pre-flight falsification:** before committing to a slow build, long run, or broad
-claim, spend seconds actively trying to *disprove* it with the cheapest probe available
-(`--collect-errors` frontier scan, `canary_ladder`, `smith`, `perfladder`) — collect and group
-*all* top failure classes, stubs, or callers in one pass (never 1-error-per-rebuild serial loops)
-and verify prerequisites hold before paying the full cost. Never turn a prior
+claim, spend seconds trying to *disprove* it with the cheapest probe available
+(`blaze climb <workspace> --json` / `--collect-errors=200` bottom-up from `depth 0` leaf crates,
+`canary_ladder`, `smith`, `perfladder`, differential `rustc` output cross-check on newly green leaf
+crates) — collect all deduplicated blocker clusters in one `< 2 s` pass (never top-down 1-error
+serial loops) and verify prerequisites hold before paying the full cost. Never turn a prior
 about how such systems usually behave (Rust release builds are LLVM-bound, a daemon restart loses
 state, this error usually means that) or a label on a status line (a task kind named `codegen` is
 not LLVM) into a measured claim. A number has its source and its tree (`measure-the-exact-tree`); a
@@ -91,15 +92,21 @@ measured total and the target component's measured share (Amdahl bound).
 
 ## sharpen-your-tools (rule 88)
 
-**10× fast iteration loop (`compiler/` & real-crate climbs):**
-1. **Multi-error collection first (`--collect-errors`), never 1-error-per-rebuild serial loops:**
-   When climbing a compiler, typechecker, or corpus against real upstream crates, collect and group
-   ALL top blockers in ONE pass (`--collect-errors` / frontier scan) and fix 10–20 blocker classes
-   per rebuild (empirically 8–10× faster than 1-at-a-time serial rebuilds).
-2. **Fast incremental Debug inner loop, `ReleaseFast` only at the end:** When iterating on Zig
-   `compiler/`, run fast incremental Debug `zig build` (`~2 s`) + `zig build test` during the inner
-   edit/test loop; reserve `-Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass,
-   and install.
+**SOTA bottom-up multi-error hill-climbing protocol (mandatory default):**
+1. **Bottom-up DAG hill climbing (`blaze climb` + `--collect-errors=200`), NEVER top-down 1-error serial loops:**
+   Start from leaf crates (`depth 0` in `Cargo.lock` topological order) up to the root binary. Run
+   `blaze climb <workspace> --json` (or `--collect-errors=200` with poison recovery) to get ALL
+   deduplicated blocker clusters across the workspace in ONE `< 2 s` pass, ranked by Bellman EV
+   (`crates_unlocked`, `hits`).
+2. **Modular file-disjoint parallel fast-Codex swarm + `< 2 s` Debug inner loop:** Keep
+   `compiler/src/sema/lower/` split into file-disjoint feature modules (`expr`, `call`, `methods`,
+   `iter`, `traits`, `stdlib`) so `6–10` fast-mode Codex workers attack the top `6–10` blocker
+   clusters in parallel — each with an extracted 10-line standalone repro and `< 2 s` incremental
+   Debug `zig build` / `zig build test` inner loop. Reserve `-Doptimize=ReleaseFast` (`~15 s`)
+   strictly for the final benchmark, test pass, and install.
+3. **Hard `5 s` per-test JIT watchdog + differential `rustc` oracle:** Enforce a `5 s` per-test
+   timeout in `blaze test` / `blaze climb` so infinite-looping JIT tests never hang a worker, and
+   cross-check newly green leaf crates against `rustc` output.
 
 **Mandatory `.orc` Mathematical Execution Gate (`blaze run -q -p scripts --bin swarm` +
 `tools/orc/{priors,kpis,machines}.tab`):** Minimize long-horizon expected completion time — NEVER
@@ -116,9 +123,9 @@ the `.orc` receipt:
    mode)` traps immediately (`P = 0`). Fix broken fast inner loops directly instead of routing around
    them via 10× slower outer loops. Attach `probe every ...` + `stop_when:` + `at <t>` checkpoints.
 3. **Geometric Bug Posterior (`E[bugs_left] >= 2`) & `< 30s` Inner Oracles:** After any `> 5m`
-   outer-loop failure, assume `E[bugs_left] >= 2`. Collect blockers in one pass (`--collect-errors`)
-   and run/expand `< 30s` inner oracles (`canary_ladder`, `smith`, `perfladder`, targeted unit/DST
-   repros) before re-entering the slow loop.
+   outer-loop failure, assume `E[bugs_left] >= 2`. Collect blockers in one pass
+   (`blaze climb --json` / `--collect-errors=200`) and run/expand `< 30s` inner oracles
+   (`canary_ladder`, `smith`, `perfladder`, extracted 10-line repros) before re-entering the slow loop.
 4. **Parallel Side-Checks, `🚨` >50% Speedup Alerts & Calibration:** Run capped-core falsifiers or
    disjoint tasks `a` in parallel whenever `E[T_done | a] < E[T_done | wait]` (`p * T_saved > (1 - p)
    * C_contention`); skip/defer ONLY with an `.orc` conflict or contention witness. Flag **>50%
@@ -126,11 +133,9 @@ the `.orc` receipt:
    swarm -- kpi record` (`tools/orc/kpis.tab`) and calibrate with `scripts --bin swarm -- calibrate`.
 5. **No-reset recovery & fail-fast by cost order (`µs/ms -> ms -> s -> min`):** Recover in place.
    Order checks by ascending cost (**µs/ms graph/hash/schema/pin/flag -> ms syntax/sigs ->
-   sub-second deterministic checks (`zig build test`, `blaze test`, formal checkers) -> s targeted
+   `< 2 s` incremental Debug `zig build test` / `blaze test` / formal checkers -> s targeted
    unit/DST -> min full build/release/real-project**). Never hide a cheap check behind an expensive
-   stage. If verifying one change takes minutes, stop and build a faster loop first. Use `blaze
-   repl`/`eval --session`, `blaze query`, `blaze inspect`, `blaze codemod`, `blaze prof`, local
-   Mach-O/ELF `N_SECT` symbols, `mfmt`, and single-function diff harnesses before grinding.
+   stage. If verifying one change takes minutes, stop and build a faster loop first.
 
 ## alarm-on-any-compile-failure (rule 90)
 
@@ -145,9 +150,9 @@ repo, exit status, unchecked item count, and root cause upfront.
 ## codex-for-big-refactors (rule 104)
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
-2. **Batched Codex fast mode (`-c service_tier=fast` mandatory):** delegate big batched edits, exploration, and diagnosis to `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` with `--yolo` subagents enabled in an isolated git worktree (NEVER run Codex without `-c service_tier=fast`; escalate to `medium`/`high` only if stuck). Keep orchestrator steps small (`< 50` steps, `1–4` big batched Codex calls per task) instead of hundreds of manual micro-edits. Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
-3. **Sub-second deterministic checks first:** run sub-second deterministic checks/tests/oracles (`zig build test`, `blaze test`, formal/soundness checkers) instead of burning minutes on pre-test LLM diff reviews.
-4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run `blaze check`/`blaze test` and Rule-68 smoke, open/merge PRs, and clean up worktrees.
+2. **Parallel fast-Codex swarm (`-c service_tier=fast` mandatory):** rank blockers bottom-up via `blaze climb <workspace> --json` (or `--collect-errors=200`) and fan out `6–10` fast-mode Codex workers (`bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` — NEVER without `-c service_tier=fast`; `--yolo` subagents allowed; escalate to `medium`/`high` only if stuck) across file-disjoint modules (`compiler/src/sema/lower/{expr,call,methods,iter,traits,stdlib}`), each with an extracted 10-line standalone repro (isolated worktree; `< 50` orchestrator steps; code/read-only analysis ONLY — zero builds/tests/git/PR/CI inside Codex).
+3. **Sub-second deterministic checks + `5 s` JIT watchdog:** verify with `< 2 s` incremental Debug `zig build test` / `blaze test` (hard `5 s` per-test JIT timeout; differential `rustc` oracle on newly green leaf crates) instead of pre-test LLM diff reviews; reserve `-Doptimize=ReleaseFast` for the end.
+4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run checks/tests and Rule-68 smoke, open/merge PRs, and clean up worktrees.
 
 ## no-scratch-store-bypass (rule 105)
 
@@ -194,7 +199,7 @@ fix); this skill is the method behind it, for reruns, memory and hangs too.
 - **`blaze explain <status>`**: what an exit status means; `blaze explain` alone lists all. 3
   and 4 are not passes: a stage did not run whole, or items were not checked, each named in the
   closing lines.
-- **A hang**: take a stack sample (`sample <pid>` on macOS) before the kill and quote it.
+- **A hang**: for JIT tests, enforce the hard `5 s` per-test timeout in `blaze test`/`blaze climb`; for build hangs, take a stack sample (`sample <pid>` on macOS) before the kill and quote it.
 
 Before trusting a measurement: the exit status is the command's own, not a pipe's last command;
 the binary is the one you built; the tree is named (`measure-the-exact-tree`); a status of 3 or

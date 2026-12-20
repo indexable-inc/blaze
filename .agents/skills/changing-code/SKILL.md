@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "Use before designing, changing or refactoring Blaze code, moving APIs, adding crates or lints, optimizing or fixing recurring failures. Default to Blaze type proofs for state transitions, bounds, verified inputs, region roles, effects and errors. Covers sans-IO architecture, whole-tree migrations, syntax-aware edits and duplication checks. See testing for durable or concurrent state."
+description: "Use before designing, changing or refactoring Blaze code, moving APIs, adding crates or lints, optimizing or fixing recurring failures. Default to Blaze type proofs for state transitions, bounds, verified inputs, region roles, effects and errors. Covers sans-IO architecture, whole-tree migrations, no-god-files modularity (~300–800 LOC soft ceiling, split past ~1,000 LOC) for parallel 6–10 fast-Codex velocity, syntax-aware edits and duplication checks. See testing for durable or concurrent state."
 ---
 
 # Changing code across blaze
@@ -120,7 +120,7 @@ When the base has a list, no count may grow after accounting for moves between c
 List each library with no dependents and its reason in `tools/ratchets/orphans.txt`.
 Before every PR run the three commands below.
 Review `jank` for orphaned `.rs` files, cross-crate public struct/enum name collisions and
-files over 5,000 lines.
+oversized monoliths (keep source files ~300–800 LOC; split proactively past ~1,000 LOC).
 
 ```sh
 blaze run -q -p scripts --bin dups -- '{"command":"check","base":"origin/main"}'
@@ -501,17 +501,17 @@ See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/usin
 
 ## refactor-friction-by-construction (rule 96)
 
-After every research pass or code change, pause and ask two questions: (1) What took extra reading
-or cross-file archaeology to understand (oversized god-files, sprawling multi-argument functions,
-duplicated setup, unclear ownership or lifecycle boundaries)? (2) Which invariants were fragile or
-enforced only by convention/call order (a value that looks usable before a setup step ran, a
-snapshot that goes stale across a mutation, a second call that silently overwrites an earlier
-write)? Do not leave a mental note or a doc comment hoping the next reader catches it: fix the
-friction by construction — split oversized files into cohesive phase submodules, collapse repeated
-parameter bags into one context/session struct, and replace implicit call-order invariants with
-proof/typestate types (`type-then-lint-then-rule`, `verify-once`, `rename-surprising-methods`) — so
-every future reader understands the module in a fraction of the time and cannot express the wrong
-order.
+**No god files by default (modularity for parallel agent velocity):** Keep source files small and
+split by clear responsibility (**~300–800 LOC soft ceiling**; split proactively when a file crosses
+**~1,000 LOC** instead of growing a monolith). Keep `compiler/src/sema/lower/` split into
+file-disjoint feature modules (`expr`, `call`, `methods`, `iter`, `traits`, `stdlib`) so `6–10`
+fast-mode Codex workers edit, build, and merge in parallel without colliding on one giant file.
+
+After every research pass or code change, fix structural friction by construction — never leave a
+comment hoping the next reader catches it: split oversized files into cohesive phase/feature
+submodules, collapse repeated parameter bags into one context/session struct, and replace implicit
+call-order or lifecycle invariants with proof/typestate types (`type-then-lint-then-rule`,
+`verify-once`, `rename-surprising-methods`).
 
 ## failing-e2e-first (rule 102)
 
@@ -570,7 +570,7 @@ as a crutch for first-party code.
 ## codex-for-big-refactors (rule 104)
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
-2. **Batch blockers before editing (`--collect-errors`):** when climbing a compiler/typechecker/corpus against real crates, collect and group ALL top blockers in one pass (`--collect-errors` / frontier scan) and fix 10–20 blocker classes per rebuild instead of 1-error-per-rebuild serial loops (8–10× faster).
-3. **Batched Codex fast mode (`-c service_tier=fast` mandatory):** delegate big batched edits, exploration, and diagnosis to `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` with `--yolo` subagents enabled in an isolated git worktree (NEVER run Codex without `-c service_tier=fast`; escalate to `medium`/`high` only if stuck). Keep orchestrator steps small (`< 50` steps, `1–4` batched Codex calls per task) instead of manual micro-edits. Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
-4. **Fast Debug inner loop, `ReleaseFast` only at the end:** verify in seconds with incremental Debug `zig build` (`~2 s`) / `zig build test` / `blaze test` / formal checkers (never pre-test LLM diff reviews); reserve `zig build -Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass, and install. If `difft` panics on a non-UTF-8 environment variable, use `git diff --no-ext-diff -- <path>`.
+2. **Bottom-up DAG hill climbing (`blaze climb` + `--collect-errors=200`):** start from leaf crates (`depth 0` in `Cargo.lock` topological order) up to the root binary. Run `blaze climb <workspace> --json` (or `--collect-errors=200` with poison recovery) to get ALL deduplicated blocker clusters in ONE `< 2 s` pass ranked by Bellman EV (`crates_unlocked`, `hits`) — NEVER top-down 1-error serial loops.
+3. **Modular file-disjoint parallel fast-Codex swarm (`-c service_tier=fast` mandatory):** keep files modular (~300–800 LOC soft ceiling; split past ~1,000 LOC; `compiler/src/sema/lower/{expr,call,methods,iter,traits,stdlib}`) and fan out `6–10` fast-mode Codex workers (`bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` — NEVER without `-c service_tier=fast`; `--yolo` subagents allowed; escalate to `medium`/`high` only if stuck) on the top `6–10` blocker clusters in parallel, each with an extracted 10-line standalone repro (isolated worktree; `< 50` orchestrator steps; code/read-only analysis ONLY — zero builds/tests/git/PR/CI inside Codex).
+4. **Fast `< 2 s` Debug inner loop, `5 s` JIT watchdog & differential `rustc` oracle:** verify with incremental Debug `zig build` / `zig build test` / `blaze test` / formal checkers (never pre-test LLM diff reviews); enforce a hard `5 s` per-test timeout in `blaze test`/`blaze climb`, cross-check newly green leaf crates against `rustc` output, and reserve `-Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass, and install. If `difft` panics on a non-UTF-8 env var, use `git diff --no-ext-diff -- <path>`.
 5. **Built-in `inherit` workers own verification & landing:** inspect diffs, run checks/tests and Rule-68 smoke, open/merge PRs, and clean up worktrees.
