@@ -83,7 +83,8 @@ pub const ResolveResult = struct {
     declaring_block: std.AutoHashMapUnmanaged(ItemId, NodeIndex) = .empty,
     test_items: std.ArrayListUnmanaged(TestEntry) = .empty,
     scope_parent: std.AutoHashMapUnmanaged(ScopeId, ScopeId) = .empty,
-    scope_tail: std.AutoHashMapUnmanaged(ScopeId, u32) = .empty,
+    scope_tail: std.ArrayListUnmanaged(?u32) = .empty,
+    builtin_aliases: std.AutoHashMapUnmanaged(u64, SymId) = .empty,
     trait_method_order: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(SymId)) = .empty,
 
     items: std.MultiArrayList(ItemRow) = .{},
@@ -152,6 +153,7 @@ pub const ResolveResult = struct {
         self.test_items.deinit(gpa);
         self.scope_parent.deinit(gpa);
         self.scope_tail.deinit(gpa);
+        self.builtin_aliases.deinit(gpa);
         var lists = self.trait_method_order.valueIterator();
         while (lists.next()) |list| list.deinit(gpa);
         self.trait_method_order.deinit(gpa);
@@ -171,6 +173,10 @@ pub const ResolveResult = struct {
         self.fn_map.deinit(gpa);
         self.const_map.deinit(gpa);
         self.topo_order.deinit(gpa);
+    }
+
+    pub inline fn lookupBuiltinAlias(self: *const ResolveResult, scope: ScopeId, name: SymId) ?SymId {
+        return self.builtin_aliases.get(packScopeKey(scope, name));
     }
 
     pub inline fn lookupInScope(self: *const ResolveResult, scope: ScopeId, name: SymId) ?ItemId {
@@ -239,39 +245,38 @@ inline fn packScopeKey(scope: ScopeId, name: SymId) u64 {
     return (@as(u64, scope) << 32) | @as(u64, name.index());
 }
 
-const DepEdge = struct {
-    from: ItemId,
-    to: ItemId,
-};
-
 pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult {
     var out: ResolveResult = .{};
     errdefer out.deinit(gpa);
 
+    var functions: u32 = 0;
+    var items: usize = 0;
     var types: u32 = 0;
     var impls: u32 = 0;
     for (ws.files.items(.ast)) |*ast| {
         const s = ast.summary;
+        items += s.item_count;
+        functions += s.fn_count;
         types += s.struct_count + s.enum_count + s.trait_count;
         impls += s.impl_count;
     }
-    const functions = ws.totalFns();
-    const est_items: usize = @max(64, ws.totalItems(), functions + types);
+    const est_items: usize = @max(64, items, functions + types);
+    try out.trait_impls.ensureTotalCapacity(gpa, impls);
     try out.type_map.ensureTotalCapacity(gpa, types);
     try out.fn_map.ensureTotalCapacity(gpa, if (impls == 0) functions else functions / 2);
     if (impls != 0) try out.method_map.ensureTotalCapacity(gpa, functions / 2);
-    try out.scope_tail.ensureTotalCapacity(gpa, @intCast(ws.files.len + 1));
+    try out.scope_tail.resize(gpa, ws.files.len + 1);
+    @memset(out.scope_tail.items, null);
+    try out.mod_scopes.ensureTotalCapacity(gpa, @intCast(ws.files.len));
+    try out.scope_parent.ensureTotalCapacity(gpa, @intCast(ws.files.len));
     try out.crate_scopes.ensureTotalCapacity(gpa, @intCast(ws.crates.len));
     try out.items.ensureTotalCapacity(gpa, est_items);
     try out.scope_entries.ensureTotalCapacity(gpa, est_items);
     try out.scope_map.ensureTotalCapacity(gpa, @intCast(est_items));
 
-    var edges: std.ArrayListUnmanaged(DepEdge) = .empty;
-    defer edges.deinit(gpa);
     var dirty_imports: std.ArrayListUnmanaged(ItemId) = .empty;
     defer dirty_imports.deinit(gpa);
-    var next_dirty: std.ArrayListUnmanaged(ItemId) = .empty;
-    defer next_dirty.deinit(gpa);
+    try dirty_imports.ensureTotalCapacity(gpa, items / 8);
 
     // Register minimal deduplicated lang-item set once per sysroot tier (zero LangTwice).
     if (ws.sysroot_present[0]) out.lang_items_registered += 1; // core lang items
@@ -362,11 +367,12 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     }
 
     // Phase 2: Dirty-set fixpoint for `use` imports & `extern crate`s.
+    var import_names: ImportNames = @splat(.{});
     var iter: u32 = 0;
     const max_iters: u32 = 8;
     while (dirty_imports.items.len > 0 and iter < max_iters) : (iter += 1) {
         var progress = false;
-        next_dirty.clearRetainingCapacity();
+        var pending: usize = 0;
 
         const kinds = out.items.items(.kind);
         const names = out.items.items(.name);
@@ -387,7 +393,7 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
                 _ = try bindScope(gpa, &out, scope, names[item_id], item_id);
                 progress = true;
             } else if (kind == .use_import) {
-                const res_u = try resolveUseNode(gpa, ws, &out, fi, scope, node, item_id);
+                const res_u = try resolveUseNode(gpa, ws, &out, fi, scope, node, item_id, &import_names);
                 if (res_u.added_any) progress = true;
                 if (res_u.all_resolved and !res_u.has_glob) {
                     resolveds[item_id] = true;
@@ -395,47 +401,19 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
                     if (res_u.all_resolved) resolveds[item_id] = true;
                     // Keep glob/unresolved imports active until fixpoint settles so transitive
                     // `pub use` -> `use crate::*` -> `use super::*` chains propagate completely.
-                    try next_dirty.append(gpa, item_id);
+                    // Each input yields at most one pending item. Compact in place.
+                    dirty_imports.items[pending] = item_id;
+                    pending += 1;
                 }
             }
         }
 
         if (!progress) break;
-        std.mem.swap(std.ArrayListUnmanaged(ItemId), &dirty_imports, &next_dirty);
+        dirty_imports.items.len = pending;
     }
     out.fixpoint_iters = iter;
 
-    // Phase 3: Build item dependency edges & run Kahn's topological sort (zero wave barriers!).
-    const n_items: usize = out.items.len;
-    {
-        const kinds = out.items.items(.kind);
-        const owners = out.items.items(.owner_type);
-        const traits = out.items.items(.trait_name);
-        for (0..n_items) |idx_usize| {
-            const id: ItemId = @intCast(idx_usize);
-            switch (kinds[id]) {
-                .method_def => {
-                    if (owners[id] != .empty) {
-                        if (out.type_map.get(owners[id])) |type_item| {
-                            if (type_item != id) {
-                                try edges.append(gpa, .{ .from = type_item, .to = id });
-                            }
-                        }
-                    }
-                    if (traits[id] != .empty) {
-                        if (out.type_map.get(traits[id])) |trait_item| {
-                            if (trait_item != id) {
-                                try edges.append(gpa, .{ .from = trait_item, .to = id });
-                            }
-                        }
-                    }
-                },
-                else => {},
-            }
-        }
-    }
-
-    try kahnTopoSort(gpa, n_items, edges.items, &out.topo_order);
+    try kahnTopoSort(gpa, &out);
     return out;
 }
 
@@ -451,16 +429,27 @@ fn collectBlockItems(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResu
     const rhs = ast.nodes.items(.rhs);
     var bodies: std.AutoHashMapUnmanaged(NodeIndex, ScopeId) = .empty;
     defer bodies.deinit(gpa);
-    try bodies.ensureTotalCapacity(gpa, ast.summary.fn_count);
+    try bodies.ensureTotalCapacity(gpa, @intCast(out.items.len - first));
     for (first..out.items.len) |i| {
-        const row = out.items.get(i);
-        if (row.kind != .fn_def and row.kind != .method_def) continue;
-        const body = ast.fnInfo(row.ast_node).body;
-        if (body != parser.null_node) try bodies.put(gpa, body, row.scope);
+        const kind = out.items.items(.kind)[i];
+        if (kind != .fn_def and kind != .method_def) continue;
+        const body = ast.fnInfo(out.items.items(.ast_node)[i]).body;
+        if (body != parser.null_node) bodies.putAssumeCapacity(body, out.items.items(.scope)[i]);
     }
     var active: ?NodeIndex = null;
     var cursor = tags.len;
+    // Skip runs of non-block AST nodes without branching per node.
+    const TagVec = @Vector(16, u8);
     while (cursor > 0) {
+        if (cursor >= 16) {
+            const chunk: TagVec = std.mem.sliceAsBytes(tags)[cursor - 16 ..][0..16].*;
+            const matches: u16 = @bitCast(chunk == @as(TagVec, @splat(@backingInt(parser.NodeTag.expr_block))));
+            if (matches == 0) {
+                cursor -= 16;
+                continue;
+            }
+            cursor -= if (@import("builtin").cpu.arch.endian() == .little) @clz(matches) else @ctz(matches);
+        }
         cursor -= 1;
         if (tags[cursor] != .expr_block) continue;
         const block: NodeIndex = @intCast(cursor);
@@ -473,7 +462,7 @@ fn collectBlockItems(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResu
         for (ast.extra_data.items[lhs[block]..rhs[block]]) |stmt| {
             if (tags[stmt] != .stmt_item) continue;
             const node = lhs[stmt];
-            if (node == parser.null_node or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
+            if (node == parser.null_node or ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
             const name_tok = switch (tags[node]) {
                 .item_fn => ast.fnInfo(node).name_tok,
                 .item_const => toks[node] + 1,
@@ -508,16 +497,18 @@ fn collectItems(
     in_trait_def: bool,
     item_nodes: []const NodeIndex,
 ) Allocator.Error!void {
+    const ast = &ws.files.items(.ast)[file_id];
+    const disabled = ast.cfg_disabled_nodes.count() != 0;
+    const skip_tests = !ws.include_tests and ast.cfg_test_nodes.count() != 0;
+    const lexed = &ws.files.items(.lexed)[file_id];
+    const src = ws.files.items(.src)[file_id];
+    const tags = ast.nodes.items(.tag);
+    const toks = ast.nodes.items(.main_tok);
+    const lhss = ast.nodes.items(.lhs);
+    const rhss = ast.nodes.items(.rhs);
+    const tok_tags = lexed.tokens.items(.tag);
     for (item_nodes) |node| {
-        const ast = &ws.files.items(.ast)[file_id];
-        if (!ws.include_tests and ast.cfg_test_nodes.contains(node)) continue;
-        const lexed = &ws.files.items(.lexed)[file_id];
-        const src = ws.files.items(.src)[file_id];
-        const tags = ast.nodes.items(.tag);
-        const toks = ast.nodes.items(.main_tok);
-        const lhss = ast.nodes.items(.lhs);
-        const rhss = ast.nodes.items(.rhs);
-        const tok_tags = lexed.tokens.items(.tag);
+        if ((disabled and ast.cfg_disabled_nodes.contains(node)) or (skip_tests and ast.cfg_test_nodes.contains(node))) continue;
 
         switch (tags[node]) {
             .item_fn => {
@@ -546,8 +537,8 @@ fn collectItems(
                     // Inherent impl methods take priority over trait impl methods on name collision.
                     const method = try out.method_map.getOrPut(gpa, .{ .owner_type = owner_type, .method_name = name_sym });
                     if (trait_name == .empty or !method.found_existing) method.value_ptr.* = item_id;
-                    if (trait_name != .empty and std.mem.eql(u8, ws.interner.get(trait_name), "From") and
-                        std.mem.eql(u8, name_str, "from"))
+                    if (trait_name != .empty and std.mem.eql(u8, name_str, "from") and
+                        std.mem.eql(u8, ws.interner.get(trait_name), "From"))
                     {
                         try out.from_methods.append(gpa, item_id);
                     }
@@ -700,10 +691,12 @@ fn collectItems(
                         break :blk out.file_scopes.items[child_fid];
                     }
                     const s = out.scope_count;
+                    try out.scope_tail.append(gpa, null);
                     out.scope_count += 1;
                     break :blk s;
                 } else blk: {
                     const s = out.scope_count;
+                    try out.scope_tail.append(gpa, null);
                     out.scope_count += 1;
                     break :blk s;
                 };
@@ -817,9 +810,27 @@ fn addEnumGlob(gpa: Allocator, out: *ResolveResult, scope: ScopeId, enum_item: I
 
 pub const UseAliases = std.ArrayListUnmanaged(struct { name: SymId, item: ItemId });
 
+// File tokens are immutable throughout the fixpoint. Cache only names
+// actually visited so unresolved paths keep their original interning order.
+const ImportNames = [512]struct { file: FileId = workspace.NONE, tok: u32 = 0, sym: SymId = .empty };
+
 const UseDestination = union(enum) {
-    module: struct { out: *ResolveResult, item: ItemId },
+    module: struct { out: *ResolveResult, item: ItemId, names: *ImportNames },
     block: struct { aliases: *UseAliases, enum_globs: *std.ArrayListUnmanaged(ItemId) },
+
+    fn intern(dest: UseDestination, gpa: Allocator, ws: *workspace.Workspace, file: FileId, tok: u32) Allocator.Error!SymId {
+        const src = ws.files.items(.src)[file];
+        const lexed = &ws.files.items(.lexed)[file];
+        const names = switch (dest) {
+            .module => |m| m.names,
+            .block => return ws.interner.intern(gpa, tokText(src, lexed, tok)),
+        };
+        const entry = &names[(tok +% file *% 97) % names.len];
+        if (entry.file == file and entry.tok == tok) return entry.sym;
+        const sym = try ws.interner.intern(gpa, tokText(src, lexed, tok));
+        entry.* = .{ .file = file, .tok = tok, .sym = sym };
+        return sym;
+    }
 };
 
 pub fn collectBlockUse(
@@ -851,7 +862,6 @@ fn resolveUseTree(
     dest: UseDestination,
 ) Allocator.Error!UseResolveStatus {
     const lexed = &ws.files.items(.lexed)[file_id];
-    const src = ws.files.items(.src)[file_id];
     const tok_tags = lexed.tokens.items(.tag);
     var status: UseResolveStatus = .{};
 
@@ -886,7 +896,7 @@ fn resolveUseTree(
             cur_scope = dest_scope;
             cur_enum_item = null;
         } else {
-            const sym = try ws.interner.intern(gpa, tokText(src, lexed, t));
+            const sym = try dest.intern(gpa, ws, file_id, t);
             if (is_root and t == first) {
                 const cid = ws.files.items(.crate_id)[file_id];
                 const start = ws.crates.items(.dep_start)[cid];
@@ -923,6 +933,27 @@ fn resolveUseTree(
                     if (out.items.items(.kind)[ti] == .enum_def) {
                         cur_enum_item = ti;
                         continue;
+                    }
+                }
+                // In a sysroot-free session builtin types have no ItemId.
+                // Preserve their canonical name for module-local renamed imports.
+                if (dest == .module and t + 6 < end_tok and t + 6 < tok_tags.len and
+                    tok_tags[t + 3] == .colon_colon and tok_tags[t + 5] == .kw_as and
+                    tok_tags[t + 6].isIdentLike() and (t + 7 == end_tok or tok_tags[t + 7] == .semi))
+                {
+                    const root = ws.interner.get(sym);
+                    const src = ws.files.items(.src)[file_id];
+                    const namespace = tokText(src, lexed, t + 2);
+                    const leaf = tokText(src, lexed, t + 4);
+                    if ((std.mem.eql(u8, root, "core") or std.mem.eql(u8, root, "std")) and
+                        ((std.mem.eql(u8, namespace, "option") and std.mem.eql(u8, leaf, "Option")) or
+                            (std.mem.eql(u8, namespace, "result") and std.mem.eql(u8, leaf, "Result"))))
+                    {
+                        const original = try dest.intern(gpa, ws, file_id, t + 4);
+                        const alias = try dest.intern(gpa, ws, file_id, t + 6);
+                        try dest.module.out.builtin_aliases.put(gpa, packScopeKey(dest_scope, alias), original);
+                        dest.module.out.items.items(.name)[dest.module.item] = alias;
+                        return status;
                     }
                 }
                 status.all_resolved = false;
@@ -971,7 +1002,7 @@ fn resolveUseTree(
             status.all_resolved = false;
             return status;
         };
-        var idx = out.scope_tail.get(source);
+        var idx = out.scope_tail.items[source];
         while (idx) |i| {
             const entry = out.scope_entries.get(i);
             if (try bindScope(gpa, module.out, dest_scope, entry.name, entry.item)) status.added_any = true;
@@ -1038,9 +1069,9 @@ fn resolveUseTree(
         }
     }
     if (orig_ident) |oid| {
-        const orig_sym = try ws.interner.intern(gpa, tokText(src, lexed, oid));
+        const orig_sym = try dest.intern(gpa, ws, file_id, oid);
         const bind_sym = if (alias_ident) |aid|
-            try ws.interner.intern(gpa, tokText(src, lexed, aid))
+            try dest.intern(gpa, ws, file_id, aid)
         else
             orig_sym;
         const target = out.lookupInScope(cur_scope orelse dest_scope, orig_sym) orelse
@@ -1067,11 +1098,12 @@ fn resolveUseNode(
     scope: ScopeId,
     node: NodeIndex,
     item_id: ItemId,
+    names: *ImportNames,
 ) Allocator.Error!UseResolveStatus {
     const ast = &ws.files.items(.ast)[file_id];
     const start_tok = ast.nodes.items(.lhs)[node];
     const end_tok = ast.nodes.items(.rhs)[node];
-    return resolveUseTree(gpa, ws, out, file_id, scope, null, true, start_tok, end_tok, .{ .module = .{ .out = out, .item = item_id } });
+    return resolveUseTree(gpa, ws, out, file_id, scope, null, true, start_tok, end_tok, .{ .module = .{ .out = out, .item = item_id, .names = names } });
 }
 
 fn extractTypeHeadSym(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, ty_node: NodeIndex) Allocator.Error!SymId {
@@ -1113,6 +1145,13 @@ fn extractTypeHeadSym(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId,
             }
             return .empty;
         },
+        .ty_slice => {
+            const elem = lhss[ty_node];
+            if (elem != parser.null_node and tags[elem] == .ty_path and rhss[elem] == lhss[elem] + 1 and
+                std.mem.eql(u8, tokText(src, lexed, lhss[elem]), "u8"))
+                return ws.interner.intern(gpa, "[u8]");
+            return .empty;
+        },
         .ty_ref, .ty_ptr, .ty_paren => return extractTypeHeadSym(gpa, ws, file_id, lhss[ty_node]),
         else => return .empty,
     }
@@ -1130,71 +1169,47 @@ fn bindScope(gpa: Allocator, out: *ResolveResult, scope: ScopeId, name: SymId, i
     const binding = try out.scope_map.getOrPut(gpa, key);
     if (!binding.found_existing) {
         binding.value_ptr.* = item;
-        const tail = try out.scope_tail.getOrPut(gpa, scope);
-        const previous = if (tail.found_existing) tail.value_ptr.* else null;
-        tail.value_ptr.* = @intCast(out.scope_entries.len);
+        const previous = out.scope_tail.items[scope];
+        out.scope_tail.items[scope] = @intCast(out.scope_entries.len);
         try out.scope_entries.append(gpa, .{ .scope = scope, .name = name, .item = item, .previous = previous });
         return true;
     }
     return false;
 }
 
-fn kahnTopoSort(
-    gpa: Allocator,
-    n_items: usize,
-    edges: []const DepEdge,
-    out_order: *std.ArrayListUnmanaged(ItemId),
-) Allocator.Error!void {
-    out_order.clearRetainingCapacity();
-    if (n_items == 0) return;
-    try out_order.ensureTotalCapacity(gpa, n_items);
+// Only methods have dependencies, and type_map never contains methods.
+// FIFO Kahn visits all roots in item order. A method becomes ready at its
+// last (largest ID) prerequisite, in reverse insertion order within that
+// root. Store only that edge, sharing root heads and method links.
+fn kahnTopoSort(gpa: Allocator, out: *ResolveResult) Allocator.Error!void {
+    const n = out.items.len;
+    try out.topo_order.ensureTotalCapacityPrecise(gpa, n);
+    const links = try gpa.alloc(ItemId, n);
+    defer gpa.free(links);
+    @memset(links, NONE);
 
-    const in_degree = try gpa.alloc(u32, n_items);
-    defer gpa.free(in_degree);
-    @memset(in_degree, 0);
-
-    // Compact CSR adjacency list (`head[u]` + `next[e]`).
-    const head = try gpa.alloc(u32, n_items);
-    defer gpa.free(head);
-    @memset(head, NONE);
-
-    const next = try gpa.alloc(u32, edges.len);
-    defer gpa.free(next);
-
-    for (edges, 0..) |e, idx| {
-        const ei: u32 = @intCast(idx);
-        next[ei] = head[e.from];
-        head[e.from] = ei;
-        in_degree[e.to] += 1;
-    }
-
-    // Kahn emits in FIFO order, so the output itself holds the pending queue.
-
-    for (0..n_items) |i| {
-        if (in_degree[i] == 0) {
-            out_order.appendAssumeCapacity(@intCast(i));
-        }
-    }
-
-    var q_head: usize = 0;
-    while (q_head < out_order.items.len) : (q_head += 1) {
-        const u = out_order.items[q_head];
-        var e = head[u];
-        while (e != NONE) : (e = next[e]) {
-            const v = edges[e].to;
-            in_degree[v] -= 1;
-            if (in_degree[v] == 0) {
-                out_order.appendAssumeCapacity(v);
+    const owners = out.items.items(.owner_type);
+    const traits = out.items.items(.trait_name);
+    for (out.items.items(.kind), 0..) |kind, i| {
+        const id: ItemId = @intCast(i);
+        if (kind == .method_def) {
+            var last = if (owners[i] == .empty) null else out.type_map.get(owners[i]);
+            if (traits[i] != .empty and traits[i] != owners[i]) {
+                if (out.type_map.get(traits[i])) |parent| last = @max(last orelse parent, parent);
+            }
+            if (last) |parent| {
+                links[id] = links[parent];
+                links[parent] = id;
+                continue;
             }
         }
+        out.topo_order.appendAssumeCapacity(id);
     }
-
-    // Break any residual cycles deterministically so every item is scheduled.
-    if (out_order.items.len < n_items) {
-        for (0..n_items) |i| {
-            if (in_degree[i] > 0) {
-                out_order.appendAssumeCapacity(@intCast(i));
-            }
+    if (out.topo_order.items.len == n) return;
+    for (out.topo_order.items) |root| {
+        var method = links[root];
+        while (method != NONE) : (method = links[method]) {
+            out.topo_order.appendAssumeCapacity(method);
         }
     }
 }

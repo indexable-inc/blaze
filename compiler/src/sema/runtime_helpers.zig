@@ -210,76 +210,6 @@ pub fn emitVecExtend(gpa: Allocator, reserve_fn_id: FnId) !ssa.Function {
     return b.finish();
 }
 
-/// `fn __blaze_parse_u32(sret_ptr: *mut Result<u32, u64>, ptr: *const u8, len: usize)`
-/// Writes `tag = 0` (`Ok`) + `val` on valid non-empty ASCII decimal `u32`, or `tag = 1` (`Err`) otherwise.
-pub fn emitParseU32(gpa: Allocator) !ssa.Function {
-    var b = try SsaBuilder.init(gpa, "__blaze_parse_u32", &.{ .ptr, .ptr, .u64 }, .void);
-    defer b.deinit();
-
-    const entry = try b.createBlock();
-    const hdr = try b.createBlock();
-    const body = try b.createBlock();
-    const digit_ok = try b.createBlock();
-    const ok_blk = try b.createBlock();
-    const err_blk = try b.createBlock();
-
-    b.switchToBlock(entry);
-    try b.sealBlock(entry);
-    const sret = try b.param(0);
-    const ptr = try b.param(1);
-    const len = try b.param(2);
-    const z = try b.constU64(0);
-    const empty = try b.cmp(.cmp_eq, len, z);
-    try b.writeVar(0, entry, z); // i = 0
-    try b.writeVar(1, entry, z); // acc = 0
-    try b.branch(empty, err_blk, hdr);
-
-    b.switchToBlock(hdr);
-    const cur_i = try b.readVar(0, hdr);
-    const cur_acc = try b.readVar(1, hdr);
-    const more = try b.cmp(.cmp_ult, cur_i, len);
-    try b.branch(more, body, ok_blk);
-
-    b.switchToBlock(body);
-    try b.sealBlock(body);
-    const bp = try b.gep(ptr, cur_i, 1);
-    const ch = try b.load8(bp, 0);
-    const c0 = try b.constU64('0');
-    const c9 = try b.constU64('9');
-    const ge0 = try b.cmp(.cmp_ule, c0, ch);
-    const le9 = try b.cmp(.cmp_ule, ch, c9);
-    const is_digit = try b.bitAnd(ge0, le9);
-    try b.branch(is_digit, digit_ok, err_blk);
-
-    b.switchToBlock(digit_ok);
-    try b.sealBlock(digit_ok);
-    const digit = try b.sub(ch, c0);
-    const ten = try b.constU64(10);
-    const next_acc = try b.add(try b.mul(cur_acc, ten), digit);
-    const max_u32 = try b.constU64(std.math.maxInt(u32));
-    const in_range = try b.cmp(.cmp_ule, next_acc, max_u32);
-    const one = try b.constU64(1);
-    try b.writeVar(0, digit_ok, try b.add(cur_i, one));
-    try b.writeVar(1, digit_ok, next_acc);
-    try b.branch(in_range, hdr, err_blk);
-    try b.sealBlock(hdr);
-
-    b.switchToBlock(ok_blk);
-    try b.sealBlock(ok_blk);
-    try b.store64(sret, z, 0); // tag = 0 (Ok)
-    try b.store64(sret, cur_acc, 8);
-    try b.ret(null);
-
-    b.switchToBlock(err_blk);
-    try b.sealBlock(err_blk);
-    const one_err = try b.constU64(1);
-    try b.store64(sret, one_err, 0); // tag = 1 (Err)
-    try b.store64(sret, one_err, 8);
-    try b.ret(null);
-
-    return b.finish();
-}
-
 /// `fn __blaze_bytes_eq(p1: *const u8, l1: usize, p2: *const u8, l2: usize) -> bool`
 pub fn emitBytesEq(gpa: Allocator) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_bytes_eq", &.{ .ptr, .u64, .ptr, .u64 }, .u64);
@@ -336,142 +266,83 @@ pub fn emitBytesEq(gpa: Allocator) !ssa.Function {
 /// `fn __blaze_validate_utf8(ptr: *const u8, len: usize) -> bool`
 /// Validates RFC 3629 UTF-8 (ASCII, 2/3/4-byte sequences, rejects overlongs & UTF-16 surrogates).
 pub fn emitValidateUtf8(gpa: Allocator) !ssa.Function {
-    var b = try SsaBuilder.init(gpa, "__blaze_validate_utf8", &.{ .ptr, .u64 }, .u64);
-    defer b.deinit();
+    return validateUtf8(gpa, false);
+}
 
+/// Returns maxInt(u64) on success, else (valid_up_to << 2) | error_len.
+/// An incomplete final scalar has error_len zero.
+pub fn emitUtf8Error(gpa: Allocator) !ssa.Function {
+    return validateUtf8(gpa, true);
+}
+
+fn validateUtf8(gpa: Allocator, comptime detailed: bool) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, if (detailed) "__blaze_utf8_error" else "__blaze_validate_utf8", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
     const entry = try b.createBlock();
     const hdr = try b.createBlock();
     const body = try b.createBlock();
-    const non_ascii = try b.createBlock();
-    const check_2 = try b.createBlock();
-    const check_3 = try b.createBlock();
-    const check_3_b = try b.createBlock();
-    const check_4 = try b.createBlock();
-    const check_4_b = try b.createBlock();
-    const ok_blk = try b.createBlock();
-    const err_blk = try b.createBlock();
-
-    b.switchToBlock(entry);
-    try b.sealBlock(entry);
+    const multi = try b.createBlock();
+    const success = try b.createBlock();
+    const incomplete = try b.createBlock();
+    const bad_lead = try b.createBlock();
+    try enter(&b, entry);
     const ptr = try b.param(0);
     const len = try b.param(1);
-    const z = try b.constU64(0);
+    const zero = try b.constU64(0);
     const one = try b.constU64(1);
-    const mask_c0 = try b.constU64(0xC0);
-    const cont_80 = try b.constU64(0x80);
-    try b.writeVar(0, entry, z);
+    try b.writeVar(0, entry, zero);
     try b.jump(hdr);
-
     b.switchToBlock(hdr);
     const i = try b.readVar(0, hdr);
-    const more = try b.cmp(.cmp_ult, i, len);
-    try b.branch(more, body, ok_blk);
-
-    b.switchToBlock(body);
-    try b.sealBlock(body);
-    const b0 = try b.load8(try b.gep(ptr, i, 1), 0);
-    const is_ascii = try b.cmp(.cmp_ult, b0, try b.constU64(0x80));
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, success);
+    try enter(&b, body);
+    const lead = try b.load8(try b.gep(ptr, i, 1), 0);
     try b.writeVar(0, body, try b.add(i, one));
-    try b.branch(is_ascii, hdr, non_ascii);
+    try b.branch(try b.cmp(.cmp_ult, lead, try b.constU64(128)), hdr, multi);
 
-    // 2-byte lead: 0xC2..=0xDF
-    b.switchToBlock(non_ascii);
-    try b.sealBlock(non_ascii);
-    const ge_c2 = try b.cmp(.cmp_ule, try b.constU64(0xC2), b0);
-    const le_df = try b.cmp(.cmp_ule, b0, try b.constU64(0xDF));
-    const is_2 = try b.bitAnd(ge_c2, le_df);
-    const check_3_cond = try b.createBlock();
-    try b.branch(is_2, check_2, check_3_cond);
-
-    b.switchToBlock(check_2);
-    try b.sealBlock(check_2);
-    const i_p2 = try b.add(i, try b.constU64(2));
-    const has_2 = try b.cmp(.cmp_ule, i_p2, len);
-    const c2_body = try b.createBlock();
-    try b.branch(has_2, c2_body, err_blk);
-    b.switchToBlock(c2_body);
-    try b.sealBlock(c2_body);
-    const b1_2 = try b.load8(try b.gep(ptr, try b.add(i, one), 1), 0);
-    const ok_2 = try b.cmp(.cmp_eq, try b.bitAnd(b1_2, mask_c0), cont_80);
-    try b.writeVar(0, c2_body, i_p2);
-    try b.branch(ok_2, hdr, err_blk);
-
-    // 3-byte lead: 0xE0..=0xEF
-    b.switchToBlock(check_3_cond);
-    try b.sealBlock(check_3_cond);
-    const ge_e0 = try b.cmp(.cmp_ule, try b.constU64(0xE0), b0);
-    const le_ef = try b.cmp(.cmp_ule, b0, try b.constU64(0xEF));
-    const is_3 = try b.bitAnd(ge_e0, le_ef);
-    const check_4_cond = try b.createBlock();
-    try b.branch(is_3, check_3, check_4_cond);
-
-    b.switchToBlock(check_3);
-    try b.sealBlock(check_3);
-    const i_p3 = try b.add(i, try b.constU64(3));
-    const has_3 = try b.cmp(.cmp_ule, i_p3, len);
-    try b.branch(has_3, check_3_b, err_blk);
-
-    b.switchToBlock(check_3_b);
-    try b.sealBlock(check_3_b);
-    const b1_3 = try b.load8(try b.gep(ptr, try b.add(i, one), 1), 0);
-    const b2_3 = try b.load8(try b.gep(ptr, try b.add(i, try b.constU64(2)), 1), 0);
-    const c1_ok3 = try b.cmp(.cmp_eq, try b.bitAnd(b1_3, mask_c0), cont_80);
-    const c2_ok3 = try b.cmp(.cmp_eq, try b.bitAnd(b2_3, mask_c0), cont_80);
-    // Reject E0 overlong (b1 < 0xA0) and ED surrogates (b1 >= 0xA0)
-    const is_e0 = try b.cmp(.cmp_eq, b0, try b.constU64(0xE0));
-    const lt_a0 = try b.cmp(.cmp_ult, b1_3, try b.constU64(0xA0));
-    const bad_e0 = try b.bitAnd(is_e0, lt_a0);
-    const is_ed = try b.cmp(.cmp_eq, b0, try b.constU64(0xED));
-    const ge_a0 = try b.cmp(.cmp_ule, try b.constU64(0xA0), b1_3);
-    const bad_ed = try b.bitAnd(is_ed, ge_a0);
-    const bad_3 = try b.bitOr(bad_e0, bad_ed);
-    const ok_3 = try b.bitAnd(try b.bitAnd(c1_ok3, c2_ok3), try b.cmp(.cmp_eq, bad_3, z));
-    try b.writeVar(0, check_3_b, i_p3);
-    try b.branch(ok_3, hdr, err_blk);
-
-    // 4-byte lead: 0xF0..=0xF4
-    b.switchToBlock(check_4_cond);
-    try b.sealBlock(check_4_cond);
-    const ge_f0 = try b.cmp(.cmp_ule, try b.constU64(0xF0), b0);
-    const le_f4 = try b.cmp(.cmp_ule, b0, try b.constU64(0xF4));
-    const is_4 = try b.bitAnd(ge_f0, le_f4);
-    try b.branch(is_4, check_4, err_blk);
-
-    b.switchToBlock(check_4);
-    try b.sealBlock(check_4);
-    const i_p4 = try b.add(i, try b.constU64(4));
-    const has_4 = try b.cmp(.cmp_ule, i_p4, len);
-    try b.branch(has_4, check_4_b, err_blk);
-
-    b.switchToBlock(check_4_b);
-    try b.sealBlock(check_4_b);
-    const b1_4 = try b.load8(try b.gep(ptr, try b.add(i, one), 1), 0);
-    const b2_4 = try b.load8(try b.gep(ptr, try b.add(i, try b.constU64(2)), 1), 0);
-    const b3_4 = try b.load8(try b.gep(ptr, try b.add(i, try b.constU64(3)), 1), 0);
-    const c1_ok4 = try b.cmp(.cmp_eq, try b.bitAnd(b1_4, mask_c0), cont_80);
-    const c2_ok4 = try b.cmp(.cmp_eq, try b.bitAnd(b2_4, mask_c0), cont_80);
-    const c3_ok4 = try b.cmp(.cmp_eq, try b.bitAnd(b3_4, mask_c0), cont_80);
-    // Reject F0 overlong (b1 < 0x90) and F4 > U+10FFFF (b1 >= 0x90)
-    const is_f0 = try b.cmp(.cmp_eq, b0, try b.constU64(0xF0));
-    const lt_90 = try b.cmp(.cmp_ult, b1_4, try b.constU64(0x90));
-    const bad_f0 = try b.bitAnd(is_f0, lt_90);
-    const is_f4 = try b.cmp(.cmp_eq, b0, try b.constU64(0xF4));
-    const ge_90 = try b.cmp(.cmp_ule, try b.constU64(0x90), b1_4);
-    const bad_f4 = try b.bitAnd(is_f4, ge_90);
-    const bad_4 = try b.bitOr(bad_f0, bad_f4);
-    const ok_4 = try b.bitAnd(try b.bitAnd(c1_ok4, try b.bitAnd(c2_ok4, c3_ok4)), try b.cmp(.cmp_eq, bad_4, z));
-    try b.writeVar(0, check_4_b, i_p4);
-    try b.branch(ok_4, hdr, err_blk);
+    try enter(&b, multi);
+    const base = if (detailed) try b.shl(i, try b.constU64(2)) else zero;
+    const first = try b.createBlock();
+    const legal = try b.cmp(.cmp_ule, try b.sub(lead, try b.constU64(0xc2)), try b.constU64(0xf4 - 0xc2));
+    try b.branch(legal, first, bad_lead);
+    try enter(&b, first);
+    // Validate each available byte before testing for truncation at the next.
+    inline for (1..4) |offset| {
+        const read = try b.createBlock();
+        const valid = try b.createBlock();
+        const invalid = if (offset == 1) bad_lead else try b.createBlock();
+        const n = try b.constU64(offset);
+        const pos = try b.add(i, n);
+        try b.branch(try b.cmp(.cmp_ult, pos, len), read, incomplete);
+        try enter(&b, read);
+        const byte = try b.load8(try b.gep(ptr, pos, 1), 0);
+        var lo = try b.constU64(0x80);
+        var hi = try b.constU64(0xbf);
+        if (offset == 1) {
+            // Exclude overlong forms, surrogate code points and values above U+10FFFF.
+            lo = try b.select(.u64, try b.cmp(.cmp_eq, lead, try b.constU64(0xe0)), try b.constU64(0xa0), lo);
+            lo = try b.select(.u64, try b.cmp(.cmp_eq, lead, try b.constU64(0xf0)), try b.constU64(0x90), lo);
+            hi = try b.select(.u64, try b.cmp(.cmp_eq, lead, try b.constU64(0xed)), try b.constU64(0x9f), hi);
+            hi = try b.select(.u64, try b.cmp(.cmp_eq, lead, try b.constU64(0xf4)), try b.constU64(0x8f), hi);
+        }
+        try b.branch(try b.bitAnd(try b.cmp(.cmp_ule, lo, byte), try b.cmp(.cmp_ule, byte, hi)), valid, invalid);
+        try enter(&b, invalid);
+        try b.ret(if (detailed) try b.bitOr(base, if (offset == 1) one else n) else zero);
+        try enter(&b, valid);
+        try b.writeVar(0, valid, try b.add(pos, one));
+        if (offset == 3) {
+            try b.jump(hdr);
+        } else {
+            const more = try b.createBlock();
+            try b.branch(try b.cmp(.cmp_ult, lead, try b.constU64(if (offset == 1) 0xe0 else 0xf0)), hdr, more);
+            try enter(&b, more);
+        }
+    }
     try b.sealBlock(hdr);
-
-    b.switchToBlock(ok_blk);
-    try b.sealBlock(ok_blk);
-    try b.ret(one);
-
-    b.switchToBlock(err_blk);
-    try b.sealBlock(err_blk);
-    try b.ret(z);
-
+    try enter(&b, incomplete);
+    try b.ret(base);
+    try enter(&b, success);
+    try b.ret(if (detailed) try b.constU64(std.math.maxInt(u64)) else one);
     return b.finish();
 }
 
@@ -1491,5 +1362,238 @@ pub fn emitF64Exp(gpa: Allocator) !ssa.Function {
     const shift = try b.constU64(52);
     const scaled = try b.fmul(p, try b.shl(first, shift));
     try b.ret(try b.fmul(scaled, try b.shl(split, shift)));
+    return b.finish();
+}
+
+pub fn emitStrRepeat(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
+    return emitStringCopy(gpa, reserve_fn, .repeat);
+}
+
+pub fn emitStrLowercase(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
+    return emitStringCopy(gpa, reserve_fn, .lowercase);
+}
+
+/// Construct an owned String in the caller's return slot. Lowercasing supports
+/// ASCII only until Unicode full case mappings and contextual sigma are available.
+fn emitStringCopy(gpa: Allocator, reserve_fn: FnId, comptime op: enum { repeat, lowercase }) !ssa.Function {
+    var b = switch (op) {
+        .repeat => try SsaBuilder.init(gpa, "__blaze_str_repeat", &.{ .ptr, .ptr, .u64, .u64 }, .void),
+        .lowercase => try SsaBuilder.init(gpa, "__blaze_str_lowercase", &.{ .ptr, .ptr, .u64 }, .void),
+    };
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const allocate = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const fail = try b.createBlock();
+    const done = try b.createBlock();
+    try enter(&b, entry);
+    const out = try b.param(0);
+    const src = try b.param(1);
+    const len = try b.param(2);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    inline for (.{ 0, 8, 16 }) |off| try b.store64(out, zero, off);
+    const total = if (op == .repeat) blk: {
+        const count = try b.param(3);
+        const size = try b.mul(len, count);
+        const overflow = try b.cmp(.cmp_ne, try b.umulh(len, count), zero);
+        const too_large = try b.cmp(.cmp_ult, try b.constU64(std.math.maxInt(i64)), size);
+        try b.branch(try b.bitOr(overflow, too_large), fail, allocate);
+        break :blk size;
+    } else blk: {
+        try b.jump(allocate);
+        break :blk len;
+    };
+    try enter(&b, allocate);
+    _ = try b.call(reserve_fn, .void, &.{ out, total });
+    const dst = try b.load64(out, 0);
+    try b.writeVar(0, allocate, zero);
+    try b.jump(header);
+
+    b.switchToBlock(header);
+    const i = try b.readVar(0, header);
+    try b.branch(try b.cmp(.cmp_ult, i, total), body, done);
+    try enter(&b, body);
+    // A nonzero total guarantees a nonempty source.
+    const index = if (op == .repeat) try b.urem(i, len) else i;
+    const byte = try b.load8(try b.gep(src, index, 1), 0);
+    const write = if (op == .lowercase) blk: {
+        const ascii = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ult, byte, try b.constU64(128)), ascii, fail);
+        try enter(&b, ascii);
+        break :blk ascii;
+    } else body;
+    const value = if (op == .lowercase) blk: {
+        const upper = try b.cmp(.cmp_ult, try b.sub(byte, try b.constU64('A')), try b.constU64(26));
+        break :blk try b.select(.u64, upper, try b.add(byte, try b.constU64('a' - 'A')), byte);
+    } else byte;
+    try b.store8(try b.gep(dst, i, 1), value, 0);
+    try b.writeVar(0, write, try b.add(i, one));
+    try b.jump(header);
+    try b.sealBlock(header);
+
+    try enter(&b, fail);
+    _ = try b.syscall(DARWIN_SYS_EXIT, &.{try b.constU64(if (op == .repeat) 102 else 103)});
+    try b.ret(null);
+    try enter(&b, done);
+    try b.store64(out, total, 8);
+    try b.ret(null);
+    return b.finish();
+}
+
+/// A Rust str is valid UTF-8. Reserve the byte count as an upper bound on
+/// scalar count, then accumulate the six-bit payloads of continuation bytes.
+pub fn emitStrChars(gpa: Allocator, reserve_elem_fn: FnId) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_str_chars", &.{ .ptr, .ptr, .u64 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    try enter(&b, entry);
+    const out = try b.param(0);
+    const src = try b.param(1);
+    const len = try b.param(2);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    inline for (.{ 0, 8, 16 }) |off| try b.store64(out, zero, off);
+    _ = try b.call(reserve_elem_fn, .void, &.{ out, try b.constU64(4), len });
+    const dst = try b.load64(out, 0);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, zero);
+    try b.jump(header);
+    b.switchToBlock(header);
+    const i = try b.readVar(0, header);
+    const count = try b.readVar(1, header);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
+    try enter(&b, body);
+    const end, const scalar = try decodeScalar(&b, body, src, i);
+    try b.store32(try b.gep(dst, count, 4), scalar, 0);
+    try b.writeVar(0, b.current_block, end);
+    try b.writeVar(1, b.current_block, try b.add(count, one));
+    try b.jump(header);
+    try b.sealBlock(header);
+    try enter(&b, done);
+    try b.store64(out, count, 8);
+    try b.ret(null);
+    return b.finish();
+}
+
+fn decodeScalar(b: *SsaBuilder, body: ssa.BlockId, src: ValueId, i: ValueId) !struct { ValueId, ValueId } {
+    const continuation = try b.createBlock();
+    const append = try b.createBlock();
+    const one = try b.constU64(1);
+    const lead = try b.load8(try b.gep(src, i, 1), 0);
+    const ascii = try b.cmp(.cmp_ult, lead, try b.constU64(128));
+    const two = try b.cmp(.cmp_ult, lead, try b.constU64(224));
+    const three = try b.cmp(.cmp_ult, lead, try b.constU64(240));
+    const multibyte_mask = try b.select(.u64, two, try b.constU64(31), try b.select(.u64, three, try b.constU64(15), try b.constU64(7)));
+    const width = try b.select(.u64, ascii, one, try b.select(.u64, two, try b.constU64(2), try b.select(.u64, three, try b.constU64(3), try b.constU64(4))));
+    const end = try b.add(i, width);
+    try b.writeVar(2, body, try b.add(i, one));
+    try b.writeVar(3, body, try b.select(.u64, ascii, lead, try b.bitAnd(lead, multibyte_mask)));
+    try b.jump(continuation);
+    b.switchToBlock(continuation);
+    const pos = try b.readVar(2, continuation);
+    const scalar = try b.readVar(3, continuation);
+    const decode = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ult, pos, end), decode, append);
+    try enter(b, decode);
+    const next = try b.load8(try b.gep(src, pos, 1), 0);
+    try b.writeVar(2, decode, try b.add(pos, one));
+    try b.writeVar(3, decode, try b.bitOr(try b.shl(scalar, try b.constU64(6)), try b.bitAnd(next, try b.constU64(63))));
+    try b.jump(continuation);
+    try b.sealBlock(continuation);
+    try enter(b, append);
+    return .{ end, scalar };
+}
+
+/// Modes 0/1 skip whitespace/nonspace, 2 trims whitespace at end,
+/// 3/4 trim a specified char at start/end. Return a UTF-8 byte boundary.
+pub fn emitStrBoundary(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_str_boundary", &.{ .ptr, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const stop = try b.createBlock();
+    const done = try b.createBlock();
+    try enter(&b, entry);
+    const src = try b.param(0);
+    const len = try b.param(1);
+    const mode = try b.param(2);
+    const target = try b.param(3);
+    const zero = try b.constU64(0);
+    const trailing = try b.bitOr(try b.cmp(.cmp_eq, mode, try b.constU64(2)), try b.cmp(.cmp_eq, mode, try b.constU64(4)));
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, zero);
+    try b.jump(header);
+    b.switchToBlock(header);
+    const i = try b.readVar(0, header);
+    const last = try b.readVar(1, header);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
+    try enter(&b, body);
+    const end, const scalar = try decodeScalar(&b, body, src, i);
+    var ws = try b.cmp(.cmp_ule, try b.sub(scalar, try b.constU64(9)), try b.constU64(4));
+    ws = try b.bitOr(ws, try b.cmp(.cmp_ule, try b.sub(scalar, try b.constU64(0x2000)), try b.constU64(10)));
+    inline for (.{ 32, 0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 }) |cp|
+        ws = try b.bitOr(ws, try b.cmp(.cmp_eq, scalar, try b.constU64(cp)));
+    const matched = try b.select(.u64, try b.cmp(.cmp_ult, mode, try b.constU64(3)), try b.cmp(.cmp_ne, ws, try b.cmp(.cmp_eq, mode, try b.constU64(1))), try b.cmp(.cmp_eq, scalar, target));
+    try b.writeVar(0, b.current_block, end);
+    try b.writeVar(1, b.current_block, try b.select(.u64, matched, last, end));
+    try b.branch(try b.bitOr(trailing, matched), header, stop);
+    try b.sealBlock(header);
+    try enter(&b, stop);
+    try b.ret(i);
+    try enter(&b, done);
+    try b.ret(try b.select(.u64, trailing, last, len));
+    return b.finish();
+}
+
+/// Match non-overlapping substrings. Empty patterns also match after the final scalar.
+pub fn emitReplace(gpa: Allocator, extend: FnId, eq: FnId) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_replace", &.{ .ptr, .ptr, .u64, .ptr, .u64, .ptr, .u64 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const compare = try b.createBlock();
+    const hit = try b.createBlock();
+    const copy = try b.createBlock();
+    const scalar = try b.createBlock();
+    const done = try b.createBlock();
+    try enter(&b, entry);
+    const out = try b.param(0);
+    const src = try b.param(1);
+    const len = try b.param(2);
+    const needle = try b.param(3);
+    const n = try b.param(4);
+    const repl = try b.param(5);
+    const r = try b.param(6);
+    const zero = try b.constU64(0);
+    inline for (.{ 0, 8, 16 }) |off| try b.store64(out, zero, off);
+    try b.writeVar(0, entry, zero);
+    try b.jump(header);
+    b.switchToBlock(header);
+    const i = try b.readVar(0, header);
+    const p = try b.gep(src, i, 1);
+    try b.branch(try b.cmp(.cmp_ule, n, try b.sub(len, i)), compare, copy);
+    try enter(&b, compare);
+    const matched = try b.call(eq, .u64, &.{ p, n, needle, n });
+    try b.branch(matched, hit, copy);
+    try enter(&b, hit);
+    _ = try b.call(extend, .void, &.{ out, repl, r });
+    try b.writeVar(0, hit, try b.add(i, n));
+    try b.branch(try b.cmp(.cmp_eq, n, zero), copy, header);
+    try enter(&b, copy);
+    try b.branch(try b.cmp(.cmp_ult, i, len), scalar, done);
+    try enter(&b, scalar);
+    const end, _ = try decodeScalar(&b, scalar, src, i);
+    _ = try b.call(extend, .void, &.{ out, p, try b.sub(end, i) });
+    try b.writeVar(0, b.current_block, end);
+    try b.jump(header);
+    try b.sealBlock(header);
+    try enter(&b, done);
+    try b.ret(null);
     return b.finish();
 }

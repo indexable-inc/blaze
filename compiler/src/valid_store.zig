@@ -1,4 +1,4 @@
-//! ZBA2 v1. Lengths are little-endian u32 except the total byte count.
+//! ZBA2 v2. Lengths are little-endian u32 except the total byte count.
 //! Root items are already a range in extra_data, indexed by node zero.
 //! All borrowed wire views expire with the Blob mapping.
 const std = @import("std");
@@ -229,7 +229,8 @@ fn narrow(n: usize) !u32 {
     return std.math.cast(u32, n) orelse error.ZbastTooLarge;
 }
 
-const maps = .{ "cfg_test_nodes", "ignore_nodes", "should_panic_nodes", "test_nodes", "derive_flags", "match_arm_guards", "method_turbofish", "enum_variant_field_names", "default_nodes", "reprs" };
+const schema_version: u32 = 2;
+const maps = .{ "cfg_test_nodes", "cfg_disabled_nodes", "ignore_nodes", "should_panic_nodes", "test_nodes", "derive_flags", "match_arm_guards", "method_turbofish", "enum_variant_field_names", "default_nodes", "reprs" };
 const ranges = .{ "start", "end", "name_start", "name_end", "sig_start", "sig_end", "body_start", "body_end" };
 const crate_fields = .{ "root_file", "file_start", "file_len", "dep_start", "dep_len" };
 
@@ -324,7 +325,7 @@ const Writer = struct {
     fn finish(w: *Writer, a: Allocator, io: Io, n: u32, nc: u32, count: u32, tests: bool, start: i96) !ImportResult {
         const b = w.buf.items;
         @memcpy(b[0..4], "ZBA2");
-        for ([_]u32{ 1, n, nc, count, @intFromBool(tests) }, 1..) |v, i| std.mem.writeInt(u32, b[i * 4 ..][0..4], v, .little);
+        for ([_]u32{ schema_version, n, nc, count, @intFromBool(tests) }, 1..) |v, i| std.mem.writeInt(u32, b[i * 4 ..][0..4], v, .little);
         std.mem.writeInt(u64, b[24..32], b.len, .little);
         const id = try digest(a, b);
         @memcpy(b[32..64], &id);
@@ -498,7 +499,7 @@ const Blob = struct {
         errdefer std.posix.munmap(data);
         if (!std.mem.eql(u8, data[0..4], "ZBA2")) return bad;
         var r = Reader{ .b = data[4..] };
-        if (try r.num() != 1) return error.UnsupportedZbastVersion;
+        if (try r.num() != schema_version) return error.UnsupportedZbastVersion;
         const n = try r.num();
         const nc = try r.num();
         var total = try r.num();
@@ -760,7 +761,7 @@ fn relink(edges: []Edge, fid: usize, ast: *const parser.Ast, l: *const lexer.Lex
         if (e.key >> 32 != fid) continue;
         for (ast.rootItems()) |node| {
             if (ast.nodes.items(.tag)[node] != .item_mod or ast.nodes.items(.rhs)[node] != parser.null_node) continue;
-            if (!tests and ast.cfg_test_nodes.contains(node)) continue;
+            if (ast.cfg_disabled_nodes.contains(node) or (!tests and ast.cfg_test_nodes.contains(node))) continue;
             const tok = ast.nodes.items(.main_tok)[node] + 1;
             if (tok < l.tokens.len and std.mem.eql(u8, e.name, l.slice(src, tok))) {
                 e.key = (@as(u64, fid) << 32) | node;
@@ -831,7 +832,7 @@ pub fn patchValId(gpa: Allocator, io: Io, old_id: ValId, delta_path: Bytes) !Pat
         const cfg = macro.CfgEnv{ .is_test = blob.tests };
         const src = try macro.MacroEngine.expandSource(a, original, &cfg, .{ .io = io, .base_dir = std.fs.path.dirname(f.path) orelse "." }) orelse original;
         const l = try lexer.lex(a, src);
-        const ast = try parser.parse(a, src, &l.tokens);
+        const ast = try parser.parseWithCfg(a, src, &l.tokens, &cfg);
         try relink(blob.edges, fid, &ast, &l, src, blob.tests);
         total = try std.math.add(u32, total, try w.file(f.path, f.cid, original, src, cas.hashDomain("blaze.src.v1", src), &l, &ast));
     }
@@ -862,7 +863,7 @@ test "ZBA2 round trip, item patch and integrity" {
     const manifest = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
     try atomic(io, try std.fmt.bufPrint(&tmp_buffer, "{s}/Cargo.toml", .{input}), manifest);
     try atomic(io, try std.fmt.bufPrint(&tmp_buffer, "{s}/src/lib.rs", .{input}), "fn one() {}\nmod child;\nfn two() {}\n");
-    try atomic(io, try std.fmt.bufPrint(&tmp_buffer, "{s}/src/child.rs", .{input}), "#[derive(Clone)] struct Foo;\n");
+    try atomic(io, try std.fmt.bufPrint(&tmp_buffer, "{s}/src/child.rs", .{input}), "#[cfg(any())] #[derive(Clone)] struct Foo;\n");
     const saved = try importPath(a, io, input, .{ .jobs = 1 });
     defer a.free(saved.cache_path);
     try t.expectEqual(saved.val_id, parseValId(&formatValId(saved.val_id)).?);
@@ -891,6 +892,9 @@ test "ZBA2 round trip, item patch and integrity" {
     defer ws.deinit(a);
     try t.expectEqual(2, ws.totalFns());
     try t.expectEqual(1, ws.mod_files.count());
+    var children = ws.mod_files.valueIterator();
+    const child = ws.files.items(.ast)[children.next().?.*];
+    try t.expect(child.cfg_disabled_nodes.contains(child.rootItems()[0]));
     _ = try exportRs(a, io, p.new_val_id, output);
     const out = try tmp.dir.readFileAlloc(io, "output/src/lib.rs", a, .limited(1024));
     defer a.free(out);

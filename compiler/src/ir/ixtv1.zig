@@ -197,8 +197,8 @@ const Graph = struct {
         if (x.op.producesValue()) g.live[i].touch(if (x.op == .param) 0 else i);
         switch (x.op) {
             .const_u64 => try w.inst(0, i, 0, 0, 0, x.constVal()),
-            .param => try w.inst(15, i, x.aux, 0, 0, 0),
-            .phi => try w.inst(15, i, phi, 0, 0, 0),
+            .param => try w.inst(15, i, x.aux, i, 0, 0),
+            .phi => try w.inst(15, i, phi, i, 0, 0),
             .copy => try w.inst(16, i, try g.use(x.lhs, i), 0, 0, 0),
             .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .gep => {
                 if (x.op == .gep and x.aux != 1) {
@@ -230,7 +230,7 @@ const Graph = struct {
                 if (x.rhs > 2) return error.UnsupportedCallArity;
                 if (@as(u64, x.lhs) + x.rhs > g.f.call_args.items.len) return error.BadCall;
                 const a = g.f.callArgsOf(i);
-                try w.inst(14, i, if (a.len > 0) try g.use(a[0], i) else 0, if (a.len > 1) try g.use(a[1], i) else 0, 0, x.aux);
+                try w.inst(14, i, if (a.len > 0) try g.use(a[0], i) else i, if (a.len > 1) try g.use(a[1], i) else i, 0, x.aux);
             },
             .block, .jump, .branch, .ret, .nop => return error.BadLayout,
             .str_ptr, .fn_ptr, .global_addr, .stack_alloc, .udiv, .sdiv, .urem, .asr, .cmp_ult, .cmp_ule, .select, .syscall, .memchr, .umulh, .adds_c, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return error.UnsupportedOperation,
@@ -243,6 +243,8 @@ const Graph = struct {
         const ops = g.f.insts.items(.op);
         var next: u32 = 0;
         var last_call: u32 = 0;
+        // A void return still needs an allocated operand on the wire.
+        var void_operand: u32 = 0;
         for (blocks, 0..) |blk, b| {
             if (blk.inst_start != next or blk.inst_end <= next or blk.inst_end > ops.len) return error.BadLayout;
             next = blk.inst_end;
@@ -253,6 +255,7 @@ const Graph = struct {
             if (term.op == .branch) try g.edge(b, term.rhs, pos);
             for (blk.inst_start..next) |i| {
                 g.calls[i] = last_call;
+                if (void_operand == 0 and ops[i].producesValue()) void_operand = @intCast(i);
                 if (ops[i] == .call) last_call = @intCast(i + 1);
             }
         }
@@ -281,7 +284,7 @@ const Graph = struct {
             switch (t.op) {
                 .ret => {
                     try w.put(u8, 0);
-                    try w.put(u16, if (t.lhs == ssa.NONE) 0 else try g.use(t.lhs, pos));
+                    try w.put(u16, if (t.lhs == ssa.NONE) void_operand else try g.use(t.lhs, pos));
                 },
                 .jump => {
                     try w.put(u8, 1);
@@ -466,4 +469,42 @@ test "entry parameters compete for seven guard4g registers" {
     try std.testing.expectEqual(@as(u16, 8), s.alloc_count);
     try std.testing.expectEqual(@as(u16, 1), s.spill_count);
     try std.testing.expectError(error.FrameTooLarge, emitFromSsa(a, &f, &f, &.{}, 65521));
+}
+
+test "allocated padding operands and frameless leaf" {
+    const a = std.testing.allocator;
+    var f = ssa.Function{ .name = "padding", .param_count = 1 };
+    defer f.deinit(a);
+    try f.blocks.appendSlice(a, &.{ .{ .inst_end = 3 }, .{ .inst_start = 3, .inst_end = 6 } });
+    try f.phi_incomings.append(a, .{ .block = 0, .value = 1 });
+    for ([_]ssa.Inst{
+        .{ .op = .block, .ty = .void, .aux = 0 },
+        .{ .op = .param, .ty = .u64, .aux = 0 },
+        .{ .op = .jump, .ty = .void, .aux = 1 },
+        .{ .op = .block, .ty = .void, .aux = 1 },
+        .{ .op = .phi, .ty = .u64, .lhs = 0, .rhs = 1 },
+        .{ .op = .ret, .ty = .void, .lhs = ssa.NONE },
+    }) |x| try f.insts.append(a, x);
+    const leaf = try emitFromSsa(a, &f, &f, &.{}, 0);
+    defer a.free(leaf);
+    try std.testing.expectEqual(@as(u16, 0), (try verifyPacket(leaf)).frame_size);
+
+    f.blocks.items[1].inst_end = 8;
+    f.insts.set(5, .{ .op = .call, .ty = .u64, .lhs = 0, .rhs = 0, .aux = 2 });
+    try f.call_args.append(a, 5);
+    try f.insts.append(a, .{ .op = .call, .ty = .u64, .lhs = 0, .rhs = 1, .aux = 3 });
+    try f.insts.append(a, .{ .op = .ret, .ty = .void, .lhs = ssa.NONE });
+    const packet = try emitFromSsa(a, &f, &f, &.{}, 16);
+    defer a.free(packet);
+    try std.testing.expectEqual(@as(u16, 4), (try verifyPacket(packet)).alloc_count);
+    var r = Reader{ .rest = packet[12..] };
+    for (0..2) |_| {
+        _ = try r.take(2 + 7); // graph count and entry header
+        try std.testing.expectEqualSlices(u8, &.{ 15, 1, 0, 0, 0, 1, 0 }, (try r.take(16))[0..7]);
+        _ = try r.take(6 + 7); // jump with one argument and successor header
+        try std.testing.expectEqualSlices(u8, &.{ 15, 4, 0, 0, 0, 4, 0 }, (try r.take(16))[0..7]);
+        try std.testing.expectEqualSlices(u8, &.{ 14, 5, 0, 5, 0, 5, 0 }, (try r.take(16))[0..7]);
+        try std.testing.expectEqualSlices(u8, &.{ 14, 6, 0, 5, 0, 6, 0 }, (try r.take(16))[0..7]);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 0 }, try r.take(3));
+    }
 }

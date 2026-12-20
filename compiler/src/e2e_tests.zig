@@ -1161,14 +1161,24 @@ test "e2e 9: blaze test live on unmodified upstream ripgrep matcher + searcher/l
     try testing.expectEqual(3, ws.files.len);
     try testing.expectEqual(0, ws.totalParseErrors());
     try testing.expectEqual(0, ws.totalInvalidTokens());
-    var res = try resolve.resolveWorkspace(gpa, &ws);
+    const result = try runUpstreamTests(&ws, null);
+    std.debug.print("[E2E-9] {d} passed ({d:.2} ms)\n", .{ result.passed, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
+    try testing.expect(result.passed >= 16);
+    try testing.expectEqual(13, result.lines);
+    try testing.expect(result.caught);
+}
+
+fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct { passed: usize, lines: usize, caught: bool } {
+    const gpa = testing.allocator;
+    var res = try resolve.resolveWorkspace(gpa, ws);
     defer res.deinit(gpa);
-    var tc = try typeck.checkWorkspace(gpa, &ws, &res);
+    var tc = try typeck.checkWorkspace(gpa, ws, &res);
     defer tc.deinit(gpa);
-    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tc, .{
+    var lowered = try lower.lowerWorkspace(gpa, ws, &res, &tc, .{
         .mode = .native,
         .emit_macho_entry = false,
         .test_mode = true,
+        .test_filter = filter,
         .test_panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
     });
     defer lowered.deinit(gpa);
@@ -1195,11 +1205,8 @@ test "e2e 9: blaze test live on unmodified upstream ripgrep matcher + searcher/l
             std.debug.print("test {s} ... FAILED\n", .{entry.name});
         }
     }
-    std.debug.print("[E2E-9] {d} passed; {d} failed ({d:.2} ms)\n", .{ passed, failed, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
     try testing.expectEqual(0, failed);
-    try testing.expect(passed >= 16);
-    try testing.expectEqual(13, upstream);
-    try testing.expect(caught);
+    return .{ .passed = passed, .lines = upstream, .caught = caught };
 }
 
 test "e2e 10: u128 atto_usd + &dyn Trait vtable + String + Iterator + Darwin fs::read -> MAP_JIT + codesign Mach-O" {
@@ -2152,7 +2159,7 @@ fn checkRipgrep(ws: *workspace.Workspace) !void {
     var ctx = try typeck.checkWorkspace(gpa, ws, &res);
     defer ctx.deinit(gpa);
     try testing.expectEqual(105, ws.files.len);
-    try testing.expectEqual(3180, res.items.len);
+    try testing.expectEqual(3157, res.items.len);
     try testing.expectEqual(3044, ws.totalFns());
     try testing.expectEqual(0, ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + ctx.error_count);
 }
@@ -2179,4 +2186,95 @@ test "e2e 24: 105-file ripgrep check cold vs ValId warm load (0.00ms parse)" {
     try checkRipgrep(&warm);
     const warm_ms = elapsedMs(reload, Io.Clock.Timestamp.now(io, .boot));
     std.debug.print("[E2E-24] ripgrep 105-file: cold={d:.2}ms valid_warm={d:.2}ms\n", .{ cold_ms, warm_ms });
+}
+
+test "e2e 25: ripgrep Cargo.lock registry dependencies reuse verified .zbp interfaces" {
+    const gpa = std.heap.smp_allocator;
+    const io = testing.io;
+    const locked: workspace.LoadOptions = .{ .resolve_cargo_lock = true, .dep_interface_only = true, .environ = testing.environ };
+    var prime = try workspace.Workspace.loadFromPathWithOptions(gpa, io, ripgrep_root, locked);
+    const count = prime.dep_packs.count();
+    prime.deinit(gpa);
+    try testing.expect(count > 0);
+
+    // Alternate order to limit drift and compare the median paired load overhead.
+    var deltas: [7]f64 = undefined;
+    for (&deltas, 0..) |*delta, i| {
+        var times: [2]f64 = undefined;
+        for (0..2) |j| {
+            const index = (i + j) % 2;
+            const start = Io.Clock.Timestamp.now(io, .boot);
+            var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, ripgrep_root, if (index == 1) locked else .{});
+            defer ws.deinit(gpa);
+            times[index] = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot));
+            try testing.expectEqual(105, ws.files.len);
+            try testing.expectEqual(if (index == 1) count else 0, ws.dep_pack_hits);
+            try testing.expectEqual(0, ws.dep_pack_misses);
+        }
+        delta.* = times[1] - times[0];
+    }
+    std.mem.sort(f64, &deltas, {}, std.sort.asc(f64));
+    if (@import("builtin").mode == .fast or @import("builtin").mode == .safe)
+        try testing.expect(deltas[deltas.len / 2] < 2.0);
+}
+
+test "e2e 26: blaze test executes both upstream cfg-if 1.0.5 tests from ripgrep's lockfile" {
+    try expectLockedTests("cfg-if", "1.0.5", null, 2);
+}
+
+test "e2e 27: blaze test executes all 14 upstream termcolor 1.4.1 tests from ripgrep's lockfile" {
+    try expectLockedTests("termcolor", "1.4.1", null, 14);
+}
+
+test "e2e 28: blaze test executes upstream lexopt 0.3.2 test_first_codepoint" {
+    try expectLockedTests("lexopt", "0.3.2", "test_first_codepoint", 1);
+}
+
+fn expectLockedTests(comptime name: []const u8, comptime version: []const u8, filter: ?[]const u8, expected: usize) !void {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const lock = try @import("front/manifest.zig").parseCargoLock(tmp, try Io.Dir.cwd().readFileAlloc(io, ripgrep_root ++ "/Cargo.lock", tmp, .limited(1024 * 1024)));
+    const pkg = lock.findPackage(name, version) orelse return error.MissingLockedPackage;
+    try testing.expectEqualStrings(version, pkg.version);
+    const cargo = testing.environ.getPosix("CARGO_HOME") orelse try std.fs.path.join(tmp, &.{ testing.environ.getPosix("HOME") orelse return error.MissingHome, ".cargo" });
+    const lib = try std.fs.path.join(tmp, &.{ cargo, "registry/src/index.crates.io-1949cf8c6b5b557f/" ++ name ++ "-" ++ version ++ "/src/lib.rs" });
+    var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, lib, .{ .include_tests = true, .resolve_cargo_lock = true, .environ = testing.environ });
+    defer ws.deinit(gpa);
+    const result = try runUpstreamTests(&ws, filter);
+    try testing.expectEqual(expected, result.passed);
+}
+
+test "e2e 29: cfg removes unresolved statements and match arms before integer parsing" {
+    const gpa = testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, testing.io, "cfg_parse",
+        \\use std::str::FromStr;
+        \\#[test]
+        \\fn parse_enabled_arm() {
+        \\    #[cfg(any())]
+        \\    missing_statement();
+        \\    let value = match 1 {
+        \\        #[cfg(any())]
+        \\        1 => missing_arm(),
+        \\        _ => i32::from_str("-42").unwrap(),
+        \\    };
+        \\    assert_eq!(value, -42);
+        \\    assert_eq!(u32::from_str("42").unwrap(), 42);
+        \\    let input: Result<&str, std::num::ParseIntError> = Ok("42");
+        \\    let parsed: Result<u32, std::num::ParseIntError> = input.and_then(u32::from_str);
+        \\    assert_eq!(parsed.unwrap(), 42);
+        \\    let inferred: Result<i32, std::num::ParseIntError> = FromStr::from_str("-17");
+        \\    assert_eq!(inferred.unwrap(), -17);
+        \\    let size: Result<usize, std::num::ParseIntError> = str::parse("23");
+        \\    assert_eq!(size.unwrap(), 23);
+        \\    assert!(usize::from_str("-1").is_err());
+        \\    let callback = i32::from_str;
+        \\    assert_eq!(callback("-7").unwrap(), -7);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    const result = try runUpstreamTests(&ws, null);
+    try testing.expectEqual(1, result.passed);
 }

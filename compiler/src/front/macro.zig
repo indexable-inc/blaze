@@ -21,6 +21,8 @@ pub const CfgEnv = struct {
     target_family: []const u8 = "unix",
     target_env: []const u8 = "",
     target_pointer_width: []const u8 = "64",
+    target_endian: []const u8 = "little",
+    target_vendor: []const u8 = "apple",
     is_test: bool = false,
     debug_assertions: bool = true,
     features: []const []const u8 = &.{},
@@ -36,15 +38,32 @@ pub const CfgEnv = struct {
 pub fn evalCfg(gpa: Allocator, env: *const CfgEnv, pred_src: []const u8) Allocator.Error!bool {
     var lexed = try lexer.lex(gpa, pred_src);
     defer lexed.deinit(gpa);
+    const tokens = &lexed.tokens;
+    return evalCfgTokens(env, pred_src, tokens.items(.tag), tokens.items(.start), tokens.items(.len), 0, tokens.len);
+}
+
+/// Evaluate a half-open range of lexer tokens without copying or re-lexing.
+pub fn evalCfgTokens(
+    env: *const CfgEnv,
+    src: []const u8,
+    tags: []const TokenTag,
+    starts: []const u32,
+    lens: []const u32,
+    start_tok: usize,
+    end_tok: usize,
+) bool {
+    if (start_tok >= end_tok or end_tok > @min(tags.len, starts.len, lens.len)) return false;
     var p = CfgParser{
         .env = env,
-        .src = pred_src,
-        .tags = lexed.tokens.items(.tag),
-        .starts = lexed.tokens.items(.start),
-        .lens = lexed.tokens.items(.len),
+        .src = src,
+        .tags = tags[start_tok..end_tok],
+        .starts = starts[start_tok..end_tok],
+        .lens = lens[start_tok..end_tok],
         .pos = 0,
     };
-    return p.evalExpr();
+    const value = p.evalExpr(0) catch return false;
+    if (p.peek() == .comma) p.pos += 1;
+    return p.peek() == .eof and value;
 }
 
 /// Evaluates `#[cfg_attr(pred, attr1, attr2)]` where `inner_src` is the text inside `cfg_attr(...)`.
@@ -95,7 +114,7 @@ const CfgParser = struct {
     pos: usize,
 
     fn peek(self: *const CfgParser) TokenTag {
-        return self.tags[self.pos];
+        return if (self.pos < self.tags.len) self.tags[self.pos] else .eof;
     }
 
     fn slice(self: *const CfgParser, idx: usize) []const u8 {
@@ -103,53 +122,32 @@ const CfgParser = struct {
         return self.src[s .. s + self.lens[idx]];
     }
 
-    fn evalExpr(self: *CfgParser) bool {
-        if (self.peek() == .eof) return false;
-        const tok = self.pos;
-        const name = self.slice(tok);
+    fn evalExpr(self: *CfgParser, depth: usize) error{InvalidCfg}!bool {
+        if (depth >= 128 or self.peek() == .eof or self.peek() == .r_paren or self.peek() == .comma)
+            return error.InvalidCfg;
+        const name = self.slice(self.pos);
         self.pos += 1;
 
-        if (std.mem.eql(u8, name, "all")) {
-            if (self.peek() != .l_paren) return false;
+        if (self.peek() == .l_paren) {
             self.pos += 1;
-            var acc = true;
-            while (self.peek() != .r_paren and self.peek() != .eof) {
-                const before = self.pos;
-                const v = self.evalExpr();
-                acc = acc and v;
-                if (self.peek() == .comma) {
-                    self.pos += 1;
-                } else if (self.pos == before) {
-                    self.pos += 1;
-                }
+            const all = std.mem.eql(u8, name, "all");
+            const any = std.mem.eql(u8, name, "any");
+            const negate = std.mem.eql(u8, name, "not");
+            const wrapper = depth == 0 and std.mem.eql(u8, name, "cfg");
+            var acc = all;
+            var count: usize = 0;
+            while (self.peek() != .r_paren) {
+                const value = try self.evalExpr(depth + 1);
+                count += 1;
+                acc = if (all) acc and value else acc or value;
+                if (self.peek() != .comma) break;
+                self.pos += 1;
             }
-            if (self.peek() == .r_paren) self.pos += 1;
-            return acc;
-        }
-        if (std.mem.eql(u8, name, "any")) {
-            if (self.peek() != .l_paren) return false;
+            if (self.peek() != .r_paren) return error.InvalidCfg;
             self.pos += 1;
-            var acc = false;
-            while (self.peek() != .r_paren and self.peek() != .eof) {
-                const before = self.pos;
-                const v = self.evalExpr();
-                acc = acc or v;
-                if (self.peek() == .comma) {
-                    self.pos += 1;
-                } else if (self.pos == before) {
-                    self.pos += 1;
-                }
-            }
-            if (self.peek() == .r_paren) self.pos += 1;
-            return acc;
-        }
-        if (std.mem.eql(u8, name, "not")) {
-            if (self.peek() != .l_paren) return false;
-            self.pos += 1;
-            const v = self.evalExpr();
-            if (self.peek() == .comma) self.pos += 1;
-            if (self.peek() == .r_paren) self.pos += 1;
-            return !v;
+            if ((negate or wrapper) and count != 1) return error.InvalidCfg;
+            if (negate) return !acc;
+            return (all or any or wrapper) and acc;
         }
 
         // Key-value predicate: `target_os = "macos"`.
@@ -163,10 +161,14 @@ const CfgParser = struct {
                 if (std.mem.eql(u8, name, "target_family")) return std.mem.eql(u8, self.env.target_family, val);
                 if (std.mem.eql(u8, name, "target_env")) return std.mem.eql(u8, self.env.target_env, val);
                 if (std.mem.eql(u8, name, "target_pointer_width")) return std.mem.eql(u8, self.env.target_pointer_width, val);
+                if (std.mem.eql(u8, name, "target_endian")) return std.mem.eql(u8, self.env.target_endian, val);
+                if (std.mem.eql(u8, name, "target_vendor")) return std.mem.eql(u8, self.env.target_vendor, val);
+                if (std.mem.eql(u8, name, "target_feature")) return std.mem.eql(u8, val, "neon") and
+                    std.mem.eql(u8, self.env.target_arch, "aarch64") and std.mem.eql(u8, self.env.target_os, "macos");
                 if (std.mem.eql(u8, name, "feature")) return self.env.hasFeature(val);
                 return false;
             }
-            return false;
+            return error.InvalidCfg;
         }
 
         // Bare flag predicate: `test`, `unix`, `windows`, `debug_assertions`, `true`, `false`.
@@ -254,6 +256,21 @@ pub const ExpandOptions = struct {
 };
 
 pub const MacroEngine = struct {
+    pub const Expansion = enum { none, local, include };
+    pub fn expansion(data: []const u8) Expansion {
+        var result: Expansion = .none;
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, data, pos, '!')) |bang| {
+            inline for (.{ "macro_rules", "concat", "stringify", "include_str", "include_bytes" }) |name| {
+                if (std.mem.endsWith(u8, data[0..bang], name)) {
+                    if (comptime std.mem.startsWith(u8, name, "include_")) return .include;
+                    result = .local;
+                }
+            }
+            pos = bang + 1;
+        }
+        return result;
+    }
     arena: std.heap.ArenaAllocator,
     defs: std.ArrayListUnmanaged(MacroDef) = .empty,
     effects: std.ArrayListUnmanaged(TextualEffect) = .empty,
@@ -678,21 +695,28 @@ pub const MacroEngine = struct {
         cfg_env: *const CfgEnv,
         opts: ExpandOptions,
     ) Allocator.Error!?[]u8 {
-        if (std.mem.indexOf(u8, src, "macro_rules!") == null and
-            std.mem.indexOf(u8, src, "concat!") == null and
-            std.mem.indexOf(u8, src, "stringify!") == null and
-            std.mem.indexOf(u8, src, "include_str!") == null and
-            std.mem.indexOf(u8, src, "include_bytes!") == null)
-        {
-            return null;
-        }
+        if (expansion(src) == .none) return null;
 
+        var lexed = try lexer.lex(gpa, src);
+        defer lexed.deinit(gpa);
+        return expandLexed(gpa, src, &lexed.tokens, cfg_env, opts);
+    }
+
+    /// A null result lets the parser reuse the original token stream.
+    pub fn expandLexed(
+        gpa: Allocator,
+        src: []const u8,
+        tokens: *const lexer.TokenList,
+        cfg_env: *const CfgEnv,
+        opts: ExpandOptions,
+    ) Allocator.Error!?[]u8 {
         var engine = MacroEngine.init(gpa);
         defer engine.deinit();
         const a = engine.alloc();
-        const toks = try lexToMTokens(a, src, 0);
+        const toks = try toMTokens(a, src, tokens, 0);
         var out: std.ArrayListUnmanaged(MToken) = .empty;
-        var changed = false;
+        // Copy unchanged runs only when a replacement is committed.
+        var pending: usize = 0;
 
         var i: usize = 0;
         while (i < toks.len) {
@@ -710,7 +734,6 @@ pub const MacroEngine = struct {
                 // parser records it in `cfg_test_nodes` without expanding macros inside it.
                 if (!active and std.mem.eql(u8, std.mem.trim(u8, pred_src, " \t\r\n"), "test")) {
                     const item_end = skipFollowingItem(toks, after_attr);
-                    try out.appendSlice(a, toks[i..item_end]);
                     i = item_end;
                     continue;
                 }
@@ -719,16 +742,17 @@ pub const MacroEngine = struct {
                 // drop both attribute and invocation so disabled branches don't collide.
                 if (!active and after_attr + 2 < toks.len and
                     ((toks[after_attr].tag == .kw_macro_rules and toks[after_attr + 1].tag == .bang) or
-                    (toks[after_attr].tag.isIdentLike() and toks[after_attr + 1].tag == .bang and
-                        isOpenDelim(toks[after_attr + 2].tag) and
-                        engine.isSourceMacro(toks[after_attr].text))))
+                        (toks[after_attr].tag.isIdentLike() and toks[after_attr + 1].tag == .bang and
+                            isOpenDelim(toks[after_attr + 2].tag) and
+                            engine.isSourceMacro(toks[after_attr].text))))
                 {
                     var skip_end = if (toks[after_attr].tag == .kw_macro_rules and after_attr + 3 < toks.len and isOpenDelim(toks[after_attr + 3].tag))
                         findMatchingDelim(toks, after_attr + 3) + 1
                     else
                         findMatchingDelim(toks, after_attr + 2) + 1;
                     if (skip_end < toks.len and toks[skip_end].tag == .semi) skip_end += 1;
-                    changed = true;
+                    try out.appendSlice(a, toks[pending..i]);
+                    pending = skip_end;
                     i = skip_end;
                     continue;
                 }
@@ -744,7 +768,6 @@ pub const MacroEngine = struct {
                 const body_close = findMatchingDelim(toks, body_open);
                 if (body_close > body_open) {
                     try engine.registerMacroBody(name, toks[body_open + 1 .. body_close]);
-                    try out.appendSlice(a, toks[i .. body_close + 1]);
                     i = body_close + 1;
                     continue;
                 }
@@ -760,8 +783,8 @@ pub const MacroEngine = struct {
                     const inner = toks[i + 3 .. close];
                     if (engine.expandCallTokens(name, inner, cfg_env, opts, 0)) |repl| {
                         const filtered = try engine.filterCfgItems(repl, cfg_env);
+                        try out.appendSlice(a, toks[pending..i]);
                         try out.appendSlice(a, filtered);
-                        changed = true;
                         i = close + 1;
                         // Consume trailing `;` after an item-producing macro call `foo!(...);`.
                         if (i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
@@ -769,16 +792,17 @@ pub const MacroEngine = struct {
                         {
                             i += 1;
                         }
+                        pending = i;
                         continue;
                     } else |_| {}
                 }
             }
 
-            try out.append(a, toks[i]);
             i += 1;
         }
 
-        if (!changed) return null;
+        if (pending == 0) return null;
+        try out.appendSlice(a, toks[pending..]);
         return try renderTokens(gpa, out.items);
     }
 
@@ -1247,11 +1271,15 @@ fn cloneBindings(a: Allocator, src: *const Bindings) Allocator.Error!Bindings {
 fn lexToMTokens(a: Allocator, src: []const u8, hygiene: HygieneId) Allocator.Error![]const MToken {
     var lexed = try lexer.lex(a, src);
     defer lexed.deinit(a);
-    const n = if (lexed.tokens.len > 0) lexed.tokens.len - 1 else 0; // exclude .eof
+    return toMTokens(a, src, &lexed.tokens, hygiene);
+}
+
+fn toMTokens(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hygiene: HygieneId) Allocator.Error![]const MToken {
+    const n = if (tokens.len > 0) tokens.len - 1 else 0; // exclude .eof
     const out = try a.alloc(MToken, n);
-    const tags = lexed.tokens.items(.tag);
-    const starts = lexed.tokens.items(.start);
-    const lens = lexed.tokens.items(.len);
+    const tags = tokens.items(.tag);
+    const starts = tokens.items(.start);
+    const lens = tokens.items(.len);
     for (0..n) |i| {
         out[i] = .{
             .tag = tags[i],
@@ -1332,13 +1360,7 @@ fn readIncludedFile(a: Allocator, opts: ExpandOptions, rel_path: []const u8) ?[]
         a.dupe(u8, rel_path) catch return null
     else
         std.fs.path.join(a, &.{ base_dir, rel_path }) catch return null;
-    if (std.fs.path.isAbsolute(full)) {
-        const dir_name = std.fs.path.dirname(full) orelse "/";
-        const base = std.fs.path.basename(full);
-        var dir = std.Io.Dir.openDirAbsolute(io, dir_name, .{}) catch return null;
-        defer dir.close(io);
-        return dir.readFileAlloc(io, base, a, .limited(8 * 1024 * 1024)) catch null;
-    }
+    // Absolute paths already ignore the directory handle in openat.
     return std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(8 * 1024 * 1024)) catch null;
 }
 
@@ -1407,12 +1429,12 @@ fn appendUniqueStr(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), item
 
 fn isKnownPureBuiltin(name: []const u8) bool {
     const builtins = [_][]const u8{
-        "cfg",         "concat",      "stringify",   "option_env",   "env",
-        "include_str", "include_bytes", "line",      "column",       "file",
-        "module_path", "compile_error", "format_args", "assert",     "assert_eq",
-        "assert_ne",   "debug_assert",  "panic",     "unreachable",  "todo",
-        "unimplemented", "vec",         "format",    "println",      "eprintln",
-        "write",       "writeln",
+        "cfg",           "concat",        "stringify",   "option_env",  "env",
+        "include_str",   "include_bytes", "line",        "column",      "file",
+        "module_path",   "compile_error", "format_args", "assert",      "assert_eq",
+        "assert_ne",     "debug_assert",  "panic",       "unreachable", "todo",
+        "unimplemented", "vec",           "format",      "println",     "eprintln",
+        "write",         "writeln",
     };
     for (builtins) |b| {
         if (std.mem.eql(u8, name, b)) return true;
