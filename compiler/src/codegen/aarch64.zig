@@ -1533,6 +1533,19 @@ fn compileFunction(
                     try emitImm64(allocator, code, 16, auxs[i]); // x16 = Darwin BSD syscall number
                     try code.append(allocator, enc.svc(0x80));
                     // Darwin returns positive errno with carry set.
+                    // fork marks the child in x1. pipe returns a pair in
+                    // x0/x1, packed low/high for the scalar SSA syscall ABI.
+                    // These instructions preserve NZCV for errno handling.
+                    if (auxs[i] == 2 or auxs[i] == 42) {
+                        try code.append(allocator, enc.bCond(.cs, 3));
+                        if (auxs[i] == 2) {
+                            try code.append(allocator, enc.cbz(1, 2));
+                            try code.append(allocator, enc.movReg(0, XZR));
+                        } else {
+                            try code.append(allocator, enc.lslImm(1, 1, 32));
+                            try code.append(allocator, enc.orrReg(0, 0, 1));
+                        }
+                    }
                     try code.append(allocator, enc.bCond(.cc, 2));
                     try code.append(allocator, enc.subReg(0, XZR, 0));
                     if (dst.tag != .none) {

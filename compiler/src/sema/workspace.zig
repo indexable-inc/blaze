@@ -676,6 +676,7 @@ const CargoGraph = struct {
                 }
             }
             self.cfg.features = self.enabled.items;
+            if (self.m.package.version.len != 0) self.cfg.package_version = self.m.package.version;
         }
 
         fn optionalEnabled(self: Package, alias: []const u8) bool {
@@ -919,6 +920,125 @@ const CargoGraph = struct {
             }
         }
         if (n != ws.crates.len) return error.CrateDependencyCycle;
+        try self.expandImports(ws, gpa);
+    }
+
+    fn expandImports(self: *CargoGraph, ws: *Workspace, gpa: Allocator) !void {
+        if (ws.crate_dep_edges.items.len == 0) return;
+        // Keep engine addresses stable as the temporary arena-backed maps grow.
+        const Target = struct {
+            source: std.ArrayListUnmanaged(u8) = .empty,
+            engine: macro.MacroEngine,
+        };
+        var targets: std.AutoHashMapUnmanaged(CrateId, *Target) = .empty;
+        defer {
+            var cleanup = targets.valueIterator();
+            while (cleanup.next()) |ptr| ptr.*.engine.deinit();
+        }
+        var imports: std.AutoHashMapUnmanaged(CrateId, std.ArrayListUnmanaged(macro.MacroImport)) = .empty;
+        var files: std.ArrayListUnmanaged(usize) = .empty;
+        for (ws.files.items(.crate_id), 0..) |from, i| {
+            const count = ws.crates.items(.dep_len)[from];
+            if (count == 0) continue;
+            const start = ws.crates.items(.dep_start)[from];
+            const edges = ws.crate_dep_edges.items[start..][0..count];
+            const lexed = &ws.files.items(.lexed)[i];
+            const tags = lexed.tokens.items(.tag);
+            const src = ws.files.items(.src)[i];
+            var needed = false;
+            for (tags, 0..) |tag, j| {
+                if (tag != .bang or j < 3 or j + 1 >= tags.len or tags[j - 2] != .colon_colon or
+                    !tags[j - 3].isIdentLike() or !tags[j - 1].isIdentLike() or !macro.isOpenDelim(tags[j + 1])) continue;
+                // Accept ::alias::name! but exclude suffixes of longer paths.
+                if (j >= 5 and tags[j - 4] == .colon_colon) {
+                    const prev = tags[j - 5];
+                    if (prev.isIdentLike() or prev == .kw_crate or prev == .kw_self or prev == .kw_super or prev == .colon_colon) continue;
+                }
+                const alias = lexed.slice(src, j - 3);
+                for (edges) |edge| {
+                    if (!std.mem.eql(u8, ws.interner.get(edge.alias), alias)) continue;
+                    const package_name = self.packages.items[edge.to].m.package.name;
+                    if (macro.MacroImport.preserveCall(package_name, lexed.slice(src, j - 1))) continue;
+                    needed = true;
+                    const target = targets.get(edge.to) orelse blk: {
+                        const fresh = try self.tmp.create(Target);
+                        fresh.* = .{ .engine = macro.MacroEngine.init(gpa) };
+                        try targets.put(self.tmp, edge.to, fresh);
+                        break :blk fresh;
+                    };
+                    const entry = try imports.getOrPut(self.tmp, from);
+                    if (!entry.found_existing) entry.value_ptr.* = .empty;
+                    for (entry.value_ptr.items) |dep| {
+                        if (dep.engine == &target.engine and std.mem.eql(u8, dep.alias, alias)) break;
+                    } else try entry.value_ptr.append(self.tmp, .{
+                        .alias = ws.interner.get(edge.alias),
+                        .package_name = package_name,
+                        .engine = &target.engine,
+                    });
+                }
+            }
+            if (needed) try files.append(self.tmp, i);
+        }
+        if (files.items.len == 0) return;
+
+        // Register all definitions before replacing any source files.
+        for (ws.files.items(.crate_id), 0..) |id, i| {
+            const target = targets.get(id) orelse continue;
+            if (!ws.dep_packs.contains(id))
+                try appendMacroExports(self.tmp, &target.source, ws.files.get(i), ws.include_tests);
+        }
+        var iter = targets.iterator();
+        while (iter.next()) |entry| {
+            const target = entry.value_ptr.*;
+            const src = if (ws.dep_packs.getPtr(entry.key_ptr.*)) |pack|
+                (pack.lookup("@blaze.inputs") orelse return error.InvalidDepPack).export_slice[1..]
+            else
+                target.source.items;
+            if (src.len != 0) _ = try target.engine.registerFromSource(src);
+        }
+        for (files.items) |i| {
+            const row = ws.files.get(i);
+            const deps = imports.get(row.crate_id).?.items;
+            for (deps) |dep| {
+                if (dep.engine.defs.items.len != 0) break;
+            } else continue;
+            const cfg = self.packages.items[row.crate_id].cfg;
+            const src = try macro.MacroEngine.expandLexed(gpa, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps }) orelse continue;
+            errdefer gpa.free(src);
+            var lexed = try lexer.lex(gpa, src);
+            errdefer lexed.deinit(gpa);
+            var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &cfg);
+            errdefer ast.deinit(gpa);
+
+            // Node indices can shift. Resolve old links by module name before replacing them.
+            var children: std.StringHashMapUnmanaged(FileId) = .empty;
+            const prefix = @as(u64, i) << 32;
+            for (row.ast.rootItems()) |node| {
+                const child = ws.lookupModFile(@intCast(i), node) orelse continue;
+                const name = row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[node] + 1);
+                try children.put(self.tmp, name, child);
+                _ = ws.mod_files.remove(prefix | node);
+            }
+            for (ast.rootItems()) |node| {
+                if (ast.nodes.items(.tag)[node] != .item_mod or ast.nodes.items(.rhs)[node] != parser.null_node) continue;
+                const name = lexed.slice(src, ast.nodes.items(.main_tok)[node] + 1);
+                if (children.get(name)) |child| try ws.mod_files.put(gpa, prefix | node, child);
+            }
+            if (!row.batch_owned) {
+                ws.files.items(.ast)[i].deinit(gpa);
+                ws.files.items(.lexed)[i].deinit(gpa);
+                if (row.owns_src) gpa.free(row.src);
+            }
+            ws.files.set(i, .{
+                .path = row.path,
+                .crate_id = row.crate_id,
+                .src = src,
+                .lexed = lexed,
+                .ast = ast,
+                .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", src) else cas.zero_id,
+                .owns_src = true,
+            });
+        }
     }
 };
 
@@ -1133,9 +1253,39 @@ test "workspace preserves front spans and counters" {
 
 const dep_store = @import("../store/item_store.zig");
 
+fn appendMacroExports(tmp: Allocator, out: *std.ArrayListUnmanaged(u8), row: SourceFileRow, tests: bool) !void {
+    if (row.ast.summary.macro_def_count == 0) return;
+    const tags = row.lexed.tokens.items(.tag);
+    const starts = row.lexed.tokens.items(.start);
+    for (row.ast.nodes.items(.tag), 0..) |kind, index| {
+        if (kind != .item_macro_rules) continue;
+        const node: parser.NodeIndex = @intCast(index);
+        if (row.ast.cfg_disabled_nodes.contains(node) or (!tests and row.ast.cfg_test_nodes.contains(node))) continue;
+        const kw = row.ast.nodes.items(.main_tok)[node];
+        var pos = kw;
+        while (pos > 0 and tags[pos - 1] == .r_bracket) {
+            var depth: usize = 1;
+            pos -= 1;
+            while (pos > 0 and depth != 0) {
+                pos -= 1;
+                if (tags[pos] == .l_bracket) depth -= 1;
+                if (tags[pos] == .r_bracket) depth += 1;
+            }
+            if (pos == 0 or tags[pos - 1] != .pound) break;
+            if (std.mem.eql(u8, row.lexed.slice(row.src, pos + 1), "macro_export")) {
+                const end = row.ast.nodes.items(.rhs)[node];
+                try out.appendSlice(tmp, row.src[starts[kw]..starts[end]]);
+                try out.append(tmp, '\n');
+                break;
+            }
+            pos -= 1;
+        }
+    }
+}
+
 fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("blaze.dep.interface.v2");
+    hash.update("blaze.dep.interface.v5");
     hash.update(&cas.hashRaw(pkg.name));
     hash.update(&cas.hashRaw(pkg.version));
     hash.update(&cas.hashRaw(checksum));
@@ -1216,7 +1366,7 @@ fn cacheDepPack(gpa: Allocator, io: std.Io, opts: LoadOptions, ws: *Workspace, c
         var pack = mapped;
         errdefer pack.deinit();
         if (pack.lookup(metadata)) |entry| {
-            if (cas.idEql(entry.sig_hash, key) and entry.export_slice.len == 1 and entry.export_slice[0] <= @backingInt(SysrootTier.std)) {
+            if (cas.idEql(entry.sig_hash, key) and entry.export_slice.len >= 1 and entry.export_slice[0] <= @backingInt(SysrootTier.std)) {
                 if (opts.dep_interface_only) {
                     const tier: SysrootTier = @fromBackingInt(@intCast(entry.export_slice[0]));
                     try ws.crates.append(gpa, .{
@@ -1245,7 +1395,11 @@ fn cacheDepPack(gpa: Allocator, io: std.Io, opts: LoadOptions, ws: *Workspace, c
     const crate = ws.crates.get(crate_id);
     var entries: std.ArrayListUnmanaged(dep_store.ExportEntry) = .empty;
     var names: std.StringHashMapUnmanaged(void) = .empty;
-    try entries.append(tmp, .{ .item_name = metadata, .sig_hash = key, .export_slice = &.{@backingInt(crate.sysroot_tier)} });
+    // Interface-only hits have no source rows. Keep the exported rules after the tier byte.
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    try payload.append(tmp, @backingInt(crate.sysroot_tier));
+    for (0..crate.file_len) |i| try appendMacroExports(tmp, &payload, ws.files.get(crate.file_start + i), ws.include_tests);
+    try entries.append(tmp, .{ .item_name = metadata, .sig_hash = key, .export_slice = payload.items });
     for (0..crate.file_len) |i| try appendDepExports(tmp, &entries, &names, ws, crate.file_start + i, i);
     try std.Io.Dir.cwd().createDirPath(io, dir);
     try dep_store.writeZbpAtomic(gpa, path, entries.items);

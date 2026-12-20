@@ -515,10 +515,12 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     }
     // Mirror the Darwin entry point's argc/argv globals for std::env::args.
     const tmp = scratch.allocator();
-    const argv = try tmp.alloc(?[*:0]const u8, guest.len + 2);
+    // Child exec reads envp immediately after the argv terminator.
+    const argv = try tmp.alloc(?[*:0]const u8, guest.len + 3);
     argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
     for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
     argv[guest.len + 1] = null;
+    argv[guest.len + 2] = null;
     std.mem.writeInt(u64, arena.globals[0..8], guest.len + 1, .little);
     std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
 

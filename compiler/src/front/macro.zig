@@ -23,9 +23,12 @@ pub const CfgEnv = struct {
     target_pointer_width: []const u8 = "64",
     target_endian: []const u8 = "little",
     target_vendor: []const u8 = "apple",
+    target_abi: []const u8 = "",
+    panic_strategy: []const u8 = "abort",
     is_test: bool = false,
     debug_assertions: bool = true,
     features: []const []const u8 = &.{},
+    package_version: ?[]const u8 = null,
 
     pub fn hasFeature(self: *const CfgEnv, feat: []const u8) bool {
         for (self.features) |f| {
@@ -163,8 +166,23 @@ const CfgParser = struct {
                 if (std.mem.eql(u8, name, "target_pointer_width")) return std.mem.eql(u8, self.env.target_pointer_width, val);
                 if (std.mem.eql(u8, name, "target_endian")) return std.mem.eql(u8, self.env.target_endian, val);
                 if (std.mem.eql(u8, name, "target_vendor")) return std.mem.eql(u8, self.env.target_vendor, val);
-                if (std.mem.eql(u8, name, "target_feature")) return std.mem.eql(u8, val, "neon") and
-                    std.mem.eql(u8, self.env.target_arch, "aarch64") and std.mem.eql(u8, self.env.target_os, "macos");
+                if (std.mem.eql(u8, name, "target_abi")) return std.mem.eql(u8, self.env.target_abi, val);
+                if (std.mem.eql(u8, name, "panic")) return std.mem.eql(u8, self.env.panic_strategy, val);
+                const arm = std.mem.eql(u8, self.env.target_arch, "aarch64");
+                const x86 = std.mem.eql(u8, self.env.target_arch, "x86_64");
+                if (std.mem.eql(u8, name, "target_has_atomic") or
+                    std.mem.eql(u8, name, "target_has_atomic_load_store") or
+                    std.mem.eql(u8, name, "target_has_atomic_equal_alignment"))
+                {
+                    // Both supported 64-bit hosts have naturally aligned atomics through 64 bits.
+                    if (!(arm or x86) or !std.mem.eql(u8, self.env.target_pointer_width, "64")) return false;
+                    return std.mem.eql(u8, val, "8") or std.mem.eql(u8, val, "16") or
+                        std.mem.eql(u8, val, "32") or std.mem.eql(u8, val, "64") or std.mem.eql(u8, val, "ptr");
+                }
+                if (std.mem.eql(u8, name, "target_feature")) {
+                    if (arm) return std.mem.eql(u8, val, "neon");
+                    return x86 and (std.mem.eql(u8, val, "fxsr") or std.mem.eql(u8, val, "sse") or std.mem.eql(u8, val, "sse2"));
+                }
                 if (std.mem.eql(u8, name, "feature")) return self.env.hasFeature(val);
                 return false;
             }
@@ -247,12 +265,38 @@ pub const ExpandError = error{
     MissingVirtualFile,
 };
 
+pub const MacroImport = struct {
+    alias: []const u8,
+    package_name: []const u8,
+    engine: *const MacroEngine,
+
+    pub fn preserveCall(package_name: []const u8, name: []const u8) bool {
+        // Match the defining package even when Cargo renamed the dependency.
+        if (std.mem.eql(u8, package_name, "anyhow")) return isAnyhowMacro(name);
+        if (std.mem.eql(u8, package_name, "log")) {
+            // Keep the disabled logging path until Record and format_args are supported.
+            inline for (.{ "trace", "debug", "info", "warn", "error", "log" }) |level| {
+                if (std.mem.eql(u8, name, level)) return true;
+            }
+        }
+        return false;
+    }
+};
+
+pub fn isAnyhowMacro(name: []const u8) bool {
+    inline for (.{ "anyhow", "bail", "ensure", "format_err" }) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
 pub const ExpandOptions = struct {
+    imports: []const MacroImport = &.{},
     env_vars: []const EnvVar = &.{},
     virtual_files: []const VirtualFile = &.{},
     io: ?std.Io = null,
     base_dir: ?[]const u8 = null,
-    max_depth: u32 = 64,
+    max_depth: u32 = 128,
 };
 
 pub const MacroEngine = struct {
@@ -261,8 +305,9 @@ pub const MacroEngine = struct {
         var result: Expansion = .none;
         var pos: usize = 0;
         while (std.mem.indexOfScalarPos(u8, data, pos, '!')) |bang| {
-            inline for (.{ "macro_rules", "concat", "stringify", "include_str", "include_bytes" }) |name| {
-                if (std.mem.endsWith(u8, data[0..bang], name)) {
+            const prefix = std.mem.trimEnd(u8, data[0..bang], " \t\r\n");
+            inline for (.{ "macro_rules", "concat", "stringify", "include_str", "include_bytes", "option_env", "cfg" }) |name| {
+                if (std.mem.endsWith(u8, prefix, name)) {
                     if (comptime std.mem.startsWith(u8, name, "include_")) return .include;
                     result = .local;
                 }
@@ -537,14 +582,13 @@ pub const MacroEngine = struct {
         }
         if (std.mem.eql(u8, name, "option_env")) {
             const key = extractFirstStringArg(args);
-            for (opts.env_vars) |ev| {
-                if (std.mem.eql(u8, ev.key, key)) {
-                    const quoted = try quoteAsRustString(a, ev.value);
-                    const s = try std.fmt.allocPrint(a, "Some({s})", .{quoted});
-                    return lexToMTokens(a, s, self.nextHygiene());
-                }
-            }
-            return lexToMTokens(a, "None", self.nextHygiene());
+            const value: ?[]const u8 = for (opts.env_vars) |ev| {
+                if (std.mem.eql(u8, ev.key, key)) break ev.value;
+            } else if (std.mem.eql(u8, key, "CARGO_PKG_VERSION")) cfg_env.package_version else null;
+            const present = value orelse return lexToMTokens(a, "None", self.nextHygiene());
+            const quoted = try quoteAsRustString(a, present);
+            const s = try std.fmt.allocPrint(a, "Some({s})", .{quoted});
+            return lexToMTokens(a, s, self.nextHygiene());
         }
         if (std.mem.eql(u8, name, "include_str")) {
             const path = extractFirstStringArg(args);
@@ -577,12 +621,20 @@ pub const MacroEngine = struct {
 
         // User-defined `macro_rules!`.
         const def_idx = self.findDefIndex(name) orelse return error.UnknownMacro;
-        const def = self.defs.items[def_idx];
+        return self.expandRules(self.defs.items[def_idx], "crate", args, cfg_env, opts, depth);
+    }
+
+    fn expandRules(self: *MacroEngine, def: MacroDef, qualifier: []const u8, args: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError![]const MToken {
+        if (depth >= opts.max_depth) return error.MaxExpansionDepth;
+        const a = self.alloc();
         const call_hygiene = self.nextHygiene();
 
         for (def.rules) |rule| {
             var bindings = Bindings{};
             if (try matchPattern(a, rule.pattern, args, &bindings)) {
+                const root = try a.alloc(MToken, 1);
+                root[0] = .{ .tag = if (std.mem.eql(u8, qualifier, "crate")) .kw_crate else .ident, .text = qualifier };
+                try bindings.setSingle(a, "crate", root, false);
                 const raw_out = try substituteTemplate(a, rule.template, &bindings, call_hygiene);
                 // Filter disabled `#[cfg(...)]` branches BEFORE expanding nested macros inside them!
                 const active_out = try self.filterCfgItems(raw_out, cfg_env);
@@ -614,6 +666,31 @@ pub const MacroEngine = struct {
         return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
     }
 
+    const Qualified = struct { def: MacroDef, qualifier: []const u8, open: usize };
+
+    fn qualified(self: *const MacroEngine, toks: []const MToken, i: usize, opts: ExpandOptions) ?Qualified {
+        if (i > 0 and toks[i - 1].tag == .colon_colon) return null;
+        // Do not treat the suffix of a longer module path as an absolute crate path.
+        if (toks[i].tag == .colon_colon and i > 0) {
+            const prev = toks[i - 1].tag;
+            if (prev.isIdentLike() or prev == .kw_crate or prev == .kw_self or prev == .kw_super) return null;
+        }
+        const j = if (toks[i].tag == .colon_colon) i + 1 else i;
+        if (j + 4 >= toks.len or toks[j + 1].tag != .colon_colon or toks[j + 3].tag != .bang or
+            !isOpenDelim(toks[j + 4].tag)) return null;
+        if (toks[j].tag == .kw_crate) {
+            const idx = self.findDefIndex(toks[j + 2].text) orelse return null;
+            return .{ .def = self.defs.items[idx], .qualifier = "crate", .open = j + 4 };
+        }
+        for (opts.imports) |imp| {
+            if (!std.mem.eql(u8, imp.alias, toks[j].text)) continue;
+            if (MacroImport.preserveCall(imp.package_name, toks[j + 2].text)) return null;
+            const idx = imp.engine.findDefIndex(toks[j + 2].text) orelse continue;
+            return .{ .def = imp.engine.defs.items[idx], .qualifier = imp.alias, .open = j + 4 };
+        }
+        return null;
+    }
+
     fn expandStream(
         self: *MacroEngine,
         toks: []const MToken,
@@ -627,12 +704,19 @@ pub const MacroEngine = struct {
 
         var i: usize = 0;
         while (i < toks.len) {
-            if (toks[i].tag.isIdentLike() and i + 2 < toks.len and toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag)) {
+            if (self.qualified(toks, i, opts)) |call| {
+                const close = findMatchingDelim(toks, call.open);
+                if (close <= call.open or toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
+                try out.appendSlice(a, try self.expandRules(call.def, call.qualifier, toks[call.open + 1 .. close], cfg_env, opts, depth));
+                i = close + 1;
+                continue;
+            }
+            if ((i == 0 or toks[i - 1].tag != .colon_colon) and toks[i].tag.isIdentLike() and i + 2 < toks.len and toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag)) {
                 const name = toks[i].text;
                 const close = findMatchingDelim(toks, i + 2);
                 if (self.isExpandable(name)) {
                     const inner = toks[i + 3 .. close];
-                    const repl = try self.expandCallTokens(name, inner, cfg_env, opts, depth + 1);
+                    const repl = try self.expandCallTokens(name, inner, cfg_env, opts, depth);
                     try out.appendSlice(a, repl);
                     i = close + 1;
                     // Consume trailing `;` after brace-less item macro call if followed by stmt boundary?
@@ -694,8 +778,8 @@ pub const MacroEngine = struct {
         src: []const u8,
         cfg_env: *const CfgEnv,
         opts: ExpandOptions,
-    ) Allocator.Error!?[]u8 {
-        if (expansion(src) == .none) return null;
+    ) ExpandError!?[]u8 {
+        if (opts.imports.len == 0 and expansion(src) == .none and std.mem.indexOf(u8, src, "macro_use") == null) return null;
 
         var lexed = try lexer.lex(gpa, src);
         defer lexed.deinit(gpa);
@@ -709,11 +793,36 @@ pub const MacroEngine = struct {
         tokens: *const lexer.TokenList,
         cfg_env: *const CfgEnv,
         opts: ExpandOptions,
-    ) Allocator.Error!?[]u8 {
+    ) ExpandError!?[]u8 {
         var engine = MacroEngine.init(gpa);
         defer engine.deinit();
         const a = engine.alloc();
         const toks = try toMTokens(a, src, tokens, 0);
+        // Only splice changed calls on the graph pass. The remaining source
+        // already underwent local expansion and must retain its token spacing.
+        if (opts.imports.len != 0) {
+            var bytes: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer bytes.deinit(gpa);
+            const starts = tokens.items(.start);
+            var cursor: usize = 0;
+            var pos: usize = 0;
+            while (pos < toks.len) {
+                if (toks[pos].tag == .kw_macro_rules and pos + 3 < toks.len and isOpenDelim(toks[pos + 3].tag)) {
+                    pos = findMatchingDelim(toks, pos + 3) + 1;
+                } else if (engine.qualified(toks, pos, opts)) |call| {
+                    const close = findMatchingDelim(toks, call.open);
+                    if (close <= call.open or toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
+                    const repl = try engine.expandRules(call.def, call.qualifier, toks[call.open + 1 .. close], cfg_env, opts, 0);
+                    try bytes.appendSlice(gpa, src[cursor..starts[pos]]);
+                    try bytes.appendSlice(gpa, try renderTokens(a, repl));
+                    cursor = starts[close] + tokens.items(.len)[close];
+                    pos = close + 1;
+                } else pos += 1;
+            }
+            if (cursor == 0) return null;
+            try bytes.appendSlice(gpa, src[cursor..]);
+            return try bytes.toOwnedSlice(gpa);
+        }
         var out: std.ArrayListUnmanaged(MToken) = .empty;
         // Copy unchanged runs only when a replacement is committed.
         var pending: usize = 0;
@@ -729,6 +838,13 @@ pub const MacroEngine = struct {
                 const pred_src = try renderTokens(a, toks[i + 4 .. pred_close]);
                 const active = try evalCfg(a, cfg_env, pred_src);
                 const after_attr = attr_close + 1;
+
+                if (!active and after_attr + 2 < toks.len and toks[after_attr].tag == .pound and
+                    toks[after_attr + 1].tag == .l_bracket and std.mem.eql(u8, toks[after_attr + 2].text, "macro_use"))
+                {
+                    i = skipFollowingItem(toks, after_attr);
+                    continue;
+                }
 
                 // If `#[cfg(test)]` is disabled, copy the entire gated item verbatim so the
                 // parser records it in `cfg_test_nodes` without expanding macros inside it.
@@ -773,11 +889,29 @@ pub const MacroEngine = struct {
                 }
             }
 
-            if (toks[i].tag.isIdentLike() and i + 2 < toks.len and
+            // Register sibling macros in textual order before parsing. A call
+            // can itself declare out-of-line modules for the workspace loader.
+            if (i + 6 < toks.len and toks[i].tag == .pound and toks[i + 1].tag == .l_bracket and
+                std.mem.eql(u8, toks[i + 2].text, "macro_use") and toks[i + 3].tag == .r_bracket and
+                toks[i + 4].tag == .kw_mod and toks[i + 5].tag.isIdentLike() and toks[i + 6].tag == .semi)
+            {
+                for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
+                    const path = try std.mem.concat(a, u8, &.{ toks[i + 5].text, suffix });
+                    const source = for (opts.virtual_files) |vf| {
+                        if (std.mem.eql(u8, vf.path, path)) break vf.content;
+                    } else readIncludedFile(a, opts, path) orelse continue;
+                    _ = try engine.registerFromSource(source);
+                    break;
+                }
+                i += 7;
+                continue;
+            }
+
+            if ((i == 0 or toks[i - 1].tag != .colon_colon) and toks[i].tag.isIdentLike() and i + 2 < toks.len and
                 toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag))
             {
                 const name = toks[i].text;
-                if (engine.isSourceMacro(name)) {
+                if (engine.isExpandable(name)) {
                     const open_tag = toks[i + 2].tag;
                     const close = findMatchingDelim(toks, i + 2);
                     const inner = toks[i + 3 .. close];
@@ -812,6 +946,15 @@ pub const MacroEngine = struct {
         return id;
     }
 };
+
+test "macro_use sibling exposes generated modules before parsing" {
+    const gpa = std.testing.allocator;
+    const expanded = try MacroEngine.expandSource(gpa, "#[macro_use] mod defs; declare!();", &.{}, .{
+        .virtual_files = &.{.{ .path = "defs.rs", .content = "macro_rules! declare { () => { pub mod generated; } }" }},
+    }) orelse return error.ExpectedExpansion;
+    defer gpa.free(expanded);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "pub mod generated;") != null);
+}
 
 fn skipFollowingItem(toks: []const MToken, start: usize) usize {
     var i = start;
@@ -1373,7 +1516,7 @@ fn extractFirstStringArg(args: []const MToken) []const u8 {
     return "";
 }
 
-inline fn isOpenDelim(tag: TokenTag) bool {
+pub inline fn isOpenDelim(tag: TokenTag) bool {
     return tag == .l_paren or tag == .l_bracket or tag == .l_brace;
 }
 
