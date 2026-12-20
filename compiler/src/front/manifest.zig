@@ -5,11 +5,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const Strings = std.ArrayListUnmanaged([]const u8);
+
 pub const Dependency = struct {
     name: []const u8,
     version: ?[]const u8 = null,
     path: ?[]const u8 = null,
     package: ?[]const u8 = null,
+    features: Strings = .empty,
     optional: bool = false,
     workspace: bool = false,
     default_features: bool = true,
@@ -34,6 +37,10 @@ pub const PackageInfo = struct {
 };
 
 pub const Manifest = struct {
+    feature_names: Strings = .empty,
+    default_features: Strings = .empty,
+    feature_values: std.ArrayListUnmanaged(Strings) = .empty,
+
     package: PackageInfo = .{},
     lib_path: ?[]const u8 = null,
     lib_name: ?[]const u8 = null,
@@ -49,6 +56,13 @@ pub const Manifest = struct {
     build_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
 
     pub fn deinit(self: *Manifest, gpa: Allocator) void {
+        self.feature_names.deinit(gpa);
+        self.default_features.deinit(gpa);
+        for (self.feature_values.items) |*values| values.deinit(gpa);
+        self.feature_values.deinit(gpa);
+        for ([_][]Dependency{ self.dependencies.items, self.workspace_dependencies.items, self.dev_dependencies.items, self.build_dependencies.items }) |deps| {
+            for (deps) |*dep| dep.features.deinit(gpa);
+        }
         self.workspace_members.deinit(gpa);
         self.workspace_dependencies.deinit(gpa);
         self.bins.deinit(gpa);
@@ -57,6 +71,14 @@ pub const Manifest = struct {
         self.dev_dependencies.deinit(gpa);
         self.build_dependencies.deinit(gpa);
         self.* = .{};
+    }
+
+    pub fn featureEnables(self: *const Manifest, name: []const u8) []const []const u8 {
+        if (std.mem.eql(u8, name, "default")) return self.default_features.items;
+        for (self.feature_names.items, self.feature_values.items) |key, values| {
+            if (std.mem.eql(u8, name, key)) return values.items;
+        }
+        return &.{};
     }
 
     fn lookup(deps: []const Dependency, name: []const u8) ?Dependency {
@@ -81,6 +103,7 @@ pub const Manifest = struct {
 
 const SectionKind = enum {
     none,
+    features,
     package,
     lib,
     workspace_dependencies,
@@ -144,6 +167,8 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
                 }
             } else if (std.mem.eql(u8, header, "package")) {
                 section = .package;
+            } else if (std.mem.eql(u8, header, "features")) {
+                section = .features;
             } else if (std.mem.eql(u8, header, "lib")) {
                 section = .lib;
             } else if (std.mem.eql(u8, header, "workspace")) {
@@ -222,6 +247,13 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
         const key = std.mem.trim(u8, key_raw, " \t");
 
         switch (section) {
+            .features => {
+                const name = trimQuotes(key);
+                try m.feature_names.append(gpa, name);
+                const values = try m.feature_values.addOne(gpa);
+                values.* = .empty;
+                try cur.readStringArray(gpa, if (std.mem.eql(u8, name, "default")) &m.default_features else values);
+            },
             .package => {
                 if (std.mem.eql(u8, key, "name")) {
                     m.package.name = cur.readStringValue();
@@ -300,14 +332,15 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
                 };
                 if (splitDottedKey(key)) |parts| {
                     const dep_ptr = try findOrCreateDep(gpa, list, trimQuotes(parts.head), active_target_cfg);
-                    applyDepField(dep_ptr, parts.tail, &cur);
+                    try applyDepField(gpa, dep_ptr, parts.tail, &cur);
                 } else {
                     var dep = Dependency{
                         .name = trimQuotes(key),
                         .target = active_target_cfg,
                     };
+                    errdefer dep.features.deinit(gpa);
                     if (cur.peek() == '{') {
-                        cur.parseInlineDepTable(&dep);
+                        try cur.parseInlineDepTable(gpa, &dep);
                     } else if (cur.peek() == '"' or cur.peek() == '\'') {
                         dep.version = cur.readStringValue();
                     } else {
@@ -324,7 +357,7 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
                         .dev => &m.dev_dependencies.items[idx],
                         .build => &m.build_dependencies.items[idx],
                     };
-                    applyDepField(dep_ptr, key, &cur);
+                    try applyDepField(gpa, dep_ptr, key, &cur);
                 } else {
                     cur.skipValue();
                 }
@@ -336,7 +369,8 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
     return m;
 }
 
-fn applyDepField(dep: *Dependency, key: []const u8, cur: *TomlCursor) void {
+fn applyDepField(gpa: Allocator, dep: *Dependency, key: []const u8, cur: *TomlCursor) Allocator.Error!void {
+    if (std.mem.eql(u8, key, "features")) return cur.readStringArray(gpa, &dep.features);
     if (std.mem.eql(u8, key, "version")) {
         dep.version = cur.readStringValue();
     } else if (std.mem.eql(u8, key, "path")) {
@@ -560,7 +594,7 @@ const TomlCursor = struct {
         }
     }
 
-    fn parseInlineDepTable(self: *TomlCursor, dep: *Dependency) void {
+    fn parseInlineDepTable(self: *TomlCursor, gpa: Allocator, dep: *Dependency) Allocator.Error!void {
         if (self.peek() != '{') return;
         self.pos += 1;
         while (!self.eof()) {
@@ -579,7 +613,7 @@ const TomlCursor = struct {
             if (self.peek() == '=') {
                 self.pos += 1;
                 self.skipHorizWs();
-                applyDepField(dep, k, self);
+                try applyDepField(gpa, dep, k, self);
             } else if (self.pos == before) {
                 self.pos += 1;
             }
@@ -624,3 +658,122 @@ const TomlCursor = struct {
         while (!self.eof() and self.peek() != '\n' and self.peek() != '\r' and self.peek() != '#' and self.peek() != ',' and self.peek() != '}') : (self.pos += 1) {}
     }
 };
+
+pub const LockPackage = struct {
+    name: []const u8,
+    version: []const u8,
+    source: ?[]const u8 = null,
+    checksum: ?[]const u8 = null,
+    dependencies: Strings = .empty,
+};
+
+pub const CargoLock = struct {
+    packages: std.ArrayListUnmanaged(LockPackage) = .empty,
+
+    pub fn deinit(self: *CargoLock, gpa: Allocator) void {
+        for (self.packages.items) |*pkg| pkg.dependencies.deinit(gpa);
+        self.packages.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn findPackage(self: *const CargoLock, name: []const u8, version_prefix: ?[]const u8) ?*const LockPackage {
+        for (self.packages.items) |*pkg| {
+            if (!std.mem.eql(u8, pkg.name, name)) continue;
+            if (version_prefix) |prefix| {
+                if (!std.mem.startsWith(u8, pkg.version, prefix)) continue;
+            }
+            return pkg;
+        }
+        return null;
+    }
+};
+
+/// Package strings borrow src, just as in parse.
+pub fn parseCargoLock(gpa: Allocator, src: []const u8) !CargoLock {
+    var lock = CargoLock{};
+    errdefer lock.deinit(gpa);
+    var cur = TomlCursor{ .src = src, .pos = 0 };
+    var active: ?*LockPackage = null;
+    while (true) {
+        cur.skipWsAndComments();
+        if (cur.eof()) break;
+        if (cur.peek() == '[') {
+            active = null;
+            if (cur.startsWith("[[package]]")) {
+                const pkg = try lock.packages.addOne(gpa);
+                pkg.* = .{ .name = "", .version = "" };
+                active = pkg;
+            }
+            cur.skipLine();
+            continue;
+        }
+        const key = std.mem.trim(u8, cur.readKey(), " \t");
+        if (cur.peek() != '=' or key.len == 0) return error.InvalidCargoLock;
+        cur.pos += 1;
+        cur.skipHorizWs();
+        if (active) |pkg| {
+            if (std.mem.eql(u8, key, "name")) {
+                pkg.name = cur.readStringValue();
+            } else if (std.mem.eql(u8, key, "version")) {
+                pkg.version = cur.readStringValue();
+            } else if (std.mem.eql(u8, key, "source")) {
+                pkg.source = cur.readStringValue();
+            } else if (std.mem.eql(u8, key, "checksum")) {
+                pkg.checksum = cur.readStringValue();
+            } else if (std.mem.eql(u8, key, "dependencies")) {
+                try cur.readStringArray(gpa, &pkg.dependencies);
+            } else cur.skipValue();
+        } else cur.skipValue();
+        cur.skipLine();
+    }
+    for (lock.packages.items) |pkg| {
+        if (pkg.name.len == 0 or pkg.version.len == 0) return error.InvalidCargoLock;
+    }
+    return lock;
+}
+
+test "manifest feature edges and dependency requests" {
+    const gpa = std.testing.allocator;
+    var m = try parse(gpa,
+        \\[features]
+        \\default = ["std"]
+        \\std = ["dep:foo", "foo/std"]
+        \\[dependencies]
+        \\foo = { version = "1", features = ["std"], optional = true }
+        \\[dependencies.bar]
+        \\features = ["extra"]
+    );
+    defer m.deinit(gpa);
+    try std.testing.expectEqual(2, m.feature_names.items.len);
+    try std.testing.expectEqualStrings("std", m.default_features.items[0]);
+    try std.testing.expectEqualStrings("dep:foo", m.featureEnables("std")[0]);
+    try std.testing.expectEqualStrings("std", m.findDependency("foo").?.features.items[0]);
+    try std.testing.expectEqualStrings("extra", m.findDependency("bar").?.features.items[0]);
+}
+
+test "Cargo.lock package versions and multiline dependency edges" {
+    const gpa = std.testing.allocator;
+    var lock = try parseCargoLock(gpa,
+        \\version = 4
+        \\[[package]]
+        \\name = "foo"
+        \\version = "1.0.2"
+        \\[[package]]
+        \\name = "foo"
+        \\version = "2.0.0"
+        \\source = "registry+example"
+        \\checksum = "abc"
+        \\dependencies = [
+        \\ "foo 1.0.2", # version-qualified
+        \\ "bar",
+        \\]
+    );
+    defer lock.deinit(gpa);
+    try std.testing.expectEqual(2, lock.packages.items.len);
+    const pkg = lock.findPackage("foo", "2.").?;
+    try std.testing.expectEqualStrings("registry+example", pkg.source.?);
+    try std.testing.expectEqualStrings("abc", pkg.checksum.?);
+    try std.testing.expectEqualStrings("foo 1.0.2", pkg.dependencies.items[0]);
+    try std.testing.expectEqualStrings("bar", pkg.dependencies.items[1]);
+    try std.testing.expect(lock.findPackage("foo", "3") == null);
+}

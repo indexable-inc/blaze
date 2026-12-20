@@ -72,6 +72,7 @@ pub const TypeTag = enum(u8) {
     read_dir_ty = 24, // std::fs::ReadDir (32B: { ptr, len, cap, idx })
     dir_entry_ty = 25, // std::fs::DirEntry (40B: { path_ptr, path_len, path_cap, name_off, d_type })
     metadata_ty = 26, // std::fs::Metadata (16B: { mode, size })
+    cell_ty = 27, // Cell<T> has the layout of T with addressable storage.
 };
 
 pub const TypeRow = struct {
@@ -98,6 +99,7 @@ pub const LayoutState = enum(u8) {
     pending = 0,
     computing = 1,
     done = 2,
+    unpublished = 3,
 };
 
 pub const StructId = u32;
@@ -167,6 +169,7 @@ pub const EnumVariantLoc = struct {
 };
 
 pub const TypeSubst = struct {
+    scope: ?resolve.ScopeId = null,
     self_ty: TypeId = TY_ERROR,
     self_owner_sym: SymId = .empty,
     params: [8]SymId = @splat(.empty),
@@ -223,6 +226,15 @@ pub const FnSig = struct {
     owner_type_id: TypeId,
 };
 
+// Item IDs are dense and most items are functions. Index signatures directly.
+const Signatures = struct {
+    rows: []?FnSig = &.{},
+
+    pub fn get(self: Signatures, item: ItemId) ?FnSig {
+        return if (item < self.rows.len) self.rows[item] else null;
+    }
+};
+
 pub const FieldLoc = struct {
     index: u32,
     offset: u32,
@@ -247,12 +259,13 @@ pub const TypeContext = struct {
     enum_payload_tys: std.ArrayListUnmanaged(TypeId) = .empty,
     enum_payload_field_names: std.ArrayListUnmanaged(SymId) = .empty,
     fn_params: std.ArrayListUnmanaged(FnParamSig) = .empty,
-    fn_sigs: std.AutoHashMapUnmanaged(ItemId, FnSig) = .empty,
+    fn_sigs: Signatures = .{},
     item_to_type: std.AutoHashMapUnmanaged(ItemId, TypeId) = .empty,
     type_aliases: std.AutoHashMapUnmanaged(SymId, TypeId) = .empty,
     generic_type_cache: std.AutoHashMapUnmanaged(GenericTypeKey, TypeId) = .empty,
 
     error_count: u32 = 0,
+    provisional_layout: bool = false,
 
     pub fn init(gpa: Allocator) !TypeContext {
         var self = TypeContext{};
@@ -281,7 +294,7 @@ pub const TypeContext = struct {
         self.enum_payload_tys.deinit(gpa);
         self.enum_payload_field_names.deinit(gpa);
         self.fn_params.deinit(gpa);
-        self.fn_sigs.deinit(gpa);
+        gpa.free(self.fn_sigs.rows);
         self.item_to_type.deinit(gpa);
         self.type_aliases.deinit(gpa);
         self.generic_type_cache.deinit(gpa);
@@ -326,6 +339,11 @@ pub const TypeContext = struct {
         return self.internRaw(gpa, .string_ty, 0, 0);
     }
 
+    // Preserve nominal method dispatch for owned buffers sharing the String layout.
+    pub fn internOwnedBuffer(self: *TypeContext, gpa: Allocator, owner: SymId) !TypeId {
+        return self.internRaw(gpa, .string_ty, owner.index(), 0);
+    }
+
     pub fn internDynTrait(self: *TypeContext, gpa: Allocator, trait_sym: SymId) !TypeId {
         return self.internRaw(gpa, .dyn_trait, trait_sym.index(), 0);
     }
@@ -340,6 +358,10 @@ pub const TypeContext = struct {
 
     pub fn internVec(self: *TypeContext, gpa: Allocator, elem: TypeId) !TypeId {
         return self.internRaw(gpa, .vec_ty, elem, 0);
+    }
+
+    pub fn internCell(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
+        return self.internRaw(gpa, .cell_ty, inner, 0);
     }
 
     pub fn internBox(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
@@ -452,24 +474,13 @@ pub const TypeContext = struct {
     }
 
     fn hashTypeKey(self: *const TypeContext, tag: TypeTag, a: u32, b: u32) u64 {
-        var h = std.hash.Wyhash.init(0x517cc1b727220a95);
-        const tbyte = [_]u8{@backingInt(tag)};
-        h.update(&tbyte);
-        switch (tag) {
-            .tuple => {
-                const slice = self.extra_types.items[a .. a + b];
-                h.update(std.mem.sliceAsBytes(slice));
-            },
-            .fn_ptr => {
-                const slice = self.extra_types.items[a .. a + 1 + b];
-                h.update(std.mem.sliceAsBytes(slice));
-            },
-            else => {
-                const pair = [_]u32{ a, b };
-                h.update(std.mem.sliceAsBytes(&pair));
-            },
-        }
-        return h.final();
+        const pair = [_]u32{ a, b };
+        const words: []const u32 = switch (tag) {
+            .tuple => self.extra_types.items[a .. a + b],
+            .fn_ptr => self.extra_types.items[a .. a + 1 + b],
+            else => return std.hash.Wyhash.hash(@backingInt(tag), std.mem.asBytes(&pair)),
+        };
+        return std.hash.Wyhash.hash(@backingInt(tag), std.mem.sliceAsBytes(words));
     }
 
     fn typeRowEql(self: *const TypeContext, tag: TypeTag, a1: u32, b1: u32, a2: u32, b2: u32) bool {
@@ -639,7 +650,7 @@ pub const TypeContext = struct {
     pub fn isAggregate(self: *const TypeContext, ty: TypeId) bool {
         if (ty >= self.types.len) return false;
         return switch (self.types.items(.tag)[ty]) {
-            .struct_ty, .array, .option_ty, .result_ty, .tuple, .vec_ty, .string_ty, .range_ty, .closure_ty, .map_ty, .set_ty, .cow_ty, .read_dir_ty, .dir_entry_ty, .metadata_ty => true,
+            .struct_ty, .array, .option_ty, .result_ty, .tuple, .vec_ty, .string_ty, .range_ty, .closure_ty, .map_ty, .set_ty, .cow_ty, .read_dir_ty, .dir_entry_ty, .metadata_ty, .cell_ty => true,
             .enum_ty => self.enumHasPayload(ty),
             else => false,
         };
@@ -673,6 +684,7 @@ pub const TypeContext = struct {
     // --- Exact Size / Align / Field-Offset Layout Calculator ---
 
     pub fn layoutOf(self: *TypeContext, ty: TypeId) Layout {
+        self.provisional_layout = false;
         return self.layoutOfDepth(ty, 0);
     }
 
@@ -700,6 +712,7 @@ pub const TypeContext = struct {
                 return .{ .size = 8, .@"align" = 8 };
             },
             .ptr_const, .ptr_mut, .fn_ptr, .type_var, .generic_param, .box_ty => return .{ .size = 8, .@"align" = 8 },
+            .cell_ty => return self.layoutOfDepth(a, depth + 1),
             .range_ty, .dyn_trait, .metadata_ty => return .{ .size = 16, .@"align" = 8 },
             .string_ty, .vec_ty, .map_ty, .set_ty => return .{ .size = 24, .@"align" = 8 },
             .cow_ty, .read_dir_ty => return .{ .size = 32, .@"align" = 8 },
@@ -719,7 +732,6 @@ pub const TypeContext = struct {
                     };
                 }
                 if (state == .computing) return .{ .size = 8, .@"align" = 8 };
-                self.enums.items(.layout_state)[eid] = .computing;
                 const v_start = self.enums.items(.variant_start)[eid];
                 const v_count = self.enums.items(.variant_count)[eid];
                 var has_payload = false;
@@ -727,6 +739,14 @@ pub const TypeContext = struct {
                 var max_al: u32 = 8;
                 const p_starts = self.enum_variants.items(.payload_start);
                 const p_lens = self.enum_variants.items(.payload_len);
+                // A generic layout can visit an enum before its variants are published.
+                // Leave it pending so the full payload can be computed later.
+                if (v_count == 0 or v_start > p_lens.len or v_count > p_lens.len - v_start) {
+                    // Enclosing generic types must not cache offsets derived from this estimate.
+                    if (state == .unpublished or v_count != 0) self.provisional_layout = true;
+                    return self.layoutOfDepth(self.enums.items(.unit_ty)[eid], depth + 1);
+                }
+                self.enums.items(.layout_state)[eid] = .computing;
                 for (v_start..v_start + v_count) |vi| {
                     const pl = p_lens[vi];
                     if (pl > 0) {
@@ -747,6 +767,10 @@ pub const TypeContext = struct {
                 else
                     self.layoutOfDepth(self.enums.items(.unit_ty)[eid], depth + 1).size;
                 const final_al = if (has_payload) max_al else total;
+                if (self.provisional_layout) {
+                    self.enums.items(.layout_state)[eid] = .pending;
+                    return .{ .size = total, .@"align" = final_al };
+                }
                 self.enums.items(.has_payload)[eid] = has_payload;
                 self.enums.items(.size)[eid] = total;
                 self.enums.items(.@"align")[eid] = final_al;
@@ -814,6 +838,10 @@ pub const TypeContext = struct {
                     if (al > max_al) max_al = al;
                 }
                 const total = alignUp(off, max_al);
+                if (self.provisional_layout) {
+                    self.structs.items(.layout_state)[sid] = .pending;
+                    return .{ .size = total, .@"align" = max_al };
+                }
                 self.structs.items(.size)[sid] = total;
                 self.structs.items(.@"align")[sid] = max_al;
                 self.structs.items(.layout_state)[sid] = .done;
@@ -910,6 +938,7 @@ pub const TypeContext = struct {
             .result_ty => self.internResult(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
             .range_ty => self.internRange(gpa, try self.substituteType(gpa, a, subst)),
             .vec_ty => self.internVec(gpa, try self.substituteType(gpa, a, subst)),
+            .cell_ty => self.internCell(gpa, try self.substituteType(gpa, a, subst)),
             .box_ty => self.internBox(gpa, try self.substituteType(gpa, a, subst)),
             .map_ty => self.internMap(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
             .set_ty => self.internSet(gpa, try self.substituteType(gpa, a, subst)),
@@ -965,16 +994,19 @@ pub fn checkWorkspace(
         .type_alias => aliases += 1,
         else => {},
     };
-    try ctx.fn_sigs.ensureTotalCapacity(gpa, functions);
+    ctx.fn_sigs.rows = try gpa.alloc(?FnSig, kinds.len);
+    @memset(ctx.fn_sigs.rows, null);
     try ctx.fn_params.ensureTotalCapacity(gpa, @as(usize, functions) * 2);
     try ctx.structs.ensureTotalCapacity(gpa, structs);
     try ctx.enums.ensureTotalCapacity(gpa, enums);
     try ctx.item_to_type.ensureTotalCapacity(gpa, structs + enums + aliases);
     try ctx.type_aliases.ensureTotalCapacity(gpa, aliases);
-    const type_count = ctx.types.len + structs + enums;
+    const type_count = ctx.types.len + structs + enums + functions / 4;
     try ctx.types.ensureTotalCapacity(gpa, type_count);
     if (type_count * 10 >= ctx.slots.len * 7) try ctx.rehash(gpa, type_count * 2);
 
+    var field_count: usize = 0;
+    var variant_count: usize = 0;
     // Pass 1: Pre-declare all struct and enum TypeIds so mutually recursive types resolve cleanly.
     for (res.topo_order.items) |item_id| {
         switch (kinds[item_id]) {
@@ -982,8 +1014,10 @@ pub fn checkWorkspace(
                 const sid: StructId = @intCast(ctx.structs.len);
                 const fi = file_ids[item_id];
                 const node = ast_nodes[item_id];
-                const repr = ws.files.items(.ast)[fi].reprs.get(node) orelse parser.Repr{};
-                try ctx.structs.append(gpa, .{
+                const ast = &ws.files.items(.ast)[fi];
+                field_count += ast.nodes.items(.rhs)[node] - ast.nodes.items(.lhs)[node];
+                const repr = ast.reprs.get(node) orelse parser.Repr{};
+                ctx.structs.appendAssumeCapacity(.{
                     .item_id = item_id,
                     .name = names[item_id],
                     .is_tuple = false,
@@ -995,32 +1029,38 @@ pub fn checkWorkspace(
                     .layout_state = .pending,
                 });
                 const tid = try ctx.internRaw(gpa, .struct_ty, sid, 0);
-                try ctx.item_to_type.put(gpa, item_id, tid);
+                ctx.item_to_type.putAssumeCapacityNoClobber(item_id, tid);
             },
             .enum_def => {
                 const eid: EnumId = @intCast(ctx.enums.len);
                 const fi = file_ids[item_id];
                 const node = ast_nodes[item_id];
                 const ast = &ws.files.items(.ast)[fi];
-                const v_len = ast.nodes.items(.rhs)[node] - ast.nodes.items(.lhs)[node];
-                try ctx.enums.append(gpa, .{
+                variant_count += ast.nodes.items(.rhs)[node] - ast.nodes.items(.lhs)[node];
+                ctx.enums.appendAssumeCapacity(.{
                     .item_id = item_id,
                     .name = names[item_id],
                     .variant_start = 0,
-                    .variant_count = v_len,
+                    .variant_count = 0,
                     .has_payload = false,
                     .unit_ty = unitEnumType(ast.reprs.get(node) orelse parser.Repr{}),
                     .default_variant_idx = 0,
                     .size = 8,
                     .@"align" = 8,
-                    .layout_state = .pending,
+                    .layout_state = .unpublished,
                 });
                 const tid = try ctx.internRaw(gpa, .enum_ty, eid, 0);
-                try ctx.item_to_type.put(gpa, item_id, tid);
+                ctx.item_to_type.putAssumeCapacityNoClobber(item_id, tid);
             },
             else => {},
         }
     }
+
+    // Generic instantiations append and populate their own rows during resolution.
+    const declared_structs = ctx.structs.len;
+    const declared_enums = ctx.enums.len;
+    try ctx.fields.ensureTotalCapacity(gpa, field_count);
+    try ctx.enum_variants.ensureTotalCapacity(gpa, variant_count);
 
     // Pass 2: Resolve type aliases.
     for (res.topo_order.items) |item_id| {
@@ -1031,14 +1071,14 @@ pub fn checkWorkspace(
             const target_node = ast.nodes.items(.rhs)[node];
             if (target_node != parser.null_node) {
                 const target_ty = try resolveTypeNode(gpa, ws, res, &ctx, fi, target_node, TY_ERROR);
-                try ctx.type_aliases.put(gpa, names[item_id], target_ty);
-                try ctx.item_to_type.put(gpa, item_id, target_ty);
+                ctx.type_aliases.putAssumeCapacity(names[item_id], target_ty);
+                ctx.item_to_type.putAssumeCapacityNoClobber(item_id, target_ty);
             }
         }
     }
 
     // Pass 3: Resolve struct fields & compute exact layouts.
-    for (0..ctx.structs.len) |sid_usize| {
+    for (0..declared_structs) |sid_usize| {
         const sid: StructId = @intCast(sid_usize);
         const item_id = ctx.structs.items(.item_id)[sid];
         const fi = file_ids[item_id];
@@ -1053,8 +1093,9 @@ pub fn checkWorkspace(
         const field_nodes = ast.extra_data.items[span_s..span_e];
 
         const f_start: u32 = @intCast(ctx.fields.len);
+        try ctx.fields.resize(gpa, ctx.fields.len + field_nodes.len);
         var is_tuple = false;
-        for (field_nodes) |fn_node| {
+        for (field_nodes, f_start..) |fn_node, field_idx| {
             const f_lhs = ast.nodes.items(.lhs)[fn_node];
             const f_rhs = ast.nodes.items(.rhs)[fn_node];
             const f_name: SymId = if (f_lhs == parser.null_node) blk: {
@@ -1062,7 +1103,7 @@ pub fn checkWorkspace(
                 break :blk .empty;
             } else try ws.interner.intern(gpa, resolve.tokText(src, lexed, f_lhs));
             const f_ty = try resolveTypeNode(gpa, ws, res, &ctx, fi, f_rhs, self_ty);
-            try ctx.fields.append(gpa, .{
+            ctx.fields.set(field_idx, .{
                 .name = f_name,
                 .ty = f_ty,
                 .offset = 0,
@@ -1076,7 +1117,7 @@ pub fn checkWorkspace(
     }
 
     // Pass 3b: Resolve enum variant names, discriminants, payload types, and layouts.
-    for (0..ctx.enums.len) |eid_usize| {
+    for (0..declared_enums) |eid_usize| {
         const eid: EnumId = @intCast(eid_usize);
         const item_id = ctx.enums.items(.item_id)[eid];
         const fi = file_ids[item_id];
@@ -1090,7 +1131,9 @@ pub fn checkWorkspace(
         const span_e = ast.nodes.items(.rhs)[node];
         const var_nodes = ast.extra_data.items[span_s..span_e];
 
+        // Reserve contiguous rows before resolving payloads can instantiate nested enums.
         const v_start: u32 = @intCast(ctx.enum_variants.len);
+        try ctx.enum_variants.resize(gpa, ctx.enum_variants.len + var_nodes.len);
         var next_discr: u64 = 0;
         for (var_nodes, 0..) |vnode, v_rel_idx| {
             const vtok = ast.nodes.items(.main_tok)[vnode];
@@ -1109,16 +1152,18 @@ pub fn checkWorkspace(
             const p_start: u32 = @intCast(ctx.enum_payload_tys.items.len);
             const p_nodes = ast.enumVariantPayloads(vnode);
             const f_names_opt = ast.enumVariantFieldNames(vnode);
+            try ctx.enum_payload_tys.resize(gpa, p_start + p_nodes.len);
+            try ctx.enum_payload_field_names.resize(gpa, p_start + p_nodes.len);
             for (p_nodes, 0..) |ptn, pidx| {
                 const pty = try resolveTypeNode(gpa, ws, res, &ctx, fi, ptn, self_ty);
-                try ctx.enum_payload_tys.append(gpa, pty);
+                ctx.enum_payload_tys.items[p_start + pidx] = pty;
                 const fn_sym: SymId = if (f_names_opt) |fns|
                     if (pidx < fns.len) try ws.interner.intern(gpa, resolve.tokText(src, lexed, fns[pidx])) else .empty
                 else
                     .empty;
-                try ctx.enum_payload_field_names.append(gpa, fn_sym);
+                ctx.enum_payload_field_names.items[p_start + pidx] = fn_sym;
             }
-            try ctx.enum_variants.append(gpa, .{
+            ctx.enum_variants.set(v_start + v_rel_idx, .{
                 .name = vname,
                 .discr = next_discr,
                 .payload_start = p_start,
@@ -1129,16 +1174,19 @@ pub fn checkWorkspace(
         }
         ctx.enums.items(.variant_start)[eid] = v_start;
         ctx.enums.items(.variant_count)[eid] = @intCast(var_nodes.len);
+        ctx.enums.items(.layout_state)[eid] = .pending;
     }
 
-    for (0..ctx.enums.len) |eid_usize| {
+    for (0..declared_enums) |eid_usize| {
+        if (ctx.enums.items(.layout_state)[eid_usize] == .done) continue;
         const item_id = ctx.enums.items(.item_id)[eid_usize];
         if (ctx.item_to_type.get(item_id)) |tid| {
             _ = ctx.layoutOf(tid);
         }
     }
 
-    for (0..ctx.structs.len) |sid_usize| {
+    for (0..declared_structs) |sid_usize| {
+        if (ctx.structs.items(.layout_state)[sid_usize] == .done) continue;
         const item_id = ctx.structs.items(.item_id)[sid_usize];
         if (ctx.item_to_type.get(item_id)) |tid| {
             _ = ctx.layoutOf(tid);
@@ -1167,11 +1215,13 @@ pub fn checkWorkspace(
                 TY_ERROR;
             subst = .{ .self_ty = ty, .self_owner_sym = ctx.structNameSym(ty) orelse .empty };
         }
+        subst.scope = res.items.items(.scope)[item_id];
         const self_ty = subst.self_ty;
 
         const finfo = ast.fnInfo(node);
         const p_start: u32 = @intCast(ctx.fn_params.items.len);
 
+        try ctx.fn_params.ensureUnusedCapacity(gpa, finfo.params.len);
         for (finfo.params) |pnode| {
             const p_tok = ast.nodes.items(.main_tok)[pnode];
             const p_lhs = ast.nodes.items(.lhs)[pnode];
@@ -1199,7 +1249,7 @@ pub fn checkWorkspace(
                     try ctx.internRef(gpa, self_ty, is_mut)
                 else
                     self_ty;
-                try ctx.fn_params.append(gpa, .{
+                ctx.fn_params.appendAssumeCapacity(.{
                     .name = self_sym,
                     .ty = p_ty,
                     .is_self = true,
@@ -1216,7 +1266,7 @@ pub fn checkWorkspace(
                     try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, p_rhs, &subst)
                 else
                     try ctx.freshVar(gpa);
-                try ctx.fn_params.append(gpa, .{
+                ctx.fn_params.appendAssumeCapacity(.{
                     .name = pname,
                     .ty = p_ty,
                     .is_self = false,
@@ -1231,13 +1281,13 @@ pub fn checkWorkspace(
         else
             TY_VOID;
 
-        try ctx.fn_sigs.put(gpa, item_id, .{
+        ctx.fn_sigs.rows[item_id] = .{
             .item_id = item_id,
             .param_start = p_start,
             .param_len = @intCast(ctx.fn_params.items.len - p_start),
             .ret_ty = ret_ty,
             .owner_type_id = self_ty,
-        });
+        };
     }
 
     return ctx;
@@ -1499,7 +1549,20 @@ pub fn resolveTypePathTokens(
     // intact when this span ends inside the generic list.
     const args_end = if (angle == 0) end_tok - 1 else end_tok;
     const htok = head_tok orelse return TY_ERROR;
-    const name = resolve.tokText(src, lexed, htok);
+    var name = resolve.tokText(src, lexed, htok);
+    var known_sym: ?SymId = null;
+    if (res.builtin_aliases.count() != 0 and htok == start_tok) {
+        if (ws.interner.lookup(name)) |sym| {
+            known_sym = sym;
+            const scope = subst.scope orelse res.file_scopes.items[file_id];
+            if (subst.lookup(sym) == null) {
+                if (res.lookupBuiltinAlias(scope, sym)) |original| {
+                    known_sym = original;
+                    name = ws.interner.get(original);
+                }
+            }
+        }
+    }
 
     // The signature supplies an input hint. Lowering specializes the implicit
     // type parameter using the actual argument, including any reference.
@@ -1537,7 +1600,7 @@ pub fn resolveTypePathTokens(
     if (std.mem.eql(u8, name, "f64")) return TY_F64;
     if (std.mem.eql(u8, name, "char")) return TY_U32;
     if (std.mem.eql(u8, name, "str") or std.mem.eql(u8, name, "Path") or std.mem.eql(u8, name, "OsStr")) return TY_STR;
-    if (std.mem.eql(u8, name, "PathBuf") or std.mem.eql(u8, name, "OsString")) return ctx.internString(gpa);
+    if (std.mem.eql(u8, name, "PathBuf") or std.mem.eql(u8, name, "OsString")) return ctx.internOwnedBuffer(gpa, try ws.interner.intern(gpa, name));
     if (std.mem.eql(u8, name, "ReadDir")) return ctx.internReadDir(gpa);
     if (std.mem.eql(u8, name, "DirEntry")) return ctx.internDirEntry(gpa);
     if (std.mem.eql(u8, name, "Metadata") or std.mem.eql(u8, name, "FileType")) return ctx.internMetadata(gpa);
@@ -1547,6 +1610,13 @@ pub fn resolveTypePathTokens(
             return resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
         }
         return TY_ERROR;
+    }
+
+    if (std.mem.eql(u8, name, "BStr")) return ctx.internSlice(gpa, TY_U8);
+    if (std.mem.eql(u8, name, "Cell")) {
+        const go = gen_open orelse return TY_ERROR;
+        const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+        return ctx.internCell(gpa, inner);
     }
 
     if (std.mem.eql(u8, name, "Vec")) {
@@ -1621,9 +1691,25 @@ pub fn resolveTypePathTokens(
         return ctx.internOption(gpa, inner);
     }
 
-    const sym = try ws.interner.intern(gpa, name);
+    const sym = known_sym orelse try ws.interner.intern(gpa, name);
     if (subst.lookup(sym)) |sub_ty| return sub_ty;
     if (ctx.type_aliases.get(sym)) |alias_ty| return alias_ty;
+    if (htok == start_tok + 2 and tok_tags[start_tok + 1] == .colon_colon) {
+        if (ws.interner.lookup(resolve.tokText(src, lexed, start_tok))) |module| {
+            if (res.lookupInScope(res.file_scopes.items[file_id], module)) |mod_item| {
+                if (res.mod_scopes.get(mod_item)) |scope| {
+                    if (res.lookupInScope(scope, sym)) |item| {
+                        if (ctx.item_to_type.get(item)) |tid| {
+                            if (gen_open) |go| {
+                                if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, item, file_id, go + 1, args_end, subst)) |inst| return inst;
+                            }
+                            return tid;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (res.lookupType(sym)) |item_id| {
         if (gen_open) |go| {
             const limit = args_end;
@@ -1826,8 +1912,9 @@ pub fn instantiateGenericTypeFromTokens(
         const span_e = def_ast.nodes.items(.rhs)[def_node];
         const field_nodes = def_ast.extra_data.items[span_s..span_e];
         const f_start: u32 = @intCast(ctx.fields.len);
+        try ctx.fields.resize(gpa, ctx.fields.len + field_nodes.len);
         var is_tuple = false;
-        for (field_nodes) |fn_node| {
+        for (field_nodes, f_start..) |fn_node, field_idx| {
             const f_lhs = def_ast.nodes.items(.lhs)[fn_node];
             const f_rhs = def_ast.nodes.items(.rhs)[fn_node];
             const f_name: SymId = if (f_lhs == parser.null_node) blk: {
@@ -1835,7 +1922,7 @@ pub fn instantiateGenericTypeFromTokens(
                 break :blk .empty;
             } else try ws.interner.intern(gpa, resolve.tokText(def_src, def_lexed, f_lhs));
             const f_ty = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, def_fi, f_rhs, &item_subst);
-            try ctx.fields.append(gpa, .{
+            ctx.fields.set(field_idx, .{
                 .name = f_name,
                 .ty = f_ty,
                 .offset = 0,
@@ -1857,13 +1944,13 @@ pub fn instantiateGenericTypeFromTokens(
             .item_id = item_id,
             .name = res.items.items(.name)[item_id],
             .variant_start = 0,
-            .variant_count = @intCast(var_nodes.len),
+            .variant_count = 0,
             .has_payload = false,
             .unit_ty = unitEnumType(def_ast.reprs.get(def_node) orelse parser.Repr{}),
             .default_variant_idx = 0,
             .size = 8,
             .@"align" = 8,
-            .layout_state = .pending,
+            .layout_state = .unpublished,
             .subst = item_subst,
         });
         const tid = try ctx.internRaw(gpa, .enum_ty, eid, 0);
@@ -1871,7 +1958,9 @@ pub fn instantiateGenericTypeFromTokens(
         item_subst.self_ty = tid;
         ctx.enums.items(.subst)[eid] = item_subst;
 
+        // Reserve contiguous rows before resolving payloads can instantiate nested enums.
         const v_start: u32 = @intCast(ctx.enum_variants.len);
+        try ctx.enum_variants.resize(gpa, ctx.enum_variants.len + var_nodes.len);
         var next_discr: u64 = 0;
         for (var_nodes, 0..) |vnode, v_rel_idx| {
             const vtok = def_ast.nodes.items(.main_tok)[vnode];
@@ -1886,16 +1975,18 @@ pub fn instantiateGenericTypeFromTokens(
             const p_start: u32 = @intCast(ctx.enum_payload_tys.items.len);
             const p_nodes = def_ast.enumVariantPayloads(vnode);
             const f_names_opt = def_ast.enumVariantFieldNames(vnode);
+            try ctx.enum_payload_tys.resize(gpa, p_start + p_nodes.len);
+            try ctx.enum_payload_field_names.resize(gpa, p_start + p_nodes.len);
             for (p_nodes, 0..) |ptn, pidx| {
                 const pty = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, def_fi, ptn, &item_subst);
-                try ctx.enum_payload_tys.append(gpa, pty);
+                ctx.enum_payload_tys.items[p_start + pidx] = pty;
                 const fn_sym: SymId = if (f_names_opt) |fns|
                     if (pidx < fns.len) try ws.interner.intern(gpa, resolve.tokText(def_src, def_lexed, fns[pidx])) else .empty
                 else
                     .empty;
-                try ctx.enum_payload_field_names.append(gpa, fn_sym);
+                ctx.enum_payload_field_names.items[p_start + pidx] = fn_sym;
             }
-            try ctx.enum_variants.append(gpa, .{
+            ctx.enum_variants.set(v_start + v_rel_idx, .{
                 .name = vname,
                 .discr = next_discr,
                 .payload_start = p_start,
@@ -1906,6 +1997,7 @@ pub fn instantiateGenericTypeFromTokens(
         }
         ctx.enums.items(.variant_start)[eid] = v_start;
         ctx.enums.items(.variant_count)[eid] = @intCast(var_nodes.len);
+        ctx.enums.items(.layout_state)[eid] = .pending;
         _ = ctx.layoutOf(tid);
         return tid;
     }
@@ -2069,5 +2161,29 @@ pub fn extractPatNameSym(gpa: Allocator, ws: *workspace.Workspace, file_id: File
         },
         .pat_ref => return extractPatNameSym(gpa, ws, file_id, ast.nodes.items(.lhs)[pat_node]),
         else => return .empty,
+    }
+}
+
+test "generic field layout sees enum payload after publication" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\enum Payload { Empty, Value(u64) }
+        \\struct Wrapper<T> { value: T }
+        \\struct Container { inner: Wrapper<Payload> }
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+
+    const payload = ctx.item_to_type.get(res.lookupType(ws.interner.lookup("Payload").?).?).?;
+    const container = ctx.item_to_type.get(res.lookupType(ws.interner.lookup("Container").?).?).?;
+    const wrapper = ctx.lookupStructFieldByIndex(container, 0).?.ty;
+    try std.testing.expectEqual(payload, ctx.lookupStructFieldByIndex(wrapper, 0).?.ty);
+    for ([_]TypeId{ payload, wrapper, container }) |ty| {
+        try std.testing.expectEqual(16, ctx.layoutOf(ty).size);
+        try std.testing.expectEqual(8, ctx.layoutOf(ty).@"align");
     }
 }

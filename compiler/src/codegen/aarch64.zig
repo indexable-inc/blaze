@@ -388,12 +388,14 @@ pub const CompiledModule = struct {
     code_words: u32 = 0,
     /// Byte offset of each function in the flat image (always 4-byte aligned).
     fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
+    fn_frame_sizes: std.ArrayListUnmanaged(u16) = .empty,
     /// Patch sites for `.global_addr` (4 reserved instruction words each).
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
 
     pub fn deinit(self: *CompiledModule, allocator: Allocator) void {
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
+        self.fn_frame_sizes.deinit(allocator);
         self.global_patches.deinit(allocator);
     }
 
@@ -469,6 +471,7 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
     errdefer out.deinit(allocator);
 
     try out.fn_byte_offsets.ensureTotalCapacity(allocator, module.functions.items.len);
+    try out.fn_frame_sizes.ensureTotalCapacity(allocator, module.functions.items.len);
 
     var scratch_arena = std.heap.ArenaAllocator.init(allocator);
     defer scratch_arena.deinit();
@@ -481,7 +484,8 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
     for (module.functions.items) |*func| {
         const start_word: u32 = @intCast(out.words.items.len);
         out.fn_byte_offsets.appendAssumeCapacity(start_word * 4);
-        try compileFunction(allocator, scratch, func, mode, &out.words, &call_patches, &fn_addr_patches, &rodata_patches, &out.global_patches);
+        const frame = try compileFunction(allocator, scratch, func, mode, &out.words, &call_patches, &fn_addr_patches, &rodata_patches, &out.global_patches);
+        out.fn_frame_sizes.appendAssumeCapacity(frame);
     }
 
     out.code_words = @intCast(out.words.items.len);
@@ -544,10 +548,10 @@ fn compileFunction(
     fn_addr_patches: *std.ArrayListUnmanaged(FnAddrPatch),
     rodata_patches: *std.ArrayListUnmanaged(RodataPatch),
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
-) CodegenError!void {
+) CodegenError!u16 {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
-    if (n_insts == 0 or n_blocks == 0) return;
+    if (n_insts == 0 or n_blocks == 0) return 0;
 
     const ops = func.insts.items(.op);
     const lhss = func.insts.items(.lhs);
@@ -848,7 +852,7 @@ fn compileFunction(
         alignUp(raw_frame_size, 4096)
     else
         raw_frame_size;
-    if (frame_size > 65536) return error.FrameTooLarge;
+    if (frame_size > std.math.maxInt(u16)) return error.FrameTooLarge;
 
     // Finalize concrete SP-relative offsets for stack objects & spills.
     for (stack_obj_rel.items) |obj| {
@@ -1442,6 +1446,7 @@ fn compileFunction(
             },
         }
     }
+    return @intCast(frame_size);
 }
 
 // ============================================================================

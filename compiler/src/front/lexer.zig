@@ -197,11 +197,19 @@ pub const LexResult = struct {
 /// Lexes Rust source bytes into a flat L1-resident `std.MultiArrayList(Token)`.
 /// Always appends a terminating `.eof` token at `src.len`.
 pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!LexResult {
+    return lexImpl(true, gpa, src);
+}
+
+fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error!LexResult {
     var tokens: TokenList = .{};
     errdefer tokens.deinit(gpa);
 
-    // Rust code averages ~5.5 bytes per token; pre-allocating src.len/4 + 16 avoids reallocs.
-    try tokens.ensureTotalCapacity(gpa, src.len / 4 + 16);
+    try tokens.ensureTotalCapacity(gpa, src.len / 4 + 32);
+    var cap = tokens.capacity;
+    var tags_ptr = tokens.items(.tag).ptr;
+    var starts_ptr = tokens.items(.start).ptr;
+    var lens_ptr = tokens.items(.len).ptr;
+    var count: usize = 0;
 
     var i: usize = 0;
     const n = src.len;
@@ -218,387 +226,391 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!LexResult {
         var k = i + 2;
         while (k < n and (src[k] == ' ' or src[k] == '\t' or src[k] == '\r')) : (k += 1) {}
         if (k >= n or src[k] != '[') {
-            while (i < n and src[i] != '\n') : (i += 1) {}
+            i = scanRun(fast, .comment, src, i);
         }
     }
 
-    while (i < n) {
-        const c = src[i];
-
-        // Fast-path whitespace skipping.
-        if (c <= ' ') {
-            if (c == ' ' or c == '\n' or c == '\r' or c == '\t' or c == 0x0B or c == 0x0C) {
-                i += 1;
-                if (i < n and src[i] <= ' ') i = scanRun(.space, src, i + 1);
-                continue;
-            }
-        }
-
+    while (true) {
         const start = i;
+        const token_tag: TokenTag = token: {
+            if (i == n) break :token .eof;
+            const c = src[i];
 
-        // Comments (`//`, `/* ... */` with nesting) vs `/` and `/=`.
-        if (c == '/') {
-            if (i + 1 < n) {
-                const next = src[i + 1];
-                if (next == '/') {
-                    if (i + 2 < n and (src[i + 2] == '/' or src[i + 2] == '!')) {
-                        doc_comment_count += 1;
-                    }
-                    i += 2;
-                    i = scanRun(.comment, src, i);
-                    if (i < n) i += 1;
+            // Fast-path whitespace skipping.
+            if (c <= ' ') {
+                if (c == ' ' or c == '\n' or c == '\r' or c == '\t' or c == 0x0B or c == 0x0C) {
+                    i += 1;
+                    if (i < n and src[i] <= ' ') i = scanRun(fast, .space, src, i + 1);
                     continue;
-                } else if (next == '*') {
-                    if (i + 2 < n and (src[i + 2] == '*' or src[i + 2] == '!')) {
-                        doc_comment_count += 1;
+                }
+            }
+
+            // Comments (`//`, `/* ... */` with nesting) vs `/` and `/=`.
+            if (c == '/') {
+                if (i + 1 < n) {
+                    const next = src[i + 1];
+                    if (next == '/') {
+                        if (i + 2 < n and (src[i + 2] == '/' or src[i + 2] == '!')) {
+                            doc_comment_count += 1;
+                        }
+                        i += 2;
+                        i = scanRun(fast, .comment, src, i);
+                        if (i < n) i += 1;
+                        continue;
+                    } else if (next == '*') {
+                        if (i + 2 < n and (src[i + 2] == '*' or src[i + 2] == '!')) {
+                            doc_comment_count += 1;
+                        }
+                        i += 2;
+                        var depth: u32 = 1;
+                        while (i < n and depth > 0) {
+                            i = scanRun(fast, .block, src, i);
+                            if (i == n) break;
+                            if (i + 1 < n and src[i] == '/' and src[i + 1] == '*') {
+                                depth += 1;
+                                i += 2;
+                            } else if (i + 1 < n and src[i] == '*' and src[i + 1] == '/') {
+                                depth -= 1;
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    } else if (next == '=') {
+                        i += 2;
+                        break :token .slash_eq;
                     }
-                    i += 2;
-                    var depth: u32 = 1;
-                    while (i < n and depth > 0) {
-                        if (i + 1 < n and src[i] == '/' and src[i + 1] == '*') {
-                            depth += 1;
-                            i += 2;
-                        } else if (i + 1 < n and src[i] == '*' and src[i + 1] == '/') {
-                            depth -= 1;
-                            i += 2;
+                }
+                i += 1;
+                break :token .slash;
+            }
+
+            // Identifiers, keywords, raw idents (`r#ident`), raw/byte/C strings (`r#"..."#`, `b"..."`, `br#"..."#`, `c"..."`, `cr#"..."#`, `b'a'`).
+            if (isIdentStartAscii(c)) {
+                // Check raw/byte/C literal prefixes before falling back to identifier.
+                if (c == 'r') {
+                    if (i + 1 < n and src[i + 1] == '"') {
+                        i = scanRawString(fast, src, i + 1, 0);
+                        break :token .raw_str_lit;
+                    } else if (i + 1 < n and src[i + 1] == '#') {
+                        // Could be raw string `r#"..."#` OR raw identifier `r#ident`.
+                        var hashes: usize = 0;
+                        var k = i + 1;
+                        while (k < n and src[k] == '#') : (k += 1) hashes += 1;
+                        if (k < n and src[k] == '"') {
+                            i = scanRawString(fast, src, k, hashes);
+                            break :token .raw_str_lit;
+                        } else if (hashes == 1 and k < n and isIdentStartByte(src[k])) {
+                            i = scanIdentTail(fast, src, k);
+                            break :token .raw_ident;
+                        }
+                    }
+                } else if (c == 'b') {
+                    if (i + 1 < n) {
+                        const next = src[i + 1];
+                        if (next == '"') {
+                            i = scanQuotedString(fast, src, i + 2);
+                            break :token .byte_str_lit;
+                        } else if (next == '\'') {
+                            i = scanCharLit(src, i + 2);
+                            break :token .byte_lit;
+                        } else if (next == 'r') {
+                            var hashes: usize = 0;
+                            var k = i + 2;
+                            while (k < n and src[k] == '#') : (k += 1) hashes += 1;
+                            if (k < n and src[k] == '"') {
+                                i = scanRawString(fast, src, k, hashes);
+                                break :token .raw_byte_str_lit;
+                            }
+                        }
+                    }
+                } else if (c == 'c') {
+                    if (i + 1 < n) {
+                        const next = src[i + 1];
+                        if (next == '"') {
+                            i = scanQuotedString(fast, src, i + 2);
+                            break :token .c_str_lit;
+                        } else if (next == 'r') {
+                            var hashes: usize = 0;
+                            var k = i + 2;
+                            while (k < n and src[k] == '#') : (k += 1) hashes += 1;
+                            if (k < n and src[k] == '"') {
+                                i = scanRawString(fast, src, k, hashes);
+                                break :token .raw_c_str_lit;
+                            }
+                        }
+                    }
+                }
+
+                i = scanIdentTail(fast, src, i + 1);
+                const word = src[start..i];
+                const tag = classifyKeyword(word);
+                break :token tag;
+            }
+
+            // Numeric literals (decimal, 0x, 0o, 0b, float, exponent, suffixes).
+            if (c >= '0' and c <= '9') {
+                const res = scanNumber(fast, src, i);
+                i = res.end;
+                break :token res.tag;
+            }
+
+            // Quoted string literal `"..."`.
+            if (c == '"') {
+                i = scanQuotedString(fast, src, i + 1);
+                break :token .str_lit;
+            }
+
+            // Char literal `'a'`, `'\n'`, `'\u{...}'` vs Lifetime `'a`, `'static`, `'_`.
+            if (c == '\'') {
+                const res = scanTick(fast, src, i);
+                i = res.end;
+                break :token res.tag;
+            }
+
+            // Punctuation & operators.
+            switch (c) {
+                '(' => {
+                    i += 1;
+                    break :token .l_paren;
+                },
+                ')' => {
+                    i += 1;
+                    break :token .r_paren;
+                },
+                '[' => {
+                    i += 1;
+                    break :token .l_bracket;
+                },
+                ']' => {
+                    i += 1;
+                    break :token .r_bracket;
+                },
+                '{' => {
+                    i += 1;
+                    break :token .l_brace;
+                },
+                '}' => {
+                    i += 1;
+                    break :token .r_brace;
+                },
+                ',' => {
+                    i += 1;
+                    break :token .comma;
+                },
+                ';' => {
+                    i += 1;
+                    break :token .semi;
+                },
+                '#' => {
+                    i += 1;
+                    break :token .pound;
+                },
+                '$' => {
+                    i += 1;
+                    break :token .dollar;
+                },
+                '?' => {
+                    i += 1;
+                    break :token .question;
+                },
+                '@' => {
+                    i += 1;
+                    break :token .at;
+                },
+                '~' => {
+                    i += 1;
+                    break :token .tilde;
+                },
+                ':' => {
+                    if (i + 1 < n and src[i + 1] == ':') {
+                        i += 2;
+                        break :token .colon_colon;
+                    } else {
+                        i += 1;
+                        break :token .colon;
+                    }
+                },
+                '.' => {
+                    if (i + 1 < n and src[i + 1] == '.') {
+                        if (i + 2 < n and src[i + 2] == '=') {
+                            i += 3;
+                            break :token .dot_dot_eq;
+                        } else if (i + 2 < n and src[i + 2] == '.') {
+                            i += 3;
+                            break :token .dot_dot_dot;
                         } else {
-                            i += 1;
+                            i += 2;
+                            break :token .dot_dot;
                         }
+                    } else {
+                        i += 1;
+                        break :token .dot;
                     }
-                    continue;
-                } else if (next == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .slash_eq, .start = @intCast(start), .len = 2 });
-                    continue;
-                }
-            }
-            i += 1;
-            try tokens.append(gpa, .{ .tag = .slash, .start = @intCast(start), .len = 1 });
-            continue;
-        }
-
-        // Identifiers, keywords, raw idents (`r#ident`), raw/byte/C strings (`r#"..."#`, `b"..."`, `br#"..."#`, `c"..."`, `cr#"..."#`, `b'a'`).
-        if (isIdentStartAscii(c)) {
-            // Check raw/byte/C literal prefixes before falling back to identifier.
-            if (c == 'r') {
-                if (i + 1 < n and src[i + 1] == '"') {
-                    i = scanRawString(src, i + 1, 0);
-                    try tokens.append(gpa, .{ .tag = .raw_str_lit, .start = @intCast(start), .len = @intCast(i - start) });
-                    continue;
-                } else if (i + 1 < n and src[i + 1] == '#') {
-                    // Could be raw string `r#"..."#` OR raw identifier `r#ident`.
-                    var hashes: usize = 0;
-                    var k = i + 1;
-                    while (k < n and src[k] == '#') : (k += 1) hashes += 1;
-                    if (k < n and src[k] == '"') {
-                        i = scanRawString(src, k, hashes);
-                        try tokens.append(gpa, .{ .tag = .raw_str_lit, .start = @intCast(start), .len = @intCast(i - start) });
-                        continue;
-                    } else if (hashes == 1 and k < n and isIdentStartByte(src[k])) {
-                        i = scanIdentTail(src, k);
-                        try tokens.append(gpa, .{ .tag = .raw_ident, .start = @intCast(start), .len = @intCast(i - start) });
-                        continue;
+                },
+                '=' => {
+                    if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .eq_eq;
+                    } else if (i + 1 < n and src[i + 1] == '>') {
+                        i += 2;
+                        break :token .fat_arrow;
+                    } else {
+                        i += 1;
+                        break :token .eq;
                     }
-                }
-            } else if (c == 'b') {
-                if (i + 1 < n) {
-                    const next = src[i + 1];
-                    if (next == '"') {
-                        i = scanQuotedString(src, i + 2);
-                        try tokens.append(gpa, .{ .tag = .byte_str_lit, .start = @intCast(start), .len = @intCast(i - start) });
-                        continue;
-                    } else if (next == '\'') {
-                        i = scanCharLit(src, i + 2);
-                        try tokens.append(gpa, .{ .tag = .byte_lit, .start = @intCast(start), .len = @intCast(i - start) });
-                        continue;
-                    } else if (next == 'r') {
-                        var hashes: usize = 0;
-                        var k = i + 2;
-                        while (k < n and src[k] == '#') : (k += 1) hashes += 1;
-                        if (k < n and src[k] == '"') {
-                            i = scanRawString(src, k, hashes);
-                            try tokens.append(gpa, .{ .tag = .raw_byte_str_lit, .start = @intCast(start), .len = @intCast(i - start) });
+                },
+                '!' => {
+                    if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .bang_eq;
+                    } else {
+                        i += 1;
+                        break :token .bang;
+                    }
+                },
+                '<' => {
+                    if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .lt_eq;
+                    } else if (i + 1 < n and src[i + 1] == '<') {
+                        if (i + 2 < n and src[i + 2] == '=') {
+                            i += 3;
+                            break :token .shl_eq;
+                        } else {
+                            i += 2;
+                            break :token .shl;
+                        }
+                    } else {
+                        i += 1;
+                        break :token .lt;
+                    }
+                },
+                '>' => {
+                    if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .gt_eq;
+                    } else if (i + 1 < n and src[i + 1] == '>') {
+                        if (i + 2 < n and src[i + 2] == '=') {
+                            i += 3;
+                            break :token .shr_eq;
+                        } else {
+                            i += 2;
+                            break :token .shr;
+                        }
+                    } else {
+                        i += 1;
+                        break :token .gt;
+                    }
+                },
+                '+' => {
+                    if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .plus_eq;
+                    } else {
+                        i += 1;
+                        break :token .plus;
+                    }
+                },
+                '-' => {
+                    if (i + 1 < n and src[i + 1] == '>') {
+                        i += 2;
+                        break :token .arrow;
+                    } else if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .minus_eq;
+                    } else {
+                        i += 1;
+                        break :token .minus;
+                    }
+                },
+                '*' => {
+                    if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .star_eq;
+                    } else {
+                        i += 1;
+                        break :token .star;
+                    }
+                },
+                '%' => {
+                    if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .percent_eq;
+                    } else {
+                        i += 1;
+                        break :token .percent;
+                    }
+                },
+                '&' => {
+                    if (i + 1 < n and src[i + 1] == '&') {
+                        i += 2;
+                        break :token .amp_amp;
+                    } else if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .amp_eq;
+                    } else {
+                        i += 1;
+                        break :token .amp;
+                    }
+                },
+                '|' => {
+                    if (i + 1 < n and src[i + 1] == '|') {
+                        i += 2;
+                        break :token .pipe_pipe;
+                    } else if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .pipe_eq;
+                    } else {
+                        i += 1;
+                        break :token .pipe;
+                    }
+                },
+                '^' => {
+                    if (i + 1 < n and src[i + 1] == '=') {
+                        i += 2;
+                        break :token .caret_eq;
+                    } else {
+                        i += 1;
+                        break :token .caret;
+                    }
+                },
+                else => {
+                    // Non-ASCII UTF-8 identifier (or Unicode whitespace / symbol).
+                    if (c >= 0x80) {
+                        const cp_len = utf8SeqLen(c);
+                        if (isUnicodeWhitespace(src, i)) |ws_len| {
+                            i += ws_len;
                             continue;
                         }
+                        i = scanIdentTail(fast, src, @min(n, i + cp_len));
+                        break :token .ident;
+                    } else {
+                        i += 1;
+                        invalid_count += 1;
+                        break :token .invalid;
                     }
-                }
-            } else if (c == 'c') {
-                if (i + 1 < n) {
-                    const next = src[i + 1];
-                    if (next == '"') {
-                        i = scanQuotedString(src, i + 2);
-                        try tokens.append(gpa, .{ .tag = .c_str_lit, .start = @intCast(start), .len = @intCast(i - start) });
-                        continue;
-                    } else if (next == 'r') {
-                        var hashes: usize = 0;
-                        var k = i + 2;
-                        while (k < n and src[k] == '#') : (k += 1) hashes += 1;
-                        if (k < n and src[k] == '"') {
-                            i = scanRawString(src, k, hashes);
-                            try tokens.append(gpa, .{ .tag = .raw_c_str_lit, .start = @intCast(start), .len = @intCast(i - start) });
-                            continue;
-                        }
-                    }
-                }
+                },
             }
+        };
 
-            i = scanIdentTail(src, i + 1);
-            const word = src[start..i];
-            const tag = classifyKeyword(word);
-            try tokens.append(gpa, .{ .tag = tag, .start = @intCast(start), .len = @intCast(i - start) });
-            continue;
+        if (count == cap) {
+            // MultiArrayList copies only the published prefix when growing.
+            tokens.len = count;
+            try tokens.ensureTotalCapacity(gpa, cap * 2);
+            cap = tokens.capacity;
+            tags_ptr = tokens.items(.tag).ptr;
+            starts_ptr = tokens.items(.start).ptr;
+            lens_ptr = tokens.items(.len).ptr;
         }
-
-        // Numeric literals (decimal, 0x, 0o, 0b, float, exponent, suffixes).
-        if (c >= '0' and c <= '9') {
-            const res = scanNumber(src, i);
-            i = res.end;
-            try tokens.append(gpa, .{ .tag = res.tag, .start = @intCast(start), .len = @intCast(i - start) });
-            continue;
-        }
-
-        // Quoted string literal `"..."`.
-        if (c == '"') {
-            i = scanQuotedString(src, i + 1);
-            try tokens.append(gpa, .{ .tag = .str_lit, .start = @intCast(start), .len = @intCast(i - start) });
-            continue;
-        }
-
-        // Char literal `'a'`, `'\n'`, `'\u{...}'` vs Lifetime `'a`, `'static`, `'_`.
-        if (c == '\'') {
-            const res = scanTick(src, i);
-            i = res.end;
-            try tokens.append(gpa, .{ .tag = res.tag, .start = @intCast(start), .len = @intCast(i - start) });
-            continue;
-        }
-
-        // Punctuation & operators.
-        switch (c) {
-            '(' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .l_paren, .start = @intCast(start), .len = 1 });
-            },
-            ')' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .r_paren, .start = @intCast(start), .len = 1 });
-            },
-            '[' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .l_bracket, .start = @intCast(start), .len = 1 });
-            },
-            ']' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .r_bracket, .start = @intCast(start), .len = 1 });
-            },
-            '{' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .l_brace, .start = @intCast(start), .len = 1 });
-            },
-            '}' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .r_brace, .start = @intCast(start), .len = 1 });
-            },
-            ',' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .comma, .start = @intCast(start), .len = 1 });
-            },
-            ';' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .semi, .start = @intCast(start), .len = 1 });
-            },
-            '#' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .pound, .start = @intCast(start), .len = 1 });
-            },
-            '$' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .dollar, .start = @intCast(start), .len = 1 });
-            },
-            '?' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .question, .start = @intCast(start), .len = 1 });
-            },
-            '@' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .at, .start = @intCast(start), .len = 1 });
-            },
-            '~' => {
-                i += 1;
-                try tokens.append(gpa, .{ .tag = .tilde, .start = @intCast(start), .len = 1 });
-            },
-            ':' => {
-                if (i + 1 < n and src[i + 1] == ':') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .colon_colon, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .colon, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '.' => {
-                if (i + 1 < n and src[i + 1] == '.') {
-                    if (i + 2 < n and src[i + 2] == '=') {
-                        i += 3;
-                        try tokens.append(gpa, .{ .tag = .dot_dot_eq, .start = @intCast(start), .len = 3 });
-                    } else if (i + 2 < n and src[i + 2] == '.') {
-                        i += 3;
-                        try tokens.append(gpa, .{ .tag = .dot_dot_dot, .start = @intCast(start), .len = 3 });
-                    } else {
-                        i += 2;
-                        try tokens.append(gpa, .{ .tag = .dot_dot, .start = @intCast(start), .len = 2 });
-                    }
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .dot, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '=' => {
-                if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .eq_eq, .start = @intCast(start), .len = 2 });
-                } else if (i + 1 < n and src[i + 1] == '>') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .fat_arrow, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .eq, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '!' => {
-                if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .bang_eq, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .bang, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '<' => {
-                if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .lt_eq, .start = @intCast(start), .len = 2 });
-                } else if (i + 1 < n and src[i + 1] == '<') {
-                    if (i + 2 < n and src[i + 2] == '=') {
-                        i += 3;
-                        try tokens.append(gpa, .{ .tag = .shl_eq, .start = @intCast(start), .len = 3 });
-                    } else {
-                        i += 2;
-                        try tokens.append(gpa, .{ .tag = .shl, .start = @intCast(start), .len = 2 });
-                    }
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .lt, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '>' => {
-                if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .gt_eq, .start = @intCast(start), .len = 2 });
-                } else if (i + 1 < n and src[i + 1] == '>') {
-                    if (i + 2 < n and src[i + 2] == '=') {
-                        i += 3;
-                        try tokens.append(gpa, .{ .tag = .shr_eq, .start = @intCast(start), .len = 3 });
-                    } else {
-                        i += 2;
-                        try tokens.append(gpa, .{ .tag = .shr, .start = @intCast(start), .len = 2 });
-                    }
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .gt, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '+' => {
-                if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .plus_eq, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .plus, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '-' => {
-                if (i + 1 < n and src[i + 1] == '>') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .arrow, .start = @intCast(start), .len = 2 });
-                } else if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .minus_eq, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .minus, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '*' => {
-                if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .star_eq, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .star, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '%' => {
-                if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .percent_eq, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .percent, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '&' => {
-                if (i + 1 < n and src[i + 1] == '&') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .amp_amp, .start = @intCast(start), .len = 2 });
-                } else if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .amp_eq, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .amp, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '|' => {
-                if (i + 1 < n and src[i + 1] == '|') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .pipe_pipe, .start = @intCast(start), .len = 2 });
-                } else if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .pipe_eq, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .pipe, .start = @intCast(start), .len = 1 });
-                }
-            },
-            '^' => {
-                if (i + 1 < n and src[i + 1] == '=') {
-                    i += 2;
-                    try tokens.append(gpa, .{ .tag = .caret_eq, .start = @intCast(start), .len = 2 });
-                } else {
-                    i += 1;
-                    try tokens.append(gpa, .{ .tag = .caret, .start = @intCast(start), .len = 1 });
-                }
-            },
-            else => {
-                // Non-ASCII UTF-8 identifier (or Unicode whitespace / symbol).
-                if (c >= 0x80) {
-                    const cp_len = utf8SeqLen(c);
-                    if (isUnicodeWhitespace(src, i)) |ws_len| {
-                        i += ws_len;
-                        continue;
-                    }
-                    i = scanIdentTail(src, @min(n, i + cp_len));
-                    try tokens.append(gpa, .{ .tag = .ident, .start = @intCast(start), .len = @intCast(i - start) });
-                } else {
-                    i += 1;
-                    invalid_count += 1;
-                    try tokens.append(gpa, .{ .tag = .invalid, .start = @intCast(start), .len = 1 });
-                }
-            },
-        }
+        tags_ptr[count] = token_tag;
+        starts_ptr[count] = @intCast(start);
+        lens_ptr[count] = @intCast(i - start);
+        count += 1;
+        if (token_tag == .eof) break;
     }
-
-    try tokens.append(gpa, .{ .tag = .eof, .start = @intCast(n), .len = 0 });
+    tokens.len = count;
     return .{
         .tokens = tokens,
         .invalid_count = invalid_count,
@@ -641,30 +653,53 @@ fn isUnicodeWhitespace(src: []const u8, idx: usize) ?usize {
     return null;
 }
 
-const Run = enum { space, comment, decimal, ident };
-const Bytes = @Vector(16, u8);
+const Run = enum { space, comment, decimal, ident, hex, string, raw, block };
+const V = @Vector(16, u8);
+inline fn v(x: u8) V {
+    return @splat(x);
+}
+const Lanes = @Vector(16, bool);
+const little = @import("builtin").cpu.arch.endian() == .little;
+const Mask = if (little) u64 else u16;
 
-/// Select the earliest terminating lane with NEON UMINV, avoiding a movemask.
-inline fn prefixLength(comptime run: Run, bytes: Bytes) usize {
-    const lanes: Bytes = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
-    const full: Bytes = @splat(16);
-    const keep = switch (run) {
-        .space => bytes <= @as(Bytes, @splat(' ')),
-        .comment => bytes != @as(Bytes, @splat('\n')),
-        .decimal, .ident => blk: {
-            const digits = bytes -% @as(Bytes, @splat('0'));
-            const numeric = @select(u8, bytes == @as(Bytes, @splat('_')), @as(Bytes, @splat(0)), digits);
-            if (run == .decimal) break :blk numeric < @as(Bytes, @splat(10));
-            const letters = (bytes | @as(Bytes, @splat(32))) -% @as(Bytes, @splat('a'));
-            break :blk @select(u8, letters < @as(Bytes, @splat(26)), @as(Bytes, @splat(0)), numeric) < @as(Bytes, @splat(10));
-        },
-    };
-    return @reduce(.Min, @select(u8, keep, full, lanes));
+inline fn either(a: Lanes, b: Lanes) Lanes {
+    return @select(bool, a, @as(Lanes, @splat(true)), b);
 }
 
-inline fn scanRun(comptime run: Run, src: []const u8, start: usize) usize {
+// On little-endian NEON, SHRN packs two adjacent lane flags into each byte.
+inline fn vecMoveMask4(cond: Lanes) u64 {
+    const bytes = @select(u8, cond, v(0xff), v(0));
+    const words: @Vector(8, u16) = @bitCast(bytes);
+    const nibbles: @Vector(8, u8) = @truncate(words >> @as(@Vector(8, u4), @splat(4)));
+    return @bitCast(nibbles);
+}
+
+inline fn stops(comptime m: Run, b: V) Mask {
+    const digits = either((b -% v('0')) <= v(9), b == v('_'));
+    const letters = (b | v(32)) -% v('a');
+    const cond = switch (m) {
+        .space => b <= v(' '),
+        .ident => either(digits, letters <= v(25)),
+        .decimal => digits,
+        .hex => either(digits, letters <= v(5)),
+        .string => either(b == v('"'), b == v('\\')),
+        .raw => b == v('"'),
+        .comment => b == v('\n'),
+        .block => either(b == v('/'), b == v('*')),
+    };
+    const bits: Mask = if (comptime little) vecMoveMask4(cond) else @bitCast(cond);
+    return switch (m) {
+        .space, .ident, .decimal, .hex => ~bits,
+        .string, .raw, .comment, .block => bits,
+    };
+}
+inline fn prefixLength(comptime run: Run, bytes: V) usize {
+    return @ctz(stops(run, bytes)) >> (if (little) 2 else 0);
+}
+
+inline fn scanRun(comptime fast: bool, comptime run: Run, src: []const u8, start: usize) usize {
     var i = start;
-    while (src.len - i >= 16) : (i += 16) {
+    while (fast and src.len - i >= 16) : (i += 16) {
         const count = prefixLength(run, src[i..][0..16].*);
         if (count != 16) return i + count;
     }
@@ -675,43 +710,45 @@ inline fn scanRun(comptime run: Run, src: []const u8, start: usize) usize {
             .comment => c != '\n',
             .decimal => std.ascii.isDigit(c) or c == '_',
             .ident => isIdentContAscii(c),
+            .hex => isHexDigit(c) or c == '_',
+            .string => c != '"' and c != '\\',
+            .raw => c != '"',
+            .block => c != '/' and c != '*',
         };
         if (!keep) break;
     }
     return i;
 }
 
-fn scanIdentTail(src: []const u8, start: usize) usize {
+fn scanIdentTail(comptime fast: bool, src: []const u8, start: usize) usize {
     var i = start;
     while (i < src.len) {
-        if (isIdentContAscii(src[i])) i = scanRun(.ident, src, i + 1);
+        if (isIdentContAscii(src[i])) i = scanRun(fast, .ident, src, i + 1);
         if (i == src.len or src[i] < 0x80 or isUnicodeWhitespace(src, i) != null) break;
         i = @min(src.len, i + utf8SeqLen(src[i]));
     }
     return i;
 }
 
-fn scanQuotedString(src: []const u8, start: usize) usize {
+fn scanQuotedString(comptime fast: bool, src: []const u8, start: usize) usize {
     var i = start;
     const n = src.len;
     while (i < n) {
-        const c = src[i];
-        if (c == '"') return i + 1;
-        if (c == '\\') {
-            i = @min(n, i + 2);
-            continue;
-        }
-        i += 1;
+        i = scanRun(fast, .string, src, i);
+        if (i == n) break;
+        if (src[i] == '"') return i + 1;
+        i = @min(n, i + 2);
     }
     return n;
 }
 
 /// `quote_pos` points to the opening `"` of a raw string with `hashes` `#` chars.
-fn scanRawString(src: []const u8, quote_pos: usize, hashes: usize) usize {
+fn scanRawString(comptime fast: bool, src: []const u8, quote_pos: usize, hashes: usize) usize {
     var i = quote_pos + 1;
     const n = src.len;
     while (i < n) {
-        const next_quote = std.mem.indexOfScalarPos(u8, src, i, '"') orelse return n;
+        const next_quote = scanRun(fast, .raw, src, i);
+        if (next_quote == n) return n;
         var k = next_quote + 1;
         var matched: usize = 0;
         while (matched < hashes and k < n and src[k] == '#') {
@@ -743,7 +780,7 @@ fn scanCharLit(src: []const u8, start: usize) usize {
 const ScanOutcome = struct { tag: TokenTag, end: usize };
 
 /// Disambiguates char literals (`'a'`, `'\''`, `'\u{1F600}'`, `'🦀'`) from lifetimes (`'a`, `'static`, `'_`).
-fn scanTick(src: []const u8, tick_pos: usize) ScanOutcome {
+fn scanTick(comptime fast: bool, src: []const u8, tick_pos: usize) ScanOutcome {
     const n = src.len;
     const i = tick_pos + 1;
     if (i >= n) return .{ .tag = .invalid, .end = n };
@@ -756,7 +793,7 @@ fn scanTick(src: []const u8, tick_pos: usize) ScanOutcome {
 
     // Raw lifetime `'r#ident` (Rust 2021+).
     if (c == 'r' and i + 2 < n and src[i + 1] == '#' and isIdentStartByte(src[i + 2])) {
-        return .{ .tag = .lifetime, .end = scanIdentTail(src, i + 2) };
+        return .{ .tag = .lifetime, .end = scanIdentTail(fast, src, i + 2) };
     }
 
     // Check if a single UTF-8 scalar is immediately followed by closing `'`.
@@ -768,13 +805,13 @@ fn scanTick(src: []const u8, tick_pos: usize) ScanOutcome {
 
     // Lifetime `'ident` or `'_`.
     if (isIdentStartByte(c)) {
-        return .{ .tag = .lifetime, .end = scanIdentTail(src, after_cp) };
+        return .{ .tag = .lifetime, .end = scanIdentTail(fast, src, after_cp) };
     }
 
     return .{ .tag = .invalid, .end = i };
 }
 
-fn scanNumber(src: []const u8, start: usize) ScanOutcome {
+fn scanNumber(comptime fast: bool, src: []const u8, start: usize) ScanOutcome {
     const n = src.len;
     var i = start;
     var is_float = false;
@@ -783,23 +820,23 @@ fn scanNumber(src: []const u8, start: usize) ScanOutcome {
         const prefix = src[i + 1];
         if (prefix == 'x' or prefix == 'X') {
             i += 2;
-            while (i < n and (isHexDigit(src[i]) or src[i] == '_')) : (i += 1) {}
-            i = scanLiteralSuffix(src, i);
+            i = scanRun(fast, .hex, src, i);
+            i = scanLiteralSuffix(fast, src, i);
             return .{ .tag = .int_lit, .end = i };
         } else if (prefix == 'o' or prefix == 'O') {
             i += 2;
             while (i < n and ((src[i] >= '0' and src[i] <= '7') or src[i] == '_')) : (i += 1) {}
-            i = scanLiteralSuffix(src, i);
+            i = scanLiteralSuffix(fast, src, i);
             return .{ .tag = .int_lit, .end = i };
         } else if (prefix == 'b' or prefix == 'B') {
             i += 2;
             while (i < n and (src[i] == '0' or src[i] == '1' or src[i] == '_')) : (i += 1) {}
-            i = scanLiteralSuffix(src, i);
+            i = scanLiteralSuffix(fast, src, i);
             return .{ .tag = .int_lit, .end = i };
         }
     }
 
-    i = scanRun(.decimal, src, i);
+    i = scanRun(fast, .decimal, src, i);
 
     // Fractional part: `.` followed by neither `.` nor ident-start (keeps `0..10` and `0.abs()` as int!).
     if (i < n and src[i] == '.') {
@@ -808,7 +845,7 @@ fn scanNumber(src: []const u8, start: usize) ScanOutcome {
         if (!next_is_dot and !next_is_ident) {
             is_float = true;
             i += 1;
-            i = scanRun(.decimal, src, i);
+            i = scanRun(fast, .decimal, src, i);
         }
     }
 
@@ -819,13 +856,13 @@ fn scanNumber(src: []const u8, start: usize) ScanOutcome {
         if (k < n and ((src[k] >= '0' and src[k] <= '9') or src[k] == '_')) {
             is_float = true;
             i = k;
-            i = scanRun(.decimal, src, i);
+            i = scanRun(fast, .decimal, src, i);
         }
     }
 
     // Optional numeric type suffix (e.g. `u64`, `usize`, `i32`, `f64`).
     const suffix_start = i;
-    i = scanLiteralSuffix(src, i);
+    i = scanLiteralSuffix(fast, src, i);
     if (!is_float and i > suffix_start) {
         const suf = src[suffix_start..i];
         if (std.mem.eql(u8, suf, "f32") or std.mem.eql(u8, suf, "f64") or std.mem.eql(u8, suf, "f16") or std.mem.eql(u8, suf, "f128")) {
@@ -840,9 +877,9 @@ inline fn isHexDigit(c: u8) bool {
     return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
 }
 
-fn scanLiteralSuffix(src: []const u8, start: usize) usize {
+fn scanLiteralSuffix(comptime fast: bool, src: []const u8, start: usize) usize {
     if (start < src.len and isIdentStartAscii(src[start])) {
-        return scanIdentTail(src, start + 1);
+        return scanIdentTail(fast, src, start + 1);
     }
     return start;
 }
@@ -948,7 +985,7 @@ test "SIMD runs stop at the same byte as scalar scanning in every lane" {
         for (0..16) |lane| {
             for (0..256) |byte| {
                 src[lane] = @intCast(byte);
-                const expected: usize = if (scanRun(run, src[lane .. lane + 1], 0) == 1) 16 else lane;
+                const expected: usize = if (scanRun(false, run, src[lane .. lane + 1], 0) == 1) 16 else lane;
                 try std.testing.expectEqual(expected, prefixLength(run, src));
             }
             src[lane] = fill;
@@ -965,4 +1002,28 @@ test "lexer preserves counts and spans across vector boundaries" {
     try std.testing.expectEqualStrings("abc_0123456789abcdefπ", result.slice(src, 0));
     try std.testing.expectEqualStrings("1234567890_1234567", result.slice(src, 1));
     try std.testing.expectEqualSlices(TokenTag, &.{ .ident, .int_lit, .semi, .invalid, .eof }, result.tokens.items(.tag));
+}
+
+test "all token columns and counts match scalar scans through four vectors" {
+    const gpa = std.testing.allocator;
+    const spaces = @as([64]u8, @splat(' '));
+    const digits = @as([64]u8, @splat('9'));
+    const hex = @as([64]u8, @splat('F'));
+    for (0..65) |n| {
+        var buf: [2048]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "\xef\xbb\xbf#!{0s}\n#![attr]\n///{0s}\n//! doc\n/**{0s}/*nested*/ */ /*!doc*/" ++
+            " {1s}abc{0s}π\u{a0}0x{2s}_1u32 0o75 0b11 1{0s}.5e-2f32 4f64 " ++
+            "\"{0s}\\\"\" r##\"{0s}\"#\"## b\"a\" c\"a\" br#\"b\"# cr#\"c\"# " ++
+            "r#type 'x' 'static b'x' \x01" ++ "{3s}", .{ digits[0..n], spaces[0..n], hex[0..n], &@as([512]u8, @splat(';')) });
+        var expected = try lexImpl(false, gpa, src);
+        defer expected.deinit(gpa);
+        var actual = try lex(gpa, src);
+        defer actual.deinit(gpa);
+        try std.testing.expectEqual(expected.invalid_count, actual.invalid_count);
+        try std.testing.expectEqual(expected.doc_comment_count, actual.doc_comment_count);
+        inline for (.{ .tag, .start, .len }) |field| {
+            const column = expected.tokens.items(field);
+            try std.testing.expectEqualSlices(@TypeOf(column[0]), column, actual.tokens.items(field));
+        }
+    }
 }

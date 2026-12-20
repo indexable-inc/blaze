@@ -68,9 +68,9 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
     if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
     if (eq(cmd, "export")) return cmdExport(gpa, io, args, stdout);
     if (eq(cmd, "daemon")) return cmdDaemon(init, args, stdout);
-    if (eq(cmd, "check")) return cmdCheck(gpa, io, args, stdout);
-    if (eq(cmd, "build")) return cmdBuild(gpa, io, args, stdout);
-    if (eq(cmd, "run") or eq(cmd, "test")) return cmdRun(gpa, io, args, stdout, eq(cmd, "test"));
+    if (eq(cmd, "check")) return cmdCheck(init, args, stdout);
+    if (eq(cmd, "build")) return cmdBuild(init, args, stdout);
+    if (eq(cmd, "run") or eq(cmd, "test")) return cmdRun(init, args, stdout, eq(cmd, "test"));
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
         try printUsage(stdout);
         return 0;
@@ -90,7 +90,7 @@ fn printUsage(w: anytype) !void {
         \\
         \\  ValIds use b3: followed by 64 hex digits. Export requires --rs or --macho.
         \\  Build requires -o or --emit-ixtv. Both outputs may be requested together.
-        \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
         \\  blaze run [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats] [-- <args>...]
         \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [-o <out>] [--emit-ixtv <path.ixtv1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
@@ -260,13 +260,16 @@ inline fn elapsedMs(t0: Io.Clock.Timestamp, t1: Io.Clock.Timestamp) f64 {
     return @as(f64, @floatFromInt(ns)) / @as(f64, std.time.ns_per_ms);
 }
 
-fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
+fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var target: Target = .{};
     var jobs: u32 = 0;
     var show_stats = false;
     var include_tests = false;
+    var resolve_cargo_lock = false;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
     defer deps.deinit(gpa);
 
@@ -278,6 +281,8 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
 
         if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
+        } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
+            resolve_cargo_lock = true;
         } else if (std.mem.eql(u8, arg, "--test")) {
             include_tests = true;
         } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
@@ -307,6 +312,10 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
         .deps = deps.items,
         .jobs = jobs,
         .include_tests = include_tests,
+        .environ = init.minimal.environ,
+        .resolve_cargo_lock = resolve_cargo_lock,
+        .compute_content_hashes = false,
+        .dep_interface_only = resolve_cargo_lock,
     });
     defer ws.deinit(gpa);
     const t_lex_parse = Io.Clock.Timestamp.now(io, .boot);
@@ -336,6 +345,9 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
                 total_errors,
             },
         );
+        if (ws.dep_pack_hits != 0 or ws.dep_pack_misses != 0) {
+            try stdout.print("dep_packs={d}/{d}\n", .{ ws.dep_pack_hits, ws.dep_pack_misses });
+        }
     } else if (total_errors == 0) {
         try stdout.print(
             "ok ({d} files, {d} items, {d} fns, {d} errors)\n",
@@ -350,7 +362,9 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     return 0;
 }
 
-fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
+fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
     var filter: ?[]const u8 = null;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
@@ -414,6 +428,8 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
         .deps = deps.items,
         .jobs = jobs,
         .include_tests = include_tests,
+        .environ = init.minimal.environ,
+        .resolve_cargo_lock = true,
     });
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
@@ -559,7 +575,9 @@ fn testReport(stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, f
     return if (failed == 0) 0 else 1;
 }
 
-fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
+fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
     var target: Target = .{};
     var emit_ixtv_opt: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
@@ -615,7 +633,21 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     }
 
     if (out_path_opt == null and emit_ixtv_opt == null) return diagnose("missing -o <out> or --emit-ixtv <path>", .{});
-    return emitBuild(gpa, io, stdout, .{ .target = target, .out = out_path_opt, .packet = emit_ixtv_opt, .sfi = sfi_mode, .bti = sfi_bti, .stats = show_stats, .load = .{ .deps = deps.items, .jobs = jobs, .include_tests = include_tests } });
+    return emitBuild(gpa, io, stdout, .{
+        .target = target,
+        .out = out_path_opt,
+        .packet = emit_ixtv_opt,
+        .sfi = sfi_mode,
+        .bti = sfi_bti,
+        .stats = show_stats,
+        .load = .{
+            .deps = deps.items,
+            .jobs = jobs,
+            .include_tests = include_tests,
+            .resolve_cargo_lock = true,
+            .environ = init.minimal.environ,
+        },
+    });
 }
 
 const BuildOptions = struct {
@@ -692,7 +724,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
         const start_word = offsets[fn_idx] / 4;
         const end_word = if (fn_idx + 1 < offsets.len) offsets[fn_idx + 1] / 4 else compiled.code_words;
         if (start_word > end_word or end_word > compiled.words.items.len) return error.InvalidFunctionOffset;
-        const packet = try ixtv1.emitFromSsa(gpa, &pre.?, &lowered.module.functions.items[fn_idx], compiled.words.items[start_word..end_word], 16);
+        const packet = try ixtv1.emitFromSsa(gpa, &pre.?, &lowered.module.functions.items[fn_idx], compiled.words.items[start_word..end_word], compiled.fn_frame_sizes.items[fn_idx]);
         defer gpa.free(packet);
         const summary = try ixtv1.verifyPacket(packet);
         const file = try Io.Dir.createFileAbsolute(io, dest, .{});

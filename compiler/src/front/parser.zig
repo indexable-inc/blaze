@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const macro = @import("macro.zig");
 const lexer = @import("lexer.zig");
 const TokenTag = lexer.TokenTag;
 const TokenList = lexer.TokenList;
@@ -187,7 +188,9 @@ pub const Ast = struct {
     nodes: std.MultiArrayList(AstNode) = .{},
     extra_data: std.ArrayListUnmanaged(u32) = .empty,
     summary: AstSummary = .{},
-    /// Items annotated with `#[cfg(test)]`.
+    /// Nodes excluded by a predicate other than exact #[cfg(test)].
+    cfg_disabled_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
+    /// Items annotated with #[cfg(test)].
     cfg_test_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     ignore_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     should_panic_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
@@ -208,6 +211,7 @@ pub const Ast = struct {
     pub fn deinit(self: *Ast, gpa: Allocator) void {
         self.nodes.deinit(gpa);
         self.extra_data.deinit(gpa);
+        self.cfg_disabled_nodes.deinit(gpa);
         self.cfg_test_nodes.deinit(gpa);
         self.ignore_nodes.deinit(gpa);
         self.should_panic_nodes.deinit(gpa);
@@ -340,12 +344,16 @@ pub const Ast = struct {
 };
 
 pub fn parse(gpa: Allocator, src: []const u8, tokens: *const TokenList) Allocator.Error!Ast {
+    return parseWithCfg(gpa, src, tokens, &.{});
+}
+
+pub fn parseWithCfg(gpa: Allocator, src: []const u8, tokens: *const TokenList, cfg_env: *const macro.CfgEnv) Allocator.Error!Ast {
     var ast = Ast{};
     errdefer ast.deinit(gpa);
 
     const tok_count = tokens.len;
     try ast.nodes.ensureTotalCapacity(gpa, tok_count / 2 + 16);
-    try ast.extra_data.ensureTotalCapacity(gpa, tok_count / 4 + 16);
+    try ast.extra_data.ensureTotalCapacity(gpa, tok_count / 2 + 16);
 
     // Reserve node 0 as `.root`.
     try ast.nodes.append(gpa, .{
@@ -356,6 +364,7 @@ pub fn parse(gpa: Allocator, src: []const u8, tokens: *const TokenList) Allocato
     });
 
     var p = Parser{
+        .cfg_env = cfg_env,
         .gpa = gpa,
         .src = src,
         .tags = tokens.items(.tag),
@@ -364,6 +373,7 @@ pub fn parse(gpa: Allocator, src: []const u8, tokens: *const TokenList) Allocato
         .pos = 0,
         .ast = &ast,
     };
+    defer p.scratch.deinit(gpa);
 
     try p.parseFile();
     return ast;
@@ -393,6 +403,7 @@ pub fn parseExprsFromTokens(gpa: Allocator, src: []const u8, tokens: *const Toke
         .pos = start_tok,
         .ast = &out.ast,
     };
+    defer p.scratch.deinit(gpa);
     _ = try p.addNode(.root, start_tok, 0, 0);
     while (p.peek() != .eof) {
         try out.args.append(gpa, try p.parseExpr(true));
@@ -435,6 +446,7 @@ pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const To
         .pos = start_tok,
         .ast = &out.ast,
     };
+    defer p.scratch.deinit(gpa);
     _ = try p.addNode(.root, start_tok, 0, 0);
     out.expr = try p.parseExpr(true);
     if (!p.eat(.comma)) {
@@ -451,6 +463,9 @@ pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const To
 }
 
 const Parser = struct {
+    // Nested productions retain offsets across growth and pop their own suffix.
+    scratch: std.ArrayListUnmanaged(NodeIndex) = .empty,
+    cfg_env: *const macro.CfgEnv = &.{},
     gpa: Allocator,
     src: []const u8,
     tags: []const TokenTag,
@@ -571,6 +586,7 @@ const Parser = struct {
 
     const OuterAttrMeta = struct {
         count: u32 = 0,
+        is_cfg_disabled: bool = false,
         is_cfg_test: bool = false,
         is_ignore: bool = false,
         is_should_panic: bool = false,
@@ -581,6 +597,7 @@ const Parser = struct {
     };
 
     fn recordAttrs(self: *Parser, meta: OuterAttrMeta, node: NodeIndex) Allocator.Error!void {
+        if (meta.is_cfg_disabled) try self.ast.cfg_disabled_nodes.put(self.gpa, node, {});
         if (meta.is_cfg_test) try self.ast.cfg_test_nodes.put(self.gpa, node, {});
         if (meta.is_test) try self.ast.test_nodes.put(self.gpa, node, {});
         if (meta.is_should_panic) try self.ast.should_panic_nodes.put(self.gpa, node, {});
@@ -613,13 +630,18 @@ const Parser = struct {
                     meta.is_ignore = true;
                 } else if (std.mem.eql(u8, attr_name, "cfg")) {
                     // Check `#[cfg(test)]` (exact simple predicate: `cfg ( test )`).
-                    if (lbr + 4 < end_tok and
+                    if (lbr + 6 == end_tok and
                         self.tags[lbr + 2] == .l_paren and
                         self.tags[lbr + 3] == .ident and
                         std.mem.eql(u8, self.tokSlice(lbr + 3), "test") and
-                        self.tags[lbr + 4] == .r_paren)
+                        self.tags[lbr + 4] == .r_paren and self.tags[lbr + 5] == .r_bracket)
                     {
                         meta.is_cfg_test = true;
+                    } else if (lbr + 5 <= end_tok and self.tags[lbr + 2] == .l_paren and
+                        self.tags[end_tok - 2] == .r_paren and self.tags[end_tok - 1] == .r_bracket)
+                    {
+                        if (!macro.evalCfgTokens(self.cfg_env, self.src, self.tags, self.starts, self.lens, lbr + 3, end_tok - 2))
+                            meta.is_cfg_disabled = true;
                     }
                 } else if (std.mem.eql(u8, attr_name, "default")) {
                     meta.is_default = true;
@@ -955,8 +977,8 @@ const Parser = struct {
         _ = try self.parseGenerics();
 
         // Parameter list `( ... )`.
-        var params: std.ArrayListUnmanaged(NodeIndex) = .empty;
-        defer params.deinit(self.gpa);
+        const params_start = self.scratch.items.len;
+        defer self.scratch.shrinkRetainingCapacity(params_start);
         if (self.eat(.l_paren)) {
             while (self.peek() != .r_paren and self.peek() != .eof) {
                 const before = self.pos;
@@ -964,7 +986,7 @@ const Parser = struct {
                 const param_tok = self.pos;
                 if (self.peek() == .dot_dot_dot) {
                     _ = self.advance();
-                    try params.append(self.gpa, try self.addNode(.fn_param, param_tok, null_node, null_node));
+                    try self.scratch.append(self.gpa, try self.addNode(.fn_param, param_tok, null_node, null_node));
                 } else if (self.isSelfParam()) {
                     _ = self.eat(.amp);
                     if (self.peek() == .lifetime) _ = self.advance();
@@ -974,14 +996,14 @@ const Parser = struct {
                     if (self.eat(.colon)) {
                         self_ty = try self.parseType();
                     }
-                    try params.append(self.gpa, try self.addNode(.fn_param, param_tok, null_node, self_ty));
+                    try self.scratch.append(self.gpa, try self.addNode(.fn_param, param_tok, null_node, self_ty));
                 } else {
                     const pat = try self.parsePattern();
                     var ty: NodeIndex = null_node;
                     if (self.eat(.colon)) {
                         ty = try self.parseType();
                     }
-                    try params.append(self.gpa, try self.addNode(.fn_param, param_tok, pat, ty));
+                    try self.scratch.append(self.gpa, try self.addNode(.fn_param, param_tok, pat, ty));
                 }
                 if (!self.eat(.comma)) {
                     if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
@@ -1008,8 +1030,8 @@ const Parser = struct {
         const extra_start: u32 = @intCast(self.ast.extra_data.items.len);
         try self.ast.extra_data.append(self.gpa, name_tok);
         try self.ast.extra_data.append(self.gpa, ret_ty);
-        try self.ast.extra_data.append(self.gpa, @intCast(params.items.len));
-        try self.ast.extra_data.appendSlice(self.gpa, params.items);
+        try self.ast.extra_data.append(self.gpa, @intCast(self.scratch.items.len - params_start));
+        try self.ast.extra_data.appendSlice(self.gpa, self.scratch.items[params_start..]);
         return self.addNode(.item_fn, fn_tok, extra_start, body);
     }
 
@@ -1038,11 +1060,13 @@ const Parser = struct {
             _ = self.advance();
             while (self.peek() != .r_paren and self.peek() != .eof) {
                 const before = self.pos;
-                _ = try self.skipOuterAttrs();
+                const fmeta = try self.skipOuterAttrsMeta();
                 self.parseVisibility();
                 const ftok = self.pos;
                 const ty = try self.parseType();
-                try fields.append(self.gpa, try self.addNode(.field_decl, ftok, null_node, ty));
+                const field = try self.addNode(.field_decl, ftok, null_node, ty);
+                try self.recordAttrs(fmeta, field);
+                try fields.append(self.gpa, field);
                 if (!self.eat(.comma)) {
                     if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
                 }
@@ -1055,7 +1079,7 @@ const Parser = struct {
             if (self.eat(.l_brace)) {
                 while (self.peek() != .r_brace and self.peek() != .eof) {
                     const before = self.pos;
-                    _ = try self.skipOuterAttrs();
+                    const fmeta = try self.skipOuterAttrsMeta();
                     self.parseVisibility();
                     const ftok = self.pos;
                     if (self.peek().isIdentLike()) _ = self.advance();
@@ -1063,7 +1087,9 @@ const Parser = struct {
                     if (self.eat(.colon)) {
                         ty = try self.parseType();
                     }
-                    try fields.append(self.gpa, try self.addNode(.field_decl, ftok, ftok, ty));
+                    const field = try self.addNode(.field_decl, ftok, ftok, ty);
+                    try self.recordAttrs(fmeta, field);
+                    try fields.append(self.gpa, field);
                     if (!self.eat(.comma)) {
                         if (self.pos == before and self.peek() != .r_brace) _ = self.advance();
                     }
@@ -1103,9 +1129,10 @@ const Parser = struct {
                     defer p_tys.deinit(self.gpa);
                     while (self.peek() != .r_paren and self.peek() != .eof) {
                         const fb = self.pos;
-                        _ = try self.skipOuterAttrs();
+                        const fmeta = try self.skipOuterAttrsMeta();
                         self.parseVisibility();
                         const pt = try self.parseType();
+                        try self.recordAttrs(fmeta, pt);
                         try p_tys.append(self.gpa, pt);
                         if (!self.eat(.comma) and self.pos == fb and self.peek() != .r_paren) _ = self.advance();
                     }
@@ -1123,11 +1150,12 @@ const Parser = struct {
                     defer f_names.deinit(self.gpa);
                     while (self.peek() != .r_brace and self.peek() != .eof) {
                         const fb = self.pos;
-                        _ = try self.skipOuterAttrs();
+                        const fmeta = try self.skipOuterAttrsMeta();
                         self.parseVisibility();
                         const ftok = if (self.peek().isIdentLike()) self.advance() else self.pos;
                         if (self.eat(.colon)) {
                             const pt = try self.parseType();
+                            try self.recordAttrs(fmeta, pt);
                             try p_tys.append(self.gpa, pt);
                             try f_names.append(self.gpa, ftok);
                         }
@@ -1148,7 +1176,7 @@ const Parser = struct {
                     discr = try self.parseExpr(true);
                 }
                 const vnode = try self.addNode(.enum_variant, vtok, payload_extra, discr);
-                if (vmeta.is_default) try self.ast.default_nodes.put(self.gpa, vnode, {});
+                try self.recordAttrs(vmeta, vnode);
                 if (field_name_span) |fns| try self.ast.enum_variant_field_names.put(self.gpa, vnode, fns);
                 try variants.append(self.gpa, vnode);
                 if (!self.eat(.comma)) {
@@ -1340,19 +1368,24 @@ const Parser = struct {
         defer self.depth -= 1;
 
         const open_tok = self.advance(); // {
-        var stmts: std.ArrayListUnmanaged(NodeIndex) = .empty;
-        defer stmts.deinit(self.gpa);
+        const stmts_start = self.scratch.items.len;
+        defer self.scratch.shrinkRetainingCapacity(stmts_start);
 
         // Inner attributes inside blocks `#![...]`.
         while (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-            try stmts.append(self.gpa, try self.parseInnerAttr());
+            try self.scratch.append(self.gpa, try self.parseInnerAttr());
         }
 
         while (self.peek() != .r_brace and self.peek() != .eof) {
             const before = self.pos;
             if (self.eat(.semi)) continue;
-            const stmt = try self.parseStmt();
-            try stmts.append(self.gpa, stmt);
+            const meta = try self.skipOuterAttrsMeta();
+            const stmt = try self.parseStmt(meta);
+            if (meta.is_cfg_disabled) {
+                try self.recordAttrs(meta, stmt);
+            } else {
+                try self.scratch.append(self.gpa, stmt);
+            }
             if (self.pos == before) {
                 _ = try self.recordError();
                 _ = self.advance();
@@ -1360,25 +1393,21 @@ const Parser = struct {
         }
         _ = self.eat(.r_brace);
 
-        const span = try self.pushSpan(stmts.items);
+        const span = try self.pushSpan(self.scratch.items[stmts_start..]);
         return self.addNode(.expr_block, open_tok, span.start, span.end);
     }
 
-    fn parseStmt(self: *Parser) Allocator.Error!NodeIndex {
-        const attr_start = self.pos;
-        const had_attrs = (try self.skipOuterAttrs()) > 0;
-        _ = attr_start;
-
+    fn parseStmt(self: *Parser, meta: OuterAttrMeta) Allocator.Error!NodeIndex {
         if (self.peek() == .kw_let) {
             return self.parseLetStmt();
         }
 
         if (self.startsItem()) {
             const item = try self.parseItem();
+            try self.recordAttrs(meta, item);
             return self.addNode(.stmt_item, self.ast.nodes.items(.main_tok)[item], item, null_node);
         }
 
-        _ = had_attrs;
         const expr = try self.parseStmtOrArmExpr();
         if (self.eat(.semi)) {
             return self.addNode(.stmt_expr_semi, self.ast.nodes.items(.main_tok)[expr], expr, null_node);
@@ -1801,21 +1830,21 @@ const Parser = struct {
             switch (self.peek()) {
                 .l_paren => {
                     const tok = self.advance();
-                    var args: std.ArrayListUnmanaged(NodeIndex) = .empty;
-                    defer args.deinit(self.gpa);
+                    const args_start = self.scratch.items.len;
+                    defer self.scratch.shrinkRetainingCapacity(args_start);
                     while (self.peek() != .r_paren and self.peek() != .eof) {
                         const before = self.pos;
                         _ = try self.skipOuterAttrs();
                         if (self.peek() == .r_paren) break;
-                        try args.append(self.gpa, try self.parseExpr(true));
+                        try self.scratch.append(self.gpa, try self.parseExpr(true));
                         if (!self.eat(.comma)) {
                             if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
                         }
                     }
                     _ = self.eat(.r_paren);
                     const extra_start: u32 = @intCast(self.ast.extra_data.items.len);
-                    try self.ast.extra_data.append(self.gpa, @intCast(args.items.len));
-                    try self.ast.extra_data.appendSlice(self.gpa, args.items);
+                    try self.ast.extra_data.append(self.gpa, @intCast(self.scratch.items.len - args_start));
+                    try self.ast.extra_data.appendSlice(self.gpa, self.scratch.items[args_start..]);
                     lhs = try self.addNode(.expr_call, tok, lhs, extra_start);
                 },
                 .l_bracket => {
@@ -1846,21 +1875,21 @@ const Parser = struct {
                         }
                         if (self.peek() == .l_paren) {
                             _ = self.advance();
-                            var args: std.ArrayListUnmanaged(NodeIndex) = .empty;
-                            defer args.deinit(self.gpa);
+                            const args_start = self.scratch.items.len;
+                            defer self.scratch.shrinkRetainingCapacity(args_start);
                             while (self.peek() != .r_paren and self.peek() != .eof) {
                                 const before = self.pos;
                                 _ = try self.skipOuterAttrs();
                                 if (self.peek() == .r_paren) break;
-                                try args.append(self.gpa, try self.parseExpr(true));
+                                try self.scratch.append(self.gpa, try self.parseExpr(true));
                                 if (!self.eat(.comma)) {
                                     if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
                                 }
                             }
                             _ = self.eat(.r_paren);
                             const extra_start: u32 = @intCast(self.ast.extra_data.items.len);
-                            try self.ast.extra_data.append(self.gpa, @intCast(args.items.len));
-                            try self.ast.extra_data.appendSlice(self.gpa, args.items);
+                            try self.ast.extra_data.append(self.gpa, @intCast(self.scratch.items.len - args_start));
+                            try self.ast.extra_data.appendSlice(self.gpa, self.scratch.items[args_start..]);
                             const mnode = try self.addNode(.expr_method_call, name_tok, lhs, extra_start);
                             if (tf_span) |tf| try self.ast.method_turbofish.put(self.gpa, mnode, tf);
                             lhs = mnode;
@@ -1919,7 +1948,7 @@ const Parser = struct {
             }
             while (self.peek() != .r_brace and self.peek() != .eof) {
                 const before = self.pos;
-                _ = try self.skipOuterAttrs();
+                const arm_meta = try self.skipOuterAttrsMeta();
                 if (self.peek() == .r_brace) break;
                 const arm_tok = self.pos;
                 const pat = try self.parsePattern();
@@ -1930,6 +1959,7 @@ const Parser = struct {
                 _ = self.eat(.fat_arrow);
                 const body = try self.parseStmtOrArmExpr();
                 const arm_node = try self.addNode(.expr_match_arm, arm_tok, pat, body);
+                try self.recordAttrs(arm_meta, arm_node);
                 if (guard_expr != null_node) try self.ast.match_arm_guards.put(self.gpa, arm_node, guard_expr);
                 try arms.append(self.gpa, arm_node);
                 _ = self.eat(.comma);

@@ -751,3 +751,39 @@ test "resolve: nested tests import parent bindings and preserve trait method ord
     try testing.expectEqual(24, tc.layoutOf(string).size);
     try testing.expectEqual(16, tc.layoutOf(range).size);
 }
+
+test "front: target and feature cfg gates control workspace bindings" {
+    const gpa = testing.allocator;
+    const src =
+        \\#[cfg(target_os = "macos")] fn apple() {}
+        \\#[cfg(windows)] fn win() {}
+        \\#[cfg(target_arch = "aarch64")] fn arm() {}
+        \\#[cfg(feature = "simd")] fn vector() {}
+    ;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    const env = macro.CfgEnv{
+        .target_os = "windows",
+        .target_family = "windows",
+        .target_arch = "x86_64",
+        .target_vendor = "pc",
+        .features = &.{"simd"},
+    };
+    var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &env);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(4, ast.rootItems().len);
+    for (ast.rootItems(), [_]bool{ true, false, true, false }) |node, disabled|
+        try testing.expectEqual(disabled, ast.cfg_disabled_nodes.contains(node));
+
+    // The default workspace targets macOS/aarch64 without optional features.
+    var ws = try Workspace.loadFromSource(gpa, "example", src);
+    defer ws.deinit(gpa);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    var out = try resolve.resolveWorkspace(gpa, &ws);
+    defer out.deinit(gpa);
+    try testing.expectEqual(2, out.items.len);
+    for ([_][]const u8{ "apple", "arm" }) |name| {
+        const sym = ws.interner.lookup(name) orelse return error.MissingBinding;
+        try testing.expect(std.mem.indexOfScalar(cas.SymId, out.items.items(.name), sym) != null);
+    }
+}
