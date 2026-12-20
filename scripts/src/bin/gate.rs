@@ -1980,7 +1980,6 @@ fn sync_stage1_graph(root: &Path) -> Result<usize, GateError> {
 fn checked(root: &Path) -> Result<Vec<Row>, GateError> {
     let rows = parse_list(&read(&root.join(LIST))?)?;
     check_workflow(&read(&root.join(WORKFLOW))?)?;
-    check_stage1_subset(root)?;
     derive_graph(root, Walk::Cli)?;
     Ok(rows)
 }

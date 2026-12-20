@@ -96,15 +96,11 @@ smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
   and codex-features, which need no model, network or credentials). What a runner without a
   GPU cannot build or test is listed with why in the entry's `excluded`.
 
-## Hermetic CI & C99 bootstrap attestation
+## Hermetic CI
 
 Every external GitHub Action under `.github/` (workflows and composite actions) is pinned to an immutable 40-character
-commit SHA (zero floating major tags). `.github/workflows/mblaze-bootstrap.yaml` verifies the
-zero-dependency C99 Stage-0 bootstrap (`tools/mblaze`) inside a digest-pinned
-`debian:bookworm-slim` container under `SOURCE_DATE_EPOCH=0`, minimal `PATH`, and
-`-fsanitize=undefined`, building with both `clang` and `gcc` to prove byte-for-byte SHA-256
-identity of emitted C99 (Diverse Double-Compiling). On stable milestone releases (excluding daily
-`v0.YYYYMMDD.*` canaries), it uploads the reproducible `SHA256SUMS.mblaze` attestation artifact.
+commit SHA (zero floating major tags). The legacy C99 Stage-0 bootstrap (`tools/mblaze`) has been
+removed in favor of the native Zig `0.17.1` `blaze` compiler under `compiler/`.
 
 ## Installing a channel
 

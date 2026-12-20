@@ -47,7 +47,7 @@ jobs:
           git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/paths"
           while IFS= read -r -d '' file; do
             case "$file" in
-              docs/*|lean/*|tools/mblaze/*|site/*|crates/*/lean/*|crates/blaze-site-gen/*|crates/blaze-site-wasm/*) ;;
+              docs/*|lean/*|site/*|crates/*/lean/*|crates/blaze-site-gen/*|crates/blaze-site-wasm/*) ;;
               *.md) [[ "$file" != */* ]] || exit 0 ;;
               *) exit 0 ;;
             esac

@@ -1,0 +1,404 @@
+//! Zero-Linker Native Ad-Hoc Signed Apple Silicon Mach-O Emitter.
+//!
+//! Emits a complete, page-aligned (16 KiB) macOS ARM64 `MH_EXECUTE` Mach-O binary
+//! with an embedded `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory` v0x20400,
+//! `CS_ADHOC | CS_LINKER_SIGNED`, `CS_EXECSEG_MAIN_BINARY`, FIPS 180-4 SHA-256 over
+//! every 4 KiB code page via `std.crypto.hash.sha2.Sha256`) that passes
+//! `codesign --verify --strict` and executes natively on Apple Silicon without `ld64` or `codesign`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const aarch64 = @import("aarch64.zig");
+const ssa = @import("../ir/ssa.zig");
+
+const CompiledModule = aarch64.CompiledModule;
+const FnId = ssa.FnId;
+
+// Mach-O 64-bit ARM64 constants
+const MH_MAGIC_64: u32 = 0xFEED_FACF;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const CPU_SUBTYPE_ARM64_ALL: u32 = 0x0000_0000;
+const MH_EXECUTE: u32 = 0x2;
+const MH_NOUNDEFS: u32 = 0x1;
+const MH_DYLDLINK: u32 = 0x4;
+const MH_TWOLEVEL: u32 = 0x80;
+const MH_PIE: u32 = 0x0020_0000;
+
+const LC_SYMTAB: u32 = 0x02;
+const LC_DYSYMTAB: u32 = 0x0B;
+const LC_LOAD_DYLIB: u32 = 0x0C;
+const LC_LOAD_DYLINKER: u32 = 0x0E;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_UUID: u32 = 0x1B;
+const LC_CODE_SIGNATURE: u32 = 0x1D;
+const LC_BUILD_VERSION: u32 = 0x32;
+const LC_MAIN: u32 = 0x8000_0028;
+
+const VM_PROT_NONE: u32 = 0x0;
+const VM_PROT_READ: u32 = 0x1;
+const VM_PROT_EXEC: u32 = 0x4;
+
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+
+const PLATFORM_MACOS: u32 = 1;
+const MIN_MACOS_14_0: u32 = 0x000E_0000;
+
+const PAGE_SIZE: u64 = 16384; // Apple Silicon 16 KiB segment page size
+const PAGEZERO_SIZE: u64 = 0x1_0000_0000; // 4 GiB
+
+// Apple Code Signing constants (`<kern/cs_blobs.h>`, big-endian on wire)
+const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xFADE_0CC0;
+const CSMAGIC_CODEDIRECTORY: u32 = 0xFADE_0C02;
+const CS_SUPPORTSEXECSEG: u32 = 0x0002_0400;
+const CS_ADHOC: u32 = 0x0000_0002;
+const CS_LINKER_SIGNED: u32 = 0x0002_0000;
+const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
+const CS_HASHTYPE_SHA256: u8 = 2;
+const CS_HASH_SIZE: usize = 32;
+const CS_PAGE_SHIFT: u8 = 12;
+const CS_PAGE_SIZE: usize = 1 << CS_PAGE_SHIFT; // 4 KiB
+const CS_SUPERBLOB_HDR: usize = 12 + 8; // magic+len+count + 1 BlobIndex
+const CS_CODEDIR_HDR: usize = 88; // through execSegFlags
+const CS_ALIGN: usize = 16;
+
+const DYLD_PATH = "/usr/lib/dyld";
+const LIBSYSTEM_PATH = "/usr/lib/libSystem.B.dylib";
+
+pub const MachOError = error{
+    EmptyImage,
+    InvalidEntryFn,
+    ImageTooLarge,
+    OutOfMemory,
+};
+
+/// Emits a complete, ad-hoc SHA-256 signed Apple Silicon Mach-O executable image in memory.
+pub fn emitExecutable(
+    allocator: Allocator,
+    compiled: *const CompiledModule,
+    entry_fn: FnId,
+    identifier: []const u8,
+) MachOError![]u8 {
+    const payload = compiled.asBytes();
+    if (payload.len == 0) return error.EmptyImage;
+    if (entry_fn >= compiled.fn_byte_offsets.items.len) return error.InvalidEntryFn;
+
+    const code_len: u64 = @as(u64, compiled.code_words) * 4;
+    const entry_rel: u64 = compiled.fn_byte_offsets.items[entry_fn];
+
+    // Calculate load command sizes deterministically (all 8-byte aligned).
+    const seg_cmd_size: u32 = 72;
+    const sect_size: u32 = 80;
+    const dylinker_cmd_size: u32 = alignUp32(12 + @as(u32, @intCast(DYLD_PATH.len + 1)), 8);
+    const dylib_cmd_size: u32 = alignUp32(24 + @as(u32, @intCast(LIBSYSTEM_PATH.len + 1)), 8);
+    const symtab_cmd_size: u32 = 24;
+    const dysymtab_cmd_size: u32 = 80;
+    const uuid_cmd_size: u32 = 24;
+    const build_ver_cmd_size: u32 = 24;
+    const main_cmd_size: u32 = 24;
+    const codesig_cmd_size: u32 = 16;
+
+    const ncmds: u32 = 11;
+    const sizeofcmds: u32 =
+        seg_cmd_size + // __PAGEZERO
+        (seg_cmd_size + sect_size) + // __TEXT + __text
+        seg_cmd_size + // __LINKEDIT
+        symtab_cmd_size +
+        dysymtab_cmd_size +
+        dylinker_cmd_size +
+        uuid_cmd_size +
+        build_ver_cmd_size +
+        main_cmd_size +
+        dylib_cmd_size +
+        codesig_cmd_size;
+
+    const mach_hdr_size: u32 = 32;
+    const code_off: u64 = alignUp64(mach_hdr_size + sizeofcmds, 16);
+    const text_seg_size: u64 = alignUp64(code_off + payload.len, PAGE_SIZE);
+    if (text_seg_size > std.math.maxInt(u32)) return error.ImageTooLarge;
+
+    const code_limit: usize = @intCast(text_seg_size);
+    const sig_off: u32 = @intCast(text_seg_size);
+    const n_code_slots: usize = (code_limit + CS_PAGE_SIZE - 1) / CS_PAGE_SIZE;
+    const id_len = identifier.len;
+    const hash_offset_in_cd: usize = CS_CODEDIR_HDR + id_len + 1;
+    const cd_len: usize = hash_offset_in_cd + n_code_slots * CS_HASH_SIZE;
+    const superblob_len: usize = CS_SUPERBLOB_HDR + cd_len;
+    const sig_size: u32 = @intCast((superblob_len + CS_ALIGN - 1) & ~(CS_ALIGN - 1));
+
+    const linkedit_vmsize: u64 = alignUp64(sig_size, PAGE_SIZE);
+    const total_file_size: usize = code_limit + sig_size;
+
+    const img = try allocator.alloc(u8, total_file_size);
+    errdefer allocator.free(img);
+    @memset(img, 0);
+
+    var w: Writer = .{ .buf = img };
+
+    // 1. mach_header_64 (32 bytes)
+    w.u32Le(MH_MAGIC_64);
+    w.u32Le(CPU_TYPE_ARM64);
+    w.u32Le(CPU_SUBTYPE_ARM64_ALL);
+    w.u32Le(MH_EXECUTE);
+    w.u32Le(ncmds);
+    w.u32Le(sizeofcmds);
+    w.u32Le(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE);
+    w.u32Le(0); // reserved
+
+    // 2. LC_SEGMENT_64 __PAGEZERO
+    w.u32Le(LC_SEGMENT_64);
+    w.u32Le(seg_cmd_size);
+    w.fixedName("__PAGEZERO");
+    w.u64Le(0); // vmaddr
+    w.u64Le(PAGEZERO_SIZE); // vmsize
+    w.u64Le(0); // fileoff
+    w.u64Le(0); // filesize
+    w.u32Le(VM_PROT_NONE);
+    w.u32Le(VM_PROT_NONE);
+    w.u32Le(0); // nsects
+    w.u32Le(0); // flags
+
+    // 3. LC_SEGMENT_64 __TEXT (+ section __text)
+    w.u32Le(LC_SEGMENT_64);
+    w.u32Le(seg_cmd_size + sect_size);
+    w.fixedName("__TEXT");
+    w.u64Le(PAGEZERO_SIZE); // vmaddr
+    w.u64Le(text_seg_size); // vmsize
+    w.u64Le(0); // fileoff
+    w.u64Le(text_seg_size); // filesize
+    w.u32Le(VM_PROT_READ | VM_PROT_EXEC);
+    w.u32Le(VM_PROT_READ | VM_PROT_EXEC);
+    w.u32Le(1); // nsects
+    w.u32Le(0); // flags
+
+    // section_64 __text
+    w.fixedName("__text");
+    w.fixedName("__TEXT");
+    w.u64Le(PAGEZERO_SIZE + code_off); // addr
+    w.u64Le(code_len); // size
+    w.u32Le(@intCast(code_off)); // offset
+    w.u32Le(2); // align = 2^2 = 4 bytes
+    w.u32Le(0); // reloff
+    w.u32Le(0); // nreloc
+    w.u32Le(S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+    w.u32Le(0); // reserved1
+    w.u32Le(0); // reserved2
+    w.u32Le(0); // reserved3
+
+    // 4. LC_SEGMENT_64 __LINKEDIT
+    w.u32Le(LC_SEGMENT_64);
+    w.u32Le(seg_cmd_size);
+    w.fixedName("__LINKEDIT");
+    w.u64Le(PAGEZERO_SIZE + text_seg_size); // vmaddr
+    w.u64Le(linkedit_vmsize); // vmsize
+    w.u64Le(text_seg_size); // fileoff
+    w.u64Le(sig_size); // filesize
+    w.u32Le(VM_PROT_READ);
+    w.u32Le(VM_PROT_READ);
+    w.u32Le(0); // nsects
+    w.u32Le(0); // flags
+
+    // 5. LC_SYMTAB (empty)
+    w.u32Le(LC_SYMTAB);
+    w.u32Le(symtab_cmd_size);
+    w.u32Le(0); // symoff
+    w.u32Le(0); // nsyms
+    w.u32Le(0); // stroff
+    w.u32Le(0); // strsize
+
+    // 6. LC_DYSYMTAB (empty)
+    w.u32Le(LC_DYSYMTAB);
+    w.u32Le(dysymtab_cmd_size);
+    for (0..18) |_| w.u32Le(0);
+
+    // 7. LC_LOAD_DYLINKER (/usr/lib/dyld)
+    w.u32Le(LC_LOAD_DYLINKER);
+    w.u32Le(dylinker_cmd_size);
+    w.u32Le(12); // name offset
+    w.paddedCString(DYLD_PATH, dylinker_cmd_size - 12);
+
+    // 8. LC_UUID (deterministic SHA-256 of payload + identifier)
+    var uuid_hasher = Sha256.init(.{});
+    uuid_hasher.update(identifier);
+    uuid_hasher.update(payload);
+    const uuid_digest = uuid_hasher.finalResult();
+    var uuid_bytes: [16]u8 = uuid_digest[0..16].*;
+    uuid_bytes[6] = (uuid_bytes[6] & 0x0F) | 0x40; // UUIDv4-formatted deterministic digest
+    uuid_bytes[8] = (uuid_bytes[8] & 0x3F) | 0x80;
+    w.u32Le(LC_UUID);
+    w.u32Le(uuid_cmd_size);
+    w.bytes(&uuid_bytes);
+
+    // 9. LC_BUILD_VERSION (macOS 14.0)
+    w.u32Le(LC_BUILD_VERSION);
+    w.u32Le(build_ver_cmd_size);
+    w.u32Le(PLATFORM_MACOS);
+    w.u32Le(MIN_MACOS_14_0);
+    w.u32Le(MIN_MACOS_14_0);
+    w.u32Le(0); // ntools
+
+    // 10. LC_MAIN
+    w.u32Le(LC_MAIN);
+    w.u32Le(main_cmd_size);
+    w.u64Le(code_off + entry_rel); // entryoff relative to __TEXT
+    w.u64Le(0); // stacksize (default)
+
+    // 11. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
+    w.u32Le(LC_LOAD_DYLIB);
+    w.u32Le(dylib_cmd_size);
+    w.u32Le(24); // name offset
+    w.u32Le(2); // timestamp
+    w.u32Le(0x0547_0000); // current_version (1351.0.0)
+    w.u32Le(0x0001_0000); // compatibility_version (1.0.0)
+    w.paddedCString(LIBSYSTEM_PATH, dylib_cmd_size - 24);
+
+    // 12. LC_CODE_SIGNATURE
+    w.u32Le(LC_CODE_SIGNATURE);
+    w.u32Le(codesig_cmd_size);
+    w.u32Le(sig_off);
+    w.u32Le(sig_size);
+
+    std.debug.assert(w.pos == mach_hdr_size + sizeofcmds);
+
+    // Copy compiled code + embedded rodata into __TEXT.
+    @memcpy(img[@intCast(code_off) .. @intCast(code_off + payload.len)], payload);
+
+    // Build LC_CODE_SIGNATURE (`CS_SuperBlob` + `CS_CodeDirectory`, big-endian) at `sig_off`.
+    w.pos = sig_off;
+    // CS_SuperBlob
+    w.u32Be(CSMAGIC_EMBEDDED_SIGNATURE);
+    w.u32Be(@intCast(superblob_len));
+    w.u32Be(1); // count = 1 blob
+    // CS_BlobIndex[0]
+    w.u32Be(0); // CSSLOT_CODEDIRECTORY
+    w.u32Be(CS_SUPERBLOB_HDR); // offset of CodeDirectory inside SuperBlob
+
+    // CS_CodeDirectory (88 bytes fixed header)
+    w.u32Be(CSMAGIC_CODEDIRECTORY);
+    w.u32Be(@intCast(cd_len));
+    w.u32Be(CS_SUPPORTSEXECSEG);
+    w.u32Be(CS_ADHOC | CS_LINKER_SIGNED);
+    w.u32Be(@intCast(hash_offset_in_cd)); // hashOffset
+    w.u32Be(CS_CODEDIR_HDR); // identOffset
+    w.u32Be(0); // nSpecialSlots
+    w.u32Be(@intCast(n_code_slots)); // nCodeSlots
+    w.u32Be(@intCast(code_limit)); // codeLimit
+    w.u8Byte(CS_HASH_SIZE); // hashSize
+    w.u8Byte(CS_HASHTYPE_SHA256); // hashType
+    w.u8Byte(0); // platform
+    w.u8Byte(CS_PAGE_SHIFT); // pageSize (log2 = 12 => 4096 bytes)
+    w.u32Be(0); // spare2
+    w.u32Be(0); // scatterOffset
+    w.u32Be(0); // teamOffset
+    w.u32Be(0); // spare3
+    w.u64Be(0); // codeLimit64
+    w.u64Be(0); // execSegBase
+    w.u64Be(text_seg_size); // execSegLimit
+    w.u64Be(CS_EXECSEG_MAIN_BINARY); // execSegFlags
+
+    // Identifier C-string
+    w.bytes(identifier);
+    w.u8Byte(0);
+
+    // Per-page FIPS 180-4 SHA-256 digests over `[0 .. code_limit)`
+    var page_idx: usize = 0;
+    while (page_idx < n_code_slots) : (page_idx += 1) {
+        const start = page_idx * CS_PAGE_SIZE;
+        const end = @min(start + CS_PAGE_SIZE, code_limit);
+        var digest: [CS_HASH_SIZE]u8 = undefined;
+        Sha256.hash(img[start..end], &digest, .{});
+        w.bytes(&digest);
+    }
+
+    return img;
+}
+
+/// Emits a signed Mach-O binary and writes it to `path` with executable permissions (`0o755`).
+pub fn writeExecutableFile(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    compiled: *const CompiledModule,
+    entry_fn: FnId,
+    identifier: []const u8,
+) !void {
+    const bytes = try emitExecutable(allocator, compiled, entry_fn, identifier);
+    defer allocator.free(bytes);
+
+    // Write to a fresh sibling temporary file and atomically rename into `path`.
+    // This preserves any existing binary on failure AND guarantees a brand-new inode
+    // so macOS never reuses a stale kernel code-signature (`csblob`) cache entry.
+    var nonce: u64 = 0;
+    io.random(std.mem.asBytes(&nonce));
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.blaze.{x}.tmp", .{ path, nonce });
+    defer allocator.free(tmp_path);
+
+    {
+        const file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
+            .exclusive = true,
+            .permissions = .fromMode(0o755),
+        });
+        errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+        try file.setPermissions(io, .fromMode(0o755));
+    }
+    errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+    try std.Io.Dir.renameAbsolute(tmp_path, path, io);
+}
+
+const Writer = struct {
+    buf: []u8,
+    pos: usize = 0,
+
+    inline fn u8Byte(self: *Writer, v: u8) void {
+        self.buf[self.pos] = v;
+        self.pos += 1;
+    }
+
+    inline fn u32Le(self: *Writer, v: u32) void {
+        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .little);
+        self.pos += 4;
+    }
+
+    inline fn u64Le(self: *Writer, v: u64) void {
+        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .little);
+        self.pos += 8;
+    }
+
+    inline fn u32Be(self: *Writer, v: u32) void {
+        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .big);
+        self.pos += 4;
+    }
+
+    inline fn u64Be(self: *Writer, v: u64) void {
+        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .big);
+        self.pos += 8;
+    }
+
+    inline fn bytes(self: *Writer, data: []const u8) void {
+        @memcpy(self.buf[self.pos .. self.pos + data.len], data);
+        self.pos += data.len;
+    }
+
+    inline fn fixedName(self: *Writer, name: []const u8) void {
+        std.debug.assert(name.len <= 16);
+        @memcpy(self.buf[self.pos .. self.pos + name.len], name);
+        self.pos += 16;
+    }
+
+    inline fn paddedCString(self: *Writer, s: []const u8, total_len: usize) void {
+        std.debug.assert(s.len + 1 <= total_len);
+        @memcpy(self.buf[self.pos .. self.pos + s.len], s);
+        self.pos += total_len;
+    }
+};
+
+inline fn alignUp32(v: u32, a: u32) u32 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+inline fn alignUp64(v: u64, a: u64) u64 {
+    return (v + a - 1) & ~(a - 1);
+}

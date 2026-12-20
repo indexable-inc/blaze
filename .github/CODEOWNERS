@@ -7,9 +7,7 @@
 # -----------------------------------------------------------------------------
 # Tier 0: Trust Root (maximum scrutiny — bootstrap, formal proofs, CI/CD)
 # -----------------------------------------------------------------------------
-/tools/mblaze/ @andrewgazelka
-/bootstrap.sh @andrewgazelka
-/bootstrap.cmd @andrewgazelka
+/compiler/ @andrewgazelka
 /lean/ @andrewgazelka
 /.github/workflows/ @andrewgazelka
 /.github/actions/ @andrewgazelka

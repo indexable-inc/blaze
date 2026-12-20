@@ -52,7 +52,6 @@ def audit(node)
           check(value.match?(%r{\A[\w.-]+/[\w./-]+@[a-f0-9]{40}\z}), "unpinned action #{value}")
           action = value.downcase.split("@").first
           if action.start_with?("actions/cache")
-            check(!@path.include?("/actions/mblaze/"), "cold bootstrap cache forbidden")
             if @path.match?(%r{/actions/(blaze|script)/})
               check(node["if"].to_s.include?("github.workflow != 'release'") && !node["if"].include?("||"), "release cache forbidden")
             end
@@ -100,7 +99,7 @@ files.each do |path|
   check(!concurrency.fetch("group").to_s.strip.empty?, "empty concurrency group")
   cancel = events.include?("pull_request") ? "${{ github.event_name == 'pull_request' }}" : false
   check(concurrency["cancel-in-progress"] == cancel, "only PRs must cancel in progress")
-  signer = %w[.github/workflows/release.yaml .github/workflows/bootstrap-from-scratch.yaml].include?(path)
+  signer = %w[.github/workflows/release.yaml].include?(path)
   jobs = doc.fetch("jobs")
   check(!jobs.empty?, "empty workflow")
   if signer
@@ -128,7 +127,7 @@ files.each do |path|
   end
   jobs.each do |name, job|
     id = "#{File.basename(path)}/#{name}"
-    x64 = %w[bootstrap-from-scratch.yaml/bootstrap mblaze-bootstrap.yaml/ddc-bootstrap release.yaml/smoke-x86_64]
+    x64 = %w[release.yaml/smoke-x86_64]
     runner = x64.include?(id) ? "ubuntu-26.04" : "ubuntu-26.04-arm"
     check(job["runs-on"] == runner, "#{name}: expected #{runner}")
     minutes = job["timeout-minutes"]
@@ -137,7 +136,7 @@ files.each do |path|
     check(permissions.is_a?(Hash), "#{name}: explicit scopes only")
     allowed = {"contents"=>"read"}
     case id
-    when "release.yaml/publish", "bootstrap-from-scratch.yaml/publish"
+    when "release.yaml/publish"
       allowed["contents"] = "write"
     when "verified-opt-automerge.yaml/auto-merge"
       allowed = {"contents"=>"write", "pull-requests"=>"write"}

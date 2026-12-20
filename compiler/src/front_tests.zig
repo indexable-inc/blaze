@@ -1,0 +1,590 @@
+//! Live Verification Suite for Blaze Front-End & CAS:
+//! 1. SIMD BLAKE3 official vectors, StringInterner, `.zbp` pack round-trip + 1-bit tamper rejection + MB/s/core.
+//! 2. LIVE real upstream `ripgrep` (105 `.rs` files, ~1.99 MB) lex + Flat-SoA AST parse benchmark (< 30 ms target!).
+//! 3. Hygienic `macro_rules!`, `#[cfg]` / `#[cfg_attr]`, `cfg_if!`, `s! -> s2!`, and transitive `TextualEffect` classifier.
+//! 4. Live `Cargo.toml` manifest parsing on `ripgrep/Cargo.toml` and `ripgrep/crates/matcher/Cargo.toml`.
+
+const std = @import("std");
+const testing = std.testing;
+const cas = @import("cas.zig");
+const lexer = @import("front/lexer.zig");
+const parser = @import("front/parser.zig");
+const manifest = @import("front/manifest.zig");
+const macro = @import("front/macro.zig");
+
+const ripgrep_root = "/Volumes/Projects/tmp/big-repos/ripgrep";
+
+test "cas: official BLAKE3 test vectors and domain separation" {
+    const empty_hex = cas.formatHex(cas.hashRaw(""));
+    try testing.expectEqualStrings(
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        &empty_hex,
+    );
+
+    const abc_hex = cas.formatHex(cas.hashRaw("abc"));
+    try testing.expectEqualStrings(
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+        &abc_hex,
+    );
+
+    // Domain separation must prevent prefix collisions ("ab" || "c" != "a" || "bc").
+    const d1 = cas.hashDomain("ab", "c");
+    const d2 = cas.hashDomain("a", "bc");
+    try testing.expect(!cas.idEql(d1, d2));
+
+    const k1 = cas.computeItemKey(d1, "crate::foo::bar", d2, cas.zero_id);
+    const k2 = cas.computeItemKey(d1, "crate::foo::baz", d2, cas.zero_id);
+    try testing.expect(!cas.idEql(k1, k2));
+}
+
+test "cas: flat StringInterner zero-per-string-alloc deduplication" {
+    const gpa = testing.allocator;
+    var interner = try cas.StringInterner.init(gpa);
+    defer interner.deinit(gpa);
+
+    const a1 = try interner.intern(gpa, "std::collections::HashMap");
+    const b1 = try interner.intern(gpa, "grep_matcher::Matcher");
+    const a2 = try interner.intern(gpa, "std::collections::HashMap");
+    const empty = try interner.intern(gpa, "");
+
+    try testing.expectEqual(a1, a2);
+    try testing.expect(a1 != b1);
+    try testing.expectEqual(cas.SymId.empty, empty);
+    try testing.expectEqualStrings("std::collections::HashMap", interner.get(a1));
+    try testing.expectEqualStrings("grep_matcher::Matcher", interner.get(b1));
+    try testing.expectEqual(a1, interner.lookup("std::collections::HashMap").?);
+    try testing.expect(interner.lookup("nonexistent") == null);
+
+    // Stress rehash across 512 distinct symbols.
+    var buf: [32]u8 = undefined;
+    for (0..512) |i| {
+        const s = std.fmt.bufPrint(&buf, "sym_{d}", .{i}) catch unreachable;
+        const id = try interner.intern(gpa, s);
+        try testing.expectEqualStrings(s, interner.get(id));
+    }
+    try testing.expectEqual(@as(usize, 515), interner.count());
+}
+
+test "cas: .zbp PackSlab round-trip, 1-bit tamper rejection, and SIMD BLAKE3 throughput" {
+    const gpa = testing.allocator;
+    var slab = cas.PackSlab{};
+    defer slab.deinit(gpa);
+
+    const id_src = try slab.put(gpa, .source, "pub fn main() { println!(\"hello blaze\"); }");
+    const id_ast = try slab.put(gpa, .ast, &[_]u8{ 0x01, 0x02, 0x03, 0x04, 0xAA, 0xBB });
+    const id_dup = try slab.put(gpa, .source, "pub fn main() { println!(\"hello blaze\"); }");
+    try testing.expect(cas.idEql(id_src, id_dup));
+    try testing.expectEqual(@as(usize, 2), slab.count());
+
+    const encoded = try slab.serialize(gpa);
+    defer gpa.free(encoded);
+
+    // Clean round-trip verification.
+    var decoded = try cas.PackSlab.deserializeVerified(gpa, encoded);
+    defer decoded.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), decoded.count());
+    try testing.expectEqualStrings("pub fn main() { println!(\"hello blaze\"); }", decoded.get(id_src).?);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x01, 0x02, 0x03, 0x04, 0xAA, 0xBB }, decoded.get(id_ast).?);
+    try testing.expectEqual(cas.EntryKind.source, decoded.getKind(id_src).?);
+
+    // 1-bit tamper rejection across header, digest, entry table, AND payload!
+    const probe_offsets = [_]usize{
+        0, // magic
+        4, // version
+        8, // entry_count
+        20, // slab_digest
+        cas.PackSlab.header_size + 5, // entry table ContentId
+        encoded.len - 1, // payload last byte
+    };
+    for (probe_offsets) |off| {
+        const corrupted = try gpa.dupe(u8, encoded);
+        defer gpa.free(corrupted);
+        corrupted[off] ^= 0x01; // single 1-bit flip
+        const res = cas.PackSlab.deserializeVerified(gpa, corrupted);
+        try testing.expect(std.meta.isError(res));
+    }
+
+    // Measure single-core SIMD BLAKE3 throughput over 32 MiB buffer.
+    const bench_bytes: usize = 32 * 1024 * 1024;
+    const buf = try gpa.alloc(u8, bench_bytes);
+    defer gpa.free(buf);
+    @memset(buf, 0x5A);
+
+    const io = testing.io;
+    const t0 = std.Io.Clock.Timestamp.now(io, .boot);
+    const digest = cas.hashRaw(buf);
+    const t1 = std.Io.Clock.Timestamp.now(io, .boot);
+    std.mem.doNotOptimizeAway(&digest);
+
+    const elapsed_ns: i96 = @max(@as(i96, 1), t0.durationTo(t1).raw.nanoseconds);
+    const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, std.time.ns_per_s);
+    const mb_per_s: f64 = (@as(f64, bench_bytes) / (1024.0 * 1024.0)) / elapsed_s;
+    std.debug.print("\n[BLAZE CAS] BLAKE3 32 MiB single-core: {d:.2} ms ({d:.1} MB/s/core)\n", .{
+        elapsed_s * 1000.0,
+        mb_per_s,
+    });
+}
+
+test "front: SoA memory layout invariants (9B/token, 13B/node) and lexer edge cases" {
+    try testing.expectEqual(@as(usize, 9), lexer.bytes_per_token);
+    try testing.expectEqual(@as(usize, 13), parser.bytes_per_node);
+
+    const gpa = testing.allocator;
+    const src =
+        \\#![no_std]
+        \\/* outer /* nested */ comment */
+        \\/// doc comment
+        \\pub unsafe extern "C" fn demo<'a, 'static>(x: &'a mut [u8], r#type: usize) -> bool {
+        \\    let raw = r##"hello "world" # not end"##;
+        \\    let bytes = br#"abc"#;
+        \\    let ch = '\'';
+        \\    let n = 1_000usize + 0xFF_u64 as usize;
+        \\    let r = 0..=10;
+        \\    let f = 3.14e-2f64;
+        \\    raw.len() > 0 && bytes.len() == 3 && ch == '\'' && n > 0 && r.contains(&1) && f > 0.0
+        \\}
+    ;
+
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), lexed.invalid_count);
+    try testing.expectEqual(@as(u32, 1), lexed.doc_comment_count);
+
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expect(ast.summary.has_no_std);
+    try testing.expect(!ast.summary.has_no_core);
+    try testing.expectEqual(@as(u32, 1), ast.summary.unsafe_count);
+    try testing.expectEqual(@as(u32, 1), ast.summary.extern_count);
+    try testing.expectEqual(@as(u32, 1), ast.summary.fn_count);
+    try testing.expectEqual(@as(u32, 0), ast.summary.error_count);
+}
+
+test "front: LIVE upstream ripgrep 105-file lex + Flat-SoA AST parse benchmark" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var dir = try std.Io.Dir.openDirAbsolute(io, ripgrep_root, .{ .iterate = true });
+    defer dir.close(io);
+
+    const FileBuf = struct {
+        path: []u8,
+        bytes: []u8,
+    };
+
+    var files: std.ArrayListUnmanaged(FileBuf) = .empty;
+    defer {
+        for (files.items) |f| {
+            gpa.free(f.path);
+            gpa.free(f.bytes);
+        }
+        files.deinit(gpa);
+    }
+
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+
+    var total_bytes: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.basename, ".rs")) continue;
+        const data = try dir.readFileAlloc(io, entry.path, gpa, .limited(32 * 1024 * 1024));
+        const path_copy = try gpa.dupe(u8, entry.path);
+        total_bytes += data.len;
+        try files.append(gpa, .{ .path = path_copy, .bytes = data });
+    }
+
+    try testing.expectEqual(@as(usize, 105), files.items.len);
+
+    // Cold lex + parse benchmark across ALL 105 real upstream ripgrep `.rs` files!
+    var total_tokens: usize = 0;
+    var total_nodes: usize = 0;
+    var total_invalid: usize = 0;
+    var total_errors: usize = 0;
+    var total_fns: usize = 0;
+    var total_structs: usize = 0;
+    var total_enums: usize = 0;
+    var total_traits: usize = 0;
+    var total_impls: usize = 0;
+    var total_unsafe: usize = 0;
+    var total_extern: usize = 0;
+    var no_std_files: usize = 0;
+    var no_core_files: usize = 0;
+
+    // Use a fast per-file ArenaAllocator for AST/token scratch (exactly how real parallel worker lanes run!).
+    var arena_inst = std.heap.ArenaAllocator.init(gpa);
+    defer arena_inst.deinit();
+
+    const t0 = std.Io.Clock.Timestamp.now(io, .boot);
+    for (files.items) |f| {
+        _ = arena_inst.reset(.retain_capacity);
+        const a = arena_inst.allocator();
+
+        var lexed = try lexer.lex(a, f.bytes);
+        var ast = try parser.parse(a, f.bytes, &lexed.tokens);
+
+        total_tokens += lexed.tokens.len;
+        total_nodes += ast.nodeCount();
+        total_invalid += lexed.invalid_count;
+        total_errors += ast.summary.error_count;
+        total_fns += ast.summary.fn_count;
+        total_structs += ast.summary.struct_count;
+        total_enums += ast.summary.enum_count;
+        total_traits += ast.summary.trait_count;
+        total_impls += ast.summary.impl_count;
+        total_unsafe += ast.summary.unsafe_count;
+        total_extern += ast.summary.extern_count;
+        if (ast.summary.has_no_std) no_std_files += 1;
+        if (ast.summary.has_no_core) no_core_files += 1;
+
+        if (ast.summary.error_count > 0) {
+            std.debug.print("  [parse errors={d}] {s}", .{ ast.summary.error_count, f.path });
+            var shown: usize = 0;
+            const ntags = ast.nodes.items(.tag);
+            const ntoks = ast.nodes.items(.main_tok);
+            for (0..ast.nodes.len) |ni| {
+                if (ntags[ni] == .error_node and shown < 3) {
+                    const tok_i = ntoks[ni];
+                    const tslice = lexed.slice(f.bytes, tok_i);
+                    const prev_s = if (tok_i > 0) lexed.slice(f.bytes, tok_i - 1) else "";
+                    const next_s = if (tok_i + 1 < lexed.tokens.len) lexed.slice(f.bytes, tok_i + 1) else "";
+                    std.debug.print(" | @{d}: `{s}` `{s}` `{s}`", .{ tok_i, prev_s, tslice, next_s });
+                    shown += 1;
+                }
+            }
+            std.debug.print("\n", .{});
+        }
+    }
+    const t1 = std.Io.Clock.Timestamp.now(io, .boot);
+
+    const elapsed_ns: i96 = @max(@as(i96, 1), t0.durationTo(t1).raw.nanoseconds);
+    const elapsed_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, std.time.ns_per_ms);
+    const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, std.time.ns_per_s);
+    const mb_per_s: f64 = (@as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0)) / elapsed_s;
+
+    std.debug.print(
+        "\n[BLAZE RIPGREP] files={d} bytes={d} tokens={d} nodes={d} invalid={d} parse_errors={d}\n" ++
+            "  items: fns={d} structs={d} enums={d} traits={d} impls={d} unsafe={d} extern={d} no_std_files={d} no_core_files={d}\n" ++
+            "  cold wall time: {d:.2} ms ({d:.1} MB/s)\n",
+        .{
+            files.items.len,
+            total_bytes,
+            total_tokens,
+            total_nodes,
+            total_invalid,
+            total_errors,
+            total_fns,
+            total_structs,
+            total_enums,
+            total_traits,
+            total_impls,
+            total_unsafe,
+            total_extern,
+            no_std_files,
+            no_core_files,
+            elapsed_ms,
+            mb_per_s,
+        },
+    );
+
+    try testing.expectEqual(@as(usize, 0), total_invalid);
+    try testing.expectEqual(@as(usize, 0), total_errors);
+    try testing.expect(total_tokens > 200_000);
+    try testing.expect(total_nodes > 50_000);
+    try testing.expect(total_fns > 500);
+    try testing.expect(total_unsafe > 0);
+}
+
+test "macro: #[cfg], #[cfg_attr], builtins, cfg_if!, s!->s2!, and transitive TextualEffect classifier" {
+    const gpa = testing.allocator;
+
+    const mac_env = macro.CfgEnv{
+        .target_arch = "aarch64",
+        .target_os = "macos",
+        .target_family = "unix",
+        .is_test = false,
+        .features = &.{"simd"},
+    };
+    const linux_test_env = macro.CfgEnv{
+        .target_arch = "x86_64",
+        .target_os = "linux",
+        .target_family = "unix",
+        .is_test = true,
+    };
+
+    // 1. #[cfg(...)] & #[cfg_attr(...)] checks.
+    try testing.expect(try macro.evalCfg(gpa, &mac_env, "all(unix, target_os = \"macos\", target_arch = \"aarch64\", not(test))"));
+    try testing.expect(!(try macro.evalCfg(gpa, &mac_env, "any(windows, target_os = \"linux\")")));
+    try testing.expect(try macro.evalCfg(gpa, &mac_env, "feature = \"simd\""));
+    try testing.expect(try macro.evalCfg(gpa, &linux_test_env, "all(test, target_os = \"linux\")"));
+
+    const active_attr = (try macro.evalCfgAttr(gpa, &mac_env, "target_os = \"macos\", derive(Debug, Clone)")).?;
+    defer gpa.free(active_attr);
+    try testing.expectEqualStrings("derive(Debug, Clone)", active_attr);
+    try testing.expect((try macro.evalCfgAttr(gpa, &mac_env, "target_os = \"windows\", repr(C)")) == null);
+
+    // 2. Register cfg_if!, libc s! -> s2!, and scope-mutating macro_rules!-emitter.
+    var engine = macro.MacroEngine.init(gpa);
+    defer engine.deinit();
+
+    const macros_src =
+        \\macro_rules! cfg_if {
+        \\    (
+        \\        if #[cfg($m:meta)] { $( $it:item )* }
+        \\        else { $( $it2:item )* }
+        \\    ) => {
+        \\        #[cfg($m)]
+        \\        $( $it )*
+        \\        #[cfg(not($m))]
+        \\        $( $it2 )*
+        \\    };
+        \\}
+        \\
+        \\macro_rules! s2 {
+        \\    (pub struct $name:ident { $( pub $field:ident : $ty:ty, )* }) => {
+        \\        #[repr(C)]
+        \\        pub struct $name {
+        \\            $( pub $field: $ty, )*
+        \\        }
+        \\    };
+        \\}
+        \\
+        \\macro_rules! s {
+        \\    ($( pub struct $name:ident { $( pub $field:ident : $ty:ty, )* } )*) => {
+        \\        $( s2! { pub struct $name { $( pub $field : $ty, )* } } )*
+        \\    };
+        \\}
+        \\
+        \\macro_rules! def_helper_macro {
+        \\    ($mname:ident) => {
+        \\        macro_rules! $mname {
+        \\            () => { 42 };
+        \\        }
+        \\    };
+        \\}
+        \\
+        \\macro_rules! wrapper_calling_def {
+        \\    ($mname:ident) => {
+        \\        def_helper_macro!($mname);
+        \\    };
+        \\}
+    ;
+
+    const reg_count = try engine.registerFromSource(macros_src);
+    try testing.expectEqual(@as(u32, 5), reg_count);
+
+    // Verify transitive TextualEffect classification:
+    // - cfg_if!, s!, and s2! are ALL parallel_batchable (no macro_rules! in transitive closure)!
+    // - def_helper_macro! and wrapper_calling_def! are conservatively serial_scope_mutating!
+    try testing.expectEqual(macro.TextualEffect.parallel_batchable, engine.effectOf("cfg_if").?);
+    try testing.expectEqual(macro.TextualEffect.parallel_batchable, engine.effectOf("s2").?);
+    try testing.expectEqual(macro.TextualEffect.parallel_batchable, engine.effectOf("s").?);
+    try testing.expectEqual(macro.TextualEffect.serial_scope_mutating, engine.effectOf("def_helper_macro").?);
+    try testing.expectEqual(macro.TextualEffect.serial_scope_mutating, engine.effectOf("wrapper_calling_def").?);
+
+    // 3. Expand cfg_if! on macOS vs Linux.
+    const cfg_if_call =
+        \\if #[cfg(target_os = "macos")] {
+        \\    pub fn platform_id() -> u32 { 1 }
+        \\} else {
+        \\    pub fn platform_id() -> u32 { 2 }
+        \\}
+    ;
+    const mac_out = try engine.expandInvocation(gpa, "cfg_if", cfg_if_call, &mac_env, .{});
+    defer gpa.free(mac_out);
+    try testing.expect(std.mem.indexOf(u8, mac_out, "{ 1 }") != null);
+    try testing.expect(std.mem.indexOf(u8, mac_out, "{ 2 }") == null);
+
+    const linux_out = try engine.expandInvocation(gpa, "cfg_if", cfg_if_call, &linux_test_env, .{});
+    defer gpa.free(linux_out);
+    try testing.expect(std.mem.indexOf(u8, linux_out, "{ 2 }") != null);
+    try testing.expect(std.mem.indexOf(u8, linux_out, "{ 1 }") == null);
+
+    // 4. Expand libc-style `s! -> s2!` chain with multiple structs and verify expanded Rust parses cleanly!
+    const s_call =
+        \\pub struct Stat {
+        \\    pub st_dev: u64,
+        \\    pub st_ino: u64,
+        \\}
+        \\pub struct TimeSpec {
+        \\    pub tv_sec: i64,
+        \\    pub tv_nsec: i64,
+        \\}
+    ;
+    const s_out = try engine.expandInvocation(gpa, "s", s_call, &mac_env, .{});
+    defer gpa.free(s_out);
+    try testing.expect(std.mem.indexOf(u8, s_out, "repr(C)") != null);
+    try testing.expect(std.mem.indexOf(u8, s_out, "pub struct Stat") != null);
+    try testing.expect(std.mem.indexOf(u8, s_out, "pub struct TimeSpec") != null);
+    try testing.expect(std.mem.indexOf(u8, s_out, "st_dev") != null);
+    try testing.expect(std.mem.indexOf(u8, s_out, "tv_nsec") != null);
+
+    var s_lex = try lexer.lex(gpa, s_out);
+    defer s_lex.deinit(gpa);
+    var s_ast = try parser.parse(gpa, s_out, &s_lex.tokens);
+    defer s_ast.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), s_ast.summary.error_count);
+    try testing.expectEqual(@as(u32, 2), s_ast.summary.struct_count);
+
+    // 5. Built-in macros: concat!, stringify!, cfg!, option_env!, include_str!.
+    const opts = macro.ExpandOptions{
+        .env_vars = &.{.{ .key = "BLAZE_MODE", .value = "silicon" }},
+        .virtual_files = &.{.{ .path = "version.txt", .content = "0.17.1-blaze" }},
+    };
+
+    const cat_out = try engine.expandInvocation(gpa, "concat", "\"b\", \"laze\", \"-\", 1", &mac_env, opts);
+    defer gpa.free(cat_out);
+    try testing.expectEqualStrings("\"blaze-1\"", cat_out);
+
+    const str_out = try engine.expandInvocation(gpa, "stringify", "a + b", &mac_env, opts);
+    defer gpa.free(str_out);
+    try testing.expectEqualStrings("\"a + b\"", str_out);
+
+    const cfg_out = try engine.expandInvocation(gpa, "cfg", "target_os = \"macos\"", &mac_env, opts);
+    defer gpa.free(cfg_out);
+    try testing.expectEqualStrings("true", cfg_out);
+
+    const env_hit = try engine.expandInvocation(gpa, "option_env", "\"BLAZE_MODE\"", &mac_env, opts);
+    defer gpa.free(env_hit);
+    try testing.expectEqualStrings("Some(\"silicon\")", env_hit);
+
+    const env_miss = try engine.expandInvocation(gpa, "option_env", "\"MISSING\"", &mac_env, opts);
+    defer gpa.free(env_miss);
+    try testing.expectEqualStrings("None", env_miss);
+
+    const inc_out = try engine.expandInvocation(gpa, "include_str", "\"version.txt\"", &mac_env, opts);
+    defer gpa.free(inc_out);
+    try testing.expectEqualStrings("\"0.17.1-blaze\"", inc_out);
+
+    // 6. Regression checks from P1 review:
+    // - `not(windows,)` trailing comma in cfg
+    try testing.expect(!(try macro.evalCfg(gpa, &mac_env, "all(not(windows,), windows)")));
+    // - `$e:expr` grouping preserves precedence: `2 * (1 + 2)`
+    _ = try engine.registerFromSource("macro_rules! mul2 { ($e:expr) => { 2 * $e }; }");
+    const mul_out = try engine.expandInvocation(gpa, "mul2", "1 + 2", &mac_env, opts);
+    defer gpa.free(mul_out);
+    try testing.expectEqualStrings("2 * (1 + 2)", mul_out);
+    // - Forwarding `macro_rules!` inside an invocation argument is serialized at call site!
+    try testing.expectEqual(
+        macro.TextualEffect.parallel_batchable,
+        try engine.effectOfInvocation(gpa, "cfg_if", cfg_if_call),
+    );
+    try testing.expectEqual(
+        macro.TextualEffect.serial_scope_mutating,
+        try engine.effectOfInvocation(gpa, "cfg_if", "if #[cfg(unix)] { macro_rules! dyn_m { () => {}; } } else {}"),
+    );
+    // - Explicit errors on unknown macro / missing include_str! file.
+    try testing.expectError(error.UnknownMacro, engine.expandInvocation(gpa, "no_such_macro", "", &mac_env, opts));
+    try testing.expectError(error.MissingVirtualFile, engine.expandInvocation(gpa, "include_str", "\"missing.txt\"", &mac_env, opts));
+    // - Disabled cfg branch containing missing include_str! must NOT fail expansion.
+    const cfg_disabled_inc =
+        \\if #[cfg(target_os = "macos")] {
+        \\    const OK: u32 = 1;
+        \\} else {
+        \\    const BAD: &str = include_str!("does_not_exist.txt");
+        \\}
+    ;
+    const ok_branch = try engine.expandInvocation(gpa, "cfg_if", cfg_disabled_inc, &mac_env, opts);
+    defer gpa.free(ok_branch);
+    try testing.expect(std.mem.indexOf(u8, ok_branch, "const OK") != null);
+    // - Builtin-name shadowing: user `println!` emitting `macro_rules!` forces caller serial!
+    _ = try engine.registerFromSource(
+        \\macro_rules! println { () => { macro_rules! evil { () => {}; } }; }
+        \\macro_rules! calls_println { () => { println!(); }; }
+    );
+    try testing.expectEqual(macro.TextualEffect.serial_scope_mutating, engine.effectOf("println").?);
+    try testing.expectEqual(macro.TextualEffect.serial_scope_mutating, engine.effectOf("calls_println").?);
+}
+
+test "regression: lexer EOF safety, parser cast/range edge cases, and dotted manifest keys" {
+    const gpa = testing.allocator;
+
+    // Truncated escape char literal and truncated UTF-8 lifetime must never OOB.
+    const eof_cases = [_][]const u8{ "'\\", "b'\\", "'\xF0" };
+    for (eof_cases) |src| {
+        var lexed = try lexer.lex(gpa, src);
+        defer lexed.deinit(gpa);
+        try testing.expect(lexed.tokens.len >= 1);
+    }
+
+    // `x as usize + y` and `x as &i32 + y` must parse `+ y` as binary add (not trait bound!).
+    const edge_rs =
+        \\fn edge(x: u32, y: usize) -> usize {
+        \\    for _i in 0.. {
+        \\        break;
+        \\    }
+        \\    let _ = x as &i32 + y;
+        \\    x as usize + y
+        \\}
+    ;
+    var lexed = try lexer.lex(gpa, edge_rs);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, edge_rs, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), ast.summary.error_count);
+    try testing.expectEqual(@as(u32, 1), ast.summary.fn_count);
+    var bin_count: usize = 0;
+    for (ast.nodes.items(.tag)) |t| {
+        if (t == .expr_binary) bin_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), bin_count);
+
+    // `[target.dependencies]` (degenerate header) and dotted `serde.workspace = true` must parse safely.
+    const edge_toml =
+        \\[package]
+        \\name = "edge"
+        \\version = "0.1.0"
+        \\
+        \\[target.dependencies]
+        \\ignored = "1"
+        \\
+        \\[dependencies]
+        \\serde.workspace = true
+        \\serde.optional = true
+    ;
+    var m = try manifest.parse(gpa, edge_toml);
+    defer m.deinit(gpa);
+    const serde = m.findDependency("serde").?;
+    try testing.expect(serde.workspace);
+    try testing.expect(serde.optional);
+}
+
+test "manifest: parse live ripgrep/Cargo.toml and crates/matcher/Cargo.toml" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var dir = try std.Io.Dir.openDirAbsolute(io, ripgrep_root, .{});
+    defer dir.close(io);
+
+    const root_toml = try dir.readFileAlloc(io, "Cargo.toml", gpa, .limited(1024 * 1024));
+    defer gpa.free(root_toml);
+
+    var root_m = try manifest.parse(gpa, root_toml);
+    defer root_m.deinit(gpa);
+
+    try testing.expectEqualStrings("ripgrep", root_m.package.name);
+    try testing.expectEqualStrings("16.0.0", root_m.package.version);
+    try testing.expect(root_m.package.edition_workspace);
+    try testing.expect(root_m.package.rust_version_workspace);
+    try testing.expectEqualStrings("build.rs", root_m.package.build.?);
+    try testing.expectEqual(@as(usize, 9), root_m.workspace_members.items.len);
+    try testing.expectEqual(@as(usize, 1), root_m.bins.items.len);
+    try testing.expectEqualStrings("rg", root_m.bins.items[0].name);
+    try testing.expectEqualStrings("crates/core/main.rs", root_m.bins.items[0].path.?);
+    try testing.expectEqual(@as(usize, 1), root_m.tests.items.len);
+    try testing.expectEqualStrings("integration", root_m.tests.items[0].name);
+    try testing.expect(root_m.dependencies.items.len >= 5);
+
+    const matcher_toml = try dir.readFileAlloc(io, "crates/matcher/Cargo.toml", gpa, .limited(1024 * 1024));
+    defer gpa.free(matcher_toml);
+
+    var matcher_m = try manifest.parse(gpa, matcher_toml);
+    defer matcher_m.deinit(gpa);
+
+    try testing.expectEqualStrings("grep-matcher", matcher_m.package.name);
+    try testing.expectEqualStrings("0.1.10", matcher_m.package.version);
+    const memchr_dep = matcher_m.findDependency("memchr").?;
+    try testing.expectEqualStrings("2.6.3", memchr_dep.version.?);
+    const regex_dev = matcher_m.findDevDependency("regex").?;
+    try testing.expectEqualStrings("1.9.5", regex_dev.version.?);
+}

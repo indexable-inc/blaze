@@ -10,8 +10,8 @@ security audit.
 
 Use a trusted checkout at the reviewed commit, Bash, GNU coreutils and an
 authenticated [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify).
-Set `RELEASE_RUN` and `BOOTSTRAP_RUN` to successful Actions run IDs for that
-commit. For different revisions, repeat the corresponding block at each checkout.
+Set `RELEASE_RUN` to a successful Actions run ID for that
+commit. For different revisions, repeat the block at each checkout.
 Use fresh download directories. The Actions artifacts include the full closure
 even for canaries distributed through R2.
 
@@ -38,16 +38,6 @@ done
 # The installer also needs the uncompressed hashes in SHA256SUMS.
 for file in release/blaze-*.gz; do gzip -dc "$file" > "${file%.gz}"; done
 check_closure release
-
-gh run download "$BOOTSTRAP_RUN" -R "$repo" -n bootstrap -D bootstrap
-for file in bootstrap/*; do
-  gh attestation verify "$file" -R "$repo" --source-digest "$sha" \
-    --signer-workflow "$repo/.github/workflows/bootstrap-from-scratch.yaml" --deny-self-hosted-runners
-done
-check_closure bootstrap
-cmp bootstrap/blaze-stage2 bootstrap/blaze-stage3
-cmp bootstrap/blaze-stage3 bootstrap/blaze-stage4
-tar -xOzf bootstrap/blaze-linux-x64.tar.gz stage4/blaze | cmp - bootstrap/blaze-stage4
 ```
 
 The release requires four native targets and `wasm32-unknown-unknown`. Match the
@@ -55,39 +45,22 @@ compiler, launcher and fact shim to the same release and native triple. Use the
 matching BZEX01 sysroot with its embedded BZWC01 segments. The loader must
 accept its target and toolchain pin. A signature alone cannot prove ABI compatibility.
 
-## Reproduce the bootstrap
+## Native Zig compiler (`compiler/`)
 
-Use a fresh Linux x86-64 environment with the Debian image, packages and
-digest-checked Fil-C installation in [bootstrap](workflows/bootstrap-from-scratch.yaml)
-and [C toolchain setup](actions/mblaze/action.yml). Set `FILC_SHA256` to the
-verified archive digest from setup. From the reviewed source root, run the
-independent C99 ladder with Clang, GCC and Fil-C.
+The legacy C99 Stage-0 bootstrap (`tools/mblaze/`) has been removed in favor of
+the native Zig `0.17.1` `blaze` compiler under `compiler/` (zero C, zero LLVM,
+zero external linker). Build and verify from source with:
 
 ```bash
-set -euo pipefail
-export GITHUB_WORKSPACE="$PWD" GITHUB_STEP_SUMMARY=/dev/null
-export FILC_SHA256="${FILC_SHA256:?verify the Fil-C archive first}"
-export RUNNER_TEMP=$(mktemp -d)
-bash .github/scripts/mblaze-ddc.sh
-cmp "$RUNNER_TEMP/SHA256SUMS.mblaze" bootstrap/SHA256SUMS.mblaze
-
-# A fresh full run repeats DDC, verifies the BZHC01 Merkle chain and tests the fixpoint.
-export RUNNER_TEMP=$(mktemp -d)
-bash .github/scripts/bootstrap-from-scratch.sh
-cmp "$RUNNER_TEMP/bootstrap/bootstrap_chain.bzhc01" bootstrap/bootstrap_chain.bzhc01
-for i in 2 3 4; do cmp "$RUNNER_TEMP/bootstrap/stage$i/blaze" "bootstrap/blaze-stage$i"; done
+cd compiler
+zig build -Doptimize=ReleaseFast
+zig build test
 ```
-
-The driver verifies the receipt against the Stage 0 genesis and reads it back.
-Stage 4 equality is checked separately. Investigate any mismatch, including
-differences in `compilers.tsv`, before trusting the seed.
 
 ## Trust boundaries
 
 - PR jobs can restore caches. Only pushes to `main` save them. Release skips
-  Actions caches. Cold bootstrap consumes no previous Blaze binaries, stores
-  or run artifacts. Debian packages and Fil-C remain external trust inputs.
-  Package installation uses the network, so the entire run is not hermetic.
+  Actions caches.
 - Fresh hosted jobs separate building, signing and publishing. Only `attest`
   receives OIDC and attestation write access. It hashes same-run outputs without
   executing them. Each publisher checks the SHA256SUMS digest supplied by
