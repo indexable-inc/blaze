@@ -1,0 +1,1224 @@
+//! Hygienic `macro_rules!` Expander, `#[cfg]` / `#[cfg_attr]` Evaluator, and
+//! Transitive `TextualEffect` Classifier.
+//!
+//! Fixes `libc`'s classic `s! -> s2!` / `cfg_if!` serialization bug by construction:
+//! instead of marking every macro that calls another macro as scope-mutating,
+//! `classifyTextualEffects` builds the macro call graph and computes the exact
+//! fixed-point transitive closure over `{parallel_batchable, serial_scope_mutating}`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const lexer = @import("lexer.zig");
+const TokenTag = lexer.TokenTag;
+
+// ============================================================================
+// #[cfg(...)] & #[cfg_attr(...)] Evaluator
+// ============================================================================
+
+pub const CfgEnv = struct {
+    target_arch: []const u8 = "aarch64",
+    target_os: []const u8 = "macos",
+    target_family: []const u8 = "unix",
+    target_env: []const u8 = "",
+    target_pointer_width: []const u8 = "64",
+    is_test: bool = false,
+    debug_assertions: bool = true,
+    features: []const []const u8 = &.{},
+
+    pub fn hasFeature(self: *const CfgEnv, feat: []const u8) bool {
+        for (self.features) |f| {
+            if (std.mem.eql(u8, f, feat)) return true;
+        }
+        return false;
+    }
+};
+
+pub fn evalCfg(gpa: Allocator, env: *const CfgEnv, pred_src: []const u8) Allocator.Error!bool {
+    var lexed = try lexer.lex(gpa, pred_src);
+    defer lexed.deinit(gpa);
+    var p = CfgParser{
+        .env = env,
+        .src = pred_src,
+        .tags = lexed.tokens.items(.tag),
+        .starts = lexed.tokens.items(.start),
+        .lens = lexed.tokens.items(.len),
+        .pos = 0,
+    };
+    return p.evalExpr();
+}
+
+/// Evaluates `#[cfg_attr(pred, attr1, attr2)]` where `inner_src` is the text inside `cfg_attr(...)`.
+/// Returns an allocated slice containing the active attributes (e.g. `"attr1, attr2"`) if `pred`
+/// holds, or `null` otherwise.
+pub fn evalCfgAttr(gpa: Allocator, env: *const CfgEnv, inner_src: []const u8) Allocator.Error!?[]u8 {
+    // Find first top-level comma splitting `pred` from `attrs`.
+    var depth: u32 = 0;
+    var in_str = false;
+    var split_pos: ?usize = null;
+    var i: usize = 0;
+    while (i < inner_src.len) : (i += 1) {
+        const c = inner_src[i];
+        if (in_str) {
+            if (c == '\\') {
+                i += 1;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '(' or c == '[' or c == '{') {
+            depth += 1;
+        } else if (c == ')' or c == ']' or c == '}') {
+            if (depth > 0) depth -= 1;
+        } else if (c == ',' and depth == 0) {
+            split_pos = i;
+            break;
+        }
+    }
+    const comma = split_pos orelse return null;
+    const pred = std.mem.trim(u8, inner_src[0..comma], " \t\r\n");
+    const attrs = std.mem.trim(u8, inner_src[comma + 1 ..], " \t\r\n");
+    if (try evalCfg(gpa, env, pred)) {
+        return try gpa.dupe(u8, attrs);
+    }
+    return null;
+}
+
+const CfgParser = struct {
+    env: *const CfgEnv,
+    src: []const u8,
+    tags: []const TokenTag,
+    starts: []const u32,
+    lens: []const u32,
+    pos: usize,
+
+    fn peek(self: *const CfgParser) TokenTag {
+        return self.tags[self.pos];
+    }
+
+    fn slice(self: *const CfgParser, idx: usize) []const u8 {
+        const s = self.starts[idx];
+        return self.src[s .. s + self.lens[idx]];
+    }
+
+    fn evalExpr(self: *CfgParser) bool {
+        if (self.peek() == .eof) return false;
+        const tok = self.pos;
+        const name = self.slice(tok);
+        self.pos += 1;
+
+        if (std.mem.eql(u8, name, "all")) {
+            if (self.peek() != .l_paren) return false;
+            self.pos += 1;
+            var acc = true;
+            while (self.peek() != .r_paren and self.peek() != .eof) {
+                const before = self.pos;
+                const v = self.evalExpr();
+                acc = acc and v;
+                if (self.peek() == .comma) {
+                    self.pos += 1;
+                } else if (self.pos == before) {
+                    self.pos += 1;
+                }
+            }
+            if (self.peek() == .r_paren) self.pos += 1;
+            return acc;
+        }
+        if (std.mem.eql(u8, name, "any")) {
+            if (self.peek() != .l_paren) return false;
+            self.pos += 1;
+            var acc = false;
+            while (self.peek() != .r_paren and self.peek() != .eof) {
+                const before = self.pos;
+                const v = self.evalExpr();
+                acc = acc or v;
+                if (self.peek() == .comma) {
+                    self.pos += 1;
+                } else if (self.pos == before) {
+                    self.pos += 1;
+                }
+            }
+            if (self.peek() == .r_paren) self.pos += 1;
+            return acc;
+        }
+        if (std.mem.eql(u8, name, "not")) {
+            if (self.peek() != .l_paren) return false;
+            self.pos += 1;
+            const v = self.evalExpr();
+            if (self.peek() == .comma) self.pos += 1;
+            if (self.peek() == .r_paren) self.pos += 1;
+            return !v;
+        }
+
+        // Key-value predicate: `target_os = "macos"`.
+        if (self.peek() == .eq) {
+            self.pos += 1;
+            if (self.peek() == .str_lit or self.peek() == .raw_str_lit) {
+                const val = unquoteStr(self.slice(self.pos));
+                self.pos += 1;
+                if (std.mem.eql(u8, name, "target_arch")) return std.mem.eql(u8, self.env.target_arch, val);
+                if (std.mem.eql(u8, name, "target_os")) return std.mem.eql(u8, self.env.target_os, val);
+                if (std.mem.eql(u8, name, "target_family")) return std.mem.eql(u8, self.env.target_family, val);
+                if (std.mem.eql(u8, name, "target_env")) return std.mem.eql(u8, self.env.target_env, val);
+                if (std.mem.eql(u8, name, "target_pointer_width")) return std.mem.eql(u8, self.env.target_pointer_width, val);
+                if (std.mem.eql(u8, name, "feature")) return self.env.hasFeature(val);
+                return false;
+            }
+            return false;
+        }
+
+        // Bare flag predicate: `test`, `unix`, `windows`, `debug_assertions`, `true`, `false`.
+        if (std.mem.eql(u8, name, "test")) return self.env.is_test;
+        if (std.mem.eql(u8, name, "debug_assertions")) return self.env.debug_assertions;
+        if (std.mem.eql(u8, name, "unix")) return std.mem.eql(u8, self.env.target_family, "unix");
+        if (std.mem.eql(u8, name, "windows")) return std.mem.eql(u8, self.env.target_os, "windows") or std.mem.eql(u8, self.env.target_family, "windows");
+        if (std.mem.eql(u8, name, "true")) return true;
+        if (std.mem.eql(u8, name, "false")) return false;
+        return false;
+    }
+};
+
+fn unquoteStr(s: []const u8) []const u8 {
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') return s[1 .. s.len - 1];
+    if (s.len >= 3 and s[0] == 'r') {
+        var i: usize = 1;
+        while (i < s.len and s[i] == '#') : (i += 1) {}
+        if (i < s.len and s[i] == '"') {
+            const hashes = i - 1;
+            const end = s.len - hashes - 1;
+            if (end >= i + 1) return s[i + 1 .. end];
+        }
+    }
+    return s;
+}
+
+// ============================================================================
+// Hygienic Token Model & Transitive TextualEffect Classifier
+// ============================================================================
+
+pub const HygieneId = u32;
+
+pub const MToken = struct {
+    tag: TokenTag,
+    text: []const u8,
+    hygiene: HygieneId = 0,
+};
+
+pub const TextualEffect = enum(u8) {
+    /// Expansion only produces ordinary syntax; safe to expand all calls in parallel.
+    parallel_batchable = 0,
+    /// Directly or transitively defines `macro_rules!`, emits `#[macro_export]`,
+    /// calls `include!`, or invokes an unresolved external macro. Must serialize.
+    serial_scope_mutating = 1,
+};
+
+pub const MacroRule = struct {
+    pattern: []const MToken,
+    template: []const MToken,
+};
+
+pub const MacroDef = struct {
+    name: []const u8,
+    rules: []const MacroRule,
+    direct_effect: TextualEffect,
+    callees: []const []const u8,
+    has_unknown_callee: bool = false,
+};
+
+pub const EnvVar = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+pub const VirtualFile = struct {
+    path: []const u8,
+    content: []const u8,
+};
+
+pub const ExpandError = error{
+    OutOfMemory,
+    MaxExpansionDepth,
+    UnknownMacro,
+    NoMatchingRule,
+    MissingVirtualFile,
+};
+
+pub const ExpandOptions = struct {
+    env_vars: []const EnvVar = &.{},
+    virtual_files: []const VirtualFile = &.{},
+    max_depth: u32 = 64,
+};
+
+pub const MacroEngine = struct {
+    arena: std.heap.ArenaAllocator,
+    defs: std.ArrayListUnmanaged(MacroDef) = .empty,
+    effects: std.ArrayListUnmanaged(TextualEffect) = .empty,
+    next_hygiene: HygieneId = 1,
+
+    pub fn init(gpa: Allocator) MacroEngine {
+        return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    }
+
+    pub fn deinit(self: *MacroEngine) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    fn alloc(self: *MacroEngine) Allocator {
+        return self.arena.allocator();
+    }
+
+    pub fn findDefIndex(self: *const MacroEngine, name: []const u8) ?usize {
+        // Later definitions shadow earlier ones in textual order.
+        var i = self.defs.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.defs.items[i].name, name)) return i;
+        }
+        return null;
+    }
+
+    pub fn effectOf(self: *const MacroEngine, name: []const u8) ?TextualEffect {
+        const idx = self.findDefIndex(name) orelse return null;
+        if (idx < self.effects.items.len) return self.effects.items[idx];
+        return self.defs.items[idx].direct_effect;
+    }
+
+    /// Call-site textual effect: combines the macro definition's transitive effect with
+    /// an inspection of the invocation arguments (so forwarding a `macro_rules!` definition
+    /// inside an argument like `cfg_if! { ... macro_rules! foo! ... }` is also serialized!).
+    pub fn effectOfInvocation(self: *const MacroEngine, gpa: Allocator, name: []const u8, args_src: []const u8) Allocator.Error!TextualEffect {
+        const def_eff = self.effectOf(name) orelse return .serial_scope_mutating;
+        if (def_eff == .serial_scope_mutating) return .serial_scope_mutating;
+
+        var lexed = try lexer.lex(gpa, args_src);
+        defer lexed.deinit(gpa);
+        const tags = lexed.tokens.items(.tag);
+        const starts = lexed.tokens.items(.start);
+        const lens = lexed.tokens.items(.len);
+        var i: usize = 0;
+        while (i + 1 < tags.len) : (i += 1) {
+            if (tags[i] == .kw_macro_rules and tags[i + 1] == .bang) return .serial_scope_mutating;
+            if (tags[i] == .pound and i + 2 < tags.len and tags[i + 1] == .l_bracket) {
+                const s = starts[i + 2];
+                if (std.mem.eql(u8, args_src[s .. s + lens[i + 2]], "macro_export")) {
+                    return .serial_scope_mutating;
+                }
+            }
+            if (tags[i].isIdentLike() and tags[i + 1] == .bang) {
+                const s = starts[i];
+                const callee = args_src[s .. s + lens[i]];
+                if (std.mem.eql(u8, callee, "include")) return .serial_scope_mutating;
+                if (self.effectOf(callee)) |ceff| {
+                    if (ceff == .serial_scope_mutating) return .serial_scope_mutating;
+                } else if (!isKnownPureBuiltin(callee)) {
+                    return .serial_scope_mutating;
+                }
+            }
+        }
+        return .parallel_batchable;
+    }
+
+    /// Scans `src` for `macro_rules!` definitions, registers their rules, and updates
+    /// the transitive `TextualEffect` classification across the whole macro call graph.
+    pub fn registerFromSource(self: *MacroEngine, src: []const u8) Allocator.Error!u32 {
+        const a = self.alloc();
+        const owned_src = try a.dupe(u8, src);
+        const toks = try lexToMTokens(a, owned_src, 0);
+
+        var registered: u32 = 0;
+        var i: usize = 0;
+        while (i < toks.len) {
+            if (toks[i].tag == .kw_macro_rules and i + 3 < toks.len and toks[i + 1].tag == .bang and toks[i + 2].tag.isIdentLike()) {
+                const name = toks[i + 2].text;
+                const body_open = i + 3;
+                if (isOpenDelim(toks[body_open].tag)) {
+                    const body_close = findMatchingDelim(toks, body_open);
+                    if (body_close > body_open) {
+                        const body_toks = toks[body_open + 1 .. body_close];
+                        try self.registerMacroBody(name, body_toks);
+                        registered += 1;
+                        i = body_close + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        try self.classifyTextualEffects();
+        return registered;
+    }
+
+    fn registerMacroBody(self: *MacroEngine, name: []const u8, body: []const MToken) Allocator.Error!void {
+        const a = self.alloc();
+        var rules: std.ArrayListUnmanaged(MacroRule) = .empty;
+        var callees: std.ArrayListUnmanaged([]const u8) = .empty;
+        var direct_effect: TextualEffect = .parallel_batchable;
+
+        var i: usize = 0;
+        while (i < body.len) {
+            if (!isOpenDelim(body[i].tag)) {
+                i += 1;
+                continue;
+            }
+            const pat_close = findMatchingDelim(body, i);
+            if (pat_close <= i or pat_close + 2 >= body.len or body[pat_close + 1].tag != .fat_arrow) {
+                i += 1;
+                continue;
+            }
+            const tmpl_open = pat_close + 2;
+            if (!isOpenDelim(body[tmpl_open].tag)) {
+                i = tmpl_open;
+                continue;
+            }
+            const tmpl_close = findMatchingDelim(body, tmpl_open);
+            const pat = body[i + 1 .. pat_close];
+            const tmpl = body[tmpl_open + 1 .. tmpl_close];
+
+            try rules.append(a, .{ .pattern = pat, .template = tmpl });
+
+            // Analyze template for direct textual effects and outgoing macro calls.
+            var k: usize = 0;
+            while (k < tmpl.len) : (k += 1) {
+                // Direct `macro_rules!` inside template -> scope mutating!
+                if (tmpl[k].tag == .kw_macro_rules and k + 1 < tmpl.len and tmpl[k + 1].tag == .bang) {
+                    direct_effect = .serial_scope_mutating;
+                    continue;
+                }
+                // Direct `#[macro_export]` inside template -> scope mutating!
+                if (tmpl[k].tag == .pound and k + 2 < tmpl.len and tmpl[k + 1].tag == .l_bracket and
+                    std.mem.eql(u8, tmpl[k + 2].text, "macro_export"))
+                {
+                    direct_effect = .serial_scope_mutating;
+                    continue;
+                }
+                // Outgoing macro call `callee!(...)` / `callee!{...}` / `callee![...]`.
+                if (tmpl[k].tag.isIdentLike() and k + 2 < tmpl.len and tmpl[k + 1].tag == .bang and isOpenDelim(tmpl[k + 2].tag)) {
+                    // Skip metavariable expansions like `$name!(...)`? Wait: if preceded by `$`, that's a
+                    // dynamic macro name — conservatively mark serial!
+                    if (k > 0 and tmpl[k - 1].tag == .dollar) {
+                        direct_effect = .serial_scope_mutating;
+                        continue;
+                    }
+                    const callee = tmpl[k].text;
+                    if (std.mem.eql(u8, callee, "include")) {
+                        direct_effect = .serial_scope_mutating;
+                    } else {
+                        // Record every callee (including builtin names) so user shadowing is caught!
+                        try appendUniqueStr(a, &callees, callee);
+                    }
+                }
+            }
+
+            i = tmpl_close + 1;
+            if (i < body.len and body[i].tag == .semi) i += 1;
+        }
+
+        try self.defs.append(a, .{
+            .name = name,
+            .rules = try rules.toOwnedSlice(a),
+            .direct_effect = direct_effect,
+            .callees = try callees.toOwnedSlice(a),
+        });
+    }
+
+    /// Computes exact fixed-point transitive closure of `TextualEffect` across all
+    /// registered macros.
+    /// - `s! -> s2!` (neither emits `macro_rules!`) => BOTH `.parallel_batchable`!
+    /// - `cfg_if!` (self-recursive, emits items/attributes only) => `.parallel_batchable`!
+    /// - `wrapper! -> def_macro!` where `def_macro!` emits `macro_rules!` => BOTH `.serial_scope_mutating`!
+    pub fn classifyTextualEffects(self: *MacroEngine) Allocator.Error!void {
+        const a = self.alloc();
+        const n = self.defs.items.len;
+        self.effects.clearRetainingCapacity();
+        try self.effects.ensureTotalCapacity(a, n);
+
+        // Initialize with direct effect (plus conservative serial if calling an unknown macro).
+        for (self.defs.items) |*def| {
+            var eff = def.direct_effect;
+            def.has_unknown_callee = false;
+            for (def.callees) |callee| {
+                if (self.findDefIndex(callee) == null and !isKnownPureBuiltin(callee)) {
+                    def.has_unknown_callee = true;
+                    eff = .serial_scope_mutating;
+                }
+            }
+            self.effects.appendAssumeCapacity(eff);
+        }
+
+        // Monotone fixed-point propagation over the call graph.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.defs.items, 0..) |def, idx| {
+                if (self.effects.items[idx] == .serial_scope_mutating) continue;
+                for (def.callees) |callee| {
+                    if (self.findDefIndex(callee)) |cidx| {
+                        if (self.effects.items[cidx] == .serial_scope_mutating) {
+                            self.effects.items[idx] = .serial_scope_mutating;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Expands a single macro invocation `name!(args_src)` recursively (including built-ins
+    /// `concat!`, `stringify!`, `cfg!`, `option_env!`, `include_str!`, and registered `macro_rules!`),
+    /// returning the expanded Rust source text and applying `#[cfg(...)]` filtering on emitted items.
+    pub fn expandInvocation(
+        self: *MacroEngine,
+        out_gpa: Allocator,
+        name: []const u8,
+        args_src: []const u8,
+        cfg_env: *const CfgEnv,
+        opts: ExpandOptions,
+    ) ExpandError![]u8 {
+        const a = self.alloc();
+        const owned_args = try a.dupe(u8, args_src);
+        const arg_toks = try lexToMTokens(a, owned_args, 0);
+        const expanded = try self.expandCallTokens(name, arg_toks, cfg_env, opts, 0);
+        const filtered = try self.filterCfgItems(expanded, cfg_env);
+        return renderTokens(out_gpa, filtered);
+    }
+
+    fn expandCallTokens(
+        self: *MacroEngine,
+        name: []const u8,
+        args: []const MToken,
+        cfg_env: *const CfgEnv,
+        opts: ExpandOptions,
+        depth: u32,
+    ) ExpandError![]const MToken {
+        if (depth >= opts.max_depth) return error.MaxExpansionDepth;
+        const a = self.alloc();
+
+        // Built-in macros.
+        if (std.mem.eql(u8, name, "stringify")) {
+            const raw = try renderTokens(a, args);
+            const quoted = try quoteAsRustString(a, raw);
+            return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+        }
+        if (std.mem.eql(u8, name, "concat")) {
+            return self.expandConcat(args, cfg_env, opts, depth);
+        }
+        if (std.mem.eql(u8, name, "cfg")) {
+            const pred = try renderTokens(a, args);
+            const ok = try evalCfg(a, cfg_env, pred);
+            return try a.dupe(MToken, &.{.{
+                .tag = if (ok) .kw_true else .kw_false,
+                .text = if (ok) "true" else "false",
+                .hygiene = self.nextHygiene(),
+            }});
+        }
+        if (std.mem.eql(u8, name, "option_env")) {
+            const key = extractFirstStringArg(args);
+            for (opts.env_vars) |ev| {
+                if (std.mem.eql(u8, ev.key, key)) {
+                    const quoted = try quoteAsRustString(a, ev.value);
+                    const s = try std.fmt.allocPrint(a, "Some({s})", .{quoted});
+                    return lexToMTokens(a, s, self.nextHygiene());
+                }
+            }
+            return lexToMTokens(a, "None", self.nextHygiene());
+        }
+        if (std.mem.eql(u8, name, "include_str")) {
+            const path = extractFirstStringArg(args);
+            for (opts.virtual_files) |vf| {
+                if (std.mem.eql(u8, vf.path, path)) {
+                    const quoted = try quoteAsRustString(a, vf.content);
+                    return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+                }
+            }
+            return error.MissingVirtualFile;
+        }
+
+        // User-defined `macro_rules!`.
+        const def_idx = self.findDefIndex(name) orelse return error.UnknownMacro;
+        const def = self.defs.items[def_idx];
+        const call_hygiene = self.nextHygiene();
+
+        for (def.rules) |rule| {
+            var bindings = Bindings{};
+            if (try matchPattern(a, rule.pattern, args, &bindings)) {
+                const raw_out = try substituteTemplate(a, rule.template, &bindings, call_hygiene);
+                // Filter disabled `#[cfg(...)]` branches BEFORE expanding nested macros inside them!
+                const active_out = try self.filterCfgItems(raw_out, cfg_env);
+                return self.expandStream(active_out, cfg_env, opts, depth + 1);
+            }
+        }
+        return error.NoMatchingRule;
+    }
+
+    fn expandConcat(
+        self: *MacroEngine,
+        args: []const MToken,
+        cfg_env: *const CfgEnv,
+        opts: ExpandOptions,
+        depth: u32,
+    ) ExpandError![]const MToken {
+        const a = self.alloc();
+        const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        for (expanded) |tok| {
+            if (tok.tag == .comma) continue;
+            if (tok.tag == .str_lit or tok.tag == .raw_str_lit) {
+                try buf.appendSlice(a, unquoteStr(tok.text));
+            } else {
+                try buf.appendSlice(a, tok.text);
+            }
+        }
+        const quoted = try quoteAsRustString(a, buf.items);
+        return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+    }
+
+    fn expandStream(
+        self: *MacroEngine,
+        toks: []const MToken,
+        cfg_env: *const CfgEnv,
+        opts: ExpandOptions,
+        depth: u32,
+    ) ExpandError![]const MToken {
+        if (depth >= opts.max_depth) return error.MaxExpansionDepth;
+        const a = self.alloc();
+        var out: std.ArrayListUnmanaged(MToken) = .empty;
+
+        var i: usize = 0;
+        while (i < toks.len) {
+            if (toks[i].tag.isIdentLike() and i + 2 < toks.len and toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag)) {
+                const name = toks[i].text;
+                const close = findMatchingDelim(toks, i + 2);
+                if (self.isExpandable(name)) {
+                    const inner = toks[i + 3 .. close];
+                    const repl = try self.expandCallTokens(name, inner, cfg_env, opts, depth + 1);
+                    try out.appendSlice(a, repl);
+                    i = close + 1;
+                    // Consume trailing `;` after brace-less item macro call if followed by stmt boundary?
+                    // Leave `;` intact if present inside expressions; only strip standalone `;` after `{}` macro if needed.
+                    continue;
+                }
+            }
+            try out.append(a, toks[i]);
+            i += 1;
+        }
+        return try out.toOwnedSlice(a);
+    }
+
+    /// Evaluates top-level `#[cfg(...)]` attributes on emitted items/blocks and drops
+    /// disabled branches (so `cfg_if!` expansions leave only the active branch!).
+    fn filterCfgItems(self: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv) Allocator.Error![]const MToken {
+        const a = self.alloc();
+        var out: std.ArrayListUnmanaged(MToken) = .empty;
+        var i: usize = 0;
+        while (i < toks.len) {
+            if (toks[i].tag == .pound and i + 4 < toks.len and toks[i + 1].tag == .l_bracket and
+                std.mem.eql(u8, toks[i + 2].text, "cfg") and toks[i + 3].tag == .l_paren)
+            {
+                const attr_close = findMatchingDelim(toks, i + 1);
+                const pred_close = findMatchingDelim(toks, i + 3);
+                const pred_src = try renderTokens(a, toks[i + 4 .. pred_close]);
+                const active = try evalCfg(a, cfg_env, pred_src);
+                if (!active) {
+                    // Skip attribute + the immediately following item/block.
+                    i = skipFollowingItem(toks, attr_close + 1);
+                    continue;
+                } else {
+                    // Active branch: strip the satisfied `#[cfg(...)]` and keep the item!
+                    i = attr_close + 1;
+                    continue;
+                }
+            }
+            try out.append(a, toks[i]);
+            i += 1;
+        }
+        return try out.toOwnedSlice(a);
+    }
+
+    fn isExpandable(self: *const MacroEngine, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "stringify") or
+            std.mem.eql(u8, name, "concat") or
+            std.mem.eql(u8, name, "cfg") or
+            std.mem.eql(u8, name, "option_env") or
+            std.mem.eql(u8, name, "include_str"))
+        {
+            return true;
+        }
+        return self.findDefIndex(name) != null;
+    }
+
+    fn nextHygiene(self: *MacroEngine) HygieneId {
+        const id = self.next_hygiene;
+        self.next_hygiene += 1;
+        return id;
+    }
+};
+
+fn skipFollowingItem(toks: []const MToken, start: usize) usize {
+    var i = start;
+    // Skip any chained outer attributes `#[...]`.
+    while (i + 1 < toks.len and toks[i].tag == .pound and toks[i + 1].tag == .l_bracket) {
+        i = findMatchingDelim(toks, i + 1) + 1;
+    }
+    while (i < toks.len) {
+        if (toks[i].tag == .l_brace) {
+            return findMatchingDelim(toks, i) + 1;
+        }
+        if (toks[i].tag == .semi) {
+            return i + 1;
+        }
+        if (toks[i].tag == .l_paren or toks[i].tag == .l_bracket) {
+            i = findMatchingDelim(toks, i) + 1;
+            continue;
+        }
+        i += 1;
+    }
+    return toks.len;
+}
+
+// ============================================================================
+// Pattern Matching & Template Substitution
+// ============================================================================
+
+const BindingValue = union(enum) {
+    tokens: struct {
+        slice: []const MToken,
+        group_expr: bool = false,
+    },
+    list: std.ArrayListUnmanaged(BindingValue),
+};
+
+const Binding = struct {
+    name: []const u8,
+    val: BindingValue,
+};
+
+const Bindings = struct {
+    entries: std.ArrayListUnmanaged(Binding) = .empty,
+
+    fn setSingle(self: *Bindings, a: Allocator, name: []const u8, val: []const MToken, group_expr: bool) Allocator.Error!void {
+        const bv: BindingValue = .{ .tokens = .{ .slice = val, .group_expr = group_expr } };
+        for (self.entries.items) |*e| {
+            if (std.mem.eql(u8, e.name, name)) {
+                e.val = bv;
+                return;
+            }
+        }
+        try self.entries.append(a, .{ .name = name, .val = bv });
+    }
+
+    fn appendRepeatedValue(self: *Bindings, a: Allocator, name: []const u8, val: BindingValue) Allocator.Error!void {
+        for (self.entries.items) |*e| {
+            if (std.mem.eql(u8, e.name, name)) {
+                switch (e.val) {
+                    .list => |*lst| try lst.append(a, val),
+                    .tokens => {
+                        var lst: std.ArrayListUnmanaged(BindingValue) = .empty;
+                        try lst.append(a, val);
+                        e.val = .{ .list = lst };
+                    },
+                }
+                return;
+            }
+        }
+        var lst: std.ArrayListUnmanaged(BindingValue) = .empty;
+        try lst.append(a, val);
+        try self.entries.append(a, .{ .name = name, .val = .{ .list = lst } });
+    }
+
+    fn ensureRepeatedExists(self: *Bindings, a: Allocator, name: []const u8) Allocator.Error!void {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.name, name)) return;
+        }
+        try self.entries.append(a, .{ .name = name, .val = .{ .list = .empty } });
+    }
+
+    fn get(self: *const Bindings, name: []const u8) ?*const BindingValue {
+        for (self.entries.items) |*e| {
+            if (std.mem.eql(u8, e.name, name)) return &e.val;
+        }
+        return null;
+    }
+};
+
+fn matchPattern(a: Allocator, pat: []const MToken, input: []const MToken, bindings: *Bindings) Allocator.Error!bool {
+    const end = try matchRange(a, pat, 0, input, 0, bindings);
+    return end != null and end.? == input.len;
+}
+
+fn matchRange(
+    a: Allocator,
+    pat: []const MToken,
+    p_start: usize,
+    input: []const MToken,
+    i_start: usize,
+    bindings: *Bindings,
+) Allocator.Error!?usize {
+    var pi = p_start;
+    var ii = i_start;
+
+    while (pi < pat.len) {
+        // Repetition `$( ... ) sep? (* | + | ?)`
+        if (pat[pi].tag == .dollar and pi + 1 < pat.len and pat[pi + 1].tag == .l_paren) {
+            const grp_close = findMatchingDelim(pat, pi + 1);
+            const sub_pat = pat[pi + 2 .. grp_close];
+            var next_pi = grp_close + 1;
+            var sep: ?MToken = null;
+            if (next_pi < pat.len and !isRepOp(pat[next_pi].tag)) {
+                sep = pat[next_pi];
+                next_pi += 1;
+            }
+            if (next_pi >= pat.len or !isRepOp(pat[next_pi].tag)) return null;
+            const rep_op = pat[next_pi].tag;
+            next_pi += 1;
+
+            // Register empty repeated vars for zero-match `*` / `?`.
+            try registerPatternVars(a, sub_pat, bindings);
+
+            var count: usize = 0;
+            const max_reps: usize = if (rep_op == .question) 1 else std.math.maxInt(usize);
+            const rest_pat = pat[next_pi..];
+
+            while (count < max_reps) {
+                // If `*` or `?` or already >= 1 for `+`, check if remaining pattern matches right here
+                // when next token clearly starts the rest_pat (non-greedy fallback for ambiguous tails like `$( $t:tt )* else { ... }`).
+                if (rest_pat.len > 0 and (rep_op != .plus or count >= 1)) {
+                    if (isNextLiteralMatch(rest_pat[0], input, ii)) {
+                        var probe_bindings = try cloneBindings(a, bindings);
+                        if (try matchRange(a, rest_pat, 0, input, ii, &probe_bindings)) |final_end| {
+                            if (final_end == input.len) {
+                                bindings.* = probe_bindings;
+                                return final_end;
+                            }
+                        }
+                    }
+                }
+
+                var iter_start = ii;
+                if (count > 0) {
+                    if (sep) |s| {
+                        if (iter_start >= input.len or !tokEql(input[iter_start], s)) break;
+                        iter_start += 1;
+                    }
+                }
+                if (iter_start >= input.len) break;
+
+                var iter_bindings = Bindings{};
+                const matched_end = try matchRepItem(a, sub_pat, input, iter_start, sep, rest_pat, &iter_bindings);
+                if (matched_end == null) break;
+                if (matched_end.? == iter_start and sub_pat.len > 0) break;
+
+                // Commit iteration captures into repeated bindings (preserving nesting depth!).
+                for (iter_bindings.entries.items) |entry| {
+                    try bindings.appendRepeatedValue(a, entry.name, entry.val);
+                }
+                ii = matched_end.?;
+                count += 1;
+            }
+
+            if (rep_op == .plus and count == 0) return null;
+            pi = next_pi;
+            continue;
+        }
+
+        // Capture `$name:frag`
+        if (pat[pi].tag == .dollar and pi + 3 < pat.len and pat[pi + 2].tag == .colon) {
+            const var_name = pat[pi + 1].text;
+            const frag = pat[pi + 3].text;
+            const follow: ?MToken = if (pi + 4 < pat.len) pat[pi + 4] else null;
+            const cap_end = captureFragment(input, ii, frag, follow) orelse return null;
+            try bindings.setSingle(a, var_name, input[ii..cap_end], std.mem.eql(u8, frag, "expr"));
+            ii = cap_end;
+            pi += 4;
+            continue;
+        }
+
+        // Nested delimiter group `( ... )`, `[ ... ]`, `{ ... }` in pattern: match matching delimited group in input!
+        if (isOpenDelim(pat[pi].tag)) {
+            if (ii >= input.len or input[ii].tag != pat[pi].tag) return null;
+            const pat_close = findMatchingDelim(pat, pi);
+            const inp_close = findMatchingDelim(input, ii);
+            const sub_end = try matchRange(a, pat[pi + 1 .. pat_close], 0, input[ii + 1 .. inp_close], 0, bindings);
+            if (sub_end == null or sub_end.? != (inp_close - (ii + 1))) return null;
+            pi = pat_close + 1;
+            ii = inp_close + 1;
+            continue;
+        }
+
+        // Literal token match.
+        if (ii >= input.len or !tokEql(pat[pi], input[ii])) return null;
+        pi += 1;
+        ii += 1;
+    }
+
+    return ii;
+}
+
+fn matchRepItem(
+    a: Allocator,
+    sub_pat: []const MToken,
+    input: []const MToken,
+    i_start: usize,
+    sep: ?MToken,
+    rest_pat: []const MToken,
+    bindings: *Bindings,
+) Allocator.Error!?usize {
+    // If sub_pat is a single capture `$x:frag`, supply the repetition separator or rest_pat[0] as follow token!
+    if (sub_pat.len == 4 and sub_pat[0].tag == .dollar and sub_pat[2].tag == .colon) {
+        const follow: ?MToken = sep orelse (if (rest_pat.len > 0 and rest_pat[0].tag != .dollar) rest_pat[0] else null);
+        const cap_end = captureFragment(input, i_start, sub_pat[3].text, follow) orelse return null;
+        try bindings.setSingle(a, sub_pat[1].text, input[i_start..cap_end], std.mem.eql(u8, sub_pat[3].text, "expr"));
+        return cap_end;
+    }
+    return matchRange(a, sub_pat, 0, input, i_start, bindings);
+}
+
+fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow: ?MToken) ?usize {
+    if (start >= input.len) return null;
+
+    if (std.mem.eql(u8, frag, "ident")) {
+        if (input[start].tag.isAnyKeywordOrIdent()) return start + 1;
+        return null;
+    }
+    if (std.mem.eql(u8, frag, "lifetime")) {
+        if (input[start].tag == .lifetime) return start + 1;
+        return null;
+    }
+    if (std.mem.eql(u8, frag, "literal")) {
+        var i = start;
+        if (input[i].tag == .minus and i + 1 < input.len) i += 1;
+        return switch (input[i].tag) {
+            .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => i + 1,
+            else => null,
+        };
+    }
+    if (std.mem.eql(u8, frag, "block")) {
+        if (input[start].tag != .l_brace) return null;
+        return findMatchingDelim(input, start) + 1;
+    }
+    if (std.mem.eql(u8, frag, "tt")) {
+        if (isOpenDelim(input[start].tag)) {
+            return findMatchingDelim(input, start) + 1;
+        }
+        return start + 1;
+    }
+    if (std.mem.eql(u8, frag, "vis")) {
+        if (input[start].tag != .kw_pub) return start;
+        var i = start + 1;
+        if (i < input.len and input[i].tag == .l_paren) {
+            i = findMatchingDelim(input, i) + 1;
+        }
+        return i;
+    }
+    if (std.mem.eql(u8, frag, "item")) {
+        const end = skipFollowingItem(input, start);
+        if (end == start) return null;
+        return end;
+    }
+    if (std.mem.eql(u8, frag, "meta") or std.mem.eql(u8, frag, "expr") or std.mem.eql(u8, frag, "ty") or std.mem.eql(u8, frag, "pat") or std.mem.eql(u8, frag, "path") or std.mem.eql(u8, frag, "stmt")) {
+        var i = start;
+        while (i < input.len) {
+            if (follow) |f| {
+                if (i > start and tokEql(input[i], f)) return i;
+            }
+            if (isOpenDelim(input[i].tag)) {
+                i = findMatchingDelim(input, i) + 1;
+                if (std.mem.eql(u8, frag, "meta") and follow == null) return i;
+                continue;
+            }
+            if (isCloseDelim(input[i].tag)) break;
+            if (follow == null and (input[i].tag == .comma or input[i].tag == .semi or input[i].tag == .fat_arrow)) {
+                if (i > start) return i;
+            }
+            i += 1;
+        }
+        return if (i > start) i else null;
+    }
+
+    return start + 1;
+}
+
+fn substituteTemplate(
+    a: Allocator,
+    tmpl: []const MToken,
+    bindings: *const Bindings,
+    hygiene: HygieneId,
+) Allocator.Error![]const MToken {
+    var out: std.ArrayListUnmanaged(MToken) = .empty;
+    var rep_stack: [16]usize = undefined;
+    try substInto(a, tmpl, bindings, rep_stack[0..0], &rep_stack, hygiene, &out);
+    return try out.toOwnedSlice(a);
+}
+
+fn resolveBinding(val: *const BindingValue, indices: []const usize) ?*const BindingValue {
+    var cur = val;
+    for (indices) |idx| {
+        switch (cur.*) {
+            .tokens => return cur, // outer non-repeated capture remains accessible inside repetition
+            .list => |*lst| {
+                if (idx >= lst.items.len) return null;
+                cur = &lst.items[idx];
+            },
+        }
+    }
+    return cur;
+}
+
+fn substInto(
+    a: Allocator,
+    tmpl: []const MToken,
+    bindings: *const Bindings,
+    indices: []const usize,
+    rep_stack: *[16]usize,
+    hygiene: HygieneId,
+    out: *std.ArrayListUnmanaged(MToken),
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < tmpl.len) {
+        // Repetition `$( ... ) sep? (* | + | ?)`
+        if (tmpl[i].tag == .dollar and i + 1 < tmpl.len and tmpl[i + 1].tag == .l_paren) {
+            const grp_close = findMatchingDelim(tmpl, i + 1);
+            const sub = tmpl[i + 2 .. grp_close];
+            var next_i = grp_close + 1;
+            var sep: ?MToken = null;
+            if (next_i < tmpl.len and !isRepOp(tmpl[next_i].tag)) {
+                sep = tmpl[next_i];
+                next_i += 1;
+            }
+            if (next_i < tmpl.len and isRepOp(tmpl[next_i].tag)) next_i += 1;
+
+            const rep_count = findRepCount(sub, bindings, indices);
+            const depth = indices.len;
+            if (depth < rep_stack.len) {
+                for (0..rep_count) |idx| {
+                    if (idx > 0) {
+                        if (sep) |s| try out.append(a, s);
+                    }
+                    rep_stack[depth] = idx;
+                    try substInto(a, sub, bindings, rep_stack[0 .. depth + 1], rep_stack, hygiene, out);
+                }
+            }
+            i = next_i;
+            continue;
+        }
+
+        // Variable substitution `$name`.
+        if (tmpl[i].tag == .dollar and i + 1 < tmpl.len and tmpl[i + 1].tag.isAnyKeywordOrIdent()) {
+            const var_name = tmpl[i + 1].text;
+            if (bindings.get(var_name)) |root_val| {
+                if (resolveBinding(root_val, indices)) |resolved| {
+                    switch (resolved.*) {
+                        .tokens => |t| {
+                            const wrap = t.group_expr and t.slice.len > 1 and
+                                !(t.slice[0].tag == .l_paren and findMatchingDelim(t.slice, 0) == t.slice.len - 1);
+                            if (wrap) try out.append(a, .{ .tag = .l_paren, .text = "(", .hygiene = hygiene });
+                            try out.appendSlice(a, t.slice);
+                            if (wrap) try out.append(a, .{ .tag = .r_paren, .text = ")", .hygiene = hygiene });
+                        },
+                        .list => {},
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        }
+
+        var tok = tmpl[i];
+        // Stamp newly introduced template tokens with the expansion site's hygiene ID.
+        if (tok.hygiene == 0) tok.hygiene = hygiene;
+        try out.append(a, tok);
+        i += 1;
+    }
+}
+
+fn findRepCount(sub: []const MToken, bindings: *const Bindings, indices: []const usize) usize {
+    var i: usize = 0;
+    while (i < sub.len) : (i += 1) {
+        if (sub[i].tag == .dollar and i + 1 < sub.len and sub[i + 1].tag.isAnyKeywordOrIdent()) {
+            if (bindings.get(sub[i + 1].text)) |root_val| {
+                if (resolveBinding(root_val, indices)) |resolved| {
+                    switch (resolved.*) {
+                        .list => |lst| return lst.items.len,
+                        .tokens => {},
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+fn registerPatternVars(a: Allocator, pat: []const MToken, bindings: *Bindings) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < pat.len) : (i += 1) {
+        if (pat[i].tag == .dollar and i + 3 < pat.len and pat[i + 2].tag == .colon) {
+            try bindings.ensureRepeatedExists(a, pat[i + 1].text);
+            i += 3;
+        }
+    }
+}
+
+fn cloneBindingValue(a: Allocator, v: BindingValue) Allocator.Error!BindingValue {
+    return switch (v) {
+        .tokens => |t| .{ .tokens = t },
+        .list => |lst| blk: {
+            var copy: std.ArrayListUnmanaged(BindingValue) = .empty;
+            try copy.ensureTotalCapacity(a, lst.items.len);
+            for (lst.items) |item| {
+                copy.appendAssumeCapacity(try cloneBindingValue(a, item));
+            }
+            break :blk .{ .list = copy };
+        },
+    };
+}
+
+fn cloneBindings(a: Allocator, src: *const Bindings) Allocator.Error!Bindings {
+    var dst = Bindings{};
+    for (src.entries.items) |e| {
+        try dst.entries.append(a, .{
+            .name = e.name,
+            .val = try cloneBindingValue(a, e.val),
+        });
+    }
+    return dst;
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn lexToMTokens(a: Allocator, src: []const u8, hygiene: HygieneId) Allocator.Error![]const MToken {
+    var lexed = try lexer.lex(a, src);
+    defer lexed.deinit(a);
+    const n = if (lexed.tokens.len > 0) lexed.tokens.len - 1 else 0; // exclude .eof
+    const out = try a.alloc(MToken, n);
+    const tags = lexed.tokens.items(.tag);
+    const starts = lexed.tokens.items(.start);
+    const lens = lexed.tokens.items(.len);
+    for (0..n) |i| {
+        out[i] = .{
+            .tag = tags[i],
+            .text = src[starts[i] .. starts[i] + lens[i]],
+            .hygiene = hygiene,
+        };
+    }
+    return out;
+}
+
+fn renderTokens(gpa: Allocator, toks: []const MToken) Allocator.Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (toks, 0..) |tok, i| {
+        if (i > 0 and needsSpaceBetween(toks[i - 1].tag, tok.tag)) {
+            try out.append(gpa, ' ');
+        }
+        try out.appendSlice(gpa, tok.text);
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn needsSpaceBetween(prev: TokenTag, next: TokenTag) bool {
+    if (next == .comma or next == .semi or next == .r_paren or next == .r_bracket or next == .colon_colon or next == .dot or next == .question) return false;
+    if (prev == .l_paren or prev == .l_bracket or prev == .colon_colon or prev == .dot or prev == .pound or prev == .bang) return false;
+    if (next == .l_paren and (prev.isIdentLike() or prev == .kw_pub)) return false;
+    return true;
+}
+
+fn quoteAsRustString(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.append(a, '"');
+    for (raw) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(a, "\\\""),
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            else => try out.append(a, c),
+        }
+    }
+    try out.append(a, '"');
+    return try out.toOwnedSlice(a);
+}
+
+fn extractFirstStringArg(args: []const MToken) []const u8 {
+    for (args) |tok| {
+        if (tok.tag == .str_lit or tok.tag == .raw_str_lit) {
+            return unquoteStr(tok.text);
+        }
+    }
+    return "";
+}
+
+inline fn isOpenDelim(tag: TokenTag) bool {
+    return tag == .l_paren or tag == .l_bracket or tag == .l_brace;
+}
+
+inline fn isCloseDelim(tag: TokenTag) bool {
+    return tag == .r_paren or tag == .r_bracket or tag == .r_brace;
+}
+
+inline fn matchingClose(open: TokenTag) TokenTag {
+    return switch (open) {
+        .l_paren => .r_paren,
+        .l_bracket => .r_bracket,
+        .l_brace => .r_brace,
+        else => .eof,
+    };
+}
+
+fn findMatchingDelim(toks: []const MToken, open_idx: usize) usize {
+    const open = toks[open_idx].tag;
+    const close = matchingClose(open);
+    var depth: u32 = 1;
+    var i = open_idx + 1;
+    while (i < toks.len and depth > 0) : (i += 1) {
+        if (toks[i].tag == open) {
+            depth += 1;
+        } else if (toks[i].tag == close) {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return toks.len - 1;
+}
+
+inline fn isRepOp(tag: TokenTag) bool {
+    return tag == .star or tag == .plus or tag == .question;
+}
+
+inline fn tokEql(a: MToken, b: MToken) bool {
+    return a.tag == b.tag and std.mem.eql(u8, a.text, b.text);
+}
+
+inline fn isNextLiteralMatch(pat_tok: MToken, input: []const MToken, ii: usize) bool {
+    if (pat_tok.tag == .dollar) return false;
+    if (ii >= input.len) return false;
+    return tokEql(pat_tok, input[ii]);
+}
+
+fn appendUniqueStr(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), item: []const u8) Allocator.Error!void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, item)) return;
+    }
+    try list.append(a, item);
+}
+
+fn isKnownPureBuiltin(name: []const u8) bool {
+    const builtins = [_][]const u8{
+        "cfg",         "concat",      "stringify",   "option_env",   "env",
+        "include_str", "include_bytes", "line",      "column",       "file",
+        "module_path", "compile_error", "format_args", "assert",     "assert_eq",
+        "assert_ne",   "debug_assert",  "panic",     "unreachable",  "todo",
+        "unimplemented", "vec",         "format",    "println",      "eprintln",
+        "write",       "writeln",
+    };
+    for (builtins) |b| {
+        if (std.mem.eql(u8, name, b)) return true;
+    }
+    return false;
+}
