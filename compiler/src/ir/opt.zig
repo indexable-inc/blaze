@@ -270,6 +270,7 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
             if (!op_col[val].producesValue()) return error.OperandProducesNoValue;
             const d_blk = def_blk_map[val];
             if (d_blk == NONE) return error.OperandOutOfBounds;
+            if (dom_info.rpo_num[use_blk] == NONE) return;
             if (d_blk == use_blk) {
                 if (val >= use_idx) return error.UseNotDominatedByDef;
             } else {
@@ -333,6 +334,9 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
                 .add,
                 .sub,
                 .mul,
+                .umulh,
+                .adds_c,
+                .subs_b,
                 .udiv,
                 .sdiv,
                 .urem,
@@ -383,19 +387,26 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
                         try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
                     }
                 },
-                .call => {
+                .fn_ptr => {
+                    if (ty != .ptr) return error.TypeMismatch;
+                    if (module_opt) |m| {
+                        if (auxs[i] >= m.functions.items.len) return error.InvalidCallTarget;
+                    }
+                },
+                .call, .call_indirect => {
                     const start = lhss[i];
                     const argc = rhss[i];
                     const callee = auxs[i];
-                    if (start + argc > func.call_args.items.len) return error.OperandOutOfBounds;
-                    if (module_opt) |m| {
+                    if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    if (op == .call_indirect) {
+                        if (argc > 8) return error.CallArgCountMismatch;
+                        try checkUse(&dom, def_block, ops, i, b_idx, callee);
+                    } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
                         if (argc != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
                     }
-                    if (reachable) {
-                        for (func.call_args.items[start .. start + argc]) |a| {
-                            try checkUse(&dom, def_block, ops, i, b_idx, a);
-                        }
+                    for (func.call_args.items[start .. start + argc]) |a| {
+                        try checkUse(&dom, def_block, ops, i, b_idx, a);
                     }
                 },
                 .syscall => {
@@ -437,6 +448,10 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
 }
 
 pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError!void {
+    for (module.vtable_entries.items) |entry| {
+        if (entry.callee >= module.functions.items.len) return error.InvalidCallTarget;
+        if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) return error.OperandOutOfBounds;
+    }
     for (module.functions.items) |*f| {
         try validateFunc(allocator, f, module);
     }
@@ -618,7 +633,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                         const c = (@as(u64, rhss[i]) << 32) | @as(u64, lhss[i]);
                         is_const[i] = 1;
                         const_val[i] = c;
-                        const key: GvnKey = .{ .op = @intFromEnum(op), .ty = @intFromEnum(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
+                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
                         const existing = gvnLookup(gvn_slots, gvn_mask, key);
                         if (existing != NONE) {
                             canonical[i] = existing;
@@ -630,8 +645,8 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                             }
                         }
                     },
-                    .str_ptr => {
-                        const key: GvnKey = .{ .op = @intFromEnum(op), .ty = @intFromEnum(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
+                    .fn_ptr, .str_ptr => {
+                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
                         const existing = gvnLookup(gvn_slots, gvn_mask, key);
                         if (existing != NONE) {
                             canonical[i] = existing;
@@ -673,6 +688,9 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                     .add,
                     .sub,
                     .mul,
+                    .umulh,
+                    .adds_c,
+                    .subs_b,
                     .udiv,
                     .sdiv,
                     .urem,
@@ -716,7 +734,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                                 is_const[i] = 1;
                                 const_val[i] = folded_val;
                                 stats.folded += 1;
-                                const ckey: GvnKey = .{ .op = @intFromEnum(Op.const_u64), .ty = @intFromEnum(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
+                                const ckey: GvnKey = .{ .op = @backingInt(Op.const_u64), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
                                 const ex = gvnLookup(gvn_slots, gvn_mask, ckey);
                                 if (ex != NONE) {
                                     canonical[i] = ex;
@@ -731,7 +749,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                         // 2. Same-operand identities (x - x, x ^ x, x & x, x | x, x + x, cmp(x, x)).
                         if (a == b) {
                             switch (cur_op) {
-                                .sub, .bit_xor, .cmp_ne, .cmp_lt, .cmp_ult => {
+                                .sub, .subs_b, .bit_xor, .cmp_ne, .cmp_lt, .cmp_ult => {
                                     ops[i] = .const_u64;
                                     lhss[i] = 0;
                                     rhss[i] = 0;
@@ -905,7 +923,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                         }
 
                         // 4. Dominator-scoped GVN / CSE lookup.
-                        const key: GvnKey = .{ .op = @intFromEnum(cur_op), .ty = @intFromEnum(ty), .lhs = a, .rhs = b, .aux = NONE };
+                        const key: GvnKey = .{ .op = @backingInt(cur_op), .ty = @backingInt(ty), .lhs = a, .rhs = b, .aux = NONE };
                         const existing = gvnLookup(gvn_slots, gvn_mask, key);
                         if (existing != NONE) {
                             canonical[i] = existing;
@@ -933,7 +951,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                             const_val[i] = const_val[t];
                             stats.folded += 1;
                         } else {
-                            const key: GvnKey = .{ .op = @intFromEnum(op), .ty = @intFromEnum(ty), .lhs = c, .rhs = t, .aux = f };
+                            const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = c, .rhs = t, .aux = f };
                             const existing = gvnLookup(gvn_slots, gvn_mask, key);
                             if (existing != NONE) {
                                 canonical[i] = existing;
@@ -952,7 +970,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                             canonical[i] = base;
                             stats.folded += 1;
                         } else {
-                            const key: GvnKey = .{ .op = @intFromEnum(op), .ty = @intFromEnum(ty), .lhs = base, .rhs = idx_v, .aux = auxs[i] };
+                            const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = base, .rhs = idx_v, .aux = auxs[i] };
                             const existing = gvnLookup(gvn_slots, gvn_mask, key);
                             if (existing != NONE) {
                                 canonical[i] = existing;
@@ -977,7 +995,8 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                         rhss[i] = canonical[rhss[i]];
                         auxs[i] = canonical[auxs[i]];
                     },
-                    .call, .syscall => {
+                    .call, .call_indirect, .syscall => {
+                        if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
                         const start = lhss[i];
                         const argc = rhss[i];
                         for (func.call_args.items[start .. start + argc]) |*a| {
@@ -1028,6 +1047,9 @@ fn foldBinop(op: Op, a: u64, b: u64) ?u64 {
         .add => a +% b,
         .sub => a -% b,
         .mul => a *% b,
+        .umulh => @intCast((@as(u128, a) * @as(u128, b)) >> 64),
+        .adds_c => @addWithOverflow(a, b)[1],
+        .subs_b => @subWithOverflow(a, b)[1],
         .udiv => if (b != 0) a / b else null,
         .sdiv => blk: {
             const sa: i64 = @bitCast(a);
@@ -1103,10 +1125,13 @@ fn compactAndDce(
         const id = worklist.pop().?;
         if (id >= orig_n) continue; // Hoisted const has no operands.
         switch (ops[id]) {
-            .const_u64, .param, .str_ptr, .stack_alloc, .block, .jump, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .stack_alloc, .block, .jump, .nop => {},
             .add,
             .sub,
             .mul,
+            .umulh,
+            .adds_c,
+            .subs_b,
             .udiv,
             .sdiv,
             .urem,
@@ -1147,7 +1172,8 @@ fn compactAndDce(
                     mark(live, &worklist, canonical, inc.value);
                 }
             },
-            .call, .syscall => {
+            .call, .call_indirect, .syscall => {
+                if (ops[id] == .call_indirect) mark(live, &worklist, canonical, auxs[id]);
                 const start = lhss[id];
                 const argc = rhss[id];
                 for (func.call_args.items[start .. start + argc]) |a| {
@@ -1227,10 +1253,13 @@ fn compactAndDce(
 
     for (0..new_insts.len) |idx| {
         switch (n_ops[idx]) {
-            .const_u64, .param, .str_ptr, .stack_alloc, .block, .jump, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .stack_alloc, .block, .jump, .nop => {},
             .add,
             .sub,
             .mul,
+            .umulh,
+            .adds_c,
+            .subs_b,
             .udiv,
             .sdiv,
             .urem,
@@ -1276,7 +1305,8 @@ fn compactAndDce(
                 }
                 n_lhss[idx] = new_start;
             },
-            .call, .syscall => {
+            .call, .call_indirect, .syscall => {
+                if (n_ops[idx] == .call_indirect) n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
                 const old_start = n_lhss[idx];
                 const argc = n_rhss[idx];
                 const new_start: u32 = @intCast(new_call_args.items.len);
@@ -1320,7 +1350,7 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
                 ok = false;
             } else {
                 for (ops[0 .. f.insts.len - 1]) |op| {
-                    if (op == .call or op == .syscall or op == .stack_alloc or op == .phi or op == .jump or op == .branch) {
+                    if (op == .call or op == .call_indirect or op == .syscall or op == .stack_alloc or op == .phi or op == .jump or op == .branch) {
                         ok = false;
                         break;
                     }
@@ -1477,10 +1507,13 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
             const ni = remap[old_i];
             if (ni == NONE) continue;
             switch (n_ops[ni]) {
-                .const_u64, .param, .str_ptr, .stack_alloc, .block, .jump, .nop => {},
+                .const_u64, .param, .fn_ptr, .str_ptr, .stack_alloc, .block, .jump, .nop => {},
                 .add,
                 .sub,
                 .mul,
+                .umulh,
+                .adds_c,
+                .subs_b,
                 .udiv,
                 .sdiv,
                 .urem,
@@ -1524,7 +1557,8 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
                     }
                     n_lhss[ni] = new_start;
                 },
-                .call, .syscall => {
+                .call, .call_indirect, .syscall => {
+                    if (old_op == .call_indirect) n_auxs[ni] = remap[c_auxs[old_i]];
                     const new_start: u32 = @intCast(new_call_args.items.len);
                     for (caller.callArgsOf(old_i)) |a| {
                         try new_call_args.append(allocator, remap[a]);
@@ -1566,10 +1600,13 @@ fn remapSingleInstOperandsWithFixups(
     }.f;
 
     switch (inst.op) {
-        .const_u64, .param, .str_ptr, .stack_alloc, .block, .jump, .nop, .phi, .call, .syscall => {},
+        .const_u64, .param, .fn_ptr, .str_ptr, .stack_alloc, .block, .jump, .nop, .phi, .call, .call_indirect, .syscall => {},
         .add,
         .sub,
         .mul,
+        .umulh,
+        .adds_c,
+        .subs_b,
         .udiv,
         .sdiv,
         .urem,

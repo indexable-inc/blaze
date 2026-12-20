@@ -1,8 +1,4 @@
-//! Reusable Native Zero-Libc SSA Runtime Helpers (`Vec<u8>`, `parse_u32`, `bytes_eq`).
-//!
-//! Emitted lazily on demand only when a lowered program actually uses `Vec<u8>`,
-//! `str::parse::<u32>()`, or slice/Vec byte equality — zero overhead for `#![no_core]`
-//! / `#![no_std]` programs and zero libc dependency (uses Darwin ARM64 `SYS_mmap`).
+//! Demand-driven, zero-libc SSA runtime helpers for Darwin ARM64.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -13,6 +9,7 @@ const SsaBuilder = ssa.SsaBuilder;
 
 /// Darwin ARM64 `SYS_mmap` = 197 (`PROT_READ|PROT_WRITE = 3`, `MAP_PRIVATE|MAP_ANON = 0x1002`).
 const DARWIN_SYS_MMAP: u32 = 197;
+const DARWIN_SYS_MUNMAP: u32 = 73;
 const DARWIN_SYS_EXIT: u32 = 1;
 const PROT_RW: u64 = 3;
 const MAP_PRIVATE_ANON: u64 = 0x1002;
@@ -20,7 +17,18 @@ const MAP_PRIVATE_ANON: u64 = 0x1002;
 /// `fn __blaze_vec_reserve(vec_ptr: *mut Vec<u8>, extra: usize)`
 /// `Vec<u8>` layout: `{ ptr: u64 @ 0, len: u64 @ 8, cap: u64 @ 16 }`.
 pub fn emitVecReserve(gpa: Allocator) !ssa.Function {
-    var b = try SsaBuilder.init(gpa, "__blaze_vec_reserve", &.{ .ptr, .u64 }, .void);
+    return reserve(gpa, false);
+}
+
+pub fn emitVecReserveElem(gpa: Allocator) !ssa.Function {
+    return reserve(gpa, true);
+}
+
+fn reserve(gpa: Allocator, comptime generic: bool) !ssa.Function {
+    var b = if (generic)
+        try SsaBuilder.init(gpa, "__blaze_vec_reserve_elem", &.{ .ptr, .u64, .u64 }, .void)
+    else
+        try SsaBuilder.init(gpa, "__blaze_vec_reserve", &.{ .ptr, .u64 }, .void);
     defer b.deinit();
 
     const entry = try b.createBlock();
@@ -34,11 +42,26 @@ pub fn emitVecReserve(gpa: Allocator) !ssa.Function {
     b.switchToBlock(entry);
     try b.sealBlock(entry);
     const vec_ptr = try b.param(0);
-    const extra = try b.param(1);
+    const stride = if (generic) try b.param(1) else try b.constU64(1);
+    const extra = try b.param(if (generic) 2 else 1);
     const old_ptr = try b.load64(vec_ptr, 0);
     const old_len = try b.load64(vec_ptr, 8);
     const old_cap = try b.load64(vec_ptr, 16);
     const needed = try b.add(old_len, extra);
+    const check = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ult, needed, old_len), oom_blk, check);
+    b.switchToBlock(check);
+    try b.sealBlock(check);
+    if (generic) {
+        // Zero-sized elements never require a backing mapping.
+        const empty = try b.createBlock();
+        const sized = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, stride, try b.constU64(0)), empty, sized);
+        try enter(&b, empty);
+        try b.store64(vec_ptr, try b.constU64(std.math.maxInt(u64)), 16);
+        try b.jump(done_blk);
+        try enter(&b, sized);
+    }
     const fits = try b.cmp(.cmp_ule, needed, old_cap);
     try b.branch(fits, done_blk, grow_blk);
 
@@ -47,25 +70,22 @@ pub fn emitVecReserve(gpa: Allocator) !ssa.Function {
     const doubled = try b.add(old_cap, old_cap);
     const need_gt_dbl = try b.cmp(.cmp_ult, doubled, needed);
     const c1 = try b.select(.u64, need_gt_dbl, needed, doubled);
-    const min_cap = try b.constU64(4096);
-    const c1_lt_min = try b.cmp(.cmp_ult, c1, min_cap);
-    const c2 = try b.select(.u64, c1_lt_min, min_cap, c1);
-    const mask_add = try b.constU64(4095);
-    const mask_inv = try b.constU64(~@as(u64, 4095));
-    const new_cap = try b.bitAnd(try b.add(c2, mask_add), mask_inv);
-
     const z = try b.constU64(0);
+    const page = try b.constU64(4096);
+    const min_cap = if (generic) try b.udiv(page, stride) else page;
+    const new_cap = try b.select(.u64, try b.cmp(.cmp_ult, c1, min_cap), min_cap, c1);
+    const bytes = try b.mul(new_cap, stride);
+    const copy_len = try b.mul(old_len, stride);
+    const map = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ne, try b.umulh(new_cap, stride), z), oom_blk, map);
+    b.switchToBlock(map);
+    try b.sealBlock(map);
     const prot = try b.constU64(PROT_RW);
     const flags = try b.constU64(MAP_PRIVATE_ANON);
     const neg1 = try b.constU64(std.math.maxInt(u64));
-    const new_ptr = try b.syscall(DARWIN_SYS_MMAP, &.{ z, new_cap, prot, flags, neg1, z });
-    // Darwin `mmap` returns `MAP_FAILED` (`-1`) or a small positive errno (`< 4096`) on error;
-    // valid user-space page mappings are always page-aligned and `>= 4096`.
-    const min_valid_ptr = try b.constU64(4096);
-    const too_low = try b.cmp(.cmp_ult, new_ptr, min_valid_ptr);
-    const is_neg1 = try b.cmp(.cmp_eq, new_ptr, neg1);
-    const failed = try b.bitOr(too_low, is_neg1);
-    try b.writeVar(0, grow_blk, z); // i = 0
+    const new_ptr = try b.syscall(DARWIN_SYS_MMAP, &.{ z, bytes, prot, flags, neg1, z });
+    const failed = try b.bitOr(try b.cmp(.cmp_lt, new_ptr, z), try b.cmp(.cmp_ult, new_ptr, page));
+    try b.writeVar(0, map, z);
     try b.branch(failed, oom_blk, copy_hdr);
 
     b.switchToBlock(oom_blk);
@@ -76,7 +96,7 @@ pub fn emitVecReserve(gpa: Allocator) !ssa.Function {
 
     b.switchToBlock(copy_hdr);
     const cur_i = try b.readVar(0, copy_hdr);
-    const has_more = try b.cmp(.cmp_ult, cur_i, old_len);
+    const has_more = try b.cmp(.cmp_ult, cur_i, copy_len);
     try b.branch(has_more, copy_body, commit_blk);
 
     b.switchToBlock(copy_body);
@@ -94,6 +114,12 @@ pub fn emitVecReserve(gpa: Allocator) !ssa.Function {
     try b.sealBlock(commit_blk);
     try b.store64(vec_ptr, new_ptr, 0);
     try b.store64(vec_ptr, new_cap, 16);
+    const release = try b.createBlock();
+    const mapped = try b.bitAnd(try b.cmp(.cmp_ne, old_cap, z), try b.cmp(.cmp_ne, old_ptr, z));
+    try b.branch(mapped, release, done_blk);
+    try enter(&b, release);
+    const old_bytes = if (generic) try b.mul(old_cap, stride) else old_cap;
+    _ = try b.syscall(DARWIN_SYS_MUNMAP, &.{ old_ptr, old_bytes });
     try b.jump(done_blk);
 
     b.switchToBlock(done_blk);
@@ -446,5 +472,303 @@ pub fn emitValidateUtf8(gpa: Allocator) !ssa.Function {
     try b.sealBlock(err_blk);
     try b.ret(z);
 
+    return b.finish();
+}
+
+pub const DARWIN_SYS_READ = 3;
+pub const DARWIN_SYS_WRITE = 4;
+pub const DARWIN_SYS_OPEN = 5;
+pub const DARWIN_SYS_CLOSE = 6;
+pub const DARWIN_SYS_FSTAT64 = 339;
+pub const DARWIN_SYS_GETDIRENTRIES64 = 344;
+
+const ValueId = ssa.ValueId;
+
+fn enter(b: *SsaBuilder, block: ssa.BlockId) !void {
+    b.switchToBlock(block);
+    try b.sealBlock(block);
+}
+
+fn ioErr(b: *SsaBuilder, out: ValueId, errno: ValueId) !void {
+    try b.store64(out, try b.constU64(1), 0);
+    try b.store64(out, errno, 8);
+    try b.ret(null);
+}
+
+/// Leave the builder in the success block, with ownership of the descriptor.
+fn openPath(b: *SsaBuilder, out: ValueId, comptime writing: bool) !ValueId {
+    const path = try b.param(1);
+    const len = try b.param(2);
+    const zero = try b.constU64(0);
+    const buf = try b.stackAlloc(4096, 8);
+    const too_long = try b.createBlock();
+    const valid = try b.createBlock();
+    const invalid = try b.createBlock();
+    const init = try b.createBlock();
+    const loop = try b.createBlock();
+    const copy = try b.createBlock();
+    const open = try b.createBlock();
+    const failed = try b.createBlock();
+    const success = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ult, len, try b.constU64(4096)), valid, too_long);
+    try enter(b, too_long);
+    try ioErr(b, out, try b.constU64(63)); // ENAMETOOLONG
+    try enter(b, valid);
+    const nul = try b.memchr(path, zero, len);
+    try b.branch(try b.cmp(.cmp_ult, nul, len), invalid, init);
+    try enter(b, invalid);
+    try ioErr(b, out, try b.constU64(22)); // EINVAL
+    try enter(b, init);
+    try b.writeVar(0, init, zero);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const dst = try b.gep(buf, i, 1);
+    try b.branch(try b.cmp(.cmp_ult, i, len), copy, open);
+    try enter(b, copy);
+    try b.store8(dst, try b.load8(try b.gep(path, i, 1), 0), 0);
+    try b.writeVar(0, copy, try b.add(i, try b.constU64(1)));
+    try b.jump(loop);
+    try b.sealBlock(loop);
+    try enter(b, open);
+    try b.store8(dst, zero, 0);
+    const flags = try b.constU64(if (writing) 0x601 else 0);
+    const mode = try b.constU64(if (writing) 0o644 else 0);
+    const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ buf, flags, mode });
+    try b.branch(try b.cmp(.cmp_lt, fd, zero), failed, success);
+    try enter(b, failed);
+    try ioErr(b, out, try b.sub(zero, fd));
+    try enter(b, success);
+    return fd;
+}
+
+fn finishIo(b: *SsaBuilder, out: ValueId, fd: ?ValueId) !void {
+    const zero = try b.constU64(0);
+    if (fd) |owned| {
+        const rc = try b.syscall(DARWIN_SYS_CLOSE, &.{owned});
+        const err = try b.createBlock();
+        const ok = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_lt, rc, zero), err, ok);
+        try enter(b, err);
+        try ioErr(b, out, try b.sub(zero, rc));
+        try enter(b, ok);
+    }
+    try b.store64(out, zero, 0);
+    try b.ret(null);
+}
+
+pub fn emitFsRead(gpa: Allocator, vec_reserve_fn: FnId) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_fs_read", &.{ .ptr, .ptr, .u64 }, .void);
+    defer b.deinit();
+    try enter(&b, try b.createBlock());
+    const out = try b.param(0);
+    const fd = try openPath(&b, out, false);
+    const zero = try b.constU64(0);
+    const page = try b.constU64(4096);
+    const vec = try b.gep(out, try b.constU64(8), 1);
+    inline for (.{ 0, 8, 16 }) |off| try b.store64(vec, zero, off);
+    comptime {
+        if (@import("builtin").os.tag == .macos) {
+            std.debug.assert(@offsetOf(std.c.Stat, "size") == 96 and @sizeOf(std.c.Stat) == 144);
+        }
+    }
+    const stat = try b.stackAlloc(144, 8);
+    const rc = try b.syscall(DARWIN_SYS_FSTAT64, &.{ fd, stat });
+    const stat_err = try b.createBlock();
+    const init = try b.createBlock();
+    const loop = try b.createBlock();
+    const fail = try b.createBlock();
+    const advance = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_lt, rc, zero), stat_err, init);
+    try enter(&b, stat_err);
+    _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+    try ioErr(&b, out, try b.sub(zero, rc));
+    try enter(&b, init);
+    const size = try b.load64(stat, 96);
+    // Leave one byte for the EOF probe. Nonnegative off_t fits in 63 bits,
+    // so adding one as u64 cannot overflow. Negative hints use one page.
+    const hint = try b.select(.u64, try b.cmp(.cmp_lt, size, zero), zero, size);
+    const with_probe = try b.add(hint, try b.constU64(1));
+    const initial = try b.select(.u64, try b.cmp(.cmp_ult, with_probe, page), page, with_probe);
+    _ = try b.call(vec_reserve_fn, .void, &.{ vec, initial });
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    _ = try b.call(vec_reserve_fn, .void, &.{ vec, try b.constU64(1) });
+    const len = try b.load64(vec, 8);
+    const ptr = try b.gep(try b.load64(vec, 0), len, 1);
+    const avail = try b.sub(try b.load64(vec, 16), len);
+    const n = try b.syscall(DARWIN_SYS_READ, &.{ fd, ptr, try ioChunk(&b, avail) });
+    try b.branch(try b.cmp(.cmp_lt, n, zero), fail, advance);
+    try enter(&b, fail);
+    _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+    try ioErr(&b, out, try b.sub(zero, n));
+    try enter(&b, advance);
+    try b.store64(vec, try b.add(len, n), 8);
+    try b.branch(try b.cmp(.cmp_eq, n, zero), done, loop);
+    try b.sealBlock(loop);
+    try enter(&b, done);
+    try finishIo(&b, out, fd);
+    return b.finish();
+}
+
+// Darwin rejects read/write counts larger than INT_MAX.
+fn ioChunk(b: *SsaBuilder, len: ValueId) !ValueId {
+    const max = try b.constU64(std.math.maxInt(i32));
+    return b.select(.u64, try b.cmp(.cmp_ult, len, max), len, max);
+}
+
+pub fn emitFsWrite(gpa: Allocator) !ssa.Function {
+    return writeAll(gpa, true);
+}
+
+pub fn emitFdWriteAll(gpa: Allocator) !ssa.Function {
+    return writeAll(gpa, false);
+}
+
+fn writeAll(gpa: Allocator, comptime owned: bool) !ssa.Function {
+    var b = if (owned)
+        try SsaBuilder.init(gpa, "__blaze_fs_write", &.{ .ptr, .ptr, .u64, .ptr, .u64 }, .void)
+    else
+        try SsaBuilder.init(gpa, "__blaze_fd_write_all", &.{ .ptr, .u64, .ptr, .u64 }, .void);
+    defer b.deinit();
+    try enter(&b, try b.createBlock());
+    const out = try b.param(0);
+    const ptr = try b.param(if (owned) 3 else 2);
+    const len = try b.param(if (owned) 4 else 3);
+    const fd = if (owned) try openPath(&b, out, true) else try b.param(1);
+    const zero = try b.constU64(0);
+    const init = try b.createBlock();
+    const loop = try b.createBlock();
+    const write = try b.createBlock();
+    const fail = try b.createBlock();
+    const done = try b.createBlock();
+    try b.jump(init);
+    try enter(&b, init);
+    try b.writeVar(1, init, zero);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const off = try b.readVar(1, loop);
+    try b.branch(try b.cmp(.cmp_ult, off, len), write, done);
+    try enter(&b, write);
+    const n = try b.syscall(DARWIN_SYS_WRITE, &.{ fd, try b.gep(ptr, off, 1), try ioChunk(&b, try b.sub(len, off)) });
+    try b.writeVar(1, write, try b.add(off, n));
+    try b.branch(try b.cmp(.cmp_le, n, zero), fail, loop);
+    try b.sealBlock(loop);
+    try enter(&b, fail);
+    if (owned) _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+    // A zero-byte write on a nonempty slice cannot make progress.
+    try ioErr(&b, out, try b.select(.u64, try b.cmp(.cmp_eq, n, zero), try b.constU64(5), try b.sub(zero, n)));
+    try enter(&b, done);
+    try finishIo(&b, out, if (owned) fd else null);
+    return b.finish();
+}
+
+pub fn emitMemrchr(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_memrchr", &.{ .ptr, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const scan = try b.createBlock();
+    const found = try b.createBlock();
+    const miss = try b.createBlock();
+    try enter(&b, entry);
+    const ptr = try b.param(0);
+    const needle = try b.param(1);
+    try b.writeVar(0, entry, try b.param(2));
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const end = try b.readVar(0, loop);
+    try b.branch(try b.cmp(.cmp_eq, end, try b.constU64(0)), miss, scan);
+    try enter(&b, scan);
+    const i = try b.sub(end, try b.constU64(1));
+    const byte = try b.load8(try b.gep(ptr, i, 1), 0);
+    try b.writeVar(0, scan, i);
+    try b.branch(try b.cmp(.cmp_eq, byte, needle), found, loop);
+    try b.sealBlock(loop);
+    try enter(&b, found);
+    try b.ret(i);
+    try enter(&b, miss);
+    try b.ret(try b.constU64(std.math.maxInt(u64)));
+    return b.finish();
+}
+
+pub fn emitMemchrCount(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_memchr_count", &.{ .ptr, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const step = try b.createBlock();
+    const done = try b.createBlock();
+    try enter(&b, entry);
+    const ptr = try b.param(0);
+    const needle = try b.param(1);
+    const len = try b.param(2);
+    const zero = try b.constU64(0);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, zero);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const off = try b.readVar(0, loop);
+    const count = try b.readVar(1, loop);
+    const remaining = try b.sub(len, off);
+    const idx = try b.memchr(try b.gep(ptr, off, 1), needle, remaining);
+    try b.branch(try b.cmp(.cmp_ult, idx, remaining), step, done);
+    try enter(&b, step);
+    const one = try b.constU64(1);
+    try b.writeVar(0, step, try b.add(try b.add(off, idx), one));
+    try b.writeVar(1, step, try b.add(count, one));
+    try b.jump(loop);
+    try b.sealBlock(loop);
+    try enter(&b, done);
+    try b.ret(count);
+    return b.finish();
+}
+
+/// Shift the dividend out of q MSB-first, replacing each consumed bit
+/// with the next quotient bit. The caller traps on a zero divisor.
+pub fn emitUdiv128(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_udiv128", &.{ .ptr, .u64, .u64, .u64, .u64 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const done = try b.createBlock();
+    try enter(&b, entry);
+    const out = try b.param(0);
+    try b.writeVar(0, entry, try b.param(1));
+    try b.writeVar(1, entry, try b.param(2));
+    const dl = try b.param(3);
+    const dh = try b.param(4);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const top = try b.constU64(63);
+    try b.writeVar(2, entry, zero);
+    try b.writeVar(3, entry, zero);
+    try b.writeVar(4, entry, try b.constU64(128));
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const ql = try b.readVar(0, loop);
+    const qh = try b.readVar(1, loop);
+    const rl = try b.readVar(2, loop);
+    const rh = try b.readVar(3, loop);
+    const left = try b.readVar(4, loop);
+    const hi = try b.bitOr(try b.shl(rh, one), try b.lsr(rl, top));
+    const lo = try b.bitOr(try b.shl(rl, one), try b.lsr(qh, top));
+    const take = try b.bitOr(try b.cmp(.cmp_ult, dh, hi), try b.bitAnd(try b.cmp(.cmp_eq, hi, dh), try b.cmp(.cmp_ule, dl, lo)));
+    const diff_hi = try b.sub(try b.sub(hi, dh), try b.subsB(lo, dl));
+    const next = [_]ValueId{
+        try b.bitOr(try b.shl(ql, one), take),
+        try b.bitOr(try b.shl(qh, one), try b.lsr(ql, top)),
+        try b.select(.u64, take, try b.sub(lo, dl), lo),
+        try b.select(.u64, take, diff_hi, hi),
+    };
+    inline for (next, 0..) |v, i| try b.writeVar(i, loop, v);
+    const remaining = try b.sub(left, one);
+    try b.writeVar(4, loop, remaining);
+    try b.branch(try b.cmp(.cmp_eq, remaining, zero), done, loop);
+    try b.sealBlock(loop);
+    try enter(&b, done);
+    inline for (next, 0..) |v, i| try b.store64(out, v, i * 8);
+    try b.ret(null);
     return b.finish();
 }

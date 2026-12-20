@@ -627,12 +627,7 @@ test "e2e 6: signed remainder, Option<&[u8]>, u64::MAX inclusive range, const ar
 // Test 7: REAL Unmodified Upstream `ripgrep/crates/matcher/src/{lib,interpolate}.rs`!
 // ============================================================================
 
-test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> MAP_JIT + signed Mach-O exits 0" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const matcher_lib_path = ripgrep_root ++ "/crates/matcher/src/lib.rs";
-
+const MatcherFixture = struct {
     const driver_src =
         \\use grep_matcher::{
         \\    ByteSet, Captures, LineMatchKind, LineTerminator, Match, Matcher, NoCaptures, NoError,
@@ -815,9 +810,16 @@ test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> M
         \\    0
         \\}
     ;
+};
+
+test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> MAP_JIT + signed Mach-O exits 0" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const matcher_lib_path = ripgrep_root ++ "/crates/matcher/src/lib.rs";
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, io, "matcher_driver", driver_src, .{
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, io, "matcher_driver", MatcherFixture.driver_src, .{
         .deps = &.{.{ .name = "grep_matcher", .path = matcher_lib_path }},
     });
     defer ws.deinit(gpa);
@@ -1111,4 +1113,231 @@ test "e2e 8: cross-stack blaze --sfi emits sc-sfi-verify GuardPage4GiB verified 
         "\n[E2E-8] sc-sfi-verify GuardPage4GiB PASS: words={d} frame_bytes={d} backedges={d}\n",
         .{ compiled.code_words, verified.frame_bytes, verified.backedges },
     );
+}
+
+test "e2e 9: blaze test live on unmodified upstream ripgrep matcher + searcher/lines + MmapChoice" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const t0 = Io.Clock.Timestamp.now(io, .boot);
+    const searcher = ripgrep_root ++ "/crates/searcher/src/";
+    const lines = try Io.Dir.cwd().readFileAlloc(io, searcher ++ "lines.rs", gpa, .limited(1024 * 1024));
+    defer gpa.free(lines);
+    const mmap = try Io.Dir.cwd().readFileAlloc(io, searcher ++ "searcher/mmap.rs", gpa, .limited(1024 * 1024));
+    defer gpa.free(mmap);
+    const cases =
+        \\use lines::{LineIter, LineStep};
+        \\use mmap::MmapChoice;
+        \\#[test]
+        \\fn matcher_operations() {
+        \\    assert_eq!(main(), 0);
+        \\}
+        \\#[test]
+        \\fn line_boundaries() {
+        \\    let text = b"a\nb";
+        \\    let mut iter = LineIter::new(b'\n', text);
+        \\    assert_eq!(iter.next().unwrap(), b"a\n");
+        \\    assert_eq!(iter.next().unwrap(), b"b");
+        \\    let mut step = LineStep::new(b'\n', 0, text.len());
+        \\    assert_eq!(step.next(text).unwrap(), (0, 2));
+        \\    assert_eq!(step.next(text).unwrap(), (2, 3));
+        \\}
+        \\#[test]
+        \\fn mmap_choices() {
+        \\    assert!(!MmapChoice::default().is_enabled());
+        \\    assert!(!MmapChoice::never().is_enabled());
+        \\    let auto = unsafe { MmapChoice::auto() };
+        \\    assert!(auto.is_enabled());
+        \\}
+    ;
+    const source = try std.mem.concat(gpa, u8, &.{
+        MatcherFixture.driver_src, "\nmod lines {\n", lines, "\n}\nmod mmap {\n", mmap, "\n}\n", cases,
+    });
+    defer gpa.free(source);
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, io, "searcher", source, .{
+        .include_tests = true,
+        .deps = &.{.{ .name = "grep_matcher", .path = ripgrep_root ++ "/crates/matcher/src/lib.rs" }},
+    });
+    defer ws.deinit(gpa);
+    try testing.expectEqual(3, ws.files.len);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    try testing.expectEqual(0, ws.totalInvalidTokens());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tc, .{
+        .mode = .native,
+        .emit_macho_entry = false,
+        .test_mode = true,
+        .test_panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
+    });
+    defer lowered.deinit(gpa);
+    try opt.validateModule(gpa, &lowered.module);
+    _ = try opt.optimizeModule(gpa, &lowered.module);
+    try opt.validateModule(gpa, &lowered.module);
+    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    defer compiled.deinit(gpa);
+    var arena = try jit.JitArena.load(gpa, &compiled);
+    defer arena.deinit();
+    var passed: usize = 0;
+    var failed: usize = 0;
+    var upstream: usize = 0;
+    var caught = false;
+    for (lowered.test_fns.items) |entry| {
+        const outcome = try arena.callTest(entry.fn_id);
+        if (std.mem.startsWith(u8, entry.name, "lines::tests::")) upstream += 1;
+        if (std.mem.eql(u8, entry.name, "lines::tests::line_step_advance_to_past_end"))
+            caught = entry.should_panic and outcome == .panicked;
+        if (if (entry.should_panic) outcome == .panicked else outcome == .passed) {
+            passed += 1;
+        } else {
+            failed += 1;
+            std.debug.print("test {s} ... FAILED\n", .{entry.name});
+        }
+    }
+    std.debug.print("[E2E-9] {d} passed; {d} failed ({d:.2} ms)\n", .{ passed, failed, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
+    try testing.expectEqual(0, failed);
+    try testing.expect(passed >= 16);
+    try testing.expectEqual(13, upstream);
+    try testing.expect(caught);
+}
+
+test "e2e 10: u128 atto_usd + &dyn Trait vtable + String + Iterator + Darwin fs::read -> MAP_JIT + codesign Mach-O" {
+    const io = testing.io;
+    const path = "/tmp/blaze_e2e_rung2_input.txt";
+    const input = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true });
+    defer Io.Dir.deleteFileAbsolute(io, path) catch |err| std.debug.print("cleanup {s}: {s}\n", .{ path, @errorName(err) });
+    {
+        defer input.close(io);
+        try input.writeStreamingAll(io, "blaze-rung2-42\n");
+    }
+
+    const src =
+        \\use std::io::Write;
+        \\struct Amount(u128);
+        \\trait Scorer {
+        \\    fn score(&self, x: u64) -> u64;
+        \\    fn bonus(&self) -> u64;
+        \\}
+        \\struct Linear { slope: u64 }
+        \\struct Quadratic { scale: u64 }
+        \\impl Scorer for Linear {
+        \\    fn score(&self, x: u64) -> u64 { self.slope * x }
+        \\    fn bonus(&self) -> u64 { 3 }
+        \\}
+        \\impl Scorer for Quadratic {
+        \\    fn score(&self, x: u64) -> u64 { self.scale * x * x }
+        \\    fn bonus(&self) -> u64 { 7 }
+        \\}
+        \\fn eval(s: &dyn Scorer, x: u64) -> u64 { s.score(x) + s.bonus() }
+        \\pub fn main() -> u64 {
+        \\    let atto_usd = Amount(1_000_000_000_000_000_000u128);
+        \\    let n = atto_usd.0;
+        \\    if n.checked_add(n).unwrap() != 2_000_000_000_000_000_000u128 { return 1; }
+        \\    if n.checked_mul(32u128).unwrap() != 32_000_000_000_000_000_000u128 { return 2; }
+        \\    if !u128::MAX.checked_add(1).is_none() { return 3; }
+        \\    let wide = 5u128 << 70;
+        \\    if wide <= 5u128 || (wide >> 70) != 5u128 { return 4; }
+        \\    let neg = -17i128;
+        \\    if neg >= 0i128 || neg + 4i128 != -13i128 { return 5; }
+        \\    if wide / 5u128 != (1u128 << 70) { return 6; }
+        \\    if wide % 3u128 != 2u128 { return 7; }
+        \\    let linear = Linear { slope: 2 };
+        \\    let quadratic = Quadratic { scale: 3 };
+        \\    if eval(&linear, 4) != 11 { return 8; }
+        \\    if eval(&quadratic, 4) != 55 { return 9; }
+        \\    let mut text = String::from("blaze-");
+        \\    text.push_str("rung2");
+        \\    if !(text.as_str() == "blaze-rung2") { return 10; }
+        \\    let values: Vec<u64> = vec![2, 3, 5];
+        \\    if values.iter().rev().copied().enumerate().count() != 3 { return 11; }
+        \\    if values.iter().copied().sum::<u64>() != 10 { return 12; }
+        \\    let data = std::fs::read("/tmp/blaze_e2e_rung2_input.txt");
+        \\    if data.is_err() { return 13; }
+        \\    if !(data.unwrap().as_slice() == b"blaze-rung2-42\n") { return 14; }
+        \\    if std::io::stdout().write_all(b"").is_err() { return 15; }
+        \\    let mut texts: Vec<String> = vec![String::from("a"); 2];
+        \\    texts[0].push_str("b");
+        \\    texts[1].push_str("c");
+        \\    if !(texts[0].as_str() == "ab") { return 16; }
+        \\    let mut rows: Vec<Vec<u64>> = vec![vec![3u64]; 2];
+        \\    rows[0][0] = 7;
+        \\    if rows[1][0] != 3 { return 17; }
+        \\    0
+        \\}
+    ;
+    const result = try compileRunAndVerifyMachO(testing.allocator, io, "rung2", src, "/tmp/blaze_e2e_rung2", 0);
+    try testing.expectEqual(@as(u64, 0), result.jit_ret);
+    std.debug.print("\n[E2E-10] jit=0 macho=0 codesign=PASS code_words={d} cold={d:.3}ms\n", .{ result.code_words, result.cold_ms });
+}
+
+// ============================================================================
+// Test 11: Cargo path dependency discovery and serial vs parallel workspace checks
+// ============================================================================
+
+test "e2e 11: automatic Cargo.toml dep DAG on ripgrep/crates/searcher + multi-core vs 1-core ripgrep check" {
+    const gpa = std.heap.smp_allocator;
+    const io = testing.io;
+    {
+        var searcher = try workspace.Workspace.loadFromPath(gpa, io, ripgrep_root ++ "/crates/searcher/src/lines.rs");
+        defer searcher.deinit(gpa);
+        const matcher = searcher.interner.lookup("grep_matcher") orelse return error.MissingMatcher;
+        for (searcher.crate_dep_edges.items) |edge| {
+            if (edge.from == 0 and searcher.crates.items(.name)[edge.to] == matcher) break;
+        } else return error.MissingMatcherDependency;
+    }
+
+    var cold_ms: [2]f64 = undefined;
+    for ([_]u32{ 1, 0 }, &cold_ms) |jobs, *ms| {
+        const start = Io.Clock.Timestamp.now(io, .boot);
+        var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, ripgrep_root, .{ .jobs = jobs });
+        defer ws.deinit(gpa);
+        var res = try resolve.resolveWorkspace(gpa, &ws);
+        defer res.deinit(gpa);
+        var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+        defer tctx.deinit(gpa);
+        ms.* = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot));
+
+        try testing.expectEqual(105, ws.files.len);
+        try testing.expectEqual(0, ws.totalParseErrors());
+        try testing.expectEqual(0, ws.totalInvalidTokens());
+        try testing.expectEqual(3034, ws.totalFns());
+    }
+    std.debug.print("\n[E2E-11] ripgrep 105 files, 3034 fns: 1-core cold={d:.3}ms multi-core cold={d:.3}ms\n", .{ cold_ms[0], cold_ms[1] });
+}
+
+test "Cargo test root imports a renamed dev dependency without its dev back-edge" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "dep/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\[dev-dependencies]
+        \\test-lib = { path = "dep", package = "helper" }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.rs", .data = "use test_lib::answer;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/Cargo.toml", .data =
+        \\[package]
+        \\name = "helper"
+        \\[lib]
+        \\name = "helper"
+        \\[dev-dependencies]
+        \\app = { path = ".." }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/src/lib.rs", .data = "pub fn answer() -> u64 { 42 }" });
+    const path = try tmp.dir.realPathFileAlloc(io, "src/lib.rs", gpa);
+    defer gpa.free(path);
+    var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try testing.expectEqual(1, ws.crate_dep_edges.items.len);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    for (res.items.items(.kind), res.items.items(.resolved)) |kind, resolved| {
+        if (kind == .use_import) return testing.expect(resolved);
+    }
+    return error.MissingImport;
 }

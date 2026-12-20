@@ -35,6 +35,10 @@ pub const PackageInfo = struct {
 
 pub const Manifest = struct {
     package: PackageInfo = .{},
+    lib_path: ?[]const u8 = null,
+    lib_name: ?[]const u8 = null,
+    has_workspace: bool = false,
+    workspace_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
     workspace_edition: ?[]const u8 = null,
     workspace_rust_version: ?[]const u8 = null,
     workspace_members: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -46,6 +50,7 @@ pub const Manifest = struct {
 
     pub fn deinit(self: *Manifest, gpa: Allocator) void {
         self.workspace_members.deinit(gpa);
+        self.workspace_dependencies.deinit(gpa);
         self.bins.deinit(gpa);
         self.tests.deinit(gpa);
         self.dependencies.deinit(gpa);
@@ -54,24 +59,31 @@ pub const Manifest = struct {
         self.* = .{};
     }
 
-    pub fn findDependency(self: *const Manifest, name: []const u8) ?Dependency {
-        for (self.dependencies.items) |dep| {
+    fn lookup(deps: []const Dependency, name: []const u8) ?Dependency {
+        for (deps) |dep| {
             if (std.mem.eql(u8, dep.name, name)) return dep;
         }
         return null;
     }
 
+    pub fn findDependency(self: *const Manifest, name: []const u8) ?Dependency {
+        return lookup(self.dependencies.items, name);
+    }
+
     pub fn findDevDependency(self: *const Manifest, name: []const u8) ?Dependency {
-        for (self.dev_dependencies.items) |dep| {
-            if (std.mem.eql(u8, dep.name, name)) return dep;
-        }
-        return null;
+        return lookup(self.dev_dependencies.items, name);
+    }
+
+    pub fn findWorkspaceDependency(self: *const Manifest, name: []const u8) ?Dependency {
+        return lookup(self.workspace_dependencies.items, name);
     }
 };
 
 const SectionKind = enum {
     none,
     package,
+    lib,
+    workspace_dependencies,
     workspace,
     workspace_package,
     dependencies,
@@ -86,7 +98,7 @@ const SectionKind = enum {
     other,
 };
 
-const DepBucket = enum { normal, dev, build };
+const DepBucket = enum { normal, dev, build, workspace };
 
 pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
     var m = Manifest{};
@@ -132,9 +144,23 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
                 }
             } else if (std.mem.eql(u8, header, "package")) {
                 section = .package;
+            } else if (std.mem.eql(u8, header, "lib")) {
+                section = .lib;
             } else if (std.mem.eql(u8, header, "workspace")) {
                 section = .workspace;
+                m.has_workspace = true;
+            } else if (std.mem.eql(u8, header, "workspace.dependencies")) {
+                section = .workspace_dependencies;
+                m.has_workspace = true;
+            } else if (std.mem.startsWith(u8, header, "workspace.dependencies.")) {
+                const dep_name = trimQuotes(header["workspace.dependencies.".len..]);
+                m.has_workspace = true;
+                section = .dep_subtable;
+                active_dep_bucket = .workspace;
+                active_dep_index = m.workspace_dependencies.items.len;
+                try m.workspace_dependencies.append(gpa, .{ .name = dep_name });
             } else if (std.mem.eql(u8, header, "workspace.package")) {
+                m.has_workspace = true;
                 section = .workspace_package;
             } else if (std.mem.eql(u8, header, "dependencies")) {
                 section = .dependencies;
@@ -219,6 +245,15 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
                     cur.skipValue();
                 }
             },
+            .lib => {
+                if (std.mem.eql(u8, key, "name")) {
+                    m.lib_name = cur.readStringValue();
+                } else if (std.mem.eql(u8, key, "path")) {
+                    m.lib_path = cur.readStringValue();
+                } else {
+                    cur.skipValue();
+                }
+            },
             .workspace => {
                 if (std.mem.eql(u8, key, "members")) {
                     try cur.readStringArray(gpa, &m.workspace_members);
@@ -255,8 +290,9 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
                     cur.skipValue();
                 }
             },
-            .dependencies, .dev_dependencies, .build_dependencies, .target_dependencies, .target_dev_dependencies, .target_build_dependencies => {
+            .workspace_dependencies, .dependencies, .dev_dependencies, .build_dependencies, .target_dependencies, .target_dev_dependencies, .target_build_dependencies => {
                 const list: *std.ArrayListUnmanaged(Dependency) = switch (section) {
+                    .workspace_dependencies => &m.workspace_dependencies,
                     .dependencies, .target_dependencies => &m.dependencies,
                     .dev_dependencies, .target_dev_dependencies => &m.dev_dependencies,
                     .build_dependencies, .target_build_dependencies => &m.build_dependencies,
@@ -284,6 +320,7 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
                 if (active_dep_index) |idx| {
                     const dep_ptr: *Dependency = switch (active_dep_bucket) {
                         .normal => &m.dependencies.items[idx],
+                        .workspace => &m.workspace_dependencies.items[idx],
                         .dev => &m.dev_dependencies.items[idx],
                         .build => &m.build_dependencies.items[idx],
                     };

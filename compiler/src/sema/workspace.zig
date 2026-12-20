@@ -53,6 +53,7 @@ pub const SourceFileRow = struct {
     ast: parser.Ast,
     content_id: cas.ContentId,
     owns_src: bool,
+    batch_owned: bool = false,
 };
 
 pub const DepSpec = struct {
@@ -61,6 +62,7 @@ pub const DepSpec = struct {
 };
 
 pub const LoadOptions = struct {
+    jobs: u32 = 0,
     deps: []const DepSpec = &.{},
     include_tests: bool = false,
 };
@@ -69,7 +71,8 @@ pub const Workspace = struct {
     interner: cas.StringInterner,
     crates: std.MultiArrayList(CrateRow) = .{},
     files: std.MultiArrayList(SourceFileRow) = .{},
-    crate_deps: std.ArrayListUnmanaged(SymId) = .empty,
+    crate_dep_edges: std.ArrayListUnmanaged(CrateDepEdge) = .empty,
+    crate_dag_order: std.ArrayListUnmanaged(CrateId) = .empty,
     /// Maps `(@as(u64, parent_file_id) << 32) | mod_node_index` -> child `FileId` for out-of-line `mod foo;`.
     mod_files: std.AutoHashMapUnmanaged(u64, FileId) = .empty,
     /// Deduplicated transitive sysroot flags: [0] = core, [1] = alloc, [2] = std.
@@ -82,13 +85,15 @@ pub const Workspace = struct {
         const asts = self.files.items(.ast);
         const owns = self.files.items(.owns_src);
         for (0..self.files.len) |i| {
-            asts[i].deinit(gpa);
-            lexeds[i].deinit(gpa);
-            if (owns[i]) gpa.free(srcs[i]);
+            const alloc = if (self.files.items(.batch_owned)[i]) std.heap.smp_allocator else gpa;
+            asts[i].deinit(alloc);
+            lexeds[i].deinit(alloc);
+            if (owns[i]) alloc.free(srcs[i]);
         }
         self.files.deinit(gpa);
         self.crates.deinit(gpa);
-        self.crate_deps.deinit(gpa);
+        self.crate_dep_edges.deinit(gpa);
+        self.crate_dag_order.deinit(gpa);
         self.mod_files.deinit(gpa);
         self.interner.deinit(gpa);
     }
@@ -162,6 +167,7 @@ pub const Workspace = struct {
         };
         errdefer ws.deinit(gpa);
         try ws.addInMemoryCrate(gpa, crate_name, src);
+        try ws.crate_dag_order.append(gpa, 0);
         return ws;
     }
 
@@ -179,9 +185,11 @@ pub const Workspace = struct {
         };
         errdefer ws.deinit(gpa);
         try ws.addInMemoryCrate(gpa, crate_name, src);
-        for (opts.deps) |dep| {
-            try ws.addDepCrate(gpa, io, dep.name, dep.path);
-        }
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
+        try graph.register("", .{});
+        try graph.resolve(&ws, gpa, opts);
         return ws;
     }
 
@@ -241,29 +249,21 @@ pub const Workspace = struct {
             const base = std.fs.path.basename(path);
             const stem = if (std.mem.endsWith(u8, base, ".rs")) base[0 .. base.len - 3] else base;
             try ws.addDiskCrate(gpa, io, stem, path);
-            for (opts.deps) |dep| {
-                try ws.addDepCrate(gpa, io, dep.name, dep.path);
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
+            var base_dir = try graph.canonical(std.fs.path.dirname(path) orelse ".");
+            var m = try graph.read(base_dir);
+            if (m == null and std.mem.eql(u8, std.fs.path.basename(base_dir), "src")) {
+                base_dir = std.fs.path.dirname(base_dir) orelse base_dir;
+                m = try graph.read(base_dir);
             }
+            try graph.register(base_dir, m orelse .{});
+            try graph.resolve(&ws, gpa, opts);
             return ws;
         }
-        var ws = try loadWorkspaceDir(gpa, io, path);
-        errdefer ws.deinit(gpa);
-        ws.include_tests = opts.include_tests;
-        for (opts.deps) |dep| {
-            try ws.addDepCrate(gpa, io, dep.name, dep.path);
-        }
-        return ws;
+        return loadWorkspaceDir(gpa, io, path, opts);
     }
-
-    fn addDepCrate(self: *Workspace, gpa: Allocator, io: std.Io, dep_name: []const u8, dep_path: []const u8) !void {
-        const dep_sym = try self.interner.intern(gpa, dep_name);
-        try self.crate_deps.append(gpa, dep_sym);
-        if (self.crates.len > 0) {
-            self.crates.items(.dep_len)[0] += 1;
-        }
-        try self.addDiskCrate(gpa, io, dep_name, dep_path);
-    }
-
     fn addDiskCrate(self: *Workspace, gpa: Allocator, io: std.Io, crate_name: []const u8, root_path: []const u8) !void {
         const crate_id: CrateId = @intCast(self.crates.len);
         const file_start: FileId = @intCast(self.files.len);
@@ -366,120 +366,33 @@ pub const Workspace = struct {
         return file_id;
     }
 
-    const MemberMeta = struct {
-        prefix: []u8,
-        name: []u8,
-        edition: []u8,
-        crate_id: CrateId,
-    };
-
-    fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8) !Workspace {
-        var ws = Workspace{
-            .interner = try cas.StringInterner.initCapacity(gpa, 4096, 65536),
-        };
+    const MemberMeta = struct { prefix: []const u8, crate_id: CrateId, lib_path: ?[]const u8 };
+    fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: LoadOptions) !Workspace {
+        var ws = Workspace{ .interner = try cas.StringInterner.initCapacity(gpa, 4096, 65536), .include_tests = opts.include_tests };
         errdefer ws.deinit(gpa);
-
         var dir = try openDirAnyPath(io, dir_path, .{ .iterate = true });
         defer dir.close(io);
-
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        var graph = CargoGraph{ .tmp = tmp, .io = io };
+        const base = try graph.canonical(dir_path);
+        const root = (try graph.read(base)) orelse manifest.Manifest{};
+        if (root.package.name.len > 0 or root.workspace_members.items.len == 0) try graph.register(base, root);
+        for (root.workspace_members.items) |rel| {
+            const sub = try graph.canonical(try std.fs.path.join(tmp, &.{ base, rel }));
+            if (graph.dirs.contains(sub)) continue;
+            try graph.register(sub, try graph.read(sub) orelse return error.MissingMemberManifest);
+        }
         var members: std.ArrayListUnmanaged(MemberMeta) = .empty;
-        defer {
-            for (members.items) |m| {
-                gpa.free(m.prefix);
-                gpa.free(m.name);
-                gpa.free(m.edition);
-            }
-            members.deinit(gpa);
+        for (graph.packages.items, 0..) |pkg, i| {
+            const m = pkg.m;
+            const name = m.lib_name orelse if (m.package.name.len > 0) m.package.name else std.fs.path.basename(pkg.dir);
+            const edition = if (m.package.edition.len > 0) m.package.edition else root.workspace_edition orelse "2024";
+            const prefix = if (pkg.dir.len > base.len) pkg.dir[base.len + 1 ..] else "";
+            try ws.crates.append(gpa, .{ .name = try ws.interner.intern(gpa, try normalizeCrateName(tmp, name)), .edition = try ws.interner.intern(gpa, edition), .sysroot_tier = .std, .root_file = NONE, .file_start = 0, .file_len = 0, .dep_start = 0, .dep_len = 0 });
+            try members.append(tmp, .{ .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.join(tmp, &.{ prefix, p }) else null });
         }
-
-        // Parse root Cargo.toml if present to discover workspace crates & dependency edges.
-        if (dir.readFileAlloc(io, "Cargo.toml", gpa, .limited(4 * 1024 * 1024))) |root_toml| {
-            defer gpa.free(root_toml);
-            var root_m = try manifest.parse(gpa, root_toml);
-            defer root_m.deinit(gpa);
-
-            const ws_ed = root_m.workspace_edition orelse "2021";
-
-            // Register root package if present.
-            if (root_m.package.name.len > 0) {
-                const dep_start: u32 = @intCast(ws.crate_deps.items.len);
-                for (root_m.dependencies.items) |dep| {
-                    const dep_sym = try ws.interner.intern(gpa, dep.name);
-                    try ws.crate_deps.append(gpa, dep_sym);
-                }
-                const dep_len: u32 = @intCast(ws.crate_deps.items.len - dep_start);
-                const crate_id: CrateId = @intCast(ws.crates.len);
-                const pkg_ed = if (root_m.package.edition.len > 0) root_m.package.edition else ws_ed;
-                try ws.crates.append(gpa, .{
-                    .name = try ws.interner.intern(gpa, root_m.package.name),
-                    .edition = try ws.interner.intern(gpa, pkg_ed),
-                    .sysroot_tier = .std,
-                    .root_file = NONE,
-                    .file_start = 0,
-                    .file_len = 0,
-                    .dep_start = dep_start,
-                    .dep_len = dep_len,
-                });
-                try members.append(gpa, .{
-                    .prefix = try gpa.dupe(u8, ""),
-                    .name = try gpa.dupe(u8, root_m.package.name),
-                    .edition = try gpa.dupe(u8, pkg_ed),
-                    .crate_id = crate_id,
-                });
-            }
-
-            // Register workspace member crates from their own `Cargo.toml`.
-            for (root_m.workspace_members.items) |member_rel| {
-                const toml_rel = try std.fmt.allocPrint(gpa, "{s}/Cargo.toml", .{member_rel});
-                defer gpa.free(toml_rel);
-                const sub_toml = dir.readFileAlloc(io, toml_rel, gpa, .limited(2 * 1024 * 1024)) catch continue;
-                defer gpa.free(sub_toml);
-                var sub_m = try manifest.parse(gpa, sub_toml);
-                defer sub_m.deinit(gpa);
-
-                const dep_start: u32 = @intCast(ws.crate_deps.items.len);
-                for (sub_m.dependencies.items) |dep| {
-                    const dep_sym = try ws.interner.intern(gpa, dep.name);
-                    try ws.crate_deps.append(gpa, dep_sym);
-                }
-                const dep_len: u32 = @intCast(ws.crate_deps.items.len - dep_start);
-                const cname = if (sub_m.package.name.len > 0) sub_m.package.name else member_rel;
-                const ced = if (sub_m.package.edition.len > 0) sub_m.package.edition else ws_ed;
-                const crate_id: CrateId = @intCast(ws.crates.len);
-                try ws.crates.append(gpa, .{
-                    .name = try ws.interner.intern(gpa, cname),
-                    .edition = try ws.interner.intern(gpa, ced),
-                    .sysroot_tier = .std,
-                    .root_file = NONE,
-                    .file_start = 0,
-                    .file_len = 0,
-                    .dep_start = dep_start,
-                    .dep_len = dep_len,
-                });
-                try members.append(gpa, .{
-                    .prefix = try gpa.dupe(u8, member_rel),
-                    .name = try gpa.dupe(u8, cname),
-                    .edition = try gpa.dupe(u8, ced),
-                    .crate_id = crate_id,
-                });
-            }
-        } else |_| {}
-
-        // Ensure at least one default crate exists if no Cargo.toml was found.
-        if (ws.crates.len == 0) {
-            const base = std.fs.path.basename(dir_path);
-            try ws.crates.append(gpa, .{
-                .name = try ws.interner.intern(gpa, if (base.len > 0) base else "crate"),
-                .edition = try ws.interner.intern(gpa, "2024"),
-                .sysroot_tier = .std,
-                .root_file = NONE,
-                .file_start = 0,
-                .file_len = 0,
-                .dep_start = 0,
-                .dep_len = 0,
-            });
-        }
-
         // Collect all `.rs` file paths under `dir_path` (excluding `target/`, `.git/`, `zig-out/`).
         var rel_paths: std.ArrayListUnmanaged([]u8) = .empty;
         defer {
@@ -487,13 +400,17 @@ pub const Workspace = struct {
             rel_paths.deinit(gpa);
         }
 
-        var walker = try dir.walk(gpa);
+        var walker = try dir.walkSelectively(gpa);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
+            if (entry.kind == .directory) {
+                if (!isIgnoredDir(entry.basename)) try walker.enter(io, entry);
+                continue;
+            }
             if (entry.kind != .file) continue;
             if (!std.mem.endsWith(u8, entry.basename, ".rs")) continue;
-            if (isIgnoredPath(entry.path)) continue;
-            try rel_paths.append(gpa, try gpa.dupe(u8, entry.path));
+            try rel_paths.ensureUnusedCapacity(gpa, 1);
+            rel_paths.appendAssumeCapacity(try gpa.dupe(u8, entry.path));
         }
 
         // Sort file paths deterministically so Crate/FileIds are reproducible.
@@ -510,22 +427,25 @@ pub const Workspace = struct {
         defer gpa.free(crate_has_root);
         @memset(crate_has_root, false);
 
-        for (rel_paths.items) |rel| {
-            const data = try dir.readFileAlloc(io, rel, gpa, .limited(32 * 1024 * 1024));
-            var committed = false;
-            errdefer if (!committed) gpa.free(data);
-
-            var lexed = try lexer.lex(gpa, data);
-            errdefer if (!committed) lexed.deinit(gpa);
-            var ast = try parser.parse(gpa, data, &lexed.tokens);
-            errdefer if (!committed) ast.deinit(gpa);
-
+        const results = try tmp.alloc(ParsedFileSlot, rel_paths.items.len);
+        @memset(results, .{});
+        defer for (results) |*slot| {
+            if (slot.row) |*row| {
+                row.lexed.deinit(std.heap.smp_allocator);
+                row.ast.deinit(std.heap.smp_allocator);
+                std.heap.smp_allocator.free(row.src);
+            }
+        };
+        var batch = Batch{ .dir = dir, .io = io, .paths = rel_paths.items, .results = results };
+        try batch.run(gpa, opts.jobs);
+        for (rel_paths.items, results) |rel, *slot| {
+            if (slot.failure) |err| return err;
+            var row = slot.row.?;
             const crate_id = matchOwningCrate(rel, members.items);
             const file_id: FileId = @intCast(ws.files.len);
-            const path_sym = try ws.interner.intern(gpa, rel);
-            const content_id = cas.hashDomain("blaze.src.v1", data);
-
-            const is_root_file = std.mem.endsWith(u8, rel, "/lib.rs") or
+            row.path = try ws.interner.intern(gpa, rel);
+            row.crate_id = crate_id;
+            const is_root_file = if (members.items[crate_id].lib_path) |lib| std.mem.eql(u8, lib, rel) else std.mem.endsWith(u8, rel, "/lib.rs") or
                 std.mem.endsWith(u8, rel, "/main.rs") or
                 std.mem.eql(u8, rel, "lib.rs") or
                 std.mem.eql(u8, rel, "main.rs");
@@ -533,21 +453,13 @@ pub const Workspace = struct {
             if (is_root_file and !crate_has_root[crate_id]) {
                 crate_has_root[crate_id] = true;
                 ws.crates.items(.root_file)[crate_id] = file_id;
-                const tier = detectSysrootTier(&ast.summary);
+                const tier = detectSysrootTier(&row.ast.summary);
                 ws.crates.items(.sysroot_tier)[crate_id] = tier;
             }
+            if (ws.crates.items(.file_len)[crate_id] == 0) ws.crates.items(.file_start)[crate_id] = file_id;
             ws.crates.items(.file_len)[crate_id] += 1;
-
-            try ws.files.append(gpa, .{
-                .path = path_sym,
-                .crate_id = crate_id,
-                .src = data,
-                .lexed = lexed,
-                .ast = ast,
-                .content_id = content_id,
-                .owns_src = true,
-            });
-            committed = true;
+            try ws.files.append(gpa, row);
+            slot.row = null;
         }
 
         // Compute minimal transitive sysroot closure across all active crates.
@@ -559,6 +471,7 @@ pub const Workspace = struct {
             }
         }
 
+        try graph.resolve(&ws, gpa, opts);
         return ws;
     }
 };
@@ -589,18 +502,9 @@ fn matchOwningCrate(rel_path: []const u8, members: []const Workspace.MemberMeta)
     return best_crate;
 }
 
-fn isIgnoredPath(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, ".git") or
-            std.mem.eql(u8, seg, "target") or
-            std.mem.eql(u8, seg, "zig-out") or
-            std.mem.eql(u8, seg, ".zig-cache"))
-        {
-            return true;
-        }
-    }
-    return false;
+fn isIgnoredDir(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".git") or std.mem.eql(u8, name, "target") or
+        std.mem.eql(u8, name, "zig-out") or std.mem.eql(u8, name, ".zig-cache");
 }
 
 fn resolveModFilePath(
@@ -664,3 +568,169 @@ fn openDirAnyPath(io: std.Io, path: []const u8, opts: std.Io.Dir.OpenOptions) !s
     }
     return std.Io.Dir.cwd().openDir(io, path, opts);
 }
+
+pub const CrateDepEdge = struct { from: CrateId, to: CrateId, alias: SymId };
+
+pub fn normalizeCrateName(gpa: Allocator, name: []const u8) ![]u8 {
+    const buf = try gpa.dupe(u8, name);
+    std.mem.replaceScalar(u8, buf, '-', '_');
+    return buf;
+}
+
+const CargoGraph = struct {
+    tmp: Allocator,
+    io: std.Io,
+    packages: std.ArrayListUnmanaged(Package) = .empty,
+    dirs: std.StringHashMapUnmanaged(CrateId) = .empty,
+    manifests: std.StringHashMapUnmanaged(?manifest.Manifest) = .empty,
+    const Package = struct { dir: []const u8, m: manifest.Manifest };
+
+    fn read(self: *CargoGraph, dir: []const u8) !?manifest.Manifest {
+        const entry = try self.manifests.getOrPut(self.tmp, dir);
+        if (entry.found_existing) return entry.value_ptr.*;
+        entry.value_ptr.* = null;
+        const path = try std.fs.path.join(self.tmp, &.{ dir, "Cargo.toml" });
+        const data = readFileAnyPath(self.tmp, self.io, path) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        entry.value_ptr.* = try manifest.parse(self.tmp, data);
+        return entry.value_ptr.*;
+    }
+    fn register(self: *CargoGraph, dir: []const u8, m: manifest.Manifest) !void {
+        try self.dirs.put(self.tmp, dir, @intCast(self.packages.items.len));
+        try self.packages.append(self.tmp, .{ .dir = dir, .m = m });
+    }
+    fn canonical(self: *CargoGraph, path: []const u8) ![]const u8 {
+        return std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.tmp);
+    }
+    fn depDir(self: *CargoGraph, pkg: Package, dep: manifest.Dependency) !?[]const u8 {
+        var base = pkg.dir;
+        var path = dep.path;
+        if (dep.workspace) {
+            for (0..5) |_| {
+                if (try self.read(base)) |m| {
+                    if (m.findWorkspaceDependency(dep.name)) |inherited| {
+                        path = inherited.path;
+                        break;
+                    }
+                    if (m.has_workspace) {
+                        for (m.workspace_members.items) |member| {
+                            const sub = try std.fs.path.join(self.tmp, &.{ base, member });
+                            if (try self.read(sub)) |candidate| {
+                                if (std.mem.eql(u8, candidate.package.name, dep.package orelse dep.name)) return try self.canonical(sub);
+                            }
+                        }
+                        break;
+                    }
+                }
+                base = std.fs.path.dirname(base) orelse break;
+            }
+        }
+        const rel = path orelse return null;
+        return try self.canonical(if (std.fs.path.isAbsolute(rel)) rel else try std.fs.path.join(self.tmp, &.{ base, rel }));
+    }
+
+    fn resolve(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions) !void {
+        var overrides: std.AutoHashMapUnmanaged(SymId, CrateId) = .empty;
+        for (opts.deps) |dep| {
+            const name = try normalizeCrateName(self.tmp, dep.name);
+            const sym = try ws.interner.intern(gpa, name);
+            if (overrides.contains(sym)) continue;
+            const id: CrateId = @intCast(ws.crates.len);
+            try ws.addDiskCrate(gpa, self.io, name, dep.path);
+            try overrides.put(self.tmp, sym, id);
+            try self.packages.append(self.tmp, .{ .dir = "", .m = .{} });
+            try ws.crate_dep_edges.append(gpa, .{ .from = 0, .to = id, .alias = sym });
+        }
+        // Append each newly discovered package once, before processing its dependencies.
+        var i: CrateId = 0;
+        while (i < self.packages.items.len) : (i += 1) {
+            const pkg = self.packages.items[i];
+            const start: u32 = if (i == 0) 0 else @intCast(ws.crate_dep_edges.items.len);
+            for ([_][]const manifest.Dependency{ pkg.m.dependencies.items, if (i == 0 and opts.include_tests) pkg.m.dev_dependencies.items else &.{} }) |deps| {
+                for (deps) |dep| {
+                    const sym = try ws.interner.intern(gpa, try normalizeCrateName(self.tmp, dep.name));
+                    if (i == 0 and overrides.contains(sym)) continue;
+                    const id = overrides.get(sym) orelse blk: {
+                        const dir = try self.depDir(pkg, dep) orelse continue;
+                        if (self.dirs.get(dir)) |existing| break :blk existing;
+                        const m = try self.read(dir) orelse return error.MissingDependencyManifest;
+                        const next: CrateId = @intCast(ws.crates.len);
+                        try self.register(dir, m);
+                        const root = try std.fs.path.join(self.tmp, &.{ dir, m.lib_path orelse "src/lib.rs" });
+                        try ws.addDiskCrate(gpa, self.io, try normalizeCrateName(self.tmp, m.lib_name orelse dep.name), root);
+                        break :blk next;
+                    };
+                    try ws.crate_dep_edges.append(gpa, .{ .from = i, .to = id, .alias = sym });
+                }
+            }
+            ws.crates.items(.dep_start)[i] = start;
+            ws.crates.items(.dep_len)[i] = @intCast(ws.crate_dep_edges.items.len - start);
+        }
+        const counts = try self.tmp.alloc(usize, ws.crates.len);
+        @memset(counts, 0);
+        const dependents = try self.tmp.alloc(std.ArrayListUnmanaged(CrateId), ws.crates.len);
+        @memset(dependents, .empty);
+        for (ws.crate_dep_edges.items) |edge| {
+            counts[edge.from] += 1;
+            try dependents[edge.to].append(self.tmp, edge.from);
+        }
+        for (counts, 0..) |count, id| {
+            if (count == 0) try ws.crate_dag_order.append(gpa, @intCast(id));
+        }
+        var n: usize = 0;
+        while (n < ws.crate_dag_order.items.len) : (n += 1) {
+            for (dependents[ws.crate_dag_order.items[n]].items) |id| {
+                counts[id] -= 1;
+                if (counts[id] == 0) try ws.crate_dag_order.append(gpa, id);
+            }
+        }
+        if (n != ws.crates.len) return error.CrateDependencyCycle;
+    }
+};
+
+const ParsedFileSlot = struct {
+    row: ?SourceFileRow = null,
+    failure: ?anyerror = null,
+};
+const Batch = struct {
+    dir: std.Io.Dir,
+    io: std.Io,
+    paths: []const []u8,
+    results: []ParsedFileSlot,
+    next_idx: std.atomic.Value(usize) = .init(0),
+
+    fn parseFile(self: *Batch, path: []const u8) !SourceFileRow {
+        // The caller may supply a single-threaded arena.
+        const alloc = std.heap.smp_allocator;
+        const data = try self.dir.readFileAlloc(self.io, path, alloc, .limited(32 * 1024 * 1024));
+        errdefer alloc.free(data);
+        var lexed = try lexer.lex(alloc, data);
+        errdefer lexed.deinit(alloc);
+        const ast = try parser.parse(alloc, data, &lexed.tokens);
+        return .{ .path = .empty, .crate_id = NONE, .src = data, .lexed = lexed, .ast = ast, .content_id = cas.hashDomain("blaze.src.v1", data), .owns_src = true, .batch_owned = true };
+    }
+    fn work(self: *Batch) void {
+        while (true) {
+            const idx = self.next_idx.fetchAdd(1, .monotonic);
+            if (idx >= self.paths.len) return;
+            self.results[idx].row = self.parseFile(self.paths[idx]) catch |err| {
+                self.results[idx].failure = err;
+                continue;
+            };
+        }
+    }
+    fn run(self: *Batch, gpa: Allocator, jobs: u32) !void {
+        const count = if (self.paths.len < 4) 1 else @min(self.paths.len, if (jobs == 0) std.Thread.getCpuCount() catch 4 else jobs);
+        const threads = try gpa.alloc(std.Thread, count - 1);
+        defer gpa.free(threads);
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, work, .{self});
+            started += 1;
+        }
+        self.work();
+    }
+};

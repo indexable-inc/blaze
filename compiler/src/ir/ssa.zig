@@ -93,6 +93,12 @@ pub const Op = enum(u8) {
     copy = 42,
     nop = 43,
 
+    umulh = 44,
+    adds_c = 45,
+    subs_b = 46,
+    fn_ptr = 47,
+    call_indirect = 48,
+
     pub fn isTerminator(self: Op) bool {
         return switch (self) {
             .jump, .branch, .ret => true,
@@ -110,6 +116,7 @@ pub const Op = enum(u8) {
             .store32,
             .store64,
             .call,
+            .call_indirect,
             .syscall,
             .sfi_store8,
             .sfi_store64,
@@ -122,9 +129,13 @@ pub const Op = enum(u8) {
         return switch (self) {
             .const_u64,
             .str_ptr,
+            .fn_ptr,
             .add,
             .sub,
             .mul,
+            .umulh,
+            .adds_c,
+            .subs_b,
             .udiv,
             .sdiv,
             .urem,
@@ -149,7 +160,7 @@ pub const Op = enum(u8) {
 
     pub fn isCommutative(self: Op) bool {
         return switch (self) {
-            .add, .mul, .bit_and, .bit_or, .bit_xor, .cmp_eq, .cmp_ne => true,
+            .add, .mul, .umulh, .adds_c, .bit_and, .bit_or, .bit_xor, .cmp_eq, .cmp_ne => true,
             else => false,
         };
     }
@@ -159,6 +170,9 @@ pub const Op = enum(u8) {
             .add,
             .sub,
             .mul,
+            .umulh,
+            .adds_c,
+            .subs_b,
             .udiv,
             .sdiv,
             .urem,
@@ -220,6 +234,8 @@ pub const Op = enum(u8) {
 /// - `jump`: `aux` = target BlockId
 /// - `branch`: `lhs` = cond ValueId, `rhs` = true BlockId, `aux` = false BlockId
 /// - `phi`: `lhs` = start in `phi_incomings`, `rhs` = incoming count, `aux` = owning BlockId
+/// - `fn_ptr`: `aux` = target FnId
+/// - `call_indirect`: same argument slice as `call`, `aux` = callee pointer ValueId
 /// - `call`: `lhs` = start in `call_args`, `rhs` = arg count (`0..8`), `aux` = callee FnId
 /// - `ret`: `lhs` = return ValueId (or `NONE` for void)
 /// - `syscall`: `lhs` = start in `call_args`, `rhs` = arg count (`0..6`), `aux` = Darwin syscall number
@@ -313,8 +329,11 @@ pub const Function = struct {
     }
 };
 
+pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
+
 pub const Module = struct {
     functions: std.ArrayListUnmanaged(Function) = .empty,
+    vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
 
     pub fn deinit(self: *Module, allocator: Allocator) void {
@@ -323,12 +342,30 @@ pub const Module = struct {
         }
         self.functions.deinit(allocator);
         self.rodata.deinit(allocator);
+        self.vtable_entries.deinit(allocator);
     }
 
     pub fn addRodata(self: *Module, allocator: Allocator, bytes: []const u8) !u32 {
         const offset: u32 = @intCast(self.rodata.items.len);
         try self.rodata.appendSlice(allocator, bytes);
         return offset;
+    }
+
+    pub fn addVtable(self: *Module, allocator: Allocator, callees: []const FnId) !u32 {
+        const start = std.mem.alignForward(usize, self.rodata.items.len, 4);
+        if (start > NONE or callees.len > (NONE - start) / 4) return error.RodataTooLarge;
+        const end = start + callees.len * 4;
+        try self.vtable_entries.ensureUnusedCapacity(allocator, callees.len);
+        const old_len = self.rodata.items.len;
+        try self.rodata.resize(allocator, end);
+        @memset(self.rodata.items[old_len..], 0);
+        for (callees, 0..) |callee, i| {
+            self.vtable_entries.appendAssumeCapacity(.{
+                .rodata_offset = @intCast(start + i * 4),
+                .callee = callee,
+            });
+        }
+        return @intCast(start);
     }
 
     pub fn addFunction(self: *Module, allocator: Allocator, func: Function) !FnId {
@@ -643,6 +680,18 @@ pub const SsaBuilder = struct {
         return self.binop(.mul, .u64, lhs, rhs);
     }
 
+    pub fn umulh(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.umulh, .u64, lhs, rhs);
+    }
+
+    pub fn addsC(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.adds_c, .u64, lhs, rhs);
+    }
+
+    pub fn subsB(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.subs_b, .u64, lhs, rhs);
+    }
+
     pub fn udiv(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
         return self.binop(.udiv, .u64, lhs, rhs);
     }
@@ -737,14 +786,26 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn fnPtr(self: *SsaBuilder, callee_fn_id: FnId) !ValueId {
+        return self.emitBody(.{ .op = .fn_ptr, .ty = .ptr, .aux = callee_fn_id });
+    }
+
+    pub fn callIndirect(self: *SsaBuilder, callee_ptr: ValueId, ret_type: IrType, args: []const ValueId) !ValueId {
+        return self.emitCall(.call_indirect, self.resolve(callee_ptr), ret_type, args);
+    }
+
     pub fn call(self: *SsaBuilder, callee: FnId, ret_type: IrType, args: []const ValueId) !ValueId {
+        return self.emitCall(.call, callee, ret_type, args);
+    }
+
+    fn emitCall(self: *SsaBuilder, op: Op, callee: u32, ret_type: IrType, args: []const ValueId) !ValueId {
         std.debug.assert(args.len <= 8);
         const start: u32 = @intCast(self.call_args.items.len);
         for (args) |a| {
             try self.call_args.append(self.allocator, self.resolve(a));
         }
         return self.emitBody(.{
-            .op = .call,
+            .op = op,
             .ty = ret_type,
             .lhs = start,
             .rhs = @intCast(args.len),
@@ -929,10 +990,13 @@ pub const SsaBuilder = struct {
         // Remap operands of every non-phi instruction.
         for (0..out.insts.len) |i| {
             switch (ops[i]) {
-                .const_u64, .param, .str_ptr, .stack_alloc, .block, .jump, .phi, .nop => {},
+                .const_u64, .param, .str_ptr, .fn_ptr, .stack_alloc, .block, .jump, .phi, .nop => {},
                 .add,
                 .sub,
                 .mul,
+                .umulh,
+                .adds_c,
+                .subs_b,
                 .udiv,
                 .sdiv,
                 .urem,
@@ -966,7 +1030,8 @@ pub const SsaBuilder = struct {
                     lhss[i] = mapVal(self, remap, lhss[i]);
                     rhss[i] = mapVal(self, remap, rhss[i]);
                 },
-                .call, .syscall => {
+                .call, .call_indirect, .syscall => {
+                    if (ops[i] == .call_indirect) auxs[i] = mapVal(self, remap, auxs[i]);
                     const old_start = lhss[i];
                     const argc = rhss[i];
                     const new_start: u32 = @intCast(out.call_args.items.len);
