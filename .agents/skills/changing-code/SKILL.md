@@ -170,43 +170,19 @@ that exact underlying core, with zero flag soup, zero aliases (`whole-ports`,
 
 ## guard-the-cause (rule 54)
 
-**Prevent-by-Construction on Failure (never stop at a point-patch):** On **any** build, test, CI, or
-runtime failure, stop and explain in plain prose: (1) *why did it fail?* and (2) *what cleaner code,
-type/invariant, PL/`bstd` feature, or lint would have prevented the entire failure class by
-construction?* (e.g., hiding partial caches behind a `CacheHit`/total query instead of raw
-`Map::contains_key`, or turning implicit call-order/state assumptions into proof, linear, or
-typestate types) — **and implement that structural prevention** instead of stopping at a
-point-patch. Bad, suboptimal, WET, or drifted code — manual boilerplate, or an urge to reshape code
-that shouldn't need to change — is a symptom. **Never distort codebase structure to appease a slow
-tool, compiler limitation, or surface symptom** (e.g. splitting crates solely to work around
-`rustc`'s crate-grained rebuilds, or rewriting clean code to dodge a compiler/harness bug): whenever
-anything fails to work as expected, feels slow, demands a large refactor, duplicates code/literals,
-or drifts from the architecture — STOP, diagnose **why** it was written that way via 5-Whys, find at
-least 3 similar cases across the codebase or system, name the problem class, pick the
-highest-leverage fix along the ladder (**language/`#[comptime]` or `bstd` primitive -> closed/proof
-type -> compiler lint / ambient ratchet -> instruction/skill**; `type-then-lint-then-rule`,
-`own-the-language`), sweep every remaining instance of the class, and land it agentically (PR +
-smoke + admin-merge) instead of working around it or stopping at a write-up. Ask why it was written
-that way and why nothing caught it: a missing language/`#[comptime]` primitive, a missing `bstd`
-abstraction, a missing closed/proof type, a missing compiler lint or ambient ratchet, a harness that
-was broken or bypassed, a rule that did not say, a skill that told nobody how, an interface that
-made the wrong thing the easy thing, or a measurement nobody ran. The fix is not done until the
-guard exists, has been run over the whole tree, and has landed. Do it proactively: you do not wait
-to be asked, and you say in your report what the cause was and what now guards it. A guard that only
-describes the one instance you found is not one; state the general rule it enforces. Do it for small
-things as much as large: a command that needed a flag you forgot, a test that passed while running
-nothing, a number that had to be retracted, a file that two lanes both edited. The method is five
-whys, written down: why did it happen; why was that possible; why did nothing catch it; why was the
-easy path the wrong one; why does the system have that shape. Stop when the answer is a property of
-the design rather than an event (`the test filter matched nothing` is an event; `a run that executes
-zero checks reports success` is a property). Then name the class (every instance that property
-allows, not the one you met), choose the highest rung on the ladder, build it, sweep the tree, and
-land it. The size of the right fix is not a reason to prefer the wrong one: if it is large, say so
-(`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
-`agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
-`dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
-anecdote. When several entries share a class, that class is the work: one architectural change, not
-one patch per entry.
+**Prevent-by-Construction on Failure (never stop at a point-patch):** On any build, test, CI, or
+runtime failure, state in plain prose: (1) *why it failed* and (2) *what cleaner code, type,
+PL/`bstd` primitive, or lint makes the entire failure class unrepresentable* (e.g., `CacheHit`/total
+queries over raw `Map::contains_key`, or proof/linear/typestate types for call order), then
+implement that guard instead of point-patching. Never distort architecture to appease a slow tool
+or compiler bug (e.g., splitting crates for rebuild speed). Whenever code feels WET, slow, or
+drifted, run 5-Whys until the answer is a design property (not an event), find >=3 sibling cases,
+name the class, pick the highest rung (**language/`#[comptime]`/`bstd` primitive -> closed/proof
+type -> compiler lint / ambient ratchet -> skill/rule**; `type-then-lint-then-rule`,
+`own-the-language`), sweep every instance across the tree, and land it proactively. Record the root
+cause and class in `agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` or `dead_ends.jsonl`);
+when several entries share a class, fix the class architecturally. If the right fix is multi-day,
+flag it (`flag-jank-or-monumentous-in-all-caps`) and start it.
 
 See [docs/contributing.md#what-a-change-needs](../../../docs/contributing.md#what-a-change-needs).
 
@@ -594,6 +570,7 @@ as a crutch for first-party code.
 ## codex-for-big-refactors (rule 104)
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
-2. **Code-only Codex fast mode:** use `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for heavy exploration, bug diagnosis, or big mechanical edits in an isolated git worktree (escalate to `medium`/`high` only if stuck on a hard bug). Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
-3. **Sub-second deterministic checks first:** run sub-second deterministic checks/tests/oracles (`zig build test`, `blaze test`, formal/soundness checkers) instead of burning minutes on pre-test LLM diff reviews. If `difft` panics on a non-UTF-8 environment variable, use `git diff --no-ext-diff -- <path>`.
-4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run `blaze check`/`blaze test` and Rule-68 smoke, open/merge PRs, and clean up worktrees.
+2. **Batch blockers before editing (`--collect-errors`):** when climbing a compiler/typechecker/corpus against real crates, collect and group ALL top blockers in one pass (`--collect-errors` / frontier scan) and fix 10–20 blocker classes per rebuild instead of 1-error-per-rebuild serial loops (8–10× faster).
+3. **Batched Codex fast mode (`-c service_tier=fast` mandatory):** delegate big batched edits, exploration, and diagnosis to `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` with `--yolo` subagents enabled in an isolated git worktree (NEVER run Codex without `-c service_tier=fast`; escalate to `medium`/`high` only if stuck). Keep orchestrator steps small (`< 50` steps, `1–4` batched Codex calls per task) instead of manual micro-edits. Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
+4. **Fast Debug inner loop, `ReleaseFast` only at the end:** verify in seconds with incremental Debug `zig build` (`~2 s`) / `zig build test` / `blaze test` / formal checkers (never pre-test LLM diff reviews); reserve `zig build -Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass, and install. If `difft` panics on a non-UTF-8 environment variable, use `git diff --no-ext-diff -- <path>`.
+5. **Built-in `inherit` workers own verification & landing:** inspect diffs, run checks/tests and Rule-68 smoke, open/merge PRs, and clean up worktrees.
