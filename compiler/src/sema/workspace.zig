@@ -14,6 +14,7 @@ const cas = @import("../cas.zig");
 const lexer = @import("../front/lexer.zig");
 const parser = @import("../front/parser.zig");
 const manifest = @import("../front/manifest.zig");
+const macro = @import("../front/macro.zig");
 
 pub const SymId = cas.SymId;
 pub const CrateId = u32;
@@ -193,9 +194,14 @@ pub const Workspace = struct {
         return ws;
     }
 
-    fn addInMemoryCrate(self: *Workspace, gpa: Allocator, crate_name: []const u8, src: []const u8) !void {
-        var lexed = try lexer.lex(gpa, src);
+    fn addInMemoryCrate(self: *Workspace, gpa: Allocator, crate_name: []const u8, src_in: []const u8) !void {
+        const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
+        const expanded = try macro.MacroEngine.expandSource(gpa, src_in, &cfg_env, .{});
+        const src = expanded orelse src_in;
+        const owns_src = expanded != null;
         var committed = false;
+        errdefer if (!committed and owns_src) gpa.free(src);
+        var lexed = try lexer.lex(gpa, src);
         errdefer if (!committed) lexed.deinit(gpa);
         var ast = try parser.parse(gpa, src, &lexed.tokens);
         errdefer if (!committed) ast.deinit(gpa);
@@ -217,7 +223,7 @@ pub const Workspace = struct {
             .lexed = lexed,
             .ast = ast,
             .content_id = content_id,
-            .owns_src = false,
+            .owns_src = owns_src,
         });
         committed = true;
 
@@ -295,7 +301,19 @@ pub const Workspace = struct {
         is_crate_root: bool,
         depth: u32,
     ) !FileId {
-        const data = try readFileAnyPath(gpa, io, file_path);
+        const raw_data = try readFileAnyPath(gpa, io, file_path);
+        const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
+        const expanded = macro.MacroEngine.expandSource(gpa, raw_data, &cfg_env, .{
+            .io = io,
+            .base_dir = std.fs.path.dirname(file_path) orelse ".",
+        }) catch |err| {
+            gpa.free(raw_data);
+            return err;
+        };
+        const data = if (expanded) |exp| blk: {
+            gpa.free(raw_data);
+            break :blk exp;
+        } else raw_data;
         var committed = false;
         errdefer if (!committed) gpa.free(data);
 
@@ -436,7 +454,7 @@ pub const Workspace = struct {
                 std.heap.smp_allocator.free(row.src);
             }
         };
-        var batch = Batch{ .dir = dir, .io = io, .paths = rel_paths.items, .results = results };
+        var batch = Batch{ .dir = dir, .io = io, .base_dir = base, .include_tests = opts.include_tests, .paths = rel_paths.items, .results = results };
         try batch.run(gpa, opts.jobs);
         for (rel_paths.items, results) |rel, *slot| {
             if (slot.failure) |err| return err;
@@ -764,6 +782,8 @@ const ParsedFileSlot = struct {
 const Batch = struct {
     dir: std.Io.Dir,
     io: std.Io,
+    base_dir: []const u8,
+    include_tests: bool,
     paths: []const []u8,
     results: []ParsedFileSlot,
     next_idx: std.atomic.Value(usize) = .init(0),
@@ -771,7 +791,25 @@ const Batch = struct {
     fn parseFile(self: *Batch, path: []const u8) !SourceFileRow {
         // The caller may supply a single-threaded arena.
         const alloc = std.heap.smp_allocator;
-        const data = try self.dir.readFileAlloc(self.io, path, alloc, .limited(32 * 1024 * 1024));
+        const raw_data = try self.dir.readFileAlloc(self.io, path, alloc, .limited(32 * 1024 * 1024));
+        const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
+        const file_dir = blk: {
+            const rel_dir = std.fs.path.dirname(path) orelse "";
+            if (rel_dir.len == 0) break :blk self.base_dir;
+            break :blk try std.fs.path.join(alloc, &.{ self.base_dir, rel_dir });
+        };
+        defer if (file_dir.ptr != self.base_dir.ptr) alloc.free(file_dir);
+        const expanded = macro.MacroEngine.expandSource(alloc, raw_data, &cfg_env, .{
+            .io = self.io,
+            .base_dir = file_dir,
+        }) catch |err| {
+            alloc.free(raw_data);
+            return err;
+        };
+        const data = if (expanded) |exp| blk: {
+            alloc.free(raw_data);
+            break :blk exp;
+        } else raw_data;
         errdefer alloc.free(data);
         var lexed = try lexer.lex(alloc, data);
         errdefer lexed.deinit(alloc);

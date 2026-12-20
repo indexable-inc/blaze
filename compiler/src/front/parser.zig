@@ -175,6 +175,14 @@ pub const DeriveFlags = packed struct(u8) {
     }
 };
 
+pub const Repr = struct {
+    const Integer = enum { u8, u16, u32, u64, usize, i8, i16, i32, i64, isize };
+
+    is_c: bool = false,
+    min_align: u32 = 1,
+    integer: ?Integer = null,
+};
+
 pub const Ast = struct {
     nodes: std.MultiArrayList(AstNode) = .{},
     extra_data: std.ArrayListUnmanaged(u32) = .empty,
@@ -194,8 +202,8 @@ pub const Ast = struct {
     enum_variant_field_names: std.AutoHashMapUnmanaged(NodeIndex, [2]u32) = .empty,
     /// Enum variants annotated with `#[default]`.
     default_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
-    /// Structs / enums annotated with `#[repr(C)]`.
-    repr_c_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
+    /// Representation constraints from outer attributes.
+    reprs: std.AutoHashMapUnmanaged(NodeIndex, Repr) = .empty,
 
     pub fn deinit(self: *Ast, gpa: Allocator) void {
         self.nodes.deinit(gpa);
@@ -209,7 +217,7 @@ pub const Ast = struct {
         self.method_turbofish.deinit(gpa);
         self.enum_variant_field_names.deinit(gpa);
         self.default_nodes.deinit(gpa);
-        self.repr_c_nodes.deinit(gpa);
+        self.reprs.deinit(gpa);
         self.* = .{};
     }
 
@@ -282,6 +290,7 @@ pub const Ast = struct {
         pat: NodeIndex,
         ty: NodeIndex,
         init_expr: NodeIndex,
+        else_block: NodeIndex,
     };
 
     pub fn letInfo(self: *const Ast, node: NodeIndex) LetInfo {
@@ -291,6 +300,7 @@ pub const Ast = struct {
             .pat = self.extra_data.items[extra_start],
             .ty = self.extra_data.items[extra_start + 1],
             .init_expr = init_expr,
+            .else_block = self.extra_data.items[extra_start + 2],
         };
     }
 
@@ -566,7 +576,7 @@ const Parser = struct {
         is_should_panic: bool = false,
         is_test: bool = false,
         is_default: bool = false,
-        is_repr_c: bool = false,
+        repr: Repr = .{},
         derives: DeriveFlags = .{},
     };
 
@@ -576,7 +586,7 @@ const Parser = struct {
         if (meta.is_should_panic) try self.ast.should_panic_nodes.put(self.gpa, node, {});
         if (meta.is_ignore) try self.ast.ignore_nodes.put(self.gpa, node, {});
         if (meta.is_default) try self.ast.default_nodes.put(self.gpa, node, {});
-        if (meta.is_repr_c) try self.ast.repr_c_nodes.put(self.gpa, node, {});
+        if (meta.repr.is_c or meta.repr.min_align > 1 or meta.repr.integer != null) try self.ast.reprs.put(self.gpa, node, meta.repr);
         if (meta.derives.any()) try self.ast.derive_flags.put(self.gpa, node, meta.derives);
     }
 
@@ -617,7 +627,19 @@ const Parser = struct {
                     var k = lbr + 2;
                     while (k < end_tok) : (k += 1) {
                         if (self.tags[k] == .ident and std.mem.eql(u8, self.tokSlice(k), "C")) {
-                            meta.is_repr_c = true;
+                            meta.repr.is_c = true;
+                        } else if (k + 3 < end_tok and std.mem.eql(u8, self.tokSlice(k), "align") and
+                            self.tags[k + 1] == .l_paren and self.tags[k + 3] == .r_paren)
+                        {
+                            const n = std.fmt.parseInt(u32, self.tokSlice(k + 2), 0) catch 0;
+                            if (n == 0 or n > (1 << 29) or !std.math.isPowerOfTwo(n)) {
+                                self.ast.summary.error_count += 1;
+                            } else {
+                                meta.repr.min_align = @max(meta.repr.min_align, n);
+                            }
+                            k += 3;
+                        } else if (self.tags[k] == .ident) {
+                            if (std.meta.stringToEnum(Repr.Integer, self.tokSlice(k))) |integer| meta.repr.integer = integer;
                         }
                     }
                 } else if (std.mem.eql(u8, attr_name, "derive")) {
@@ -1391,14 +1413,15 @@ const Parser = struct {
             ty = try self.parseType();
         }
         var init_expr: NodeIndex = null_node;
+        var else_block: NodeIndex = null_node;
         if (self.eat(.eq)) {
             init_expr = try self.parseExpr(true);
             if (self.eat(.kw_else)) {
-                _ = try self.parseBlock();
+                else_block = try self.parseBlock();
             }
         }
         _ = self.eat(.semi);
-        const span = try self.pushSpan(&.{ pat, ty });
+        const span = try self.pushSpan(&.{ pat, ty, else_block });
         return self.addNode(.stmt_let, let_tok, span.start, init_expr);
     }
 

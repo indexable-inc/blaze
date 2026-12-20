@@ -352,6 +352,14 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
                 .cmp_le,
                 .cmp_ult,
                 .cmp_ule,
+                .fadd,
+                .fsub,
+                .fmul,
+                .fdiv,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
                 => {
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
@@ -359,6 +367,12 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
                         if (!tys[lhss[i]].isIntOrPtr() or !tys[rhss[i]].isIntOrPtr()) return error.TypeMismatch;
                     }
                     if (op.isCompare() and ty != .i1) return error.TypeMismatch;
+                },
+                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                    }
                 },
                 .select => {
                     if (reachable) {
@@ -706,6 +720,14 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                     .cmp_le,
                     .cmp_ult,
                     .cmp_ule,
+                    .fadd,
+                    .fsub,
+                    .fmul,
+                    .fdiv,
+                    .fcmp_eq,
+                    .fcmp_ne,
+                    .fcmp_lt,
+                    .fcmp_le,
                     => {
                         var a = canonical[lhss[i]];
                         var b = canonical[rhss[i]];
@@ -932,6 +954,57 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                             try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
                         }
                     },
+                    .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
+                        const a = canonical[lhss[i]];
+                        lhss[i] = a;
+                        if (is_const[a] != 0) {
+                            const cv = const_val[a];
+                            const folded: ?u64 = switch (op) {
+                                .fneg => @bitCast(-@as(f64, @bitCast(cv))),
+                                .fsqrt => blk: {
+                                    const fv: f64 = @bitCast(cv);
+                                    break :blk if (fv >= 0.0) @bitCast(@sqrt(fv)) else null;
+                                },
+                                .u64_to_f64 => @bitCast(@as(f64, @floatFromInt(cv))),
+                                .i64_to_f64 => @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(cv))))),
+                                .f64_to_u64 => blk: {
+                                    const fv: f64 = @bitCast(cv);
+                                    break :blk if (std.math.isFinite(fv) and fv >= 0.0 and fv < 18446744073709551616.0) @as(u64, @intFromFloat(fv)) else null;
+                                },
+                                .f64_to_i64 => blk: {
+                                    const fv: f64 = @bitCast(cv);
+                                    break :blk if (std.math.isFinite(fv) and fv >= -9223372036854775808.0 and fv < 9223372036854775808.0) @bitCast(@as(i64, @intFromFloat(fv))) else null;
+                                },
+                                else => null,
+                            };
+                            if (folded) |folded_val| {
+                                ops[i] = .const_u64;
+                                lhss[i] = @truncate(folded_val);
+                                rhss[i] = @truncate(folded_val >> 32);
+                                auxs[i] = NONE;
+                                is_const[i] = 1;
+                                const_val[i] = folded_val;
+                                stats.folded += 1;
+                                const ckey: GvnKey = .{ .op = @backingInt(Op.const_u64), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
+                                const ex = gvnLookup(gvn_slots, gvn_mask, ckey);
+                                if (ex != NONE) {
+                                    canonical[i] = ex;
+                                    stats.cse_hits += 1;
+                                } else {
+                                    try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, ckey, i);
+                                }
+                                continue;
+                            }
+                        }
+                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = a, .rhs = NONE, .aux = NONE };
+                        const existing = gvnLookup(gvn_slots, gvn_mask, key);
+                        if (existing != NONE) {
+                            canonical[i] = existing;
+                            stats.cse_hits += 1;
+                        } else {
+                            try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
+                        }
+                    },
                     .select => {
                         const c = canonical[lhss[i]];
                         const t = canonical[rhss[i]];
@@ -1073,6 +1146,14 @@ fn foldBinop(op: Op, a: u64, b: u64) ?u64 {
         .cmp_le => @intFromBool(@as(i64, @bitCast(a)) <= @as(i64, @bitCast(b))),
         .cmp_ult => @intFromBool(a < b),
         .cmp_ule => @intFromBool(a <= b),
+        .fadd => @bitCast(@as(f64, @bitCast(a)) + @as(f64, @bitCast(b))),
+        .fsub => @bitCast(@as(f64, @bitCast(a)) - @as(f64, @bitCast(b))),
+        .fmul => @bitCast(@as(f64, @bitCast(a)) * @as(f64, @bitCast(b))),
+        .fdiv => @bitCast(@as(f64, @bitCast(a)) / @as(f64, @bitCast(b))),
+        .fcmp_eq => @intFromBool(@as(f64, @bitCast(a)) == @as(f64, @bitCast(b))),
+        .fcmp_ne => @intFromBool(@as(f64, @bitCast(a)) != @as(f64, @bitCast(b))),
+        .fcmp_lt => @intFromBool(@as(f64, @bitCast(a)) < @as(f64, @bitCast(b))),
+        .fcmp_le => @intFromBool(@as(f64, @bitCast(a)) <= @as(f64, @bitCast(b))),
         else => null,
     };
 }
@@ -1147,6 +1228,14 @@ fn compactAndDce(
             .cmp_le,
             .cmp_ult,
             .cmp_ule,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fcmp_eq,
+            .fcmp_ne,
+            .fcmp_lt,
+            .fcmp_le,
             .store8,
             .store32,
             .store64,
@@ -1162,7 +1251,7 @@ fn compactAndDce(
                 mark(live, &worklist, canonical, rhss[id]);
                 mark(live, &worklist, canonical, auxs[id]);
             },
-            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .ret, .copy => {
+            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                 mark(live, &worklist, canonical, lhss[id]);
             },
             .phi => {
@@ -1275,6 +1364,14 @@ fn compactAndDce(
             .cmp_le,
             .cmp_ult,
             .cmp_ule,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fcmp_eq,
+            .fcmp_ne,
+            .fcmp_lt,
+            .fcmp_le,
             .store8,
             .store32,
             .store64,
@@ -1290,7 +1387,7 @@ fn compactAndDce(
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
                 n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
             },
-            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .ret, .copy => {
+            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
             },
             .phi => {
@@ -1529,6 +1626,14 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
                 .cmp_le,
                 .cmp_ult,
                 .cmp_ule,
+                .fadd,
+                .fsub,
+                .fmul,
+                .fdiv,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
                 .store8,
                 .store32,
                 .store64,
@@ -1544,7 +1649,7 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
                     n_rhss[ni] = remap[c_rhss[old_i]];
                     n_auxs[ni] = remap[c_auxs[old_i]];
                 },
-                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .copy => {
+                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy => {
                     n_lhss[ni] = remap[c_lhss[old_i]];
                 },
                 .ret => {
@@ -1622,6 +1727,14 @@ fn remapSingleInstOperandsWithFixups(
         .cmp_le,
         .cmp_ult,
         .cmp_ule,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fcmp_eq,
+        .fcmp_ne,
+        .fcmp_lt,
+        .fcmp_le,
         .store8,
         .store32,
         .store64,
@@ -1637,7 +1750,7 @@ fn remapSingleInstOperandsWithFixups(
             try apply(scratch, &inst.rhs, map, new_inst_id, caller_ref_bit, .rhs, fixups);
             try apply(scratch, &inst.aux, map, new_inst_id, caller_ref_bit, .aux, fixups);
         },
-        .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .copy => {
+        .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy => {
             try apply(scratch, &inst.lhs, map, new_inst_id, caller_ref_bit, .lhs, fixups);
         },
         .ret => {

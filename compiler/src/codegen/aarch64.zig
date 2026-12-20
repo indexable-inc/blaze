@@ -278,6 +278,47 @@ pub const enc = struct {
         return 0xF820_4800 | (@as(u32, rm) << 16) | (@as(u32, SFI_BASE_REG) << 5) | rt;
     }
 
+    // Scalar IEEE-754 f64 encoders (d0/d1 scratch, values carried in 64-bit GPRs)
+    pub inline fn fmovGprToD(vd: u5, rn: u5) u32 {
+        return 0x9E67_0000 | (@as(u32, rn) << 5) | vd;
+    }
+    pub inline fn fmovDToGpr(rd: u5, vn: u5) u32 {
+        return 0x9E66_0000 | (@as(u32, vn) << 5) | rd;
+    }
+    pub inline fn faddD(vd: u5, vn: u5, vm: u5) u32 {
+        return 0x1E60_2800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
+    }
+    pub inline fn fsubD(vd: u5, vn: u5, vm: u5) u32 {
+        return 0x1E60_3800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
+    }
+    pub inline fn fmulD(vd: u5, vn: u5, vm: u5) u32 {
+        return 0x1E60_0800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
+    }
+    pub inline fn fdivD(vd: u5, vn: u5, vm: u5) u32 {
+        return 0x1E60_1800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
+    }
+    pub inline fn fnegD(vd: u5, vn: u5) u32 {
+        return 0x1E61_4000 | (@as(u32, vn) << 5) | vd;
+    }
+    pub inline fn fsqrtD(vd: u5, vn: u5) u32 {
+        return 0x1E61_C000 | (@as(u32, vn) << 5) | vd;
+    }
+    pub inline fn fcmpD(vn: u5, vm: u5) u32 {
+        return 0x1E60_2000 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5);
+    }
+    pub inline fn ucvtfD(vd: u5, rn: u5) u32 {
+        return 0x9E63_0000 | (@as(u32, rn) << 5) | vd;
+    }
+    pub inline fn scvtfD(vd: u5, rn: u5) u32 {
+        return 0x9E62_0000 | (@as(u32, rn) << 5) | vd;
+    }
+    pub inline fn fcvtzuD(rd: u5, vn: u5) u32 {
+        return 0x9E79_0000 | (@as(u32, vn) << 5) | rd;
+    }
+    pub inline fn fcvtzsD(rd: u5, vn: u5) u32 {
+        return 0x9E78_0000 | (@as(u32, vn) << 5) | rd;
+    }
+
     // Pair load/store (signed offset, scaled by 8)
     pub inline fn stp64(rt1: u5, rt2: u5, rn: u5, imm7_scaled8: i7) u32 {
         const u7_bits: u32 = @as(u7, @bitCast(imm7_scaled8));
@@ -576,6 +617,14 @@ fn compileFunction(
                 .cmp_le,
                 .cmp_ult,
                 .cmp_ule,
+                .fadd,
+                .fsub,
+                .fmul,
+                .fdiv,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
                 .store8,
                 .store32,
                 .store64,
@@ -591,7 +640,7 @@ fn compileFunction(
                     recordUse(iv_start, iv_end, &any_out_of_order, rhss[i], i);
                     recordUse(iv_start, iv_end, &any_out_of_order, auxs[i], i);
                 },
-                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .ret, .copy => {
+                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                     recordUse(iv_start, iv_end, &any_out_of_order, lhss[i], i);
                 },
                 .call, .call_indirect, .syscall => {
@@ -783,11 +832,11 @@ fn compileFunction(
     // [locals_base .. locals_base + local_bytes): stack_alloc objects
     // [spills_base .. spills_base + spill_count * 8): spill slots
     const saved_pairs = (saved_callee_len + 1) / 2;
-    const callee_save_bytes: u32 = if (mode == .sc_sfi_guard4g)
+    const callee_save_bytes: u32 = if (mode.isSfi())
         @intCast(saved_callee_len * 8)
     else
         @intCast(saved_pairs * 16);
-    const lr_save_bytes: u32 = if (mode == .sc_sfi_guard4g) (if (has_calls) 8 else 0) else 16;
+    const lr_save_bytes: u32 = if (mode.isSfi()) (if (has_calls) 8 else 0) else 16;
     const locals_base: u32 = lr_save_bytes + callee_save_bytes;
     const spills_base: u32 = alignUp(locals_base + local_bytes, 8);
     const raw_frame_size: u32 = alignUp(spills_base + spill_count * 8, 16);
@@ -811,7 +860,11 @@ fn compileFunction(
     // ------------------------------------------------------------------------
     // Step 3: Emit Prologue
     // ------------------------------------------------------------------------
-    if (mode == .sc_sfi_guard4g) {
+    if (mode.isSfi()) {
+        // Strict SFI (IX-7 / SC-22): never write x18 (Darwin platform reg) or x29 (FP).
+        if (mode == .sfi_aarch64_v1) {
+            try code.append(allocator, enc.BTI_C);
+        }
         if (frame_size > 0) {
             try emitSubSp(allocator, code, frame_size);
         }
@@ -824,10 +877,6 @@ fn compileFunction(
             try code.append(allocator, enc.str64Imm(saved_callee[ci], SP, off_words));
         }
     } else {
-        if (mode == .sfi_aarch64_v1) {
-            try code.append(allocator, enc.BTI_C);
-        }
-
         try emitSubSp(allocator, code, frame_size);
         try code.append(allocator, enc.stp64(FP, LR, SP, 0));
         try code.append(allocator, enc.addImm(FP, SP, 0, false));
@@ -973,6 +1022,76 @@ fn compileFunction(
                         try code.append(allocator, enc.movz(rd, 0, 0));
                     } else {
                         try code.append(allocator, enc.cset(rd, cond));
+                    }
+                    if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+                },
+                .fadd, .fsub, .fmul, .fdiv => {
+                    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
+                    const ra = try emitLoadFromLoc(allocator, code, locs[lhss[i]], SCR0);
+                    const rb = try emitLoadFromLoc(allocator, code, locs[rhss[i]], SCR1);
+                    const rd = dstRegOr(dst, SCR0);
+                    try code.append(allocator, enc.fmovGprToD(0, ra));
+                    try code.append(allocator, enc.fmovGprToD(1, rb));
+                    switch (op) {
+                        .fadd => try code.append(allocator, enc.faddD(0, 0, 1)),
+                        .fsub => try code.append(allocator, enc.fsubD(0, 0, 1)),
+                        .fmul => try code.append(allocator, enc.fmulD(0, 0, 1)),
+                        .fdiv => try code.append(allocator, enc.fdivD(0, 0, 1)),
+                        else => unreachable,
+                    }
+                    try code.append(allocator, enc.fmovDToGpr(rd, 0));
+                    if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+                },
+                .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
+                    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
+                    const ra = try emitLoadFromLoc(allocator, code, locs[lhss[i]], SCR0);
+                    const rb = try emitLoadFromLoc(allocator, code, locs[rhss[i]], SCR1);
+                    const rd = dstRegOr(dst, SCR0);
+                    const cond: Cond = switch (op) {
+                        .fcmp_eq => .eq,
+                        .fcmp_ne => .ne,
+                        .fcmp_lt => .mi,
+                        .fcmp_le => .ls,
+                        else => unreachable,
+                    };
+                    try code.append(allocator, enc.fmovGprToD(0, ra));
+                    try code.append(allocator, enc.fmovGprToD(1, rb));
+                    try code.append(allocator, enc.fcmpD(0, 1));
+                    try code.append(allocator, enc.cset(rd, cond));
+                    if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+                },
+                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
+                    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
+                    const ra = try emitLoadFromLoc(allocator, code, locs[lhss[i]], SCR0);
+                    const rd = dstRegOr(dst, SCR0);
+                    switch (op) {
+                        .fneg => {
+                            try code.append(allocator, enc.fmovGprToD(0, ra));
+                            try code.append(allocator, enc.fnegD(0, 0));
+                            try code.append(allocator, enc.fmovDToGpr(rd, 0));
+                        },
+                        .fsqrt => {
+                            try code.append(allocator, enc.fmovGprToD(0, ra));
+                            try code.append(allocator, enc.fsqrtD(0, 0));
+                            try code.append(allocator, enc.fmovDToGpr(rd, 0));
+                        },
+                        .u64_to_f64 => {
+                            try code.append(allocator, enc.ucvtfD(0, ra));
+                            try code.append(allocator, enc.fmovDToGpr(rd, 0));
+                        },
+                        .i64_to_f64 => {
+                            try code.append(allocator, enc.scvtfD(0, ra));
+                            try code.append(allocator, enc.fmovDToGpr(rd, 0));
+                        },
+                        .f64_to_u64 => {
+                            try code.append(allocator, enc.fmovGprToD(0, ra));
+                            try code.append(allocator, enc.fcvtzuD(rd, 0));
+                        },
+                        .f64_to_i64 => {
+                            try code.append(allocator, enc.fmovGprToD(0, ra));
+                            try code.append(allocator, enc.fcvtzsD(rd, 0));
+                        },
+                        else => unreachable,
                     }
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
@@ -1244,7 +1363,7 @@ fn compileFunction(
                         const rret = try emitLoadFromLoc(allocator, code, locs[lhss[i]], 0);
                         if (rret != 0) try code.append(allocator, enc.movReg(0, rret));
                     }
-                    if (mode == .sc_sfi_guard4g) {
+                    if (mode.isSfi()) {
                         for (0..saved_callee_len) |ci| {
                             const off_words: u12 = @intCast((lr_save_bytes + ci * 8) / 8);
                             try code.append(allocator, enc.ldr64Imm(saved_callee[ci], SP, off_words));
